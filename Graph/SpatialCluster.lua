@@ -7,6 +7,9 @@ CR.Graph.SpatialCluster = SpatialCluster
 
 SpatialCluster.HUB_RADIUS_YARDS = 80
 SpatialCluster.AREA_RADIUS_YARDS = 150
+SpatialCluster.CORRIDOR_RADIUS_YARDS = 950
+SpatialCluster.MAX_CORRIDOR_NEIGHBORS = 6
+SpatialCluster.HUB_LOOP_RADIUS_YARDS = 750
 
 local MAP_PCT_TO_YARDS = 40
 
@@ -22,43 +25,63 @@ local function ResolveInstanceID(loc, quest)
     return (loc and loc.instanceID) or (quest and quest.instanceID) or 1
 end
 
+local function MapCoordX(p)
+    return (p.coordSpace == "map") and (p.x or p.mapX or 0) or (p.mapX or p.x or 0)
+end
+
+local function MapCoordY(p)
+    return (p.coordSpace == "map") and (p.y or p.mapY or 0) or (p.mapY or p.y or 0)
+end
+
+local function PlanarDistYards(a, b)
+    if not a or not b then return math.huge end
+    if ((a.x or 0) == 0 and (a.y or 0) == 0) or ((b.x or 0) == 0 and (b.y or 0) == 0) then
+        return math.huge
+    end
+    if a.uiMapID and b.uiMapID and a.uiMapID == b.uiMapID then
+        if a.coordSpace == "map" or b.coordSpace == "map" then
+            local dx = (MapCoordX(a) - MapCoordX(b)) * MAP_PCT_TO_YARDS
+            local dy = (MapCoordY(a) - MapCoordY(b)) * MAP_PCT_TO_YARDS
+            return math.sqrt(dx * dx + dy * dy)
+        elseif (a.instanceID or 1) == (b.instanceID or 1) then
+            local dx = (a.x or 0) - (b.x or 0)
+            local dy = (a.y or 0) - (b.y or 0)
+            return math.sqrt(dx * dx + dy * dy)
+        end
+    end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if net and net.ToWorldPos then
+        local wa = net:ToWorldPos(a)
+        local wb = net:ToWorldPos(b)
+        local waOk = wa and (wa._isWorld == true or math.abs(wa.x or 0) > 100 or math.abs(wa.y or 0) > 100)
+        local wbOk = wb and (wb._isWorld == true or math.abs(wb.x or 0) > 100 or math.abs(wb.y or 0) > 100)
+        if waOk and wbOk and wa.instanceID == wb.instanceID then
+            local dx = (wa.x or 0) - (wb.x or 0)
+            local dy = (wa.y or 0) - (wb.y or 0)
+            return math.sqrt(dx * dx + dy * dy)
+        end
+    end
+    return math.huge
+end
+
 local function PrimaryLocation(node, playerPos)
     local locs = node and node.locations
     if type(locs) ~= "table" or #locs == 0 then
         return nil
     end
     if playerPos then
-        local best, bestDistSq = locs[1], math.huge
+        local best, bestDist = locs[1], math.huge
         for _, loc in ipairs(locs) do
-            if loc.uiMapID == playerPos.uiMapID and (loc.x ~= 0 or loc.y ~= 0) then
-                local px = loc.coordSpace == "map" and (playerPos.mapX or playerPos.x or 0) or (playerPos.x or 0)
-                local py = loc.coordSpace == "map" and (playerPos.mapY or playerPos.y or 0) or (playerPos.y or 0)
-                local scale = loc.coordSpace == "map" and MAP_PCT_TO_YARDS or 1
-                local dx = ((loc.x or 0) - px) * scale
-                local dy = ((loc.y or 0) - py) * scale
-                local d2 = dx * dx + dy * dy
-                if d2 < bestDistSq then
-                    best, bestDistSq = loc, d2
+            if (loc.x or 0) ~= 0 or (loc.y or 0) ~= 0 then
+                local d = PlanarDistYards(loc, playerPos)
+                if d < bestDist then
+                    best, bestDist = loc, d
                 end
             end
         end
         return best
     end
     return locs[1]
-end
-
-local function DistSq(a, b)
-    if not a or not b then return math.huge end
-    if (a.instanceID or 1) ~= (b.instanceID or 1) or a.uiMapID ~= b.uiMapID then
-        return math.huge
-    end
-    if (a.x == 0 and a.y == 0) or (b.x == 0 and b.y == 0) then
-        return math.huge
-    end
-    local scale = (a.coordSpace == "map" or b.coordSpace == "map") and MAP_PCT_TO_YARDS or 1
-    local dx = ((a.x or 0) - (b.x or 0)) * scale
-    local dy = ((a.y or 0) - (b.y or 0)) * scale
-    return dx * dx + dy * dy
 end
 
 local function ClusterKindForNode(node, quest)
@@ -129,13 +152,12 @@ function SpatialCluster:Build(collapsed, includeAllEligible)
             end
         else
             local radius = (cKind == "hub") and self.HUB_RADIUS_YARDS or self.AREA_RADIUS_YARDS
-            local radiusSq = radius * radius
             local nodeMapID = (loc and loc.uiMapID) or (quest and quest.zoneMapID)
-            local bucketKey = cKind .. ":" .. tostring(nodeMapID or 0)
+            local bucketKey = cKind .. ":" .. tostring(resolvedInst)
             local bucket = clustersByBucket[bucketKey]
             if loc and bucket then
                 for _, existing in ipairs(bucket) do
-                    if DistSq(existing, loc) <= radiusSq then
+                    if PlanarDistYards(existing, loc) <= radius then
                         assigned = existing
                         break
                     end
@@ -161,9 +183,12 @@ function SpatialCluster:Build(collapsed, includeAllEligible)
                 end
                 bucket[#bucket + 1] = assigned
             else
-                -- Incremental centroid update
+                -- Incremental centroid update only within identical map & coordinate space
                 local n = #assigned.nodes
-                if loc and (loc.x ~= 0 or loc.y ~= 0) then
+                if loc and (loc.x ~= 0 or loc.y ~= 0)
+                    and assigned.uiMapID == nodeMapID
+                    and assigned.coordSpace == loc.coordSpace
+                then
                     assigned.x = (assigned.x * n + loc.x) / (n + 1)
                     assigned.y = (assigned.y * n + loc.y) / (n + 1)
                 end
@@ -182,5 +207,86 @@ function SpatialCluster:Build(collapsed, includeAllEligible)
         end
     end
 
+    self:BuildClusterGraph(clusters, collapsed)
     return clusters, nodeToCluster
+end
+
+function SpatialCluster:BuildClusterGraph(clusters, collapsed)
+    for _, c in ipairs(clusters) do
+        c.neighbors = {}
+        c.localLoopCount = 0
+    end
+
+    local nClusters = #clusters
+    for i = 1, nClusters do
+        local ci = clusters[i]
+        if ci.kind ~= "dungeon" then
+            for j = i + 1, nClusters do
+                local cj = clusters[j]
+                if cj.kind ~= "dungeon" and (ci.instanceID or 1) == (cj.instanceID or 1) then
+                    local d = PlanarDistYards(ci, cj)
+                    if d <= self.CORRIDOR_RADIUS_YARDS then
+                        ci.neighbors[#ci.neighbors + 1] = { cluster = cj, distYards = d }
+                        cj.neighbors[#cj.neighbors + 1] = { cluster = ci, distYards = d }
+                    end
+                end
+            end
+        end
+    end
+
+    for _, c in ipairs(clusters) do
+        if #c.neighbors > 1 then
+            table.sort(c.neighbors, function(a, b)
+                if math.abs(a.distYards - b.distYards) > 1e-6 then
+                    return a.distYards < b.distYards
+                end
+                return tostring(a.cluster.id) < tostring(b.cluster.id)
+            end)
+        end
+        while #c.neighbors > self.MAX_CORRIDOR_NEIGHBORS do
+            c.neighbors[#c.neighbors] = nil
+        end
+
+        if c.kind == "hub" and collapsed and collapsed.graph then
+            local graph = collapsed.graph
+            local turninMaxDist = self.HUB_RADIUS_YARDS * 1.5
+            for _, node in ipairs(c.nodes or {}) do
+                if node.kind == "pickup" and node.questID then
+                    local q = graph.quests and graph.quests[node.questID]
+                    local turninNode = graph.nodes and graph.nodes["turnin:" .. tostring(node.questID)]
+                    if q and turninNode then
+                        local turninNear = false
+                        for _, tLoc in ipairs(turninNode.locations or {}) do
+                            if PlanarDistYards(c, tLoc) <= turninMaxDist then
+                                turninNear = true
+                                break
+                            end
+                        end
+                        if turninNear then
+                            local allObjsNear = true
+                            for _, obj in ipairs(q.objectives or {}) do
+                                local locs = obj.locations or {}
+                                if #locs > 0 then
+                                    local objNear = false
+                                    for _, oLoc in ipairs(locs) do
+                                        if PlanarDistYards(c, oLoc) <= self.HUB_LOOP_RADIUS_YARDS then
+                                            objNear = true
+                                            break
+                                        end
+                                    end
+                                    if not objNear then
+                                        allObjsNear = false
+                                        break
+                                    end
+                                end
+                            end
+                            if allObjsNear then
+                                c.localLoopCount = c.localLoopCount + 1
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
 end

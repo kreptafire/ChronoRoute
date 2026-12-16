@@ -67,7 +67,8 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
         local xp = self:EstimateQuestXP(quest, playerLevel)
         if xp > 0 then
             hasGreyOnly = false
-            totalXP = totalXP + xp + 0.6 * (quest.downstreamXP or 0)
+            local chainMult = quest.isChainBottleneck and 1.12 or 1.0
+            totalXP = totalXP + (xp + 0.6 * (quest.downstreamXP or 0)) * chainMult
         else
             totalXP = totalXP + xp
         end
@@ -91,6 +92,13 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
                         unlocksGate = true
                         break
                     end
+                end
+            end
+        end
+        if quest.downstreamRep then
+            for fID, downAmt in pairs(quest.downstreamRep) do
+                if (not targetFaction or fID == targetFaction) and (downAmt or 0) > 0 then
+                    totalRep = totalRep + 0.6 * downAmt
                 end
             end
         end
@@ -159,6 +167,108 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
     elseif hasActiveWork then
         score = score * 1.30
     end
+    if (cluster.localLoopCount or 0) > 0 then
+        score = score * (1 + math.min(0.24, 0.08 * cluster.localLoopCount))
+    end
 
-    return score, travelSec
+    return score, travelSec, denom
+end
+
+function Scoring:RankClusters(clusters, fromPos, snapshot, config, oracle, collapsed)
+    local entries = {}
+    local byCluster = {}
+
+    for _, cluster in ipairs(clusters or {}) do
+        local baseScore, travelSec, denom = self:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collapsed)
+        if baseScore >= 0 then
+            local entry = {
+                cluster = cluster,
+                baseScore = baseScore,
+                travelSec = travelSec,
+                denom = denom,
+                intrinsicReward = baseScore * denom,
+                workSec = math.max(5, cluster.estimatedWorkSeconds or 10),
+                corridorBonus = 0,
+                corridorValue = baseScore * denom,
+                corridorRate = baseScore,
+                score = baseScore,
+            }
+            entries[#entries + 1] = entry
+            byCluster[cluster] = entry
+        end
+    end
+
+    if #entries == 0 then
+        return entries
+    end
+
+    -- 2-hop non-backtracking discounted Bellman spatial-corridor continuation
+    local GAMMA_1 = 0.38
+    local GAMMA_2 = 0.16
+    local SPEED_YPS = 10.0
+
+    for _, entry in ipairs(entries) do
+        local c = entry.cluster
+        local bestCont = 0
+        for _, nb1 in ipairs(c.neighbors or {}) do
+            local e1 = byCluster[nb1.cluster]
+            if e1 then
+                local t1 = (nb1.distYards or 0) / SPEED_YPS
+                local v1 = GAMMA_1 * e1.intrinsicReward * (e1.workSec / (t1 + e1.workSec))
+                local bestHop2 = 0
+                for _, nb2 in ipairs(nb1.cluster.neighbors or {}) do
+                    if nb2.cluster ~= c then
+                        local e2 = byCluster[nb2.cluster]
+                        if e2 then
+                            local t2 = (nb2.distYards or 0) / SPEED_YPS
+                            local v2 = GAMMA_2 * e2.intrinsicReward * (e2.workSec / (t1 + t2 + e2.workSec))
+                            if v2 > bestHop2 then
+                                bestHop2 = v2
+                            end
+                        end
+                    end
+                end
+                local branch = v1 + bestHop2
+                if branch > bestCont then
+                    bestCont = branch
+                end
+            end
+        end
+        entry.corridorBonus = math.min(0.75 * entry.intrinsicReward, bestCont)
+        entry.corridorValue = entry.intrinsicReward + entry.corridorBonus
+        entry.corridorRate = entry.corridorValue / entry.denom
+    end
+
+    -- Dinkelbach parametric fractional efficiency lambda* over top K corridor rates
+    local byRate = {}
+    for i = 1, #entries do byRate[i] = entries[i] end
+    table.sort(byRate, function(a, b)
+        if math.abs(a.corridorRate - b.corridorRate) > 1e-6 then
+            return a.corridorRate > b.corridorRate
+        end
+        return tostring(a.cluster.id) < tostring(b.cluster.id)
+    end)
+
+    local kWindow = math.min(5, #byRate)
+    local sumTopV, sumTopDenom = 0, 0
+    for i = 1, kWindow do
+        sumTopV = sumTopV + byRate[i].corridorValue
+        sumTopDenom = sumTopDenom + byRate[i].denom
+    end
+    local lambdaStar = sumTopV / math.max(1, sumTopDenom)
+    local normScale = math.max(1, lambdaStar * 60)
+
+    for _, entry in ipairs(entries) do
+        local surplus = entry.corridorValue - lambdaStar * entry.denom
+        local dinkelbachFactor = 1 + 0.15 * math.max(-0.4, math.min(1.0, surplus / normScale))
+        entry.score = entry.corridorRate * dinkelbachFactor
+    end
+
+    table.sort(entries, function(a, b)
+        if math.abs(a.score - b.score) > 1e-6 then return a.score > b.score end
+        if math.abs(a.travelSec - b.travelSec) > 1e-6 then return a.travelSec < b.travelSec end
+        return tostring(a.cluster.id) < tostring(b.cluster.id)
+    end)
+
+    return entries
 end

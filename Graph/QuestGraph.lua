@@ -15,6 +15,7 @@ function QuestGraph:New()
         outEdges = {},
         inEdges = {},
         repUnlockers = {}, -- [factionID] = { questID = true }
+        componentStats = {},
     }, self)
 end
 
@@ -136,6 +137,157 @@ function QuestGraph:AddQuestRecord(rec)
     return qID
 end
 
+local function EstimateQuestBaseXP(r)
+    if not r or r.isRepeatable then return 0 end
+    if (r.rewardXP or 0) > 0 then return r.rewardXP end
+    local ql = r.questLevel or r.minLevel or 1
+    return math.max(100, ql * 120)
+end
+
+local function AddAdjacency(tbl, k, v)
+    if not k or not v or k == v then return end
+    local list = tbl[k]
+    if not list then
+        tbl[k] = { v }
+        return
+    end
+    for i = 1, #list do
+        if list[i] == v then return end
+    end
+    list[#list + 1] = v
+end
+
+function QuestGraph:AnalyzeConnectivity()
+    local ids = {}
+    for qID in pairs(self.quests) do
+        if type(qID) == "number" then
+            ids[#ids + 1] = qID
+        end
+    end
+    table.sort(ids)
+
+    local undirected = {}
+    local unlocks = {}
+    for _, qID in ipairs(ids) do
+        local rec = self.quests[qID]
+        for _, preID in ipairs(rec.prereqAll or {}) do
+            if self.quests[preID] and preID ~= qID then
+                AddAdjacency(undirected, qID, preID)
+                AddAdjacency(undirected, preID, qID)
+                AddAdjacency(unlocks, preID, qID)
+            end
+        end
+        for _, preID in ipairs(rec.prereqAny or {}) do
+            if self.quests[preID] and preID ~= qID then
+                AddAdjacency(undirected, qID, preID)
+                AddAdjacency(undirected, preID, qID)
+                AddAdjacency(unlocks, preID, qID)
+            end
+        end
+        if rec.parentQuestID and self.quests[rec.parentQuestID] and rec.parentQuestID ~= qID then
+            local pID = rec.parentQuestID
+            AddAdjacency(undirected, qID, pID)
+            AddAdjacency(undirected, pID, qID)
+            AddAdjacency(unlocks, pID, qID)
+        end
+    end
+
+    for _, list in pairs(unlocks) do
+        table.sort(list)
+    end
+
+    self.componentStats = {}
+    local visitedComp = {}
+    local CHAIN_DISCOUNT = 0.75
+
+    for _, rootID in ipairs(ids) do
+        if not visitedComp[rootID] then
+            visitedComp[rootID] = true
+            local compMembers = { rootID }
+            local head = 1
+            while head <= #compMembers do
+                local curr = compMembers[head]
+                head = head + 1
+                for _, nb in ipairs(undirected[curr] or {}) do
+                    if not visitedComp[nb] then
+                        visitedComp[nb] = true
+                        compMembers[#compMembers + 1] = nb
+                    end
+                end
+            end
+            table.sort(compMembers)
+            local compID = compMembers[1]
+            local compSize = #compMembers
+            local compTotalXP = 0
+            local compMaxDepth = 1
+
+            for _, qID in ipairs(compMembers) do
+                local rec = self.quests[qID]
+                rec.componentID = compID
+                rec.componentSize = compSize
+                compTotalXP = compTotalXP + EstimateQuestBaseXP(rec)
+
+                local outs = unlocks[qID]
+                if compSize <= 1 or not outs or #outs == 0 then
+                    rec.chainDepth = 1
+                    rec.downstreamCount = 0
+                    rec.isChainBottleneck = false
+                    rec.downstreamXP = rec.downstreamXP or 0
+                else
+                    -- Cycle-safe BFS over forward unlock edges so diamond DAG nodes count once at min hop
+                    local hop = { [qID] = 0 }
+                    local queue = { qID }
+                    local qHead = 1
+                    local maxHop = 0
+                    local descCount = 0
+                    local downXP = 0
+                    local downRep = {}
+
+                    while qHead <= #queue do
+                        local u = queue[qHead]
+                        qHead = qHead + 1
+                        local uHop = hop[u]
+                        for _, v in ipairs(unlocks[u] or {}) do
+                            if hop[v] == nil then
+                                local h = uHop + 1
+                                hop[v] = h
+                                queue[#queue + 1] = v
+                                descCount = descCount + 1
+                                if h > maxHop then maxHop = h end
+                                local weight = CHAIN_DISCOUNT ^ (h - 1)
+                                local vRec = self.quests[v]
+                                downXP = downXP + weight * EstimateQuestBaseXP(vRec)
+                                for _, repEntry in ipairs((vRec and vRec.rewardRep) or {}) do
+                                    if type(repEntry.factionID) == "number" and (repEntry.amount or 0) ~= 0 then
+                                        downRep[repEntry.factionID] = (downRep[repEntry.factionID] or 0)
+                                            + math.floor(weight * repEntry.amount)
+                                    end
+                                end
+                            end
+                        end
+                    end
+
+                    rec.chainDepth = 1 + maxHop
+                    rec.downstreamCount = descCount
+                    rec.isChainBottleneck = (descCount >= 2)
+                    rec.downstreamXP = math.max(rec.downstreamXP or 0, math.floor(downXP + 0.5))
+                    rec.downstreamRep = next(downRep) and downRep or rec.downstreamRep
+                    if rec.chainDepth > compMaxDepth then
+                        compMaxDepth = rec.chainDepth
+                    end
+                end
+            end
+
+            self.componentStats[compID] = {
+                id = compID,
+                size = compSize,
+                totalXP = compTotalXP,
+                maxDepth = compMaxDepth,
+            }
+        end
+    end
+end
+
 function QuestGraph:BuildFromRecords(records)
     if type(records) ~= "table" then return self end
     local ids = {}
@@ -148,5 +300,6 @@ function QuestGraph:BuildFromRecords(records)
     for _, qID in ipairs(ids) do
         self:AddQuestRecord(records[qID])
     end
+    self:AnalyzeConnectivity()
     return self
 end

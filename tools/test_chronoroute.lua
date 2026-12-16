@@ -4363,4 +4363,223 @@ do
     ml.isTravelPhase = savedTravelPhase
 end
 
+print("[Test 37] Connected-graph theory: WCC/DAG closure, Bellman corridor, GTSP multi-loc, Hub batching, SOP Or-opt, 1-PDTSP cap")
+do
+    local CR = _G.ChronoRoute
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local scoring = assert(CR.Solver.Scoring, "Scoring required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+
+    -- 1) Weakly Connected Components + Diamond-DAG shortest-hop deduplication
+    local diamond = qg:New():BuildFromRecords({
+        [91001] = { questID = 91001, name = "Root Bottleneck", minLevel = 50, questLevel = 54, rewardXP = 1000, starters = { { uiMapID = 1448, instanceID = 1, x = 20, y = 20, coordSpace = "map" } } },
+        [91002] = { questID = 91002, name = "Branch L", minLevel = 50, questLevel = 54, rewardXP = 1000, prereqAll = { 91001 }, starters = { { uiMapID = 1448, instanceID = 1, x = 25, y = 20, coordSpace = "map" } } },
+        [91003] = { questID = 91003, name = "Branch R", minLevel = 50, questLevel = 54, rewardXP = 1000, prereqAll = { 91001 }, starters = { { uiMapID = 1448, instanceID = 1, x = 30, y = 20, coordSpace = "map" } } },
+        [91004] = { questID = 91004, name = "Diamond Sink", minLevel = 50, questLevel = 54, rewardXP = 1000, prereqAll = { 91002, 91003 }, starters = { { uiMapID = 1448, instanceID = 1, x = 35, y = 20, coordSpace = "map" } } },
+        [91005] = { questID = 91005, name = "Standalone Quest", minLevel = 50, questLevel = 54, rewardXP = 1000, starters = { { uiMapID = 1448, instanceID = 1, x = 60, y = 60, coordSpace = "map" } } },
+    })
+    assertEq(diamond.quests[91001].componentID, 91001, "Diamond root componentID must be canonical min ID 91001")
+    assertEq(diamond.quests[91004].componentID, 91001, "Diamond sink must share componentID 91001")
+    assertEq(diamond.quests[91001].componentSize, 4, "Diamond component size must be 4")
+    assertEq(diamond.quests[91005].componentID, 91005, "Isolated quest must form its own component")
+    assertEq(diamond.quests[91005].componentSize, 1, "Isolated quest component size must be 1")
+    assertEq(diamond.quests[91001].downstreamCount, 3, "Diamond root must count 3 unique reachable descendants (no double count)")
+    assertEq(diamond.quests[91001].chainDepth, 3, "Diamond root chain depth must be 3")
+    assertEq(diamond.quests[91001].isChainBottleneck, true, "Diamond root with >= 2 descendants must be marked bottleneck")
+    assertEq(diamond.quests[91001].downstreamXP, 2750, "Diamond downstreamXP must equal 1000 + 1000 + 0.75*1000 = 2750")
+
+    -- 2) Cross-zone world-metric clustering + 2-hop Bellman connected corridor beats isolated dead-end
+    local crossZoneG = qg:New():BuildFromRecords({
+        [91011] = { questID = 91011, name = "Felwood Side Hub", minLevel = 50, questLevel = 54, zoneMapID = 1448, instanceID = 1, starters = { { uiMapID = 1448, instanceID = 1, x = 6400, y = -2000, _isWorld = true } } },
+        [91012] = { questID = 91012, name = "Moonglade Side Hub", minLevel = 50, questLevel = 54, zoneMapID = 1450, instanceID = 1, starters = { { uiMapID = 1450, instanceID = 1, x = 6420, y = -2000, _isWorld = true } } },
+    })
+    local crossSnap = { level = 54, faction = "Alliance", position = { uiMapID = 1448, instanceID = 1, x = 6350, y = -2000, _isWorld = true }, activeQuests = {}, completedQuests = {}, reputations = {} }
+    local crossCol = lc:Collapse(crossZoneG, crossSnap, {})
+    local crossClusters = sc:Build(crossCol, false)
+    assertEq(#crossClusters, 1, "Two border hubs 20y apart across uiMapID 1448/1450 must merge into 1 world-metric cluster")
+
+    local corrG = qg:New():BuildFromRecords({
+        [91101] = { questID = 91101, name = "Dead-End Pocket", minLevel = 50, questLevel = 54, rewardXP = 5200, starters = { { uiMapID = 1448, instanceID = 1, x = 40, y = 20, coordSpace = "map" } }, objectives = {} },
+        [91102] = { questID = 91102, name = "Corridor Step 1", minLevel = 50, questLevel = 54, rewardXP = 4900, starters = { { uiMapID = 1448, instanceID = 1, x = 40, y = 60, coordSpace = "map" } }, objectives = {} },
+        [91103] = { questID = 91103, name = "Corridor Step 2", minLevel = 50, questLevel = 54, rewardXP = 6000, starters = { { uiMapID = 1448, instanceID = 1, x = 40, y = 66, coordSpace = "map" } }, objectives = {} },
+        [91104] = { questID = 91104, name = "Corridor Step 3", minLevel = 50, questLevel = 54, rewardXP = 6000, starters = { { uiMapID = 1448, instanceID = 1, x = 40, y = 72, coordSpace = "map" } }, objectives = {} },
+    })
+    local corrSnap = {
+        level = 54, faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 40, y = 40, mapX = 40, mapY = 40, coordSpace = "map" },
+        activeQuests = {}, completedQuests = {}, reputations = {},
+    }
+    local corrCol = lc:Collapse(corrG, corrSnap, {})
+    local corrClusters = sc:Build(corrCol, false)
+    local byQCluster = {}
+    for _, clu in ipairs(corrClusters) do
+        for qID in pairs(clu.quests or {}) do byQCluster[qID] = clu end
+    end
+    local cfgAuto = { mode = "auto", autoPreset = "leveling" }
+    local deadScore = scoring:ScoreCluster(byQCluster[91101], corrSnap.position, corrSnap, cfgAuto, oracle, corrCol)
+    local entryScore = scoring:ScoreCluster(byQCluster[91102], corrSnap.position, corrSnap, cfgAuto, oracle, corrCol)
+    assertTrue(deadScore > entryScore, "Myopic 1-hop ScoreCluster sees isolated 5200 XP pocket above 4900 XP entry")
+    local ranked = scoring:RankClusters(corrClusters, corrSnap.position, corrSnap, cfgAuto, oracle, corrCol)
+    assertTrue(ranked[1].cluster ~= byQCluster[91101], "2-hop Bellman corridor RankClusters must rank connected corridor above isolated dead-end")
+    -- Test equidistant horizon prioritization without reverse 1D TSP geometry:
+    -- Corridor entry (40,60) + fillers occupy top 25 macro window while distant/weaker isolated pocket (10,20) drops behind corridor
+    local horizonRecs = {}
+    horizonRecs[91101] = { questID = 91101, name = "Isolated Dead-End Pocket", minLevel = 50, questLevel = 54, rewardXP = 4200, starters = { { uiMapID = 1448, instanceID = 1, x = 20, y = 20, coordSpace = "map" } }, objectives = {} }
+    horizonRecs[91102] = { questID = 91102, name = "Corridor Entry", minLevel = 50, questLevel = 54, rewardXP = 4900, starters = { { uiMapID = 1448, instanceID = 1, x = 40, y = 58, coordSpace = "map" } }, objectives = {} }
+    for idx = 1, 27 do
+        local qid = 91110 + idx
+        local row = math.floor((idx - 1) / 9)
+        local col = (idx - 1) % 9
+        horizonRecs[qid] = {
+            questID = qid,
+            name = "Dense Corridor Hub " .. idx,
+            minLevel = 50,
+            questLevel = 54,
+            rewardXP = 6000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 40 + col * 2.5, y = 60 + row * 2.5, coordSpace = "map" } },
+            objectives = {},
+        }
+    end
+    local hGraph = qg:New():BuildFromRecords(horizonRecs)
+    local hCol = lc:Collapse(hGraph, corrSnap, {})
+    local hClu = sc:Build(hCol, false)
+    local hPlan = rs:CreateSolveJob(hCol, hClu, corrSnap, cfgAuto, oracle):RunToCompletion()
+    assertTrue(#hClu >= 26, "2.5-map-pct grid must form >= 26 separate clusters (" .. tostring(#hClu) .. ")")
+    assertNotContainsNode(hPlan.orderedNodes, "pickup:91101", "Macro 25-cluster horizon with Bellman corridor ranking must omit low-value dead-end pocket 91101")
+    assertTrue(hPlan.orderedNodes[1] and hPlan.orderedNodes[1].questID ~= 91101, "RouteSolver must route into the connected dense corridor")
+
+    -- 3) GTSP Multi-Location Spawn Selection picks nearest spawn rather than hardcoded locs[1]
+    local gtspG = qg:New():BuildFromRecords({
+        [91201] = {
+            questID = 91201, name = "Multi-Spawn Boars", minLevel = 50, questLevel = 54, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 22, y = 20, coordSpace = "map" } },
+            objectives = {
+                {
+                    index = 1, kind = "kill", text = "0/5 Boars",
+                    locations = {
+                        { uiMapID = 1448, instanceID = 1, x = 88, y = 88, coordSpace = "map" }, -- Far decoy locs[1]!
+                        { uiMapID = 1448, instanceID = 1, x = 22, y = 20, coordSpace = "map" }, -- Right beside player!
+                    },
+                },
+            },
+        },
+        [91202] = {
+            questID = 91202, name = "Medium Walk Wolves", minLevel = 50, questLevel = 54, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 45, y = 20, coordSpace = "map" } },
+            objectives = {
+                {
+                    index = 1, kind = "kill", text = "0/5 Wolves",
+                    locations = { { uiMapID = 1448, instanceID = 1, x = 45, y = 20, coordSpace = "map" } },
+                },
+            },
+        },
+    })
+    local gtspSnap = {
+        level = 54, faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 20, y = 20, mapX = 20, mapY = 20, coordSpace = "map" },
+        activeQuests = {
+            [91201] = { questID = 91201, title = "Multi-Spawn Boars", isComplete = false, objectives = { { text = "0/5 Boars", finished = false } } },
+            [91202] = { questID = 91202, title = "Medium Walk Wolves", isComplete = false, objectives = { { text = "0/5 Wolves", finished = false } } },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    local gtspCol = lc:Collapse(gtspG, gtspSnap, {})
+    local gtspClu = sc:Build(gtspCol, false)
+    local gtspPlan = rs:CreateSolveJob(gtspCol, gtspClu, gtspSnap, cfgAuto, oracle):RunToCompletion()
+    assertEq(gtspPlan.orderedNodes[1].id, "obj:91201:1", "GTSP selection must choose nearby spawn locs[2] and route obj:91201:1 first")
+
+    -- 4) Hub-Spoke Co-Finisher Batching & SOP Or-opt block relocation (where 2-opt reversal is precedence-invalid)
+    local hubG = qg:New():BuildFromRecords({
+        [91301] = {
+            questID = 91301, name = "Complete Hub Quest", minLevel = 50, questLevel = 54, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 50, y = 55, coordSpace = "map" } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 50, y = 55, coordSpace = "map" } },
+            objectives = {},
+        },
+        [91302] = {
+            questID = 91302, name = "Field Objective To Same Hub", minLevel = 50, questLevel = 54, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 50, y = 55, coordSpace = "map" } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 50, y = 55, coordSpace = "map" } },
+            objectives = {
+                { index = 1, kind = "kill", estimatedWorkSeconds = 20, locations = { { uiMapID = 1448, instanceID = 1, x = 52, y = 43, coordSpace = "map" } } },
+            },
+        },
+        [91303] = {
+            questID = 91303, name = "Field Chain Pickup+Obj", minLevel = 50, questLevel = 54, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 15, y = 50, coordSpace = "map" } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 80, y = 50, coordSpace = "map" } },
+            objectives = {
+                { index = 1, kind = "kill", estimatedWorkSeconds = 15, locations = { { uiMapID = 1448, instanceID = 1, x = 18, y = 50, coordSpace = "map" } } },
+            },
+        },
+    })
+    local hubSnap = {
+        level = 54, faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 50, y = 45, mapX = 50, mapY = 45, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = {
+            [91301] = { questID = 91301, isComplete = true, objectives = {} },
+            [91302] = { questID = 91302, isComplete = false, objectives = { { text = "0/3 Mobs", finished = false } } },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    local hubCol = lc:Collapse(hubG, hubSnap, { targetSet = { [91301] = true, [91302] = true } })
+    local hubClu = sc:Build(hubCol, true)
+    local hubPlan = rs:CreateSolveJob(hubCol, hubClu, hubSnap, { mode = "target", targetSubMode = "focused", targetQuests = { 91301, 91302 } }, oracle):RunToCompletion()
+    assertEq(hubPlan.orderedNodes[1].id, "obj:91302:1", "Hub-spoke batching must finish nearby field obj:91302:1 before going to Hub (50,55) for both turnins")
+
+    -- Scenario B: Direct PolishOrderWithSOP where [pickup:91303, obj:91303:1] cannot be reversed by 2-opt
+    local sopG = qg:New():BuildFromRecords({
+        [91301] = hubG.quests[91301],
+        [91302] = hubG.quests[91302],
+        [91303] = hubG.quests[91303],
+    })
+    -- Override 91301/91302 finishers to (80,50) to match 1D East Hub layout cleanly
+    sopG.nodes["turnin:91301"].locations = { { uiMapID = 1448, instanceID = 1, x = 80, y = 50, coordSpace = "map" } }
+    sopG.nodes["turnin:91302"].locations = { { uiMapID = 1448, instanceID = 1, x = 80, y = 50, coordSpace = "map" } }
+    local sopSnap = {
+        level = 54, faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 10, y = 50, mapX = 10, mapY = 50, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = {
+            [91301] = { questID = 91301, isComplete = true, objectives = {} },
+            [91302] = { questID = 91302, isComplete = true, objectives = {} },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    local sopCol = lc:Collapse(sopG, sopSnap, {})
+    local badSeq = {
+        sopG.nodes["turnin:91301"],   -- Hub x=80 (forced backtrack!)
+        sopG.nodes["pickup:91303"],   -- Field x=15
+        sopG.nodes["obj:91303:1"],    -- Field x=18
+        sopG.nodes["turnin:91302"],   -- Hub x=80
+    }
+    local sopPolished = rs:PolishOrderWithSOP(badSeq, sopSnap.position, sopCol, sopSnap, oracle)
+    assertEq(sopPolished[1].id, "pickup:91303", "SOP Or-opt must relocate West field block ahead of East turnin:91301 without reversing pickup->obj order")
+    assertEq(sopPolished[2].id, "obj:91303:1", "SOP Or-opt must preserve pickup->obj precedence inside relocated block")
+
+    -- 5) 1-PDTSP Quest-Log Capacity Feasibility at 40/40 Cap
+    local capG = qg:New():BuildFromRecords({
+        [91401] = { questID = 91401, name = "Underfoot Full-Cap Pickup", minLevel = 50, questLevel = 54, rewardXP = 4000, starters = { { uiMapID = 1448, instanceID = 1, x = 50, y = 50, coordSpace = "map" } }, objectives = {} },
+        [91402] = { questID = 91402, name = "Free Slot Turnin", minLevel = 50, questLevel = 54, rewardXP = 4000, starters = { { uiMapID = 1448, instanceID = 1, x = 53, y = 50, coordSpace = "map" } }, finishers = { { uiMapID = 1448, instanceID = 1, x = 53, y = 50, coordSpace = "map" } }, objectives = {} },
+    })
+    local capSnap = {
+        level = 54, faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 50, y = 50, mapX = 50, mapY = 50, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 40, freeLogSlots = 0,
+        activeQuests = {
+            [91402] = { questID = 91402, isComplete = true, objectives = {} },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    local capCol = lc:Collapse(capG, capSnap, { targetSet = { [91401] = true, [91402] = true } })
+    local capClu = sc:Build(capCol, true)
+    local capPlan = rs:CreateSolveJob(capCol, capClu, capSnap, { mode = "target", targetSubMode = "recommended", targetQuests = { 91401, 91402 } }, oracle):RunToCompletion()
+    assertEq(capPlan.orderedNodes[1].id, "turnin:91402", "At 40/40 cap, 1-PDTSP solver must schedule turnin:91402 before underfoot pickup:91401")
+    assertEq(capPlan.orderedNodes[2].id, "pickup:91401", "After turn-in frees a slot (39/40), pickup:91401 becomes Step #2")
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
