@@ -5,6 +5,8 @@ CR = CR or _G.ChronoRoute
 local XPBuffBar = {}
 CR.UI.XPBuffBar = XPBuffBar
 
+XPBuffBar.REFRESH_THRESHOLD_SECONDS = 300
+
 XPBuffBar.ITEMS = {
     { key = "sleeping_bag", name = "Cozy Sleeping Bag",   itemID = 211527, auras = { 429959 },        maxLevel = 59 },
     { key = "herb_egg",     name = "Herb Baked Egg",      itemID = 6888,   auras = { 1243969 },       maxLevel = 59 },
@@ -15,21 +17,39 @@ XPBuffBar.ITEMS = {
     { key = "ten_lands_h",  name = "Draught of Ten Lands",itemID = 166751, auras = { 289982 },        maxLevel = 49 },
 }
 
-local function HasAnyAura(auraIDs)
-    if not auraIDs then return false end
+local function IsSafeNum(v)
+    if CR.IsSafeNumber then return CR.IsSafeNumber(v) end
+    return type(v) == "number" and not (_G.issecretvalue and _G.issecretvalue(v)) and v == v
+end
+
+local function GetAuraRemaining(auraIDs)
+    if not auraIDs then return false, 0 end
+    local now = (_G.GetTime and _G.GetTime()) or 0
+    if not IsSafeNum(now) then now = 0 end
     for _, spellID in ipairs(auraIDs) do
         if _G.C_UnitAuras and type(_G.C_UnitAuras.GetPlayerAuraBySpellID) == "function" then
-            if _G.C_UnitAuras.GetPlayerAuraBySpellID(spellID) ~= nil then
-                return true
+            local ok, aura = pcall(_G.C_UnitAuras.GetPlayerAuraBySpellID, spellID)
+            if ok and aura ~= nil then
+                local exp = type(aura) == "table" and aura.expirationTime
+                if IsSafeNum(exp) and exp > 0 then
+                    return true, math.max(0, exp - now)
+                end
+                return true, math.huge
             end
         elseif _G.AuraUtil and type(_G.AuraUtil.FindAuraByName) == "function" and _G.GetSpellInfo then
-            local name = _G.GetSpellInfo(spellID)
-            if name and _G.AuraUtil.FindAuraByName(name, "player", "HELPFUL") ~= nil then
-                return true
+            local okN, name = pcall(_G.GetSpellInfo, spellID)
+            if okN and name then
+                local okA, foundName, _, _, _, _, exp = pcall(_G.AuraUtil.FindAuraByName, name, "player", "HELPFUL")
+                if okA and foundName ~= nil then
+                    if IsSafeNum(exp) and exp > 0 then
+                        return true, math.max(0, exp - now)
+                    end
+                    return true, math.huge
+                end
             end
         end
     end
-    return false
+    return false, 0
 end
 
 local function GetItemCountCompat(itemID)
@@ -69,22 +89,50 @@ function XPBuffBar:GetActionableBonuses()
         return {}, nil
     end
 
+    local leadSec = (CR.Config and CR.Config.Get and CR.Config:Get("xpBuffRefreshLeadSeconds"))
+        or self.REFRESH_THRESHOLD_SECONDS
+        or 300
     local actionable = {}
-    local minRemainingCD = nil
+    local minWakeSec = nil
+    local function noteWake(sec)
+        if IsSafeNum(sec) and sec > 0 and sec < math.huge then
+            minWakeSec = minWakeSec and math.min(minWakeSec, sec) or sec
+        end
+    end
 
     for _, def in ipairs(self.ITEMS) do
-        if level <= (def.maxLevel or 80) and GetItemCountCompat(def.itemID) > 0 and not HasAnyAura(def.auras) then
-            local rem = GetItemCooldownRemaining(def.itemID)
-            if rem > 0 then
-                minRemainingCD = minRemainingCD and math.min(minRemainingCD, rem) or rem
+        if level <= (def.maxLevel or 80) and GetItemCountCompat(def.itemID) > 0 then
+            local hasAura, auraRem = GetAuraRemaining(def.auras)
+            if hasAura and auraRem > leadSec then
+                if auraRem < math.huge then
+                    noteWake(auraRem - leadSec)
+                end
             else
-                local icon = (_G.C_Item and _G.C_Item.GetItemIconByID and _G.C_Item.GetItemIconByID(def.itemID)) or 134400
-                actionable[#actionable + 1] = {
-                    kind = "item",
-                    itemID = def.itemID,
-                    label = "Use " .. def.name,
-                    icon = icon,
-                }
+                local cdRem = GetItemCooldownRemaining(def.itemID)
+                if cdRem > 0 then
+                    noteWake(cdRem)
+                else
+                    local icon = (_G.C_Item and _G.C_Item.GetItemIconByID and _G.C_Item.GetItemIconByID(def.itemID)) or 134400
+                    local label
+                    if hasAura then
+                        local tag = auraRem < 60 and "<1m" or (tostring(math.ceil(auraRem / 60)) .. "m")
+                        label = string.format("Refresh %s (%s left)", def.name, tag)
+                        local tick = (auraRem > 60)
+                            and ((auraRem % 60) > 1 and (auraRem % 60) or 60)
+                            or math.max(1, auraRem)
+                        noteWake(tick)
+                    else
+                        label = "Use " .. def.name
+                    end
+                    actionable[#actionable + 1] = {
+                        kind = "item",
+                        itemID = def.itemID,
+                        label = label,
+                        icon = icon,
+                        isExpiring = hasAura == true,
+                        auraRemaining = hasAura and auraRem or 0,
+                    }
+                end
             end
         end
     end
@@ -100,7 +148,32 @@ function XPBuffBar:GetActionableBonuses()
         end
     end
 
-    return actionable, minRemainingCD
+    return actionable, minWakeSec
+end
+
+function XPBuffBar:ScheduleWakeup(waitSec)
+    if not IsSafeNum(waitSec) or waitSec <= 0 or not _G.C_Timer or not _G.C_Timer.After then
+        return
+    end
+    local now = (_G.GetTime and _G.GetTime()) or 0
+    if not IsSafeNum(now) then now = 0 end
+    local targetAt = now + waitSec
+    if self._nextWakeAt and targetAt >= (self._nextWakeAt - 1) then
+        return
+    end
+    self._wakeToken = (self._wakeToken or 0) + 1
+    local token = self._wakeToken
+    self._nextWakeAt = targetAt
+    _G.C_Timer.After(waitSec + 0.5, function()
+        if self._wakeToken ~= token then return end
+        self._nextWakeAt = nil
+        self._lastSignature = nil
+        if self:RefreshIfChanged(CR.UI.TrackerDock and CR.UI.TrackerDock.frame)
+            and CR.UI.TrackerDock and CR.UI.TrackerDock.ScheduleRelayout
+        then
+            CR.UI.TrackerDock:ScheduleRelayout(0.05)
+        end
+    end)
 end
 
 function XPBuffBar:EnsureFrame()
@@ -223,20 +296,7 @@ function XPBuffBar:Refresh(anchorFrame, precomputedBonuses, precomputedMinCD, ex
         bonuses, minCD = self:GetActionableBonuses()
     end
     self._lastSignature = ComputeBonusSignature(bonuses)
-    if minCD and minCD > 0 and _G.C_Timer and _G.C_Timer.After then
-        if not self._cdTimerPending then
-            self._cdTimerPending = true
-            _G.C_Timer.After(minCD + 0.5, function()
-                self._cdTimerPending = nil
-                self._lastSignature = nil
-                if self:RefreshIfChanged(CR.UI.TrackerDock and CR.UI.TrackerDock.frame)
-                    and CR.UI.TrackerDock and CR.UI.TrackerDock.ScheduleRelayout
-                then
-                    CR.UI.TrackerDock:ScheduleRelayout(0.05)
-                end
-            end)
-        end
-    end
+    self:ScheduleWakeup(minCD)
 
     if #bonuses == 0 then
         for _, row in ipairs(f.rows) do row:Hide() end
@@ -334,6 +394,7 @@ function XPBuffBar:RefreshIfChanged(anchorFrame, explicitWidth)
     local shouldShow = #bonuses > 0
     local isShown = f ~= nil and f.IsShown ~= nil and f:IsShown() == true
     if not self._pendingCombatRefresh and self._lastSignature ~= nil and self._lastSignature == sig and isShown == shouldShow then
+        self:ScheduleWakeup(minCD)
         return false
     end
     self:Refresh(anchorFrame or self._pendingCombatRefresh, bonuses, minCD, explicitWidth or self._pendingWidth)

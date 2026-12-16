@@ -34,6 +34,7 @@ Config.DEFAULTS = {
     routeSortQuestLog = false,
     autoTrackRouteQuests = true,
     showXPBuffs = true,
+    xpBuffRefreshLeadSeconds = 300,
     showDungeonBanner = true,
     showVendorBanner = true,
     showQuestTips = true,

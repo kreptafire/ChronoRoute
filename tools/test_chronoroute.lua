@@ -7430,4 +7430,125 @@ do
     assertEq(arr._smoothedRelAngle, nil, "Arrow:Clear must reset _smoothedRelAngle")
 end
 
+print("[Test 55] XPBuffBar 5-Minute Pre-Expiration Refresh Reminder & Wakeup Scheduling")
+do
+    local xp = assert(CR.UI.XPBuffBar, "XPBuffBar must exist")
+    assertEq(CR.Config:Get("xpBuffRefreshLeadSeconds"), 300, "Default xpBuffRefreshLeadSeconds must be 300 (5m)")
+
+    local savedUL = _G.UnitLevel
+    local savedMax = _G.GetMaxPlayerLevel
+    local savedGT = _G.GetTime
+    local savedItem = _G.C_Item
+    local savedCont = _G.C_Container
+    local savedAuras = _G.C_UnitAuras
+    local savedTimer = _G.C_Timer
+    local savedFrame = xp.frame
+    local savedSig = xp._lastSignature
+    local savedWakeAt = xp._nextWakeAt
+    local savedWakeTok = xp._wakeToken
+    local savedLead = CR.Config:Get("xpBuffRefreshLeadSeconds")
+
+    local now = 1000
+    local auraExp = 2200 -- 20 min left
+    local cdStart, cdDur = 0, 0
+    local timerDelays = {}
+
+    _G.UnitLevel = function() return 45 end
+    _G.GetMaxPlayerLevel = function() return 60 end
+    _G.GetTime = function() return now end
+    _G.C_Item = {
+        GetItemCount = function(id) return (id == 211527) and 1 or 0 end,
+        GetItemIconByID = function() return 134400 end,
+    }
+    _G.C_Container = {
+        GetItemCooldown = function(id)
+            if id == 211527 then return cdStart, cdDur end
+            return 0, 0
+        end,
+    }
+    _G.C_UnitAuras = {
+        GetPlayerAuraBySpellID = function(spellID)
+            if spellID == 429959 and auraExp ~= nil then
+                return { spellId = 429959, expirationTime = auraExp }
+            end
+            return nil
+        end,
+    }
+    _G.C_Timer = {
+        After = function(delay, cb)
+            timerDelays[#timerDelays + 1] = { delay = delay, cb = cb }
+        end,
+    }
+
+    -- 1. Buff has 20 minutes (1200s) left -> hidden for now, wakeSec = 900s (15m until 5m threshold)
+    xp._lastSignature = nil
+    xp._nextWakeAt = nil
+    local b20m, w20m = xp:GetActionableBonuses()
+    assertEq(#b20m, 0, "With 20m remaining on XP buff, no immediate reminder should appear")
+    assertEq(w20m, 900, "With 20m remaining and 300s lead, wakeup must schedule for 900s")
+
+    -- Verify RefreshIfChanged arms C_Timer.After even when #bonuses == 0
+    local mockFrame = {
+        _shown = false, _h = 30, rows = {},
+        Show = function(s) s._shown = true end,
+        Hide = function(s) s._shown = false end,
+        IsShown = function(s) return s._shown end,
+        SetHeight = function(s, h) s._h = h end,
+        GetHeight = function(s) return s._h end,
+        ClearAllPoints = function() end,
+        SetPoint = function() end,
+        SetWidth = function() end,
+    }
+    xp.frame = mockFrame
+    xp._lastSignature = ""
+    mockFrame._shown = false
+    xp:RefreshIfChanged(nil)
+    assertEq(#timerDelays, 1, "RefreshIfChanged must schedule 5-minute threshold wakeup even when buff is healthy")
+    assertEq(timerDelays[1].delay, 900.5, "Scheduled wakeup delay must target the 5m pre-expiry mark (900 + 0.5s)")
+
+    -- 2. Buff drops to 4 minutes (240s <= 300s) remaining, item off cooldown -> Refresh reminder appears!
+    auraExp = now + 240
+    cdStart, cdDur = 0, 0
+    local b4m, w4m = xp:GetActionableBonuses()
+    assertEq(#b4m, 1, "With 4m left (<= 5m threshold) and off cooldown, XPBuffBar must remind to refresh")
+    assertEq(b4m[1].itemID, 211527, "Reminder must reference Cozy Sleeping Bag (211527)")
+    assertEq(b4m[1].isExpiring, true, "Pre-expiry reminder must flag isExpiring=true")
+    assertEq(b4m[1].label, "Refresh Cozy Sleeping Bag (4m left)", "Label must clearly show 'Refresh ... (4m left)'")
+    assertEq(w4m, 60, "Minute tick wakeup should fire at next minute boundary")
+
+    -- 3. Buff drops to 45 seconds remaining -> '<1m left' label
+    auraExp = now + 45
+    local b45s = xp:GetActionableBonuses()
+    assertEq(#b45s, 1, "With 45s left, reminder must remain active")
+    assertEq(b45s[1].label, "Refresh Cozy Sleeping Bag (<1m left)", "Under 1m remaining must show '<1m left'")
+
+    -- 4. Buff has 4 minutes left BUT item itself still has 120s cooldown -> hold until CD ready
+    auraExp = now + 240
+    cdStart, cdDur = now, 120
+    local bCD, wCD = xp:GetActionableBonuses()
+    assertEq(#bCD, 0, "Expiring XP buff cannot be refreshed while item is on cooldown")
+    assertEq(wCD, 120, "When item is on cooldown, wakeup delay must wait for item cooldown (120s)")
+
+    -- 5. Buff expired completely (nil) and off cooldown -> standard 'Use Cozy Sleeping Bag'
+    auraExp = nil
+    cdStart, cdDur = 0, 0
+    local bExpired = xp:GetActionableBonuses()
+    assertEq(#bExpired, 1, "Expired XP buff off cooldown must appear")
+    assertEq(bExpired[1].isExpiring, false, "Expired buff isExpiring must be false")
+    assertEq(bExpired[1].label, "Use Cozy Sleeping Bag", "Expired buff label must say 'Use Cozy Sleeping Bag'")
+
+    _G.UnitLevel = savedUL
+    _G.GetMaxPlayerLevel = savedMax
+    _G.GetTime = savedGT
+    _G.C_Item = savedItem
+    _G.C_Container = savedCont
+    _G.C_UnitAuras = savedAuras
+    _G.C_Timer = savedTimer
+    xp.frame = savedFrame
+    xp._lastSignature = savedSig
+    xp._nextWakeAt = savedWakeAt
+    xp._wakeToken = savedWakeTok
+    CR.Config:Set("xpBuffRefreshLeadSeconds", savedLead)
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
