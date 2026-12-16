@@ -57,12 +57,28 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
     local unlocksGate = false
 
     local targetFaction = config and config.reputationFactionID
+    local cqp = CR.Solver and CR.Solver.ClassQuestPlanner
+    local cqpEnabled = cqp and cqp:IsEnabled(config)
+    local hasCriticalClass = false
+    local hasRecommendedClass = false
+    local hasNonDeferredQuest = false
 
     for qID, quest in pairs(cluster.quests or {}) do
         questCount = questCount + 1
         if not quest.isRepeatable then allRepeatable = false end
-        if snapshot and snapshot.activeQuests and snapshot.activeQuests[qID] then
+        local isActive = snapshot and snapshot.activeQuests and snapshot.activeQuests[qID] ~= nil
+        if isActive then
             hasActiveWork = true
+        end
+        local cStatus = cqpEnabled and cqp:EvaluateTiming(quest, playerLevel, isActive, qID) or nil
+        if cStatus == "active_critical" then
+            hasCriticalClass = true
+            hasNonDeferredQuest = true
+        elseif cStatus == "active_recommended" then
+            hasRecommendedClass = true
+            hasNonDeferredQuest = true
+        elseif cStatus ~= "deferred" then
+            hasNonDeferredQuest = true
         end
         local xp = self:EstimateQuestXP(quest, playerLevel)
         if xp > 0 then
@@ -128,7 +144,10 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
             if dungeonNonTurninCount > 0 then return -1, travelSec end
             if allUnlocatable and turninCount == 0 then return -1, travelSec end
             if allRepeatable and not unlocksGate and turninCount == 0 then return -1, travelSec end
-            if hasGreyOnly and turninCount == 0 and not unlocksGate then return -1, travelSec end
+            if cqpEnabled and questCount > 0 and not hasNonDeferredQuest and not hasActiveWork and turninCount == 0 then
+                return -1, travelSec
+            end
+            if hasGreyOnly and turninCount == 0 and not unlocksGate and not hasCriticalClass then return -1, travelSec end
             score = (totalXP + (unlocksGate and 1500 or 0)) / denom
         elseif preset == "dungeons" then
             if dungeonCount > 0 and relevantDungeonCount == 0 then
@@ -136,7 +155,10 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
                 return -1, travelSec
             end
             if allRepeatable and not unlocksGate and turninCount == 0 then return -1, travelSec end
-            if hasGreyOnly and turninCount == 0 and relevantDungeonCount == 0 and not unlocksGate then
+            if cqpEnabled and questCount > 0 and not hasNonDeferredQuest and not hasActiveWork and turninCount == 0 then
+                return -1, travelSec
+            end
+            if hasGreyOnly and turninCount == 0 and relevantDungeonCount == 0 and not unlocksGate and not hasCriticalClass then
                 return -1, travelSec
             end
             local dungeonBonus = relevantDungeonCount > 0 and 1.35 or 1.0
@@ -169,6 +191,13 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
     end
     if (cluster.localLoopCount or 0) > 0 then
         score = score * (1 + math.min(0.24, 0.08 * cluster.localLoopCount))
+    end
+    if mode == "auto" and (preset == "leveling" or preset == "dungeons") then
+        if hasCriticalClass then
+            score = math.max(score, 25000 / denom) * 6.0
+        elseif hasRecommendedClass then
+            score = (score + (4500 / denom)) * 1.65
+        end
     end
 
     return score, travelSec, denom

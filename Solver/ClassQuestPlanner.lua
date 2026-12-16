@@ -1,0 +1,425 @@
+-- Curated Class-Quest Timing & Priority Planner for ChronoRoute (Forever & Classic/Retail).
+local _, CR = ...
+CR = CR or _G.ChronoRoute
+
+local ClassQuestPlanner = {}
+CR.Solver = CR.Solver or {}
+CR.Solver.ClassQuestPlanner = ClassQuestPlanner
+
+-- Compact group definitions expanded at load time into RULES_BY_ID[qID].
+local CLASS_QUEST_GROUPS = {
+    -- ===================== CRITICAL (Do ASAP when eligible) =====================
+    -- Shaman
+    {
+        tier = "critical", idealMin = 4, idealMax = 16, tag = "Class",
+        tip = "Earth Totem unlock (Lvl 4) — essential low-level survival/control totem.",
+        ids = { 1516, 1517, 1518, 1519, 1520, 1521, 94373, 94374, 94375, 96243 },
+    },
+    {
+        tier = "critical", idealMin = 10, idealMax = 22, tag = "Class",
+        tip = "Fire Totem unlock (Lvl 10) — Searing Totem is a major leveling DPS spike.",
+        ids = { 1522, 1523, 1524, 1525, 1526, 1527, 2983, 2984, 94449, 94465, 94466, 94467, 94468, 97243, 97244, 97245, 97257, 98517 },
+    },
+    {
+        tier = "critical", idealMin = 30, idealMax = 42, tag = "Class",
+        tip = "Air Totem unlock (Lvl 30) — fast turn-in for Grounding/Windfury totems.",
+        ids = { 1531, 1532, 94789, 96136 },
+    },
+    -- Hunter
+    {
+        tier = "critical", idealMin = 10, idealMax = 22, tag = "Class",
+        tip = "Hunter Pet unlock (Lvl 10) — top-priority leveling power spike.",
+        ids = {
+            6061, 6062, 6063, 6064, 6065, 6066, 6067, 6068, 6069, 6070, 6071, 6072, 6073, 6074, 6075, 6076,
+            6081, 6082, 6083, 6084, 6085, 6086, 6087, 6088, 6089, 6101, 6102, 6103, 6721, 6722,
+            94007, 94013, 94050, 94792, 94793, 94863, 94864, 94978, 94979,
+        },
+    },
+    -- Druid
+    {
+        tier = "critical", idealMin = 10, idealMax = 22, tag = "Class",
+        tip = "Bear Form unlock (Lvl 10) — use Teleport: Moonglade to cut travel.",
+        ids = {
+            5921, 5922, 5923, 5924, 5925, 5926, 5927, 5928, 5929, 5930, 5931, 5932, 6001, 6002,
+            94006, 94638, 94911, 94912, 94913, 94914,
+        },
+    },
+    {
+        tier = "critical", idealMin = 20, idealMax = 32, tag = "Class",
+        tip = "Cat Form unlock (Lvl 20) — major Druid leveling DPS spike.",
+        ids = { 98340, 98341, 98342, 98362, 98393, 98394, 98396, 98397, 98404, 98405, 98731, 98738, 98739 },
+    },
+    -- Warrior
+    {
+        tier = "critical", idealMin = 10, idealMax = 22, tag = "Class",
+        tip = "Defensive Stance & Sunder/Taunt unlock (Lvl 10).",
+        ids = {
+            1498, 1502, 1503, 1505, 1638, 1639, 1640, 1665, 1666, 1667, 1678, 1679, 1680, 1681, 1682,
+            1683, 1684, 1686, 1692, 1693, 1818, 1819, 1820, 1821, 1822, 94003,
+        },
+    },
+    {
+        tier = "critical", idealMin = 30, idealMax = 42, tag = "Class",
+        tip = "Berserker Stance & Intercept unlock (Lvl 30) — complete The Islander / The Affray ASAP.",
+        ids = { 1718, 1719 },
+    },
+    -- Warlock
+    {
+        tier = "critical", idealMin = 10, idealMax = 22, tag = "Class",
+        tip = "Voidwalker unlock (Lvl 10) — core solo leveling tank demon.",
+        ids = { 1471, 1473, 1478, 1501, 1504, 1506, 1685, 1688, 1689, 1715 },
+    },
+    {
+        tier = "critical", idealMin = 40, idealMax = 52, tag = "Class",
+        tip = "Felsteed mount unlock (Lvl 40) — free 60% mount.",
+        ids = { 3631, 4487, 4488, 4489, 4490 },
+    },
+    -- Paladin
+    {
+        tier = "critical", idealMin = 12, idealMax = 24, tag = "Class",
+        tip = "Redemption unlock (Lvl 12) — essential resurrection spell.",
+        ids = {
+            1642, 1643, 1644, 1646, 1647, 1648, 1778, 1779, 1780, 1781, 1783, 1784, 1785, 1786, 1787, 1788,
+            2997, 2998, 2999, 3000, 3681, 94427, 94434, 94435, 94436, 94438, 94440, 94441,
+        },
+    },
+    {
+        tier = "critical", idealMin = 40, idealMax = 52, tag = "Class",
+        tip = "Warhorse mount unlock (Lvl 40) — free 60% mount.",
+        ids = { 1661, 4485, 4486, 94971, 97022 },
+    },
+    -- Rogue
+    {
+        tier = "critical", idealMin = 20, idealMax = 32, tag = "Class",
+        tip = "Poisons unlock (Lvl 20) — huge leveling DPS upgrade (bring Thistle Tea / vanish prep).",
+        ids = { 2359, 2360, 2458, 2460, 2478, 2479, 2480, 2607, 2608, 2609 },
+    },
+    -- Priest
+    {
+        tier = "critical", idealMin = 10, idealMax = 22, tag = "Class",
+        tip = "Priest racial spell unlock (Lvl 10) — fast trainer pickup.",
+        ids = {
+            5627, 5628, 5629, 5630, 5631, 5632, 5633, 5634, 5635, 5636, 5637, 5638, 5639, 5640,
+            5652, 5654, 5655, 5656, 5657, 5658, 5660, 5661, 5662, 5663,
+            94773, 94774, 94775, 94776, 94777, 94778, 94779, 94817, 94821, 94822, 94823, 94824, 94825, 94826,
+        },
+    },
+    {
+        tier = "critical", idealMin = 20, idealMax = 32, tag = "Class",
+        tip = "Priest racial spell unlock (Lvl 20 — e.g. Fear Ward / Devouring Plague).",
+        ids = {
+            5641, 5642, 5643, 5644, 5645, 5646, 5647, 5672, 5673, 5674, 5675, 5676, 5677, 5678, 5679, 5680,
+            94818, 94819, 94820,
+        },
+    },
+
+    -- ===================== RECOMMENDED (Optimal leveling windows) =====================
+    -- Shaman
+    {
+        tier = "recommended", idealMin = 22, idealMax = 28, tag = "Class",
+        tip = "Water Totem (optimal Lvl 22-28) — deferred from 20 until flight paths & lvl 22+ combat.",
+        ids = {
+            63, 96, 100, 220, 1528, 1529, 1530, 1534, 1535, 1536, 2985, 2986,
+            94494, 94495, 94497, 94499, 94500, 94501, 94502, 94503, 94505,
+        },
+    },
+    {
+        tier = "recommended", idealMin = 36, idealMax = 44, tag = "Class",
+        tip = "Shaman class weapon chain (optimal Lvl 36-44).",
+        ids = { 79358, 79361, 79364, 79365, 79366, 79442, 96016, 96135 },
+    },
+    -- Druid
+    {
+        tier = "recommended", idealMin = 14, idealMax = 20, tag = "Class",
+        tip = "Cure Poison unlock (Lvl 14-20) — high-utility cleanse.",
+        ids = { 6121, 6122, 6123, 6124, 6125, 6126, 6127, 6128, 6129, 6130 },
+    },
+    {
+        tier = "recommended", idealMin = 16, idealMax = 24, tag = "Class",
+        tip = "Aquatic Form unlock (Lvl 16-24) — speeds up water quests.",
+        ids = { 26, 27, 28, 29, 30, 31, 272, 5061 },
+    },
+    -- Warrior
+    {
+        tier = "recommended", idealMin = 34, idealMax = 42, tag = "Class",
+        tip = "Whirlwind Axe (optimal Lvl 34-40) — Cyclonian is lvl 40 elite; group recommended under 36.",
+        ids = { 1791, 1712, 1713, 1792 },
+    },
+    {
+        tier = "recommended", idealMin = 26, idealMax = 33, tag = "Class",
+        tip = "Warrior class armor chain (optimal Lvl 26-32).",
+        ids = {
+            1698, 1699, 1700, 1701, 1702, 1703, 1704, 1705, 1706, 1708, 1709, 1710, 1711, 1782,
+            1823, 1824, 1825, 1838, 1839, 1840, 1841, 1842, 1843, 1844, 1845, 1846, 1847, 1848,
+        },
+    },
+    -- Paladin
+    {
+        tier = "recommended", idealMin = 22, idealMax = 28, tag = "Class",
+        tip = "Verigan's Fist / class 2H weapon (optimal Lvl 22-28) — major melee upgrade.",
+        ids = { 1649, 1650, 1651, 1652, 1653, 1654, 1806, 95111, 95125, 95126, 95140 },
+    },
+    {
+        tier = "recommended", idealMin = 4, idealMax = 14, tag = "Class",
+        tip = "Paladin class intro chain.",
+        ids = { 91208, 91209, 91282, 91285, 91294, 91316, 91317, 95771, 95803 },
+    },
+    -- Warlock
+    {
+        tier = "recommended", idealMin = 22, idealMax = 28, tag = "Class",
+        tip = "Succubus/Incubus unlock (optimal Lvl 22-28) — smoother travel after lvl 22.",
+        ids = {
+            1472, 1474, 1476, 1507, 1508, 1509, 1510, 1511, 1512, 1513, 1515, 1716, 1717, 1738, 1739,
+            65593, 65597, 65601, 65602, 65603, 65604,
+        },
+    },
+    {
+        tier = "recommended", idealMin = 32, idealMax = 38, tag = "Class",
+        tip = "Felhunter unlock (optimal Lvl 32-38) — anti-caster utility pet.",
+        ids = { 1758, 1795, 1798, 1801, 1802, 1803, 1804, 1805, 2996, 3001 },
+    },
+    {
+        tier = "recommended", idealMin = 35, idealMax = 42, tag = "Class",
+        tip = "Warlock class gear upgrade (optimal Lvl 35-42).",
+        ids = {
+            1796, 1799, 4736, 4737, 4738, 4739, 4781, 4782, 4783, 4784, 4786,
+            4961, 4962, 4963, 4964, 4965, 4967, 4968, 4969, 4975, 4976,
+        },
+    },
+    -- Rogue
+    {
+        tier = "recommended", idealMin = 10, idealMax = 16, tag = "Class",
+        tip = "Rogue class intro & dagger upgrade (Lvl 10-16).",
+        ids = { 1858, 1859, 1885, 1886, 1898, 1899, 1963, 1978, 2205, 2206, 2218, 2238, 2239, 2241, 2242 },
+    },
+    {
+        tier = "recommended", idealMin = 18, idealMax = 24, tag = "Class",
+        tip = "Lockpicking & Thieves' Tools unlock (optimal Lvl 18-24).",
+        ids = { 1998, 1999, 2259, 2260, 2281, 2282, 2298, 2299, 2300, 2358, 2378, 2379, 2380, 2381, 2382 },
+    },
+    -- Mage
+    {
+        tier = "recommended", idealMin = 10, idealMax = 16, tag = "Class",
+        tip = "Mage class intro chain (Lvl 10-16).",
+        ids = { 1860, 1861, 1879, 1880, 1881, 1882, 1883, 1884, 93791, 93797 },
+    },
+    {
+        tier = "recommended", idealMin = 16, idealMax = 22, tag = "Class",
+        tip = "Mage class robe upgrade (Lvl 16-22).",
+        ids = { 1919, 1920, 1921, 1941, 1959, 1960, 1961, 1962 },
+    },
+    {
+        tier = "recommended", idealMin = 26, idealMax = 33, tag = "Class",
+        tip = "Mage class garment upgrade (Lvl 26-33).",
+        ids = { 1938, 1939, 1940, 1942, 1943, 1944, 1945, 1946 },
+    },
+    {
+        tier = "recommended", idealMin = 35, idealMax = 43, tag = "Class",
+        tip = "Mage Wand / Celestial Power chain (optimal Lvl 35-42).",
+        ids = { 1947, 1948, 1949, 1950, 1952, 1953, 1954, 1955, 1957, 1958 },
+    },
+    -- Priest
+    {
+        tier = "recommended", idealMin = 4, idealMax = 9, tag = "Class",
+        tip = "Priest starter blessing quest (Lvl 4-9).",
+        ids = { 5621, 5622, 5623, 5624, 5625, 5626, 5648, 5649, 5650, 5651 },
+    },
+}
+
+local RULES_BY_ID = {}
+for _, grp in ipairs(CLASS_QUEST_GROUPS) do
+    local rule = {
+        tier = grp.tier,
+        idealMin = grp.idealMin,
+        idealMax = grp.idealMax,
+        tag = grp.tag,
+        tip = grp.tip,
+    }
+    for _, qID in ipairs(grp.ids) do
+        RULES_BY_ID[qID] = rule
+    end
+end
+ClassQuestPlanner.RULES_BY_ID = RULES_BY_ID
+
+-- Dual-format accessors for compact Graph_Forever raw entries and expanded QuestGraph records.
+local function GetClassMask(r) return r and (r.reqClassMask or r.cm) end
+local function GetRaceMask(r) return r and (r.reqRaceMask or r.rm) end
+local function GetFaction(r) return r and (r.reqFaction or r.fc) end
+local function GetMinLevel(r) return (r and (r.minLevel or r.ml)) or 1 end
+local function GetMaxLevel(r) return r and (r.maxLevel or r.xl) end
+local function GetQuestLevel(r, ml) return (r and (r.questLevel or r.ql)) or ml or 1 end
+local function IsDungeon(r) return (r and (r.isDungeon == true or r.d == true)) == true end
+local function IsRepeatable(r) return (r and (r.isRepeatable == true or r.rp == true)) == true end
+local function IsSeasonal(r) return (r and (r.isSeasonalEvent == true or r.ev == true)) == true end
+local function GetName(r) return (r and (r.name or r.n)) or "" end
+local function GetStarters(r) return r and (r.starters or r.st) end
+local function GetExclusive(r) return r and (r.exclusiveWith or r.ex) end
+local function GetBlockedAfter(r) return r and (r.blockedAfter or r.ba) end
+
+-- 64-bit safe single-bit test (true iff mask has exactly one set bit).
+local function IsSingleClassMask(m)
+    m = tonumber(m) or 0
+    if m <= 0 then return false end
+    local bits = 0
+    while m > 0 do
+        if (m % 2) == 1 then
+            bits = bits + 1
+            if bits > 1 then return false end
+        end
+        m = math.floor(m / 2)
+    end
+    return bits == 1
+end
+
+local function IsQuestDone(qID, snapshot)
+    if type(qID) ~= "number" or qID <= 0 then return false end
+    local completed = snapshot and snapshot.completedQuests
+    if completed and completed[qID] ~= nil then
+        return completed[qID] == true
+    end
+    local qapi = CR.Compat and CR.Compat.QuestAPI
+    if qapi and qapi.IsQuestCompleted then
+        return qapi:IsQuestCompleted(qID) == true
+    end
+    return false
+end
+
+function ClassQuestPlanner:IsEnabled(config)
+    if type(config) == "table" and config.includeClassQuests ~= nil then
+        return config.includeClassQuests ~= false
+    end
+    if CR.Config and CR.Config.Get then
+        return CR.Config:Get("includeClassQuests") ~= false
+    end
+    return true
+end
+
+function ClassQuestPlanner:ClassifyQuest(rawOrRec, qID)
+    if type(rawOrRec) ~= "table" then return nil end
+    local cm = GetClassMask(rawOrRec)
+    if type(cm) ~= "number" or cm <= 0 then return nil end
+
+    local ml = GetMinLevel(rawOrRec)
+    local ql = GetQuestLevel(rawOrRec, ml)
+    local name = GetName(rawOrRec)
+    local id = qID or rawOrRec.questID
+
+    if name:find("<NYI>", 1, true)
+        or IsDungeon(rawOrRec)
+        or IsRepeatable(rawOrRec)
+        or IsSeasonal(rawOrRec)
+        or ml >= 50
+        or ql >= 55
+    then
+        return { tier = "optional", idealMin = ml, idealMax = 60, tag = "Class (Optional)" }
+    end
+
+    local curated = id and RULES_BY_ID[id]
+    if curated then
+        return curated
+    end
+
+    if not IsSingleClassMask(cm) then
+        return nil
+    end
+
+    if ml <= 3 then
+        return { tier = "starter", idealMin = 1, idealMax = 5, tag = "Class Intro" }
+    end
+
+    return {
+        tier = "recommended",
+        idealMin = math.max(ml, ql - 3),
+        idealMax = math.max(ml, ql) + 6,
+        tag = "Class Quest",
+    }
+end
+
+function ClassQuestPlanner:EvaluateTiming(rawOrRec, playerLevel, isActive, qID)
+    local meta = self:ClassifyQuest(rawOrRec, qID)
+    if not meta then return nil, nil end
+
+    if meta.tier == "optional" or meta.tier == "starter" then
+        return meta.tier, meta
+    end
+    if isActive then
+        return (meta.tier == "critical") and "active_critical" or "active_recommended", meta
+    end
+
+    local pLvl = playerLevel or 1
+    if pLvl < meta.idealMin then
+        return "deferred", meta
+    elseif pLvl <= meta.idealMax then
+        return (meta.tier == "critical") and "active_critical" or "active_recommended", meta
+    end
+    return "expired", meta
+end
+
+function ClassQuestPlanner:ShouldIncludeInGraph(rawOrRec, snapshot, config, qID)
+    if not self:IsEnabled(config) then return false end
+    if type(rawOrRec) ~= "table" then return false end
+
+    local id = qID or rawOrRec.questID
+    if type(id) ~= "number" or id <= 0 then return false end
+
+    local cm = GetClassMask(rawOrRec)
+    local qdb = CR.Providers and CR.Providers.QuestieDB
+    local playerClass = snapshot and snapshot.classFile and qdb and qdb:GetClassMask(snapshot.classFile)
+    if not cm or not playerClass or not qdb.MasksOverlap(cm, playerClass) then
+        return false
+    end
+
+    if IsQuestDone(id, snapshot) then
+        return false
+    end
+    if IsDungeon(rawOrRec) or IsRepeatable(rawOrRec) or IsSeasonal(rawOrRec) or GetName(rawOrRec):find("<NYI>", 1, true) then
+        return false
+    end
+
+    local starters = GetStarters(rawOrRec)
+    if type(starters) ~= "table" or #starters == 0 then
+        return false
+    end
+
+    local reqFaction = GetFaction(rawOrRec)
+    if reqFaction and snapshot and snapshot.faction and reqFaction ~= snapshot.faction then
+        return false
+    end
+
+    local reqRace = GetRaceMask(rawOrRec)
+    if reqRace and qdb and snapshot then
+        local playerRace = qdb:GetRaceMask(snapshot.raceID, snapshot.raceFile, snapshot.faction)
+        if playerRace and not qdb.MasksOverlap(reqRace, playerRace) then
+            return false
+        end
+    end
+
+    local pLvl = (snapshot and snapshot.level) or 1
+    if pLvl < GetMinLevel(rawOrRec) then
+        return false
+    end
+    local maxLvl = GetMaxLevel(rawOrRec)
+    if maxLvl and pLvl > maxLvl then
+        return false
+    end
+
+    local activeQuests = (snapshot and snapshot.activeQuests) or {}
+    for _, exID in ipairs(GetExclusive(rawOrRec) or {}) do
+        if activeQuests[exID] or IsQuestDone(exID, snapshot) then
+            return false
+        end
+    end
+    for _, blkID in ipairs(GetBlockedAfter(rawOrRec) or {}) do
+        if activeQuests[blkID] or IsQuestDone(blkID, snapshot) then
+            return false
+        end
+    end
+
+    local status = self:EvaluateTiming(rawOrRec, pLvl, activeQuests[id] ~= nil, id)
+    return status == "active_critical" or status == "active_recommended"
+end
+
+function ClassQuestPlanner:GetQuestTip(rawOrRec, qID)
+    local meta = self:ClassifyQuest(rawOrRec, qID)
+    return meta and meta.tip or nil
+end

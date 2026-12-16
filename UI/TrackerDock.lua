@@ -370,6 +370,13 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot)
     end
     local rec = graph and graph.quests and node.questID and graph.quests[node.questID]
     local qName = (rec and rec.name) or ("Quest " .. tostring(node.questID or ""))
+    local cqp = CR.Solver and CR.Solver.ClassQuestPlanner
+    if rec and cqp and cqp:IsEnabled() then
+        local cMeta = cqp:ClassifyQuest(rec, node.questID)
+        if cMeta and (cMeta.tier == "critical" or cMeta.tier == "recommended") then
+            qName = "|cff66ccff[Class]|r " .. qName
+        end
+    end
     if node.kind == "pickup" then
         return "|cffffd200Pick up:|r " .. qName
     elseif node.kind == "turnin" then
@@ -985,11 +992,24 @@ function TrackerDock:ResolveQuestTip(node)
     end
     if not node or not node.questID then return nil end
     local tipsAll = CR.QuestTips
-    if type(tipsAll) ~= "table" then return nil end
-    local flavor = (CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever"
-    local bucket = tipsAll[flavor] or tipsAll.forever
-    if type(bucket) ~= "table" then return nil end
-    return bucket[node.questID]
+    if type(tipsAll) == "table" then
+        local flavor = (CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever"
+        local bucket = tipsAll[flavor] or tipsAll.forever
+        if type(bucket) == "table" and type(bucket[node.questID]) == "string" and bucket[node.questID] ~= "" then
+            return bucket[node.questID]
+        end
+    end
+    local cqp = CR.Solver and CR.Solver.ClassQuestPlanner
+    if cqp and cqp:IsEnabled() then
+        local graph = CR.currentPlan and CR.currentPlan.graph
+        local rec = graph and graph.quests and graph.quests[node.questID]
+        local cTip = (rec and cqp:GetQuestTip(rec, node.questID))
+            or (cqp.RULES_BY_ID and cqp.RULES_BY_ID[node.questID] and cqp.RULES_BY_ID[node.questID].tip)
+        if type(cTip) == "string" and cTip ~= "" then
+            return cTip
+        end
+    end
+    return nil
 end
 
 function TrackerDock:FormatPosPlace(pos)

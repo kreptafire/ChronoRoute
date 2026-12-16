@@ -5935,4 +5935,147 @@ do
     xp._lastSignature = savedXPSig
 end
 
+print("[Test 46] ClassQuestPlanner cross-zone inclusion, optimal timing windows, deferral, & UI badges")
+do
+    local cqp = assert(CR.Solver.ClassQuestPlanner, "ClassQuestPlanner must be loaded")
+    local prebuilt = assert(CR.Providers.PrebuiltGraph, "PrebuiltGraph provider must exist")
+    local ds = assert(CR.PrebuiltGraphs.forever, "PrebuiltGraphs.forever must be available")
+
+    local savedMode = CR.Config:Get("mode")
+    local savedPreset = CR.Config:Get("autoPreset")
+    local savedClassOpt = CR.Config:Get("includeClassQuests")
+    local savedTipsOpt = CR.Config:Get("showQuestTips")
+
+    CR.Config:Set("mode", "auto")
+    CR.Config:Set("autoPreset", "leveling")
+    CR.Config:Set("includeClassQuests", true)
+    CR.Config:Set("showQuestTips", true)
+
+    -- 1. Cross-zone inclusion & critical priority for Level 10 Night Elf Druid in Teldrassil
+    local druidSnap10 = {
+        flavor = "forever",
+        level = 10,
+        faction = "Alliance",
+        raceFile = "NightElf",
+        raceID = 4,
+        classFile = "DRUID",
+        classID = 11,
+        position = { uiMapID = 1438, instanceID = 1, x = 56.0, y = 52.0, coordSpace = "map" },
+        activeQuests = {},
+        completedQuests = {},
+    }
+    local records10 = prebuilt:CollectQuests(druidSnap10)
+    assertTrue(records10[5921] ~= nil, "Lvl 10 Night Elf Druid in Teldrassil must pull cross-zone Bear Form quest 5921")
+    local timing10, meta10 = cqp:EvaluateTiming(records10[5921], 10, false, 5921)
+    assertEq(timing10, "active_critical", "Bear Form quest 5921 must evaluate as active_critical at lvl 10")
+    assertTrue(meta10 and type(meta10.tip) == "string" and meta10.tip ~= "", "Bear Form must provide a timing tip")
+
+    -- Verify Scoring ranks critical class cluster well above nearby standard kill quest
+    local classCluster = {
+        id = "c_bear",
+        quests = { [5921] = records10[5921] },
+        nodes = { { id = "pickup:5921", kind = "pickup", questID = 5921, locations = records10[5921].starters } },
+        estimatedWorkSeconds = 120,
+        locations = records10[5921].starters,
+    }
+    local localKillCluster = {
+        id = "c_local",
+        quests = {
+            [999901] = { questID = 999901, name = "Boar Hunt", minLevel = 10, questLevel = 10, rewardXP = 850 },
+        },
+        nodes = {
+            { id = "pickup:999901", kind = "pickup", questID = 999901, locations = { { uiMapID = 1438, instanceID = 1, x = 56.2, y = 52.2, coordSpace = "map" } } },
+        },
+        estimatedWorkSeconds = 60,
+        locations = { { uiMapID = 1438, instanceID = 1, x = 56.2, y = 52.2, coordSpace = "map" } },
+    }
+    local sBear = CR.Solver.Scoring:ScoreCluster(classCluster, druidSnap10.position, druidSnap10, { mode = "auto", autoPreset = "leveling" }, CR.Navigation.TravelOracle, { lockedNodes = {} })
+    local sLocal = CR.Solver.Scoring:ScoreCluster(localKillCluster, druidSnap10.position, druidSnap10, { mode = "auto", autoPreset = "leveling" }, CR.Navigation.TravelOracle, { lockedNodes = {} })
+    assertTrue(sBear > sLocal, string.format("Critical Bear Form cluster (%s) must outrank nearby generic kill quest (%s)", tostring(sBear), tostring(sLocal)))
+
+    -- 2. Forever-specific Level 20 Cat Form (98393) critical at 20; expired at Level 54
+    local catRaw = assert(ds.quests[98393], "Forever Graph must contain Cat Form quest 98393")
+    local catTiming20 = cqp:EvaluateTiming(catRaw, 20, false, 98393)
+    assertEq(catTiming20, "active_critical", "Forever Cat Form 98393 must be active_critical at lvl 20")
+    local druidSnap54 = {
+        flavor = "forever",
+        level = 54,
+        faction = "Alliance",
+        raceFile = "NightElf",
+        raceID = 4,
+        classFile = "DRUID",
+        classID = 11,
+        position = { uiMapID = 1438, instanceID = 1, x = 56.0, y = 52.0, coordSpace = "map" },
+        activeQuests = {},
+        completedQuests = {},
+    }
+    local records54 = prebuilt:CollectQuests(druidSnap54)
+    assertEq(records54[5921], nil, "Lvl 54 Druid must NOT pull expired lvl 10 Bear Form from cross-zone")
+
+    -- 3. Optimal-window deferral: Shaman Call of Water (1528) deferred at 20, active at 22; Warrior Cyclonian (1712) deferred until 34
+    local waterRaw = assert(ds.quests[1528], "Graph must contain Shaman Call of Water 1528")
+    assertEq(cqp:EvaluateTiming(waterRaw, 20, false, 1528), "deferred", "Call of Water 1528 must defer at lvl 20")
+    assertEq(cqp:EvaluateTiming(waterRaw, 22, false, 1528), "active_recommended", "Call of Water 1528 must become active_recommended at lvl 22")
+    local shamanSnap20 = {
+        flavor = "forever", level = 20, faction = "Horde", raceFile = "Tauren", raceID = 6, classFile = "SHAMAN",
+        position = { uiMapID = 1413, instanceID = 1, x = 52.0, y = 30.0, coordSpace = "map" },
+        activeQuests = {}, completedQuests = {},
+    }
+    local waterRec = {
+        questID = 1528, name = waterRaw.n, minLevel = 20, questLevel = 20, reqClassMask = 64, rewardXP = 1150,
+        starters = { { uiMapID = 1413, instanceID = 1, x = 52.0, y = 30.0, coordSpace = "map" } },
+    }
+    local waterCluster = {
+        id = "c_water",
+        quests = { [1528] = waterRec },
+        nodes = { { id = "pickup:1528", kind = "pickup", questID = 1528, locations = waterRec.starters } },
+        estimatedWorkSeconds = 30,
+        locations = waterRec.starters,
+    }
+    local sWater20 = CR.Solver.Scoring:ScoreCluster(waterCluster, shamanSnap20.position, shamanSnap20, { mode = "auto", autoPreset = "leveling" }, CR.Navigation.TravelOracle, { lockedNodes = {} })
+    assertEq(sWater20, -1, "Lvl 20 Shaman Auto:Leveling must defer Call of Water cluster (-1)")
+    shamanSnap20.level = 22
+    local sWater22 = CR.Solver.Scoring:ScoreCluster(waterCluster, shamanSnap20.position, shamanSnap20, { mode = "auto", autoPreset = "leveling" }, CR.Navigation.TravelOracle, { lockedNodes = {} })
+    assertTrue(sWater22 > 0, "Lvl 22 Shaman Auto:Leveling must unlock & boost Call of Water cluster")
+
+    local islanderRaw = assert(ds.quests[1718], "Graph must contain Warrior Berserker Stance 1718")
+    local cyclonianRaw = assert(ds.quests[1712], "Graph must contain Warrior Cyclonian 1712")
+    assertEq(cqp:EvaluateTiming(islanderRaw, 30, false, 1718), "active_critical", "The Islander 1718 must be active_critical at lvl 30")
+    assertEq(cqp:EvaluateTiming(cyclonianRaw, 30, false, 1712), "deferred", "Cyclonian 1712 must defer at lvl 30")
+    assertEq(cqp:EvaluateTiming(cyclonianRaw, 34, false, 1712), "active_recommended", "Cyclonian 1712 must open at lvl 34")
+
+    -- 4. Endgame / Sunken Temple / <NYI> filtering
+    assertEq(cqp:EvaluateTiming(ds.quests[9053], 52, false, 9053), "optional", "Sunken Temple class quest 9053 must be optional")
+    assertEq(cqp:EvaluateTiming(ds.quests[5669], 15, false, 5669), "optional", "<NYI> Priest quest 5669 must be optional")
+
+    -- 5. Class isolation & Config toggle
+    local warriorSnap10 = {
+        flavor = "forever", level = 10, faction = "Alliance", raceFile = "Human", raceID = 1, classFile = "WARRIOR",
+        position = { uiMapID = 1438, instanceID = 1, x = 56.0, y = 52.0, coordSpace = "map" },
+        activeQuests = {}, completedQuests = {},
+    }
+    local wRecords10 = prebuilt:CollectQuests(warriorSnap10)
+    assertEq(wRecords10[5921], nil, "Warrior must never pull Druid Bear Form 5921")
+
+    CR.Config:Set("includeClassQuests", false)
+    local dRecordsOff = prebuilt:CollectQuests(druidSnap10)
+    assertEq(dRecordsOff[5921], nil, "Disabling includeClassQuests must stop cross-zone class quest inclusion")
+    CR.Config:Set("includeClassQuests", true)
+
+    -- 6. UI [Class] badge & ClassQuestPlanner tip fallback
+    local node5921 = { id = "pickup:5921", kind = "pickup", questID = 5921 }
+    local line = CR.UI.TrackerDock:FormatNodeLine(node5921, { quests = { [5921] = records10[5921] } }, druidSnap10)
+    assertTrue(line:find("[Class]", 1, true) ~= nil, "TrackerDock:FormatNodeLine must tag class quests with [Class]")
+    local savedPlan = CR.currentPlan
+    CR.currentPlan = { graph = { quests = { [5921] = records10[5921] } } }
+    local tip5921 = CR.UI.TrackerDock:ResolveQuestTip(node5921)
+    CR.currentPlan = savedPlan
+    assertTrue(type(tip5921) == "string" and tip5921:find("Moonglade", 1, true) ~= nil, "TrackerDock:ResolveQuestTip must fall back to ClassQuestPlanner tip for Bear Form")
+
+    CR.Config:Set("mode", savedMode)
+    CR.Config:Set("autoPreset", savedPreset)
+    CR.Config:Set("includeClassQuests", savedClassOpt)
+    CR.Config:Set("showQuestTips", savedTipsOpt)
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

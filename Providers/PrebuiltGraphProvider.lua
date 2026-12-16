@@ -103,6 +103,25 @@ function Provider:IsAvailable(snapshot)
     return self:GetDataset(flavor) ~= nil
 end
 
+local CLASS_BITS = { 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024 }
+local function EnsureClassIndex(ds)
+    if ds._byClassMask then return ds._byClassMask end
+    local idx = {}
+    for _, b in ipairs(CLASS_BITS) do idx[b] = {} end
+    for qID, raw in pairs(ds.quests or {}) do
+        local cm = type(raw) == "table" and raw.cm
+        if type(cm) == "number" and cm > 0 then
+            for _, b in ipairs(CLASS_BITS) do
+                if math.floor(cm / b) % 2 == 1 then
+                    idx[b][#idx[b] + 1] = qID
+                end
+            end
+        end
+    end
+    ds._byClassMask = idx
+    return idx
+end
+
 function Provider:CollectQuests(snapshot, options)
     options = options or {}
     local flavor = snapshot and snapshot.flavor or "forever"
@@ -182,6 +201,19 @@ function Provider:CollectQuests(snapshot, options)
             end
             if not next(wanted) then
                 for qID in pairs(ds.quests) do wanted[qID] = true end
+            end
+        end
+        -- Always pull eligible active-window class quests across zones/hubs for player's class
+        local cqp = CR.Solver and CR.Solver.ClassQuestPlanner
+        local qdb = CR.Providers and CR.Providers.QuestieDB
+        local classBit = snapshot and snapshot.classFile and qdb and qdb:GetClassMask(snapshot.classFile)
+        if cqp and cqp:IsEnabled() and classBit then
+            local byClass = EnsureClassIndex(ds)
+            for _, qID in ipairs(byClass[classBit] or {}) do
+                local raw = ds.quests[qID]
+                if raw and cqp:ShouldIncludeInGraph(raw, snapshot, nil, qID) then
+                    addQuestWithPrereqs(qID, 0)
+                end
             end
         end
     end

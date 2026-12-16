@@ -29,6 +29,7 @@ Config.DEFAULTS = {
     showXPBuffs = true,
     showDungeonBanner = true,
     showQuestTips = true,
+    includeClassQuests = true,
     arrowScale = 1.0,
     arrowPos = nil,
     trackerDockCollapsed = false,

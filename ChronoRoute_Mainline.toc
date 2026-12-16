@@ -29,6 +29,7 @@ Navigation\TerrainPathfinder.lua
 Navigation\ObjectiveAreaGuidance.lua
 Navigation\MapLines.lua
 Navigation\Arrow.lua
+Solver\ClassQuestPlanner.lua
 Solver\Scoring.lua
 Solver\TargetSlicer.lua
 Solver\DungeonPrep.lua

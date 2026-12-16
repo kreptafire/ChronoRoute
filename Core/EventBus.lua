@@ -497,6 +497,8 @@ function EventBus:GetOrBuildGraph(snapshot, options)
             tostring(dungeonID),
             mapPart,
             tostring(snapshot and snapshot.level or 1),
+            tostring(snapshot and snapshot.classFile or ""),
+            tostring((CR.Config and CR.Config.Get and CR.Config:Get("includeClassQuests")) ~= false),
             ComputeProviderKey(snapshot, options),
             table.concat(activeIDs, ","),
             table.concat(targetIDs, ","),

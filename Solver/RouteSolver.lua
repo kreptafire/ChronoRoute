@@ -1012,11 +1012,14 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                 local st = nodeStates[pNode.id]
                 local rec = graph.quests and graph.quests[pNode.questID]
                 local pLoc = NodeLocation(pNode)
-                local skipStrict = strictOutdoor and rec and (
+                local cqp = CR.Solver and CR.Solver.ClassQuestPlanner
+                local isDeferredClass = cqp and cqp:IsEnabled(config) and rec
+                    and cqp:EvaluateTiming(rec, playerLevel, false, pNode.questID) == "deferred"
+                local skipStrict = (strictOutdoor and rec and (
                     rec.isDungeon
                     or rec.isRepeatable
                     or (CR.Solver.Scoring and CR.Solver.Scoring:EstimateQuestXP(rec, playerLevel) <= 0)
-                )
+                )) or isDeferredClass
                 if st and not st.suppressed and rec and pLoc and not skipStrict then
                     -- Gather future work locations (objectives, or distant finishers for non-self 0-obj quests)
                     local workLocs = {}
@@ -1431,6 +1434,22 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
         end
     end
 
+    -- Class milestone escape hatch: newly unlocked critical class quests preempt a stale committed plan
+    local cqp = CR.Solver and CR.Solver.ClassQuestPlanner
+    if not (snapshot and snapshot.onTaxi) and head.questID ~= pinnedID
+        and cqp and cqp:IsEnabled(freshPlan) and freshNodes[1] and freshNodes[1].questID
+    then
+        local pLvl = (snapshot and snapshot.level) or 1
+        local activeMap = (snapshot and snapshot.activeQuests) or {}
+        local fRec = graph.quests and graph.quests[freshNodes[1].questID]
+        local hRec = head.questID and graph.quests and graph.quests[head.questID]
+        local fTiming = fRec and cqp:EvaluateTiming(fRec, pLvl, activeMap[freshNodes[1].questID] ~= nil, freshNodes[1].questID)
+        local hTiming = hRec and cqp:EvaluateTiming(hRec, pLvl, activeMap[head.questID] ~= nil, head.questID)
+        if fTiming == "active_critical" and hTiming ~= "active_critical" then
+            return freshPlan
+        end
+    end
+
     -- Weave newly accepted quests, follow-ups, or tail steps via cheapest valid insertion
     local frontInsertedIDs = {}
     local hasFrontInsert = false
@@ -1834,7 +1853,23 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                 end
                             end
 
-                            cost = t + kindWeight + holdbackPenalty + contBonus + (nodeMacroBonus[node.id] or 0)
+                            local classBonus = 0
+                            local cqpRoll = CR.Solver and CR.Solver.ClassQuestPlanner
+                            if cqpRoll and cqpRoll:IsEnabled(config) and node.questID then
+                                local qRec = collapsed.graph.quests and collapsed.graph.quests[node.questID]
+                                if qRec then
+                                    local pLvl = (snapshot and snapshot.level) or 1
+                                    local isAct = snapshot and snapshot.activeQuests and snapshot.activeQuests[node.questID] ~= nil
+                                    local cStatus = cqpRoll:EvaluateTiming(qRec, pLvl, isAct, node.questID)
+                                    if cStatus == "active_critical" then
+                                        classBonus = -180
+                                    elseif cStatus == "active_recommended" then
+                                        classBonus = -25
+                                    end
+                                end
+                            end
+
+                            cost = t + kindWeight + holdbackPenalty + contBonus + classBonus + (nodeMacroBonus[node.id] or 0)
                         end
                         if cost < bestCost - 1e-6
                             or (math.abs(cost - bestCost) <= 1e-6 and bestIdx and tostring(node.id) < tostring(remaining[bestIdx].id))
