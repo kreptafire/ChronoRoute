@@ -871,4 +871,98 @@ do
     _G.UnitLevel, _G.C_Item, _G.C_Container, _G.GetTime = savedUL, savedItem, savedCont, savedTime
 end
 
+print("[Test 13] TrackerDock respects Edit Mode screen position & restores cleanly")
+do
+    local savedUI = _G.UIParent
+    local savedObjTracker = _G.ObjectiveTrackerFrame
+    local savedDockFrame = CR.UI.TrackerDock.frame
+    local savedHostState = CR.UI.TrackerDock._hostState
+
+    local removedFromMgr, addedBackToMgr = false, false
+    local mockUIParent = {
+        GetWidth = function() return 1920 end,
+        GetHeight = function() return 1080 end,
+        GetEffectiveScale = function() return 1 end,
+    }
+    local mockMgr = {
+        RemoveManagedFrame = function() removedFromMgr = true end,
+        AddManagedFrame = function() addedBackToMgr = true end,
+    }
+    local hostState = {
+        parent = mockMgr,
+        scale = 1,
+        width = 240,
+        height = 500,
+        centerX = 1780,
+        top = 900,
+        points = { { "TOPRIGHT", mockMgr, "TOPRIGHT", 0, 0 } },
+    }
+    local mockHost = {
+        ignoreFramePositionManager = false,
+        editModeHeight = 500,
+        IsShown = function() return true end,
+        IsInDefaultPosition = function() return true end,
+        GetManagedFrameContainer = function() return mockMgr end,
+        GetParent = function() return hostState.parent end,
+        SetParent = function(_, p) hostState.parent = p end,
+        GetScale = function() return hostState.scale end,
+        SetScale = function(_, s) hostState.scale = s end,
+        GetEffectiveScale = function() return hostState.scale end,
+        GetWidth = function() return hostState.width end,
+        GetHeight = function() return hostState.height end,
+        SetHeight = function(_, h) hostState.height = h end,
+        GetCenter = function() return hostState.centerX end,
+        GetTop = function() return hostState.top end,
+        IsClampedToScreen = function() return true end,
+        SetClampedToScreen = function() end,
+        GetNumPoints = function() return #hostState.points end,
+        GetPoint = function(_, idx)
+            local p = hostState.points[idx]
+            return p[1], p[2], p[3], p[4], p[5]
+        end,
+        ClearAllPoints = function() hostState.points = {} end,
+        SetPoint = function(_, p, rel, rp, x, y)
+            hostState.points[#hostState.points + 1] = { p, rel, rp, x, y }
+        end,
+    }
+    local dockPts = {}
+    local dockWidth = 0
+    local mockDock = {
+        GetEffectiveScale = function() return 1 end,
+        GetHeight = function() return 88 end,
+        SetWidth = function(_, w) dockWidth = w end,
+        ClearAllPoints = function() dockPts = {} end,
+        SetPoint = function(_, p, rel, rp, x, y)
+            dockPts[#dockPts + 1] = { p = p, rel = rel, rp = rp, x = x, y = y }
+        end,
+    }
+
+    _G.UIParent = mockUIParent
+    _G.ObjectiveTrackerFrame = mockHost
+    CR.UI.TrackerDock.frame = mockDock
+    CR.UI.TrackerDock._hostState = nil
+
+    CR.UI.TrackerDock:Relayout()
+    assertEq(dockWidth, 240, "Dock must match ObjectiveTrackerFrame width")
+    assertEq(dockPts[1].rel, mockUIParent, "Dock must anchor directly to UIParent")
+    assertEq(dockPts[1].rp, "TOPLEFT", "Dock must use absolute TOPLEFT screen coordinates")
+    assertEq(dockPts[1].x, 1780, "Dock must sit at Edit Mode horizontal center (1780), never 0 top-left")
+    assertEq(dockPts[1].y, -180, "Dock top must sit at Edit Mode top (900 - 1080 = -180)")
+    assertEq(removedFromMgr, true, "Managed tracker must opt out cleanly while docked")
+    assertEq(hostState.points[1][2], mockUIParent, "Docked tracker must anchor to UIParent")
+    assertEq(hostState.points[1][4], 1780, "Docked tracker must keep Edit Mode horizontal center 1780")
+    assertTrue(hostState.points[1][5] < -180, "Docked tracker must shift vertically downward beneath dock")
+    assertTrue(hostState.height < 500, "Docked tracker height must be budgeted below original 500")
+
+    CR.UI.TrackerDock:ReleaseHost(false)
+    assertEq(addedBackToMgr, true, "ReleaseHost must return tracker to managed container on Edit Mode entry")
+    assertEq(hostState.height, 500, "ReleaseHost must restore original tracker height")
+    assertEq(mockHost.ignoreFramePositionManager, false, "ReleaseHost must restore ignoreFramePositionManager")
+
+    _G.UIParent = savedUI
+    _G.ObjectiveTrackerFrame = savedObjTracker
+    CR.UI.TrackerDock.frame = savedDockFrame
+    CR.UI.TrackerDock._hostState = savedHostState
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

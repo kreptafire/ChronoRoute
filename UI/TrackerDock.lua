@@ -1,4 +1,4 @@
--- Seamless route dock matched to ObjectiveTrackerFrame width, with height budgeting and step formatting.
+-- Seamless route dock matched to ObjectiveTrackerFrame Edit Mode position and width, with height budgeting.
 local _, CR = ...
 CR = CR or _G.ChronoRoute
 
@@ -8,6 +8,11 @@ CR.UI.TrackerDock = TrackerDock
 TrackerDock.SCREEN_MARGIN = 12
 TrackerDock.MIN_TRACKER_HEIGHT = 180
 TrackerDock.GAP = 4
+
+local function IsEditModeActive()
+    local em = _G.EditModeManagerFrame
+    return em and em.editModeActive == true
+end
 
 local function DetectHostTracker()
     local candidates = {
@@ -23,6 +28,72 @@ local function DetectHostTracker()
         end
     end
     return _G.ObjectiveTrackerFrame or _G.QuestWatchFrame
+end
+
+local function ReadPoints(frame)
+    if not frame or not frame.GetNumPoints or not frame.GetPoint then return nil end
+    local n = frame:GetNumPoints() or 0
+    if n == 0 then return nil end
+    local pts = {}
+    for i = 1, n do
+        local p, rel, rp, x, y = frame:GetPoint(i)
+        if p then
+            pts[#pts + 1] = { p = p, rel = rel, rp = rp, x = x or 0, y = y or 0 }
+        end
+    end
+    return #pts > 0 and pts or nil
+end
+
+local function RestorePoints(frame, pts)
+    if not frame or not pts or #pts == 0 then return end
+    frame:ClearAllPoints()
+    for _, pt in ipairs(pts) do
+        frame:SetPoint(pt.p, pt.rel, pt.rp, pt.x, pt.y)
+    end
+end
+
+local function GetScreenGeometry(frame)
+    if not frame or not _G.UIParent then return nil end
+    local cx = frame.GetCenter and frame:GetCenter()
+    local top = frame.GetTop and frame:GetTop()
+    local fScale = frame.GetEffectiveScale and frame:GetEffectiveScale()
+    local uScale = _G.UIParent.GetEffectiveScale and _G.UIParent:GetEffectiveScale()
+    if type(cx) ~= "number" or type(top) ~= "number" or type(fScale) ~= "number" or type(uScale) ~= "number" or uScale <= 0 then
+        return nil
+    end
+    local ratio = fScale / uScale
+    if ratio <= 0 then return nil end
+    return cx * ratio, top * ratio, ratio
+end
+
+local function GetVisualBounds(host)
+    if not host or not _G.UIParent then return 240, 0 end
+    local uScale = _G.UIParent.GetEffectiveScale and _G.UIParent:GetEffectiveScale() or 1
+    local fScale = (host.GetEffectiveScale and host:GetEffectiveScale()) or uScale
+    local ratio = (uScale > 0 and fScale / uScale) or 1
+    local rawW = host.GetWidth and host:GetWidth()
+    local rawCenter = host.GetCenter and host:GetCenter()
+    local frameW = type(rawW) == "number" and (rawW * ratio) or 240
+    local frameCenter = type(rawCenter) == "number" and (rawCenter * ratio) or nil
+
+    local header = host.Header
+    local bg = header and header.Background
+    if bg and (not bg.IsShown or bg:IsShown()) and bg.GetLeft and bg.GetRight and uScale > 0 then
+        local l, r = bg:GetLeft(), bg:GetRight()
+        local bScale = (bg.GetEffectiveScale and bg:GetEffectiveScale()) or fScale
+        if type(l) == "number" and type(r) == "number" and type(bScale) == "number" then
+            local s = bScale / uScale
+            local sl, sr = l * s, r * s
+            local bgSpan = sr - sl
+            if frameW > 0 and bgSpan >= frameW * 0.95 and bgSpan <= frameW * 1.35 then
+                local w = math.floor((bgSpan / 1.10) + 0.5)
+                local c = sl + 0.54 * (bgSpan / 1.10)
+                local xOff = frameCenter and (c - frameCenter) or 0
+                return math.max(180, math.min(420, w)), xOff
+            end
+        end
+    end
+    return math.max(180, math.min(420, math.floor(frameW + 0.5))), 0
 end
 
 local function FormatModeLabel()
@@ -146,86 +217,259 @@ function TrackerDock:EnsureFrame()
     return f
 end
 
+function TrackerDock:ReleaseHost(skipAnchorRestore)
+    local st = self._hostState
+    if not st then return end
+    self._hostState = nil
+    local host = st.frame
+    if not host then return end
+    if _G.InCombatLockdown and _G.InCombatLockdown() then
+        self._pendingRelease = true
+        return
+    end
+
+    self._isRepositioningHost = true
+    if st.editModeHeight ~= nil then
+        host.editModeHeight = st.editModeHeight
+    end
+    if st.clamped ~= nil and host.SetClampedToScreen then
+        host:SetClampedToScreen(st.clamped)
+    end
+    if st.rootHeight and host.SetHeight then
+        host:SetHeight(st.rootHeight)
+    end
+    if not skipAnchorRestore then
+        if st.managed and st.manager and host.SetParent then
+            if st.parent then host:SetParent(st.parent) end
+            if st.localScale and host.SetScale then host:SetScale(st.localScale) end
+            host.ignoreFramePositionManager = st.ignoreManager
+            if type(st.manager.AddManagedFrame) == "function" then
+                pcall(st.manager.AddManagedFrame, st.manager, host)
+            end
+        elseif st.originalPoints then
+            RestorePoints(host, st.originalPoints)
+        end
+    elseif st.managed then
+        host.ignoreFramePositionManager = st.ignoreManager
+    end
+    if host.UpdateHeight then
+        pcall(host.UpdateHeight, host)
+    end
+    self._isRepositioningHost = false
+end
+
 function TrackerDock:InstallTrackerHooks()
     if self._hooksInstalled or not _G.hooksecurefunc then return end
     local tracker = _G.ObjectiveTrackerFrame
     if tracker then
         if type(tracker.UpdateHeight) == "function" then
-            _G.hooksecurefunc(tracker, "UpdateHeight", function()
-                TrackerDock:Relayout()
+            _G.hooksecurefunc(tracker, "UpdateHeight", function(target)
+                if self._isRepositioningHost or IsEditModeActive() or (_G.InCombatLockdown and _G.InCombatLockdown()) then
+                    return
+                end
+                local st = self._hostState
+                if st and st.frame == target and st.targetHeight and target.SetHeight then
+                    if math.abs((target:GetHeight() or 0) - st.targetHeight) > 0.5 then
+                        self._isRepositioningHost = true
+                        if st.editModeHeight ~= nil then target.editModeHeight = st.targetHeight end
+                        target:SetHeight(st.targetHeight)
+                        self._isRepositioningHost = false
+                    end
+                end
             end)
         end
         if type(tracker.Update) == "function" then
             _G.hooksecurefunc(tracker, "Update", function()
-                TrackerDock:Relayout()
+                if not self._isRepositioningHost and not IsEditModeActive() then
+                    TrackerDock:Relayout()
+                end
             end)
         end
+    end
+
+    local em = _G.EditModeManagerFrame
+    if em and not self._editModeHooked then
+        if type(em.EnterEditMode) == "function" then
+            _G.hooksecurefunc(em, "EnterEditMode", function()
+                TrackerDock:ReleaseHost(false)
+            end)
+        end
+        if type(em.ExitEditMode) == "function" then
+            _G.hooksecurefunc(em, "ExitEditMode", function()
+                TrackerDock:ReleaseHost(false)
+                if _G.C_Timer and _G.C_Timer.After then
+                    _G.C_Timer.After(0.15, function() TrackerDock:Relayout() end)
+                else
+                    TrackerDock:Relayout()
+                end
+            end)
+        end
+        if type(em.UpdateLayoutInfo) == "function" then
+            _G.hooksecurefunc(em, "UpdateLayoutInfo", function()
+                if not IsEditModeActive() then
+                    TrackerDock:ReleaseHost(false)
+                    if _G.C_Timer and _G.C_Timer.After then
+                        _G.C_Timer.After(0.15, function() TrackerDock:Relayout() end)
+                    else
+                        TrackerDock:Relayout()
+                    end
+                end
+            end)
+        end
+        self._editModeHooked = true
+    end
+
+    if tracker then
         self._hooksInstalled = true
     end
+end
+
+local function HostMovedExternally(host, st)
+    if not host or not st or not st.appliedX or not st.appliedY then return false end
+    local pts = ReadPoints(host)
+    if not pts or #pts ~= 1 then return true end
+    local p = pts[1]
+    if p.p ~= "TOP" or p.rel ~= _G.UIParent or p.rp ~= "TOPLEFT" then return true end
+    return math.abs((p.x or 0) - st.appliedX) > 1 or math.abs((p.y or 0) - st.appliedY) > 1
 end
 
 function TrackerDock:Relayout()
     local f = self:EnsureFrame()
     if not f then return end
 
-    local host = DetectHostTracker()
-    local width = 240
-    if host and host.GetWidth then
-        local w = host:GetWidth()
-        if type(w) == "number" and w >= 180 and w <= 420 then
-            width = math.floor(w + 0.5)
-        end
+    if _G.InCombatLockdown and _G.InCombatLockdown() then
+        self._pendingRelayout = true
+        return
     end
-    f:SetWidth(width)
+    if IsEditModeActive() then
+        self:ReleaseHost(false)
+        return
+    end
 
-    local xpH = (CR.UI.XPBuffBar and CR.UI.XPBuffBar.Refresh and CR.UI.XPBuffBar:Refresh(f)) or 0
-    local dockH = f:GetHeight() or 88
-    local reserved = dockH + xpH + self.GAP
+    local host = DetectHostTracker()
+    local uiParent = _G.UIParent
+    local screenH = uiParent and uiParent.GetHeight and uiParent:GetHeight()
+    local screenW = uiParent and uiParent.GetWidth and uiParent:GetWidth()
 
-    if host and host.GetPoint and not (_G.InCombatLockdown and _G.InCombatLockdown()) then
-        if not self._hostBaseAnchor then
-            local p, rel, rp, x, y = host:GetPoint(1)
-            local top = host.GetTop and host:GetTop()
-            local scale = (host.GetScale and host:GetScale()) or 1
-            local origH = (host.GetHeight and host:GetHeight()) or 500
-            if p then
-                self._hostBaseAnchor = { p = p, rel = rel or _G.UIParent, rp = rp or p, x = x or 0, y = y or 0, top = top, scale = scale, origH = origH }
-            end
+    if host and type(screenH) == "number" and screenH > 0 then
+        local st = self._hostState
+        if st and st.frame ~= host then
+            self:ReleaseHost(false)
+            st = nil
         end
 
-        local base = self._hostBaseAnchor
-        if base then
-            f:ClearAllPoints()
-            f:SetPoint(base.p, base.rel, base.rp, base.x, base.y)
-            if CR.UI.XPBuffBar and CR.UI.XPBuffBar.AnchorBelow then
-                CR.UI.XPBuffBar:AnchorBelow(f)
-            end
-
-            if host.ignoreFramePositionManager ~= nil then
-                host.ignoreFramePositionManager = true
-            end
-            if not self._isRepositioningHost then
-                self._isRepositioningHost = true
-                local scale = (host.GetScale and host:GetScale()) or 1
-                host:ClearAllPoints()
-                host:SetPoint(base.p, base.rel, base.rp, base.x, base.y - (reserved / scale))
-                if host.SetHeight and host.GetTop then
-                    local hostTop = host:GetTop()
-                    if type(hostTop) == "number" then
-                        local maxScreenH = math.max(self.MIN_TRACKER_HEIGHT, (hostTop - self.SCREEN_MARGIN) / scale)
-                        local targetH = math.min(base.origH or 550, maxScreenH)
-                        host:SetHeight(math.max(self.MIN_TRACKER_HEIGHT, targetH))
-                    end
-                end
-                self._isRepositioningHost = false
+        local hx, hTop, hScale = GetScreenGeometry(host)
+        if not hx or not hTop or not hScale then
+            -- Host hasn't completed layout pass yet; wait briefly instead of placing at top-left
+            if not self._retryPending and _G.C_Timer and _G.C_Timer.After then
+                self._retryPending = true
+                _G.C_Timer.After(0.15, function()
+                    self._retryPending = nil
+                    self:Relayout()
+                end)
             end
             return
         end
+
+        if st then
+            local displayChanged = (st.screenHeight and math.abs(st.screenHeight - screenH) > 0.5)
+                or (st.scale and math.abs(st.scale - hScale) > 0.001)
+            local moved = HostMovedExternally(host, st)
+            if displayChanged or moved then
+                self:ReleaseHost(moved and not displayChanged)
+                st = nil
+                hx, hTop, hScale = GetScreenGeometry(host)
+                if not hx or not hTop or not hScale then return end
+            end
+        end
+
+        if not st then
+            local origPts = ReadPoints(host)
+            local rootH = (host.GetHeight and host:GetHeight()) or 450
+            if rootH < self.MIN_TRACKER_HEIGHT then
+                rootH = math.max(rootH, 450)
+            end
+            st = {
+                frame = host,
+                originalPoints = origPts,
+                baseX = hx,
+                baseTop = hTop,
+                rootHeight = rootH,
+                editModeHeight = host.editModeHeight,
+                screenHeight = screenH,
+                screenWidth = screenW,
+                scale = hScale,
+                clamped = host.IsClampedToScreen and host:IsClampedToScreen() or false,
+            }
+            local manager = host.GetManagedFrameContainer and host:GetManagedFrameContainer()
+            if manager and host.IsInDefaultPosition and host:IsInDefaultPosition() and not host.ignoreFramePositionManager then
+                st.managed = true
+                st.manager = manager
+                st.parent = host.GetParent and host:GetParent()
+                st.localScale = host.GetScale and host:GetScale()
+                st.ignoreManager = host.ignoreFramePositionManager
+                host.ignoreFramePositionManager = true
+                if type(manager.RemoveManagedFrame) == "function" then
+                    pcall(manager.RemoveManagedFrame, manager, host)
+                end
+                if host.SetParent then host:SetParent(uiParent) end
+                if host.SetScale then host:SetScale(hScale) end
+            end
+            self._hostState = st
+        end
+
+        local visualWidth, visualXOffset = GetVisualBounds(host)
+        f:SetWidth(visualWidth)
+
+        local dockScale = (f.GetEffectiveScale and uiParent.GetEffectiveScale and (f:GetEffectiveScale() / uiParent:GetEffectiveScale())) or 1
+        if dockScale <= 0 then dockScale = 1 end
+
+        local dockX = (st.baseX + visualXOffset) / dockScale
+        local dockY = (st.baseTop - screenH) / dockScale
+        f:ClearAllPoints()
+        f:SetPoint("TOP", uiParent, "TOPLEFT", dockX, dockY)
+
+        if CR.UI.XPBuffBar and CR.UI.XPBuffBar.AnchorBelow then
+            CR.UI.XPBuffBar:AnchorBelow(f)
+        end
+        local xpH = (CR.UI.XPBuffBar and CR.UI.XPBuffBar.Refresh and CR.UI.XPBuffBar:Refresh(f)) or 0
+        local dockH = f:GetHeight() or 88
+        local reserved = dockH + xpH + self.GAP
+
+        local minVisible = math.min(st.rootHeight, self.MIN_TRACKER_HEIGHT)
+        local minTop = self.SCREEN_MARGIN + minVisible * st.scale
+        local maxTop = math.max(minTop, screenH - self.SCREEN_MARGIN)
+        local trackerTop = math.max(minTop, math.min(maxTop, st.baseTop - reserved))
+
+        local budgetH = st.rootHeight - (reserved / st.scale)
+        local screenLim = (trackerTop - self.SCREEN_MARGIN) / st.scale
+        local targetH = math.max(minVisible, math.min(st.rootHeight, budgetH, screenLim))
+        st.targetHeight = targetH
+
+        self._isRepositioningHost = true
+        if host.SetClampedToScreen then
+            host:SetClampedToScreen(false)
+        end
+        if st.editModeHeight ~= nil then
+            host.editModeHeight = targetH
+        end
+        if host.SetHeight then
+            host:SetHeight(targetH)
+        end
+        local appliedX = st.baseX / st.scale
+        local appliedY = (trackerTop - screenH) / st.scale
+        host:ClearAllPoints()
+        host:SetPoint("TOP", uiParent, "TOPLEFT", appliedX, appliedY)
+        st.appliedX = appliedX
+        st.appliedY = appliedY
+        self._isRepositioningHost = false
+        return
     end
 
-    -- Fallback standalone placement if no host tracker exists
+    -- Fallback standalone placement only when no host tracker exists
+    f:SetWidth(240)
     f:ClearAllPoints()
-    f:SetPoint("TOPRIGHT", _G.UIParent, "TOPRIGHT", -28, -220)
+    f:SetPoint("TOPRIGHT", uiParent, "TOPRIGHT", -28, -220)
     if CR.UI.XPBuffBar and CR.UI.XPBuffBar.AnchorBelow then
         CR.UI.XPBuffBar:AnchorBelow(f)
     end

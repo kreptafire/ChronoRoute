@@ -24,6 +24,7 @@ EventBus.EVENTS = {
     "PLAYER_CONTROL_GAINED",
     "PLAYER_CONTROL_LOST",
     "ADDON_LOADED",
+    "EDIT_MODE_LAYOUTS_UPDATED",
 }
 
 local function PrimaryLoc(node)
@@ -139,11 +140,11 @@ function EventBus:PumpJob()
     end
 end
 
-function EventBus:MarkDirty(reason, immediate)
+function EventBus:MarkDirty(reason, immediate, customDelay)
     self.dirty = true
     self.lastReason = reason
     if self.timerPending then return end
-    local delay = immediate and 0 or 0.25
+    local delay = customDelay or (immediate and 0 or 0.25)
     if _G.C_Timer and _G.C_Timer.After then
         self.timerPending = true
         _G.C_Timer.After(delay, function()
@@ -190,6 +191,19 @@ if _G.CreateFrame then
             CR.Config:Init()
             if CR.Automation.RouteQuestTracker then CR.Automation.RouteQuestTracker:InstallHooks() end
             if CR.UI.TrackerDock then CR.UI.TrackerDock:InstallTrackerHooks() end
+            -- Give Edit Mode a moment after login/reload to finish placing ObjectiveTrackerFrame
+            EventBus:MarkDirty(event, false, 0.65)
+            return
+        elseif event == "EDIT_MODE_LAYOUTS_UPDATED" then
+            if CR.UI.TrackerDock then
+                CR.UI.TrackerDock:ReleaseHost(false)
+                if _G.C_Timer and _G.C_Timer.After then
+                    _G.C_Timer.After(0.2, function() CR.UI.TrackerDock:Relayout() end)
+                else
+                    CR.UI.TrackerDock:Relayout()
+                end
+            end
+            return
         elseif event == "ADDON_LOADED" then
             if CR.Automation.RouteQuestTracker then CR.Automation.RouteQuestTracker:InstallHooks() end
             if CR.UI.TrackerDock then CR.UI.TrackerDock:InstallTrackerHooks() end
