@@ -119,92 +119,151 @@ end
 function TrackerDock:FormatNodeLine(node, graph)
     if not node then return "All route objectives complete" end
     if node.kind == "dungeon" then
-        return node.label or "Enter Dungeon"
+        return "|cffffd200Dungeon:|r " .. (node.label or "Enter Dungeon")
     end
     local rec = graph and graph.quests and node.questID and graph.quests[node.questID]
     local qName = (rec and rec.name) or ("Quest " .. tostring(node.questID or ""))
     if node.kind == "pickup" then
-        return "|cff44ff88Pick up:|r " .. qName
+        return "|cffffd200Pick up:|r " .. qName
     elseif node.kind == "turnin" then
-        return "|cffffd244Turn in:|r " .. qName
+        return "|cffffd200Turn in:|r " .. qName
     elseif node.kind == "objective" then
         local extra = node.text and (": " .. node.text) or ""
-        return "|cff66ccffObjective:|r " .. qName .. extra
+        return "|cffffd200Objective:|r " .. qName .. extra
     end
     return qName
+end
+
+local function CreateTrackerHeader(parent, name, titleText, showOptions)
+    local ok, header = pcall(_G.CreateFrame, "Frame", name, parent, "ObjectiveTrackerContainerHeaderTemplate")
+    local usedTemplate = ok and header ~= nil
+    if not usedTemplate then
+        header = _G.CreateFrame("Frame", name, parent)
+        header:SetHeight(25)
+        local bgLine = header:CreateTexture(nil, "ARTWORK")
+        bgLine:SetPoint("BOTTOMLEFT", header, "BOTTOMLEFT", 0, 1)
+        bgLine:SetPoint("BOTTOMRIGHT", header, "BOTTOMRIGHT", 0, 1)
+        bgLine:SetHeight(1)
+        bgLine:SetColorTexture(0.78, 0.62, 0.24, 0.7)
+
+        local text = header:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        text:SetPoint("LEFT", header, "LEFT", 8, 0)
+        text:SetTextColor(1, 0.82, 0)
+        header.Text = text
+
+        local minBtn = _G.CreateFrame("Button", nil, header, "UIPanelButtonTemplate")
+        minBtn:SetSize(18, 16)
+        minBtn:SetPoint("RIGHT", header, "RIGHT", -2, 0)
+        minBtn:SetText("-")
+        header.MinimizeButton = minBtn
+    end
+
+    header:ClearAllPoints()
+    header:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, 0)
+    header:SetPoint("TOPRIGHT", parent, "TOPRIGHT", 0, 0)
+    header:SetHeight(25)
+
+    if header.Text then
+        header.Text:SetText(titleText)
+        header.Text:SetJustifyH("LEFT")
+        if showOptions and header.MinimizeButton then
+            header.Text:ClearAllPoints()
+            header.Text:SetPoint("LEFT", header, "LEFT", 10, 0)
+            header.Text:SetPoint("RIGHT", header.MinimizeButton, "LEFT", -28, 0)
+        end
+    end
+
+    if showOptions and header.MinimizeButton then
+        local gear = _G.CreateFrame("Button", name .. "SettingsButton", header)
+        gear:SetSize(22, 22)
+        gear:SetPoint("RIGHT", header.MinimizeButton, "LEFT", -3, 0)
+        gear:SetNormalTexture("Interface\\Buttons\\UI-OptionsButton")
+        local norm = gear:GetNormalTexture()
+        if norm then
+            norm:ClearAllPoints()
+            norm:SetPoint("CENTER", gear, "CENTER", 0, 0)
+            norm:SetSize(16, 16)
+        end
+        gear:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD")
+        gear:SetScript("OnClick", function()
+            if CR.UI.ModePanel and CR.UI.ModePanel.Toggle then
+                CR.UI.ModePanel:Toggle()
+            end
+        end)
+        gear:SetScript("OnEnter", function(btn)
+            if _G.GameTooltip then
+                _G.GameTooltip:SetOwner(btn, "ANCHOR_RIGHT")
+                _G.GameTooltip:SetText("ChronoRoute Modes & Dungeon Prep")
+                _G.GameTooltip:Show()
+            end
+        end)
+        gear:SetScript("OnLeave", function()
+            if _G.GameTooltip then _G.GameTooltip:Hide() end
+        end)
+        header.SettingsButton = gear
+    end
+
+    return header, usedTemplate
 end
 
 function TrackerDock:EnsureFrame()
     if self.frame or not _G.CreateFrame or not _G.UIParent then return self.frame end
 
-    local f = _G.CreateFrame("Frame", "ChronoRouteTrackerDock", _G.UIParent, "BackdropTemplate")
-    f:SetSize(240, 88)
+    local f = _G.CreateFrame("Frame", "ChronoRouteTrackerDock", _G.UIParent)
+    f:SetSize(240, 92)
     f:SetClampedToScreen(true)
-    f:SetBackdrop({
-        bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
-        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
-        tile = true, tileSize = 16, edgeSize = 10,
-        insets = { left = 2, right = 2, top = 2, bottom = 2 },
-    })
-    f:SetBackdropColor(0.06, 0.08, 0.12, 0.90)
-    f:SetBackdropBorderColor(0.25, 0.55, 0.75, 0.9)
 
-    local headerBg = f:CreateTexture(nil, "BACKGROUND", nil, 1)
-    headerBg:SetPoint("TOPLEFT", f, "TOPLEFT", 2, -2)
-    headerBg:SetPoint("TOPRIGHT", f, "TOPRIGHT", -2, -2)
-    headerBg:SetHeight(22)
-    headerBg:SetColorTexture(0.10, 0.22, 0.34, 0.92)
+    local header = CreateTrackerHeader(f, "ChronoRouteTrackerHeader", "ChronoRoute", true)
+    f.header = header
+    if header.MinimizeButton then
+        header.MinimizeButton:SetScript("OnClick", function()
+            local cur = CR.Config:Get("trackerDockCollapsed")
+            CR.Config:Set("trackerDockCollapsed", not cur)
+            TrackerDock:Refresh()
+        end)
+        f.collapseBtn = header.MinimizeButton
+    end
 
-    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    title:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -6)
-    title:SetText("|cff33ccffChronoRoute|r")
-    f.title = title
+    -- Borderless translucent backdrop matching Blizzard's ObjectiveTracker block style
+    local body = _G.CreateFrame("Frame", "ChronoRouteTrackerBody", f, "BackdropTemplate")
+    body:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, -2)
+    body:SetPoint("TOPRIGHT", header, "BOTTOMRIGHT", 0, -2)
+    body:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 0, 0)
+    body:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", 0, 0)
+    body:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8" })
+    body:SetBackdropColor(0, 0, 0, 0.42)
+    f.body = body
 
-    local modeText = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    modeText:SetPoint("LEFT", title, "RIGHT", 6, 0)
-    modeText:SetPoint("RIGHT", f, "RIGHT", -56, 0)
-    modeText:SetJustifyH("LEFT")
-    modeText:SetWordWrap(false)
-    f.modeText = modeText
+    local divider = body:CreateTexture(nil, "ARTWORK")
+    divider:SetPoint("BOTTOMLEFT", body, "BOTTOMLEFT", 4, 0)
+    divider:SetPoint("BOTTOMRIGHT", body, "BOTTOMRIGHT", -4, 0)
+    divider:SetHeight(1)
+    divider:SetColorTexture(0.55, 0.44, 0.20, 0.45)
 
-    local collapseBtn = _G.CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    collapseBtn:SetSize(18, 16)
-    collapseBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -4, -4)
-    collapseBtn:SetText("-")
-    collapseBtn:SetScript("OnClick", function()
-        local cur = CR.Config:Get("trackerDockCollapsed")
-        CR.Config:Set("trackerDockCollapsed", not cur)
-        TrackerDock:Refresh()
-    end)
-    f.collapseBtn = collapseBtn
+    local modeTag = body:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    modeTag:SetPoint("TOPLEFT", body, "TOPLEFT", 10, -5)
+    modeTag:SetPoint("TOPRIGHT", body, "TOPRIGHT", -10, -5)
+    modeTag:SetJustifyH("LEFT")
+    modeTag:SetWordWrap(false)
+    modeTag:SetTextColor(0.95, 0.82, 0.35)
+    f.modeText = modeTag
 
-    local modeBtn = _G.CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    modeBtn:SetSize(44, 16)
-    modeBtn:SetPoint("RIGHT", collapseBtn, "LEFT", -2, 0)
-    modeBtn:SetText("Mode")
-    modeBtn:SetScript("OnClick", function()
-        if CR.UI.ModePanel and CR.UI.ModePanel.Toggle then
-            CR.UI.ModePanel:Toggle()
-        end
-    end)
-    f.modeBtn = modeBtn
-
-    local stepText = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-    stepText:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -28)
-    stepText:SetPoint("TOPRIGHT", f, "TOPRIGHT", -8, -28)
+    local stepText = body:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    stepText:SetPoint("TOPLEFT", modeTag, "BOTTOMLEFT", 0, -3)
+    stepText:SetPoint("TOPRIGHT", modeTag, "BOTTOMRIGHT", 0, -3)
     stepText:SetJustifyH("LEFT")
     stepText:SetWordWrap(true)
     f.stepText = stepText
 
-    local subText = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    local subText = body:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     subText:SetPoint("TOPLEFT", stepText, "BOTTOMLEFT", 0, -4)
     subText:SetPoint("TOPRIGHT", stepText, "BOTTOMRIGHT", 0, -4)
     subText:SetJustifyH("LEFT")
     subText:SetWordWrap(true)
-    subText:SetTextColor(0.75, 0.78, 0.84)
+    subText:SetTextColor(0.80, 0.80, 0.80)
     f.subText = subText
 
-    local warnText = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    local warnText = body:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     warnText:SetPoint("TOPLEFT", subText, "BOTTOMLEFT", 0, -4)
     warnText:SetPoint("TOPRIGHT", subText, "BOTTOMRIGHT", 0, -4)
     warnText:SetJustifyH("LEFT")
@@ -420,6 +479,9 @@ function TrackerDock:Relayout()
 
         local visualWidth, visualXOffset = GetVisualBounds(host)
         f:SetWidth(visualWidth)
+        if f.header and f.header.SetWidth then
+            f.header:SetWidth(visualWidth)
+        end
 
         local dockScale = (f.GetEffectiveScale and uiParent.GetEffectiveScale and (f:GetEffectiveScale() / uiParent:GetEffectiveScale())) or 1
         if dockScale <= 0 then dockScale = 1 end
@@ -482,18 +544,26 @@ function TrackerDock:Refresh(plan, journey)
     plan = plan or CR.currentPlan
     local collapsed = CR.Config and CR.Config.Get and CR.Config:Get("trackerDockCollapsed")
     f.modeText:SetText(FormatModeLabel())
-    f.collapseBtn:SetText(collapsed and "+" or "-")
+    if f.collapseBtn then
+        if type(f.collapseBtn.SetCollapsed) == "function" then
+            f.collapseBtn:SetCollapsed(collapsed == true)
+        elseif type(f.collapseBtn.SetText) == "function" then
+            f.collapseBtn:SetText(collapsed and "+" or "-")
+        end
+    end
 
     if collapsed then
+        if f.body then f.body:Hide() end
         f.stepText:Hide()
         f.subText:Hide()
         f.warnText:Hide()
-        f:SetHeight(26)
+        f:SetHeight(25)
         f:Show()
         self:Relayout()
         return
     end
 
+    if f.body then f.body:Show() end
     f.stepText:Show()
     f.subText:Show()
 
@@ -504,7 +574,7 @@ function TrackerDock:Refresh(plan, journey)
 
     local primaryLine
     if leg1 and leg1.kind ~= "walk" then
-        primaryLine = "|cff44ddffTravel:|r " .. (leg1.label or "Follow route") .. "\n|cffaaaaaaThen:|r " .. self:FormatNodeLine(first, graph)
+        primaryLine = "|cffffd200Travel:|r " .. (leg1.label or "Follow route") .. "\n|cffb8b8b8Then:|r " .. self:FormatNodeLine(first, graph)
     else
         primaryLine = self:FormatNodeLine(first, graph)
     end
@@ -517,7 +587,7 @@ function TrackerDock:Refresh(plan, journey)
     if #preview > 0 then
         f.subText:SetText(table.concat(preview, "\n"))
     else
-        f.subText:SetText(first and "Final step in queue" or "Select a mode or dungeon via [Mode]")
+        f.subText:SetText(first and "Final step in queue" or "Click gear icon for Modes & Dungeons")
     end
 
     if plan and plan.logWarning then
@@ -528,11 +598,12 @@ function TrackerDock:Refresh(plan, journey)
         f.warnText:Hide()
     end
 
-    local h = 32
+    local h = 34
+        + (f.modeText:GetStringHeight() or 12) + 4
         + (f.stepText:GetStringHeight() or 16) + 6
-        + (f.subText:GetStringHeight() or 14) + 6
+        + (f.subText:GetStringHeight() or 14) + 8
         + (plan and plan.logWarning and ((f.warnText:GetStringHeight() or 14) + 6) or 0)
-    f:SetHeight(math.max(68, math.ceil(h)))
+    f:SetHeight(math.max(76, math.ceil(h)))
     f:Show()
     self:Relayout()
 end

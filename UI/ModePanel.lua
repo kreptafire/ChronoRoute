@@ -21,8 +21,28 @@ end
 function ModePanel:EnsureFrame()
     if self.frame or not _G.CreateFrame or not _G.UIParent then return self.frame end
 
-    local f = _G.CreateFrame("Frame", "ChronoRouteModePanel", _G.UIParent, "BackdropTemplate")
-    f:SetSize(380, 440)
+    local ok, f = pcall(_G.CreateFrame, "Frame", "ChronoRouteModePanel", _G.UIParent, "BasicFrameTemplateWithInset")
+    if ok and f then
+        f:SetSize(388, 444)
+        if f.TitleText then
+            f.TitleText:SetText("ChronoRoute Modes & Dungeon Prep")
+        end
+    else
+        f = _G.CreateFrame("Frame", "ChronoRouteModePanel", _G.UIParent, "BackdropTemplate")
+        f:SetSize(388, 444)
+        f:SetBackdrop({
+            bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
+            edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+            tile = true, tileSize = 16, edgeSize = 24,
+            insets = { left = 6, right = 6, top = 6, bottom = 6 },
+        })
+        f:SetBackdropColor(0.05, 0.05, 0.07, 0.94)
+        local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+        title:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -12)
+        title:SetText("ChronoRoute Modes & Dungeon Prep")
+        local closeBtn = _G.CreateFrame("Button", nil, f, "UIPanelCloseButton")
+        closeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -4, -4)
+    end
     f:SetPoint("CENTER", _G.UIParent, "CENTER", 0, 20)
     f:SetFrameStrata("DIALOG")
     f:SetClampedToScreen(true)
@@ -31,21 +51,6 @@ function ModePanel:EnsureFrame()
     f:RegisterForDrag("LeftButton")
     f:SetScript("OnDragStart", function(selfFrame) selfFrame:StartMoving() end)
     f:SetScript("OnDragStop", function(selfFrame) selfFrame:StopMovingOrSizing() end)
-    f:SetBackdrop({
-        bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
-        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
-        tile = true, tileSize = 16, edgeSize = 12,
-        insets = { left = 3, right = 3, top = 3, bottom = 3 },
-    })
-    f:SetBackdropColor(0.06, 0.08, 0.12, 0.96)
-    f:SetBackdropBorderColor(0.3, 0.65, 0.85, 1.0)
-
-    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    title:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -12)
-    title:SetText("|cff33ccffChronoRoute|r Controls")
-
-    local closeBtn = _G.CreateFrame("Button", nil, f, "UIPanelCloseButton")
-    closeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -4, -4)
 
     -- Mode tabs: Auto | Target | Dungeon Prep
     local tabSpecs = {

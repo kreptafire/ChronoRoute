@@ -100,22 +100,49 @@ end
 function XPBuffBar:EnsureFrame()
     if self.frame or not _G.CreateFrame or not _G.UIParent then return self.frame end
 
-    local f = _G.CreateFrame("Frame", "ChronoRouteXPBuffBar", _G.UIParent, "BackdropTemplate")
-    f:SetSize(240, 28)
-    f:SetBackdrop({
-        bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
-        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
-        tile = true, tileSize = 16, edgeSize = 10,
-        insets = { left = 2, right = 2, top = 2, bottom = 2 },
-    })
-    f:SetBackdropColor(0.08, 0.08, 0.11, 0.88)
-    f:SetBackdropBorderColor(0.35, 0.30, 0.15, 0.9)
+    local f = _G.CreateFrame("Frame", "ChronoRouteXPBuffBar", _G.UIParent)
+    f:SetSize(240, 30)
 
-    local header = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    header:SetPoint("TOPLEFT", f, "TOPLEFT", 8, -5)
-    header:SetText("XP Bonuses")
-    header:SetTextColor(1, 0.82, 0.25)
+    local ok, header = pcall(_G.CreateFrame, "Frame", "ChronoRouteXPBuffHeader", f, "ObjectiveTrackerContainerHeaderTemplate")
+    if not ok or not header then
+        header = _G.CreateFrame("Frame", "ChronoRouteXPBuffHeader", f)
+        local bgLine = header:CreateTexture(nil, "ARTWORK")
+        bgLine:SetPoint("BOTTOMLEFT", header, "BOTTOMLEFT", 0, 1)
+        bgLine:SetPoint("BOTTOMRIGHT", header, "BOTTOMRIGHT", 0, 1)
+        bgLine:SetHeight(1)
+        bgLine:SetColorTexture(0.78, 0.62, 0.24, 0.7)
+        local text = header:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        text:SetPoint("LEFT", header, "LEFT", 8, 0)
+        text:SetTextColor(1, 0.82, 0)
+        header.Text = text
+    end
+    header:ClearAllPoints()
+    header:SetPoint("TOPLEFT", f, "TOPLEFT", 0, 0)
+    header:SetPoint("TOPRIGHT", f, "TOPRIGHT", 0, 0)
+    header:SetHeight(24)
+    if header.Text then
+        header.Text:SetText("XP Bonuses")
+        header.Text:SetJustifyH("LEFT")
+    end
+    if header.MinimizeButton then
+        header.MinimizeButton:Hide()
+    end
     f.header = header
+
+    local body = _G.CreateFrame("Frame", "ChronoRouteXPBuffBody", f, "BackdropTemplate")
+    body:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, -2)
+    body:SetPoint("TOPRIGHT", header, "BOTTOMRIGHT", 0, -2)
+    body:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 0, 0)
+    body:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", 0, 0)
+    body:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8" })
+    body:SetBackdropColor(0, 0, 0, 0.42)
+    f.body = body
+
+    local divider = body:CreateTexture(nil, "ARTWORK")
+    divider:SetPoint("BOTTOMLEFT", body, "BOTTOMLEFT", 4, 0)
+    divider:SetPoint("BOTTOMRIGHT", body, "BOTTOMRIGHT", -4, 0)
+    divider:SetHeight(1)
+    divider:SetColorTexture(0.55, 0.44, 0.20, 0.45)
 
     f.rows = {}
     f:Hide()
@@ -127,8 +154,12 @@ function XPBuffBar:AnchorBelow(anchorFrame)
     local f = self:EnsureFrame()
     if not f or not anchorFrame then return end
     f:ClearAllPoints()
-    f:SetPoint("TOPLEFT", anchorFrame, "BOTTOMLEFT", 0, -2)
-    f:SetPoint("TOPRIGHT", anchorFrame, "BOTTOMRIGHT", 0, -2)
+    f:SetPoint("TOPLEFT", anchorFrame, "BOTTOMLEFT", 0, -3)
+    f:SetPoint("TOPRIGHT", anchorFrame, "BOTTOMRIGHT", 0, -3)
+    local w = anchorFrame.GetWidth and anchorFrame:GetWidth()
+    if f.header and f.header.SetWidth and type(w) == "number" and w > 0 then
+        f.header:SetWidth(w)
+    end
 end
 
 function XPBuffBar:GetActiveHeight()
@@ -162,30 +193,41 @@ function XPBuffBar:Refresh(anchorFrame)
     end
 
     local inCombat = _G.InCombatLockdown and _G.InCombatLockdown()
-    local yOffset = -20
+    local yOffset = -4
+    local parentBody = f.body or f
     for idx, b in ipairs(bonuses) do
         local row = f.rows[idx]
         if not row then
-            row = _G.CreateFrame("Button", "ChronoRouteXPBuffRow" .. idx, f, "SecureActionButtonTemplate")
-            row:SetHeight(20)
-            row:SetPoint("LEFT", f, "LEFT", 6, 0)
-            row:SetPoint("RIGHT", f, "RIGHT", -6, 0)
+            row = _G.CreateFrame("Button", "ChronoRouteXPBuffRow" .. idx, parentBody, "SecureActionButtonTemplate")
+            row:SetHeight(22)
+            row:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD")
             local icon = row:CreateTexture(nil, "ARTWORK")
-            icon:SetSize(16, 16)
-            icon:SetPoint("LEFT", row, "LEFT", 2, 0)
+            icon:SetSize(18, 18)
+            icon:SetPoint("LEFT", row, "LEFT", 4, 0)
+            icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
             row.icon = icon
             local txt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
             txt:SetPoint("LEFT", icon, "RIGHT", 6, 0)
-            txt:SetPoint("RIGHT", row, "RIGHT", -2, 0)
+            txt:SetPoint("RIGHT", row, "RIGHT", -4, 0)
             txt:SetJustifyH("LEFT")
             row.text = txt
             f.rows[idx] = row
         end
         row:ClearAllPoints()
-        row:SetPoint("TOPLEFT", f, "TOPLEFT", 6, yOffset)
-        row:SetPoint("TOPRIGHT", f, "TOPRIGHT", -6, yOffset)
+        row:SetPoint("TOPLEFT", parentBody, "TOPLEFT", 6, yOffset)
+        row:SetPoint("TOPRIGHT", parentBody, "TOPRIGHT", -6, yOffset)
         row.icon:SetTexture(b.icon)
         row.text:SetText(b.label)
+        row:SetScript("OnEnter", function(btn)
+            if _G.GameTooltip and b.itemID then
+                _G.GameTooltip:SetOwner(btn, "ANCHOR_RIGHT")
+                _G.GameTooltip:SetItemByID(b.itemID)
+                _G.GameTooltip:Show()
+            end
+        end)
+        row:SetScript("OnLeave", function()
+            if _G.GameTooltip then _G.GameTooltip:Hide() end
+        end)
         if not inCombat and row.SetAttribute then
             if b.kind == "item" and b.itemID then
                 row:SetAttribute("type", "item")
@@ -195,14 +237,14 @@ function XPBuffBar:Refresh(anchorFrame)
             end
         end
         row:Show()
-        yOffset = yOffset - 22
+        yOffset = yOffset - 24
     end
     for i = #bonuses + 1, #f.rows do
         f.rows[i]:Hide()
     end
 
-    local totalH = 24 + (#bonuses * 22)
+    local totalH = 30 + (#bonuses * 24)
     f:SetHeight(totalH)
     f:Show()
-    return totalH + 2
+    return totalH + 3
 end
