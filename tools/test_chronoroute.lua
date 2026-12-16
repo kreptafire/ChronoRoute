@@ -1596,4 +1596,106 @@ do
     _G.C_SuperTrack = savedCSuper
 end
 
+print("[Test 21] Merge co-located multi-kill quest objectives (Deadwood of the North vs Threat of the Winterfall)")
+do
+    -- 1. Deadwood of the North (8461): all 3 mob types in northern Felwood (~55y apart) merge into 1 objective step
+    local snapFelwood = {
+        flavor = "forever",
+        level = 55,
+        faction = "Alliance",
+        raceFile = "NightElf",
+        classFile = "DRUID",
+        position = { uiMapID = 1448, instanceID = 1, x = 60.0, y = 10.0, mapX = 60.0, mapY = 10.0 },
+        questLogCap = 40,
+        questLogCount = 5,
+        freeLogSlots = 35,
+        activeQuests = {
+            [8461] = {
+                questID = 8461,
+                title = "Deadwood of the North",
+                isComplete = false,
+                objectives = {
+                    { text = "0/6 Deadwood Den Watcher slain", finished = false },
+                    { text = "0/6 Deadwood Avenger slain", finished = false },
+                    { text = "0/6 Deadwood Shaman slain", finished = false },
+                },
+            },
+        },
+        completedQuests = {},
+        reputations = {},
+    }
+    local recsF = CR.Providers.Registry:CollectQuests(snapFelwood, { zones = { 1448 }, questIDs = { 8461 } })
+    local grF = CR.Graph.QuestGraph:New():BuildFromRecords(recsF)
+    local colF = CR.Graph.LiveCollapse:Collapse(grF, snapFelwood, { targetSet = { [8461] = true } })
+    local cluF = CR.Graph.SpatialCluster:Build(colF, true)
+    local planF = CR.Solver.RouteSolver:CreateSolveJob(colF, cluF, snapFelwood, {
+        mode = "target",
+        targetSubMode = "focused",
+        targetQuests = { 8461 },
+    }):RunToCompletion()
+
+    local objNodesF = {}
+    for _, n in ipairs(planF.orderedNodes) do
+        if n.questID == 8461 and n.kind == "objective" then
+            objNodesF[#objNodesF + 1] = n
+        end
+    end
+    assertEq(#objNodesF, 1, "Deadwood of the North (8461) must merge all 3 co-located kill types into 1 step")
+    assertEq(#objNodesF[1].objectiveIndices, 3, "Merged Deadwood step must track all 3 objective indices")
+    assertEq(#objNodesF[1].locations, 3, "Merged Deadwood step must combine all 3 camp spawn locations")
+
+    local detailsF = CR.UI.TrackerDock:ResolveLocationDetails(objNodesF[1], grF, snapFelwood)
+    assertTrue(detailsF:find("Den Watcher", 1, true) ~= nil and detailsF:find("Avenger", 1, true) ~= nil and detailsF:find("Shaman", 1, true) ~= nil,
+        "Merged Deadwood details must show all 3 unfinished kill lines, got: " .. tostring(detailsF))
+
+    -- 2. Threat of the Winterfall (5082): west camp (Pathfinders+Totemics, 33y) merge; east camp (Den Watchers, ~860y) stays separate
+    local snapWS = {
+        flavor = "forever",
+        level = 56,
+        faction = "Alliance",
+        raceFile = "NightElf",
+        classFile = "DRUID",
+        position = { uiMapID = 1452, instanceID = 1, x = 35.0, y = 40.0, mapX = 35.0, mapY = 40.0 },
+        questLogCap = 40,
+        questLogCount = 5,
+        freeLogSlots = 35,
+        activeQuests = {
+            [5082] = {
+                questID = 5082,
+                title = "Threat of the Winterfall",
+                isComplete = false,
+                objectives = {
+                    { text = "0/8 Winterfall Pathfinder slain", finished = false },
+                    { text = "0/8 Winterfall Den Watcher slain", finished = false },
+                    { text = "0/8 Winterfall Totemic slain", finished = false },
+                },
+            },
+        },
+        completedQuests = {},
+        reputations = {},
+    }
+    local recsW = CR.Providers.Registry:CollectQuests(snapWS, { zones = { 1452 }, questIDs = { 5082 } })
+    local grW = CR.Graph.QuestGraph:New():BuildFromRecords(recsW)
+    local colW = CR.Graph.LiveCollapse:Collapse(grW, snapWS, { targetSet = { [5082] = true } })
+    local cluW = CR.Graph.SpatialCluster:Build(colW, true)
+    local planW = CR.Solver.RouteSolver:CreateSolveJob(colW, cluW, snapWS, {
+        mode = "target",
+        targetSubMode = "focused",
+        targetQuests = { 5082 },
+    }):RunToCompletion()
+
+    local objNodesW = {}
+    for _, n in ipairs(planW.orderedNodes) do
+        if n.questID == 5082 and n.kind == "objective" then
+            objNodesW[#objNodesW + 1] = n
+        end
+    end
+    assertEq(#objNodesW, 2, "Threat of the Winterfall (5082) must produce 2 steps (merged West camp + separate East camp)")
+    local sizes = {}
+    for i, n in ipairs(objNodesW) do sizes[i] = #n.objectiveIndices end
+    table.sort(sizes)
+    assertEq(sizes[1], 1, "East Winterfall camp (Den Watchers) must stay 1 objective")
+    assertEq(sizes[2], 2, "West Winterfall camp (Pathfinders + Totemics) must merge into 2 objectives")
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

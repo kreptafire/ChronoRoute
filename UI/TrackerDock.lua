@@ -196,8 +196,21 @@ function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
             return "At: " .. placePart
         end
     elseif node.kind == "objective" then
-        local objText = node.text
         local active = snapshot and snapshot.activeQuests and node.questID and snapshot.activeQuests[node.questID]
+        if node.objectiveIndices and #node.objectiveIndices > 1 and active and type(active.objectives) == "table" then
+            local lines = {}
+            for _, objIdx in ipairs(node.objectiveIndices) do
+                local o = active.objectives[objIdx]
+                if o and not o.finished and type(o.text) == "string" and o.text ~= "" then
+                    lines[#lines + 1] = "- " .. o.text
+                end
+            end
+            if #lines > 0 then
+                local textBlock = table.concat(lines, "\n")
+                return placePart and (textBlock .. "\n" .. placePart) or textBlock
+            end
+        end
+        local objText = node.text
         if active and type(active.objectives) == "table" then
             local o = active.objectives[node.objectiveIndex or 1]
             if not o or o.finished then
@@ -262,6 +275,9 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot)
                 return string.format("|cffffd200Collect:|r %s (%d/%d)", itemName, have, need)
             end
             return string.format("|cffffd200Collect for %s:|r (%d/%d)", qName, have, need)
+        end
+        if node.objectiveIndices and #node.objectiveIndices > 1 then
+            return "|cffffd200Objective:|r " .. qName
         end
         local extra = node.text and (": " .. node.text) or ""
         return "|cffffd200Objective:|r " .. qName .. extra
@@ -720,7 +736,8 @@ function TrackerDock:BuildPreviewLines(plan, journey, activeLegIdx, maxLines)
     local objCountByQuest = {}
     for _, n in ipairs(nodes) do
         if n.kind == "objective" and n.questID then
-            objCountByQuest[n.questID] = (objCountByQuest[n.questID] or 0) + 1
+            local weight = (n.objectiveIndices and #n.objectiveIndices) or 1
+            objCountByQuest[n.questID] = (objCountByQuest[n.questID] or 0) + weight
         end
     end
 

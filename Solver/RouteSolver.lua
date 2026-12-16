@@ -5,6 +5,149 @@ CR = CR or _G.ChronoRoute
 local RouteSolver = {}
 CR.Solver.RouteSolver = RouteSolver
 
+RouteSolver.SAME_AREA_RADIUS_YARDS = 220
+RouteSolver.INTERACT_AREA_RADIUS_YARDS = 45
+
+local function LocationPairDistance(la, lb)
+    if not la or not lb then return math.huge end
+    if la.uiMapID and lb.uiMapID and la.uiMapID == lb.uiMapID
+        and la.coordSpace == "map" and lb.coordSpace == "map"
+    then
+        local dx = (la.x or 0) - (lb.x or 0)
+        local dy = (la.y or 0) - (lb.y or 0)
+        return math.sqrt(dx * dx + dy * dy) * 40
+    end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if net and net.PlanarDistance then
+        return net:PlanarDistance(la, lb)
+    end
+    if (la.instanceID or 1) ~= (lb.instanceID or 1) or la.uiMapID ~= lb.uiMapID then
+        return math.huge
+    end
+    local dx = (la.x or 0) - (lb.x or 0)
+    local dy = (la.y or 0) - (lb.y or 0)
+    return math.sqrt(dx * dx + dy * dy)
+end
+
+local function ObjectivesInSameArea(a, b, maxYards)
+    if not a or not b or a.kind ~= "objective" or b.kind ~= "objective" then
+        return false
+    end
+    if a.questID ~= b.questID or not a.questID then
+        return false
+    end
+    if a.objectiveKind == "explore" or b.objectiveKind == "explore" then
+        return false
+    end
+    local aInteract = (a.objectiveKind == "interact" or a.objectiveKind == "object")
+    local bInteract = (b.objectiveKind == "interact" or b.objectiveKind == "object")
+    if aInteract ~= bInteract then
+        return false
+    end
+    local limit = aInteract and RouteSolver.INTERACT_AREA_RADIUS_YARDS or (maxYards or RouteSolver.SAME_AREA_RADIUS_YARDS)
+    local locsA = a.locations or {}
+    local locsB = b.locations or {}
+    if #locsA == 0 or #locsB == 0 then
+        return true
+    end
+    for _, la in ipairs(locsA) do
+        for _, lb in ipairs(locsB) do
+            if LocationPairDistance(la, lb) <= limit then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function CloneObjectiveNode(node)
+    local clone = {}
+    for k, v in pairs(node) do
+        if k == "locations" then
+            local locs = {}
+            for i, loc in ipairs(v) do locs[i] = loc end
+            clone.locations = locs
+        else
+            clone[k] = v
+        end
+    end
+    clone.locations = clone.locations or {}
+    clone.objectiveIndices = node.objectiveIndex and { node.objectiveIndex } or {}
+    clone.mergedCount = #clone.objectiveIndices
+    return clone
+end
+
+local function LocKey(loc)
+    return string.format("%s:%.2f:%.2f", tostring(loc.uiMapID or 0), tonumber(loc.x or 0) or 0, tonumber(loc.y or 0) or 0)
+end
+
+function RouteSolver:MergeColocatedObjectives(orderedNodes)
+    if type(orderedNodes) ~= "table" or #orderedNodes <= 1 then
+        return orderedNodes or {}
+    end
+    local merged = {}
+    local openByQuest = {}
+    local locSeenByEntry = {}
+
+    for _, node in ipairs(orderedNodes) do
+        if node.kind == "turnin" and node.questID then
+            openByQuest[node.questID] = nil
+            merged[#merged + 1] = node
+        elseif node.kind == "objective" and node.questID then
+            local bucket = openByQuest[node.questID]
+            local matched = nil
+            if bucket then
+                for _, entry in ipairs(bucket) do
+                    if ObjectivesInSameArea(entry, node, self.SAME_AREA_RADIUS_YARDS) then
+                        matched = entry
+                        break
+                    end
+                end
+            end
+            if matched then
+                if node.objectiveIndex then
+                    local idxSeen = false
+                    for _, existingIdx in ipairs(matched.objectiveIndices) do
+                        if existingIdx == node.objectiveIndex then
+                            idxSeen = true
+                            break
+                        end
+                    end
+                    if not idxSeen then
+                        matched.objectiveIndices[#matched.objectiveIndices + 1] = node.objectiveIndex
+                    end
+                end
+                local seen = locSeenByEntry[matched]
+                for _, loc in ipairs(node.locations or {}) do
+                    local key = LocKey(loc)
+                    if not seen[key] then
+                        seen[key] = true
+                        matched.locations[#matched.locations + 1] = loc
+                    end
+                end
+                matched.estimatedWorkSeconds = math.max(matched.estimatedWorkSeconds or 45, node.estimatedWorkSeconds or 45)
+                matched.mergedCount = #matched.objectiveIndices
+            else
+                local clone = CloneObjectiveNode(node)
+                local seen = {}
+                for _, loc in ipairs(clone.locations) do
+                    seen[LocKey(loc)] = true
+                end
+                locSeenByEntry[clone] = seen
+                if not bucket then
+                    bucket = {}
+                    openByQuest[node.questID] = bucket
+                end
+                bucket[#bucket + 1] = clone
+                merged[#merged + 1] = clone
+            end
+        else
+            merged[#merged + 1] = node
+        end
+    end
+    return merged
+end
+
 local function BuildClusterOrder(clusters, fromPos, snapshot, config, oracle, collapsed)
     local mode = (config and config.mode) or "auto"
     if mode == "dungeon_prep" and CR.Solver.DungeonPrep then
@@ -300,6 +443,8 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             local chosenLoc = NodeLocation(chosen)
             if chosenLoc then curPos = chosenLoc end
         end
+
+        orderedNodes = self:MergeColocatedObjectives(orderedNodes)
 
         return {
             mode = (config and config.mode) or "auto",
