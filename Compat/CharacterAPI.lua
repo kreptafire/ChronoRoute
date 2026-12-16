@@ -14,11 +14,24 @@ local function IsSafeNumber(v)
     return v == v
 end
 
+function CharacterAPI:InvalidateReputations()
+    self._cachedReps = nil
+end
+
+function CharacterAPI:InvalidateSkills()
+    self._cachedSkills = nil
+end
+
 function CharacterAPI:GetReputations()
+    if self._cachedReps then
+        return self._cachedReps
+    end
     local reps = {}
+    local hasAPI = false
     if _G.C_Reputation and type(_G.C_Reputation.GetNumFactions) == "function"
         and type(_G.C_Reputation.GetFactionDataByIndex) == "function"
     then
+        hasAPI = true
         local num = _G.C_Reputation.GetNumFactions() or 0
         for i = 1, num do
             local data = _G.C_Reputation.GetFactionDataByIndex(i)
@@ -26,9 +39,11 @@ function CharacterAPI:GetReputations()
                 reps[data.factionID] = data.currentStanding or 0
             end
         end
+        self._cachedReps = reps
         return reps
     end
     if type(_G.GetNumFactions) == "function" and type(_G.GetFactionInfo) == "function" then
+        hasAPI = true
         local num = _G.GetNumFactions() or 0
         for i = 1, num do
             local _, _, _, _, _, earnedValue, _, _, isHeader, _, _, _, _, factionID = _G.GetFactionInfo(i)
@@ -37,10 +52,16 @@ function CharacterAPI:GetReputations()
             end
         end
     end
+    if hasAPI then
+        self._cachedReps = reps
+    end
     return reps
 end
 
 function CharacterAPI:GetSkills()
+    if self._cachedSkills then
+        return self._cachedSkills
+    end
     local skills = {}
     if type(_G.GetNumSkillLines) == "function" and type(_G.GetSkillLineInfo) == "function" then
         local num = _G.GetNumSkillLines() or 0
@@ -53,6 +74,7 @@ function CharacterAPI:GetSkills()
                 skills[name] = rank or 0
             end
         end
+        self._cachedSkills = skills
     end
     return skills
 end

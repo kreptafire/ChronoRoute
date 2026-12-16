@@ -325,6 +325,8 @@ function RouteQuestTracker:SortQuestBlocks(trackerOverride)
     if not _G.C_QuestLog or type(_G.C_QuestLog.GetNumQuestWatches) ~= "function" then return end
 
     self._isSorting = true
+    local prof = CR.Profiler
+    local t0, m0 = prof and prof:Begin("RouteQuestTracker:SortQuestBlocks")
     local routeOrder = self.routeOrder or {}
     local manualPrio = GetManualPriorityMap()
 
@@ -396,6 +398,7 @@ function RouteQuestTracker:SortQuestBlocks(trackerOverride)
                         pcall(primaryTracker.MarkDirty, primaryTracker)
                     end
                     self._isSorting = false
+                    if prof and t0 then prof:End("RouteQuestTracker:SortQuestBlocks", t0, m0, "clip_trim") end
                     return
                 end
             end
@@ -413,6 +416,7 @@ function RouteQuestTracker:SortQuestBlocks(trackerOverride)
         end
     end
     self._isSorting = false
+    if prof and t0 then prof:End("RouteQuestTracker:SortQuestBlocks", t0, m0) end
 end
 
 function RouteQuestTracker:ScheduleSort()
@@ -638,6 +642,8 @@ function RouteQuestTracker:SortQuestLog(scrollFrameOverride)
     end)
 
     self._isSortingQuestLog = true
+    local prof = CR.Profiler
+    local t0, m0 = prof and prof:Begin("RouteQuestTracker:SortQuestLog")
 
     for _, hdr in ipairs(CollectQuestLogHeaders(scrollFrame)) do
         hdr.layoutIndex = nil
@@ -699,6 +705,7 @@ function RouteQuestTracker:SortQuestLog(scrollFrameOverride)
     end
 
     self._isSortingQuestLog = false
+    if prof and t0 then prof:End("RouteQuestTracker:SortQuestLog", t0, m0) end
     return routedEntries, otherEntries
 end
 

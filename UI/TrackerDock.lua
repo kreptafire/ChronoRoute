@@ -710,8 +710,13 @@ function TrackerDock:ScheduleRelayout(delay)
 end
 
 function TrackerDock:Relayout()
+    local prof = CR.Profiler
+    local t0, m0 = prof and prof:Begin("TrackerDock:Refresh")
     local f = self:EnsureFrame()
-    if not f then return end
+    if not f then
+        if prof and t0 then prof:End("TrackerDock:Refresh", t0, m0) end
+        return
+    end
 
     if _G.InCombatLockdown and _G.InCombatLockdown() then
         self._pendingRelayout = true
@@ -938,8 +943,13 @@ local function SetButtonEnabledState(btn, enabled)
 end
 
 function TrackerDock:Refresh(plan, journey, activeLegIdx)
+    local prof = CR.Profiler
+    local t0, m0 = prof and prof:Begin("TrackerDock:Refresh")
     local f = self:EnsureFrame()
-    if not f then return end
+    if not f then
+        if prof and t0 then prof:End("TrackerDock:Refresh", t0, m0) end
+        return
+    end
 
     plan = plan or CR.currentPlan
     local nodes = (plan and plan.orderedNodes) or {}
@@ -982,6 +992,7 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
         f:SetHeight(25)
         f:Show()
         self:Relayout()
+        if prof and t0 then prof:End("TrackerDock:Refresh", t0, m0) end
         return
     end
 
@@ -1043,4 +1054,5 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
     f:SetHeight(math.max(80, math.ceil(h)))
     f:Show()
     self:Relayout()
+    if prof and t0 then prof:End("TrackerDock:Refresh", t0, m0) end
 end

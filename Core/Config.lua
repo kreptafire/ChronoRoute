@@ -31,6 +31,7 @@ Config.DEFAULTS = {
     arrowPos = nil,
     trackerDockCollapsed = false,
     debug = false,
+    perfMonitor = true,
 }
 
 Config.CHAR_DEFAULTS = {

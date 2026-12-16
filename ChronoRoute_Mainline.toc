@@ -13,6 +13,7 @@ Compat\Flavor.lua
 Compat\QuestAPI.lua
 Compat\CharacterAPI.lua
 Core\Config.lua
+Core\Profiler.lua
 Graph\QuestGraph.lua
 Data\Graph_Retail.lua
 Providers\ProviderRegistry.lua

@@ -67,11 +67,15 @@ local function PrimaryLoc(node, plan)
 end
 
 function EventBus:DispatchPlan(plan, snapshot)
+    local prof = CR.Profiler
+    local dt0, dm0 = prof and prof:Begin("EventBus:DispatchPlan")
     CR.currentPlan = plan
     CR.lastSnapshot = snapshot
 
     if CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.OnPlanUpdated then
+        local rt0, rm0 = prof and prof:Begin("RouteQuestTracker:OnPlanUpdated")
         CR.Automation.RouteQuestTracker:OnPlanUpdated(plan, snapshot)
+        if prof and rt0 then prof:End("RouteQuestTracker:OnPlanUpdated", rt0, rm0) end
     end
 
     local first = plan and plan.orderedNodes and plan.orderedNodes[1]
@@ -188,10 +192,12 @@ function EventBus:DispatchPlan(plan, snapshot)
             if self._lastAreasKey == areasKey and self._lastAreasResult ~= nil then
                 objectiveAreas = self._lastAreasResult
             else
+                local bt0, bm0 = prof and prof:Begin("ObjectiveAreaGuidance:BuildObjectiveAreas")
                 objectiveAreas = CR.Navigation.ObjectiveAreaGuidance:BuildObjectiveAreas(
                     first, plan, snapshot.position, snapshot,
                     { steerPos = steerPos, title = cleanTitle, subtitle = subtitle }
                 )
+                if prof and bt0 then prof:End("ObjectiveAreaGuidance:BuildObjectiveAreas", bt0, bm0) end
                 self._lastAreasKey = areasKey
                 self._lastAreasResult = objectiveAreas or false
                 if self._lastAreasResult == false then
@@ -291,6 +297,35 @@ function EventBus:DispatchPlan(plan, snapshot)
     end
     if CR.UI.TrackerDock and CR.UI.TrackerDock.Refresh then
         CR.UI.TrackerDock:Refresh(plan, journey, activeLegIdx)
+    end
+    if prof and dt0 then
+        prof:End("EventBus:DispatchPlan", dt0, dm0)
+    end
+end
+
+function EventBus:RefreshObjectiveProgressUI(plan, snapshot)
+    CR.lastSnapshot = snapshot
+    local first = plan and plan.orderedNodes and plan.orderedNodes[1]
+    local inTravel = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.isTravelPhase
+    if CR.Navigation and CR.Navigation.Arrow and CR.Navigation.Arrow.target
+        and CR.Navigation.Arrow.UpdateLabels and first and not inTravel
+    then
+        local td = CR.UI and CR.UI.TrackerDock
+        local title = (td and td.FormatNodeLine and td:FormatNodeLine(first, plan.graph, snapshot)) or first.id
+        local details = (td and td.ResolveLocationDetails and td:ResolveLocationDetails(first, plan.graph, snapshot)) or nil
+        local areaRes = CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.Evaluate
+            and CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, snapshot and snapshot.position, plan.graph)
+            or nil
+        local cleanTitle = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+        local subtitle = (areaRes and areaRes.label)
+            and (details and (areaRes.label .. "\n" .. details) or areaRes.label)
+            or details
+        CR.Navigation.Arrow:UpdateLabels(cleanTitle, subtitle)
+        if td and td.Refresh then
+            td:Refresh(plan, CR.activeJourney, CR.activeLegIdx)
+        end
+    else
+        self:DispatchPlan(plan, snapshot)
     end
 end
 
@@ -469,9 +504,15 @@ function EventBus:GetOrBuildGraph(snapshot, options)
 end
 
 function EventBus:HandleBagOrDurabilityUpdate(event)
+    local prof = CR.Profiler
+    local t0, m0 = prof and prof:Begin("HandleBagOrDurabilityUpdate", true)
     local plan = CR.currentPlan
     if not plan or type(plan.orderedNodes) ~= "table" then
         self:MarkDirty(event or "BAG_UPDATE_DELAYED", false)
+        if prof and t0 then
+            local ms, kb = prof:End("HandleBagOrDurabilityUpdate", t0, m0, "no_plan")
+            prof:RecordEvent(event or "BAG_UPDATE_DELAYED", "full_solve", ms, kb)
+        end
         return "full_solve"
     end
 
@@ -514,6 +555,10 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
         self._lastQuestObjSig = newObjSig
         self._lastQuestObjFinSig = newFinSig
         self:MarkDirty("bag_quest_item", false)
+        if prof and t0 then
+            local ms, kb = prof:End("HandleBagOrDurabilityUpdate", t0, m0, "quest_item")
+            prof:RecordEvent(event or "BAG_UPDATE_DELAYED", "full_solve", ms, kb)
+        end
         return "full_solve"
     end
     if samePlanSig and self._lastQuestObjSig ~= nil and newObjSig ~= self._lastQuestObjSig then
@@ -528,7 +573,11 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
         self._lastQuestBagSig = newBagSig
         self._lastQuestObjSig = newObjSig
         self._lastQuestObjFinSig = newFinSig
-        self:DispatchPlan(plan, evalSnap)
+        self:RefreshObjectiveProgressUI(plan, evalSnap)
+        if prof and t0 then
+            local ms, kb = prof:End("HandleBagOrDurabilityUpdate", t0, m0, "obj_prog")
+            prof:RecordEvent(event or "BAG_UPDATE_DELAYED", "objective_progress", ms, kb)
+        end
         return "objective_progress"
     end
     self._lastQuestSigPlan = plan
@@ -553,21 +602,131 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
         end
         vr:InjectVendorStep(plan, evalSnap, sn)
         self:DispatchPlan(plan, evalSnap)
+        if prof and t0 then
+            local ms, kb = prof:End("HandleBagOrDurabilityUpdate", t0, m0, "vendor_fast")
+            prof:RecordEvent(event or "BAG_UPDATE_DELAYED", "vendor_fast", ms, kb)
+        end
         return "vendor_fast"
     end
 
+    if prof and t0 then
+        local ms, kb = prof:End("HandleBagOrDurabilityUpdate", t0, m0, "noop")
+        prof:RecordEvent(event or "BAG_UPDATE_DELAYED", "noop", ms, kb)
+    end
+    return "noop"
+end
+
+function EventBus:HandleQuestProgressUpdate(event)
+    local prof = CR.Profiler
+    local t0, m0 = prof and prof:Begin("HandleQuestProgressUpdate", true)
+    local plan = CR.currentPlan
+    local prevSnap = CR.lastSnapshot
+    local qapi = CR.Compat and CR.Compat.QuestAPI
+    if not plan or not prevSnap or type(prevSnap.activeQuests) ~= "table"
+        or not qapi or type(qapi.GetActiveQuests) ~= "function"
+    then
+        self._lastAreasKey = nil
+        self._lastAreasResult = nil
+        if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.InvalidateCache then
+            CR.Navigation.ObjectiveAreaGuidance:InvalidateCache()
+        end
+        self:MarkDirty(event or "QUEST_LOG_UPDATE", false)
+        if prof and t0 then
+            local ms, kb = prof:End("HandleQuestProgressUpdate", t0, m0, "no_plan")
+            prof:RecordEvent(event or "QUEST_LOG_UPDATE", "full_solve", ms, kb)
+        end
+        return "full_solve"
+    end
+
+    local liveActive = qapi:GetActiveQuests() or {}
+    local prevActive = prevSnap.activeQuests
+    local structuralChange = false
+    local progressChange = false
+
+    for qID in pairs(prevActive) do
+        if not liveActive[qID] then
+            structuralChange = true
+            break
+        end
+    end
+    if not structuralChange then
+        for qID, lq in pairs(liveActive) do
+            local pq = prevActive[qID]
+            if not pq or (lq.isComplete == true) ~= (pq.isComplete == true) then
+                structuralChange = true
+                break
+            end
+            local lobjs = lq.objectives or {}
+            local pobjs = pq.objectives or {}
+            if #lobjs ~= #pobjs then
+                structuralChange = true
+                break
+            end
+            for oi, lo in ipairs(lobjs) do
+                local po = pobjs[oi]
+                local lDone = lo and (lo.finished == true or (type(lo.numRequired) == "number" and lo.numRequired > 0 and (lo.numFulfilled or 0) >= lo.numRequired)) == true
+                local pDone = po and (po.finished == true or (type(po.numRequired) == "number" and po.numRequired > 0 and (po.numFulfilled or 0) >= po.numRequired)) == true
+                if lDone ~= pDone then
+                    structuralChange = true
+                    break
+                end
+                if (lo and lo.numFulfilled) ~= (po and po.numFulfilled) or (lo and lo.text) ~= (po and po.text) then
+                    progressChange = true
+                end
+            end
+            if structuralChange then break end
+        end
+    end
+
+    if structuralChange then
+        self._lastAreasKey = nil
+        self._lastAreasResult = nil
+        if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.InvalidateCache then
+            CR.Navigation.ObjectiveAreaGuidance:InvalidateCache()
+        end
+        self:MarkDirty(event or "QUEST_LOG_UPDATE", false)
+        if prof and t0 then
+            local ms, kb = prof:End("HandleQuestProgressUpdate", t0, m0, "structural")
+            prof:RecordEvent(event or "QUEST_LOG_UPDATE", "full_solve", ms, kb)
+        end
+        return "full_solve"
+    end
+
+    if progressChange then
+        prevSnap.activeQuests = liveActive
+        local _, objSig, finSig = ComputeQuestBagSignature(plan, prevSnap)
+        self._lastQuestSigPlan = plan
+        self._lastQuestObjSig = objSig
+        self._lastQuestObjFinSig = finSig
+        self:RefreshObjectiveProgressUI(plan, prevSnap)
+        if prof and t0 then
+            local ms, kb = prof:End("HandleQuestProgressUpdate", t0, m0, "progress")
+            prof:RecordEvent(event or "QUEST_LOG_UPDATE", "objective_progress", ms, kb)
+        end
+        return "objective_progress"
+    end
+
+    if prof and t0 then
+        local ms, kb = prof:End("HandleQuestProgressUpdate", t0, m0, "noop")
+        prof:RecordEvent(event or "QUEST_LOG_UPDATE", "noop", ms, kb)
+    end
     return "noop"
 end
 
 function CR:RunSolveNow(options)
+    local prof = self.Profiler
     self.Config:Init()
+    local st0, sm0 = prof and prof:Begin("CharacterAPI:GetCharacterSnapshot")
     local snapshot = self.Compat.CharacterAPI:GetCharacterSnapshot()
+    if prof and st0 then prof:End("CharacterAPI:GetCharacterSnapshot", st0, sm0) end
     if self.Navigation.TravelNetwork and snapshot.position and snapshot.position.uiMapID then
         self.Navigation.TravelNetwork:HydrateFromClient(snapshot.position.uiMapID)
     end
     self.Config:PruneResolvedSkips(snapshot)
     local skippedQuests, skippedNodes = self.Config:GetSkippedLookup(snapshot.activeQuests)
+    local gt0, gm0 = prof and prof:Begin("EventBus:GetOrBuildGraph")
     local graph = EventBus:GetOrBuildGraph(snapshot, options)
+    if prof and gt0 then prof:End("EventBus:GetOrBuildGraph", gt0, gm0) end
     local targets = self.Config:GetTargetQuests()
     local targetSet = {}
     for _, qID in ipairs(targets) do targetSet[qID] = true end
@@ -579,14 +738,18 @@ function CR:RunSolveNow(options)
     if mode == "target" and pinnedID and targets[1] == pinnedID then
         subMode = "focused"
     end
+    local ct0, cm0 = prof and prof:Begin("LiveCollapse:Collapse")
     local collapsed = self.Graph.LiveCollapse:Collapse(graph, snapshot, {
         targetSet = targetSet,
         allowRepeatable = (mode == "auto" and preset == "reputation"),
         skippedQuests = skippedQuests,
         skippedNodes = skippedNodes,
     })
+    if prof and ct0 then prof:End("LiveCollapse:Collapse", ct0, cm0) end
     local includeAll = mode == "target" or mode == "dungeon_prep"
+    local clt0, clm0 = prof and prof:Begin("SpatialCluster:Build")
     local clusters = self.Graph.SpatialCluster:Build(collapsed, includeAll)
+    if prof and clt0 then prof:End("SpatialCluster:Build", clt0, clm0) end
     local config = {
         mode = mode,
         autoPreset = preset,
@@ -603,6 +766,7 @@ function CR:RunSolveNow(options)
     FilterSkippedPlanNodes(plan, skippedNodes, skippedQuests)
     local modeSig = self.Solver.RouteSolver.ComputeModeSignature and self.Solver.RouteSolver:ComputeModeSignature(config) or nil
     if self.Solver.RouteSolver.StabilizePlan then
+        local sz0, szm0 = prof and prof:Begin("RouteSolver:StabilizePlan")
         local prevCommitted = self.currentPlan
             or ((options and options.preservePlan) and self.Config and self.Config.GetCommittedPlan and self.Config:GetCommittedPlan())
             or nil
@@ -613,6 +777,7 @@ function CR:RunSolveNow(options)
             skippedQuests = skippedQuests,
             oracle = self.Navigation and self.Navigation.TravelOracle,
         })
+        if prof and sz0 then prof:End("RouteSolver:StabilizePlan", sz0, szm0) end
     end
     if self.Automation and self.Automation.VendorRouting and self.Automation.VendorRouting.InjectVendorStep then
         plan = self.Automation.VendorRouting:InjectVendorStep(plan, snapshot, skippedNodes)
@@ -632,6 +797,7 @@ function EventBus:PumpJob()
         self.activeJob = nil
         return
     end
+    local prof = CR.Profiler
     local status, plan = job:Step()
     if status == "ready" then
         self.activeJob = nil
@@ -640,6 +806,7 @@ function EventBus:PumpJob()
         local finalSkippedNodes = sn or self._pendingSkippedNodes
         FilterSkippedPlanNodes(plan, finalSkippedNodes, sq)
         if CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.StabilizePlan then
+            local sz0, szm0 = prof and prof:Begin("RouteSolver:StabilizePlan")
             local prevCommitted = CR.currentPlan or (CR.Config and CR.Config.GetCommittedPlan and CR.Config:GetCommittedPlan())
             plan = CR.Solver.RouteSolver:StabilizePlan(prevCommitted, plan, self._pendingCollapsed, self._pendingSnapshot, {
                 forceReplan = self._pendingForceReplanRun == true,
@@ -648,6 +815,7 @@ function EventBus:PumpJob()
                 skippedQuests = sq,
                 oracle = CR.Navigation and CR.Navigation.TravelOracle,
             })
+            if prof and sz0 then prof:End("RouteSolver:StabilizePlan", sz0, szm0) end
         end
         if CR.Automation and CR.Automation.VendorRouting and CR.Automation.VendorRouting.InjectVendorStep then
             plan = CR.Automation.VendorRouting:InjectVendorStep(plan, self._pendingSnapshot, finalSkippedNodes)
@@ -740,6 +908,10 @@ if _G.CreateFrame then
         if event == "PLAYER_ENTERING_WORLD" then
             CR.Config:Init()
             EventBus:InvalidateGraphCache()
+            if CR.Compat.CharacterAPI then
+                if CR.Compat.CharacterAPI.InvalidateReputations then CR.Compat.CharacterAPI:InvalidateReputations() end
+                if CR.Compat.CharacterAPI.InvalidateSkills then CR.Compat.CharacterAPI:InvalidateSkills() end
+            end
             if CR.Navigation.TravelNetwork and CR.Navigation.TravelNetwork.HydrateContinents then
                 local pos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
                 CR.Navigation.TravelNetwork:HydrateContinents(pos and pos.uiMapID)
@@ -851,10 +1023,25 @@ if _G.CreateFrame then
             end
         elseif event == "QUEST_ACCEPTED" or event == "QUEST_REMOVED" or event == "PLAYER_LEVEL_UP" then
             EventBus:InvalidateGraphCache()
-        elseif event == "QUEST_LOG_UPDATE" then
-            EventBus._lastAreasKey = nil
-            EventBus._lastAreasResult = nil
-            if CR.Navigation.ObjectiveAreaGuidance then CR.Navigation.ObjectiveAreaGuidance:InvalidateCache() end
+        elseif event == "UPDATE_FACTION" then
+            if CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.InvalidateReputations then
+                CR.Compat.CharacterAPI:InvalidateReputations()
+            end
+        elseif event == "SKILL_LINES_CHANGED" then
+            if CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.InvalidateSkills then
+                CR.Compat.CharacterAPI:InvalidateSkills()
+            end
+        elseif event == "QUEST_LOG_UPDATE" or event == "UNIT_QUEST_LOG_CHANGED" then
+            if not EventBus._questProgPending and _G.C_Timer and _G.C_Timer.After then
+                EventBus._questProgPending = true
+                _G.C_Timer.After(0.15, function()
+                    EventBus._questProgPending = nil
+                    EventBus:HandleQuestProgressUpdate(event)
+                end)
+            elseif not (_G.C_Timer and _G.C_Timer.After) then
+                EventBus:HandleQuestProgressUpdate(event)
+            end
+            return
         end
         EventBus:MarkDirty(event, false)
     end)

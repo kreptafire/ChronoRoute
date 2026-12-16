@@ -337,6 +337,24 @@ function CR:HandleSlashCommand(raw)
         local nextVal = not self.Config:Get("debug")
         self.Config:Set("debug", nextVal)
         self:Print("Debug logging:", tostring(nextVal))
+    elseif cmd == "perf" then
+        local sub = arg and arg:lower() or ""
+        if sub == "reset" then
+            if self.Profiler and self.Profiler.Reset then
+                self.Profiler:Reset()
+            end
+            self:Print("Performance log reset.")
+        elseif sub == "on" then
+            self.Config:Set("perfMonitor", true)
+            self:Print("Performance monitor enabled.")
+        elseif sub == "off" then
+            self.Config:Set("perfMonitor", false)
+            self:Print("Performance monitor disabled.")
+        elseif self.Profiler and self.Profiler.PrintSummary then
+            self.Profiler:PrintSummary(function(...) self:Print(...) end)
+        else
+            self:Print("Profiler module unavailable.")
+        end
     else
         local mode = self.Config and self.Config:Get("mode") or "auto"
         local preset = self.Config and self.Config:Get("autoPreset") or "leveling"
@@ -348,7 +366,7 @@ function CR:HandleSlashCommand(raw)
             "v%s | flavor=%s | mode=%s (%s / %s) | logCap=%s | planSteps=%d",
             self.version, flavor, mode, preset, subMode, tostring(logCap), planCount
         ))
-        self:Print("Commands: /cr mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation> | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | debug")
+        self:Print("Commands: /cr mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation> | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | debug | perf [reset|on|off]")
     end
 end
 

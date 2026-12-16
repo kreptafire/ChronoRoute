@@ -152,7 +152,14 @@ function MapLines:SetRoute(points, suppressed, isTravelPhase, routeKind)
 end
 
 function MapLines:SetObjectiveAreas(areas, skipRefresh)
-    self.objectiveAreas = (type(areas) == "table" and #areas > 0) and areas or nil
+    local normalized = (type(areas) == "table" and #areas > 0) and areas or nil
+    if self.objectiveAreas == normalized then
+        if not skipRefresh then
+            self:RefreshNow()
+        end
+        return
+    end
+    self.objectiveAreas = normalized
     if self.objectiveAreas then
         local net = CR.Navigation and CR.Navigation.TravelNetwork
         for _, area in ipairs(self.objectiveAreas) do
@@ -1649,6 +1656,8 @@ function MapLines:RefreshNow()
     end
     self._lastRefreshKey = rKey
     self._lastRefreshSkipped = false
+    local prof = CR.Profiler
+    local t0, m0 = prof and prof:Begin("MapLines:RefreshNow")
 
     local suppressed = self.suppressed
     if not self.isTravelPhase then
@@ -1678,6 +1687,7 @@ function MapLines:RefreshNow()
     self:UpdateWorldMap(livePts, suppressed, pos)
     self:UpdateBattlefieldMap(livePts, suppressed, pos)
     self:UpdateMinimap(livePts, pos, suppressed)
+    if prof and t0 then prof:End("MapLines:RefreshNow", t0, m0) end
 end
 
 if _G.CreateFrame then

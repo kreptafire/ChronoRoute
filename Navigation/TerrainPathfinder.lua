@@ -260,10 +260,13 @@ function TerrainPathfinder:StepActiveJob(budgetMs)
         return false
     end
 
+    local prof = CR.Profiler
+    local t0, m0 = prof and prof:Begin("TerrainPathfinder:StepActiveJob")
     job.deadline = ClockMs() + (budgetMs or self.BUDGET_MS)
     local ok, res = coroutine.resume(job.co)
     if not ok then
         self.activeJob = nil
+        if prof and t0 then prof:End("TerrainPathfinder:StepActiveJob", t0, m0, "err") end
         return false
     end
     if coroutine.status(job.co) == "dead" then
@@ -295,8 +298,10 @@ function TerrainPathfinder:StepActiveJob(budgetMs)
                 destKey = job.destKey,
             }
         end
+        if prof and t0 then prof:End("TerrainPathfinder:StepActiveJob", t0, m0, "done") end
         return false
     end
+    if prof and t0 then prof:End("TerrainPathfinder:StepActiveJob", t0, m0, "yield") end
     return true
 end
 

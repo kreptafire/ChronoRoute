@@ -4227,4 +4227,140 @@ do
     eb._lastAreasResult = savedAreasRes
 end
 
+print("[Test 36] Performance profiler, indexed O(1)-zone vendor lookup, zero-solve quest progress & SetObjectiveAreas guard")
+do
+    local CR = _G.ChronoRoute
+    local prof = assert(CR.Profiler, "CR.Profiler required")
+    local vr = assert(CR.Automation.VendorRouting, "VendorRouting required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+    local arr = assert(CR.Navigation.Arrow, "Arrow required")
+    local qapi = CR.Compat.QuestAPI
+
+    local savedDbgStop = _G.debugprofilestop
+    local savedPerfCfg = CR.Config:Get("perfMonitor")
+    local savedPerfLog = _G.ChronoRouteDB and _G.ChronoRouteDB.perfLog
+    local savedVrOvr = vr._serviceOverride
+    local savedVrIdx = vr._indexByFlavor
+    local savedLibStub = _G.LibStub
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedDirty = eb.dirty
+    local savedAreasKey = eb._lastAreasKey
+    local savedAreasRes = eb._lastAreasResult
+    local savedGetActive = qapi.GetActiveQuests
+    local savedArrTarget = arr.target
+    local savedTravelPhase = ml.isTravelPhase
+
+    -- 1) Profiler records stats & spikes >= 2.5ms into ChronoRouteDB.perfLog and /cr perf reset clears it
+    CR.Config:Set("perfMonitor", true)
+    local mockNow = 1000
+    _G.debugprofilestop = function() return mockNow end
+    prof:Reset()
+    local pt0, pm0 = prof:Begin("TestSpikePhase", true)
+    mockNow = 1004.5
+    prof:End("TestSpikePhase", pt0, pm0, "test_detail")
+    assertEq(_G.ChronoRouteDB.perfLog.stats["TestSpikePhase"].calls, 1, "Profiler must record 1 call")
+    assertTrue(_G.ChronoRouteDB.perfLog.stats["TestSpikePhase"].maxMs >= 4.0, "Profiler must record >= 4.0ms maxMs")
+    assertEq(#_G.ChronoRouteDB.perfLog.recentSpikes, 1, "Profiler must log spike >= 2.5ms")
+    assertEq(_G.ChronoRouteDB.perfLog.recentSpikes[1].detail, "test_detail", "Profiler must retain spike detail")
+    CR:HandleSlashCommand("perf reset")
+    assertEq(next(_G.ChronoRouteDB.perfLog.stats), nil, "/cr perf reset must clear stats")
+    assertEq(#_G.ChronoRouteDB.perfLog.recentSpikes, 0, "/cr perf reset must clear spikes")
+
+    -- 2) VendorRouting byMap index scans <= 25 entries even with 2,100 vendors in other zones
+    local bigServices = {}
+    for i = 1, 2100 do
+        bigServices[i] = { faction = "B", mapID = 1440, mapName = "Ashenvale", name = "Other" .. i, npcID = 70000 + i, service = "repair", x = 35.0, y = 50.0 }
+    end
+    bigServices[2101] = { faction = "B", mapID = 1452, mapName = "Winterspring", name = "FastNixx", npcID = 88888, service = "repair", x = 60.0, y = 38.0 }
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then
+            return { serviceLocations = { forever = bigServices } }
+        end
+        return nil
+    end
+    vr._serviceOverride = nil
+    vr._indexByFlavor = {}
+    local foundV = vr:FindNearestVendor({ uiMapID = 1452, instanceID = 1, x = 60.1, y = 38.1, mapX = 60.1, mapY = 38.1, coordSpace = "map" }, "Alliance", "forever", true, 180)
+    assertTrue(foundV ~= nil and foundV.npcID == 88888, "Indexed vendor lookup must locate current-zone vendor")
+    assertTrue((vr._lastScanCount or 9999) <= 25, "byMap index must scan <= 25 entries instead of all 2100+ (" .. tostring(vr._lastScanCount) .. ")")
+
+    -- 3) HandleQuestProgressUpdate distinguishes noop, in-place progress (no full solve!), and finished structural solve
+    local qGraph = CR.Graph.QuestGraph:New()
+    qGraph:AddQuestRecord({
+        questID = 8201,
+        name = "Winterfall Activity",
+        minLevel = 54,
+        questLevel = 56,
+        objectives = { { index = 1, kind = "kill", text = "2/8 Winterfall Shaman slain" } },
+    })
+    local mockObjs = { { text = "2/8 Winterfall Shaman slain", numFulfilled = 2, numRequired = 8, finished = false } }
+    qapi.GetActiveQuests = function()
+        return {
+            [8201] = {
+                questID = 8201,
+                title = "Winterfall Activity",
+                isComplete = false,
+                objectives = mockObjs,
+            },
+        }
+    end
+    CR.lastSnapshot = {
+        level = 56,
+        faction = "Alliance",
+        position = { uiMapID = 1452, instanceID = 1, x = 65, y = 45, mapX = 65, mapY = 45, coordSpace = "map" },
+        activeQuests = qapi:GetActiveQuests(),
+    }
+    CR.currentPlan = { mode = "auto", preset = "leveling", graph = qGraph, orderedNodes = { qGraph.nodes["obj:8201:1"] } }
+    ml.isTravelPhase = false
+    arr.target = { pos = CR.lastSnapshot.position, title = "Objective: Winterfall Activity: 2/8 Winterfall Shaman slain", travelMode = "walk" }
+    eb._lastAreasKey = "keep_me"
+    eb._lastAreasResult = false
+    eb.dirty = nil
+
+    assertEq(eb:HandleQuestProgressUpdate("QUEST_LOG_UPDATE"), "noop", "Unchanged QUEST_LOG_UPDATE must return noop")
+    assertEq(eb.dirty, nil, "Unchanged QUEST_LOG_UPDATE must not mark dirty")
+    assertEq(eb._lastAreasKey, "keep_me", "Unchanged QUEST_LOG_UPDATE must keep area cache key")
+
+    mockObjs = { { text = "3/8 Winterfall Shaman slain", numFulfilled = 3, numRequired = 8, finished = false } }
+    assertEq(eb:HandleQuestProgressUpdate("QUEST_LOG_UPDATE"), "objective_progress", "Partial progress 2/8 -> 3/8 must update UI without full solve")
+    assertTrue(arr.target.title:find("3/8", 1, true) ~= nil, "Arrow title must update in-place to 3/8, got: " .. tostring(arr.target.title))
+    assertEq(CR.lastSnapshot.activeQuests[8201].objectives[1].numFulfilled, 3, "Snapshot activeQuests must reflect 3/8 progress")
+    assertEq(eb.dirty, nil, "Partial progress must not queue full solve")
+    assertEq(eb._lastAreasKey, "keep_me", "Partial progress must preserve green objective area cache")
+
+    mockObjs = { { text = "8/8 Winterfall Shaman slain", numFulfilled = 8, numRequired = 8, finished = true } }
+    assertEq(eb:HandleQuestProgressUpdate("QUEST_LOG_UPDATE"), "full_solve", "Finished objective must trigger full solve")
+    assertEq(eb._lastAreasKey, nil, "Finished objective must invalidate area cache key")
+    assertEq(eb.dirty, true, "Finished objective must mark EventBus dirty")
+
+    -- 4) MapLines:SetObjectiveAreas with same table reference preserves revision and static area cache
+    ml:Clear()
+    local areasRef = { { questID = 8201, outline = { { x = 1, y = 1 }, { x = 2, y = 1 }, { x = 2, y = 2 } } } }
+    ml:SetObjectiveAreas(areasRef, true)
+    local revBefore = ml._revision
+    ml._staticAreaKeys["worldLineFrame"] = "cached_key"
+    ml:SetObjectiveAreas(areasRef, true)
+    assertEq(ml._revision, revBefore, "SetObjectiveAreas with identical table must not bump _revision")
+    assertEq(ml._staticAreaKeys["worldLineFrame"], "cached_key", "SetObjectiveAreas with identical table must not clear _staticAreaKeys")
+    ml:Clear()
+
+    -- Restore globals cleanly
+    _G.debugprofilestop = savedDbgStop
+    CR.Config:Set("perfMonitor", savedPerfCfg)
+    if _G.ChronoRouteDB then _G.ChronoRouteDB.perfLog = savedPerfLog end
+    vr._serviceOverride = savedVrOvr
+    vr._indexByFlavor = savedVrIdx or {}
+    _G.LibStub = savedLibStub
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    eb.dirty = savedDirty
+    eb._lastAreasKey = savedAreasKey
+    eb._lastAreasResult = savedAreasRes
+    qapi.GetActiveQuests = savedGetActive
+    arr.target = savedArrTarget
+    ml.isTravelPhase = savedTravelPhase
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

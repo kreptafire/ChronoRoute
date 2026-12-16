@@ -257,6 +257,24 @@ function Arrow:UpdatePolyline(polyline)
     self:RefreshNow()
 end
 
+function Arrow:UpdateLabels(title, subtitle)
+    if not self.target then return end
+    self.target.title = title
+    self.target.subtitle = subtitle
+    local f = self.frame
+    if f and f.descText and f.descText.SetText then
+        local suppressed = self._lastAreaSuppressed
+        if suppressed == nil then
+            suppressed = (self.target.suppressed == true)
+        end
+        if suppressed then
+            f.descText:SetText(title or "In Quest Area")
+        else
+            f.descText:SetText(subtitle and (tostring(title or "") .. "\n" .. tostring(subtitle)) or (title or ""))
+        end
+    end
+end
+
 function Arrow:Clear()
     self.target = nil
     self._lastAreaEvalRev = nil

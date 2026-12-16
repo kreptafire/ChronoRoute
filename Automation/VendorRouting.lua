@@ -50,11 +50,31 @@ local function NormalizeFlavorKey(flavor)
     return "forever"
 end
 
-function VendorRouting:GetVendorsForFlavor(flavor)
-    if type(self._serviceOverride) == "table" then
-        return self._serviceOverride
+local function ResolveVendorWorld(rec, net)
+    if rec._wx and rec._wy then
+        return rec._wx, rec._wy, rec._instID
     end
+    if net and net.ToWorldPos then
+        local w = net:ToWorldPos({
+            uiMapID = rec.mapID,
+            instanceID = rec._instID or rec.instanceID,
+            x = rec.x,
+            y = rec.y,
+            mapX = rec.x,
+            mapY = rec.y,
+            coordSpace = "map",
+        })
+        if w and type(w.x) == "number" and type(w.y) == "number" and (math.abs(w.x) > 100 or math.abs(w.y) > 100) then
+            rec._wx = w.x
+            rec._wy = w.y
+            rec._instID = w.instanceID or rec._instID or rec.instanceID or 1
+            return rec._wx, rec._wy, rec._instID
+        end
+    end
+    return nil, nil, rec._instID or rec.instanceID
+end
 
+function VendorRouting:GetVendorIndexForFlavor(flavor)
     local key = NormalizeFlavorKey(flavor)
     local aprNav = nil
     if _G.LibStub then
@@ -66,7 +86,7 @@ function VendorRouting:GetVendorsForFlavor(flavor)
 
     local cached = self._indexByFlavor[key]
     if cached and cached.rawLen == rawLen then
-        return cached.all
+        return cached
     end
 
     local all = {}
@@ -94,66 +114,122 @@ function VendorRouting:GetVendorsForFlavor(flavor)
         addRec(rec)
     end
 
-    self._indexByFlavor[key] = { rawLen = rawLen, all = all }
-    return all
+    local byMap = {}
+    local byInst = {}
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    for _, rec in ipairs(all) do
+        local mBucket = byMap[rec.mapID]
+        if not mBucket then
+            mBucket = {}
+            byMap[rec.mapID] = mBucket
+        end
+        mBucket[#mBucket + 1] = rec
+        local instID = rec.instanceID or (rec.mapID and net and net.GetInstanceForMap and net:GetInstanceForMap(rec.mapID)) or 1
+        rec._instID = instID
+        local iBucket = byInst[instID]
+        if not iBucket then
+            iBucket = {}
+            byInst[instID] = iBucket
+        end
+        iBucket[#iBucket + 1] = rec
+    end
+
+    local built = { rawLen = rawLen, all = all, byMap = byMap, byInst = byInst }
+    self._indexByFlavor[key] = built
+    return built
+end
+
+function VendorRouting:GetVendorsForFlavor(flavor)
+    if type(self._serviceOverride) == "table" then
+        return self._serviceOverride
+    end
+    return self:GetVendorIndexForFlavor(flavor).all
 end
 
 function VendorRouting:FindNearestVendor(pos, faction, flavor, requireRepair, maxYards)
     if not pos then return nil, math.huge end
-    local list = self:GetVendorsForFlavor(flavor)
-    if type(list) ~= "table" or #list == 0 then return nil, math.huge end
+    local prof = CR.Profiler
+    local t0, m0 = prof and prof:Begin("VendorRouting:FindNearestVendor")
 
     local net = CR.Navigation and CR.Navigation.TravelNetwork
-    local bestAny, bestAnyDist = nil, math.huge
-    local bestRepair, bestRepairDist = nil, math.huge
-    local posInst = pos.instanceID or (pos.uiMapID and net and net.GetInstanceForMap and net:GetInstanceForMap(pos.uiMapID))
+    local wPos = (net and net.ToWorldPos and net:ToWorldPos(pos)) or pos
+    local hasWorldPos = wPos and type(wPos.x) == "number" and type(wPos.y) == "number"
+        and (math.abs(wPos.x) > 100 or math.abs(wPos.y) > 100)
+    local posInst = (wPos and wPos.instanceID) or pos.instanceID
+        or (pos.uiMapID and net and net.GetInstanceForMap and net:GetInstanceForMap(pos.uiMapID))
+    local posMapX = pos.mapX or ((pos.coordSpace == "map") and pos.x)
+    local posMapY = pos.mapY or ((pos.coordSpace == "map") and pos.y)
 
-    for _, rec in ipairs(list) do
-        if (rec.service == "repair" or rec.service == "vendor")
-            and IsFactionCompatible(rec.faction, faction)
-        then
-            local recInst = rec.instanceID or (rec.mapID and net and net.GetInstanceForMap and net:GetInstanceForMap(rec.mapID))
-            local sameInst = (not posInst or not recInst or posInst == recInst)
-            if sameInst then
-                local loc = {
-                    uiMapID = rec.mapID,
-                    instanceID = recInst or 1,
-                    x = rec.x,
-                    y = rec.y,
-                    mapX = rec.x,
-                    mapY = rec.y,
-                    coordSpace = "map",
-                    npcID = rec.npcID,
-                }
-                local d = math.huge
-                if net and net.PlanarDistance then
-                    d = net:PlanarDistance(pos, loc)
-                end
-                if d == math.huge and pos.uiMapID and rec.mapID and pos.uiMapID == rec.mapID then
-                    local ax = pos.mapX or ((pos.coordSpace == "map") and pos.x)
-                    local ay = pos.mapY or ((pos.coordSpace == "map") and pos.y)
-                    if ax and ay then
-                        d = math.sqrt((ax - rec.x) ^ 2 + (ay - rec.y) ^ 2) * 40
+    local bestAny, bestAnyDistSq = nil, math.huge
+    local bestRepair, bestRepairDistSq = nil, math.huge
+    local maxSq = maxYards and (maxYards * maxYards) or nil
+    local repairBonusSq = maxSq
+    local scanCount = 0
+
+    local function scanList(list)
+        if type(list) ~= "table" or #list == 0 then return end
+        for i = 1, #list do
+            local rec = list[i]
+            scanCount = scanCount + 1
+            if (rec.service == "repair" or rec.service == "vendor")
+                and IsFactionCompatible(rec.faction, faction)
+            then
+                local recInst = rec._instID or rec.instanceID
+                    or (rec.mapID and net and net.GetInstanceForMap and net:GetInstanceForMap(rec.mapID))
+                if not posInst or not recInst or posInst == recInst then
+                    local dSq = math.huge
+                    if hasWorldPos then
+                        local wx, wy = ResolveVendorWorld(rec, net)
+                        if wx and wy then
+                            local dx, dy = wPos.x - wx, wPos.y - wy
+                            dSq = dx * dx + dy * dy
+                        end
                     end
-                end
-                if d < math.huge and (not maxYards or d <= maxYards) then
-                    if d < bestAnyDist then
-                        bestAnyDist = d
-                        bestAny = rec
+                    if dSq == math.huge and pos.uiMapID and rec.mapID and pos.uiMapID == rec.mapID and posMapX and posMapY then
+                        local dx = (posMapX - rec.x) * 40
+                        local dy = (posMapY - rec.y) * 40
+                        dSq = dx * dx + dy * dy
                     end
-                    if rec.service == "repair" and d < bestRepairDist then
-                        bestRepairDist = d
-                        bestRepair = rec
+                    if dSq < math.huge and (not maxSq or dSq <= maxSq) then
+                        if dSq < bestAnyDistSq then
+                            bestAnyDistSq = dSq
+                            bestAny = rec
+                        end
+                        if rec.service == "repair" and dSq < bestRepairDistSq then
+                            bestRepairDistSq = dSq
+                            bestRepair = rec
+                        end
                     end
                 end
             end
         end
     end
 
+    if type(self._serviceOverride) == "table" then
+        scanList(self._serviceOverride)
+    else
+        local index = self:GetVendorIndexForFlavor(flavor)
+        local mapList = pos.uiMapID and index.byMap and index.byMap[pos.uiMapID]
+        if maxYards then
+            scanList(mapList)
+        else
+            scanList(mapList)
+            if not bestAny or (requireRepair and not bestRepair) then
+                local instList = (posInst and index.byInst and index.byInst[posInst]) or index.all
+                scanList(instList)
+            end
+        end
+    end
+    self._lastScanCount = scanCount
+
+    local bestAnyDist = (bestAnyDistSq < math.huge) and math.sqrt(bestAnyDistSq) or math.huge
+    local bestRepairDist = (bestRepairDistSq < math.huge) and math.sqrt(bestRepairDistSq) or math.huge
+    if prof and t0 then prof:End("VendorRouting:FindNearestVendor", t0, m0) end
+
     if requireRepair then
         return bestRepair, bestRepairDist
     end
-    if bestRepair and (not bestAny or bestRepairDist <= (bestAnyDist + 60) or (maxYards and bestRepairDist <= maxYards)) then
+    if bestRepair and (not bestAny or bestRepairDist <= (bestAnyDist + 60) or (repairBonusSq and bestRepairDist <= maxYards)) then
         return bestRepair, bestRepairDist
     end
     return bestAny, bestAnyDist
