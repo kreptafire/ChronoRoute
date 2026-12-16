@@ -224,17 +224,107 @@ local function IsSpellKnownCompat(spellID)
     return false
 end
 
-function CharacterAPI:GetHearthstoneReady()
+function CharacterAPI:GetHearthstoneCooldown()
+    local flavor = CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()
+    local defaultDur = (flavor == "retail") and 1800 or 3600
     local getCD = (_G.C_Container and _G.C_Container.GetItemCooldown) or _G.GetItemCooldown
-    if type(getCD) ~= "function" then return true end
-    local ok, start, duration = pcall(getCD, 6948)
-    if ok and IsSafeNumber(start) and IsSafeNumber(duration) and start > 0 and duration > 1.5 then
-        local now = _G.GetTime and _G.GetTime() or 0
-        if IsSafeNumber(now) and (start + duration) > now then
-            return false
+    local hsReady, hsRem, hsDur = true, 0, defaultDur
+    if type(getCD) == "function" then
+        local ok, start, duration = pcall(getCD, 6948)
+        if ok and IsSafeNumber(start) and IsSafeNumber(duration) and duration > 1.5 then
+            hsDur = duration
+            if start > 0 then
+                local now = _G.GetTime and _G.GetTime() or 0
+                if IsSafeNumber(now) and (start + duration) > now then
+                    hsReady = false
+                    hsRem = math.max(0, (start + duration) - now)
+                end
+            end
         end
     end
-    return true
+
+    if not hsReady and IsSpellKnownCompat(556) then
+        local arReady, arRem, arDur = false, math.huge, 900
+        if _G.C_Spell and type(_G.C_Spell.GetSpellCooldown) == "function" then
+            local ok, info = pcall(_G.C_Spell.GetSpellCooldown, 556)
+            if ok and type(info) == "table" and IsSafeNumber(info.duration) then
+                if info.duration > 1.5 and IsSafeNumber(info.startTime) and info.startTime > 0 then
+                    arDur = info.duration
+                    local now = _G.GetTime and _G.GetTime() or 0
+                    if IsSafeNumber(now) and (info.startTime + info.duration) > now then
+                        arRem = math.max(0, (info.startTime + info.duration) - now)
+                    else
+                        arReady, arRem = true, 0
+                    end
+                else
+                    arReady, arRem = true, 0
+                end
+            end
+        elseif type(_G.GetSpellCooldown) == "function" then
+            local ok, start, duration = pcall(_G.GetSpellCooldown, 556)
+            if ok and IsSafeNumber(duration) then
+                if duration > 1.5 and IsSafeNumber(start) and start > 0 then
+                    arDur = duration
+                    local now = _G.GetTime and _G.GetTime() or 0
+                    if IsSafeNumber(now) and (start + duration) > now then
+                        arRem = math.max(0, (start + duration) - now)
+                    else
+                        arReady, arRem = true, 0
+                    end
+                else
+                    arReady, arRem = true, 0
+                end
+            end
+        end
+        if arReady or arRem < hsRem then
+            return arReady, arRem, arDur, "spell", 556
+        end
+    end
+
+    return hsReady, hsRem, hsDur, "item", 6948
+end
+
+function CharacterAPI:GetHearthstoneReady()
+    local ready = self:GetHearthstoneCooldown()
+    return ready
+end
+
+function CharacterAPI:GetCorpsePosition(uiMapID)
+    local di = _G.C_DeathInfo
+    if not di or type(di.GetCorpseMapPosition) ~= "function" then
+        return nil
+    end
+    local mapID = IsSafeNumber(uiMapID) and uiMapID or self._lastAliveMapID
+    if not mapID then
+        local rawMap = _G.C_Map and _G.C_Map.GetBestMapForUnit and _G.C_Map.GetBestMapForUnit("player")
+        mapID = IsSafeNumber(rawMap) and rawMap or nil
+    end
+    if not mapID then return nil end
+
+    local ok, vec = pcall(di.GetCorpseMapPosition, mapID)
+    if (not ok or not vec) and self._lastAliveMapID and self._lastAliveMapID ~= mapID then
+        mapID = self._lastAliveMapID
+        ok, vec = pcall(di.GetCorpseMapPosition, mapID)
+    end
+    if not ok or not vec or type(vec.GetXY) ~= "function" then
+        return nil
+    end
+    local okXY, cx, cy = pcall(vec.GetXY, vec)
+    if not okXY or not IsSafeNumber(cx) or not IsSafeNumber(cy) or (cx <= 0 and cy <= 0) then
+        return nil
+    end
+
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local instID = (net and net.GetInstanceForMap and net:GetInstanceForMap(mapID)) or 1
+    return {
+        uiMapID = mapID,
+        instanceID = instID,
+        x = cx * 100,
+        y = cy * 100,
+        mapX = cx * 100,
+        mapY = cy * 100,
+        coordSpace = "map",
+    }
 end
 
 function CharacterAPI:GetCharacterSnapshot()
@@ -260,7 +350,28 @@ function CharacterAPI:GetCharacterSnapshot()
 
     local charDb = CR.Config and CR.Config.charDb
     local knownFlightNodes = (charDb and charDb.knownFlightNodes) or {}
+    local bindLocation = (_G.GetBindLocation and _G.GetBindLocation()) or (charDb and charDb.hearthBindLocation) or nil
     local bindPos = charDb and charDb.hearthBindPos or nil
+    if bindPos and bindLocation and charDb and charDb.hearthBindLocation and charDb.hearthBindLocation ~= bindLocation then
+        bindPos = nil
+    end
+    if not bindPos and bindLocation and CR.Automation and CR.Automation.HearthstoneRouting
+        and CR.Automation.HearthstoneRouting.ResolveBindPosByName
+    then
+        bindPos = CR.Automation.HearthstoneRouting:ResolveBindPosByName(bindLocation, faction, Flavor:GetProfile())
+    end
+    local hsReady, hsRem, hsDur, hsSource, hsID = self:GetHearthstoneCooldown()
+    local isDead = (_G.UnitIsDead and _G.UnitIsDead("player") == true) or false
+    local isGhost = (_G.UnitIsGhost and _G.UnitIsGhost("player") == true) or false
+    local isDeadOrGhost = (_G.UnitIsDeadOrGhost and _G.UnitIsDeadOrGhost("player") == true) or isDead or isGhost
+    if not isDeadOrGhost then
+        if pos and IsSafeNumber(pos.uiMapID) then
+            self._lastAliveMapID = pos.uiMapID
+        end
+        self._lastGraveyardPos = nil
+    end
+    local corpsePos = isGhost and self:GetCorpsePosition(pos and pos.uiMapID) or nil
+    local graveyardPos = isGhost and self._lastGraveyardPos or nil
     local trashCount = self:GetTrashInfo()
     local lowestDurability, damagedSlots = self:GetDurabilityInfo()
 
@@ -274,6 +385,11 @@ function CharacterAPI:GetCharacterSnapshot()
         classID = classID,
         position = pos,
         onTaxi = _G.UnitOnTaxi and _G.UnitOnTaxi("player") == true or false,
+        isDead = isDead,
+        isGhost = isGhost,
+        isDeadOrGhost = isDeadOrGhost,
+        corpsePos = corpsePos,
+        graveyardPos = graveyardPos,
         questLogCount = activeCount,
         questLogCap = logCap,
         freeLogSlots = math.max(0, logCap - activeCount),
@@ -286,10 +402,14 @@ function CharacterAPI:GetCharacterSnapshot()
         lowestDurability = lowestDurability,
         damagedSlots = damagedSlots,
         hasDamagedGear = damagedSlots > 0,
-        hearthBindLocation = _G.GetBindLocation and _G.GetBindLocation() or nil,
+        hearthBindLocation = bindLocation,
         hearthBindMapID = bindPos and bindPos.uiMapID or nil,
         hearthBindPos = bindPos,
-        hearthReady = self:GetHearthstoneReady(),
+        hearthReady = hsReady,
+        hearthCooldownRemaining = hsRem,
+        hearthCooldownDuration = hsDur,
+        hearthSourceKind = hsSource,
+        hearthSourceID = hsID,
         knownSpells = knownSpells,
         knownFlightNodes = knownFlightNodes,
     }

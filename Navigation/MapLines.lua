@@ -26,14 +26,18 @@ MapLines.BATTLEFIELD_MARKER_SIZE = 14
 MapLines.UPDATE_INTERVAL = 0.066 -- ~15 Hz for smooth, low-overhead real-time guidance
 
 MapLines.ROUTE_STYLES = {
-    walk        = { color = { 0.18, 0.92, 0.42, 0.90 }, markerColor = { 0.18, 0.92, 0.42, 1.0 }, dashed = false, badge = "1" },
-    discover_fp = { color = { 0.18, 0.92, 0.42, 0.90 }, markerColor = { 0.18, 0.92, 0.42, 1.0 }, dashed = false, badge = "1" },
-    vendor      = { color = { 0.18, 0.92, 0.42, 0.90 }, markerColor = { 1.00, 0.82, 0.18, 1.0 }, dashed = false, badge = "$" },
-    taxi        = { color = { 0.25, 0.80, 1.00, 0.92 }, markerColor = { 0.25, 0.80, 1.00, 1.0 }, dashed = true,  dashPx = 12, badge = "FP" },
-    boat        = { color = { 0.10, 0.88, 0.92, 0.92 }, markerColor = { 0.10, 0.88, 0.92, 1.0 }, dashed = true,  dashPx = 12, badge = "B" },
-    zeppelin    = { color = { 1.00, 0.68, 0.20, 0.92 }, markerColor = { 1.00, 0.68, 0.20, 1.0 }, dashed = true,  dashPx = 12, badge = "Z" },
-    spell       = { color = { 0.78, 0.48, 1.00, 0.92 }, markerColor = { 0.78, 0.48, 1.00, 1.0 }, dashed = true,  dashPx = 10, badge = "TP" },
-    hearth      = { color = { 0.78, 0.48, 1.00, 0.92 }, markerColor = { 0.78, 0.48, 1.00, 1.0 }, dashed = true,  dashPx = 10, badge = "TP" },
+    walk          = { color = { 0.18, 0.92, 0.42, 0.90 }, markerColor = { 0.18, 0.92, 0.42, 1.0 }, dashed = false, badge = "1" },
+    discover_fp   = { color = { 0.18, 0.92, 0.42, 0.90 }, markerColor = { 0.18, 0.92, 0.42, 1.0 }, dashed = false, badge = "1" },
+    vendor        = { color = { 0.18, 0.92, 0.42, 0.90 }, markerColor = { 1.00, 0.82, 0.18, 1.0 }, dashed = false, badge = "$" },
+    bind_hearth   = { color = { 0.18, 0.92, 0.42, 0.90 }, markerColor = { 0.35, 0.85, 1.00, 1.0 }, dashed = false, badge = "HS" },
+    corpse_run    = { color = { 0.65, 0.82, 1.00, 0.92 }, markerColor = { 0.65, 0.82, 1.00, 1.0 }, dashed = false, badge = "RIP" },
+    spirit_healer = { color = { 0.85, 0.92, 1.00, 0.92 }, markerColor = { 0.95, 0.85, 0.45, 1.0 }, dashed = false, badge = "GY" },
+    dead_release  = { color = { 0.85, 0.40, 0.40, 0.90 }, markerColor = { 0.95, 0.35, 0.35, 1.0 }, dashed = false, badge = "RIP" },
+    taxi          = { color = { 0.25, 0.80, 1.00, 0.92 }, markerColor = { 0.25, 0.80, 1.00, 1.0 }, dashed = true,  dashPx = 12, badge = "FP" },
+    boat          = { color = { 0.10, 0.88, 0.92, 0.92 }, markerColor = { 0.10, 0.88, 0.92, 1.0 }, dashed = true,  dashPx = 12, badge = "B" },
+    zeppelin      = { color = { 1.00, 0.68, 0.20, 0.92 }, markerColor = { 1.00, 0.68, 0.20, 1.0 }, dashed = true,  dashPx = 12, badge = "Z" },
+    spell         = { color = { 0.78, 0.48, 1.00, 0.92 }, markerColor = { 0.78, 0.48, 1.00, 1.0 }, dashed = true,  dashPx = 10, badge = "TP" },
+    hearth        = { color = { 0.78, 0.48, 1.00, 0.92 }, markerColor = { 0.78, 0.48, 1.00, 1.0 }, dashed = true,  dashPx = 10, badge = "HS" },
 }
 
 function MapLines:GetRouteStyle(kind)

@@ -4818,4 +4818,420 @@ do
     _G.C_QuestLog = savedCQL
 end
 
+print("[Test 39] Strategic Hearthstone binding, cooldown conservation, Astral Recall & one-shot SOP spiral")
+do
+    local CR = _G.ChronoRoute
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+    local hr = assert(CR.Automation.HearthstoneRouting, "HearthstoneRouting required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+
+    local savedHrOvr = hr._serviceOverride
+    local savedGetCD = _G.GetItemCooldown
+    local savedSpellCD = _G.GetSpellCooldown
+    local savedIsSpell = _G.IsPlayerSpell
+    local savedGetTime = _G.GetTime
+
+    hr._serviceOverride = nil
+    hr._indexByFlavor = {}
+    oracle:ClearCache()
+
+    -- 1) Cooldown conservation: do NOT burn Hearthstone on short walk (< 500y / < 90s saved)
+    local everlookPos = { uiMapID = 1452, instanceID = 1, x = 61.3, y = 38.8, mapX = 61.3, mapY = 38.8, coordSpace = "map" }
+    local shortFrom = { uiMapID = 1452, instanceID = 1, x = 60.0, y = 41.0, mapX = 60.0, mapY = 41.0, coordSpace = "map" }
+    local snapShort = {
+        flavor = "forever", faction = "Alliance", level = 56,
+        hearthReady = true, hearthBindLocation = "Everlook", hearthBindMapID = 1452, hearthBindPos = everlookPos,
+        knownFlightNodes = {},
+    }
+    local jShort = oracle:PlanJourney(shortFrom, everlookPos, snapShort)
+    assertEq(jShort.mode, "walk", "Hearthstone must be conserved on short walk < 500y")
+
+    -- Long return from South Winterspring (55, 78) -> Everlook MUST use Hearthstone and save >= 90s
+    local southField = { uiMapID = 1452, instanceID = 1, x = 55.0, y = 78.0, mapX = 55.0, mapY = 78.0, coordSpace = "map" }
+    local jLong = oracle:PlanJourney(southField, everlookPos, snapShort)
+    assertEq(jLong.mode, "hearth", "Hearthstone must be used for long return >= 90s savings")
+    assertTrue((jLong.savedSeconds or 0) >= 90, "Long return must report savedSeconds >= 90")
+
+    -- Shaman Astral Recall fallback when Hearthstone is on cooldown
+    _G.GetTime = function() return 1000 end
+    _G.GetItemCooldown = function(id)
+        if id == 6948 then return 900, 3600 end
+        return 0, 0
+    end
+    _G.IsPlayerSpell = function(id) return id == 556 end
+    _G.GetSpellCooldown = function(id)
+        if id == 556 then return 0, 0 end
+        return 0, 0
+    end
+    local cdReady, cdRem, _, cdSrc, cdID = cap:GetHearthstoneCooldown()
+    assertEq(cdReady, true, "Shaman Astral Recall ready must report hearth available when item 6948 is on CD")
+    assertEq(cdRem, 0, "Ready Astral Recall remaining cooldown must be 0")
+    assertEq(cdSrc, "spell", "Astral Recall sourceKind must be spell")
+    assertEq(cdID, 556, "Astral Recall spell ID must be 556")
+    snapShort.hearthSourceKind = cdSrc
+    snapShort.hearthSourceID = cdID
+    local jAR = oracle:PlanJourney(southField, everlookPos, snapShort)
+    assertEq(jAR.mode, "hearth", "Ready Astral Recall must substitute for on-CD Hearthstone")
+    assertTrue(jAR.legs[1].label:find("Astral Recall", 1, true) ~= nil, "Leg label must mention Astral Recall, got: " .. tostring(jAR.legs[1].label))
+    snapShort.hearthSourceKind = nil
+    snapShort.hearthSourceID = nil
+
+    -- 2) HearthstoneRouting bind recommendation & guards
+    local gBind = qg:New():BuildFromRecords({
+        [92001] = {
+            questID = 92001, name = "South Winterspring Loop", minLevel = 54, questLevel = 58, rewardXP = 5000,
+            starters = { everlookPos }, finishers = { everlookPos },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 120, locations = { southField } } },
+        },
+    })
+    local bindPlan = {
+        graph = gBind,
+        orderedNodes = { gBind.nodes["obj:92001:1"], gBind.nodes["turnin:92001"] },
+    }
+    local snapUnbound = {
+        flavor = "forever", faction = "Alliance", level = 58,
+        position = { uiMapID = 1452, instanceID = 1, x = 60.8, y = 39.0, mapX = 60.8, mapY = 39.0, coordSpace = "map" },
+        hearthReady = true, hearthCooldownRemaining = 0,
+        activeQuests = { [92001] = { questID = 92001, isComplete = false, objectives = { { text = "0/10", finished = false } } } },
+    }
+    local pBind = hr:InjectBindStep({ graph = gBind, orderedNodes = { gBind.nodes["obj:92001:1"], gBind.nodes["turnin:92001"] } }, snapUnbound, nil, oracle)
+    assertEq(pBind.orderedNodes[1].kind, "bind_hearth", "Unbound player at Everlook inn with South loop must get bind_hearth Step #1")
+    assertTrue((pBind.orderedNodes[1].savedSeconds or 0) >= 90, "Bind recommendation must estimate >= 90s return savings")
+    assertEq(ml:GetRouteStyle("bind_hearth").badge, "HS", "bind_hearth style badge must be HS")
+    local bindTitle = td:FormatNodeLine(pBind.orderedNodes[1], gBind, snapUnbound)
+    assertTrue(bindTitle:find("Bind Hearthstone", 1, true) ~= nil, "TrackerDock must format bind_hearth title, got: " .. tostring(bindTitle))
+
+    -- Already bound -> suppressed
+    snapUnbound.hearthBindPos = everlookPos
+    snapUnbound.hearthBindLocation = "Everlook"
+    local pBoundSkip = hr:InjectBindStep({ graph = gBind, orderedNodes = { gBind.nodes["obj:92001:1"], gBind.nodes["turnin:92001"] } }, snapUnbound, nil, oracle)
+    assertEq(pBoundSkip.orderedNodes[1].id, "obj:92001:1", "Already-bound player must NOT receive duplicate bind prompt")
+
+    -- Existing better bind protection -> do not overwrite if current bind saves >= new - 60s
+    local southInn = { uiMapID = 1452, instanceID = 1, x = 55.2, y = 77.5, mapX = 55.2, mapY = 77.5, coordSpace = "map" }
+    local gOverwrite = qg:New():BuildFromRecords({
+        [92002] = {
+            questID = 92002, name = "Two-Way Quest", minLevel = 54, questLevel = 58,
+            starters = { southInn }, finishers = { southInn },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 120, locations = { { uiMapID = 1452, instanceID = 1, x = 60.0, y = 10.0, coordSpace = "map" } } } },
+        },
+    })
+    snapUnbound.hearthBindPos = southInn
+    snapUnbound.hearthBindLocation = "Southern Camp"
+    snapUnbound.activeQuests = { [92002] = { questID = 92002, isComplete = false, objectives = { { text = "0/10", finished = false } } } }
+    local noOverwrite = hr:EvaluateBindNeed(snapUnbound, { graph = gOverwrite, orderedNodes = { gOverwrite.nodes["obj:92002:1"], gOverwrite.nodes["turnin:92002"] } }, nil, oracle)
+    assertEq(noOverwrite, nil, "Must not overwrite current bind that already saves more return time")
+
+    -- Long HS cooldown -> suppressed
+    snapUnbound.hearthBindPos = nil
+    snapUnbound.hearthBindLocation = nil
+    snapUnbound.hearthReady = false
+    snapUnbound.hearthCooldownRemaining = 3200
+    snapUnbound.activeQuests = { [92001] = { questID = 92001, isComplete = false, objectives = { { text = "0/10", finished = false } } } }
+    local longCdSkip = hr:EvaluateBindNeed(snapUnbound, bindPlan, nil, oracle)
+    assertEq(longCdSkip, nil, "Must not prompt to bind when HS cooldown (3200s) outlasts loop")
+
+    -- ResolveBindPosByName recovers Everlook coordinates when only GetBindLocation name is known
+    local resolved = hr:ResolveBindPosByName("Everlook", "Alliance", "forever")
+    assertTrue(resolved ~= nil and resolved.uiMapID == 1452, "ResolveBindPosByName('Everlook') must recover Winterspring map 1452")
+
+    -- 3) One-shot cooldown-aware SOP outward spiral & short-CD soaking
+    local gSpiral = qg:New():BuildFromRecords({
+        [92011] = {
+            questID = 92011, name = "Far Camp", minLevel = 54, questLevel = 58, rewardXP = 4000,
+            starters = { { uiMapID = 1452, instanceID = 1, x = 50, y = 20, coordSpace = "map" } },
+            finishers = { { uiMapID = 1452, instanceID = 1, x = 50, y = 20, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 40, locations = { { uiMapID = 1452, instanceID = 1, x = 50, y = 75, coordSpace = "map" } } } },
+        },
+        [92012] = {
+            questID = 92012, name = "Near Camp", minLevel = 54, questLevel = 58, rewardXP = 4000,
+            starters = { { uiMapID = 1452, instanceID = 1, x = 50, y = 20, coordSpace = "map" } },
+            finishers = { { uiMapID = 1452, instanceID = 1, x = 50, y = 20, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 40, locations = { { uiMapID = 1452, instanceID = 1, x = 50, y = 42, coordSpace = "map" } } } },
+        },
+    })
+    local homePos = { uiMapID = 1452, instanceID = 1, x = 50, y = 20, mapX = 50, mapY = 20, coordSpace = "map" }
+    local startSpiral = { uiMapID = 1452, instanceID = 1, x = 50, y = 22, mapX = 50, mapY = 22, coordSpace = "map" }
+    local snapSpiralReady = {
+        flavor = "forever", level = 58, faction = "Alliance",
+        position = startSpiral,
+        hearthReady = true, hearthCooldownRemaining = 0, hearthCooldownDuration = 3600,
+        hearthBindPos = homePos, hearthBindMapID = 1452, hearthBindLocation = "Home",
+        activeQuests = {
+            [92011] = { questID = 92011, isComplete = false, objectives = { { text = "0/5 Far", finished = false } } },
+            [92012] = { questID = 92012, isComplete = false, objectives = { { text = "0/5 Near", finished = false } } },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    local colSpiral = lc:Collapse(gSpiral, snapSpiralReady, {})
+    local badSpiral = { gSpiral.nodes["obj:92011:1"], gSpiral.nodes["obj:92012:1"], gSpiral.nodes["turnin:92011"] }
+    local optReady = rs:PolishOrderWithSOP(badSpiral, startSpiral, colSpiral, snapSpiralReady, oracle)
+    assertEq(optReady[1].id, "obj:92012:1", "One-shot Hearthstone SOP must visit Near Camp first")
+    assertEq(optReady[2].id, "obj:92011:1", "One-shot Hearthstone SOP must spiral outward to Far Camp right before hearthing home")
+    assertEq(optReady[3].id, "turnin:92011", "Turn-in home happens after Far Camp via Hearthstone")
+
+    -- Short remaining cooldown (120s) expires during Near->Far work so Far->Home STILL benefits from HS!
+    snapSpiralReady.hearthReady = false
+    snapSpiralReady.hearthCooldownRemaining = 120
+    local badSpiralCD = { gSpiral.nodes["obj:92011:1"], gSpiral.nodes["obj:92012:1"], gSpiral.nodes["turnin:92011"] }
+    local optCD = rs:PolishOrderWithSOP(badSpiralCD, startSpiral, colSpiral, snapSpiralReady, oracle)
+    assertEq(optCD[1].id, "obj:92012:1", "Short-cooldown soaking SOP must visit Near Camp while HS finishes cooling down")
+    assertEq(optCD[2].id, "obj:92011:1", "Once CD finishes at Far Camp, Hearthstone teleports home")
+
+    _G.GetItemCooldown = savedGetCD
+    _G.GetSpellCooldown = savedSpellCD
+    _G.IsPlayerSpell = savedIsSpell
+    _G.GetTime = savedGetTime
+    hr._serviceOverride = savedHrOvr
+    hr._indexByFlavor = {}
+    oracle:ClearCache()
+end
+
+print("[Test 40] Dead & Ghost routing (suppress vendor/bind, Release Spirit, Corpse Run vs Spirit Healer)")
+do
+    local CR = _G.ChronoRoute
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+    local dr = assert(CR.Automation.DeathRouting, "DeathRouting required")
+    local vr = assert(CR.Automation.VendorRouting, "VendorRouting required")
+    local hr = assert(CR.Automation.HearthstoneRouting, "HearthstoneRouting required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+
+    local savedDead = _G.UnitIsDead
+    local savedGhost = _G.UnitIsGhost
+    local savedDG = _G.UnitIsDeadOrGhost
+    local savedDI = _G.C_DeathInfo
+    local savedLastAlive = cap._lastAliveMapID
+    local savedLastGY = cap._lastGraveyardPos
+
+    local gyPos = { uiMapID = 1448, instanceID = 1, x = 50.0, y = 50.0, mapX = 50.0, mapY = 50.0, coordSpace = "map" }
+    local corpseNear = { uiMapID = 1448, instanceID = 1, x = 58.0, y = 50.0, mapX = 58.0, mapY = 50.0, coordSpace = "map" } -- 320y
+    local questStep = {
+        id = "obj:8461:1", kind = "objective", questID = 8461,
+        locations = { { uiMapID = 1448, instanceID = 1, x = 58.5, y = 50.0, coordSpace = "map" } },
+    }
+    local vendorOverlay = { id = "vendor:11104", kind = "vendor", vendorName = "Trull" }
+    local bindOverlay = { id = "bind_hearth:11118", kind = "bind_hearth", innName = "Vizzie" }
+
+    -- 1) Dead (not yet released): suppress vendor/bind and prompt Release Spirit
+    local deadSnap = {
+        flavor = "forever", level = 55, faction = "Alliance",
+        isDead = true, isGhost = false, isDeadOrGhost = true,
+        position = corpseNear, freeBagSlots = 0, trashCount = 5, lowestDurability = 10,
+    }
+    assertEq(vr:EvaluateNeed(deadSnap, { orderedNodes = { questStep } }), nil, "VendorRouting must NOT recommend repair while dead")
+    assertEq(vr:ShouldTriggerLiveUpdate({ orderedNodes = { questStep } }, corpseNear, deadSnap), false, "Vendor live check must suppress while dead")
+    assertEq(hr:EvaluateBindNeed(deadSnap, { orderedNodes = { questStep } }, nil, oracle), nil, "HearthstoneRouting must NOT recommend bind while dead")
+
+    local deadPlan = dr:InjectDeathStep({ orderedNodes = { vendorOverlay, bindOverlay, questStep } }, deadSnap, oracle)
+    assertEq(deadPlan.orderedNodes[1].kind, "dead_release", "Dead player must see Release Spirit as Step #1")
+    assertEq(deadPlan.orderedNodes[2].id, "obj:8461:1", "Vendor and bind overlays must be stripped behind death step")
+    assertTrue(td:FormatNodeLine(deadPlan.orderedNodes[1]):find("Release Spirit", 1, true) ~= nil, "TrackerDock formats dead_release")
+
+    -- 2) Level 8 low-level ghost (no Rez Sickness <= 10) -> Spirit Healer wins immediately
+    local corpseFar = { uiMapID = 1448, instanceID = 1, x = 85.0, y = 50.0, mapX = 85.0, mapY = 50.0, coordSpace = "map" } -- 1400y
+    local lowGhostSnap = {
+        flavor = "forever", level = 8, faction = "Alliance", raceFile = "Human",
+        isDead = false, isGhost = true, isDeadOrGhost = true,
+        position = gyPos, graveyardPos = gyPos, corpsePos = corpseFar,
+    }
+    local lowRes = dr:EvaluateDeath(lowGhostSnap, { orderedNodes = { questStep } }, oracle)
+    assertEq(lowRes.kind, "spirit_healer", "Level <= 10 has zero Rez Sickness so Spirit Healer wins over long corpse run")
+    assertEq(lowRes.reason, "no_sickness_faster", "Low-level Spirit Healer reason must be no_sickness_faster")
+    assertEq(lowRes.sicknessSeconds, 0, "Level <= 10 must report 0s sickness")
+    assertEq(ml:GetRouteStyle("spirit_healer").badge, "GY", "Spirit Healer badge must be GY")
+
+    -- 3) Level 55 Classic/Forever ghost with reachable corpse -> avoids 10m Rez Sickness via corpse_run
+    local highClassicGhost = {
+        flavor = "forever", level = 55, faction = "Alliance", raceFile = "NightElf",
+        isDead = false, isGhost = true, isDeadOrGhost = true,
+        position = gyPos, graveyardPos = gyPos, corpsePos = corpseNear,
+    }
+    local clRes = dr:EvaluateDeath(highClassicGhost, { orderedNodes = { questStep } }, oracle)
+    assertEq(clRes.kind, "corpse_run", "Level 55 Forever ghost must prefer corpse_run over 10m Rez Sickness")
+    assertEq(clRes.reason, "avoid_sickness", "Classic corpse run reason must be avoid_sickness")
+    assertEq(ml:GetRouteStyle("corpse_run").badge, "RIP", "Corpse run badge must be RIP")
+
+    -- 4) Retail level 70 ghost (1m sickness penalty = 85s) with very far corpse (2500y = 200s) and next quest right beside GY -> Spirit Healer wins
+    local gyStep = {
+        id = "obj:99999:1", kind = "objective", questID = 99999,
+        locations = { { uiMapID = 1448, instanceID = 1, x = 50.5, y = 50.0, coordSpace = "map" } },
+    }
+    local retailFarCorpse = { uiMapID = 1448, instanceID = 1, x = 95.0, y = 95.0, mapX = 95.0, mapY = 95.0, coordSpace = "map" } -- ~2545y
+    local retailGhost = {
+        flavor = "retail", level = 70, faction = "Alliance", raceFile = "Human",
+        isDead = false, isGhost = true, isDeadOrGhost = true,
+        position = gyPos, graveyardPos = gyPos, corpsePos = retailFarCorpse,
+    }
+    local retRes = dr:EvaluateDeath(retailGhost, { orderedNodes = { gyStep } }, oracle)
+    assertEq(retRes.kind, "spirit_healer", "Retail ghost with long corpse run vs 1m sickness must choose Spirit Healer")
+
+    -- 5) Unreachable corpse (corpsePos = nil) -> Spirit Healer fallback
+    local unreachRes = dr:EvaluateDeath({
+        flavor = "forever", level = 55, faction = "Alliance",
+        isDead = false, isGhost = true, isDeadOrGhost = true,
+        position = gyPos, graveyardPos = gyPos, corpsePos = nil,
+    }, { orderedNodes = { questStep } }, oracle)
+    assertEq(unreachRes.kind, "spirit_healer", "Unreachable corpse must recommend Spirit Healer")
+    assertEq(unreachRes.reason, "corpse_unreachable", "Reason must be corpse_unreachable")
+
+    -- 6) CharacterAPI:GetCorpsePosition fallback to _lastAliveMapID & resurrect clears death step
+    cap._lastAliveMapID = 1448
+    _G.C_DeathInfo = {
+        GetCorpseMapPosition = function(mapID)
+            if mapID == 1448 then
+                return { GetXY = function() return 0.58, 0.50 end }
+            end
+            return nil
+        end,
+    }
+    local fetchedCorpse = cap:GetCorpsePosition(nil)
+    assertTrue(fetchedCorpse ~= nil and fetchedCorpse.uiMapID == 1448 and math.abs(fetchedCorpse.x - 58.0) < 0.1,
+        "CharacterAPI:GetCorpsePosition must convert 0..1 map coords using _lastAliveMapID fallback")
+
+    local alivePlan = dr:InjectDeathStep(deadPlan, { isDead = false, isGhost = false, isDeadOrGhost = false }, oracle)
+    assertEq(alivePlan.orderedNodes[1].id, "obj:8461:1", "Resurrecting must clear death step and resume route")
+
+    _G.UnitIsDead = savedDead
+    _G.UnitIsGhost = savedGhost
+    _G.UnitIsDeadOrGhost = savedDG
+    _G.C_DeathInfo = savedDI
+    cap._lastAliveMapID = savedLastAlive
+    cap._lastGraveyardPos = savedLastGY
+end
+
+print("[Test 41] Always turn in quests on the way & smart nearby pickups when no better time exists")
+do
+    local CR = _G.ChronoRoute
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local cfg = { mode = "auto", autoPreset = "leveling", targetSubMode = "recommended" }
+    local modeSig = rs:ComputeModeSignature(cfg)
+
+    -- 1) En-route Turn-In: player (20,50) -> obj:Main (60,50) passes right past ready turnin:OnWay (40,51)
+    local gTurn = qg:New():BuildFromRecords({
+        [93001] = {
+            questID = 93001, name = "Main Route Obj", minLevel = 50, questLevel = 54, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 60, y = 50, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 60, y = 50, coordSpace = "map" } } } },
+        },
+        [93002] = {
+            questID = 93002, name = "En-Route Turnin", minLevel = 50, questLevel = 54, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 40, y = 51, coordSpace = "map" } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 40, y = 51, coordSpace = "map" } },
+            objectives = {},
+        },
+    })
+    local snapTurn = {
+        flavor = "forever", level = 54, faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 20, y = 50, mapX = 20, mapY = 50, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = {
+            [93001] = { questID = 93001, isComplete = false, objectives = { { text = "0/5 Main", finished = false } } },
+            [93002] = { questID = 93002, isComplete = true, objectives = {} },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    local prevTurn = {
+        mode = "auto", preset = "leveling", modeSignature = modeSig, originInstanceID = 1,
+        graph = gTurn, activeQuestIDs = { 93001, 93002 },
+        orderedNodes = { gTurn.nodes["obj:93001:1"], gTurn.nodes["turnin:93002"] },
+    }
+    local colTurn = lc:Collapse(gTurn, snapTurn, {})
+    local cluTurn = sc:Build(colTurn, false)
+    local freshTurn = rs:CreateSolveJob(colTurn, cluTurn, snapTurn, cfg, oracle):RunToCompletion()
+    local stabTurn = rs:StabilizePlan(prevTurn, freshTurn, colTurn, snapTurn, { forceReplan = false, modeSignature = modeSig, oracle = oracle })
+    assertEq(freshTurn.orderedNodes[1].id, "turnin:93002", "Fresh solve must weave on-the-way turnin before Main obj")
+    assertEq(stabTurn.orderedNodes[1].id, "turnin:93002", "Stabilized plan must weave on-the-way turnin before riding past it")
+
+    -- 2) Smart Nearby Pickup: pickup:93012 right beside player (22,50) whose objectives share camp with obj:93011 (60,50),
+    --    while unrelated pickup:93013 whose objectives are far off-route (95,95) is NOT pulled to #1
+    local gPick = qg:New():BuildFromRecords({
+        [93011] = {
+            questID = 93011, name = "Main Camp Quest", minLevel = 50, questLevel = 54, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 60, y = 50, coordSpace = "map" } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 20, y = 50, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 60, y = 50, coordSpace = "map" } } } },
+        },
+        [93012] = {
+            questID = 93012, name = "Same-Camp Nearby Pickup", minLevel = 50, questLevel = 54, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 22, y = 50, coordSpace = "map" } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 22, y = 50, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 61, y = 50, coordSpace = "map" } } } },
+        },
+        [93013] = {
+            questID = 93013, name = "Off-Route Side Pickup", minLevel = 50, questLevel = 54, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 22.5, y = 50, coordSpace = "map" } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 95, y = 95, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 95, y = 95, coordSpace = "map" } } } },
+        },
+    })
+    local snapPick = {
+        flavor = "forever", level = 54, faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 20, y = 50, mapX = 20, mapY = 50, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = {
+            [93011] = { questID = 93011, isComplete = false, objectives = { { text = "0/5 Camp", finished = false } } },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    local colPick = lc:Collapse(gPick, snapPick, {})
+    local prevPick = {
+        mode = "auto", preset = "leveling", modeSignature = modeSig, originInstanceID = 1,
+        graph = gPick, activeQuestIDs = { 93011 },
+        orderedNodes = { gPick.nodes["obj:93011:1"] },
+    }
+    local wovenPick = rs:WeaveEnRouteTurninsAndPickups({ gPick.nodes["obj:93011:1"] }, snapPick.position, colPick, snapPick, cfg, oracle, {})
+    assertEq(wovenPick[1].id, "pickup:93012", "Nearby pickup matching upcoming camp must be picked up before heading to camp")
+    assertEq(wovenPick[2].id, "obj:93011:1", "Main camp objective immediately follows its matching pickup")
+    assertNotContainsNode(wovenPick, "pickup:93013", "Off-route quest with objectives 2000y away must NOT be force-woven")
+
+    -- 3) Deferred pickup ("no better time"): leg 1 (20,50)->Step1 (30,50) overshoots P (31.5,50) by ~10.7s,
+    --    whereas leg 2 Step1 (30,50)->Camp (60,50) passes directly over P (0s detour) -> pickup waits for Step 2!
+    local gBetter = qg:New():BuildFromRecords({
+        [93021] = {
+            questID = 93021, name = "Midway Stop", minLevel = 50, questLevel = 54, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 30, y = 50, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 30, y = 50, coordSpace = "map" } } } },
+        },
+        [93022] = {
+            questID = 93022, name = "Camp Stop", minLevel = 50, questLevel = 54, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 60, y = 50, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 60, y = 50, coordSpace = "map" } } } },
+        },
+        [93023] = {
+            questID = 93023, name = "Better-Time Pickup", minLevel = 50, questLevel = 54, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 31.5, y = 50, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 60.5, y = 50, coordSpace = "map" } } } },
+        },
+    })
+    local snapBetter = {
+        flavor = "forever", level = 54, faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 20, y = 50, mapX = 20, mapY = 50, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = {
+            [93021] = { questID = 93021, isComplete = false, objectives = { { text = "0/5 Mid", finished = false } } },
+            [93022] = { questID = 93022, isComplete = false, objectives = { { text = "0/5 Camp", finished = false } } },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    local colBetter = lc:Collapse(gBetter, snapBetter, {})
+    local wovenBetter = rs:WeaveEnRouteTurninsAndPickups(
+        { gBetter.nodes["obj:93021:1"], gBetter.nodes["obj:93022:1"] },
+        snapBetter.position, colBetter, snapBetter, cfg, oracle, {}
+    )
+    assertEq(wovenBetter[1].id, "obj:93021:1", "Step 1 Midway Stop stays first rather than overshooting to grab Better-Time Pickup")
+    assertEq(wovenBetter[2].id, "pickup:93023", "Better-Time Pickup is picked up on the direct 0s-detour leg after Step 1")
+    assertEq(wovenBetter[3].id, "obj:93022:1", "Camp Stop follows cleanly after picking up 93023")
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

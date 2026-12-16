@@ -35,6 +35,8 @@ Solver\DungeonPrep.lua
 Solver\RouteSolver.lua
 Automation\RouteQuestTracker.lua
 Automation\VendorRouting.lua
+Automation\HearthstoneRouting.lua
+Automation\DeathRouting.lua
 UI\XPBuffBar.lua
 UI\DungeonRecommendBar.lua
 UI\ModePanel.lua

@@ -43,6 +43,9 @@ EventBus.EVENTS = {
     "SKILL_LINES_CHANGED",
     "TAXIMAP_OPENED",
     "PLAYER_REGEN_ENABLED",
+    "PLAYER_DEAD",
+    "PLAYER_ALIVE",
+    "PLAYER_UNGHOST",
     "UNIT_AURA",
     "BAG_UPDATE_COOLDOWN",
     "SPELL_UPDATE_COOLDOWN",
@@ -168,7 +171,14 @@ function EventBus:DispatchPlan(plan, snapshot)
 
         local cleanTitle = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
         local suppress = (not isTravelPhase) and (areaRes and areaRes.suppress == true)
-        local markerKind = (not isTravelPhase and first.kind == "vendor") and "vendor" or legKind
+        local markerKind = legKind
+        if not isTravelPhase then
+            if first.kind == "bind_hearth" or first.kind == "corpse_run" or first.kind == "spirit_healer"
+                or first.kind == "dead_release" or first.kind == "vendor"
+            then
+                markerKind = first.kind
+            end
+        end
         local badge = (CR.Navigation.MapLines and CR.Navigation.MapLines.GetRouteStyle and CR.Navigation.MapLines:GetRouteStyle(markerKind).badge) or "1"
         local objectiveAreas = nil
         if not isTravelPhase and first.kind == "objective"
@@ -595,7 +605,9 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
     end
 
     local vr = CR.Automation and CR.Automation.VendorRouting
-    if vr and vr.ShouldTriggerLiveUpdate and vr:ShouldTriggerLiveUpdate(plan, evalSnap.position, evalSnap) then
+    local isDeadNow = evalSnap.isDeadOrGhost or evalSnap.isDead or evalSnap.isGhost
+        or (_G.UnitIsDeadOrGhost and _G.UnitIsDeadOrGhost("player") == true)
+    if not isDeadNow and vr and vr.ShouldTriggerLiveUpdate and vr:ShouldTriggerLiveUpdate(plan, evalSnap.position, evalSnap) then
         local sq, sn = nil, nil
         if CR.Config and CR.Config.GetSkippedLookup then
             sq, sn = CR.Config:GetSkippedLookup(evalSnap.activeQuests)
@@ -800,6 +812,12 @@ function CR:RunSolveNow(options)
     if self.Automation and self.Automation.VendorRouting and self.Automation.VendorRouting.InjectVendorStep then
         plan = self.Automation.VendorRouting:InjectVendorStep(plan, snapshot, skippedNodes)
     end
+    if self.Automation and self.Automation.HearthstoneRouting and self.Automation.HearthstoneRouting.InjectBindStep then
+        plan = self.Automation.HearthstoneRouting:InjectBindStep(plan, snapshot, skippedNodes, self.Navigation and self.Navigation.TravelOracle)
+    end
+    if self.Automation and self.Automation.DeathRouting and self.Automation.DeathRouting.InjectDeathStep then
+        plan = self.Automation.DeathRouting:InjectDeathStep(plan, snapshot, self.Navigation and self.Navigation.TravelOracle)
+    end
     local bagSig, objSig, finSig = ComputeQuestBagSignature(plan, snapshot)
     EventBus._lastQuestSigPlan = plan
     EventBus._lastQuestBagSig = bagSig
@@ -839,6 +857,12 @@ function EventBus:PumpJob()
         end
         if CR.Automation and CR.Automation.VendorRouting and CR.Automation.VendorRouting.InjectVendorStep then
             plan = CR.Automation.VendorRouting:InjectVendorStep(plan, self._pendingSnapshot, finalSkippedNodes)
+        end
+        if CR.Automation and CR.Automation.HearthstoneRouting and CR.Automation.HearthstoneRouting.InjectBindStep then
+            plan = CR.Automation.HearthstoneRouting:InjectBindStep(plan, self._pendingSnapshot, finalSkippedNodes, CR.Navigation and CR.Navigation.TravelOracle)
+        end
+        if CR.Automation and CR.Automation.DeathRouting and CR.Automation.DeathRouting.InjectDeathStep then
+            plan = CR.Automation.DeathRouting:InjectDeathStep(plan, self._pendingSnapshot, CR.Navigation and CR.Navigation.TravelOracle)
         end
         local bagSig, objSig, finSig = ComputeQuestBagSignature(plan, self._pendingSnapshot)
         self._lastQuestSigPlan = plan
@@ -1000,11 +1024,36 @@ if _G.CreateFrame then
                 EventBus:HandleBagOrDurabilityUpdate(event)
             end
             return
+        elseif event == "PLAYER_DEAD" then
+            EventBus:MarkDirty(event, true)
+            return
+        elseif event == "PLAYER_ALIVE" then
+            if CR.Compat and CR.Compat.CharacterAPI then
+                if _G.UnitIsGhost and _G.UnitIsGhost("player") == true then
+                    CR.Compat.CharacterAPI._lastGraveyardPos = CR.Compat.CharacterAPI:GetPosition()
+                else
+                    CR.Compat.CharacterAPI._lastGraveyardPos = nil
+                end
+            end
+            EventBus:MarkDirty(event, true)
+            return
+        elseif event == "PLAYER_UNGHOST" then
+            if CR.Compat and CR.Compat.CharacterAPI then
+                CR.Compat.CharacterAPI._lastGraveyardPos = nil
+            end
+            EventBus:MarkDirty(event, true)
+            return
         elseif event == "HEARTHSTONE_BOUND" then
             CR.Config:Init()
             if CR.Compat.CharacterAPI and CR.Config.charDb then
                 CR.Config.charDb.hearthBindPos = CR.Compat.CharacterAPI:GetPosition()
+                CR.Config.charDb.hearthBindLocation = (_G.GetBindLocation and _G.GetBindLocation()) or CR.Config.charDb.hearthBindLocation
             end
+            if CR.Navigation and CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.ClearCache then
+                CR.Navigation.TravelOracle:ClearCache()
+            end
+            EventBus:MarkDirty(event, true)
+            return
         elseif event == "PLAYER_REGEN_ENABLED" then
             if CR.Automation.RouteQuestTracker then CR.Automation.RouteQuestTracker:OnCombatEnd() end
             if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.OnCombatEnd then
@@ -1037,6 +1086,17 @@ if _G.CreateFrame then
                             CR.UI.TrackerDock:ScheduleRelayout(0.05)
                         else
                             CR.UI.TrackerDock:Relayout()
+                        end
+                    end
+                    if CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.GetHearthstoneReady
+                        and CR.lastSnapshot and CR.lastSnapshot.hearthReady ~= nil
+                    then
+                        local nowReady = CR.Compat.CharacterAPI:GetHearthstoneReady()
+                        if nowReady ~= CR.lastSnapshot.hearthReady then
+                            if CR.Navigation and CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.ClearCache then
+                                CR.Navigation.TravelOracle:ClearCache()
+                            end
+                            EventBus:MarkDirty("hearth_cooldown_changed", false)
                         end
                     end
                 end)

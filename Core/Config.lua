@@ -18,6 +18,7 @@ Config.DEFAULTS = {
     autoRepairCriticalPct = 25,
     autoSellTrash = true,
     autoRepairGear = true,
+    autoHearthRouting = true,
     autoTrainSkills = true,
     showArrow = true,
     showArrowETA = true,
@@ -39,6 +40,7 @@ Config.CHAR_DEFAULTS = {
     manualPinnedQuestID = nil,
     knownFlightNodes = {},
     hearthBindPos = nil,
+    hearthBindLocation = nil,
     skippedSteps = {},
     committedPlan = nil,
 }
@@ -230,7 +232,9 @@ function Config:SaveCommittedPlan(plan)
     }
     for _, node in ipairs(plan.orderedNodes) do
         if #nodes >= 30 then break end
-        if node and node.id and node.kind ~= "vendor" then
+        local k = node and node.kind
+        local isEphemeral = (k == "vendor" or k == "bind_hearth" or k == "dead_release" or k == "corpse_run" or k == "spirit_healer")
+        if node and node.id and not isEphemeral then
             local objCopy = nil
             if type(node.objectiveIndices) == "table" and #node.objectiveIndices > 0 then
                 objCopy = {}

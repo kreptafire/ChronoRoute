@@ -239,7 +239,10 @@ function VendorRouting:EvaluateNeed(snapshot, currentPlan, skippedNodes)
     if CR.Config and CR.Config.Get and CR.Config:Get("autoVendorRouting") == false then
         return nil
     end
-    if not snapshot or not snapshot.position or snapshot.onTaxi then
+    if not snapshot or not snapshot.position or snapshot.onTaxi
+        or snapshot.isDeadOrGhost or snapshot.isDead or snapshot.isGhost
+        or (_G.UnitIsDeadOrGhost and _G.UnitIsDeadOrGhost("player") == true)
+    then
         return nil
     end
 
@@ -394,6 +397,11 @@ end
 
 function VendorRouting:ShouldTriggerLiveUpdate(currentPlan, pos, snapshot)
     if CR.Config and CR.Config.Get and CR.Config:Get("autoVendorRouting") == false then
+        return false
+    end
+    if (snapshot and (snapshot.isDeadOrGhost or snapshot.isDead or snapshot.isGhost))
+        or (_G.UnitIsDeadOrGhost and _G.UnitIsDeadOrGhost("player") == true)
+    then
         return false
     end
     if not pos or type(currentPlan) ~= "table" or type(currentPlan.orderedNodes) ~= "table" then

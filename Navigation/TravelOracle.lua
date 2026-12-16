@@ -9,6 +9,9 @@ TravelOracle.MOONGLADE_SPELL_ID = 18960
 TravelOracle.GROUND_SPEED_YPS = 11.2
 TravelOracle.MAX_DISCOVER_FP_WALK_SECONDS = 180
 TravelOracle.DISCOVER_FP_PREFERENCE_BONUS = 15 -- Slight bonus to incentivize discovering a nearby unlearned hub
+TravelOracle.HEARTH_MIN_SAVINGS_SEC = 90
+TravelOracle.HEARTH_MIN_SAVINGS_RETAIL_SEC = 60
+TravelOracle.HEARTH_MIN_DIST_YARDS = 500
 
 local MAP_PCT_TO_YARDS = 40
 
@@ -297,38 +300,7 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot)
         end
     end
 
-    -- 3. Hearthstone (if ready and bound on destination continent/zone)
-    if snapshot and snapshot.hearthReady then
-        local bindPos = snapshot.hearthBindPos
-        if not bindPos and snapshot.hearthBindMapID and wTo.uiMapID and snapshot.hearthBindMapID == wTo.uiMapID then
-            bindPos = { uiMapID = snapshot.hearthBindMapID, instanceID = wTo.instanceID, x = wTo.x, y = wTo.y }
-        end
-        if bindPos then
-            local wBind = net and net:ToWorldPos(bindPos) or bindPos
-            if wBind.instanceID == wTo.instanceID then
-                local onward = PlanSameContinent(wBind, wTo, snapshot, speed)
-                local hsSec = 10 + (onward and onward.seconds or (120 / speed))
-                local legs = {
-                    {
-                        kind = "hearth",
-                        itemID = 6948,
-                        label = "Use Hearthstone (" .. tostring(snapshot.hearthBindLocation or "Inn") .. ")",
-                        from = wFrom,
-                        to = wBind,
-                        seconds = 10,
-                    },
-                }
-                if onward then AppendLegs(legs, onward.legs) end
-                candidates[#candidates + 1] = {
-                    seconds = hsSec,
-                    mode = "hearth",
-                    legs = legs,
-                }
-            end
-        end
-    end
-
-    -- 4. Cross-continent Boats & Zeppelins
+    -- 3. Cross-continent Boats & Zeppelins
     if net and wFrom.instanceID ~= wTo.instanceID then
         local faction = snapshot and snapshot.faction or "Alliance"
         for _, tr in ipairs(net.TRANSPORTS) do
@@ -366,6 +338,67 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot)
         end
     end
 
+    -- 4. Strategic Hearthstone / Astral Recall (only burn cooldown when saving meaningful travel time vs non-hearth)
+    local bestNonHearth = candidates[1]
+    for i = 2, #candidates do
+        if candidates[i].seconds < bestNonHearth.seconds then
+            bestNonHearth = candidates[i]
+        end
+    end
+    if snapshot and snapshot.hearthReady then
+        local bindPos = snapshot.hearthBindPos
+        if not bindPos and snapshot.hearthBindMapID and wTo.uiMapID and snapshot.hearthBindMapID == wTo.uiMapID then
+            bindPos = { uiMapID = snapshot.hearthBindMapID, instanceID = wTo.instanceID, x = wTo.x, y = wTo.y }
+        end
+        if bindPos then
+            local wBind = net and net:ToWorldPos(bindPos) or bindPos
+            if wBind.instanceID == wTo.instanceID then
+                local distFromBind = (wFrom.instanceID == wBind.instanceID) and DistYards(wFrom, wBind) or math.huge
+                if distFromBind >= self.HEARTH_MIN_DIST_YARDS then
+                    local onward = PlanSameContinent(wBind, wTo, snapshot, speed)
+                    local bindToDestDist = DistYards(wBind, wTo)
+                    if onward or bindToDestDist < 120 then
+                        local hsSec = 10 + (onward and onward.seconds or (bindToDestDist / speed))
+                        local minSavings = (snapshot.flavor == "retail")
+                            and self.HEARTH_MIN_SAVINGS_RETAIL_SEC
+                            or self.HEARTH_MIN_SAVINGS_SEC
+                        local savedSec = bestNonHearth and (bestNonHearth.seconds - hsSec) or 600
+                        if not bestNonHearth or savedSec >= minSavings then
+                            local savedRounded = math.floor(math.max(0, savedSec) + 0.5)
+                            local bindName = tostring(snapshot.hearthBindLocation or "Inn")
+                            local saveTag
+                            if savedRounded >= 60 then
+                                saveTag = string.format("saves ~%dm", math.floor(savedRounded / 60 + 0.5))
+                            else
+                                saveTag = string.format("saves ~%ds", savedRounded)
+                            end
+                            local verb = (snapshot.hearthSourceKind == "spell") and "Cast Astral Recall" or "Use Hearthstone"
+                            local legs = {
+                                {
+                                    kind = "hearth",
+                                    itemID = snapshot.hearthSourceKind ~= "spell" and (snapshot.hearthSourceID or 6948) or nil,
+                                    spellID = snapshot.hearthSourceKind == "spell" and (snapshot.hearthSourceID or 556) or nil,
+                                    label = string.format("%s (%s — %s)", verb, bindName, saveTag),
+                                    savedSeconds = savedRounded,
+                                    from = wFrom,
+                                    to = wBind,
+                                    seconds = 10,
+                                },
+                            }
+                            if onward then AppendLegs(legs, onward.legs) end
+                            candidates[#candidates + 1] = {
+                                seconds = hsSec,
+                                mode = "hearth",
+                                savedSeconds = savedRounded,
+                                legs = legs,
+                            }
+                        end
+                    end
+                end
+            end
+        end
+    end
+
     local bestPlan = candidates[1]
     for i = 2, #candidates do
         if candidates[i].seconds < bestPlan.seconds then
@@ -396,7 +429,12 @@ function TravelOracle:EstimateTravelSeconds(fromPos, toPos, snapshot)
     if not fromPos or not toPos then
         return 300, "unknown"
     end
-    local key = PosKey(fromPos) .. "->" .. PosKey(toPos) .. ":" .. tostring(snapshot and snapshot.hearthReady) .. ":" .. tostring(snapshot and snapshot.classFile)
+    local hsBindKey = (snapshot and snapshot.hearthReady and snapshot.hearthBindPos)
+        and PosKey(snapshot.hearthBindPos)
+        or tostring(snapshot and snapshot.hearthReady and snapshot.hearthBindMapID or "")
+    local hsSrc = (snapshot and snapshot.hearthReady) and tostring(snapshot.hearthSourceKind or "") or ""
+    local key = PosKey(fromPos) .. "->" .. PosKey(toPos) .. ":" .. tostring(snapshot and snapshot.hearthReady)
+        .. ":" .. hsBindKey .. ":" .. hsSrc .. ":" .. tostring(snapshot and snapshot.classFile)
     self._estimateCache = self._estimateCache or {}
     local cached = self._estimateCache[key]
     if cached then

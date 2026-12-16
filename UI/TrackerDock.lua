@@ -142,6 +142,19 @@ local function QueryEntityName(entityID, kind)
     return nil
 end
 
+local function FormatDurationShort(sec)
+    if type(sec) ~= "number" or sec <= 0 then return nil end
+    local r = math.floor(sec + 0.5)
+    local m = math.floor(r / 60)
+    local s = r % 60
+    if m > 0 and s > 0 then
+        return string.format("%dm %ds", m, s)
+    elseif m > 0 then
+        return string.format("%dm", m)
+    end
+    return string.format("%ds", s)
+end
+
 local function QueryZoneName(uiMapID)
     if type(uiMapID) ~= "number" or uiMapID <= 0 then return nil end
     if _G.C_Map and type(_G.C_Map.GetMapInfo) == "function" then
@@ -275,6 +288,39 @@ function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
         elseif detailLine then
             return detailLine
         end
+    elseif node.kind == "bind_hearth" then
+        local saveTxt = FormatDurationShort(node.savedSeconds)
+        local detail = "Set home at " .. tostring(node.hubName or "Inn")
+        if saveTxt then
+            detail = detail .. " (saves ~" .. saveTxt .. " return)"
+        end
+        return placePart and (detail .. "\nAt: " .. placePart) or detail
+    elseif node.kind == "dead_release" then
+        return node.detail or "Click Release Spirit to evaluate Corpse Run vs Spirit Healer"
+    elseif node.kind == "corpse_run" then
+        local runTxt = FormatDurationShort(node.corpseRunSeconds)
+        local sickTxt = (type(node.sicknessSeconds) == "number" and node.sicknessSeconds > 0)
+            and FormatDurationShort(node.sicknessSeconds)
+            or nil
+        local detail = runTxt and ("~" .. runTxt .. " run") or "Run to corpse"
+        if sickTxt then
+            detail = detail .. " (avoids " .. sickTxt .. " sickness)"
+        end
+        return placePart and (detail .. "\nAt: " .. placePart) or detail
+    elseif node.kind == "spirit_healer" then
+        local reasonTxt
+        if node.reason == "no_sickness_faster" then
+            reasonTxt = "No Rez Sickness (<= lvl 10)"
+        elseif node.reason == "corpse_unreachable" then
+            reasonTxt = "Corpse unreachable"
+        else
+            reasonTxt = "Faster than corpse run"
+        end
+        local saveTxt = FormatDurationShort(node.savedSeconds)
+        if saveTxt then
+            reasonTxt = reasonTxt .. " (saves ~" .. saveTxt .. ")"
+        end
+        return placePart and (reasonTxt .. "\nAt: " .. placePart) or reasonTxt
     end
     return placePart
 end
@@ -312,6 +358,14 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot)
             suffix = " |cffff5555(Low Gear)|r"
         end
         return prefix .. vName .. suffix
+    elseif node.kind == "bind_hearth" then
+        return "|cff33ccffBind Hearthstone:|r " .. tostring(node.innName or "Innkeeper")
+    elseif node.kind == "dead_release" then
+        return "|cffff5555You Died:|r Release Spirit"
+    elseif node.kind == "corpse_run" then
+        return "|cff88ccffRetrieve Corpse:|r Run to Body"
+    elseif node.kind == "spirit_healer" then
+        return "|cffffd200Resurrect:|r Talk to Spirit Healer"
     end
     local rec = graph and graph.quests and node.questID and graph.quests[node.questID]
     local qName = (rec and rec.name) or ("Quest " .. tostring(node.questID or ""))
