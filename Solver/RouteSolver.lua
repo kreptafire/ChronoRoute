@@ -296,6 +296,190 @@ local function NodeLocation(node)
     return locs and locs[1] or nil
 end
 
+function RouteSolver:ComputeModeSignature(config)
+    config = config or {}
+    local mode = config.mode or "auto"
+    local tq = {}
+    for i, qID in ipairs(config.targetQuests or {}) do
+        tq[i] = tostring(qID)
+    end
+    local pinned = ""
+    if mode == "target" and CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID then
+        pinned = tostring(CR.Config.charDb.manualPinnedQuestID)
+    end
+    return table.concat({
+        tostring(mode),
+        tostring(config.autoPreset or "leveling"),
+        tostring(config.targetSubMode or "recommended"),
+        tostring(config.selectedDungeonID or ""),
+        tostring(config.reputationFactionID or ""),
+        table.concat(tq, ","),
+        pinned,
+    }, "|")
+end
+
+--- Preserves the committed step sequence across passive updates & inter-step travel so next steps do not reshuffle mid-route.
+function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opts)
+    if type(freshPlan) ~= "table" then return freshPlan end
+    opts = opts or {}
+    local modeSig = opts.modeSignature or self:ComputeModeSignature(freshPlan)
+    local curInst = (snapshot and snapshot.position and snapshot.position.instanceID) or 1
+
+    freshPlan.modeSignature = modeSig
+    freshPlan.originInstanceID = curInst
+
+    if opts.forceReplan == true
+        or type(prevPlan) ~= "table"
+        or prevPlan.modeSignature ~= modeSig
+        or type(prevPlan.orderedNodes) ~= "table"
+        or #prevPlan.orderedNodes == 0
+        or not collapsed
+        or type(collapsed.graph) ~= "table"
+        or type(collapsed.nodeStates) ~= "table"
+    then
+        return freshPlan
+    end
+
+    local freshNodes = freshPlan.orderedNodes or {}
+    local freshByID = {}
+    for _, n in ipairs(freshNodes) do
+        if n and n.id then
+            freshByID[n.id] = n
+        end
+    end
+
+    local skippedNodes = opts.skippedNodes or {}
+    local skippedQuests = opts.skippedQuests or {}
+    local graph = collapsed.graph
+    local nodeStates = collapsed.nodeStates
+
+    local kept = {}
+    local presentIDs = {}
+
+    local function isSkipped(id, qID)
+        if id and skippedNodes[id] then return true end
+        if qID and skippedQuests[qID] then return true end
+        return false
+    end
+
+    for _, prevNode in ipairs(prevPlan.orderedNodes) do
+        if prevNode and prevNode.id and not isSkipped(prevNode.id, prevNode.questID) then
+            if prevNode.kind == "dungeon" then
+                local fn = freshByID[prevNode.id]
+                if fn then
+                    kept[#kept + 1] = fn
+                    presentIDs[fn.id] = true
+                end
+            elseif prevNode.kind == "objective" and type(prevNode.objectiveIndices) == "table" and #prevNode.objectiveIndices > 1 then
+                local remIndices = {}
+                local baseNode = nil
+                local seenLocs = {}
+                local mergedLocs = {}
+                for _, idx in ipairs(prevNode.objectiveIndices) do
+                    local nid = "obj:" .. tostring(prevNode.questID) .. ":" .. tostring(idx)
+                    if not isSkipped(nid, prevNode.questID) then
+                        local gNode = graph.nodes[nid]
+                        local st = nodeStates[nid]
+                        if gNode and st and st.status ~= "done" and st.status ~= "locked" then
+                            remIndices[#remIndices + 1] = idx
+                            presentIDs[nid] = true
+                            if not baseNode then baseNode = gNode end
+                            for _, loc in ipairs(gNode.locations or {}) do
+                                local lk = LocKey(loc)
+                                if not seenLocs[lk] then
+                                    seenLocs[lk] = true
+                                    mergedLocs[#mergedLocs + 1] = loc
+                                end
+                            end
+                        end
+                    end
+                end
+                if #remIndices >= 1 and baseNode then
+                    local rebuilt = CloneObjectiveNode(baseNode)
+                    rebuilt.objectiveIndices = remIndices
+                    rebuilt.locations = mergedLocs
+                    rebuilt.mergedCount = #remIndices
+                    kept[#kept + 1] = rebuilt
+                    presentIDs[rebuilt.id] = true
+                end
+            else
+                local gNode = graph.nodes[prevNode.id]
+                local st = nodeStates[prevNode.id]
+                if gNode and st and st.status ~= "done" and st.status ~= "locked" then
+                    kept[#kept + 1] = gNode
+                    presentIDs[gNode.id] = true
+                end
+            end
+        end
+    end
+
+    if #kept == 0 then
+        return freshPlan
+    end
+
+    -- Verify head node is currently executable (ready)
+    local head = kept[1]
+    if head.kind ~= "dungeon" then
+        local headReady = false
+        if head.kind == "objective" and type(head.objectiveIndices) == "table" and #head.objectiveIndices > 1 then
+            for _, idx in ipairs(head.objectiveIndices) do
+                local st = nodeStates["obj:" .. tostring(head.questID) .. ":" .. tostring(idx)]
+                if st and st.status == "ready" then
+                    headReady = true
+                    break
+                end
+            end
+        else
+            local st = nodeStates[head.id]
+            headReady = (st ~= nil and st.status == "ready")
+        end
+        if not headReady then
+            return freshPlan
+        end
+    end
+
+    -- Continent-abandonment escape hatch: if player manually hearthed/teleported away from prev continent
+    if not (snapshot and snapshot.onTaxi) and prevPlan.originInstanceID then
+        local headLoc = NodeLocation(head)
+        local headInst = headLoc and headLoc.instanceID
+        local freshHead = freshNodes[1]
+        local freshLoc = NodeLocation(freshHead)
+        local freshInst = freshLoc and freshLoc.instanceID
+        if headInst and prevPlan.originInstanceID == headInst and curInst ~= headInst and freshInst == curInst then
+            return freshPlan
+        end
+    end
+
+    -- Append newly unlocked/discovered tail steps without reordering committed steps
+    for _, fNode in ipairs(freshNodes) do
+        if fNode and fNode.id and not isSkipped(fNode.id, fNode.questID) then
+            local alreadyPresent = presentIDs[fNode.id] == true
+            if not alreadyPresent and fNode.kind == "objective" and type(fNode.objectiveIndices) == "table" then
+                for _, idx in ipairs(fNode.objectiveIndices) do
+                    if presentIDs["obj:" .. tostring(fNode.questID) .. ":" .. tostring(idx)] then
+                        alreadyPresent = true
+                        break
+                    end
+                end
+            end
+            if not alreadyPresent then
+                kept[#kept + 1] = fNode
+                presentIDs[fNode.id] = true
+                if fNode.kind == "objective" and type(fNode.objectiveIndices) == "table" then
+                    for _, idx in ipairs(fNode.objectiveIndices) do
+                        presentIDs["obj:" .. tostring(fNode.questID) .. ":" .. tostring(idx)] = true
+                    end
+                end
+            end
+        end
+    end
+
+    freshPlan.orderedNodes = kept
+    freshPlan.originInstanceID = prevPlan.originInstanceID or freshPlan.originInstanceID
+    freshPlan.committedPreserved = true
+    return freshPlan
+end
+
 function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracle)
     oracle = oracle or CR.Navigation.TravelOracle
     if oracle and oracle.ClearCache then oracle:ClearCache() end

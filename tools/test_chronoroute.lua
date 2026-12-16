@@ -2277,4 +2277,326 @@ do
     _G.LibStub = savedLibStub
 end
 
+print("[Test 26] Moonglade Nighthaven Druid FP never hydrates as general FP or flies direct to Felwood")
+do
+    local net = CR.Navigation.TravelNetwork
+    local oracle = CR.Navigation.TravelOracle
+    local savedCTaxi = _G.C_TaxiMap
+    local savedFaction = _G.UnitFactionGroup
+
+    _G.UnitFactionGroup = function() return "Alliance" end
+    _G.C_TaxiMap = {
+        GetTaxiNodesForMap = function(mapID)
+            local vec = function(x, y) return { GetXY = function() return x, y end } end
+            return {
+                { nodeID = 62, name = "Nighthaven, Moonglade", position = vec(0.441, 0.452), state = 1 },
+                { nodeID = 49, name = "Moonglade", position = vec(0.479, 0.671), state = 1 },
+                { nodeID = 65, name = "Talonbranch Glade, Felwood", position = vec(0.625, 0.242), state = 1 },
+            }
+        end,
+    }
+
+    CR.Config:Init()
+    net:HydrateFromClient(1450)
+    net:HydrateFromClient(1414)
+
+    assertEq(net.FLIGHT_NODES[62], nil, "Nighthaven Druid FP (node 62) must NEVER be hydrated as a general flight node")
+
+    local atNighthaven = { uiMapID = 1450, instanceID = 1, x = 7795.8, y = -2399.2, mapX = 44.1, mapY = 45.2 }
+    local toFelwood = { uiMapID = 1448, instanceID = 1, x = 6204.06, y = -1951.39, mapX = 62.5, mapY = 24.2 }
+
+    -- Case A: General Moonglade FP (49) & Talonbranch Glade (65) known -> must go to general Moonglade (49), then fly 49 -> 65
+    local snapKnown = {
+        faction = "Alliance",
+        classFile = "DRUID",
+        level = 55,
+        knownFlightNodes = { [49] = true, [65] = true },
+    }
+    local planKnown = oracle:PlanJourney(atNighthaven, toFelwood, snapKnown)
+    local taxiLeg = nil
+    for _, leg in ipairs(planKnown.legs or {}) do
+        if leg.kind == "taxi" then
+            taxiLeg = leg
+            break
+        end
+    end
+    assertTrue(taxiLeg ~= nil, "Must produce a taxi leg from Moonglade to Felwood")
+    assertEq(taxiLeg.originNode.nodeID, 49, "Origin must be general Moonglade FP (49), never Nighthaven (62)")
+    assertEq(taxiLeg.destNode.nodeID, 65, "Destination must be Talonbranch Glade (65)")
+
+    -- Case B: General Moonglade FP (49) unknown -> must discover 49 and fly 49 -> 65 (never direct Nighthaven -> Felwood)
+    local savedDBKnown = CR.Config.charDb.knownFlightNodes
+    CR.Config.charDb.knownFlightNodes = {}
+    local snapUnknown = {
+        faction = "Alliance",
+        classFile = "DRUID",
+        level = 55,
+        knownFlightNodes = { [65] = true, [27] = true },
+    }
+    local planDisc = oracle:PlanJourney(atNighthaven, toFelwood, snapUnknown)
+    assertEq(planDisc.legs[1].kind, "discover_fp", "Must prioritize discovering general Moonglade FP (49) when flying to Felwood")
+    assertEq(planDisc.legs[1].flightNode.nodeID, 49)
+    assertEq(planDisc.legs[2].originNode.nodeID, 49)
+    assertEq(planDisc.legs[2].destNode.nodeID, 65)
+
+    CR.Config.charDb.knownFlightNodes = savedDBKnown
+    _G.C_TaxiMap = savedCTaxi
+    _G.UnitFactionGroup = savedFaction
+end
+
+print("[Test 27] Flight/boat transport legs render distinct dashed lines/markers and skip ground terrain A*")
+do
+    local ml = CR.Navigation.MapLines
+    local oracle = CR.Navigation.TravelOracle
+    local tp = CR.Navigation.TerrainPathfinder
+
+    local walkStyle = ml:GetRouteStyle("walk")
+    local taxiStyle = ml:GetRouteStyle("taxi")
+    local boatStyle = ml:GetRouteStyle("boat")
+    assertEq(walkStyle.dashed, false, "Walking route must be solid")
+    assertEq(walkStyle.badge, "1")
+    assertEq(taxiStyle.dashed, true, "Flight route must be dashed")
+    assertEq(taxiStyle.badge, "FP")
+    assertTrue(taxiStyle.color[3] > taxiStyle.color[1], "Flight route must use distinct sky-blue color instead of ground green")
+    assertEq(boatStyle.dashed, true, "Boat route must be dashed")
+    assertEq(boatStyle.badge, "B")
+
+    local fpA = CR.Navigation.TravelNetwork.FLIGHT_NODES[49]
+    local fpB = CR.Navigation.TravelNetwork.FLIGHT_NODES[65]
+    local arc = oracle:GetTransportArcPolyline(fpA, fpB, "taxi")
+    assertEq(#arc, 11, "Same-continent transport arc must emit 11 points")
+
+    -- Simulate EventBus:DispatchPlan while standing right at Moonglade FP (49) so active leg is taxi -> Felwood (65)
+    local savedLibStub = _G.LibStub
+    local savedWM = _G.WorldMapFrame
+    local savedCM = _G.C_Map
+    local savedVec = _G.CreateVector2D
+    local routeCalled = 0
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then
+            return {
+                ForeverNavigation = {
+                    HasMap = function() return true end,
+                    Route = function()
+                        routeCalled = routeCalled + 1
+                        return { state = "no_path" }
+                    end,
+                },
+            }
+        end
+        return nil
+    end
+
+    local shownWorldLines = 0
+    local worldColorApplied = nil
+    local function MakeMockTex()
+        return {
+            _shown = false,
+            SetTexture = function() end,
+            SetVertexColor = function() end,
+            SetColorTexture = function(_, r, g, b, a) worldColorApplied = { r, g, b, a } end,
+            SetSize = function() end,
+            SetThickness = function() end,
+            SetStartPoint = function() end,
+            SetEndPoint = function() end,
+            ClearAllPoints = function() end,
+            SetPoint = function() end,
+            SetSnapToPixelGrid = function() end,
+            SetTexelSnappingBias = function() end,
+            Show = function(self) self._shown = true; shownWorldLines = shownWorldLines + 1 end,
+            Hide = function(self) self._shown = false end,
+            IsShown = function(self) return self._shown end,
+        }
+    end
+    local mockCanvas = {
+        GetWidth = function() return 1000 end,
+        GetHeight = function() return 668 end,
+        GetFrameLevel = function() return 10 end,
+        CreateLine = function() return MakeMockTex() end,
+        CreateTexture = function() return MakeMockTex() end,
+    }
+    _G.CreateVector2D = function(x, y) return { x = x, y = y, GetXY = function(s) return s.x, s.y end } end
+    _G.C_Map = {
+        GetWorldPosFromMapPos = function(mapID, v)
+            if mapID == 1414 then
+                if v.x == 0 and v.y == 0 then return 1, _G.CreateVector2D(10000, 0) end
+                return 1, _G.CreateVector2D(10000 - v.y * 8000, -v.x * 8000)
+            end
+            return nil
+        end,
+    }
+    _G.WorldMapFrame = {
+        IsShown = function() return true end,
+        GetMapID = function() return 1414 end,
+        GetCanvas = function() return mockCanvas end,
+        GetCanvasScale = function() return 1 end,
+    }
+    ml.worldLineFrame = mockCanvas
+    ml.worldPool = {}
+    ml.worldMarker = {
+        icon = MakeMockTex(),
+        text = { SetText = function(self, t) self._txt = t end },
+        GetParent = function() return mockCanvas end,
+        SetFrameLevel = function() end,
+        SetSize = function() end,
+        ClearAllPoints = function() end,
+        SetPoint = function() end,
+        Show = function() end,
+        Hide = function() end,
+    }
+
+    local graph = CR.Graph.QuestGraph:New()
+    graph:AddQuestRecord({
+        questID = 99301,
+        name = "Felwood Flight Test",
+        minLevel = 48,
+        questLevel = 52,
+        starters = { { uiMapID = 1448, instanceID = 1, x = 62.5, y = 24.2, coordSpace = "map" } },
+        objectives = {},
+    })
+    local plan = { mode = "auto", preset = "leveling", graph = graph, orderedNodes = { graph.nodes["pickup:99301"] } }
+    local snapAtFP = {
+        faction = "Alliance",
+        classFile = "DRUID",
+        level = 54,
+        onTaxi = false,
+        knownFlightNodes = { [49] = true, [65] = true },
+        position = { uiMapID = 1450, instanceID = 1, x = fpA.x, y = fpA.y, mapX = fpA.mapX, mapY = fpA.mapY },
+        activeQuests = {},
+    }
+
+    CR.EventBus._lastSteerKey = nil
+    tp:Cancel()
+    CR.EventBus:DispatchPlan(plan, snapAtFP)
+
+    assertEq(ml.routeKind, "taxi", "DispatchPlan on active flight leg must set MapLines routeKind to 'taxi'")
+    assertEq(ml.targetMarker and ml.targetMarker.badge, "FP", "Taxi destination marker must carry 'FP' badge")
+    assertEq(routeCalled, 0, "Flight leg must NOT invoke ground TerrainPathfinder.Route")
+    assertTrue(shownWorldLines > 10, "Dashed flight line must emit >10 dash segments on mock WorldMapFrame, got " .. tostring(shownWorldLines))
+    assertTrue(worldColorApplied ~= nil and worldColorApplied[3] == taxiStyle.color[3], "Flight dashes must use taxi sky-blue color")
+
+    tp:Cancel()
+    ml:Clear()
+    CR.Navigation.Arrow:Clear()
+    ml.worldLineFrame = nil
+    ml.worldPool = {}
+    ml.worldMarker = nil
+    CR.EventBus._lastSteerKey = nil
+    _G.LibStub = savedLibStub
+    _G.WorldMapFrame = savedWM
+    _G.C_Map = savedCM
+    _G.CreateVector2D = savedVec
+end
+
+print("[Test 28] Committed plan stability prevents inter-step travel from reshuffling planned steps")
+do
+    local rs = CR.Solver.RouteSolver
+    local graph = CR.Graph.QuestGraph:New()
+    graph:AddQuestRecord({
+        questID = 99401,
+        name = "Step 1 Pickup",
+        minLevel = 50,
+        questLevel = 54,
+        starters = { { uiMapID = 1448, instanceID = 1, x = 20, y = 20, coordSpace = "map" } },
+        objectives = {},
+    })
+    graph:AddQuestRecord({
+        questID = 99402,
+        name = "Step 2 Turnin",
+        minLevel = 50,
+        questLevel = 54,
+        starters = { { uiMapID = 1448, instanceID = 1, x = 80, y = 80, coordSpace = "map" } },
+        finishers = { { uiMapID = 1448, instanceID = 1, x = 80, y = 80, coordSpace = "map" } },
+        objectives = {},
+    })
+    graph:AddQuestRecord({
+        questID = 99403,
+        name = "Step 3 Objective",
+        minLevel = 50,
+        questLevel = 54,
+        starters = { { uiMapID = 1448, instanceID = 1, x = 75, y = 75, coordSpace = "map" } },
+        objectives = {
+            { kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 75, y = 75, coordSpace = "map" } } },
+        },
+    })
+    graph:AddQuestRecord({
+        questID = 99404,
+        name = "Step 4 Side Pickup",
+        minLevel = 50,
+        questLevel = 54,
+        starters = { { uiMapID = 1448, instanceID = 1, x = 45, y = 45, coordSpace = "map" } },
+        objectives = {},
+    })
+
+    local cfg = { mode = "auto", autoPreset = "leveling", targetSubMode = "recommended" }
+    local sig = rs:ComputeModeSignature(cfg)
+
+    -- Initial committed 4-step plan: 99401 -> turnin 99402 -> obj 99403 -> pickup 99404
+    local snapInitial = {
+        level = 54,
+        faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 20, y = 20, mapX = 20, mapY = 20 },
+        activeQuests = {
+            [99402] = { questID = 99402, title = "Step 2 Turnin", isComplete = true, objectives = {} },
+            [99403] = { questID = 99403, title = "Step 3 Objective", isComplete = false, objectives = { { text = "0/5 Mobs", finished = false } } },
+        },
+        completedQuests = {},
+        reputations = {},
+    }
+    local committedPlan = {
+        mode = "auto",
+        preset = "leveling",
+        modeSignature = sig,
+        originInstanceID = 1,
+        graph = graph,
+        orderedNodes = {
+            graph.nodes["pickup:99401"],
+            graph.nodes["turnin:99402"],
+            graph.nodes["obj:99403:1"],
+            graph.nodes["pickup:99404"],
+        },
+    }
+
+    -- Player finishes Step 1 (99401 completed) and travels past Step 4 (45, 45) on the way to Step 2 (80, 80)
+    local snapMoved = {
+        level = 54,
+        faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 45, y = 45, mapX = 45, mapY = 45 },
+        activeQuests = snapInitial.activeQuests,
+        completedQuests = { [99401] = true },
+        reputations = {},
+    }
+    local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapMoved, {})
+    local clusters = CR.Graph.SpatialCluster:Build(collapsed, false)
+    local freshScratch = rs:CreateSolveJob(collapsed, clusters, snapMoved, cfg, CR.Navigation.TravelOracle):RunToCompletion()
+    assertEq(freshScratch.orderedNodes[1].id, "pickup:99404", "Fresh solve from (45,45) picks nearby pickup:99404 first")
+
+    -- StabilizePlan preserves the committed sequence: Step 2 (turnin:99402) MUST stay first!
+    local stabilized = rs:StabilizePlan(committedPlan, freshScratch, collapsed, snapMoved, {
+        forceReplan = false,
+        modeSignature = sig,
+    })
+    assertEq(stabilized.committedPreserved, true, "StabilizePlan must preserve committed route when mode/player state unchanged")
+    assertEq(stabilized.orderedNodes[1].id, "turnin:99402", "Step 2 must stay next instead of reshuffling to Step 4")
+    assertEq(stabilized.orderedNodes[2].id, "obj:99403:1", "Step 3 must remain third in committed order")
+    assertEq(stabilized.orderedNodes[3].id, "pickup:99404", "Step 4 must remain last in committed order")
+
+    -- Explicit forceReplan or mode change adopts the fresh optimal order
+    local forced = rs:StabilizePlan(committedPlan, rs:CreateSolveJob(collapsed, clusters, snapMoved, cfg, CR.Navigation.TravelOracle):RunToCompletion(), collapsed, snapMoved, {
+        forceReplan = true,
+        modeSignature = sig,
+    })
+    assertEq(forced.committedPreserved, nil, "forceReplan=true must recalculate cleanly from fresh solve")
+    assertEq(forced.orderedNodes[1].id, "pickup:99404", "forceReplan=true adopts new nearest order")
+
+    -- Skipping Step 1 + stabilizing preserves [turnin:99402, obj:99403:1, pickup:99404]
+    local skippedResult = rs:StabilizePlan(committedPlan, freshScratch, collapsed, snapMoved, {
+        forceReplan = false,
+        modeSignature = sig,
+        skippedNodes = { ["turnin:99402"] = true },
+    })
+    assertEq(skippedResult.orderedNodes[1].id, "obj:99403:1", "Skipping Step 2 advances strictly to committed Step 3")
+    assertEq(skippedResult.orderedNodes[2].id, "pickup:99404", "Step 4 follows Step 3 after skip")
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

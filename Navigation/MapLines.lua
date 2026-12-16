@@ -25,6 +25,20 @@ MapLines.WORLD_MARKER_SIZE = 18
 MapLines.BATTLEFIELD_MARKER_SIZE = 14
 MapLines.UPDATE_INTERVAL = 0.033 -- ~30 Hz for lag-free real-time guidance
 
+MapLines.ROUTE_STYLES = {
+    walk        = { color = { 0.18, 0.92, 0.42, 0.90 }, markerColor = { 0.18, 0.92, 0.42, 1.0 }, dashed = false, badge = "1" },
+    discover_fp = { color = { 0.18, 0.92, 0.42, 0.90 }, markerColor = { 0.18, 0.92, 0.42, 1.0 }, dashed = false, badge = "1" },
+    taxi        = { color = { 0.25, 0.80, 1.00, 0.92 }, markerColor = { 0.25, 0.80, 1.00, 1.0 }, dashed = true,  dashPx = 12, badge = "FP" },
+    boat        = { color = { 0.10, 0.88, 0.92, 0.92 }, markerColor = { 0.10, 0.88, 0.92, 1.0 }, dashed = true,  dashPx = 12, badge = "B" },
+    zeppelin    = { color = { 1.00, 0.68, 0.20, 0.92 }, markerColor = { 1.00, 0.68, 0.20, 1.0 }, dashed = true,  dashPx = 12, badge = "Z" },
+    spell       = { color = { 0.78, 0.48, 1.00, 0.92 }, markerColor = { 0.78, 0.48, 1.00, 1.0 }, dashed = true,  dashPx = 10, badge = "TP" },
+    hearth      = { color = { 0.78, 0.48, 1.00, 0.92 }, markerColor = { 0.78, 0.48, 1.00, 1.0 }, dashed = true,  dashPx = 10, badge = "TP" },
+}
+
+function MapLines:GetRouteStyle(kind)
+    return self.ROUTE_STYLES[kind] or self.ROUTE_STYLES.walk
+end
+
 local MINIMAP_SIZES = {
     indoor  = { [0] = 300, 240, 180, 120, 80, 50 },
     outdoor = { [0] = 466.67, 400, 333.33, 266.67, 200, 133.33 },
@@ -37,6 +51,7 @@ MapLines.rawPoints = {}
 MapLines.smoothPoints = {}
 MapLines.suppressed = false
 MapLines.isTravelPhase = false
+MapLines.routeKind = "walk"
 MapLines.targetMarker = nil
 MapLines._worldHooked = false
 MapLines._bfmHooked = false
@@ -87,10 +102,12 @@ function MapLines:SmoothPolyline(points, subdivisions)
     return out
 end
 
-function MapLines:SetRoute(points, suppressed, isTravelPhase)
+function MapLines:SetRoute(points, suppressed, isTravelPhase, routeKind)
     self.rawPoints = points or {}
+    self.routeKind = routeKind or "walk"
     local n = #self.rawPoints
-    local sub = n >= 60 and 1 or (n >= 15 and 2 or 4)
+    local isDashed = self:GetRouteStyle(self.routeKind).dashed == true
+    local sub = (isDashed or n >= 60) and 1 or (n >= 15 and 2 or 4)
     self.smoothPoints = self:SmoothPolyline(self.rawPoints, sub)
     self.suppressed = suppressed == true
     if isTravelPhase ~= nil then
@@ -116,6 +133,7 @@ function MapLines:Clear()
     self.smoothPoints = {}
     self.suppressed = false
     self.isTravelPhase = false
+    self.routeKind = "walk"
     self.targetMarker = nil
     self:HidePool(self.worldPool)
     self:HidePool(self.battlefieldPool)
@@ -188,7 +206,8 @@ local function ConfigureMarkerButton(btn, title, subtitle)
     btn.markerSubtitle = subtitle
 end
 
-local function EnsureMarkerFrame(existing, parent, size, level, badgeText)
+local function EnsureMarkerFrame(existing, parent, size, level, badgeText, color)
+    local mc = color or MapLines.MARKER_COLOR
     if not existing and parent and _G.CreateFrame then
         local btn = _G.CreateFrame("Button", nil, parent)
         btn:SetSize(size, size)
@@ -199,7 +218,7 @@ local function EnsureMarkerFrame(existing, parent, size, level, badgeText)
         local tex = btn:CreateTexture(nil, "OVERLAY")
         tex:SetTexture(MapLines.MARKER_TEXTURE)
         tex:SetAllPoints(btn)
-        tex:SetVertexColor(MapLines.MARKER_COLOR[1], MapLines.MARKER_COLOR[2], MapLines.MARKER_COLOR[3], MapLines.MARKER_COLOR[4])
+        tex:SetVertexColor(mc[1], mc[2], mc[3], mc[4])
         btn.icon = tex
         if badgeText then
             local text = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
@@ -231,6 +250,9 @@ local function EnsureMarkerFrame(existing, parent, size, level, badgeText)
             existing:SetFrameLevel(level)
         end
         existing:SetSize(size, size)
+        if existing.icon and existing.icon.SetVertexColor then
+            existing.icon:SetVertexColor(mc[1], mc[2], mc[3], mc[4])
+        end
         if existing.text and badgeText ~= nil then
             existing.text:SetText(badgeText)
         end
@@ -238,15 +260,31 @@ local function EnsureMarkerFrame(existing, parent, size, level, badgeText)
     return existing
 end
 
-local function AcquireWorldSegment(pool, parent, idx, thickness)
+local lineColorCache = setmetatable({}, { __mode = "k" })
+
+local function ApplySegmentColor(obj, c)
+    local cached = lineColorCache[obj]
+    if cached and cached[1] == c[1] and cached[2] == c[2] and cached[3] == c[3] and cached[4] == c[4] then
+        return
+    end
+    if obj.SetColorTexture then
+        obj:SetColorTexture(c[1], c[2], c[3], c[4])
+    elseif obj.SetVertexColor then
+        obj:SetVertexColor(c[1], c[2], c[3], c[4])
+    end
+    lineColorCache[obj] = c
+end
+
+local function AcquireWorldSegment(pool, parent, idx, thickness, color)
+    local c = color or MapLines.LINE_COLOR
     local seg = pool[idx]
     if not seg and parent and parent.CreateLine then
         local line = parent:CreateLine(nil, "OVERLAY")
-        line:SetColorTexture(MapLines.LINE_COLOR[1], MapLines.LINE_COLOR[2], MapLines.LINE_COLOR[3], MapLines.LINE_COLOR[4])
+        ApplySegmentColor(line, c)
         local cap = parent.CreateTexture and parent:CreateTexture(nil, "OVERLAY") or nil
         if cap then
             cap:SetTexture(MapLines.CAP_TEXTURE)
-            cap:SetVertexColor(MapLines.LINE_COLOR[1], MapLines.LINE_COLOR[2], MapLines.LINE_COLOR[3], MapLines.LINE_COLOR[4])
+            ApplySegmentColor(cap, c)
             if cap.SetSnapToPixelGrid then cap:SetSnapToPixelGrid(false) end
             if cap.SetTexelSnappingBias then cap:SetTexelSnappingBias(0) end
         end
@@ -254,25 +292,28 @@ local function AcquireWorldSegment(pool, parent, idx, thickness)
         pool[idx] = seg
     end
     if seg then
-        if seg.line and seg.line.SetThickness then
-            seg.line:SetThickness(thickness)
+        if seg.line then
+            ApplySegmentColor(seg.line, c)
+            if seg.line.SetThickness then seg.line:SetThickness(thickness) end
         end
-        if seg.cap and seg.cap.SetSize then
-            seg.cap:SetSize(thickness, thickness)
+        if seg.cap then
+            ApplySegmentColor(seg.cap, c)
+            if seg.cap.SetSize then seg.cap:SetSize(thickness, thickness) end
         end
     end
     return seg
 end
 
-local function AcquireMinimapLine(pool, parent, idx, thickness)
+local function AcquireMinimapLine(pool, parent, idx, thickness, color)
+    local c = color or MapLines.LINE_COLOR
     local line = pool[idx]
     if not line and parent and parent.CreateLine then
         line = parent:CreateLine(nil, "OVERLAY")
-        line:SetColorTexture(MapLines.LINE_COLOR[1], MapLines.LINE_COLOR[2], MapLines.LINE_COLOR[3], MapLines.LINE_COLOR[4])
         pool[idx] = line
     end
-    if line and line.SetThickness then
-        line:SetThickness(thickness)
+    if line then
+        ApplySegmentColor(line, c)
+        if line.SetThickness then line:SetThickness(thickness) end
     end
     return line
 end
@@ -539,7 +580,8 @@ function MapLines:UpdateMapMarker(mapFrame, markerField, container, mapID, width
     if superStart and (superStart + 5) > level then
         level = superStart + 5
     end
-    marker = EnsureMarkerFrame(marker, container, mSize, level, m.badge or "1")
+    local style = self:GetRouteStyle((m and m.kind) or self.routeKind)
+    marker = EnsureMarkerFrame(marker, container, mSize, level, m.badge or style.badge or "1", style.markerColor)
     self[markerField] = marker
     if marker then
         ConfigureMarkerButton(marker, m.title, m.subtitle)
@@ -583,6 +625,8 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, markerField, baseT
         return
     end
 
+    local style = self:GetRouteStyle(self.routeKind)
+    local color = style.color
     local thickness = baseThickness / math.max(0.25, scale)
     local used = 0
     local prevX, prevY = ProjectToWorldMapNormalized(pts[1], mapID)
@@ -591,16 +635,37 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, markerField, baseT
         if prevX and prevY and nx and ny then
             local cax, cay, cbx, cby = self:ClipSegmentRect(prevX, prevY, nx, ny)
             if cax then
-                used = used + 1
-                local seg = AcquireWorldSegment(pool, container, used, thickness)
-                if seg and seg.line then
-                    seg.line:SetStartPoint("TOPLEFT", container, cax * w, -cay * h)
-                    seg.line:SetEndPoint("TOPLEFT", container, cbx * w, -cby * h)
-                    seg.line:Show()
-                    if seg.cap then
-                        seg.cap:ClearAllPoints()
-                        seg.cap:SetPoint("CENTER", container, "TOPLEFT", cbx * w, -cby * h)
-                        seg.cap:Show()
+                local axPx, ayPx = cax * w, -cay * h
+                local bxPx, byPx = cbx * w, -cby * h
+                if style.dashed then
+                    local dxPx, dyPx = bxPx - axPx, byPx - ayPx
+                    local segLen = math.sqrt(dxPx * dxPx + dyPx * dyPx)
+                    local dashStep = (style.dashPx or 12) / math.max(0.25, scale)
+                    local count = math.min(24, math.max(1, math.ceil(segLen / math.max(1, dashStep))))
+                    for d = 0, count - 1 do
+                        local t0 = d / count
+                        local t1 = (d + 0.55) / count
+                        used = used + 1
+                        local seg = AcquireWorldSegment(pool, container, used, thickness, color)
+                        if seg and seg.line then
+                            seg.line:SetStartPoint("TOPLEFT", container, axPx + dxPx * t0, ayPx + dyPx * t0)
+                            seg.line:SetEndPoint("TOPLEFT", container, axPx + dxPx * t1, ayPx + dyPx * t1)
+                            seg.line:Show()
+                            if seg.cap and seg.cap.Hide then seg.cap:Hide() end
+                        end
+                    end
+                else
+                    used = used + 1
+                    local seg = AcquireWorldSegment(pool, container, used, thickness, color)
+                    if seg and seg.line then
+                        seg.line:SetStartPoint("TOPLEFT", container, axPx, ayPx)
+                        seg.line:SetEndPoint("TOPLEFT", container, bxPx, byPx)
+                        seg.line:Show()
+                        if seg.cap then
+                            seg.cap:ClearAllPoints()
+                            seg.cap:SetPoint("CENTER", container, "TOPLEFT", bxPx, byPx)
+                            seg.cap:Show()
+                        end
                     end
                 end
             end
@@ -688,8 +753,10 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
     local sinF, cosF = math.sin(facing), math.cos(facing)
 
     -- Minimap objective marker (always visible when target exists, clamped at 0.94 rim)
+    local style = self:GetRouteStyle(self.routeKind)
     local m = self.targetMarker
     if m and m.pos then
+        local mStyle = m.kind and self:GetRouteStyle(m.kind) or style
         local mx, my = ProjectMinimapNormalized(m.pos, wp, net, radius, rotate, sinF, cosF)
         if mx and my then
             local r = math.sqrt(mx * mx + my * my)
@@ -698,7 +765,7 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
                 my = (my / r) * 0.94
             end
             local mLevel = ((mm.GetFrameLevel and mm:GetFrameLevel()) or 5) + 15
-            self.minimapMarker = EnsureMarkerFrame(self.minimapMarker, mm, 14, mLevel, nil)
+            self.minimapMarker = EnsureMarkerFrame(self.minimapMarker, mm, 14, mLevel, nil, mStyle.markerColor)
             if self.minimapMarker then
                 ConfigureMarkerButton(self.minimapMarker, m.title, m.subtitle)
                 self.minimapMarker:ClearAllPoints()
@@ -717,6 +784,7 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
         return
     end
 
+    local color = style.color
     local used = 0
     local px, py = ProjectMinimapNormalized(pts[1], wp, net, radius, rotate, sinF, cosF)
     for i = 2, #pts do
@@ -724,12 +792,31 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
         if px and py and nx and ny then
             local cax, cay, cbx, cby = self:ClipSegmentCircle(px, py, nx, ny, 0.94)
             if cax then
-                used = used + 1
-                local line = AcquireMinimapLine(self.minimapPool, mm, used, self.MINIMAP_THICKNESS)
-                if line then
-                    line:SetStartPoint("CENTER", mm, cax * mmW, cay * mmH)
-                    line:SetEndPoint("CENTER", mm, cbx * mmW, cby * mmH)
-                    line:Show()
+                local axPx, ayPx = cax * mmW, cay * mmH
+                local bxPx, byPx = cbx * mmW, cby * mmH
+                if style.dashed then
+                    local dxPx, dyPx = bxPx - axPx, byPx - ayPx
+                    local segLen = math.sqrt(dxPx * dxPx + dyPx * dyPx)
+                    local count = math.min(16, math.max(1, math.ceil(segLen / 10)))
+                    for d = 0, count - 1 do
+                        local t0 = d / count
+                        local t1 = (d + 0.55) / count
+                        used = used + 1
+                        local line = AcquireMinimapLine(self.minimapPool, mm, used, self.MINIMAP_THICKNESS, color)
+                        if line then
+                            line:SetStartPoint("CENTER", mm, axPx + dxPx * t0, ayPx + dyPx * t0)
+                            line:SetEndPoint("CENTER", mm, axPx + dxPx * t1, ayPx + dyPx * t1)
+                            line:Show()
+                        end
+                    end
+                else
+                    used = used + 1
+                    local line = AcquireMinimapLine(self.minimapPool, mm, used, self.MINIMAP_THICKNESS, color)
+                    if line then
+                        line:SetStartPoint("CENTER", mm, axPx, ayPx)
+                        line:SetEndPoint("CENTER", mm, bxPx, byPx)
+                        line:Show()
+                    end
                 end
             end
         end

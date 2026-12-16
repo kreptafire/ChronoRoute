@@ -63,6 +63,8 @@ TravelNetwork.FLIGHT_NODES = {
     [74]   = Node(74,   "Thorium Point, Searing Gorge",     "Alliance", 1427, 0, -6559.06, -1169.32, 37.9, 30.4),
     [75]   = Node(75,   "Thorium Point, Searing Gorge",     "Horde",    1427, 0, -6555.18, -1099.39, 34.8, 30.6),
     [76]   = Node(76,   "Revantusk Village, The Hinterlands", "Horde",  1425, 0,  -635.43, -4720.45, 81.7, 81.9),
+    [3203] = Node(3203, "Rog'mar, Riverglades",             "Horde",    2548, 0, -7925.40, -4782.70, 59.6, 45.1),
+    [3276] = Node(3276, "Farholde Keep, Riverglades",       "Alliance", 2548, 0, -9101.60, -4833.90, 60.6, 81.6),
 
     -- Kalimdor (instanceID = 1)
     [22]   = Node(22,   "Thunder Bluff, Mulgore",           "Horde",    1456, 1, -1196.75,    26.07, 46.7, 49.9),
@@ -98,19 +100,37 @@ TravelNetwork.FLIGHT_NODES = {
     [77]   = Node(77,   "Camp Taurajo, The Barrens",        "Horde",    1413, 1, -2387.20, -1886.42, 44.5, 59.1),
     [79]   = Node(79,   "Marshal's Refuge, Un'Goro Crater", "Neutral",  1449, 1, -6114.67, -1142.77, 45.3,  6.0),
     [80]   = Node(80,   "Ratchet, The Barrens",             "Neutral",  1413, 1,  -894.07, -3771.22, 63.1, 37.1),
+    [559]  = Node(559,  "Summit of Eternity, Mount Hyjal",  "Neutral",  2482, 1,  5620.00, -3250.00, 68.7, 44.1),
+    [3242] = Node(3242, "Tainted Foothills, Mount Hyjal",   "Neutral",  2482, 1,  4510.00, -2800.00, 55.1, 82.55),
 
     -- Special Druid-only Nighthaven flight master (only flies to Rut'theran [27] or Thunder Bluff [22])
-    ["druid_moonglade_alliance"] = Node("druid_moonglade_alliance", "Moonglade (Druid FP)", "Alliance", 1450, 1, 7950.0, -2600.0, 44.1, 45.2, {
+    ["druid_moonglade_alliance"] = Node("druid_moonglade_alliance", "Nighthaven, Moonglade (Druid FP)", "Alliance", 1450, 1, 7795.8, -2399.2, 44.1, 45.2, {
         druidOnly = true,
         alwaysKnown = true,
         directTargets = { [27] = 140 },
     }),
-    ["druid_moonglade_horde"] = Node("druid_moonglade_horde", "Moonglade (Druid FP)", "Horde", 1450, 1, 7945.0, -2605.0, 44.3, 45.6, {
+    ["druid_moonglade_horde"] = Node("druid_moonglade_horde", "Nighthaven, Moonglade (Druid FP)", "Horde", 1450, 1, 7789.6, -2403.8, 44.3, 45.6, {
         druidOnly = true,
         alwaysKnown = true,
         directTargets = { [22] = 270 },
     }),
 }
+
+-- Blizzard numeric taxi node IDs for Nighthaven Druid-only FPs (never treat as general flight masters)
+TravelNetwork.DRUID_ONLY_NODE_IDS = {
+    [62] = true, -- Nighthaven, Moonglade (Alliance Druid)
+    [63] = true, -- Nighthaven, Moonglade (Horde Druid)
+}
+
+local function IsNighthavenDruidNode(nodeID, name)
+    if nodeID and TravelNetwork.DRUID_ONLY_NODE_IDS[nodeID] then
+        return true
+    end
+    if type(name) == "string" and name:lower():find("nighthaven", 1, true) ~= nil then
+        return true
+    end
+    return false
+end
 
 -- Map uiMapID -> continent instanceID (0 = EK, 1 = Kalimdor) for map-space coordinates
 TravelNetwork.MAP_INSTANCE = {
@@ -364,7 +384,7 @@ function TravelNetwork:ObserveTaxiMap()
     for i = 1, count do
         local tType = _G.TaxiNodeGetType and _G.TaxiNodeGetType(i)
         local name = _G.TaxiNodeName(i)
-        if name and (tType == "CURRENT" or tType == "REACHABLE") then
+        if name and (tType == "CURRENT" or tType == "REACHABLE") and not IsNighthavenDruidNode(nil, name) then
             db[name] = true
             updated = updated + 1
             for nodeID, node in pairs(self.FLIGHT_NODES) do
@@ -389,8 +409,15 @@ function TravelNetwork:HydrateFromClient(uiMapID)
     for _, info in ipairs(nodes) do
         local nid = info.nodeID
         if type(nid) == "number" and info.position and info.position.GetXY then
+            if IsNighthavenDruidNode(nid, info.name) then
+                -- Nighthaven Druid FPs are modeled exclusively via druid_moonglade_* with restricted directTargets
+                nid = nil
+            end
+        end
+        if type(nid) == "number" and info.position and info.position.GetXY then
             local mx, my = info.position:GetXY()
-            if type(mx) == "number" and type(my) == "number" and not self.FLIGHT_NODES[nid] then
+            local isDuplicateGeneralMoonglade = (info.name == "Moonglade" and nid ~= 49 and nid ~= 69)
+            if type(mx) == "number" and type(my) == "number" and not self.FLIGHT_NODES[nid] and not isDuplicateGeneralMoonglade then
                 local wpos = self:ToWorldPos({ uiMapID = uiMapID, x = mx * 100, y = my * 100, coordSpace = "map" })
                 self.FLIGHT_NODES[nid] = Node(
                     nid,
@@ -407,7 +434,8 @@ function TravelNetwork:HydrateFromClient(uiMapID)
             end
             if info.state == 0 or info.state == 1 then -- Current or Reachable in modern TaxiMap API
                 CR.Config:Init()
-                CR.Config.charDb.knownFlightNodes[nid] = true
+                local targetID = isDuplicateGeneralMoonglade and (faction == "Horde" and 69 or 49) or nid
+                CR.Config.charDb.knownFlightNodes[targetID] = true
                 if info.name then CR.Config.charDb.knownFlightNodes[info.name] = true end
             end
         end

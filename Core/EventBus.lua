@@ -4,6 +4,26 @@ CR = CR or _G.ChronoRoute
 
 local EventBus = CR.EventBus
 
+local FORCE_REPLAN_REASONS = {
+    slash_mode = true,
+    slash_preset = true,
+    slash_submode = true,
+    slash_dungeon = true,
+    slash_target = true,
+    slash_clear = true,
+    manual_target = true,
+    return_to_auto = true,
+    unskip_step = true,
+    clear_skips = true,
+    dungeon_banner = true,
+}
+
+local function IsForceReplanReason(reason)
+    if type(reason) ~= "string" then return false end
+    if FORCE_REPLAN_REASONS[reason] then return true end
+    return reason:sub(1, 3) == "ui_"
+end
+
 EventBus.EVENTS = {
     "PLAYER_ENTERING_WORLD",
     "QUEST_LOG_UPDATE",
@@ -87,19 +107,33 @@ function EventBus:DispatchPlan(plan, snapshot)
             self._lastSteerKey = steerKey
         end
 
+        local legKind = (activeLeg and activeLeg.kind) or (journey and journey.mode) or "walk"
+        local isTransportLeg = (legKind == "taxi" or legKind == "boat" or legKind == "zeppelin" or legKind == "spell" or legKind == "hearth")
         local inQuestArea = (areaRes and areaRes.mode == "in_area") == true
-        local reusable = CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.GetReusablePath
-            and CR.Navigation.TerrainPathfinder:GetReusablePath(snapshot.position, steerPos, snapshot, { inQuestArea = inQuestArea })
-            or nil
-        if reusable and #reusable >= 2 then
-            polyline = reusable
-        elseif not destChanged
-            and CR.Navigation.MapLines and CR.Navigation.MapLines.rawPoints and #CR.Navigation.MapLines.rawPoints >= 2
-            and CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.activeJob
-        then
-            polyline = CR.Navigation.MapLines.rawPoints
+
+        if isTransportLeg then
+            if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.Cancel then
+                CR.Navigation.TerrainPathfinder:Cancel()
+            end
+            if CR.Navigation.TravelOracle.GetTransportArcPolyline then
+                polyline = CR.Navigation.TravelOracle:GetTransportArcPolyline(snapshot.position, steerPos, legKind)
+            else
+                polyline = CR.Navigation.TravelOracle:GetGroundPolyline(snapshot.position, steerPos, snapshot)
+            end
         else
-            polyline = CR.Navigation.TravelOracle:GetGroundPolyline(snapshot.position, steerPos, snapshot)
+            local reusable = CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.GetReusablePath
+                and CR.Navigation.TerrainPathfinder:GetReusablePath(snapshot.position, steerPos, snapshot, { inQuestArea = inQuestArea })
+                or nil
+            if reusable and #reusable >= 2 then
+                polyline = reusable
+            elseif not destChanged
+                and CR.Navigation.MapLines and CR.Navigation.MapLines.rawPoints and #CR.Navigation.MapLines.rawPoints >= 2
+                and CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.activeJob
+            then
+                polyline = CR.Navigation.MapLines.rawPoints
+            else
+                polyline = CR.Navigation.TravelOracle:GetGroundPolyline(snapshot.position, steerPos, snapshot)
+            end
         end
 
         local title
@@ -121,15 +155,17 @@ function EventBus:DispatchPlan(plan, snapshot)
 
         local cleanTitle = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
         local suppress = (not isTravelPhase) and (areaRes and areaRes.suppress == true)
+        local badge = (CR.Navigation.MapLines and CR.Navigation.MapLines.GetRouteStyle and CR.Navigation.MapLines:GetRouteStyle(legKind).badge) or "1"
         if CR.Navigation.MapLines and CR.Navigation.MapLines.SetRoute then
-            CR.Navigation.MapLines:SetRoute(polyline, suppress, isTravelPhase)
+            CR.Navigation.MapLines:SetRoute(polyline, suppress, isTravelPhase, legKind)
         end
         if CR.Navigation.MapLines and CR.Navigation.MapLines.SetTargetMarker then
             CR.Navigation.MapLines:SetTargetMarker({
                 pos = steerPos,
                 title = cleanTitle,
                 subtitle = subtitle,
-                badge = "1",
+                kind = legKind,
+                badge = badge,
             })
         end
         if CR.Navigation.Arrow and CR.Navigation.Arrow.SetTarget then
@@ -138,11 +174,11 @@ function EventBus:DispatchPlan(plan, snapshot)
                 polyline = polyline,
                 title = cleanTitle,
                 subtitle = subtitle,
-                travelMode = (activeLeg and activeLeg.kind) or (journey and journey.mode) or "walk",
+                travelMode = legKind,
                 suppressed = suppress,
             })
         end
-        if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.RequestPath then
+        if not isTransportLeg and CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.RequestPath then
             CR.Navigation.TerrainPathfinder:RequestPath(
                 snapshot.position,
                 steerPos,
@@ -153,7 +189,7 @@ function EventBus:DispatchPlan(plan, snapshot)
                         return
                     end
                     if CR.Navigation.MapLines and CR.Navigation.MapLines.SetRoute then
-                        CR.Navigation.MapLines:SetRoute(smartPoints, suppress, isTravelPhase)
+                        CR.Navigation.MapLines:SetRoute(smartPoints, suppress, isTravelPhase, legKind)
                     end
                     if CR.Navigation.Arrow and CR.Navigation.Arrow.UpdatePolyline then
                         CR.Navigation.Arrow:UpdatePolyline(smartPoints)
@@ -241,6 +277,15 @@ function CR:RunSolveNow(options)
     self.currentJob = job
     local plan = job:RunToCompletion()
     FilterSkippedPlanNodes(plan, skippedNodes, skippedQuests)
+    local modeSig = self.Solver.RouteSolver.ComputeModeSignature and self.Solver.RouteSolver:ComputeModeSignature(config) or nil
+    if self.Solver.RouteSolver.StabilizePlan then
+        plan = self.Solver.RouteSolver:StabilizePlan(self.currentPlan, plan, collapsed, snapshot, {
+            forceReplan = not (options and options.preservePlan == true),
+            modeSignature = modeSig,
+            skippedNodes = skippedNodes,
+            skippedQuests = skippedQuests,
+        })
+    end
     EventBus:DispatchPlan(plan, snapshot)
     return plan, collapsed, clusters
 end
@@ -256,8 +301,19 @@ function EventBus:PumpJob()
         self.activeJob = nil
         local active = self._pendingSnapshot and self._pendingSnapshot.activeQuests
         local sq, sn = CR.Config and CR.Config.GetSkippedLookup and CR.Config:GetSkippedLookup(active)
-        FilterSkippedPlanNodes(plan, sn or self._pendingSkippedNodes, sq)
+        local finalSkippedNodes = sn or self._pendingSkippedNodes
+        FilterSkippedPlanNodes(plan, finalSkippedNodes, sq)
+        if CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.StabilizePlan then
+            plan = CR.Solver.RouteSolver:StabilizePlan(CR.currentPlan, plan, self._pendingCollapsed, self._pendingSnapshot, {
+                forceReplan = self._pendingForceReplanRun == true,
+                modeSignature = self._pendingModeSig,
+                skippedNodes = finalSkippedNodes,
+                skippedQuests = sq,
+            })
+        end
         self._pendingSkippedNodes = nil
+        self._pendingCollapsed = nil
+        self._pendingForceReplanRun = nil
         self:DispatchPlan(plan, self._pendingSnapshot)
         CR:Debug("Solve complete. Steps:", plan and #plan.orderedNodes or 0)
     elseif status == "running" and _G.C_Timer and _G.C_Timer.After then
@@ -270,6 +326,9 @@ end
 function EventBus:MarkDirty(reason, immediate, customDelay)
     self.dirty = true
     self.lastReason = reason
+    if IsForceReplanReason(reason) then
+        self._pendingForceReplan = true
+    end
     if self.timerPending then return end
     local delay = customDelay or (immediate and 0 or 0.25)
     if _G.C_Timer and _G.C_Timer.After then
@@ -278,6 +337,8 @@ function EventBus:MarkDirty(reason, immediate, customDelay)
             EventBus.timerPending = nil
             if not EventBus.dirty then return end
             EventBus.dirty = nil
+            local forceThisRun = EventBus._pendingForceReplan == true
+            EventBus._pendingForceReplan = nil
             CR.Config:Init()
             local snapshot = CR.Compat.CharacterAPI:GetCharacterSnapshot()
             if CR.Navigation.TravelNetwork and snapshot.position and snapshot.position.uiMapID then
@@ -316,6 +377,9 @@ function EventBus:MarkDirty(reason, immediate, customDelay)
             }
             EventBus._pendingSnapshot = snapshot
             EventBus._pendingSkippedNodes = skippedNodes
+            EventBus._pendingCollapsed = collapsed
+            EventBus._pendingModeSig = CR.Solver.RouteSolver.ComputeModeSignature and CR.Solver.RouteSolver:ComputeModeSignature(cfg) or nil
+            EventBus._pendingForceReplanRun = forceThisRun
             EventBus.activeJob = CR.Solver.RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, cfg, CR.Navigation.TravelOracle)
             EventBus:PumpJob()
         end)

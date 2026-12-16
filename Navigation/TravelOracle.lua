@@ -432,6 +432,48 @@ function TravelOracle:GetActiveLeg(journey, playerPos, snapshot)
     return leg, idx
 end
 
+--- Returns a curved aerial/sea transit arc between origin and destination for flight, boat, zeppelin, or teleport legs.
+function TravelOracle:GetTransportArcPolyline(fromPos, toPos, kind)
+    local net = Net()
+    local wFrom = net and net:ToWorldPos(fromPos) or fromPos
+    local wTo = net and net:ToWorldPos(toPos) or toPos
+    if not wFrom or not wTo then return {} end
+
+    local instFrom = wFrom.instanceID or 1
+    local instTo = wTo.instanceID or 1
+    if instFrom ~= instTo then
+        return {
+            { x = wFrom.x or 0, y = wFrom.y or 0, instanceID = instFrom, uiMapID = wFrom.uiMapID },
+            { x = wTo.x or 0, y = wTo.y or 0, instanceID = instTo, uiMapID = wTo.uiMapID },
+        }
+    end
+
+    local ax, ay = wFrom.x or 0, wFrom.y or 0
+    local bx, by = wTo.x or 0, wTo.y or 0
+    local dx, dy = bx - ax, by - ay
+    local dist = math.sqrt(dx * dx + dy * dy)
+    local steps = 10
+    local bow = (dist >= 50) and math.min(180, dist * 0.10) or 0
+    -- Perpendicular unit normal (-dy/dist, dx/dist) gives a gentle overhead flight/shipping arc
+    local nx = (dist > 0) and (-dy / dist) or 0
+    local ny = (dist > 0) and (dx / dist) or 0
+    local cx = (ax + bx) * 0.5 + nx * bow
+    local cy = (ay + by) * 0.5 + ny * bow
+
+    local points = {}
+    for i = 0, steps do
+        local t = i / steps
+        local omt = 1 - t
+        points[#points + 1] = {
+            x = (omt * omt * ax) + (2 * omt * t * cx) + (t * t * bx),
+            y = (omt * omt * ay) + (2 * omt * t * cy) + (t * t * by),
+            uiMapID = t < 0.5 and wFrom.uiMapID or wTo.uiMapID,
+            instanceID = instFrom,
+        }
+    end
+    return points
+end
+
 --- Returns a smooth polyline of points { x, y, instanceID, uiMapID, mapX, mapY } for MapLines & Arrow lookahead.
 function TravelOracle:GetGroundPolyline(fromPos, toPos, snapshot)
     local net = Net()
