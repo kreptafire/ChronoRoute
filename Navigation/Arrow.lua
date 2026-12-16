@@ -26,10 +26,12 @@ Arrow.MAX_LOOKAHEAD_YARDS = 75
 Arrow.MAX_INTERCEPT_YARDS = 135
 Arrow.TANGENT_SPAN_YARDS = 28
 Arrow.OFF_PATH_YARDS = 45
-Arrow.SMOOTH_TAU_SMALL = 0.28
-Arrow.SMOOTH_TAU_LARGE = 0.08
-Arrow.CELL_HYSTERESIS_RATIO = 0.62
-Arrow.UPDATE_INTERVAL = 0.033
+Arrow.SMOOTH_TAU_SMALL = 0.14
+Arrow.SMOOTH_TAU_LARGE = 0.045
+Arrow.CELL_HYSTERESIS_RATIO = 0.56
+Arrow.UPDATE_INTERVAL = 0
+Arrow.DIST_UPDATE_INTERVAL = 0.10
+Arrow.AREA_CHECK_INTERVAL = 0.20
 Arrow.DEFAULT_POS = { p = "TOP", rp = "TOP", x = 0, y = -90 }
 Arrow.UNLOCKED_BG_COLOR = { 0.08, 0.06, 0.02, 0.58 }
 Arrow.UNLOCKED_BORDER_COLOR = { 1.00, 0.82, 0.20, 0.88 }
@@ -238,10 +240,27 @@ function Arrow:SmoothRelativeAngle(rawRelAngle, dt)
     local diff = NormalizeAngle(target - self._smoothedRelAngle)
     local tBlend = math.min(1, math.abs(diff) / (math.pi * 0.5))
     local tau = self.SMOOTH_TAU_SMALL + (self.SMOOTH_TAU_LARGE - self.SMOOTH_TAU_SMALL) * (tBlend * tBlend)
-    local clampedDt = math.min(0.25, math.max(0.005, IsSafeNumber(dt) and dt or self.UPDATE_INTERVAL))
+    local fallbackDt = (self.UPDATE_INTERVAL and self.UPDATE_INTERVAL > 0) and self.UPDATE_INTERVAL or 0.016
+    local clampedDt = math.min(0.25, math.max(0.001, IsSafeNumber(dt) and dt or fallbackDt))
     local alpha = 1 - math.exp(-clampedDt / math.max(0.02, tau))
     self._smoothedRelAngle = NormalizeAngle(self._smoothedRelAngle + diff * alpha)
     return self._smoothedRelAngle
+end
+
+function Arrow:SmoothWorldBearing(rawBearing, dt)
+    local target = NormalizeAngle(rawBearing)
+    if self._smoothedBearing == nil then
+        self._smoothedBearing = target
+        return target
+    end
+    local diff = NormalizeAngle(target - self._smoothedBearing)
+    local tBlend = math.min(1, math.abs(diff) / (math.pi * 0.5))
+    local tau = self.SMOOTH_TAU_SMALL + (self.SMOOTH_TAU_LARGE - self.SMOOTH_TAU_SMALL) * (tBlend * tBlend)
+    local fallbackDt = (self.UPDATE_INTERVAL and self.UPDATE_INTERVAL > 0) and self.UPDATE_INTERVAL or 0.016
+    local clampedDt = math.min(0.25, math.max(0.001, IsSafeNumber(dt) and dt or fallbackDt))
+    local alpha = 1 - math.exp(-clampedDt / math.max(0.02, tau))
+    self._smoothedBearing = NormalizeAngle(self._smoothedBearing + diff * alpha)
+    return self._smoothedBearing
 end
 
 function Arrow:SelectSpriteCell(angle)
@@ -622,8 +641,11 @@ function Arrow:SetTarget(target)
     self._lastAreaEvalRev = nil
     self._lastAreaSuppressed = nil
     self._smoothedRelAngle = nil
+    self._smoothedBearing = nil
     self._lastRefreshTime = nil
     self._lastCell = nil
+    self._lastColorKey = nil
+    self._lastDistText = nil
     self:RefreshNow()
 end
 
@@ -659,8 +681,11 @@ function Arrow:Clear()
     self._lastAreaEvalRev = nil
     self._lastAreaSuppressed = nil
     self._smoothedRelAngle = nil
+    self._smoothedBearing = nil
     self._lastRefreshTime = nil
     self._lastCell = nil
+    self._lastColorKey = nil
+    self._lastDistText = nil
     self._lastDescText = nil
     if self.frame then
         if not self:IsLocked() then
@@ -675,81 +700,125 @@ function Arrow:Clear()
     end
 end
 
-function Arrow:RefreshNow(elapsed)
+local function ReadLiveWorldPosFast(self)
+    if _G.UnitPosition then
+        local okPos, wy, wx, _, inst = pcall(_G.UnitPosition, "player")
+        if okPos and IsSafeNumber(wy) and IsSafeNumber(wx) then
+            local s = self._liveWpScratch
+            if not s then
+                s = { _isWorld = true }
+                self._liveWpScratch = s
+            end
+            s.x = wy
+            s.y = wx
+            s.instanceID = IsSafeNumber(inst) and inst or 1
+            return s
+        end
+    end
+    return CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition() or nil
+end
+
+function Arrow:RefreshNow(elapsed, opts)
     local f = self:EnsureFrame()
     if not f then return end
     if CR.Config and CR.Config.Get and CR.Config:Get("showArrow") == false then
-        f:Hide()
+        if not f.IsShown or f:IsShown() then f:Hide() end
         return
     end
     if not self.target or not self.target.pos then
         if not self:IsLocked() then
-            if f.arrow and f.arrow.Show then f.arrow:Show() end
-            if f.distText and f.distText.SetText then f.distText:SetText("Unlocked") end
+            if f.arrow and f.arrow.Show and (not f.arrow.IsShown or not f.arrow:IsShown()) then f.arrow:Show() end
+            if f.distText and f.distText.SetText and self._lastDistText ~= "Unlocked" then
+                self._lastDistText = "Unlocked"
+                f.distText:SetText("Unlocked")
+            end
             SetDescText(self, f, self.UNLOCKED_PLACEHOLDER)
             self:ApplyLockState()
-            f:Show()
+            if not f.IsShown or not f:IsShown() then f:Show() end
         else
-            f:Hide()
+            if not f.IsShown or f:IsShown() then f:Hide() end
         end
         return
     end
-    local playerPos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
+
+    local fromTicker = type(opts) == "table" and opts.fromTicker == true
+    local doAreaCheck = not fromTicker or (opts and opts.updateArea == true) or self._lastAreaSuppressed == nil
+    local doDistUpdate = not fromTicker or (opts and opts.updateDist == true) or self._lastDistText == nil
+
+    local livePos = fromTicker and ReadLiveWorldPosFast(self)
+        or (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition())
+        or ReadLiveWorldPosFast(self)
+
     local suppressed = self.target.suppressed == true
     local ml = CR.Navigation.MapLines
     local inTravelPhase = ml and ml.isTravelPhase
     if not inTravelPhase then
-        local first = CR.currentPlan and CR.currentPlan.orderedNodes and CR.currentPlan.orderedNodes[1]
-        if first and first.kind == "objective" and playerPos
-            and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.Evaluate
-        then
-            local rev = (ml and ml._revision) or 0
-            local evalDx = self._lastAreaEvalX and IsSafeNumber(playerPos.x) and (playerPos.x - self._lastAreaEvalX) or 999
-            local evalDy = self._lastAreaEvalY and IsSafeNumber(playerPos.y) and (playerPos.y - self._lastAreaEvalY) or 999
-            if self._lastAreaEvalRev ~= rev or self._lastAreaSuppressed == nil or (evalDx * evalDx + evalDy * evalDy) >= 4 then
-                local liveAreas = ml and ml.objectiveAreas
-                local areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, playerPos, CR.currentPlan.graph, liveAreas)
-                if areaRes and areaRes.suppress ~= nil then
-                    self._lastAreaSuppressed = (areaRes.suppress == true)
-                else
-                    self._lastAreaSuppressed = self.target.suppressed == true
+        if doAreaCheck then
+            local first = CR.currentPlan and CR.currentPlan.orderedNodes and CR.currentPlan.orderedNodes[1]
+            if first and first.kind == "objective"
+                and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.Evaluate
+            then
+                local areaPos = (livePos and livePos.uiMapID and livePos)
+                    or (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition())
+                    or livePos
+                if areaPos then
+                    local rev = (ml and ml._revision) or 0
+                    local evalDx = self._lastAreaEvalX and IsSafeNumber(areaPos.x) and (areaPos.x - self._lastAreaEvalX) or 999
+                    local evalDy = self._lastAreaEvalY and IsSafeNumber(areaPos.y) and (areaPos.y - self._lastAreaEvalY) or 999
+                    if self._lastAreaEvalRev ~= rev or self._lastAreaSuppressed == nil or (evalDx * evalDx + evalDy * evalDy) >= 4 then
+                        local liveAreas = ml and ml.objectiveAreas
+                        local areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, areaPos, CR.currentPlan.graph, liveAreas)
+                        if areaRes and areaRes.suppress ~= nil then
+                            self._lastAreaSuppressed = (areaRes.suppress == true)
+                        else
+                            self._lastAreaSuppressed = self.target.suppressed == true
+                        end
+                        self._lastAreaEvalRev = rev
+                        self._lastAreaEvalX = areaPos.x
+                        self._lastAreaEvalY = areaPos.y
+                    end
                 end
-                self._lastAreaEvalRev = rev
-                self._lastAreaEvalX = playerPos.x
-                self._lastAreaEvalY = playerPos.y
             end
-            if self._lastAreaSuppressed ~= nil then
-                suppressed = self._lastAreaSuppressed
-            end
+        end
+        if self._lastAreaSuppressed ~= nil then
+            suppressed = self._lastAreaSuppressed
         end
     end
 
     if suppressed then
-        f.arrow:Hide()
-        f.distText:SetText("")
+        if not f.arrow.IsShown or f.arrow:IsShown() then f.arrow:Hide() end
+        if self._lastDistText ~= "" then
+            self._lastDistText = ""
+            f.distText:SetText("")
+        end
         SetDescText(self, f, self.target.inAreaText or self.target.title or "In Quest Area")
-        f:Show()
+        if not f.IsShown or not f:IsShown() then f:Show() end
         return
     end
 
-    f.arrow:Show()
+    if not f.arrow.IsShown or not f.arrow:IsShown() then f.arrow:Show() end
     local net = CR.Navigation.TravelNetwork
-    local wp = net and net:ToWorldPos(playerPos) or playerPos
+    local wp = (livePos and livePos._isWorld and livePos) or (net and net:ToWorldPos(livePos)) or livePos
     local wt = self.target.worldPos or (net and net:ToWorldPos(self.target.pos)) or self.target.pos
     if not wp or not wt or not IsSafeNumber(wp.x) or not IsSafeNumber(wp.y) or not IsSafeNumber(wt.x) or not IsSafeNumber(wt.y) then
-        f.distText:SetText("Location Unavailable")
+        if self._lastDistText ~= "Location Unavailable" then
+            self._lastDistText = "Location Unavailable"
+            f.distText:SetText("Location Unavailable")
+        end
         SetDescText(self, f, self.target.title or "Follow Route")
-        f:Show()
+        if not f.IsShown or not f:IsShown() then f:Show() end
         return
     end
     if (wp.instanceID or 1) ~= (wt.instanceID or 1) then
-        f.distText:SetText("Cross-Continent")
+        if self._lastDistText ~= "Cross-Continent" then
+            self._lastDistText = "Cross-Continent"
+            f.distText:SetText("Cross-Continent")
+        end
         SetDescText(self, f, self.target.title or "Follow Route")
-        f:Show()
+        if not f.IsShown or not f:IsShown() then f:Show() end
         return
     end
 
-    local finalDist = math.sqrt((wt.x - wp.x) ^ 2 + (wt.y - wp.y) ^ 2)
     local facing = 0
     if _G.GetPlayerFacing then
         local okF, rawFacing = pcall(_G.GetPlayerFacing)
@@ -763,8 +832,7 @@ function Arrow:RefreshNow(elapsed)
     -- Bearing in WoW UnitPosition axes: x=North, y=West
     local westDelta = aim.y - wp.y
     local northDelta = aim.x - wp.x
-    local bearing = math.atan2(westDelta, northDelta)
-    local rawRelAngle = NormalizeAngle(bearing - facing)
+    local rawBearing = math.atan2(westDelta, northDelta)
 
     local dt = IsSafeNumber(elapsed) and elapsed > 0 and elapsed or nil
     local now = _G.GetTime and _G.GetTime()
@@ -776,10 +844,15 @@ function Arrow:RefreshNow(elapsed)
     if IsSafeNumber(now) then
         self._lastRefreshTime = now
     end
-    local displayAngle = self:SmoothRelativeAngle(rawRelAngle, dt or self.UPDATE_INTERVAL)
+    local smoothBearing = self:SmoothWorldBearing(rawBearing, dt or 0.016)
+    local displayAngle = NormalizeAngle(smoothBearing - facing)
 
     local r, g, b = ColorForAngle(math.abs(displayAngle))
-    f.arrow:SetVertexColor(r, g, b)
+    local cKey = math.floor(r * 200 + 0.5) * 65536 + math.floor(g * 200 + 0.5) * 256 + math.floor(b * 200 + 0.5)
+    if self._lastColorKey ~= cKey then
+        self._lastColorKey = cKey
+        f.arrow:SetVertexColor(r, g, b)
+    end
 
     local cell = self:SelectSpriteCell(displayAngle)
     if self._lastCell ~= cell then
@@ -794,39 +867,68 @@ function Arrow:RefreshNow(elapsed)
         self._lastCell = cell
     end
 
-    f.distText:SetText(self:FormatDistanceAndETA(finalDist, self.target.travelMode))
+    if doDistUpdate then
+        local finalDist = math.sqrt((wt.x - wp.x) ^ 2 + (wt.y - wp.y) ^ 2)
+        local nextDist = self:FormatDistanceAndETA(finalDist, self.target.travelMode)
+        if self._lastDistText ~= nextDist then
+            self._lastDistText = nextDist
+            f.distText:SetText(nextDist)
+        end
+    end
     local title = self.target.title or ""
     local sub = self.target.subtitle
     SetDescText(self, f, sub and (title .. "\n" .. sub) or title)
-    f:Show()
+    if not f.IsShown or not f:IsShown() then f:Show() end
 end
 
 if _G.CreateFrame then
     local ticker = _G.CreateFrame("Frame")
     if ticker.SetScript then
         local accum = 0
+        local distAccum = 0
+        local areaAccum = 0
+        local legAccum = 0
         local offPathAccum = 0
         local proxAccum = 0
         ticker:SetScript("OnUpdate", function(_, elapsed)
             local dt = elapsed or 0
             accum = accum + dt
+            distAccum = distAccum + dt
+            areaAccum = areaAccum + dt
+            legAccum = legAccum + dt
             offPathAccum = offPathAccum + dt
             proxAccum = proxAccum + dt
-            if accum < Arrow.UPDATE_INTERVAL then return end
+            local interval = Arrow.UPDATE_INTERVAL or 0
+            if interval > 0 and accum < interval then return end
             local stepDt = accum
             accum = 0
-            local pos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
-            local onTaxi = _G.UnitOnTaxi and _G.UnitOnTaxi("player") == true or false
-            if CR.activeJourney and CR.activeJourney.legs and #CR.activeJourney.legs > 1 and CR.Navigation.TravelOracle and pos then
-                local _, idx = CR.Navigation.TravelOracle:GetActiveLeg(CR.activeJourney, pos, { onTaxi = onTaxi })
-                if idx and idx ~= CR.activeLegIdx and CR.lastSnapshot and CR.currentPlan and CR.EventBus and CR.EventBus.DispatchPlan then
-                    CR.lastSnapshot.position = pos
-                    CR.lastSnapshot.onTaxi = onTaxi
-                    CR.EventBus:DispatchPlan(CR.currentPlan, CR.lastSnapshot)
-                    return
-                end
+
+            local needsLeg = (CR.activeJourney and CR.activeJourney.legs and #CR.activeJourney.legs > 1 and legAccum >= (Arrow.AREA_CHECK_INTERVAL or 0.20))
+            local needsOffPath = (offPathAccum >= 0.5)
+            local needsProx = (proxAccum >= 1.0)
+            local pos = nil
+            local onTaxi = nil
+            if needsLeg or needsOffPath or needsProx then
+                pos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
+                onTaxi = _G.UnitOnTaxi and _G.UnitOnTaxi("player") == true or false
             end
-            if offPathAccum >= 0.5 then
+
+            if needsLeg then
+                legAccum = 0
+                if CR.Navigation.TravelOracle and pos then
+                    local _, idx = CR.Navigation.TravelOracle:GetActiveLeg(CR.activeJourney, pos, { onTaxi = onTaxi })
+                    if idx and idx ~= CR.activeLegIdx and CR.lastSnapshot and CR.currentPlan and CR.EventBus and CR.EventBus.DispatchPlan then
+                        CR.lastSnapshot.position = pos
+                        CR.lastSnapshot.onTaxi = onTaxi
+                        CR.EventBus:DispatchPlan(CR.currentPlan, CR.lastSnapshot)
+                        return
+                    end
+                end
+            elseif not (CR.activeJourney and CR.activeJourney.legs and #CR.activeJourney.legs > 1) then
+                legAccum = 0
+            end
+
+            if needsOffPath then
                 offPathAccum = 0
                 if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.CheckOffPath and pos and Arrow.target then
                     local snap = CR.lastSnapshot
@@ -834,7 +936,8 @@ if _G.CreateFrame then
                     CR.Navigation.TerrainPathfinder:CheckOffPath(pos, snap)
                 end
             end
-            if proxAccum >= 1.0 then
+
+            if needsProx then
                 proxAccum = 0
                 if not onTaxi and pos and CR.currentPlan and CR.currentPlan.orderedNodes
                     and CR.EventBus and CR.EventBus.MarkDirty
@@ -881,8 +984,13 @@ if _G.CreateFrame then
                     end
                 end
             end
+
             if Arrow.target then
-                Arrow:RefreshNow(stepDt)
+                local updateDist = (distAccum >= (Arrow.DIST_UPDATE_INTERVAL or 0.10))
+                if updateDist then distAccum = 0 end
+                local updateArea = (areaAccum >= (Arrow.AREA_CHECK_INTERVAL or 0.20))
+                if updateArea then areaAccum = 0 end
+                Arrow:RefreshNow(stepDt, { fromTicker = true, updateDist = updateDist, updateArea = updateArea })
             end
         end)
     end

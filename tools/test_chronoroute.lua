@@ -9172,4 +9172,79 @@ do
     qapi.GetActiveQuests = savedGetActive
 end
 
+print("[Test 63] Native-FPS Crazy Arrow animation, zero camera-turn lag & zero-churn frame caching")
+do
+    local arr = assert(CR.Navigation.Arrow, "Arrow required")
+    assertEq(arr.UPDATE_INTERVAL, 0, "Arrow UPDATE_INTERVAL must be 0 for native client frame rate")
+    assertTrue(arr.SMOOTH_TAU_SMALL < 0.20, "Small-angle smoothing tau must be snappy (<0.20s)")
+    assertTrue(arr.CELL_HYSTERESIS_RATIO < 0.60, "Sprite cell hysteresis must be crisp (<0.60)")
+
+    local savedFrame = arr.frame
+    local savedTarget = arr.target
+    local savedUnitPos = _G.UnitPosition
+    local savedFacing = _G.GetPlayerFacing
+    local savedGT = _G.GetTime
+
+    local setTexCalls, setColorCalls, setDistCalls, showCalls = 0, 0, 0, 0
+    local mockArrowTex = {
+        _shown = false,
+        Show = function(s) s._shown = true; showCalls = showCalls + 1 end,
+        Hide = function(s) s._shown = false end,
+        IsShown = function(s) return s._shown end,
+        SetVertexColor = function() setColorCalls = setColorCalls + 1 end,
+        SetTexCoord = function() setTexCalls = setTexCalls + 1 end,
+    }
+    local mockFrame = {
+        _shown = false,
+        Show = function(s) s._shown = true; showCalls = showCalls + 1 end,
+        Hide = function(s) s._shown = false end,
+        IsShown = function(s) return s._shown end,
+        arrow = mockArrowTex,
+        distText = { SetText = function() setDistCalls = setDistCalls + 1 end },
+        descText = { SetText = function() end },
+    }
+    arr.frame = mockFrame
+
+    local facingRad = 0
+    local simNow = 100
+    _G.UnitPosition = function() return 0, 0, 0, 1 end
+    _G.GetPlayerFacing = function() return facingRad end
+    _G.GetTime = function() return simNow end
+
+    arr:SetTarget({
+        pos = { x = 200, y = 0, instanceID = 1 },
+        title = "Smooth Arrow Target",
+    })
+    assertEq(arr._lastCell, 0, "Initial head-on facing must select cell 0")
+
+    -- 1) Spinning camera by 45 deg in a single 7ms frame (144 FPS) must rotate sprite IMMEDIATELY (zero facing lag)
+    simNow = simNow + 0.007
+    facingRad = math.pi * 0.25
+    local prevTex = setTexCalls
+    arr:RefreshNow(0.007, { fromTicker = true, updateDist = false, updateArea = false })
+    assertTrue(setTexCalls > prevTex, "Turning camera in 7ms frame must immediately update arrow sprite cell")
+    assertTrue(arr._lastCell ~= 0, "Arrow cell must immediately follow camera turn without exponential lag")
+
+    -- 2) Repeat native-FPS frames with identical facing & distance skip redundant SetTexCoord / SetVertexColor / SetText / Show
+    local c1, x1, d1, s1 = setColorCalls, setTexCalls, setDistCalls, showCalls
+    simNow = simNow + 0.007
+    arr:RefreshNow(0.007, { fromTicker = true, updateDist = false, updateArea = false })
+    assertEq(setColorCalls, c1, "Steady 144Hz frame must skip redundant SetVertexColor")
+    assertEq(setTexCalls, x1, "Steady 144Hz frame must skip redundant SetTexCoord")
+    assertEq(setDistCalls, d1, "Unchanged distance frame must skip redundant distText SetText")
+    assertEq(showCalls, s1, "Visible frame/texture must skip redundant Show() calls")
+
+    -- 3) Steady world-bearing jitter remains smoothly damped on SmoothWorldBearing
+    arr._smoothedBearing = 0
+    local bStep = arr:SmoothWorldBearing(math.rad(10), 0.007)
+    assertTrue(bStep > 0 and bStep < math.rad(1.0), "Single 7ms frame must smoothly damp world-bearing jitter")
+
+    arr:Clear()
+    arr.frame = savedFrame
+    arr.target = savedTarget
+    _G.UnitPosition = savedUnitPos
+    _G.GetPlayerFacing = savedFacing
+    _G.GetTime = savedGT
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
