@@ -167,10 +167,39 @@ function EventBus:DispatchPlan(plan, snapshot)
             and CR.Navigation.ObjectiveAreaGuidance
             and CR.Navigation.ObjectiveAreaGuidance.BuildObjectiveAreas
         then
-            objectiveAreas = CR.Navigation.ObjectiveAreaGuidance:BuildObjectiveAreas(
-                first, plan, snapshot.position, snapshot,
-                { steerPos = steerPos, title = cleanTitle, subtitle = subtitle }
+            local qState = first.questID and snapshot and snapshot.activeQuests and snapshot.activeQuests[first.questID]
+            local finParts = {}
+            if qState and type(qState.objectives) == "table" then
+                for oi, ob in ipairs(qState.objectives) do
+                    local isDone = ob and (ob.finished == true or (type(ob.numRequired) == "number" and ob.numRequired > 0 and (ob.numFulfilled or 0) >= ob.numRequired))
+                    finParts[oi] = isDone and "1" or "0"
+                end
+            end
+            local areasKey = string.format("%s:%s:%s:%s",
+                tostring(first.id),
+                tostring(first.questID or 0),
+                tostring((steerPos and steerPos.uiMapID) or (snapshot.position and snapshot.position.uiMapID) or 0),
+                table.concat(finParts, ",")
             )
+            if self._lastAreasKey == areasKey and self._lastAreasResult ~= nil then
+                objectiveAreas = self._lastAreasResult
+            else
+                objectiveAreas = CR.Navigation.ObjectiveAreaGuidance:BuildObjectiveAreas(
+                    first, plan, snapshot.position, snapshot,
+                    { steerPos = steerPos, title = cleanTitle, subtitle = subtitle }
+                )
+                self._lastAreasKey = areasKey
+                self._lastAreasResult = objectiveAreas or false
+                if self._lastAreasResult == false then
+                    objectiveAreas = nil
+                end
+            end
+            if objectiveAreas == false then
+                objectiveAreas = nil
+            end
+        else
+            self._lastAreasKey = nil
+            self._lastAreasResult = nil
         end
         if CR.Navigation.MapLines and CR.Navigation.MapLines.SetObjectiveAreas then
             CR.Navigation.MapLines:SetObjectiveAreas(objectiveAreas, true)
@@ -218,6 +247,8 @@ function EventBus:DispatchPlan(plan, snapshot)
         end
     else
         self._lastSteerKey = nil
+        self._lastAreasKey = nil
+        self._lastAreasResult = nil
         if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.Cancel then
             CR.Navigation.TerrainPathfinder:Cancel()
         end
@@ -253,6 +284,176 @@ local function FilterSkippedPlanNodes(plan, skippedNodes, skippedQuests)
     return plan
 end
 
+function EventBus:InvalidateGraphCache()
+    self._cachedGraphKey = nil
+    self._cachedGraph = nil
+    self._lastAreasKey = nil
+    self._lastAreasResult = nil
+end
+
+local function ComputeProviderKey(snapshot, options)
+    local parts = {}
+    if CR.Providers and CR.Providers.Registry and type(CR.Providers.Registry.providers) == "table" then
+        for _, p in ipairs(CR.Providers.Registry.providers) do
+            if p and p.IsAvailable and p:IsAvailable(snapshot, options) then
+                parts[#parts + 1] = tostring(p.name)
+            end
+        end
+    end
+    return table.concat(parts, ",")
+end
+
+local function ComputeQuestBagSignature(plan, snapshot)
+    if not plan or not plan.graph or not plan.graph.quests then return "" end
+    local lc = CR.Graph and CR.Graph.LiveCollapse
+    if not lc or not lc.GetBagItemCount then return "" end
+    local itemIDs = {}
+    local seen = {}
+    local function addItem(id)
+        if type(id) == "number" and id > 0 and not seen[id] then
+            seen[id] = true
+            itemIDs[#itemIDs + 1] = id
+        end
+    end
+    for _, node in ipairs(plan.orderedNodes or {}) do
+        if type(node.itemID) == "number" then addItem(node.itemID) end
+        local rec = node.questID and plan.graph.quests[node.questID]
+        if rec then
+            if type(rec.starterItemID) == "number" then addItem(rec.starterItemID) end
+            for _, ob in ipairs(rec.objectives or {}) do
+                if type(ob.itemID) == "number" then addItem(ob.itemID) end
+            end
+        end
+    end
+    if #itemIDs == 0 then return "" end
+    table.sort(itemIDs)
+    local parts = {}
+    for i, id in ipairs(itemIDs) do
+        parts[i] = tostring(id) .. ":" .. tostring(lc:GetBagItemCount(id, snapshot) or 0)
+    end
+    return table.concat(parts, ",")
+end
+
+function EventBus:GetOrBuildGraph(snapshot, options)
+    options = options or {}
+    local useCache = not (options.zones or options.questIDs or options.forceRuntimeDB)
+    local targets = (CR.Config and CR.Config.GetTargetQuests and CR.Config:GetTargetQuests()) or {}
+    local mode = (CR.Config and CR.Config.Get and CR.Config:Get("mode")) or "auto"
+    local preset = (CR.Config and CR.Config.Get and CR.Config:Get("autoPreset")) or "leveling"
+    local dungeonID = (mode == "dungeon_prep" and CR.Config and CR.Config.Get and CR.Config:Get("selectedDungeonID")) or ""
+
+    if useCache then
+        local activeIDs = {}
+        for qID in pairs((snapshot and snapshot.activeQuests) or {}) do
+            if type(qID) == "number" then activeIDs[#activeIDs + 1] = qID end
+        end
+        table.sort(activeIDs)
+        local targetIDs = {}
+        for _, qID in ipairs(targets) do
+            if type(qID) == "number" then targetIDs[#targetIDs + 1] = qID end
+        end
+        table.sort(targetIDs)
+
+        local isFull = (options.fullGraph == true)
+            or (mode == "auto" and (preset == "completionist" or preset == "reputation" or preset == "dungeons"))
+        local mapPart = isFull and "FULL" or tostring(snapshot and snapshot.position and snapshot.position.uiMapID or 0)
+        local key = table.concat({
+            tostring(snapshot and snapshot.flavor or "forever"),
+            tostring(mode),
+            tostring(preset),
+            tostring(dungeonID),
+            mapPart,
+            tostring(snapshot and snapshot.level or 1),
+            ComputeProviderKey(snapshot, options),
+            table.concat(activeIDs, ","),
+            table.concat(targetIDs, ","),
+        }, "|")
+
+        if self._cachedGraphKey == key and self._cachedGraph then
+            self._lastGraphCacheHit = true
+            self._lastQuestBagSig = self._lastQuestBagSig or ""
+            return self._cachedGraph
+        end
+        local records = CR.Providers.Registry:CollectQuests(snapshot, options)
+        local graph = CR.Graph.QuestGraph:New():BuildFromRecords(records)
+        self._cachedGraphKey = key
+        self._cachedGraph = graph
+        self._lastGraphCacheHit = false
+        return graph
+    end
+
+    self._lastGraphCacheHit = false
+    local records = CR.Providers.Registry:CollectQuests(snapshot, options)
+    return CR.Graph.QuestGraph:New():BuildFromRecords(records)
+end
+
+function EventBus:HandleBagOrDurabilityUpdate(event)
+    local plan = CR.currentPlan
+    if not plan or type(plan.orderedNodes) ~= "table" then
+        self:MarkDirty(event or "BAG_UPDATE_DELAYED", false)
+        return "full_solve"
+    end
+
+    local cap = CR.Compat and CR.Compat.CharacterAPI
+    local prevSnap = CR.lastSnapshot
+    local hasLiveBags = (_G.C_Container and type(_G.C_Container.GetContainerNumSlots) == "function")
+        or type(_G.GetContainerNumSlots) == "function"
+    local hasLiveDur = type(_G.GetInventoryItemDurability) == "function"
+
+    local evalSnap = {}
+    if type(prevSnap) == "table" then
+        for k, v in pairs(prevSnap) do evalSnap[k] = v end
+    end
+    evalSnap.position = (cap and cap.GetPosition and cap:GetPosition()) or evalSnap.position
+    if hasLiveBags and cap then
+        if cap.GetTrashInfo then
+            local tc = cap:GetTrashInfo()
+            evalSnap.trashCount = tc
+            evalSnap.hasTrash = tc > 0
+        end
+        if cap.GetFreeBagSlots then
+            evalSnap.freeBagSlots = cap:GetFreeBagSlots()
+        end
+    end
+    if hasLiveDur and cap and cap.GetDurabilityInfo then
+        local ld, ds = cap:GetDurabilityInfo()
+        evalSnap.lowestDurability = ld
+        evalSnap.damagedSlots = ds
+        evalSnap.hasDamagedGear = (ds or 0) > 0 or (ld or 100) < 100
+    end
+
+    -- Check if any quest-related item (direct-turnin, loot objective, starter item) changed count
+    local newBagSig = ComputeQuestBagSignature(plan, evalSnap)
+    if self._lastQuestBagSig ~= nil and newBagSig ~= self._lastQuestBagSig then
+        self._lastQuestBagSig = newBagSig
+        self:MarkDirty("bag_quest_item", false)
+        return "full_solve"
+    end
+    self._lastQuestBagSig = newBagSig
+
+    if prevSnap then
+        prevSnap.trashCount = evalSnap.trashCount
+        prevSnap.hasTrash = evalSnap.hasTrash
+        prevSnap.freeBagSlots = evalSnap.freeBagSlots
+        prevSnap.lowestDurability = evalSnap.lowestDurability
+        prevSnap.damagedSlots = evalSnap.damagedSlots
+        prevSnap.hasDamagedGear = evalSnap.hasDamagedGear
+    end
+
+    local vr = CR.Automation and CR.Automation.VendorRouting
+    if vr and vr.ShouldTriggerLiveUpdate and vr:ShouldTriggerLiveUpdate(plan, evalSnap.position, evalSnap) then
+        local sq, sn = nil, nil
+        if CR.Config and CR.Config.GetSkippedLookup then
+            sq, sn = CR.Config:GetSkippedLookup(evalSnap.activeQuests)
+        end
+        vr:InjectVendorStep(plan, evalSnap, sn)
+        self:DispatchPlan(plan, evalSnap)
+        return "vendor_fast"
+    end
+
+    return "noop"
+end
+
 function CR:RunSolveNow(options)
     self.Config:Init()
     local snapshot = self.Compat.CharacterAPI:GetCharacterSnapshot()
@@ -261,8 +462,7 @@ function CR:RunSolveNow(options)
     end
     self.Config:PruneResolvedSkips(snapshot)
     local skippedQuests, skippedNodes = self.Config:GetSkippedLookup(snapshot.activeQuests)
-    local records = self.Providers.Registry:CollectQuests(snapshot, options)
-    local graph = self.Graph.QuestGraph:New():BuildFromRecords(records)
+    local graph = EventBus:GetOrBuildGraph(snapshot, options)
     local targets = self.Config:GetTargetQuests()
     local targetSet = {}
     for _, qID in ipairs(targets) do targetSet[qID] = true end
@@ -308,6 +508,7 @@ function CR:RunSolveNow(options)
     if self.Automation and self.Automation.VendorRouting and self.Automation.VendorRouting.InjectVendorStep then
         plan = self.Automation.VendorRouting:InjectVendorStep(plan, snapshot, skippedNodes)
     end
+    EventBus._lastQuestBagSig = ComputeQuestBagSignature(plan, snapshot)
     EventBus:DispatchPlan(plan, snapshot)
     return plan, collapsed, clusters
 end
@@ -336,6 +537,7 @@ function EventBus:PumpJob()
         if CR.Automation and CR.Automation.VendorRouting and CR.Automation.VendorRouting.InjectVendorStep then
             plan = CR.Automation.VendorRouting:InjectVendorStep(plan, self._pendingSnapshot, finalSkippedNodes)
         end
+        self._lastQuestBagSig = ComputeQuestBagSignature(plan, self._pendingSnapshot)
         self._pendingSkippedNodes = nil
         self._pendingCollapsed = nil
         self._pendingForceReplanRun = nil
@@ -355,7 +557,7 @@ function EventBus:MarkDirty(reason, immediate, customDelay)
         self._pendingForceReplan = true
     end
     if self.timerPending then return end
-    local delay = customDelay or (immediate and 0 or 0.25)
+    local delay = customDelay or (immediate and 0 or 0.35)
     if _G.C_Timer and _G.C_Timer.After then
         self.timerPending = true
         _G.C_Timer.After(delay, function()
@@ -371,8 +573,7 @@ function EventBus:MarkDirty(reason, immediate, customDelay)
             end
             CR.Config:PruneResolvedSkips(snapshot)
             local skippedQuests, skippedNodes = CR.Config:GetSkippedLookup(snapshot.activeQuests)
-            local records = CR.Providers.Registry:CollectQuests(snapshot)
-            local graph = CR.Graph.QuestGraph:New():BuildFromRecords(records)
+            local graph = EventBus:GetOrBuildGraph(snapshot)
             local targets = CR.Config:GetTargetQuests()
             local targetSet = {}
             for _, qID in ipairs(targets) do targetSet[qID] = true end
@@ -419,6 +620,7 @@ if _G.CreateFrame then
     frame:SetScript("OnEvent", function(_, event, arg1)
         if event == "PLAYER_ENTERING_WORLD" then
             CR.Config:Init()
+            EventBus:InvalidateGraphCache()
             if CR.Navigation.TravelNetwork and CR.Navigation.TravelNetwork.HydrateContinents then
                 local pos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
                 CR.Navigation.TravelNetwork:HydrateContinents(pos and pos.uiMapID)
@@ -431,14 +633,15 @@ if _G.CreateFrame then
         elseif event == "EDIT_MODE_LAYOUTS_UPDATED" then
             if CR.UI.TrackerDock then
                 CR.UI.TrackerDock:ReleaseHost(false)
-                if _G.C_Timer and _G.C_Timer.After then
-                    _G.C_Timer.After(0.2, function() CR.UI.TrackerDock:Relayout() end)
+                if CR.UI.TrackerDock.ScheduleRelayout then
+                    CR.UI.TrackerDock:ScheduleRelayout(0.2)
                 else
                     CR.UI.TrackerDock:Relayout()
                 end
             end
             return
         elseif event == "ADDON_LOADED" then
+            EventBus:InvalidateGraphCache()
             if CR.Automation.RouteQuestTracker then CR.Automation.RouteQuestTracker:InstallHooks() end
             if CR.UI.TrackerDock then CR.UI.TrackerDock:InstallTrackerHooks() end
             return
@@ -456,6 +659,17 @@ if _G.CreateFrame then
                 CR.Automation.VendorRouting:OnMerchantClosed()
             end
             return
+        elseif event == "BAG_UPDATE_DELAYED" or event == "UPDATE_INVENTORY_DURABILITY" then
+            if not EventBus._bagCheckPending and _G.C_Timer and _G.C_Timer.After then
+                EventBus._bagCheckPending = true
+                _G.C_Timer.After(0.2, function()
+                    EventBus._bagCheckPending = nil
+                    EventBus:HandleBagOrDurabilityUpdate(event)
+                end)
+            elseif not (_G.C_Timer and _G.C_Timer.After) then
+                EventBus:HandleBagOrDurabilityUpdate(event)
+            end
+            return
         elseif event == "HEARTHSTONE_BOUND" then
             CR.Config:Init()
             if CR.Compat.CharacterAPI and CR.Config.charDb then
@@ -467,14 +681,36 @@ if _G.CreateFrame then
                 local pos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
                 CR.Navigation.TerrainPathfinder:OnCombatEnd(pos, CR.lastSnapshot)
             end
-            if CR.UI.TrackerDock then CR.UI.TrackerDock:Relayout() end
+            local xpChanged = CR.UI.XPBuffBar and CR.UI.XPBuffBar.RefreshIfChanged
+                and CR.UI.XPBuffBar:RefreshIfChanged(CR.UI.TrackerDock and CR.UI.TrackerDock.frame)
+            if CR.UI.TrackerDock and (xpChanged or CR.UI.TrackerDock._pendingRelayout) then
+                if CR.UI.TrackerDock.ScheduleRelayout then
+                    CR.UI.TrackerDock:ScheduleRelayout(0.1)
+                else
+                    CR.UI.TrackerDock:Relayout()
+                end
+            end
             return
         elseif event == "UNIT_QUEST_LOG_CHANGED" and arg1 ~= "player" then
             return
         elseif event == "UNIT_AURA" and arg1 ~= "player" then
             return
         elseif event == "UNIT_AURA" or event == "BAG_UPDATE_COOLDOWN" or event == "SPELL_UPDATE_COOLDOWN" then
-            if CR.UI.TrackerDock then CR.UI.TrackerDock:Relayout() end
+            if not EventBus._buffCheckPending and _G.C_Timer and _G.C_Timer.After then
+                EventBus._buffCheckPending = true
+                _G.C_Timer.After(0.25, function()
+                    EventBus._buffCheckPending = nil
+                    local xpChanged = CR.UI.XPBuffBar and CR.UI.XPBuffBar.RefreshIfChanged
+                        and CR.UI.XPBuffBar:RefreshIfChanged(CR.UI.TrackerDock and CR.UI.TrackerDock.frame)
+                    if xpChanged and CR.UI.TrackerDock then
+                        if CR.UI.TrackerDock.ScheduleRelayout then
+                            CR.UI.TrackerDock:ScheduleRelayout(0.05)
+                        else
+                            CR.UI.TrackerDock:Relayout()
+                        end
+                    end
+                end)
+            end
             return
         elseif event == "SUPER_TRACKING_CHANGED" then
             if CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.OnSuperTrackingChanged then
@@ -483,11 +719,16 @@ if _G.CreateFrame then
             return
         elseif event == "QUEST_TURNED_IN" then
             CR.Config:Init()
+            EventBus:InvalidateGraphCache()
             if CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID and arg1 == CR.Config.charDb.manualPinnedQuestID then
                 CR.Config:ClearTargets()
                 CR.Config:Set("mode", "auto")
             end
+        elseif event == "QUEST_ACCEPTED" or event == "QUEST_REMOVED" or event == "PLAYER_LEVEL_UP" then
+            EventBus:InvalidateGraphCache()
         elseif event == "QUEST_LOG_UPDATE" then
+            EventBus._lastAreasKey = nil
+            EventBus._lastAreasResult = nil
             if CR.Navigation.ObjectiveAreaGuidance then CR.Navigation.ObjectiveAreaGuidance:InvalidateCache() end
         end
         EventBus:MarkDirty(event, false)

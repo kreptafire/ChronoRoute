@@ -3348,4 +3348,138 @@ do
     vr._recentMerchantVisitUntil = savedCooldown
 end
 
+print("[Test 33] CPU & memory optimizations (zero-alloc ToWorldPos, graph caching, bag fast-path, dirty-skip)")
+do
+    local CR = _G.ChronoRoute
+    local net = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local prebuilt = assert(CR.Providers.PrebuiltGraph, "PrebuiltGraph required")
+    local reg = assert(CR.Providers.Registry, "Registry required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local xp = assert(CR.UI.XPBuffBar, "XPBuffBar required")
+    local vr = assert(CR.Automation.VendorRouting, "VendorRouting required")
+    local guid = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+
+    -- 1) ToWorldPos reuses resolved world tables in-place (zero allocation)
+    local rawMapPt = { uiMapID = 1448, instanceID = 1, x = 62.5, y = 24.4, coordSpace = "map" }
+    local wp1 = net:ToWorldPos(rawMapPt)
+    local wp2 = net:ToWorldPos(wp1)
+    assertEq(wp1, wp2, "ToWorldPos must return the exact same world table with zero allocation")
+
+    -- 2) PrebuiltGraph memoization + Registry copy-on-write leaves cached record untouched
+    local snap = {
+        flavor = "forever",
+        level = 54,
+        faction = "Alliance",
+        position = { uiMapID = 1452, instanceID = 1, x = 60, y = 38, mapX = 60, mapY = 38, coordSpace = "map" },
+        activeQuests = {},
+        completedQuests = {},
+        reputations = {},
+    }
+    local recsA = prebuilt:CollectQuests(snap)
+    local recsB = prebuilt:CollectQuests(snap)
+    assertTrue(recsA[5082] ~= nil and recsA[5082] == recsB[5082], "PrebuiltGraph must return memoized record instance across solves")
+    assertEq(recsA[5082]._immutable, true, "Memoized prebuilt record must be flagged _immutable")
+
+    local combined = reg:CollectQuests(snap)
+    assertTrue(combined[5082] ~= nil, "Registry must still include memoized prebuilt quest")
+    assertEq(recsA[5082]._immutable, true, "Memoized source record must remain immutable after Registry merge")
+
+    -- 3) EventBus:GetOrBuildGraph reuses cached QuestGraph when key unchanged and rebuilds when zone/active changes
+    eb:InvalidateGraphCache()
+    local g1 = eb:GetOrBuildGraph(snap)
+    assertEq(eb._lastGraphCacheHit, false, "First GetOrBuildGraph builds fresh graph")
+    local g2 = eb:GetOrBuildGraph(snap)
+    assertEq(eb._lastGraphCacheHit, true, "Second identical GetOrBuildGraph must hit cache")
+    assertEq(g1, g2, "Cached QuestGraph object must be reused identically")
+    local snapOtherZone = {
+        flavor = "forever",
+        level = 54,
+        faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 60, y = 38, mapX = 60, mapY = 38, coordSpace = "map" },
+        activeQuests = {},
+    }
+    local g3 = eb:GetOrBuildGraph(snapOtherZone)
+    assertEq(eb._lastGraphCacheHit, false, "Zone change must miss cache and build new graph")
+    assertTrue(g1 ~= g3, "New zone graph must differ from prior cached graph")
+    eb:InvalidateGraphCache()
+
+    -- 4) XPBuffBar:RefreshIfChanged returns false when bonuses unchanged (prevents combat-exit/GCD relayout stutter)
+    local savedXPGet = xp.GetActionableBonuses
+    local savedXPFrame = xp.frame
+    xp._lastSignature = nil
+    xp.frame = { _shown = true, IsShown = function(s) return s._shown end, Hide = function(s) s._shown = false end, Show = function(s) s._shown = true end, SetHeight = function() end, ClearAllPoints = function() end, SetPoint = function() end, rows = {} }
+    xp.GetActionableBonuses = function() return {}, nil end
+    local r1 = xp:RefreshIfChanged(nil)
+    assertEq(r1, true, "First RefreshIfChanged with new state updates once")
+    local r2 = xp:RefreshIfChanged(nil)
+    assertEq(r2, false, "Repeated unchanged RefreshIfChanged must return false (skip relayout)")
+    xp.GetActionableBonuses = savedXPGet
+    xp.frame = savedXPFrame
+    xp._lastSignature = nil
+
+    -- 5) Bag & durability fast-path skips full solve on irrelevant loot and fast-paths vendor injection in-place
+    local savedPlan = CR.currentPlan
+    local savedLastSnap = CR.lastSnapshot
+    local savedDirty = eb.dirty
+    local savedVRService = vr._serviceOverride
+    local savedCap = CR.Compat.CharacterAPI
+    vr._serviceOverride = {
+        { faction = "A", mapID = 1448, mapName = "Felwood", name = "Trull", npcID = 11104, service = "repair", x = 62.5, y = 24.4 },
+    }
+    local farSnap = {
+        flavor = "forever",
+        faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 40.0, y = 40.0, mapX = 40.0, mapY = 40.0, coordSpace = "map" },
+        freeBagSlots = 14,
+        trashCount = 1,
+        hasTrash = true,
+        lowestDurability = 95,
+        damagedSlots = 1,
+        hasDamagedGear = true,
+    }
+    CR.lastSnapshot = farSnap
+    CR.Compat.CharacterAPI = { GetPosition = function() return farSnap.position end }
+    CR.currentPlan = { orderedNodes = { { id = "obj:8461:1", kind = "objective", questID = 8461, locations = { farSnap.position } } }, graph = { quests = {} } }
+    eb._lastQuestBagSig = ""
+    eb.dirty = nil
+    assertEq(eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED"), "noop", "Looting trash far from vendor with open bags must be zero-work noop")
+    assertEq(eb.dirty, nil, "Bag noop must not queue a full solve")
+
+    -- Cross bag-full threshold -> fast-paths vendor injection cleanly with zero full solve!
+    farSnap.freeBagSlots = 2
+    assertEq(eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED"), "vendor_fast", "Bag-full threshold must fast-path vendor injection")
+    assertEq(CR.currentPlan.orderedNodes[1].kind, "vendor", "vendor_fast must inject vendor step at head without full solve")
+    assertEq(eb.dirty, nil, "vendor_fast must not queue redundant full solve")
+
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedLastSnap
+    CR.Compat.CharacterAPI = savedCap
+    vr._serviceOverride = savedVRService
+    eb.dirty = savedDirty
+
+    -- 6) Marching Squares 40-dot timing check + MapLines stationary dirty-skip
+    local savedQM = guid._questieMapOverride
+    local dots40 = {}
+    for idx = 1, 40 do
+        dots40[idx] = { uiMapID = 1452, x = 40 + (idx % 8) * 1.2, y = 40 + math.floor(idx / 8) * 1.2 }
+    end
+    guid._questieMapOverride = function() return dots40 end
+    local t0 = os.clock()
+    local benchAreas = guid:BuildObjectiveAreas({ id = "obj:5082:1", kind = "objective", questID = 5082, objectiveKind = "kill", locations = {} }, { orderedNodes = {} }, { uiMapID = 1452, instanceID = 1, x = 35, y = 35, mapX = 35, mapY = 35, coordSpace = "map" })
+    local dt = os.clock() - t0
+    assertTrue(type(benchAreas) == "table" and #benchAreas >= 1 and dt < 0.25, "40-dot Marching Squares contour must stay fast (" .. string.format("%.4fs", dt) .. ")")
+    guid._questieMapOverride = savedQM
+
+    local savedCap2 = CR.Compat.CharacterAPI
+    CR.Compat.CharacterAPI = { GetPosition = function() return { uiMapID = 1452, instanceID = 1, x = 42, y = 42, mapX = 42, mapY = 42, coordSpace = "map" } end }
+    ml:Clear()
+    ml:SetRoute({ { uiMapID = 1452, x = 40, y = 40, coordSpace = "map" }, { uiMapID = 1452, x = 45, y = 45, coordSpace = "map" } }, false, false, "walk")
+    assertEq(ml._lastRefreshSkipped, false, "First RefreshNow after SetRoute runs draw pass")
+    ml:RefreshNow()
+    assertEq(ml._lastRefreshSkipped, true, "Consecutive stationary RefreshNow skips redundant draw pass")
+    ml:Clear()
+    CR.Compat.CharacterAPI = savedCap2
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

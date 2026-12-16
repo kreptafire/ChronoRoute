@@ -677,6 +677,19 @@ local function HostMovedExternally(host, st)
     return math.abs((p.x or 0) - st.appliedX) > 1 or math.abs((p.y or 0) - st.appliedY) > 1
 end
 
+function TrackerDock:ScheduleRelayout(delay)
+    if self._relayoutPending then return end
+    if _G.C_Timer and type(_G.C_Timer.After) == "function" then
+        self._relayoutPending = true
+        _G.C_Timer.After(delay or 0.15, function()
+            self._relayoutPending = nil
+            self:Relayout()
+        end)
+    else
+        self:Relayout()
+    end
+end
+
 function TrackerDock:Relayout()
     local f = self:EnsureFrame()
     if not f then return end

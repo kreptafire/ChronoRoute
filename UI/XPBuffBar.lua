@@ -174,20 +174,37 @@ function XPBuffBar:GetActiveHeight()
     return (self.frame:GetHeight() or 0) + 2
 end
 
-function XPBuffBar:Refresh(anchorFrame)
+local function ComputeBonusSignature(bonuses)
+    if type(bonuses) ~= "table" or #bonuses == 0 then return "" end
+    local parts = {}
+    for i, b in ipairs(bonuses) do
+        parts[i] = tostring(b.itemID or b.kind or "") .. ":" .. tostring(b.label or "")
+    end
+    return table.concat(parts, "|")
+end
+
+function XPBuffBar:Refresh(anchorFrame, precomputedBonuses, precomputedMinCD)
     local f = self:EnsureFrame()
     if not f then return 0 end
     if anchorFrame then self:AnchorBelow(anchorFrame) end
 
-    local bonuses, minCD = self:GetActionableBonuses()
+    local bonuses, minCD
+    if precomputedBonuses then
+        bonuses, minCD = precomputedBonuses, precomputedMinCD
+    else
+        bonuses, minCD = self:GetActionableBonuses()
+    end
+    self._lastSignature = ComputeBonusSignature(bonuses)
     if minCD and minCD > 0 and _G.C_Timer and _G.C_Timer.After then
         if not self._cdTimerPending then
             self._cdTimerPending = true
             _G.C_Timer.After(minCD + 0.5, function()
                 self._cdTimerPending = nil
-                self:Refresh(CR.UI.TrackerDock and CR.UI.TrackerDock.frame)
-                if CR.UI.TrackerDock and CR.UI.TrackerDock.Relayout then
-                    CR.UI.TrackerDock:Relayout()
+                self._lastSignature = nil
+                if self:RefreshIfChanged(CR.UI.TrackerDock and CR.UI.TrackerDock.frame)
+                    and CR.UI.TrackerDock and CR.UI.TrackerDock.ScheduleRelayout
+                then
+                    CR.UI.TrackerDock:ScheduleRelayout(0.05)
                 end
             end)
         end
@@ -273,4 +290,17 @@ function XPBuffBar:Refresh(anchorFrame)
     f:SetHeight(totalH)
     f:Show()
     return totalH + 3
+end
+
+function XPBuffBar:RefreshIfChanged(anchorFrame)
+    local bonuses, minCD = self:GetActionableBonuses()
+    local sig = ComputeBonusSignature(bonuses)
+    local f = self.frame
+    local shouldShow = #bonuses > 0
+    local isShown = f ~= nil and f.IsShown ~= nil and f:IsShown() == true
+    if self._lastSignature ~= nil and self._lastSignature == sig and isShown == shouldShow then
+        return false
+    end
+    self:Refresh(anchorFrame, bonuses, minCD)
+    return true
 end

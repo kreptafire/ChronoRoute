@@ -94,6 +94,7 @@ function SpatialCluster:Build(collapsed, includeAllEligible)
     table.sort(candidateNodes, function(a, b) return a.id < b.id end)
 
     local dungeonBuckets = {}
+    local clustersByBucket = {}
 
     for _, node in ipairs(candidateNodes) do
         local quest = collapsed.graph.quests[node.questID]
@@ -129,9 +130,12 @@ function SpatialCluster:Build(collapsed, includeAllEligible)
         else
             local radius = (cKind == "hub") and self.HUB_RADIUS_YARDS or self.AREA_RADIUS_YARDS
             local radiusSq = radius * radius
-            if loc then
-                for _, existing in ipairs(clusters) do
-                    if existing.kind == cKind and DistSq(existing, loc) <= radiusSq then
+            local nodeMapID = (loc and loc.uiMapID) or (quest and quest.zoneMapID)
+            local bucketKey = cKind .. ":" .. tostring(nodeMapID or 0)
+            local bucket = clustersByBucket[bucketKey]
+            if loc and bucket then
+                for _, existing in ipairs(bucket) do
+                    if DistSq(existing, loc) <= radiusSq then
                         assigned = existing
                         break
                     end
@@ -141,7 +145,7 @@ function SpatialCluster:Build(collapsed, includeAllEligible)
                 assigned = {
                     id = cKind .. ":" .. (#clusters + 1),
                     kind = cKind,
-                    uiMapID = loc and loc.uiMapID or (quest and quest.zoneMapID),
+                    uiMapID = nodeMapID,
                     instanceID = resolvedInst,
                     x = (loc and loc.x) or 0,
                     y = (loc and loc.y) or 0,
@@ -151,6 +155,11 @@ function SpatialCluster:Build(collapsed, includeAllEligible)
                     estimatedWorkSeconds = 0,
                 }
                 clusters[#clusters + 1] = assigned
+                if not bucket then
+                    bucket = {}
+                    clustersByBucket[bucketKey] = bucket
+                end
+                bucket[#bucket + 1] = assigned
             else
                 -- Incremental centroid update
                 local n = #assigned.nodes

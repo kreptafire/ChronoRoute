@@ -19,14 +19,20 @@ function Registry:Register(provider)
     table.sort(self.providers, function(a, b) return (a.priority or 0) > (b.priority or 0) end)
 end
 
-local function MergeListUnique(dst, src)
+local function MergeListUnique(dst, src, immutable)
     if type(src) ~= "table" or #src == 0 then return dst end
     dst = dst or {}
     local seen = {}
     for _, v in ipairs(dst) do seen[v] = true end
+    local cloned = nil
     for _, v in ipairs(src) do
         if not seen[v] then
             seen[v] = true
+            if immutable and not cloned then
+                cloned = {}
+                for i, dv in ipairs(dst) do cloned[i] = dv end
+                dst = cloned
+            end
             dst[#dst + 1] = v
         end
     end
@@ -35,6 +41,24 @@ end
 
 local function MergeRecord(existing, incoming)
     if not existing then return incoming end
+    local wasImmutable = existing._immutable == true
+    if wasImmutable then
+        local clone = {}
+        for k, v in pairs(existing) do
+            clone[k] = v
+        end
+        clone._immutable = nil
+        if type(existing.objectives) == "table" and #existing.objectives > 0 and incoming.objectives and #incoming.objectives > 0 then
+            local objs = {}
+            for i, ob in ipairs(existing.objectives) do
+                local oc = {}
+                for ok, ov in pairs(ob) do oc[ok] = ov end
+                objs[i] = oc
+            end
+            clone.objectives = objs
+        end
+        existing = clone
+    end
     if (not existing.name or existing.name == "") and incoming.name then existing.name = incoming.name end
     if (not existing.minLevel or existing.minLevel <= 1) and incoming.minLevel then existing.minLevel = incoming.minLevel end
     if (not existing.questLevel or existing.questLevel <= 0) and incoming.questLevel then existing.questLevel = incoming.questLevel end
@@ -54,10 +78,10 @@ local function MergeRecord(existing, incoming)
     if not existing.reqFaction and incoming.reqFaction then existing.reqFaction = incoming.reqFaction end
     if not existing.parentQuestID and incoming.parentQuestID then existing.parentQuestID = incoming.parentQuestID end
 
-    existing.prereqAll = MergeListUnique(existing.prereqAll, incoming.prereqAll)
-    existing.prereqAny = MergeListUnique(existing.prereqAny, incoming.prereqAny)
-    existing.exclusiveWith = MergeListUnique(existing.exclusiveWith, incoming.exclusiveWith)
-    existing.blockedAfter = MergeListUnique(existing.blockedAfter, incoming.blockedAfter)
+    existing.prereqAll = MergeListUnique(existing.prereqAll, incoming.prereqAll, wasImmutable)
+    existing.prereqAny = MergeListUnique(existing.prereqAny, incoming.prereqAny, wasImmutable)
+    existing.exclusiveWith = MergeListUnique(existing.exclusiveWith, incoming.exclusiveWith, wasImmutable)
+    existing.blockedAfter = MergeListUnique(existing.blockedAfter, incoming.blockedAfter, wasImmutable)
     if (not existing.rewardRep or #existing.rewardRep == 0) and incoming.rewardRep then
         existing.rewardRep = incoming.rewardRep
     end

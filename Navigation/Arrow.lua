@@ -87,9 +87,20 @@ function Arrow:ResolveLookaheadTarget(polyline, playerW, lookAhead)
     local bestDistSq = math.huge
     local bestProjX, bestProjY = polyline[1].x, polyline[1].y
 
-    local wPts = {}
-    for i, pt in ipairs(polyline) do
-        wPts[i] = net and net:ToWorldPos(pt) or pt
+    local wPts
+    if polyline[1] and polyline[1]._isWorld == true then
+        wPts = polyline
+    else
+        wPts = self._wPtsScratch
+        if not wPts then
+            wPts = {}
+            self._wPtsScratch = wPts
+        end
+        local n = #polyline
+        for i = 1, n do
+            wPts[i] = (net and net:ToWorldPos(polyline[i])) or polyline[i]
+        end
+        for i = n + 1, #wPts do wPts[i] = nil end
     end
 
     for i = 1, #wPts - 1 do
@@ -205,19 +216,51 @@ function Arrow:EnsureFrame()
 end
 
 --- target = { pos, polyline, title, subtitle, travelMode, suppressed }
+local function ResolveWorldList(pts)
+    if type(pts) ~= "table" or #pts == 0 then return nil end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local out = {}
+    for i, pt in ipairs(pts) do
+        local wp = (net and net.ToWorldPos and net:ToWorldPos(pt)) or pt
+        if wp and type(wp) == "table" then
+            if wp._isWorld == nil and IsSafeNumber(wp.x) and IsSafeNumber(wp.y) then
+                out[i] = { x = wp.x, y = wp.y, instanceID = wp.instanceID or 1, uiMapID = wp.uiMapID, _isWorld = true }
+            else
+                out[i] = wp
+            end
+        else
+            out[i] = pt
+        end
+    end
+    return out
+end
+
 function Arrow:SetTarget(target)
     self.target = target
+    if self.target then
+        local net = CR.Navigation and CR.Navigation.TravelNetwork
+        if self.target.pos and net and net.ToWorldPos then
+            self.target.worldPos = net:ToWorldPos(self.target.pos) or self.target.pos
+        end
+        self.target.worldPolyline = ResolveWorldList(self.target.polyline)
+    end
+    self._lastAreaEvalRev = nil
+    self._lastAreaSuppressed = nil
     self:RefreshNow()
 end
 
 function Arrow:UpdatePolyline(polyline)
     if not self.target then return end
     self.target.polyline = polyline
+    self.target.worldPolyline = ResolveWorldList(polyline)
+    self._lastAreaEvalRev = nil
     self:RefreshNow()
 end
 
 function Arrow:Clear()
     self.target = nil
+    self._lastAreaEvalRev = nil
+    self._lastAreaSuppressed = nil
     if self.frame then self.frame:Hide() end
 end
 
@@ -230,16 +273,30 @@ function Arrow:RefreshNow()
     end
     local playerPos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
     local suppressed = self.target.suppressed == true
-    local inTravelPhase = CR.Navigation.MapLines and CR.Navigation.MapLines.isTravelPhase
+    local ml = CR.Navigation.MapLines
+    local inTravelPhase = ml and ml.isTravelPhase
     if not inTravelPhase then
         local first = CR.currentPlan and CR.currentPlan.orderedNodes and CR.currentPlan.orderedNodes[1]
         if first and first.kind == "objective" and playerPos
             and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.Evaluate
         then
-            local liveAreas = CR.Navigation.MapLines and CR.Navigation.MapLines.objectiveAreas
-            local areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, playerPos, CR.currentPlan.graph, liveAreas)
-            if areaRes and areaRes.suppress ~= nil then
-                suppressed = (areaRes.suppress == true)
+            local rev = (ml and ml._revision) or 0
+            local evalDx = self._lastAreaEvalX and IsSafeNumber(playerPos.x) and (playerPos.x - self._lastAreaEvalX) or 999
+            local evalDy = self._lastAreaEvalY and IsSafeNumber(playerPos.y) and (playerPos.y - self._lastAreaEvalY) or 999
+            if self._lastAreaEvalRev ~= rev or self._lastAreaSuppressed == nil or (evalDx * evalDx + evalDy * evalDy) >= 4 then
+                local liveAreas = ml and ml.objectiveAreas
+                local areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, playerPos, CR.currentPlan.graph, liveAreas)
+                if areaRes and areaRes.suppress ~= nil then
+                    self._lastAreaSuppressed = (areaRes.suppress == true)
+                else
+                    self._lastAreaSuppressed = self.target.suppressed == true
+                end
+                self._lastAreaEvalRev = rev
+                self._lastAreaEvalX = playerPos.x
+                self._lastAreaEvalY = playerPos.y
+            end
+            if self._lastAreaSuppressed ~= nil then
+                suppressed = self._lastAreaSuppressed
             end
         end
     end
@@ -255,7 +312,7 @@ function Arrow:RefreshNow()
     f.arrow:Show()
     local net = CR.Navigation.TravelNetwork
     local wp = net and net:ToWorldPos(playerPos) or playerPos
-    local wt = net and net:ToWorldPos(self.target.pos) or self.target.pos
+    local wt = self.target.worldPos or (net and net:ToWorldPos(self.target.pos)) or self.target.pos
     if not wp or not wt or not IsSafeNumber(wp.x) or not IsSafeNumber(wp.y) or not IsSafeNumber(wt.x) or not IsSafeNumber(wt.y) then
         f.distText:SetText("Location Unavailable")
         f.descText:SetText(self.target.title or "Follow Route")
@@ -270,7 +327,7 @@ function Arrow:RefreshNow()
     end
 
     local finalDist = math.sqrt((wt.x - wp.x) ^ 2 + (wt.y - wp.y) ^ 2)
-    local aim = self:ResolveLookaheadTarget(self.target.polyline, wp, self.LOOKAHEAD_YARDS) or wt
+    local aim = self:ResolveLookaheadTarget(self.target.worldPolyline or self.target.polyline, wp, self.LOOKAHEAD_YARDS) or wt
 
     -- Bearing in WoW UnitPosition axes: x=North, y=West
     local westDelta = aim.y - wp.y

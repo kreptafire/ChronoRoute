@@ -288,7 +288,10 @@ function TravelNetwork:ToWorldPos(pos)
     local isMapSpace = (pos.coordSpace == "map")
         or (px and py and px >= 0 and px <= 100 and py >= 0 and py <= 100)
     if not isMapSpace and px and py and (math.abs(px) > 100 or math.abs(py) > 100) then
-        return { instanceID = instID, uiMapID = uiMapID, x = px, y = py, mapX = pmx, mapY = pmy }
+        if pos.instanceID == instID and (pos._isWorld == true or pos.uiMapID == uiMapID) then
+            return pos
+        end
+        return { instanceID = instID, uiMapID = uiMapID, x = px, y = py, mapX = pmx, mapY = pmy, _isWorld = true }
     end
 
     local mx = isMapSpace and px or pmx
@@ -299,7 +302,7 @@ function TravelNetwork:ToWorldPos(pos)
             if ok and IsSafeNumber(cInst) and vec and vec.GetXY then
                 local okXY, wy, wx = pcall(vec.GetXY, vec)
                 if okXY and IsSafeNumber(wy) and IsSafeNumber(wx) then
-                    return { instanceID = cInst, uiMapID = uiMapID, x = wy, y = wx, mapX = mx, mapY = my }
+                    return { instanceID = cInst, uiMapID = uiMapID, x = wy, y = wx, mapX = mx, mapY = my, _isWorld = true }
                 end
             end
         end
@@ -308,7 +311,7 @@ function TravelNetwork:ToWorldPos(pos)
             -- Map X increases West->East (UnitPosition Y decreases), Map Y increases North->South (UnitPosition X decreases)
             local wx = anchor.x - (my - anchor.mapY) * 40
             local wy = anchor.y - (mx - anchor.mapX) * 40
-            return { instanceID = anchor.instanceID, uiMapID = uiMapID, x = wx, y = wy, mapX = mx, mapY = my }
+            return { instanceID = anchor.instanceID, uiMapID = uiMapID, x = wx, y = wy, mapX = mx, mapY = my, _isWorld = true }
         end
     end
 

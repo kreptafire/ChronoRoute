@@ -186,11 +186,25 @@ function Provider:CollectQuests(snapshot, options)
         end
     end
 
+    local expandedCache = ds._expandedCache
+    if not expandedCache then
+        expandedCache = {}
+        ds._expandedCache = expandedCache
+    end
+
     local records = {}
     for qID in pairs(wanted) do
-        local raw = ds.quests[qID]
-        if raw then
-            records[qID] = ExpandQuest(qID, raw)
+        local rec = expandedCache[qID]
+        if not rec then
+            local raw = ds.quests[qID]
+            if raw then
+                rec = ExpandQuest(qID, raw)
+                rec._immutable = true
+                expandedCache[qID] = rec
+            end
+        end
+        if rec then
+            records[qID] = rec
         end
     end
     return records

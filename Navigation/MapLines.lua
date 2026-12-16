@@ -23,7 +23,7 @@ MapLines.BATTLEFIELD_THICKNESS = 2.0
 MapLines.MINIMAP_THICKNESS = 2.2
 MapLines.WORLD_MARKER_SIZE = 18
 MapLines.BATTLEFIELD_MARKER_SIZE = 14
-MapLines.UPDATE_INTERVAL = 0.033 -- ~30 Hz for lag-free real-time guidance
+MapLines.UPDATE_INTERVAL = 0.066 -- ~15 Hz for smooth, low-overhead real-time guidance
 
 MapLines.ROUTE_STYLES = {
     walk        = { color = { 0.18, 0.92, 0.42, 0.90 }, markerColor = { 0.18, 0.92, 0.42, 1.0 }, dashed = false, badge = "1" },
@@ -112,6 +112,16 @@ function MapLines:SmoothPolyline(points, subdivisions)
     return out
 end
 
+local function PreResolveWorldList(pts)
+    if type(pts) ~= "table" or #pts == 0 then return {} end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local out = {}
+    for i, pt in ipairs(pts) do
+        out[i] = (net and net.ToWorldPos and net:ToWorldPos(pt)) or pt
+    end
+    return out
+end
+
 function MapLines:SetRoute(points, suppressed, isTravelPhase, routeKind)
     self.rawPoints = points or {}
     self.routeKind = routeKind or "walk"
@@ -119,16 +129,31 @@ function MapLines:SetRoute(points, suppressed, isTravelPhase, routeKind)
     local isDashed = self:GetRouteStyle(self.routeKind).dashed == true
     local sub = (isDashed or n >= 60) and 1 or (n >= 15 and 2 or 4)
     self.smoothPoints = self:SmoothPolyline(self.rawPoints, sub)
+    self.smoothWorldPoints = PreResolveWorldList(self.smoothPoints)
     self.suppressed = suppressed == true
     if isTravelPhase ~= nil then
         self.isTravelPhase = isTravelPhase == true
     end
     self._revision = (self._revision or 0) + 1
+    self._lastRefreshKey = nil
     self:RefreshNow()
 end
 
 function MapLines:SetObjectiveAreas(areas, skipRefresh)
     self.objectiveAreas = (type(areas) == "table" and #areas > 0) and areas or nil
+    if self.objectiveAreas then
+        local net = CR.Navigation and CR.Navigation.TravelNetwork
+        for _, area in ipairs(self.objectiveAreas) do
+            if type(area.outline) == "table" and not area._worldOutline then
+                area._worldOutline = PreResolveWorldList(area.outline)
+            end
+            if area.center and net and net.ToWorldPos and not area._worldCenter then
+                area._worldCenter = net:ToWorldPos(area.center) or area.center
+            end
+        end
+    end
+    self._revision = (self._revision or 0) + 1
+    self._lastRefreshKey = nil
     if not skipRefresh then
         self:RefreshNow()
     end
@@ -136,6 +161,7 @@ end
 
 function MapLines:SetTargetMarker(marker)
     self.targetMarker = marker
+    self._lastRefreshKey = nil
     self:RefreshNow()
 end
 
@@ -148,11 +174,17 @@ end
 function MapLines:Clear()
     self.rawPoints = {}
     self.smoothPoints = {}
+    self.smoothWorldPoints = {}
     self.suppressed = false
     self.isTravelPhase = false
     self.routeKind = "walk"
     self.targetMarker = nil
     self.objectiveAreas = nil
+    self._lastRefreshKey = nil
+    self._lastAreaSuppressed = nil
+    self._lastAreaEvalX = nil
+    self._lastAreaEvalY = nil
+    self._lastAreaEvalRev = nil
     self:HidePool(self.worldPool)
     self:HidePool(self.worldAreaPool)
     self:HidePool(self.battlefieldPool)
@@ -510,7 +542,7 @@ function MapLines:ClipSegmentCircle(ax, ay, bx, by, maxR)
     return ax + t0 * dx, ay + t0 * dy, ax + t1 * dx, ay + t1 * dy
 end
 
---- Anchors vertex 1 at playerPos and trims segments already passed behind the player.
+--- Anchors vertex 1 at playerPos and trims segments already passed behind the player (reuses scratch tables for 0 GC churn).
 function MapLines:BuildLivePoints(pts, playerPos)
     if type(pts) ~= "table" or #pts < 2 then return pts or {} end
     if not playerPos then return pts end
@@ -519,9 +551,20 @@ function MapLines:BuildLivePoints(pts, playerPos)
     local wp = net and net:ToWorldPos(playerPos) or playerPos
     if not wp or not IsSafeNumber(wp.x) or not IsSafeNumber(wp.y) then return pts end
 
-    local wPts = {}
-    for i, pt in ipairs(pts) do
-        wPts[i] = net and net:ToWorldPos(pt) or pt
+    local wPts
+    if pts == self.smoothPoints and type(self.smoothWorldPoints) == "table" and #self.smoothWorldPoints == #pts then
+        wPts = self.smoothWorldPoints
+    else
+        wPts = self._wPtsScratch
+        if not wPts then
+            wPts = {}
+            self._wPtsScratch = wPts
+        end
+        local n = #pts
+        for i = 1, n do
+            wPts[i] = (net and net:ToWorldPos(pts[i])) or pts[i]
+        end
+        for i = n + 1, #wPts do wPts[i] = nil end
     end
 
     local bestSeg = 1
@@ -548,18 +591,32 @@ function MapLines:BuildLivePoints(pts, playerPos)
         end
     end
 
-    local live = {
-        {
-            x = wp.x,
-            y = wp.y,
-            mapX = wp.mapX or playerPos.mapX,
-            mapY = wp.mapY or playerPos.mapY,
-            uiMapID = playerPos.uiMapID or wp.uiMapID,
-            instanceID = wp.instanceID or 1,
-        },
-    }
+    local origin = self._liveOriginPt
+    if not origin then
+        origin = {}
+        self._liveOriginPt = origin
+    end
+    origin.x = wp.x
+    origin.y = wp.y
+    origin.mapX = wp.mapX or playerPos.mapX
+    origin.mapY = wp.mapY or playerPos.mapY
+    origin.uiMapID = playerPos.uiMapID or wp.uiMapID
+    origin.instanceID = wp.instanceID or 1
+    origin._isWorld = wp._isWorld
+
+    local live = self._livePtsScratch
+    if not live then
+        live = {}
+        self._livePtsScratch = live
+    end
+    live[1] = origin
+    local writeIdx = 1
     for i = bestSeg + 1, #wPts do
-        live[#live + 1] = wPts[i]
+        writeIdx = writeIdx + 1
+        live[writeIdx] = wPts[i]
+    end
+    for i = writeIdx + 1, #live do
+        live[i] = nil
     end
     return live
 end
@@ -861,10 +918,11 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, markerFi
         local net = CR.Navigation.TravelNetwork
         for _, area in ipairs(self.objectiveAreas) do
             if type(area.outline) == "table" and #area.outline >= 3 then
+                local outlineSrc = area._worldOutline or area.outline
                 local projX, projY = {}, {}
                 local n = #area.outline
                 for i = 1, n do
-                    projX[i], projY[i] = ProjectToWorldMapNormalized(area.outline[i], mapID)
+                    projX[i], projY[i] = ProjectToWorldMapNormalized(outlineSrc[i] or area.outline[i], mapID)
                 end
 
                 -- Pass 1: Soft outer green halo
@@ -1146,10 +1204,11 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
     if hasAreas then
         for _, area in ipairs(self.objectiveAreas) do
             if type(area.outline) == "table" and #area.outline >= 3 then
+                local outlineSrc = area._worldOutline or area.outline
                 local projX, projY = {}, {}
                 local n = #area.outline
                 for i = 1, n do
-                    projX[i], projY[i] = ProjectMinimapNormalized(area.outline[i], wp, net, radius, rotate, sinF, cosF)
+                    projX[i], projY[i] = ProjectMinimapNormalized(outlineSrc[i] or area.outline[i], wp, net, radius, rotate, sinF, cosF)
                 end
 
                 local glowColor = area.isPrimary and self.AREA_OUTLINE_PRIMARY_GLOW or self.AREA_OUTLINE_SECONDARY_GLOW
@@ -1290,16 +1349,19 @@ local function HookSingleMapFrame(mapFrame)
     if not mapFrame or not _G.hooksecurefunc then return false end
     if type(mapFrame.OnCanvasScaleChanged) == "function" then
         _G.hooksecurefunc(mapFrame, "OnCanvasScaleChanged", function()
+            MapLines._lastRefreshKey = nil
             MapLines:RefreshNow()
         end)
     end
     if type(mapFrame.SetMapID) == "function" then
         _G.hooksecurefunc(mapFrame, "SetMapID", function()
+            MapLines._lastRefreshKey = nil
             MapLines:RefreshNow()
         end)
     end
     if type(mapFrame.HookScript) == "function" then
         pcall(mapFrame.HookScript, mapFrame, "OnShow", function()
+            MapLines._lastRefreshKey = nil
             MapLines:RefreshNow()
         end)
     end
@@ -1321,7 +1383,10 @@ end
 
 function MapLines:RefreshNow()
     self:EnsureMapHooks()
-    if CR.Config and CR.Config.Get and CR.Config:Get("showMapLines") == false then
+    local showLines = not (CR.Config and CR.Config.Get and CR.Config:Get("showMapLines") == false)
+    if not showLines then
+        if self._lastRefreshKey == "hidden" then return end
+        self._lastRefreshKey = "hidden"
         self:HidePool(self.worldPool)
         self:HidePool(self.worldAreaPool)
         self:HidePool(self.battlefieldPool)
@@ -1332,13 +1397,56 @@ function MapLines:RefreshNow()
         return
     end
     local pos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
+    local wm = _G.WorldMapFrame
+    local wmShown = wm and wm.IsShown and wm:IsShown() == true
+    local wmMap = (wmShown and wm.GetMapID and wm:GetMapID()) or 0
+    local wmScale = (wmShown and wm.GetCanvasScale and wm:GetCanvasScale()) or 0
+    local bfm = _G.BattlefieldMapFrame
+    local bfmShown = bfm and bfm.IsShown and bfm:IsShown() == true
+    local bfmMap = (bfmShown and bfm.GetMapID and bfm:GetMapID()) or 0
+    local mm = _G.Minimap
+    local mmShown = mm and mm.IsShown and mm:IsShown() == true
+    local mmZoom = (mmShown and mm.GetZoom and mm:GetZoom()) or -1
+    local rotate = mmShown and _G.GetCVar and _G.GetCVar("rotateMinimap") == "1"
+    local facing = 0
+    if rotate and _G.GetPlayerFacing then
+        local okF, rf = pcall(_G.GetPlayerFacing)
+        if okF and IsSafeNumber(rf) then facing = math.floor(rf * 50 + 0.5) end
+    end
+    local pxKey = pos and IsSafeNumber(pos.x) and math.floor(pos.x * 4 + 0.5) or 0
+    local pyKey = pos and IsSafeNumber(pos.y) and math.floor(pos.y * 4 + 0.5) or 0
+    local rKey = string.format("%d:%d:%d:%d:%s:%s:%.2f:%s:%s:%s:%s",
+        self._revision or 0, pxKey, pyKey, facing,
+        tostring(wmShown == true), tostring(wmMap), tonumber(wmScale) or 0,
+        tostring(bfmShown == true), tostring(bfmMap), tostring(mmShown == true), tostring(mmZoom)
+    )
+    if self._lastRefreshKey == rKey then
+        self._lastRefreshSkipped = true
+        return
+    end
+    self._lastRefreshKey = rKey
+    self._lastRefreshSkipped = false
+
     local suppressed = self.suppressed
     if not self.isTravelPhase then
         local first = CR.currentPlan and CR.currentPlan.orderedNodes and CR.currentPlan.orderedNodes[1]
         if first and pos and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.Evaluate then
-            local areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, pos, CR.currentPlan.graph, self.objectiveAreas)
-            if areaRes and areaRes.suppress ~= nil then
-                suppressed = areaRes.suppress == true
+            local rev = self._revision or 0
+            local evalDx = self._lastAreaEvalX and IsSafeNumber(pos.x) and (pos.x - self._lastAreaEvalX) or 999
+            local evalDy = self._lastAreaEvalY and IsSafeNumber(pos.y) and (pos.y - self._lastAreaEvalY) or 999
+            if self._lastAreaEvalRev ~= rev or self._lastAreaSuppressed == nil or (evalDx * evalDx + evalDy * evalDy) >= 4 then
+                local areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, pos, CR.currentPlan.graph, self.objectiveAreas)
+                if areaRes and areaRes.suppress ~= nil then
+                    self._lastAreaSuppressed = (areaRes.suppress == true)
+                else
+                    self._lastAreaSuppressed = self.suppressed
+                end
+                self._lastAreaEvalRev = rev
+                self._lastAreaEvalX = pos.x
+                self._lastAreaEvalY = pos.y
+            end
+            if self._lastAreaSuppressed ~= nil then
+                suppressed = self._lastAreaSuppressed
             end
         end
     end
