@@ -83,6 +83,10 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
     local hasCriticalClass = false
     local hasRecommendedClass = false
     local hasNonDeferredQuest = false
+    local pp = CR.Solver and CR.Solver.ProfessionPlanner
+    local ppEnabled = pp and pp:IsEnabled(config)
+    local hasMajorProf = false
+    local hasRecommendedProf = false
 
     for qID, quest in pairs(cluster.quests or {}) do
         questCount = questCount + 1
@@ -100,6 +104,14 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
             hasNonDeferredQuest = true
         elseif cStatus ~= "deferred" then
             hasNonDeferredQuest = true
+        end
+        if ppEnabled then
+            local pStatus = pp:EvaluateTiming(quest, snapshot, isActive, qID)
+            if pStatus == "active_major" then
+                hasMajorProf = true
+            elseif pStatus == "active_recommended" then
+                hasRecommendedProf = true
+            end
         end
         local xp
         if cm then
@@ -217,6 +229,10 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
             score = math.max(score, 25000 / denom) * 6.0
         elseif hasRecommendedClass then
             score = (score + (4500 / denom)) * 1.65
+        elseif hasMajorProf then
+            score = (score + (4000 / denom)) * 1.50
+        elseif hasRecommendedProf then
+            score = (score + (1800 / denom)) * 1.25
         end
     end
 

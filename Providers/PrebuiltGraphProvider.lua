@@ -122,6 +122,25 @@ local function EnsureClassIndex(ds)
     return idx
 end
 
+local function EnsureSkillIndex(ds)
+    if ds._bySkillID then return ds._bySkillID end
+    local idx = {}
+    for qID, raw in pairs(ds.quests or {}) do
+        local sk = type(raw) == "table" and raw.sk
+        local sid = type(sk) == "table" and sk[1]
+        if type(sid) == "number" and sid > 0 then
+            local bucket = idx[sid]
+            if not bucket then
+                bucket = {}
+                idx[sid] = bucket
+            end
+            bucket[#bucket + 1] = qID
+        end
+    end
+    ds._bySkillID = idx
+    return idx
+end
+
 function Provider:CollectQuests(snapshot, options)
     options = options or {}
     local flavor = snapshot and snapshot.flavor or "forever"
@@ -213,6 +232,22 @@ function Provider:CollectQuests(snapshot, options)
                 local raw = ds.quests[qID]
                 if raw and cqp:ShouldIncludeInGraph(raw, snapshot, nil, qID) then
                     addQuestWithPrereqs(qID, 0)
+                end
+            end
+        end
+        -- Pull eligible active-window profession & specialization quests for player's trained professions
+        local pp = CR.Solver and CR.Solver.ProfessionPlanner
+        if pp and pp:IsEnabled() and snapshot and type(snapshot.skills) == "table" then
+            local bySkill = EnsureSkillIndex(ds)
+            for sid in pairs(pp.PROFESSIONS or {}) do
+                local rank = snapshot.skills[sid] or snapshot.skills[pp.PROFESSIONS[sid].name]
+                if type(rank) == "number" and rank > 0 then
+                    for _, qID in ipairs(bySkill[sid] or {}) do
+                        local raw = ds.quests[qID]
+                        if raw and pp:ShouldIncludeInGraph(raw, snapshot, nil, qID) then
+                            addQuestWithPrereqs(qID, 0)
+                        end
+                    end
                 end
             end
         end

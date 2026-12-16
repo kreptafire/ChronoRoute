@@ -30,6 +30,7 @@ Navigation\ObjectiveAreaGuidance.lua
 Navigation\MapLines.lua
 Navigation\Arrow.lua
 Solver\ClassQuestPlanner.lua
+Solver\ProfessionPlanner.lua
 Solver\CostModel.lua
 Solver\Scoring.lua
 Solver\TargetSlicer.lua
@@ -41,6 +42,7 @@ Automation\HearthstoneRouting.lua
 Automation\DeathRouting.lua
 UI\XPBuffBar.lua
 UI\DungeonRecommendBar.lua
+UI\VendorAlertBar.lua
 UI\ModePanel.lua
 UI\TrackerDock.lua
 Core\EventBus.lua

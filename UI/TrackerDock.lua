@@ -322,6 +322,15 @@ function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
             reasonTxt = reasonTxt .. " (saves ~" .. saveTxt .. ")"
         end
         return placePart and (reasonTxt .. "\nAt: " .. placePart) or reasonTxt
+    elseif node.kind == "prof_trainer" then
+        local capTxt = node.nextCap and ("Unlock cap " .. tostring(node.nextCap)) or "Train profession cap"
+        return placePart and (capTxt .. "\nAt: " .. placePart) or capTxt
+    elseif node.kind == "prof_recipe" then
+        local line1 = "From: " .. tostring(node.vendorName or "Vendor")
+        if type(node.note) == "string" and node.note ~= "" then
+            line1 = line1 .. " — " .. node.note
+        end
+        return placePart and (line1 .. "\nAt: " .. placePart) or line1
     end
     return placePart
 end
@@ -367,14 +376,28 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot)
         return "|cff88ccffRetrieve Corpse:|r Run to Body"
     elseif node.kind == "spirit_healer" then
         return "|cffffd200Resurrect:|r Talk to Spirit Healer"
+    elseif node.kind == "prof_trainer" then
+        return string.format("|cff66ee99Train %s:|r %s (%d -> %d)",
+            tostring(node.profName or "Profession"), tostring(node.trainerName or "Trainer"), node.rank or 0, node.nextCap or 150)
+    elseif node.kind == "prof_recipe" then
+        return "|cff66ee99Buy Recipe:|r " .. tostring(node.recipeName or "Pattern")
     end
     local rec = graph and graph.quests and node.questID and graph.quests[node.questID]
     local qName = (rec and rec.name) or ("Quest " .. tostring(node.questID or ""))
+    local tagged = false
     local cqp = CR.Solver and CR.Solver.ClassQuestPlanner
     if rec and cqp and cqp:IsEnabled() then
         local cMeta = cqp:ClassifyQuest(rec, node.questID)
         if cMeta and (cMeta.tier == "critical" or cMeta.tier == "recommended") then
             qName = "|cff66ccff[Class]|r " .. qName
+            tagged = true
+        end
+    end
+    local pp = not tagged and CR.Solver and CR.Solver.ProfessionPlanner
+    if rec and pp and pp:IsEnabled() then
+        local pMeta = pp:ClassifyQuest(rec, node.questID)
+        if pMeta and (pMeta.tier == "major" or pMeta.tier == "recommended") then
+            qName = "|cff66ee99[Prof]|r " .. qName
         end
     end
     if node.kind == "pickup" then
@@ -919,8 +942,13 @@ function TrackerDock:Relayout()
         local dungeonAnchor = (xpShown and CR.UI.XPBuffBar.frame) or f
         local dungeonH = (CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.Refresh
             and CR.UI.DungeonRecommendBar:Refresh(dungeonAnchor, CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph, visualWidth)) or 0
+        local dungeonShown = (dungeonH > 0 and CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.frame
+            and CR.UI.DungeonRecommendBar.frame.IsShown and CR.UI.DungeonRecommendBar.frame:IsShown() == true)
+        local vendorAnchor = (dungeonShown and CR.UI.DungeonRecommendBar.frame) or dungeonAnchor
+        local vendorH = (CR.UI.VendorAlertBar and CR.UI.VendorAlertBar.Refresh
+            and CR.UI.VendorAlertBar:Refresh(vendorAnchor, CR.lastSnapshot, CR.currentPlan, visualWidth)) or 0
         local dockH = f:GetHeight() or 88
-        local reserved = dockH + xpH + dungeonH + self.GAP
+        local reserved = dockH + xpH + dungeonH + vendorH + self.GAP
 
         local minVisible = math.min(st.rootHeight, self.MIN_TRACKER_HEIGHT)
         local minTop = self.SCREEN_MARGIN + minVisible * st.scale
@@ -980,8 +1008,13 @@ function TrackerDock:Relayout()
     local xpShown = (xpH > 0 and CR.UI.XPBuffBar and CR.UI.XPBuffBar.frame
         and CR.UI.XPBuffBar.frame.IsShown and CR.UI.XPBuffBar.frame:IsShown() == true)
     local dungeonAnchor = (xpShown and CR.UI.XPBuffBar.frame) or f
-    if CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.Refresh then
-        CR.UI.DungeonRecommendBar:Refresh(dungeonAnchor, CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph, 240)
+    local dungeonH = (CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.Refresh
+        and CR.UI.DungeonRecommendBar:Refresh(dungeonAnchor, CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph, 240)) or 0
+    local dungeonShown = (dungeonH > 0 and CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.frame
+        and CR.UI.DungeonRecommendBar.frame.IsShown and CR.UI.DungeonRecommendBar.frame:IsShown() == true)
+    local vendorAnchor = (dungeonShown and CR.UI.DungeonRecommendBar.frame) or dungeonAnchor
+    if CR.UI.VendorAlertBar and CR.UI.VendorAlertBar.Refresh then
+        CR.UI.VendorAlertBar:Refresh(vendorAnchor, CR.lastSnapshot, CR.currentPlan, 240)
     end
     if prof and t0 then prof:End("TrackerDock:Relayout", t0, m0, "standalone") end
 end
@@ -1007,6 +1040,16 @@ function TrackerDock:ResolveQuestTip(node)
             or (cqp.RULES_BY_ID and cqp.RULES_BY_ID[node.questID] and cqp.RULES_BY_ID[node.questID].tip)
         if type(cTip) == "string" and cTip ~= "" then
             return cTip
+        end
+    end
+    local pp = CR.Solver and CR.Solver.ProfessionPlanner
+    if pp and pp:IsEnabled() then
+        local graph = CR.currentPlan and CR.currentPlan.graph
+        local rec = graph and graph.quests and graph.quests[node.questID]
+        local pTip = (rec and pp:GetQuestTip(rec, node.questID))
+            or (pp.PROF_QUEST_RULES and pp.PROF_QUEST_RULES[node.questID] and pp.PROF_QUEST_RULES[node.questID].tip)
+        if type(pTip) == "string" and pTip ~= "" then
+            return pTip
         end
     end
     return nil

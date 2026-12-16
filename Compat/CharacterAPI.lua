@@ -20,6 +20,7 @@ end
 
 function CharacterAPI:InvalidateSkills()
     self._cachedSkills = nil
+    self._cachedSkillCaps = nil
 end
 
 function CharacterAPI:GetReputations()
@@ -58,25 +59,72 @@ function CharacterAPI:GetReputations()
     return reps
 end
 
+CharacterAPI.PROFESSION_NAME_TO_ID = {
+    ["First Aid"] = 129,
+    ["Blacksmithing"] = 164,
+    ["Leatherworking"] = 165,
+    ["Alchemy"] = 171,
+    ["Herbalism"] = 182,
+    ["Cooking"] = 185,
+    ["Mining"] = 186,
+    ["Tailoring"] = 197,
+    ["Engineering"] = 202,
+    ["Enchanting"] = 333,
+    ["Fishing"] = 356,
+    ["Skinning"] = 393,
+    ["Jewelcrafting"] = 755,
+    ["Inscription"] = 773,
+}
+
 function CharacterAPI:GetSkills()
     if self._cachedSkills then
-        return self._cachedSkills
+        return self._cachedSkills, self._cachedSkillCaps or {}
     end
     local skills = {}
+    local skillCaps = {}
+    local hasData = false
     if type(_G.GetNumSkillLines) == "function" and type(_G.GetSkillLineInfo) == "function" then
         local num = _G.GetNumSkillLines() or 0
         for i = 1, num do
-            local name, isHeader, _, rank, _, _, _, _, _, _, _, _, skillID = _G.GetSkillLineInfo(i)
-            if not isHeader and name then
-                if type(skillID) == "number" and skillID > 0 then
-                    skills[skillID] = rank or 0
+            local name, isHeader, _, rank, _, _, maxRank, _, _, _, _, _, extraID = _G.GetSkillLineInfo(i)
+            if not isHeader and type(name) == "string" and name ~= "" then
+                hasData = true
+                local numRank = tonumber(rank) or 0
+                local numMax = tonumber(maxRank) or 0
+                skills[name] = numRank
+                if numMax > 0 then skillCaps[name] = numMax end
+                local sid = (type(extraID) == "number" and extraID > 0 and extraID) or self.PROFESSION_NAME_TO_ID[name]
+                if sid then
+                    skills[sid] = numRank
+                    if numMax > 0 then skillCaps[sid] = numMax end
                 end
-                skills[name] = rank or 0
             end
         end
-        self._cachedSkills = skills
+    elseif type(_G.GetProfessions) == "function" and type(_G.GetProfessionInfo) == "function" then
+        local p1, p2, arch, fish, cook, fa = _G.GetProfessions()
+        for _, idx in ipairs({ p1, p2, arch, fish, cook, fa }) do
+            if type(idx) == "number" then
+                local ok, name, _, skillLevel, maxSkillLevel, _, _, skillLine = pcall(_G.GetProfessionInfo, idx)
+                if ok and type(name) == "string" and name ~= "" then
+                    hasData = true
+                    local numRank = tonumber(skillLevel) or 0
+                    local numMax = tonumber(maxSkillLevel) or 0
+                    skills[name] = numRank
+                    if numMax > 0 then skillCaps[name] = numMax end
+                    local sid = (type(skillLine) == "number" and skillLine > 0 and skillLine) or self.PROFESSION_NAME_TO_ID[name]
+                    if sid then
+                        skills[sid] = numRank
+                        if numMax > 0 then skillCaps[sid] = numMax end
+                    end
+                end
+            end
+        end
     end
-    return skills
+    if hasData then
+        self._cachedSkills = skills
+        self._cachedSkillCaps = skillCaps
+    end
+    return skills, skillCaps
 end
 
 function CharacterAPI:GetFreeBagSlots()
@@ -412,6 +460,7 @@ function CharacterAPI:GetCharacterSnapshot()
     end
     local corpsePos = isGhost and self:GetCorpsePosition(pos and pos.uiMapID) or nil
     local graveyardPos = isGhost and self._lastGraveyardPos or nil
+    local skills, skillCaps = self:GetSkills()
     local trashCount = self:GetTrashInfo()
     local lowestDurability, damagedSlots = self:GetDurabilityInfo()
     local readyTeleportItems = self:GetReadyTeleportItems()
@@ -447,7 +496,8 @@ function CharacterAPI:GetCharacterSnapshot()
         freeLogSlots = math.max(0, logCap - activeCount),
         activeQuests = activeQuests,
         reputations = self:GetReputations(),
-        skills = self:GetSkills(),
+        skills = skills,
+        skillCaps = skillCaps,
         freeBagSlots = self:GetFreeBagSlots(),
         trashCount = trashCount,
         hasTrash = trashCount > 0,

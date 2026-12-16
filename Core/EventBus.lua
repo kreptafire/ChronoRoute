@@ -181,6 +181,7 @@ function EventBus:DispatchPlan(plan, snapshot)
         if not isTravelPhase then
             if first.kind == "bind_hearth" or first.kind == "corpse_run" or first.kind == "spirit_healer"
                 or first.kind == "dead_release" or first.kind == "vendor"
+                or first.kind == "prof_trainer" or first.kind == "prof_recipe"
             then
                 markerKind = first.kind
             end
@@ -496,6 +497,17 @@ function EventBus:GetOrBuildGraph(snapshot, options)
         local isFull = (options.fullGraph == true)
             or (mode == "auto" and (preset == "completionist" or preset == "reputation" or preset == "dungeons"))
         local mapPart = isFull and "FULL" or tostring(snapshot and snapshot.position and snapshot.position.uiMapID or 0)
+        local profParts = {}
+        local pp = CR.Solver and CR.Solver.ProfessionPlanner
+        if pp and pp.PROFESSIONS and snapshot and type(snapshot.skills) == "table" then
+            for sid, pInfo in pairs(pp.PROFESSIONS) do
+                local rk = snapshot.skills[sid] or snapshot.skills[pInfo.name]
+                if type(rk) == "number" and rk > 0 then
+                    profParts[#profParts + 1] = tostring(sid) .. ":" .. tostring(rk)
+                end
+            end
+            table.sort(profParts)
+        end
         local key = table.concat({
             tostring(snapshot and snapshot.flavor or "forever"),
             tostring(mode),
@@ -505,6 +517,8 @@ function EventBus:GetOrBuildGraph(snapshot, options)
             tostring(snapshot and snapshot.level or 1),
             tostring(snapshot and snapshot.classFile or ""),
             tostring((CR.Config and CR.Config.Get and CR.Config:Get("includeClassQuests")) ~= false),
+            tostring((CR.Config and CR.Config.Get and CR.Config:Get("includeProfessions")) ~= false),
+            table.concat(profParts, ","),
             ComputeProviderKey(snapshot, options),
             table.concat(activeIDs, ","),
             table.concat(targetIDs, ","),
@@ -634,6 +648,17 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
             prof:RecordEvent(event or "BAG_UPDATE_DELAYED", "vendor_fast", ms, kb)
         end
         return "vendor_fast"
+    elseif not isDeadNow and vr and vr.ShouldRefreshBanner and vr:ShouldRefreshBanner(plan, evalSnap.position, evalSnap) then
+        if CR.UI and CR.UI.TrackerDock and CR.UI.TrackerDock.ScheduleRelayout then
+            CR.UI.TrackerDock:ScheduleRelayout(0.05)
+        elseif CR.UI and CR.UI.TrackerDock and CR.UI.TrackerDock.Relayout then
+            CR.UI.TrackerDock:Relayout()
+        end
+        if prof and t0 then
+            local ms, kb = prof:End("HandleBagOrDurabilityUpdate", t0, m0, "vendor_banner")
+            prof:RecordEvent(event or "BAG_UPDATE_DELAYED", "vendor_banner", ms, kb)
+        end
+        return "vendor_banner"
     end
 
     if prof and t0 then
@@ -831,6 +856,9 @@ function CR:RunSolveNow(options)
     if self.Automation and self.Automation.HearthstoneRouting and self.Automation.HearthstoneRouting.InjectBindStep then
         plan = self.Automation.HearthstoneRouting:InjectBindStep(plan, snapshot, skippedNodes, self.Navigation and self.Navigation.TravelOracle)
     end
+    if self.Solver and self.Solver.ProfessionPlanner and self.Solver.ProfessionPlanner.InjectOpportunisticStep then
+        plan = self.Solver.ProfessionPlanner:InjectOpportunisticStep(plan, snapshot, skippedNodes)
+    end
     if self.Automation and self.Automation.DeathRouting and self.Automation.DeathRouting.InjectDeathStep then
         plan = self.Automation.DeathRouting:InjectDeathStep(plan, snapshot, self.Navigation and self.Navigation.TravelOracle)
     end
@@ -876,6 +904,9 @@ function EventBus:PumpJob()
         end
         if CR.Automation and CR.Automation.HearthstoneRouting and CR.Automation.HearthstoneRouting.InjectBindStep then
             plan = CR.Automation.HearthstoneRouting:InjectBindStep(plan, self._pendingSnapshot, finalSkippedNodes, CR.Navigation and CR.Navigation.TravelOracle)
+        end
+        if CR.Solver and CR.Solver.ProfessionPlanner and CR.Solver.ProfessionPlanner.InjectOpportunisticStep then
+            plan = CR.Solver.ProfessionPlanner:InjectOpportunisticStep(plan, self._pendingSnapshot, finalSkippedNodes)
         end
         if CR.Automation and CR.Automation.DeathRouting and CR.Automation.DeathRouting.InjectDeathStep then
             plan = CR.Automation.DeathRouting:InjectDeathStep(plan, self._pendingSnapshot, CR.Navigation and CR.Navigation.TravelOracle)

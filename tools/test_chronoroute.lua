@@ -3360,6 +3360,8 @@ do
 
     local savedServiceOverride = vr._serviceOverride
     local savedCooldown = vr._recentMerchantVisitUntil
+    local savedVendorMode = cfg:Get("vendorRoutingMode")
+    cfg:Set("vendorRoutingMode", "auto")
     vr._recentMerchantVisitUntil = 0
     vr._serviceOverride = {
         { faction = "A", mapID = 1448, mapName = "Felwood", name = "Trull", npcID = 11104, service = "repair", x = 62.5, y = 24.4 },
@@ -3594,6 +3596,7 @@ do
     vr._indexByFlavor = {}
     vr._serviceOverride = savedServiceOverride
     vr._recentMerchantVisitUntil = savedCooldown
+    cfg:Set("vendorRoutingMode", savedVendorMode)
 end
 
 print("[Test 33] CPU & memory optimizations (zero-alloc ToWorldPos, graph caching, bag fast-path, dirty-skip)")
@@ -3672,6 +3675,8 @@ do
     local savedDirty = eb.dirty
     local savedVRService = vr._serviceOverride
     local savedCap = CR.Compat.CharacterAPI
+    local savedVendorMode33 = CR.Config:Get("vendorRoutingMode")
+    CR.Config:Set("vendorRoutingMode", "auto")
     vr._serviceOverride = {
         { faction = "A", mapID = 1448, mapName = "Felwood", name = "Trull", npcID = 11104, service = "repair", x = 62.5, y = 24.4 },
     }
@@ -3704,6 +3709,7 @@ do
     CR.lastSnapshot = savedLastSnap
     CR.Compat.CharacterAPI = savedCap
     vr._serviceOverride = savedVRService
+    CR.Config:Set("vendorRoutingMode", savedVendorMode33)
     eb.dirty = savedDirty
 
     -- 6) Marching Squares 40-dot timing check + MapLines stationary dirty-skip
@@ -6201,6 +6207,166 @@ do
     -- 7. /cr cost diagnostic formatter
     local lines = cm:FormatPlanBreakdown({ preset = "leveling", orderedNodes = hsNodes, hearthReservation = res, graph = { quests = {} } }, hsSnap, oracle)
     assertTrue(#lines >= 4, "CostModel:FormatPlanBreakdown must produce header, reservation note, and step breakdown lines")
+end
+
+print("[Test 48] VendorAlertBar non-disruptive routing & All-Profession ProfessionPlanner")
+do
+    local vr = assert(CR.Automation.VendorRouting, "VendorRouting required")
+    local vb = assert(CR.UI.VendorAlertBar, "VendorAlertBar required")
+    local pp = assert(CR.Solver.ProfessionPlanner, "ProfessionPlanner required")
+    local prebuilt = assert(CR.Providers.PrebuiltGraph, "PrebuiltGraph required")
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+
+    local savedModeV = CR.Config:Get("vendorRoutingMode")
+    local savedBannerV = CR.Config:Get("showVendorBanner")
+    local savedIncludeP = CR.Config:Get("includeProfessions")
+    local savedOVR = vr._serviceOverride
+    local savedCD = vr._recentMerchantVisitUntil
+    local savedReq = vr._userRequestedDetour
+    local savedDis = vr._dismissedSig
+    local savedVBFrame = vb.frame
+    local savedMarkDirty = CR.EventBus.MarkDirty
+
+    CR.Config:Set("vendorRoutingMode", "notify")
+    CR.Config:Set("showVendorBanner", true)
+    CR.Config:Set("includeProfessions", true)
+    vr._recentMerchantVisitUntil = 0
+    vr._userRequestedDetour = false
+    vr._dismissedSig = nil
+    vr._serviceOverride = {
+        { faction = "A", mapID = 1448, mapName = "Felwood", name = "Trull", npcID = 11104, service = "repair", x = 62.5, y = 24.4 },
+    }
+
+    -- 1) Notify mode must NOT interrupt Step #1 quest when bags fill, and exposes vendorRecommendation for VendorAlertBar
+    local qStep = { id = "obj:8461:1", kind = "objective", questID = 8461, locations = { { uiMapID = 1448, instanceID = 1, x = 50, y = 50, coordSpace = "map" } } }
+    local fullSnap = {
+        flavor = "forever", faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 40, y = 40, mapX = 40, mapY = 40, coordSpace = "map" },
+        freeBagSlots = 2, trashCount = 5, hasTrash = true, lowestDurability = 72, damagedSlots = 3, hasDamagedGear = true,
+    }
+    local pNotify = vr:InjectVendorStep({ orderedNodes = { qStep }, graph = { quests = {} } }, fullSnap)
+    assertEq(pNotify.orderedNodes[1].id, "obj:8461:1", "Default notify mode must keep quest Step #1 uninterrupted when bags fill")
+    assertTrue(pNotify.vendorRecommendation ~= nil and pNotify.vendorRecommendation.npcID == 11104, "vendorRecommendation must be populated for banner UI")
+
+    local vbMock = {
+        _w = 240, _h = 56, _shown = false, _points = {},
+        SetWidth = function(s, w) s._w = w end,
+        GetWidth = function(s) return s._w end,
+        SetHeight = function(s, h) s._h = h end,
+        GetHeight = function(s) return s._h end,
+        ClearAllPoints = function(s) s._points = {} end,
+        SetPoint = function(s, p, rel, rp, x, y) s._points[#s._points + 1] = { p = p, rel = rel, rp = rp, x = x, y = y } end,
+        Show = function(s) s._shown = true end,
+        Hide = function(s) s._shown = false end,
+        IsShown = function(s) return s._shown == true end,
+        header = { SetWidth = function(s, w) s._w = w end },
+        button = { titleTxt = { SetText = function(s, t) s._text = t end }, infoTxt = { SetText = function(s, t) s._text = t end } },
+    }
+    local anchorMock = { GetWidth = function() return 264 end }
+    vb.frame = vbMock
+    local vbH = vb:Refresh(anchorMock, fullSnap, pNotify, 264)
+    assertTrue(vbH > 0 and vbMock:IsShown(), "VendorAlertBar must appear when trash/low gear/bags-full detected")
+    assertEq(vbMock:GetWidth(), 264, "VendorAlertBar must sync width with TrackerDock")
+    assertTrue(vbMock.button.titleTxt._text:find("Trull", 1, true) ~= nil, "VendorAlertBar title must show repair vendor name")
+    assertTrue(vbMock.button.infoTxt._text:find("Click to route", 1, true) ~= nil, "VendorAlertBar subtitle must prompt click-to-route")
+
+    -- 2) Clicking banner requests detour -> Step #1 becomes Trull; OnMerchantClosed resets & resumes quest route
+    CR.EventBus.MarkDirty = function() end
+    vr:RequestVendorDetour()
+    local pDetour = vr:InjectVendorStep({ orderedNodes = { qStep }, graph = { quests = {} } }, fullSnap)
+    assertEq(pDetour.orderedNodes[1].kind, "vendor", "RequestVendorDetour must route Step #1 to vendor")
+    assertEq(pDetour.orderedNodes[1].npcID, 11104, "User-requested detour must target Trull")
+    vb:Refresh(anchorMock, fullSnap, pDetour, 264)
+    assertTrue(vbMock.button.infoTxt._text:find("Click to resume", 1, true) ~= nil, "Active vendor detour must allow click-to-resume")
+    vr:OnMerchantClosed()
+    assertEq(vr:IsDetourActive(), false, "Closing merchant must clear user vendor detour and resume questing")
+
+    -- 3) Live GetSkills maps Classic GetSkillLineInfo profession names to numeric skillIDs + caps
+    local savedNumSL, savedSLInfo = _G.GetNumSkillLines, _G.GetSkillLineInfo
+    cap:InvalidateSkills()
+    _G.GetNumSkillLines = function() return 5 end
+    _G.GetSkillLineInfo = function(i)
+        local rows = {
+            { "Professions", true, true, 0, 0, 0, 0 },
+            { "Leatherworking", false, false, 215, 0, 0, 225 },
+            { "Skinning", false, false, 225, 0, 0, 300 },
+            { "First Aid", false, false, 225, 0, 0, 225 },
+            { "Cooking", false, false, 140, 0, 0, 150 },
+        }
+        local r = rows[i]
+        return r[1], r[2], r[3], r[4], r[5], r[6], r[7]
+    end
+    local liveSkills, liveCaps = cap:GetSkills()
+    assertEq(liveSkills[165], 215, "GetSkills must map 'Leatherworking' to skillID 165 = 215")
+    assertEq(liveCaps[165], 225, "GetSkills must capture Leatherworking maxRank 225")
+    assertEq(liveSkills[129], 225, "GetSkills must map 'First Aid' to skillID 129 = 225")
+    assertEq(liveSkills[185], 140, "GetSkills must map 'Cooking' to skillID 185 = 140")
+    cap:InvalidateSkills()
+    _G.GetNumSkillLines, _G.GetSkillLineInfo = savedNumSL, savedSLInfo
+
+    -- 4) Cross-zone profession quest inclusion (LW Wild Leather / Spec + First Aid Triage + isolation)
+    local lwSnap42 = {
+        flavor = "forever", level = 42, faction = "Alliance", raceFile = "NightElf", raceID = 4, classFile = "ROGUE",
+        position = { uiMapID = 1446, instanceID = 1, x = 51, y = 29, coordSpace = "map" },
+        skills = { [165] = 225, [129] = 225 },
+        skillCaps = { [165] = 225, [129] = 225 },
+        activeQuests = {}, completedQuests = {},
+    }
+    local lwRecs = prebuilt:CollectQuests(lwSnap42)
+    assertTrue(lwRecs[2848] ~= nil, "LW 225 at Lvl 42 must pull cross-zone Wild Leather quest 2848")
+    assertTrue(lwRecs[5141] ~= nil, "LW 225 at Lvl 42 must pull Leatherworking specialization quest 5141")
+    assertTrue(lwRecs[6624] ~= nil, "First Aid 225 at Lvl 42 must pull Triage quest 6624")
+    assertTrue(lwRecs[5283] == nil, "Non-Blacksmith must NEVER pull Blacksmithing quest 5283")
+
+    -- 5) Trainer cap milestone (LW 215/225 near Drakk Stonehand in Hinterlands 1425) + recipe pickup
+    local hinterPos = { uiMapID = 1425, instanceID = 0, x = 14.0, y = 44.0, mapX = 14.0, mapY = 44.0, coordSpace = "map" }
+    local trNode = pp:EvaluateTrainerStep({
+        level = 40, faction = "Alliance", position = hinterPos,
+        skills = { [165] = 215 }, skillCaps = { [165] = 225 },
+    })
+    assertTrue(trNode ~= nil and trNode.kind == "prof_trainer" and trNode.npcID == 11097,
+        "LW 215/225 near Drakk Stonehand must emit prof_trainer step to unlock 300")
+    local noTrLow = pp:EvaluateTrainerStep({
+        level = 40, faction = "Alliance", position = hinterPos,
+        skills = { [165] = 100 }, skillCaps = { [165] = 225 },
+    })
+    assertEq(noTrLow, nil, "LW 100/225 must NOT trigger Artisan trainer milestone")
+
+    local savedItemCount = _G.GetItemCount
+    local mockBagHasRecipe = 0
+    _G.GetItemCount = function(id) return id == 8409 and mockBagHasRecipe or 0 end
+    local feralasPos = { uiMapID = 1444, instanceID = 1, x = 31.0, y = 43.0, mapX = 31.0, mapY = 43.0, coordSpace = "map" }
+    local rxNode = pp:EvaluateRecipeStep({
+        level = 40, faction = "Alliance", position = feralasPos,
+        skills = { [165] = 205 }, skillCaps = { [165] = 225 },
+    })
+    assertTrue(rxNode ~= nil and rxNode.kind == "prof_recipe" and rxNode.itemID == 8409,
+        "LW 205 passing Jangdor in Feralas must recommend Pattern: Nightscape Shoulders")
+    mockBagHasRecipe = 1
+    assertEq(pp:EvaluateRecipeStep({
+        level = 40, faction = "Alliance", position = feralasPos,
+        skills = { [165] = 205 }, skillCaps = { [165] = 225 },
+    }), nil, "Once recipe item is in bags, EvaluateRecipeStep must clear it")
+    _G.GetItemCount = savedItemCount
+
+    -- 6) UI formatting & /cr prof summary
+    assertTrue(td:FormatNodeLine(trNode):find("Train Leatherworking", 1, true) ~= nil, "TrackerDock must format prof_trainer")
+    assertTrue(td:FormatNodeLine(rxNode):find("Buy Recipe", 1, true) ~= nil, "TrackerDock must format prof_recipe")
+    assertTrue(td:FormatNodeLine({ id = "pickup:2848", kind = "pickup", questID = 2848 }, { quests = { [2848] = lwRecs[2848] } }):find("[Prof]", 1, true) ~= nil,
+        "TrackerDock must add [Prof] badge on profession quests")
+    local summary = pp:GetPlanSummaryLines(lwSnap42)
+    assertTrue(#summary >= 2 and summary[1]:find("Leatherworking", 1, true) ~= nil, "GetPlanSummaryLines must list LW target & craft coaching")
+
+    CR.EventBus.MarkDirty = savedMarkDirty
+    vb.frame = savedVBFrame
+    vr._serviceOverride = savedOVR
+    vr._recentMerchantVisitUntil = savedCD
+    vr._userRequestedDetour = savedReq
+    vr._dismissedSig = savedDis
+    CR.Config:Set("vendorRoutingMode", savedModeV)
+    CR.Config:Set("showVendorBanner", savedBannerV)
+    CR.Config:Set("includeProfessions", savedIncludeP)
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

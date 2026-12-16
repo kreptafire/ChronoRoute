@@ -395,6 +395,17 @@ function CostModel:EvaluateMicroNode(node, travelSec, collapsed, snapshot, confi
                 classBonus = -25
             end
         end
+        if classBonus == 0 then
+            local pp = CR.Solver and CR.Solver.ProfessionPlanner
+            if pp and pp:IsEnabled(config) then
+                local pStatus = pp:EvaluateTiming(qRec, snapshot, isAct, node.questID)
+                if pStatus == "active_major" then
+                    classBonus = -30
+                elseif pStatus == "active_recommended" then
+                    classBonus = -12
+                end
+            end
+        end
     end
 
     return (travelSec or 0) + kindWeight + decayBonus + levelBias + classBonus

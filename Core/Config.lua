@@ -13,6 +13,7 @@ Config.DEFAULTS = {
     detourRatio = 0.25,
     solverBudgetMs = 5,
     autoVendorRouting = true,
+    vendorRoutingMode = "notify",   -- "notify" | "auto"
     autoVendorFreeSlots = 4,
     autoVendorVicinityYards = 180,
     autoRepairCriticalPct = 25,
@@ -28,8 +29,10 @@ Config.DEFAULTS = {
     autoTrackRouteQuests = true,
     showXPBuffs = true,
     showDungeonBanner = true,
+    showVendorBanner = true,
     showQuestTips = true,
     includeClassQuests = true,
+    includeProfessions = true,
     arrowScale = 1.0,
     arrowPos = nil,
     trackerDockCollapsed = false,
@@ -44,6 +47,7 @@ Config.CHAR_DEFAULTS = {
     hearthBindPos = nil,
     hearthBindLocation = nil,
     skippedSteps = {},
+    boughtRecipes = {},
     committedPlan = nil,
 }
 
@@ -239,7 +243,7 @@ function Config:SaveCommittedPlan(plan)
     for _, node in ipairs(plan.orderedNodes) do
         if #nodes >= 30 then break end
         local k = node and node.kind
-        local isEphemeral = (k == "vendor" or k == "bind_hearth" or k == "dead_release" or k == "corpse_run" or k == "spirit_healer")
+        local isEphemeral = (k == "vendor" or k == "bind_hearth" or k == "dead_release" or k == "corpse_run" or k == "spirit_healer" or k == "prof_trainer" or k == "prof_recipe")
         if node and node.id and not isEphemeral then
             local objCopy = nil
             if type(node.objectiveIndices) == "table" and #node.objectiveIndices > 0 then

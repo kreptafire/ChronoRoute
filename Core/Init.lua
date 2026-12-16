@@ -343,6 +343,25 @@ function CR:HandleSlashCommand(raw)
                 self:Print("No skipped steps to restore.")
             end
         end
+    elseif cmd == "prof" then
+        local pp = self.Solver and self.Solver.ProfessionPlanner
+        if pp and pp.GetPlanSummaryLines then
+            local snapshot = self.lastSnapshot or (self.Compat.CharacterAPI and self.Compat.CharacterAPI:GetCharacterSnapshot()) or {}
+            for _, line in ipairs(pp:GetPlanSummaryLines(snapshot)) do
+                self:Print(line)
+            end
+        else
+            self:Print("ProfessionPlanner module unavailable.")
+        end
+    elseif cmd == "vendor" then
+        local vr = self.Automation and self.Automation.VendorRouting
+        if vr and vr.IsDetourActive and vr:IsDetourActive() then
+            vr:CancelVendorDetour()
+            self:Print("Cancelled vendor detour; resuming quest route.")
+        elseif vr and vr.RequestVendorDetour then
+            vr:RequestVendorDetour()
+            self:Print("Routing to nearest vendor/repair; will resume quest route after closing merchant.")
+        end
     elseif cmd == "cost" then
         if self.Solver and self.Solver.CostModel and self.Solver.CostModel.PrintPlanBreakdown then
             self.Solver.CostModel:PrintPlanBreakdown(self.currentPlan, self.lastSnapshot, self.Navigation.TravelOracle)
@@ -382,7 +401,7 @@ function CR:HandleSlashCommand(raw)
             "v%s | flavor=%s | mode=%s (%s / %s) | logCap=%s | planSteps=%d",
             self.version, flavor, mode, preset, subMode, tostring(logCap), planCount
         ))
-        self:Print("Commands: /cr mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation|turnins> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | cost | debug | perf [reset|on|off]")
+        self:Print("Commands: /cr mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation|turnins> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | prof | vendor | cost | debug | perf [reset|on|off]")
     end
 end
 

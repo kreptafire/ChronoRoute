@@ -31,6 +31,34 @@ VendorRouting.FALLBACK_VENDORS = {
 }
 
 VendorRouting._indexByFlavor = {}
+VendorRouting._userRequestedDetour = false
+VendorRouting._dismissedSig = nil
+
+function VendorRouting:IsDetourActive()
+    return self._userRequestedDetour == true
+end
+
+function VendorRouting:RequestVendorDetour()
+    self._userRequestedDetour = true
+    self._dismissedSig = nil
+    self._recentMerchantVisitUntil = 0
+    if CR.EventBus and CR.EventBus.MarkDirty then
+        CR.EventBus:MarkDirty("vendor_banner_click", true)
+    end
+    return true
+end
+
+function VendorRouting:CancelVendorDetour()
+    self._userRequestedDetour = false
+    if CR.EventBus and CR.EventBus.MarkDirty then
+        CR.EventBus:MarkDirty("vendor_banner_cancel", true)
+    end
+    return true
+end
+
+function VendorRouting:DismissCurrentBanner(sig)
+    self._dismissedSig = sig
+end
 
 local function IsFactionCompatible(recFaction, playerFaction)
     if not recFaction or recFaction == "B" or recFaction == "Neutral" or not playerFaction then
@@ -281,7 +309,7 @@ function VendorRouting:FindNearestVendor(pos, faction, flavor, requireRepair, ma
     return bestAny, bestAnyDist
 end
 
-function VendorRouting:EvaluateNeed(snapshot, currentPlan, skippedNodes)
+function VendorRouting:EvaluateNeed(snapshot, currentPlan, skippedNodes, opts)
     if CR.Config and CR.Config.Get and CR.Config:Get("autoVendorRouting") == false then
         return nil
     end
@@ -292,10 +320,11 @@ function VendorRouting:EvaluateNeed(snapshot, currentPlan, skippedNodes)
         return nil
     end
 
+    local forceRoute = (self._userRequestedDetour == true) or (opts and opts.forceRoute == true)
     local freeSlots = snapshot.freeBagSlots
     local lowestDur = snapshot.lowestDurability or 100
     local now = _G.GetTime and _G.GetTime() or 0
-    if (self._recentMerchantVisitUntil or 0) > now then
+    if not forceRoute and (self._recentMerchantVisitUntil or 0) > now then
         local stillCritical = (type(freeSlots) == "number" and freeSlots <= 2) or (lowestDur <= 15)
         if not stillCritical then
             return nil
@@ -329,7 +358,7 @@ function VendorRouting:EvaluateNeed(snapshot, currentPlan, skippedNodes)
     local head = currentPlan and currentPlan.orderedNodes and currentPlan.orderedNodes[1]
     local alreadyActive = (head and head.kind == "vendor" and not head.urgent) == true
     local maxYards = nil
-    if not isUrgent then
+    if not isUrgent and not forceRoute then
         maxYards = alreadyActive and exitYards or enterYards
     end
 
@@ -418,6 +447,39 @@ function VendorRouting:EvaluateNeed(snapshot, currentPlan, skippedNodes)
     }
 end
 
+local function BuildBannerSig(node)
+    if not node then return nil end
+    return string.format("%s:%s:%s", tostring(node.id), node.urgent and "1" or "0", tostring(node.reason or ""))
+end
+
+function VendorRouting:GetBannerRecommendation(snapshot, currentPlan, skippedNodes)
+    if self._userRequestedDetour == true then
+        local activeNode = (currentPlan and currentPlan.orderedNodes and currentPlan.orderedNodes[1]
+            and currentPlan.orderedNodes[1].kind == "vendor" and currentPlan.orderedNodes[1])
+            or self:EvaluateNeed(snapshot, currentPlan, skippedNodes, { forceRoute = true })
+        if activeNode then
+            return activeNode, BuildBannerSig(activeNode), true
+        end
+        return nil, nil, false
+    end
+
+    local vendorMode = (CR.Config and CR.Config.Get and CR.Config:Get("vendorRoutingMode")) or "notify"
+    if vendorMode == "auto" then
+        return nil, nil, false
+    end
+
+    local node = (currentPlan and currentPlan.vendorRecommendation)
+        or self:EvaluateNeed(snapshot, currentPlan, skippedNodes)
+    if not node then
+        return nil, nil, false
+    end
+    local sig = BuildBannerSig(node)
+    if self._dismissedSig and self._dismissedSig == sig then
+        return nil, sig, false
+    end
+    return node, sig, false
+end
+
 function VendorRouting:InjectVendorStep(plan, snapshot, skippedNodes)
     if type(plan) ~= "table" or type(plan.orderedNodes) ~= "table" then
         return plan
@@ -431,7 +493,10 @@ function VendorRouting:InjectVendorStep(plan, snapshot, skippedNodes)
         end
     end
 
-    if node then
+    plan.vendorRecommendation = node
+    local vendorMode = (CR.Config and CR.Config.Get and CR.Config:Get("vendorRoutingMode")) or "notify"
+    local shouldInject = (node ~= nil) and (vendorMode == "auto" or self._userRequestedDetour == true)
+    if shouldInject then
         table.insert(cleaned, 1, node)
         plan.vendorStepActive = true
     else
@@ -441,8 +506,36 @@ function VendorRouting:InjectVendorStep(plan, snapshot, skippedNodes)
     return plan
 end
 
+function VendorRouting:ShouldRefreshBanner(currentPlan, pos, snapshot)
+    if CR.Config and CR.Config.Get and CR.Config:Get("showVendorBanner") == false then
+        return false
+    end
+    local vendorMode = (CR.Config and CR.Config.Get and CR.Config:Get("vendorRoutingMode")) or "notify"
+    if vendorMode == "auto" and self._userRequestedDetour ~= true then
+        return false
+    end
+    local oldRec = currentPlan and currentPlan.vendorRecommendation
+    local oldSig = BuildBannerSig(oldRec)
+    local evalSnap = {}
+    if type(snapshot) == "table" then
+        for k, v in pairs(snapshot) do evalSnap[k] = v end
+    end
+    evalSnap.position = pos or evalSnap.position
+    local newRec = self:EvaluateNeed(evalSnap, currentPlan, nil)
+    local newSig = BuildBannerSig(newRec)
+    if oldSig ~= newSig then
+        if currentPlan then currentPlan.vendorRecommendation = newRec end
+        return true
+    end
+    return false
+end
+
 function VendorRouting:ShouldTriggerLiveUpdate(currentPlan, pos, snapshot, useSnapshotCache)
     if CR.Config and CR.Config.Get and CR.Config:Get("autoVendorRouting") == false then
+        return false
+    end
+    local vendorMode = (CR.Config and CR.Config.Get and CR.Config:Get("vendorRoutingMode")) or "notify"
+    if vendorMode ~= "auto" and self._userRequestedDetour ~= true then
         return false
     end
     if (snapshot and (snapshot.isDeadOrGhost or snapshot.isDead or snapshot.isGhost))
@@ -574,9 +667,12 @@ function VendorRouting:OnMerchantShow()
 end
 
 function VendorRouting:OnMerchantClosed()
+    local wasDetour = (self._userRequestedDetour == true)
+    self._userRequestedDetour = false
+    self._dismissedSig = nil
     local now = _G.GetTime and _G.GetTime() or 0
     self._recentMerchantVisitUntil = now + self.MERCHANT_COOLDOWN_SEC
     if CR.EventBus and CR.EventBus.MarkDirty then
-        CR.EventBus:MarkDirty("merchant_closed", true)
+        CR.EventBus:MarkDirty(wasDetour and "merchant_detour_resumed" or "merchant_closed", true)
     end
 end
