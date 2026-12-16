@@ -1585,12 +1585,48 @@ do
     assertEq(CR.Config.charDb.manualPinnedQuestID, 5082, "manualPinnedQuestID must stay 5082")
     assertEq(CR.Config:GetTargetQuests()[1], 5082, "targetQuests must stay on 5082")
 
-    -- Explicit click on 4842 switches pin to 4842; ReturnToAutoMode clears it
+    -- Explicit click on 4842 switches pin to 4842; manual quests jump to top of objective tracker list
+    local savedQL = _G.C_QuestLog
+    local savedQOT = _G.QuestObjectiveTracker
+    local trackerParent = { name = "MockTrackerTop" }
+    local blocks = {}
+    local watchOrder = { 901, 5082, 4842 }
+    for _, qid in ipairs(watchOrder) do
+        blocks[qid] = {
+            points = {},
+            GetParent = function() return trackerParent end,
+            ClearAllPoints = function(self) self.points = {} end,
+            SetPoint = function(self, pt, rel, relPt, x, y)
+                self.points[#self.points + 1] = { pt = pt, rel = rel, relPt = relPt, x = x, y = y }
+            end,
+        }
+    end
+    _G.C_QuestLog = {
+        AddQuestWatch = function() end,
+        GetNumQuestWatches = function() return #watchOrder end,
+        GetQuestIDForQuestWatchIndex = function(i) return watchOrder[i] end,
+        GetLogIndexForQuestID = function(qid) return qid end,
+        GetInfo = function() return { level = 55 } end,
+    }
+    _G.QuestObjectiveTracker = {
+        GetExistingBlock = function(_, qid) return blocks[qid] end,
+    }
+    CR.Automation.RouteQuestTracker.routeOrder = { [901] = 1, [4842] = 2, [5082] = 99 }
+    CR.Automation.RouteQuestTracker:SortQuestBlocks()
+    assertEq(blocks[5082].points[3].rel, trackerParent,
+        "Pinned quest 5082 must be brought to the top of the objective tracker above route rank #1 quest 901")
+
     assertEq(CR.Automation.RouteQuestTracker:OnUserQuestClicked(4842), true, "Explicit click on 4842 must switch pin")
     assertEq(CR.Config.charDb.manualPinnedQuestID, 4842, "manualPinnedQuestID must update to 4842 on explicit click")
+    CR.Automation.RouteQuestTracker:SortQuestBlocks()
+    assertEq(blocks[4842].points[3].rel, trackerParent,
+        "Newly clicked manual quest 4842 must immediately become top block in objective tracker")
+
     CR:ReturnToAutoMode()
     assertEq(CR.Config.charDb.manualPinnedQuestID, nil, "ReturnToAutoMode must clear manualPinnedQuestID")
 
+    _G.C_QuestLog = savedQL
+    _G.QuestObjectiveTracker = savedQOT
     CR.Compat.QuestAPI.GetActiveQuests = savedGetActive
     _G.GetTime = savedGT
     _G.C_SuperTrack = savedCSuper

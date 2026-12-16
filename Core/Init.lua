@@ -49,6 +49,9 @@ function CR:SelectManualTargetQuest(questID)
         local now = (_G.GetTime and _G.GetTime()) or 0
         self.Automation.RouteQuestTracker._lastAutoSuperTrackID = questID
         self.Automation.RouteQuestTracker._internalSuperTrackUntil = now + 1.5
+        if self.Automation.RouteQuestTracker.ScheduleSort then
+            self.Automation.RouteQuestTracker:ScheduleSort()
+        end
     end
     self:Debug("Activated manual Target route for quest:", questID)
     if self.EventBus and self.EventBus.MarkDirty then

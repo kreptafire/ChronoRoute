@@ -32,6 +32,26 @@ function RouteQuestTracker:BuildRouteOrder(plan, activeQuests)
     return order, firstActiveQuestID
 end
 
+local function GetManualPriorityMap()
+    local prio = {}
+    if not CR.Config or not CR.Config.Get then return prio end
+    local pinned = CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    local mode = CR.Config:Get("mode")
+    if pinned or mode == "target" then
+        if CR.Config.GetTargetQuests then
+            for idx, qID in ipairs(CR.Config:GetTargetQuests() or {}) do
+                if type(qID) == "number" and qID > 0 and not prio[qID] then
+                    prio[qID] = -500 + idx
+                end
+            end
+        end
+        if type(pinned) == "number" and pinned > 0 then
+            prio[pinned] = -1000
+        end
+    end
+    return prio
+end
+
 function RouteQuestTracker:SyncWatches(plan, snapshot)
     local activeQuests = (snapshot and snapshot.activeQuests)
         or (CR.Compat.QuestAPI and CR.Compat.QuestAPI:GetActiveQuests())
@@ -46,9 +66,18 @@ function RouteQuestTracker:SyncWatches(plan, snapshot)
         return order, firstActive
     end
 
+    local manualPrio = GetManualPriorityMap()
     local trackList = {}
+    local seenTrack = {}
+    for qID, mRank in pairs(manualPrio) do
+        if activeQuests[qID] and not seenTrack[qID] then
+            seenTrack[qID] = true
+            trackList[#trackList + 1] = { questID = qID, rank = mRank }
+        end
+    end
     for qID, rank in pairs(order) do
-        if activeQuests[qID] then
+        if activeQuests[qID] and not seenTrack[qID] then
+            seenTrack[qID] = true
             trackList[#trackList + 1] = { questID = qID, rank = rank }
         end
     end
@@ -113,6 +142,7 @@ function RouteQuestTracker:SortQuestBlocks(trackerOverride)
     end
 
     local routeOrder = self.routeOrder or {}
+    local manualPrio = GetManualPriorityMap()
     local entries = {}
     for i = 1, numWatches do
         local qID = _G.C_QuestLog.GetQuestIDForQuestWatchIndex(i)
@@ -122,6 +152,7 @@ function RouteQuestTracker:SortQuestBlocks(trackerOverride)
                 entries[#entries + 1] = {
                     questID = qID,
                     block = block,
+                    manualRank = manualPrio[qID] or 0,
                     routeRank = routeOrder[qID] or 999999,
                     level = GetQuestLevelCompat(qID),
                     watchIndex = i,
@@ -136,6 +167,7 @@ function RouteQuestTracker:SortQuestBlocks(trackerOverride)
     end
 
     table.sort(entries, function(a, b)
+        if a.manualRank ~= b.manualRank then return a.manualRank < b.manualRank end
         if a.routeRank ~= b.routeRank then return a.routeRank < b.routeRank end
         if a.level ~= b.level then return a.level < b.level end
         return a.watchIndex < b.watchIndex
