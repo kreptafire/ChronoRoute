@@ -17,6 +17,12 @@ CR.UI = CR.UI or {}
 CR.Config = CR.Config or {}
 CR.EventBus = CR.EventBus or {}
 
+function CR.IsSafeNumber(v)
+    if type(v) ~= "number" then return false end
+    if _G.issecretvalue and _G.issecretvalue(v) then return false end
+    return v == v
+end
+
 function CR:Print(...)
     local parts = {}
     for i = 1, select("#", ...) do

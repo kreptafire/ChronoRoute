@@ -1734,4 +1734,155 @@ do
     assertEq(sizes[2], 2, "West Winterfall camp (Pathfinders + Totemics) must merge into 2 objectives")
 end
 
+print("[Test 22] Secret-number safety in Arrow/CharacterAPI and WorldMap + Shift+M MapLines rendering")
+do
+    -- 1. Secret-number safety in Arrow:GetEffectiveSpeedYPS and CharacterAPI:GetPosition
+    local savedIsSecret = _G.issecretvalue
+    local savedGetUnitSpeed = _G.GetUnitSpeed
+    local savedUnitPosition = _G.UnitPosition
+    local savedCMap = _G.C_Map
+    local savedLastSafe = CR.Compat.CharacterAPI._lastSafePos
+
+    local SECRET_SENTINEL = 42.4242
+    _G.issecretvalue = function(v) return v == SECRET_SENTINEL end
+    _G.GetUnitSpeed = function() return SECRET_SENTINEL, SECRET_SENTINEL, SECRET_SENTINEL, SECRET_SENTINEL end
+    local spd = CR.Navigation.Arrow:GetEffectiveSpeedYPS("walk")
+    assertEq(spd, 11.2, "Arrow:GetEffectiveSpeedYPS must fall back to 11.2 when GetUnitSpeed returns secret numbers")
+
+    CR.Compat.CharacterAPI._lastSafePos = nil
+    _G.UnitPosition = function() return SECRET_SENTINEL, SECRET_SENTINEL, 0, SECRET_SENTINEL end
+    _G.C_Map = {
+        GetBestMapForUnit = function() return SECRET_SENTINEL end,
+    }
+    local secPos = CR.Compat.CharacterAPI:GetPosition()
+    assertEq(secPos, nil, "CharacterAPI:GetPosition must return nil (not 0,0) when all coords are secret and no prior safe pos exists")
+
+    _G.issecretvalue = savedIsSecret
+    _G.GetUnitSpeed = savedGetUnitSpeed
+    _G.UnitPosition = savedUnitPosition
+    _G.C_Map = savedCMap
+    CR.Compat.CharacterAPI._lastSafePos = savedLastSafe
+
+    -- 2. WorldMapFrame & BattlefieldMapFrame (Shift+M) MapLines rendering + Clear
+    local savedWM = _G.WorldMapFrame
+    local savedBFM = _G.BattlefieldMapFrame
+    local savedCF = _G.CreateFrame
+    local savedUIParent = _G.UIParent
+    local savedWorldLine = CR.Navigation.MapLines.worldLineFrame
+    local savedWorldMarker = CR.Navigation.MapLines.worldMarker
+    local savedWorldPool = CR.Navigation.MapLines.worldPool
+    local savedBfmLine = CR.Navigation.MapLines.battlefieldLineFrame
+    local savedBfmMarker = CR.Navigation.MapLines.battlefieldMarker
+    local savedBfmPool = CR.Navigation.MapLines.battlefieldPool
+
+    local function MakeMockRegion()
+        local r = { shown = false }
+        function r:Show() self.shown = true end
+        function r:Hide() self.shown = false end
+        function r:IsShown() return self.shown end
+        function r:SetAllPoints() end
+        function r:ClearAllPoints() end
+        function r:SetPoint() end
+        function r:SetSize() end
+        function r:SetTexture() end
+        function r:SetColorTexture() end
+        function r:SetVertexColor() end
+        function r:SetSnapToPixelGrid() end
+        function r:SetTexelSnappingBias() end
+        function r:SetThickness() end
+        function r:SetStartPoint() end
+        function r:SetEndPoint() end
+        function r:SetTextColor() end
+        function r:SetText() end
+        return r
+    end
+
+    local function MakeMockFrame(kind, parent)
+        local f = { kind = kind, parent = parent, level = 1, shown = false }
+        function f:GetParent() return self.parent end
+        function f:SetParent(p) self.parent = p end
+        function f:SetAllPoints() end
+        function f:ClearAllPoints() end
+        function f:SetPoint() end
+        function f:SetSize() end
+        function f:EnableMouse() end
+        function f:SetScript() end
+        function f:SetFrameLevel(l) self.level = l end
+        function f:GetFrameLevel() return self.level end
+        function f:Show() self.shown = true end
+        function f:Hide() self.shown = false end
+        function f:IsShown() return self.shown end
+        function f:CreateLine() return MakeMockRegion() end
+        function f:CreateTexture() return MakeMockRegion() end
+        function f:CreateFontString() return MakeMockRegion() end
+        return f
+    end
+
+    local function MakeMockMap(w, h)
+        local canvas = {
+            GetWidth = function() return w end,
+            GetHeight = function() return h end,
+            GetFrameLevel = function() return 10 end,
+            GetEffectiveScale = function() return 1 end,
+        }
+        return {
+            IsShown = function() return true end,
+            GetMapID = function() return 1448 end,
+            GetCanvas = function() return canvas end,
+            GetCanvasScale = function() return 1 end,
+        }
+    end
+
+    _G.UIParent = { GetEffectiveScale = function() return 1 end }
+    _G.CreateFrame = function(kind, _, parent) return MakeMockFrame(kind, parent) end
+    _G.WorldMapFrame = MakeMockMap(1000, 668)
+    _G.BattlefieldMapFrame = MakeMockMap(250, 250)
+
+    local ML = CR.Navigation.MapLines
+    ML.worldLineFrame, ML.worldMarker, ML.worldPool = nil, nil, {}
+    ML.battlefieldLineFrame, ML.battlefieldMarker, ML.battlefieldPool = nil, nil, {}
+    ML.minimapMarker = nil
+    ML.minimapPool = {}
+
+    _G.C_Map = { GetBestMapForUnit = function() return 1448 end }
+    _G.UnitPosition = nil
+
+    ML:SetRoute({
+        { uiMapID = 1448, instanceID = 1, mapX = 40, mapY = 40, x = 40, y = 40, coordSpace = "map" },
+        { uiMapID = 1448, instanceID = 1, mapX = 60, mapY = 55, x = 60, y = 55, coordSpace = "map" },
+    }, false, true)
+    ML:SetTargetMarker({
+        pos = { uiMapID = 1448, instanceID = 1, mapX = 60, mapY = 55, x = 60, y = 55, coordSpace = "map" },
+        title = "Go to Felwood",
+        subtitle = "Objective",
+        badge = "1",
+    })
+
+    assertTrue(#ML.worldPool >= 1 and ML.worldPool[1].line:IsShown(),
+        "WorldMapFrame must render ChronoRoute route line segments")
+    assertTrue(ML.worldMarker and ML.worldMarker:IsShown(),
+        "WorldMapFrame must show ChronoRoute target marker")
+    assertTrue(#ML.battlefieldPool >= 1 and ML.battlefieldPool[1].line:IsShown(),
+        "BattlefieldMapFrame (Shift+M) must render ChronoRoute route line segments")
+    assertTrue(ML.battlefieldMarker and ML.battlefieldMarker:IsShown(),
+        "BattlefieldMapFrame (Shift+M) must show ChronoRoute target marker")
+    assertTrue(ML.worldLineFrame and ML.worldLineFrame:GetFrameLevel() >= 2020,
+        "WorldMap line frame must sit cleanly above base map tiles (>= 2020)")
+
+    ML:Clear()
+    assertTrue(not ML.worldPool[1].line:IsShown() and not ML.battlefieldPool[1].line:IsShown(),
+        "MapLines:Clear must hide segments on both WorldMapFrame and BattlefieldMapFrame")
+    assertTrue(not ML.worldMarker:IsShown() and not ML.battlefieldMarker:IsShown(),
+        "MapLines:Clear must hide target markers on both WorldMapFrame and BattlefieldMapFrame")
+
+    _G.WorldMapFrame = savedWM
+    _G.BattlefieldMapFrame = savedBFM
+    _G.CreateFrame = savedCF
+    _G.UIParent = savedUIParent
+    _G.C_Map = savedCMap
+    _G.UnitPosition = savedUnitPosition
+    ML.worldLineFrame, ML.worldMarker, ML.worldPool = savedWorldLine, savedWorldMarker, savedWorldPool
+    ML.battlefieldLineFrame, ML.battlefieldMarker, ML.battlefieldPool = savedBfmLine, savedBfmMarker, savedBfmPool
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

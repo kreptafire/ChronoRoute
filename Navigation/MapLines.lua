@@ -1,16 +1,28 @@
--- Real-time curved route polylines and APR-style green circle objective markers on WorldMapFrame and Minimap.
+-- Real-time curved route polylines and APR-style green circle objective markers on WorldMapFrame, BattlefieldMapFrame, and Minimap.
 local _, CR = ...
 CR = CR or _G.ChronoRoute
 
 local MapLines = {}
 CR.Navigation.MapLines = MapLines
 
+local function IsSafeNumber(v)
+    if CR and CR.IsSafeNumber then
+        return CR.IsSafeNumber(v)
+    end
+    if type(v) ~= "number" then return false end
+    if _G.issecretvalue and _G.issecretvalue(v) then return false end
+    return v == v
+end
+
 MapLines.LINE_COLOR = { 0.18, 0.92, 0.42, 0.9 }
 MapLines.MARKER_COLOR = { 0.18, 0.92, 0.42, 1.0 }
 MapLines.MARKER_TEXTURE = "Interface\\AddOns\\ChronoRoute\\Assets\\Icon.tga"
 MapLines.CAP_TEXTURE = "Interface\\AddOns\\ChronoRoute\\Assets\\route-line-cap.tga"
 MapLines.WORLD_THICKNESS = 2.6
+MapLines.BATTLEFIELD_THICKNESS = 2.0
 MapLines.MINIMAP_THICKNESS = 2.2
+MapLines.WORLD_MARKER_SIZE = 18
+MapLines.BATTLEFIELD_MARKER_SIZE = 14
 MapLines.UPDATE_INTERVAL = 0.033 -- ~30 Hz for lag-free real-time guidance
 
 local MINIMAP_SIZES = {
@@ -19,12 +31,15 @@ local MINIMAP_SIZES = {
 }
 
 MapLines.worldPool = {}
+MapLines.battlefieldPool = {}
 MapLines.minimapPool = {}
 MapLines.rawPoints = {}
 MapLines.smoothPoints = {}
 MapLines.suppressed = false
 MapLines.isTravelPhase = false
 MapLines.targetMarker = nil
+MapLines._worldHooked = false
+MapLines._bfmHooked = false
 
 local function CatmullRomPoint(p0, p1, p2, p3, t)
     local t2 = t * t
@@ -92,6 +107,7 @@ end
 
 function MapLines:HideMarkers()
     if self.worldMarker and self.worldMarker.Hide then self.worldMarker:Hide() end
+    if self.battlefieldMarker and self.battlefieldMarker.Hide then self.battlefieldMarker:Hide() end
     if self.minimapMarker and self.minimapMarker.Hide then self.minimapMarker:Hide() end
 end
 
@@ -102,6 +118,7 @@ function MapLines:Clear()
     self.isTravelPhase = false
     self.targetMarker = nil
     self:HidePool(self.worldPool)
+    self:HidePool(self.battlefieldPool)
     self:HidePool(self.minimapPool)
     self:HideMarkers()
 end
@@ -116,35 +133,54 @@ function MapLines:HidePool(pool)
     end
 end
 
-function MapLines:EnsureWorldLineFrame(canvas)
+local function QueryPinLevelStart(mapFrame, levelType)
+    if not mapFrame or type(mapFrame.GetPinFrameLevelsManager) ~= "function" then return nil end
+    local okM, mgr = pcall(mapFrame.GetPinFrameLevelsManager, mapFrame)
+    if not okM or not mgr or type(mgr.GetFrameLevelStart) ~= "function" then return nil end
+    local okL, val = pcall(mgr.GetFrameLevelStart, mgr, levelType)
+    if okL and IsSafeNumber(val) then
+        return val
+    end
+    return nil
+end
+
+function MapLines:EnsureMapLineFrame(mapFrame, fieldName, canvas)
     if not canvas then return nil end
-    if not self.worldLineFrame and _G.CreateFrame then
-        local frame = _G.CreateFrame("Frame", nil, canvas)
+    local frame = self[fieldName]
+    if not frame and _G.CreateFrame then
+        frame = _G.CreateFrame("Frame", nil, canvas)
         frame:SetAllPoints(canvas)
-        self.worldLineFrame = frame
-    elseif self.worldLineFrame then
-        if self.worldLineFrame.GetParent and self.worldLineFrame:GetParent() ~= canvas then
-            self.worldLineFrame:SetParent(canvas)
-            self.worldLineFrame:SetAllPoints(canvas)
+        if frame.EnableMouse then frame:EnableMouse(false) end
+        self[fieldName] = frame
+    elseif frame then
+        if frame.GetParent and frame:GetParent() ~= canvas and frame.SetParent then
+            frame:SetParent(canvas)
+            if frame.ClearAllPoints then frame:ClearAllPoints() end
+            frame:SetAllPoints(canvas)
+        end
+        if frame.EnableMouse then frame:EnableMouse(false) end
+    end
+    if frame and frame.SetFrameLevel then
+        local canvasLevel = canvas.GetFrameLevel and canvas:GetFrameLevel()
+        local level = (IsSafeNumber(canvasLevel) and canvasLevel or 1) + 20
+        local pHighlight = QueryPinLevelStart(mapFrame, "PIN_FRAME_LEVEL_MAP_HIGHLIGHT")
+        local pPoi = QueryPinLevelStart(mapFrame, "PIN_FRAME_LEVEL_AREA_POI")
+        local pActive = QueryPinLevelStart(mapFrame, "PIN_FRAME_LEVEL_ACTIVE_QUEST")
+        if pHighlight and pHighlight > level then level = pHighlight end
+        if pPoi and pPoi > level then level = pPoi end
+        if pActive and pActive > level then level = pActive end
+        level = math.max(level, 2020)
+        local curLevel = frame.GetFrameLevel and frame:GetFrameLevel()
+        if curLevel ~= level then
+            frame:SetFrameLevel(level)
         end
     end
-    if self.worldLineFrame and self.worldLineFrame.SetFrameLevel then
-        local level = (canvas.GetFrameLevel and canvas:GetFrameLevel() or 1) + 20
-        local wm = _G.WorldMapFrame
-        if wm and wm.GetPinFrameLevelsManager then
-            local mgr = wm:GetPinFrameLevelsManager()
-            if mgr and mgr.GetFrameLevelStart then
-                local pinStart = mgr:GetFrameLevelStart("PIN_FRAME_LEVEL_MAP_HIGHLIGHT")
-                if type(pinStart) == "number" and pinStart > level then
-                    level = pinStart
-                end
-            end
-        end
-        if self.worldLineFrame:GetFrameLevel() ~= level then
-            self.worldLineFrame:SetFrameLevel(level)
-        end
-    end
-    return self.worldLineFrame or canvas
+    if frame and frame.Show then frame:Show() end
+    return frame or canvas
+end
+
+function MapLines:EnsureWorldLineFrame(canvas)
+    return self:EnsureMapLineFrame(_G.WorldMapFrame, "worldLineFrame", canvas)
 end
 
 local function ConfigureMarkerButton(btn, title, subtitle)
@@ -243,50 +279,118 @@ end
 
 local MapRects = {}
 
+local function ProbeMapRectCorner(mapID, px, py)
+    local ok, inst, vec = pcall(_G.C_Map.GetWorldPosFromMapPos, mapID, _G.CreateVector2D(px, py))
+    if not ok or not vec or not vec.GetXY then return nil end
+    local okXY, wx, wy = pcall(vec.GetXY, vec)
+    if not okXY or not IsSafeNumber(wx) or not IsSafeNumber(wy) then return nil end
+    return wx, wy, (IsSafeNumber(inst) and inst or nil)
+end
+
 local function GetMapRect(mapID)
+    if not IsSafeNumber(mapID) then return nil end
     if MapRects[mapID] ~= nil then
-        return MapRects[mapID] or nil
+        return MapRects[mapID]
     end
     if not _G.C_Map or type(_G.C_Map.GetWorldPosFromMapPos) ~= "function" or not _G.CreateVector2D then
-        MapRects[mapID] = false
         return nil
     end
-    local ok0, inst0, v0 = pcall(_G.C_Map.GetWorldPosFromMapPos, mapID, _G.CreateVector2D(0, 0))
-    local ok1, _, v1 = pcall(_G.C_Map.GetWorldPosFromMapPos, mapID, _G.CreateVector2D(1, 1))
-    if ok0 and ok1 and v0 and v1 and v0.GetXY and v1.GetXY then
-        local x0, y0 = v0:GetXY()
-        local x1, y1 = v1:GetXY()
-        if type(x0) == "number" and type(x1) == "number" and (x1 - x0) ~= 0 and (y1 - y0) ~= 0 then
-            local rect = {
-                instanceID = type(inst0) == "number" and inst0 or nil,
-                x0 = x0,
-                y0 = y0,
-                dx = x1 - x0,
-                dy = y1 - y0,
-            }
+
+    local x0, y0, inst0 = ProbeMapRectCorner(mapID, 0, 0)
+    if not x0 then return nil end
+
+    -- Probe (0.5, 0.5) first (twice half-width/height) as in HereBeDragons-2.0 to avoid edge clamping
+    local xHalf, yHalf = ProbeMapRectCorner(mapID, 0.5, 0.5)
+    if xHalf then
+        local dx = (xHalf - x0) * 2
+        local dy = (yHalf - y0) * 2
+        if dx ~= 0 and dy ~= 0 then
+            local rect = { instanceID = inst0, x0 = x0, y0 = y0, dx = dx, dy = dy }
             MapRects[mapID] = rect
             return rect
         end
     end
-    MapRects[mapID] = false
+
+    local x1, y1 = ProbeMapRectCorner(mapID, 1, 1)
+    if x1 then
+        local dx = x1 - x0
+        local dy = y1 - y0
+        if dx ~= 0 and dy ~= 0 then
+            local rect = { instanceID = inst0, x0 = x0, y0 = y0, dx = dx, dy = dy }
+            MapRects[mapID] = rect
+            return rect
+        end
+    end
+
+    return nil
+end
+
+local _hbdCache
+local function GetHBD()
+    if _hbdCache ~= nil then return _hbdCache or nil end
+    if _G.LibStub then
+        local ok, lib = pcall(_G.LibStub, "HereBeDragons-2.0", true)
+        if ok and lib then
+            _hbdCache = lib
+            return lib
+        end
+    end
     return nil
 end
 
 local function ProjectToWorldMapNormalized(pt, mapID)
-    if not pt or not mapID then return nil, nil end
+    if not pt or not IsSafeNumber(mapID) then return nil, nil end
     local net = CR.Navigation.TravelNetwork
     local wpt = net and net:ToWorldPos(pt) or pt
+    local hasWorldXY = wpt and IsSafeNumber(wpt.x) and IsSafeNumber(wpt.y)
+
+    -- Step 1: Zone rect transform (same instance)
     local rect = GetMapRect(mapID)
-    if rect and wpt and type(wpt.x) == "number" and type(wpt.y) == "number" then
-        if rect.instanceID ~= nil and wpt.instanceID ~= nil and rect.instanceID ~= wpt.instanceID then
-            return nil, nil
+    if rect and hasWorldXY then
+        if rect.instanceID == nil or wpt.instanceID == nil or rect.instanceID == wpt.instanceID then
+            -- UnitPosition/GetWorldPos axes: x = North-South (mapY), y = West-East (mapX)
+            local mx = (wpt.y - rect.y0) / rect.dy
+            local my = (wpt.x - rect.x0) / rect.dx
+            if IsSafeNumber(mx) and IsSafeNumber(my) then
+                return mx, my
+            end
         end
-        -- UnitPosition/GetWorldPos axes: x = North-South (mapY), y = West-East (mapX)
-        local mx = (wpt.y - rect.y0) / rect.dy
-        local my = (wpt.x - rect.x0) / rect.dx
-        return mx, my
     end
-    if pt.uiMapID == mapID and pt.mapX and pt.mapY then
+
+    -- Step 2: C_Map.GetMapPosFromWorldPos fallback (handles Continent / World maps)
+    if hasWorldXY and IsSafeNumber(wpt.instanceID) and _G.C_Map
+        and type(_G.C_Map.GetMapPosFromWorldPos) == "function" and _G.CreateVector2D
+    then
+        local ok, _, pos = pcall(_G.C_Map.GetMapPosFromWorldPos, wpt.instanceID, _G.CreateVector2D(wpt.x, wpt.y), mapID)
+        if ok and pos and pos.GetXY then
+            local okXY, mx, my = pcall(pos.GetXY, pos)
+            if okXY and IsSafeNumber(mx) and IsSafeNumber(my) then
+                return mx, my
+            end
+        end
+    end
+
+    -- Step 3: HereBeDragons-2.0 fallback (handles World / Continent / cross-zone translation)
+    local hbd = GetHBD()
+    if hbd then
+        if hasWorldXY and IsSafeNumber(wpt.instanceID) and type(hbd.GetZoneCoordinatesFromWorld) == "function" then
+            local ok, mx, my = pcall(hbd.GetZoneCoordinatesFromWorld, hbd, wpt.y, wpt.x, mapID, true)
+            if ok and IsSafeNumber(mx) and IsSafeNumber(my) then
+                return mx, my
+            end
+        end
+        if IsSafeNumber(pt.uiMapID) and IsSafeNumber(pt.mapX) and IsSafeNumber(pt.mapY)
+            and type(hbd.TranslateZoneCoordinates) == "function"
+        then
+            local ok, mx, my = pcall(hbd.TranslateZoneCoordinates, hbd, pt.mapX / 100, pt.mapY / 100, pt.uiMapID, mapID, true)
+            if ok and IsSafeNumber(mx) and IsSafeNumber(my) then
+                return mx, my
+            end
+        end
+    end
+
+    -- Step 4: Direct same-map percentage coordinates
+    if pt.uiMapID == mapID and IsSafeNumber(pt.mapX) and IsSafeNumber(pt.mapY) then
         return pt.mapX / 100, pt.mapY / 100
     end
     return nil, nil
@@ -351,7 +455,7 @@ function MapLines:BuildLivePoints(pts, playerPos)
 
     local net = CR.Navigation.TravelNetwork
     local wp = net and net:ToWorldPos(playerPos) or playerPos
-    if not wp then return pts end
+    if not wp or not IsSafeNumber(wp.x) or not IsSafeNumber(wp.y) then return pts end
 
     local wPts = {}
     for i, pt in ipairs(pts) do
@@ -362,7 +466,9 @@ function MapLines:BuildLivePoints(pts, playerPos)
     local bestDistSq = math.huge
     for i = 1, #wPts - 1 do
         local a, b = wPts[i], wPts[i + 1]
-        if a and b and (a.instanceID or 1) == (wp.instanceID or 1) then
+        if a and b and IsSafeNumber(a.x) and IsSafeNumber(a.y) and IsSafeNumber(b.x) and IsSafeNumber(b.y)
+            and (a.instanceID or 1) == (wp.instanceID or 1)
+        then
             local dx = (b.x or 0) - (a.x or 0)
             local dy = (b.y or 0) - (a.y or 0)
             local len2 = dx * dx + dy * dy
@@ -396,61 +502,88 @@ function MapLines:BuildLivePoints(pts, playerPos)
     return live
 end
 
-function MapLines:UpdateWorldMarker(container, mapID, width, height, scale)
+local function GetEffectiveCanvasScale(mapFrame, canvas)
+    local uiScale = _G.UIParent and _G.UIParent.GetEffectiveScale and _G.UIParent:GetEffectiveScale()
+    local cScale = canvas and canvas.GetEffectiveScale and canvas:GetEffectiveScale()
+    if IsSafeNumber(uiScale) and IsSafeNumber(cScale) and uiScale > 0 and cScale > 0 then
+        local ratio = cScale / uiScale
+        return math.max(0.25, math.min(4.0, ratio))
+    end
+    local raw = mapFrame and mapFrame.GetCanvasScale and mapFrame:GetCanvasScale()
+    if IsSafeNumber(raw) and raw > 0 then
+        return math.max(0.25, math.min(4.0, raw))
+    end
+    return 1
+end
+
+function MapLines:UpdateMapMarker(mapFrame, markerField, container, mapID, width, height, scale, baseSize)
     local m = self.targetMarker
-    if not m or not m.pos or not container or not mapID or width <= 10 or height <= 10 then
-        if self.worldMarker and self.worldMarker.Hide then self.worldMarker:Hide() end
+    local marker = self[markerField]
+    if not m or not m.pos or not container or not IsSafeNumber(mapID)
+        or not IsSafeNumber(width) or not IsSafeNumber(height) or width <= 10 or height <= 10
+    then
+        if marker and marker.Hide then marker:Hide() end
         return
     end
     local mx, my = ProjectToWorldMapNormalized(m.pos, mapID)
-    if not mx or not my or mx < -0.02 or mx > 1.02 or my < -0.02 or my > 1.02 then
-        if self.worldMarker and self.worldMarker.Hide then self.worldMarker:Hide() end
+    if not IsSafeNumber(mx) or not IsSafeNumber(my) or mx < -0.02 or mx > 1.02 or my < -0.02 or my > 1.02 then
+        if marker and marker.Hide then marker:Hide() end
         return
     end
     mx = math.max(0, math.min(1, mx))
     my = math.max(0, math.min(1, my))
-    local mSize = 18 / math.max(0.5, scale or 1)
-    local level = (container.GetFrameLevel and container:GetFrameLevel() or 20) + 15
-    self.worldMarker = EnsureMarkerFrame(self.worldMarker, container, mSize, level, m.badge or "1")
-    if self.worldMarker then
-        ConfigureMarkerButton(self.worldMarker, m.title, m.subtitle)
-        self.worldMarker:ClearAllPoints()
-        self.worldMarker:SetPoint("CENTER", container, "TOPLEFT", mx * width, -my * height)
-        self.worldMarker:Show()
+    local mSize = (baseSize or self.WORLD_MARKER_SIZE) / math.max(0.5, scale or 1)
+    local baseLevel = container.GetFrameLevel and container:GetFrameLevel()
+    local level = (IsSafeNumber(baseLevel) and baseLevel or 2020) + 30
+    local superStart = QueryPinLevelStart(mapFrame, "PIN_FRAME_LEVEL_SUPER_TRACKED_QUEST")
+    if superStart and (superStart + 5) > level then
+        level = superStart + 5
+    end
+    marker = EnsureMarkerFrame(marker, container, mSize, level, m.badge or "1")
+    self[markerField] = marker
+    if marker then
+        ConfigureMarkerButton(marker, m.title, m.subtitle)
+        marker:ClearAllPoints()
+        marker:SetPoint("CENTER", container, "TOPLEFT", mx * width, -my * height)
+        marker:Show()
     end
 end
 
-function MapLines:UpdateWorldMap(pts, suppressed)
-    local wm = _G.WorldMapFrame
-    if not wm or not wm.IsShown or not wm:IsShown() then
-        self:HidePool(self.worldPool)
-        if self.worldMarker and self.worldMarker.Hide then self.worldMarker:Hide() end
+function MapLines:UpdateWorldMarker(container, mapID, width, height, scale)
+    self:UpdateMapMarker(_G.WorldMapFrame, "worldMarker", container, mapID, width, height, scale, self.WORLD_MARKER_SIZE)
+end
+
+function MapLines:UpdateMapSurface(mapFrame, lineField, pool, markerField, baseThickness, baseMarkerSize, pts, suppressed)
+    local marker = self[markerField]
+    if not mapFrame or not mapFrame.IsShown or not mapFrame:IsShown() then
+        self:HidePool(pool)
+        if marker and marker.Hide then marker:Hide() end
         return
     end
-    local canvas = (wm.GetCanvas and wm:GetCanvas()) or (wm.ScrollContainer and wm.ScrollContainer.Child)
-    local mapID = wm.GetMapID and wm:GetMapID()
-    if not canvas or not mapID then
-        self:HidePool(self.worldPool)
-        if self.worldMarker and self.worldMarker.Hide then self.worldMarker:Hide() end
+    local canvas = (mapFrame.GetCanvas and mapFrame:GetCanvas()) or (mapFrame.ScrollContainer and mapFrame.ScrollContainer.Child)
+    local mapID = mapFrame.GetMapID and mapFrame:GetMapID()
+    if not canvas or not IsSafeNumber(mapID) then
+        self:HidePool(pool)
+        if marker and marker.Hide then marker:Hide() end
         return
     end
-    local w = canvas:GetWidth() or 0
-    local h = canvas:GetHeight() or 0
-    if w <= 10 or h <= 10 then
-        self:HidePool(self.worldPool)
-        if self.worldMarker and self.worldMarker.Hide then self.worldMarker:Hide() end
+    local w = canvas.GetWidth and canvas:GetWidth() or 0
+    local h = canvas.GetHeight and canvas:GetHeight() or 0
+    if not IsSafeNumber(w) or not IsSafeNumber(h) or w <= 10 or h <= 10 then
+        self:HidePool(pool)
+        if marker and marker.Hide then marker:Hide() end
         return
     end
-    local scale = (wm.GetCanvasScale and wm:GetCanvasScale()) or 1
-    local container = self:EnsureWorldLineFrame(canvas)
-    self:UpdateWorldMarker(container, mapID, w, h, scale)
+    local scale = GetEffectiveCanvasScale(mapFrame, canvas)
+    local container = self:EnsureMapLineFrame(mapFrame, lineField, canvas)
+    self:UpdateMapMarker(mapFrame, markerField, container, mapID, w, h, scale, baseMarkerSize)
 
     if suppressed or not pts or #pts < 2 then
-        self:HidePool(self.worldPool)
+        self:HidePool(pool)
         return
     end
 
-    local thickness = self.WORLD_THICKNESS / math.max(0.5, scale)
+    local thickness = baseThickness / math.max(0.25, scale)
     local used = 0
     local prevX, prevY = ProjectToWorldMapNormalized(pts[1], mapID)
     for i = 2, #pts do
@@ -459,7 +592,7 @@ function MapLines:UpdateWorldMap(pts, suppressed)
             local cax, cay, cbx, cby = self:ClipSegmentRect(prevX, prevY, nx, ny)
             if cax then
                 used = used + 1
-                local seg = AcquireWorldSegment(self.worldPool, container, used, thickness)
+                local seg = AcquireWorldSegment(pool, container, used, thickness)
                 if seg and seg.line then
                     seg.line:SetStartPoint("TOPLEFT", container, cax * w, -cay * h)
                     seg.line:SetEndPoint("TOPLEFT", container, cbx * w, -cby * h)
@@ -474,13 +607,27 @@ function MapLines:UpdateWorldMap(pts, suppressed)
         end
         prevX, prevY = nx, ny
     end
-    for i = used + 1, #self.worldPool do
-        local seg = self.worldPool[i]
+    for i = used + 1, #pool do
+        local seg = pool[i]
         if seg then
             if seg.line and seg.line.Hide then seg.line:Hide() end
             if seg.cap and seg.cap.Hide then seg.cap:Hide() end
         end
     end
+end
+
+function MapLines:UpdateWorldMap(pts, suppressed)
+    self:UpdateMapSurface(
+        _G.WorldMapFrame, "worldLineFrame", self.worldPool, "worldMarker",
+        self.WORLD_THICKNESS, self.WORLD_MARKER_SIZE, pts, suppressed
+    )
+end
+
+function MapLines:UpdateBattlefieldMap(pts, suppressed)
+    self:UpdateMapSurface(
+        _G.BattlefieldMapFrame, "battlefieldLineFrame", self.battlefieldPool, "battlefieldMarker",
+        self.BATTLEFIELD_THICKNESS, self.BATTLEFIELD_MARKER_SIZE, pts, suppressed
+    )
 end
 
 local function ProjectMinimapNormalized(pt, wp, net, radius, rotate, sinF, cosF)
@@ -506,7 +653,7 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
     end
     local net = CR.Navigation.TravelNetwork
     local wp = net and net:ToWorldPos(playerPos) or playerPos
-    if not wp then
+    if not wp or not IsSafeNumber(wp.x) or not IsSafeNumber(wp.y) then
         self:HidePool(self.minimapPool)
         if self.minimapMarker and self.minimapMarker.Hide then self.minimapMarker:Hide() end
         return
@@ -515,21 +662,30 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
     local radius
     if _G.C_Minimap and type(_G.C_Minimap.GetViewRadius) == "function" then
         local okR, vr = pcall(_G.C_Minimap.GetViewRadius)
-        if okR and type(vr) == "number" and vr > 0 then
+        if okR and IsSafeNumber(vr) and vr > 0 then
             radius = vr
         end
     end
     if not radius then
         local zoom = (mm.GetZoom and mm:GetZoom()) or 0
+        if not IsSafeNumber(zoom) then zoom = 0 end
         local isIndoor = _G.IsIndoors and _G.IsIndoors()
         radius = ((isIndoor and MINIMAP_SIZES.indoor[zoom]) or MINIMAP_SIZES.outdoor[zoom] or 300) * 0.5
     end
-    local mmW = (mm:GetWidth() or 140) * 0.5
-    local mmH = (mm:GetHeight() or 140) * 0.5
+    local rawW = mm.GetWidth and mm:GetWidth()
+    local rawH = mm.GetHeight and mm:GetHeight()
+    local mmW = (IsSafeNumber(rawW) and rawW or 140) * 0.5
+    local mmH = (IsSafeNumber(rawH) and rawH or 140) * 0.5
 
     local rotate = _G.GetCVar and _G.GetCVar("rotateMinimap") == "1"
-    local facing = rotate and _G.GetPlayerFacing and _G.GetPlayerFacing() or 0
-    local sinF, cosF = math.sin(facing or 0), math.cos(facing or 0)
+    local facing = 0
+    if rotate and _G.GetPlayerFacing then
+        local okF, rawFacing = pcall(_G.GetPlayerFacing)
+        if okF and IsSafeNumber(rawFacing) then
+            facing = rawFacing
+        end
+    end
+    local sinF, cosF = math.sin(facing), math.cos(facing)
 
     -- Minimap objective marker (always visible when target exists, clamped at 0.94 rim)
     local m = self.targetMarker
@@ -584,9 +740,44 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
     end
 end
 
+local function HookSingleMapFrame(mapFrame)
+    if not mapFrame or not _G.hooksecurefunc then return false end
+    if type(mapFrame.OnCanvasScaleChanged) == "function" then
+        _G.hooksecurefunc(mapFrame, "OnCanvasScaleChanged", function()
+            MapLines:RefreshNow()
+        end)
+    end
+    if type(mapFrame.SetMapID) == "function" then
+        _G.hooksecurefunc(mapFrame, "SetMapID", function()
+            MapLines:RefreshNow()
+        end)
+    end
+    if type(mapFrame.HookScript) == "function" then
+        pcall(mapFrame.HookScript, mapFrame, "OnShow", function()
+            MapLines:RefreshNow()
+        end)
+    end
+    return true
+end
+
+function MapLines:EnsureMapHooks()
+    if not self._worldHooked and _G.WorldMapFrame then
+        if HookSingleMapFrame(_G.WorldMapFrame) then
+            self._worldHooked = true
+        end
+    end
+    if not self._bfmHooked and _G.BattlefieldMapFrame then
+        if HookSingleMapFrame(_G.BattlefieldMapFrame) then
+            self._bfmHooked = true
+        end
+    end
+end
+
 function MapLines:RefreshNow()
+    self:EnsureMapHooks()
     if CR.Config and CR.Config.Get and CR.Config:Get("showMapLines") == false then
         self:HidePool(self.worldPool)
+        self:HidePool(self.battlefieldPool)
         self:HidePool(self.minimapPool)
         self:HideMarkers()
         return
@@ -605,6 +796,7 @@ function MapLines:RefreshNow()
     local pts = self.smoothPoints
     local livePts = (pts and #pts >= 2) and self:BuildLivePoints(pts, pos) or {}
     self:UpdateWorldMap(livePts, suppressed)
+    self:UpdateBattlefieldMap(livePts, suppressed)
     self:UpdateMinimap(livePts, pos, suppressed)
 end
 
@@ -617,17 +809,6 @@ if _G.CreateFrame then
         accum = 0
         MapLines:RefreshNow()
     end)
-    if _G.WorldMapFrame and _G.hooksecurefunc then
-        if _G.WorldMapFrame.OnCanvasScaleChanged then
-            _G.hooksecurefunc(_G.WorldMapFrame, "OnCanvasScaleChanged", function()
-                MapLines:RefreshNow()
-            end)
-        end
-        if _G.WorldMapFrame.SetMapID then
-            _G.hooksecurefunc(_G.WorldMapFrame, "SetMapID", function()
-                MapLines:RefreshNow()
-            end)
-        end
-    end
+    MapLines:EnsureMapHooks()
     MapLines.frame = f
 end

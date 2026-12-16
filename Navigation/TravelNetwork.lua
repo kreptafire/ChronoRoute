@@ -5,6 +5,15 @@ CR = CR or _G.ChronoRoute
 local TravelNetwork = {}
 CR.Navigation.TravelNetwork = TravelNetwork
 
+local function IsSafeNumber(v)
+    if CR and CR.IsSafeNumber then
+        return CR.IsSafeNumber(v)
+    end
+    if type(v) ~= "number" then return false end
+    if _G.issecretvalue and _G.issecretvalue(v) then return false end
+    return v == v
+end
+
 local function Node(id, name, faction, uiMapID, instanceID, x, y, mxPct, myPct, extra)
     local t = {
         nodeID = id,
@@ -226,13 +235,13 @@ for _, id in ipairs(sortedAnchorIDs) do
 end
 
 function TravelNetwork:GetInstanceForMap(uiMapID)
-    if not uiMapID then return nil end
+    if not IsSafeNumber(uiMapID) then return nil end
     if self.MAP_INSTANCE[uiMapID] ~= nil then
         return self.MAP_INSTANCE[uiMapID]
     end
     if _G.C_Map and type(_G.C_Map.GetWorldPosFromMapPos) == "function" and _G.CreateVector2D then
         local ok, instID = pcall(_G.C_Map.GetWorldPosFromMapPos, uiMapID, _G.CreateVector2D(0.5, 0.5))
-        if ok and type(instID) == "number" then
+        if ok and IsSafeNumber(instID) then
             self.MAP_INSTANCE[uiMapID] = instID
             return instID
         end
@@ -243,28 +252,33 @@ end
 --- Converts any position ({uiMapID, x, y, coordSpace} or {instanceID, x, y, mapX, mapY}) to continent world coords + instanceID.
 function TravelNetwork:ToWorldPos(pos)
     if not pos then return nil end
-    local uiMapID = pos.uiMapID
-    local instID = pos.instanceID
+    local uiMapID = IsSafeNumber(pos.uiMapID) and pos.uiMapID or nil
+    local instID = IsSafeNumber(pos.instanceID) and pos.instanceID or nil
     if not instID or instID == 1 then
         local inferred = self:GetInstanceForMap(uiMapID)
-        if inferred ~= nil then instID = inferred end
+        if IsSafeNumber(inferred) then instID = inferred end
     end
     instID = instID or 1
 
+    local px = IsSafeNumber(pos.x) and pos.x or nil
+    local py = IsSafeNumber(pos.y) and pos.y or nil
+    local pmx = IsSafeNumber(pos.mapX) and pos.mapX or nil
+    local pmy = IsSafeNumber(pos.mapY) and pos.mapY or nil
+
     local isMapSpace = (pos.coordSpace == "map")
-        or (pos.x and pos.y and pos.x >= 0 and pos.x <= 100 and pos.y >= 0 and pos.y <= 100)
-    if not isMapSpace and type(pos.x) == "number" and type(pos.y) == "number" and (math.abs(pos.x) > 100 or math.abs(pos.y) > 100) then
-        return { instanceID = instID, uiMapID = uiMapID, x = pos.x, y = pos.y, mapX = pos.mapX, mapY = pos.mapY }
+        or (px and py and px >= 0 and px <= 100 and py >= 0 and py <= 100)
+    if not isMapSpace and px and py and (math.abs(px) > 100 or math.abs(py) > 100) then
+        return { instanceID = instID, uiMapID = uiMapID, x = px, y = py, mapX = pmx, mapY = pmy }
     end
 
-    local mx = isMapSpace and pos.x or pos.mapX
-    local my = isMapSpace and pos.y or pos.mapY
-    if uiMapID and type(mx) == "number" and type(my) == "number" then
+    local mx = isMapSpace and px or pmx
+    local my = isMapSpace and py or pmy
+    if uiMapID and mx and my then
         if _G.C_Map and type(_G.C_Map.GetWorldPosFromMapPos) == "function" and _G.CreateVector2D then
             local ok, cInst, vec = pcall(_G.C_Map.GetWorldPosFromMapPos, uiMapID, _G.CreateVector2D(mx / 100, my / 100))
-            if ok and type(cInst) == "number" and vec and vec.GetXY then
-                local wy, wx = vec:GetXY()
-                if type(wy) == "number" and type(wx) == "number" then
+            if ok and IsSafeNumber(cInst) and vec and vec.GetXY then
+                local okXY, wy, wx = pcall(vec.GetXY, vec)
+                if okXY and IsSafeNumber(wy) and IsSafeNumber(wx) then
                     return { instanceID = cInst, uiMapID = uiMapID, x = wy, y = wx, mapX = mx, mapY = my }
                 end
             end
@@ -278,14 +292,17 @@ function TravelNetwork:ToWorldPos(pos)
         end
     end
 
-    return {
-        instanceID = instID,
-        uiMapID = uiMapID,
-        x = pos.x or 0,
-        y = pos.y or 0,
-        mapX = mx,
-        mapY = my,
-    }
+    if px and py then
+        return {
+            instanceID = instID,
+            uiMapID = uiMapID,
+            x = px,
+            y = py,
+            mapX = pmx,
+            mapY = pmy,
+        }
+    end
+    return nil
 end
 
 function TravelNetwork:PlanarDistance(a, b)

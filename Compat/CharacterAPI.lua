@@ -5,6 +5,15 @@ CR = CR or _G.ChronoRoute
 local CharacterAPI = {}
 CR.Compat.CharacterAPI = CharacterAPI
 
+local function IsSafeNumber(v)
+    if CR and CR.IsSafeNumber then
+        return CR.IsSafeNumber(v)
+    end
+    if type(v) ~= "number" then return false end
+    if _G.issecretvalue and _G.issecretvalue(v) then return false end
+    return v == v
+end
+
 function CharacterAPI:GetReputations()
     local reps = {}
     if _G.C_Reputation and type(_G.C_Reputation.GetNumFactions) == "function"
@@ -63,30 +72,57 @@ function CharacterAPI:GetFreeBagSlots()
 end
 
 function CharacterAPI:GetPosition()
-    local mapID = _G.C_Map and _G.C_Map.GetBestMapForUnit and _G.C_Map.GetBestMapForUnit("player")
+    local rawMapID = _G.C_Map and _G.C_Map.GetBestMapForUnit and _G.C_Map.GetBestMapForUnit("player")
+    local safeMapID = IsSafeNumber(rawMapID) and rawMapID or nil
     local mapX, mapY
-    if type(mapID) == "number" and _G.C_Map and _G.C_Map.GetPlayerMapPosition then
-        local ok, vec = pcall(_G.C_Map.GetPlayerMapPosition, mapID, "player")
+    if safeMapID and _G.C_Map and _G.C_Map.GetPlayerMapPosition then
+        local ok, vec = pcall(_G.C_Map.GetPlayerMapPosition, safeMapID, "player")
         if ok and vec and vec.GetXY then
-            local px, py = vec:GetXY()
-            if type(px) == "number" and type(py) == "number" then
+            local okXY, px, py = pcall(vec.GetXY, vec)
+            if okXY and IsSafeNumber(px) and IsSafeNumber(py) then
                 mapX = px * 100
                 mapY = py * 100
             end
         end
     end
-    local wy, wx, _, instanceID
+
+    local safeWy, safeWx, safeInst
     if _G.UnitPosition then
-        wy, wx, _, instanceID = _G.UnitPosition("player")
+        local okPos, wy, wx, _, instanceID = pcall(_G.UnitPosition, "player")
+        if okPos and IsSafeNumber(wy) and IsSafeNumber(wx) then
+            safeWy, safeWx = wy, wx
+            safeInst = IsSafeNumber(instanceID) and instanceID or 1
+        elseif okPos and IsSafeNumber(instanceID) then
+            safeInst = instanceID
+        end
     end
-    return {
-        uiMapID = type(mapID) == "number" and mapID or nil,
-        instanceID = type(instanceID) == "number" and instanceID or 1,
-        x = type(wy) == "number" and wy or (mapX or 0),
-        y = type(wx) == "number" and wx or (mapY or 0),
-        mapX = mapX,
-        mapY = mapY,
-    }
+
+    if safeWy and safeWx then
+        local pos = {
+            uiMapID = safeMapID,
+            instanceID = safeInst or 1,
+            x = safeWy,
+            y = safeWx,
+            mapX = mapX,
+            mapY = mapY,
+        }
+        self._lastSafePos = pos
+        return pos
+    elseif mapX and mapY and safeMapID then
+        local pos = {
+            uiMapID = safeMapID,
+            instanceID = safeInst or 1,
+            x = mapX,
+            y = mapY,
+            mapX = mapX,
+            mapY = mapY,
+            coordSpace = "map",
+        }
+        self._lastSafePos = pos
+        return pos
+    end
+
+    return self._lastSafePos
 end
 
 local TRACKED_TRAVEL_SPELLS = {
@@ -115,9 +151,9 @@ function CharacterAPI:GetHearthstoneReady()
     local getCD = (_G.C_Container and _G.C_Container.GetItemCooldown) or _G.GetItemCooldown
     if type(getCD) ~= "function" then return true end
     local ok, start, duration = pcall(getCD, 6948)
-    if ok and type(start) == "number" and type(duration) == "number" and start > 0 and duration > 1.5 then
+    if ok and IsSafeNumber(start) and IsSafeNumber(duration) and start > 0 and duration > 1.5 then
         local now = _G.GetTime and _G.GetTime() or 0
-        if (start + duration) > now then
+        if IsSafeNumber(now) and (start + duration) > now then
             return false
         end
     end
@@ -127,7 +163,8 @@ end
 function CharacterAPI:GetCharacterSnapshot()
     local QuestAPI = CR.Compat.QuestAPI
     local Flavor = CR.Compat.Flavor
-    local level = (_G.UnitLevel and _G.UnitLevel("player")) or 1
+    local rawLevel = _G.UnitLevel and _G.UnitLevel("player")
+    local level = IsSafeNumber(rawLevel) and rawLevel or 1
     local faction = (_G.UnitFactionGroup and _G.UnitFactionGroup("player")) or "Alliance"
     local _, raceFile, raceID = nil, nil, nil
     if _G.UnitRace then _, raceFile, raceID = _G.UnitRace("player") end

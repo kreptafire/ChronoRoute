@@ -57,8 +57,14 @@ function XPBuffBar:GetActionableBonuses()
     if CR.Config and CR.Config.Get and CR.Config:Get("showXPBuffs") == false then
         return {}, nil
     end
-    local level = (_G.UnitLevel and _G.UnitLevel("player")) or 1
-    local maxCap = (_G.GetMaxPlayerLevel and _G.GetMaxPlayerLevel()) or 60
+    local rawLevel = _G.UnitLevel and _G.UnitLevel("player")
+    local level = (CR.IsSafeNumber and CR.IsSafeNumber(rawLevel) and rawLevel)
+        or ((type(rawLevel) == "number" and not (_G.issecretvalue and _G.issecretvalue(rawLevel))) and rawLevel)
+        or 1
+    local rawMaxCap = _G.GetMaxPlayerLevel and _G.GetMaxPlayerLevel()
+    local maxCap = (CR.IsSafeNumber and CR.IsSafeNumber(rawMaxCap) and rawMaxCap)
+        or ((type(rawMaxCap) == "number" and not (_G.issecretvalue and _G.issecretvalue(rawMaxCap))) and rawMaxCap)
+        or 60
     if level >= maxCap then
         return {}, nil
     end

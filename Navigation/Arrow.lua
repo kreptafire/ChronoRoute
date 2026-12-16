@@ -5,6 +5,15 @@ CR = CR or _G.ChronoRoute
 local Arrow = {}
 CR.Navigation.Arrow = Arrow
 
+local function IsSafeNumber(v)
+    if CR and CR.IsSafeNumber then
+        return CR.IsSafeNumber(v)
+    end
+    if type(v) ~= "number" then return false end
+    if _G.issecretvalue and _G.issecretvalue(v) then return false end
+    return v == v
+end
+
 Arrow.TEXTURE_PATH = "Interface\\AddOns\\ChronoRoute\\Assets\\Arrow.blp"
 Arrow.TEXTURE_COLUMNS = 9
 Arrow.TEXTURE_ROWS = 12
@@ -40,11 +49,13 @@ end
 function Arrow:GetEffectiveSpeedYPS(mode)
     if mode == "taxi" then return 32 end
     if _G.GetUnitSpeed then
-        local cur, runSp, flySp, swimSp = _G.GetUnitSpeed("player")
-        if cur and cur > 0.5 then return cur end
-        if _G.IsFlying and _G.IsFlying() and flySp and flySp > 0 then return flySp end
-        if _G.IsSwimming and _G.IsSwimming() and swimSp and swimSp > 0 then return swimSp end
-        if runSp and runSp > 0 then return runSp end
+        local ok, cur, runSp, flySp, swimSp = pcall(_G.GetUnitSpeed, "player")
+        if ok then
+            if IsSafeNumber(cur) and cur > 0.5 then return cur end
+            if _G.IsFlying and _G.IsFlying() and IsSafeNumber(flySp) and flySp > 0 then return flySp end
+            if _G.IsSwimming and _G.IsSwimming() and IsSafeNumber(swimSp) and swimSp > 0 then return swimSp end
+            if IsSafeNumber(runSp) and runSp > 0 then return runSp end
+        end
     end
     return 11.2
 end
@@ -65,6 +76,9 @@ function Arrow:ResolveLookaheadTarget(polyline, playerW, lookAhead)
     if type(polyline) ~= "table" or #polyline < 2 or not playerW then
         return nil
     end
+    if not IsSafeNumber(playerW.x) or not IsSafeNumber(playerW.y) then
+        return nil
+    end
     lookAhead = lookAhead or self.LOOKAHEAD_YARDS
     local net = CR.Navigation.TravelNetwork
 
@@ -80,7 +94,9 @@ function Arrow:ResolveLookaheadTarget(polyline, playerW, lookAhead)
 
     for i = 1, #wPts - 1 do
         local a, b = wPts[i], wPts[i + 1]
-        if a and b and (a.instanceID or 1) == (playerW.instanceID or 1) then
+        if a and b and IsSafeNumber(a.x) and IsSafeNumber(a.y) and IsSafeNumber(b.x) and IsSafeNumber(b.y)
+            and (a.instanceID or 1) == (playerW.instanceID or 1)
+        then
             local dx = b.x - a.x
             local dy = b.y - a.y
             local len2 = dx * dx + dy * dy
@@ -108,22 +124,27 @@ function Arrow:ResolveLookaheadTarget(polyline, playerW, lookAhead)
     local remaining = lookAhead
     for i = bestSeg, #wPts - 1 do
         local a, b = wPts[i], wPts[i + 1]
-        local startT = (i == bestSeg) and bestT or 0
-        local segLen = math.sqrt((b.x - a.x) ^ 2 + (b.y - a.y) ^ 2)
-        local avail = segLen * (1 - startT)
-        if avail >= remaining and segLen > 0 then
-            local tFinal = startT + (remaining / segLen)
-            return {
-                x = a.x + tFinal * (b.x - a.x),
-                y = a.y + tFinal * (b.y - a.y),
-                instanceID = playerW.instanceID or 1,
-            }
+        if a and b and IsSafeNumber(a.x) and IsSafeNumber(a.y) and IsSafeNumber(b.x) and IsSafeNumber(b.y) then
+            local startT = (i == bestSeg) and bestT or 0
+            local segLen = math.sqrt((b.x - a.x) ^ 2 + (b.y - a.y) ^ 2)
+            local avail = segLen * (1 - startT)
+            if avail >= remaining and segLen > 0 then
+                local tFinal = startT + (remaining / segLen)
+                return {
+                    x = a.x + tFinal * (b.x - a.x),
+                    y = a.y + tFinal * (b.y - a.y),
+                    instanceID = playerW.instanceID or 1,
+                }
+            end
+            remaining = remaining - avail
         end
-        remaining = remaining - avail
     end
 
     local last = wPts[#wPts]
-    return { x = last.x, y = last.y, instanceID = playerW.instanceID or 1 }
+    if last and IsSafeNumber(last.x) and IsSafeNumber(last.y) then
+        return { x = last.x, y = last.y, instanceID = playerW.instanceID or 1 }
+    end
+    return nil
 end
 
 local function ColorForAngle(absAngle)
@@ -220,7 +241,13 @@ function Arrow:RefreshNow()
     local net = CR.Navigation.TravelNetwork
     local wp = net and net:ToWorldPos(playerPos) or playerPos
     local wt = net and net:ToWorldPos(self.target.pos) or self.target.pos
-    if not wp or not wt or (wp.instanceID or 1) ~= (wt.instanceID or 1) then
+    if not wp or not wt or not IsSafeNumber(wp.x) or not IsSafeNumber(wp.y) or not IsSafeNumber(wt.x) or not IsSafeNumber(wt.y) then
+        f.distText:SetText("Location Unavailable")
+        f.descText:SetText(self.target.title or "Follow Route")
+        f:Show()
+        return
+    end
+    if (wp.instanceID or 1) ~= (wt.instanceID or 1) then
         f.distText:SetText("Cross-Continent")
         f.descText:SetText(self.target.title or "Follow Route")
         f:Show()
@@ -234,7 +261,13 @@ function Arrow:RefreshNow()
     local westDelta = aim.y - wp.y
     local northDelta = aim.x - wp.x
     local bearing = math.atan2(westDelta, northDelta)
-    local facing = (_G.GetPlayerFacing and _G.GetPlayerFacing()) or 0
+    local facing = 0
+    if _G.GetPlayerFacing then
+        local okF, rawFacing = pcall(_G.GetPlayerFacing)
+        if okF and IsSafeNumber(rawFacing) then
+            facing = rawFacing
+        end
+    end
     local relAngle = ((bearing - facing) + math.pi) % FULL_TURN - math.pi
 
     local r, g, b = ColorForAngle(math.abs(relAngle))
