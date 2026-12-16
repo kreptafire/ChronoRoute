@@ -160,6 +160,10 @@ function LiveCollapse:Collapse(graph, snapshot, options)
     snapshot = snapshot or {}
     options = options or {}
 
+    local activeQuests = snapshot.activeQuests or {}
+    local skippedQuests = options.skippedQuests
+    local skippedNodes = options.skippedNodes
+
     local eligibleQuests = {}
     local prunedReasons = {}
     local unlockByFaction = {}
@@ -167,29 +171,33 @@ function LiveCollapse:Collapse(graph, snapshot, options)
     local gatedFactions = {}
 
     for qID, rec in pairs(graph.quests) do
-        local ok, reason = CheckQuestEligibility(rec, snapshot)
-        if ok then
-            eligibleQuests[qID] = rec
-            for _, repEntry in ipairs(rec.rewardRep or {}) do
-                if type(repEntry.factionID) == "number" and (repEntry.amount or 0) > 0 then
-                    local bucket = unlockByFaction[repEntry.factionID]
-                    if not bucket then
-                        bucket = {}
-                        unlockByFaction[repEntry.factionID] = bucket
-                    end
-                    bucket[#bucket + 1] = qID
-                end
-            end
-            local trackGate = not rec.isRepeatable and not (rec.dungeonID and PVP_OR_TRANSIT_INSTANCES[rec.dungeonID])
-            if not IsRepMet(rec.minRep, snapshot) then
-                questRepGate[qID] = rec.minRep
-                if trackGate then gatedFactions[rec.minRep.factionID] = true end
-            elseif not IsRepMet(rec.finisherMinRep, snapshot) then
-                questRepGate[qID] = rec.finisherMinRep
-                if trackGate then gatedFactions[rec.finisherMinRep.factionID] = true end
-            end
+        if skippedQuests and skippedQuests[qID] and not activeQuests[qID] then
+            prunedReasons[qID] = "user_skipped"
         else
-            prunedReasons[qID] = reason
+            local ok, reason = CheckQuestEligibility(rec, snapshot)
+            if ok then
+                eligibleQuests[qID] = rec
+                for _, repEntry in ipairs(rec.rewardRep or {}) do
+                    if type(repEntry.factionID) == "number" and (repEntry.amount or 0) > 0 then
+                        local bucket = unlockByFaction[repEntry.factionID]
+                        if not bucket then
+                            bucket = {}
+                            unlockByFaction[repEntry.factionID] = bucket
+                        end
+                        bucket[#bucket + 1] = qID
+                    end
+                end
+                local trackGate = not rec.isRepeatable and not (rec.dungeonID and PVP_OR_TRANSIT_INSTANCES[rec.dungeonID])
+                if not IsRepMet(rec.minRep, snapshot) then
+                    questRepGate[qID] = rec.minRep
+                    if trackGate then gatedFactions[rec.minRep.factionID] = true end
+                elseif not IsRepMet(rec.finisherMinRep, snapshot) then
+                    questRepGate[qID] = rec.finisherMinRep
+                    if trackGate then gatedFactions[rec.finisherMinRep.factionID] = true end
+                end
+            else
+                prunedReasons[qID] = reason
+            end
         end
     end
 
@@ -203,7 +211,6 @@ function LiveCollapse:Collapse(graph, snapshot, options)
         return false
     end
 
-    local activeQuests = snapshot.activeQuests or {}
     local freeSlots = snapshot.freeLogSlots
     if freeSlots == nil then
         local cap = snapshot.questLogCap or 25
@@ -219,7 +226,15 @@ function LiveCollapse:Collapse(graph, snapshot, options)
     for _, node in ipairs(graph.nodeList) do
         local qID = node.questID
         local rec = qID and eligibleQuests[qID]
-        if rec then
+        if rec and skippedNodes and skippedNodes[node.id] then
+            nodeStates[node.id] = {
+                node = node,
+                quest = rec,
+                status = "skipped",
+                reason = "user_skipped",
+                suppressed = false,
+            }
+        elseif rec then
             local activeInfo = activeQuests[qID]
             local state = {
                 node = node,

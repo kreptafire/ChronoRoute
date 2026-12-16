@@ -1885,4 +1885,152 @@ do
     ML.battlefieldLineFrame, ML.battlefieldMarker, ML.battlefieldPool = savedBfmLine, savedBfmMarker, savedBfmPool
 end
 
+print("[Test 23] Forward (skip) and Back (unskip) navigation, merged objective skips, auto-prune & TrackerDock buttons")
+do
+    CR.Config:ClearSkippedSteps()
+    local snap = {
+        flavor = "forever",
+        level = 55,
+        faction = "Alliance",
+        raceFile = "NightElf",
+        classFile = "DRUID",
+        position = { uiMapID = 1448, instanceID = 1, x = 61.5, y = 24.5, mapX = 61.5, mapY = 24.5 },
+        questLogCap = 40,
+        questLogCount = 6,
+        freeLogSlots = 34,
+        activeQuests = {
+            [8461] = {
+                questID = 8461,
+                title = "Deadwood of the North",
+                isComplete = false,
+                objectives = {
+                    { text = "0/6 Deadwood Den Watcher slain", finished = false },
+                    { text = "0/6 Deadwood Avenger slain", finished = false },
+                    { text = "0/6 Deadwood Shaman slain", finished = false },
+                },
+            },
+        },
+        completedQuests = {},
+        reputations = {},
+    }
+
+    local recs = CR.Providers.Registry:CollectQuests(snap, { zones = { 1448, 1452 } })
+    local graph = CR.Graph.QuestGraph:New():BuildFromRecords(recs)
+    local col = CR.Graph.LiveCollapse:Collapse(graph, snap)
+    local clu = CR.Graph.SpatialCluster:Build(col, false)
+    local plan = CR.Solver.RouteSolver:CreateSolveJob(col, clu, snap, {
+        mode = "auto",
+        autoPreset = "leveling",
+    }):RunToCompletion()
+
+    assertTrue(plan and #plan.orderedNodes >= 2, "Felwood plan must have at least 2 steps")
+
+    -- Find a pickup node to simulate missing quest-giver NPC (e.g. escort away)
+    local pickupNode
+    for _, n in ipairs(plan.orderedNodes) do
+        if n.kind == "pickup" and n.questID then
+            pickupNode = n
+            break
+        end
+    end
+    assertTrue(pickupNode ~= nil, "Felwood plan must contain an eligible pickup node")
+    local skippedPickupQID = pickupNode.questID
+
+    -- Make pickupNode step #1 and skip it via CR:SkipCurrentStep()
+    local testNodes = { pickupNode }
+    for _, n in ipairs(plan.orderedNodes) do
+        if n ~= pickupNode then testNodes[#testNodes + 1] = n end
+    end
+    plan.orderedNodes = testNodes
+    CR.currentPlan = plan
+    CR.lastSnapshot = snap
+
+    local skippedOk, skipEntry = CR:SkipCurrentStep()
+    assertEq(skippedOk, true, "CR:SkipCurrentStep must succeed on active pickup step")
+    assertEq(skipEntry.kind, "quest", "Skipping a pickup step must push a quest-level skip entry")
+    assertEq(skipEntry.questID, skippedPickupQID, "Skip entry must record the pickup questID")
+    assertTrue(#CR.Config:GetSkippedSteps() == 1, "Skip stack must contain 1 entry")
+    assertTrue(not plan.orderedNodes[1] or plan.orderedNodes[1].questID ~= skippedPickupQID,
+        "Immediate plan must remove skipped pickup quest")
+
+    -- Re-collapse with skip lookup: skipped quest must stay pruned across live re-solves
+    local sq, sn = CR.Config:GetSkippedLookup(snap.activeQuests)
+    local colAfterSkip = CR.Graph.LiveCollapse:Collapse(graph, snap, { skippedQuests = sq, skippedNodes = sn })
+    assertEq(colAfterSkip.prunedReasons[skippedPickupQID], "user_skipped",
+        "Skipped pickup quest must be pruned by LiveCollapse with reason 'user_skipped'")
+
+    -- If player accepts the skipped quest manually later, GetSkippedLookup ignores the skip & PruneResolvedSkips cleans it
+    snap.activeQuests[skippedPickupQID] = { questID = skippedPickupQID, title = "Accepted Manually", isComplete = false, objectives = {} }
+    local sqActive = CR.Config:GetSkippedLookup(snap.activeQuests)
+    assertEq(sqActive[skippedPickupQID], nil, "Accepting a skipped quest must prevent GetSkippedLookup from suppressing it")
+    CR.Config:PruneResolvedSkips(snap)
+    assertEq(#CR.Config:GetSkippedSteps(), 0, "PruneResolvedSkips must drop quest skip once quest is active")
+    snap.activeQuests[skippedPickupQID] = nil
+
+    -- Restore via Back (UnskipLastStep): re-push then pop
+    CR:SkipCurrentStep() -- skips next step, e.g. merged 8461 objective or pickup
+    assertEq(#CR.Config:GetSkippedSteps(), 1, "Second skip must push onto stack")
+    local unskipOk = CR:UnskipLastStep()
+    assertEq(unskipOk, true, "CR:UnskipLastStep must restore last skipped step")
+    assertEq(#CR.Config:GetSkippedSteps(), 0, "Stack must be empty after UnskipLastStep")
+
+    -- Merged multi-objective skip test (8461 has 3 merged objectiveIndices)
+    CR.currentPlan = {
+        graph = graph,
+        orderedNodes = {
+            {
+                id = "obj:8461:1",
+                kind = "objective",
+                questID = 8461,
+                objectiveIndex = 1,
+                objectiveIndices = { 1, 2, 3 },
+                locations = {},
+            },
+            pickupNode,
+        },
+    }
+    local okMerged, mergedEntry = CR:SkipCurrentStep()
+    assertEq(okMerged, true, "Skipping merged objective step must succeed")
+    assertEq(mergedEntry.kind, "node", "Skipping an objective step must push a node-level skip")
+    assertEq(#mergedEntry.nodeIds, 3, "Merged objective skip must capture all 3 objective node IDs")
+    local _, snMerged = CR.Config:GetSkippedLookup(snap.activeQuests)
+    assertTrue(snMerged["obj:8461:1"] and snMerged["obj:8461:2"] and snMerged["obj:8461:3"],
+        "All 3 merged objective IDs must be present in skippedNodes lookup")
+
+    -- Re-collapse skips all 3 merged objective nodes of 8461 cleanly
+    local colMerged = CR.Graph.LiveCollapse:Collapse(graph, snap, { skippedQuests = {}, skippedNodes = snMerged })
+    assertEq(colMerged.nodeStates["obj:8461:1"].reason, "user_skipped")
+    assertEq(colMerged.nodeStates["obj:8461:2"].reason, "user_skipped")
+    assertEq(colMerged.nodeStates["obj:8461:3"].reason, "user_skipped")
+
+    -- TrackerDock Refresh updates prevBtn & nextBtn enabled states
+    local prevEnabled, nextEnabled = false, false
+    local savedDockFrame = CR.UI.TrackerDock.frame
+    CR.UI.TrackerDock.frame = {
+        prevBtn = { SetEnabled = function(_, v) prevEnabled = v end },
+        nextBtn = { SetEnabled = function(_, v) nextEnabled = v end },
+        modeText = { SetText = function() end, GetStringHeight = function() return 12 end, ClearAllPoints = function() end, SetPoint = function() end },
+        stepText = { SetText = function() end, Show = function() end, GetStringHeight = function() return 14 end },
+        subText = { SetText = function() end, Show = function() end, GetStringHeight = function() return 14 end },
+        warnText = { SetText = function() end, Hide = function() end },
+        SetHeight = function() end,
+        Show = function() end,
+    }
+    local savedRelayout = CR.UI.TrackerDock.Relayout
+    CR.UI.TrackerDock.Relayout = function() end
+    CR.UI.TrackerDock:Refresh(CR.currentPlan)
+    assertEq(prevEnabled, true, "Prev button must be enabled when skipped steps exist")
+    assertEq(nextEnabled, true, "Next button must be enabled when at least 1 step exists")
+
+    assertEq(CR:ClearSkippedSteps(), true, "ClearSkippedSteps must clear stack")
+    CR.currentPlan.orderedNodes = {}
+    CR.UI.TrackerDock:Refresh(CR.currentPlan)
+    assertEq(prevEnabled, false, "Prev button must be disabled when skip stack is empty")
+    assertEq(nextEnabled, false, "Next button must be disabled when no steps remain")
+
+    CR.UI.TrackerDock.Relayout = savedRelayout
+    CR.UI.TrackerDock.frame = savedDockFrame
+    CR.Config:ClearSkippedSteps()
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

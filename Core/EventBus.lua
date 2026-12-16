@@ -147,12 +147,28 @@ function EventBus:DispatchPlan(plan, snapshot)
     end
 end
 
+local function FilterSkippedPlanNodes(plan, skippedNodes)
+    if not plan or type(plan.orderedNodes) ~= "table" or not skippedNodes or not next(skippedNodes) then
+        return plan
+    end
+    local filtered = {}
+    for _, node in ipairs(plan.orderedNodes) do
+        if node and not skippedNodes[node.id] then
+            filtered[#filtered + 1] = node
+        end
+    end
+    plan.orderedNodes = filtered
+    return plan
+end
+
 function CR:RunSolveNow(options)
     self.Config:Init()
     local snapshot = self.Compat.CharacterAPI:GetCharacterSnapshot()
     if self.Navigation.TravelNetwork and snapshot.position and snapshot.position.uiMapID then
         self.Navigation.TravelNetwork:HydrateFromClient(snapshot.position.uiMapID)
     end
+    self.Config:PruneResolvedSkips(snapshot)
+    local skippedQuests, skippedNodes = self.Config:GetSkippedLookup(snapshot.activeQuests)
     local records = self.Providers.Registry:CollectQuests(snapshot, options)
     local graph = self.Graph.QuestGraph:New():BuildFromRecords(records)
     local targets = self.Config:GetTargetQuests()
@@ -169,6 +185,8 @@ function CR:RunSolveNow(options)
     local collapsed = self.Graph.LiveCollapse:Collapse(graph, snapshot, {
         targetSet = targetSet,
         allowRepeatable = (mode == "auto" and preset == "reputation"),
+        skippedQuests = skippedQuests,
+        skippedNodes = skippedNodes,
     })
     local includeAll = mode == "target" or mode == "dungeon_prep"
     local clusters = self.Graph.SpatialCluster:Build(collapsed, includeAll)
@@ -185,6 +203,7 @@ function CR:RunSolveNow(options)
     local job = self.Solver.RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, self.Navigation.TravelOracle)
     self.currentJob = job
     local plan = job:RunToCompletion()
+    FilterSkippedPlanNodes(plan, skippedNodes)
     EventBus:DispatchPlan(plan, snapshot)
     return plan, collapsed, clusters
 end
@@ -198,6 +217,8 @@ function EventBus:PumpJob()
     local status, plan = job:Step()
     if status == "ready" then
         self.activeJob = nil
+        FilterSkippedPlanNodes(plan, self._pendingSkippedNodes)
+        self._pendingSkippedNodes = nil
         self:DispatchPlan(plan, self._pendingSnapshot)
         CR:Debug("Solve complete. Steps:", plan and #plan.orderedNodes or 0)
     elseif status == "running" and _G.C_Timer and _G.C_Timer.After then
@@ -223,6 +244,8 @@ function EventBus:MarkDirty(reason, immediate, customDelay)
             if CR.Navigation.TravelNetwork and snapshot.position and snapshot.position.uiMapID then
                 CR.Navigation.TravelNetwork:HydrateFromClient(snapshot.position.uiMapID)
             end
+            CR.Config:PruneResolvedSkips(snapshot)
+            local skippedQuests, skippedNodes = CR.Config:GetSkippedLookup(snapshot.activeQuests)
             local records = CR.Providers.Registry:CollectQuests(snapshot)
             local graph = CR.Graph.QuestGraph:New():BuildFromRecords(records)
             local targets = CR.Config:GetTargetQuests()
@@ -238,6 +261,8 @@ function EventBus:MarkDirty(reason, immediate, customDelay)
             local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapshot, {
                 targetSet = targetSet,
                 allowRepeatable = (mode == "auto" and preset == "reputation"),
+                skippedQuests = skippedQuests,
+                skippedNodes = skippedNodes,
             })
             local clusters = CR.Graph.SpatialCluster:Build(collapsed, mode == "target" or mode == "dungeon_prep")
             local cfg = {
@@ -251,6 +276,7 @@ function EventBus:MarkDirty(reason, immediate, customDelay)
                 solverBudgetMs = CR.Config:Get("solverBudgetMs"),
             }
             EventBus._pendingSnapshot = snapshot
+            EventBus._pendingSkippedNodes = skippedNodes
             EventBus.activeJob = CR.Solver.RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, cfg, CR.Navigation.TravelOracle)
             EventBus:PumpJob()
         end)

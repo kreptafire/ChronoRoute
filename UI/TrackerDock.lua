@@ -352,6 +352,80 @@ local function CreateTrackerHeader(parent, name, titleText, showOptions)
             if _G.GameTooltip then _G.GameTooltip:Hide() end
         end)
         header.SettingsButton = gear
+
+        local nextBtn = _G.CreateFrame("Button", name .. "NextButton", header)
+        nextBtn:SetSize(18, 18)
+        nextBtn:SetPoint("RIGHT", gear, "LEFT", -2, 0)
+        nextBtn:SetNormalTexture("Interface\\Buttons\\UI-SpellbookIcon-NextPage-Up")
+        nextBtn:SetPushedTexture("Interface\\Buttons\\UI-SpellbookIcon-NextPage-Down")
+        nextBtn:SetDisabledTexture("Interface\\Buttons\\UI-SpellbookIcon-NextPage-Disabled")
+        nextBtn:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD")
+        nextBtn:SetScript("OnClick", function()
+            if CR.SkipCurrentStep then
+                CR:SkipCurrentStep()
+            end
+        end)
+        nextBtn:SetScript("OnEnter", function(btn)
+            if not _G.GameTooltip then return end
+            _G.GameTooltip:SetOwner(btn, "ANCHOR_RIGHT")
+            _G.GameTooltip:SetText("Next Step (Skip Current)")
+            local first = CR.currentPlan and CR.currentPlan.orderedNodes and CR.currentPlan.orderedNodes[1]
+            if first and TrackerDock.FormatNodeLine then
+                local line = TrackerDock:FormatNodeLine(first, CR.currentPlan.graph, CR.lastSnapshot)
+                _G.GameTooltip:AddLine("Current: " .. line, 1, 0.92, 0.72, true)
+                _G.GameTooltip:AddLine("Left-click to skip this step (use Back to restore).", 0.8, 0.8, 0.8, true)
+            else
+                _G.GameTooltip:AddLine("No active step to skip.", 0.7, 0.7, 0.7, true)
+            end
+            _G.GameTooltip:Show()
+        end)
+        nextBtn:SetScript("OnLeave", function()
+            if _G.GameTooltip then _G.GameTooltip:Hide() end
+        end)
+        header.NextButton = nextBtn
+
+        local prevBtn = _G.CreateFrame("Button", name .. "PrevButton", header)
+        prevBtn:SetSize(18, 18)
+        prevBtn:SetPoint("RIGHT", nextBtn, "LEFT", -1, 0)
+        if prevBtn.RegisterForClicks then
+            prevBtn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+        end
+        prevBtn:SetNormalTexture("Interface\\Buttons\\UI-SpellbookIcon-PrevPage-Up")
+        prevBtn:SetPushedTexture("Interface\\Buttons\\UI-SpellbookIcon-PrevPage-Down")
+        prevBtn:SetDisabledTexture("Interface\\Buttons\\UI-SpellbookIcon-PrevPage-Disabled")
+        prevBtn:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD")
+        prevBtn:SetScript("OnClick", function(_, button)
+            if button == "RightButton" then
+                if CR.ClearSkippedSteps then CR:ClearSkippedSteps() end
+            else
+                if CR.UnskipLastStep then CR:UnskipLastStep() end
+            end
+        end)
+        prevBtn:SetScript("OnEnter", function(btn)
+            if not _G.GameTooltip then return end
+            _G.GameTooltip:SetOwner(btn, "ANCHOR_RIGHT")
+            _G.GameTooltip:SetText("Previous Step (Restore Skipped)")
+            local skipped = CR.Config and CR.Config.GetSkippedSteps and CR.Config:GetSkippedSteps() or {}
+            if #skipped > 0 then
+                local last = skipped[#skipped]
+                local lbl = (last and last.label) or (last and last.nodeId) or "step"
+                _G.GameTooltip:AddLine("Left-click: Restore " .. lbl, 0.4, 0.95, 0.5, true)
+                _G.GameTooltip:AddLine(string.format("Right-click: Restore all (%d skipped)", #skipped), 0.8, 0.8, 0.8, true)
+            else
+                _G.GameTooltip:AddLine("No skipped steps.", 0.7, 0.7, 0.7, true)
+            end
+            _G.GameTooltip:Show()
+        end)
+        prevBtn:SetScript("OnLeave", function()
+            if _G.GameTooltip then _G.GameTooltip:Hide() end
+        end)
+        header.PrevButton = prevBtn
+
+        if header.Text then
+            header.Text:ClearAllPoints()
+            header.Text:SetPoint("LEFT", header, "LEFT", 10, 0)
+            header.Text:SetPoint("RIGHT", prevBtn, "LEFT", -4, 0)
+        end
     end
 
     return header, usedTemplate
@@ -374,6 +448,8 @@ function TrackerDock:EnsureFrame()
         end)
         f.collapseBtn = header.MinimizeButton
     end
+    f.prevBtn = header.PrevButton
+    f.nextBtn = header.NextButton
 
     -- Borderless translucent backdrop matching Blizzard's ObjectiveTracker block style
     local body = _G.CreateFrame("Frame", "ChronoRouteTrackerBody", f, "BackdropTemplate")
@@ -780,14 +856,36 @@ function TrackerDock:BuildPreviewLines(plan, journey, activeLegIdx, maxLines)
     return out
 end
 
+local function SetButtonEnabledState(btn, enabled)
+    if not btn then return end
+    if type(btn.SetEnabled) == "function" then
+        btn:SetEnabled(enabled == true)
+    elseif enabled and type(btn.Enable) == "function" then
+        btn:Enable()
+    elseif not enabled and type(btn.Disable) == "function" then
+        btn:Disable()
+    end
+end
+
 function TrackerDock:Refresh(plan, journey, activeLegIdx)
     local f = self:EnsureFrame()
     if not f then return end
 
     plan = plan or CR.currentPlan
+    local nodes = (plan and plan.orderedNodes) or {}
+    local skipped = CR.Config and CR.Config.GetSkippedSteps and CR.Config:GetSkippedSteps() or {}
+    local skippedCount = #skipped
+
+    SetButtonEnabledState(f.prevBtn, skippedCount > 0)
+    SetButtonEnabledState(f.nextBtn, #nodes >= 1)
+
     local mode = CR.Config and CR.Config.Get and CR.Config:Get("mode") or "auto"
     local collapsed = CR.Config and CR.Config.Get and CR.Config:Get("trackerDockCollapsed")
-    f.modeText:SetText(FormatModeLabel())
+    local modeStr = FormatModeLabel()
+    if skippedCount > 0 then
+        modeStr = modeStr .. string.format(" |cffaaaaaa(%d skipped)|r", skippedCount)
+    end
+    f.modeText:SetText(modeStr)
     if f.returnBtn then
         local showReturn = (not collapsed) and (mode == "target" or mode == "dungeon_prep")
         f.returnBtn:SetShown(showReturn)
@@ -822,7 +920,6 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
     if f.dirText then f.dirText:Show() end
     f.subText:Show()
 
-    local nodes = (plan and plan.orderedNodes) or {}
     local graph = plan and plan.graph
     local first = nodes[1]
     activeLegIdx = activeLegIdx or CR.activeLegIdx or 1

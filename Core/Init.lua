@@ -45,6 +45,9 @@ end
 function CR:SelectManualTargetQuest(questID)
     if type(questID) ~= "number" or questID <= 0 then return false end
     self.Config:Init()
+    if self.Config.RemoveSkippedForQuest then
+        self.Config:RemoveSkippedForQuest(questID)
+    end
     self.Config.charDb.targetQuests = { questID }
     self.Config.charDb.manualPinnedQuestID = questID
     self.Config:Set("mode", "target")
@@ -76,6 +79,103 @@ function CR:ReturnToAutoMode()
     self:Debug("Returned to Auto routing mode.")
     if self.EventBus and self.EventBus.MarkDirty then
         self.EventBus:MarkDirty("return_to_auto", true)
+    end
+    return true
+end
+
+function CR:SkipCurrentStep()
+    self.Config:Init()
+    local plan = self.currentPlan
+    local first = plan and plan.orderedNodes and plan.orderedNodes[1]
+    if not first then return false end
+
+    local rawLabel = (self.UI and self.UI.TrackerDock and self.UI.TrackerDock.FormatNodeLine
+        and self.UI.TrackerDock:FormatNodeLine(first, plan.graph, self.lastSnapshot))
+        or first.id
+    local cleanLabel = tostring(rawLabel):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+
+    local entry
+    if first.kind == "pickup" and first.questID then
+        entry = {
+            kind = "quest",
+            questID = first.questID,
+            nodeId = first.id,
+            label = cleanLabel,
+        }
+    else
+        local nodeIds = { first.id }
+        local seen = { [first.id] = true }
+        if first.kind == "objective" and first.questID and type(first.objectiveIndices) == "table" then
+            for _, idx in ipairs(first.objectiveIndices) do
+                local nid = "obj:" .. tostring(first.questID) .. ":" .. tostring(idx)
+                if not seen[nid] then
+                    seen[nid] = true
+                    nodeIds[#nodeIds + 1] = nid
+                end
+            end
+        end
+        entry = {
+            kind = "node",
+            questID = first.questID,
+            nodeId = first.id,
+            nodeIds = nodeIds,
+            label = cleanLabel,
+        }
+    end
+
+    self.Config:PushSkippedStep(entry)
+
+    local removeSet = {}
+    if entry.nodeId then removeSet[entry.nodeId] = true end
+    if type(entry.nodeIds) == "table" then
+        for _, nid in ipairs(entry.nodeIds) do
+            removeSet[nid] = true
+        end
+    end
+    if type(plan.orderedNodes) == "table" then
+        local remaining = {}
+        for _, node in ipairs(plan.orderedNodes) do
+            local drop = removeSet[node.id] == true
+                or (entry.kind == "quest" and entry.questID and node.questID == entry.questID)
+            if not drop then
+                remaining[#remaining + 1] = node
+            end
+        end
+        plan.orderedNodes = remaining
+    end
+
+    if self.EventBus and self.EventBus.DispatchPlan and self.lastSnapshot then
+        self.EventBus:DispatchPlan(plan, self.lastSnapshot)
+    elseif self.UI and self.UI.TrackerDock and self.UI.TrackerDock.Refresh then
+        self.UI.TrackerDock:Refresh(plan)
+    end
+    if self.EventBus and self.EventBus.MarkDirty and _G.C_Timer and _G.C_Timer.After then
+        self.EventBus:MarkDirty("skip_step", true)
+    end
+    return true, entry
+end
+
+function CR:UnskipLastStep()
+    self.Config:Init()
+    local popped = self.Config:PopSkippedStep()
+    if not popped then return false end
+    if self.EventBus and self.EventBus.MarkDirty and _G.C_Timer and _G.C_Timer.After then
+        self.EventBus:MarkDirty("unskip_step", true)
+    elseif self.UI and self.UI.TrackerDock and self.UI.TrackerDock.Refresh then
+        self.UI.TrackerDock:Refresh()
+    end
+    return true, popped
+end
+
+function CR:ClearSkippedSteps()
+    self.Config:Init()
+    local list = self.Config:GetSkippedSteps()
+    if #list == 0 then return false end
+    self.Config:ClearSkippedSteps()
+    if self.EventBus and self.EventBus.MarkDirty and _G.C_Timer and _G.C_Timer.After then
+        self.EventBus:MarkDirty("clear_skips", true)
+    elseif self.UI and self.UI.TrackerDock and self.UI.TrackerDock.Refresh then
+        self.UI.TrackerDock:Refresh()
     end
     return true
 end
@@ -176,6 +276,28 @@ function CR:HandleSlashCommand(raw)
             tostring(status.hasMap), tostring(status.activeVertices or 0),
             tostring(hasMarker), tostring(pinned)
         ))
+    elseif cmd == "skip" or cmd == "next" then
+        local ok, entry = self:SkipCurrentStep()
+        if ok and entry then
+            self:Print("Skipped step:", entry.label or entry.nodeId or "step")
+        else
+            self:Print("No active step to skip.")
+        end
+    elseif cmd == "back" or cmd == "prev" or cmd == "unskip" then
+        if arg and arg:lower() == "all" then
+            if self:ClearSkippedSteps() then
+                self:Print("Restored all skipped steps.")
+            else
+                self:Print("No skipped steps to restore.")
+            end
+        else
+            local ok, entry = self:UnskipLastStep()
+            if ok and entry then
+                self:Print("Restored step:", entry.label or entry.nodeId or "step")
+            else
+                self:Print("No skipped steps to restore.")
+            end
+        end
     elseif cmd == "debug" then
         local nextVal = not self.Config:Get("debug")
         self.Config:Set("debug", nextVal)
@@ -191,7 +313,7 @@ function CR:HandleSlashCommand(raw)
             "v%s | flavor=%s | mode=%s (%s / %s) | logCap=%s | planSteps=%d",
             self.version, flavor, mode, preset, subMode, tostring(logCap), planCount
         ))
-        self:Print("Commands: /cr mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation> | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | ui | clear | solve | debug")
+        self:Print("Commands: /cr mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation> | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | debug")
     end
 end
 
