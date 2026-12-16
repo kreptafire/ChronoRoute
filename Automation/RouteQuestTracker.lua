@@ -8,6 +8,9 @@ CR.Automation.RouteQuestTracker = RouteQuestTracker
 RouteQuestTracker._isSorting = false
 RouteQuestTracker._sortPending = false
 RouteQuestTracker._hooksInstalled = false
+RouteQuestTracker._isSortingQuestLog = false
+RouteQuestTracker._questLogSortPending = false
+RouteQuestTracker._questLogHooksInstalled = false
 
 function RouteQuestTracker:BuildRouteOrder(plan, activeQuests)
     local order = {}
@@ -201,11 +204,298 @@ function RouteQuestTracker:SortQuestBlocks(trackerOverride)
 end
 
 function RouteQuestTracker:ScheduleSort()
-    if self._sortPending then return end
-    self._sortPending = true
+    if not self._sortPending then
+        self._sortPending = true
+        local function run()
+            self._sortPending = false
+            self:SortQuestBlocks()
+        end
+        if _G.C_Timer and type(_G.C_Timer.After) == "function" then
+            _G.C_Timer.After(0, run)
+        else
+            run()
+        end
+    end
+    self:ScheduleQuestLogSort()
+end
+
+function RouteQuestTracker:EnsureQuestLogSectionHeader(parent, fieldName, titleText)
+    if not parent then return nil end
+    local hdr = self[fieldName]
+    if not hdr and _G.CreateFrame then
+        hdr = _G.CreateFrame("Frame", nil, parent)
+        if hdr then
+            hdr:SetSize(240, 22)
+            local text = hdr.CreateFontString and hdr:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+            if text then
+                if text.SetPoint then text:SetPoint("LEFT", hdr, "LEFT", 6, 0) end
+                if text.SetJustifyH then text:SetJustifyH("LEFT") end
+                if text.SetTextColor then text:SetTextColor(1, 0.82, 0) end
+                hdr.Text = text
+            end
+            local line = hdr.CreateTexture and hdr:CreateTexture(nil, "ARTWORK")
+            if line then
+                if line.SetPoint then
+                    line:SetPoint("BOTTOMLEFT", hdr, "BOTTOMLEFT", 4, 1)
+                    line:SetPoint("BOTTOMRIGHT", hdr, "BOTTOMRIGHT", -4, 1)
+                end
+                if line.SetHeight then line:SetHeight(1) end
+                if line.SetColorTexture then line:SetColorTexture(0.78, 0.62, 0.24, 0.45) end
+                hdr.Divider = line
+            end
+            hdr.isChronoRouteHeader = true
+            self[fieldName] = hdr
+        end
+    elseif hdr then
+        if hdr.GetParent and hdr:GetParent() ~= parent and hdr.SetParent then
+            hdr:SetParent(parent)
+        end
+    end
+    if hdr then
+        local pw = parent.GetWidth and parent:GetWidth()
+        if type(pw) == "number" and pw > 50 and hdr.SetWidth then
+            hdr:SetWidth(pw - 16)
+        end
+        if hdr.SetHeight then hdr:SetHeight(22) end
+        if hdr.Text and hdr.Text.SetText then
+            hdr.Text:SetText(titleText)
+        end
+    end
+    return hdr
+end
+
+function RouteQuestTracker:HideQuestLogSectionHeaders()
+    if self._questLogHeader then
+        self._questLogHeader.layoutIndex = nil
+        if self._questLogHeader.Hide then self._questLogHeader:Hide() end
+    end
+    if self._questLogOtherHeader then
+        self._questLogOtherHeader.layoutIndex = nil
+        if self._questLogOtherHeader.Hide then self._questLogOtherHeader:Hide() end
+    end
+end
+
+local function ResolveQuestLogButtonQuestID(btn)
+    if type(btn) ~= "table" then return nil end
+    if type(btn.questID) == "number" and btn.questID > 0 then
+        return btn.questID
+    end
+    local logIdx = btn.questLogIndex
+    if type(logIdx) == "number" and logIdx > 0 and _G.C_QuestLog then
+        if type(_G.C_QuestLog.GetQuestIDForLogIndex) == "function" then
+            local qID = _G.C_QuestLog.GetQuestIDForLogIndex(logIdx)
+            if type(qID) == "number" and qID > 0 then return qID end
+        end
+        if type(_G.C_QuestLog.GetInfo) == "function" then
+            local info = _G.C_QuestLog.GetInfo(logIdx)
+            if info and type(info.questID) == "number" and info.questID > 0 then return info.questID end
+        end
+    end
+    return nil
+end
+
+local function CollectQuestLogButtons(scrollFrame)
+    local out = {}
+    local seen = {}
+    local function tryAdd(btn)
+        if type(btn) ~= "table" or seen[btn] or btn.isHeader or btn.isChronoRouteHeader then return end
+        if btn.IsShown and not btn:IsShown() then return end
+        local qID = ResolveQuestLogButtonQuestID(btn)
+        if type(qID) == "number" and qID > 0 then
+            seen[btn] = true
+            out[#out + 1] = { questID = qID, button = btn }
+        end
+    end
+
+    local pools = {}
+    if scrollFrame.titleFramePool and type(scrollFrame.titleFramePool.EnumerateActive) == "function" then
+        pools[#pools + 1] = scrollFrame.titleFramePool
+    end
+    local contents = scrollFrame.Contents
+    if contents and contents.buttonPool and type(contents.buttonPool.EnumerateActive) == "function" then
+        pools[#pools + 1] = contents.buttonPool
+    end
+    for _, pool in ipairs(pools) do
+        for frame in pool:EnumerateActive() do
+            tryAdd(frame)
+        end
+    end
+
+    if #out == 0 and contents and type(contents.GetChildren) == "function" then
+        for _, child in ipairs({ contents:GetChildren() }) do
+            tryAdd(child)
+        end
+    end
+    return out
+end
+
+local function CollectQuestLogHeaders(scrollFrame)
+    local out = {}
+    local seen = {}
+    local contents = scrollFrame.Contents
+    local pools = {
+        scrollFrame.headerFramePool,
+        contents and contents.headerPool,
+        scrollFrame.campaignHeaderFramePool,
+        scrollFrame.campaignHeaderMinimalFramePool,
+        scrollFrame.covenantCallingsHeaderFramePool,
+    }
+    for _, pool in ipairs(pools) do
+        if pool and type(pool.EnumerateActive) == "function" then
+            for frame in pool:EnumerateActive() do
+                if type(frame) == "table" and not seen[frame] and not frame.isChronoRouteHeader then
+                    if not frame.IsShown or frame:IsShown() then
+                        seen[frame] = true
+                        out[#out + 1] = frame
+                    end
+                end
+            end
+        end
+    end
+    return out
+end
+
+function RouteQuestTracker:SortQuestLog(scrollFrameOverride)
+    if self._isSortingQuestLog then return end
+    if CR.Config and CR.Config.Get and CR.Config:Get("routeSortQuestLog") == false then
+        self:HideQuestLogSectionHeaders()
+        return
+    end
+    if _G.InCombatLockdown and _G.InCombatLockdown() then
+        self._sortQuestLogAfterCombat = true
+        return
+    end
+
+    local scrollFrame = scrollFrameOverride or _G.QuestScrollFrame
+    if not scrollFrame or not scrollFrame.Contents then return end
+    if scrollFrame.IsShown and not scrollFrame:IsShown() then return end
+
+    if scrollFrame.SearchBox and type(scrollFrame.SearchBox.GetText) == "function" then
+        local search = scrollFrame.SearchBox:GetText()
+        local trimmed = type(search) == "string" and search:match("^%s*(.-)%s*$") or ""
+        if trimmed ~= "" then
+            self:HideQuestLogSectionHeaders()
+            return
+        end
+    end
+
+    local rawButtons = CollectQuestLogButtons(scrollFrame)
+    if #rawButtons == 0 then
+        self:HideQuestLogSectionHeaders()
+        return
+    end
+
+    local routeOrder = self.routeOrder or {}
+    local manualPrio = GetManualPriorityMap()
+    local routedEntries = {}
+    local otherEntries = {}
+
+    for idx, item in ipairs(rawButtons) do
+        local qID = item.questID
+        local mRank = manualPrio[qID] or 0
+        local rRank = routeOrder[qID] or 999999
+        local entry = {
+            questID = qID,
+            button = item.button,
+            manualRank = mRank,
+            routeRank = rRank,
+            level = GetQuestLevelCompat(qID),
+            origIdx = idx,
+        }
+        if mRank < 0 or rRank < 999999 then
+            routedEntries[#routedEntries + 1] = entry
+        else
+            otherEntries[#otherEntries + 1] = entry
+        end
+    end
+
+    if #routedEntries == 0 then
+        self:HideQuestLogSectionHeaders()
+        return
+    end
+
+    table.sort(routedEntries, function(a, b)
+        if a.manualRank ~= b.manualRank then return a.manualRank < b.manualRank end
+        if a.routeRank ~= b.routeRank then return a.routeRank < b.routeRank end
+        if a.level ~= b.level then return a.level < b.level end
+        return a.origIdx < b.origIdx
+    end)
+    table.sort(otherEntries, function(a, b)
+        if a.level ~= b.level then return a.level < b.level end
+        return a.origIdx < b.origIdx
+    end)
+
+    self._isSortingQuestLog = true
+
+    for _, hdr in ipairs(CollectQuestLogHeaders(scrollFrame)) do
+        hdr.layoutIndex = nil
+        if hdr.Hide then hdr:Hide() end
+    end
+
+    local contents = scrollFrame.Contents
+    local orderedFrames = {}
+    if contents.StoryHeader and (not contents.StoryHeader.IsShown or contents.StoryHeader:IsShown()) then
+        orderedFrames[#orderedFrames + 1] = contents.StoryHeader
+    end
+
+    local routeHdr = self:EnsureQuestLogSectionHeader(contents, "_questLogHeader", "ChronoRoute Order")
+    if routeHdr then
+        if routeHdr.Show then routeHdr:Show() end
+        orderedFrames[#orderedFrames + 1] = routeHdr
+    end
+    for _, entry in ipairs(routedEntries) do
+        orderedFrames[#orderedFrames + 1] = entry.button
+    end
+
+    if #otherEntries > 0 then
+        local otherHdr = self:EnsureQuestLogSectionHeader(contents, "_questLogOtherHeader", "Other Quests")
+        if otherHdr then
+            if otherHdr.Show then otherHdr:Show() end
+            orderedFrames[#orderedFrames + 1] = otherHdr
+        end
+        for _, entry in ipairs(otherEntries) do
+            orderedFrames[#orderedFrames + 1] = entry.button
+        end
+    elseif self._questLogOtherHeader then
+        self._questLogOtherHeader.layoutIndex = nil
+        if self._questLogOtherHeader.Hide then self._questLogOtherHeader:Hide() end
+    end
+
+    if type(contents.Layout) == "function" then
+        for idx, frame in ipairs(orderedFrames) do
+            frame.layoutIndex = idx
+        end
+        pcall(contents.Layout, contents)
+        if type(scrollFrame.UpdateScrollChildRect) == "function" then
+            pcall(scrollFrame.UpdateScrollChildRect, scrollFrame)
+        end
+    else
+        for _, frame in ipairs(orderedFrames) do
+            if frame.ClearAllPoints then frame:ClearAllPoints() end
+        end
+        local prevFrame = nil
+        for _, frame in ipairs(orderedFrames) do
+            if frame.SetPoint then
+                if not prevFrame then
+                    frame:SetPoint("TOPLEFT", contents, "TOPLEFT", 6, -6)
+                else
+                    frame:SetPoint("TOPLEFT", prevFrame, "BOTTOMLEFT", 0, -2)
+                end
+            end
+            prevFrame = frame
+        end
+    end
+
+    self._isSortingQuestLog = false
+    return routedEntries, otherEntries
+end
+
+function RouteQuestTracker:ScheduleQuestLogSort()
+    if self._questLogSortPending then return end
+    self._questLogSortPending = true
     local function run()
-        self._sortPending = false
-        self:SortQuestBlocks()
+        self._questLogSortPending = false
+        self:SortQuestLog()
     end
     if _G.C_Timer and type(_G.C_Timer.After) == "function" then
         _G.C_Timer.After(0, run)
@@ -256,35 +546,67 @@ function RouteQuestTracker:OnSuperTrackingChanged()
 end
 
 function RouteQuestTracker:InstallHooks()
-    if self._hooksInstalled then return true end
-    local tracker = _G.QuestObjectiveTracker
-    if tracker and _G.hooksecurefunc then
-        if type(tracker.LayoutContents) == "function" then
-            _G.hooksecurefunc(tracker, "LayoutContents", function()
-                RouteQuestTracker:ScheduleSort()
-            end)
+    if not self._hooksInstalled then
+        local tracker = _G.QuestObjectiveTracker
+        if tracker and _G.hooksecurefunc then
+            if type(tracker.LayoutContents) == "function" then
+                _G.hooksecurefunc(tracker, "LayoutContents", function()
+                    RouteQuestTracker:ScheduleSort()
+                end)
+            end
+            if type(tracker.OnBlockHeaderClick) == "function" then
+                _G.hooksecurefunc(tracker, "OnBlockHeaderClick", function(_, block, mouseButton)
+                    if mouseButton == "LeftButton" and not (_G.IsShiftKeyDown and _G.IsShiftKeyDown()) then
+                        local qID = block and (block.id or block.questID)
+                        RouteQuestTracker:OnUserQuestClicked(qID)
+                    end
+                end)
+            end
+            if type(_G.ObjectiveTracker_OnBlockHeaderClick) == "function" and not self._hookedGlobalClick then
+                self._hookedGlobalClick = true
+                _G.hooksecurefunc("ObjectiveTracker_OnBlockHeaderClick", function(block, mouseButton)
+                    if mouseButton == "LeftButton" and not (_G.IsShiftKeyDown and _G.IsShiftKeyDown()) then
+                        local qID = block and (block.id or block.questID)
+                        RouteQuestTracker:OnUserQuestClicked(qID)
+                    end
+                end)
+            end
+            self._hooksInstalled = true
         end
-        if type(tracker.OnBlockHeaderClick) == "function" then
-            _G.hooksecurefunc(tracker, "OnBlockHeaderClick", function(_, block, mouseButton)
-                if mouseButton == "LeftButton" and not (_G.IsShiftKeyDown and _G.IsShiftKeyDown()) then
-                    local qID = block and (block.id or block.questID)
-                    RouteQuestTracker:OnUserQuestClicked(qID)
-                end
-            end)
-        end
-        if type(_G.ObjectiveTracker_OnBlockHeaderClick) == "function" and not self._hookedGlobalClick then
-            self._hookedGlobalClick = true
-            _G.hooksecurefunc("ObjectiveTracker_OnBlockHeaderClick", function(block, mouseButton)
-                if mouseButton == "LeftButton" and not (_G.IsShiftKeyDown and _G.IsShiftKeyDown()) then
-                    local qID = block and (block.id or block.questID)
-                    RouteQuestTracker:OnUserQuestClicked(qID)
-                end
-            end)
-        end
-        self._hooksInstalled = true
-        return true
     end
-    return false
+
+    if not self._questLogHooksInstalled and _G.hooksecurefunc then
+        local attached = false
+        if type(_G.QuestLogQuests_Update) == "function" then
+            _G.hooksecurefunc("QuestLogQuests_Update", function()
+                RouteQuestTracker:ScheduleQuestLogSort()
+            end)
+            attached = true
+        end
+        if type(_G.QuestMapFrame_UpdateAll) == "function" then
+            _G.hooksecurefunc("QuestMapFrame_UpdateAll", function()
+                RouteQuestTracker:ScheduleQuestLogSort()
+            end)
+            attached = true
+        end
+        if _G.QuestScrollFrame and type(_G.QuestScrollFrame.HookScript) == "function" then
+            pcall(_G.QuestScrollFrame.HookScript, _G.QuestScrollFrame, "OnShow", function()
+                RouteQuestTracker:ScheduleQuestLogSort()
+            end)
+            attached = true
+        end
+        if _G.QuestMapFrame and type(_G.QuestMapFrame.HookScript) == "function" then
+            pcall(_G.QuestMapFrame.HookScript, _G.QuestMapFrame, "OnShow", function()
+                RouteQuestTracker:ScheduleQuestLogSort()
+            end)
+            attached = true
+        end
+        if attached then
+            self._questLogHooksInstalled = true
+        end
+    end
+
+    return self._hooksInstalled == true
 end
 
 function RouteQuestTracker:OnPlanUpdated(plan, snapshot)
@@ -303,6 +625,10 @@ function RouteQuestTracker:OnCombatEnd()
     if self._sortAfterCombat then
         self._sortAfterCombat = nil
         self:ScheduleSort()
+    end
+    if self._sortQuestLogAfterCombat then
+        self._sortQuestLogAfterCombat = nil
+        self:ScheduleQuestLogSort()
     end
 end
 

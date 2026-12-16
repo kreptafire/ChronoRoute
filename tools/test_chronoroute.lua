@@ -3034,4 +3034,158 @@ do
     _G.CreateFrame = savedCF
 end
 
+print("[Test 31] Sort Blizzard Quest Log (QuestScrollFrame) in ChronoRoute order without taint")
+do
+    local CR = _G.ChronoRoute
+    local rqt = assert(CR.Automation.RouteQuestTracker, "RouteQuestTracker required")
+    local cfg = CR.Config
+    cfg:Init()
+
+    local savedCF = _G.CreateFrame
+    local savedSearch = nil
+    local savedManualPin = cfg.charDb and cfg.charDb.manualPinnedQuestID
+    local savedTargetMode = cfg:Get("mode")
+
+    local function MakePool(items)
+        return {
+            EnumerateActive = function()
+                local i = 0
+                return function()
+                    i = i + 1
+                    return items[i]
+                end
+            end,
+        }
+    end
+
+    local function MakeQuestFrame(qID, isHeader)
+        local f = {
+            questID = qID,
+            isHeader = isHeader == true,
+            _shown = true,
+            _points = {},
+        }
+        function f:Show() self._shown = true end
+        function f:Hide() self._shown = false end
+        function f:IsShown() return self._shown == true end
+        function f:SetSize() end
+        function f:SetWidth() end
+        function f:SetHeight() end
+        function f:SetParent(p) self._parent = p end
+        function f:GetParent() return self._parent end
+        function f:ClearAllPoints() self._points = {} end
+        function f:SetPoint(...) self._points[#self._points + 1] = { ... } end
+        function f:GetWidth() return 260 end
+        function f:CreateFontString()
+            local fs = {}
+            function fs:SetPoint() end
+            function fs:SetJustifyH() end
+            function fs:SetTextColor() end
+            function fs:SetText(t) self._text = t end
+            return fs
+        end
+        function f:CreateTexture()
+            local tex = {}
+            function tex:SetPoint() end
+            function tex:SetHeight() end
+            function tex:SetColorTexture() end
+            return tex
+        end
+        return f
+    end
+
+    _G.CreateFrame = function() return MakeQuestFrame(nil, false) end
+
+    local btnA = MakeQuestFrame(4842) -- route rank 3
+    local btnB = MakeQuestFrame(5082) -- route rank 1
+    local btnC = MakeQuestFrame(8461) -- route rank 2
+    local btnOther = MakeQuestFrame(9991) -- off-route quest
+    local hdrFelwood = MakeQuestFrame(nil, true)
+    local hdrWinterspring = MakeQuestFrame(nil, true)
+
+    local searchQuery = ""
+    local layoutCalls = 0
+    local scrollChildUpdates = 0
+
+    local mockContents = MakeQuestFrame(nil, false)
+    function mockContents:Layout()
+        layoutCalls = layoutCalls + 1
+    end
+    local mockScrollFrame = {
+        _shown = true,
+        Contents = mockContents,
+        titleFramePool = MakePool({ btnA, btnOther, btnC, btnB }),
+        headerFramePool = MakePool({ hdrFelwood, hdrWinterspring }),
+        SearchBox = {
+            GetText = function() return searchQuery end,
+        },
+    }
+    function mockScrollFrame:IsShown() return self._shown == true end
+    function mockScrollFrame:UpdateScrollChildRect() scrollChildUpdates = scrollChildUpdates + 1 end
+
+    -- Set route order: 5082 (1) -> 8461 (2) -> 4842 (3)
+    if cfg.charDb then cfg.charDb.manualPinnedQuestID = nil end
+    cfg:Set("mode", "auto")
+    rqt:BuildRouteOrder({
+        orderedNodes = {
+            { id = "obj:5082:1", kind = "objective", questID = 5082 },
+            { id = "obj:8461:1", kind = "objective", questID = 8461 },
+            { id = "pickup:4842", kind = "pickup", questID = 4842 },
+        },
+    }, {
+        [5082] = { questID = 5082 },
+        [8461] = { questID = 8461 },
+        [4842] = { questID = 4842 },
+        [9991] = { questID = 9991 },
+    })
+
+    -- Clean previous headers if any
+    rqt._questLogHeader = nil
+    rqt._questLogOtherHeader = nil
+
+    local routed, other = rqt:SortQuestLog(mockScrollFrame)
+    assertEq(#routed, 3, "SortQuestLog must place all 3 on-route quests in routed section")
+    assertEq(#other, 1, "SortQuestLog must place off-route quest in Other section")
+    assertEq(hdrFelwood:IsShown(), false, "Blizzard Felwood zone header must be hidden while route-sorted")
+    assertEq(hdrWinterspring:IsShown(), false, "Blizzard Winterspring zone header must be hidden while route-sorted")
+    assertEq(hdrFelwood.layoutIndex, nil, "Hidden zone header must clear layoutIndex")
+    assertEq(layoutCalls, 1, "Contents:Layout() must be called cleanly")
+    assertEq(scrollChildUpdates, 1, "UpdateScrollChildRect must refresh scrollbar extent")
+    assertEq(rqt._questLogHeader.layoutIndex, 1, "ChronoRoute Order header must be layoutIndex 1")
+    assertEq(btnB.layoutIndex, 2, "Quest 5082 (step 1) must be layoutIndex 2")
+    assertEq(btnC.layoutIndex, 3, "Quest 8461 (step 2) must be layoutIndex 3")
+    assertEq(btnA.layoutIndex, 4, "Quest 4842 (step 3) must be layoutIndex 4")
+    assertEq(rqt._questLogOtherHeader.layoutIndex, 5, "Other Quests header must be layoutIndex 5")
+    assertEq(btnOther.layoutIndex, 6, "Off-route quest must be layoutIndex 6")
+
+    -- Manual pin on 4842 moves 4842 to very top ahead of 5082
+    if cfg.charDb then cfg.charDb.manualPinnedQuestID = 4842 end
+    rqt:SortQuestLog(mockScrollFrame)
+    assertEq(btnA.layoutIndex, 2, "Manually pinned quest 4842 must promote to top of Quest Log")
+    assertEq(btnB.layoutIndex, 3, "Quest 5082 follows pinned quest")
+    assertEq(btnC.layoutIndex, 4, "Quest 8461 follows 5082")
+
+    -- Active search skips sorting and hides custom headers
+    searchQuery = "winter"
+    rqt:SortQuestLog(mockScrollFrame)
+    assertEq(rqt._questLogHeader:IsShown(), false, "Search filter must hide ChronoRoute Order header")
+    assertEq(rqt._questLogOtherHeader:IsShown(), false, "Search filter must hide Other Quests header")
+
+    -- Anchor fallback when Contents.Layout is absent
+    searchQuery = ""
+    local savedLayoutFn = mockContents.Layout
+    mockContents.Layout = nil
+    rqt:SortQuestLog(mockScrollFrame)
+    assertTrue(#rqt._questLogHeader._points == 1 and #btnA._points == 1, "Fallback anchor mode must position frames cleanly without Contents:Layout")
+    mockContents.Layout = savedLayoutFn
+
+    -- Restore
+    rqt:HideQuestLogSectionHeaders()
+    rqt._questLogHeader = nil
+    rqt._questLogOtherHeader = nil
+    if cfg.charDb then cfg.charDb.manualPinnedQuestID = savedManualPin end
+    cfg:Set("mode", savedTargetMode)
+    _G.CreateFrame = savedCF
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

@@ -19,6 +19,7 @@ Config.DEFAULTS = {
     showArrowETA = true,
     showMapLines = true,
     routeSortTracker = true,
+    routeSortQuestLog = true,
     autoTrackRouteQuests = true,
     showXPBuffs = true,
     showDungeonBanner = true,
