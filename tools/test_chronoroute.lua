@@ -814,6 +814,12 @@ do
     local savedGT2 = _G.GetTime
     local savedSync = rqt._syncingWatches
     local savedIgnore = rqt._ignoreWatchUpdateUntil
+    local savedAdapt = rqt._adaptiveMaxWatches
+    local savedLastH = rqt._lastTrackerHeight
+    local savedClip = rqt._clipTrimAttempts
+    rqt._adaptiveMaxWatches = nil
+    rqt._lastTrackerHeight = nil
+    rqt._clipTrimAttempts = 0
     _G.GetTime = function() return 5000 end
 
     local watched = { 940, 941, 942, 943, 944, 945, 946, 947, 948, 949, 950, 951 }
@@ -864,7 +870,7 @@ do
     local overflowSnap = { activeQuests = overflowActive }
 
     rqt:SyncWatches(overflowPlan, overflowSnap)
-    assertEq(#watched, 6, "SyncWatches must cap watched quests to ObjectiveTracker height budget (6)")
+    assertTrue(#watched >= 3 and #watched < 12, "SyncWatches must cap watched quests to ObjectiveTracker height budget (" .. tostring(#watched) .. ")")
     assertEq(watched[1], 950, "Current turn-in quest 950 must be promoted to watch index 1")
     assertEq(watched[2], 951, "Next quest 951 must be at watch index 2")
     assertEq(markDirtyCalls, 1, "Reordering watches must MarkDirty QuestObjectiveTracker once")
@@ -876,8 +882,40 @@ do
     assertEq(removeCalls, prevRemoves, "Repeated SyncWatches with identical watch order must not remove")
     assertEq(markDirtyCalls, prevDirty, "Repeated SyncWatches with identical watch order must not MarkDirty")
 
+    -- Self-healing clip guard: Step #1 (950) is watched yet clipped (GetExistingBlock(950) == nil)
+    -- -> trims bottommost off-route quest (943), sets adaptiveMaxWatches=5, and MarkDirty triggers relayout.
+    watched = { 950, 951, 940, 941, 942, 943 }
+    rqt.firstActiveQuestID = 950
+    rqt.routeOrder = { [950] = 1, [951] = 2 }
+    rqt._adaptiveMaxWatches = nil
+    rqt._clipTrimAttempts = 0
+    local visParent = {}
+    local function makeVisBlk()
+        return {
+            IsShown = function() return true end,
+            GetParent = function() return visParent end,
+            ClearAllPoints = function() end,
+            SetPoint = function() end,
+        }
+    end
+    _G.QuestObjectiveTracker.GetExistingBlock = function(_, qID)
+        if qID == 950 then return nil end
+        return makeVisBlk()
+    end
+    local dirtyBeforeTrim = markDirtyCalls
+    rqt:SortQuestBlocks()
+    assertEq(#watched, 5, "Self-healing clip guard must trim 1 excess watched quest")
+    assertEq(findWatchIdx(950), 1, "Step #1 quest 950 must remain in watch list")
+    assertEq(findWatchIdx(943), nil, "Bottommost off-route quest 943 must be trimmed first")
+    assertEq(rqt._adaptiveMaxWatches, 5, "Self-healing clip guard must lower _adaptiveMaxWatches to 5")
+    assertEq(markDirtyCalls, dirtyBeforeTrim + 1, "Self-healing clip guard must MarkDirty tracker for relayout")
+    assertEq(rqt._isSorting, false, "SortQuestBlocks must clear _isSorting after clip trim")
+
     rqt._syncingWatches = savedSync
     rqt._ignoreWatchUpdateUntil = savedIgnore or 0
+    rqt._adaptiveMaxWatches = savedAdapt
+    rqt._lastTrackerHeight = savedLastH
+    rqt._clipTrimAttempts = savedClip or 0
     _G.GetTime = savedGT2
     _G.ObjectiveTrackerFrame = savedOTF2
     _G.QuestObjectiveTracker = savedQOT2

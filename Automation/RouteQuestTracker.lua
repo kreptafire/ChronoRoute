@@ -14,6 +14,9 @@ RouteQuestTracker._questLogSortPending = false
 RouteQuestTracker._questLogHooksInstalled = false
 RouteQuestTracker._syncingWatches = false
 RouteQuestTracker._ignoreWatchUpdateUntil = 0
+RouteQuestTracker._adaptiveMaxWatches = nil
+RouteQuestTracker._lastTrackerHeight = nil
+RouteQuestTracker._clipTrimAttempts = 0
 
 function RouteQuestTracker:IsSyncingWatches()
     if self._syncingWatches then return true end
@@ -21,13 +24,57 @@ function RouteQuestTracker:IsSyncingWatches()
     return now > 0 and now <= (self._ignoreWatchUpdateUntil or 0)
 end
 
-local function ComputeMaxTrackedQuests()
+local function EstimateQuestBlockHeight(qID, activeQuests, tracker)
+    if tracker and type(tracker.GetExistingBlock) == "function" then
+        local blk = tracker:GetExistingBlock(qID)
+        if blk and (not blk.IsShown or blk:IsShown() == true) and type(blk.GetHeight) == "function" then
+            local bh = blk:GetHeight()
+            if type(bh) == "number" and bh >= 24 then
+                return bh + 10
+            end
+        end
+    end
+    local aq = activeQuests and activeQuests[qID]
+    if aq and aq.isComplete then
+        return 66
+    end
+    local unfinished = 0
+    if aq and type(aq.objectives) == "table" then
+        for _, o in ipairs(aq.objectives) do
+            if o and not o.finished then
+                unfinished = unfinished + 1
+            end
+        end
+    end
+    if unfinished < 1 then
+        unfinished = 1
+    end
+    return 48 + unfinished * 18
+end
+
+local function ComputeDesiredWatchBudget(self, orderedCandidates, activeQuests)
     local host = _G.ObjectiveTrackerFrame or _G.QuestWatchFrame
     local h = host and host.GetHeight and host:GetHeight()
-    if type(h) == "number" and h >= 120 then
-        return math.max(5, math.min(12, math.floor((h - 34) / 52)))
+    if type(h) == "number" and self._lastTrackerHeight and math.abs(h - self._lastTrackerHeight) > 20 then
+        self._adaptiveMaxWatches = nil
     end
-    return 8
+    if type(h) == "number" and h >= 120 then
+        self._lastTrackerHeight = h
+    end
+    local availableH = (type(h) == "number" and h >= 120) and math.max(140, (h - 44) * 0.88) or 420
+    local maxCount = math.min(10, self._adaptiveMaxWatches or 10)
+    local tracker = _G.QuestObjectiveTracker
+    local out = {}
+    local usedH = 0
+    for _, qID in ipairs(orderedCandidates) do
+        local estH = EstimateQuestBlockHeight(qID, activeQuests, tracker)
+        if #out >= maxCount or (#out >= 3 and (usedH + estH) > availableH) then
+            break
+        end
+        out[#out + 1] = qID
+        usedH = usedH + estH
+    end
+    return out
 end
 
 function RouteQuestTracker:BuildRouteOrder(plan, activeQuests)
@@ -104,15 +151,6 @@ function RouteQuestTracker:SyncWatches(plan, snapshot)
     end
     table.sort(trackList, function(a, b) return a.rank < b.rank end)
 
-    local maxTracked = ComputeMaxTrackedQuests()
-    local desiredList = {}
-    local desiredSet = {}
-    for _, item in ipairs(trackList) do
-        if #desiredList >= maxTracked then break end
-        desiredList[#desiredList + 1] = item.questID
-        desiredSet[item.questID] = true
-    end
-
     local canQueryWatches = _G.C_QuestLog
         and type(_G.C_QuestLog.GetNumQuestWatches) == "function"
         and type(_G.C_QuestLog.GetQuestIDForQuestWatchIndex) == "function"
@@ -127,15 +165,23 @@ function RouteQuestTracker:SyncWatches(plan, snapshot)
         end
     end
 
-    if #desiredList > 0 and #desiredList < maxTracked and #currentWatches > 0 then
-        for _, qID in ipairs(currentWatches) do
-            if #desiredList >= maxTracked then break end
-            if activeQuests[qID] and not desiredSet[qID] then
-                desiredList[#desiredList + 1] = qID
-                desiredSet[qID] = true
-            end
+    local candidateList = {}
+    local candidateSet = {}
+    for _, item in ipairs(trackList) do
+        if not candidateSet[item.questID] then
+            candidateSet[item.questID] = true
+            candidateList[#candidateList + 1] = item.questID
         end
     end
+    for _, qID in ipairs(currentWatches) do
+        if activeQuests[qID] and not candidateSet[qID] then
+            candidateSet[qID] = true
+            candidateList[#candidateList + 1] = qID
+        end
+    end
+
+    local desiredList = (#trackList > 0) and ComputeDesiredWatchBudget(self, candidateList, activeQuests) or {}
+    self._clipTrimAttempts = 0
 
     local qapi = CR.Compat.QuestAPI
     if qapi then
@@ -263,6 +309,12 @@ local function SortSingleTracker(self, tracker, routeOrder, manualPrio)
     end
 end
 
+local function IsBlockShownOnTracker(trk, qID)
+    if not trk or type(trk.GetExistingBlock) ~= "function" then return false end
+    local blk = trk:GetExistingBlock(qID)
+    return blk ~= nil and (not blk.IsShown or blk:IsShown() == true)
+end
+
 function RouteQuestTracker:SortQuestBlocks(trackerOverride)
     if self._isSorting then return end
     if CR.Config and CR.Config.Get and CR.Config:Get("routeSortTracker") == false then return end
@@ -275,6 +327,81 @@ function RouteQuestTracker:SortQuestBlocks(trackerOverride)
     self._isSorting = true
     local routeOrder = self.routeOrder or {}
     local manualPrio = GetManualPriorityMap()
+
+    -- Self-healing clip guard: if Step #1 is watched yet clipped out of the tracker, trim the bottommost off-route quest
+    local primaryTracker = trackerOverride or _G.QuestObjectiveTracker
+    local numWatches = _G.C_QuestLog.GetNumQuestWatches() or 0
+    if primaryTracker and numWatches > 2 and type(_G.C_QuestLog.GetQuestIDForQuestWatchIndex) == "function" then
+        local watchedList = {}
+        local watchedSet = {}
+        local anyShown = false
+        for i = 1, numWatches do
+            local qID = _G.C_QuestLog.GetQuestIDForQuestWatchIndex(i)
+            if type(qID) == "number" and qID > 0 then
+                watchedList[#watchedList + 1] = { questID = qID, watchIndex = i }
+                watchedSet[qID] = true
+                if IsBlockShownOnTracker(primaryTracker, qID)
+                    or (trackerOverride == nil and IsBlockShownOnTracker(_G.CampaignQuestObjectiveTracker, qID))
+                then
+                    anyShown = true
+                end
+            end
+        end
+
+        local topQuestID = nil
+        local bestManualRank = 0
+        for qID, mRank in pairs(manualPrio) do
+            if mRank < bestManualRank and watchedSet[qID] then
+                bestManualRank = mRank
+                topQuestID = qID
+            end
+        end
+        if not topQuestID then
+            topQuestID = self.firstActiveQuestID
+        end
+
+        if topQuestID and watchedSet[topQuestID] then
+            local topShown = IsBlockShownOnTracker(primaryTracker, topQuestID)
+                or (trackerOverride == nil and IsBlockShownOnTracker(_G.CampaignQuestObjectiveTracker, topQuestID))
+            if topShown then
+                self._clipTrimAttempts = 0
+            elseif anyShown
+                and CR.Compat and CR.Compat.QuestAPI and CR.Compat.QuestAPI.UntrackQuest
+                and type(_G.C_QuestLog.RemoveQuestWatch) == "function"
+                and (self._clipTrimAttempts or 0) < 6
+            then
+                local dropQID = nil
+                local dropManual, dropRoute, dropIdx = -999999, -1, -1
+                for _, item in ipairs(watchedList) do
+                    if item.questID ~= topQuestID then
+                        local mRank = manualPrio[item.questID] or 0
+                        local rRank = routeOrder[item.questID] or 999999
+                        if mRank > dropManual
+                            or (mRank == dropManual and (rRank > dropRoute or (rRank == dropRoute and item.watchIndex > dropIdx)))
+                        then
+                            dropQID = item.questID
+                            dropManual, dropRoute, dropIdx = mRank, rRank, item.watchIndex
+                        end
+                    end
+                end
+                if dropQID then
+                    self._syncingWatches = true
+                    local now = (_G.GetTime and _G.GetTime()) or 0
+                    self._ignoreWatchUpdateUntil = now + 0.5
+                    CR.Compat.QuestAPI:UntrackQuest(dropQID)
+                    self._syncingWatches = false
+                    self._adaptiveMaxWatches = numWatches - 1
+                    self._clipTrimAttempts = (self._clipTrimAttempts or 0) + 1
+                    if type(primaryTracker.MarkDirty) == "function" then
+                        pcall(primaryTracker.MarkDirty, primaryTracker)
+                    end
+                    self._isSorting = false
+                    return
+                end
+            end
+        end
+    end
+
     if trackerOverride then
         SortSingleTracker(self, trackerOverride, routeOrder, manualPrio)
     else
