@@ -6545,4 +6545,221 @@ do
     CR.Config:Set("showVendorBanner", savedBannerV)
 end
 
+print("[Test 50] Classic Zero-Objective Interior-Finisher Dungeon Quests & Compact Auto Button")
+do
+    local prebuilt = assert(CR.Providers.PrebuiltGraph, "PrebuiltGraph provider must exist")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph must exist")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse must exist")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver must exist")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock must exist")
+    local oracle = CR.Navigation.TravelOracle
+
+    local savedMode = CR.Config:Get("mode")
+    local savedPreset = CR.Config:Get("autoPreset")
+    local savedSub = CR.Config:Get("targetSubMode")
+    local savedTargets = CR.Config:GetTargetQuests()
+    local savedRetailPrebuilt = CR.PrebuiltGraphs and CR.PrebuiltGraphs.retail
+    local savedDockFrame = td.frame
+    local savedRelayout = td.Relayout
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+
+    -- 1. Real Graph_Forever records for [3447] Secret of the Circle and [3446] Into the Depths
+    local tanarisSnap = {
+        flavor = "forever",
+        level = 55,
+        faction = "Alliance",
+        raceFile = "NightElf",
+        raceID = 4,
+        classFile = "DRUID",
+        classID = 11,
+        position = { uiMapID = 1446, instanceID = 1, x = 52.7, y = 45.9, coordSpace = "map" },
+        questLogCap = 40,
+        questLogCount = 3,
+        freeLogSlots = 37,
+        completedQuests = {},
+        activeQuests = {
+            [3447] = { questID = 3447, title = "Secret of the Circle", level = 51, isComplete = true, isDungeon = true, objectives = {} },
+            [3446] = { questID = 3446, title = "Into the Depths", level = 51, isComplete = true, isDungeon = true, objectives = {} },
+            [993447] = { questID = 993447, title = "Tanaris Courier", level = 54, isComplete = true, isDungeon = false, objectives = {} },
+        },
+    }
+
+    local recs = prebuilt:CollectQuests(tanarisSnap, { questIDs = { 3447, 3446, 179 } })
+    local r3447 = assert(recs[3447], "Quest 3447 Secret of the Circle must load from Graph_Forever")
+    local r3446 = assert(recs[3446], "Quest 3446 Into the Depths must load from Graph_Forever")
+    assertEq(r3447.hasInteriorFinisher, true, "3447 must flag hasInteriorFinisher=true")
+    assertEq(r3446.hasInteriorFinisher, true, "3446 must flag hasInteriorFinisher=true")
+    assertTrue(#(r3447.finishers or {}) >= 1, "3447 must point finisher at Sunken Temple entrance")
+    assertEq(r3447.finishers[1].uiMapID, 1435, "3447 finisher must be Sunken Temple entrance in Swamp of Sorrows (1435), not Tanaris (1446)")
+    assertEq(r3447.finishers[1].isDungeonEntrance, true, "3447 finisher must be tagged isDungeonEntrance")
+    assertTrue(r3447.finishers[1].npcID ~= 7771, "3447 must NOT point back to Marvon Rivetseeker (7771)")
+    assertEq(r3446.finishers[1].uiMapID, 1435, "3446 finisher must be Sunken Temple entrance (1435)")
+
+    -- Forever explicit-fn quest (179 Dwarven Outfitters has fn=nil + ob>0 -> wait, test a quest with explicit fn, e.g. 247 or 1653 check):
+    -- Verify 1653 (non-dungeon ob=0 fn=nil) sets hasMissingFinisher=true instead of copying starter
+    local recsMissing = prebuilt:CollectQuests(tanarisSnap, { questIDs = { 1653 } })
+    if recsMissing[1653] then
+        assertEq(recsMissing[1653].hasMissingFinisher, true, "Forever non-dungeon ob=0 fn=nil quest must set hasMissingFinisher=true")
+        assertEq(#(recsMissing[1653].finishers or {}), 0, "Forever non-dungeon missing-finisher quest must not copy starter as finisher")
+    end
+
+    -- Verify Retail flavor retains starters fallback when raw.fn is absent
+    CR.PrebuiltGraphs = CR.PrebuiltGraphs or {}
+    CR.PrebuiltGraphs.retail = {
+        quests = {
+            [880001] = { n = "Retail Talk", ml = 10, ql = 10, z = 1453, st = { { m = 1453, x = 50, y = 50, id = 1234 } } },
+        },
+        byZone = { [1453] = { 880001 } },
+    }
+    local retailRecs = prebuilt:CollectQuests({ flavor = "retail", position = { uiMapID = 1453, instanceID = 0, x = 50, y = 50 } }, { questIDs = { 880001 } })
+    assertTrue(retailRecs[880001] and retailRecs[880001].finishers and retailRecs[880001].finishers[1] and retailRecs[880001].finishers[1].npcID == 1234,
+        "Retail non-dungeon quest without raw.fn must preserve starters fallback")
+    CR.PrebuiltGraphs.retail = savedRetailPrebuilt
+
+    -- 2. Build Graph with 3447, 3446, and a genuine outdoor ready quest in Tanaris (993447)
+    local graph = qg:New()
+    graph:AddQuestRecord(r3447)
+    graph:AddQuestRecord(r3446)
+    graph:AddQuestRecord({
+        questID = 993447,
+        name = "Tanaris Courier",
+        source = "Mock",
+        minLevel = 54,
+        questLevel = 54,
+        zoneMapID = 1446,
+        isDungeon = false,
+        rewardXP = 6000,
+        prereqAll = {},
+        prereqAny = {},
+        exclusiveWith = {},
+        blockedAfter = {},
+        rewardRep = {},
+        starters = { { uiMapID = 1446, instanceID = 1, x = 52.5, y = 45.8, npcID = 7724, coordSpace = "map" } },
+        finishers = { { uiMapID = 1446, instanceID = 1, x = 51.0, y = 29.0, npcID = 5594, coordSpace = "map" } },
+        objectives = {},
+    })
+    graph:AnalyzeConnectivity()
+    local collapsed = lc:Collapse(graph, tanarisSnap, {})
+    local clusters = CR.Graph.SpatialCluster:Build(collapsed, false)
+
+    -- 3. Auto: Leveling must EXCLUDE turnin:3447 and turnin:3446 while routing the genuine outdoor turn-in
+    CR.Config:Set("mode", "auto")
+    CR.Config:Set("autoPreset", "leveling")
+    local lvlPlan = rs:CreateSolveJob(collapsed, clusters, tanarisSnap, { mode = "auto", autoPreset = "leveling" }):RunToCompletion()
+    assertNotContainsNode(lvlPlan.orderedNodes, "turnin:3447", "Auto Leveling must NOT emit interior-finisher turnin:3447")
+    assertNotContainsNode(lvlPlan.orderedNodes, "turnin:3446", "Auto Leveling must NOT emit interior-finisher turnin:3446")
+    assertContainsNode(lvlPlan.orderedNodes, "turnin:993447", "Auto Leveling must still emit genuine outdoor turnin:993447")
+
+    -- 4. Auto: Turn In All must EXCLUDE turnin:3447 and turnin:3446 while keeping outdoor ready turn-in
+    CR.Config:Set("autoPreset", "turnins")
+    local turninPlan = rs:CreateSolveJob(collapsed, clusters, tanarisSnap, { mode = "auto", autoPreset = "turnins" }):RunToCompletion()
+    assertNotContainsNode(turninPlan.orderedNodes, "turnin:3447", "Turn In All must NOT emit interior-finisher turnin:3447")
+    assertNotContainsNode(turninPlan.orderedNodes, "turnin:3446", "Turn In All must NOT emit interior-finisher turnin:3446")
+    assertContainsNode(turninPlan.orderedNodes, "turnin:993447", "Turn In All must keep outdoor ready turnin:993447")
+
+    -- 5. Target mode on 3447 must route to Sunken Temple entrance (1435) and format cleanly in TrackerDock
+    CR.Config:Set("mode", "target")
+    CR.Config:Set("targetSubMode", "focused")
+    CR.Config:ClearTargets()
+    CR.Config:AddTargetQuest(3447)
+    local targetCollapsed = lc:Collapse(graph, tanarisSnap, { targetSet = { [3447] = true } })
+    local targetClusters = CR.Graph.SpatialCluster:Build(targetCollapsed, false)
+    local targetPlan = rs:CreateSolveJob(targetCollapsed, targetClusters, tanarisSnap, {
+        mode = "target",
+        targetSubMode = "focused",
+        targetQuestIDs = { 3447 },
+    }):RunToCompletion()
+    assertContainsNode(targetPlan.orderedNodes, "turnin:3447", "Target mode on 3447 must keep turnin:3447")
+    local stNode = nil
+    for _, n in ipairs(targetPlan.orderedNodes) do
+        if n.id == "turnin:3447" then stNode = n break end
+    end
+    assertTrue(stNode and stNode.locations and stNode.locations[1] and stNode.locations[1].uiMapID == 1435,
+        "Targeted turnin:3447 must point to Sunken Temple entrance (Swamp of Sorrows 1435)")
+    local lineTxt = td:FormatNodeLine(stNode, graph, tanarisSnap)
+    assertTrue(lineTxt:find("Dungeon:", 1, true) ~= nil and lineTxt:find("Turn in:", 1, true) == nil,
+        "TrackerDock line for 3447 must show 'Dungeon: Secret of the Circle', not 'Turn in:' (got: " .. tostring(lineTxt) .. ")")
+    local detailTxt = td:ResolveLocationDetails(stNode, graph, tanarisSnap) or ""
+    assertTrue(detailTxt:find("Complete inside", 1, true) ~= nil and detailTxt:find("Entrance:", 1, true) ~= nil,
+        "TrackerDock detail must explain 'Complete inside ... Entrance:' (got: " .. tostring(detailTxt) .. ")")
+
+    -- 6. Compact 'Auto' button text & width <= 52 in Target and Turn In All modes
+    local savedCreateFrame = _G.CreateFrame
+    local savedUIParent = _G.UIParent
+    _G.UIParent = _G.UIParent or {}
+    _G.CreateFrame = function(fType, name, parent, template)
+        local obj = {
+            _w = 240, _h = 100, _shown = true, _text = "", _points = {},
+            SetSize = function(s, w, h) s._w = w; s._h = h end,
+            SetWidth = function(s, w) s._w = w end, GetWidth = function(s) return s._w end,
+            SetHeight = function(s, h) s._h = h end, GetHeight = function(s) return s._h end,
+            SetPoint = function(s, ...) s._points[#s._points + 1] = { ... } end,
+            ClearAllPoints = function(s) s._points = {} end,
+            SetScript = function() end, RegisterForClicks = function() end, SetClampedToScreen = function() end,
+            SetText = function(s, t) s._text = t end, GetText = function(s) return s._text end,
+            SetJustifyH = function() end, SetWordWrap = function() end, SetTextColor = function() end,
+            SetColorTexture = function() end, SetBackdrop = function() end, SetBackdropColor = function() end,
+            SetEnabled = function() end, SetShown = function(s, v) s._shown = v == true end,
+            Show = function(s) s._shown = true end, Hide = function(s) s._shown = false end, IsShown = function(s) return s._shown end,
+            SetNormalTexture = function() end, GetNormalTexture = function() return nil end,
+            SetPushedTexture = function() end, GetPushedTexture = function() return nil end,
+            SetDisabledTexture = function() end, GetDisabledTexture = function() return nil end,
+            SetHighlightTexture = function() end, GetHighlightTexture = function() return nil end,
+            SetFrameLevel = function() end, GetFrameLevel = function() return 5 end,
+            CreateTexture = function()
+                return {
+                    SetPoint = function() end, ClearAllPoints = function() end, SetSize = function() end,
+                    SetHeight = function() end, SetColorTexture = function() end, SetTexCoord = function() end,
+                }
+            end,
+            CreateFontString = function()
+                return {
+                    _text = "", _shown = true, _points = {},
+                    SetPoint = function(s, ...) s._points[#s._points + 1] = { ... } end, ClearAllPoints = function(s) s._points = {} end,
+                    SetText = function(s, t) s._text = t or "" end, GetText = function(s) return s._text end,
+                    SetJustifyH = function() end, SetWordWrap = function() end, SetTextColor = function() end,
+                    Show = function(s) s._shown = true end, Hide = function(s) s._shown = false end,
+                    GetStringHeight = function() return 14 end,
+                }
+            end,
+        }
+        return obj
+    end
+    td.frame = nil
+    td.Relayout = function() end
+    local fDock = td:EnsureFrame()
+    assertTrue(fDock and fDock.returnBtn ~= nil, "TrackerDock must create returnBtn")
+    assertEq(fDock.returnBtn:GetText(), "Auto", "returnBtn default label must be 'Auto'")
+    assertTrue(fDock.returnBtn:GetWidth() <= 52, "returnBtn must use compact width <= 52 (got " .. tostring(fDock.returnBtn:GetWidth()) .. ")")
+
+    CR.currentPlan = turninPlan
+    CR.lastSnapshot = tanarisSnap
+    CR.Config:Set("mode", "auto")
+    CR.Config:Set("autoPreset", "turnins")
+    td:Refresh(turninPlan, nil, 1)
+    assertEq(fDock.returnBtn:GetText(), "Auto", "returnBtn label must also be 'Auto' in turnins preset")
+    assertTrue(fDock.returnBtn:IsShown(), "returnBtn must be shown in turnins preset")
+
+    CR.currentPlan = targetPlan
+    CR.Config:Set("mode", "target")
+    td:Refresh(targetPlan, nil, 1)
+    assertEq(fDock.returnBtn:GetText(), "Auto", "returnBtn label must be 'Auto' in target mode")
+    assertTrue(fDock.returnBtn:IsShown(), "returnBtn must be shown in target mode")
+
+    _G.CreateFrame = savedCreateFrame
+    _G.UIParent = savedUIParent
+    td.frame = savedDockFrame
+    td.Relayout = savedRelayout
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    CR.Config:Set("mode", savedMode)
+    CR.Config:Set("autoPreset", savedPreset)
+    CR.Config:Set("targetSubMode", savedSub)
+    CR.Config:ClearTargets()
+    for _, tq in ipairs(savedTargets or {}) do
+        CR.Config:AddTargetQuest(tq)
+    end
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

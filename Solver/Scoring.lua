@@ -57,15 +57,17 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
     local dungeonNonTurninCount = 0
     local allUnlocatable = #(cluster.nodes or {}) > 0
     for _, node in ipairs(cluster.nodes or {}) do
-        if node.kind == "turnin" then
+        local q = node.questID and cluster.quests and cluster.quests[node.questID]
+        local isInteriorDungeonTurnin = (node.kind == "turnin") and (node.isInteriorFinisher == true or (q and q.hasInteriorFinisher == true))
+        local isUnlocatableTurnin = (node.kind == "turnin") and (node.isMissingFinisher == true or (q and q.hasMissingFinisher == true)) and #(node.locations or {}) == 0
+        if node.kind == "turnin" and not isInteriorDungeonTurnin and not isUnlocatableTurnin then
             turninCount = turninCount + 1
             if node.questID then turninQuests[node.questID] = true end
         end
-        local q = node.questID and cluster.quests and cluster.quests[node.questID]
-        if q and q.isDungeon and node.kind ~= "turnin" then
+        if q and q.isDungeon and (node.kind ~= "turnin" or isInteriorDungeonTurnin) then
             dungeonNonTurninCount = dungeonNonTurninCount + 1
         end
-        if node.kind == "turnin" or (node.locations and #node.locations > 0) then
+        if (node.kind == "turnin" and not isUnlocatableTurnin) or (node.locations and #node.locations > 0) then
             allUnlocatable = false
         end
     end

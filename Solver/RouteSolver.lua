@@ -949,7 +949,10 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
     local turninMaxScan = 8
     local turninMaxExtraYards = (self.EN_ROUTE_TURNIN_MAX_DETOUR_SEC + 15) * 16
     for _, tNode in ipairs(readyNodes) do
-        if tNode.kind == "turnin" and not isBlockedNode(tNode) and NodeLocation(tNode) then
+        local tRec = tNode.questID and graph.quests and graph.quests[tNode.questID]
+        local isSpecialTurnin = tNode.isInteriorFinisher or tNode.isMissingFinisher
+            or (tRec and (tRec.hasInteriorFinisher or tRec.hasMissingFinisher))
+        if tNode.kind == "turnin" and not isSpecialTurnin and not isBlockedNode(tNode) and NodeLocation(tNode) then
             local existingIdx = findIndexByID(tNode.id)
             local scanEnd = existingIdx and math.min(#orderedNodes, existingIdx - 1) or math.min(#orderedNodes, turninMaxScan)
             if scanEnd >= minFloor then
@@ -1639,9 +1642,11 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             for _, n in ipairs(collapsed.readyNodes or {}) do
                 if n and n.id and n.kind == "turnin" and not seenNode[n.id] and NodeLocation(n) ~= nil then
                     local rec = n.questID and collapsed.graph and collapsed.graph.quests and collapsed.graph.quests[n.questID]
+                    local isInteriorOrMissing = n.isInteriorFinisher or n.isMissingFinisher
+                        or (rec and (rec.hasInteriorFinisher or rec.hasMissingFinisher))
                     local isReadyActive = activeQuests and n.questID and activeQuests[n.questID] ~= nil
                     local isReadyDirect = rec and rec.isDirectTurnin == true
-                    if isReadyActive or isReadyDirect then
+                    if not isInteriorOrMissing and (isReadyActive or isReadyDirect) then
                         seenNode[n.id] = true
                         candidateNodes[#candidateNodes + 1] = n
                     end
@@ -1652,8 +1657,8 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                 for _, node in ipairs(c.nodes or {}) do
                     local qRec = node.questID and collapsed.graph.quests[node.questID]
                     local skipOutdoor = strictOutdoor and (
-                        (qRec and qRec.isDungeon and node.kind ~= "turnin")
-                        or (node.kind == "objective" and #(node.locations or {}) == 0)
+                        (qRec and qRec.isDungeon and (node.kind ~= "turnin" or node.isInteriorFinisher or qRec.hasInteriorFinisher))
+                        or ((node.kind == "objective" or node.kind == "turnin") and #(node.locations or {}) == 0)
                     )
                     local skipNonClosure = focusedClosureOnly and node.questID and not closureSet[node.questID]
                     if not skipOutdoor and not skipNonClosure and not seenNode[node.id] and not isForbiddenInsideDungeonNode(node) then

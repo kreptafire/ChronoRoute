@@ -393,6 +393,9 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                         lockedNodes[#lockedNodes + 1] = node
                     elseif allDone then
                         state.status = "ready"
+                        if #(node.locations or {}) == 0 and not (options.targetSet and options.targetSet[qID]) then
+                            state.unlocatable = true
+                        end
                         readyNodes[#readyNodes + 1] = node
                     else
                         state.status = "pending"

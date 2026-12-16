@@ -195,14 +195,19 @@ function Provider:BuildRecord(qID)
     end
 
     local finishers = {}
+    local hasDeclaredFinisher = false
     if type(finishedBy) == "table" then
-        for _, loc in ipairs(self:ResolveEntityLocations(finishedBy[1] or finishedBy.npcIds, "npc")) do
+        local npcIds = finishedBy[1] or finishedBy.npcIds
+        local objIds = finishedBy[2] or finishedBy.objectIds
+        hasDeclaredFinisher = (type(npcIds) == "table" and #npcIds > 0) or (type(objIds) == "table" and #objIds > 0)
+        for _, loc in ipairs(self:ResolveEntityLocations(npcIds, "npc")) do
             finishers[#finishers + 1] = loc
         end
-        for _, loc in ipairs(self:ResolveEntityLocations(finishedBy[2] or finishedBy.objectIds, "object")) do
+        for _, loc in ipairs(self:ResolveEntityLocations(objIds, "object")) do
             finishers[#finishers + 1] = loc
         end
     end
+    local hasMissingFinisher = hasDeclaredFinisher and (#finishers == 0)
 
     local objectives = {}
     if type(rawObjectives) == "table" then
@@ -268,6 +273,7 @@ function Provider:BuildRecord(qID)
         rewardRep = rewardRep,
         starters = starters,
         finishers = finishers,
+        hasMissingFinisher = hasMissingFinisher,
         objectives = objectives,
     }
 end

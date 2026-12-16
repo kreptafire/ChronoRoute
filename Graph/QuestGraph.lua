@@ -102,12 +102,20 @@ function QuestGraph:AddQuestRecord(rec)
         objIDs[#objIDs + 1] = objNodeID
     end
 
+    local turninLocs = (rec.hasInteriorFinisher or rec.hasMissingFinisher)
+        and (rec.finishers or {})
+        or (rec.finishers or rec.starters or {})
+
     self:AddNode({
         id = turninID,
         kind = "turnin",
         questID = qID,
-        locations = rec.finishers or rec.starters or {},
-        estimatedWorkSeconds = 6,
+        locations = turninLocs,
+        estimatedWorkSeconds = rec.hasInteriorFinisher and 600 or 6,
+        isInteriorFinisher = rec.hasInteriorFinisher == true,
+        isMissingFinisher = rec.hasMissingFinisher == true,
+        dungeonID = rec.dungeonID,
+        dungeonName = rec.dungeonName,
     })
 
     if #objIDs == 0 then

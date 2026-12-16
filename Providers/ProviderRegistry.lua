@@ -66,6 +66,10 @@ local function MergeRecord(existing, incoming)
     if not existing.zoneMapID and incoming.zoneMapID then existing.zoneMapID = incoming.zoneMapID end
     if not existing.instanceID and incoming.instanceID then existing.instanceID = incoming.instanceID end
     if incoming.isDungeon then existing.isDungeon = true end
+    if not existing.dungeonID and incoming.dungeonID then existing.dungeonID = incoming.dungeonID end
+    if not existing.dungeonName and incoming.dungeonName then existing.dungeonName = incoming.dungeonName end
+    if incoming.hasInteriorFinisher then existing.hasInteriorFinisher = true end
+    if incoming.hasMissingFinisher and not (existing.finishers and #existing.finishers > 0) then existing.hasMissingFinisher = true end
     if not existing.dungeonMinLevel and incoming.dungeonMinLevel then existing.dungeonMinLevel = incoming.dungeonMinLevel end
     if not existing.dungeonMaxLevel and incoming.dungeonMaxLevel then existing.dungeonMaxLevel = incoming.dungeonMaxLevel end
     if (existing.rewardXP or 0) <= 0 and (incoming.rewardXP or 0) > 0 then existing.rewardXP = incoming.rewardXP end
@@ -90,6 +94,9 @@ local function MergeRecord(existing, incoming)
     end
     if (not existing.finishers or #existing.finishers == 0) and incoming.finishers and #incoming.finishers > 0 then
         existing.finishers = incoming.finishers
+        if not incoming.finishers[1].isDungeonEntrance then
+            existing.hasMissingFinisher = false
+        end
     end
     if (not existing.objectives or #existing.objectives == 0) and incoming.objectives and #incoming.objectives > 0 then
         existing.objectives = incoming.objectives

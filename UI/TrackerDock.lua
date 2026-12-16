@@ -227,6 +227,11 @@ function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
             return "At: " .. placePart
         end
     elseif node.kind == "turnin" then
+        if node.isInteriorFinisher or (rec and rec.hasInteriorFinisher) then
+            local dName = node.dungeonName or (loc and loc.dungeonName) or (rec and rec.dungeonName) or "Dungeon"
+            local line1 = "Complete inside " .. dName
+            return placePart and (line1 .. "\nEntrance: " .. placePart) or line1
+        end
         if npcName and placePart then
             return "To: " .. npcName .. " — " .. placePart
         elseif npcName then
@@ -417,6 +422,9 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot)
     if node.kind == "pickup" then
         return "|cffffd200Pick up:|r " .. qName
     elseif node.kind == "turnin" then
+        if node.isInteriorFinisher or (rec and rec.hasInteriorFinisher) then
+            return "|cffffd200Dungeon:|r " .. qName
+        end
         return "|cffffd200Turn in:|r " .. qName
     elseif node.kind == "objective" then
         snapshot = snapshot or CR.lastSnapshot
@@ -632,9 +640,9 @@ function TrackerDock:EnsureFrame()
     f.modeText = modeTag
 
     local returnBtn = _G.CreateFrame("Button", "ChronoRouteReturnAutoBtn", body, "UIPanelButtonTemplate")
-    returnBtn:SetSize(90, 18)
+    returnBtn:SetSize(48, 18)
     returnBtn:SetPoint("TOPRIGHT", body, "TOPRIGHT", -6, -3)
-    returnBtn:SetText("Return to Auto")
+    returnBtn:SetText("Auto")
     returnBtn:SetScript("OnClick", function()
         if CR.ReturnToAutoMode then
             CR:ReturnToAutoMode()
@@ -1175,13 +1183,13 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
     if f.returnBtn then
         local showReturn = (not collapsed) and (mode == "target" or mode == "dungeon_prep" or (mode == "auto" and preset == "turnins"))
         if f.returnBtn.SetText then
-            f.returnBtn:SetText((mode == "auto" and preset == "turnins") and "Back to Leveling" or "Return to Auto")
+            f.returnBtn:SetText("Auto")
         end
         f.returnBtn:SetShown(showReturn)
         if f.body then
             f.modeText:ClearAllPoints()
             f.modeText:SetPoint("TOPLEFT", f.body, "TOPLEFT", 10, -6)
-            f.modeText:SetPoint("TOPRIGHT", f.body, "TOPRIGHT", showReturn and -100 or -10, -6)
+            f.modeText:SetPoint("TOPRIGHT", f.body, "TOPRIGHT", showReturn and -58 or -10, -6)
         end
     end
     if f.collapseBtn then
@@ -1274,7 +1282,7 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
     if #preview > 0 then
         f.subText:SetText(table.concat(preview, "\n"))
     elseif not first and mode == "auto" and preset == "turnins" then
-        f.subText:SetText("Click 'Back to Leveling' to resume")
+        f.subText:SetText("Click 'Auto' to resume")
     else
         f.subText:SetText(first and "Final step in queue" or "Click gear icon for Modes & Dungeons")
     end

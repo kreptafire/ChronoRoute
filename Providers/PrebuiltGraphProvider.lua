@@ -25,9 +25,43 @@ local function ExpandLocations(compactLocs)
     return out
 end
 
-local function ExpandQuest(qID, raw)
+local function ExpandQuest(qID, raw, ds, flavor)
     local starters = ExpandLocations(raw.st)
-    local finishers = raw.fn and ExpandLocations(raw.fn) or starters
+    local isRetail = (flavor == "retail")
+    local finishers
+    local hasInteriorFinisher = false
+    local hasMissingFinisher = false
+    local dungeonName = nil
+
+    if type(raw.fn) == "table" and #raw.fn > 0 then
+        finishers = ExpandLocations(raw.fn)
+    elseif raw.d == true then
+        hasInteriorFinisher = true
+        local dMeta = ds and ds.dungeons and raw.di and ds.dungeons[raw.di]
+        dungeonName = dMeta and dMeta.n or nil
+        if dMeta and dMeta.ent then
+            finishers = {
+                {
+                    uiMapID = dMeta.ent.m,
+                    instanceID = 1,
+                    x = dMeta.ent.x,
+                    y = dMeta.ent.y,
+                    coordSpace = "map",
+                    isDungeonEntrance = true,
+                    dungeonID = raw.di,
+                    dungeonName = dMeta.n,
+                },
+            }
+        else
+            finishers = {}
+        end
+    elseif not isRetail and raw.dt ~= true then
+        finishers = {}
+        hasMissingFinisher = true
+    else
+        finishers = starters
+    end
+
     local objectives = {}
     if type(raw.ob) == "table" then
         for idx, ob in ipairs(raw.ob) do
@@ -56,8 +90,11 @@ local function ExpandQuest(qID, raw)
         zoneMapID = raw.z,
         isDungeon = raw.d == true,
         dungeonID = raw.di,
+        dungeonName = dungeonName,
         dungeonMinLevel = raw.dl and raw.dl[1] or nil,
         dungeonMaxLevel = raw.dl and raw.dl[2] or nil,
+        hasInteriorFinisher = hasInteriorFinisher,
+        hasMissingFinisher = hasMissingFinisher,
         rewardXP = raw.xp or 0,
         prereqAll = raw.pa or {},
         prereqAny = raw.po or {},
@@ -265,7 +302,7 @@ function Provider:CollectQuests(snapshot, options)
         if not rec then
             local raw = ds.quests[qID]
             if raw then
-                rec = ExpandQuest(qID, raw)
+                rec = ExpandQuest(qID, raw, ds, flavor)
                 rec._immutable = true
                 expandedCache[qID] = rec
             end
