@@ -28,6 +28,7 @@ Config.DEFAULTS = {
     autoTrackRouteQuests = true,
     showXPBuffs = true,
     showDungeonBanner = true,
+    showQuestTips = true,
     arrowScale = 1.0,
     arrowPos = nil,
     trackerDockCollapsed = false,

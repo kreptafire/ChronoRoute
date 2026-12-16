@@ -167,22 +167,31 @@ function DungeonRecommendBar:EnsureFrame()
     return f
 end
 
-function DungeonRecommendBar:AnchorBelow(anchorFrame)
+function DungeonRecommendBar:AnchorBelow(anchorFrame, explicitWidth)
+    if not anchorFrame then return end
+    if _G.InCombatLockdown and _G.InCombatLockdown() then
+        self._pendingAnchor = anchorFrame
+        self._pendingWidth = explicitWidth
+        return
+    end
     local f = self:EnsureFrame()
-    if not f or not anchorFrame then return end
+    if not f then return end
     f:ClearAllPoints()
     f:SetPoint("TOPLEFT", anchorFrame, "BOTTOMLEFT", 0, -3)
     f:SetPoint("TOPRIGHT", anchorFrame, "BOTTOMRIGHT", 0, -3)
-    local w = anchorFrame.GetWidth and anchorFrame:GetWidth()
-    if f.header and f.header.SetWidth and type(w) == "number" and w > 0 then
-        f.header:SetWidth(w)
+    local w = explicitWidth or (anchorFrame.GetWidth and anchorFrame:GetWidth())
+    if type(w) == "number" and w > 0 then
+        if f.SetWidth then f:SetWidth(w) end
+        if f.header and f.header.SetWidth then
+            f.header:SetWidth(w)
+        end
     end
 end
 
-function DungeonRecommendBar:Refresh(anchorFrame, snapshot, graph)
+function DungeonRecommendBar:Refresh(anchorFrame, snapshot, graph, explicitWidth)
     local f = self:EnsureFrame()
     if not f then return 0 end
-    if anchorFrame then self:AnchorBelow(anchorFrame) end
+    if anchorFrame then self:AnchorBelow(anchorFrame, explicitWidth) end
 
     local rec = self:GetRecommendedDungeon(snapshot, graph)
     self._currentRec = rec

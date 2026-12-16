@@ -16,6 +16,7 @@ Core\Config.lua
 Core\Profiler.lua
 Graph\QuestGraph.lua
 Data\Graph_Forever.lua
+Data\QuestTips_Forever.lua
 Providers\ProviderRegistry.lua
 Providers\PrebuiltGraphProvider.lua
 Providers\QuestieDBProvider.lua

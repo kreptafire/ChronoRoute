@@ -173,6 +173,7 @@ function ModePanel:EnsureFrame()
         { key = "autoTrackRouteQuests", label = "Auto-Watch Quests" },
         { key = "showXPBuffs",          label = "XP Bonus Bar" },
         { key = "showDungeonBanner",    label = "Dungeon Banner" },
+        { key = "showQuestTips",        label = "Quest Tips" },
     }
     f.checks = {}
     for i, t in ipairs(toggles) do

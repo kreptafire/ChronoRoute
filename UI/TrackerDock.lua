@@ -614,9 +614,17 @@ function TrackerDock:EnsureFrame()
     dirText:SetTextColor(0.55, 0.85, 1.0)
     f.dirText = dirText
 
+    local tipText = body:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    tipText:SetPoint("TOPLEFT", dirText, "BOTTOMLEFT", 0, -2)
+    tipText:SetPoint("TOPRIGHT", dirText, "BOTTOMRIGHT", 0, -2)
+    tipText:SetJustifyH("LEFT")
+    tipText:SetWordWrap(true)
+    tipText:SetTextColor(0.95, 0.85, 0.55)
+    f.tipText = tipText
+
     local subText = body:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    subText:SetPoint("TOPLEFT", dirText, "BOTTOMLEFT", 0, -5)
-    subText:SetPoint("TOPRIGHT", dirText, "BOTTOMRIGHT", 0, -5)
+    subText:SetPoint("TOPLEFT", tipText, "BOTTOMLEFT", 0, -5)
+    subText:SetPoint("TOPRIGHT", tipText, "BOTTOMRIGHT", 0, -5)
     subText:SetJustifyH("LEFT")
     subText:SetWordWrap(true)
     subText:SetTextColor(0.80, 0.80, 0.80)
@@ -890,18 +898,20 @@ function TrackerDock:Relayout()
         if CR.UI.XPBuffBar then
             if CR.UI.XPBuffBar.RefreshIfChanged then
                 if dockMoved and CR.UI.XPBuffBar.AnchorBelow then
-                    CR.UI.XPBuffBar:AnchorBelow(f)
+                    CR.UI.XPBuffBar:AnchorBelow(f, visualWidth)
                 end
-                CR.UI.XPBuffBar:RefreshIfChanged(f)
+                CR.UI.XPBuffBar:RefreshIfChanged(f, visualWidth)
                 xpH = (CR.UI.XPBuffBar.GetActiveHeight and CR.UI.XPBuffBar:GetActiveHeight()) or 0
             elseif CR.UI.XPBuffBar.Refresh then
-                if CR.UI.XPBuffBar.AnchorBelow then CR.UI.XPBuffBar:AnchorBelow(f) end
-                xpH = CR.UI.XPBuffBar:Refresh(f) or 0
+                if CR.UI.XPBuffBar.AnchorBelow then CR.UI.XPBuffBar:AnchorBelow(f, visualWidth) end
+                xpH = CR.UI.XPBuffBar:Refresh(f, nil, nil, visualWidth) or 0
             end
         end
-        local dungeonAnchor = (xpH > 0 and CR.UI.XPBuffBar and CR.UI.XPBuffBar.frame) or f
+        local xpShown = (xpH > 0 and CR.UI.XPBuffBar and CR.UI.XPBuffBar.frame
+            and CR.UI.XPBuffBar.frame.IsShown and CR.UI.XPBuffBar.frame:IsShown() == true)
+        local dungeonAnchor = (xpShown and CR.UI.XPBuffBar.frame) or f
         local dungeonH = (CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.Refresh
-            and CR.UI.DungeonRecommendBar:Refresh(dungeonAnchor, CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph)) or 0
+            and CR.UI.DungeonRecommendBar:Refresh(dungeonAnchor, CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph, visualWidth)) or 0
         local dockH = f:GetHeight() or 88
         local reserved = dockH + xpH + dungeonH + self.GAP
 
@@ -919,6 +929,7 @@ function TrackerDock:Relayout()
         local appliedY = (trackerTop - screenH) / st.scale
         local hostChanged = dockMoved
             or HostMovedExternally(host, st)
+            or not st.lastReserved or math.abs(st.lastReserved - reserved) > 0.5
             or not st.appliedX or math.abs(st.appliedX - appliedX) > 0.5
             or not st.appliedY or math.abs(st.appliedY - appliedY) > 0.5
             or not st.lastAppliedH or math.abs(st.lastAppliedH - targetH) > 0.5
@@ -941,6 +952,7 @@ function TrackerDock:Relayout()
             st.lastAppliedH = targetH
             self._isRepositioningHost = false
         end
+        st.lastReserved = reserved
         if prof and t0 then prof:End("TrackerDock:Relayout", t0, m0, hostChanged and "moved" or "skip") end
         return
     end
@@ -952,17 +964,32 @@ function TrackerDock:Relayout()
     local xpH = 0
     if CR.UI.XPBuffBar then
         if CR.UI.XPBuffBar.RefreshIfChanged then
-            CR.UI.XPBuffBar:RefreshIfChanged(f)
+            CR.UI.XPBuffBar:RefreshIfChanged(f, 240)
             xpH = (CR.UI.XPBuffBar.GetActiveHeight and CR.UI.XPBuffBar:GetActiveHeight()) or 0
         elseif CR.UI.XPBuffBar.Refresh then
-            xpH = CR.UI.XPBuffBar:Refresh(f) or 0
+            xpH = CR.UI.XPBuffBar:Refresh(f, nil, nil, 240) or 0
         end
     end
-    local dungeonAnchor = (xpH > 0 and CR.UI.XPBuffBar and CR.UI.XPBuffBar.frame) or f
+    local xpShown = (xpH > 0 and CR.UI.XPBuffBar and CR.UI.XPBuffBar.frame
+        and CR.UI.XPBuffBar.frame.IsShown and CR.UI.XPBuffBar.frame:IsShown() == true)
+    local dungeonAnchor = (xpShown and CR.UI.XPBuffBar.frame) or f
     if CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.Refresh then
-        CR.UI.DungeonRecommendBar:Refresh(dungeonAnchor, CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph)
+        CR.UI.DungeonRecommendBar:Refresh(dungeonAnchor, CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph, 240)
     end
     if prof and t0 then prof:End("TrackerDock:Relayout", t0, m0, "standalone") end
+end
+
+function TrackerDock:ResolveQuestTip(node)
+    if CR.Config and CR.Config.Get and CR.Config:Get("showQuestTips") == false then
+        return nil
+    end
+    if not node or not node.questID then return nil end
+    local tipsAll = CR.QuestTips
+    if type(tipsAll) ~= "table" then return nil end
+    local flavor = (CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever"
+    local bucket = tipsAll[flavor] or tipsAll.forever
+    if type(bucket) ~= "table" then return nil end
+    return bucket[node.questID]
 end
 
 function TrackerDock:FormatPosPlace(pos)
@@ -1092,6 +1119,7 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
         if f.body then f.body:Hide() end
         f.stepText:Hide()
         if f.dirText then f.dirText:Hide() end
+        if f.tipText then f.tipText:Hide() end
         f.subText:Hide()
         f.warnText:Hide()
         f:SetHeight(25)
@@ -1115,6 +1143,7 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
 
     local primaryLine
     local dirStr
+    local tipStr
     if isTravelPhase then
         primaryLine = "|cffffd200Travel:|r " .. (activeLeg.label or "Follow route")
         dirStr = self:FormatPosPlace(activeLeg.to)
@@ -1126,6 +1155,7 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
         else
             primaryLine = self:FormatNodeLine(first, graph, CR.lastSnapshot)
             dirStr = first and self:ResolveLocationDetails(first, graph, CR.lastSnapshot) or nil
+            tipStr = first and self:ResolveQuestTip(first) or nil
         end
     end
     f.stepText:SetText(primaryLine)
@@ -1138,6 +1168,29 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
             f.dirText:SetText("")
             f.dirText:Hide()
         end
+    end
+
+    local tipAnchor = (dirStr and dirStr ~= "" and f.dirText) or f.stepText
+    if f.tipText then
+        if tipStr and tipStr ~= "" then
+            if f.tipText.ClearAllPoints then
+                f.tipText:ClearAllPoints()
+                f.tipText:SetPoint("TOPLEFT", tipAnchor, "BOTTOMLEFT", 0, -2)
+                f.tipText:SetPoint("TOPRIGHT", tipAnchor, "BOTTOMRIGHT", 0, -2)
+            end
+            f.tipText:SetText("|cffffd200Tip:|r " .. tipStr)
+            f.tipText:Show()
+        else
+            f.tipText:SetText("")
+            f.tipText:Hide()
+        end
+    end
+
+    local subAnchor = (tipStr and tipStr ~= "" and f.tipText) or tipAnchor
+    if f.subText.ClearAllPoints then
+        f.subText:ClearAllPoints()
+        f.subText:SetPoint("TOPLEFT", subAnchor, "BOTTOMLEFT", 0, -5)
+        f.subText:SetPoint("TOPRIGHT", subAnchor, "BOTTOMRIGHT", 0, -5)
     end
 
     local preview = self:BuildPreviewLines(plan, journey, activeLegIdx, 3)
@@ -1161,6 +1214,7 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
         + (f.modeText:GetStringHeight() or 12) + 4
         + (f.stepText:GetStringHeight() or 16) + 4
         + (dirStr and dirStr ~= "" and ((f.dirText and f.dirText:GetStringHeight() or 12) + 4) or 0)
+        + (tipStr and tipStr ~= "" and ((f.tipText and f.tipText:GetStringHeight() or 12) + 4) or 0)
         + (f.subText:GetStringHeight() or 14) + 8
         + (plan and plan.logWarning and ((f.warnText:GetStringHeight() or 14) + 6) or 0)
     f:SetHeight(math.max(80, math.ceil(h)))

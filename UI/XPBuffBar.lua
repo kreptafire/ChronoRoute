@@ -157,10 +157,11 @@ function XPBuffBar:EnsureFrame()
     return f
 end
 
-function XPBuffBar:AnchorBelow(anchorFrame)
+function XPBuffBar:AnchorBelow(anchorFrame, explicitWidth)
     if not anchorFrame then return end
     if _G.InCombatLockdown and _G.InCombatLockdown() then
         self._pendingCombatRefresh = anchorFrame
+        self._pendingWidth = explicitWidth
         return
     end
     local f = self:EnsureFrame()
@@ -168,9 +169,12 @@ function XPBuffBar:AnchorBelow(anchorFrame)
     f:ClearAllPoints()
     f:SetPoint("TOPLEFT", anchorFrame, "BOTTOMLEFT", 0, -3)
     f:SetPoint("TOPRIGHT", anchorFrame, "BOTTOMRIGHT", 0, -3)
-    local w = anchorFrame.GetWidth and anchorFrame:GetWidth()
-    if f.header and f.header.SetWidth and type(w) == "number" and w > 0 then
-        f.header:SetWidth(w)
+    local w = explicitWidth or (anchorFrame.GetWidth and anchorFrame:GetWidth())
+    if type(w) == "number" and w > 0 then
+        if f.SetWidth then f:SetWidth(w) end
+        if f.header and f.header.SetWidth then
+            f.header:SetWidth(w)
+        end
     end
 end
 
@@ -188,15 +192,29 @@ local function ComputeBonusSignature(bonuses)
     return table.concat(parts, "|")
 end
 
-function XPBuffBar:Refresh(anchorFrame, precomputedBonuses, precomputedMinCD)
+local function ReanchorDungeonBannerBelow(xpVisible, xpFrame, dockAnchor, explicitWidth)
+    local db = CR.UI and CR.UI.DungeonRecommendBar
+    if db and db.frame and db.frame.IsShown and db.frame:IsShown() and db.AnchorBelow then
+        local targetAnchor = (xpVisible and xpFrame) or dockAnchor or (CR.UI.TrackerDock and CR.UI.TrackerDock.frame)
+        if targetAnchor then
+            db:AnchorBelow(targetAnchor, explicitWidth)
+        end
+    end
+end
+
+function XPBuffBar:Refresh(anchorFrame, precomputedBonuses, precomputedMinCD, explicitWidth)
     if _G.InCombatLockdown and _G.InCombatLockdown() then
         self._pendingCombatRefresh = anchorFrame or self._pendingCombatRefresh
+        self._pendingWidth = explicitWidth or self._pendingWidth
         return self:GetActiveHeight()
     end
+    local useAnchor = anchorFrame or self._pendingCombatRefresh
+    local useW = explicitWidth or self._pendingWidth
     self._pendingCombatRefresh = nil
+    self._pendingWidth = nil
     local f = self:EnsureFrame()
     if not f then return 0 end
-    if anchorFrame then self:AnchorBelow(anchorFrame) end
+    if useAnchor then self:AnchorBelow(useAnchor, useW) end
 
     local bonuses, minCD
     if precomputedBonuses then
@@ -223,6 +241,7 @@ function XPBuffBar:Refresh(anchorFrame, precomputedBonuses, precomputedMinCD)
     if #bonuses == 0 then
         for _, row in ipairs(f.rows) do row:Hide() end
         f:Hide()
+        ReanchorDungeonBannerBelow(false, f, useAnchor, useW)
         return 0
     end
 
@@ -299,12 +318,14 @@ function XPBuffBar:Refresh(anchorFrame, precomputedBonuses, precomputedMinCD)
     local totalH = 30 + (#bonuses * 24)
     f:SetHeight(totalH)
     f:Show()
+    ReanchorDungeonBannerBelow(true, f, useAnchor, useW)
     return totalH + 3
 end
 
-function XPBuffBar:RefreshIfChanged(anchorFrame)
+function XPBuffBar:RefreshIfChanged(anchorFrame, explicitWidth)
     if _G.InCombatLockdown and _G.InCombatLockdown() then
         self._pendingCombatRefresh = anchorFrame or self._pendingCombatRefresh
+        self._pendingWidth = explicitWidth or self._pendingWidth
         return false
     end
     local bonuses, minCD = self:GetActionableBonuses()
@@ -315,6 +336,6 @@ function XPBuffBar:RefreshIfChanged(anchorFrame)
     if not self._pendingCombatRefresh and self._lastSignature ~= nil and self._lastSignature == sig and isShown == shouldShow then
         return false
     end
-    self:Refresh(anchorFrame or self._pendingCombatRefresh, bonuses, minCD)
+    self:Refresh(anchorFrame or self._pendingCombatRefresh, bonuses, minCD, explicitWidth or self._pendingWidth)
     return true
 end

@@ -61,7 +61,7 @@ do
                 allFiles[#allFiles + 1] = norm
                 if norm:match("^Data/Graph_") then
                     dataCount = dataCount + 1
-                else
+                elseif not norm:match("^Data/QuestTips_") then
                     sharedList[#sharedList + 1] = norm
                 end
                 local check = io.open(norm, "r")
@@ -5835,6 +5835,104 @@ do
     _G.ObjectiveTrackerFrame = savedOTF
     CR.Config.charDb = savedChar
     vr._serviceOverride = savedVR
+end
+
+-- Test 45: Forever lvl 45-60 QuestTips compilation & UI display + XPBuffBar/DungeonRecommendBar independent stacking
+do
+    print("[Test 45] Forever lvl 45-60 QuestTips data/UI and XPBuffBar/DungeonRecommendBar stacking")
+    local td = CR.UI.TrackerDock
+    local xp = CR.UI.XPBuffBar
+    local db = CR.UI.DungeonRecommendBar
+
+    -- 1) CR.QuestTips.forever loaded from Data/QuestTips_Forever.lua
+    assertTrue(type(CR.QuestTips) == "table" and type(CR.QuestTips.forever) == "table", "CR.QuestTips.forever must be loaded by TOC")
+    local tipCount = 0
+    for _ in pairs(CR.QuestTips.forever) do tipCount = tipCount + 1 end
+    assertTrue(tipCount >= 500, "QuestTips.forever must contain >= 500 lvl 45-60 tips (got " .. tostring(tipCount) .. ")")
+    assertTrue(type(CR.QuestTips.forever[5163]) == "string" and #CR.QuestTips.forever[5163] > 5, "Classic quest 5163 must have tip")
+    assertTrue(type(CR.QuestTips.forever[91754]) == "string" and #CR.QuestTips.forever[91754] > 5, "Hyjal quest 91754 must have tip")
+    assertTrue(type(CR.QuestTips.forever[92094]) == "string" and #CR.QuestTips.forever[92094] > 5, "Hyjal quest 92094 must have tip")
+    assertTrue(type(CR.QuestTips.forever[92702]) == "string" and #CR.QuestTips.forever[92702] > 5, "Hyjal quest 92702 must have tip")
+
+    local savedShowTips = CR.Config:Get("showQuestTips")
+    CR.Config:Set("showQuestTips", true)
+    assertEq(td:ResolveQuestTip({ questID = 92094 }), CR.QuestTips.forever[92094], "ResolveQuestTip must return Forever tip when enabled")
+    CR.Config:Set("showQuestTips", false)
+    assertEq(td:ResolveQuestTip({ questID = 92094 }), nil, "ResolveQuestTip must return nil when showQuestTips=false")
+    CR.Config:Set("showQuestTips", savedShowTips)
+
+    -- 2) Both XPBuffBar & DungeonRecommendBar stay visible simultaneously & stack cleanly with exact width parity
+    local function MakeMockBarFrame(initW)
+        local f = { _shown = false, _w = initW or 240, _h = 40, _points = {}, rows = {} }
+        function f:Show() self._shown = true end
+        function f:Hide() self._shown = false end
+        function f:IsShown() return self._shown == true end
+        function f:SetWidth(w) self._w = w end
+        function f:GetWidth() return self._w end
+        function f:SetHeight(h) self._h = h end
+        function f:GetHeight() return self._h end
+        function f:ClearAllPoints() self._points = {} end
+        function f:SetPoint(p, rel, rp, x, y) self._points[#self._points + 1] = { p = p, rel = rel, rp = rp, x = x, y = y } end
+        return f
+    end
+
+    local savedXPFrame = xp.frame
+    local savedDBFrame = db.frame
+    local savedXPGet = xp.GetActionableBonuses
+    local savedDBGet = db.GetRecommendedDungeon
+    local savedXPSig = xp._lastSignature
+
+    local dockMock = MakeMockBarFrame(264)
+    dockMock:Show()
+    local xpMock = MakeMockBarFrame(240)
+    xpMock.header = MakeMockBarFrame(240)
+    xpMock.body = MakeMockBarFrame(240)
+    local rowMock = MakeMockBarFrame(250)
+    rowMock.icon = { SetTexture = function() end }
+    rowMock.text = { SetText = function() end }
+    function rowMock:SetFrameLevel() end
+    function rowMock:RegisterForClicks() end
+    function rowMock:SetScript() end
+    function rowMock:SetAttribute() end
+    xpMock.rows = { rowMock }
+
+    local dbMock = MakeMockBarFrame(240)
+    dbMock.header = MakeMockBarFrame(240)
+    dbMock.button = {
+        titleTxt = { SetText = function() end },
+        infoTxt = { SetText = function() end },
+    }
+
+    xp.frame = xpMock
+    db.frame = dbMock
+    xp._lastSignature = nil
+    local activeBonus = { { kind = "item", itemID = 208092, label = "Use Cozy Sleeping Bag", icon = 134400 } }
+    xp.GetActionableBonuses = function() return activeBonus, nil end
+    db.GetRecommendedDungeon = function()
+        return { id = 1477, name = "The Temple of Atal'Hakkar", minLevel = 47, maxLevel = 60, activeCount = 4, missingCount = 3 }
+    end
+
+    local xpH = xp:Refresh(dockMock, nil, nil, 264)
+    local dbH = db:Refresh(xpMock, {}, {}, 264)
+    assertTrue(xpH > 0 and xpMock:IsShown(), "XPBuffBar must be shown when bonus item is ready")
+    assertTrue(dbH > 0 and dbMock:IsShown(), "DungeonRecommendBar must remain shown alongside XPBuffBar")
+    assertEq(xpMock:GetWidth(), 264, "XPBuffBar must match explicit TrackerDock width 264")
+    assertEq(dbMock:GetWidth(), 264, "DungeonRecommendBar must match explicit TrackerDock width 264")
+    assertEq(dbMock._points[1].rel, xpMock, "DungeonRecommendBar must anchor directly below XPBuffBar when both are shown")
+
+    -- Now put XP item on cooldown / hide XPBuffBar -> DungeonRecommendBar stays shown & re-anchors below dockMock!
+    activeBonus = {}
+    local xpH2 = xp:Refresh(dockMock, nil, nil, 264)
+    assertEq(xpH2, 0, "XPBuffBar height returns 0 when no actionable bonuses remain")
+    assertEq(xpMock:IsShown(), false, "XPBuffBar hides cleanly when bonuses disappear")
+    assertEq(dbMock:IsShown(), true, "DungeonRecommendBar must stay visible when XPBuffBar hides")
+    assertEq(dbMock._points[1].rel, dockMock, "DungeonRecommendBar must re-anchor below TrackerDock when XPBuffBar hides")
+
+    xp.frame = savedXPFrame
+    db.frame = savedDBFrame
+    xp.GetActionableBonuses = savedXPGet
+    db.GetRecommendedDungeon = savedDBGet
+    xp._lastSignature = savedXPSig
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")
