@@ -1152,4 +1152,86 @@ do
     _G.CreateFrame, _G.UnitLevel, _G.C_Item, _G.C_Container, _G.GetTime = savedCF, savedUL, savedItem, savedCont, savedTime
 end
 
+print("[Test 16] Prebuilt objective coords (Strange Sources + Threat of the Winterfall), multi-leg travel steering & collapsed previews")
+do
+    local ds = CR.PrebuiltGraphs.forever
+    local q4842 = ds.quests[4842] -- Strange Sources (triggerEnd)
+    local q5082 = ds.quests[5082] -- Threat of the Winterfall (0-indexed CBOR array)
+    local q8461 = ds.quests[8461] -- Deadwood of the North (0-indexed CBOR array)
+    assertTrue(q4842 and q4842.ob and #q4842.ob >= 1 and q4842.ob[1].l and #q4842.ob[1].l >= 1,
+        "Strange Sources (4842) must have triggerEnd explore objective coordinates")
+    assertEq(q4842.ob[1].l[1].m, 1452, "Strange Sources must be mapped to Winterspring (1452)")
+    assertTrue(q5082 and q5082.ob and #q5082.ob >= 3 and q5082.ob[1].l and #q5082.ob[1].l >= 1,
+        "Threat of the Winterfall (5082) must have all 3 kill objective coordinates")
+    assertTrue(q8461 and q8461.ob and #q8461.ob >= 3 and q8461.ob[1].l and #q8461.ob[1].l >= 1,
+        "Deadwood of the North (8461) must have all 3 kill objective coordinates")
+
+    -- Simulate player in Moonglade (51.68, 35.22) with Strange Sources (4842) & Threat of the Winterfall (5082) active
+    local snapshot = {
+        flavor = "forever",
+        level = 55,
+        faction = "Alliance",
+        raceFile = "NightElf",
+        classFile = "DRUID",
+        position = { uiMapID = 1450, instanceID = 1, x = 51.68, y = 35.22, mapX = 51.68, mapY = 35.22 },
+        questLogCap = 40,
+        questLogCount = 12,
+        freeLogSlots = 28,
+        knownFlightNodes = { [49] = true, [52] = true }, -- Moonglade + Everlook known
+        activeQuests = {
+            [4842] = { questID = 4842, title = "Strange Sources", isComplete = false, objectives = { { text = "Discover Darkwhisper Gorge", finished = false } } },
+            [5082] = {
+                questID = 5082,
+                title = "Threat of the Winterfall",
+                isComplete = false,
+                objectives = {
+                    { text = "0/8 Winterfall Pathfinder slain", finished = false },
+                    { text = "0/8 Winterfall Den Watcher slain", finished = false },
+                    { text = "0/8 Winterfall Totemic slain", finished = false },
+                },
+            },
+        },
+        completedQuests = {},
+        reputations = {},
+    }
+
+    local records = CR.Providers.Registry:CollectQuests(snapshot, { zones = { 1450, 1452 } })
+    local graph = CR.Graph.QuestGraph:New():BuildFromRecords(records)
+    local obj1 = graph.nodes["obj:4842:1"]
+    assertTrue(obj1 and obj1.locations and #obj1.locations >= 1, "obj:4842:1 must carry triggerEnd coordinates")
+
+    local journey = CR.Navigation.TravelOracle:PlanJourney(snapshot.position, obj1.locations[1], snapshot)
+    assertTrue(journey and #journey.legs >= 2, "Moonglade -> Winterspring must produce multi-leg travel")
+    local leg1, idx1 = CR.Navigation.TravelOracle:GetActiveLeg(journey, snapshot.position, snapshot)
+    assertEq(idx1, 1, "First active leg in Nighthaven must steer to Moonglade Flight Master")
+    assertTrue(leg1.to and leg1.to.uiMapID == 1450, "Leg 1 target must be in Moonglade (1450)")
+    assertEq(journey.legs[2].kind, "taxi", "Leg 2 must be taxi flight to Everlook, Winterspring")
+    assertEq(journey.legs[2].destNode.nodeID, 52, "Taxi destination must be Everlook (52)")
+
+    -- Once at Moonglade FP (47.9, 67.1), GetActiveLeg advances directly to taxi Leg 2
+    local atFPPos = { uiMapID = 1450, instanceID = 1, x = 7454.82, y = -2491.60, mapX = 47.9, mapY = 67.1 }
+    local leg2, idx2 = CR.Navigation.TravelOracle:GetActiveLeg(journey, atFPPos, snapshot)
+    assertEq(idx2, 2, "Arrival at FP must advance active leg to taxi")
+    assertEq(leg2.kind, "taxi")
+
+    -- TrackerDock preview puts remaining flight leg next & collapses 5082's 3 objectives into 1 summary line
+    local mockPlan = {
+        graph = graph,
+        orderedNodes = {
+            obj1,
+            graph.nodes["obj:5082:1"],
+            graph.nodes["obj:5082:2"],
+            graph.nodes["obj:5082:3"],
+            graph.nodes["turnin:5082"],
+        },
+    }
+    local preview = CR.UI.TrackerDock:BuildPreviewLines(mockPlan, journey, 1, 4)
+    assertTrue(preview[1]:find("Fly from", 1, true) ~= nil, "Preview line 2 must be the flight leg, got: " .. tostring(preview[1]))
+    assertTrue(preview[2]:find("Strange Sources", 1, true) ~= nil, "Preview line 3 must be Strange Sources, got: " .. tostring(preview[2]))
+    assertTrue(preview[3]:find("Threat of the Winterfall", 1, true) ~= nil and preview[3]:find("(3 objectives)", 1, true) ~= nil,
+        "Preview line 4 must collapse Threat of the Winterfall's 3 objectives into 1 line, got: " .. tostring(preview[3]))
+    assertTrue(preview[4] and preview[4]:find("Turn in:", 1, true) ~= nil,
+        "Preview line 5 must advance to Turn in instead of repeating Threat of the Winterfall, got: " .. tostring(preview[4]))
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

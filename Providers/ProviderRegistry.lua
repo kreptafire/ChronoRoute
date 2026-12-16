@@ -69,6 +69,21 @@ local function MergeRecord(existing, incoming)
     end
     if (not existing.objectives or #existing.objectives == 0) and incoming.objectives and #incoming.objectives > 0 then
         existing.objectives = incoming.objectives
+    elseif existing.objectives and incoming.objectives and #incoming.objectives > 0 then
+        for idx, incObj in ipairs(incoming.objectives) do
+            local objIdx = incObj.index or idx
+            local exObj = existing.objectives[objIdx] or existing.objectives[idx]
+            if exObj then
+                if (not exObj.text or exObj.text == "") and incObj.text then
+                    exObj.text = incObj.text
+                end
+                if (not exObj.locations or #exObj.locations == 0) and incObj.locations and #incObj.locations > 0 then
+                    exObj.locations = incObj.locations
+                end
+            else
+                existing.objectives[#existing.objectives + 1] = incObj
+            end
+        end
     end
     return existing
 end

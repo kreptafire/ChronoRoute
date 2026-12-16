@@ -656,7 +656,73 @@ function TrackerDock:Relayout()
     end
 end
 
-function TrackerDock:Refresh(plan, journey)
+function TrackerDock:FormatPosPlace(pos)
+    if not pos then return nil end
+    local zoneName = QueryZoneName(pos.uiMapID)
+    local mx = pos.mapX or (pos.coordSpace == "map" and pos.x)
+    local my = pos.mapY or (pos.coordSpace == "map" and pos.y)
+    local coordStr = (type(mx) == "number" and type(my) == "number" and (mx > 0 or my > 0))
+        and string.format("(%.1f, %.1f)", mx, my) or nil
+    if zoneName and coordStr then return zoneName .. " " .. coordStr end
+    return zoneName or coordStr
+end
+
+function TrackerDock:BuildPreviewLines(plan, journey, activeLegIdx, maxLines)
+    maxLines = maxLines or 3
+    local graph = plan and plan.graph
+    local nodes = (plan and plan.orderedNodes) or {}
+    local legs = journey and journey.legs
+    activeLegIdx = activeLegIdx or 1
+    local hasMultiLeg = type(legs) == "table" and (#legs > 1 or (legs[1] and legs[1].kind ~= "walk"))
+
+    -- Count remaining objective nodes per quest so collapsed lines show (N objectives)
+    local objCountByQuest = {}
+    for _, n in ipairs(nodes) do
+        if n.kind == "objective" and n.questID then
+            objCountByQuest[n.questID] = (objCountByQuest[n.questID] or 0) + 1
+        end
+    end
+
+    local preview = {}
+    if type(legs) == "table" and activeLegIdx < #legs then
+        for li = activeLegIdx + 1, #legs do
+            local leg = legs[li]
+            if leg and leg.kind ~= "walk" and #preview < maxLines then
+                preview[#preview + 1] = "|cffffd200Travel:|r " .. (leg.label or "Follow route")
+            end
+        end
+    end
+
+    local startIdx = hasMultiLeg and 1 or 2
+    local seenObjQuest = {}
+    for i = startIdx, #nodes do
+        if #preview >= maxLines then break end
+        local n = nodes[i]
+        if n.kind == "objective" and n.questID then
+            if not seenObjQuest[n.questID] then
+                seenObjQuest[n.questID] = true
+                local rec = graph and graph.quests and graph.quests[n.questID]
+                local qName = (rec and rec.name) or ("Quest " .. tostring(n.questID))
+                local cnt = objCountByQuest[n.questID] or 1
+                if cnt > 1 then
+                    preview[#preview + 1] = string.format("|cffffd200Objective:|r %s (%d objectives)", qName, cnt)
+                else
+                    preview[#preview + 1] = self:FormatNodeLine(n, graph)
+                end
+            end
+        else
+            preview[#preview + 1] = self:FormatNodeLine(n, graph)
+        end
+    end
+
+    local out = {}
+    for idx, line in ipairs(preview) do
+        out[idx] = string.format("%d. %s", idx + 1, line)
+    end
+    return out
+end
+
+function TrackerDock:Refresh(plan, journey, activeLegIdx)
     local f = self:EnsureFrame()
     if not f then return end
 
@@ -691,17 +757,23 @@ function TrackerDock:Refresh(plan, journey)
     local nodes = (plan and plan.orderedNodes) or {}
     local graph = plan and plan.graph
     local first = nodes[1]
-    local leg1 = journey and journey.legs and journey.legs[1]
+    activeLegIdx = activeLegIdx or CR.activeLegIdx or 1
+    local legs = journey and journey.legs
+    local activeLeg = legs and legs[activeLegIdx]
+    local isTravelPhase = activeLeg and ((legs and #legs > 1) or activeLeg.kind ~= "walk")
 
     local primaryLine
-    if leg1 and leg1.kind ~= "walk" then
-        primaryLine = "|cffffd200Travel:|r " .. (leg1.label or "Follow route") .. "\n|cffb8b8b8Then:|r " .. self:FormatNodeLine(first, graph)
+    local dirStr
+    if isTravelPhase then
+        primaryLine = "|cffffd200Travel:|r " .. (activeLeg.label or "Follow route")
+        dirStr = self:FormatPosPlace(activeLeg.to)
+        if dirStr then dirStr = "To: " .. dirStr end
     else
         primaryLine = self:FormatNodeLine(first, graph)
+        dirStr = first and self:ResolveLocationDetails(first, graph, CR.lastSnapshot) or nil
     end
     f.stepText:SetText(primaryLine)
 
-    local dirStr = first and self:ResolveLocationDetails(first, graph, CR.lastSnapshot) or nil
     if f.dirText then
         if dirStr and dirStr ~= "" then
             f.dirText:SetText(dirStr)
@@ -712,10 +784,7 @@ function TrackerDock:Refresh(plan, journey)
         end
     end
 
-    local preview = {}
-    for i = 2, math.min(#nodes, 4) do
-        preview[#preview + 1] = string.format("%d. %s", i, self:FormatNodeLine(nodes[i], graph))
-    end
+    local preview = self:BuildPreviewLines(plan, journey, activeLegIdx, 3)
     if #preview > 0 then
         f.subText:SetText(table.concat(preview, "\n"))
     else

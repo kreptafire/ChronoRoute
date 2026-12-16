@@ -256,14 +256,27 @@ end
 
 if _G.CreateFrame then
     local ticker = _G.CreateFrame("Frame")
-    local accum = 0
-    ticker:SetScript("OnUpdate", function(_, elapsed)
-        accum = accum + (elapsed or 0)
-        if accum < Arrow.UPDATE_INTERVAL then return end
-        accum = 0
-        if Arrow.target then
-            Arrow:RefreshNow()
-        end
-    end)
+    if ticker.SetScript then
+        local accum = 0
+        ticker:SetScript("OnUpdate", function(_, elapsed)
+            accum = accum + (elapsed or 0)
+            if accum < Arrow.UPDATE_INTERVAL then return end
+            accum = 0
+            if CR.activeJourney and CR.activeJourney.legs and #CR.activeJourney.legs > 1 and CR.Navigation.TravelOracle and CR.Compat.CharacterAPI then
+                local pos = CR.Compat.CharacterAPI:GetPosition()
+                local onTaxi = _G.UnitOnTaxi and _G.UnitOnTaxi("player") == true or false
+                local _, idx = CR.Navigation.TravelOracle:GetActiveLeg(CR.activeJourney, pos, { onTaxi = onTaxi })
+                if idx and idx ~= CR.activeLegIdx and CR.lastSnapshot and CR.currentPlan and CR.EventBus and CR.EventBus.DispatchPlan then
+                    CR.lastSnapshot.position = pos
+                    CR.lastSnapshot.onTaxi = onTaxi
+                    CR.EventBus:DispatchPlan(CR.currentPlan, CR.lastSnapshot)
+                    return
+                end
+            end
+            if Arrow.target then
+                Arrow:RefreshNow()
+            end
+        end)
+    end
     Arrow.ticker = ticker
 end

@@ -50,26 +50,36 @@ function EventBus:DispatchPlan(plan, snapshot)
     end
 
     local journey = nil
+    local activeLeg, activeLegIdx = nil, 1
     local polyline = {}
     local details = first and CR.UI.TrackerDock and CR.UI.TrackerDock.ResolveLocationDetails
         and CR.UI.TrackerDock:ResolveLocationDetails(first, plan and plan.graph, snapshot) or nil
 
     if first and targetLoc and snapshot and snapshot.position and CR.Navigation.TravelOracle then
         journey = CR.Navigation.TravelOracle:PlanJourney(snapshot.position, targetLoc, snapshot)
-        local leg1 = journey and journey.legs and journey.legs[1]
-        local steerPos = (leg1 and leg1.kind ~= "walk" and leg1.to) or targetLoc
+        activeLeg, activeLegIdx = CR.Navigation.TravelOracle:GetActiveLeg(journey, snapshot.position, snapshot)
+        local isTravelPhase = journey and ((journey.legs and #journey.legs > 1) or (activeLeg and activeLeg.kind ~= "walk"))
+        local steerPos = (isTravelPhase and activeLeg and activeLeg.to) or targetLoc
         polyline = CR.Navigation.TravelOracle:GetGroundPolyline(snapshot.position, steerPos, snapshot)
 
-        local title = (CR.UI.TrackerDock and CR.UI.TrackerDock.FormatNodeLine and CR.UI.TrackerDock:FormatNodeLine(first, plan.graph)) or first.id
-        local subtitle = details
-        if areaRes and areaRes.label then
-            subtitle = details and (areaRes.label .. "\n" .. details) or areaRes.label
-        elseif leg1 and leg1.kind ~= "walk" then
-            subtitle = details and (leg1.label .. "\n" .. details) or leg1.label
+        local title
+        local subtitle
+        if isTravelPhase and activeLeg then
+            title = activeLeg.label or "Follow route"
+            if CR.UI.TrackerDock and CR.UI.TrackerDock.FormatPosPlace and activeLeg.to then
+                local legPlace = CR.UI.TrackerDock:FormatPosPlace(activeLeg.to)
+                subtitle = legPlace and ("At: " .. legPlace) or details
+            else
+                subtitle = details
+            end
+        else
+            title = (CR.UI.TrackerDock and CR.UI.TrackerDock.FormatNodeLine and CR.UI.TrackerDock:FormatNodeLine(first, plan.graph)) or first.id
+            subtitle = (areaRes and areaRes.label) and (details and (areaRes.label .. "\n" .. details) or areaRes.label) or details
         end
 
+        local suppress = (not isTravelPhase) and (areaRes and areaRes.suppress == true)
         if CR.Navigation.MapLines and CR.Navigation.MapLines.SetRoute then
-            CR.Navigation.MapLines:SetRoute(polyline, areaRes and areaRes.suppress == true)
+            CR.Navigation.MapLines:SetRoute(polyline, suppress)
         end
         if CR.Navigation.Arrow and CR.Navigation.Arrow.SetTarget then
             CR.Navigation.Arrow:SetTarget({
@@ -77,8 +87,8 @@ function EventBus:DispatchPlan(plan, snapshot)
                 polyline = polyline,
                 title = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""),
                 subtitle = subtitle,
-                travelMode = (leg1 and leg1.kind) or (journey and journey.mode) or "walk",
-                suppressed = areaRes and areaRes.suppress == true,
+                travelMode = (activeLeg and activeLeg.kind) or (journey and journey.mode) or "walk",
+                suppressed = suppress,
             })
         end
     else
@@ -87,8 +97,9 @@ function EventBus:DispatchPlan(plan, snapshot)
     end
 
     CR.activeJourney = journey
+    CR.activeLegIdx = activeLegIdx
     if CR.UI.TrackerDock and CR.UI.TrackerDock.Refresh then
-        CR.UI.TrackerDock:Refresh(plan, journey)
+        CR.UI.TrackerDock:Refresh(plan, journey, activeLegIdx)
     end
 end
 
@@ -200,6 +211,10 @@ if _G.CreateFrame then
     frame:SetScript("OnEvent", function(_, event, arg1)
         if event == "PLAYER_ENTERING_WORLD" then
             CR.Config:Init()
+            if CR.Navigation.TravelNetwork and CR.Navigation.TravelNetwork.HydrateContinents then
+                local pos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
+                CR.Navigation.TravelNetwork:HydrateContinents(pos and pos.uiMapID)
+            end
             if CR.Automation.RouteQuestTracker then CR.Automation.RouteQuestTracker:InstallHooks() end
             if CR.UI.TrackerDock then CR.UI.TrackerDock:InstallTrackerHooks() end
             -- Give Edit Mode a moment after login/reload to finish placing ObjectiveTrackerFrame

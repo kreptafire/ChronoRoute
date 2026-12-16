@@ -288,7 +288,32 @@ function round2(n) {
     return Math.round(n * 100) / 100;
 }
 
-function resolveEntityLocations(idList, kind, decodeField, areaToMap, cache) {
+function resolveSpawnsMap(spawnsMap, eid, areaToMap, maxLocs = 2) {
+    if (!spawnsMap || typeof spawnsMap !== "object") return [];
+    const out = [];
+    const seen = new Set();
+    for (const [areaStr, coords] of Object.entries(spawnsMap)) {
+        const areaId = Number(areaStr);
+        const uiMapID = areaToMap.get(areaId);
+        if (!uiMapID || !Array.isArray(coords) || coords.length === 0) continue;
+        let sx = 0, sy = 0, count = 0;
+        for (const pt of coords) {
+            if (Array.isArray(pt) && typeof pt[0] === "number" && typeof pt[1] === "number" && pt[0] >= 0 && pt[1] >= 0) {
+                sx += pt[0];
+                sy += pt[1];
+                count++;
+            }
+        }
+        if (count > 0 && !seen.has(uiMapID)) {
+            seen.add(uiMapID);
+            out.push({ m: uiMapID, x: round2(sx / count), y: round2(sy / count), id: eid || 0 });
+            if (out.length >= maxLocs) break;
+        }
+    }
+    return out;
+}
+
+function resolveEntityLocations(idList, kind, decodeField, areaToMap, cache, maxLocs = 2) {
     if (!Array.isArray(idList) || idList.length === 0) return [];
     const prefix = kind === "npc" ? "X-Npc-" : "X-Object-";
     const spawnField = kind === "npc" ? 7 : 4;
@@ -333,7 +358,32 @@ function resolveEntityLocations(idList, kind, decodeField, areaToMap, cache) {
             }
         }
     }
-    return out.slice(0, 3);
+    return out.slice(0, maxLocs);
+}
+
+function resolveItemLocations(itemId, decodeField, areaToMap, cache, maxLocs = 2) {
+    const cKey = `itemLocs:${itemId}`;
+    if (cache.has(cKey)) return cache.get(cKey);
+    const out = [];
+    const seen = new Set();
+    const npcDrops = decodeField(`X-Item-${itemId}-2`, false);
+    if (Array.isArray(npcDrops) && npcDrops.length > 0) {
+        for (const l of resolveEntityLocations(npcDrops.slice(0, 6), "npc", decodeField, areaToMap, cache, maxLocs)) {
+            const k = `${l.m}:${l.id}`;
+            if (!seen.has(k) && out.length < maxLocs) { seen.add(k); out.push(l); }
+        }
+    }
+    if (out.length < maxLocs) {
+        const objDrops = decodeField(`X-Item-${itemId}-3`, false);
+        if (Array.isArray(objDrops) && objDrops.length > 0) {
+            for (const l of resolveEntityLocations(objDrops.slice(0, 6), "object", decodeField, areaToMap, cache, maxLocs)) {
+                const k = `${l.m}:${l.id}`;
+                if (!seen.has(k) && out.length < maxLocs) { seen.add(k); out.push(l); }
+            }
+        }
+    }
+    cache.set(cKey, out);
+    return out;
 }
 
 const SEASONAL_SORTS = new Set([
@@ -400,6 +450,7 @@ function main() {
 
         const startedBy = decodeField(`X-Quest-${qid}-2`, false);
         const finishedBy = decodeField(`X-Quest-${qid}-3`, false);
+        const triggerEnd = decodeField(`X-Quest-${qid}-9`, false);
         const rawObjectives = decodeField(`X-Quest-${qid}-10`, false);
         const preGroup = decodeField(`X-Quest-${qid}-12`, false);
         const preSingle = decodeField(`X-Quest-${qid}-13`, false);
@@ -408,6 +459,7 @@ function main() {
         const minRep = decodeField(`X-Quest-${qid}-19`, false);
         const maxRep = decodeField(`X-Quest-${qid}-20`, false);
         const repReward = decodeField(`X-Quest-${qid}-26`, false);
+        const extraObjectives = decodeField(`X-Quest-${qid}-29`, false);
 
         const starters = [];
         let starterItemID = null;
@@ -437,16 +489,58 @@ function main() {
 
         const objectives = [];
         if (rawObjectives && typeof rawObjectives === "object") {
-            for (const gKey of ["1", "2"]) {
-                const grp = rawObjectives[Number(gKey)];
-                if (!Array.isArray(grp)) continue;
-                const kind = gKey === "2" ? "interact" : "kill";
-                for (const entry of grp) {
+            const isArr = Array.isArray(rawObjectives);
+            const creatures = isArr ? rawObjectives[0] : (rawObjectives[1] || rawObjectives["1"]);
+            const objects = isArr ? rawObjectives[1] : (rawObjectives[2] || rawObjectives["2"]);
+            const items = isArr ? rawObjectives[2] : (rawObjectives[3] || rawObjectives["3"]);
+            const killCredit = isArr ? rawObjectives[4] : (rawObjectives[5] || rawObjectives["5"]);
+
+            if (Array.isArray(creatures)) {
+                for (const entry of creatures) {
                     const eid = Array.isArray(entry) ? Number(entry[0]) : Number(entry);
                     if (eid > 0) {
-                        const locs = resolveEntityLocations([eid], kind === "interact" ? "object" : "npc", decodeField, areaToMap, entityCache);
-                        objectives.push({ kind, locs });
+                        const locs = resolveEntityLocations([eid], "npc", decodeField, areaToMap, entityCache, 2);
+                        objectives.push({ kind: "kill", locs });
                     }
+                }
+            }
+            if (Array.isArray(objects)) {
+                for (const entry of objects) {
+                    const eid = Array.isArray(entry) ? Number(entry[0]) : Number(entry);
+                    if (eid > 0) {
+                        const locs = resolveEntityLocations([eid], "object", decodeField, areaToMap, entityCache, 2);
+                        objectives.push({ kind: "interact", locs });
+                    }
+                }
+            }
+            if (Array.isArray(items)) {
+                for (const entry of items) {
+                    const iid = Array.isArray(entry) ? Number(entry[0]) : Number(entry);
+                    if (iid > 0) {
+                        const locs = resolveItemLocations(iid, decodeField, areaToMap, entityCache, 2);
+                        objectives.push({ kind: "loot", locs });
+                    }
+                }
+            }
+            if (Array.isArray(killCredit)) {
+                for (const entry of killCredit) {
+                    const idList = Array.isArray(entry) && Array.isArray(entry[0]) ? entry[0] : null;
+                    if (idList && idList.length > 0) {
+                        const locs = resolveEntityLocations(idList.slice(0, 4), "npc", decodeField, areaToMap, entityCache, 2);
+                        objectives.push({ kind: "kill", locs });
+                    }
+                }
+            }
+        }
+        if (Array.isArray(triggerEnd) && triggerEnd[1] && typeof triggerEnd[1] === "object") {
+            const locs = resolveSpawnsMap(triggerEnd[1], 0, areaToMap, 2);
+            if (locs.length > 0) objectives.push({ kind: "explore", locs });
+        }
+        if (objectives.length === 0 && Array.isArray(extraObjectives)) {
+            for (const eo of extraObjectives) {
+                if (Array.isArray(eo) && eo[0] && typeof eo[0] === "object" && !Array.isArray(eo[0])) {
+                    const locs = resolveSpawnsMap(eo[0], 0, areaToMap, 2);
+                    if (locs.length > 0) objectives.push({ kind: "interact", locs });
                 }
             }
         }

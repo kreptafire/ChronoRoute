@@ -29,7 +29,9 @@ function Provider:CollectQuests(snapshot)
                 if mapID and _G.C_QuestLog and _G.C_QuestLog.GetNextWaypoint then
                     local ok, wx, wy = pcall(_G.C_QuestLog.GetNextWaypoint, qID)
                     if ok and type(wx) == "number" and type(wy) == "number" then
-                        locs[#locs + 1] = { uiMapID = mapID, instanceID = curPos.instanceID or 1, x = wx, y = wy }
+                        local sx = (wx <= 1 and wy <= 1) and (wx * 100) or wx
+                        local sy = (wx <= 1 and wy <= 1) and (wy * 100) or wy
+                        locs[#locs + 1] = { uiMapID = mapID, instanceID = curPos.instanceID or 1, x = sx, y = sy, coordSpace = "map" }
                     end
                 end
                 objs[#objs + 1] = {

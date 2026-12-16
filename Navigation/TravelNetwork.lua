@@ -211,9 +211,15 @@ TravelNetwork.TELEPORTS = {
     { spellID = 3566,  name = "Teleport: Thunder Bluff", faction = "Horde", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1456, instanceID = 1, x = -967.38,  y = 284.82,   mapX = 22.0, mapY = 14.0 } },
 }
 
--- Build fast lookup of one anchor flight node per uiMapID for offline cross-zone world estimation
+-- Build deterministic lookup of one primary non-Druid anchor flight node per uiMapID for offline cross-zone estimation
 local ZONE_ANCHORS = {}
-for _, node in pairs(TravelNetwork.FLIGHT_NODES) do
+local sortedAnchorIDs = {}
+for id in pairs(TravelNetwork.FLIGHT_NODES) do
+    if type(id) == "number" then sortedAnchorIDs[#sortedAnchorIDs + 1] = id end
+end
+table.sort(sortedAnchorIDs)
+for _, id in ipairs(sortedAnchorIDs) do
+    local node = TravelNetwork.FLIGHT_NODES[id]
     if node.uiMapID and not ZONE_ANCHORS[node.uiMapID] then
         ZONE_ANCHORS[node.uiMapID] = node
     end
@@ -391,3 +397,18 @@ function TravelNetwork:HydrateFromClient(uiMapID)
     end
     return added
 end
+
+TravelNetwork.CONTINENT_MAPS = { 1414, 1415, 2482, 2548, 2521 }
+
+function TravelNetwork:HydrateContinents(currentMapID)
+    if not self._continentsHydrated then
+        self._continentsHydrated = true
+        for _, mID in ipairs(self.CONTINENT_MAPS) do
+            self:HydrateFromClient(mID)
+        end
+    end
+    if currentMapID then
+        self:HydrateFromClient(currentMapID)
+    end
+end
+

@@ -60,10 +60,29 @@ local function PosKey(p)
     )
 end
 
-local function BuildDirectWalk(wFrom, wTo, speed)
+TravelOracle.CROSS_ZONE_WALK_FACTOR = 1.55 -- Roads and mountain passes add ~55% over straight-line Euclidean across zone borders
+
+local TIMBERMAW_WEST = { [1448] = true, [1450] = true }
+local TIMBERMAW_EAST = { [1452] = true }
+
+local function IsBlockedByTimbermaw(wFrom, wTo, snapshot)
+    local m1, m2 = wFrom and wFrom.uiMapID, wTo and wTo.uiMapID
+    if not m1 or not m2 or m1 == m2 then return false end
+    local crosses = (TIMBERMAW_WEST[m1] and TIMBERMAW_EAST[m2]) or (TIMBERMAW_EAST[m1] and TIMBERMAW_WEST[m2])
+    if not crosses then return false end
+    local rep = snapshot and snapshot.reputations and snapshot.reputations[576]
+    return type(rep) == "number" and rep < 0
+end
+
+local function BuildDirectWalk(wFrom, wTo, speed, snapshot)
+    if IsBlockedByTimbermaw(wFrom, wTo, snapshot) then
+        return nil
+    end
     local dist = DistYards(wFrom, wTo)
     if dist == math.huge then return nil end
-    local sec = dist / speed
+    local crossZone = wFrom.uiMapID and wTo.uiMapID and wFrom.uiMapID ~= wTo.uiMapID
+    local factor = crossZone and TravelOracle.CROSS_ZONE_WALK_FACTOR or 1.0
+    local sec = (dist * factor) / speed
     return {
         seconds = sec,
         mode = "walk",
@@ -81,7 +100,7 @@ end
 
 local function PlanSameContinent(wFrom, wTo, snapshot, speed)
     local net = Net()
-    local best = BuildDirectWalk(wFrom, wTo, speed)
+    local best = BuildDirectWalk(wFrom, wTo, speed, snapshot)
     if not net then return best end
     if wFrom.instanceID ~= wTo.instanceID then return nil end
 
@@ -254,7 +273,8 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot)
                 or (tp.spellID == TravelOracle.MOONGLADE_SPELL_ID and classFile == "DRUID" and ((snapshot and snapshot.level) or 0) >= 10)
             if knowsSpell and net:IsFactionMatch(tp.faction, faction) and tp.to.instanceID == wTo.instanceID then
                 local wTp = net:ToWorldPos(tp.to)
-                local onward = PlanSameContinent(wTp, wTo, snapshot, speed)
+                local sameZoneTeleport = wFrom.uiMapID and tp.to.uiMapID and wFrom.uiMapID == tp.to.uiMapID and DistYards(wFrom, wTp) < 1200
+                local onward = not sameZoneTeleport and PlanSameContinent(wTp, wTo, snapshot, speed) or nil
                 if onward then
                     local legs = {
                         {
@@ -385,6 +405,31 @@ function TravelOracle:EstimateTravelSeconds(fromPos, toPos, snapshot)
     local plan = self:PlanJourney(fromPos, toPos, snapshot)
     self._estimateCache[key] = { seconds = plan.seconds, mode = plan.mode }
     return plan.seconds, plan.mode
+end
+
+--- Selects which leg of a multi-leg journey the player should execute right now.
+function TravelOracle:GetActiveLeg(journey, playerPos, snapshot)
+    local legs = journey and journey.legs
+    if type(legs) ~= "table" or #legs == 0 then
+        return nil, 1
+    end
+    local idx = 1
+    local leg = legs[1]
+    if snapshot and snapshot.onTaxi then
+        for i, cand in ipairs(legs) do
+            if cand.kind == "taxi" then
+                return cand, i
+            end
+        end
+    end
+    if #legs > 1 and (leg.kind == "walk" or leg.kind == "discover_fp") and leg.to and playerPos then
+        local d = DistYards(playerPos, leg.to)
+        if d <= 15 and legs[2] then
+            idx = 2
+            leg = legs[2]
+        end
+    end
+    return leg, idx
 end
 
 --- Returns a smooth polyline of points { x, y, uiMapID, instanceID, mapX, mapY } for MapLines & Arrow lookahead.
