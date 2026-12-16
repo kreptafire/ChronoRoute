@@ -751,7 +751,7 @@ local function BuildMarchingSquaresContour(cluster, radius)
     end
 
     -- Decimate nearly-collinear tiny steps along cell corners while preserving silhouette shape
-    local minStepSq = (0.55 * math.min(dx, dy)) ^ 2
+    local minStepSq = (0.85 * math.min(dx, dy)) ^ 2
     local simplified = { bestLoop[1] }
     for i = 2, #bestLoop do
         local prev = simplified[#simplified]
@@ -770,7 +770,7 @@ local function BuildMarchingSquaresContour(cluster, radius)
         bestLoop = simplified
     end
 
-    if #bestLoop <= 44 then
+    if #bestLoop <= 22 then
         bestLoop = SmoothClosedPolygon(bestLoop, 1)
     end
     return bestLoop

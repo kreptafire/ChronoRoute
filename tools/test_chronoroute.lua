@@ -3486,13 +3486,66 @@ do
     guid._questieMapOverride = savedQM
 
     local savedCap2 = CR.Compat.CharacterAPI
-    CR.Compat.CharacterAPI = { GetPosition = function() return { uiMapID = 1452, instanceID = 1, x = 42, y = 42, mapX = 42, mapY = 42, coordSpace = "map" } end }
+    local savedCF2 = _G.CreateFrame
+    local savedWM2 = _G.WorldMapFrame
+    local savedWorldHooked2 = ml._worldHooked
+    local savedWorldLineFrame2 = ml.worldLineFrame
+    local function MakeCacheMockObj()
+        local obj = { _shown = false }
+        function obj:Show() self._shown = true end
+        function obj:Hide() self._shown = false end
+        function obj:IsShown() return self._shown == true end
+        function obj:SetColorTexture() end
+        function obj:SetVertexColor() end
+        function obj:SetTexture() end
+        function obj:SetSnapToPixelGrid() end
+        function obj:SetTexelSnappingBias() end
+        function obj:SetThickness() end
+        function obj:SetSize() end
+        function obj:ClearAllPoints() end
+        function obj:SetAllPoints() end
+        function obj:SetPoint() end
+        function obj:SetStartPoint() end
+        function obj:SetEndPoint() end
+        function obj:SetParent() end
+        function obj:EnableMouse() end
+        function obj:SetFrameLevel(lvl) self._level = lvl end
+        function obj:GetFrameLevel() return self._level or 2020 end
+        function obj:SetScript() end
+        function obj:CreateTexture() return MakeCacheMockObj() end
+        function obj:CreateLine() return MakeCacheMockObj() end
+        return obj
+    end
+    local posX = 42
+    CR.Compat.CharacterAPI = { GetPosition = function() return { uiMapID = 1452, instanceID = 1, x = posX, y = 42, mapX = posX, mapY = 42, coordSpace = "map" } end }
+    _G.CreateFrame = function() return MakeCacheMockObj() end
+    local mockCanvas2 = MakeCacheMockObj()
+    mockCanvas2.GetWidth = function() return 1000 end
+    mockCanvas2.GetHeight = function() return 660 end
+    _G.WorldMapFrame = {
+        IsShown = function() return true end,
+        GetMapID = function() return 1452 end,
+        GetCanvas = function() return mockCanvas2 end,
+        GetCanvasScale = function() return 1 end,
+    }
+    ml.worldLineFrame = nil
+    ml._worldHooked = true
     ml:Clear()
+    ml:SetObjectiveAreas(benchAreas, true)
     ml:SetRoute({ { uiMapID = 1452, x = 40, y = 40, coordSpace = "map" }, { uiMapID = 1452, x = 45, y = 45, coordSpace = "map" } }, false, false, "walk")
     assertEq(ml._lastRefreshSkipped, false, "First RefreshNow after SetRoute runs draw pass")
+    assertEq(ml._lastStaticAreaRedraw, true, "Initial RefreshNow renders static area fills and borders")
     ml:RefreshNow()
     assertEq(ml._lastRefreshSkipped, true, "Consecutive stationary RefreshNow skips redundant draw pass")
+    posX = 52
+    ml:RefreshNow()
+    assertEq(ml._lastRefreshSkipped, false, "Moving +10 on same map runs live line refresh")
+    assertEq(ml._lastStaticAreaRedraw, false, "Moving on same map and zoom reuses cached static area borders/fills")
     ml:Clear()
+    ml._worldHooked = savedWorldHooked2
+    ml.worldLineFrame = savedWorldLineFrame2
+    _G.WorldMapFrame = savedWM2
+    _G.CreateFrame = savedCF2
     CR.Compat.CharacterAPI = savedCap2
 end
 

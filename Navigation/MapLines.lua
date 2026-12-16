@@ -51,18 +51,23 @@ MapLines.AREA_OUTLINE_SECONDARY_GLOW = { 0.06, 0.72, 0.15, 0.22 }
 MapLines.AREA_OUTLINE_SECONDARY_COLOR = { 0.20, 0.94, 0.28, 0.74 }
 MapLines.AREA_FILL_PRIMARY_COLOR = { 0.15, 0.98, 0.25, 0.14 }
 MapLines.AREA_FILL_SECONDARY_COLOR = { 0.18, 0.92, 0.28, 0.08 }
-MapLines.FILL_SCANLINES_WORLD = 36
-MapLines.FILL_SCANLINES_MINIMAP = 24
+MapLines.FILL_SCANLINES_WORLD = 24
+MapLines.FILL_SCANLINES_MINIMAP = 14
 MapLines.AREA_BRANCH_COLOR = { 0.18, 0.96, 0.28, 0.60 }
+local _projX, _projY = {}, {}
 MapLines.worldPool = {}
 MapLines.worldAreaPool = {}
 MapLines.worldFillPool = {}
+MapLines.worldBranchPool = {}
 MapLines.battlefieldPool = {}
 MapLines.battlefieldAreaPool = {}
 MapLines.battlefieldFillPool = {}
+MapLines.battlefieldBranchPool = {}
 MapLines.minimapPool = {}
 MapLines.minimapAreaPool = {}
 MapLines.minimapFillPool = {}
+MapLines.minimapBranchPool = {}
+MapLines._staticAreaKeys = {}
 MapLines.rawPoints = {}
 MapLines.smoothPoints = {}
 MapLines.suppressed = false
@@ -161,6 +166,7 @@ function MapLines:SetObjectiveAreas(areas, skipRefresh)
     end
     self._revision = (self._revision or 0) + 1
     self._lastRefreshKey = nil
+    self._staticAreaKeys = {}
     if not skipRefresh then
         self:RefreshNow()
     end
@@ -188,6 +194,8 @@ function MapLines:Clear()
     self.targetMarker = nil
     self.objectiveAreas = nil
     self._lastRefreshKey = nil
+    self._staticAreaKeys = {}
+    self._lastStaticAreaRedraw = nil
     self._lastAreaSuppressed = nil
     self._lastAreaEvalX = nil
     self._lastAreaEvalY = nil
@@ -195,12 +203,15 @@ function MapLines:Clear()
     self:HidePool(self.worldPool)
     self:HidePool(self.worldAreaPool)
     self:HidePool(self.worldFillPool)
+    self:HidePool(self.worldBranchPool)
     self:HidePool(self.battlefieldPool)
     self:HidePool(self.battlefieldAreaPool)
     self:HidePool(self.battlefieldFillPool)
+    self:HidePool(self.battlefieldBranchPool)
     self:HidePool(self.minimapPool)
     self:HidePool(self.minimapAreaPool)
     self:HidePool(self.minimapFillPool)
+    self:HidePool(self.minimapBranchPool)
     self:HideMarkers()
 end
 
@@ -1028,12 +1039,14 @@ function MapLines:UpdateWorldMarker(container, mapID, width, height, scale)
     self:UpdateMapMarker(_G.WorldMapFrame, "worldMarker", container, mapID, width, height, scale, self.WORLD_MARKER_SIZE)
 end
 
-function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool, markerField, baseThickness, baseMarkerSize, pts, suppressed, playerPos)
+function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool, branchPool, markerField, baseThickness, baseMarkerSize, pts, suppressed, playerPos)
     local marker = self[markerField]
     if not mapFrame or not mapFrame.IsShown or not mapFrame:IsShown() then
         self:HidePool(pool)
         self:HidePool(areaPool)
         self:HidePool(fillPool)
+        self:HidePool(branchPool)
+        self._staticAreaKeys[lineField] = nil
         if marker and marker.Hide then marker:Hide() end
         return
     end
@@ -1043,6 +1056,8 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
         self:HidePool(pool)
         self:HidePool(areaPool)
         self:HidePool(fillPool)
+        self:HidePool(branchPool)
+        self._staticAreaKeys[lineField] = nil
         if marker and marker.Hide then marker:Hide() end
         return
     end
@@ -1052,6 +1067,8 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
         self:HidePool(pool)
         self:HidePool(areaPool)
         self:HidePool(fillPool)
+        self:HidePool(branchPool)
+        self._staticAreaKeys[lineField] = nil
         if marker and marker.Hide then marker:Hide() end
         return
     end
@@ -1065,82 +1082,99 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
         self:UpdateMapMarker(mapFrame, markerField, container, mapID, w, h, scale, baseMarkerSize)
     end
 
-    local usedArea = 0
-    local usedFill = 0
     if hasAreas and areaPool then
         local invScale = 1 / math.max(0.25, scale)
         local net = CR.Navigation.TravelNetwork
-        for _, area in ipairs(self.objectiveAreas) do
-            if type(area.outline) == "table" and #area.outline >= 3 then
-                local outlineSrc = area._worldOutline or area.outline
-                local projX, projY = {}, {}
-                local n = #area.outline
-                for i = 1, n do
-                    projX[i], projY[i] = ProjectToWorldMapNormalized(outlineSrc[i] or area.outline[i], mapID)
-                end
+        local staticKey = string.format("%d:%d:%.1f:%.1f:%.2f", self._revision or 0, mapID, w, h, scale)
+        if self._staticAreaKeys[lineField] ~= staticKey then
+            self._staticAreaKeys[lineField] = staticKey
+            self._lastStaticAreaRedraw = true
+            local usedArea = 0
+            local usedFill = 0
+            for _, area in ipairs(self.objectiveAreas) do
+                if type(area.outline) == "table" and #area.outline >= 3 then
+                    local outlineSrc = area._worldOutline or area.outline
+                    local n = #area.outline
+                    for i = 1, n do
+                        _projX[i], _projY[i] = ProjectToWorldMapNormalized(outlineSrc[i] or area.outline[i], mapID)
+                    end
 
-                -- Pass 0: Light translucent green interior fill (ARTWORK layer underneath OVERLAY borders)
-                if fillPool then
-                    local fillColor = area.isPrimary and self.AREA_FILL_PRIMARY_COLOR or self.AREA_FILL_SECONDARY_COLOR
-                    usedFill = FillPolygonRect(fillPool, container, usedFill, projX, projY, n, w, h, fillColor, self.FILL_SCANLINES_WORLD)
-                end
+                    -- Pass 0: Light translucent green interior fill (ARTWORK layer underneath OVERLAY borders)
+                    if fillPool then
+                        local fillColor = area.isPrimary and self.AREA_FILL_PRIMARY_COLOR or self.AREA_FILL_SECONDARY_COLOR
+                        usedFill = FillPolygonRect(fillPool, container, usedFill, _projX, _projY, n, w, h, fillColor, self.FILL_SCANLINES_WORLD)
+                    end
 
-                -- Pass 1: Soft outer green halo
-                local glowColor = area.isPrimary and self.AREA_OUTLINE_PRIMARY_GLOW or self.AREA_OUTLINE_SECONDARY_GLOW
-                local glowThick = baseThickness * (area.isPrimary and 2.3 or 1.8) * invScale
-                for i = 1, n do
-                    local ni = (i % n) + 1
-                    local ax, ay, bx, by = projX[i], projY[i], projX[ni], projY[ni]
-                    if ax and ay and bx and by then
-                        local cax, cay, cbx, cby = self:ClipSegmentRect(ax, ay, bx, by)
-                        if cax then
-                            usedArea = usedArea + 1
-                            local seg = AcquireWorldSegment(areaPool, container, usedArea, glowThick, glowColor)
-                            if seg and seg.line then
-                                seg.line:SetStartPoint("TOPLEFT", container, cax * w, -cay * h)
-                                seg.line:SetEndPoint("TOPLEFT", container, cbx * w, -cby * h)
-                                seg.line:Show()
-                                if seg.cap and seg.cap.Hide then seg.cap:Hide() end
+                    -- Pass 1: Soft outer green halo
+                    local glowColor = area.isPrimary and self.AREA_OUTLINE_PRIMARY_GLOW or self.AREA_OUTLINE_SECONDARY_GLOW
+                    local glowThick = baseThickness * (area.isPrimary and 2.3 or 1.8) * invScale
+                    for i = 1, n do
+                        local ni = (i % n) + 1
+                        local ax, ay, bx, by = _projX[i], _projY[i], _projX[ni], _projY[ni]
+                        if ax and ay and bx and by then
+                            local cax, cay, cbx, cby = self:ClipSegmentRect(ax, ay, bx, by)
+                            if cax then
+                                usedArea = usedArea + 1
+                                local seg = AcquireWorldSegment(areaPool, container, usedArea, glowThick, glowColor)
+                                if seg and seg.line then
+                                    seg.line:SetStartPoint("TOPLEFT", container, cax * w, -cay * h)
+                                    seg.line:SetEndPoint("TOPLEFT", container, cbx * w, -cby * h)
+                                    seg.line:Show()
+                                    if seg.cap and seg.cap.Hide then seg.cap:Hide() end
+                                end
                             end
                         end
                     end
-                end
 
-                -- Pass 2: Crisp green perimeter outline
-                local coreColor = area.isPrimary and self.AREA_OUTLINE_PRIMARY_COLOR or self.AREA_OUTLINE_SECONDARY_COLOR
-                local coreThick = baseThickness * (area.isPrimary and 1.05 or 0.82) * invScale
-                for i = 1, n do
-                    local ni = (i % n) + 1
-                    local ax, ay, bx, by = projX[i], projY[i], projX[ni], projY[ni]
-                    if ax and ay and bx and by then
-                        local cax, cay, cbx, cby = self:ClipSegmentRect(ax, ay, bx, by)
-                        if cax then
-                            usedArea = usedArea + 1
-                            local seg = AcquireWorldSegment(areaPool, container, usedArea, coreThick, coreColor)
-                            if seg and seg.line then
-                                local axPx, ayPx = cax * w, -cay * h
-                                local bxPx, byPx = cbx * w, -cby * h
-                                seg.line:SetStartPoint("TOPLEFT", container, axPx, ayPx)
-                                seg.line:SetEndPoint("TOPLEFT", container, bxPx, byPx)
-                                seg.line:Show()
-                                if seg.cap then
-                                    seg.cap:ClearAllPoints()
-                                    seg.cap:SetPoint("CENTER", container, "TOPLEFT", bxPx, byPx)
-                                    seg.cap:Show()
+                    -- Pass 2: Crisp green perimeter outline
+                    local coreColor = area.isPrimary and self.AREA_OUTLINE_PRIMARY_COLOR or self.AREA_OUTLINE_SECONDARY_COLOR
+                    local coreThick = baseThickness * (area.isPrimary and 1.05 or 0.82) * invScale
+                    for i = 1, n do
+                        local ni = (i % n) + 1
+                        local ax, ay, bx, by = _projX[i], _projY[i], _projX[ni], _projY[ni]
+                        if ax and ay and bx and by then
+                            local cax, cay, cbx, cby = self:ClipSegmentRect(ax, ay, bx, by)
+                            if cax then
+                                usedArea = usedArea + 1
+                                local seg = AcquireWorldSegment(areaPool, container, usedArea, coreThick, coreColor)
+                                if seg and seg.line then
+                                    seg.line:SetStartPoint("TOPLEFT", container, cax * w, -cay * h)
+                                    seg.line:SetEndPoint("TOPLEFT", container, cbx * w, -cby * h)
+                                    seg.line:Show()
+                                    if seg.cap and seg.cap.Hide then seg.cap:Hide() end
                                 end
                             end
                         end
                     end
                 end
+            end
+            for i = usedArea + 1, #areaPool do
+                local seg = areaPool[i]
+                if seg then
+                    if seg.line and seg.line.Hide then seg.line:Hide() end
+                    if seg.cap and seg.cap.Hide then seg.cap:Hide() end
+                end
+            end
+            if fillPool then
+                for i = usedFill + 1, #fillPool do
+                    if fillPool[i] and fillPool[i].Hide then fillPool[i]:Hide() end
+                end
+            end
+        else
+            self._lastStaticAreaRedraw = false
+        end
 
-                -- Player-to-secondary-area curved dashed path branch (hidden once player is fighting inside area)
-                if not suppressed and not area.isPrimary and playerPos and area.center then
+        -- Dynamic player-to-secondary-area curved dashed branches (hidden once player is inside area)
+        local usedBranch = 0
+        if branchPool and not suppressed and playerPos then
+            local branchThick = baseThickness * 0.72 * invScale
+            for _, area in ipairs(self.objectiveAreas) do
+                if not area.isPrimary and area.center and type(area.outline) == "table" and #area.outline >= 3 then
                     local dist = net and net.PlanarDistance and net:PlanarDistance(playerPos, area.center) or math.huge
                     if dist > ((area.radiusYards or 80) * 0.90) then
                         local edgePt = self:FindClosestOutlinePoint(area, playerPos)
                         local branchPts = self:BuildBranchPolyline(playerPos, edgePt)
                         if branchPts and #branchPts >= 2 then
-                            local branchThick = baseThickness * 0.72 * invScale
                             local prevBX, prevBY = ProjectToWorldMapNormalized(branchPts[1], mapID)
                             for bi = 2, #branchPts do
                                 local nbx, nby = ProjectToWorldMapNormalized(branchPts[bi], mapID)
@@ -1156,8 +1190,8 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
                                         for d = 0, count - 1 do
                                             local t0 = d / count
                                             local t1 = (d + 0.55) / count
-                                            usedArea = usedArea + 1
-                                            local seg = AcquireWorldSegment(areaPool, container, usedArea, branchThick, self.AREA_BRANCH_COLOR)
+                                            usedBranch = usedBranch + 1
+                                            local seg = AcquireWorldSegment(branchPool, container, usedBranch, branchThick, self.AREA_BRANCH_COLOR)
                                             if seg and seg.line then
                                                 seg.line:SetStartPoint("TOPLEFT", container, axPx + dxPx * t0, ayPx + dyPx * t0)
                                                 seg.line:SetEndPoint("TOPLEFT", container, axPx + dxPx * t1, ayPx + dyPx * t1)
@@ -1174,21 +1208,20 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
                 end
             end
         end
-        for i = usedArea + 1, #areaPool do
-            local seg = areaPool[i]
-            if seg then
-                if seg.line and seg.line.Hide then seg.line:Hide() end
-                if seg.cap and seg.cap.Hide then seg.cap:Hide() end
-            end
-        end
-        if fillPool then
-            for i = usedFill + 1, #fillPool do
-                if fillPool[i] and fillPool[i].Hide then fillPool[i]:Hide() end
+        if branchPool then
+            for i = usedBranch + 1, #branchPool do
+                local seg = branchPool[i]
+                if seg then
+                    if seg.line and seg.line.Hide then seg.line:Hide() end
+                    if seg.cap and seg.cap.Hide then seg.cap:Hide() end
+                end
             end
         end
     else
+        self._staticAreaKeys[lineField] = nil
         if areaPool then self:HidePool(areaPool) end
         if fillPool then self:HidePool(fillPool) end
+        if branchPool then self:HidePool(branchPool) end
     end
 
     if hasAreas and self.objectiveAreas[1] and pts and #pts >= 2 then
@@ -1258,14 +1291,14 @@ end
 
 function MapLines:UpdateWorldMap(pts, suppressed, playerPos)
     self:UpdateMapSurface(
-        _G.WorldMapFrame, "worldLineFrame", self.worldPool, self.worldAreaPool, self.worldFillPool, "worldMarker",
+        _G.WorldMapFrame, "worldLineFrame", self.worldPool, self.worldAreaPool, self.worldFillPool, self.worldBranchPool, "worldMarker",
         self.WORLD_THICKNESS, self.WORLD_MARKER_SIZE, pts, suppressed, playerPos
     )
 end
 
 function MapLines:UpdateBattlefieldMap(pts, suppressed, playerPos)
     self:UpdateMapSurface(
-        _G.BattlefieldMapFrame, "battlefieldLineFrame", self.battlefieldPool, self.battlefieldAreaPool, self.battlefieldFillPool, "battlefieldMarker",
+        _G.BattlefieldMapFrame, "battlefieldLineFrame", self.battlefieldPool, self.battlefieldAreaPool, self.battlefieldFillPool, self.battlefieldBranchPool, "battlefieldMarker",
         self.BATTLEFIELD_THICKNESS, self.BATTLEFIELD_MARKER_SIZE, pts, suppressed, playerPos
     )
 end
@@ -1290,6 +1323,7 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
         self:HidePool(self.minimapPool)
         self:HidePool(self.minimapAreaPool)
         self:HidePool(self.minimapFillPool)
+        self:HidePool(self.minimapBranchPool)
         if self.minimapMarker and self.minimapMarker.Hide then self.minimapMarker:Hide() end
         return
     end
@@ -1299,6 +1333,7 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
         self:HidePool(self.minimapPool)
         self:HidePool(self.minimapAreaPool)
         self:HidePool(self.minimapFillPool)
+        self:HidePool(self.minimapBranchPool)
         if self.minimapMarker and self.minimapMarker.Hide then self.minimapMarker:Hide() end
         return
     end
@@ -1370,60 +1405,44 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
 
     local usedArea = 0
     local usedFill = 0
+    local usedBranch = 0
     if hasAreas then
         for _, area in ipairs(self.objectiveAreas) do
             if type(area.outline) == "table" and #area.outline >= 3 then
-                local outlineSrc = area._worldOutline or area.outline
-                local projX, projY = {}, {}
-                local n = #area.outline
-                for i = 1, n do
-                    projX[i], projY[i] = ProjectMinimapNormalized(outlineSrc[i] or area.outline[i], wp, net, radius, rotate, sinF, cosF)
-                end
-
-                local fillColor = area.isPrimary and self.AREA_FILL_PRIMARY_COLOR or self.AREA_FILL_SECONDARY_COLOR
-                usedFill = FillPolygonCircle(self.minimapFillPool, mm, usedFill, projX, projY, n, mmW, mmH, fillColor, self.FILL_SCANLINES_MINIMAP, 0.94)
-
-                local glowColor = area.isPrimary and self.AREA_OUTLINE_PRIMARY_GLOW or self.AREA_OUTLINE_SECONDARY_GLOW
-                local glowThick = self.MINIMAP_THICKNESS * (area.isPrimary and 2.1 or 1.6)
-                for i = 1, n do
-                    local ni = (i % n) + 1
-                    local ax, ay, bx, by = projX[i], projY[i], projX[ni], projY[ni]
-                    if ax and ay and bx and by then
-                        local cax, cay, cbx, cby = self:ClipSegmentCircle(ax, ay, bx, by, 0.94)
-                        if cax then
-                            usedArea = usedArea + 1
-                            local line = AcquireMinimapLine(self.minimapAreaPool, mm, usedArea, glowThick, glowColor)
-                            if line then
-                                line:SetStartPoint("CENTER", mm, cax * mmW, cay * mmH)
-                                line:SetEndPoint("CENTER", mm, cbx * mmW, cby * mmH)
-                                line:Show()
-                            end
-                        end
+                local cDist = (area.center and net and net.PlanarDistance) and net:PlanarDistance(playerPos, area.center) or 0
+                local areaR = area.radiusYards or 95
+                if cDist <= (radius + areaR + 40) then
+                    local outlineSrc = area._worldOutline or area.outline
+                    local n = #area.outline
+                    for i = 1, n do
+                        _projX[i], _projY[i] = ProjectMinimapNormalized(outlineSrc[i] or area.outline[i], wp, net, radius, rotate, sinF, cosF)
                     end
-                end
 
-                local coreColor = area.isPrimary and self.AREA_OUTLINE_PRIMARY_COLOR or self.AREA_OUTLINE_SECONDARY_COLOR
-                local coreThick = self.MINIMAP_THICKNESS * (area.isPrimary and 1.0 or 0.80)
-                for i = 1, n do
-                    local ni = (i % n) + 1
-                    local ax, ay, bx, by = projX[i], projY[i], projX[ni], projY[ni]
-                    if ax and ay and bx and by then
-                        local cax, cay, cbx, cby = self:ClipSegmentCircle(ax, ay, bx, by, 0.94)
-                        if cax then
-                            usedArea = usedArea + 1
-                            local line = AcquireMinimapLine(self.minimapAreaPool, mm, usedArea, coreThick, coreColor)
-                            if line then
-                                line:SetStartPoint("CENTER", mm, cax * mmW, cay * mmH)
-                                line:SetEndPoint("CENTER", mm, cbx * mmW, cby * mmH)
-                                line:Show()
+                    local fillColor = area.isPrimary and self.AREA_FILL_PRIMARY_COLOR or self.AREA_FILL_SECONDARY_COLOR
+                    usedFill = FillPolygonCircle(self.minimapFillPool, mm, usedFill, _projX, _projY, n, mmW, mmH, fillColor, self.FILL_SCANLINES_MINIMAP, 0.94)
+
+                    local borderColor = area.isPrimary and self.AREA_OUTLINE_PRIMARY_COLOR or self.AREA_OUTLINE_SECONDARY_COLOR
+                    local borderThick = self.MINIMAP_THICKNESS * (area.isPrimary and 1.15 or 0.85)
+                    for i = 1, n do
+                        local ni = (i % n) + 1
+                        local ax, ay, bx, by = _projX[i], _projY[i], _projX[ni], _projY[ni]
+                        if ax and ay and bx and by then
+                            local cax, cay, cbx, cby = self:ClipSegmentCircle(ax, ay, bx, by, 0.94)
+                            if cax then
+                                usedArea = usedArea + 1
+                                local line = AcquireMinimapLine(self.minimapAreaPool, mm, usedArea, borderThick, borderColor)
+                                if line then
+                                    line:SetStartPoint("CENTER", mm, cax * mmW, cay * mmH)
+                                    line:SetEndPoint("CENTER", mm, cbx * mmW, cby * mmH)
+                                    line:Show()
+                                end
                             end
                         end
                     end
                 end
 
                 if not suppressed and not area.isPrimary and area.center then
-                    local dist = net and net.PlanarDistance and net:PlanarDistance(playerPos, area.center) or math.huge
-                    if dist > ((area.radiusYards or 80) * 0.90) then
+                    if cDist > ((area.radiusYards or 80) * 0.90) then
                         local edgePt = self:FindClosestOutlinePoint(area, playerPos)
                         local branchPts = self:BuildBranchPolyline(playerPos, edgePt)
                         if branchPts and #branchPts >= 2 then
@@ -1441,8 +1460,8 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
                                         for d = 0, count - 1 do
                                             local t0 = d / count
                                             local t1 = (d + 0.55) / count
-                                            usedArea = usedArea + 1
-                                            local line = AcquireMinimapLine(self.minimapAreaPool, mm, usedArea, self.MINIMAP_THICKNESS * 0.72, self.AREA_BRANCH_COLOR)
+                                            usedBranch = usedBranch + 1
+                                            local line = AcquireMinimapLine(self.minimapBranchPool, mm, usedBranch, self.MINIMAP_THICKNESS * 0.72, self.AREA_BRANCH_COLOR)
                                             if line then
                                                 line:SetStartPoint("CENTER", mm, axPx + dxPx * t0, ayPx + dyPx * t0)
                                                 line:SetEndPoint("CENTER", mm, axPx + dxPx * t1, ayPx + dyPx * t1)
@@ -1464,9 +1483,13 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
         for i = usedFill + 1, #self.minimapFillPool do
             self.minimapFillPool[i]:Hide()
         end
+        for i = usedBranch + 1, #self.minimapBranchPool do
+            self.minimapBranchPool[i]:Hide()
+        end
     else
         self:HidePool(self.minimapAreaPool)
         self:HidePool(self.minimapFillPool)
+        self:HidePool(self.minimapBranchPool)
     end
 
     if primaryArea and pts and #pts >= 2 then
@@ -1526,18 +1549,21 @@ local function HookSingleMapFrame(mapFrame)
     if type(mapFrame.OnCanvasScaleChanged) == "function" then
         _G.hooksecurefunc(mapFrame, "OnCanvasScaleChanged", function()
             MapLines._lastRefreshKey = nil
+            MapLines._staticAreaKeys = {}
             MapLines:RefreshNow()
         end)
     end
     if type(mapFrame.SetMapID) == "function" then
         _G.hooksecurefunc(mapFrame, "SetMapID", function()
             MapLines._lastRefreshKey = nil
+            MapLines._staticAreaKeys = {}
             MapLines:RefreshNow()
         end)
     end
     if type(mapFrame.HookScript) == "function" then
         pcall(mapFrame.HookScript, mapFrame, "OnShow", function()
             MapLines._lastRefreshKey = nil
+            MapLines._staticAreaKeys = {}
             MapLines:RefreshNow()
         end)
     end
@@ -1563,15 +1589,19 @@ function MapLines:RefreshNow()
     if not showLines then
         if self._lastRefreshKey == "hidden" then return end
         self._lastRefreshKey = "hidden"
+        self._staticAreaKeys = {}
         self:HidePool(self.worldPool)
         self:HidePool(self.worldAreaPool)
         self:HidePool(self.worldFillPool)
+        self:HidePool(self.worldBranchPool)
         self:HidePool(self.battlefieldPool)
         self:HidePool(self.battlefieldAreaPool)
         self:HidePool(self.battlefieldFillPool)
+        self:HidePool(self.battlefieldBranchPool)
         self:HidePool(self.minimapPool)
         self:HidePool(self.minimapAreaPool)
         self:HidePool(self.minimapFillPool)
+        self:HidePool(self.minimapBranchPool)
         self:HideMarkers()
         return
     end
@@ -1592,8 +1622,8 @@ function MapLines:RefreshNow()
         local okF, rf = pcall(_G.GetPlayerFacing)
         if okF and IsSafeNumber(rf) then facing = math.floor(rf * 50 + 0.5) end
     end
-    local pxKey = pos and IsSafeNumber(pos.x) and math.floor(pos.x * 4 + 0.5) or 0
-    local pyKey = pos and IsSafeNumber(pos.y) and math.floor(pos.y * 4 + 0.5) or 0
+    local pxKey = pos and IsSafeNumber(pos.x) and math.floor(pos.x / 1.5 + 0.5) or 0
+    local pyKey = pos and IsSafeNumber(pos.y) and math.floor(pos.y / 1.5 + 0.5) or 0
     local rKey = string.format("%d:%d:%d:%d:%s:%s:%.2f:%s:%s:%s:%s",
         self._revision or 0, pxKey, pyKey, facing,
         tostring(wmShown == true), tostring(wmMap), tonumber(wmScale) or 0,
