@@ -20,11 +20,25 @@ Arrow.TEXTURE_ROWS = 12
 Arrow.CELL_WIDTH = 56
 Arrow.CELL_HEIGHT = 42
 Arrow.LOOKAHEAD_YARDS = 25
+Arrow.LOOKAHEAD_TIME_SEC = 2.6
+Arrow.MIN_LOOKAHEAD_YARDS = 24
+Arrow.MAX_LOOKAHEAD_YARDS = 75
+Arrow.MAX_INTERCEPT_YARDS = 135
+Arrow.TANGENT_SPAN_YARDS = 28
 Arrow.OFF_PATH_YARDS = 45
+Arrow.SMOOTH_TAU_SMALL = 0.28
+Arrow.SMOOTH_TAU_LARGE = 0.08
+Arrow.CELL_HYSTERESIS_RATIO = 0.62
 Arrow.UPDATE_INTERVAL = 0.033
 
 local FULL_TURN = 2 * math.pi
 local TOTAL_CELLS = Arrow.TEXTURE_COLUMNS * Arrow.TEXTURE_ROWS
+local CELL_STEP = FULL_TURN / TOTAL_CELLS
+
+local function NormalizeAngle(a)
+    if not IsSafeNumber(a) then return 0 end
+    return ((a + math.pi) % FULL_TURN) - math.pi
+end
 
 function Arrow:FormatDistance(yards)
     if not yards or yards == math.huge then return "--" end
@@ -71,15 +85,13 @@ function Arrow:FormatDistanceAndETA(yards, mode)
     return eta and (distStr .. " (" .. eta .. ")") or distStr
 end
 
---- Finds closest projection on path polyline and advances `lookAhead` yards forward along it.
-function Arrow:ResolveLookaheadTarget(polyline, playerW, lookAhead)
+local function ProjectToWorldPolyline(self, polyline, playerW)
     if type(polyline) ~= "table" or #polyline < 2 or not playerW then
         return nil
     end
     if not IsSafeNumber(playerW.x) or not IsSafeNumber(playerW.y) then
         return nil
     end
-    lookAhead = lookAhead or self.LOOKAHEAD_YARDS
     local net = CR.Navigation.TravelNetwork
 
     local bestSeg = 1
@@ -128,34 +140,115 @@ function Arrow:ResolveLookaheadTarget(polyline, playerW, lookAhead)
     end
 
     if bestDistSq == math.huge then return nil end
-    if bestDistSq > (self.OFF_PATH_YARDS * self.OFF_PATH_YARDS) then
-        return { x = bestProjX, y = bestProjY, instanceID = playerW.instanceID or 1 }
-    end
+    return wPts, bestSeg, bestT, bestDistSq, bestProjX, bestProjY
+end
 
-    local remaining = lookAhead
-    for i = bestSeg, #wPts - 1 do
+local function AdvanceAlongPolyline(wPts, startSeg, startT, distanceYards)
+    local remaining = distanceYards
+    for i = startSeg, #wPts - 1 do
         local a, b = wPts[i], wPts[i + 1]
         if a and b and IsSafeNumber(a.x) and IsSafeNumber(a.y) and IsSafeNumber(b.x) and IsSafeNumber(b.y) then
-            local startT = (i == bestSeg) and bestT or 0
+            local segT = (i == startSeg) and startT or 0
             local segLen = math.sqrt((b.x - a.x) ^ 2 + (b.y - a.y) ^ 2)
-            local avail = segLen * (1 - startT)
+            local avail = segLen * (1 - segT)
             if avail >= remaining and segLen > 0 then
-                local tFinal = startT + (remaining / segLen)
-                return {
-                    x = a.x + tFinal * (b.x - a.x),
-                    y = a.y + tFinal * (b.y - a.y),
-                    instanceID = playerW.instanceID or 1,
-                }
+                local tFinal = segT + (remaining / segLen)
+                return a.x + tFinal * (b.x - a.x), a.y + tFinal * (b.y - a.y)
             end
             remaining = remaining - avail
         end
     end
-
     local last = wPts[#wPts]
     if last and IsSafeNumber(last.x) and IsSafeNumber(last.y) then
-        return { x = last.x, y = last.y, instanceID = playerW.instanceID or 1 }
+        return last.x, last.y
+    end
+    return nil, nil
+end
+
+--- Finds closest projection on path polyline and advances `lookAhead` yards forward along it.
+function Arrow:ResolveLookaheadTarget(polyline, playerW, lookAhead)
+    local wPts, bestSeg, bestT, bestDistSq, bestProjX, bestProjY = ProjectToWorldPolyline(self, polyline, playerW)
+    if not wPts then return nil end
+    if bestDistSq > (self.OFF_PATH_YARDS * self.OFF_PATH_YARDS) then
+        return { x = bestProjX, y = bestProjY, instanceID = playerW.instanceID or 1 }
+    end
+    local ax, ay = AdvanceAlongPolyline(wPts, bestSeg, bestT, lookAhead or self.LOOKAHEAD_YARDS)
+    if ax and ay then
+        return { x = ax, y = ay, instanceID = playerW.instanceID or 1 }
     end
     return nil
+end
+
+--- Speed-, heading-, and cross-track-aware smooth merge steering target along the route polyline.
+function Arrow:ComputeSteeringTarget(polyline, playerW, speedYPS, facing, travelMode)
+    local wPts, bestSeg, bestT, bestDistSq, bestProjX, bestProjY = ProjectToWorldPolyline(self, polyline, playerW)
+    if not wPts then return nil end
+
+    local crossTrack = math.sqrt(bestDistSq)
+    local tanX, tanY = AdvanceAlongPolyline(wPts, bestSeg, bestT, self.TANGENT_SPAN_YARDS)
+    local tx = (tanX or bestProjX) - bestProjX
+    local ty = (tanY or bestProjY) - bestProjY
+    local tLen = math.sqrt(tx * tx + ty * ty)
+    if tLen < 1e-3 then
+        local last = wPts[#wPts]
+        if last and IsSafeNumber(last.x) and IsSafeNumber(last.y) then
+            tx = last.x - playerW.x
+            ty = last.y - playerW.y
+            tLen = math.sqrt(tx * tx + ty * ty)
+        end
+    end
+
+    local alignCos = 0
+    if tLen >= 1e-3 and IsSafeNumber(facing) then
+        local routeDirX, routeDirY = tx / tLen, ty / tLen
+        alignCos = math.cos(facing) * routeDirX + math.sin(facing) * routeDirY
+    end
+    local alignPos = math.max(0, alignCos)
+
+    local speed = (IsSafeNumber(speedYPS) and speedYPS > 0.5) and speedYPS or self:GetEffectiveSpeedYPS(travelMode)
+    local lSpeed = math.max(self.MIN_LOOKAHEAD_YARDS, math.min(self.MAX_LOOKAHEAD_YARDS, speed * self.LOOKAHEAD_TIME_SEC))
+    if alignCos < -0.25 then
+        lSpeed = math.max(18, lSpeed * math.max(0.60, 1 + 0.35 * alignCos))
+    end
+    local rejoinExtra = math.min(crossTrack * (0.55 + 0.85 * alignPos), 90)
+    local lookAhead = math.min(self.MAX_INTERCEPT_YARDS, lSpeed + rejoinExtra)
+
+    local aimX, aimY = AdvanceAlongPolyline(wPts, bestSeg, bestT, lookAhead)
+    if not aimX or not aimY then return nil end
+    return {
+        x = aimX,
+        y = aimY,
+        instanceID = playerW.instanceID or 1,
+        crossTrack = crossTrack,
+        lookAhead = lookAhead,
+        alignCos = alignCos,
+    }
+end
+
+function Arrow:SmoothRelativeAngle(rawRelAngle, dt)
+    local target = NormalizeAngle(rawRelAngle)
+    if self._smoothedRelAngle == nil then
+        self._smoothedRelAngle = target
+        return target
+    end
+    local diff = NormalizeAngle(target - self._smoothedRelAngle)
+    local tBlend = math.min(1, math.abs(diff) / (math.pi * 0.5))
+    local tau = self.SMOOTH_TAU_SMALL + (self.SMOOTH_TAU_LARGE - self.SMOOTH_TAU_SMALL) * (tBlend * tBlend)
+    local clampedDt = math.min(0.25, math.max(0.005, IsSafeNumber(dt) and dt or self.UPDATE_INTERVAL))
+    local alpha = 1 - math.exp(-clampedDt / math.max(0.02, tau))
+    self._smoothedRelAngle = NormalizeAngle(self._smoothedRelAngle + diff * alpha)
+    return self._smoothedRelAngle
+end
+
+function Arrow:SelectSpriteCell(angle)
+    local norm = NormalizeAngle(angle)
+    if self._lastCell ~= nil then
+        local centerAngle = self._lastCell * CELL_STEP
+        if math.abs(NormalizeAngle(norm - centerAngle)) <= (CELL_STEP * self.CELL_HYSTERESIS_RATIO) then
+            return self._lastCell
+        end
+    end
+    return math.floor(norm / FULL_TURN * TOTAL_CELLS + 0.5) % TOTAL_CELLS
 end
 
 local function ColorForAngle(absAngle)
@@ -249,6 +342,9 @@ function Arrow:SetTarget(target)
     end
     self._lastAreaEvalRev = nil
     self._lastAreaSuppressed = nil
+    self._smoothedRelAngle = nil
+    self._lastRefreshTime = nil
+    self._lastCell = nil
     self:RefreshNow()
 end
 
@@ -282,10 +378,13 @@ function Arrow:Clear()
     self.target = nil
     self._lastAreaEvalRev = nil
     self._lastAreaSuppressed = nil
+    self._smoothedRelAngle = nil
+    self._lastRefreshTime = nil
+    self._lastCell = nil
     if self.frame then self.frame:Hide() end
 end
 
-function Arrow:RefreshNow()
+function Arrow:RefreshNow(elapsed)
     local f = self:EnsureFrame()
     if not f then return end
     if (CR.Config and CR.Config.Get and CR.Config:Get("showArrow") == false) or not self.target or not self.target.pos then
@@ -348,12 +447,6 @@ function Arrow:RefreshNow()
     end
 
     local finalDist = math.sqrt((wt.x - wp.x) ^ 2 + (wt.y - wp.y) ^ 2)
-    local aim = self:ResolveLookaheadTarget(self.target.worldPolyline or self.target.polyline, wp, self.LOOKAHEAD_YARDS) or wt
-
-    -- Bearing in WoW UnitPosition axes: x=North, y=West
-    local westDelta = aim.y - wp.y
-    local northDelta = aim.x - wp.x
-    local bearing = math.atan2(westDelta, northDelta)
     local facing = 0
     if _G.GetPlayerFacing then
         local okF, rawFacing = pcall(_G.GetPlayerFacing)
@@ -361,12 +454,31 @@ function Arrow:RefreshNow()
             facing = rawFacing
         end
     end
-    local relAngle = ((bearing - facing) + math.pi) % FULL_TURN - math.pi
+    local speed = self:GetEffectiveSpeedYPS(self.target.travelMode)
+    local aim = self:ComputeSteeringTarget(self.target.worldPolyline or self.target.polyline, wp, speed, facing, self.target.travelMode) or wt
 
-    local r, g, b = ColorForAngle(math.abs(relAngle))
+    -- Bearing in WoW UnitPosition axes: x=North, y=West
+    local westDelta = aim.y - wp.y
+    local northDelta = aim.x - wp.x
+    local bearing = math.atan2(westDelta, northDelta)
+    local rawRelAngle = NormalizeAngle(bearing - facing)
+
+    local dt = IsSafeNumber(elapsed) and elapsed > 0 and elapsed or nil
+    local now = _G.GetTime and _G.GetTime()
+    if not dt and IsSafeNumber(now) then
+        if IsSafeNumber(self._lastRefreshTime) and now > self._lastRefreshTime then
+            dt = now - self._lastRefreshTime
+        end
+    end
+    if IsSafeNumber(now) then
+        self._lastRefreshTime = now
+    end
+    local displayAngle = self:SmoothRelativeAngle(rawRelAngle, dt or self.UPDATE_INTERVAL)
+
+    local r, g, b = ColorForAngle(math.abs(displayAngle))
     f.arrow:SetVertexColor(r, g, b)
 
-    local cell = math.floor(relAngle / FULL_TURN * TOTAL_CELLS + 0.5) % TOTAL_CELLS
+    local cell = self:SelectSpriteCell(displayAngle)
     if self._lastCell ~= cell then
         local col = cell % self.TEXTURE_COLUMNS
         local row = math.floor(cell / self.TEXTURE_COLUMNS)
@@ -398,6 +510,7 @@ if _G.CreateFrame then
             offPathAccum = offPathAccum + dt
             proxAccum = proxAccum + dt
             if accum < Arrow.UPDATE_INTERVAL then return end
+            local stepDt = accum
             accum = 0
             local pos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
             local onTaxi = _G.UnitOnTaxi and _G.UnitOnTaxi("player") == true or false
@@ -460,7 +573,7 @@ if _G.CreateFrame then
                 end
             end
             if Arrow.target then
-                Arrow:RefreshNow()
+                Arrow:RefreshNow(stepDt)
             end
         end)
     end

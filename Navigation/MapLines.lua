@@ -17,6 +17,7 @@ end
 MapLines.LINE_COLOR = { 1.00, 0.82, 0.16, 0.94 }
 MapLines.MARKER_COLOR = { 1.00, 0.84, 0.18, 1.00 }
 MapLines.MARKER_TEXTURE = "Interface\\AddOns\\ChronoRoute\\Assets\\Icon.tga"
+MapLines.MINIMAP_CHEVRON_TEXTURE = "Interface\\AddOns\\ChronoRoute\\Assets\\MinimapChevron.tga"
 MapLines.CAP_TEXTURE = "Interface\\AddOns\\ChronoRoute\\Assets\\route-line-cap.tga"
 MapLines.WORLD_THICKNESS = 2.6
 MapLines.BATTLEFIELD_THICKNESS = 2.0
@@ -1412,6 +1413,13 @@ local function ProjectMinimapNormalized(pt, wp, net, radius, rotate, sinF, cosF)
     return rx / radius, ry / radius
 end
 
+function MapLines:ComputeEdgeChevronRotation(mx, my)
+    if not IsSafeNumber(mx) or not IsSafeNumber(my) or (mx == 0 and my == 0) then
+        return 0
+    end
+    return math.atan2(my, mx) - (math.pi * 0.5)
+end
+
 function MapLines:UpdateMinimap(pts, playerPos, suppressed)
     local mm = _G.Minimap
     if not mm or not mm.IsShown or not mm:IsShown() or not playerPos then
@@ -1479,13 +1487,28 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
         local mx, my = ProjectMinimapNormalized(m.pos, wp, net, radius, rotate, sinF, cosF)
         if mx and my then
             local r = math.sqrt(mx * mx + my * my)
-            if r > 0.94 then
+            local isOutside = r > 0.94
+            if isOutside then
                 mx = (mx / r) * 0.94
                 my = (my / r) * 0.94
             end
+            local mSize = isOutside and 16 or 14
             local mLevel = ((mm.GetFrameLevel and mm:GetFrameLevel()) or 5) + 15
-            self.minimapMarker = EnsureMarkerFrame(self.minimapMarker, mm, 14, mLevel, nil, mStyle.markerColor)
+            self.minimapMarker = EnsureMarkerFrame(self.minimapMarker, mm, mSize, mLevel, nil, mStyle.markerColor)
             if self.minimapMarker then
+                if self.minimapMarker.icon then
+                    local targetTex = isOutside and self.MINIMAP_CHEVRON_TEXTURE or self.MARKER_TEXTURE
+                    if self.minimapMarker._activeTexture ~= targetTex and self.minimapMarker.icon.SetTexture then
+                        self.minimapMarker.icon:SetTexture(targetTex)
+                        self.minimapMarker._activeTexture = targetTex
+                    end
+                    local rot = isOutside and self:ComputeEdgeChevronRotation(mx, my) or 0
+                    if self.minimapMarker.icon.SetRotation and self.minimapMarker._edgeRotation ~= rot then
+                        self.minimapMarker.icon:SetRotation(rot)
+                    end
+                    self.minimapMarker._isEdgeChevron = isOutside
+                    self.minimapMarker._edgeRotation = rot
+                end
                 ConfigureMarkerButton(self.minimapMarker, m.title, m.subtitle)
                 self.minimapMarker:ClearAllPoints()
                 self.minimapMarker:SetPoint("CENTER", mm, "CENTER", mx * mmW, my * mmH)

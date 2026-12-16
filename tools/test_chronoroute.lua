@@ -7261,4 +7261,173 @@ do
     cap._lastGraveyardPos = savedGYPos
 end
 
+print("[Test 54] Golden Minimap Edge Chevron & Smooth Speed/Angle-Aware Crazy Arrow Steering")
+do
+    local ml = assert(CR.Navigation.MapLines, "MapLines must exist")
+    local arr = assert(CR.Navigation.Arrow, "Arrow must exist")
+
+    -- 1. MinimapChevron.tga exists & valid 64x64 32-bit TGA header
+    local f = assert(io.open("Assets/MinimapChevron.tga", "rb"), "Assets/MinimapChevron.tga must exist")
+    local bytes = f:read(18)
+    f:close()
+    assertTrue(bytes and #bytes == 18 and bytes:byte(3) == 2 and bytes:byte(17) == 32,
+        "MinimapChevron.tga must be 32-bit uncompressed TGA")
+    assertEq(bytes:byte(13) + bytes:byte(14) * 256, 64, "MinimapChevron width must be 64")
+    assertEq(bytes:byte(15) + bytes:byte(16) * 256, 64, "MinimapChevron height must be 64")
+
+    -- 2. Edge chevron rotation angles (North=0, West=+pi/2, South=+-pi, East=-pi/2)
+    assertTrue(math.abs(ml:ComputeEdgeChevronRotation(0, 1) - 0) < 1e-6, "North chevron rotation must be 0")
+    assertTrue(math.abs(ml:ComputeEdgeChevronRotation(-1, 0) - (math.pi * 0.5)) < 1e-6, "West chevron rotation must be +pi/2")
+    assertTrue(math.abs(ml:ComputeEdgeChevronRotation(1, 0) + (math.pi * 0.5)) < 1e-6, "East chevron rotation must be -pi/2")
+    local sRot = ml:ComputeEdgeChevronRotation(0, -1)
+    assertTrue(math.abs(math.abs(sRot) - math.pi) < 1e-6, "South chevron rotation magnitude must be pi")
+
+    -- 3. UpdateMinimap switches to MinimapChevron.tga outside minimap & reverts to Icon.tga inside minimap
+    local savedMM = _G.Minimap
+    local savedCF = _G.CreateFrame
+    local savedMMLineFrame = ml.minimapLineFrame
+    local savedMMPool = ml.minimapPool
+    local savedMMAreaPool = ml.minimapAreaPool
+    local savedMMFillPool = ml.minimapFillPool
+    local savedMMBranchPool = ml.minimapBranchPool
+    local savedMMMarker = ml.minimapMarker
+    local savedTargetMarker = ml.targetMarker
+    local savedAreas = ml.objectiveAreas
+    local savedKind = ml.routeKind
+    local savedTravelPhase = ml.isTravelPhase
+    local savedViewRadius = _G.C_Minimap and _G.C_Minimap.GetViewRadius
+
+    local function MakeMockDrawObj()
+        local obj = { _shown = false, _w = 14, _h = 14, _rot = 0 }
+        function obj:Show() self._shown = true end
+        function obj:Hide() self._shown = false end
+        function obj:IsShown() return self._shown == true end
+        function obj:SetColorTexture() end
+        function obj:SetVertexColor(r, g, b, a) self._color = { r, g, b, a } end
+        function obj:SetTexture(p) self._tex = p end
+        function obj:SetRotation(a) self._rot = a end
+        function obj:SetSnapToPixelGrid() end
+        function obj:SetTexelSnappingBias() end
+        function obj:SetThickness() end
+        function obj:SetSize(w, h) self._w = w; self._h = h end
+        function obj:ClearAllPoints() end
+        function obj:SetAllPoints() end
+        function obj:SetPoint() end
+        function obj:SetStartPoint() end
+        function obj:SetEndPoint() end
+        function obj:SetFrameLevel() end
+        function obj:GetFrameLevel() return 10 end
+        function obj:SetParent() end
+        function obj:EnableMouse() end
+        function obj:SetScript() end
+        function obj:SetText() end
+        function obj:SetTextColor() end
+        function obj:CreateFontString() return MakeMockDrawObj() end
+        function obj:CreateLine() return MakeMockDrawObj() end
+        function obj:CreateTexture() return MakeMockDrawObj() end
+        return obj
+    end
+
+    local mockMM = MakeMockDrawObj()
+    mockMM:Show()
+    mockMM.GetWidth = function() return 140 end
+    mockMM.GetHeight = function() return 140 end
+    mockMM.GetZoom = function() return 2 end
+    _G.Minimap = mockMM
+    _G.CreateFrame = function() return MakeMockDrawObj() end
+    _G.C_Minimap = _G.C_Minimap or {}
+    _G.C_Minimap.GetViewRadius = function() return 100 end
+
+    ml.minimapLineFrame = nil
+    ml.minimapPool = {}
+    ml.minimapAreaPool = {}
+    ml.minimapFillPool = {}
+    ml.minimapBranchPool = {}
+    ml.minimapMarker = nil
+    ml.objectiveAreas = nil
+    ml.routeKind = "walk"
+    ml.isTravelPhase = false
+
+    local playerWorld = { instanceID = 1, x = 0, y = 0 }
+    ml.targetMarker = { pos = { instanceID = 1, x = 400, y = 0 }, title = "Far North Objective" }
+    ml:UpdateMinimap({ playerWorld, ml.targetMarker.pos }, playerWorld, false)
+    assertTrue(ml.minimapMarker ~= nil and ml.minimapMarker._isEdgeChevron == true,
+        "Objective outside minimap edge must switch marker to edge chevron")
+    assertEq(ml.minimapMarker.icon._tex, ml.MINIMAP_CHEVRON_TEXTURE,
+        "Edge marker must use MinimapChevron.tga")
+    assertTrue(math.abs(ml.minimapMarker.icon._rot - 0) < 1e-5,
+        "North edge chevron must point straight up (rot=0)")
+    assertEq(ml.minimapMarker._w, 16, "Edge chevron marker size must be 16")
+
+    -- Move objective inside minimap radius (30y east) -> reverts to circle marker with rotation 0
+    ml.targetMarker = { pos = { instanceID = 1, x = 0, y = -30 }, title = "Nearby Objective" }
+    ml:UpdateMinimap({ playerWorld, ml.targetMarker.pos }, playerWorld, false)
+    assertEq(ml.minimapMarker._isEdgeChevron, false, "Inside-minimap objective must clear _isEdgeChevron")
+    assertEq(ml.minimapMarker.icon._tex, ml.MARKER_TEXTURE, "Inside-minimap objective must revert to Icon.tga")
+    assertEq(ml.minimapMarker.icon._rot, 0, "Inside-minimap marker rotation must reset to 0")
+    assertEq(ml.minimapMarker._w, 14, "Inside-minimap marker size must revert to 14")
+
+    _G.Minimap = savedMM
+    _G.CreateFrame = savedCF
+    if _G.C_Minimap then _G.C_Minimap.GetViewRadius = savedViewRadius end
+    ml.minimapLineFrame = savedMMLineFrame
+    ml.minimapPool = savedMMPool
+    ml.minimapAreaPool = savedMMAreaPool
+    ml.minimapFillPool = savedMMFillPool
+    ml.minimapBranchPool = savedMMBranchPool
+    ml.minimapMarker = savedMMMarker
+    ml.targetMarker = savedTargetMarker
+    ml.objectiveAreas = savedAreas
+    ml.routeKind = savedKind
+    ml.isTravelPhase = savedTravelPhase
+
+    -- 4. ComputeSteeringTarget: speed-adaptive lookahead & gentle merge course when off-path
+    local route = {
+        { instanceID = 1, x = 0, y = 0, _isWorld = true },
+        { instanceID = 1, x = 500, y = 0, _isWorld = true },
+    }
+    local offPathPlayer = { instanceID = 1, x = 50, y = 50 } -- 50y West of Northbound route
+
+    local aimWalk = arr:ComputeSteeringTarget(route, offPathPlayer, 7, 0, "walk")
+    local aimMount = arr:ComputeSteeringTarget(route, offPathPlayer, 14, 0, "walk")
+    local aimFly = arr:ComputeSteeringTarget(route, offPathPlayer, 28, 0, "taxi")
+    assertTrue(aimFly.lookAhead > aimMount.lookAhead and aimMount.lookAhead > aimWalk.lookAhead,
+        "Steering lookahead must scale strictly with movement speed")
+
+    -- Moving parallel to route (facing North = 0) 50y off-path should suggest a gentle merge (<35 deg off North, NOT 90 deg!)
+    local interceptAngleDeg = math.deg(math.atan2(aimMount.y - offPathPlayer.y, aimMount.x - offPathPlayer.x))
+    assertTrue(math.abs(interceptAngleDeg) < 35,
+        string.format("Parallel off-path merge must gently angle toward route (<35 deg), got %.1f deg", interceptAngleDeg))
+
+    -- Facing opposite to route (South = pi) should shrink lookAhead relative to moving along route (North = 0)
+    local aimOpposite = arr:ComputeSteeringTarget(route, offPathPlayer, 14, math.pi, "walk")
+    assertTrue(aimOpposite.lookAhead < aimMount.lookAhead,
+        "Facing opposite to route must reduce lookAhead so player turns back smoothly")
+
+    -- 5. SmoothRelativeAngle: gently damps small jitter while converging quickly on large turns
+    arr._smoothedRelAngle = nil
+    arr._lastCell = nil
+    local initAngle = arr:SmoothRelativeAngle(0, 0.033)
+    assertEq(initAngle, 0, "Initial SmoothRelativeAngle must snap cleanly to initial angle")
+    local jitterStep = arr:SmoothRelativeAngle(math.rad(10), 0.033)
+    assertTrue(jitterStep > 0 and jitterStep < math.rad(2.5),
+        "Single 33ms tick for 10 deg perturbation must move <25% (got " .. tostring(math.deg(jitterStep)) .. " deg)")
+
+    arr._smoothedRelAngle = 0
+    local largeStep = arr:SmoothRelativeAngle(math.rad(150), 0.033)
+    local fracSmall = jitterStep / math.rad(10)
+    local fracLarge = largeStep / math.rad(150)
+    assertTrue(fracLarge > fracSmall * 2,
+        string.format("Large turn fraction (%.3f) must converge >2x faster than small jitter fraction (%.3f)", fracLarge, fracSmall))
+
+    -- Hysteresis prevents sprite cell flicker across half-cell edge jitter
+    arr._lastCell = 0
+    local halfCell = (2 * math.pi / (arr.TEXTURE_COLUMNS * arr.TEXTURE_ROWS)) * 0.55
+    assertEq(arr:SelectSpriteCell(halfCell), 0, "Small crossing just past 0.50 cell edge must hold cell 0 via hysteresis")
+    assertTrue(arr:SelectSpriteCell(halfCell * 3) ~= 0, "Clear movement beyond hysteresis band must advance cell")
+
+    arr:Clear()
+    assertEq(arr._smoothedRelAngle, nil, "Arrow:Clear must reset _smoothedRelAngle")
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
