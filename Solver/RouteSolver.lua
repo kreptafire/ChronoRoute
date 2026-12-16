@@ -20,6 +20,8 @@ RouteSolver.EN_ROUTE_PICKUP_MAX_DETOUR_SEC = 18
 RouteSolver.EN_ROUTE_PICKUP_MATCH_YARDS = 350
 RouteSolver.EN_ROUTE_PICKUP_HORIZON_STEPS = 5
 RouteSolver.EN_ROUTE_PICKUP_BETTER_MARGIN_SEC = 4
+RouteSolver.EN_ROUTE_DUNGEON_PICKUP_MAX_DETOUR_SEC = 15
+RouteSolver.EN_ROUTE_DUNGEON_PICKUP_MIN_FREE_SLOTS = 4
 
 local function SortedNumericKeys(tbl)
     local keys = {}
@@ -185,8 +187,11 @@ local function BuildClusterOrder(clusters, fromPos, snapshot, config, oracle, co
                     keep = true
                     break
                 elseif subMode == "recommended" and snapshot.activeQuests and snapshot.activeQuests[qID] then
-                    keep = true
-                    break
+                    local qRec = c.quests and c.quests[qID]
+                    if not (qRec and qRec.isDungeon) then
+                        keep = true
+                        break
+                    end
                 end
             end
             if keep then allowed[#allowed + 1] = c end
@@ -283,7 +288,11 @@ local function IsNodeSatisfied(node, doneNodes, graph, snapshot, collapsed)
             local done = (doneNodes["pickup:" .. qID] == true)
                 or (snapshot.completedQuests and snapshot.completedQuests[qID])
                 or (CR.Compat.QuestAPI and CR.Compat.QuestAPI:IsQuestCompleted(qID))
-            if not active and not done then
+            local skipped = collapsed and (
+                (collapsed.prunedReasons and collapsed.prunedReasons[qID] == "user_skipped")
+                or (collapsed.nodeStates and collapsed.nodeStates["pickup:" .. qID] and collapsed.nodeStates["pickup:" .. qID].status == "skipped")
+            )
+            if not active and not done and not skipped then
                 return false
             end
         end
@@ -1018,12 +1027,62 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                 local cqp = CR.Solver and CR.Solver.ClassQuestPlanner
                 local isDeferredClass = cqp and cqp:IsEnabled(config) and rec
                     and cqp:EvaluateTiming(rec, playerLevel, false, pNode.questID) == "deferred"
+                local scoring = CR.Solver and CR.Solver.Scoring
+                local isRelevantDungeonPickup = strictOutdoor and rec and rec.isDungeon
+                    and not rec.isRepeatable and not rec.isSeasonalEvent
+                    and scoring and scoring:IsLevelRelevantDungeon(rec, playerLevel)
+                    and (freeSlots == nil or freeSlots >= (self.EN_ROUTE_DUNGEON_PICKUP_MIN_FREE_SLOTS or 4))
                 local skipStrict = (strictOutdoor and rec and (
-                    rec.isDungeon
+                    (rec.isDungeon and not isRelevantDungeonPickup)
                     or rec.isRepeatable
-                    or (CR.Solver.Scoring and CR.Solver.Scoring:EstimateQuestXP(rec, playerLevel) <= 0)
+                    or (scoring and scoring:EstimateQuestXP(rec, playerLevel) <= 0)
                 )) or isDeferredClass
                 if st and not st.suppressed and rec and pLoc and not skipStrict then
+                    if isRelevantDungeonPickup then
+                        local existingIdx = findIndexByID(pNode.id)
+                        if not existingIdx then
+                            local maxDetourSec = self.EN_ROUTE_DUNGEON_PICKUP_MAX_DETOUR_SEC or 15
+                            local pickupMaxExtraYards = (maxDetourSec + 15) * 16
+                            local scanEnd = math.min(#orderedNodes, horizonLimit)
+                            local bestPos, bestDetour = nil, math.huge
+                            for pos = minFloor, scanEnd do
+                                local prevLoc = (pos == 1) and startPos or NodeLocation(orderedNodes[pos - 1])
+                                local nextNode = orderedNodes[pos]
+                                local nextLoc = nextNode and NodeLocation(nextNode)
+                                local insLoc = BestNodeLocation(pNode, prevLoc, nextLoc, oracle, snapshot) or pLoc
+                                if prevLoc and insLoc and (prevLoc.instanceID or 1) == (insLoc.instanceID or 1) then
+                                    local doneBefore = buildDoneBefore(pos)
+                                    if IsNodeSatisfied(pNode, doneBefore, graph, snapshot, collapsed) then
+                                        local detour = nil
+                                        local dA = LocationPairDistance(prevLoc, insLoc)
+                                        if nextLoc and (nextLoc.instanceID or 1) == (prevLoc.instanceID or 1) then
+                                            local dDirect = LocationPairDistance(prevLoc, nextLoc)
+                                            local dB = LocationPairDistance(insLoc, nextLoc)
+                                            if dDirect == math.huge or dA == math.huge or dB == math.huge or (dA + dB - dDirect) <= pickupMaxExtraYards then
+                                                local directSec = oracle:EstimateTravelSeconds(prevLoc, nextLoc, snapshot)
+                                                local legA = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot)
+                                                local legB = oracle:EstimateTravelSeconds(insLoc, nextLoc, snapshot)
+                                                detour = (legA + legB) - directSec
+                                            end
+                                        elseif dA <= 150 then
+                                            detour = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot)
+                                        end
+                                        if detour and detour <= maxDetourSec and (not bestPos or detour < (bestDetour - betterMargin)) then
+                                            bestDetour = detour
+                                            bestPos = pos
+                                        end
+                                    end
+                                end
+                            end
+                            if bestPos then
+                                table.insert(orderedNodes, bestPos, pNode)
+                                if freeSlots ~= nil then
+                                    freeSlots = freeSlots - 1
+                                    canAcceptMore = freeSlots > 0
+                                end
+                            end
+                        end
+                    else
                     -- Gather future work locations (objectives, or distant finishers for non-self 0-obj quests)
                     local workLocs = {}
                     local hasObj = type(rec.objectives) == "table" and #rec.objectives > 0
@@ -1112,6 +1171,7 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                                 end
                             end
                         end
+                    end
                     end
                     if not canAcceptMore then break end
                 end
@@ -1306,6 +1366,32 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
     end
 
     local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    local strictOutdoor = (freshPlan.mode == "auto" and freshPlan.preset == "leveling")
+    local isDungeonPrep = (freshPlan.mode == "dungeon_prep")
+    local function isAllowedInPlan(node, qRec)
+        if not node then return false end
+        if strictOutdoor then
+            if node.kind == "dungeon" then return false end
+            if qRec and qRec.isDungeon then
+                if node.kind == "objective" then return false end
+                if node.kind == "turnin" and (node.isInteriorFinisher or qRec.hasInteriorFinisher) then return false end
+            end
+            if (node.kind == "objective" or node.kind == "turnin") and #(node.locations or {}) == 0 then
+                return false
+            end
+        elseif isTurninAll then
+            if node.kind ~= "turnin" then return false end
+            if node.isInteriorFinisher or node.isMissingFinisher then return false end
+            if qRec and (qRec.hasInteriorFinisher or qRec.hasMissingFinisher) then return false end
+        elseif isDungeonPrep then
+            if qRec and qRec.isDungeon and node.kind ~= "pickup" then return false end
+            if node.kind == "dungeon" and freshPlan.dungeonID and node.dungeonID ~= freshPlan.dungeonID then
+                return false
+            end
+        end
+        return true
+    end
+
     local kept = {}
     local presentIDs = {}
 
@@ -1328,7 +1414,7 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
         then
             if prevNode.kind == "dungeon" then
                 local fn = freshByID[prevNode.id]
-                if fn then
+                if fn and isAllowedInPlan(fn, nil) then
                     kept[#kept + 1] = fn
                     presentIDs[fn.id] = true
                 end
@@ -1356,7 +1442,8 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
                         end
                     end
                 end
-                if #remIndices >= 1 and baseNode then
+                local qRec = prevNode.questID and graph.quests and graph.quests[prevNode.questID]
+                if #remIndices >= 1 and baseNode and isAllowedInPlan(baseNode, qRec) then
                     local rebuilt = CloneObjectiveNode(baseNode)
                     rebuilt.objectiveIndices = remIndices
                     rebuilt.locations = mergedLocs
@@ -1367,7 +1454,8 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
             else
                 local gNode = graph.nodes[prevNode.id]
                 local st = nodeStates[prevNode.id]
-                if gNode and st and st.status ~= "done" and st.status ~= "locked" then
+                local qRec = prevNode.questID and graph.quests and graph.quests[prevNode.questID]
+                if gNode and st and st.status ~= "done" and st.status ~= "locked" and isAllowedInPlan(gNode, qRec) then
                     kept[#kept + 1] = gNode
                     presentIDs[gNode.id] = true
                 end
@@ -1381,7 +1469,11 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
 
     -- Verify head node is currently executable (ready)
     local head = kept[1]
-    if head.kind ~= "dungeon" then
+    if head.kind == "dungeon" then
+        if not IsNodeSatisfied(head, {}, graph, snapshot, collapsed) then
+            return freshPlan
+        end
+    else
         local headReady = false
         if head.kind == "objective" and type(head.objectiveIndices) == "table" and #head.objectiveIndices > 1 then
             for _, idx in ipairs(head.objectiveIndices) do
@@ -1630,10 +1722,13 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         local seenNode = {}
         local nodeMacroBonus = {}
         local function isForbiddenInsideDungeonNode(node)
-            return dungeonSpec
-                and node.questID
-                and dungeonSpec.dungeonPickupOnlySet[node.questID]
-                and node.kind ~= "pickup"
+            if not dungeonSpec or not node or not node.questID then return false end
+            local qRec = collapsed.graph and collapsed.graph.quests and collapsed.graph.quests[node.questID]
+            if qRec and qRec.isDungeon then
+                if node.kind ~= "pickup" then return true end
+                if not dungeonSpec.dungeonPickupOnlySet[node.questID] then return true end
+            end
+            return false
         end
         local strictOutdoor = (curMode == "auto" and curPreset == "leveling")
         local focusedClosureOnly = (curMode == "target" and config and config.targetSubMode == "focused" and closureSet ~= nil)
@@ -1678,58 +1773,68 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                 local nid = "pickup:" .. qID
                 local node = collapsed.graph.nodes[nid]
                 local st = collapsed.nodeStates[nid]
-                if node and (not st or st.status ~= "done") and not seenNode[nid] then
+                local userSkipped = collapsed.prunedReasons and collapsed.prunedReasons[qID] == "user_skipped"
+                if node and not userSkipped and (not st or (st.status ~= "done" and st.status ~= "skipped")) and not seenNode[nid] then
                     seenNode[nid] = true
                     candidateNodes[#candidateNodes + 1] = node
                 end
             end
             -- Full chains for outside prerequisites / rep unlockers
             for _, qID in ipairs(SortedNumericKeys(dungeonSpec.outsidePrereqSet)) do
-                for _, nid in ipairs({ "pickup:" .. qID, "turnin:" .. qID }) do
-                    local node = collapsed.graph.nodes[nid]
-                    local st = collapsed.nodeStates[nid]
-                    if node and (not st or st.status ~= "done") and not seenNode[nid] then
-                        seenNode[nid] = true
-                        candidateNodes[#candidateNodes + 1] = node
-                    end
-                end
-                local rec = collapsed.graph.quests[qID]
-                if rec then
-                    for idx, obj in ipairs(rec.objectives or {}) do
-                        local nid = "obj:" .. qID .. ":" .. (obj.index or idx)
+                local userSkipped = collapsed.prunedReasons and collapsed.prunedReasons[qID] == "user_skipped"
+                if not userSkipped then
+                    for _, nid in ipairs({ "pickup:" .. qID, "turnin:" .. qID }) do
                         local node = collapsed.graph.nodes[nid]
                         local st = collapsed.nodeStates[nid]
-                        if node and (not st or st.status ~= "done") and not seenNode[nid] then
+                        if node and (not st or (st.status ~= "done" and st.status ~= "skipped")) and not seenNode[nid] then
                             seenNode[nid] = true
                             candidateNodes[#candidateNodes + 1] = node
+                        end
+                    end
+                    local rec = collapsed.graph.quests[qID]
+                    if rec then
+                        for idx, obj in ipairs(rec.objectives or {}) do
+                            local nid = "obj:" .. qID .. ":" .. (obj.index or idx)
+                            local node = collapsed.graph.nodes[nid]
+                            local st = collapsed.nodeStates[nid]
+                            if node and (not st or (st.status ~= "done" and st.status ~= "skipped")) and not seenNode[nid] then
+                                seenNode[nid] = true
+                                candidateNodes[#candidateNodes + 1] = node
+                            end
                         end
                     end
                 end
             end
             if dungeonSpec.entranceNode and not seenNode[dungeonSpec.entranceNode.id] then
-                seenNode[dungeonSpec.entranceNode.id] = true
-                candidateNodes[#candidateNodes + 1] = dungeonSpec.entranceNode
+                local entSt = collapsed.nodeStates and collapsed.nodeStates[dungeonSpec.entranceNode.id]
+                if not (entSt and entSt.status == "skipped") then
+                    seenNode[dungeonSpec.entranceNode.id] = true
+                    candidateNodes[#candidateNodes + 1] = dungeonSpec.entranceNode
+                end
             end
         elseif closureSet then
             -- Ensure full pickup -> obj -> turnin chain exists for every quest in target closure
             for _, qID in ipairs(SortedNumericKeys(closureSet)) do
-                for _, nid in ipairs({ "pickup:" .. qID, "turnin:" .. qID }) do
-                    local node = collapsed.graph.nodes[nid]
-                    local st = collapsed.nodeStates[nid]
-                    if node and (not st or st.status ~= "done") and not seenNode[nid] then
-                        seenNode[nid] = true
-                        candidateNodes[#candidateNodes + 1] = node
-                    end
-                end
-                local rec = collapsed.graph.quests[qID]
-                if rec then
-                    for idx, obj in ipairs(rec.objectives or {}) do
-                        local nid = "obj:" .. qID .. ":" .. (obj.index or idx)
+                local userSkipped = collapsed.prunedReasons and collapsed.prunedReasons[qID] == "user_skipped"
+                if not userSkipped then
+                    for _, nid in ipairs({ "pickup:" .. qID, "turnin:" .. qID }) do
                         local node = collapsed.graph.nodes[nid]
                         local st = collapsed.nodeStates[nid]
-                        if node and (not st or st.status ~= "done") and not seenNode[nid] then
+                        if node and (not st or (st.status ~= "done" and st.status ~= "skipped")) and not seenNode[nid] then
                             seenNode[nid] = true
                             candidateNodes[#candidateNodes + 1] = node
+                        end
+                    end
+                    local rec = collapsed.graph.quests[qID]
+                    if rec then
+                        for idx, obj in ipairs(rec.objectives or {}) do
+                            local nid = "obj:" .. qID .. ":" .. (obj.index or idx)
+                            local node = collapsed.graph.nodes[nid]
+                            local st = collapsed.nodeStates[nid]
+                            if node and (not st or (st.status ~= "done" and st.status ~= "skipped")) and not seenNode[nid] then
+                                seenNode[nid] = true
+                                candidateNodes[#candidateNodes + 1] = node
+                            end
                         end
                     end
                 end

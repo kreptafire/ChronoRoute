@@ -6762,4 +6762,256 @@ do
     end
 end
 
+print("[Test 51] Dungeon Separation, En-Route Dungeon Pickup Weaving, Prep Before Entry & Skippable Prep Steps")
+do
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph must exist")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse must exist")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster must exist")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver must exist")
+    local dp = assert(CR.Solver.DungeonPrep, "DungeonPrep must exist")
+    local oracle = CR.Navigation.TravelOracle
+
+    local savedMode = CR.Config:Get("mode")
+    local savedPreset = CR.Config:Get("autoPreset")
+    local savedSub = CR.Config:Get("targetSubMode")
+    local savedDg = CR.Config:Get("selectedDungeonID")
+    local savedTargets = CR.Config:GetTargetQuests()
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedMarkDirty = CR.EventBus.MarkDirty
+    CR.EventBus.MarkDirty = function() end
+    CR.Config:ClearSkippedSteps()
+    CR.Config:ClearTargets()
+
+    -- Build a focused graph in Swamp of Sorrows (1435) + Stormwind (1453) with Sunken Temple (1477) prep
+    local g = qg:New()
+    -- Outdoor leveling quest A (obj + turnin along road 30,50 -> 50,50 in Swamp of Sorrows 1435)
+    g:AddQuestRecord({
+        questID = 995101,
+        name = "Swamp Beasts",
+        minLevel = 52, questLevel = 54, zoneMapID = 1435,
+        rewardXP = 5500,
+        prereqAll = {}, prereqAny = {}, exclusiveWith = {}, blockedAfter = {}, rewardRep = {},
+        starters = { { uiMapID = 1435, instanceID = 0, x = 26.0, y = 50.0, npcID = 1101, coordSpace = "map" } },
+        finishers = { { uiMapID = 1435, instanceID = 0, x = 52.0, y = 50.0, npcID = 1102, coordSpace = "map" } },
+        objectives = {
+            { index = 1, kind = "kill", locations = { { uiMapID = 1435, instanceID = 0, x = 40.0, y = 50.0, coordSpace = "map" } } },
+        },
+    })
+    -- Active interior-finisher Sunken Temple quest 3447 (already accepted, complete flag true, no outdoor turnin)
+    g:AddQuestRecord({
+        questID = 3447,
+        name = "Secret of the Circle",
+        minLevel = 47, questLevel = 51, zoneMapID = 1435,
+        isDungeon = true, dungeonID = 1477, dungeonName = "The Temple of Atal'Hakkar",
+        dungeonMinLevel = 47, dungeonMaxLevel = 60,
+        hasInteriorFinisher = true,
+        rewardXP = 6800,
+        prereqAll = {}, prereqAny = {}, exclusiveWith = {}, blockedAfter = {}, rewardRep = {},
+        starters = { { uiMapID = 1446, instanceID = 1, x = 52.7, y = 45.9, npcID = 7771, coordSpace = "map" } },
+        finishers = { { uiMapID = 1435, instanceID = 0, x = 69.9, y = 53.5, coordSpace = "map", isDungeonEntrance = true, dungeonID = 1477, dungeonName = "The Temple of Atal'Hakkar" } },
+        objectives = {},
+    })
+    -- Level-relevant Sunken Temple quest right on the leveling path (1435 at 41.0, 50.5)
+    g:AddQuestRecord({
+        questID = 995110,
+        name = "Atal'Hakkar Relics",
+        minLevel = 50, questLevel = 53, zoneMapID = 1435,
+        isDungeon = true, dungeonID = 1477, dungeonName = "The Temple of Atal'Hakkar",
+        dungeonMinLevel = 47, dungeonMaxLevel = 60,
+        rewardXP = 7000,
+        prereqAll = {}, prereqAny = {}, exclusiveWith = {}, blockedAfter = {}, rewardRep = {},
+        starters = { { uiMapID = 1435, instanceID = 0, x = 41.0, y = 50.5, npcID = 1110, coordSpace = "map" } },
+        finishers = { { uiMapID = 1435, instanceID = 0, x = 41.0, y = 50.5, npcID = 1110, coordSpace = "map" } },
+        objectives = {
+            { index = 1, kind = "interact", locations = {} },
+        },
+    })
+    -- Far-away Sunken Temple prep quest in Stormwind (1453) with an outside prerequisite 995120 -> 995121
+    g:AddQuestRecord({
+        questID = 995120,
+        name = "Stormwind Decree",
+        minLevel = 48, questLevel = 51, zoneMapID = 1453,
+        isDungeon = false,
+        rewardXP = 4200,
+        prereqAll = {}, prereqAny = {}, exclusiveWith = {}, blockedAfter = {}, rewardRep = {},
+        starters = { { uiMapID = 1453, instanceID = 0, x = 62.0, y = 30.0, npcID = 1120, coordSpace = "map" } },
+        finishers = { { uiMapID = 1453, instanceID = 0, x = 64.0, y = 32.0, npcID = 1121, coordSpace = "map" } },
+        objectives = {
+            { index = 1, kind = "kill", locations = { { uiMapID = 1453, instanceID = 0, x = 63.0, y = 31.0, coordSpace = "map" } } },
+        },
+    })
+    g:AddQuestRecord({
+        questID = 995121,
+        name = "Into The Temple",
+        minLevel = 48, questLevel = 52, zoneMapID = 1435,
+        isDungeon = true, dungeonID = 1477, dungeonName = "The Temple of Atal'Hakkar",
+        dungeonMinLevel = 47, dungeonMaxLevel = 60,
+        rewardXP = 8000,
+        prereqAll = { 995120 }, prereqAny = {}, exclusiveWith = {}, blockedAfter = {}, rewardRep = {},
+        starters = { { uiMapID = 1453, instanceID = 0, x = 64.0, y = 32.0, npcID = 1121, coordSpace = "map" } },
+        finishers = { { uiMapID = 1453, instanceID = 0, x = 64.0, y = 32.0, npcID = 1121, coordSpace = "map" } },
+        objectives = {
+            { index = 1, kind = "kill", locations = {} },
+        },
+    })
+    -- Completed outdoor-turnin dungeon quest for Target Mode comparison
+    g:AddQuestRecord({
+        questID = 995130,
+        name = "Atal'ai Tablets",
+        minLevel = 48, questLevel = 52, zoneMapID = 1435,
+        isDungeon = true, dungeonID = 1477, dungeonName = "The Temple of Atal'Hakkar",
+        dungeonMinLevel = 47, dungeonMaxLevel = 60,
+        hasInteriorFinisher = false,
+        rewardXP = 7500,
+        prereqAll = {}, prereqAny = {}, exclusiveWith = {}, blockedAfter = {}, rewardRep = {},
+        starters = { { uiMapID = 1453, instanceID = 0, x = 50.0, y = 50.0, npcID = 1130, coordSpace = "map" } },
+        finishers = { { uiMapID = 1453, instanceID = 0, x = 50.0, y = 50.0, npcID = 1130, coordSpace = "map" } },
+        objectives = {
+            { index = 1, kind = "interact", locations = {} },
+        },
+    })
+    g:AnalyzeConnectivity()
+
+    local snap = {
+        flavor = "forever",
+        level = 54,
+        faction = "Alliance",
+        position = { uiMapID = 1435, instanceID = 0, x = 35.0, y = 50.0, coordSpace = "map" },
+        questLogCap = 40,
+        questLogCount = 3,
+        freeLogSlots = 37,
+        completedQuests = {},
+        activeQuests = {
+            [995101] = { questID = 995101, title = "Swamp Beasts", level = 54, isComplete = false, isDungeon = false, objectives = { { finished = false } } },
+            [3447]   = { questID = 3447,   title = "Secret of the Circle", level = 51, isComplete = true, isDungeon = true, objectives = {} },
+            [995130] = { questID = 995130, title = "Atal'ai Tablets", level = 52, isComplete = true, isDungeon = true, objectives = { { finished = true } } },
+        },
+    }
+
+    -- 1. Auto: Leveling weaves en-route dungeon pickup 995110 (right on path 40->52), excludes far-away 995121, never executes dungeon
+    CR.Config:Set("mode", "auto")
+    CR.Config:Set("autoPreset", "leveling")
+    local colAuto = lc:Collapse(g, snap, {})
+    local cluAuto = sc:Build(colAuto, false)
+    local autoCfg = { mode = "auto", autoPreset = "leveling" }
+    local autoPlan = rs:CreateSolveJob(colAuto, cluAuto, snap, autoCfg, oracle):RunToCompletion()
+    assertContainsNode(autoPlan.orderedNodes, "pickup:995110", "Auto Leveling should naturally weave low-detour en-route dungeon pickup 995110")
+    assertNotContainsNode(autoPlan.orderedNodes, "obj:995110:1", "Auto Leveling must NOT route into dungeon objectives")
+    assertNotContainsNode(autoPlan.orderedNodes, "pickup:995121", "Auto Leveling must NOT pull far-away dungeon quest pickup 995121")
+    assertNotContainsNode(autoPlan.orderedNodes, "turnin:3447", "Auto Leveling must NOT emit interior dungeon step turnin:3447")
+    assertNotContainsNode(autoPlan.orderedNodes, "dungeon:1477", "Auto Leveling must NOT emit dungeon entrance")
+
+    -- StabilizePlan must purge any stale dungeon/interior step carried over into Auto: Leveling
+    local staleAuto = {
+        mode = "auto", preset = "leveling",
+        modeSignature = rs:ComputeModeSignature(autoCfg),
+        originInstanceID = 0,
+        orderedNodes = { g.nodes["turnin:3447"], g.nodes["obj:995101:1"], g.nodes["turnin:995101"] },
+    }
+    local cleanedAuto = rs:StabilizePlan(staleAuto, autoPlan, colAuto, snap, { modeSignature = staleAuto.modeSignature, oracle = oracle })
+    assertNotContainsNode(cleanedAuto.orderedNodes, "turnin:3447", "StabilizePlan in Auto Leveling must purge stale turnin:3447")
+
+    -- 2. Dungeon Prep (recommended & focused) prepares all missing quests + outside prereqs BEFORE Enter Dungeon, and never elevates active turnin:3447
+    for _, sub in ipairs({ "recommended", "focused" }) do
+        CR.Config:Set("mode", "dungeon_prep")
+        CR.Config:Set("selectedDungeonID", 1477)
+        CR.Config:Set("targetSubMode", sub)
+        local prepCfg = { mode = "dungeon_prep", selectedDungeonID = 1477, targetSubMode = sub }
+        local colPrep = lc:Collapse(g, snap, {})
+        local cluPrep = sc:Build(colPrep, true)
+        local prepPlan = rs:CreateSolveJob(colPrep, cluPrep, snap, prepCfg, oracle):RunToCompletion()
+        assertNotContainsNode(prepPlan.orderedNodes, "turnin:3447", "Dungeon Prep (" .. sub .. ") must NOT jump to active turnin:3447 ahead of prep")
+        assertContainsNode(prepPlan.orderedNodes, "pickup:995110", "Dungeon Prep (" .. sub .. ") must collect missing pickup:995110")
+        assertContainsNode(prepPlan.orderedNodes, "pickup:995120", "Dungeon Prep (" .. sub .. ") must include outside prereq pickup:995120")
+        assertContainsNode(prepPlan.orderedNodes, "pickup:995121", "Dungeon Prep (" .. sub .. ") must collect missing pickup:995121")
+        assertContainsNode(prepPlan.orderedNodes, "dungeon:1477", "Dungeon Prep (" .. sub .. ") must end with Enter Dungeon node")
+        assertEq(prepPlan.orderedNodes[#prepPlan.orderedNodes].id, "dungeon:1477",
+            "Dungeon Prep (" .. sub .. ") must keep Enter Dungeon strictly last after all prep steps")
+    end
+
+    -- StabilizePlan must reject stale dungeon:1477 at head if unskipped prep quests remain
+    local prepCfgFocus = { mode = "dungeon_prep", selectedDungeonID = 1477, targetSubMode = "focused" }
+    local colPrepCheck = lc:Collapse(g, snap, {})
+    local cluPrepCheck = sc:Build(colPrepCheck, true)
+    local freshPrep = rs:CreateSolveJob(colPrepCheck, cluPrepCheck, snap, prepCfgFocus, oracle):RunToCompletion()
+    local staleEntranceFirst = {
+        mode = "dungeon_prep", dungeonID = 1477,
+        modeSignature = rs:ComputeModeSignature(prepCfgFocus),
+        originInstanceID = 0,
+        orderedNodes = { freshPrep.orderedNodes[#freshPrep.orderedNodes] },
+    }
+    local repairedPrep = rs:StabilizePlan(staleEntranceFirst, freshPrep, colPrepCheck, snap, { modeSignature = staleEntranceFirst.modeSignature, oracle = oracle })
+    assertTrue(repairedPrep.orderedNodes[1].id ~= "dungeon:1477", "StabilizePlan must never leave Enter Dungeon at Step 1 while prep quests remain")
+
+    -- 3. Skipping any prep quest or outside prereq removes it + its dependents and unlocks Enter Dungeon cleanly
+    -- Case A: Skip missing pickup 995110 AND skip outside prereq 995120 -> 995121 drops too, Enter Dungeon becomes ready!
+    local skippedSnap = {
+        flavor = "forever", level = 54, faction = "Alliance",
+        position = snap.position, questLogCap = 40, questLogCount = 3, freeLogSlots = 37,
+        completedQuests = {},
+        activeQuests = {
+            [3447] = snap.activeQuests[3447],
+            [995130] = snap.activeQuests[995130],
+        },
+    }
+    local colSkip = lc:Collapse(g, skippedSnap, {
+        skippedQuests = { [995110] = true, [995120] = true },
+        skippedNodes = { ["pickup:995110"] = true, ["pickup:995120"] = true },
+    })
+    local cluSkip = sc:Build(colSkip, true)
+    local specSkip = dp:BuildPlanSpec(g, colSkip, 1477, skippedSnap)
+    assertEq(#specSkip.missingDungeonQuests, 0, "Skipping 995110 and outside prereq 995120 must leave 0 required dungeon pickups")
+    local planSkip = rs:CreateSolveJob(colSkip, cluSkip, skippedSnap, prepCfgFocus, oracle):RunToCompletion()
+    assertNotContainsNode(planSkip.orderedNodes, "pickup:995110", "Skipped dungeon pickup 995110 must stay omitted")
+    assertNotContainsNode(planSkip.orderedNodes, "pickup:995120", "Skipped prereq 995120 must stay omitted")
+    assertNotContainsNode(planSkip.orderedNodes, "pickup:995121", "Dependent dungeon quest 995121 whose prereq was skipped must also omit")
+    assertContainsNode(planSkip.orderedNodes, "dungeon:1477", "Once all unskipped prep steps are satisfied/skipped, Enter Dungeon must unlock cleanly")
+
+    -- Case B: Real SkipCurrentStep flow on Dungeon Prep drops the skipped quest immediately and keeps working
+    CR.Config:ClearSkippedSteps()
+    CR.Config:Set("mode", "dungeon_prep")
+    CR.Config:Set("selectedDungeonID", 1477)
+    CR.Config:Set("targetSubMode", "focused")
+    CR.lastSnapshot = snap
+    local colLive = lc:Collapse(g, snap, {})
+    local cluLive = sc:Build(colLive, true)
+    local livePlan = rs:CreateSolveJob(colLive, cluLive, snap, prepCfgFocus, oracle):RunToCompletion()
+    CR.currentPlan = livePlan
+    local firstStepID = livePlan.orderedNodes[1].id
+    assertTrue(CR:SkipCurrentStep() == true, "SkipCurrentStep must succeed in Dungeon Prep mode")
+    local sqAfter, snAfter = CR.Config:GetSkippedLookup(snap.activeQuests)
+    local colAfterSkip = lc:Collapse(g, snap, { skippedQuests = sqAfter, skippedNodes = snAfter })
+    local cluAfterSkip = sc:Build(colAfterSkip, true)
+    local planAfterSkip = rs:CreateSolveJob(colAfterSkip, cluAfterSkip, snap, prepCfgFocus, oracle):RunToCompletion()
+    assertNotContainsNode(planAfterSkip.orderedNodes, firstStepID, "Skipped prep node must stay excluded after re-solve")
+    assertContainsNode(planAfterSkip.orderedNodes, "dungeon:1477", "Enter Dungeon must remain valid after skipping a prep step")
+
+    -- 4. Clicking an incomplete/interior dungeon quest redirects to Dungeon Prep; completed outdoor dungeon turn-in uses Target mode
+    CR.Config:ClearSkippedSteps()
+    CR.Config:ClearTargets()
+    CR.currentPlan = { graph = g, orderedNodes = {} }
+    CR.lastSnapshot = snap
+    CR:SelectManualTargetQuest(3447)
+    assertEq(CR.Config:Get("mode"), "dungeon_prep", "Clicking interior dungeon quest 3447 must switch to dungeon_prep")
+    assertEq(CR.Config:Get("selectedDungeonID"), 1477, "Clicking 3447 must select Sunken Temple (1477)")
+
+    CR:SelectManualTargetQuest(995130)
+    assertEq(CR.Config:Get("mode"), "target", "Clicking already-completed outdoor dungeon turn-in 995130 must stay in target mode")
+    assertEq(CR.Config:GetTargetQuests()[1], 995130, "Target quest must be 995130")
+
+    CR.EventBus.MarkDirty = savedMarkDirty
+    CR.Config:ClearSkippedSteps()
+    CR.Config:Set("mode", savedMode)
+    CR.Config:Set("autoPreset", savedPreset)
+    CR.Config:Set("targetSubMode", savedSub)
+    CR.Config:Set("selectedDungeonID", savedDg)
+    CR.Config:ClearTargets()
+    for _, tq in ipairs(savedTargets or {}) do
+        CR.Config:AddTargetQuest(tq)
+    end
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

@@ -153,7 +153,7 @@ function DungeonRecommendBar:EnsureFrame()
             local rec = DungeonRecommendBar._currentRec
             _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
             _G.GameTooltip:SetText(string.format("%s (%d-%d)", rec.name, rec.minLevel, rec.maxLevel))
-            _G.GameTooltip:AddLine("Click to activate Dungeon Prep mode and route to all missing quests + prerequisites.", 1, 1, 1, true)
+            _G.GameTooltip:AddLine("Click to activate Dungeon Prep (use Skip '>' on any prep quest you don't want).", 1, 1, 1, true)
             _G.GameTooltip:Show()
         end
     end)
@@ -201,7 +201,11 @@ function DungeonRecommendBar:Refresh(anchorFrame, snapshot, graph, explicitWidth
     end
 
     f.button.titleTxt:SetText(string.format("%s (%d-%d)", rec.name, rec.minLevel, rec.maxLevel))
-    f.button.infoTxt:SetText(string.format("%d active, %d missing — Click to prep", rec.activeCount or 0, rec.missingCount or 0))
+    if (rec.missingCount or 0) > 0 then
+        f.button.infoTxt:SetText(string.format("%d active, %d missing — Click to prep", rec.activeCount or 0, rec.missingCount or 0))
+    else
+        f.button.infoTxt:SetText(string.format("%d active, ready! — Click to enter", rec.activeCount or 0))
+    end
     local totalH = 62
     f:SetHeight(totalH)
     f:Show()

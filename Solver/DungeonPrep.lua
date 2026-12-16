@@ -58,12 +58,98 @@ function DungeonPrep:GetCatalog(snapshot)
     return {}
 end
 
+local function GetSkippedSets(snapshot, collapsed, options)
+    options = options or {}
+    local skippedQuests, skippedNodes = {}, {}
+    if type(options.skippedQuests) == "table" then
+        for qID, v in pairs(options.skippedQuests) do
+            if v then skippedQuests[qID] = true end
+        end
+    end
+    if type(options.skippedNodes) == "table" then
+        for nID, v in pairs(options.skippedNodes) do
+            if v then skippedNodes[nID] = true end
+        end
+    end
+    if collapsed then
+        for qID, reason in pairs(collapsed.prunedReasons or {}) do
+            if reason == "user_skipped" then skippedQuests[qID] = true end
+        end
+        for nID, st in pairs(collapsed.nodeStates or {}) do
+            if st and st.status == "skipped" then skippedNodes[nID] = true end
+        end
+    elseif not options.skippedQuests and not options.skippedNodes and CR.Config and CR.Config.GetSkippedLookup then
+        local sq, sn = CR.Config:GetSkippedLookup(snapshot and snapshot.activeQuests)
+        for qID, v in pairs(sq or {}) do if v then skippedQuests[qID] = true end end
+        for nID, v in pairs(sn or {}) do if v then skippedNodes[nID] = true end end
+    end
+    return skippedQuests, skippedNodes
+end
+
+local function IsQuestOrPrereqSkipped(qID, graph, snapshot, skippedQuests, skippedNodes, visited)
+    if type(qID) ~= "number" or qID <= 0 or IsCompleted(qID, snapshot) then return false end
+    visited = visited or {}
+    if visited[qID] then return false end
+    visited[qID] = true
+
+    local active = snapshot and snapshot.activeQuests and snapshot.activeQuests[qID]
+    if not active and (skippedQuests[qID] or skippedNodes["pickup:" .. tostring(qID)]) then
+        return true
+    end
+    if skippedNodes["turnin:" .. tostring(qID)] then
+        return true
+    end
+
+    local rec = graph and graph.quests and graph.quests[qID]
+    if rec and not rec.isDungeon then
+        local liveObjs = active and active.objectives
+        for idx, o in ipairs(rec.objectives or {}) do
+            local objIdx = o.index or idx
+            local liveDone = liveObjs and liveObjs[objIdx] and liveObjs[objIdx].finished == true
+            if not liveDone and skippedNodes["obj:" .. tostring(qID) .. ":" .. tostring(objIdx)] then
+                return true
+            end
+        end
+    end
+
+    if rec then
+        for _, preID in ipairs(rec.prereqAll or {}) do
+            if not IsCompleted(preID, snapshot) and IsQuestOrPrereqSkipped(preID, graph, snapshot, skippedQuests, skippedNodes, visited) then
+                return true
+            end
+        end
+        if rec.parentQuestID and not IsCompleted(rec.parentQuestID, snapshot)
+            and IsQuestOrPrereqSkipped(rec.parentQuestID, graph, snapshot, skippedQuests, skippedNodes, visited)
+        then
+            return true
+        end
+        local anyList = rec.prereqAny or {}
+        if #anyList > 0 then
+            local anyViable = false
+            for _, preID in ipairs(anyList) do
+                if IsCompleted(preID, snapshot)
+                    or (snapshot and snapshot.activeQuests and snapshot.activeQuests[preID])
+                    or not IsQuestOrPrereqSkipped(preID, graph, snapshot, skippedQuests, skippedNodes, visited)
+                then
+                    anyViable = true
+                    break
+                end
+            end
+            if not anyViable then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 function DungeonPrep:ListDungeons(snapshot, graph, options)
     snapshot = snapshot or {}
     options = options or {}
     local includeAll = options.includeAll == true
     local playerLevel = snapshot.level or 1
     local activeQuests = snapshot.activeQuests or {}
+    local skippedQuests, skippedNodes = GetSkippedSets(snapshot, options.collapsed, options)
     local pbg = CR.Providers and CR.Providers.PrebuiltGraph
     local ds = pbg and pbg:GetDataset(snapshot.flavor or (CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever")
     local catalog = (ds and ds.dungeons) or {}
@@ -74,7 +160,7 @@ function DungeonPrep:ListDungeons(snapshot, graph, options)
         if not NON_DUNGEON_IDS[did] then
             local ml = meta.ml or 1
             local xl = meta.xl or 60
-            local totalEligible, missingCount, activeCount, completedCount = 0, 0, 0, 0
+            local totalEligible, missingCount, activeCount, completedCount, skippedCount = 0, 0, 0, 0, 0
             for _, qID in ipairs(meta.q or {}) do
                 local qObj = (graph and graph.quests and graph.quests[qID]) or rawQuests[qID]
                 if qObj and IsQuestEligibleBasic(qObj, snapshot) then
@@ -83,6 +169,8 @@ function DungeonPrep:ListDungeons(snapshot, graph, options)
                         completedCount = completedCount + 1
                     elseif activeQuests[qID] then
                         activeCount = activeCount + 1
+                    elseif skippedQuests[qID] or skippedNodes["pickup:" .. tostring(qID)] then
+                        skippedCount = skippedCount + 1
                     else
                         missingCount = missingCount + 1
                     end
@@ -110,6 +198,7 @@ function DungeonPrep:ListDungeons(snapshot, graph, options)
                     missingCount = missingCount,
                     activeCount = activeCount,
                     completedCount = completedCount,
+                    skippedCount = skippedCount,
                 }
             end
         end
@@ -125,32 +214,43 @@ end
 
 --- Builds pickup-only nodes for missing dungeon quests plus full pickup->obj->turnin chains for outside prereqs,
 --- ending with a synthetic "Enter <Dungeon>" entrance node.
-function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot)
+function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot, options)
     snapshot = snapshot or {}
     local activeQuests = snapshot.activeQuests or {}
     local eligible = (collapsed and collapsed.eligibleQuests) or (graph and graph.quests) or {}
+    local skippedQuests, skippedNodes = GetSkippedSets(snapshot, collapsed, options)
     local catalog = self:GetCatalog(snapshot)
     local dMeta = dungeonID and catalog[dungeonID] or nil
 
     local missingDungeonQuests = {}
     local dungeonPickupOnlySet = {}
+    local seenCandidate = {}
+    local skippedDungeonCount = 0
 
-    if dMeta and type(dMeta.q) == "table" then
-        for _, qID in ipairs(dMeta.q) do
-            local rec = eligible[qID]
-            if rec and not IsCompleted(qID, snapshot) and not activeQuests[qID] then
+    local function considerDungeonQuest(qID, rec)
+        if not qID or seenCandidate[qID] or not rec then return end
+        seenCandidate[qID] = true
+        if not IsCompleted(qID, snapshot) and not activeQuests[qID] then
+            if IsQuestOrPrereqSkipped(qID, graph, snapshot, skippedQuests, skippedNodes) then
+                skippedDungeonCount = skippedDungeonCount + 1
+            else
                 missingDungeonQuests[#missingDungeonQuests + 1] = qID
                 dungeonPickupOnlySet[qID] = true
             end
         end
-    else
-        for qID, rec in pairs(eligible) do
-            if rec.isDungeon and (rec.dungeonID == dungeonID or rec.instanceID == dungeonID or rec.zoneMapID == dungeonID) then
-                if not IsCompleted(qID, snapshot) and not activeQuests[qID] then
-                    missingDungeonQuests[#missingDungeonQuests + 1] = qID
-                    dungeonPickupOnlySet[qID] = true
-                end
-            end
+    end
+
+    if dMeta and type(dMeta.q) == "table" then
+        for _, qID in ipairs(dMeta.q) do
+            considerDungeonQuest(qID, eligible[qID])
+        end
+    end
+    for qID, rec in pairs(eligible) do
+        if not seenCandidate[qID] and rec.isDungeon and (
+            rec.dungeonID == dungeonID
+            or (not dMeta and (rec.instanceID == dungeonID or rec.zoneMapID == dungeonID))
+        ) then
+            considerDungeonQuest(qID, rec)
         end
     end
 
@@ -202,6 +302,7 @@ function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot)
         dungeonID = dungeonID,
         dungeonName = (dMeta and dMeta.n) or ("Dungeon " .. tostring(dungeonID or "")),
         missingDungeonQuests = missingDungeonQuests,
+        skippedDungeonCount = skippedDungeonCount,
         dungeonPickupOnlySet = dungeonPickupOnlySet,
         outsidePrereqSet = outsidePrereqSet,
         closure = closure,

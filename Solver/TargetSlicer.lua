@@ -130,7 +130,7 @@ function TargetSlicer:SelectClusters(clusters, closureSet, subMode, fromPos, sna
         local rawDirect = oracle:EstimateTravelSeconds(prevPos, anchor, snapshot)
         local directSec = math.max(30, rawDirect or 30)
         for _, opt in ipairs(candidates) do
-            if not usedOptional[opt.id] then
+            if not usedOptional[opt.id] and opt.kind ~= "dungeon" then
                 -- Only weave quests in active quest log or co-located pickups/turn-ins near the leg
                 local legA = oracle:EstimateTravelSeconds(prevPos, opt, snapshot)
                 local legB = oracle:EstimateTravelSeconds(opt, anchor, snapshot)

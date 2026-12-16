@@ -48,6 +48,35 @@ function CR:SelectManualTargetQuest(questID)
     if self.Config.RemoveSkippedForQuest then
         self.Config:RemoveSkippedForQuest(questID)
     end
+    local rec = self.currentPlan and self.currentPlan.graph and self.currentPlan.graph.quests and self.currentPlan.graph.quests[questID]
+    if not rec and self.Providers and self.Providers.PrebuiltGraph then
+        local flavor = (self.lastSnapshot and self.lastSnapshot.flavor)
+            or (self.Compat and self.Compat.Flavor and self.Compat.Flavor:GetProfile())
+            or "forever"
+        local ds = self.Providers.PrebuiltGraph:GetDataset(flavor)
+        rec = ds and ds.quests and ds.quests[questID]
+    end
+    local isDungeonQuest = rec and (rec.isDungeon == true or rec.d == true)
+    local dungeonID = isDungeonQuest and (rec.dungeonID or rec.di)
+    if dungeonID then
+        local active = self.lastSnapshot and self.lastSnapshot.activeQuests and self.lastSnapshot.activeQuests[questID]
+        local isRaw = (rec.questID == nil)
+        local hasInterior = (rec.hasInteriorFinisher == true) or (isRaw and rec.d == true and not rec.fn)
+        local isOutdoorTurninReady = (active and active.isComplete == true and not hasInterior)
+        if not isOutdoorTurninReady then
+            self.Config:ClearTargets()
+            self.Config:Set("selectedDungeonID", dungeonID)
+            self.Config:Set("mode", "dungeon_prep")
+            if self.EventBus then
+                self.EventBus.activeJob = nil
+            end
+            self:Debug("Redirected dungeon quest", questID, "to Dungeon Prep for dungeon:", dungeonID)
+            if self.EventBus and self.EventBus.MarkDirty then
+                self.EventBus:MarkDirty("manual_dungeon_target", true)
+            end
+            return true
+        end
+    end
     self.Config.charDb.targetQuests = { questID }
     self.Config.charDb.manualPinnedQuestID = questID
     self.Config:Set("mode", "target")

@@ -101,7 +101,7 @@ function SpatialCluster:Build(collapsed, includeAllEligible)
     local candidateNodes = {}
     if includeAllEligible then
         for _, state in pairs(collapsed.nodeStates) do
-            if state.status ~= "done" then
+            if state.status ~= "done" and state.status ~= "skipped" then
                 candidateNodes[#candidateNodes + 1] = state.node
             end
         end
