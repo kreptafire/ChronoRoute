@@ -1256,6 +1256,10 @@ do
         ClearAllPoints = function() end,
         SetPoint = function() end,
         SetHeight = function() end,
+        SetWidth = function() end,
+        GetWidth = function() return 248 end,
+        ClearAllPoints = function() end,
+        SetPoint = function() end,
         Show = function() end,
         Hide = function() end,
     }
@@ -2132,6 +2136,10 @@ do
         subText = { SetText = function() end, Show = function() end, GetStringHeight = function() return 14 end },
         warnText = { SetText = function() end, Hide = function() end },
         SetHeight = function() end,
+        SetWidth = function() end,
+        GetWidth = function() return 248 end,
+        ClearAllPoints = function() end,
+        SetPoint = function() end,
         Show = function() end,
     }
     local savedRelayout = CR.UI.TrackerDock.Relayout
@@ -7979,6 +7987,215 @@ do
     }
     local promIdx = rs:FindProximityPromotedIndex(promNodes, colTP, snapTanaris)
     assertEq(promIdx, 4, "FindProximityPromotedIndex must detect underfoot/nearby ready turn-in at index 4")
+end
+
+print("[Test 58] Overlapping area quest grouping (TrackerDock & Crazy Arrow) and Questie hidden/event quest filtering")
+do
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local arr = assert(CR.Navigation.Arrow, "Arrow required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local pre = assert(CR.Providers.PrebuiltGraph, "PrebuiltGraph required")
+
+    local savedForever = CR.PrebuiltGraphs and CR.PrebuiltGraphs.forever
+    CR.PrebuiltGraphs = CR.PrebuiltGraphs or {}
+    if not CR.PrebuiltGraphs.forever then
+        CR.PrebuiltGraphs.forever = CR._savedForeverPrebuilt
+    end
+
+    -- 1. Overlapping area quests grouped in TrackerDock + under Crazy Arrow + preview dedupe
+    local posArea = { uiMapID = 1451, instanceID = 1, x = 42.5, y = 48.0, mapX = 42.5, mapY = 48.0, coordSpace = "map" }
+    local posOverlap = { uiMapID = 1451, instanceID = 1, x = 43.2, y = 48.4, mapX = 43.2, mapY = 48.4, coordSpace = "map" }
+    local posFarTurnin = { uiMapID = 1451, instanceID = 1, x = 60.0, y = 10.0, mapX = 60.0, mapY = 10.0, coordSpace = "map" }
+    local posRemotePlayer = { uiMapID = 1451, instanceID = 1, x = 80.0, y = 80.0, mapX = 80.0, mapY = 80.0, coordSpace = "map" }
+
+    local ovGraph = qg:New():BuildFromRecords({
+        [99951] = {
+            questID = 99951, name = "Securing the Supply Lines", minLevel = 52, questLevel = 55,
+            objectives = { { index = 1, kind = "kill", locations = { posArea } } },
+        },
+        [99952] = {
+            questID = 99952, name = "Deadly Desert Venom", minLevel = 52, questLevel = 55,
+            objectives = {
+                { index = 1, kind = "loot", locations = { posOverlap } },
+                { index = 2, kind = "loot", locations = { posOverlap } },
+            },
+        },
+        [99953] = {
+            questID = 99953, name = "Wasteland", minLevel = 52, questLevel = 55,
+            finishers = { posFarTurnin }, objectives = {},
+        },
+    })
+    local ovPlan = {
+        mode = "auto",
+        preset = "leveling",
+        graph = ovGraph,
+        orderedNodes = {
+            ovGraph.nodes["obj:99951:1"],
+            ovGraph.nodes["obj:99952:1"],
+            ovGraph.nodes["obj:99952:2"],
+            ovGraph.nodes["turnin:99953"],
+        },
+    }
+    local ovSnap = {
+        position = posArea,
+        activeQuests = {
+            [99951] = {
+                questID = 99951, isComplete = false,
+                objectives = { { text = "0/15 Dredge Striker slain", finished = false, numFulfilled = 0, numRequired = 15 } },
+            },
+            [99952] = {
+                questID = 99952, isComplete = false,
+                objectives = {
+                    { text = "0/8 Stonelash Scorpid Stinger", finished = false, numFulfilled = 0, numRequired = 8 },
+                    { text = "0/8 Sand Skimmer Fang", finished = false, numFulfilled = 0, numRequired = 8 },
+                },
+            },
+            [99953] = { questID = 99953, isComplete = true, objectives = {} },
+        },
+    }
+
+    -- Distant player should NOT collapse unrelated remote area quests
+    assertEq(td:BuildAreaGroupDisplay(ovPlan, { position = posRemotePlayer, activeQuests = ovSnap.activeQuests }, nil), nil,
+        "Distant player outside quest area must not collapse area steps")
+
+    local grpDisp = td:BuildAreaGroupDisplay(ovPlan, ovSnap, { mode = "in_area", suppress = true })
+    assertTrue(grpDisp ~= nil, "BuildAreaGroupDisplay must group overlapping Silithus quests when player is in area")
+    assertEq(grpDisp.questCount, 2, "Must group both overlapping area quests")
+    assertTrue(grpDisp.title:find("Area Objectives (2 quests)", 1, true) ~= nil, "Title must say Area Objectives (2 quests)")
+    assertTrue(grpDisp.details:find("Securing the Supply Lines", 1, true) ~= nil and grpDisp.details:find("Deadly Desert Venom", 1, true) ~= nil,
+        "TrackerDock details must include both quest names")
+    assertTrue(grpDisp.details:find("0/15 Dredge Striker slain", 1, true) ~= nil
+        and grpDisp.details:find("0/8 Stonelash Scorpid Stinger", 1, true) ~= nil
+        and grpDisp.details:find("0/8 Sand Skimmer Fang", 1, true) ~= nil,
+        "TrackerDock details must list all active objective counters from overlapping quests")
+    assertTrue(grpDisp.arrowSummary:find("Securing the Supply Lines", 1, true) ~= nil
+        and grpDisp.arrowSummary:find("Deadly Desert Venom", 1, true) ~= nil,
+        "Arrow summary must contain both grouped quests")
+
+    -- Preview lines must NOT repeat the second collapsed area quest as '2.'
+    local prevLines = td:BuildPreviewLines(ovPlan, nil, 1, 3, grpDisp.questSet)
+    assertEq(#prevLines, 1, "Preview after grouped area block must only show non-collapsed steps")
+    assertTrue(prevLines[1]:find("Wasteland", 1, true) ~= nil, "Next preview step must skip to Turn in: Wasteland")
+
+    -- Crazy Arrow renders grouped objectives even when arrow sprite is suppressed inside area, and updates live
+    local savedDescText = nil
+    local savedArrFrame = arr.frame
+    local savedTarget = arr.target
+    local savedAPI = CR.Compat.CharacterAPI
+    local savedLastPlan = CR.currentPlan
+    local savedLastSnap = CR.lastSnapshot
+    local savedLastArea = CR.lastAreaRes
+    local savedSup = arr._lastAreaSuppressed
+    local savedTDFrame = td.frame
+    local savedTDStep, savedTDDir, savedTDSub
+
+    arr.frame = {
+        arrow = { Show = function() end, Hide = function() end },
+        distText = { SetText = function() end },
+        descText = { SetText = function(_, txt) savedDescText = txt end },
+        Show = function() end,
+        Hide = function() end,
+    }
+    td.frame = {
+        stepText = { SetText = function(_, s) savedTDStep = s end, Show = function() end, Hide = function() end, GetStringHeight = function() return 16 end },
+        dirText = { SetText = function(_, s) savedTDDir = s end, Show = function() end, Hide = function() end, GetStringHeight = function() return 40 end },
+        subText = { SetText = function(_, s) savedTDSub = s end, Show = function() end, Hide = function() end, GetStringHeight = function() return 14 end, ClearAllPoints = function() end, SetPoint = function() end },
+        modeText = { SetText = function() end, GetStringHeight = function() return 12 end, ClearAllPoints = function() end, SetPoint = function() end },
+        warnText = { SetText = function() end, Show = function() end, Hide = function() end, GetStringHeight = function() return 14 end },
+        tipText = { SetText = function() end, Show = function() end, Hide = function() end, GetStringHeight = function() return 12 end },
+        SetHeight = function() end,
+        SetWidth = function() end,
+        GetWidth = function() return 248 end,
+        ClearAllPoints = function() end,
+        SetPoint = function() end,
+        Show = function() end,
+        body = { Show = function() end, Hide = function() end },
+    }
+    CR.Compat.CharacterAPI = { GetPosition = function() return posArea end }
+    CR.currentPlan = ovPlan
+    CR.lastSnapshot = ovSnap
+    CR.lastAreaRes = { mode = "in_area", suppress = true }
+    arr._lastAreaSuppressed = true
+
+    arr:SetTarget({
+        pos = posArea,
+        polyline = { posArea },
+        title = grpDisp.cleanTitle,
+        subtitle = grpDisp.arrowSummary,
+        inAreaText = grpDisp.cleanTitle .. "\n" .. grpDisp.arrowSummary,
+        travelMode = "walk",
+        suppressed = true,
+    })
+    assertTrue(type(savedDescText) == "string" and savedDescText:find("Securing the Supply Lines", 1, true) ~= nil
+        and savedDescText:find("Deadly Desert Venom", 1, true) ~= nil,
+        "Arrow descText inside area must show grouped quest progress lines (got " .. tostring(savedDescText) .. ")")
+
+    -- Advance objective progress -> RefreshObjectiveProgressUI updates both Arrow & TrackerDock
+    ovSnap.activeQuests[99951].objectives[1].text = "3/15 Dredge Striker slain"
+    ovSnap.activeQuests[99951].objectives[1].numFulfilled = 3
+    eb:RefreshObjectiveProgressUI(ovPlan, ovSnap)
+    assertTrue(type(savedDescText) == "string" and savedDescText:find("3/15 Dredge Striker slain", 1, true) ~= nil,
+        "RefreshObjectiveProgressUI must update grouped quest progress under Crazy Arrow")
+    assertTrue(type(savedTDStep) == "string" and savedTDStep:find("Area Objectives (2 quests)", 1, true) ~= nil,
+        "TrackerDock header must display Area Objectives (2 quests)")
+    assertTrue(type(savedTDDir) == "string" and savedTDDir:find("3/15 Dredge Striker slain", 1, true) ~= nil,
+        "TrackerDock details must update grouped quest progress")
+    assertTrue(type(savedTDSub) == "string" and savedTDSub:find("Wasteland", 1, true) ~= nil,
+        "TrackerDock preview after grouped block must advance directly to Wasteland")
+
+    arr.frame = savedArrFrame
+    arr.target = savedTarget
+    arr._lastAreaSuppressed = savedSup
+    td.frame = savedTDFrame
+    CR.Compat.CharacterAPI = savedAPI
+    CR.currentPlan = savedLastPlan
+    CR.lastSnapshot = savedLastSnap
+    CR.lastAreaRes = savedLastArea
+
+    -- 2. Hidden / AQ War Effort / Questie-blacklisted quests ("Secrets of the Colossus - Regal", Ashi, Zora)
+    for _, colID in ipairs({ 8857, 8858, 8859 }) do
+        local rec = pre:GetQuestRecord(colID, "forever")
+        assertTrue(rec ~= nil, "Must load Forever quest " .. tostring(colID))
+        assertEq(rec.isHidden, true, "Colossus AQ event quest " .. tostring(colID) .. " must be marked isHidden in Graph_Forever")
+    end
+
+    local hGraph = qg:New():BuildFromRecords({
+        [8858] = pre:GetQuestRecord(8858, "forever"),
+        [8857] = pre:GetQuestRecord(8857, "forever"),
+        [8859] = pre:GetQuestRecord(8859, "forever"),
+    })
+    local hSnap = { level = 55, flavor = "forever", faction = "Alliance", position = posArea, activeQuests = {}, completedQuests = {} }
+
+    local savedQL = _G.QuestieLoader
+    _G.QuestieLoader = nil
+    local colOffline = lc:Collapse(hGraph, hSnap, {})
+    assertEq(colOffline.nodeStates["pickup:8858"].status, "locked", "Secrets of the Colossus - Regal (8858) must lock via prebuilt isHidden flag")
+    assertEq(colOffline.nodeStates["pickup:8858"].reason, "hidden_quest", "Offline lock reason must be hidden_quest")
+
+    -- Mock live QuestieCorrections.hiddenQuests + QuestieEvent.activeQuests override
+    local mockQC = { hiddenQuests = { [8858] = true }, questNPCBlacklist = {} }
+    local mockQEvt = { activeQuests = {} }
+    local mockQBL = { AQWarEffortQuests = {} }
+    _G.QuestieLoader = {
+        ImportModule = function(_, name)
+            if name == "QuestieCorrections" then return mockQC end
+            if name == "QuestieEvent" then return mockQEvt end
+            if name == "QuestieQuestBlacklist" then return mockQBL end
+            return {}
+        end,
+    }
+    local colLive = lc:Collapse(hGraph, hSnap, {})
+    assertEq(colLive.nodeStates["pickup:8858"].status, "locked", "Secrets of the Colossus - Regal (8858) must lock via live QuestieCorrections.hiddenQuests")
+    assertEq(colLive.nodeStates["pickup:8858"].reason, "hidden_by_questie", "Live lock reason must be hidden_by_questie")
+
+    mockQEvt.activeQuests[8858] = true
+    local colEventOn = lc:Collapse(hGraph, hSnap, {})
+    assertEq(colEventOn.nodeStates["pickup:8858"].status, "ready", "Active QuestieEvent.activeQuests must unlock hidden event quest if event is live")
+
+    _G.QuestieLoader = savedQL
+    CR.PrebuiltGraphs.forever = savedForever
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

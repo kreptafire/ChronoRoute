@@ -339,6 +339,59 @@ function Provider:BuildRecord(qID)
     }
 end
 
+local function ImportQuestieModule(name)
+    local ql = _G.QuestieLoader
+    if not ql or type(ql.ImportModule) ~= "function" then return nil end
+    local ok, mod = pcall(ql.ImportModule, ql, name)
+    if ok and type(mod) == "table" then return mod end
+    return nil
+end
+
+function Provider:IsQuestHiddenByQuestie(questID, rec)
+    if type(questID) ~= "number" or questID <= 0 then
+        return false, false, nil
+    end
+    local qc = ImportQuestieModule("QuestieCorrections")
+    if not qc or type(qc.hiddenQuests) ~= "table" or next(qc.hiddenQuests) == nil then
+        return false, false, nil
+    end
+    local qEvt = ImportQuestieModule("QuestieEvent")
+    if qEvt and type(qEvt.activeQuests) == "table" and qEvt.activeQuests[questID] then
+        return true, false, nil
+    end
+    local hiddenFlag = qc.hiddenQuests[questID]
+    if hiddenFlag == true then
+        return true, true, "hidden_by_questie"
+    end
+    local qbl = ImportQuestieModule("QuestieQuestBlacklist")
+    if qbl and type(qbl.AQWarEffortQuests) == "table" and qbl.AQWarEffortQuests[questID] then
+        local showAQ = _G.Questie and _G.Questie.db and _G.Questie.db.profile and _G.Questie.db.profile.showAQWarEffortQuests
+        if not showAQ then
+            return true, true, "aq_war_effort"
+        end
+    end
+    if type(qc.questNPCBlacklist) == "table" and rec and type(rec.starters) == "table" and #rec.starters > 0 then
+        local hasStarterNPC = false
+        local allBlacklisted = true
+        for _, st in ipairs(rec.starters) do
+            if st and type(st.npcID) == "number" and st.npcID > 0 then
+                hasStarterNPC = true
+                if qc.questNPCBlacklist[st.npcID] ~= true then
+                    allBlacklisted = false
+                    break
+                end
+            else
+                allBlacklisted = false
+                break
+            end
+        end
+        if hasStarterNPC and allBlacklisted then
+            return true, true, "npc_blacklisted"
+        end
+    end
+    return true, false, nil
+end
+
 function Provider:CollectQuests(snapshot, options)
     local lib = self:AcquireLibrary()
     local qdb = lib and lib.Quest

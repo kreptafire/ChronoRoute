@@ -356,10 +356,11 @@ function Arrow:UpdatePolyline(polyline)
     self:RefreshNow()
 end
 
-function Arrow:UpdateLabels(title, subtitle)
+function Arrow:UpdateLabels(title, subtitle, inAreaText)
     if not self.target then return end
     self.target.title = title
     self.target.subtitle = subtitle
+    self.target.inAreaText = inAreaText
     local f = self.frame
     if f and f.descText and f.descText.SetText then
         local suppressed = self._lastAreaSuppressed
@@ -367,7 +368,7 @@ function Arrow:UpdateLabels(title, subtitle)
             suppressed = (self.target.suppressed == true)
         end
         if suppressed then
-            f.descText:SetText(title or "In Quest Area")
+            f.descText:SetText(inAreaText or title or "In Quest Area")
         else
             f.descText:SetText(subtitle and (tostring(title or "") .. "\n" .. tostring(subtitle)) or (title or ""))
         end
@@ -424,7 +425,7 @@ function Arrow:RefreshNow(elapsed)
     if suppressed then
         f.arrow:Hide()
         f.distText:SetText("")
-        f.descText:SetText(self.target.title or "In Quest Area")
+        f.descText:SetText(self.target.inAreaText or self.target.title or "In Quest Area")
         f:Show()
         return
     end

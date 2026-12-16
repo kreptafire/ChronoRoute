@@ -111,6 +111,7 @@ local function ExpandQuest(qID, raw, ds, flavor)
         isRepeatable = raw.rp == true,
         isDirectTurnin = raw.dt == true,
         isSeasonalEvent = raw.ev == true,
+        isHidden = raw.hd == true,
         chainDepth = raw.cd or 0,
         downstreamXP = raw.dx or 0,
         starters = starters,

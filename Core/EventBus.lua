@@ -164,6 +164,8 @@ function EventBus:DispatchPlan(plan, snapshot)
 
         local title
         local subtitle
+        local inAreaText = nil
+        CR.lastAreaRes = areaRes
         if isTravelPhase and activeLeg then
             title = activeLeg.label or "Follow route"
             if CR.UI.TrackerDock and CR.UI.TrackerDock.FormatPosPlace and activeLeg.to then
@@ -173,10 +175,20 @@ function EventBus:DispatchPlan(plan, snapshot)
                 subtitle = details
             end
         else
-            title = (CR.UI.TrackerDock and CR.UI.TrackerDock.FormatNodeLine and CR.UI.TrackerDock:FormatNodeLine(first, plan.graph, snapshot))
-                or (CR.UI.TrackerDock and CR.UI.TrackerDock.FormatNodeLine and CR.UI.TrackerDock:FormatNodeLine(first, plan.graph))
-                or first.id
-            subtitle = (areaRes and areaRes.label) and (details and (areaRes.label .. "\n" .. details) or areaRes.label) or details
+            local td = CR.UI.TrackerDock
+            local groupDisplay = (first.kind == "objective" and td and td.BuildAreaGroupDisplay)
+                and td:BuildAreaGroupDisplay(plan, snapshot, areaRes)
+                or nil
+            if groupDisplay then
+                title = groupDisplay.title
+                subtitle = groupDisplay.arrowSummary
+                inAreaText = groupDisplay.cleanTitle .. "\n" .. groupDisplay.arrowSummary
+            else
+                title = (td and td.FormatNodeLine and td:FormatNodeLine(first, plan.graph, snapshot))
+                    or (td and td.FormatNodeLine and td:FormatNodeLine(first, plan.graph))
+                    or first.id
+                subtitle = (areaRes and areaRes.label) and (details and (areaRes.label .. "\n" .. details) or areaRes.label) or details
+            end
         end
 
         local cleanTitle = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
@@ -253,6 +265,7 @@ function EventBus:DispatchPlan(plan, snapshot)
                 polyline = polyline,
                 title = cleanTitle,
                 subtitle = subtitle,
+                inAreaText = inAreaText,
                 travelMode = legKind,
                 suppressed = suppress,
             })
@@ -332,16 +345,28 @@ function EventBus:RefreshObjectiveProgressUI(plan, snapshot)
         and CR.Navigation.Arrow.UpdateLabels and first and not inTravel
     then
         local td = CR.UI and CR.UI.TrackerDock
-        local title = (td and td.FormatNodeLine and td:FormatNodeLine(first, plan.graph, snapshot)) or first.id
-        local details = (td and td.ResolveLocationDetails and td:ResolveLocationDetails(first, plan.graph, snapshot)) or nil
         local areaRes = CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.Evaluate
             and CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, snapshot and snapshot.position, plan.graph)
             or nil
-        local cleanTitle = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
-        local subtitle = (areaRes and areaRes.label)
-            and (details and (areaRes.label .. "\n" .. details) or areaRes.label)
-            or details
-        CR.Navigation.Arrow:UpdateLabels(cleanTitle, subtitle)
+        CR.lastAreaRes = areaRes
+        local groupDisplay = (first.kind == "objective" and td and td.BuildAreaGroupDisplay)
+            and td:BuildAreaGroupDisplay(plan, snapshot, areaRes)
+            or nil
+        if groupDisplay then
+            CR.Navigation.Arrow:UpdateLabels(
+                groupDisplay.cleanTitle,
+                groupDisplay.arrowSummary,
+                groupDisplay.cleanTitle .. "\n" .. groupDisplay.arrowSummary
+            )
+        else
+            local title = (td and td.FormatNodeLine and td:FormatNodeLine(first, plan.graph, snapshot)) or first.id
+            local details = (td and td.ResolveLocationDetails and td:ResolveLocationDetails(first, plan.graph, snapshot)) or nil
+            local cleanTitle = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+            local subtitle = (areaRes and areaRes.label)
+                and (details and (areaRes.label .. "\n" .. details) or areaRes.label)
+                or details
+            CR.Navigation.Arrow:UpdateLabels(cleanTitle, subtitle, nil)
+        end
         if td and td.Refresh then
             td:Refresh(plan, CR.activeJourney, CR.activeLegIdx)
         end

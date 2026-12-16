@@ -5,13 +5,65 @@
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CHRONO_ROOT = path.resolve(__dirname, "..");
+const ADDONS_ROOT = path.resolve(CHRONO_ROOT, "..");
+const QUESTIE_ROOT = path.join(ADDONS_ROOT, "Questie");
 const QUESTIEDB_ROOT = path.resolve(CHRONO_ROOT, "..", "QuestieDB");
 const TOC_PATH = path.join(QUESTIEDB_ROOT, "QuestieDB_Forever.toc");
 const OUT_PATH = path.join(CHRONO_ROOT, "Data", "Graph_Forever.lua");
+const LUA_BIN = path.resolve(CHRONO_ROOT, "..", "..", "..", "..", "_addon_manager", "tools", "lua", "lua.exe");
+
+function loadForeverBlacklists() {
+    const hiddenQuests = new Set();
+    const hiddenNPCs = new Set();
+    const corrDir = path.join(QUESTIE_ROOT, "Database", "Corrections");
+    if (!fs.existsSync(path.join(corrDir, "QuestieQuestBlacklist.lua"))) {
+        throw new Error(`Missing Questie blacklist at ${corrDir}`);
+    }
+    if (!fs.existsSync(LUA_BIN)) {
+        throw new Error(`Missing Lua binary at ${LUA_BIN}`);
+    }
+    const luaScript = `
+local qRoot = [[${QUESTIE_ROOT.replace(/\\/g, "/")}]]
+_G.Questie = { IsForever = true, IsEra = false, IsClassic = true, IsSoD = false, IsTBC = false, IsWotlk = false, IsCata = false, IsMoP = false, Debug = function() end }
+local mods = {}
+mods.Expansions = { Era = 1, Tbc = 2, Wotlk = 3, Cata = 4, MoP = 5, Current = 1 }
+mods.ContentPhases = {}
+_G.QuestieLoader = {
+    CreateModule = function(_, n) mods[n] = mods[n] or {}; return mods[n] end,
+    ImportModule = function(_, n) mods[n] = mods[n] or {}; return mods[n] end,
+}
+local function run(rel)
+    local fn = assert(loadfile(qRoot .. "/" .. rel))
+    fn("Questie")
+end
+run("Database/Corrections/BlacklistFilter.lua")
+run("Database/Corrections/ContentPhases/ContentPhases.lua")
+run("Database/Corrections/ContentPhases/Forever.lua")
+run("Database/Corrections/QuestieQuestBlacklist.lua")
+run("Database/Corrections/QuestieNPCBlacklist.lua")
+local hiddenQ = mods.BlacklistFilter.filterExpansion(mods.QuestieQuestBlacklist:Load())
+for id in pairs(mods.QuestieQuestBlacklist.AQWarEffortQuests or {}) do hiddenQ[id] = true end
+for id, flag in pairs(hiddenQ) do
+    if flag == true then io.write("HQ:" .. tostring(id) .. "\\n") end
+end
+local hiddenN = mods.BlacklistFilter.filterExpansion(mods.QuestieNPCBlacklist:Load())
+for id, flag in pairs(hiddenN) do
+    if flag == true then io.write("HN:" .. tostring(id) .. "\\n") end
+end
+`;
+    const stdout = execFileSync(LUA_BIN, ["-e", luaScript], { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+    for (const line of stdout.split(/\r?\n/)) {
+        if (line.startsWith("HQ:")) hiddenQuests.add(Number(line.slice(3)));
+        else if (line.startsWith("HN:")) hiddenNPCs.add(Number(line.slice(3)));
+    }
+    console.log(`Loaded Forever Questie blacklists: ${hiddenQuests.size} hidden quests, ${hiddenNPCs.size} hidden NPCs.`);
+    return { hiddenQuests, hiddenNPCs };
+}
 
 // Minimal RFC 8949 CBOR decoder supporting major types 0-7
 function decodeCBOR(buf) {
@@ -423,6 +475,7 @@ function serializeLocs(locs) {
 
 function main() {
     console.log("Reading QuestieDB_Forever.toc...");
+    const { hiddenQuests, hiddenNPCs } = loadForeverBlacklists();
     const { decodeField } = parseTocMetadata(TOC_PATH);
     const areaToMap = parseAreaToUiMap(QUESTIEDB_ROOT);
     const { dungeonInfo: dungeonAreas, canonicalDungeons } = parseDungeons(QUESTIEDB_ROOT);
@@ -658,6 +711,7 @@ function main() {
             || (!hasObjText && onlyLootObjs)
         );
         const isSeasonalEvent = SEASONAL_SORTS.has(zoneOrSort);
+        const isHidden = hiddenQuests.has(qid) || (starterEntityIDs.size > 0 && Array.from(starterEntityIDs).every((id) => hiddenNPCs.has(id)));
 
         if (isDirectTurnin && !isRepeatable && !isDungeon && !isSeasonalEvent) {
             const BULK_DONATION_ITEMS = new Set([2592, 4306, 4338, 14047, 12359, 3577, 6037, 7910]);
@@ -699,6 +753,7 @@ function main() {
             isRepeatable,
             isDirectTurnin,
             isSeasonalEvent,
+            isHidden,
             starters,
             starterItemID,
             finishers,
@@ -778,6 +833,7 @@ function main() {
             if (q.isRepeatable) fields.push("rp=true");
             if (q.isDirectTurnin) fields.push("dt=true");
             if (q.isSeasonalEvent) fields.push("ev=true");
+            if (q.isHidden) fields.push("hd=true");
             const cd = depthMemo.get(q.qid) || 0;
             const dx = downXPMemo.get(q.qid) || 0;
             if (cd > 0) fields.push(`cd=${cd}`);

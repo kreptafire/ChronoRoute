@@ -258,6 +258,23 @@ local function IsRepMet(repReq, snapshot)
     return current >= (repReq.standing or 0)
 end
 
+local function IsQuestHidden(qID, rec, options)
+    if options and options.allowHiddenQuests then
+        return false, nil
+    end
+    local qdb = CR.Providers and CR.Providers.QuestieDB
+    if qdb and qdb.IsQuestHiddenByQuestie then
+        local hasLive, isHidden, reason = qdb:IsQuestHiddenByQuestie(qID, rec)
+        if hasLive then
+            return isHidden == true, reason
+        end
+    end
+    if rec and rec.isHidden then
+        return true, "hidden_quest"
+    end
+    return false, nil
+end
+
 local function ArePrereqsMet(rec, snapshot)
     local activeQuests = snapshot.activeQuests or {}
     for _, preID in ipairs(rec.prereqAll or {}) do
@@ -429,6 +446,10 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                     local function checkGate()
                         if rec.isSeasonalEvent and not options.allowSeasonalEvents and not isExplicitTarget then
                             return false, "seasonal_event"
+                        end
+                        local hidden, hiddenReason = IsQuestHidden(qID, rec, options)
+                        if hidden and not isExplicitTarget then
+                            return false, hiddenReason
                         elseif rec.isRepeatable and not options.allowRepeatable and not isExplicitTarget and not UnlocksGatedFaction(rec) then
                             return false, "repeatable_skipped"
                         end
@@ -495,6 +516,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                         end
                     end
                 elseif node.kind == "pickup" then
+                    local hidden, hiddenReason = IsQuestHidden(qID, rec, options)
                     if rec.starterItemID and not HasItemInBags(rec.starterItemID, snapshot) then
                         state.status = "locked"
                         state.reason = "missing_starter_item:" .. rec.starterItemID
@@ -506,6 +528,10 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                     elseif rec.isSeasonalEvent and not options.allowSeasonalEvents and not isExplicitTarget then
                         state.status = "locked"
                         state.reason = "seasonal_event"
+                        lockedNodes[#lockedNodes + 1] = node
+                    elseif hidden and not isExplicitTarget then
+                        state.status = "locked"
+                        state.reason = hiddenReason
                         lockedNodes[#lockedNodes + 1] = node
                     elseif rec.isRepeatable and not options.allowRepeatable and not isExplicitTarget and not UnlocksGatedFaction(rec) then
                         state.status = "locked"

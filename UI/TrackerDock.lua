@@ -8,6 +8,54 @@ CR.UI.TrackerDock = TrackerDock
 TrackerDock.SCREEN_MARGIN = 12
 TrackerDock.MIN_TRACKER_HEIGHT = 180
 TrackerDock.GAP = 4
+TrackerDock.OVERLAP_AREA_RADIUS_YARDS = 260
+TrackerDock.PLAYER_IN_AREA_RADIUS_YARDS = 320
+TrackerDock.MAX_OVERLAP_GROUP_QUESTS = 4
+
+local function LocDistYards(a, b)
+    if not a or not b then return math.huge end
+    if a.uiMapID and b.uiMapID and a.uiMapID == b.uiMapID then
+        local ax = a.mapX or (a.coordSpace == "map" and a.x)
+        local ay = a.mapY or (a.coordSpace == "map" and a.y)
+        local bx = b.mapX or (b.coordSpace == "map" and b.x)
+        local by = b.mapY or (b.coordSpace == "map" and b.y)
+        if ax and ay and bx and by then
+            return math.sqrt((ax - bx) ^ 2 + (ay - by) ^ 2) * 40
+        end
+    end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if net and net.PlanarDistance then
+        return net:PlanarDistance(a, b)
+    end
+    if (a.instanceID or 1) ~= (b.instanceID or 1) then return math.huge end
+    return math.sqrt(((a.x or 0) - (b.x or 0)) ^ 2 + ((a.y or 0) - (b.y or 0)) ^ 2)
+end
+
+local function MinLocToListDist(pos, locs)
+    if not pos or type(locs) ~= "table" or #locs == 0 then return math.huge end
+    local best = math.huge
+    for _, l in ipairs(locs) do
+        local d = LocDistYards(pos, l)
+        if d < best then best = d end
+    end
+    return best
+end
+
+local function ListsOverlapDist(locsA, locsB)
+    if type(locsA) ~= "table" or #locsA == 0 or type(locsB) ~= "table" or #locsB == 0 then
+        return math.huge
+    end
+    local best = math.huge
+    local limA = math.min(#locsA, 16)
+    local limB = math.min(#locsB, 16)
+    for ia = 1, limA do
+        for ib = 1, limB do
+            local d = LocDistYards(locsA[ia], locsB[ib])
+            if d < best then best = d end
+        end
+    end
+    return best
+end
 
 local function IsEditModeActive()
     local em = _G.EditModeManagerFrame
@@ -1102,7 +1150,180 @@ function TrackerDock:FormatPosPlace(pos)
     return zoneName or coordStr
 end
 
-function TrackerDock:BuildPreviewLines(plan, journey, activeLegIdx, maxLines)
+function TrackerDock:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
+    local nodes = plan and plan.orderedNodes
+    local first = nodes and nodes[1]
+    if not first or first.kind ~= "objective" or not first.questID then
+        return nil
+    end
+    local playerPos = snapshot and snapshot.position
+    local inOrNearArea = (areaRes and areaRes.mode == "in_area")
+        or (playerPos ~= nil and MinLocToListDist(playerPos, first.locations) <= (self.PLAYER_IN_AREA_RADIUS_YARDS or 320))
+    if not inOrNearArea then
+        return nil
+    end
+
+    local firstMapID = first.locations and first.locations[1] and first.locations[1].uiMapID
+    local groups = {}
+    local byQuest = {}
+    local questSet = {}
+    local nodeSet = {}
+    local maxQuests = self.MAX_OVERLAP_GROUP_QUESTS or 4
+    local maxScan = math.min(#nodes, 12)
+    local overlapRadius = self.OVERLAP_AREA_RADIUS_YARDS or 260
+    local playerRadius = self.PLAYER_IN_AREA_RADIUS_YARDS or 320
+
+    for i = 1, maxScan do
+        local cand = nodes[i]
+        if cand and cand.kind == "objective" and cand.questID then
+            local candMapID = cand.locations and cand.locations[1] and cand.locations[1].uiMapID
+            local sameZone = (not firstMapID or not candMapID or firstMapID == candMapID)
+            if sameZone then
+                local matches = (i == 1)
+                    or (cand.questID == first.questID)
+                    or (ListsOverlapDist(first.locations, cand.locations) <= overlapRadius)
+                    or (playerPos ~= nil and MinLocToListDist(playerPos, cand.locations) <= playerRadius)
+                if matches then
+                    local grp = byQuest[cand.questID]
+                    if not grp then
+                        if #groups < maxQuests then
+                            grp = { questID = cand.questID, nodes = {} }
+                            groups[#groups + 1] = grp
+                            byQuest[cand.questID] = grp
+                            questSet[cand.questID] = true
+                        end
+                    end
+                    if grp then
+                        grp.nodes[#grp.nodes + 1] = cand
+                        if cand.id then nodeSet[cand.id] = true end
+                    end
+                end
+            end
+        end
+    end
+
+    if #groups < 2 then
+        return nil
+    end
+    return {
+        quests = groups,
+        questSet = questSet,
+        nodeSet = nodeSet,
+    }
+end
+
+function TrackerDock:ResolveGroupedObjectivesForQuest(groupEntry, graph, snapshot)
+    local lines = {}
+    local seen = {}
+    local qID = groupEntry.questID
+    local rec = graph and graph.quests and qID and graph.quests[qID]
+    local active = snapshot and snapshot.activeQuests and qID and snapshot.activeQuests[qID]
+    local liveObjs = (active and type(active.objectives) == "table" and #active.objectives > 0) and active.objectives or nil
+    if not liveObjs and active and qID and CR.Compat and CR.Compat.QuestAPI and CR.Compat.QuestAPI.GetQuestObjectives then
+        local fetched = CR.Compat.QuestAPI:GetQuestObjectives(qID)
+        if type(fetched) == "table" and #fetched > 0 then
+            liveObjs = fetched
+        end
+    end
+
+    local function pushLine(txt)
+        if type(txt) == "string" and txt ~= "" and not seen[txt] then
+            seen[txt] = true
+            lines[#lines + 1] = txt
+        end
+    end
+
+    if liveObjs then
+        local indices = {}
+        for _, n in ipairs(groupEntry.nodes or {}) do
+            if type(n.objectiveIndices) == "table" then
+                for _, oi in ipairs(n.objectiveIndices) do indices[oi] = true end
+            elseif n.objectiveIndex then
+                indices[n.objectiveIndex] = true
+            end
+        end
+        for idx, o in ipairs(liveObjs) do
+            if (next(indices) == nil or indices[idx]) and o and not o.finished and type(o.text) == "string" and o.text ~= "" then
+                pushLine(o.text)
+            end
+        end
+    end
+
+    if #lines == 0 then
+        for _, n in ipairs(groupEntry.nodes or {}) do
+            if rec and rec.isDirectTurnin and not active and n.itemID then
+                local lc = CR.Graph and CR.Graph.LiveCollapse
+                local have = lc and lc.GetBagItemCount and lc:GetBagItemCount(n.itemID, snapshot) or 0
+                local need = lc and lc.GetRequiredItemCount and lc:GetRequiredItemCount(n, rec) or 1
+                local itemName = QueryItemNameCompat(n.itemID) or ("Item #" .. tostring(n.itemID))
+                pushLine(string.format("%s (%d/%d)", itemName, have, need))
+            else
+                pushLine(ResolveLiveObjectiveText(n, active))
+            end
+        end
+    end
+    return lines
+end
+
+function TrackerDock:BuildAreaGroupDisplay(plan, snapshot, areaRes)
+    local grouped = self:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
+    if not grouped then return nil end
+
+    local graph = plan and plan.graph
+    local first = plan and plan.orderedNodes and plan.orderedNodes[1]
+    local detailLines = {}
+    local arrowLines = {}
+
+    for _, grp in ipairs(grouped.quests) do
+        local rec = graph and graph.quests and grp.questID and graph.quests[grp.questID]
+        local qName = (rec and rec.name) or ("Quest " .. tostring(grp.questID))
+        local objLines = self:ResolveGroupedObjectivesForQuest(grp, graph, snapshot)
+
+        detailLines[#detailLines + 1] = "|cffffd200•|r " .. qName
+        if #objLines > 0 then
+            for _, ot in ipairs(objLines) do
+                detailLines[#detailLines + 1] = "  - " .. ot
+            end
+            local arrowObjs = {}
+            for k = 1, math.min(#objLines, 2) do
+                arrowObjs[k] = objLines[k]
+            end
+            if #objLines > 2 then
+                arrowObjs[#arrowObjs + 1] = string.format("+%d more", #objLines - 2)
+            end
+            arrowLines[#arrowLines + 1] = qName .. ": " .. table.concat(arrowObjs, ", ")
+        else
+            detailLines[#detailLines + 1] = "  - In area"
+            arrowLines[#arrowLines + 1] = qName
+        end
+    end
+
+    local loc = first and first.locations and first.locations[1]
+    local zoneName = loc and QueryZoneName(loc.uiMapID)
+    local coordStr = nil
+    if loc and type(loc.x) == "number" and type(loc.y) == "number" and (loc.coordSpace == "map" or (loc.x >= 0 and loc.x <= 100 and loc.y >= 0 and loc.y <= 100)) then
+        if loc.x > 0 or loc.y > 0 then
+            coordStr = string.format("(%.1f, %.1f)", loc.x, loc.y)
+        end
+    end
+    local placePart = zoneName and (coordStr and (zoneName .. " " .. coordStr) or zoneName) or coordStr
+    if placePart then
+        detailLines[#detailLines + 1] = "Area: " .. placePart
+    end
+
+    local count = #grouped.quests
+    return {
+        title = string.format("|cffffd200Area Objectives (%d quests):|r", count),
+        cleanTitle = string.format("Area Objectives (%d quests)", count),
+        details = table.concat(detailLines, "\n"),
+        arrowSummary = table.concat(arrowLines, "\n"),
+        questSet = grouped.questSet,
+        nodeSet = grouped.nodeSet,
+        questCount = count,
+    }
+end
+
+function TrackerDock:BuildPreviewLines(plan, journey, activeLegIdx, maxLines, excludeQuestSet)
     maxLines = maxLines or 3
     local graph = plan and plan.graph
     local nodes = (plan and plan.orderedNodes) or {}
@@ -1134,7 +1355,9 @@ function TrackerDock:BuildPreviewLines(plan, journey, activeLegIdx, maxLines)
     for i = startIdx, #nodes do
         if #preview >= maxLines then break end
         local n = nodes[i]
-        if n.kind == "objective" and n.questID then
+        if excludeQuestSet and n.kind == "objective" and n.questID and excludeQuestSet[n.questID] then
+            -- Already collapsed into the grouped area objective header
+        elseif n.kind == "objective" and n.questID then
             if not seenObjQuest[n.questID] then
                 seenObjQuest[n.questID] = true
                 local rec = graph and graph.quests and graph.quests[n.questID]
@@ -1243,6 +1466,7 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
     local primaryLine
     local dirStr
     local tipStr
+    local excludePreviewQuests = nil
     if isTravelPhase then
         primaryLine = "|cffffd200Travel:|r " .. (activeLeg.label or "Follow route")
         dirStr = self:FormatPosPlace(activeLeg.to)
@@ -1252,9 +1476,19 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
             primaryLine = "|cffffd200All completed quests turned in!|r"
             dirStr = nil
         else
-            primaryLine = self:FormatNodeLine(first, graph, CR.lastSnapshot)
-            dirStr = first and self:ResolveLocationDetails(first, graph, CR.lastSnapshot) or nil
-            tipStr = first and self:ResolveQuestTip(first) or nil
+            local groupDisplay = first and first.kind == "objective"
+                and self:BuildAreaGroupDisplay(plan, CR.lastSnapshot, CR.lastAreaRes)
+                or nil
+            if groupDisplay then
+                primaryLine = groupDisplay.title
+                dirStr = groupDisplay.details
+                tipStr = first and self:ResolveQuestTip(first) or nil
+                excludePreviewQuests = groupDisplay.questSet
+            else
+                primaryLine = self:FormatNodeLine(first, graph, CR.lastSnapshot)
+                dirStr = first and self:ResolveLocationDetails(first, graph, CR.lastSnapshot) or nil
+                tipStr = first and self:ResolveQuestTip(first) or nil
+            end
         end
     end
     f.stepText:SetText(primaryLine)
@@ -1292,7 +1526,7 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
         f.subText:SetPoint("TOPRIGHT", subAnchor, "BOTTOMRIGHT", 0, -5)
     end
 
-    local preview = self:BuildPreviewLines(plan, journey, activeLegIdx, 3)
+    local preview = self:BuildPreviewLines(plan, journey, activeLegIdx, 3, excludePreviewQuests)
     if #preview > 0 then
         f.subText:SetText(table.concat(preview, "\n"))
     elseif not first and mode == "auto" and preset == "turnins" then
