@@ -49,13 +49,20 @@ MapLines.AREA_OUTLINE_PRIMARY_GLOW = { 0.06, 0.78, 0.16, 0.34 }
 MapLines.AREA_OUTLINE_PRIMARY_COLOR = { 0.18, 1.00, 0.26, 0.98 }
 MapLines.AREA_OUTLINE_SECONDARY_GLOW = { 0.06, 0.72, 0.15, 0.22 }
 MapLines.AREA_OUTLINE_SECONDARY_COLOR = { 0.20, 0.94, 0.28, 0.74 }
+MapLines.AREA_FILL_PRIMARY_COLOR = { 0.15, 0.98, 0.25, 0.14 }
+MapLines.AREA_FILL_SECONDARY_COLOR = { 0.18, 0.92, 0.28, 0.08 }
+MapLines.FILL_SCANLINES_WORLD = 36
+MapLines.FILL_SCANLINES_MINIMAP = 24
 MapLines.AREA_BRANCH_COLOR = { 0.18, 0.96, 0.28, 0.60 }
 MapLines.worldPool = {}
 MapLines.worldAreaPool = {}
+MapLines.worldFillPool = {}
 MapLines.battlefieldPool = {}
 MapLines.battlefieldAreaPool = {}
+MapLines.battlefieldFillPool = {}
 MapLines.minimapPool = {}
 MapLines.minimapAreaPool = {}
+MapLines.minimapFillPool = {}
 MapLines.rawPoints = {}
 MapLines.smoothPoints = {}
 MapLines.suppressed = false
@@ -187,10 +194,13 @@ function MapLines:Clear()
     self._lastAreaEvalRev = nil
     self:HidePool(self.worldPool)
     self:HidePool(self.worldAreaPool)
+    self:HidePool(self.worldFillPool)
     self:HidePool(self.battlefieldPool)
     self:HidePool(self.battlefieldAreaPool)
+    self:HidePool(self.battlefieldFillPool)
     self:HidePool(self.minimapPool)
     self:HidePool(self.minimapAreaPool)
+    self:HidePool(self.minimapFillPool)
     self:HideMarkers()
 end
 
@@ -369,6 +379,146 @@ local function AcquireMinimapLine(pool, parent, idx, thickness, color)
         if line.SetThickness then line:SetThickness(thickness) end
     end
     return line
+end
+
+local function AcquireFillTexture(pool, parent, idx, color)
+    local c = color or MapLines.AREA_FILL_PRIMARY_COLOR
+    local tex = pool[idx]
+    if not tex and parent and parent.CreateTexture then
+        tex = parent:CreateTexture(nil, "ARTWORK")
+        if tex then
+            if tex.SetSnapToPixelGrid then tex:SetSnapToPixelGrid(false) end
+            if tex.SetTexelSnappingBias then tex:SetTexelSnappingBias(0) end
+        end
+        pool[idx] = tex
+    end
+    if tex then
+        ApplySegmentColor(tex, c)
+    end
+    return tex
+end
+
+local scanXs = {}
+
+local function SortScanXs(count)
+    for i = 2, count do
+        local key = scanXs[i]
+        local j = i - 1
+        while j >= 1 and scanXs[j] > key do
+            scanXs[j + 1] = scanXs[j]
+            j = j - 1
+        end
+        scanXs[j + 1] = key
+    end
+end
+
+local function FillPolygonRect(pool, container, usedFill, projX, projY, n, w, h, color, maxScanlines)
+    if not pool or not container or n < 3 then return usedFill end
+    local minY, maxY = math.huge, -math.huge
+    for i = 1, n do
+        local px, py = projX[i], projY[i]
+        if not px or not py then return usedFill end
+        if py < minY then minY = py end
+        if py > maxY then maxY = py end
+    end
+    minY = math.max(0, minY)
+    maxY = math.min(1, maxY)
+    if maxY <= minY + 1e-4 then return usedFill end
+
+    local pxHeight = (maxY - minY) * h
+    local numStrips = math.min(maxScanlines or 36, math.max(4, math.ceil(pxHeight / 2.5)))
+    local spanY = maxY - minY
+    local stepNorm = spanY / numStrips
+    local stripPx = (pxHeight / numStrips) + 0.5
+
+    for s = 0, numStrips - 1 do
+        local yMid = minY + (s + 0.5) * stepNorm
+        local yTopPx = (minY + s * stepNorm) * h
+        local count = 0
+        local j = n
+        for i = 1, n do
+            local yi, yj = projY[i], projY[j]
+            if (yi > yMid) ~= (yj > yMid) then
+                count = count + 1
+                scanXs[count] = projX[i] + (yMid - yi) * (projX[j] - projX[i]) / (yj - yi)
+            end
+            j = i
+        end
+        if count >= 2 then
+            SortScanXs(count)
+            for k = 1, count - 1, 2 do
+                local x1 = math.max(0, scanXs[k])
+                local x2 = math.min(1, scanXs[k + 1])
+                if x2 > x1 + 1e-4 then
+                    usedFill = usedFill + 1
+                    local tex = AcquireFillTexture(pool, container, usedFill, color)
+                    if tex then
+                        if tex.ClearAllPoints then tex:ClearAllPoints() end
+                        if tex.SetPoint then tex:SetPoint("TOPLEFT", container, "TOPLEFT", x1 * w, -yTopPx) end
+                        if tex.SetSize then tex:SetSize((x2 - x1) * w, stripPx) end
+                        if tex.Show then tex:Show() end
+                    end
+                end
+            end
+        end
+    end
+    return usedFill
+end
+
+local function FillPolygonCircle(pool, mm, usedFill, projX, projY, n, mmW, mmH, color, maxScanlines, maxR)
+    if not pool or not mm or n < 3 then return usedFill end
+    maxR = maxR or 0.94
+    local minY, maxY = math.huge, -math.huge
+    for i = 1, n do
+        local px, py = projX[i], projY[i]
+        if not px or not py then return usedFill end
+        if py < minY then minY = py end
+        if py > maxY then maxY = py end
+    end
+    minY = math.max(-maxR, minY)
+    maxY = math.min(maxR, maxY)
+    if maxY <= minY + 1e-4 then return usedFill end
+
+    local pxHeight = (maxY - minY) * mmH
+    local numStrips = math.min(maxScanlines or 24, math.max(4, math.ceil(pxHeight / 2.5)))
+    local stepNorm = (maxY - minY) / numStrips
+    local stripPx = (pxHeight / numStrips) + 0.5
+    local maxR2 = maxR * maxR
+
+    for s = 0, numStrips - 1 do
+        local yMid = minY + (s + 0.5) * stepNorm
+        local maxAbsX = math.sqrt(math.max(0, maxR2 - yMid * yMid))
+        if maxAbsX > 1e-4 then
+            local count = 0
+            local j = n
+            for i = 1, n do
+                local yi, yj = projY[i], projY[j]
+                if (yi > yMid) ~= (yj > yMid) then
+                    count = count + 1
+                    scanXs[count] = projX[i] + (yMid - yi) * (projX[j] - projX[i]) / (yj - yi)
+                end
+                j = i
+            end
+            if count >= 2 then
+                SortScanXs(count)
+                for k = 1, count - 1, 2 do
+                    local x1 = math.max(-maxAbsX, scanXs[k])
+                    local x2 = math.min(maxAbsX, scanXs[k + 1])
+                    if x2 > x1 + 1e-4 then
+                        usedFill = usedFill + 1
+                        local tex = AcquireFillTexture(pool, mm, usedFill, color)
+                        if tex then
+                            if tex.ClearAllPoints then tex:ClearAllPoints() end
+                            if tex.SetPoint then tex:SetPoint("LEFT", mm, "CENTER", x1 * mmW, yMid * mmH) end
+                            if tex.SetSize then tex:SetSize((x2 - x1) * mmW, stripPx) end
+                            if tex.Show then tex:Show() end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return usedFill
 end
 
 local MapRects = {}
@@ -878,11 +1028,12 @@ function MapLines:UpdateWorldMarker(container, mapID, width, height, scale)
     self:UpdateMapMarker(_G.WorldMapFrame, "worldMarker", container, mapID, width, height, scale, self.WORLD_MARKER_SIZE)
 end
 
-function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, markerField, baseThickness, baseMarkerSize, pts, suppressed, playerPos)
+function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool, markerField, baseThickness, baseMarkerSize, pts, suppressed, playerPos)
     local marker = self[markerField]
     if not mapFrame or not mapFrame.IsShown or not mapFrame:IsShown() then
         self:HidePool(pool)
         self:HidePool(areaPool)
+        self:HidePool(fillPool)
         if marker and marker.Hide then marker:Hide() end
         return
     end
@@ -891,6 +1042,7 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, markerFi
     if not canvas or not IsSafeNumber(mapID) then
         self:HidePool(pool)
         self:HidePool(areaPool)
+        self:HidePool(fillPool)
         if marker and marker.Hide then marker:Hide() end
         return
     end
@@ -899,6 +1051,7 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, markerFi
     if not IsSafeNumber(w) or not IsSafeNumber(h) or w <= 10 or h <= 10 then
         self:HidePool(pool)
         self:HidePool(areaPool)
+        self:HidePool(fillPool)
         if marker and marker.Hide then marker:Hide() end
         return
     end
@@ -913,6 +1066,7 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, markerFi
     end
 
     local usedArea = 0
+    local usedFill = 0
     if hasAreas and areaPool then
         local invScale = 1 / math.max(0.25, scale)
         local net = CR.Navigation.TravelNetwork
@@ -923,6 +1077,12 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, markerFi
                 local n = #area.outline
                 for i = 1, n do
                     projX[i], projY[i] = ProjectToWorldMapNormalized(outlineSrc[i] or area.outline[i], mapID)
+                end
+
+                -- Pass 0: Light translucent green interior fill (ARTWORK layer underneath OVERLAY borders)
+                if fillPool then
+                    local fillColor = area.isPrimary and self.AREA_FILL_PRIMARY_COLOR or self.AREA_FILL_SECONDARY_COLOR
+                    usedFill = FillPolygonRect(fillPool, container, usedFill, projX, projY, n, w, h, fillColor, self.FILL_SCANLINES_WORLD)
                 end
 
                 -- Pass 1: Soft outer green halo
@@ -1021,8 +1181,14 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, markerFi
                 if seg.cap and seg.cap.Hide then seg.cap:Hide() end
             end
         end
-    elseif areaPool then
-        self:HidePool(areaPool)
+        if fillPool then
+            for i = usedFill + 1, #fillPool do
+                if fillPool[i] and fillPool[i].Hide then fillPool[i]:Hide() end
+            end
+        end
+    else
+        if areaPool then self:HidePool(areaPool) end
+        if fillPool then self:HidePool(fillPool) end
     end
 
     if hasAreas and self.objectiveAreas[1] and pts and #pts >= 2 then
@@ -1092,14 +1258,14 @@ end
 
 function MapLines:UpdateWorldMap(pts, suppressed, playerPos)
     self:UpdateMapSurface(
-        _G.WorldMapFrame, "worldLineFrame", self.worldPool, self.worldAreaPool, "worldMarker",
+        _G.WorldMapFrame, "worldLineFrame", self.worldPool, self.worldAreaPool, self.worldFillPool, "worldMarker",
         self.WORLD_THICKNESS, self.WORLD_MARKER_SIZE, pts, suppressed, playerPos
     )
 end
 
 function MapLines:UpdateBattlefieldMap(pts, suppressed, playerPos)
     self:UpdateMapSurface(
-        _G.BattlefieldMapFrame, "battlefieldLineFrame", self.battlefieldPool, self.battlefieldAreaPool, "battlefieldMarker",
+        _G.BattlefieldMapFrame, "battlefieldLineFrame", self.battlefieldPool, self.battlefieldAreaPool, self.battlefieldFillPool, "battlefieldMarker",
         self.BATTLEFIELD_THICKNESS, self.BATTLEFIELD_MARKER_SIZE, pts, suppressed, playerPos
     )
 end
@@ -1123,6 +1289,7 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
     if not mm or not mm.IsShown or not mm:IsShown() or not playerPos then
         self:HidePool(self.minimapPool)
         self:HidePool(self.minimapAreaPool)
+        self:HidePool(self.minimapFillPool)
         if self.minimapMarker and self.minimapMarker.Hide then self.minimapMarker:Hide() end
         return
     end
@@ -1131,6 +1298,7 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
     if not wp or not IsSafeNumber(wp.x) or not IsSafeNumber(wp.y) then
         self:HidePool(self.minimapPool)
         self:HidePool(self.minimapAreaPool)
+        self:HidePool(self.minimapFillPool)
         if self.minimapMarker and self.minimapMarker.Hide then self.minimapMarker:Hide() end
         return
     end
@@ -1201,6 +1369,7 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
     end
 
     local usedArea = 0
+    local usedFill = 0
     if hasAreas then
         for _, area in ipairs(self.objectiveAreas) do
             if type(area.outline) == "table" and #area.outline >= 3 then
@@ -1210,6 +1379,9 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
                 for i = 1, n do
                     projX[i], projY[i] = ProjectMinimapNormalized(outlineSrc[i] or area.outline[i], wp, net, radius, rotate, sinF, cosF)
                 end
+
+                local fillColor = area.isPrimary and self.AREA_FILL_PRIMARY_COLOR or self.AREA_FILL_SECONDARY_COLOR
+                usedFill = FillPolygonCircle(self.minimapFillPool, mm, usedFill, projX, projY, n, mmW, mmH, fillColor, self.FILL_SCANLINES_MINIMAP, 0.94)
 
                 local glowColor = area.isPrimary and self.AREA_OUTLINE_PRIMARY_GLOW or self.AREA_OUTLINE_SECONDARY_GLOW
                 local glowThick = self.MINIMAP_THICKNESS * (area.isPrimary and 2.1 or 1.6)
@@ -1289,8 +1461,12 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
         for i = usedArea + 1, #self.minimapAreaPool do
             self.minimapAreaPool[i]:Hide()
         end
+        for i = usedFill + 1, #self.minimapFillPool do
+            self.minimapFillPool[i]:Hide()
+        end
     else
         self:HidePool(self.minimapAreaPool)
+        self:HidePool(self.minimapFillPool)
     end
 
     if primaryArea and pts and #pts >= 2 then
@@ -1389,10 +1565,13 @@ function MapLines:RefreshNow()
         self._lastRefreshKey = "hidden"
         self:HidePool(self.worldPool)
         self:HidePool(self.worldAreaPool)
+        self:HidePool(self.worldFillPool)
         self:HidePool(self.battlefieldPool)
         self:HidePool(self.battlefieldAreaPool)
+        self:HidePool(self.battlefieldFillPool)
         self:HidePool(self.minimapPool)
         self:HidePool(self.minimapAreaPool)
+        self:HidePool(self.minimapFillPool)
         self:HideMarkers()
         return
     end

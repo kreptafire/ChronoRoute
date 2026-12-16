@@ -2764,9 +2764,16 @@ do
         end
     end
     assertTrue(visibleAreaSegs >= 12, "worldAreaPool must draw green outlines and secondary branch (" .. tostring(visibleAreaSegs) .. ")")
+    local visibleFillStrips = 0
+    for _, tex in ipairs(ml.worldFillPool) do
+        if tex.IsShown and tex:IsShown() then
+            visibleFillStrips = visibleFillStrips + 1
+        end
+    end
+    assertTrue(visibleFillStrips >= 4, "worldFillPool must render translucent light green interior strips (" .. tostring(visibleFillStrips) .. ")")
     assertEq(ml.worldMarker and ml.worldMarker:IsShown() or false, false, "Plain (1) marker must be hidden when green objective areas are shown")
 
-    -- Switching back to point objective/pickup restores the crisp (1) marker and hides green areas
+    -- Switching back to point objective/pickup restores the crisp (1) marker and hides green areas & fill
     ml:SetObjectiveAreas(nil, true)
     ml:SetRoute(rawRoute, false, false, "walk")
     assertEq(ml.worldMarker and ml.worldMarker:IsShown(), true, "Marker must reappear for single-point pickups/turnins/flights")
@@ -2777,6 +2784,13 @@ do
         end
     end
     assertEq(visibleAfterClear, 0, "worldAreaPool must hide when objectiveAreas is cleared")
+    local visibleFillAfterClear = 0
+    for _, tex in ipairs(ml.worldFillPool) do
+        if tex.IsShown and tex:IsShown() then
+            visibleFillAfterClear = visibleFillAfterClear + 1
+        end
+    end
+    assertEq(visibleFillAfterClear, 0, "worldFillPool must hide when objectiveAreas is cleared")
 
     ml:Clear()
     assertEq(ml.objectiveAreas, nil, "MapLines:Clear must clear objectiveAreas")
