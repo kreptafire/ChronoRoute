@@ -1,0 +1,99 @@
+-- Global addon namespace and slash-command entrypoint.
+local addonName, CR = ...
+if type(CR) ~= "table" then
+    CR = _G.ChronoRoute or {}
+end
+_G.ChronoRoute = CR
+
+CR.name = addonName or "ChronoRoute"
+CR.version = "0.1.0"
+CR.Compat = CR.Compat or {}
+CR.Providers = CR.Providers or {}
+CR.Graph = CR.Graph or {}
+CR.Navigation = CR.Navigation or {}
+CR.Solver = CR.Solver or {}
+CR.Config = CR.Config or {}
+CR.EventBus = CR.EventBus or {}
+
+function CR:Print(...)
+    local parts = {}
+    for i = 1, select("#", ...) do
+        parts[i] = tostring(select(i, ...))
+    end
+    local msg = "|cff33ccff[ChronoRoute]|r " .. table.concat(parts, " ")
+    if _G.DEFAULT_CHAT_FRAME and _G.DEFAULT_CHAT_FRAME.AddMessage then
+        _G.DEFAULT_CHAT_FRAME:AddMessage(msg)
+    elseif print then
+        print(msg)
+    end
+end
+
+function CR:Debug(...)
+    if self.Config and self.Config.Get and self.Config:Get("debug") then
+        self:Print("|cffaaaaaa[DEBUG]|r", ...)
+    end
+end
+
+function CR:HandleSlashCommand(raw)
+    local input = tostring(raw or ""):match("^%s*(.-)%s*$")
+    local cmd, arg = input:match("^(%S+)%s*(.-)$")
+    cmd = cmd and cmd:lower() or "status"
+
+    if cmd == "mode" and (arg == "auto" or arg == "target") then
+        self.Config:Set("mode", arg)
+        self:Print("Mode set to:", arg)
+        if self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_mode", true) end
+    elseif cmd == "preset" and (arg == "leveling" or arg == "dungeons" or arg == "completionist" or arg == "reputation") then
+        self.Config:Set("autoPreset", arg)
+        self:Print("Auto preset set to:", arg)
+        if self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_preset", true) end
+    elseif cmd == "submode" and (arg == "focused" or arg == "recommended") then
+        self.Config:Set("targetSubMode", arg)
+        self:Print("Target sub-mode set to:", arg)
+        if self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_submode", true) end
+    elseif cmd == "target" then
+        local qID = tonumber(arg)
+        if qID then
+            self.Config:AddTargetQuest(qID)
+            self.Config:Set("mode", "target")
+            self:Print("Added target quest:", qID)
+            if self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_target", true) end
+        else
+            self:Print("Usage: /cr target <questID>")
+        end
+    elseif cmd == "clear" then
+        self.Config:ClearTargets()
+        self:Print("Cleared all target quests.")
+        if self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_clear", true) end
+    elseif cmd == "solve" then
+        if self.RunSolveNow then
+            local plan = self:RunSolveNow()
+            local first = plan and plan.orderedNodes and plan.orderedNodes[1]
+            self:Print("Solved:", plan and #plan.orderedNodes or 0, "steps. Next:", first and first.id or "none")
+        end
+    elseif cmd == "debug" then
+        local nextVal = not self.Config:Get("debug")
+        self.Config:Set("debug", nextVal)
+        self:Print("Debug logging:", tostring(nextVal))
+    else
+        local mode = self.Config and self.Config:Get("mode") or "auto"
+        local preset = self.Config and self.Config:Get("autoPreset") or "leveling"
+        local subMode = self.Config and self.Config:Get("targetSubMode") or "recommended"
+        local flavor = self.Compat.Flavor and self.Compat.Flavor:GetProfile() or "unknown"
+        local logCap = self.Compat.QuestAPI and self.Compat.QuestAPI:GetMaxQuestLogCap() or "?"
+        local planCount = self.currentPlan and self.currentPlan.orderedNodes and #self.currentPlan.orderedNodes or 0
+        self:Print(string.format(
+            "v%s | flavor=%s | mode=%s (%s / %s) | logCap=%s | planSteps=%d",
+            self.version, flavor, mode, preset, subMode, tostring(logCap), planCount
+        ))
+        self:Print("Commands: /cr mode <auto|target> | preset <leveling|dungeons|completionist|reputation> | submode <focused|recommended> | target <questID> | clear | solve | debug")
+    end
+end
+
+if _G.SlashCmdList then
+    _G.SLASH_CHRONOROUTE1 = "/cr"
+    _G.SLASH_CHRONOROUTE2 = "/chronoroute"
+    _G.SlashCmdList["CHRONOROUTE"] = function(msg)
+        CR:HandleSlashCommand(msg)
+    end
+end

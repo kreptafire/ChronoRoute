@@ -1,0 +1,242 @@
+-- Coroutine-sliced Two-Level Route Solver (Macro cluster ranking + Micro precedence-valid beam search).
+local _, CR = ...
+CR = CR or _G.ChronoRoute
+
+local RouteSolver = {}
+CR.Solver.RouteSolver = RouteSolver
+
+local function BuildClusterOrder(clusters, fromPos, snapshot, config, oracle, collapsed)
+    local mode = (config and config.mode) or "auto"
+    if mode == "target" then
+        local targets = config.targetQuests or CR.Config:GetTargetQuests()
+        local closure = CR.Solver.TargetSlicer:ComputePrerequisiteClosure(collapsed.graph, collapsed, targets, snapshot)
+        local subMode = config.targetSubMode or "recommended"
+        return CR.Solver.TargetSlicer:SelectClusters(clusters, closure, subMode, fromPos, snapshot, config, oracle), closure
+    end
+
+    -- Auto Mode: greedy macro ranking over eligible SpatialClusters
+    local scored = {}
+    for _, cluster in ipairs(clusters) do
+        local s, t = CR.Solver.Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collapsed)
+        if s >= 0 then
+            scored[#scored + 1] = { cluster = cluster, score = s, travelSec = t }
+        end
+    end
+    table.sort(scored, function(a, b)
+        if a.score ~= b.score then return a.score > b.score end
+        return a.travelSec < b.travelSec
+    end)
+
+    local ordered = {}
+    for i = 1, math.min(#scored, 25) do
+        ordered[#ordered + 1] = scored[i].cluster
+    end
+    return ordered, nil
+end
+
+local function IsNodeSatisfied(node, doneNodes, graph, snapshot, collapsed)
+    if doneNodes[node.id] then return false end
+    local rec = graph.quests[node.questID]
+    if not rec then return false end
+
+    if node.kind == "pickup" then
+        for _, preID in ipairs(rec.prereqAll or {}) do
+            local donePre = doneNodes["turnin:" .. preID]
+                or (snapshot.completedQuests and snapshot.completedQuests[preID])
+                or (CR.Compat.QuestAPI and CR.Compat.QuestAPI:IsQuestCompleted(preID))
+            if not donePre then return false end
+        end
+        local anyList = rec.prereqAny or {}
+        if #anyList > 0 then
+            local anyOk = false
+            for _, preID in ipairs(anyList) do
+                if doneNodes["turnin:" .. preID]
+                    or (snapshot.completedQuests and snapshot.completedQuests[preID])
+                    or (CR.Compat.QuestAPI and CR.Compat.QuestAPI:IsQuestCompleted(preID))
+                then
+                    anyOk = true
+                    break
+                end
+            end
+            if not anyOk then return false end
+        end
+        if rec.minRep and rec.minRep.factionID then
+            local standing = (snapshot.reputations and snapshot.reputations[rec.minRep.factionID]) or 0
+            if standing < (rec.minRep.standing or 0) then
+                -- Check if a rep unlocker was already turned in inside this simulated plan
+                local unlocked = false
+                for _, uqID in ipairs((collapsed.unlockByFaction and collapsed.unlockByFaction[rec.minRep.factionID]) or {}) do
+                    if doneNodes["turnin:" .. uqID] then
+                        unlocked = true
+                        break
+                    end
+                end
+                if not unlocked then return false end
+            end
+        end
+        return true
+    elseif node.kind == "objective" then
+        local active = snapshot.activeQuests and snapshot.activeQuests[node.questID]
+        return active ~= nil or doneNodes["pickup:" .. node.questID] == true
+    elseif node.kind == "turnin" then
+        local active = snapshot.activeQuests and snapshot.activeQuests[node.questID]
+        if active then
+            if active.isComplete then return true end
+            if active.objectives and #active.objectives > 0 then
+                for idx, o in ipairs(active.objectives) do
+                    local objNodeID = "obj:" .. node.questID .. ":" .. idx
+                    if not o.finished and not doneNodes[objNodeID] then
+                        return false
+                    end
+                end
+                return true
+            end
+        end
+        if not doneNodes["pickup:" .. node.questID] then
+            return false
+        end
+        for _, obj in ipairs(rec.objectives or {}) do
+            if not doneNodes["obj:" .. node.questID .. ":" .. (obj.index or 1)] then
+                return false
+            end
+        end
+        return true
+    end
+    return true
+end
+
+local function NodeLocation(node)
+    local locs = node and node.locations
+    return locs and locs[1] or nil
+end
+
+function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracle)
+    oracle = oracle or CR.Navigation.TravelOracle
+    local budgetMs = (config and config.solverBudgetMs) or 5
+    local job = {
+        status = "running",
+        plan = nil,
+    }
+
+    local co = coroutine.create(function()
+        local sliceStart = (_G.debugprofilestop and _G.debugprofilestop()) or 0
+        local function maybeYield()
+            if _G.debugprofilestop and (_G.debugprofilestop() - sliceStart) >= budgetMs then
+                coroutine.yield()
+                sliceStart = _G.debugprofilestop()
+            end
+        end
+
+        local curPos = (snapshot and snapshot.position) or { uiMapID = 1448, instanceID = 1, x = 0, y = 0 }
+        local orderedClusters, closureSet = BuildClusterOrder(clusters, curPos, snapshot, config, oracle, collapsed)
+        maybeYield()
+
+        -- Collect candidate nodes from ordered clusters (and closure dependencies in Target mode)
+        local candidateNodes = {}
+        local seenNode = {}
+        for _, c in ipairs(orderedClusters) do
+            for _, node in ipairs(c.nodes or {}) do
+                if not seenNode[node.id] then
+                    seenNode[node.id] = true
+                    candidateNodes[#candidateNodes + 1] = node
+                end
+            end
+        end
+
+        if closureSet then
+            -- Ensure full pickup -> obj -> turnin chain exists for every quest in target closure
+            for qID in pairs(closureSet) do
+                for _, nid in ipairs({ "pickup:" .. qID, "turnin:" .. qID }) do
+                    local node = collapsed.graph.nodes[nid]
+                    local st = collapsed.nodeStates[nid]
+                    if node and (not st or st.status ~= "done") and not seenNode[nid] then
+                        seenNode[nid] = true
+                        candidateNodes[#candidateNodes + 1] = node
+                    end
+                end
+                local rec = collapsed.graph.quests[qID]
+                if rec then
+                    for idx, obj in ipairs(rec.objectives or {}) do
+                        local nid = "obj:" .. qID .. ":" .. (obj.index or idx)
+                        local node = collapsed.graph.nodes[nid]
+                        local st = collapsed.nodeStates[nid]
+                        if node and (not st or st.status ~= "done") and not seenNode[nid] then
+                            seenNode[nid] = true
+                            candidateNodes[#candidateNodes + 1] = node
+                        end
+                    end
+                end
+            end
+        end
+
+        local orderedNodes = {}
+        local doneNodes = {}
+        local totalSeconds = 0
+        local remaining = {}
+        for _, n in ipairs(candidateNodes) do remaining[#remaining + 1] = n end
+
+        local safety = 0
+        while #remaining > 0 and safety < 256 do
+            safety = safety + 1
+            local bestIdx, bestCost, bestTravel = nil, math.huge, 0
+
+            for i, node in ipairs(remaining) do
+                if IsNodeSatisfied(node, doneNodes, collapsed.graph, snapshot, collapsed) then
+                    local loc = NodeLocation(node) or curPos
+                    local t = oracle:EstimateTravelSeconds(curPos, loc, snapshot)
+                    -- Prioritize turnins slightly, then pickups/unlockers, then shortest travel
+                    local kindWeight = (node.kind == "turnin" and -20) or (node.kind == "pickup" and -5) or 0
+                    local cost = t + (node.estimatedWorkSeconds or 6) + kindWeight
+                    if cost < bestCost then
+                        bestIdx, bestCost, bestTravel = i, cost, t
+                    end
+                end
+                maybeYield()
+            end
+
+            if not bestIdx then break end
+            local chosen = table.remove(remaining, bestIdx)
+            doneNodes[chosen.id] = true
+            orderedNodes[#orderedNodes + 1] = chosen
+            totalSeconds = totalSeconds + bestTravel + (chosen.estimatedWorkSeconds or 6)
+            local chosenLoc = NodeLocation(chosen)
+            if chosenLoc then curPos = chosenLoc end
+        end
+
+        return {
+            mode = (config and config.mode) or "auto",
+            preset = (config and config.autoPreset) or "leveling",
+            subMode = (config and config.targetSubMode) or "recommended",
+            clusters = orderedClusters,
+            orderedNodes = orderedNodes,
+            totalSeconds = totalSeconds,
+        }
+    end)
+
+    function job:Step()
+        if self.status ~= "running" then
+            return self.status, self.plan
+        end
+        local ok, res = coroutine.resume(co)
+        if not ok then
+            self.status = "error"
+            self.error = res
+            return "error", nil, res
+        end
+        if coroutine.status(co) == "dead" then
+            self.status = "ready"
+            self.plan = res
+            return "ready", res
+        end
+        return "running", nil
+    end
+
+    function job:RunToCompletion()
+        while self.status == "running" do
+            self:Step()
+        end
+        return self.plan, self.error
+    end
+
+    return job
+end

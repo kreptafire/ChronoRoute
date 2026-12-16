@@ -1,0 +1,125 @@
+-- Mode objective scoring functions (Leveling, Dungeons, Completionist, Reputation, Target).
+local _, CR = ...
+CR = CR or _G.ChronoRoute
+
+local Scoring = {}
+CR.Solver.Scoring = Scoring
+
+Scoring.GREY_OFFSET = 7
+
+function Scoring:EstimateQuestXP(quest, playerLevel)
+    if not quest then return 0 end
+    if (quest.rewardXP or 0) > 0 then
+        return quest.rewardXP
+    end
+    local qLevel = quest.questLevel or quest.minLevel or playerLevel or 1
+    if playerLevel and qLevel <= (playerLevel - self.GREY_OFFSET) then
+        return 0
+    end
+    return math.max(100, qLevel * 120)
+end
+
+function Scoring:IsLevelRelevantDungeon(quest, playerLevel)
+    if not quest or not quest.isDungeon then return false end
+    local minL = quest.dungeonMinLevel or quest.minLevel or 1
+    local maxL = quest.dungeonMaxLevel or (minL + 8)
+    return playerLevel >= (minL - 2) and playerLevel <= (maxL + 3)
+end
+
+function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collapsed)
+    local mode = (config and config.mode) or "auto"
+    local preset = (config and config.autoPreset) or "leveling"
+    local playerLevel = (snapshot and snapshot.level) or 1
+
+    local travelSec = oracle:EstimateTravelSeconds(fromPos, cluster, snapshot)
+    local denom = math.max(5, travelSec + (cluster.estimatedWorkSeconds or 10))
+
+    local totalXP = 0
+    local totalRep = 0
+    local questCount = 0
+    local turninCount = 0
+    local hasGreyOnly = true
+    local dungeonCount = 0
+    local relevantDungeonCount = 0
+    local unlocksGate = false
+
+    local targetFaction = config and config.reputationFactionID
+
+    for qID, quest in pairs(cluster.quests or {}) do
+        questCount = questCount + 1
+        local xp = self:EstimateQuestXP(quest, playerLevel)
+        if xp > 0 then hasGreyOnly = false end
+        totalXP = totalXP + xp
+
+        if quest.isDungeon then
+            dungeonCount = dungeonCount + 1
+            if self:IsLevelRelevantDungeon(quest, playerLevel) then
+                relevantDungeonCount = relevantDungeonCount + 1
+            end
+        end
+
+        for _, rep in ipairs(quest.rewardRep or {}) do
+            if not targetFaction or rep.factionID == targetFaction then
+                totalRep = totalRep + (rep.amount or 0)
+            end
+            if collapsed and collapsed.unlockByFaction and collapsed.unlockByFaction[rep.factionID] then
+                -- Boost rep providers when another eligible/locked quest is gated on this faction
+                for _, lockedNode in ipairs(collapsed.lockedNodes or {}) do
+                    local st = collapsed.nodeStates[lockedNode.id]
+                    if st and st.reason == ("min_rep:" .. tostring(rep.factionID)) then
+                        unlocksGate = true
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    for _, node in ipairs(cluster.nodes or {}) do
+        if node.kind == "turnin" then
+            turninCount = turninCount + 1
+        end
+    end
+
+    local score = 0
+    if mode == "auto" then
+        if preset == "leveling" then
+            if dungeonCount > 0 then return -1, travelSec end
+            if hasGreyOnly and turninCount == 0 then return -1, travelSec end
+            score = (totalXP + (unlocksGate and 1500 or 0)) / denom
+        elseif preset == "dungeons" then
+            if dungeonCount > 0 and relevantDungeonCount == 0 then
+                -- Exclude irrelevant low-level dungeons (e.g. Deadmines at level 55)
+                return -1, travelSec
+            end
+            if hasGreyOnly and turninCount == 0 and relevantDungeonCount == 0 then
+                return -1, travelSec
+            end
+            local dungeonBonus = relevantDungeonCount > 0 and 1.35 or 1.0
+            score = ((totalXP + (relevantDungeonCount * 1500)) * dungeonBonus) / denom
+        elseif preset == "completionist" then
+            -- Completionist values ALL unfinished quests & lower-level dungeons
+            local compWeight = questCount * 1000 + (dungeonCount * 1200)
+            score = (compWeight + totalXP * 0.25) / denom
+        elseif preset == "reputation" then
+            if totalRep <= 0 and not unlocksGate then
+                score = 0.01 * questCount / denom
+            else
+                score = (totalRep * 10 + (unlocksGate and 500 or 0)) / denom
+            end
+        else
+            score = totalXP / denom
+        end
+    else
+        score = (totalXP + questCount * 500) / denom
+    end
+
+    if collapsed and collapsed.logPressure and turninCount > 0 then
+        score = score * 2.5
+    end
+    if turninCount > 0 then
+        score = score * 1.15
+    end
+
+    return score, travelSec
+end

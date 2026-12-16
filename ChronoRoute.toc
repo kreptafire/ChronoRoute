@@ -1,0 +1,27 @@
+## Interface: 16001, 11505, 11506, 11507, 40402, 50500, 110207, 120000, 120001, 120005, 120007, 120100, 120105
+## Title: ChronoRoute
+## Notes: Live Quest-Graph & Multi-Modal Route Optimizer (Auto & Target Modes)
+## Author: Krepta
+## Version: 0.1.0
+## OptionalDeps: QuestieDB, Questie, BtWQuests, APR
+## SavedVariables: ChronoRouteDB
+## SavedVariablesPerCharacter: ChronoRouteCharDB
+## Category-enUS: Quests
+
+Core\Init.lua
+Compat\Flavor.lua
+Compat\QuestAPI.lua
+Compat\CharacterAPI.lua
+Core\Config.lua
+Graph\QuestGraph.lua
+Providers\ProviderRegistry.lua
+Providers\QuestieDBProvider.lua
+Providers\BtWQuestsProvider.lua
+Providers\NativeAPIProvider.lua
+Graph\LiveCollapse.lua
+Graph\SpatialCluster.lua
+Navigation\TravelOracle.lua
+Solver\Scoring.lua
+Solver\TargetSlicer.lua
+Solver\RouteSolver.lua
+Core\EventBus.lua

@@ -1,0 +1,115 @@
+-- Version-agnostic quest log, completion, objective, and tracking shims.
+local _, CR = ...
+CR = CR or _G.ChronoRoute
+
+local QuestAPI = {}
+CR.Compat.QuestAPI = QuestAPI
+
+--- Queries the client dynamically so Forever (40), Retail (35), Cata/MoP (25), and Era (20) are always exact.
+function QuestAPI:GetMaxQuestLogCap()
+    if _G.C_QuestLog and type(_G.C_QuestLog.GetMaxNumQuestsCanAccept) == "function" then
+        local cap = _G.C_QuestLog.GetMaxNumQuestsCanAccept()
+        if type(cap) == "number" and cap > 0 then return cap end
+    end
+    if type(_G.MAX_QUESTS) == "number" and _G.MAX_QUESTS > 0 then return _G.MAX_QUESTS end
+    if type(_G.MAX_QUESTLOG_QUESTS) == "number" and _G.MAX_QUESTLOG_QUESTS > 0 then return _G.MAX_QUESTLOG_QUESTS end
+    return 25
+end
+
+function QuestAPI:IsQuestCompleted(questID)
+    if type(questID) ~= "number" or questID <= 0 then return false end
+    if _G.C_QuestLog and type(_G.C_QuestLog.IsQuestFlaggedCompleted) == "function" then
+        return _G.C_QuestLog.IsQuestFlaggedCompleted(questID) == true
+    end
+    if type(_G.IsQuestFlaggedCompleted) == "function" then
+        return _G.IsQuestFlaggedCompleted(questID) == true
+    end
+    return false
+end
+
+function QuestAPI:GetQuestObjectives(questID)
+    if type(questID) ~= "number" or questID <= 0 then return {} end
+    if _G.C_QuestLog and type(_G.C_QuestLog.GetQuestObjectives) == "function" then
+        local ok, objs = pcall(_G.C_QuestLog.GetQuestObjectives, questID)
+        if ok and type(objs) == "table" then
+            return objs
+        end
+    end
+    return {}
+end
+
+function QuestAPI:GetQuestRewardXP(questID)
+    if type(_G.GetQuestLogRewardXP) == "function" and questID then
+        local ok, xp = pcall(_G.GetQuestLogRewardXP, questID)
+        if ok and type(xp) == "number" and xp > 0 then
+            return xp
+        end
+    end
+    return 0
+end
+
+function QuestAPI:GetActiveQuests()
+    local active = {}
+    local count = 0
+
+    if _G.C_QuestLog and type(_G.C_QuestLog.GetNumQuestLogEntries) == "function"
+        and type(_G.C_QuestLog.GetInfo) == "function"
+    then
+        local numEntries = _G.C_QuestLog.GetNumQuestLogEntries() or 0
+        for i = 1, numEntries do
+            local info = _G.C_QuestLog.GetInfo(i)
+            if info and not info.isHeader and not info.isHidden and type(info.questID) == "number" and info.questID > 0 then
+                local isComplete = (_G.C_QuestLog.IsComplete and _G.C_QuestLog.IsComplete(info.questID))
+                    or info.isComplete == true
+                local objs = self:GetQuestObjectives(info.questID)
+                active[info.questID] = {
+                    questID = info.questID,
+                    title = info.title,
+                    level = info.level or info.questLevel,
+                    isComplete = isComplete == true,
+                    objectives = objs,
+                }
+                count = count + 1
+            end
+        end
+        return active, count
+    end
+
+    if type(_G.GetNumQuestLogEntries) == "function" and type(_G.GetQuestLogTitle) == "function" then
+        local numEntries = _G.GetNumQuestLogEntries() or 0
+        for i = 1, numEntries do
+            local title, level, _, isHeader, _, isComplete, _, questID = _G.GetQuestLogTitle(i)
+            if not isHeader and type(questID) == "number" and questID > 0 then
+                local objs = self:GetQuestObjectives(questID)
+                active[questID] = {
+                    questID = questID,
+                    title = title,
+                    level = level,
+                    isComplete = (isComplete == 1 or isComplete == true),
+                    objectives = objs,
+                }
+                count = count + 1
+            end
+        end
+    end
+
+    return active, count
+end
+
+function QuestAPI:TrackQuest(questID)
+    if type(questID) ~= "number" or questID <= 0 then return false end
+    if _G.C_QuestLog and type(_G.C_QuestLog.AddQuestWatch) == "function" then
+        local ok = pcall(_G.C_QuestLog.AddQuestWatch, questID)
+        return ok
+    end
+    return false
+end
+
+function QuestAPI:SuperTrackQuest(questID)
+    if type(questID) ~= "number" or questID <= 0 then return false end
+    if _G.C_SuperTrack and type(_G.C_SuperTrack.SetSuperTrackedQuestID) == "function" then
+        local ok = pcall(_G.C_SuperTrack.SetSuperTrackedQuestID, questID)
+        return ok
+    end
+    return false
+end

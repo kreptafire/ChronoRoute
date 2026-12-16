@@ -1,0 +1,113 @@
+-- Live character snapshot normalization across Classic/Forever and Retail.
+local _, CR = ...
+CR = CR or _G.ChronoRoute
+
+local CharacterAPI = {}
+CR.Compat.CharacterAPI = CharacterAPI
+
+function CharacterAPI:GetReputations()
+    local reps = {}
+    if _G.C_Reputation and type(_G.C_Reputation.GetNumFactions) == "function"
+        and type(_G.C_Reputation.GetFactionDataByIndex) == "function"
+    then
+        local num = _G.C_Reputation.GetNumFactions() or 0
+        for i = 1, num do
+            local data = _G.C_Reputation.GetFactionDataByIndex(i)
+            if data and type(data.factionID) == "number" and data.factionID > 0 then
+                reps[data.factionID] = data.currentStanding or 0
+            end
+        end
+        return reps
+    end
+    if type(_G.GetNumFactions) == "function" and type(_G.GetFactionInfo) == "function" then
+        local num = _G.GetNumFactions() or 0
+        for i = 1, num do
+            local _, _, _, _, _, earnedValue, _, _, isHeader, _, _, _, _, factionID = _G.GetFactionInfo(i)
+            if not isHeader and type(factionID) == "number" and factionID > 0 then
+                reps[factionID] = earnedValue or 0
+            end
+        end
+    end
+    return reps
+end
+
+function CharacterAPI:GetSkills()
+    local skills = {}
+    if type(_G.GetNumSkillLines) == "function" and type(_G.GetSkillLineInfo) == "function" then
+        local num = _G.GetNumSkillLines() or 0
+        for i = 1, num do
+            local name, isHeader, _, rank, _, _, _, _, _, _, _, _, skillID = _G.GetSkillLineInfo(i)
+            if not isHeader and name then
+                if type(skillID) == "number" and skillID > 0 then
+                    skills[skillID] = rank or 0
+                end
+                skills[name] = rank or 0
+            end
+        end
+    end
+    return skills
+end
+
+function CharacterAPI:GetFreeBagSlots()
+    local getFree = (_G.C_Container and _G.C_Container.GetContainerNumFreeSlots) or _G.GetContainerNumFreeSlots
+    if type(getFree) ~= "function" then return nil end
+    local maxBag = _G.NUM_BAG_SLOTS or 4
+    local free = 0
+    for bag = 0, maxBag do
+        local slots, bagType = getFree(bag)
+        if type(slots) == "number" and (bagType == nil or bagType == 0) then
+            free = free + slots
+        end
+    end
+    return free
+end
+
+function CharacterAPI:GetPosition()
+    local mapID = _G.C_Map and _G.C_Map.GetBestMapForUnit and _G.C_Map.GetBestMapForUnit("player")
+    local wy, wx, _, instanceID
+    if _G.UnitPosition then
+        wy, wx, _, instanceID = _G.UnitPosition("player")
+    end
+    return {
+        uiMapID = type(mapID) == "number" and mapID or nil,
+        instanceID = type(instanceID) == "number" and instanceID or 1,
+        x = type(wy) == "number" and wy or 0,
+        y = type(wx) == "number" and wx or 0,
+    }
+end
+
+function CharacterAPI:GetCharacterSnapshot()
+    local QuestAPI = CR.Compat.QuestAPI
+    local Flavor = CR.Compat.Flavor
+    local level = (_G.UnitLevel and _G.UnitLevel("player")) or 1
+    local faction = (_G.UnitFactionGroup and _G.UnitFactionGroup("player")) or "Alliance"
+    local _, raceFile, raceID = nil, nil, nil
+    if _G.UnitRace then _, raceFile, raceID = _G.UnitRace("player") end
+    local _, classFile, classID = nil, nil, nil
+    if _G.UnitClass then _, classFile, classID = _G.UnitClass("player") end
+    local activeQuests, activeCount = QuestAPI:GetActiveQuests()
+    local logCap = QuestAPI:GetMaxQuestLogCap()
+    local pos = self:GetPosition()
+
+    return {
+        flavor = Flavor:GetProfile(),
+        level = level,
+        faction = faction,
+        raceID = raceID,
+        raceFile = raceFile,
+        classFile = classFile,
+        classID = classID,
+        position = pos,
+        questLogCount = activeCount,
+        questLogCap = logCap,
+        freeLogSlots = math.max(0, logCap - activeCount),
+        activeQuests = activeQuests,
+        reputations = self:GetReputations(),
+        skills = self:GetSkills(),
+        freeBagSlots = self:GetFreeBagSlots(),
+        hearthBindLocation = _G.GetBindLocation and _G.GetBindLocation() or nil,
+        hearthReady = true,
+        knownSpells = {},
+        knownTaxiNodes = {},
+    }
+end
