@@ -1275,6 +1275,67 @@ function TrackerDock:BuildAreaGroupDisplay(plan, snapshot, areaRes)
     }
 end
 
+function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes)
+    if not first or first.kind ~= "objective" then
+        return nil, nil, nil
+    end
+    local graph = plan and plan.graph
+    local grouped = self:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
+    if grouped then
+        local arrowLines = {}
+        for _, grp in ipairs(grouped.quests) do
+            local rec = graph and graph.quests and grp.questID and graph.quests[grp.questID]
+            local qName = (rec and rec.name) or ("Quest " .. tostring(grp.questID))
+            local objLines = self:ResolveGroupedObjectivesForQuest(grp, graph, snapshot)
+            if #objLines > 0 then
+                local arrowObjs = {}
+                for k = 1, math.min(#objLines, 2) do
+                    arrowObjs[k] = objLines[k]
+                end
+                if #objLines > 2 then
+                    arrowObjs[#arrowObjs + 1] = string.format("+%d more", #objLines - 2)
+                end
+                arrowLines[#arrowLines + 1] = qName .. ": " .. table.concat(arrowObjs, ", ")
+            else
+                arrowLines[#arrowLines + 1] = qName
+            end
+        end
+        local cleanTitle = string.format("Area Objectives (%d quests)", #grouped.quests)
+        local subtitle = table.concat(arrowLines, "\n")
+        return cleanTitle, subtitle, cleanTitle .. "\n" .. subtitle
+    end
+
+    local title = self:FormatNodeLine(first, graph, snapshot) or first.id
+    local cleanTitle = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+    local rec = graph and graph.quests and first.questID and graph.quests[first.questID]
+    local active = snapshot and snapshot.activeQuests and first.questID and snapshot.activeQuests[first.questID]
+    local objBlock = nil
+    if not (rec and rec.isDirectTurnin and not active) then
+        local objLines = self:ResolveGroupedObjectivesForQuest({ questID = first.questID, nodes = { first } }, graph, snapshot)
+        if #objLines > 0 then
+            local shown = {}
+            for k = 1, math.min(#objLines, 4) do
+                shown[k] = "- " .. objLines[k]
+            end
+            objBlock = table.concat(shown, "\n")
+        end
+    end
+    local placeDetails = self:ResolveLocationDetails(first, graph, snapshot)
+    local subParts = {}
+    if areaRes and type(areaRes.label) == "string" and areaRes.label ~= "" then
+        subParts[#subParts + 1] = areaRes.label
+    end
+    if objBlock then
+        subParts[#subParts + 1] = objBlock
+    end
+    if placeDetails and placeDetails ~= "" then
+        subParts[#subParts + 1] = placeDetails
+    end
+    local subtitle = #subParts > 0 and table.concat(subParts, "\n") or nil
+    local inAreaText = objBlock and (cleanTitle .. "\n" .. objBlock) or cleanTitle
+    return cleanTitle, subtitle, inAreaText
+end
+
 function TrackerDock:BuildPreviewLines(plan, journey, activeLegIdx, maxLines, excludeQuestSet)
     maxLines = maxLines or 3
     local graph = plan and plan.graph

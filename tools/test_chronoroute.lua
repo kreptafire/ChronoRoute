@@ -3884,6 +3884,8 @@ do
     local dockLine = td:FormatNodeLine(CR.currentPlan.orderedNodes[1], CR.currentPlan.graph, CR.lastSnapshot)
     assertTrue(dockLine:find("Objective:", 1, true) ~= nil and dockLine:find("3/5 Atal'ai Haze", 1, true) == nil,
         "TrackerDock must keep clean quest title without live 3/5 counter, got: " .. tostring(dockLine))
+    assertTrue(arr.target and arr.target.subtitle and arr.target.subtitle:find("3/5 Atal'ai Haze", 1, true) ~= nil,
+        "Arrow target subtitle must update live 3/5 item progress, got: " .. tostring(arr.target and arr.target.subtitle))
 
     -- Complete 5/5 quest items -> marks dirty for full solve to turn-in
     liveObjs = {
@@ -4339,8 +4341,10 @@ do
     assertEq(eb._lastAreasKey, "keep_me", "Unchanged QUEST_LOG_UPDATE must keep area cache key")
 
     mockObjs = { { text = "3/8 Winterfall Shaman slain", numFulfilled = 3, numRequired = 8, finished = false } }
-    assertEq(eb:HandleQuestProgressUpdate("QUEST_LOG_UPDATE"), "objective_progress", "Partial progress 2/8 -> 3/8 must update state without full solve or UI redraw")
-    assertEq(arr.target.title, "Objective: Winterfall Activity", "Arrow title must stay progress-free (no 3/8 redraw churn)")
+    assertEq(eb:HandleQuestProgressUpdate("QUEST_LOG_UPDATE"), "objective_progress", "Partial progress 2/8 -> 3/8 must update arrow labels without full solve or TrackerDock relayout")
+    assertEq(arr.target.title, "Objective: Winterfall Activity", "Arrow title must stay clean quest header")
+    assertTrue(type(arr.target.subtitle) == "string" and arr.target.subtitle:find("3/8 Winterfall Shaman slain", 1, true) ~= nil,
+        "Arrow subtitle must reflect updated 3/8 progress, got: " .. tostring(arr.target.subtitle))
     assertEq(CR.lastSnapshot.activeQuests[8201].objectives[1].numFulfilled, 3, "Snapshot activeQuests must reflect 3/8 progress")
     assertEq(eb.dirty, nil, "Partial progress must not queue full solve")
     assertEq(eb._lastAreasKey, "keep_me", "Partial progress must preserve green objective area cache")
@@ -8268,10 +8272,16 @@ do
     local savedGT = _G.GetTime
     local savedScan = CR.Automation.VendorRouting and CR.Automation.VendorRouting.ScanBagsForAuctionItems
 
-    local uiRedrawCount = 0
-    td.Refresh = function() uiRedrawCount = uiRedrawCount + 1 end
-    td.Relayout = function() uiRedrawCount = uiRedrawCount + 1 end
-    arr.UpdateLabels = function() uiRedrawCount = uiRedrawCount + 1 end
+    local dockRedrawCount = 0
+    local arrowLabelUpdates = 0
+    td.Refresh = function() dockRedrawCount = dockRedrawCount + 1 end
+    td.Relayout = function() dockRedrawCount = dockRedrawCount + 1 end
+    arr.UpdateLabels = function(_, t, s, ia)
+        arrowLabelUpdates = arrowLabelUpdates + 1
+        if arr.target then
+            arr.target.title, arr.target.subtitle, arr.target.inAreaText = t, s, ia
+        end
+    end
     rqt.IsSyncingWatches = function() return false end
     _G.C_Timer = nil
     local ahScanCalls = 0
@@ -8283,15 +8293,25 @@ do
             return { itemCount = 0, totalGainCopper = 0, heldGreyCount = 0 }
         end
     end
-    qapi.GetActiveQuests = function() return snap59.activeQuests end
+    local liveActive59 = {
+        [99961] = { questID = 99961, isComplete = false, objectives = { { text = "0/15 Mob slain", numFulfilled = 0, numRequired = 15, finished = false } } },
+        [99962] = snap59.activeQuests[99962],
+        [99963] = snap59.activeQuests[99963],
+    }
+    qapi.GetActiveQuests = function() return liveActive59 end
 
     CR.currentPlan = plan59
     CR.lastSnapshot = snap59
+    local ml = CR.Navigation.MapLines
+    local savedTravel = ml.isTravelPhase
+    ml.isTravelPhase = false
+    local savedArrowTarget = arr.target
+    arr.target = { pos = posArea, title = "Objective: Gold Highlight Alpha", travelMode = "walk" }
     eb.dirty = nil
     eb._lastAHBagScanAt = 0
 
     -- Advance partial kill progress -> trigger QUEST_WATCH_UPDATE via EventBus OnEvent handler
-    snap59.activeQuests[99961].objectives = { { text = "1/15 Mob slain", numFulfilled = 1, numRequired = 15, finished = false } }
+    liveActive59[99961].objectives = { { text = "1/15 Mob slain", numFulfilled = 1, numRequired = 15, finished = false } }
     local onEventFn = eb.frame and eb.frame.GetScript and eb.frame:GetScript("OnEvent")
     if onEventFn then
         onEventFn(eb.frame, "QUEST_WATCH_UPDATE", 99961)
@@ -8299,7 +8319,10 @@ do
         eb:HandleQuestProgressUpdate("QUEST_WATCH_UPDATE")
     end
     assertEq(eb.dirty, nil, "QUEST_WATCH_UPDATE on kill/loot must NEVER mark EventBus dirty for full solve")
-    assertEq(uiRedrawCount, 0, "Partial quest progress must execute zero TrackerDock/Arrow UI redraws")
+    assertEq(dockRedrawCount, 0, "Partial quest progress must execute zero TrackerDock/Relayout redraws")
+    assertEq(arrowLabelUpdates, 1, "Partial quest progress must update lightweight Arrow labels once")
+    arr.target = savedArrowTarget
+    ml.isTravelPhase = savedTravel
 
     -- Rapid BAG_UPDATE_DELAYED events within < 2s must throttle Auctionator bag scan to at most 1 call
     eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED")
@@ -8369,6 +8392,219 @@ do
     if CR.Automation.VendorRouting and savedScan then
         CR.Automation.VendorRouting.ScanBagsForAuctionItems = savedScan
     end
+end
+
+print("[Test 60] Live progress under Crazy Arrow only (zero TrackerDock relayout) & movable/lockable Arrow with right-click menu")
+do
+    local eb = assert(CR.EventBus, "EventBus required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local arr = assert(CR.Navigation.Arrow, "Arrow required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local qapi = assert(CR.Compat.QuestAPI, "QuestAPI required")
+
+    -- 1. BuildArrowObjectiveText returns live counters for single and overlapping quests while TrackerDock stays clean
+    local posA = { uiMapID = 1451, instanceID = 1, x = 42.5, y = 48.0, mapX = 42.5, mapY = 48.0, coordSpace = "map" }
+    local posB = { uiMapID = 1451, instanceID = 1, x = 43.0, y = 48.2, mapX = 43.0, mapY = 48.2, coordSpace = "map" }
+    local posFar = { uiMapID = 1451, instanceID = 1, x = 80.0, y = 80.0, mapX = 80.0, mapY = 80.0, coordSpace = "map" }
+    local g60 = qg:New():BuildFromRecords({
+        [99971] = {
+            questID = 99971, name = "Securing the Supply Lines", minLevel = 52, questLevel = 55,
+            objectives = { { index = 1, kind = "kill", locations = { posA } } },
+        },
+        [99972] = {
+            questID = 99972, name = "Deadly Desert Venom", minLevel = 52, questLevel = 55,
+            objectives = { { index = 1, kind = "loot", locations = { posB } } },
+        },
+    })
+    local singlePlan = { mode = "auto", preset = "leveling", graph = g60, orderedNodes = { g60.nodes["obj:99971:1"] } }
+    local overlapPlan = { mode = "auto", preset = "leveling", graph = g60, orderedNodes = { g60.nodes["obj:99971:1"], g60.nodes["obj:99972:1"] } }
+    local snap60 = {
+        position = posA,
+        activeQuests = {
+            [99971] = { questID = 99971, isComplete = false, objectives = { { text = "3/15 Dredge Striker slain", numFulfilled = 3, numRequired = 15, finished = false } } },
+            [99972] = { questID = 99972, isComplete = false, objectives = { { text = "2/8 Scorpid Stinger", numFulfilled = 2, numRequired = 8, finished = false } } },
+        },
+    }
+
+    local sTitle, sSub, sInArea = td:BuildArrowObjectiveText(singlePlan.orderedNodes[1], singlePlan, snap60, nil)
+    assertEq(sTitle, "Objective: Securing the Supply Lines", "Single quest Arrow title must show quest objective header")
+    assertTrue(sSub and sSub:find("3/15 Dredge Striker slain", 1, true) ~= nil, "Single quest Arrow subtitle must include live progress")
+    assertTrue(sInArea and sInArea:find("3/15 Dredge Striker slain", 1, true) ~= nil, "Single quest Arrow in-area text must include live progress")
+    assertTrue(td:FormatNodeLine(singlePlan.orderedNodes[1], g60, snap60):find("3/15", 1, true) == nil,
+        "TrackerDock FormatNodeLine must remain free of live progress counters")
+
+    local oTitle, oSub, oInArea = td:BuildArrowObjectiveText(overlapPlan.orderedNodes[1], overlapPlan, snap60, { mode = "in_area", suppress = true })
+    assertEq(oTitle, "Area Objectives (2 quests)", "Overlapping quests Arrow title must show Area Objectives (2 quests)")
+    assertTrue(oSub:find("Securing the Supply Lines: 3/15 Dredge Striker slain", 1, true) ~= nil
+        and oSub:find("Deadly Desert Venom: 2/8 Scorpid Stinger", 1, true) ~= nil,
+        "Overlapping quests Arrow subtitle must include live counters for both quests")
+    assertTrue(oInArea:find("2/8 Scorpid Stinger", 1, true) ~= nil, "Overlapping Arrow inAreaText must preserve counters inside area")
+
+    -- Distant position (>320y) falls back to single quest mode even with 2 quests in log
+    local dTitle = td:BuildArrowObjectiveText(overlapPlan.orderedNodes[1], overlapPlan, { position = posFar, activeQuests = snap60.activeQuests }, nil)
+    assertEq(dTitle, "Objective: Securing the Supply Lines", "Remote player must not group distant objective steps")
+
+    -- Partial progress updates Arrow labels ONLY (0 TrackerDock Refresh/Relayout)
+    local savedPlan, savedSnap, savedTarget = CR.currentPlan, CR.lastSnapshot, arr.target
+    local savedLastArea, savedArrFrame, savedDesc = CR.lastAreaRes, arr.frame, arr._lastDescText
+    local savedGetAct = qapi.GetActiveQuests
+    local savedTDRef, savedTDRel = td.Refresh, td.Relayout
+    local dockCalls = 0
+    td.Refresh = function() dockCalls = dockCalls + 1 end
+    td.Relayout = function() dockCalls = dockCalls + 1 end
+    local latestArrowTxt = nil
+    arr.frame = {
+        descText = { SetText = function(_, t) latestArrowTxt = t end, GetStringHeight = function() return 24 end },
+        distText = { GetStringHeight = function() return 12 end },
+        SetSize = function() end,
+    }
+    arr.target = { pos = posA, title = oTitle, subtitle = oSub, inAreaText = oInArea, suppressed = false }
+    arr._lastAreaSuppressed = false
+    arr._lastDescText = nil
+    CR.currentPlan = overlapPlan
+    CR.lastSnapshot = snap60
+    CR.lastAreaRes = { mode = "in_area", suppress = true }
+    local ml60 = CR.Navigation.MapLines
+    local savedTravel60 = ml60.isTravelPhase
+    ml60.isTravelPhase = false
+    local liveActive60 = {
+        [99971] = { questID = 99971, isComplete = false, objectives = { { text = "3/15 Dredge Striker slain", numFulfilled = 3, numRequired = 15, finished = false } } },
+        [99972] = snap60.activeQuests[99972],
+    }
+    qapi.GetActiveQuests = function() return liveActive60 end
+
+    liveActive60[99971].objectives = { { text = "4/15 Dredge Striker slain", numFulfilled = 4, numRequired = 15, finished = false } }
+    assertEq(eb:HandleQuestProgressUpdate("QUEST_WATCH_UPDATE"), "objective_progress", "Partial progress triggers objective_progress")
+    ml60.isTravelPhase = savedTravel60
+    assertEq(dockCalls, 0, "Live Arrow progress update must trigger ZERO TrackerDock Refresh/Relayout calls")
+    assertTrue(latestArrowTxt and latestArrowTxt:find("4/15 Dredge Striker slain", 1, true) ~= nil,
+        "Arrow descText must update immediately to 4/15, got: " .. tostring(latestArrowTxt))
+
+    -- 2. Movable / Lockable Crazy Arrow with right-click context menu & golden drag box
+    arr.frame = savedArrFrame
+    arr.target = savedTarget
+    arr._lastDescText = savedDesc
+    arr._lastAreaSuppressed = nil
+    CR.currentPlan, CR.lastSnapshot, CR.lastAreaRes = savedPlan, savedSnap, savedLastArea
+    qapi.GetActiveQuests = savedGetAct
+    td.Refresh, td.Relayout = savedTDRef, savedTDRel
+
+    local savedCF, savedUI, savedMU = _G.CreateFrame, _G.UIParent, _G.MenuUtil
+    local savedRealArrFrame, savedMenuFrame = arr.frame, arr.contextMenu
+    local savedLocked = CR.Config:Get("arrowLocked")
+    local savedPos = CR.Config:Get("arrowPos")
+    arr.frame = nil
+    arr.contextMenu = nil
+    CR.Config:Set("arrowLocked", true)
+    CR.Config:Set("arrowPos", nil)
+
+    local dragStarted, dragStopped, currentPoint = 0, 0, nil
+    local function MakeInteractiveMock(fType, name, parent)
+        local obj = { _shown = true, _scripts = {}, _text = "", _w = 160, _h = 40 }
+        function obj:SetSize(w, h) self._w, self._h = w, h end
+        function obj:SetWidth(w) self._w = w end
+        function obj:SetHeight(h) self._h = h end
+        function obj:GetWidth() return self._w end
+        function obj:GetHeight() return self._h end
+        function obj:SetClampedToScreen() end
+        function obj:SetMovable() end
+        function obj:EnableMouse() end
+        function obj:RegisterForDrag() end
+        function obj:SetFrameStrata() end
+        function obj:SetScript(ev, fn) self._scripts[ev] = fn end
+        function obj:GetScript(ev) return self._scripts[ev] end
+        function obj:StartMoving() dragStarted = dragStarted + 1 end
+        function obj:StopMovingOrSizing() dragStopped = dragStopped + 1 end
+        function obj:ClearAllPoints() currentPoint = nil end
+        function obj:SetAllPoints() end
+        function obj:SetPoint(p, rel, rp, x, y) currentPoint = { p, rp, x, y } end
+        function obj:GetPoint()
+            if currentPoint then return currentPoint[1], _G.UIParent, currentPoint[2], currentPoint[3], currentPoint[4] end
+            return "TOP", _G.UIParent, "TOP", 0, -90
+        end
+        function obj:Show() self._shown = true end
+        function obj:Hide() self._shown = false end
+        function obj:IsShown() return self._shown == true end
+        function obj:SetTexture() end
+        function obj:SetTexCoord() end
+        function obj:SetColorTexture() end
+        function obj:SetVertexColor() end
+        function obj:SetText(t) self._text = t end
+        function obj:GetText() return self._text end
+        function obj:SetTextColor() end
+        function obj:SetJustifyH() end
+        function obj:GetStringHeight() return 16 end
+        function obj:CreateTexture() return MakeInteractiveMock("Texture") end
+        function obj:CreateFontString() return MakeInteractiveMock("FontString") end
+        return obj
+    end
+    _G.UIParent = {}
+    _G.CreateFrame = function(fType, name, parent) return MakeInteractiveMock(fType, name, parent) end
+
+    local arrowF = arr:EnsureFrame()
+    assertEq(arr:IsLocked(), true, "Arrow must be locked by default")
+    assertEq(arrowF.dragOverlay.bg:IsShown(), false, "Locked arrow must hide golden drag background")
+    assertEq(arrowF.dragOverlay.hint:IsShown(), false, "Locked arrow must hide unlock hint")
+
+    -- Dragging while locked does NOT start moving
+    arrowF:GetScript("OnDragStart")(arrowF)
+    assertEq(dragStarted, 0, "Locked arrow must ignore OnDragStart")
+
+    -- Right-click opens native MenuUtil menu when available
+    local menuCreated = 0
+    local menuButtons = {}
+    _G.MenuUtil = {
+        CreateContextMenu = function(_, builder)
+            menuCreated = menuCreated + 1
+            local desc = {
+                CreateTitle = function() end,
+                CreateButton = function(_, label, fn) menuButtons[label] = fn end,
+            }
+            builder(arrowF, desc)
+        end,
+    }
+    arrowF:GetScript("OnMouseUp")(arrowF, "RightButton")
+    assertEq(menuCreated, 1, "Right-clicking arrow frame must open MenuUtil context menu")
+    assertTrue(type(menuButtons["Unlock Arrow"]) == "function" and type(menuButtons["Reset Position"]) == "function",
+        "Context menu must expose Unlock Arrow and Reset Position actions")
+
+    -- Unlocking via menu enables golden drag overlay & movement persistence
+    menuButtons["Unlock Arrow"]()
+    assertEq(arr:IsLocked(), false, "Clicking Unlock Arrow must unlock Arrow frame")
+    assertEq(arrowF.dragOverlay.bg:IsShown(), true, "Unlocked arrow must show golden draggable background")
+    assertEq(arrowF.dragOverlay.hint:IsShown(), true, "Unlocked arrow must show move/lock hint")
+    assertEq(arrowF:IsShown(), true, "Unlocking must keep Arrow visible even without active route")
+
+    arrowF:GetScript("OnDragStart")(arrowF)
+    assertEq(dragStarted, 1, "Unlocked arrow must call StartMoving on OnDragStart")
+    currentPoint = { "CENTER", "CENTER", 120, -45 }
+    arrowF:GetScript("OnDragStop")(arrowF)
+    assertEq(dragStopped, 1, "Unlocked arrow must call StopMovingOrSizing on OnDragStop")
+    local persisted = CR.Config:Get("arrowPos")
+    assertTrue(persisted and persisted.p == "CENTER" and persisted.x == 120 and persisted.y == -45,
+        "OnDragStop must persist custom arrowPos to CR.Config")
+
+    -- Built-in fallback context menu works when MenuUtil is absent (e.g. Era/Forever)
+    _G.MenuUtil = nil
+    arrowF:GetScript("OnMouseUp")(arrowF, "RightButton")
+    assertTrue(arr.contextMenu and arr.contextMenu:IsShown() == true, "Fallback popup menu must open on right-click when MenuUtil is nil")
+    assertEq(arr.contextMenu.lockBtn:GetText(), "Lock Arrow", "Fallback menu must show Lock Arrow while unlocked")
+    arr.contextMenu.lockBtn:GetScript("OnClick")()
+    assertEq(arr:IsLocked(), true, "Clicking fallback Lock Arrow must lock Arrow frame")
+    assertEq(arrowF.dragOverlay.bg:IsShown(), false, "Locking must hide golden drag overlay")
+    assertEq(arr.contextMenu:IsShown(), false, "Locking via fallback menu must auto-close menu")
+
+    -- Reset Position clears saved position and re-anchors to default TOP (0, -90)
+    arr:ResetPosition()
+    assertEq(CR.Config:Get("arrowPos"), nil, "ResetPosition must clear saved arrowPos")
+    assertTrue(currentPoint and currentPoint[1] == "TOP" and currentPoint[4] == -90,
+        "ResetPosition must re-anchor arrow frame to TOP 0, -90")
+
+    _G.CreateFrame, _G.UIParent, _G.MenuUtil = savedCF, savedUI, savedMU
+    arr.frame = savedRealArrFrame
+    arr.contextMenu = savedMenuFrame
+    CR.Config:Set("arrowLocked", savedLocked)
+    CR.Config:Set("arrowPos", savedPos)
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

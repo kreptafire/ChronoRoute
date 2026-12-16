@@ -30,6 +30,10 @@ Arrow.SMOOTH_TAU_SMALL = 0.28
 Arrow.SMOOTH_TAU_LARGE = 0.08
 Arrow.CELL_HYSTERESIS_RATIO = 0.62
 Arrow.UPDATE_INTERVAL = 0.033
+Arrow.DEFAULT_POS = { p = "TOP", rp = "TOP", x = 0, y = -90 }
+Arrow.UNLOCKED_BG_COLOR = { 0.08, 0.06, 0.02, 0.58 }
+Arrow.UNLOCKED_BORDER_COLOR = { 1.00, 0.82, 0.20, 0.88 }
+Arrow.UNLOCKED_PLACEHOLDER = "ChronoRoute Arrow\nDrag to move · Right-click to lock"
 
 local FULL_TURN = 2 * math.pi
 local TOTAL_CELLS = Arrow.TEXTURE_COLUMNS * Arrow.TEXTURE_ROWS
@@ -262,52 +266,327 @@ local function ColorForAngle(absAngle)
 end
 Arrow.ColorForAngle = ColorForAngle
 
+local function SafeTexColor(tex, c)
+    if not tex or not c then return end
+    if type(tex.SetColorTexture) == "function" then
+        tex:SetColorTexture(c[1], c[2], c[3], c[4])
+    elseif type(tex.SetVertexColor) == "function" then
+        tex:SetVertexColor(c[1], c[2], c[3], c[4])
+    end
+end
+
+local function SetDescText(self, f, txt)
+    local nextStr = tostring(txt or "")
+    if self._lastDescText ~= nextStr then
+        self._lastDescText = nextStr
+        if f.descText and f.descText.SetText then
+            f.descText:SetText(nextStr)
+        end
+        if self.UpdateFrameHitbox then
+            self:UpdateFrameHitbox()
+        end
+    end
+end
+
+function Arrow:IsLocked()
+    return not (CR.Config and CR.Config.Get and CR.Config:Get("arrowLocked") == false)
+end
+
+function Arrow:UpdateFrameHitbox()
+    local f = self.frame
+    if not f or type(f.SetSize) ~= "function" then return end
+    local locked = self:IsLocked()
+    local distH = (f.distText and f.distText.GetStringHeight and f.distText:GetStringHeight()) or 12
+    local descH = (f.descText and f.descText.GetStringHeight and f.descText:GetStringHeight()) or 18
+    local hintH = (not locked) and 18 or 0
+    local arrowH = (f.arrow and f.arrow.IsShown and f.arrow:IsShown() == false) and 10 or (self.CELL_HEIGHT or 42)
+    local h = math.max(96, math.ceil(arrowH + distH + descH + hintH + 18))
+    local w = (not locked) and 260 or 240
+    f:SetSize(w, h)
+end
+
+function Arrow:ApplyLockState()
+    local f = self.frame
+    if not f then return end
+    local locked = self:IsLocked()
+    local ov = f.dragOverlay
+    if ov then
+        for _, key in ipairs({ "bg", "top", "bottom", "left", "right", "hint" }) do
+            local elem = ov[key]
+            if elem then
+                if locked and elem.Hide then elem:Hide()
+                elseif not locked and elem.Show then elem:Show() end
+            end
+        end
+    end
+    self:UpdateFrameHitbox()
+end
+
+function Arrow:SetLocked(locked)
+    CR.Config:Init()
+    CR.Config:Set("arrowLocked", locked == true)
+    local f = self:EnsureFrame()
+    self:ApplyLockState()
+    if f then
+        if not self:IsLocked() then
+            if not self.target then
+                if f.arrow and f.arrow.Show then f.arrow:Show() end
+                if f.distText and f.distText.SetText then f.distText:SetText("Unlocked") end
+                SetDescText(self, f, self.UNLOCKED_PLACEHOLDER)
+            end
+            if f.Show then f:Show() end
+        elseif not self.target then
+            if f.Hide then f:Hide() end
+        end
+    end
+    if self.contextMenu and self.contextMenu.Hide then
+        self.contextMenu:Hide()
+    end
+end
+
+function Arrow:ResetPosition()
+    CR.Config:Init()
+    CR.Config:Set("arrowPos", nil)
+    local f = self:EnsureFrame()
+    if f then
+        if f.ClearAllPoints then f:ClearAllPoints() end
+        if f.SetPoint and _G.UIParent then
+            local dp = self.DEFAULT_POS
+            f:SetPoint(dp.p, _G.UIParent, dp.rp, dp.x, dp.y)
+        end
+    end
+    if self.contextMenu and self.contextMenu.Hide then
+        self.contextMenu:Hide()
+    end
+end
+
+function Arrow:EnsureContextMenuFrame()
+    if self.contextMenu or not _G.CreateFrame or not _G.UIParent then return self.contextMenu end
+    local m = _G.CreateFrame("Frame", "ChronoRouteArrowMenuFrame", _G.UIParent)
+    if not m then return nil end
+    if m.SetSize then m:SetSize(164, 72) end
+    if m.SetFrameStrata then m:SetFrameStrata("DIALOG") end
+    if m.SetClampedToScreen then m:SetClampedToScreen(true) end
+    if m.EnableMouse then m:EnableMouse(true) end
+
+    if m.CreateTexture then
+        local bg = m:CreateTexture(nil, "BACKGROUND")
+        if bg then
+            SafeTexColor(bg, { 0.05, 0.05, 0.07, 0.94 })
+            if bg.SetAllPoints then bg:SetAllPoints(m) end
+        end
+        local borderTop = m:CreateTexture(nil, "BORDER")
+        local borderBottom = m:CreateTexture(nil, "BORDER")
+        local borderLeft = m:CreateTexture(nil, "BORDER")
+        local borderRight = m:CreateTexture(nil, "BORDER")
+        for _, b in ipairs({ borderTop, borderBottom, borderLeft, borderRight }) do
+            SafeTexColor(b, self.UNLOCKED_BORDER_COLOR)
+        end
+        if borderTop and borderTop.SetHeight then
+            borderTop:SetHeight(1)
+            if borderTop.SetPoint then borderTop:SetPoint("TOPLEFT", m, "TOPLEFT", 0, 0); borderTop:SetPoint("TOPRIGHT", m, "TOPRIGHT", 0, 0) end
+        end
+        if borderBottom and borderBottom.SetHeight then
+            borderBottom:SetHeight(1)
+            if borderBottom.SetPoint then borderBottom:SetPoint("BOTTOMLEFT", m, "BOTTOMLEFT", 0, 0); borderBottom:SetPoint("BOTTOMRIGHT", m, "BOTTOMRIGHT", 0, 0) end
+        end
+        if borderLeft and borderLeft.SetWidth then
+            borderLeft:SetWidth(1)
+            if borderLeft.SetPoint then borderLeft:SetPoint("TOPLEFT", m, "TOPLEFT", 0, 0); borderLeft:SetPoint("BOTTOMLEFT", m, "BOTTOMLEFT", 0, 0) end
+        end
+        if borderRight and borderRight.SetWidth then
+            borderRight:SetWidth(1)
+            if borderRight.SetPoint then borderRight:SetPoint("TOPRIGHT", m, "TOPRIGHT", 0, 0); borderRight:SetPoint("BOTTOMRIGHT", m, "BOTTOMRIGHT", 0, 0) end
+        end
+    end
+
+    if m.CreateFontString then
+        local hdr = m:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        if hdr then
+            if hdr.SetPoint then hdr:SetPoint("TOPLEFT", m, "TOPLEFT", 8, -6) end
+            if hdr.SetText then hdr:SetText("ChronoRoute Arrow") end
+            if hdr.SetTextColor then hdr:SetTextColor(1, 0.84, 0.18) end
+            m.headerText = hdr
+        end
+    end
+
+    local function makeBtn(yOff, onClick)
+        local ok, btn = pcall(_G.CreateFrame, "Button", nil, m, "UIPanelButtonTemplate")
+        if not ok or not btn then
+            btn = _G.CreateFrame("Button", nil, m)
+        end
+        if btn then
+            if btn.SetSize then btn:SetSize(148, 20) end
+            if btn.SetPoint then btn:SetPoint("TOP", m, "TOP", 0, yOff) end
+            if btn.SetScript then btn:SetScript("OnClick", onClick) end
+        end
+        return btn
+    end
+
+    m.lockBtn = makeBtn(-22, function()
+        Arrow:SetLocked(not Arrow:IsLocked())
+    end)
+    m.resetBtn = makeBtn(-45, function()
+        Arrow:ResetPosition()
+    end)
+    if m.resetBtn and m.resetBtn.SetText then
+        m.resetBtn:SetText("Reset Position")
+    end
+    if m.Hide then m:Hide() end
+    self.contextMenu = m
+    return m
+end
+
+function Arrow:ShowContextMenu(anchorFrame)
+    if _G.MenuUtil and type(_G.MenuUtil.CreateContextMenu) == "function" then
+        _G.MenuUtil.CreateContextMenu(anchorFrame or self.frame, function(_, rootDescription)
+            if not rootDescription then return end
+            if rootDescription.CreateTitle then
+                rootDescription:CreateTitle("ChronoRoute Arrow")
+            end
+            if rootDescription.CreateButton then
+                local lockLabel = Arrow:IsLocked() and "Unlock Arrow" or "Lock Arrow"
+                rootDescription:CreateButton(lockLabel, function()
+                    Arrow:SetLocked(not Arrow:IsLocked())
+                end)
+                rootDescription:CreateButton("Reset Position", function()
+                    Arrow:ResetPosition()
+                end)
+            end
+        end)
+        return "MenuUtil"
+    end
+    local m = self:EnsureContextMenuFrame()
+    if not m then return nil end
+    if m.IsShown and m:IsShown() == true then
+        if m.Hide then m:Hide() end
+        return "hidden"
+    end
+    if m.lockBtn and m.lockBtn.SetText then
+        m.lockBtn:SetText(self:IsLocked() and "Unlock Arrow" or "Lock Arrow")
+    end
+    if anchorFrame then
+        if m.ClearAllPoints then m:ClearAllPoints() end
+        if m.SetPoint then m:SetPoint("TOPLEFT", anchorFrame, "TOPRIGHT", 6, 0) end
+    end
+    if m.Show then m:Show() end
+    return "fallback"
+end
+
 function Arrow:EnsureFrame()
     if self.frame or not _G.CreateFrame or not _G.UIParent then return self.frame end
 
     local f = _G.CreateFrame("Frame", "ChronoRouteArrowFrame", _G.UIParent)
-    f:SetSize(72, 92)
-    f:SetClampedToScreen(true)
-    f:SetMovable(true)
-    f:EnableMouse(true)
-    f:RegisterForDrag("LeftButton")
-    f:SetScript("OnDragStart", function(selfFrame) selfFrame:StartMoving() end)
-    f:SetScript("OnDragStop", function(selfFrame)
-        selfFrame:StopMovingOrSizing()
-        local p, _, rp, x, y = selfFrame:GetPoint(1)
-        if CR.Config and CR.Config.Set then
-            CR.Config:Set("arrowPos", { p = p, rp = rp, x = x, y = y })
-        end
-    end)
+    if f.SetSize then f:SetSize(240, 108) end
+    if f.SetClampedToScreen then f:SetClampedToScreen(true) end
+    if f.SetMovable then f:SetMovable(true) end
+    if f.EnableMouse then f:EnableMouse(true) end
+    if f.RegisterForDrag then f:RegisterForDrag("LeftButton") end
+    if f.SetScript then
+        f:SetScript("OnDragStart", function(selfFrame)
+            if not Arrow:IsLocked() and selfFrame.StartMoving then
+                selfFrame:StartMoving()
+            end
+        end)
+        f:SetScript("OnDragStop", function(selfFrame)
+            if not Arrow:IsLocked() then
+                if selfFrame.StopMovingOrSizing then selfFrame:StopMovingOrSizing() end
+                if selfFrame.GetPoint then
+                    local p, _, rp, x, y = selfFrame:GetPoint(1)
+                    if CR.Config and CR.Config.Set and p then
+                        CR.Config:Set("arrowPos", { p = p, rp = rp, x = x, y = y })
+                    end
+                end
+            end
+        end)
+        f:SetScript("OnMouseUp", function(selfFrame, button)
+            if button == "RightButton" then
+                Arrow:ShowContextMenu(selfFrame)
+            end
+        end)
+    end
 
     local savedPos = CR.Config and CR.Config.Get and CR.Config:Get("arrowPos")
-    if savedPos and savedPos.p then
-        f:SetPoint(savedPos.p, _G.UIParent, savedPos.rp or savedPos.p, savedPos.x or 0, savedPos.y or 180)
-    else
-        f:SetPoint("TOP", _G.UIParent, "TOP", 0, -90)
+    if f.SetPoint then
+        if savedPos and savedPos.p then
+            f:SetPoint(savedPos.p, _G.UIParent, savedPos.rp or savedPos.p, savedPos.x or 0, savedPos.y or -90)
+        else
+            local dp = self.DEFAULT_POS
+            f:SetPoint(dp.p, _G.UIParent, dp.rp, dp.x, dp.y)
+        end
+    end
+
+    if f.CreateTexture then
+        local dragBg = f:CreateTexture(nil, "BACKGROUND")
+        if dragBg then
+            SafeTexColor(dragBg, self.UNLOCKED_BG_COLOR)
+            if dragBg.SetAllPoints then dragBg:SetAllPoints(f) end
+            if dragBg.Hide then dragBg:Hide() end
+        end
+        local bTop = f:CreateTexture(nil, "BORDER")
+        local bBottom = f:CreateTexture(nil, "BORDER")
+        local bLeft = f:CreateTexture(nil, "BORDER")
+        local bRight = f:CreateTexture(nil, "BORDER")
+        for _, bt in ipairs({ bTop, bBottom, bLeft, bRight }) do
+            SafeTexColor(bt, self.UNLOCKED_BORDER_COLOR)
+            if bt and bt.Hide then bt:Hide() end
+        end
+        if bTop and bTop.SetHeight then
+            bTop:SetHeight(1)
+            if bTop.SetPoint then bTop:SetPoint("TOPLEFT", f, "TOPLEFT", 0, 0); bTop:SetPoint("TOPRIGHT", f, "TOPRIGHT", 0, 0) end
+        end
+        if bBottom and bBottom.SetHeight then
+            bBottom:SetHeight(1)
+            if bBottom.SetPoint then bBottom:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 0, 0); bBottom:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", 0, 0) end
+        end
+        if bLeft and bLeft.SetWidth then
+            bLeft:SetWidth(1)
+            if bLeft.SetPoint then bLeft:SetPoint("TOPLEFT", f, "TOPLEFT", 0, 0); bLeft:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 0, 0) end
+        end
+        if bRight and bRight.SetWidth then
+            bRight:SetWidth(1)
+            if bRight.SetPoint then bRight:SetPoint("TOPRIGHT", f, "TOPRIGHT", 0, 0); bRight:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", 0, 0) end
+        end
+        local dragHint = f.CreateFontString and f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall") or nil
+        if dragHint then
+            if dragHint.SetPoint then dragHint:SetPoint("BOTTOM", f, "BOTTOM", 0, 4) end
+            if dragHint.SetWidth then dragHint:SetWidth(250) end
+            if dragHint.SetJustifyH then dragHint:SetJustifyH("CENTER") end
+            if dragHint.SetTextColor then dragHint:SetTextColor(1, 0.86, 0.35) end
+            if dragHint.SetText then dragHint:SetText("Drag to move · Right-click to lock") end
+            if dragHint.Hide then dragHint:Hide() end
+        end
+        f.dragOverlay = { bg = dragBg, top = bTop, bottom = bBottom, left = bLeft, right = bRight, hint = dragHint }
     end
 
     local tex = f:CreateTexture(nil, "OVERLAY")
-    tex:SetSize(self.CELL_WIDTH, self.CELL_HEIGHT)
-    tex:SetPoint("TOP", f, "TOP", 0, 0)
-    tex:SetTexture(self.TEXTURE_PATH)
+    if tex then
+        if tex.SetSize then tex:SetSize(self.CELL_WIDTH, self.CELL_HEIGHT) end
+        if tex.SetPoint then tex:SetPoint("TOP", f, "TOP", 0, -4) end
+        if tex.SetTexture then tex:SetTexture(self.TEXTURE_PATH) end
+    end
     f.arrow = tex
 
     local distText = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    distText:SetPoint("TOP", tex, "BOTTOM", 0, -2)
-    distText:SetWidth(240)
-    distText:SetJustifyH("CENTER")
+    if distText then
+        if distText.SetPoint then distText:SetPoint("TOP", tex, "BOTTOM", 0, -2) end
+        if distText.SetWidth then distText:SetWidth(240) end
+        if distText.SetJustifyH then distText:SetJustifyH("CENTER") end
+    end
     f.distText = distText
 
     local descText = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    descText:SetPoint("TOP", distText, "BOTTOM", 0, -2)
-    descText:SetWidth(280)
-    descText:SetJustifyH("CENTER")
-    descText:SetTextColor(1, 0.92, 0.65)
+    if descText then
+        if descText.SetPoint then descText:SetPoint("TOP", distText, "BOTTOM", 0, -2) end
+        if descText.SetWidth then descText:SetWidth(280) end
+        if descText.SetJustifyH then descText:SetJustifyH("CENTER") end
+        if descText.SetTextColor then descText:SetTextColor(1, 0.92, 0.65) end
+    end
     f.descText = descText
 
-    f:Hide()
+    if f.Hide then f:Hide() end
     self.frame = f
+    self:ApplyLockState()
     return f
 end
 
@@ -368,9 +647,9 @@ function Arrow:UpdateLabels(title, subtitle, inAreaText)
             suppressed = (self.target.suppressed == true)
         end
         if suppressed then
-            f.descText:SetText(inAreaText or title or "In Quest Area")
+            SetDescText(self, f, inAreaText or title or "In Quest Area")
         else
-            f.descText:SetText(subtitle and (tostring(title or "") .. "\n" .. tostring(subtitle)) or (title or ""))
+            SetDescText(self, f, subtitle and (tostring(title or "") .. "\n" .. tostring(subtitle)) or (title or ""))
         end
     end
 end
@@ -382,14 +661,37 @@ function Arrow:Clear()
     self._smoothedRelAngle = nil
     self._lastRefreshTime = nil
     self._lastCell = nil
-    if self.frame then self.frame:Hide() end
+    self._lastDescText = nil
+    if self.frame then
+        if not self:IsLocked() then
+            if self.frame.arrow and self.frame.arrow.Show then self.frame.arrow:Show() end
+            if self.frame.distText and self.frame.distText.SetText then self.frame.distText:SetText("Unlocked") end
+            SetDescText(self, self.frame, self.UNLOCKED_PLACEHOLDER)
+            self:ApplyLockState()
+            if self.frame.Show then self.frame:Show() end
+        elseif self.frame.Hide then
+            self.frame:Hide()
+        end
+    end
 end
 
 function Arrow:RefreshNow(elapsed)
     local f = self:EnsureFrame()
     if not f then return end
-    if (CR.Config and CR.Config.Get and CR.Config:Get("showArrow") == false) or not self.target or not self.target.pos then
+    if CR.Config and CR.Config.Get and CR.Config:Get("showArrow") == false then
         f:Hide()
+        return
+    end
+    if not self.target or not self.target.pos then
+        if not self:IsLocked() then
+            if f.arrow and f.arrow.Show then f.arrow:Show() end
+            if f.distText and f.distText.SetText then f.distText:SetText("Unlocked") end
+            SetDescText(self, f, self.UNLOCKED_PLACEHOLDER)
+            self:ApplyLockState()
+            f:Show()
+        else
+            f:Hide()
+        end
         return
     end
     local playerPos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
@@ -425,7 +727,7 @@ function Arrow:RefreshNow(elapsed)
     if suppressed then
         f.arrow:Hide()
         f.distText:SetText("")
-        f.descText:SetText(self.target.inAreaText or self.target.title or "In Quest Area")
+        SetDescText(self, f, self.target.inAreaText or self.target.title or "In Quest Area")
         f:Show()
         return
     end
@@ -436,13 +738,13 @@ function Arrow:RefreshNow(elapsed)
     local wt = self.target.worldPos or (net and net:ToWorldPos(self.target.pos)) or self.target.pos
     if not wp or not wt or not IsSafeNumber(wp.x) or not IsSafeNumber(wp.y) or not IsSafeNumber(wt.x) or not IsSafeNumber(wt.y) then
         f.distText:SetText("Location Unavailable")
-        f.descText:SetText(self.target.title or "Follow Route")
+        SetDescText(self, f, self.target.title or "Follow Route")
         f:Show()
         return
     end
     if (wp.instanceID or 1) ~= (wt.instanceID or 1) then
         f.distText:SetText("Cross-Continent")
-        f.descText:SetText(self.target.title or "Follow Route")
+        SetDescText(self, f, self.target.title or "Follow Route")
         f:Show()
         return
     end
@@ -495,7 +797,7 @@ function Arrow:RefreshNow(elapsed)
     f.distText:SetText(self:FormatDistanceAndETA(finalDist, self.target.travelMode))
     local title = self.target.title or ""
     local sub = self.target.subtitle
-    f.descText:SetText(sub and (title .. "\n" .. sub) or title)
+    SetDescText(self, f, sub and (title .. "\n" .. sub) or title)
     f:Show()
 end
 

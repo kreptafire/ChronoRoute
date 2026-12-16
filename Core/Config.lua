@@ -42,6 +42,7 @@ Config.DEFAULTS = {
     includeProfessions = true,
     arrowScale = 1.0,
     arrowPos = nil,
+    arrowLocked = true,
     trackerDockCollapsed = false,
     debug = false,
     perfMonitor = true,

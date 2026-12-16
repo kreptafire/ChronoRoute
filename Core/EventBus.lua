@@ -176,13 +176,11 @@ function EventBus:DispatchPlan(plan, snapshot)
             end
         else
             local td = CR.UI.TrackerDock
-            local groupDisplay = (first.kind == "objective" and td and td.BuildAreaGroupDisplay)
-                and td:BuildAreaGroupDisplay(plan, snapshot, areaRes)
-                or nil
-            if groupDisplay then
-                title = groupDisplay.title
-                subtitle = groupDisplay.arrowSummary
-                inAreaText = groupDisplay.cleanTitle .. "\n" .. groupDisplay.arrowSummary
+            if first.kind == "objective" and td and td.BuildArrowObjectiveText then
+                local aTitle, aSub, aInArea = td:BuildArrowObjectiveText(first, plan, snapshot, areaRes)
+                title = aTitle or first.id
+                subtitle = aSub
+                inAreaText = aInArea
             else
                 title = (td and td.FormatNodeLine and td:FormatNodeLine(first, plan.graph, snapshot))
                     or (td and td.FormatNodeLine and td:FormatNodeLine(first, plan.graph))
@@ -338,6 +336,23 @@ function EventBus:DispatchPlan(plan, snapshot)
     end
     if prof and dt0 then
         prof:End("EventBus:DispatchPlan", dt0, dm0, self.lastReason)
+    end
+end
+
+function EventBus:RefreshArrowProgressOnly(plan, snapshot)
+    CR.lastSnapshot = snapshot
+    local first = plan and plan.orderedNodes and plan.orderedNodes[1]
+    local inTravel = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.isTravelPhase
+    local arr = CR.Navigation and CR.Navigation.Arrow
+    local td = CR.UI and CR.UI.TrackerDock
+    if not first or first.kind ~= "objective" or inTravel or not (arr and arr.target and arr.UpdateLabels) then
+        return
+    end
+    if td and td.BuildArrowObjectiveText then
+        local aTitle, aSub, aInArea = td:BuildArrowObjectiveText(first, plan, snapshot, CR.lastAreaRes)
+        if aTitle then
+            arr:UpdateLabels(aTitle, aSub, aInArea)
+        end
     end
 end
 
@@ -655,6 +670,7 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
         self._lastQuestBagSig = newBagSig
         self._lastQuestObjSig = newObjSig
         self._lastQuestObjFinSig = newFinSig
+        self:RefreshArrowProgressOnly(plan, evalSnap)
         if prof and t0 then
             local ms, kb = prof:End("HandleBagOrDurabilityUpdate", t0, m0, "obj_prog")
             prof:RecordEvent(event or "BAG_UPDATE_DELAYED", "objective_progress", ms, kb)
@@ -806,6 +822,7 @@ function EventBus:HandleQuestProgressUpdate(event)
         self._lastQuestBagSig = bagSig
         self._lastQuestObjSig = objSig
         self._lastQuestObjFinSig = finSig
+        self:RefreshArrowProgressOnly(plan, prevSnap)
         if prof and t0 then
             local ms, kb = prof:End("HandleQuestProgressUpdate", t0, m0, "progress")
             prof:RecordEvent(event or "QUEST_LOG_UPDATE", "objective_progress", ms, kb)
