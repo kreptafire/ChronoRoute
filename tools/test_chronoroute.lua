@@ -90,6 +90,10 @@ do
     assertTrue(type(_G.ChronoRoute.PrebuiltGraphs.forever) == "table", "Graph_Forever must register on ChronoRoute.PrebuiltGraphs")
     local arrowAsset = assert(io.open("Assets/Arrow.blp", "rb"), "Assets/Arrow.blp must exist")
     arrowAsset:close()
+    local iconAsset = assert(io.open("Assets/Icon.tga", "rb"), "Assets/Icon.tga must exist")
+    iconAsset:close()
+    local capAsset = assert(io.open("Assets/route-line-cap.tga", "rb"), "Assets/route-line-cap.tga must exist")
+    capAsset:close()
     -- Clear PrebuiltGraphs temporarily so Test 3 exercises runtime QuestieDB + BtWQuests providers
     _G.ChronoRoute._savedForeverPrebuilt = _G.ChronoRoute.PrebuiltGraphs.forever
     _G.ChronoRoute.PrebuiltGraphs.forever = nil
@@ -1315,6 +1319,281 @@ do
     assertEq(CR.Config:Get("mode"), "auto", "ReturnToAutoMode must restore auto mode after manual click")
     assertEq(#CR.Config:GetTargetQuests(), 0, "ReturnToAutoMode must clear manual targets")
     _G.GetTime = savedGT
+end
+
+print("[Test 18] Smart TerrainPathfinder, cross-zone Pickup clipping, APR green circle marker & Arrow road lookahead")
+do
+    local tp = CR.Navigation.TerrainPathfinder
+    local ml = CR.Navigation.MapLines
+    local arr = CR.Navigation.Arrow
+    assertTrue(tp ~= nil, "TerrainPathfinder module must exist")
+
+    -- Clean fallback when LibAPRNavigation-1.0 is absent
+    local savedLibStub = _G.LibStub
+    _G.LibStub = nil
+    assertEq(tp:IsAvailable(1), false, "IsAvailable must be false when LibStub/LibAPRNavigation-1.0 is absent")
+    local noNav = tp:RequestPath({ instanceID = 1, x = 5000, y = -1000 }, { instanceID = 1, x = 5300, y = -1000 }, {})
+    assertEq(noNav, false, "RequestPath must return false gracefully without LibAPRNavigation-1.0")
+
+    -- Mock LibAPRNavigation-1.0.ForeverNavigation with 2-slice coroutine yield + curved road path
+    local routeCalls = 0
+    local capturedOpts = nil
+    local mockLib = {
+        ForeverNavigation = {
+            HasMap = function(inst) return inst == 1 end,
+            Route = function(inst, from, to, opts, work)
+                routeCalls = routeCalls + 1
+                capturedOpts = opts
+                if opts and opts.preview then
+                    opts.preview({
+                        state = "partial",
+                        path = {
+                            { x = from.x, y = from.y, z = 10 },
+                            { x = from.x + 120, y = from.y + 80, z = 12 },
+                        },
+                    })
+                end
+                coroutine.yield() -- simulate multi-frame step
+                return {
+                    state = "ready",
+                    path = {
+                        { x = from.x, y = from.y, z = 10 },
+                        { x = from.x + 120, y = from.y + 80, z = 12 },
+                        { x = from.x + 240, y = from.y + 110, z = 15 },
+                        { x = to.x, y = to.y, z = 14 },
+                    },
+                }
+            end,
+        },
+    }
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then return mockLib end
+        return nil
+    end
+
+    assertEq(tp:IsAvailable(1), true, "IsAvailable must report true when ForeverNavigation.HasMap(1) is true")
+    tp:ClearCache()
+    tp:Cancel()
+
+    local previewPts, finalPts = nil, nil
+    local snap = { faction = "Alliance", level = 54, onTaxi = false }
+    local started = tp:RequestPath(
+        { instanceID = 1, x = 6000, y = -2000 },
+        { instanceID = 1, x = 6360, y = -2000 },
+        snap,
+        { inQuestArea = false },
+        function(pts, isFinal)
+            if isFinal then finalPts = pts else previewPts = pts end
+        end
+    )
+    assertEq(started, true, "RequestPath must start async coroutine job")
+    assertTrue(previewPts ~= nil and #previewPts >= 2, "Preview callback must receive initial smart road prefix on frame 0")
+    assertEq(capturedOpts.style, "balanced", "Travel outside quest area must use balanced road/mob-avoidance style")
+    assertEq(capturedOpts.profile, "Alliance", "Travel must pass player faction for hostile camp avoidance")
+
+    -- Step second slice to finish coroutine
+    local stillRunning = tp:StepActiveJob(5)
+    assertEq(stillRunning, false, "Second StepActiveJob must finish yielded route coroutine")
+    assertTrue(finalPts ~= nil and #finalPts >= 4, "Final callback must receive multi-point curved terrain path")
+    assertEq(routeCalls, 1)
+
+    -- Within 45y of path: must reuse activePath without calling Route again
+    local callsBeforeReuse = routeCalls
+    tp:RequestPath(
+        { instanceID = 1, x = 6130, y = -1915 },
+        { instanceID = 1, x = 6360, y = -2000 },
+        snap,
+        { inQuestArea = false },
+        function() end
+    )
+    assertEq(routeCalls, callsBeforeReuse, "Player within 45y of active path must NOT trigger recompute")
+
+    -- On taxi lock: must keep active path even if drifted
+    tp:RequestPath(
+        { instanceID = 1, x = 6000, y = -1700 },
+        { instanceID = 1, x = 6360, y = -2000 },
+        { faction = "Alliance", level = 54, onTaxi = true },
+        { inQuestArea = false },
+        function() end
+    )
+    assertEq(routeCalls, callsBeforeReuse, "Active taxi flight must never recompute path")
+
+    -- Drifted > 45y off path on foot: CheckOffPath triggers replan
+    local replanStarted = tp:CheckOffPath({ instanceID = 1, x = 6120, y = -1600 }, snap, function() end)
+    assertEq(replanStarted, true, "Drifting > 45y off path must trigger CheckOffPath replan")
+    tp:StepActiveJob(5)
+    assertEq(routeCalls, callsBeforeReuse + 1, "Off-path replan must invoke engine.Route once")
+
+    -- Liang-Barsky rect clipping for cross-zone pickup paths & minimap circle clipping
+    local cax, cay, cbx, cby = ml:ClipSegmentRect(0.5, 0.5, 1.5, 0.5)
+    assertEq(cax, 0.5)
+    assertEq(cay, 0.5)
+    assertEq(cbx, 1.0, "Cross-zone pickup segment exiting right edge must clip cleanly at x=1.0")
+    assertEq(cby, 0.5)
+    local outX = ml:ClipSegmentRect(1.2, 0.2, 1.8, 0.8)
+    assertEq(outX, nil, "Segment wholly outside zone rect must cull")
+
+    local max, may, mbx, mby = ml:ClipSegmentCircle(0, 0, 2, 0, 0.94)
+    assertEq(max, 0)
+    assertTrue(math.abs(mbx - 0.94) < 1e-6 and math.abs(mby) < 1e-6, "Minimap segment must clip at 0.94 rim")
+
+    -- APR green circle marker state
+    local targetLoc = { uiMapID = 1448, instanceID = 1, x = 50.93, y = 85.01, coordSpace = "map" }
+    ml:SetTargetMarker({ pos = targetLoc, title = "Pick up: Test", subtitle = "NPC", badge = "1" })
+    assertTrue(ml.targetMarker ~= nil and ml.targetMarker.badge == "1", "MapLines must store green circle marker state")
+    assertTrue(ml.MARKER_TEXTURE:find("Icon.tga", 1, true) ~= nil, "Marker texture must point to Assets\\Icon.tga")
+
+    -- Arrow UpdatePolyline steers along curved road instead of straight line
+    arr:SetTarget({ pos = finalPts[#finalPts], polyline = { finalPts[1], finalPts[#finalPts] }, title = "Road Test" })
+    arr:UpdatePolyline(finalPts)
+    local aim = arr:ResolveLookaheadTarget(arr.target.polyline, finalPts[1], 25)
+    assertTrue(aim ~= nil and aim.y > -2000, "Arrow UpdatePolyline must steer along curved road Y bend (> -2000), got y=" .. tostring(aim and aim.y))
+
+    tp:Cancel()
+    tp:ClearCache()
+    ml:Clear()
+    arr:Clear()
+    _G.LibStub = savedLibStub
+end
+
+print("[Test 19] Direct-turnin quests (Feathers for Grazle 8466) gather items BEFORE visiting NPC")
+do
+    local ds = CR.PrebuiltGraphs.forever
+    assertEq(ds.quests[8466].dt, true, "Feathers for Grazle (8466) must be tagged isDirectTurnin (dt=true)")
+    assertEq(ds.quests[8466].ob[1].i, 21377, "Feathers for Grazle (8466) objective 1 must reference item 21377")
+
+    local baseSnap = {
+        flavor = "forever",
+        level = 54,
+        faction = "Alliance",
+        raceFile = "NightElf",
+        classFile = "DRUID",
+        position = { uiMapID = 1448, instanceID = 1, x = 50.0, y = 80.0, mapX = 50.0, mapY = 80.0 },
+        questLogCap = 40,
+        questLogCount = 10,
+        freeLogSlots = 30,
+        activeQuests = {},
+        completedQuests = { [8460] = true }, -- Timbermaw Ally prerequisite completed
+        reputations = { [576] = -1000 }, -- Hostile with Timbermaw Hold -> unlocks 8466 rep turn-in
+        bagItems = { [21377] = 0 },
+    }
+    -- Include 1150 (Timbermaw-gated quest) so rep gate 576 unlocks 8466 in LiveCollapse
+    local records = CR.Providers.Registry:CollectQuests(baseSnap, { fullGraph = false, zones = { 1448, 1452 }, questIDs = { 8466 } })
+    assertEq(records[8466].isDirectTurnin, true, "PrebuiltGraphProvider must preserve isDirectTurnin")
+    local graph = CR.Graph.QuestGraph:New():BuildFromRecords(records)
+
+    -- Scenario A: 0 feathers in bags -> pickup:8466 skipped ("done"), obj:8466:1 ready BEFORE turnin:8466
+    local colEmpty = CR.Graph.LiveCollapse:Collapse(graph, baseSnap, { targetSet = { [8466] = true } })
+    assertEq(colEmpty.nodeStates["pickup:8466"].status, "done", "Direct-turnin must skip pickup:8466")
+    assertEq(colEmpty.nodeStates["obj:8466:1"].status, "ready", "With 0 feathers, obj:8466:1 must be ready")
+    assertEq(colEmpty.nodeStates["turnin:8466"].status, "pending", "With 0 feathers, turnin:8466 must be pending")
+
+    local clustersEmpty = CR.Graph.SpatialCluster:Build(colEmpty, true)
+    local planEmpty = CR.Solver.RouteSolver:CreateSolveJob(colEmpty, clustersEmpty, baseSnap, {
+        mode = "target",
+        targetSubMode = "focused",
+        targetQuests = { 8466 },
+    }):RunToCompletion()
+    assertNotContainsNode(planEmpty.orderedNodes, "pickup:8466", "Plan must never show Pick up: Feathers for Grazle")
+    local idxMap = {}
+    for idx, n in ipairs(planEmpty.orderedNodes) do idxMap[n.id] = idx end
+    assertTrue(idxMap["obj:8466:1"] and idxMap["turnin:8466"] and idxMap["obj:8466:1"] < idxMap["turnin:8466"],
+        "Direct-turnin must route to gather feathers BEFORE visiting Grazle")
+
+    local lineEmpty = CR.UI.TrackerDock:FormatNodeLine(planEmpty.orderedNodes[1], graph, baseSnap)
+    assertTrue(lineEmpty:find("0/5", 1, true) ~= nil and lineEmpty:find("Collect", 1, true) ~= nil,
+        "Tracker line must instruct player to collect feathers (0/5), got: " .. tostring(lineEmpty))
+
+    -- Scenario B: 5 feathers in bags -> obj:8466:1 done, turnin:8466 immediately first step!
+    baseSnap.bagItems[21377] = 5
+    local colFull = CR.Graph.LiveCollapse:Collapse(graph, baseSnap, { targetSet = { [8466] = true } })
+    assertEq(colFull.nodeStates["obj:8466:1"].status, "done", "With 5/5 feathers, obj:8466:1 must be done")
+    assertEq(colFull.nodeStates["turnin:8466"].status, "ready", "With 5/5 feathers, turnin:8466 must be ready")
+    local clustersFull = CR.Graph.SpatialCluster:Build(colFull, false)
+    local planFull = CR.Solver.RouteSolver:CreateSolveJob(colFull, clustersFull, baseSnap, {
+        mode = "target",
+        targetSubMode = "focused",
+        targetQuests = { 8466 },
+    }):RunToCompletion()
+    assertEq(planFull.orderedNodes[1].id, "turnin:8466", "With 5/5 feathers in bags, Turn in: Feathers for Grazle must be first step")
+end
+
+print("[Test 20] Manual quest click stays pinned despite passive super-track changes or nearby quests")
+do
+    local savedGT = _G.GetTime
+    local savedCSuper = _G.C_SuperTrack
+    local currentSuper = 5082
+    _G.GetTime = function() return 9000 end
+    _G.C_SuperTrack = {
+        GetSuperTrackedQuestID = function() return currentSuper end,
+        SetSuperTrackedQuestID = function(qID) currentSuper = qID end,
+    }
+    -- Prevent real Solve from overwriting active test snapshot if C_Timer isn't present (it triggers via RunSolveNow)
+    CR.Config:Init()
+    CR.Config:Set("targetSubMode", "recommended")
+
+    local snap = {
+        flavor = "forever",
+        level = 55,
+        faction = "Alliance",
+        raceFile = "NightElf",
+        classFile = "DRUID",
+        position = { uiMapID = 1452, instanceID = 1, x = 67.0, y = 36.0, mapX = 67.0, mapY = 36.0 },
+        questLogCap = 40,
+        questLogCount = 10,
+        freeLogSlots = 30,
+        activeQuests = {
+            [5082] = { questID = 5082, title = "Threat of the Winterfall", isComplete = false, objectives = { { text = "0/8 Winterfall", finished = false } } },
+            [4842] = { questID = 4842, title = "Strange Sources", isComplete = false, objectives = { { text = "Discover Darkwhisper Gorge", finished = false } } },
+        },
+        completedQuests = {},
+        reputations = {},
+    }
+    -- Temporarily mock QuestAPI:GetActiveQuests so RouteQuestTracker sees 5082 and 4842 as active
+    local savedGetActive = CR.Compat.QuestAPI.GetActiveQuests
+    CR.Compat.QuestAPI.GetActiveQuests = function() return snap.activeQuests, 2 end
+
+    assertEq(CR.Automation.RouteQuestTracker:OnUserQuestClicked(5082), true, "Clicking quest 5082 must succeed")
+    assertEq(CR.Config.charDb.manualPinnedQuestID, 5082, "manualPinnedQuestID must be set to 5082")
+
+    local plan = CR:RunSolveNow({ zones = { 1452 } })
+    -- Wait: RunSolveNow queries live CharacterAPI unless mocked or check SyncWatches + Solver directly:
+    local recs = CR.Providers.Registry:CollectQuests(snap, { zones = { 1452 }, questIDs = { 5082 } })
+    local gr = CR.Graph.QuestGraph:New():BuildFromRecords(recs)
+    local col = CR.Graph.LiveCollapse:Collapse(gr, snap, { targetSet = { [5082] = true } })
+    local clu = CR.Graph.SpatialCluster:Build(col, true)
+    local pinnedPlan = CR.Solver.RouteSolver:CreateSolveJob(col, clu, snap, {
+        mode = "target",
+        targetSubMode = "focused",
+        targetQuests = { 5082 },
+    }):RunToCompletion()
+    assertTrue(pinnedPlan and #pinnedPlan.orderedNodes > 0, "Pinned quest 5082 plan must have nodes")
+    for _, n in ipairs(pinnedPlan.orderedNodes) do
+        assertEq(n.questID, 5082, "Pinned target plan must not weave unrelated quest " .. tostring(n.questID))
+    end
+
+    -- SyncWatches must super-track 5082 (not 4842)
+    currentSuper = 4842
+    CR.Automation.RouteQuestTracker:SyncWatches(pinnedPlan, snap)
+    assertEq(currentSuper, 5082, "SyncWatches must keep super-track pinned on 5082")
+
+    -- Simulate passive SUPER_TRACKING_CHANGED to 4842 several seconds later
+    _G.GetTime = function() return 9010 end
+    currentSuper = 4842
+    local switched = CR.Automation.RouteQuestTracker:OnSuperTrackingChanged()
+    assertEq(switched, false, "Passive SUPER_TRACKING_CHANGED to 4842 must NOT unpin manually selected quest 5082")
+    assertEq(CR.Config.charDb.manualPinnedQuestID, 5082, "manualPinnedQuestID must stay 5082")
+    assertEq(CR.Config:GetTargetQuests()[1], 5082, "targetQuests must stay on 5082")
+
+    -- Explicit click on 4842 switches pin to 4842; ReturnToAutoMode clears it
+    assertEq(CR.Automation.RouteQuestTracker:OnUserQuestClicked(4842), true, "Explicit click on 4842 must switch pin")
+    assertEq(CR.Config.charDb.manualPinnedQuestID, 4842, "manualPinnedQuestID must update to 4842 on explicit click")
+    CR:ReturnToAutoMode()
+    assertEq(CR.Config.charDb.manualPinnedQuestID, nil, "ReturnToAutoMode must clear manualPinnedQuestID")
+
+    CR.Compat.QuestAPI.GetActiveQuests = savedGetActive
+    _G.GetTime = savedGT
+    _G.C_SuperTrack = savedCSuper
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

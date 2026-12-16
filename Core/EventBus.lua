@@ -28,8 +28,17 @@ EventBus.EVENTS = {
     "SUPER_TRACKING_CHANGED",
 }
 
-local function PrimaryLoc(node)
-    return node and node.locations and node.locations[1] or nil
+local function PrimaryLoc(node, plan)
+    if node and node.locations and node.locations[1] then
+        return node.locations[1]
+    end
+    if node and node.kind == "pickup" and plan and plan.graph and plan.graph.quests and node.questID then
+        local rec = plan.graph.quests[node.questID]
+        if rec and rec.finishers and rec.finishers[1] then
+            return rec.finishers[1]
+        end
+    end
+    return nil
 end
 
 function EventBus:DispatchPlan(plan, snapshot)
@@ -41,7 +50,7 @@ function EventBus:DispatchPlan(plan, snapshot)
     end
 
     local first = plan and plan.orderedNodes and plan.orderedNodes[1]
-    local targetLoc = PrimaryLoc(first)
+    local targetLoc = PrimaryLoc(first, plan)
     local areaRes = nil
     if CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.Evaluate and first then
         areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, snapshot and snapshot.position, plan and plan.graph)
@@ -74,25 +83,59 @@ function EventBus:DispatchPlan(plan, snapshot)
                 subtitle = details
             end
         else
-            title = (CR.UI.TrackerDock and CR.UI.TrackerDock.FormatNodeLine and CR.UI.TrackerDock:FormatNodeLine(first, plan.graph)) or first.id
+            title = (CR.UI.TrackerDock and CR.UI.TrackerDock.FormatNodeLine and CR.UI.TrackerDock:FormatNodeLine(first, plan.graph, snapshot))
+                or (CR.UI.TrackerDock and CR.UI.TrackerDock.FormatNodeLine and CR.UI.TrackerDock:FormatNodeLine(first, plan.graph))
+                or first.id
             subtitle = (areaRes and areaRes.label) and (details and (areaRes.label .. "\n" .. details) or areaRes.label) or details
         end
 
+        local cleanTitle = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
         local suppress = (not isTravelPhase) and (areaRes and areaRes.suppress == true)
         if CR.Navigation.MapLines and CR.Navigation.MapLines.SetRoute then
-            CR.Navigation.MapLines:SetRoute(polyline, suppress)
+            CR.Navigation.MapLines:SetRoute(polyline, suppress, isTravelPhase)
+        end
+        if CR.Navigation.MapLines and CR.Navigation.MapLines.SetTargetMarker then
+            CR.Navigation.MapLines:SetTargetMarker({
+                pos = steerPos,
+                title = cleanTitle,
+                subtitle = subtitle,
+                badge = "1",
+            })
         end
         if CR.Navigation.Arrow and CR.Navigation.Arrow.SetTarget then
             CR.Navigation.Arrow:SetTarget({
                 pos = steerPos,
                 polyline = polyline,
-                title = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""),
+                title = cleanTitle,
                 subtitle = subtitle,
                 travelMode = (activeLeg and activeLeg.kind) or (journey and journey.mode) or "walk",
                 suppressed = suppress,
             })
         end
+        if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.RequestPath then
+            local inQuestArea = (areaRes and areaRes.mode == "in_area") == true
+            CR.Navigation.TerrainPathfinder:RequestPath(
+                snapshot.position,
+                steerPos,
+                snapshot,
+                { inQuestArea = inQuestArea },
+                function(smartPoints)
+                    if CR.currentPlan ~= plan or type(smartPoints) ~= "table" or #smartPoints < 2 then
+                        return
+                    end
+                    if CR.Navigation.MapLines and CR.Navigation.MapLines.SetRoute then
+                        CR.Navigation.MapLines:SetRoute(smartPoints, suppress, isTravelPhase)
+                    end
+                    if CR.Navigation.Arrow and CR.Navigation.Arrow.UpdatePolyline then
+                        CR.Navigation.Arrow:UpdatePolyline(smartPoints)
+                    end
+                end
+            )
+        end
     else
+        if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.Cancel then
+            CR.Navigation.TerrainPathfinder:Cancel()
+        end
         if CR.Navigation.MapLines and CR.Navigation.MapLines.Clear then CR.Navigation.MapLines:Clear() end
         if CR.Navigation.Arrow and CR.Navigation.Arrow.Clear then CR.Navigation.Arrow:Clear() end
     end
@@ -118,6 +161,11 @@ function CR:RunSolveNow(options)
 
     local mode = self.Config:Get("mode")
     local preset = self.Config:Get("autoPreset")
+    local pinnedID = self.Config.charDb and self.Config.charDb.manualPinnedQuestID
+    local subMode = self.Config:Get("targetSubMode")
+    if mode == "target" and pinnedID and targets[1] == pinnedID then
+        subMode = "focused"
+    end
     local collapsed = self.Graph.LiveCollapse:Collapse(graph, snapshot, {
         targetSet = targetSet,
         allowRepeatable = (mode == "auto" and preset == "reputation"),
@@ -127,7 +175,7 @@ function CR:RunSolveNow(options)
     local config = {
         mode = mode,
         autoPreset = preset,
-        targetSubMode = self.Config:Get("targetSubMode"),
+        targetSubMode = subMode,
         selectedDungeonID = self.Config:Get("selectedDungeonID"),
         reputationFactionID = self.Config:Get("reputationFactionID"),
         targetQuests = targets,
@@ -182,6 +230,11 @@ function EventBus:MarkDirty(reason, immediate, customDelay)
             for _, qID in ipairs(targets) do targetSet[qID] = true end
             local mode = CR.Config:Get("mode")
             local preset = CR.Config:Get("autoPreset")
+            local pinnedID = CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+            local subMode = CR.Config:Get("targetSubMode")
+            if mode == "target" and pinnedID and targets[1] == pinnedID then
+                subMode = "focused"
+            end
             local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapshot, {
                 targetSet = targetSet,
                 allowRepeatable = (mode == "auto" and preset == "reputation"),
@@ -190,7 +243,7 @@ function EventBus:MarkDirty(reason, immediate, customDelay)
             local cfg = {
                 mode = mode,
                 autoPreset = preset,
-                targetSubMode = CR.Config:Get("targetSubMode"),
+                targetSubMode = subMode,
                 selectedDungeonID = CR.Config:Get("selectedDungeonID"),
                 reputationFactionID = CR.Config:Get("reputationFactionID"),
                 targetQuests = targets,
@@ -258,6 +311,12 @@ if _G.CreateFrame then
                 CR.Automation.RouteQuestTracker:OnSuperTrackingChanged()
             end
             return
+        elseif event == "QUEST_TURNED_IN" then
+            CR.Config:Init()
+            if CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID and arg1 == CR.Config.charDb.manualPinnedQuestID then
+                CR.Config:ClearTargets()
+                CR.Config:Set("mode", "auto")
+            end
         elseif event == "QUEST_LOG_UPDATE" then
             if CR.Navigation.ObjectiveAreaGuidance then CR.Navigation.ObjectiveAreaGuidance:InvalidateCache() end
         end

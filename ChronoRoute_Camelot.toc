@@ -3,7 +3,7 @@
 ## Notes: Live Quest-Graph & Multi-Modal Route Optimizer (Auto & Target Modes)
 ## Author: Krepta
 ## Version: 0.1.0
-## OptionalDeps: QuestieDB, Questie, BtWQuests, APR
+## OptionalDeps: LibAPRNavigation, QuestieDB, Questie, BtWQuests, APR
 ## SavedVariables: ChronoRouteDB
 ## SavedVariablesPerCharacter: ChronoRouteCharDB
 ## Category-enUS: Quests
@@ -24,6 +24,7 @@ Graph\LiveCollapse.lua
 Graph\SpatialCluster.lua
 Navigation\TravelNetwork.lua
 Navigation\TravelOracle.lua
+Navigation\TerrainPathfinder.lua
 Navigation\ObjectiveAreaGuidance.lua
 Navigation\MapLines.lua
 Navigation\Arrow.lua

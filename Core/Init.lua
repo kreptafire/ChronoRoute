@@ -40,7 +40,16 @@ function CR:SelectManualTargetQuest(questID)
     if type(questID) ~= "number" or questID <= 0 then return false end
     self.Config:Init()
     self.Config.charDb.targetQuests = { questID }
+    self.Config.charDb.manualPinnedQuestID = questID
     self.Config:Set("mode", "target")
+    if self.EventBus then
+        self.EventBus.activeJob = nil
+    end
+    if self.Automation and self.Automation.RouteQuestTracker then
+        local now = (_G.GetTime and _G.GetTime()) or 0
+        self.Automation.RouteQuestTracker._lastAutoSuperTrackID = questID
+        self.Automation.RouteQuestTracker._internalSuperTrackUntil = now + 1.5
+    end
     self:Debug("Activated manual Target route for quest:", questID)
     if self.EventBus and self.EventBus.MarkDirty then
         self.EventBus:MarkDirty("manual_target", true)
@@ -145,6 +154,19 @@ function CR:HandleSlashCommand(raw)
             local first = plan and plan.orderedNodes and plan.orderedNodes[1]
             self:Print("Solved:", plan and #plan.orderedNodes or 0, "steps. Next:", first and first.id or "none")
         end
+    elseif cmd == "navdebug" then
+        local pos = self.Compat.CharacterAPI and self.Compat.CharacterAPI:GetPosition()
+        local inst = pos and pos.instanceID or 1
+        local status = self.Navigation.TerrainPathfinder and self.Navigation.TerrainPathfinder.GetStatusInfo
+            and self.Navigation.TerrainPathfinder:GetStatusInfo(inst) or {}
+        local pinned = self.Config and self.Config.charDb and self.Config.charDb.manualPinnedQuestID
+        local hasMarker = (self.Navigation.MapLines and self.Navigation.MapLines.targetMarker ~= nil)
+        self:Print(string.format(
+            "NavDebug: libAPR=%s engine=%s hasMap(%s)=%s pathVerts=%s marker=%s pinnedQuest=%s",
+            tostring(status.libLoaded), tostring(status.engineLoaded), tostring(inst),
+            tostring(status.hasMap), tostring(status.activeVertices or 0),
+            tostring(hasMarker), tostring(pinned)
+        ))
     elseif cmd == "debug" then
         local nextVal = not self.Config:Get("debug")
         self.Config:Set("debug", nextVal)

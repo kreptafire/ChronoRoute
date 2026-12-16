@@ -88,11 +88,15 @@ function QuestGraph:AddQuestRecord(rec)
             questID = qID,
             objectiveIndex = objIndex,
             objectiveKind = obj.kind,
+            itemID = obj.itemID,
+            itemCount = obj.itemCount,
             text = obj.text,
             locations = obj.locations or {},
             estimatedWorkSeconds = obj.estimatedWorkSeconds or 45,
         })
-        self:AddEdge(pickupID, objNodeID, "pickup_to_obj")
+        if not rec.isDirectTurnin then
+            self:AddEdge(pickupID, objNodeID, "pickup_to_obj")
+        end
         self:AddEdge(objNodeID, turninID, "obj_to_turnin")
         objIDs[#objIDs + 1] = objNodeID
     end
@@ -110,17 +114,20 @@ function QuestGraph:AddQuestRecord(rec)
     end
 
     -- Quest-level prerequisite & gate edges
-    for _, preID in ipairs(rec.prereqAll or {}) do
-        self:AddEdge("turnin:" .. preID, pickupID, "and_prereq", { preQuestID = preID })
-    end
-    for _, preID in ipairs(rec.prereqAny or {}) do
-        self:AddEdge("turnin:" .. preID, pickupID, "or_prereq", { preQuestID = preID })
-    end
-    if rec.parentQuestID then
-        self:AddEdge("pickup:" .. rec.parentQuestID, pickupID, "parent_active", { parentQuestID = rec.parentQuestID })
-    end
-    if rec.minRep and rec.minRep.factionID then
-        self:AddEdge("rep:" .. rec.minRep.factionID, pickupID, "reputation_gate", rec.minRep)
+    local entryIDs = (rec.isDirectTurnin and #objIDs > 0) and objIDs or { pickupID }
+    for _, entryID in ipairs(entryIDs) do
+        for _, preID in ipairs(rec.prereqAll or {}) do
+            self:AddEdge("turnin:" .. preID, entryID, "and_prereq", { preQuestID = preID })
+        end
+        for _, preID in ipairs(rec.prereqAny or {}) do
+            self:AddEdge("turnin:" .. preID, entryID, "or_prereq", { preQuestID = preID })
+        end
+        if rec.parentQuestID then
+            self:AddEdge("pickup:" .. rec.parentQuestID, entryID, "parent_active", { parentQuestID = rec.parentQuestID })
+        end
+        if rec.minRep and rec.minRep.factionID then
+            self:AddEdge("rep:" .. rec.minRep.factionID, entryID, "reputation_gate", rec.minRep)
+        end
     end
     if rec.finisherMinRep and rec.finisherMinRep.factionID then
         self:AddEdge("rep:" .. rec.finisherMinRep.factionID, turninID, "reputation_gate", rec.finisherMinRep)

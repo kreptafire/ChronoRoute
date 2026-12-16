@@ -477,10 +477,15 @@ function main() {
 
         const starters = [];
         let starterItemID = null;
+        const starterEntityIDs = new Set();
         if (startedBy && typeof startedBy === "object") {
             const npcIds = Array.isArray(startedBy) ? startedBy[0] : startedBy[1];
             const objIds = Array.isArray(startedBy) ? startedBy[1] : startedBy[2];
             const itemIds = Array.isArray(startedBy) ? startedBy[2] : startedBy[3];
+            for (const eid of [...(Array.isArray(npcIds) ? npcIds : []), ...(Array.isArray(objIds) ? objIds : [])]) {
+                const n = Number(eid);
+                if (n > 0) starterEntityIDs.add(n);
+            }
             starters.push(...resolveEntityLocations(npcIds, "npc", decodeField, areaToMap, entityCache));
             starters.push(...resolveEntityLocations(objIds, "object", decodeField, areaToMap, entityCache));
             if (starters.length === 0 && Array.isArray(itemIds)) {
@@ -494,9 +499,14 @@ function main() {
             }
         }
         const finishers = [];
+        const finisherEntityIDs = new Set();
         if (finishedBy && typeof finishedBy === "object") {
             const npcIds = Array.isArray(finishedBy) ? finishedBy[0] : finishedBy[1];
             const objIds = Array.isArray(finishedBy) ? finishedBy[1] : finishedBy[2];
+            for (const eid of [...(Array.isArray(npcIds) ? npcIds : []), ...(Array.isArray(objIds) ? objIds : [])]) {
+                const n = Number(eid);
+                if (n > 0) finisherEntityIDs.add(n);
+            }
             finishers.push(...resolveEntityLocations(npcIds, "npc", decodeField, areaToMap, entityCache));
             finishers.push(...resolveEntityLocations(objIds, "object", decodeField, areaToMap, entityCache));
         }
@@ -533,7 +543,7 @@ function main() {
                     const iid = Array.isArray(entry) ? Number(entry[0]) : Number(entry);
                     if (iid > 0) {
                         const locs = resolveItemLocations(iid, decodeField, areaToMap, entityCache, 2, dungeonAreas, foundObjDungeons);
-                        objectives.push({ kind: "loot", locs });
+                        objectives.push({ kind: "loot", itemID: iid, locs });
                     }
                 }
             }
@@ -634,6 +644,11 @@ function main() {
             byZone.get(l.m).add(qid);
         }
 
+        const isRepeatable = (specialFlags % 2) === 1;
+        const sharesStarterFinisher = finisherEntityIDs.size === 0
+            || Array.from(starterEntityIDs).some((id) => finisherEntityIDs.has(id));
+        const isDirectTurnin = isRepeatable && sharesStarterFinisher && objectives.some((o) => o.kind === "loot");
+
         quests.set(qid, {
             qid,
             name,
@@ -657,7 +672,8 @@ function main() {
             minRep: parsedMinRep,
             maxRep: parsedMaxRep,
             repReward: parsedRepReward,
-            isRepeatable: (specialFlags % 2) === 1,
+            isRepeatable,
+            isDirectTurnin,
             isSeasonalEvent: SEASONAL_SORTS.has(zoneOrSort),
             starters,
             starterItemID,
@@ -736,6 +752,7 @@ function main() {
                 fields.push(`rr={${q.repReward.map(([fid, amt]) => `{${fid},${amt}}`).join(",")}}`);
             }
             if (q.isRepeatable) fields.push("rp=true");
+            if (q.isDirectTurnin) fields.push("dt=true");
             if (q.isSeasonalEvent) fields.push("ev=true");
             const cd = depthMemo.get(q.qid) || 0;
             const dx = downXPMemo.get(q.qid) || 0;
@@ -745,7 +762,10 @@ function main() {
             if (q.starterItemID) fields.push(`si=${q.starterItemID}`);
             if (q.finishers.length > 0) fields.push(`fn=${serializeLocs(q.finishers)}`);
             if (q.objectives.length > 0) {
-                const obParts = q.objectives.map((o) => `{k=${luaString(o.kind)},l=${serializeLocs(o.locs)}}`);
+                const obParts = q.objectives.map((o) => {
+                    const itemPart = o.itemID ? `,i=${o.itemID}` : "";
+                    return `{k=${luaString(o.kind)}${itemPart},l=${serializeLocs(o.locs)}}`;
+                });
                 fields.push(`ob={${obParts.join(",")}}`);
             }
             lines.push(`Q[${q.qid}]={${fields.join(",")}}`);

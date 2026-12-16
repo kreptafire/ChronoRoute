@@ -30,6 +30,7 @@ Config.DEFAULTS = {
 
 Config.CHAR_DEFAULTS = {
     targetQuests = {},
+    manualPinnedQuestID = nil,
     knownFlightNodes = {},
     hearthBindPos = nil,
 }
@@ -83,4 +84,5 @@ end
 function Config:ClearTargets()
     if not self.charDb then self:Init() end
     self.charDb.targetQuests = {}
+    self.charDb.manualPinnedQuestID = nil
 end

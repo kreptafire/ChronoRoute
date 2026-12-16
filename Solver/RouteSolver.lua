@@ -57,6 +57,43 @@ local function BuildClusterOrder(clusters, fromPos, snapshot, config, oracle, co
     return ordered, nil, nil
 end
 
+local function AreQuestPrereqsSatisfied(rec, doneNodes, snapshot, collapsed)
+    for _, preID in ipairs(rec.prereqAll or {}) do
+        local donePre = doneNodes["turnin:" .. preID]
+            or (snapshot.completedQuests and snapshot.completedQuests[preID])
+            or (CR.Compat.QuestAPI and CR.Compat.QuestAPI:IsQuestCompleted(preID))
+        if not donePre then return false end
+    end
+    local anyList = rec.prereqAny or {}
+    if #anyList > 0 then
+        local anyOk = false
+        for _, preID in ipairs(anyList) do
+            if doneNodes["turnin:" .. preID]
+                or (snapshot.completedQuests and snapshot.completedQuests[preID])
+                or (CR.Compat.QuestAPI and CR.Compat.QuestAPI:IsQuestCompleted(preID))
+            then
+                anyOk = true
+                break
+            end
+        end
+        if not anyOk then return false end
+    end
+    if rec.minRep and rec.minRep.factionID then
+        local standing = (snapshot.reputations and snapshot.reputations[rec.minRep.factionID]) or 0
+        if standing < (rec.minRep.standing or 0) then
+            local unlocked = false
+            for _, uqID in ipairs((collapsed.unlockByFaction and collapsed.unlockByFaction[rec.minRep.factionID]) or {}) do
+                if doneNodes["turnin:" .. uqID] then
+                    unlocked = true
+                    break
+                end
+            end
+            if not unlocked then return false end
+        end
+    end
+    return true
+end
+
 local function IsNodeSatisfied(node, doneNodes, graph, snapshot, collapsed)
     if doneNodes[node.id] then return false end
     if node.kind == "dungeon" then
@@ -75,42 +112,11 @@ local function IsNodeSatisfied(node, doneNodes, graph, snapshot, collapsed)
     if not rec then return false end
 
     if node.kind == "pickup" then
-        for _, preID in ipairs(rec.prereqAll or {}) do
-            local donePre = doneNodes["turnin:" .. preID]
-                or (snapshot.completedQuests and snapshot.completedQuests[preID])
-                or (CR.Compat.QuestAPI and CR.Compat.QuestAPI:IsQuestCompleted(preID))
-            if not donePre then return false end
-        end
-        local anyList = rec.prereqAny or {}
-        if #anyList > 0 then
-            local anyOk = false
-            for _, preID in ipairs(anyList) do
-                if doneNodes["turnin:" .. preID]
-                    or (snapshot.completedQuests and snapshot.completedQuests[preID])
-                    or (CR.Compat.QuestAPI and CR.Compat.QuestAPI:IsQuestCompleted(preID))
-                then
-                    anyOk = true
-                    break
-                end
-            end
-            if not anyOk then return false end
-        end
-        if rec.minRep and rec.minRep.factionID then
-            local standing = (snapshot.reputations and snapshot.reputations[rec.minRep.factionID]) or 0
-            if standing < (rec.minRep.standing or 0) then
-                -- Check if a rep unlocker was already turned in inside this simulated plan
-                local unlocked = false
-                for _, uqID in ipairs((collapsed.unlockByFaction and collapsed.unlockByFaction[rec.minRep.factionID]) or {}) do
-                    if doneNodes["turnin:" .. uqID] then
-                        unlocked = true
-                        break
-                    end
-                end
-                if not unlocked then return false end
-            end
-        end
-        return true
+        return AreQuestPrereqsSatisfied(rec, doneNodes, snapshot, collapsed)
     elseif node.kind == "objective" then
+        if rec.isDirectTurnin then
+            return AreQuestPrereqsSatisfied(rec, doneNodes, snapshot, collapsed)
+        end
         local active = snapshot.activeQuests and snapshot.activeQuests[node.questID]
         return active ~= nil or doneNodes["pickup:" .. node.questID] == true
     elseif node.kind == "turnin" then
@@ -127,11 +133,13 @@ local function IsNodeSatisfied(node, doneNodes, graph, snapshot, collapsed)
                 return true
             end
         end
-        if not doneNodes["pickup:" .. node.questID] then
+        if not rec.isDirectTurnin and not doneNodes["pickup:" .. node.questID] then
             return false
         end
         for _, obj in ipairs(rec.objectives or {}) do
-            if not doneNodes["obj:" .. node.questID .. ":" .. (obj.index or 1)] then
+            local objID = "obj:" .. node.questID .. ":" .. (obj.index or 1)
+            local objSt = collapsed and collapsed.nodeStates and collapsed.nodeStates[objID]
+            if not doneNodes[objID] and not (objSt and objSt.status == "done") then
                 return false
             end
         end
@@ -179,6 +187,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         local curMode = (config and config.mode) or "auto"
         local curPreset = (config and config.autoPreset) or "leveling"
         local strictOutdoor = (curMode == "auto" and curPreset == "leveling")
+        local focusedClosureOnly = (curMode == "target" and config and config.targetSubMode == "focused" and closureSet ~= nil)
         for _, c in ipairs(orderedClusters) do
             for _, node in ipairs(c.nodes or {}) do
                 local qRec = node.questID and collapsed.graph.quests[node.questID]
@@ -186,7 +195,8 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                     (qRec and qRec.isDungeon and node.kind ~= "turnin")
                     or (node.kind == "objective" and #(node.locations or {}) == 0)
                 )
-                if not skipOutdoor and not seenNode[node.id] and not isForbiddenInsideDungeonNode(node) then
+                local skipNonClosure = focusedClosureOnly and node.questID and not closureSet[node.questID]
+                if not skipOutdoor and not skipNonClosure and not seenNode[node.id] and not isForbiddenInsideDungeonNode(node) then
                     seenNode[node.id] = true
                     candidateNodes[#candidateNodes + 1] = node
                 end

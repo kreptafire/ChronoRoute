@@ -189,6 +189,12 @@ function Arrow:SetTarget(target)
     self:RefreshNow()
 end
 
+function Arrow:UpdatePolyline(polyline)
+    if not self.target then return end
+    self.target.polyline = polyline
+    self:RefreshNow()
+end
+
 function Arrow:Clear()
     self.target = nil
     if self.frame then self.frame:Hide() end
@@ -258,19 +264,29 @@ if _G.CreateFrame then
     local ticker = _G.CreateFrame("Frame")
     if ticker.SetScript then
         local accum = 0
+        local offPathAccum = 0
         ticker:SetScript("OnUpdate", function(_, elapsed)
             accum = accum + (elapsed or 0)
+            offPathAccum = offPathAccum + (elapsed or 0)
             if accum < Arrow.UPDATE_INTERVAL then return end
             accum = 0
-            if CR.activeJourney and CR.activeJourney.legs and #CR.activeJourney.legs > 1 and CR.Navigation.TravelOracle and CR.Compat.CharacterAPI then
-                local pos = CR.Compat.CharacterAPI:GetPosition()
-                local onTaxi = _G.UnitOnTaxi and _G.UnitOnTaxi("player") == true or false
+            local pos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
+            local onTaxi = _G.UnitOnTaxi and _G.UnitOnTaxi("player") == true or false
+            if CR.activeJourney and CR.activeJourney.legs and #CR.activeJourney.legs > 1 and CR.Navigation.TravelOracle and pos then
                 local _, idx = CR.Navigation.TravelOracle:GetActiveLeg(CR.activeJourney, pos, { onTaxi = onTaxi })
                 if idx and idx ~= CR.activeLegIdx and CR.lastSnapshot and CR.currentPlan and CR.EventBus and CR.EventBus.DispatchPlan then
                     CR.lastSnapshot.position = pos
                     CR.lastSnapshot.onTaxi = onTaxi
                     CR.EventBus:DispatchPlan(CR.currentPlan, CR.lastSnapshot)
                     return
+                end
+            end
+            if offPathAccum >= 0.5 then
+                offPathAccum = 0
+                if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.CheckOffPath and pos and Arrow.target then
+                    local snap = CR.lastSnapshot
+                    if snap then snap.onTaxi = onTaxi end
+                    CR.Navigation.TerrainPathfinder:CheckOffPath(pos, snap)
                 end
             end
             if Arrow.target then

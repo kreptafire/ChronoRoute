@@ -34,6 +34,8 @@ local function ExpandQuest(qID, raw)
             objectives[#objectives + 1] = {
                 index = idx,
                 kind = ob.k or "kill",
+                itemID = ob.i,
+                itemCount = ob.c,
                 locations = ExpandLocations(ob.l),
             }
         end
@@ -70,6 +72,7 @@ local function ExpandQuest(qID, raw)
         maxRep = raw.xr and { factionID = raw.xr[1], standing = raw.xr[2] } or nil,
         rewardRep = rewardRep,
         isRepeatable = raw.rp == true,
+        isDirectTurnin = raw.dt == true,
         isSeasonalEvent = raw.ev == true,
         chainDepth = raw.cd or 0,
         downstreamXP = raw.dx or 0,

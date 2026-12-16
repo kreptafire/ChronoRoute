@@ -432,37 +432,27 @@ function TravelOracle:GetActiveLeg(journey, playerPos, snapshot)
     return leg, idx
 end
 
---- Returns a smooth polyline of points { x, y, uiMapID, instanceID, mapX, mapY } for MapLines & Arrow lookahead.
+--- Returns a smooth polyline of points { x, y, instanceID, uiMapID, mapX, mapY } for MapLines & Arrow lookahead.
 function TravelOracle:GetGroundPolyline(fromPos, toPos, snapshot)
     local net = Net()
     local wFrom = net and net:ToWorldPos(fromPos) or fromPos
     local wTo = net and net:ToWorldPos(toPos) or toPos
     if not wFrom or not wTo then return {} end
 
-    -- Optional runtime LibAPRNavigation-1.0 terrain query if user still keeps it loaded in memory
-    if _G.LibStub then
-        local okLib, aprNav = pcall(_G.LibStub, "LibAPRNavigation-1.0", true)
-        if okLib and aprNav and type(aprNav.BuildPreviewPoints) == "function" then
-            local okPts, pts = pcall(aprNav.BuildPreviewPoints, aprNav, wFrom, wTo)
-            if okPts and type(pts) == "table" and #pts >= 2 then
-                return pts
-            end
-        end
-    end
-
-    -- Smooth quadratic Bezier arc (6 subdivisions) so curves render smoothly and Arrow lookahead stays active
+    -- Smooth fallback curve; live smart road/terrain paths arrive via TerrainPathfinder when available.
     local ax, ay = wFrom.x or 0, wFrom.y or 0
     local bx, by = wTo.x or 0, wTo.y or 0
     local dx, dy = bx - ax, by - ay
     local dist = math.sqrt(dx * dx + dy * dy)
     local steps = dist > 200 and 8 or 4
+    local sameMap = wFrom.uiMapID and wTo.uiMapID and wFrom.uiMapID == wTo.uiMapID and wFrom.mapX and wTo.mapX and wFrom.mapY and wTo.mapY
     local points = {}
     for i = 0, steps do
         local t = i / steps
         local px = ax + dx * t
         local py = ay + dy * t
-        local mx = (wFrom.mapX and wTo.mapX) and (wFrom.mapX + (wTo.mapX - wFrom.mapX) * t) or nil
-        local my = (wFrom.mapY and wTo.mapY) and (wFrom.mapY + (wTo.mapY - wFrom.mapY) * t) or nil
+        local mx = sameMap and (wFrom.mapX + (wTo.mapX - wFrom.mapX) * t) or nil
+        local my = sameMap and (wFrom.mapY + (wTo.mapY - wFrom.mapY) * t) or nil
         points[#points + 1] = {
             x = px,
             y = py,

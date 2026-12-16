@@ -227,7 +227,19 @@ function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
     return placePart
 end
 
-function TrackerDock:FormatNodeLine(node, graph)
+local function QueryItemNameCompat(itemID)
+    if type(itemID) ~= "number" or itemID <= 0 then return nil end
+    if _G.C_Item and type(_G.C_Item.GetItemNameByID) == "function" then
+        local ok, n = pcall(_G.C_Item.GetItemNameByID, itemID)
+        if ok and type(n) == "string" and n ~= "" then return n end
+    elseif type(_G.GetItemInfo) == "function" then
+        local ok, n = pcall(_G.GetItemInfo, itemID)
+        if ok and type(n) == "string" and n ~= "" then return n end
+    end
+    return nil
+end
+
+function TrackerDock:FormatNodeLine(node, graph, snapshot)
     if not node then return "All route objectives complete" end
     if node.kind == "dungeon" then
         return "|cffffd200Dungeon:|r " .. (node.label or "Enter Dungeon")
@@ -239,6 +251,18 @@ function TrackerDock:FormatNodeLine(node, graph)
     elseif node.kind == "turnin" then
         return "|cffffd200Turn in:|r " .. qName
     elseif node.kind == "objective" then
+        snapshot = snapshot or CR.lastSnapshot
+        local active = snapshot and snapshot.activeQuests and node.questID and snapshot.activeQuests[node.questID]
+        if rec and rec.isDirectTurnin and not active and node.itemID then
+            local lc = CR.Graph and CR.Graph.LiveCollapse
+            local have = lc and lc.GetBagItemCount and lc:GetBagItemCount(node.itemID, snapshot) or 0
+            local need = lc and lc.GetRequiredItemCount and lc:GetRequiredItemCount(node) or 5
+            local itemName = QueryItemNameCompat(node.itemID)
+            if itemName then
+                return string.format("|cffffd200Collect:|r %s (%d/%d)", itemName, have, need)
+            end
+            return string.format("|cffffd200Collect for %s:|r (%d/%d)", qName, have, need)
+        end
         local extra = node.text and (": " .. node.text) or ""
         return "|cffffd200Objective:|r " .. qName .. extra
     end
@@ -724,11 +748,11 @@ function TrackerDock:BuildPreviewLines(plan, journey, activeLegIdx, maxLines)
                 if cnt > 1 then
                     preview[#preview + 1] = string.format("|cffffd200Objective:|r %s (%d objectives)", qName, cnt)
                 else
-                    preview[#preview + 1] = self:FormatNodeLine(n, graph)
+                    preview[#preview + 1] = self:FormatNodeLine(n, graph, CR.lastSnapshot)
                 end
             end
         else
-            preview[#preview + 1] = self:FormatNodeLine(n, graph)
+            preview[#preview + 1] = self:FormatNodeLine(n, graph, CR.lastSnapshot)
         end
     end
 
@@ -796,7 +820,7 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
         dirStr = self:FormatPosPlace(activeLeg.to)
         if dirStr then dirStr = "To: " .. dirStr end
     else
-        primaryLine = self:FormatNodeLine(first, graph)
+        primaryLine = self:FormatNodeLine(first, graph, CR.lastSnapshot)
         dirStr = first and self:ResolveLocationDetails(first, graph, CR.lastSnapshot) or nil
     end
     f.stepText:SetText(primaryLine)

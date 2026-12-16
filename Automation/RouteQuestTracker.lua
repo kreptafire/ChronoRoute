@@ -59,11 +59,22 @@ function RouteQuestTracker:SyncWatches(plan, snapshot)
         for _, item in ipairs(trackList) do
             qapi:TrackQuest(item.questID)
         end
-        if firstActive then
-            self._lastAutoSuperTrackID = firstActive
+        local superTrackID = firstActive
+        if CR.Config and CR.Config.Get and CR.Config:Get("mode") == "target" then
+            local pinned = CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+            if not pinned and CR.Config.GetTargetQuests then
+                local targets = CR.Config:GetTargetQuests()
+                pinned = targets and targets[1]
+            end
+            if pinned and activeQuests[pinned] then
+                superTrackID = pinned
+            end
+        end
+        if superTrackID then
+            self._lastAutoSuperTrackID = superTrackID
             local now = (_G.GetTime and _G.GetTime()) or 0
-            self._internalSuperTrackUntil = now + 0.5
-            qapi:SuperTrackQuest(firstActive)
+            self._internalSuperTrackUntil = now + 1.5
+            qapi:SuperTrackQuest(superTrackID)
         end
     end
     return order, firstActive
@@ -197,8 +208,15 @@ function RouteQuestTracker:OnSuperTrackingChanged()
     if (now > 0 and now <= (self._internalSuperTrackUntil or 0)) or qID == self._lastAutoSuperTrackID then
         return false
     end
-    -- Only auto-switch on quests present in the player's active quest log
     local active = CR.Compat.QuestAPI and CR.Compat.QuestAPI:GetActiveQuests() or {}
+    if CR.Config and CR.Config.Get and CR.Config:Get("mode") == "target" then
+        local pinned = CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+        if pinned and active[pinned] and qID ~= pinned then
+            -- Never let passive SUPER_TRACKING_CHANGED events hijack a manually pinned quest
+            return false
+        end
+    end
+    -- Only auto-switch on quests present in the player's active quest log
     if active[qID] then
         return self:OnUserQuestClicked(qID)
     end
@@ -216,6 +234,15 @@ function RouteQuestTracker:InstallHooks()
         end
         if type(tracker.OnBlockHeaderClick) == "function" then
             _G.hooksecurefunc(tracker, "OnBlockHeaderClick", function(_, block, mouseButton)
+                if mouseButton == "LeftButton" and not (_G.IsShiftKeyDown and _G.IsShiftKeyDown()) then
+                    local qID = block and (block.id or block.questID)
+                    RouteQuestTracker:OnUserQuestClicked(qID)
+                end
+            end)
+        end
+        if type(_G.ObjectiveTracker_OnBlockHeaderClick) == "function" and not self._hookedGlobalClick then
+            self._hookedGlobalClick = true
+            _G.hooksecurefunc("ObjectiveTracker_OnBlockHeaderClick", function(block, mouseButton)
                 if mouseButton == "LeftButton" and not (_G.IsShiftKeyDown and _G.IsShiftKeyDown()) then
                     local qID = block and (block.id or block.questID)
                     RouteQuestTracker:OnUserQuestClicked(qID)

@@ -22,18 +22,50 @@ local function IsCompleted(qID, snapshot)
     return false
 end
 
-local function HasItemInBags(itemID, snapshot)
-    if type(itemID) ~= "number" or itemID <= 0 then return false end
+LiveCollapse.DIRECT_TURNIN_COUNTS = {
+    [21377] = 5,  -- Deadwood Headdress Feather (Feathers for Grazle / Nafien)
+    [21383] = 5,  -- Winterfall Spirit Beads (Beads for Salfa)
+    [20404] = 10, -- Encrypted Twilight Text
+    [12840] = 20, -- Minion's Scourgestone
+    [12841] = 10, -- Invader's Scourgestone
+    [22525] = 30, -- Crypt Fiend Parts
+    [22526] = 30, -- Bone Fragments
+    [22527] = 30, -- Core of Elements
+    [22528] = 30, -- Dark Iron Scraps
+    [22529] = 30, -- Savage Frond
+}
+
+function LiveCollapse:GetBagItemCount(itemID, snapshot)
+    if type(itemID) ~= "number" or itemID <= 0 then return 0 end
     if snapshot and snapshot.bagItems and snapshot.bagItems[itemID] ~= nil then
         local v = snapshot.bagItems[itemID]
-        return v == true or (type(v) == "number" and v > 0)
+        if type(v) == "number" then return v end
+        return v == true and 1 or 0
     end
     local getCount = (_G.C_Item and _G.C_Item.GetItemCount) or _G.GetItemCount
     if type(getCount) == "function" then
         local ok, cnt = pcall(getCount, itemID)
-        return ok and type(cnt) == "number" and cnt > 0
+        if ok and type(cnt) == "number" then return cnt end
     end
-    return false
+    return 0
+end
+
+function LiveCollapse:GetRequiredItemCount(objOrNode)
+    if type(objOrNode) == "table" then
+        if type(objOrNode.itemCount) == "number" and objOrNode.itemCount > 0 then
+            return objOrNode.itemCount
+        end
+        if type(objOrNode.itemID) == "number" then
+            return self.DIRECT_TURNIN_COUNTS[objOrNode.itemID] or 5
+        end
+    elseif type(objOrNode) == "number" then
+        return self.DIRECT_TURNIN_COUNTS[objOrNode] or 5
+    end
+    return 1
+end
+
+local function HasItemInBags(itemID, snapshot)
+    return LiveCollapse:GetBagItemCount(itemID, snapshot) > 0
 end
 
 local function CheckQuestEligibility(rec, snapshot)
@@ -238,8 +270,70 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                     end
                 end
             else
-                if node.kind == "pickup" then
-                    local isExplicitTarget = options.targetSet and options.targetSet[qID]
+                local isExplicitTarget = options.targetSet and options.targetSet[qID]
+                if rec.isDirectTurnin then
+                    local function checkGate()
+                        if rec.isSeasonalEvent and not options.allowSeasonalEvents and not isExplicitTarget then
+                            return false, "seasonal_event"
+                        elseif rec.isRepeatable and not options.allowRepeatable and not isExplicitTarget and not UnlocksGatedFaction(rec) then
+                            return false, "repeatable_skipped"
+                        end
+                        return ArePrereqsMet(rec, snapshot)
+                    end
+                    if node.kind == "pickup" then
+                        state.status = "done"
+                        state.reason = "direct_turnin_skipped"
+                    elseif node.kind == "objective" then
+                        local ok, gateReason = checkGate()
+                        if not ok then
+                            state.status = "locked"
+                            state.reason = gateReason
+                            lockedNodes[#lockedNodes + 1] = node
+                        else
+                            local need = self:GetRequiredItemCount(node)
+                            local have = self:GetBagItemCount(node.itemID, snapshot)
+                            if node.itemID and have >= need then
+                                state.status = "done"
+                                state.reason = "bag_items_ready"
+                            else
+                                state.status = "ready"
+                                if rec.isRepeatable then state.isRepeatable = true end
+                                if #(node.locations or {}) == 0 and not isExplicitTarget then
+                                    state.unlocatable = true
+                                end
+                                readyNodes[#readyNodes + 1] = node
+                            end
+                        end
+                    elseif node.kind == "turnin" then
+                        local ok, gateReason = checkGate()
+                        if not ok then
+                            state.status = "locked"
+                            state.reason = gateReason
+                            lockedNodes[#lockedNodes + 1] = node
+                        elseif not IsRepMet(rec.finisherMinRep, snapshot) then
+                            state.status = "locked"
+                            state.reason = "finisher_rep:" .. rec.finisherMinRep.factionID
+                            lockedNodes[#lockedNodes + 1] = node
+                        else
+                            local allBagsReady = #(rec.objectives or {}) > 0
+                            for _, o in ipairs(rec.objectives or {}) do
+                                if not o.itemID or self:GetBagItemCount(o.itemID, snapshot) < self:GetRequiredItemCount(o) then
+                                    allBagsReady = false
+                                    break
+                                end
+                            end
+                            if allBagsReady then
+                                state.status = "ready"
+                                if rec.isRepeatable then state.isRepeatable = true end
+                                readyNodes[#readyNodes + 1] = node
+                            else
+                                state.status = "pending"
+                                state.reason = "objectives_incomplete"
+                                if rec.isRepeatable then state.isRepeatable = true end
+                            end
+                        end
+                    end
+                elseif node.kind == "pickup" then
                     if rec.starterItemID and not HasItemInBags(rec.starterItemID, snapshot) then
                         state.status = "locked"
                         state.reason = "missing_starter_item:" .. rec.starterItemID
