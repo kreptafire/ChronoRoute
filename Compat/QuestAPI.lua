@@ -48,6 +48,18 @@ function QuestAPI:GetQuestRewardXP(questID)
     return 0
 end
 
+local function IsDungeonTagCompat(questID)
+    if _G.C_QuestLog and type(_G.C_QuestLog.GetQuestTagInfo) == "function" then
+        local ok, tag = pcall(_G.C_QuestLog.GetQuestTagInfo, questID)
+        if ok and type(tag) == "table" then
+            if tag.tagID == 81 or tag.tagID == 62 or tag.tagName == "Dungeon" or tag.tagName == "Raid" then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 function QuestAPI:GetActiveQuests()
     local active = {}
     local count = 0
@@ -67,6 +79,7 @@ function QuestAPI:GetActiveQuests()
                     title = info.title,
                     level = info.level or info.questLevel,
                     isComplete = isComplete == true,
+                    isDungeon = IsDungeonTagCompat(info.questID),
                     objectives = objs,
                 }
                 count = count + 1

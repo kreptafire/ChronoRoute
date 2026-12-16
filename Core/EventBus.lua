@@ -25,6 +25,7 @@ EventBus.EVENTS = {
     "PLAYER_CONTROL_LOST",
     "ADDON_LOADED",
     "EDIT_MODE_LAYOUTS_UPDATED",
+    "SUPER_TRACKING_CHANGED",
 }
 
 local function PrimaryLoc(node)
@@ -252,6 +253,11 @@ if _G.CreateFrame then
         elseif event == "UNIT_AURA" or event == "BAG_UPDATE_COOLDOWN" or event == "SPELL_UPDATE_COOLDOWN" then
             if CR.UI.TrackerDock then CR.UI.TrackerDock:Relayout() end
             if event ~= "BAG_UPDATE_COOLDOWN" and event ~= "SPELL_UPDATE_COOLDOWN" then return end
+        elseif event == "SUPER_TRACKING_CHANGED" then
+            if CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.OnSuperTrackingChanged then
+                CR.Automation.RouteQuestTracker:OnSuperTrackingChanged()
+            end
+            return
         elseif event == "QUEST_LOG_UPDATE" then
             if CR.Navigation.ObjectiveAreaGuidance then CR.Navigation.ObjectiveAreaGuidance:InvalidateCache() end
         end

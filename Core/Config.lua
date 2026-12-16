@@ -21,6 +21,7 @@ Config.DEFAULTS = {
     routeSortTracker = true,
     autoTrackRouteQuests = true,
     showXPBuffs = true,
+    showDungeonBanner = true,
     arrowScale = 1.0,
     arrowPos = nil,
     trackerDockCollapsed = false,

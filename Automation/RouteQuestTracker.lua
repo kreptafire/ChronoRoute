@@ -60,6 +60,9 @@ function RouteQuestTracker:SyncWatches(plan, snapshot)
             qapi:TrackQuest(item.questID)
         end
         if firstActive then
+            self._lastAutoSuperTrackID = firstActive
+            local now = (_G.GetTime and _G.GetTime()) or 0
+            self._internalSuperTrackUntil = now + 0.5
             qapi:SuperTrackQuest(firstActive)
         end
     end
@@ -168,13 +171,57 @@ function RouteQuestTracker:ScheduleSort()
     end
 end
 
+function RouteQuestTracker:OnUserQuestClicked(questID)
+    if type(questID) ~= "number" or questID <= 0 then return false end
+    local now = (_G.GetTime and _G.GetTime()) or 0
+    if now > 0 and now <= (self._internalSuperTrackUntil or 0) and questID == self._lastAutoSuperTrackID then
+        return false
+    end
+    if CR.Config and CR.Config.Get and CR.Config:Get("mode") == "target" then
+        local targets = CR.Config:GetTargetQuests()
+        if targets and #targets == 1 and targets[1] == questID then
+            return false
+        end
+    end
+    if CR.SelectManualTargetQuest then
+        return CR:SelectManualTargetQuest(questID)
+    end
+    return false
+end
+
+function RouteQuestTracker:OnSuperTrackingChanged()
+    if not _G.C_SuperTrack or type(_G.C_SuperTrack.GetSuperTrackedQuestID) ~= "function" then return false end
+    local qID = _G.C_SuperTrack.GetSuperTrackedQuestID()
+    if type(qID) ~= "number" or qID <= 0 then return false end
+    local now = (_G.GetTime and _G.GetTime()) or 0
+    if (now > 0 and now <= (self._internalSuperTrackUntil or 0)) or qID == self._lastAutoSuperTrackID then
+        return false
+    end
+    -- Only auto-switch on quests present in the player's active quest log
+    local active = CR.Compat.QuestAPI and CR.Compat.QuestAPI:GetActiveQuests() or {}
+    if active[qID] then
+        return self:OnUserQuestClicked(qID)
+    end
+    return false
+end
+
 function RouteQuestTracker:InstallHooks()
     if self._hooksInstalled then return true end
     local tracker = _G.QuestObjectiveTracker
-    if tracker and type(tracker.LayoutContents) == "function" and _G.hooksecurefunc then
-        _G.hooksecurefunc(tracker, "LayoutContents", function()
-            RouteQuestTracker:ScheduleSort()
-        end)
+    if tracker and _G.hooksecurefunc then
+        if type(tracker.LayoutContents) == "function" then
+            _G.hooksecurefunc(tracker, "LayoutContents", function()
+                RouteQuestTracker:ScheduleSort()
+            end)
+        end
+        if type(tracker.OnBlockHeaderClick) == "function" then
+            _G.hooksecurefunc(tracker, "OnBlockHeaderClick", function(_, block, mouseButton)
+                if mouseButton == "LeftButton" and not (_G.IsShiftKeyDown and _G.IsShiftKeyDown()) then
+                    local qID = block and (block.id or block.questID)
+                    RouteQuestTracker:OnUserQuestClicked(qID)
+                end
+            end)
+        end
         self._hooksInstalled = true
         return true
     end

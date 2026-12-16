@@ -206,6 +206,9 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                         state.status = "done"
                     else
                         state.status = "ready"
+                        if #(node.locations or {}) == 0 and not (options.targetSet and options.targetSet[qID]) then
+                            state.unlocatable = true
+                        end
                         readyNodes[#readyNodes + 1] = node
                     end
                 elseif node.kind == "turnin" then

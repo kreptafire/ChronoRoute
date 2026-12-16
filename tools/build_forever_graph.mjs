@@ -313,7 +313,7 @@ function resolveSpawnsMap(spawnsMap, eid, areaToMap, maxLocs = 2) {
     return out;
 }
 
-function resolveEntityLocations(idList, kind, decodeField, areaToMap, cache, maxLocs = 2) {
+function resolveEntityLocations(idList, kind, decodeField, areaToMap, cache, maxLocs = 2, dungeonAreas = null, foundDungeons = null) {
     if (!Array.isArray(idList) || idList.length === 0) return [];
     const prefix = kind === "npc" ? "X-Npc-" : "X-Object-";
     const spawnField = kind === "npc" ? 7 : 4;
@@ -332,6 +332,9 @@ function resolveEntityLocations(idList, kind, decodeField, areaToMap, cache, max
         if (!spawns || typeof spawns !== "object") continue;
         for (const [areaStr, coords] of Object.entries(spawns)) {
             const areaId = Number(areaStr);
+            if (foundDungeons && dungeonAreas && dungeonAreas.has(areaId)) {
+                foundDungeons.add(dungeonAreas.get(areaId).canonicalId);
+            }
             const uiMapID = areaToMap.get(areaId);
             if (!uiMapID || !Array.isArray(coords) || coords.length === 0) continue;
             let sx = 0;
@@ -361,28 +364,39 @@ function resolveEntityLocations(idList, kind, decodeField, areaToMap, cache, max
     return out.slice(0, maxLocs);
 }
 
-function resolveItemLocations(itemId, decodeField, areaToMap, cache, maxLocs = 2) {
-    const cKey = `itemLocs:${itemId}`;
-    if (cache.has(cKey)) return cache.get(cKey);
+function resolveItemLocations(itemId, decodeField, areaToMap, cache, maxLocs = 2, dungeonAreas = null, foundDungeons = null) {
+    const cKey = `itemLocs:${itemId}:d=${foundDungeons ? 1 : 0}`;
+    const itemDungeons = foundDungeons ? new Set() : null;
+    const cached = cache.get(cKey);
+    if (cached !== undefined) {
+        if (foundDungeons && cached.dungeons) {
+            for (const did of cached.dungeons) foundDungeons.add(did);
+        }
+        return cached.locs;
+    }
     const out = [];
     const seen = new Set();
     const npcDrops = decodeField(`X-Item-${itemId}-2`, false);
     if (Array.isArray(npcDrops) && npcDrops.length > 0) {
-        for (const l of resolveEntityLocations(npcDrops.slice(0, 6), "npc", decodeField, areaToMap, cache, maxLocs)) {
+        for (const l of resolveEntityLocations(npcDrops.slice(0, 6), "npc", decodeField, areaToMap, cache, maxLocs, dungeonAreas, itemDungeons)) {
             const k = `${l.m}:${l.id}`;
             if (!seen.has(k) && out.length < maxLocs) { seen.add(k); out.push(l); }
         }
     }
-    if (out.length < maxLocs) {
+    if (out.length < maxLocs || itemDungeons) {
         const objDrops = decodeField(`X-Item-${itemId}-3`, false);
         if (Array.isArray(objDrops) && objDrops.length > 0) {
-            for (const l of resolveEntityLocations(objDrops.slice(0, 6), "object", decodeField, areaToMap, cache, maxLocs)) {
+            for (const l of resolveEntityLocations(objDrops.slice(0, 6), "object", decodeField, areaToMap, cache, maxLocs, dungeonAreas, itemDungeons)) {
                 const k = `${l.m}:${l.id}`;
                 if (!seen.has(k) && out.length < maxLocs) { seen.add(k); out.push(l); }
             }
         }
     }
-    cache.set(cKey, out);
+    const dArr = itemDungeons ? Array.from(itemDungeons) : [];
+    if (foundDungeons) {
+        for (const did of dArr) foundDungeons.add(did);
+    }
+    cache.set(cKey, { locs: out, dungeons: dArr });
     return out;
 }
 
@@ -488,6 +502,7 @@ function main() {
         }
 
         const objectives = [];
+        const foundObjDungeons = new Set();
         if (rawObjectives && typeof rawObjectives === "object") {
             const isArr = Array.isArray(rawObjectives);
             const creatures = isArr ? rawObjectives[0] : (rawObjectives[1] || rawObjectives["1"]);
@@ -499,7 +514,7 @@ function main() {
                 for (const entry of creatures) {
                     const eid = Array.isArray(entry) ? Number(entry[0]) : Number(entry);
                     if (eid > 0) {
-                        const locs = resolveEntityLocations([eid], "npc", decodeField, areaToMap, entityCache, 2);
+                        const locs = resolveEntityLocations([eid], "npc", decodeField, areaToMap, entityCache, 2, dungeonAreas, foundObjDungeons);
                         objectives.push({ kind: "kill", locs });
                     }
                 }
@@ -508,7 +523,7 @@ function main() {
                 for (const entry of objects) {
                     const eid = Array.isArray(entry) ? Number(entry[0]) : Number(entry);
                     if (eid > 0) {
-                        const locs = resolveEntityLocations([eid], "object", decodeField, areaToMap, entityCache, 2);
+                        const locs = resolveEntityLocations([eid], "object", decodeField, areaToMap, entityCache, 2, dungeonAreas, foundObjDungeons);
                         objectives.push({ kind: "interact", locs });
                     }
                 }
@@ -517,7 +532,7 @@ function main() {
                 for (const entry of items) {
                     const iid = Array.isArray(entry) ? Number(entry[0]) : Number(entry);
                     if (iid > 0) {
-                        const locs = resolveItemLocations(iid, decodeField, areaToMap, entityCache, 2);
+                        const locs = resolveItemLocations(iid, decodeField, areaToMap, entityCache, 2, dungeonAreas, foundObjDungeons);
                         objectives.push({ kind: "loot", locs });
                     }
                 }
@@ -526,7 +541,7 @@ function main() {
                 for (const entry of killCredit) {
                     const idList = Array.isArray(entry) && Array.isArray(entry[0]) ? entry[0] : null;
                     if (idList && idList.length > 0) {
-                        const locs = resolveEntityLocations(idList.slice(0, 4), "npc", decodeField, areaToMap, entityCache, 2);
+                        const locs = resolveEntityLocations(idList.slice(0, 4), "npc", decodeField, areaToMap, entityCache, 2, dungeonAreas, foundObjDungeons);
                         objectives.push({ kind: "kill", locs });
                     }
                 }
@@ -547,8 +562,15 @@ function main() {
 
         let zoneMapID = zoneOrSort > 0 ? areaToMap.get(zoneOrSort) || null : null;
         const dInfo = zoneOrSort > 0 ? dungeonAreas.get(zoneOrSort) : null;
-        const isDungeon = dInfo != null;
-        const dungeonID = dInfo ? dInfo.canonicalId : null;
+        let isDungeon = dInfo != null;
+        let dungeonID = dInfo ? dInfo.canonicalId : null;
+        if (!isDungeon && objectives.length > 0 && objectives.every((o) => o.locs.length === 0) && foundObjDungeons.size > 0) {
+            const nonPvp = Array.from(foundObjDungeons).filter((id) => id !== 2257 && id !== 2597 && id !== 3277 && id !== 3358);
+            if (nonPvp.length > 0) {
+                isDungeon = true;
+                dungeonID = nonPvp[0];
+            }
+        }
         if (!zoneMapID && dInfo) {
             zoneMapID = areaToMap.get(dInfo.parentArea) || null;
         }

@@ -23,13 +23,13 @@ function ModePanel:EnsureFrame()
 
     local ok, f = pcall(_G.CreateFrame, "Frame", "ChronoRouteModePanel", _G.UIParent, "BasicFrameTemplateWithInset")
     if ok and f then
-        f:SetSize(388, 444)
+        f:SetSize(388, 456)
         if f.TitleText then
             f.TitleText:SetText("ChronoRoute Modes & Dungeon Prep")
         end
     else
         f = _G.CreateFrame("Frame", "ChronoRouteModePanel", _G.UIParent, "BackdropTemplate")
-        f:SetSize(388, 444)
+        f:SetSize(388, 456)
         f:SetBackdrop({
             bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
             edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
@@ -75,7 +75,7 @@ function ModePanel:EnsureFrame()
     -- Content container
     local body = _G.CreateFrame("Frame", nil, f)
     body:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -74)
-    body:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -14, 112)
+    body:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -14, 128)
     f.body = body
 
     -- Auto pane
@@ -171,13 +171,14 @@ function ModePanel:EnsureFrame()
         { key = "routeSortTracker",     label = "Route-Order Tracker" },
         { key = "autoTrackRouteQuests", label = "Auto-Watch Quests" },
         { key = "showXPBuffs",          label = "XP Bonus Bar" },
+        { key = "showDungeonBanner",    label = "Dungeon Banner" },
     }
     f.checks = {}
     for i, t in ipairs(toggles) do
         local col = (i - 1) % 2
         local row = math.floor((i - 1) / 2)
         local cb = _G.CreateFrame("CheckButton", "ChronoRouteOpt_" .. t.key, f, "UICheckButtonTemplate")
-        cb:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 14 + col * 175, 72 - row * 24)
+        cb:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 14 + col * 175, 92 - row * 22)
         if cb.Text then cb.Text:SetText(t.label) end
         cb:SetScript("OnClick", function(selfBtn)
             CR.Config:Set(t.key, selfBtn:GetChecked() == true)

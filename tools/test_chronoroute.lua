@@ -70,7 +70,7 @@ do
             end
         end
         assertEq(dataCount, 1, entry.file .. " must load exactly 1 flavor prebuilt graph")
-        assertTrue(#sharedList >= 25, entry.file .. " must list all core, nav, automation, and UI modules")
+        assertTrue(#sharedList >= 26, entry.file .. " must list all core, nav, automation, and UI modules")
         if not sharedBaseline then
             sharedBaseline = table.concat(sharedList, "\n")
             camelotFiles = allFiles
@@ -1232,6 +1232,89 @@ do
         "Preview line 4 must collapse Threat of the Winterfall's 3 objectives into 1 line, got: " .. tostring(preview[3]))
     assertTrue(preview[4] and preview[4]:find("Turn in:", 1, true) ~= nil,
         "Preview line 5 must advance to Turn in instead of repeating Threat of the Winterfall, got: " .. tostring(preview[4]))
+end
+
+print("[Test 17] Interior dungeon detection (Haze of Evil), outdoor leveling, Recommended Dungeon banner, & click-to-route")
+do
+    local ds = CR.PrebuiltGraphs.forever
+    assertEq(ds.quests[4143].d, true, "Haze of Evil (4143) must be classified as dungeon quest via ST interior spawns")
+    assertEq(ds.quests[4143].di, 1477, "Haze of Evil (4143) must map to Sunken Temple (1477)")
+    assertEq(ds.quests[9053].d, true, "A Better Ingredient (9053) must be classified as dungeon quest via ST interior spawns")
+    assertEq(ds.quests[9053].di, 1477, "A Better Ingredient (9053) must map to Sunken Temple (1477)")
+
+    local snapshot = {
+        flavor = "forever",
+        level = 54,
+        faction = "Alliance",
+        raceFile = "NightElf",
+        classFile = "DRUID",
+        position = { uiMapID = 1440, instanceID = 1, x = 34.49, y = 48.02, mapX = 34.49, mapY = 48.02 },
+        questLogCap = 40,
+        questLogCount = 12,
+        freeLogSlots = 28,
+        knownFlightNodes = { [28] = true, [52] = true, [49] = true },
+        activeQuests = {
+            [4143] = { questID = 4143, title = "Haze of Evil", isComplete = false, objectives = { { text = "0/5 Atal'ai Haze", finished = false } } },
+            [9053] = { questID = 9053, title = "A Better Ingredient", isComplete = false, objectives = { { text = "0/1 Putrid Vine", finished = false } } },
+            [3909] = { questID = 3909, title = "The Videre Elixir", isComplete = true, objectives = {} },
+            [5082] = { questID = 5082, title = "Threat of the Winterfall", isComplete = false, objectives = { { text = "0/8 Winterfall Pathfinder slain", finished = false } } },
+            [4842] = { questID = 4842, title = "Strange Sources", isComplete = false, objectives = { { text = "Discover Darkwhisper Gorge", finished = false } } },
+        },
+        completedQuests = {},
+        reputations = {},
+    }
+
+    local records = CR.Providers.Registry:CollectQuests(snapshot, { zones = { 1440, 1448, 1452 } })
+    local graph = CR.Graph.QuestGraph:New():BuildFromRecords(records)
+    local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapshot, {})
+    local clusters = CR.Graph.SpatialCluster:Build(collapsed, false)
+
+    -- Ensure Auto: Leveling keeps strictly to locatable outdoor quests/turnins (no Haze of Evil / Putrid Vine!)
+    local plan = CR.Solver.RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, {
+        mode = "auto",
+        autoPreset = "leveling",
+    }):RunToCompletion()
+    assertTrue(plan and #plan.orderedNodes > 0, "Auto Leveling must produce outdoor steps")
+    assertNotContainsNode(plan.orderedNodes, "obj:4143:1", "Auto Leveling must exclude Haze of Evil dungeon objective")
+    assertNotContainsNode(plan.orderedNodes, "obj:9053:1", "Auto Leveling must exclude A Better Ingredient dungeon objective")
+    assertTrue(plan.orderedNodes[1].locations and #plan.orderedNodes[1].locations >= 1,
+        "First Auto Leveling step must have coordinates so Arrow & MapLines stay visible")
+
+    -- Recommended Dungeon banner surfaces Sunken Temple separately and switches into Dungeon Prep when clicked
+    CR.Config:Init()
+    CR.Config:Set("mode", "auto")
+    CR.Config:Set("showDungeonBanner", true)
+    CR.UI.DungeonRecommendBar._dismissed = false
+    local rec = CR.UI.DungeonRecommendBar:GetRecommendedDungeon(snapshot, graph)
+    assertTrue(rec ~= nil and rec.id == 1477, "Recommended Dungeon must highlight Sunken Temple (1477) with active ST quests")
+    assertTrue((rec.activeCount or 0) >= 2, "Recommended Sunken Temple must report >=2 active quests")
+
+    CR.UI.DungeonRecommendBar:ActivateRecommended(rec)
+    assertEq(CR.Config:Get("mode"), "dungeon_prep", "Clicking Recommended Dungeon must enter dungeon_prep mode")
+    assertEq(CR.Config:Get("selectedDungeonID"), 1477, "Clicking Recommended Dungeon must select Sunken Temple (1477)")
+
+    -- Objective tracker click-to-route & Return to Auto toggle (suppress internal super-track echo)
+    CR:ReturnToAutoMode()
+    assertEq(CR.Config:Get("mode"), "auto", "ReturnToAutoMode must restore auto mode")
+    local savedGT = _G.GetTime
+    _G.GetTime = function() return 5000 end
+    CR.Automation.RouteQuestTracker:SyncWatches(plan, snapshot) -- internal super-track sets echo guard until 5000.5
+    local autoSuper = CR.Automation.RouteQuestTracker._lastAutoSuperTrackID
+    if autoSuper then
+        assertEq(CR.Automation.RouteQuestTracker:OnUserQuestClicked(autoSuper), false,
+            "Internal super-track echo within 0.5s must not trigger manual Target Mode")
+        assertEq(CR.Config:Get("mode"), "auto", "Mode must stay auto after internal SyncWatches super-track")
+    end
+    _G.GetTime = function() return 5005 end
+    assertEq(CR.Automation.RouteQuestTracker:OnUserQuestClicked(5082), true,
+        "Clicking quest 5082 in objective tracker must activate Target route")
+    assertEq(CR.Config:Get("mode"), "target", "User click must switch mode to target")
+    assertEq(CR.Config:GetTargetQuests()[1], 5082, "Target quest must be clicked quest 5082")
+
+    CR:ReturnToAutoMode()
+    assertEq(CR.Config:Get("mode"), "auto", "ReturnToAutoMode must restore auto mode after manual click")
+    assertEq(#CR.Config:GetTargetQuests(), 0, "ReturnToAutoMode must clear manual targets")
+    _G.GetTime = savedGT
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

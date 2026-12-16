@@ -33,6 +33,7 @@ Solver\DungeonPrep.lua
 Solver\RouteSolver.lua
 Automation\RouteQuestTracker.lua
 UI\XPBuffBar.lua
+UI\DungeonRecommendBar.lua
 UI\ModePanel.lua
 UI\TrackerDock.lua
 Core\EventBus.lua

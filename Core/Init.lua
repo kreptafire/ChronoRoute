@@ -36,6 +36,32 @@ function CR:Debug(...)
     end
 end
 
+function CR:SelectManualTargetQuest(questID)
+    if type(questID) ~= "number" or questID <= 0 then return false end
+    self.Config:Init()
+    self.Config.charDb.targetQuests = { questID }
+    self.Config:Set("mode", "target")
+    self:Debug("Activated manual Target route for quest:", questID)
+    if self.EventBus and self.EventBus.MarkDirty then
+        self.EventBus:MarkDirty("manual_target", true)
+    end
+    return true
+end
+
+function CR:ReturnToAutoMode()
+    self.Config:Init()
+    self.Config:ClearTargets()
+    self.Config:Set("mode", "auto")
+    if CR.UI and CR.UI.DungeonRecommendBar then
+        CR.UI.DungeonRecommendBar._dismissed = false
+    end
+    self:Debug("Returned to Auto routing mode.")
+    if self.EventBus and self.EventBus.MarkDirty then
+        self.EventBus:MarkDirty("return_to_auto", true)
+    end
+    return true
+end
+
 function CR:HandleSlashCommand(raw)
     local input = tostring(raw or ""):match("^%s*(.-)%s*$")
     local cmd, arg = input:match("^(%S+)%s*(.-)$")

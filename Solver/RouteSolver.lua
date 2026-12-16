@@ -176,9 +176,17 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                 and dungeonSpec.dungeonPickupOnlySet[node.questID]
                 and node.kind ~= "pickup"
         end
+        local curMode = (config and config.mode) or "auto"
+        local curPreset = (config and config.autoPreset) or "leveling"
+        local strictOutdoor = (curMode == "auto" and curPreset == "leveling")
         for _, c in ipairs(orderedClusters) do
             for _, node in ipairs(c.nodes or {}) do
-                if not seenNode[node.id] and not isForbiddenInsideDungeonNode(node) then
+                local qRec = node.questID and collapsed.graph.quests[node.questID]
+                local skipOutdoor = strictOutdoor and (
+                    (qRec and qRec.isDungeon and node.kind ~= "turnin")
+                    or (node.kind == "objective" and #(node.locations or {}) == 0)
+                )
+                if not skipOutdoor and not seenNode[node.id] and not isForbiddenInsideDungeonNode(node) then
                     seenNode[node.id] = true
                     candidateNodes[#candidateNodes + 1] = node
                 end

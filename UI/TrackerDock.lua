@@ -352,16 +352,28 @@ function TrackerDock:EnsureFrame()
     divider:SetColorTexture(0.55, 0.44, 0.20, 0.45)
 
     local modeTag = body:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    modeTag:SetPoint("TOPLEFT", body, "TOPLEFT", 10, -5)
-    modeTag:SetPoint("TOPRIGHT", body, "TOPRIGHT", -10, -5)
+    modeTag:SetPoint("TOPLEFT", body, "TOPLEFT", 10, -6)
+    modeTag:SetPoint("TOPRIGHT", body, "TOPRIGHT", -10, -6)
     modeTag:SetJustifyH("LEFT")
     modeTag:SetWordWrap(false)
     modeTag:SetTextColor(0.95, 0.82, 0.35)
     f.modeText = modeTag
 
+    local returnBtn = _G.CreateFrame("Button", "ChronoRouteReturnAutoBtn", body, "UIPanelButtonTemplate")
+    returnBtn:SetSize(90, 18)
+    returnBtn:SetPoint("TOPRIGHT", body, "TOPRIGHT", -6, -3)
+    returnBtn:SetText("Return to Auto")
+    returnBtn:SetScript("OnClick", function()
+        if CR.ReturnToAutoMode then
+            CR:ReturnToAutoMode()
+        end
+    end)
+    returnBtn:Hide()
+    f.returnBtn = returnBtn
+
     local stepText = body:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-    stepText:SetPoint("TOPLEFT", modeTag, "BOTTOMLEFT", 0, -3)
-    stepText:SetPoint("TOPRIGHT", modeTag, "BOTTOMRIGHT", 0, -3)
+    stepText:SetPoint("TOPLEFT", body, "TOPLEFT", 10, -24)
+    stepText:SetPoint("TOPRIGHT", body, "TOPRIGHT", -10, -24)
     stepText:SetJustifyH("LEFT")
     stepText:SetWordWrap(true)
     f.stepText = stepText
@@ -614,8 +626,11 @@ function TrackerDock:Relayout()
             CR.UI.XPBuffBar:AnchorBelow(f)
         end
         local xpH = (CR.UI.XPBuffBar and CR.UI.XPBuffBar.Refresh and CR.UI.XPBuffBar:Refresh(f)) or 0
+        local dungeonAnchor = (xpH > 0 and CR.UI.XPBuffBar and CR.UI.XPBuffBar.frame) or f
+        local dungeonH = (CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.Refresh
+            and CR.UI.DungeonRecommendBar:Refresh(dungeonAnchor, CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph)) or 0
         local dockH = f:GetHeight() or 88
-        local reserved = dockH + xpH + self.GAP
+        local reserved = dockH + xpH + dungeonH + self.GAP
 
         local minVisible = math.min(st.rootHeight, self.MIN_TRACKER_HEIGHT)
         local minTop = self.SCREEN_MARGIN + minVisible * st.scale
@@ -651,8 +666,10 @@ function TrackerDock:Relayout()
     f:SetWidth(240)
     f:ClearAllPoints()
     f:SetPoint("TOPRIGHT", uiParent, "TOPRIGHT", -28, -220)
-    if CR.UI.XPBuffBar and CR.UI.XPBuffBar.AnchorBelow then
-        CR.UI.XPBuffBar:AnchorBelow(f)
+    local xpH = (CR.UI.XPBuffBar and CR.UI.XPBuffBar.Refresh and CR.UI.XPBuffBar:Refresh(f)) or 0
+    local dungeonAnchor = (xpH > 0 and CR.UI.XPBuffBar and CR.UI.XPBuffBar.frame) or f
+    if CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.Refresh then
+        CR.UI.DungeonRecommendBar:Refresh(dungeonAnchor, CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph)
     end
 end
 
@@ -727,8 +744,18 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
     if not f then return end
 
     plan = plan or CR.currentPlan
+    local mode = CR.Config and CR.Config.Get and CR.Config:Get("mode") or "auto"
     local collapsed = CR.Config and CR.Config.Get and CR.Config:Get("trackerDockCollapsed")
     f.modeText:SetText(FormatModeLabel())
+    if f.returnBtn then
+        local showReturn = (not collapsed) and (mode == "target" or mode == "dungeon_prep")
+        f.returnBtn:SetShown(showReturn)
+        if f.body then
+            f.modeText:ClearAllPoints()
+            f.modeText:SetPoint("TOPLEFT", f.body, "TOPLEFT", 10, -6)
+            f.modeText:SetPoint("TOPRIGHT", f.body, "TOPRIGHT", showReturn and -100 or -10, -6)
+        end
+    end
     if f.collapseBtn then
         if type(f.collapseBtn.SetCollapsed) == "function" then
             f.collapseBtn:SetCollapsed(collapsed == true)

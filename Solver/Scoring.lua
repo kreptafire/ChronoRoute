@@ -102,10 +102,23 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
         end
     end
 
+    local dungeonNonTurninCount = 0
+    local allUnlocatable = #(cluster.nodes or {}) > 0
+    for _, node in ipairs(cluster.nodes or {}) do
+        local q = node.questID and cluster.quests and cluster.quests[node.questID]
+        if q and q.isDungeon and node.kind ~= "turnin" then
+            dungeonNonTurninCount = dungeonNonTurninCount + 1
+        end
+        if node.kind == "turnin" or (node.locations and #node.locations > 0) then
+            allUnlocatable = false
+        end
+    end
+
     local score = 0
     if mode == "auto" then
         if preset == "leveling" then
-            if dungeonCount > 0 then return -1, travelSec end
+            if dungeonNonTurninCount > 0 then return -1, travelSec end
+            if allUnlocatable and turninCount == 0 then return -1, travelSec end
             if allRepeatable and not unlocksGate and turninCount == 0 then return -1, travelSec end
             if hasGreyOnly and turninCount == 0 and not unlocksGate then return -1, travelSec end
             score = (totalXP + (unlocksGate and 1500 or 0)) / denom
