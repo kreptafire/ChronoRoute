@@ -116,6 +116,106 @@ local function FormatModeLabel()
     return labels[preset] or ("Auto: " .. tostring(preset))
 end
 
+local function QueryEntityName(entityID, kind)
+    if type(entityID) ~= "number" or entityID <= 0 then return nil end
+    local qdb = _G.QuestieDB
+    if qdb then
+        if kind ~= "object" and type(qdb.QueryNPCSingle) == "function" then
+            local ok, name = pcall(qdb.QueryNPCSingle, entityID, "name")
+            if ok and type(name) == "string" and name ~= "" then return name end
+        elseif kind == "object" and type(qdb.QueryObjectSingle) == "function" then
+            local ok, name = pcall(qdb.QueryObjectSingle, entityID, "name")
+            if ok and type(name) == "string" and name ~= "" then return name end
+        end
+    end
+    return nil
+end
+
+local function QueryZoneName(uiMapID)
+    if type(uiMapID) ~= "number" or uiMapID <= 0 then return nil end
+    if _G.C_Map and type(_G.C_Map.GetMapInfo) == "function" then
+        local ok, info = pcall(_G.C_Map.GetMapInfo, uiMapID)
+        if ok and info and type(info.name) == "string" and info.name ~= "" then
+            return info.name
+        end
+    end
+    return nil
+end
+
+function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
+    if not node then return nil end
+    local rec = graph and graph.quests and node.questID and graph.quests[node.questID]
+    if node.kind == "pickup" and rec and rec.starterItemID then
+        local itemName = nil
+        if _G.C_Item and type(_G.C_Item.GetItemNameByID) == "function" then
+            local ok, n = pcall(_G.C_Item.GetItemNameByID, rec.starterItemID)
+            if ok and type(n) == "string" and n ~= "" then itemName = n end
+        elseif type(_G.GetItemInfo) == "function" then
+            local ok, n = pcall(_G.GetItemInfo, rec.starterItemID)
+            if ok and type(n) == "string" and n ~= "" then itemName = n end
+        end
+        return "Use " .. (itemName or ("item #" .. rec.starterItemID)) .. " in bags to accept"
+    end
+
+    local loc = node.locations and node.locations[1]
+    local npcName = loc and QueryEntityName(loc.npcID, node.objectiveKind)
+    local zoneName = loc and QueryZoneName(loc.uiMapID)
+    local coordStr = nil
+    if loc and type(loc.x) == "number" and type(loc.y) == "number" and (loc.coordSpace == "map" or (loc.x >= 0 and loc.x <= 100 and loc.y >= 0 and loc.y <= 100)) then
+        if loc.x > 0 or loc.y > 0 then
+            coordStr = string.format("(%.1f, %.1f)", loc.x, loc.y)
+        end
+    end
+    local placePart = zoneName and (coordStr and (zoneName .. " " .. coordStr) or zoneName) or coordStr
+
+    if node.kind == "pickup" then
+        if npcName and placePart then
+            return "From: " .. npcName .. " — " .. placePart
+        elseif npcName then
+            return "From: " .. npcName
+        elseif placePart then
+            return "At: " .. placePart
+        end
+    elseif node.kind == "turnin" then
+        if npcName and placePart then
+            return "To: " .. npcName .. " — " .. placePart
+        elseif npcName then
+            return "To: " .. npcName
+        elseif placePart then
+            return "At: " .. placePart
+        end
+    elseif node.kind == "objective" then
+        local objText = node.text
+        local active = snapshot and snapshot.activeQuests and node.questID and snapshot.activeQuests[node.questID]
+        if active and type(active.objectives) == "table" then
+            local o = active.objectives[node.objectiveIndex or 1]
+            if not o or o.finished then
+                for _, cand in ipairs(active.objectives) do
+                    if cand and not cand.finished and cand.text and cand.text ~= "" then
+                        o = cand
+                        break
+                    end
+                end
+            end
+            if o and type(o.text) == "string" and o.text ~= "" then
+                objText = o.text
+            end
+        end
+        if objText and placePart then
+            return "- " .. objText .. "\n" .. placePart
+        elseif objText then
+            return "- " .. objText
+        elseif placePart then
+            return "Area: " .. placePart
+        end
+    elseif node.kind == "dungeon" then
+        if placePart then
+            return "Entrance: " .. placePart
+        end
+    end
+    return placePart
+end
+
 function TrackerDock:FormatNodeLine(node, graph)
     if not node then return "All route objectives complete" end
     if node.kind == "dungeon" then
@@ -255,9 +355,17 @@ function TrackerDock:EnsureFrame()
     stepText:SetWordWrap(true)
     f.stepText = stepText
 
+    local dirText = body:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    dirText:SetPoint("TOPLEFT", stepText, "BOTTOMLEFT", 0, -2)
+    dirText:SetPoint("TOPRIGHT", stepText, "BOTTOMRIGHT", 0, -2)
+    dirText:SetJustifyH("LEFT")
+    dirText:SetWordWrap(true)
+    dirText:SetTextColor(0.55, 0.85, 1.0)
+    f.dirText = dirText
+
     local subText = body:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    subText:SetPoint("TOPLEFT", stepText, "BOTTOMLEFT", 0, -4)
-    subText:SetPoint("TOPRIGHT", stepText, "BOTTOMRIGHT", 0, -4)
+    subText:SetPoint("TOPLEFT", dirText, "BOTTOMLEFT", 0, -5)
+    subText:SetPoint("TOPRIGHT", dirText, "BOTTOMRIGHT", 0, -5)
     subText:SetJustifyH("LEFT")
     subText:SetWordWrap(true)
     subText:SetTextColor(0.80, 0.80, 0.80)
@@ -555,6 +663,7 @@ function TrackerDock:Refresh(plan, journey)
     if collapsed then
         if f.body then f.body:Hide() end
         f.stepText:Hide()
+        if f.dirText then f.dirText:Hide() end
         f.subText:Hide()
         f.warnText:Hide()
         f:SetHeight(25)
@@ -565,6 +674,7 @@ function TrackerDock:Refresh(plan, journey)
 
     if f.body then f.body:Show() end
     f.stepText:Show()
+    if f.dirText then f.dirText:Show() end
     f.subText:Show()
 
     local nodes = (plan and plan.orderedNodes) or {}
@@ -579,6 +689,17 @@ function TrackerDock:Refresh(plan, journey)
         primaryLine = self:FormatNodeLine(first, graph)
     end
     f.stepText:SetText(primaryLine)
+
+    local dirStr = first and self:ResolveLocationDetails(first, graph, CR.lastSnapshot) or nil
+    if f.dirText then
+        if dirStr and dirStr ~= "" then
+            f.dirText:SetText(dirStr)
+            f.dirText:Show()
+        else
+            f.dirText:SetText("")
+            f.dirText:Hide()
+        end
+    end
 
     local preview = {}
     for i = 2, math.min(#nodes, 4) do
@@ -598,12 +719,13 @@ function TrackerDock:Refresh(plan, journey)
         f.warnText:Hide()
     end
 
-    local h = 34
+    local h = 36
         + (f.modeText:GetStringHeight() or 12) + 4
-        + (f.stepText:GetStringHeight() or 16) + 6
+        + (f.stepText:GetStringHeight() or 16) + 4
+        + (dirStr and dirStr ~= "" and ((f.dirText and f.dirText:GetStringHeight() or 12) + 4) or 0)
         + (f.subText:GetStringHeight() or 14) + 8
         + (plan and plan.logWarning and ((f.warnText:GetStringHeight() or 14) + 6) or 0)
-    f:SetHeight(math.max(76, math.ceil(h)))
+    f:SetHeight(math.max(80, math.ceil(h)))
     f:Show()
     self:Relayout()
 end

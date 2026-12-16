@@ -965,4 +965,80 @@ do
     CR.UI.TrackerDock._hostState = savedHostState
 end
 
+print("[Test 14] Repeatable & item-started quests (Craftsman's Writ) pruning & NPC/zone directions")
+do
+    local snapshot = {
+        flavor = "forever",
+        level = 55,
+        faction = "Alliance",
+        raceFile = "NightElf",
+        classFile = "DRUID",
+        position = { uiMapID = 1452, instanceID = 1, x = 50, y = 50, mapX = 50, mapY = 50 }, -- Winterspring / mid-Kalimdor
+        questLogCap = 40,
+        questLogCount = 10,
+        freeLogSlots = 30,
+        activeQuests = {},
+        completedQuests = {},
+        reputations = {},
+        bagItems = {},
+    }
+
+    -- Even across FULL graph, Auto Leveling / Dungeons / Completionist must NEVER pick repeatable writs or no-coord pickups
+    local records = CR.Providers.Registry:CollectQuests(snapshot, { fullGraph = true })
+    assertTrue(records[9178] ~= nil and records[9178].isRepeatable and records[9178].starterItemID == 22600,
+        "Prebuilt Forever graph must load Craftsman's Writ 9178 with rp=true and si=22600")
+    assertEq(CR.Solver.Scoring:EstimateQuestXP(records[9178], 55), 0,
+        "Repeatable quest 9178 must yield 0 leveling XP")
+
+    local graph = CR.Graph.QuestGraph:New():BuildFromRecords(records)
+    local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapshot, {})
+    assertEq(collapsed.nodeStates["pickup:9178"].status, "locked",
+        "Item-started quest 9178 must be locked when item 22600 is not in bags")
+    assertEq(collapsed.nodeStates["pickup:9178"].reason, "missing_starter_item:22600")
+
+    local clusters = CR.Graph.SpatialCluster:Build(collapsed, false)
+    for _, preset in ipairs({ "leveling", "dungeons", "completionist" }) do
+        local plan = CR.Solver.RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, {
+            mode = "auto",
+            autoPreset = preset,
+        }):RunToCompletion()
+        assertTrue(plan and #plan.orderedNodes > 0, "Preset " .. preset .. " must produce steps")
+        for _, node in ipairs(plan.orderedNodes) do
+            local rec = graph.quests[node.questID]
+            assertTrue(not (rec and rec.isRepeatable),
+                "Auto preset " .. preset .. " must not recommend repeatable quest " .. tostring(node.questID) .. " (" .. tostring(rec and rec.name) .. ")")
+        end
+    end
+
+    -- Verify Eastern Plaguelands (1423) cluster resolves instanceID = 0 (Eastern Kingdoms), not 1
+    local eplCluster = nil
+    for _, c in ipairs(clusters) do
+        if c.uiMapID == 1423 then eplCluster = c; break end
+    end
+    assertTrue(eplCluster ~= nil, "Expected Eastern Plaguelands cluster in full graph")
+    assertEq(eplCluster.instanceID, 0, "Eastern Plaguelands (1423) cluster must map to Eastern Kingdoms instanceID 0")
+
+    -- When starter item 22600 IS in bags and targeted, pickup unlocks & ResolveLocationDetails instructs bag usage
+    snapshot.bagItems[22600] = 1
+    local collapsedBag = CR.Graph.LiveCollapse:Collapse(graph, snapshot, { targetSet = { [9178] = true } })
+    assertEq(collapsedBag.nodeStates["pickup:9178"].status, "ready",
+        "Item-started quest 9178 must unlock when starter item is in bags")
+
+    -- Verify ResolveLocationDetails outputs NPC, Zone, Coords & active objective text
+    local savedQDB, savedCMap, savedCItem = _G.QuestieDB, _G.C_Map, _G.C_Item
+    _G.QuestieDB = { QueryNPCSingle = function() return "Quartermaster Miranda Breechlock" end }
+    _G.C_Map = { GetMapInfo = function() return { name = "Eastern Plaguelands" } end }
+    _G.C_Item = { GetItemNameByID = function() return "Craftsman's Writ - Dense Weightstone" end }
+
+    local itemDir = CR.UI.TrackerDock:ResolveLocationDetails(graph.nodes["pickup:9178"], graph, snapshot)
+    assertTrue(itemDir and itemDir:find("Dense Weightstone", 1, true) and itemDir:find("bags", 1, true),
+        "Item starter direction must tell user to use item in bags, got: " .. tostring(itemDir))
+
+    local turninDir = CR.UI.TrackerDock:ResolveLocationDetails(graph.nodes["turnin:9178"], graph, snapshot)
+    assertTrue(turninDir and turninDir:find("Miranda Breechlock", 1, true) and turninDir:find("Eastern Plaguelands", 1, true) and turninDir:find("70.7", 1, true),
+        "Turnin direction must include NPC, Zone, and coords, got: " .. tostring(turninDir))
+
+    _G.QuestieDB, _G.C_Map, _G.C_Item = savedQDB, savedCMap, savedCItem
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

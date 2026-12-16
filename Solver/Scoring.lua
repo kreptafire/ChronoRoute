@@ -8,7 +8,7 @@ CR.Solver.Scoring = Scoring
 Scoring.GREY_OFFSET = 7
 
 function Scoring:EstimateQuestXP(quest, playerLevel)
-    if not quest then return 0 end
+    if not quest or quest.isRepeatable then return 0 end
     if (quest.rewardXP or 0) > 0 then
         return quest.rewardXP
     end
@@ -22,8 +22,16 @@ function Scoring:EstimateQuestXP(quest, playerLevel)
     return math.max(100, qLevel * 120)
 end
 
+local EXCLUDED_DUNGEONS = {
+    [2257] = true, -- Deeprun Tram
+    [2597] = true, -- Alterac Valley
+    [3277] = true, -- Warsong Gulch
+    [3358] = true, -- Arathi Basin
+}
+
 function Scoring:IsLevelRelevantDungeon(quest, playerLevel)
     if not quest or not quest.isDungeon then return false end
+    if quest.dungeonID and EXCLUDED_DUNGEONS[quest.dungeonID] then return false end
     local minL = quest.dungeonMinLevel or quest.minLevel or 1
     local maxL = quest.dungeonMaxLevel or (minL + 8)
     return playerLevel >= (minL - 2) and playerLevel <= (maxL + 3)
@@ -42,6 +50,8 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
     local questCount = 0
     local turninCount = 0
     local hasGreyOnly = true
+    local allRepeatable = true
+    local hasActiveWork = false
     local dungeonCount = 0
     local relevantDungeonCount = 0
     local unlocksGate = false
@@ -50,6 +60,10 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
 
     for qID, quest in pairs(cluster.quests or {}) do
         questCount = questCount + 1
+        if not quest.isRepeatable then allRepeatable = false end
+        if snapshot and snapshot.activeQuests and snapshot.activeQuests[qID] then
+            hasActiveWork = true
+        end
         local xp = self:EstimateQuestXP(quest, playerLevel)
         if xp > 0 then hasGreyOnly = false end
         totalXP = totalXP + xp
@@ -88,19 +102,22 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
     if mode == "auto" then
         if preset == "leveling" then
             if dungeonCount > 0 then return -1, travelSec end
-            if hasGreyOnly and turninCount == 0 then return -1, travelSec end
+            if allRepeatable and not unlocksGate and turninCount == 0 then return -1, travelSec end
+            if hasGreyOnly and turninCount == 0 and not unlocksGate then return -1, travelSec end
             score = (totalXP + (unlocksGate and 1500 or 0)) / denom
         elseif preset == "dungeons" then
             if dungeonCount > 0 and relevantDungeonCount == 0 then
                 -- Exclude irrelevant low-level dungeons (e.g. Deadmines at level 55)
                 return -1, travelSec
             end
-            if hasGreyOnly and turninCount == 0 and relevantDungeonCount == 0 then
+            if allRepeatable and not unlocksGate and turninCount == 0 then return -1, travelSec end
+            if hasGreyOnly and turninCount == 0 and relevantDungeonCount == 0 and not unlocksGate then
                 return -1, travelSec
             end
             local dungeonBonus = relevantDungeonCount > 0 and 1.35 or 1.0
             score = ((totalXP + (relevantDungeonCount * 1500)) * dungeonBonus) / denom
         elseif preset == "completionist" then
+            if allRepeatable and turninCount == 0 then return -1, travelSec end
             -- Completionist values ALL unfinished quests & lower-level dungeons
             local compWeight = questCount * 1000 + (dungeonCount * 1200)
             score = (compWeight + totalXP * 0.25) / denom
@@ -122,6 +139,8 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
     end
     if turninCount > 0 then
         score = score * 1.15
+    elseif hasActiveWork then
+        score = score * 1.25
     end
 
     return score, travelSec

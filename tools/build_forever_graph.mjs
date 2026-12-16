@@ -398,11 +398,22 @@ function main() {
         const repReward = decodeField(`X-Quest-${qid}-26`, false);
 
         const starters = [];
+        let starterItemID = null;
         if (startedBy && typeof startedBy === "object") {
             const npcIds = Array.isArray(startedBy) ? startedBy[0] : startedBy[1];
             const objIds = Array.isArray(startedBy) ? startedBy[1] : startedBy[2];
+            const itemIds = Array.isArray(startedBy) ? startedBy[2] : startedBy[3];
             starters.push(...resolveEntityLocations(npcIds, "npc", decodeField, areaToMap, entityCache));
             starters.push(...resolveEntityLocations(objIds, "object", decodeField, areaToMap, entityCache));
+            if (starters.length === 0 && Array.isArray(itemIds)) {
+                for (const iid of itemIds) {
+                    const num = Number(iid);
+                    if (num > 0) {
+                        starterItemID = num;
+                        break;
+                    }
+                }
+            }
         }
         const finishers = [];
         if (finishedBy && typeof finishedBy === "object") {
@@ -520,6 +531,7 @@ function main() {
             repReward: parsedRepReward,
             isRepeatable: (specialFlags % 2) === 1,
             starters,
+            starterItemID,
             finishers,
             objectives: objectives.slice(0, 4),
         });
@@ -600,6 +612,7 @@ function main() {
             if (cd > 0) fields.push(`cd=${cd}`);
             if (dx > 0) fields.push(`dx=${dx}`);
             if (q.starters.length > 0) fields.push(`st=${serializeLocs(q.starters)}`);
+            if (q.starterItemID) fields.push(`si=${q.starterItemID}`);
             if (q.finishers.length > 0) fields.push(`fn=${serializeLocs(q.finishers)}`);
             if (q.objectives.length > 0) {
                 const obParts = q.objectives.map((o) => `{k=${luaString(o.kind)},l=${serializeLocs(o.locs)}}`);

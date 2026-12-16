@@ -5,12 +5,33 @@ CR = CR or _G.ChronoRoute
 local LiveCollapse = {}
 CR.Graph.LiveCollapse = LiveCollapse
 
+local PVP_OR_TRANSIT_INSTANCES = {
+    [2257] = true, -- Deeprun Tram
+    [2597] = true, -- Alterac Valley
+    [3277] = true, -- Warsong Gulch
+    [3358] = true, -- Arathi Basin
+}
+
 local function IsCompleted(qID, snapshot)
     if snapshot and snapshot.completedQuests and snapshot.completedQuests[qID] ~= nil then
         return snapshot.completedQuests[qID] == true
     end
     if CR.Compat.QuestAPI and CR.Compat.QuestAPI.IsQuestCompleted then
         return CR.Compat.QuestAPI:IsQuestCompleted(qID)
+    end
+    return false
+end
+
+local function HasItemInBags(itemID, snapshot)
+    if type(itemID) ~= "number" or itemID <= 0 then return false end
+    if snapshot and snapshot.bagItems and snapshot.bagItems[itemID] ~= nil then
+        local v = snapshot.bagItems[itemID]
+        return v == true or (type(v) == "number" and v > 0)
+    end
+    local getCount = (_G.C_Item and _G.C_Item.GetItemCount) or _G.GetItemCount
+    if type(getCount) == "function" then
+        local ok, cnt = pcall(getCount, itemID)
+        return ok and type(cnt) == "number" and cnt > 0
     end
     return false
 end
@@ -111,6 +132,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
     local prunedReasons = {}
     local unlockByFaction = {}
     local questRepGate = {}
+    local gatedFactions = {}
 
     for qID, rec in pairs(graph.quests) do
         local ok, reason = CheckQuestEligibility(rec, snapshot)
@@ -126,14 +148,27 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                     bucket[#bucket + 1] = qID
                 end
             end
+            local trackGate = not rec.isRepeatable and not (rec.dungeonID and PVP_OR_TRANSIT_INSTANCES[rec.dungeonID])
             if not IsRepMet(rec.minRep, snapshot) then
                 questRepGate[qID] = rec.minRep
+                if trackGate then gatedFactions[rec.minRep.factionID] = true end
             elseif not IsRepMet(rec.finisherMinRep, snapshot) then
                 questRepGate[qID] = rec.finisherMinRep
+                if trackGate then gatedFactions[rec.finisherMinRep.factionID] = true end
             end
         else
             prunedReasons[qID] = reason
         end
+    end
+
+    local function UnlocksGatedFaction(rec)
+        if not rec or type(rec.rewardRep) ~= "table" then return false end
+        for _, repEntry in ipairs(rec.rewardRep) do
+            if type(repEntry.factionID) == "number" and (repEntry.amount or 0) > 0 and gatedFactions[repEntry.factionID] then
+                return true
+            end
+        end
+        return false
     end
 
     local activeQuests = snapshot.activeQuests or {}
@@ -201,18 +236,36 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                 end
             else
                 if node.kind == "pickup" then
-                    local prereqOk, prereqReason = ArePrereqsMet(rec, snapshot)
-                    if prereqOk then
-                        state.status = "ready"
-                        if logPressure and not (options.targetSet and options.targetSet[qID]) then
-                            state.suppressed = true
-                            state.reason = "log_pressure"
-                        end
-                        readyNodes[#readyNodes + 1] = node
-                    else
+                    local isExplicitTarget = options.targetSet and options.targetSet[qID]
+                    if rec.starterItemID and not HasItemInBags(rec.starterItemID, snapshot) then
                         state.status = "locked"
-                        state.reason = prereqReason
+                        state.reason = "missing_starter_item:" .. rec.starterItemID
                         lockedNodes[#lockedNodes + 1] = node
+                    elseif #(node.locations or {}) == 0 and not rec.starterItemID and not isExplicitTarget then
+                        state.status = "locked"
+                        state.reason = "no_starter_location"
+                        lockedNodes[#lockedNodes + 1] = node
+                    elseif rec.isRepeatable and not options.allowRepeatable and not isExplicitTarget and not UnlocksGatedFaction(rec) then
+                        state.status = "locked"
+                        state.reason = "repeatable_skipped"
+                        lockedNodes[#lockedNodes + 1] = node
+                    else
+                        local prereqOk, prereqReason = ArePrereqsMet(rec, snapshot)
+                        if prereqOk then
+                            state.status = "ready"
+                            if rec.isRepeatable then
+                                state.isRepeatable = true
+                            end
+                            if logPressure and not isExplicitTarget then
+                                state.suppressed = true
+                                state.reason = "log_pressure"
+                            end
+                            readyNodes[#readyNodes + 1] = node
+                        else
+                            state.status = "locked"
+                            state.reason = prereqReason
+                            lockedNodes[#lockedNodes + 1] = node
+                        end
                     end
                 else
                     state.status = "pending"

@@ -51,6 +51,9 @@ function EventBus:DispatchPlan(plan, snapshot)
 
     local journey = nil
     local polyline = {}
+    local details = first and CR.UI.TrackerDock and CR.UI.TrackerDock.ResolveLocationDetails
+        and CR.UI.TrackerDock:ResolveLocationDetails(first, plan and plan.graph, snapshot) or nil
+
     if first and targetLoc and snapshot and snapshot.position and CR.Navigation.TravelOracle then
         journey = CR.Navigation.TravelOracle:PlanJourney(snapshot.position, targetLoc, snapshot)
         local leg1 = journey and journey.legs and journey.legs[1]
@@ -58,11 +61,11 @@ function EventBus:DispatchPlan(plan, snapshot)
         polyline = CR.Navigation.TravelOracle:GetGroundPolyline(snapshot.position, steerPos, snapshot)
 
         local title = (CR.UI.TrackerDock and CR.UI.TrackerDock.FormatNodeLine and CR.UI.TrackerDock:FormatNodeLine(first, plan.graph)) or first.id
-        local subtitle = nil
+        local subtitle = details
         if areaRes and areaRes.label then
-            subtitle = areaRes.label
+            subtitle = details and (areaRes.label .. "\n" .. details) or areaRes.label
         elseif leg1 and leg1.kind ~= "walk" then
-            subtitle = leg1.label
+            subtitle = details and (leg1.label .. "\n" .. details) or leg1.label
         end
 
         if CR.Navigation.MapLines and CR.Navigation.MapLines.SetRoute then
@@ -101,13 +104,17 @@ function CR:RunSolveNow(options)
     local targetSet = {}
     for _, qID in ipairs(targets) do targetSet[qID] = true end
 
-    local collapsed = self.Graph.LiveCollapse:Collapse(graph, snapshot, { targetSet = targetSet })
     local mode = self.Config:Get("mode")
+    local preset = self.Config:Get("autoPreset")
+    local collapsed = self.Graph.LiveCollapse:Collapse(graph, snapshot, {
+        targetSet = targetSet,
+        allowRepeatable = (mode == "auto" and preset == "reputation"),
+    })
     local includeAll = mode == "target" or mode == "dungeon_prep"
     local clusters = self.Graph.SpatialCluster:Build(collapsed, includeAll)
     local config = {
         mode = mode,
-        autoPreset = self.Config:Get("autoPreset"),
+        autoPreset = preset,
         targetSubMode = self.Config:Get("targetSubMode"),
         selectedDungeonID = self.Config:Get("selectedDungeonID"),
         reputationFactionID = self.Config:Get("reputationFactionID"),
@@ -161,12 +168,16 @@ function EventBus:MarkDirty(reason, immediate, customDelay)
             local targets = CR.Config:GetTargetQuests()
             local targetSet = {}
             for _, qID in ipairs(targets) do targetSet[qID] = true end
-            local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapshot, { targetSet = targetSet })
             local mode = CR.Config:Get("mode")
+            local preset = CR.Config:Get("autoPreset")
+            local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapshot, {
+                targetSet = targetSet,
+                allowRepeatable = (mode == "auto" and preset == "reputation"),
+            })
             local clusters = CR.Graph.SpatialCluster:Build(collapsed, mode == "target" or mode == "dungeon_prep")
             local cfg = {
                 mode = mode,
-                autoPreset = CR.Config:Get("autoPreset"),
+                autoPreset = preset,
                 targetSubMode = CR.Config:Get("targetSubMode"),
                 selectedDungeonID = CR.Config:Get("selectedDungeonID"),
                 reputationFactionID = CR.Config:Get("reputationFactionID"),

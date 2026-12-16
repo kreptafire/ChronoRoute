@@ -10,6 +10,18 @@ SpatialCluster.AREA_RADIUS_YARDS = 150
 
 local MAP_PCT_TO_YARDS = 40
 
+local function ResolveInstanceID(loc, quest)
+    local uiMapID = (loc and loc.uiMapID) or (quest and quest.zoneMapID)
+    if loc and loc.coordSpace == "map" and uiMapID then
+        local net = CR.Navigation and CR.Navigation.TravelNetwork
+        if net and net.GetInstanceForMap then
+            local inferred = net:GetInstanceForMap(uiMapID)
+            if inferred ~= nil then return inferred end
+        end
+    end
+    return (loc and loc.instanceID) or (quest and quest.instanceID) or 1
+end
+
 local function PrimaryLocation(node, playerPos)
     local locs = node and node.locations
     if type(locs) ~= "table" or #locs == 0 then
@@ -87,6 +99,11 @@ function SpatialCluster:Build(collapsed, includeAllEligible)
         local quest = collapsed.graph.quests[node.questID]
         local cKind = ClusterKindForNode(node, quest)
         local loc = PrimaryLocation(node, pos)
+        if not includeAllEligible and node.kind == "pickup" and not loc and not (quest and quest.starterItemID) then
+            -- Skip unlocatable auto pickups so we never route the player with zero coordinates
+            loc = nil
+        else
+        local resolvedInst = ResolveInstanceID(loc, quest)
 
         local assigned
         if cKind == "dungeon" then
@@ -98,7 +115,7 @@ function SpatialCluster:Build(collapsed, includeAllEligible)
                     kind = "dungeon",
                     zoneMapID = (loc and loc.uiMapID) or (quest and quest.zoneMapID),
                     uiMapID = (loc and loc.uiMapID) or (quest and quest.zoneMapID),
-                    instanceID = (quest and quest.instanceID) or (loc and loc.instanceID) or 0,
+                    instanceID = resolvedInst,
                     x = (loc and loc.x) or 0,
                     y = (loc and loc.y) or 0,
                     coordSpace = loc and loc.coordSpace or nil,
@@ -125,7 +142,7 @@ function SpatialCluster:Build(collapsed, includeAllEligible)
                     id = cKind .. ":" .. (#clusters + 1),
                     kind = cKind,
                     uiMapID = loc and loc.uiMapID or (quest and quest.zoneMapID),
-                    instanceID = (loc and loc.instanceID) or (quest and quest.instanceID) or 1,
+                    instanceID = resolvedInst,
                     x = (loc and loc.x) or 0,
                     y = (loc and loc.y) or 0,
                     coordSpace = loc and loc.coordSpace or nil,
@@ -153,6 +170,7 @@ function SpatialCluster:Build(collapsed, includeAllEligible)
             assigned.estimatedWorkSeconds = assigned.estimatedWorkSeconds + (node.estimatedWorkSeconds or 6)
         end
         nodeToCluster[node.id] = assigned
+        end
     end
 
     return clusters, nodeToCluster

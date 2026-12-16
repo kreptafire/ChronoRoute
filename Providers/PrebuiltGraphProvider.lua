@@ -73,6 +73,7 @@ local function ExpandQuest(qID, raw)
         chainDepth = raw.cd or 0,
         downstreamXP = raw.dx or 0,
         starters = starters,
+        starterItemID = raw.si,
         finishers = finishers,
         objectives = objectives,
     }
@@ -158,7 +159,26 @@ function Provider:CollectQuests(snapshot, options)
             addQuestWithPrereqs(qID, 0)
         end
         if not next(wanted) then
-            for qID in pairs(ds.quests) do wanted[qID] = true end
+            local pLevel = (snapshot and snapshot.level) or 1
+            local curMapID = snapshot and snapshot.position and snapshot.position.uiMapID
+            local net = CR.Navigation and CR.Navigation.TravelNetwork
+            local curInst = (snapshot and snapshot.position and snapshot.position.instanceID)
+                or (curMapID and net and net:GetInstanceForMap(curMapID))
+            if curInst ~= nil and net and type(ds.byZone) == "table" then
+                for z, zQuests in pairs(ds.byZone) do
+                    if net:GetInstanceForMap(z) == curInst then
+                        for _, qID in ipairs(zQuests) do
+                            local raw = ds.quests[qID]
+                            if raw and not raw.rp and (raw.ml or 1) <= pLevel and (raw.ql or raw.ml or 1) >= (pLevel - 10) then
+                                addQuestWithPrereqs(qID, 0)
+                            end
+                        end
+                    end
+                end
+            end
+            if not next(wanted) then
+                for qID in pairs(ds.quests) do wanted[qID] = true end
+            end
         end
     end
 
