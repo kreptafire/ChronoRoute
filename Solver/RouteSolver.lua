@@ -14,7 +14,7 @@ RouteSolver.HARD_COMMIT_WINDOW = 4
 RouteSolver.TWO_OPT_MIN_SAVINGS_SEC = 15
 RouteSolver.HUB_BATCH_RADIUS_YARDS = 85
 RouteSolver.HUB_HOLDBACK_MAX_FIELD_SEC = 120
-RouteSolver.SOP_WINDOW_LIMIT = 20
+RouteSolver.SOP_WINDOW_LIMIT = 14
 RouteSolver.EN_ROUTE_TURNIN_MAX_DETOUR_SEC = 20
 RouteSolver.EN_ROUTE_PICKUP_MAX_DETOUR_SEC = 18
 RouteSolver.EN_ROUTE_PICKUP_MATCH_YARDS = 350
@@ -649,7 +649,7 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
     local bestCost = evaluatePrefixCost(orderedNodes)
     local maxBlock = math.min(3, limit - 1)
 
-    for _ = 1, 3 do
+    for _ = 1, 2 do
         local improved = false
 
         -- Neighborhood A: Precedence-constrained Or-opt block relocation (L = 1..3, preserves internal order)
@@ -759,7 +759,7 @@ local function MarkNodeDone(doneTbl, node)
 end
 
 local function PolishInsertedFrontBlocks(kept, frontInsertedIDs, startPos, collapsed, snapshot, oracle, minFloor)
-    local count = #kept
+    local count = math.min(#kept, 16)
     if count < 2 or not oracle or not startPos then
         return kept
     end
@@ -771,7 +771,7 @@ local function PolishInsertedFrontBlocks(kept, frontInsertedIDs, startPos, colla
     local function isValidKept(seq)
         local simDone = {}
         local seenQuest = {}
-        for idx = 1, #seq do
+        for idx = 1, count do
             local n = seq[idx]
             if not IsNodeSatisfied(n, simDone, graph, snapshot, collapsed) then
                 return false
@@ -797,7 +797,7 @@ local function PolishInsertedFrontBlocks(kept, frontInsertedIDs, startPos, colla
         local cPos = startPos
         local prevNode = nil
         local prevLoc = nil
-        for idx = 1, #seq do
+        for idx = 1, count do
             local n = seq[idx]
             local nextNode = seq[idx + 1]
             local nextHint = nextNode and NodeLocation(nextNode) or nil
@@ -809,7 +809,7 @@ local function PolishInsertedFrontBlocks(kept, frontInsertedIDs, startPos, colla
             then
                 batchBonus = -2.0
             end
-            local tie = -0.02 * (#seq - idx)
+            local tie = -0.02 * (count - idx)
             total = total + t + (n.estimatedWorkSeconds or 6) + batchBonus + tie
             prevNode = n
             if loc then
@@ -857,7 +857,9 @@ local function PolishInsertedFrontBlocks(kept, frontInsertedIDs, startPos, colla
                         if not sameOrder and isValidKept(cand) then
                             local candCost = evalKeptCost(cand)
                             if candCost < (bestCost - 3.0) then
-                                kept = cand
+                                for k = 1, count do
+                                    kept[k] = cand[k]
+                                end
                                 bestCost = candCost
                                 improved = true
                                 restarted = true
@@ -934,7 +936,8 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
     table.sort(readyNodes, function(a, b) return tostring(a.id) < tostring(b.id) end)
 
     -- Pass A: Always turn in ready quests that are genuinely on the way
-    local turninMaxScan = 12
+    local turninMaxScan = 8
+    local turninMaxExtraYards = (self.EN_ROUTE_TURNIN_MAX_DETOUR_SEC + 15) * 16
     for _, tNode in ipairs(readyNodes) do
         if tNode.kind == "turnin" and not isBlockedNode(tNode) and NodeLocation(tNode) then
             local existingIdx = findIndexByID(tNode.id)
@@ -951,16 +954,21 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                             and (prevLoc.instanceID or 1) == (nextLoc.instanceID or 1)
                             and (insLoc.instanceID or 1) == (prevLoc.instanceID or 1)
                         then
-                            local doneBefore = buildDoneBefore(pos)
-                            if IsNodeSatisfied(tNode, doneBefore, graph, snapshot, collapsed) then
-                                local directSec = oracle:EstimateTravelSeconds(prevLoc, nextLoc, snapshot)
-                                local legA = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot)
-                                local legB = oracle:EstimateTravelSeconds(insLoc, nextLoc, snapshot)
-                                local detour = (legA + legB) - directSec
-                                if detour <= self.EN_ROUTE_TURNIN_MAX_DETOUR_SEC and legA <= (directSec + 12) then
-                                    if detour < bestDetour - 1e-6 then
-                                        bestDetour = detour
-                                        bestPos = pos
+                            local dDirect = LocationPairDistance(prevLoc, nextLoc)
+                            local dA = LocationPairDistance(prevLoc, insLoc)
+                            local dB = LocationPairDistance(insLoc, nextLoc)
+                            if dDirect == math.huge or dA == math.huge or dB == math.huge or (dA + dB - dDirect) <= turninMaxExtraYards then
+                                local doneBefore = buildDoneBefore(pos)
+                                if IsNodeSatisfied(tNode, doneBefore, graph, snapshot, collapsed) then
+                                    local directSec = oracle:EstimateTravelSeconds(prevLoc, nextLoc, snapshot)
+                                    local legA = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot)
+                                    local legB = oracle:EstimateTravelSeconds(insLoc, nextLoc, snapshot)
+                                    local detour = (legA + legB) - directSec
+                                    if detour <= self.EN_ROUTE_TURNIN_MAX_DETOUR_SEC and legA <= (directSec + 12) then
+                                        if detour < bestDetour - 1e-6 then
+                                            bestDetour = detour
+                                            bestPos = pos
+                                        end
                                     end
                                 end
                             end
@@ -1043,6 +1051,7 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                         if firstMatchIdx then
                             local existingIdx = findIndexByID(pNode.id)
                             if not existingIdx or existingIdx > firstMatchIdx then
+                                local pickupMaxExtraYards = (self.EN_ROUTE_PICKUP_MAX_DETOUR_SEC + 15) * 16
                                 local bestPos, bestDetour = nil, math.huge
                                 for pos = minFloor, firstMatchIdx do
                                     local prevLoc = (pos == 1) and startPos or NodeLocation(orderedNodes[pos - 1])
@@ -1053,16 +1062,21 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                                         and (prevLoc.instanceID or 1) == (nextLoc.instanceID or 1)
                                         and (insLoc.instanceID or 1) == (prevLoc.instanceID or 1)
                                     then
-                                        local doneBefore = buildDoneBefore(pos)
-                                        if IsNodeSatisfied(pNode, doneBefore, graph, snapshot, collapsed) then
-                                            local directSec = oracle:EstimateTravelSeconds(prevLoc, nextLoc, snapshot)
-                                            local legA = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot)
-                                            local legB = oracle:EstimateTravelSeconds(insLoc, nextLoc, snapshot)
-                                            local detour = (legA + legB) - directSec
-                                            if detour <= self.EN_ROUTE_PICKUP_MAX_DETOUR_SEC then
-                                                if not bestPos or detour < (bestDetour - betterMargin) then
-                                                    bestDetour = detour
-                                                    bestPos = pos
+                                        local dDirect = LocationPairDistance(prevLoc, nextLoc)
+                                        local dA = LocationPairDistance(prevLoc, insLoc)
+                                        local dB = LocationPairDistance(insLoc, nextLoc)
+                                        if dDirect == math.huge or dA == math.huge or dB == math.huge or (dA + dB - dDirect) <= pickupMaxExtraYards then
+                                            local doneBefore = buildDoneBefore(pos)
+                                            if IsNodeSatisfied(pNode, doneBefore, graph, snapshot, collapsed) then
+                                                local directSec = oracle:EstimateTravelSeconds(prevLoc, nextLoc, snapshot)
+                                                local legA = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot)
+                                                local legB = oracle:EstimateTravelSeconds(insLoc, nextLoc, snapshot)
+                                                local detour = (legA + legB) - directSec
+                                                if detour <= self.EN_ROUTE_PICKUP_MAX_DETOUR_SEC then
+                                                    if not bestPos or detour < (bestDetour - betterMargin) then
+                                                        bestDetour = detour
+                                                        bestPos = pos
+                                                    end
                                                 end
                                             end
                                         end
@@ -1404,13 +1418,15 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
                 local canEvaluate = oracle and fLoc and ((isFrontEligible and #kept >= 1) or (#kept > self.HARD_COMMIT_WINDOW))
                 if canEvaluate then
                     local bestDetour = math.huge
-                    local minPos
+                    local minPos, maxPos
                     if isFrontEligible then
                         minPos = (pinnedID and kept[1] and kept[1].questID == pinnedID and fNode.questID ~= pinnedID) and 2 or 1
+                        maxPos = #kept + 1
                     else
                         minPos = self.HARD_COMMIT_WINDOW + 1
+                        maxPos = math.min(#kept + 1, self.HARD_COMMIT_WINDOW + 12)
                     end
-                    for pos = minPos, #kept + 1 do
+                    for pos = minPos, maxPos do
                         local doneBefore = {}
                         for k = 1, pos - 1 do
                             MarkNodeDone(doneBefore, kept[k])
@@ -1686,14 +1702,17 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                         if wTurnLoc and LocationPairDistance(loc, wTurnLoc) <= self.HUB_BATCH_RADIUS_YARDS then
                                             local wLoc = BestNodeLocation(w, curPos, loc, oracle, evalSnap)
                                             if wLoc then
-                                                local tCurW = oracle:EstimateTravelSeconds(curPos, wLoc, evalSnap)
-                                                if tCurW <= self.HUB_HOLDBACK_MAX_FIELD_SEC then
-                                                    local tWHub = oracle:EstimateTravelSeconds(wLoc, loc, evalSnap)
-                                                    local roundTripSavings = (t + tWHub) - tCurW
-                                                    if roundTripSavings > 18 then
-                                                        local pen = math.min(95, roundTripSavings + (w.estimatedWorkSeconds or 45))
-                                                        if pen > holdbackPenalty then
-                                                            holdbackPenalty = pen
+                                                local dCurW = LocationPairDistance(curPos, wLoc)
+                                                if dCurW == math.huge or dCurW <= (self.HUB_HOLDBACK_MAX_FIELD_SEC * 14) then
+                                                    local tCurW = oracle:EstimateTravelSeconds(curPos, wLoc, evalSnap)
+                                                    if tCurW <= self.HUB_HOLDBACK_MAX_FIELD_SEC then
+                                                        local tWHub = oracle:EstimateTravelSeconds(wLoc, loc, evalSnap)
+                                                        local roundTripSavings = (t + tWHub) - tCurW
+                                                        if roundTripSavings > 18 then
+                                                            local pen = math.min(95, roundTripSavings + (w.estimatedWorkSeconds or 45))
+                                                            if pen > holdbackPenalty then
+                                                                holdbackPenalty = pen
+                                                            end
                                                         end
                                                     end
                                                 end

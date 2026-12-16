@@ -384,40 +384,47 @@ local function ComputeQuestBagSignature(plan, snapshot)
         return "", "", ""
     end
     local lc = CR.Graph and CR.Graph.LiveCollapse
-    local itemIDs = {}
-    local seen = {}
+    local sigParts = {}
+    local sigSeen = {}
     local questIDs = {}
     local seenQuests = {}
-    local function addItem(id)
-        if type(id) == "number" and id > 0 and not seen[id] then
-            seen[id] = true
-            itemIDs[#itemIDs + 1] = id
-        end
-    end
+    local activeQuests = snapshot and snapshot.activeQuests
     for _, node in ipairs(plan.orderedNodes or {}) do
-        if type(node.itemID) == "number" then addItem(node.itemID) end
         local qID = node.questID
         if type(qID) == "number" and qID > 0 and not seenQuests[qID] then
             seenQuests[qID] = true
             questIDs[#questIDs + 1] = qID
-        end
-        local rec = qID and plan.graph.quests[qID]
-        if rec then
-            if type(rec.starterItemID) == "number" then addItem(rec.starterItemID) end
-            for _, ob in ipairs(rec.objectives or {}) do
-                if type(ob.itemID) == "number" then addItem(ob.itemID) end
+            local rec = plan.graph.quests[qID]
+            if rec and lc and lc.GetBagItemCount then
+                if type(rec.starterItemID) == "number" and rec.starterItemID > 0 then
+                    local key = "s:" .. tostring(rec.starterItemID)
+                    if not sigSeen[key] then
+                        sigSeen[key] = true
+                        local have = lc:GetBagItemCount(rec.starterItemID, snapshot) or 0
+                        sigParts[#sigParts + 1] = key .. ":" .. (have >= 1 and "1" or "0")
+                    end
+                end
+                if rec.isDirectTurnin and not (activeQuests and activeQuests[qID]) then
+                    for _, ob in ipairs(rec.objectives or {}) do
+                        if type(ob.itemID) == "number" and ob.itemID > 0 then
+                            local key = "d:" .. tostring(ob.itemID)
+                            if not sigSeen[key] then
+                                sigSeen[key] = true
+                                local have = lc:GetBagItemCount(ob.itemID, snapshot) or 0
+                                local need = tonumber(ob.need) or 1
+                                sigParts[#sigParts + 1] = key .. ":" .. (have >= need and "1" or "0")
+                            end
+                        end
+                    end
+                end
             end
         end
     end
 
     local itemSig = ""
-    if #itemIDs > 0 and lc and lc.GetBagItemCount then
-        table.sort(itemIDs)
-        local parts = {}
-        for i, id in ipairs(itemIDs) do
-            parts[i] = tostring(id) .. ":" .. tostring(lc:GetBagItemCount(id, snapshot) or 0)
-        end
-        itemSig = table.concat(parts, ",")
+    if #sigParts > 0 then
+        table.sort(sigParts)
+        itemSig = table.concat(sigParts, ",")
     end
 
     local objParts = {}
@@ -708,7 +715,7 @@ function EventBus:HandleQuestProgressUpdate(event)
         if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.InvalidateCache then
             CR.Navigation.ObjectiveAreaGuidance:InvalidateCache()
         end
-        self:MarkDirty(event or "QUEST_LOG_UPDATE", false)
+        self:MarkDirty(event or "QUEST_LOG_UPDATE", false, 0.08)
         if prof and t0 then
             local ms, kb = prof:End("HandleQuestProgressUpdate", t0, m0, "structural")
             prof:RecordEvent(event or "QUEST_LOG_UPDATE", "full_solve", ms, kb)
@@ -718,8 +725,9 @@ function EventBus:HandleQuestProgressUpdate(event)
 
     if progressChange then
         prevSnap.activeQuests = liveActive
-        local _, objSig, finSig = ComputeQuestBagSignature(plan, prevSnap)
+        local bagSig, objSig, finSig = ComputeQuestBagSignature(plan, prevSnap)
         self._lastQuestSigPlan = plan
+        self._lastQuestBagSig = bagSig
         self._lastQuestObjSig = objSig
         self._lastQuestObjFinSig = finSig
         self:RefreshObjectiveProgressUI(plan, prevSnap)
@@ -889,12 +897,21 @@ function EventBus:MarkDirty(reason, immediate, customDelay)
     if IsForceReplanReason(reason) then
         self._pendingForceReplan = true
     end
-    if self.timerPending then return end
     local delay = customDelay or (immediate and 0 or 0.35)
+    if self.timerPending then
+        if not self._pendingDelay or delay >= self._pendingDelay then
+            return
+        end
+    end
     if _G.C_Timer and _G.C_Timer.After then
+        self._timerSeq = (self._timerSeq or 0) + 1
+        local mySeq = self._timerSeq
+        self._pendingDelay = delay
         self.timerPending = true
         _G.C_Timer.After(delay, function()
+            if mySeq ~= EventBus._timerSeq then return end
             EventBus.timerPending = nil
+            EventBus._pendingDelay = nil
             if not EventBus.dirty then return end
             EventBus.dirty = nil
             local forceThisRun = EventBus._pendingForceReplan == true
@@ -1127,7 +1144,7 @@ if _G.CreateFrame then
                 CR.Config:ClearTargets()
                 CR.Config:Set("mode", "auto")
             end
-            EventBus:MarkDirty(event, false, 0.20)
+            EventBus:MarkDirty(event, false, 0.05)
             return
         elseif event == "QUEST_ACCEPTED" then
             CR.Config:Init()
@@ -1142,7 +1159,7 @@ if _G.CreateFrame then
                 end
             end
             EventBus:InvalidateGraphCache()
-            EventBus:MarkDirty(event, false, 0.20)
+            EventBus:MarkDirty(event, false, 0.05)
             return
         elseif event == "QUEST_REMOVED" or event == "PLAYER_LEVEL_UP" then
             EventBus:InvalidateGraphCache()

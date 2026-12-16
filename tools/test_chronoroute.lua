@@ -5234,4 +5234,194 @@ do
     assertEq(wovenBetter[3].id, "obj:93022:1", "Camp Stop follows cleanly after picking up 93023")
 end
 
+-- Test 42: Post-loot zero full-solve, TravelOracle scalar parity & solver speed, World Map Quest Log opt-out, MarkDirty preemption & XPBuffBar combat guard
+do
+    print("[Test 42] Post-loot noop, TravelOracle scalar parity, solver benchmark, Quest Log isolation & timer preemption")
+    local eb = CR.EventBus
+    local rs = CR.Solver.RouteSolver
+    local qg = CR.Graph.QuestGraph
+    local lc = CR.Graph.LiveCollapse
+    local oracle = CR.Navigation.TravelOracle
+    local rqt = CR.Automation.RouteQuestTracker
+    local xpBar = CR.UI.XPBuffBar
+
+    -- 1) Partial loot on active quest with itemID must be objective_progress -> noop (NOT full_solve on BAG_UPDATE_DELAYED)
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedDirty = eb.dirty
+    local savedCap = CR.Compat.CharacterAPI
+    local savedBagFn = lc.GetBagItemCount
+    local savedLiveObj = _G.C_QuestLog and _G.C_QuestLog.GetQuestObjectives
+    local savedQuestObjCompat = CR.Compat.QuestAPI and CR.Compat.QuestAPI.GetQuestObjectives
+
+    local lootGraph = qg:New():BuildFromRecords({
+        [94001] = {
+            questID = 94001, name = "Collect Droplets", minLevel = 50, questLevel = 55, rewardXP = 4000,
+            objectives = { { index = 1, kind = "item", itemID = 55001, need = 3, locations = { { uiMapID = 1448, instanceID = 1, x = 50, y = 50, coordSpace = "map" } } } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 60, y = 60, coordSpace = "map" } },
+        },
+        [94002] = {
+            questID = 94002, name = "Direct Feathers", minLevel = 50, questLevel = 55, rewardXP = 4000,
+            isDirectTurnin = true,
+            objectives = { { index = 1, kind = "item", itemID = 55002, need = 5, locations = { { uiMapID = 1448, instanceID = 1, x = 70, y = 70, coordSpace = "map" } } } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 60, y = 60, coordSpace = "map" } },
+        },
+    })
+    local bagState = { [55001] = 0, [55002] = 0 }
+    local liveObjs = { { text = "0/3 Toxic Droplet", numFulfilled = 0, numRequired = 3, finished = false } }
+    local snapLoot = {
+        flavor = "forever", level = 55, faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 50, y = 50, mapX = 50, mapY = 50, coordSpace = "map" },
+        bagItems = bagState,
+        activeQuests = { [94001] = { questID = 94001, isComplete = false, objectives = { { text = "0/3 Toxic Droplet", numFulfilled = 0, numRequired = 3, finished = false } } } },
+        completedQuests = {}, reputations = {},
+    }
+    local planLoot = {
+        graph = lootGraph,
+        orderedNodes = { lootGraph.nodes["obj:94001:1"], lootGraph.nodes["turnin:94002"] },
+    }
+    CR.currentPlan = planLoot
+    CR.lastSnapshot = snapLoot
+    CR.Compat.CharacterAPI = {
+        GetPosition = function() return snapLoot.position end,
+        GetActiveQuests = function() return { [94001] = { questID = 94001, isComplete = false, objectives = liveObjs } } end,
+        GetTrashInfo = function() return 0 end,
+        GetFreeBagSlots = function() return 14 end,
+        GetDurabilityInfo = function() return 100, 0 end,
+    }
+    if _G.C_QuestLog then _G.C_QuestLog.GetQuestObjectives = function(qID) return qID == 94001 and liveObjs or {} end end
+    if CR.Compat.QuestAPI then
+        CR.Compat.QuestAPI.GetActiveQuests = function() return { [94001] = { questID = 94001, isComplete = false, objectives = liveObjs } } end
+        CR.Compat.QuestAPI.GetQuestObjectives = function(_, qID) return qID == 94001 and liveObjs or {} end
+    end
+    eb._lastQuestSigPlan = nil
+    eb._lastQuestBagSig = nil
+    eb._lastQuestObjSig = nil
+    eb._lastQuestObjFinSig = nil
+    eb.dirty = nil
+
+    -- Baseline seed
+    assertEq(eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED"), "noop", "Baseline loot check returns noop")
+    -- Partial loot: bag item 0->1 + quest progress 0/3 -> 1/3
+    bagState[55001] = 1
+    liveObjs = { { text = "1/3 Toxic Droplet", numFulfilled = 1, numRequired = 3, finished = false } }
+    assertEq(eb:HandleQuestProgressUpdate("UNIT_QUEST_LOG_CHANGED"), "objective_progress", "Partial loot updates UI via objective_progress")
+    assertEq(eb.dirty, nil, "Partial loot must NOT queue full solve during quest log event")
+    assertEq(eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED"), "noop", "Follow-up BAG_UPDATE_DELAYED after partial loot must be noop (no full_solve)")
+    assertEq(eb.dirty, nil, "Partial active quest item loot must never dirty EventBus")
+
+    -- Inactive direct turn-in crossing 5/5 must still trigger full_solve via bag threshold
+    bagState[55002] = 5
+    assertEq(eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED"), "full_solve", "Inactive direct-turn-in crossing threshold must still trigger full_solve")
+
+    -- Restore globals for remaining subtests
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    eb.dirty = savedDirty
+    CR.Compat.CharacterAPI = savedCap
+    lc.GetBagItemCount = savedBagFn
+    if _G.C_QuestLog then _G.C_QuestLog.GetQuestObjectives = savedLiveObj end
+    if CR.Compat.QuestAPI then CR.Compat.QuestAPI.GetQuestObjectives = savedQuestObjCompat end
+
+    -- 2) Zero-alloc TravelOracle:EstimateTravelSeconds parity + 30-node/60-ready solve speed benchmark
+    oracle:ClearCache()
+    local parityPairs = {
+        { { uiMapID = 1448, instanceID = 1, x = 40, y = 40, coordSpace = "map" }, { uiMapID = 1448, instanceID = 1, x = 55, y = 60, coordSpace = "map" }, { faction = "Alliance", level = 55, knownFlightNodes = {} } },
+        { { uiMapID = 1448, instanceID = 1, x = 62, y = 24, coordSpace = "map" }, { uiMapID = 1447, instanceID = 1, x = 35, y = 50, coordSpace = "map" }, { faction = "Alliance", level = 55, knownFlightNodes = { [49] = true, [44] = true } } },
+        { { uiMapID = 1450, instanceID = 1, x = 44, y = 45, coordSpace = "map" }, { uiMapID = 1452, instanceID = 1, x = 62, y = 38, coordSpace = "map" }, { faction = "Alliance", level = 55, classFile = "DRUID", reputations = { [576] = -3000 }, knownFlightNodes = { [69] = true, [27] = true, [49] = true, [52] = true } } },
+        { { uiMapID = 1452, instanceID = 1, x = 60, y = 40, coordSpace = "map" }, { uiMapID = 1448, instanceID = 1, x = 62, y = 24, coordSpace = "map" }, { faction = "Alliance", level = 55, hearthReady = true, hearthSourceKind = "item", hearthSourceID = 6948, hearthBindPos = { uiMapID = 1448, instanceID = 1, x = 62, y = 24, coordSpace = "map" }, knownFlightNodes = {} } },
+    }
+    for i, c in ipairs(parityPairs) do
+        oracle:ClearCache()
+        local estSec, estMode = oracle:EstimateTravelSeconds(c[1], c[2], c[3])
+        local planJ = oracle:PlanJourney(c[1], c[2], c[3])
+        assertTrue(math.abs(estSec - planJ.seconds) < 0.01, "EstimateTravelSeconds parity mismatch #" .. i .. ": " .. tostring(estSec) .. " vs " .. tostring(planJ.seconds))
+        assertEq(estMode, planJ.mode, "EstimateTravelSeconds mode parity mismatch #" .. i)
+    end
+
+    local benchRecs = {}
+    for idx = 1, 30 do
+        local qID = 95000 + idx
+        benchRecs[qID] = {
+            questID = qID, name = "Bench Q" .. idx, minLevel = 50, questLevel = 55, rewardXP = 4000,
+            starters = { { uiMapID = 1452, instanceID = 1, x = 20 + (idx % 6) * 10, y = 20 + math.floor(idx / 6) * 10, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1452, instanceID = 1, x = 22 + (idx % 6) * 10, y = 22 + math.floor(idx / 6) * 10, coordSpace = "map" } } } },
+            finishers = { { uiMapID = 1452, instanceID = 1, x = 61, y = 38, coordSpace = "map" } },
+        }
+    end
+    local benchGraph = qg:New():BuildFromRecords(benchRecs)
+    local benchSnap = {
+        flavor = "forever", level = 55, faction = "Alliance",
+        position = { uiMapID = 1452, instanceID = 1, x = 25, y = 25, mapX = 25, mapY = 25, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = {}, completedQuests = {}, reputations = {},
+    }
+    local benchCol = lc:Collapse(benchGraph, benchSnap, {})
+    local benchClu = CR.Graph.SpatialCluster:Build(benchCol, false)
+    local bt0 = os.clock()
+    local bPlan = rs:CreateSolveJob(benchCol, benchClu, benchSnap, { mode = "auto", autoPreset = "leveling" }, oracle):RunToCompletion()
+    local stabPlan = rs:StabilizePlan(bPlan, bPlan, benchCol, benchSnap, { oracle = oracle })
+    local dtBench = os.clock() - bt0
+    assertTrue(bPlan and stabPlan and #stabPlan.orderedNodes > 0, "30-quest benchmark solve must produce plan")
+    assertTrue(dtBench < 0.25, "30-quest full solve + StabilizePlan + Weave must finish in <0.25s, took " .. string.format("%.4fs", dtBench))
+
+    -- 3) World Map Quest Log reordering disabled by default & migrated, while Objective Tracker sort remains active
+    local savedDB = _G.ChronoRouteDB
+    _G.ChronoRouteDB = { routeSortQuestLog = true, routeSortTracker = true }
+    CR.Config.db = nil
+    CR.Config:Init()
+    assertEq(CR.Config:Get("routeSortQuestLog"), false, "Config:Init must migrate legacy routeSortQuestLog=true to false")
+    assertEq(CR.Config:Get("routeSortTracker"), true, "Objective Tracker reordering must stay enabled by default")
+
+    local touchedQuestLog = false
+    local savedQSF = _G.QuestScrollFrame
+    _G.QuestScrollFrame = {
+        Contents = {},
+        IsShown = function() return true end,
+        GetChildren = function() touchedQuestLog = true; return end,
+    }
+    rqt:SortQuestLog()
+    assertEq(touchedQuestLog, false, "SortQuestLog without override must leave Blizzard QuestScrollFrame untouched when routeSortQuestLog=false")
+    _G.QuestScrollFrame = savedQSF
+    _G.ChronoRouteDB = savedDB
+    CR.Config.db = nil
+    CR.Config:Init()
+
+    -- 4) MarkDirty faster-delay preemption (0.35s slow timer preempted by 0.05s QUEST_TURNED_IN) + XPBuffBar combat guard
+    local savedTimer = _G.C_Timer
+    local scheduledTimers = {}
+    _G.C_Timer = {
+        After = function(delay, fn)
+            scheduledTimers[#scheduledTimers + 1] = { delay = delay, fn = fn }
+        end,
+    }
+    eb.dirty = nil
+    eb.timerPending = nil
+    eb._pendingDelay = nil
+    eb._timerSeq = 0
+    eb:MarkDirty("UNIT_QUEST_LOG_CHANGED", false)
+    assertEq(#scheduledTimers, 1, "Initial MarkDirty queues 0.35s timer")
+    assertEq(scheduledTimers[1].delay, 0.35, "Slow MarkDirty uses 0.35s delay")
+    eb:MarkDirty("QUEST_TURNED_IN", false, 0.05)
+    assertEq(#scheduledTimers, 2, "Faster 0.05s MarkDirty must preempt pending 0.35s timer")
+    assertEq(scheduledTimers[2].delay, 0.05, "Preempted timer uses 0.05s delay")
+    -- Firing stale timer #1 must NOT clear timerPending / dirty for timer #2
+    scheduledTimers[1].fn()
+    assertEq(eb.dirty, true, "Stale 0.35s timer callback must be ignored once preempted")
+    assertEq(eb.timerPending, true, "Pending state remains active until 0.05s timer fires")
+    eb.dirty = nil
+    eb.timerPending = nil
+    eb._pendingDelay = nil
+    _G.C_Timer = savedTimer
+
+    local savedInCombat = _G.InCombatLockdown
+    _G.InCombatLockdown = function() return true end
+    local combatAnchor = { GetWidth = function() return 240 end }
+    xpBar._pendingCombatRefresh = nil
+    xpBar:AnchorBelow(combatAnchor)
+    assertEq(xpBar._pendingCombatRefresh, combatAnchor, "XPBuffBar:AnchorBelow must defer re-anchoring during InCombatLockdown")
+    _G.InCombatLockdown = savedInCombat
+    xpBar._pendingCombatRefresh = nil
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

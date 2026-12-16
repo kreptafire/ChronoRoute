@@ -24,7 +24,7 @@ Config.DEFAULTS = {
     showArrowETA = true,
     showMapLines = true,
     routeSortTracker = true,
-    routeSortQuestLog = true,
+    routeSortQuestLog = false,
     autoTrackRouteQuests = true,
     showXPBuffs = true,
     showDungeonBanner = true,
@@ -63,6 +63,10 @@ function Config:Init()
     _G.ChronoRouteCharDB = _G.ChronoRouteCharDB or {}
     ApplyDefaults(_G.ChronoRouteDB, self.DEFAULTS)
     ApplyDefaults(_G.ChronoRouteCharDB, self.CHAR_DEFAULTS)
+    if not _G.ChronoRouteDB._migratedDefaultQuestLogSortOff then
+        _G.ChronoRouteDB.routeSortQuestLog = false
+        _G.ChronoRouteDB._migratedDefaultQuestLogSortOff = true
+    end
     self.db = _G.ChronoRouteDB
     self.charDb = _G.ChronoRouteCharDB
 end

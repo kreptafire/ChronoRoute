@@ -5,12 +5,12 @@ CR = CR or _G.ChronoRoute
 local TerrainPathfinder = {}
 CR.Navigation.TerrainPathfinder = TerrainPathfinder
 
-TerrainPathfinder.BUDGET_MS = 3.5
+TerrainPathfinder.BUDGET_MS = 2.0
 TerrainPathfinder.OFF_PATH_YARDS = 45
 TerrainPathfinder.START_BUCKET_YARDS = 16
 TerrainPathfinder.CACHE_MAX = 40
 TerrainPathfinder.CHECK_INTERVAL = 0.5
-TerrainPathfinder.BRANCH_BUDGET_MS = 2.0
+TerrainPathfinder.BRANCH_BUDGET_MS = 1.2
 TerrainPathfinder.branchQueue = {}
 TerrainPathfinder.activeBranchJob = nil
 

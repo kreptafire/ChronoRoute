@@ -573,7 +573,7 @@ end
 
 function RouteQuestTracker:SortQuestLog(scrollFrameOverride)
     if self._isSortingQuestLog then return end
-    if CR.Config and CR.Config.Get and CR.Config:Get("routeSortQuestLog") == false then
+    if not scrollFrameOverride and not (CR.Config and CR.Config.Get and CR.Config:Get("routeSortQuestLog") == true) then
         self:HideQuestLogSectionHeaders()
         return
     end
@@ -710,6 +710,9 @@ function RouteQuestTracker:SortQuestLog(scrollFrameOverride)
 end
 
 function RouteQuestTracker:ScheduleQuestLogSort()
+    if not (CR.Config and CR.Config.Get and CR.Config:Get("routeSortQuestLog") == true) then
+        return
+    end
     if self._questLogSortPending then return end
     self._questLogSortPending = true
     local function run()
@@ -803,7 +806,7 @@ function RouteQuestTracker:InstallHooks()
         end
     end
 
-    if not self._questLogHooksInstalled and _G.hooksecurefunc then
+    if not self._questLogHooksInstalled and _G.hooksecurefunc and CR.Config and CR.Config.Get and CR.Config:Get("routeSortQuestLog") == true then
         local attached = false
         if type(_G.QuestLogQuests_Update) == "function" then
             _G.hooksecurefunc("QuestLogQuests_Update", function()

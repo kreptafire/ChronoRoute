@@ -51,6 +51,7 @@ end
 
 function TravelOracle:ClearCache()
     self._estimateCache = {}
+    self._flightCtxCache = {}
 end
 
 local function PosKey(p)
@@ -61,6 +62,23 @@ local function PosKey(p)
         tonumber(p.mapX or p.x or 0) or 0,
         tonumber(p.mapY or p.y or 0) or 0
     )
+end
+
+-- Coarse spatial key (0.1 map pct or 10 world yards) for high hit-rate cost estimation cache
+local function GridPosKey(p)
+    if not p then return "nil" end
+    local inst = tonumber(p.instanceID) or 1
+    local mapID = tonumber(p.uiMapID) or 0
+    local rawX = tonumber(p.mapX or p.x or 0) or 0
+    local rawY = tonumber(p.mapY or p.y or 0) or 0
+    if p.mapX or p.coordSpace == "map" or (mapID > 0 and rawX >= 0 and rawX <= 100 and rawY >= 0 and rawY <= 100) then
+        local x = math.floor(rawX * 10 + 0.5)
+        local y = math.floor(rawY * 10 + 0.5)
+        return string.format("%d:%d:m:%d:%d", inst, mapID, x, y)
+    end
+    local x = math.floor(rawX / 10 + 0.5)
+    local y = math.floor(rawY / 10 + 0.5)
+    return string.format("%d:%d:w:%d:%d", inst, mapID, x, y)
 end
 
 TravelOracle.CROSS_ZONE_WALK_FACTOR = 1.55 -- Roads and mountain passes add ~55% over straight-line Euclidean across zone borders
@@ -77,7 +95,7 @@ local function IsBlockedByTimbermaw(wFrom, wTo, snapshot)
     return type(rep) == "number" and rep < 0
 end
 
-local function BuildDirectWalk(wFrom, wTo, speed, snapshot)
+local function DirectWalkSeconds(wFrom, wTo, speed, snapshot)
     if IsBlockedByTimbermaw(wFrom, wTo, snapshot) then
         return nil
     end
@@ -85,7 +103,12 @@ local function BuildDirectWalk(wFrom, wTo, speed, snapshot)
     if dist == math.huge then return nil end
     local crossZone = wFrom.uiMapID and wTo.uiMapID and wFrom.uiMapID ~= wTo.uiMapID
     local factor = crossZone and TravelOracle.CROSS_ZONE_WALK_FACTOR or 1.0
-    local sec = (dist * factor) / speed
+    return (dist * factor) / speed
+end
+
+local function BuildDirectWalk(wFrom, wTo, speed, snapshot)
+    local sec = DirectWalkSeconds(wFrom, wTo, speed, snapshot)
+    if not sec then return nil end
     return {
         seconds = sec,
         mode = "walk",
@@ -99,6 +122,130 @@ local function BuildDirectWalk(wFrom, wTo, speed, snapshot)
             },
         },
     }
+end
+
+-- Cache static per-continent/faction node slices so PlanSameContinent/EstimateSameContinentSeconds
+-- do not rescan unrelated continents or opposing-faction nodes on every distance lookup.
+local function GetFlightNodesForContinent(net, instanceID, faction)
+    if not net or not net.FLIGHT_NODES then return nil end
+    TravelOracle._flightCtxCache = TravelOracle._flightCtxCache or {}
+    local cacheKey = tostring(net.FLIGHT_NODES) .. ":" .. tostring(instanceID) .. ":" .. tostring(faction)
+    local nodes = TravelOracle._flightCtxCache[cacheKey]
+    if nodes then
+        return nodes
+    end
+    nodes = {}
+    for _, node in pairs(net.FLIGHT_NODES) do
+        if node.instanceID == instanceID and net:IsFactionMatch(node.faction, faction) then
+            nodes[#nodes + 1] = node
+        end
+    end
+    TravelOracle._flightCtxCache[cacheKey] = nodes
+    return nodes
+end
+
+-- Reusable scratch arrays for zero-allocation same-continent travel cost estimation
+local _estOrigNode = {}
+local _estOrigWalk = {}
+local _estOrigDisc = {}
+local _estDestNode = {}
+local _estDestWalk = {}
+
+local function EstimateSameContinentSeconds(wFrom, wTo, snapshot, speed)
+    local net = Net()
+    local bestSec = DirectWalkSeconds(wFrom, wTo, speed, snapshot)
+    local bestMode = bestSec and "walk" or nil
+    if not net then return bestSec, bestMode end
+    if wFrom.instanceID ~= wTo.instanceID then return nil, nil end
+
+    local directDist = DistYards(wFrom, wTo)
+    if directDist < 450 then
+        return bestSec, bestMode
+    end
+
+    if TravelOracle._flightNetwork and type(TravelOracle._flightNetwork.EstimateFlightSeconds) == "function" then
+        local ok, flightSec = pcall(TravelOracle._flightNetwork.EstimateFlightSeconds, TravelOracle._flightNetwork, wFrom, wTo, snapshot)
+        if ok and type(flightSec) == "number" and (not bestSec or flightSec < bestSec) then
+            bestSec = flightSec
+            bestMode = "taxi"
+        end
+    end
+
+    local faction = snapshot and snapshot.faction or "Alliance"
+    local nodes = GetFlightNodesForContinent(net, wFrom.instanceID, faction)
+    local origCount = 0
+    local destCount = 0
+    local maxWalkOrig = TravelOracle.MAX_DISCOVER_FP_WALK_SECONDS
+    local discBonus = TravelOracle.DISCOVER_FP_PREFERENCE_BONUS
+
+    for i = 1, #nodes do
+        local node = nodes[i]
+        local known = net:IsFlightNodeKnown(node, snapshot)
+        if known and not node.druidOnly then
+            local walkFromDest = DistYards(node, wTo) / speed
+            if (not bestSec) or walkFromDest < bestSec then
+                destCount = destCount + 1
+                _estDestNode[destCount] = node
+                _estDestWalk[destCount] = walkFromDest
+            end
+        end
+        local walkToOrigin = DistYards(wFrom, node) / speed
+        if known then
+            if (not bestSec) or walkToOrigin < bestSec then
+                origCount = origCount + 1
+                _estOrigNode[origCount] = node
+                _estOrigWalk[origCount] = walkToOrigin
+                _estOrigDisc[origCount] = false
+            end
+        elseif (not node.druidOnly) and walkToOrigin <= maxWalkOrig then
+            if (not bestSec) or (walkToOrigin - discBonus) < bestSec then
+                origCount = origCount + 1
+                _estOrigNode[origCount] = node
+                _estOrigWalk[origCount] = walkToOrigin
+                _estOrigDisc[origCount] = true
+            end
+        end
+    end
+
+    for i = 1, origCount do
+        local onode = _estOrigNode[i]
+        local origWalk = _estOrigWalk[i]
+        local origDisc = _estOrigDisc[i]
+        local effBonus = origDisc and discBonus or 0
+        if (not bestSec) or (origWalk - effBonus) < bestSec then
+            for j = 1, destCount do
+                local dnode = _estDestNode[j]
+                if onode.nodeID ~= dnode.nodeID then
+                    local destWalk = _estDestWalk[j]
+                    local lowerBound = origWalk + destWalk - effBonus
+                    if (not bestSec) or lowerBound < bestSec then
+                        local flySec = net:EstimateFlightDuration(onode, dnode)
+                        if not flySec and onode.druidOnly and onode.directTargets then
+                            for hubID, hop1Sec in pairs(onode.directTargets) do
+                                local hubNode = net.FLIGHT_NODES[hubID]
+                                if hubNode then
+                                    local hop2Sec = (hubID == dnode.nodeID) and 0 or net:EstimateFlightDuration(hubNode, dnode)
+                                    if hop2Sec then
+                                        flySec = hop1Sec + hop2Sec + 8
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                        if flySec then
+                            local totalSec = origWalk + flySec + destWalk
+                            if (not bestSec) or (totalSec - effBonus) < bestSec then
+                                bestSec = totalSec
+                                bestMode = origDisc and "discover_fp" or "taxi"
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return bestSec, bestMode
 end
 
 local function PlanSameContinent(wFrom, wTo, snapshot, speed)
@@ -117,16 +264,23 @@ local function PlanSameContinent(wFrom, wTo, snapshot, speed)
     -- Collect valid origin FPs (known OR close enough to discover) and known destination FPs
     local origins = {}
     local destinations = {}
-    for _, node in pairs(net.FLIGHT_NODES) do
-        if node.instanceID == wFrom.instanceID and net:IsFactionMatch(node.faction, faction) then
-            local known = net:IsFlightNodeKnown(node, snapshot)
-            if known and not node.druidOnly then
-                destinations[#destinations + 1] = node
+    local nodes = GetFlightNodesForContinent(net, wFrom.instanceID, faction)
+    for i = 1, #nodes do
+        local node = nodes[i]
+        local known = net:IsFlightNodeKnown(node, snapshot)
+        if known and not node.druidOnly then
+            local walkFromDest = DistYards(node, wTo) / speed
+            if not best or walkFromDest < best.seconds then
+                destinations[#destinations + 1] = { node = node, walkSec = walkFromDest }
             end
-            local walkToOrigin = DistYards(wFrom, node) / speed
-            if known then
+        end
+        local walkToOrigin = DistYards(wFrom, node) / speed
+        if known then
+            if not best or walkToOrigin < best.seconds then
                 origins[#origins + 1] = { node = node, walkSec = walkToOrigin, discover = false }
-            elseif not node.druidOnly and walkToOrigin <= TravelOracle.MAX_DISCOVER_FP_WALK_SECONDS then
+            end
+        elseif not node.druidOnly and walkToOrigin <= TravelOracle.MAX_DISCOVER_FP_WALK_SECONDS then
+            if not best or (walkToOrigin - TravelOracle.DISCOVER_FP_PREFERENCE_BONUS) < best.seconds then
                 origins[#origins + 1] = { node = node, walkSec = walkToOrigin, discover = true }
             end
         end
@@ -148,31 +302,34 @@ local function PlanSameContinent(wFrom, wTo, snapshot, speed)
 
     for _, orig in ipairs(origins) do
         local onode = orig.node
-        for _, dnode in ipairs(destinations) do
-            if onode.nodeID ~= dnode.nodeID then
-                local flySec = net:EstimateFlightDuration(onode, dnode)
-                local viaHub = nil
-                if not flySec and onode.druidOnly and onode.directTargets then
-                    -- Druid FP (Nighthaven) can hop to Rut'theran [27] or Thunder Bluff [22], then connect onward
-                    for hubID, hop1Sec in pairs(onode.directTargets) do
-                        local hubNode = net.FLIGHT_NODES[hubID]
-                        if hubNode then
-                            local hop2Sec = (hubID == dnode.nodeID) and 0 or net:EstimateFlightDuration(hubNode, dnode)
-                            if hop2Sec then
-                                flySec = hop1Sec + hop2Sec + 8
-                                viaHub = hubNode
-                                break
+        local effectiveBonus = orig.discover and TravelOracle.DISCOVER_FP_PREFERENCE_BONUS or 0
+        if not best or (orig.walkSec - effectiveBonus) < best.seconds then
+            for _, dest in ipairs(destinations) do
+                local dnode = dest.node
+                if onode.nodeID ~= dnode.nodeID then
+                    local walkFromDest = dest.walkSec
+                    if not best or (orig.walkSec + walkFromDest - effectiveBonus) < best.seconds then
+                        local flySec = net:EstimateFlightDuration(onode, dnode)
+                        local viaHub = nil
+                        if not flySec and onode.druidOnly and onode.directTargets then
+                            -- Druid FP (Nighthaven) can hop to Rut'theran [27] or Thunder Bluff [22], then connect onward
+                            for hubID, hop1Sec in pairs(onode.directTargets) do
+                                local hubNode = net.FLIGHT_NODES[hubID]
+                                if hubNode then
+                                    local hop2Sec = (hubID == dnode.nodeID) and 0 or net:EstimateFlightDuration(hubNode, dnode)
+                                    if hop2Sec then
+                                        flySec = hop1Sec + hop2Sec + 8
+                                        viaHub = hubNode
+                                        break
+                                    end
+                                end
                             end
                         end
-                    end
-                end
 
-                if flySec then
-                    local walkFromDest = DistYards(dnode, wTo) / speed
-                    local effectiveBonus = orig.discover and TravelOracle.DISCOVER_FP_PREFERENCE_BONUS or 0
-                    local totalSec = orig.walkSec + flySec + walkFromDest
-                    if not best or (totalSec - effectiveBonus) < best.seconds then
-                        local legs = {}
+                        if flySec then
+                            local totalSec = orig.walkSec + flySec + walkFromDest
+                            if not best or (totalSec - effectiveBonus) < best.seconds then
+                                local legs = {}
                         if orig.walkSec > 10 then
                             legs[#legs + 1] = {
                                 kind = orig.discover and "discover_fp" or "walk",
@@ -228,6 +385,8 @@ local function PlanSameContinent(wFrom, wTo, snapshot, speed)
                             mode = orig.discover and "discover_fp" or "taxi",
                             legs = legs,
                         }
+                            end
+                        end
                     end
                 end
             end
@@ -425,24 +584,142 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot)
     return bestPlan
 end
 
+function TravelOracle:EstimateJourneySeconds(fromPos, toPos, snapshot)
+    if not fromPos or not toPos then
+        return 300, "unknown"
+    end
+    local net = Net()
+    local speed = SpeedFor(snapshot)
+    local wFrom = net and net:ToWorldPos(fromPos) or fromPos
+    local wTo = net and net:ToWorldPos(toPos) or toPos
+
+    if snapshot and snapshot.onTaxi and self._lockedItinerary and self._lockedItinerary.targetKey == PosKey(toPos) then
+        local lockedPlan = self._lockedItinerary.plan
+        if lockedPlan then
+            return lockedPlan.seconds, lockedPlan.mode
+        end
+    end
+
+    local bestSec, bestMode = nil, nil
+
+    -- 1. Same-continent
+    if wFrom.instanceID == wTo.instanceID then
+        bestSec, bestMode = EstimateSameContinentSeconds(wFrom, wTo, snapshot, speed)
+    end
+
+    -- 2. Class Teleports (Druid Teleport: Moonglade, Mage portals/teleports)
+    if net then
+        local faction = snapshot and snapshot.faction or "Alliance"
+        local classFile = snapshot and snapshot.classFile
+        local spells = (snapshot and snapshot.knownSpells) or {}
+        for _, tp in ipairs(net.TELEPORTS) do
+            if not bestSec or tp.castSeconds < bestSec then
+                local knowsSpell = spells[tp.spellID] == true
+                    or (tp.spellID == TravelOracle.MOONGLADE_SPELL_ID and classFile == "DRUID" and ((snapshot and snapshot.level) or 0) >= 10)
+                if knowsSpell and net:IsFactionMatch(tp.faction, faction) and tp.to.instanceID == wTo.instanceID then
+                    local wTp = net:ToWorldPos(tp.to)
+                    local sameZoneTeleport = wFrom.uiMapID and tp.to.uiMapID and wFrom.uiMapID == tp.to.uiMapID and DistYards(wFrom, wTp) < 1200
+                    if not sameZoneTeleport then
+                        local onwardSec = EstimateSameContinentSeconds(wTp, wTo, snapshot, speed)
+                        if onwardSec then
+                            local totalSec = tp.castSeconds + onwardSec
+                            if not bestSec or totalSec < bestSec then
+                                bestSec = totalSec
+                                bestMode = tp.spellID == TravelOracle.MOONGLADE_SPELL_ID and "teleport_moonglade" or "teleport"
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 3. Cross-continent Boats & Zeppelins
+    if net and wFrom.instanceID ~= wTo.instanceID then
+        local faction = snapshot and snapshot.faction or "Alliance"
+        for _, tr in ipairs(net.TRANSPORTS) do
+            if (not bestSec or tr.seconds < bestSec) and net:IsFactionMatch(tr.faction, faction) then
+                local fw = (tr.from.instanceID == wFrom.instanceID and tr.to.instanceID == wTo.instanceID)
+                local bw = (not fw) and tr.bidirectional and (tr.to.instanceID == wFrom.instanceID and tr.from.instanceID == wTo.instanceID)
+                if fw or bw then
+                    local aPos = fw and tr.from or tr.to
+                    local bPos = fw and tr.to or tr.from
+                    local wA = net:ToWorldPos(aPos)
+                    local preSec = EstimateSameContinentSeconds(wFrom, wA, snapshot, speed)
+                    if preSec and (not bestSec or (preSec + tr.seconds) < bestSec) then
+                        local wB = net:ToWorldPos(bPos)
+                        local postSec = EstimateSameContinentSeconds(wB, wTo, snapshot, speed)
+                        if postSec then
+                            local totalSec = preSec + tr.seconds + postSec
+                            if not bestSec or totalSec < bestSec then
+                                bestSec = totalSec
+                                bestMode = tr.kind
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 4. Strategic Hearthstone / Astral Recall
+    local bestNonHearthSec = bestSec
+    if snapshot and snapshot.hearthReady then
+        local bindPos = snapshot.hearthBindPos
+        if not bindPos and snapshot.hearthBindMapID and wTo.uiMapID and snapshot.hearthBindMapID == wTo.uiMapID then
+            bindPos = { uiMapID = snapshot.hearthBindMapID, instanceID = wTo.instanceID, x = wTo.x, y = wTo.y }
+        end
+        if bindPos then
+            local wBind = net and net:ToWorldPos(bindPos) or bindPos
+            if wBind.instanceID == wTo.instanceID then
+                local distFromBind = (wFrom.instanceID == wBind.instanceID) and DistYards(wFrom, wBind) or math.huge
+                if distFromBind >= self.HEARTH_MIN_DIST_YARDS then
+                    local minSavings = (snapshot.flavor == "retail")
+                        and self.HEARTH_MIN_SAVINGS_RETAIL_SEC
+                        or self.HEARTH_MIN_SAVINGS_SEC
+                    if not bestNonHearthSec or 10 <= (bestNonHearthSec - minSavings) then
+                        local onwardSec = EstimateSameContinentSeconds(wBind, wTo, snapshot, speed)
+                        local bindToDestDist = DistYards(wBind, wTo)
+                        if onwardSec or bindToDestDist < 120 then
+                            local hsSec = 10 + (onwardSec or (bindToDestDist / speed))
+                            local savedSec = bestNonHearthSec and (bestNonHearthSec - hsSec) or 600
+                            if not bestNonHearthSec or savedSec >= minSavings then
+                                if not bestNonHearthSec or hsSec < bestNonHearthSec then
+                                    bestSec = hsSec
+                                    bestMode = "hearth"
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if not bestSec then
+        return 1200, "walk"
+    end
+    return bestSec, bestMode
+end
+
 function TravelOracle:EstimateTravelSeconds(fromPos, toPos, snapshot)
     if not fromPos or not toPos then
         return 300, "unknown"
     end
     local hsBindKey = (snapshot and snapshot.hearthReady and snapshot.hearthBindPos)
-        and PosKey(snapshot.hearthBindPos)
+        and GridPosKey(snapshot.hearthBindPos)
         or tostring(snapshot and snapshot.hearthReady and snapshot.hearthBindMapID or "")
     local hsSrc = (snapshot and snapshot.hearthReady) and tostring(snapshot.hearthSourceKind or "") or ""
-    local key = PosKey(fromPos) .. "->" .. PosKey(toPos) .. ":" .. tostring(snapshot and snapshot.hearthReady)
+    local key = GridPosKey(fromPos) .. "->" .. GridPosKey(toPos) .. ":" .. tostring(snapshot and snapshot.hearthReady)
         .. ":" .. hsBindKey .. ":" .. hsSrc .. ":" .. tostring(snapshot and snapshot.classFile)
     self._estimateCache = self._estimateCache or {}
     local cached = self._estimateCache[key]
     if cached then
         return cached.seconds, cached.mode
     end
-    local plan = self:PlanJourney(fromPos, toPos, snapshot)
-    self._estimateCache[key] = { seconds = plan.seconds, mode = plan.mode }
-    return plan.seconds, plan.mode
+    local sec, mode = self:EstimateJourneySeconds(fromPos, toPos, snapshot)
+    self._estimateCache[key] = { seconds = sec, mode = mode }
+    return sec, mode
 end
 
 --- Selects which leg of a multi-leg journey the player should execute right now.

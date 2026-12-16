@@ -158,8 +158,13 @@ function XPBuffBar:EnsureFrame()
 end
 
 function XPBuffBar:AnchorBelow(anchorFrame)
+    if not anchorFrame then return end
+    if _G.InCombatLockdown and _G.InCombatLockdown() then
+        self._pendingCombatRefresh = anchorFrame
+        return
+    end
     local f = self:EnsureFrame()
-    if not f or not anchorFrame then return end
+    if not f then return end
     f:ClearAllPoints()
     f:SetPoint("TOPLEFT", anchorFrame, "BOTTOMLEFT", 0, -3)
     f:SetPoint("TOPRIGHT", anchorFrame, "BOTTOMRIGHT", 0, -3)
@@ -184,6 +189,11 @@ local function ComputeBonusSignature(bonuses)
 end
 
 function XPBuffBar:Refresh(anchorFrame, precomputedBonuses, precomputedMinCD)
+    if _G.InCombatLockdown and _G.InCombatLockdown() then
+        self._pendingCombatRefresh = anchorFrame or self._pendingCombatRefresh
+        return self:GetActiveHeight()
+    end
+    self._pendingCombatRefresh = nil
     local f = self:EnsureFrame()
     if not f then return 0 end
     if anchorFrame then self:AnchorBelow(anchorFrame) end
@@ -293,14 +303,18 @@ function XPBuffBar:Refresh(anchorFrame, precomputedBonuses, precomputedMinCD)
 end
 
 function XPBuffBar:RefreshIfChanged(anchorFrame)
+    if _G.InCombatLockdown and _G.InCombatLockdown() then
+        self._pendingCombatRefresh = anchorFrame or self._pendingCombatRefresh
+        return false
+    end
     local bonuses, minCD = self:GetActionableBonuses()
     local sig = ComputeBonusSignature(bonuses)
     local f = self.frame
     local shouldShow = #bonuses > 0
     local isShown = f ~= nil and f.IsShown ~= nil and f:IsShown() == true
-    if self._lastSignature ~= nil and self._lastSignature == sig and isShown == shouldShow then
+    if not self._pendingCombatRefresh and self._lastSignature ~= nil and self._lastSignature == sig and isShown == shouldShow then
         return false
     end
-    self:Refresh(anchorFrame, bonuses, minCD)
+    self:Refresh(anchorFrame or self._pendingCombatRefresh, bonuses, minCD)
     return true
 end
