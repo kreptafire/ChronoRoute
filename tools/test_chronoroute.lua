@@ -3972,4 +3972,259 @@ do
     cfg._lastCommittedDigest = savedDigest
 end
 
+print("[Test 35] Smart paths up to primary and secondary green objective borders + stuck-linear recovery")
+do
+    local CR = _G.ChronoRoute
+    local eb = CR.EventBus
+    local ml = CR.Navigation.MapLines
+    local tp = CR.Navigation.TerrainPathfinder
+    local arr = CR.Navigation.Arrow
+    local guid = CR.Navigation.ObjectiveAreaGuidance
+    local net = CR.Navigation.TravelNetwork
+
+    local savedLibStub = _G.LibStub
+    local savedSpawnOvr = guid._spawnQueryOverride
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedSteerKey = eb._lastSteerKey
+    local savedSteerNode = eb._lastSteerNodeID
+    local savedAreasKey = eb._lastAreasKey
+    local savedAreasRes = eb._lastAreasResult
+
+    guid:InvalidateCache()
+    tp:Cancel()
+    tp:ClearCache()
+    ml:Clear()
+    arr:Clear()
+    eb._lastSteerKey = nil
+    eb._lastSteerNodeID = nil
+    eb._lastAreasKey = nil
+    eb._lastAreasResult = nil
+
+    -- 1) Primary green-border fallbackGoal: interior coords & radial 6-12y probes fail (no_path),
+    --    while green perimeter fallbackGoal yields curved smart road path trimmed cleanly to border.
+    local g1 = CR.Graph.QuestGraph:New()
+    g1:AddQuestRecord({
+        questID = 99801,
+        name = "Enraged Wildkin",
+        minLevel = 53,
+        questLevel = 59,
+        starters = { { uiMapID = 1452, instanceID = 1, x = 52, y = 30, coordSpace = "map" } },
+        finishers = { { uiMapID = 1452, instanceID = 1, x = 52, y = 30, coordSpace = "map" } },
+        objectives = {
+            {
+                index = 1,
+                kind = "kill",
+                npcID = 7450,
+                text = "0/1 Enraged Wildkin",
+                locations = { { uiMapID = 1452, instanceID = 1, x = 61.4, y = 60.7, npcID = 7450, coordSpace = "map" } },
+            },
+        },
+    })
+    guid._spawnQueryOverride = function() return nil end
+    local wInterior = net:ToWorldPos({ uiMapID = 1452, instanceID = 1, x = 61.4, y = 60.7, coordSpace = "map" })
+
+    local mockLib1 = {
+        ForeverNavigation = {
+            HasMap = function(inst) return inst == 1 end,
+            Route = function(inst, from, to)
+                local dInt = math.sqrt(((to.x or 0) - wInterior.x) ^ 2 + ((to.y or 0) - wInterior.y) ^ 2)
+                if dInt <= 20 then
+                    return { state = "no_path" }
+                end
+                return {
+                    state = "ready",
+                    path = {
+                        { x = from.x, y = from.y, z = 720 },
+                        { x = (from.x + to.x) * 0.5 + 80, y = (from.y + to.y) * 0.5 + 95, z = 720 },
+                        { x = to.x, y = to.y, z = 720 },
+                    },
+                }
+            end,
+        },
+    }
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then return mockLib1 end
+        return nil
+    end
+
+    local snap1 = {
+        flavor = "forever",
+        faction = "Alliance",
+        level = 58,
+        onTaxi = false,
+        position = { uiMapID = 1452, instanceID = 1, x = 48.0, y = 50.0, mapX = 48.0, mapY = 50.0, coordSpace = "map" },
+        activeQuests = {
+            [99801] = {
+                questID = 99801,
+                title = "Enraged Wildkin",
+                isComplete = false,
+                objectives = { { text = "0/1 Jaron's Supplies", numFulfilled = 0, numRequired = 1, finished = false } },
+            },
+        },
+    }
+    local plan1 = { mode = "auto", preset = "leveling", graph = g1, orderedNodes = { g1.nodes["obj:99801:1"] } }
+    eb:DispatchPlan(plan1, snap1)
+
+    assertTrue(type(ml.objectiveAreas) == "table" and ml.objectiveAreas[1] ~= nil, "Primary green objective border must be present")
+    assertEq(tp.lastUsedApproach, true, "TerrainPathfinder must fall back to green border fallbackGoal when interior point fails")
+    assertTrue(tp.activePath ~= nil and #tp.activePath >= 3, "TerrainPathfinder activePath must store the smart border route")
+    local wPlayer1 = net:ToWorldPos(snap1.position)
+    local linearMidY = (wPlayer1.y + (ml.rawPoints[#ml.rawPoints].y or wInterior.y)) * 0.5
+    assertTrue(#ml.rawPoints >= 3, "Primary border fallbackGoal must produce curved smart path (" .. tostring(#ml.rawPoints) .. ")")
+    assertTrue(math.abs((ml.rawPoints[2].y or 0) - linearMidY) > 40,
+        "Primary rawPoints must follow smart curved road bend up to green border instead of linear line")
+    local trimmedPrimary = ml:TrimPolylineAtArea(ml.rawPoints, ml.objectiveAreas[1])
+    assertTrue(#trimmedPrimary >= 3, "TrimPolylineAtArea must retain smart bend up to green perimeter")
+
+    -- 2) Secondary objective area gets smart A* branch path without clobbering primary _livePtsScratch
+    guid:InvalidateCache()
+    tp:Cancel()
+    tp:ClearCache()
+    ml:Clear()
+    eb._lastSteerKey = nil
+    eb._lastSteerNodeID = nil
+    eb._lastAreasKey = nil
+    eb._lastAreasResult = nil
+
+    guid._spawnQueryOverride = function(entityID)
+        if entityID == 7452 then
+            return {
+                [1452] = {
+                    { 55.0, 55.0 }, { 57.0, 55.0 }, { 56.5, 57.5 },
+                    { 73.0, 73.0 }, { 75.5, 73.5 }, { 74.0, 75.5 },
+                },
+            }
+        end
+        return nil
+    end
+    local g2 = CR.Graph.QuestGraph:New()
+    g2:AddQuestRecord({
+        questID = 99802,
+        name = "Multi-Area Wildkin",
+        minLevel = 53,
+        questLevel = 59,
+        starters = { { uiMapID = 1452, instanceID = 1, x = 52, y = 30, coordSpace = "map" } },
+        finishers = { { uiMapID = 1452, instanceID = 1, x = 52, y = 30, coordSpace = "map" } },
+        objectives = {
+            {
+                index = 1,
+                kind = "kill",
+                npcID = 7452,
+                text = "0/5 Owlbeast",
+                locations = { { uiMapID = 1452, instanceID = 1, x = 56.0, y = 56.0, npcID = 7452, coordSpace = "map" } },
+            },
+        },
+    })
+    local mockLib2 = {
+        ForeverNavigation = {
+            HasMap = function(inst) return inst == 1 end,
+            Route = function(inst, from, to)
+                return {
+                    state = "ready",
+                    path = {
+                        { x = from.x, y = from.y, z = 720 },
+                        { x = (from.x + to.x) * 0.5 - 60, y = (from.y + to.y) * 0.5 + 110, z = 720 },
+                        { x = to.x, y = to.y, z = 720 },
+                    },
+                }
+            end,
+        },
+    }
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then return mockLib2 end
+        return nil
+    end
+    local snap2 = {
+        flavor = "forever",
+        faction = "Alliance",
+        level = 58,
+        onTaxi = false,
+        position = { uiMapID = 1452, instanceID = 1, x = 40.0, y = 40.0, mapX = 40.0, mapY = 40.0, coordSpace = "map" },
+        activeQuests = {
+            [99802] = {
+                questID = 99802,
+                title = "Multi-Area Wildkin",
+                isComplete = false,
+                objectives = { { text = "0/5 Owlbeast", numFulfilled = 0, numRequired = 5, finished = false } },
+            },
+        },
+    }
+    local plan2 = { mode = "auto", preset = "leveling", graph = g2, orderedNodes = { g2.nodes["obj:99802:1"] } }
+    eb:DispatchPlan(plan2, snap2)
+    while tp:StepBranchJob(5) do end
+
+    assertTrue(type(ml.objectiveAreas) == "table" and #ml.objectiveAreas == 2, "2 clusters must yield primary + secondary green borders")
+    local secArea = ml.objectiveAreas[2]
+    assertTrue(type(secArea._smartBranchPath) == "table" and #secArea._smartBranchPath >= 3,
+        "Secondary area must receive smart curved branch path from TerrainPathfinder")
+    local primaryLive = ml:BuildLivePoints(ml.smoothPoints, snap2.position)
+    local savedPrim2X = primaryLive[2] and primaryLive[2].x
+    local secBranchLive = ml:GetSecondaryBranchPoints(secArea, snap2.position)
+    assertTrue(#secBranchLive >= 3, "GetSecondaryBranchPoints must return smart curved segments")
+    assertEq(ml._livePtsScratch[2].x, savedPrim2X, "GetSecondaryBranchPoints must NOT overwrite primary _livePtsScratch")
+
+    -- 3) Stuck-linear recovery via CheckOffPath when initial spawn fails and player steps onto walkable road
+    tp:Cancel()
+    tp:ClearCache()
+    ml:Clear()
+    eb._lastSteerKey = nil
+    eb._lastSteerNodeID = nil
+    local blockedPos = { uiMapID = 1452, instanceID = 1, x = 40.0, y = 40.0, mapX = 40.0, mapY = 40.0, coordSpace = "map" }
+    local wBlocked = net:ToWorldPos(blockedPos)
+    local movedPos = { uiMapID = 1452, instanceID = 1, x = 41.0, y = 40.0, mapX = 41.0, mapY = 40.0, coordSpace = "map" } -- 40y away (> 12y)
+    local mockLib3 = {
+        ForeverNavigation = {
+            HasMap = function(inst) return inst == 1 end,
+            Route = function(inst, from, to)
+                local dStart = math.sqrt(((from.x or 0) - wBlocked.x) ^ 2 + ((from.y or 0) - wBlocked.y) ^ 2)
+                if dStart < 5 then
+                    return { state = "no_path" }
+                end
+                return {
+                    state = "ready",
+                    path = {
+                        { x = from.x, y = from.y, z = 720 },
+                        { x = (from.x + to.x) * 0.5 + 75, y = (from.y + to.y) * 0.5 - 85, z = 720 },
+                        { x = to.x, y = to.y, z = 720 },
+                    },
+                }
+            end,
+        },
+    }
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then return mockLib3 end
+        return nil
+    end
+    local snap3 = {
+        flavor = "forever", faction = "Alliance", level = 58, onTaxi = false,
+        position = blockedPos, activeQuests = snap2.activeQuests,
+    }
+    eb:DispatchPlan(plan2, snap3)
+    assertEq(tp.activePath, nil, "Blocked starting point initially leaves activePath nil")
+    assertTrue(tp.lastRequestedTo ~= nil, "Failed initial RequestPath records lastRequestedTo for recovery")
+    local snapMoved = {
+        flavor = "forever", faction = "Alliance", level = 58, onTaxi = false,
+        position = movedPos, activeQuests = snap2.activeQuests,
+    }
+    local recovered = tp:CheckOffPath(movedPos, snapMoved)
+    assertEq(recovered, true, "Moving >= 12y onto walkable ground triggers stuck-linear CheckOffPath retry")
+    assertTrue(tp.activePath ~= nil and #tp.activePath >= 3, "Recovered CheckOffPath populates activePath")
+    assertTrue(#ml.rawPoints >= 3, "Recovered CheckOffPath upgrades MapLines to smart curved path")
+
+    tp:Cancel()
+    tp:ClearCache()
+    ml:Clear()
+    arr:Clear()
+    guid:InvalidateCache()
+    guid._spawnQueryOverride = savedSpawnOvr
+    _G.LibStub = savedLibStub
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    eb._lastSteerKey = savedSteerKey
+    eb._lastSteerNodeID = savedSteerNode
+    eb._lastAreasKey = savedAreasKey
+    eb._lastAreasResult = savedAreasRes
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

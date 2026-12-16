@@ -104,6 +104,7 @@ function EventBus:DispatchPlan(plan, snapshot)
             tonumber(wSteer and wSteer.x) or 0,
             tonumber(wSteer and wSteer.y) or 0
         )
+        local prevSteerNodeID = self._lastSteerNodeID
         local destChanged = (self._lastSteerKey ~= steerKey)
         if destChanged then
             if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.Cancel then
@@ -111,6 +112,7 @@ function EventBus:DispatchPlan(plan, snapshot)
             end
             self._lastSteerKey = steerKey
         end
+        self._lastSteerNodeID = first.id
 
         local legKind = (activeLeg and activeLeg.kind) or (journey and journey.mode) or "walk"
         local isTransportLeg = (legKind == "taxi" or legKind == "boat" or legKind == "zeppelin" or legKind == "spell" or legKind == "hearth")
@@ -126,14 +128,16 @@ function EventBus:DispatchPlan(plan, snapshot)
                 polyline = CR.Navigation.TravelOracle:GetGroundPolyline(snapshot.position, steerPos, snapshot)
             end
         else
-            local reusable = CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.GetReusablePath
-                and CR.Navigation.TerrainPathfinder:GetReusablePath(snapshot.position, steerPos, snapshot, { inQuestArea = inQuestArea })
+            local tp = CR.Navigation.TerrainPathfinder
+            local reusable = tp and tp.GetReusablePath
+                and tp:GetReusablePath(snapshot.position, steerPos, snapshot, { inQuestArea = inQuestArea })
                 or nil
+            local curInst = (wSteer and wSteer.instanceID) or (snapshot.position and snapshot.position.instanceID) or 1
             if reusable and #reusable >= 2 then
                 polyline = reusable
-            elseif not destChanged
-                and CR.Navigation.MapLines and CR.Navigation.MapLines.rawPoints and #CR.Navigation.MapLines.rawPoints >= 2
-                and CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.activeJob
+            elseif (not destChanged or prevSteerNodeID == first.id)
+                and CR.Navigation.MapLines and CR.Navigation.MapLines.rawPoints and #CR.Navigation.MapLines.rawPoints >= 3
+                and tp and tp.IsAvailable and tp:IsAvailable(curInst)
             then
                 polyline = CR.Navigation.MapLines.rawPoints
             else
@@ -227,11 +231,15 @@ function EventBus:DispatchPlan(plan, snapshot)
             })
         end
         if not isTransportLeg and CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.RequestPath then
+            local primaryEdge = (objectiveAreas and objectiveAreas[1]
+                and CR.Navigation.MapLines and CR.Navigation.MapLines.FindClosestOutlinePoint)
+                and CR.Navigation.MapLines:FindClosestOutlinePoint(objectiveAreas[1], snapshot.position)
+                or nil
             CR.Navigation.TerrainPathfinder:RequestPath(
                 snapshot.position,
                 steerPos,
                 snapshot,
-                { inQuestArea = inQuestArea },
+                { inQuestArea = inQuestArea, fallbackGoal = primaryEdge },
                 function(smartPoints)
                     if EventBus._lastSteerKey ~= steerKey or type(smartPoints) ~= "table" or #smartPoints < 2 then
                         return
@@ -244,9 +252,29 @@ function EventBus:DispatchPlan(plan, snapshot)
                     end
                 end
             )
+            if not suppress and type(objectiveAreas) == "table" and #objectiveAreas >= 2
+                and CR.Navigation.TerrainPathfinder.RequestSecondaryBranchPaths
+            then
+                CR.Navigation.TerrainPathfinder:RequestSecondaryBranchPaths(
+                    snapshot.position,
+                    objectiveAreas,
+                    snapshot,
+                    function(area, smartBranch)
+                        if EventBus._lastSteerKey ~= steerKey or type(smartBranch) ~= "table" or #smartBranch < 2 then
+                            return
+                        end
+                        area._smartBranchPath = smartBranch
+                        if CR.Navigation.MapLines then
+                            CR.Navigation.MapLines._lastRefreshKey = nil
+                            CR.Navigation.MapLines:RefreshNow()
+                        end
+                    end
+                )
+            end
         end
     else
         self._lastSteerKey = nil
+        self._lastSteerNodeID = nil
         self._lastAreasKey = nil
         self._lastAreasResult = nil
         if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.Cancel then

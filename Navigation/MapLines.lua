@@ -704,7 +704,7 @@ function MapLines:ClipSegmentCircle(ax, ay, bx, by, maxR)
 end
 
 --- Anchors vertex 1 at playerPos and trims segments already passed behind the player (reuses scratch tables for 0 GC churn).
-function MapLines:BuildLivePoints(pts, playerPos)
+function MapLines:BuildLivePoints(pts, playerPos, outScratch, originScratch)
     if type(pts) ~= "table" or #pts < 2 then return pts or {} end
     if not playerPos then return pts end
 
@@ -752,10 +752,12 @@ function MapLines:BuildLivePoints(pts, playerPos)
         end
     end
 
-    local origin = self._liveOriginPt
+    local origin = originScratch or self._liveOriginPt
     if not origin then
         origin = {}
-        self._liveOriginPt = origin
+        if not originScratch then
+            self._liveOriginPt = origin
+        end
     end
     origin.x = wp.x
     origin.y = wp.y
@@ -765,10 +767,12 @@ function MapLines:BuildLivePoints(pts, playerPos)
     origin.instanceID = wp.instanceID or 1
     origin._isWorld = wp._isWorld
 
-    local live = self._livePtsScratch
+    local live = outScratch or self._livePtsScratch
     if not live then
         live = {}
-        self._livePtsScratch = live
+        if not outScratch then
+            self._livePtsScratch = live
+        end
     end
     live[1] = origin
     local writeIdx = 1
@@ -910,6 +914,18 @@ function MapLines:BuildBranchPolyline(fromPos, toEdgePt)
         out[#out + 1] = pt
     end
     return out
+end
+
+function MapLines:GetSecondaryBranchPoints(area, playerPos)
+    if not area or not playerPos then return {} end
+    if type(area._smartBranchPath) == "table" and #area._smartBranchPath >= 2 then
+        self._branchLivePtsScratch = self._branchLivePtsScratch or {}
+        self._branchOriginPt = self._branchOriginPt or {}
+        local liveBranch = self:BuildLivePoints(area._smartBranchPath, playerPos, self._branchLivePtsScratch, self._branchOriginPt)
+        return self:TrimPolylineAtArea(liveBranch, area)
+    end
+    local edgePt = self:FindClosestOutlinePoint(area, playerPos)
+    return self:BuildBranchPolyline(playerPos, edgePt)
 end
 
 function MapLines:TrimPolylineAtArea(pts, primaryArea)
@@ -1172,8 +1188,7 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
                 if not area.isPrimary and area.center and type(area.outline) == "table" and #area.outline >= 3 then
                     local dist = net and net.PlanarDistance and net:PlanarDistance(playerPos, area.center) or math.huge
                     if dist > ((area.radiusYards or 80) * 0.90) then
-                        local edgePt = self:FindClosestOutlinePoint(area, playerPos)
-                        local branchPts = self:BuildBranchPolyline(playerPos, edgePt)
+                        local branchPts = self:GetSecondaryBranchPoints(area, playerPos)
                         if branchPts and #branchPts >= 2 then
                             local prevBX, prevBY = ProjectToWorldMapNormalized(branchPts[1], mapID)
                             for bi = 2, #branchPts do
@@ -1443,8 +1458,7 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
 
                 if not suppressed and not area.isPrimary and area.center then
                     if cDist > ((area.radiusYards or 80) * 0.90) then
-                        local edgePt = self:FindClosestOutlinePoint(area, playerPos)
-                        local branchPts = self:BuildBranchPolyline(playerPos, edgePt)
+                        local branchPts = self:GetSecondaryBranchPoints(area, playerPos)
                         if branchPts and #branchPts >= 2 then
                             local bpx, bpy = ProjectMinimapNormalized(branchPts[1], wp, net, radius, rotate, sinF, cosF)
                             for bi = 2, #branchPts do

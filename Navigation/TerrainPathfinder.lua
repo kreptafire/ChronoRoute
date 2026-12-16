@@ -10,6 +10,9 @@ TerrainPathfinder.OFF_PATH_YARDS = 45
 TerrainPathfinder.START_BUCKET_YARDS = 16
 TerrainPathfinder.CACHE_MAX = 40
 TerrainPathfinder.CHECK_INTERVAL = 0.5
+TerrainPathfinder.BRANCH_BUDGET_MS = 2.0
+TerrainPathfinder.branchQueue = {}
+TerrainPathfinder.activeBranchJob = nil
 
 local pathCache = {}
 local cacheOrder = {}
@@ -168,6 +171,12 @@ function TerrainPathfinder:Cancel()
     self.activeOpts = nil
     self.activeOnReady = nil
     self._pendingCombatRetry = nil
+    self.lastRequestedTo = nil
+    self.lastRequestedOpts = nil
+    self.lastRequestedOnReady = nil
+    self.lastAttemptFrom = nil
+    self.branchQueue = {}
+    self.activeBranchJob = nil
 end
 
 function TerrainPathfinder:ComputeDestKey(toPos, opts)
@@ -312,6 +321,11 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
         return false
     end
 
+    self.lastRequestedTo = wTo
+    self.lastRequestedOpts = opts
+    self.lastRequestedOnReady = onReady
+    self.lastAttemptFrom = wFrom
+
     if (self.activeDestKey and self.activeDestKey ~= destKey) or (self.activeJob and self.activeJob.destKey ~= destKey) then
         self.activeJob = nil
         self.activePath = nil
@@ -407,6 +421,34 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
                 return res
             end
 
+            -- Snap to walkable green objective border point if interior spawn/object is off-mesh
+            if opts and opts.fallbackGoal then
+                local wFb = (net and net.ToWorldPos and net:ToWorldPos(opts.fallbackGoal)) or opts.fallbackGoal
+                if wFb and type(wFb.x) == "number" and type(wFb.y) == "number" and (wFb.instanceID or inst) == inst then
+                    work()
+                    local fbTo = {
+                        instanceID = inst,
+                        x = wFb.x,
+                        y = wFb.y,
+                        z = opts.fallbackGoal.z or wFb.z,
+                    }
+                    local fbRes = engine.Route(inst, fromArg, fbTo, CopyRouteOpts(routeOpts, fbTo), work)
+                    if IsUsableRouteResult(fbRes) then
+                        fbRes._usedApproach = true
+                        return fbRes
+                    end
+                    if fbTo.z ~= nil then
+                        work()
+                        local fbZless = { instanceID = inst, x = fbTo.x, y = fbTo.y }
+                        local fbZlessRes = engine.Route(inst, fromArg, fbZless, CopyRouteOpts(routeOpts, fbZless), work)
+                        if IsUsableRouteResult(fbZlessRes) then
+                            fbZlessRes._usedApproach = true
+                            return fbZlessRes
+                        end
+                    end
+                end
+            end
+
             -- Retry without explicit goal height if NPC height landed off-mesh (e.g., booth counter)
             if toArg.z ~= nil then
                 work()
@@ -452,16 +494,180 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
     return true
 end
 
+function TerrainPathfinder:StepBranchJob(budgetMs)
+    if self.activeJob then return false end
+    local job = self.activeBranchJob
+    if not job then
+        if type(self.branchQueue) ~= "table" or #self.branchQueue == 0 then
+            return false
+        end
+        local item = table.remove(self.branchQueue, 1)
+        if not item then return false end
+        local engine = GetEngine()
+        if not engine then
+            self.branchQueue = {}
+            return false
+        end
+        local inst = item.instanceID
+        local wFrom = item.fromPos
+        local wTo = item.toPos
+        local fromArg = { instanceID = inst, x = wFrom.x, y = wFrom.y, z = wFrom.z }
+        local toArg = { instanceID = inst, x = wTo.x, y = wTo.y, z = wTo.z }
+        local bJob
+        local function work()
+            if bJob and bJob.deadline and ClockMs() >= bJob.deadline then
+                coroutine.yield()
+            end
+        end
+        local bOpts = {
+            style = "balanced",
+            profile = item.faction,
+            level = item.level,
+            waterWalking = false,
+            walkingOrigin = fromArg,
+            walkingGoal = toArg,
+        }
+        bJob = {
+            area = item.area,
+            instanceID = inst,
+            cacheKey = item.cacheKey,
+            fromPos = wFrom,
+            toPos = wTo,
+            onReady = item.onReady,
+            deadline = 0,
+            co = coroutine.create(function()
+                local res = engine.Route(inst, fromArg, toArg, bOpts, work)
+                if IsUsableRouteResult(res) then
+                    return res
+                end
+                if type(res) == "table" and res.state == "unavailable" and res.reason == "data" then
+                    return res
+                end
+                local dx = (fromArg.x or 0) - (toArg.x or 0)
+                local dy = (fromArg.y or 0) - (toArg.y or 0)
+                local len = math.sqrt(dx * dx + dy * dy)
+                local ux = (len > 0.001) and (dx / len) or 1
+                local uy = (len > 0.001) and (dy / len) or 0
+                work()
+                local probeTo = { instanceID = inst, x = toArg.x + ux * 8, y = toArg.y + uy * 8 }
+                local probeRes = engine.Route(inst, fromArg, probeTo, CopyRouteOpts(bOpts, probeTo), work)
+                if IsUsableRouteResult(probeRes) then
+                    return probeRes
+                end
+                return res
+            end),
+        }
+        self.activeBranchJob = bJob
+        job = bJob
+    end
+
+    if coroutine.status(job.co) == "dead" then
+        self.activeBranchJob = nil
+        return #self.branchQueue > 0
+    end
+
+    job.deadline = ClockMs() + (budgetMs or self.BRANCH_BUDGET_MS)
+    local ok, res = coroutine.resume(job.co)
+    if not ok then
+        self.activeBranchJob = nil
+        return #self.branchQueue > 0
+    end
+    if coroutine.status(job.co) == "dead" then
+        self.activeBranchJob = nil
+        if IsUsableRouteResult(res) then
+            local norm = self:NormalizePath(res.path, job.instanceID, job.fromPos, job.toPos)
+            if #norm >= 2 then
+                CachePut(job.cacheKey, norm)
+                if type(job.onReady) == "function" then
+                    job.onReady(job.area, norm)
+                end
+            end
+        end
+        return #self.branchQueue > 0
+    end
+    return true
+end
+
+function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot, onBranchReady)
+    self.branchQueue = {}
+    self.activeBranchJob = nil
+    if not fromPos or type(areas) ~= "table" or #areas < 2 then
+        return false
+    end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local wFrom = (net and net.ToWorldPos and net:ToWorldPos(fromPos)) or fromPos
+    if not wFrom or type(wFrom.x) ~= "number" or type(wFrom.y) ~= "number" then
+        return false
+    end
+    local inst = wFrom.instanceID or 1
+    if not self:IsAvailable(inst) then
+        return false
+    end
+
+    local faction = (snapshot and snapshot.faction) or "Alliance"
+    local level = (snapshot and snapshot.level) or 1
+    local bx = math.floor((wFrom.x or 0) / self.START_BUCKET_YARDS)
+    local by = math.floor((wFrom.y or 0) / self.START_BUCKET_YARDS)
+
+    for idx = 2, math.min(#areas, 4) do
+        local area = areas[idx]
+        if area then
+            local edgePt = (CR.Navigation.MapLines and CR.Navigation.MapLines.FindClosestOutlinePoint
+                and CR.Navigation.MapLines:FindClosestOutlinePoint(area, fromPos)) or area.center
+            local wTo = edgePt and ((net and net.ToWorldPos and net:ToWorldPos(edgePt)) or edgePt) or nil
+            if wTo and type(wTo.x) == "number" and type(wTo.y) == "number" and (wTo.instanceID or inst) == inst then
+                local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s", inst, bx, by, wTo.x, wTo.y, "balanced", faction)
+                local cached = pathCache[cacheKey]
+                if cached and #cached >= 2 then
+                    if type(onBranchReady) == "function" then
+                        onBranchReady(area, cached)
+                    end
+                else
+                    self.branchQueue[#self.branchQueue + 1] = {
+                        area = area,
+                        instanceID = inst,
+                        fromPos = wFrom,
+                        toPos = wTo,
+                        cacheKey = cacheKey,
+                        faction = faction,
+                        level = level,
+                        onReady = onBranchReady,
+                    }
+                end
+            end
+        end
+    end
+
+    if #self.branchQueue > 0 and not self.activeJob then
+        self:StepBranchJob(self.BRANCH_BUDGET_MS)
+    end
+    return true
+end
+
 function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
-    if not playerPos or (snapshot and snapshot.onTaxi) then return false end
-    if not self.activeTo or not self.activePath or self.activeJob then return false end
+    if not playerPos or (snapshot and snapshot.onTaxi) or self.activeJob then return false end
     local net = CR.Navigation and CR.Navigation.TravelNetwork
     local wPlayer = (net and net.ToWorldPos and net:ToWorldPos(playerPos)) or playerPos
-    if not wPlayer or (wPlayer.instanceID or 1) ~= (self.activeTo.instanceID or 1) then return false end
-    local dist = self:DistanceToPolyline(wPlayer, self.activePath)
-    if dist > self.OFF_PATH_YARDS then
-        local cb = onReady or self.activeOnReady
-        return self:RequestPath(wPlayer, self.activeTo, snapshot, self.activeOpts, cb)
+    if not wPlayer or type(wPlayer.x) ~= "number" or type(wPlayer.y) ~= "number" then return false end
+    if self.activeTo and self.activePath then
+        if (wPlayer.instanceID or 1) ~= (self.activeTo.instanceID or 1) then return false end
+        local dist = self:DistanceToPolyline(wPlayer, self.activePath)
+        if dist > self.OFF_PATH_YARDS then
+            local cb = onReady or self.activeOnReady
+            return self:RequestPath(wPlayer, self.activeTo, snapshot, self.activeOpts, cb)
+        end
+        return false
+    end
+    if not self.activePath and self.lastRequestedTo and self.lastRequestedOnReady
+        and not (_G.InCombatLockdown and _G.InCombatLockdown())
+    then
+        local inst = wPlayer.instanceID or 1
+        if inst == (self.lastRequestedTo.instanceID or 1) and self:IsAvailable(inst) then
+            local moved = (not self.lastAttemptFrom) or Dist2D(wPlayer, self.lastAttemptFrom) >= 12
+            if moved then
+                return self:RequestPath(wPlayer, self.lastRequestedTo, snapshot, self.lastRequestedOpts, onReady or self.lastRequestedOnReady)
+            end
+        end
     end
     return false
 end
@@ -472,6 +678,8 @@ if _G.CreateFrame then
         f:SetScript("OnUpdate", function()
             if TerrainPathfinder.activeJob then
                 TerrainPathfinder:StepActiveJob(TerrainPathfinder.BUDGET_MS)
+            elseif TerrainPathfinder.activeBranchJob or #TerrainPathfinder.branchQueue > 0 then
+                TerrainPathfinder:StepBranchJob(TerrainPathfinder.BRANCH_BUDGET_MS)
             end
         end)
     end
