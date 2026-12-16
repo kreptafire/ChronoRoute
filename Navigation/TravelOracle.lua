@@ -402,6 +402,45 @@ local function AppendLegs(dst, src)
     end
 end
 
+local function CollectAvailableTeleports(net, snapshot)
+    local out = {}
+    if not net then return out end
+    local faction = snapshot and snapshot.faction or "Alliance"
+    local classFile = snapshot and snapshot.classFile
+    local spells = (snapshot and snapshot.knownSpells) or {}
+    local readyItems = (snapshot and snapshot.readyTeleportItems) or {}
+
+    for _, tp in ipairs(net.TELEPORTS or {}) do
+        local knowsSpell = spells[tp.spellID] == true
+            or (tp.spellID == TravelOracle.MOONGLADE_SPELL_ID and classFile == "DRUID" and ((snapshot and snapshot.level) or 0) >= 10)
+        if knowsSpell and net:IsFactionMatch(tp.faction, faction) then
+            out[#out + 1] = {
+                kind = "spell",
+                spellID = tp.spellID,
+                name = tp.name,
+                castSeconds = tp.castSeconds or 12,
+                to = tp.to,
+                mode = (tp.spellID == TravelOracle.MOONGLADE_SPELL_ID) and "teleport_moonglade" or "teleport",
+            }
+        end
+    end
+
+    for _, tp in ipairs(net.ITEM_TELEPORTS or {}) do
+        if tp.itemID and readyItems[tp.itemID] == true and net:IsFactionMatch(tp.faction, faction) then
+            out[#out + 1] = {
+                kind = "item_teleport",
+                itemID = tp.itemID,
+                name = tp.name,
+                castSeconds = tp.castSeconds or 10,
+                to = tp.to,
+                mode = "item_teleport",
+            }
+        end
+    end
+
+    return out
+end
+
 function TravelOracle:PlanJourney(fromPos, toPos, snapshot)
     if not fromPos or not toPos then
         return { seconds = 300, mode = "unknown", legs = {} }
@@ -425,42 +464,70 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot)
         if same then candidates[#candidates + 1] = same end
     end
 
-    -- 2. Class Teleports (Druid Teleport: Moonglade, Mage portals/teleports)
+    -- 2. Class Spell & Item Teleports (direct same-continent OR multi-hop Teleport -> Boat/Zeppelin/Tram)
     if net then
         local faction = snapshot and snapshot.faction or "Alliance"
-        local classFile = snapshot and snapshot.classFile
-        local spells = (snapshot and snapshot.knownSpells) or {}
-        for _, tp in ipairs(net.TELEPORTS) do
-            local knowsSpell = spells[tp.spellID] == true
-                or (tp.spellID == TravelOracle.MOONGLADE_SPELL_ID and classFile == "DRUID" and ((snapshot and snapshot.level) or 0) >= 10)
-            if knowsSpell and net:IsFactionMatch(tp.faction, faction) and tp.to.instanceID == wTo.instanceID then
-                local wTp = net:ToWorldPos(tp.to)
-                local sameZoneTeleport = wFrom.uiMapID and tp.to.uiMapID and wFrom.uiMapID == tp.to.uiMapID and DistYards(wFrom, wTp) < 1200
-                local onward = not sameZoneTeleport and PlanSameContinent(wTp, wTo, snapshot, speed) or nil
-                if onward then
-                    local legs = {
-                        {
-                            kind = "spell",
-                            spellID = tp.spellID,
-                            label = "Cast " .. tp.name,
-                            from = wFrom,
-                            to = wTp,
-                            seconds = tp.castSeconds,
-                        },
-                    }
-                    AppendLegs(legs, onward.legs)
-                    candidates[#candidates + 1] = {
-                        seconds = tp.castSeconds + onward.seconds,
-                        mode = tp.spellID == TravelOracle.MOONGLADE_SPELL_ID and "teleport_moonglade" or "teleport",
-                        legs = legs,
-                    }
+        for _, tp in ipairs(CollectAvailableTeleports(net, snapshot)) do
+            local wTp = net:ToWorldPos(tp.to)
+            local sameZoneTeleport = wFrom.uiMapID and tp.to.uiMapID and wFrom.uiMapID == tp.to.uiMapID and DistYards(wFrom, wTp) < 1200
+            if not sameZoneTeleport then
+                local baseLeg = {
+                    kind = tp.kind,
+                    spellID = tp.spellID,
+                    itemID = tp.itemID,
+                    label = (tp.kind == "item_teleport" and "Use " or "Cast ") .. tp.name,
+                    from = wFrom,
+                    to = wTp,
+                    seconds = tp.castSeconds,
+                }
+                if tp.to.instanceID == wTo.instanceID then
+                    local onward = PlanSameContinent(wTp, wTo, snapshot, speed)
+                    if onward then
+                        local legs = { baseLeg }
+                        AppendLegs(legs, onward.legs)
+                        candidates[#candidates + 1] = {
+                            seconds = tp.castSeconds + onward.seconds,
+                            mode = tp.mode,
+                            legs = legs,
+                        }
+                    end
+                else
+                    for _, tr in ipairs(net.TRANSPORTS or {}) do
+                        if net:IsFactionMatch(tr.faction, faction) then
+                            local fw = (tr.from.instanceID == tp.to.instanceID and tr.to.instanceID == wTo.instanceID)
+                            local bw = (not fw) and tr.bidirectional and (tr.to.instanceID == tp.to.instanceID and tr.from.instanceID == wTo.instanceID)
+                            if fw or bw then
+                                local wA = net:ToWorldPos(fw and tr.from or tr.to)
+                                local wB = net:ToWorldPos(fw and tr.to or tr.from)
+                                local pre = PlanSameContinent(wTp, wA, snapshot, speed)
+                                local post = PlanSameContinent(wB, wTo, snapshot, speed)
+                                if pre and post then
+                                    local legs = { baseLeg }
+                                    AppendLegs(legs, pre.legs)
+                                    legs[#legs + 1] = {
+                                        kind = tr.kind,
+                                        label = tr.label,
+                                        from = wA,
+                                        to = wB,
+                                        seconds = tr.seconds,
+                                    }
+                                    AppendLegs(legs, post.legs)
+                                    candidates[#candidates + 1] = {
+                                        seconds = tp.castSeconds + pre.seconds + tr.seconds + post.seconds,
+                                        mode = tp.mode,
+                                        legs = legs,
+                                    }
+                                end
+                            end
+                        end
+                    end
                 end
             end
         end
     end
 
-    -- 3. Cross-continent Boats & Zeppelins
-    if net and wFrom.instanceID ~= wTo.instanceID then
+    -- 3. Boats, Zeppelins & Same-Continent Trams/Ferries
+    if net and (wFrom.instanceID ~= wTo.instanceID or DistYards(wFrom, wTo) >= 450) then
         local faction = snapshot and snapshot.faction or "Alliance"
         for _, tr in ipairs(net.TRANSPORTS) do
             if net:IsFactionMatch(tr.faction, faction) then
@@ -607,25 +674,43 @@ function TravelOracle:EstimateJourneySeconds(fromPos, toPos, snapshot)
         bestSec, bestMode = EstimateSameContinentSeconds(wFrom, wTo, snapshot, speed)
     end
 
-    -- 2. Class Teleports (Druid Teleport: Moonglade, Mage portals/teleports)
+    -- 2. Class Spell & Item Teleports (direct same-continent OR multi-hop Teleport -> Boat/Zeppelin/Tram)
     if net then
         local faction = snapshot and snapshot.faction or "Alliance"
-        local classFile = snapshot and snapshot.classFile
-        local spells = (snapshot and snapshot.knownSpells) or {}
-        for _, tp in ipairs(net.TELEPORTS) do
+        for _, tp in ipairs(CollectAvailableTeleports(net, snapshot)) do
             if not bestSec or tp.castSeconds < bestSec then
-                local knowsSpell = spells[tp.spellID] == true
-                    or (tp.spellID == TravelOracle.MOONGLADE_SPELL_ID and classFile == "DRUID" and ((snapshot and snapshot.level) or 0) >= 10)
-                if knowsSpell and net:IsFactionMatch(tp.faction, faction) and tp.to.instanceID == wTo.instanceID then
-                    local wTp = net:ToWorldPos(tp.to)
-                    local sameZoneTeleport = wFrom.uiMapID and tp.to.uiMapID and wFrom.uiMapID == tp.to.uiMapID and DistYards(wFrom, wTp) < 1200
-                    if not sameZoneTeleport then
+                local wTp = net:ToWorldPos(tp.to)
+                local sameZoneTeleport = wFrom.uiMapID and tp.to.uiMapID and wFrom.uiMapID == tp.to.uiMapID and DistYards(wFrom, wTp) < 1200
+                if not sameZoneTeleport then
+                    if tp.to.instanceID == wTo.instanceID then
                         local onwardSec = EstimateSameContinentSeconds(wTp, wTo, snapshot, speed)
                         if onwardSec then
                             local totalSec = tp.castSeconds + onwardSec
                             if not bestSec or totalSec < bestSec then
                                 bestSec = totalSec
-                                bestMode = tp.spellID == TravelOracle.MOONGLADE_SPELL_ID and "teleport_moonglade" or "teleport"
+                                bestMode = tp.mode
+                            end
+                        end
+                    else
+                        for _, tr in ipairs(net.TRANSPORTS or {}) do
+                            if (not bestSec or (tp.castSeconds + tr.seconds) < bestSec) and net:IsFactionMatch(tr.faction, faction) then
+                                local fw = (tr.from.instanceID == tp.to.instanceID and tr.to.instanceID == wTo.instanceID)
+                                local bw = (not fw) and tr.bidirectional and (tr.to.instanceID == tp.to.instanceID and tr.from.instanceID == wTo.instanceID)
+                                if fw or bw then
+                                    local wA = net:ToWorldPos(fw and tr.from or tr.to)
+                                    local preSec = EstimateSameContinentSeconds(wTp, wA, snapshot, speed)
+                                    if preSec and (not bestSec or (tp.castSeconds + preSec + tr.seconds) < bestSec) then
+                                        local wB = net:ToWorldPos(fw and tr.to or tr.from)
+                                        local postSec = EstimateSameContinentSeconds(wB, wTo, snapshot, speed)
+                                        if postSec then
+                                            local totalSec = tp.castSeconds + preSec + tr.seconds + postSec
+                                            if not bestSec or totalSec < bestSec then
+                                                bestSec = totalSec
+                                                bestMode = tp.mode
+                                            end
+                                        end
+                                    end
+                                end
                             end
                         end
                     end
@@ -634,8 +719,8 @@ function TravelOracle:EstimateJourneySeconds(fromPos, toPos, snapshot)
         end
     end
 
-    -- 3. Cross-continent Boats & Zeppelins
-    if net and wFrom.instanceID ~= wTo.instanceID then
+    -- 3. Boats, Zeppelins & Same-Continent Trams/Ferries
+    if net and (wFrom.instanceID ~= wTo.instanceID or DistYards(wFrom, wTo) >= 450) then
         local faction = snapshot and snapshot.faction or "Alliance"
         for _, tr in ipairs(net.TRANSPORTS) do
             if (not bestSec or tr.seconds < bestSec) and net:IsFactionMatch(tr.faction, faction) then
@@ -710,8 +795,17 @@ function TravelOracle:EstimateTravelSeconds(fromPos, toPos, snapshot)
         and GridPosKey(snapshot.hearthBindPos)
         or tostring(snapshot and snapshot.hearthReady and snapshot.hearthBindMapID or "")
     local hsSrc = (snapshot and snapshot.hearthReady) and tostring(snapshot.hearthSourceKind or "") or ""
+    local tpItemKey = ""
+    if snapshot and snapshot.readyTeleportItems and next(snapshot.readyTeleportItems) ~= nil then
+        local tpIDs = {}
+        for id, ok in pairs(snapshot.readyTeleportItems) do
+            if ok then tpIDs[#tpIDs + 1] = tostring(id) end
+        end
+        table.sort(tpIDs)
+        tpItemKey = table.concat(tpIDs, ",")
+    end
     local key = GridPosKey(fromPos) .. "->" .. GridPosKey(toPos) .. ":" .. tostring(snapshot and snapshot.hearthReady)
-        .. ":" .. hsBindKey .. ":" .. hsSrc .. ":" .. tostring(snapshot and snapshot.classFile)
+        .. ":" .. hsBindKey .. ":" .. hsSrc .. ":" .. tostring(snapshot and snapshot.classFile) .. ":" .. tpItemKey
     self._estimateCache = self._estimateCache or {}
     local cached = self._estimateCache[key]
     if cached then

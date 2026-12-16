@@ -228,6 +228,17 @@ TravelNetwork.TRANSPORTS = {
         to   = { uiMapID = 1434, instanceID = 0, x = -12400, y = 200, mapX = 31.6, mapY = 29.2 },
         seconds = 240,
     },
+    -- Deeprun Tram (Stormwind <-> Ironforge)
+    {
+        id = "tram_stormwind_ironforge",
+        kind = "tram",
+        label = "Deeprun Tram: Stormwind <-> Ironforge",
+        faction = "Alliance",
+        bidirectional = true,
+        from = { uiMapID = 1453, instanceID = 0, x = -8360.0, y = 520.0,  mapX = 66.0, mapY = 34.0 },
+        to   = { uiMapID = 1455, instanceID = 0, x = -4835.0, y = -1320.0, mapX = 76.0, mapY = 51.0 },
+        seconds = 95,
+    },
 }
 
 TravelNetwork.TELEPORTS = {
@@ -235,9 +246,22 @@ TravelNetwork.TELEPORTS = {
     { spellID = 3561,  name = "Teleport: Stormwind", faction = "Alliance", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1453, instanceID = 0, x = -8998.14, y = 861.25, mapX = 40.0, mapY = 79.0 } },
     { spellID = 3562,  name = "Teleport: Ironforge", faction = "Alliance", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1455, instanceID = 0, x = -4613.71, y = -915.29, mapX = 27.0, mapY = 7.0 } },
     { spellID = 3565,  name = "Teleport: Darnassus", faction = "Alliance", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1457, instanceID = 1, x = 9656.54,  y = 2518.26, mapX = 40.0, mapY = 82.0 } },
+    { spellID = 49359, name = "Teleport: Theramore", faction = "Alliance", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1445, instanceID = 1, x = -3760.00, y = -4450.00, mapX = 65.8, mapY = 49.0 } },
     { spellID = 3567,  name = "Teleport: Orgrimmar", faction = "Horde", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1454, instanceID = 1, x = 1676.21,  y = -4315.29, mapX = 45.3, mapY = 63.7 } },
     { spellID = 3563,  name = "Teleport: Undercity", faction = "Horde", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1458, instanceID = 0, x = 1773.42,  y = 61.74,    mapX = 85.0, mapY = 26.0 } },
     { spellID = 3566,  name = "Teleport: Thunder Bluff", faction = "Horde", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1456, instanceID = 1, x = -967.38,  y = 284.82,   mapX = 22.0, mapY = 14.0 } },
+    { spellID = 49358, name = "Teleport: Stonard", faction = "Horde", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1435, instanceID = 0, x = -10457.29, y = -3280.34, mapX = 46.1, mapY = 54.7 } },
+}
+
+TravelNetwork.ITEM_TELEPORTS = {
+    { itemID = 18984, name = "Dimensional Ripper - Everlook", castSeconds = 10, to = { uiMapID = 1452, instanceID = 1, x = 6725.0, y = -4670.0, mapX = 61.3, mapY = 38.8 } },
+    { itemID = 18986, name = "Ultrasafe Transporter: Gadgetzan", castSeconds = 10, to = { uiMapID = 1446, instanceID = 1, x = -7160.0, y = -3760.0, mapX = 51.0, mapY = 29.0 } },
+    { itemID = 65360, name = "Cloak of Coordination (Stormwind)", faction = "Alliance", castSeconds = 10, to = { uiMapID = 1453, instanceID = 0, x = -8840.0, y = 620.0, mapX = 63.0, mapY = 73.0 } },
+    { itemID = 63206, name = "Wrap of Unity (Stormwind)", faction = "Alliance", castSeconds = 10, to = { uiMapID = 1453, instanceID = 0, x = -8840.0, y = 620.0, mapX = 63.0, mapY = 73.0 } },
+    { itemID = 63352, name = "Shroud of Cooperation (Stormwind)", faction = "Alliance", castSeconds = 10, to = { uiMapID = 1453, instanceID = 0, x = -8840.0, y = 620.0, mapX = 63.0, mapY = 73.0 } },
+    { itemID = 65274, name = "Cloak of Coordination (Orgrimmar)", faction = "Horde", castSeconds = 10, to = { uiMapID = 1454, instanceID = 1, x = 1610.0, y = -4400.0, mapX = 49.0, mapY = 70.0 } },
+    { itemID = 63207, name = "Wrap of Unity (Orgrimmar)", faction = "Horde", castSeconds = 10, to = { uiMapID = 1454, instanceID = 1, x = 1610.0, y = -4400.0, mapX = 49.0, mapY = 70.0 } },
+    { itemID = 63353, name = "Shroud of Cooperation (Orgrimmar)", faction = "Horde", castSeconds = 10, to = { uiMapID = 1454, instanceID = 1, x = 1610.0, y = -4400.0, mapX = 49.0, mapY = 70.0 } },
 }
 
 -- Build deterministic lookup of one primary non-Druid anchor flight node per uiMapID for offline cross-zone estimation

@@ -6078,4 +6078,129 @@ do
     CR.Config:Set("showQuestTips", savedTipsOpt)
 end
 
+print("[Test 47] Unified CostModel: optimal-level bell curve, decay urgency, overlap synergy, slot pressure, hearth reservation & ports")
+do
+    local cm = assert(CR.Solver.CostModel, "CostModel must be loaded")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle must exist")
+    local prof = cm:GetProfile("leveling")
+
+    -- 1. Optimal-level bell curve, XP decay, and group softening
+    local snapSolo = { level = 30, xpPct = 0.2, inGroup = false }
+    local snapGrp  = { level = 30, xpPct = 0.2, inGroup = true }
+    local qSweet   = { questID = 98001, name = "Sweet Spot", questLevel = 30, minLevel = 28, rewardXP = 2000 }
+    local qOrange  = { questID = 98002, name = "Too High", questLevel = 34, minLevel = 30, rewardXP = 2000 }
+    local qDecayed = { questID = 98003, name = "Green Decayed", questLevel = 24, minLevel = 20, rewardXP = 2000 }
+    local xpSweet   = cm:ComputeEffectiveQuestXP(qSweet, 30, snapSolo, prof, false)
+    local xpOrange  = cm:ComputeEffectiveQuestXP(qOrange, 30, snapSolo, prof, false)
+    local xpDecayed = cm:ComputeEffectiveQuestXP(qDecayed, 30, snapSolo, prof, false)
+    local xpGrpOrg  = cm:ComputeEffectiveQuestXP(qOrange, 30, snapGrp, prof, false)
+    assertTrue(xpSweet > xpOrange, "Yellow quest at delta=0 must outscore deep-orange delta=+4 when solo")
+    assertTrue(xpSweet > xpDecayed, "Yellow quest at delta=0 must outscore decayed delta=-6 green quest")
+    assertTrue(xpGrpOrg > xpOrange, "Being in a group must soften high-level orange/red quest penalty")
+
+    -- 2. XP-decay cliff urgency for active/ready quests about to decay
+    local qBrink = { questID = 98004, name = "Turn In Soon", questLevel = 25, minLevel = 22, rewardXP = 2000 }
+    local qMid   = { questID = 98005, name = "Safe Level", questLevel = 27, minLevel = 25, rewardXP = 2000 }
+    local xpBrinkReady = cm:ComputeEffectiveQuestXP(qBrink, 30, snapSolo, prof, true)
+    local xpMidReady   = cm:ComputeEffectiveQuestXP(qMid, 30, snapSolo, prof, true)
+    assertTrue(xpBrinkReady > xpMidReady, "Active/turn-in quest at delta=-5 must gain decay-cliff urgency bonus")
+
+    -- 3. Camp/mob overlap synergy & solo elite difficulty penalty
+    local singleArea = {
+        kind = "area",
+        estimatedWorkSeconds = 120,
+        quests = { [98010] = { questID = 98010, name = "Solo Camp", questLevel = 30 } },
+        nodes = { { id = "obj:98010:1", kind = "objective", questID = 98010, locations = { { npcID = 5001 } } } },
+    }
+    local overlapArea = {
+        kind = "area",
+        estimatedWorkSeconds = 120,
+        quests = {
+            [98010] = { questID = 98010, name = "Shared Camp A", questLevel = 30 },
+            [98011] = { questID = 98011, name = "Shared Camp B", questLevel = 30 },
+        },
+        nodes = {
+            { id = "obj:98010:1", kind = "objective", questID = 98010, locations = { { npcID = 5001 } } },
+            { id = "obj:98011:1", kind = "objective", questID = 98011, locations = { { npcID = 5001 } } },
+        },
+    }
+    local eliteArea = {
+        kind = "area",
+        estimatedWorkSeconds = 120,
+        quests = { [98012] = { questID = 98012, name = "Wanted: Hogger (Elite)", questLevel = 30, isElite = true } },
+        nodes = { { id = "obj:98012:1", kind = "objective", questID = 98012, locations = { { npcID = 5002 } } } },
+    }
+    local wSingle = cm:EstimateClusterWorkSeconds(singleArea, snapSolo, prof)
+    local wOverlap, ovMeta = cm:EstimateClusterWorkSeconds(overlapArea, snapSolo, prof)
+    local wEliteSolo = cm:EstimateClusterWorkSeconds(eliteArea, snapSolo, prof)
+    local wEliteGrp = cm:EstimateClusterWorkSeconds(eliteArea, snapGrp, prof)
+    assertTrue(wOverlap < wSingle and ovMeta.sharedMobOverlap, "Shared-mob overlapping quests must reduce effective work time")
+    assertTrue(wEliteSolo > wSingle * 1.8, "Solo elite area must incur substantial work multiplier")
+    assertTrue(wEliteGrp < wEliteSolo, "Group state must remove solo elite work penalty")
+
+    -- 4. Smooth quest-cap shadow price curve
+    local s6 = cm:ComputeSlotPressure({ freeLogSlots = 6 }, nil, prof)
+    local s4 = cm:ComputeSlotPressure({ freeLogSlots = 4 }, nil, prof)
+    local s2 = cm:ComputeSlotPressure({ freeLogSlots = 2 }, nil, prof)
+    local s0 = cm:ComputeSlotPressure({ freeLogSlots = 0 }, nil, prof)
+    assertTrue(s6.pressure < s4.pressure and s4.pressure < s2.pressure and s2.pressure < s0.pressure, "Slot pressure must increase smoothly as free slots shrink")
+    assertTrue(s6.turninScoreMult < s4.turninScoreMult and s4.turninScoreMult < s2.turninScoreMult, "Turn-in multiplier must increase smoothly under slot pressure")
+    assertTrue(s6.pickupScoreMult > s4.pickupScoreMult and s4.pickupScoreMult > s2.pickupScoreMult, "Pickup multiplier must decrease smoothly under slot pressure")
+
+    -- 5. Hearthstone opportunity-cost reservation (save hearth when step 3 saves far more than step 1)
+    oracle:ClearCache()
+    local hsSnap = {
+        flavor = "forever",
+        level = 25,
+        faction = "Horde",
+        hearthReady = true,
+        hearthBindLocation = "Orgrimmar",
+        hearthBindPos = { uiMapID = 1454, instanceID = 1, x = 54.1, y = 68.4, coordSpace = "map" },
+        position = { uiMapID = 1454, instanceID = 1, x = 25.0, y = 68.4, coordSpace = "map" }, -- Saves ~94s vs Hearth
+        knownFlightNodes = {},
+    }
+    local hsNodes = {
+        { id = "turnin:98101", kind = "turnin", questID = 98101, estimatedWorkSeconds = 5,
+          locations = { { uiMapID = 1454, instanceID = 1, x = 54.1, y = 68.4, coordSpace = "map" } } },
+        { id = "obj:98102:1", kind = "objective", questID = 98102, estimatedWorkSeconds = 30,
+          locations = { { uiMapID = 1413, instanceID = 1, x = 44.5, y = 80.0, coordSpace = "map" } } }, -- South Barrens
+        { id = "turnin:98102", kind = "turnin", questID = 98102, estimatedWorkSeconds = 5,
+          locations = { { uiMapID = 1454, instanceID = 1, x = 54.1, y = 68.4, coordSpace = "map" } } }, -- Back to Orgrimmar (~622s saved)
+    }
+    local res = cm:SelectOptimalHearthStep(hsNodes, hsSnap.position, hsSnap, oracle, { autoPreset = "leveling" })
+    assertTrue(res ~= nil and res.conserveStep1 == true and res.targetStepIdx == 3,
+        string.format("Must reserve Hearthstone on Step 1 for high-savings Step 3 (got conserve=%s idx=%s)", tostring(res and res.conserveStep1), tostring(res and res.targetStepIdx)))
+
+    -- 6. Expanded transports & port chaining (Deeprun Tram, Engineering Item Teleport, Teleport -> Boat)
+    oracle:ClearCache()
+    local tramSnap = { flavor = "forever", faction = "Alliance", knownFlightNodes = {}, hearthReady = false }
+    local swPos = { uiMapID = 1453, instanceID = 0, x = 60.0, y = 40.0, coordSpace = "map" }
+    local ifPos = { uiMapID = 1455, instanceID = 0, x = 68.0, y = 50.0, coordSpace = "map" }
+    local tramJourney = oracle:PlanJourney(swPos, ifPos, tramSnap)
+    assertEq(tramJourney.mode, "tram", "Stormwind -> Ironforge with no FPs must route via Deeprun Tram")
+
+    local ripperSnap = {
+        flavor = "forever", faction = "Alliance", knownFlightNodes = {}, hearthReady = false,
+        readyTeleportItems = { [18984] = true }, -- Dimensional Ripper - Everlook
+    }
+    local wsPos = { uiMapID = 1452, instanceID = 1, x = 61.3, y = 38.8, coordSpace = "map" }
+    local itemJourney = oracle:PlanJourney(swPos, wsPos, ripperSnap)
+    assertEq(itemJourney.mode, "item_teleport", "Ready Dimensional Ripper - Everlook must teleport directly to Winterspring")
+
+    local druidPortBoatSnap = {
+        flavor = "forever", faction = "Alliance", classFile = "DRUID", level = 35,
+        knownSpells = { [18960] = true },
+        knownFlightNodes = { [49] = true, [26] = true }, -- Moonglade + Auberdine
+        hearthReady = false,
+    }
+    local silithusPos = { uiMapID = 1451, instanceID = 1, x = 50.0, y = 40.0, coordSpace = "map" }
+    local comboJourney = oracle:PlanJourney(silithusPos, swPos, druidPortBoatSnap)
+    assertEq(comboJourney.mode, "teleport_moonglade", "Silithus Druid heading to Stormwind must chain Teleport: Moonglade -> FP -> Auberdine Boat")
+    assertTrue(#comboJourney.legs >= 3, "Teleport -> Boat combo must contain teleport, onward travel, and boat legs")
+
+    -- 7. /cr cost diagnostic formatter
+    local lines = cm:FormatPlanBreakdown({ preset = "leveling", orderedNodes = hsNodes, hearthReservation = res, graph = { quests = {} } }, hsSnap, oracle)
+    assertTrue(#lines >= 4, "CostModel:FormatPlanBreakdown must produce header, reservation note, and step breakdown lines")
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

@@ -1,0 +1,533 @@
+-- Unified formal optimization cost model for ChronoRoute:
+-- travel time, XP/hr, optimal-level bell curve, XP-decay urgency, camp overlap,
+-- solo elite difficulty, quest-cap shadow pricing, and Hearthstone opportunity cost.
+local _, CR = ...
+CR = CR or _G.ChronoRoute
+
+local CostModel = {}
+CR.Solver = CR.Solver or {}
+CR.Solver.CostModel = CostModel
+
+CostModel.PROFILES = {
+    leveling = {
+        xpWeight = 1.0,
+        chainFactor = 0.60,
+        levelBellWeight = 1.0,
+        decayUrgencyBonus = 1.28,
+        overlapDiscount = 0.14,
+        soloEliteWorkMult = 2.4,
+        slotShadowMaxTurninMult = 1.6,
+        slotShadowMaxPickupPenalty = 0.55,
+        hearthReserveMinGainSec = 120,
+        hearthReserveRatio = 1.5,
+        hearthReserveMaxElapsedSec = 900,
+    },
+    dungeons = {
+        xpWeight = 1.0,
+        chainFactor = 0.60,
+        levelBellWeight = 0.85,
+        decayUrgencyBonus = 1.20,
+        overlapDiscount = 0.14,
+        soloEliteWorkMult = 1.35,
+        slotShadowMaxTurninMult = 1.5,
+        slotShadowMaxPickupPenalty = 0.45,
+        hearthReserveMinGainSec = 120,
+        hearthReserveRatio = 1.5,
+        hearthReserveMaxElapsedSec = 900,
+    },
+    completionist = {
+        xpWeight = 0.25,
+        chainFactor = 0.30,
+        levelBellWeight = 0.15,
+        decayUrgencyBonus = 1.0,
+        overlapDiscount = 0.12,
+        soloEliteWorkMult = 1.4,
+        slotShadowMaxTurninMult = 1.4,
+        slotShadowMaxPickupPenalty = 0.40,
+        hearthReserveMinGainSec = 120,
+        hearthReserveRatio = 1.5,
+        hearthReserveMaxElapsedSec = 900,
+    },
+    reputation = {
+        xpWeight = 0.0,
+        chainFactor = 0.60,
+        levelBellWeight = 0.25,
+        decayUrgencyBonus = 1.0,
+        overlapDiscount = 0.12,
+        soloEliteWorkMult = 1.8,
+        slotShadowMaxTurninMult = 1.4,
+        slotShadowMaxPickupPenalty = 0.40,
+        hearthReserveMinGainSec = 120,
+        hearthReserveRatio = 1.5,
+        hearthReserveMaxElapsedSec = 900,
+    },
+    turnins = {
+        xpWeight = 0.0,
+        chainFactor = 0.0,
+        levelBellWeight = 0.0,
+        decayUrgencyBonus = 1.0,
+        overlapDiscount = 0.0,
+        soloEliteWorkMult = 1.0,
+        slotShadowMaxTurninMult = 0.0,
+        slotShadowMaxPickupPenalty = 0.0,
+        hearthReserveMinGainSec = 120,
+        hearthReserveRatio = 1.5,
+        hearthReserveMaxElapsedSec = 900,
+    },
+}
+
+local function IsEliteQuest(quest)
+    if not quest then return false end
+    if quest.isElite == true then return true end
+    if type(quest.suggestedGroup) == "number" and quest.suggestedGroup >= 2 then return true end
+    local name = quest.name
+    if type(name) == "string" then
+        if name:find("%(Elite%)") or name:find("%[Elite%]") or name:find("%(Group%)") then
+            return true
+        end
+    end
+    return false
+end
+
+local function ResolveQuestLevel(quest, playerLevel)
+    local qLevel = (quest and (quest.questLevel or quest.minLevel)) or playerLevel or 1
+    if quest and quest.maxLevel and playerLevel then
+        qLevel = math.max(qLevel, math.min(playerLevel, quest.maxLevel))
+    end
+    return qLevel
+end
+
+local function EstimateRawXP(quest, playerLevel)
+    if not quest or quest.isRepeatable then return 0 end
+    if (quest.rewardXP or 0) > 0 then
+        return quest.rewardXP
+    end
+    local qLevel = ResolveQuestLevel(quest, playerLevel)
+    local greyOff = (CR.Solver.Scoring and CR.Solver.Scoring.GREY_OFFSET) or 7
+    if playerLevel and qLevel <= (playerLevel - greyOff) then
+        return 0
+    end
+    return math.max(100, qLevel * 120)
+end
+
+function CostModel:GetProfile(preset)
+    if type(preset) == "string" and self.PROFILES[preset] then
+        return self.PROFILES[preset]
+    end
+    return self.PROFILES.leveling
+end
+
+function CostModel:ComputeEffectiveQuestXP(quest, playerLevel, snapshot, profile, isActiveOrTurnin)
+    profile = profile or self.PROFILES.leveling
+    local pLevel = playerLevel or (snapshot and snapshot.level) or 1
+    local qLevel = ResolveQuestLevel(quest, pLevel)
+    local delta = qLevel - pLevel
+    local rawXP = EstimateRawXP(quest, pLevel)
+    if rawXP <= 0 then
+        return 0, {
+            rawXP = 0,
+            delta = delta,
+            decayFactor = 0,
+            levelEfficiency = 0,
+            urgencyMult = 1.0,
+        }
+    end
+
+    -- 1. Green-quest XP decay curve
+    local decayFactor
+    if delta >= -5 then
+        decayFactor = 1.00
+    elseif delta == -6 then
+        decayFactor = 0.80
+    elseif delta == -7 then
+        decayFactor = 0.60
+    elseif delta == -8 then
+        decayFactor = 0.40
+    else
+        decayFactor = 0.20
+    end
+
+    -- 2. Optimal-level bell curve (sweet spot is qLevel - 2 .. qLevel + 1)
+    local rawBell
+    if delta >= -2 and delta <= 1 then
+        rawBell = 1.08
+    elseif delta == -3 or delta == 2 then
+        rawBell = 1.00
+    elseif delta == -4 then
+        rawBell = 0.94
+    elseif delta == -5 then
+        rawBell = 0.88
+    elseif delta <= -6 then
+        rawBell = 0.80
+    elseif delta == 3 then
+        rawBell = 0.78
+    elseif delta == 4 then
+        rawBell = 0.58
+    else
+        rawBell = 0.35
+    end
+    if snapshot and snapshot.inGroup == true and delta >= 3 then
+        rawBell = rawBell + (1.0 - rawBell) * 0.5
+    end
+    local bellWeight = (profile and profile.levelBellWeight) or 1.0
+    local levelEfficiency = 1.0 + (rawBell - 1.0) * bellWeight
+
+    -- 3. XP-decay cliff urgency for active/ready quests on the brink of decaying
+    local xpPct = (snapshot and snapshot.xpPct) or 0
+    local urgencyMult = 1.0
+    if isActiveOrTurnin then
+        local bonus = (profile and profile.decayUrgencyBonus) or 1.28
+        if delta == -5 then
+            urgencyMult = bonus
+        elseif delta == -4 and xpPct >= 0.75 then
+            urgencyMult = 1.0 + (bonus - 1.0) * 0.65
+        end
+    end
+
+    local effectiveXP = rawXP * decayFactor * levelEfficiency * urgencyMult
+    return effectiveXP, {
+        rawXP = rawXP,
+        delta = delta,
+        decayFactor = decayFactor,
+        levelEfficiency = levelEfficiency,
+        urgencyMult = urgencyMult,
+    }
+end
+
+function CostModel:EstimateClusterWorkSeconds(cluster, snapshot, profile)
+    profile = profile or self.PROFILES.leveling
+    local baseWork = math.max(5, (cluster and cluster.estimatedWorkSeconds) or 10)
+    local hasObjWork = (cluster and cluster.kind == "area") == true
+    local objQuestIDs = {}
+    local seenNpcID = {}
+    local sharedMobOverlap = false
+
+    for _, node in ipairs((cluster and cluster.nodes) or {}) do
+        if node.kind == "objective" then
+            hasObjWork = true
+            if node.questID then
+                objQuestIDs[node.questID] = true
+                for _, loc in ipairs(node.locations or {}) do
+                    local nid = loc.npcID
+                    if nid then
+                        local prevQ = seenNpcID[nid]
+                        if prevQ and prevQ ~= node.questID then
+                            sharedMobOverlap = true
+                        else
+                            seenNpcID[nid] = node.questID
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if not hasObjWork then
+        return baseWork, {
+            baseWork = baseWork,
+            levelTimeMult = 1.0,
+            eliteMult = 1.0,
+            overlapMult = 1.0,
+            distinctObjQuests = 0,
+            sharedMobOverlap = false,
+            hasElite = false,
+        }
+    end
+
+    local pLevel = (snapshot and snapshot.level) or 1
+    local inGroup = (snapshot and snapshot.inGroup == true) == true
+    local sumDelta, countDelta, distinctObjQuests = 0, 0, 0
+    local hasElite = false
+
+    for qID, q in pairs((cluster and cluster.quests) or {}) do
+        if objQuestIDs[qID] then
+            distinctObjQuests = distinctObjQuests + 1
+            local qLvl = ResolveQuestLevel(q, pLevel)
+            sumDelta = sumDelta + (qLvl - pLevel)
+            countDelta = countDelta + 1
+            if IsEliteQuest(q) then
+                hasElite = true
+            end
+        end
+    end
+    if countDelta == 0 then
+        for _, q in pairs((cluster and cluster.quests) or {}) do
+            distinctObjQuests = distinctObjQuests + 1
+            local qLvl = ResolveQuestLevel(q, pLevel)
+            sumDelta = sumDelta + (qLvl - pLevel)
+            countDelta = countDelta + 1
+            if IsEliteQuest(q) then
+                hasElite = true
+            end
+        end
+    end
+
+    local avgDelta = (countDelta > 0) and (sumDelta / countDelta) or 0
+    local levelTimeMult
+    if avgDelta <= -2 then
+        levelTimeMult = 0.82
+    elseif avgDelta <= 0.5 then
+        levelTimeMult = 0.95
+    elseif avgDelta <= 1.5 then
+        levelTimeMult = 1.05
+    elseif avgDelta <= 2.5 then
+        levelTimeMult = 1.20
+    elseif avgDelta <= 3.5 then
+        levelTimeMult = 1.45
+    elseif avgDelta <= 4.5 then
+        levelTimeMult = 1.80
+    else
+        levelTimeMult = 2.35
+    end
+    if inGroup and levelTimeMult > 1.0 then
+        levelTimeMult = 1.0 + (levelTimeMult - 1.0) * 0.5
+    end
+
+    local eliteMult = (hasElite and not inGroup) and ((profile and profile.soloEliteWorkMult) or 2.4) or 1.0
+
+    local overlapMult = 1.0
+    if distinctObjQuests >= 2 then
+        local discount = math.min(0.32, ((profile and profile.overlapDiscount) or 0.14) * (distinctObjQuests - 1) + (sharedMobOverlap and 0.10 or 0))
+        overlapMult = 1.0 - discount
+    end
+
+    local effWork = math.max(5, baseWork * levelTimeMult * eliteMult * overlapMult)
+    return effWork, {
+        baseWork = baseWork,
+        levelTimeMult = levelTimeMult,
+        eliteMult = eliteMult,
+        overlapMult = overlapMult,
+        distinctObjQuests = distinctObjQuests,
+        sharedMobOverlap = sharedMobOverlap,
+        hasElite = hasElite,
+    }
+end
+
+function CostModel:ComputeSlotPressure(snapshot, freeSlotsOverride, profile)
+    local freeSlots = freeSlotsOverride
+    if freeSlots == nil then
+        if snapshot and snapshot.freeLogSlots ~= nil then
+            freeSlots = snapshot.freeLogSlots
+        elseif snapshot and snapshot.questLogCap ~= nil then
+            freeSlots = math.max(0, (snapshot.questLogCap or 40) - (snapshot.questLogCount or 0))
+        else
+            freeSlots = 20
+        end
+    end
+
+    local p
+    if freeSlots >= 6 then
+        p = 0.00
+    elseif freeSlots == 5 then
+        p = 0.12
+    elseif freeSlots == 4 then
+        p = 0.25
+    elseif freeSlots == 3 then
+        p = 0.45
+    elseif freeSlots == 2 then
+        p = 0.72
+    elseif freeSlots == 1 then
+        p = 0.90
+    else
+        p = 1.00
+    end
+
+    local maxTurnMult = (profile and profile.slotShadowMaxTurninMult) or 1.6
+    local maxPickPen = (profile and profile.slotShadowMaxPickupPenalty) or 0.55
+    return {
+        freeSlots = freeSlots,
+        pressure = p,
+        turninScoreMult = 1.0 + maxTurnMult * p,
+        pickupScoreMult = 1.0 - maxPickPen * p,
+        microTurninBonusSec = -math.floor(55 * p + 0.5),
+        microPickupPenaltySec = math.floor(45 * p * p + 0.5),
+    }
+end
+
+function CostModel:EvaluateMicroNode(node, travelSec, collapsed, snapshot, config, simFreeSlots, holdbackPenalty, contBonus, macroBonus)
+    local mode = (config and config.mode) or "auto"
+    local preset = (config and config.autoPreset) or "leveling"
+    local profile = self:GetProfile(preset)
+    local slot = self:ComputeSlotPressure(snapshot, simFreeSlots, profile)
+
+    local kindWeight = 0
+    if node.kind == "turnin" then
+        kindWeight = -14 + slot.microTurninBonusSec
+    elseif node.kind == "pickup" then
+        kindWeight = -4 + slot.microPickupPenaltySec
+    end
+
+    local decayBonus = 0
+    local levelBias = 0
+    local classBonus = 0
+
+    local graph = collapsed and collapsed.graph
+    local qRec = node.questID and graph and graph.quests and graph.quests[node.questID]
+    if qRec then
+        local pLevel = (snapshot and snapshot.level) or 1
+        local qLevel = ResolveQuestLevel(qRec, pLevel)
+        local delta = qLevel - pLevel
+        local isAct = snapshot and snapshot.activeQuests and snapshot.activeQuests[node.questID] ~= nil
+        local xpPct = (snapshot and snapshot.xpPct) or 0
+        local inGroup = (snapshot and snapshot.inGroup == true) == true
+
+        if (node.kind == "turnin" or (node.kind == "objective" and isAct))
+            and (delta == -5 or (delta == -4 and xpPct >= 0.75))
+        then
+            decayBonus = -18
+        end
+
+        if mode == "auto" and preset == "leveling" and (node.kind == "objective" or node.kind == "pickup") then
+            if delta >= 4 then
+                levelBias = levelBias + (inGroup and 17.5 or 35)
+            end
+            if IsEliteQuest(qRec) and not inGroup then
+                levelBias = levelBias + 45
+            end
+        end
+
+        local cqp = CR.Solver and CR.Solver.ClassQuestPlanner
+        if cqp and cqp:IsEnabled(config) then
+            local cStatus = cqp:EvaluateTiming(qRec, pLevel, isAct, node.questID)
+            if cStatus == "active_critical" then
+                classBonus = -180
+            elseif cStatus == "active_recommended" then
+                classBonus = -25
+            end
+        end
+    end
+
+    return (travelSec or 0) + kindWeight + decayBonus + levelBias + classBonus
+        + (holdbackPenalty or 0) + (contBonus or 0) + (macroBonus or 0)
+end
+
+function CostModel:SelectOptimalHearthStep(orderedNodes, startPos, snapshot, oracle, config)
+    if not snapshot or not snapshot.hearthReady or not oracle or not startPos then
+        return nil
+    end
+    if type(orderedNodes) ~= "table" or #orderedNodes < 2 then
+        return nil
+    end
+
+    local profile = self:GetProfile(config and config.autoPreset)
+    local maxElapsed = (profile and profile.hearthReserveMaxElapsedSec) or 900
+    local minGain = (profile and profile.hearthReserveMinGainSec) or 120
+    local minRatio = (profile and profile.hearthReserveRatio) or 1.5
+
+    local snapWithHS, snapNoHS = {}, {}
+    for k, v in pairs(snapshot) do
+        snapWithHS[k] = v
+        snapNoHS[k] = v
+    end
+    snapWithHS.hearthReady = true
+    snapNoHS.hearthReady = false
+
+    local limit = math.min(#orderedNodes, 12)
+    local savings = {}
+    local elapsedAt = {}
+    local curPos = startPos
+    local elapsedNoHS = 0
+
+    for i = 1, limit do
+        local node = orderedNodes[i]
+        local loc = node and node.locations and node.locations[1]
+        if loc then
+            local tNo = oracle:EstimateTravelSeconds(curPos, loc, snapNoHS) or 0
+            local tYes, mYes = oracle:EstimateTravelSeconds(curPos, loc, snapWithHS)
+            local save = (mYes == "hearth" and tYes) and math.max(0, tNo - tYes) or 0
+            savings[i] = save
+            elapsedAt[i] = elapsedNoHS
+            elapsedNoHS = elapsedNoHS + tNo + (node.estimatedWorkSeconds or 6)
+            curPos = loc
+        else
+            savings[i] = 0
+            elapsedAt[i] = elapsedNoHS
+        end
+    end
+
+    local s1 = savings[1] or 0
+    local bestIdx, bestSave = nil, 0
+    for i = 1, limit do
+        if (elapsedAt[i] or math.huge) <= maxElapsed and (savings[i] or 0) > bestSave then
+            bestSave = savings[i]
+            bestIdx = i
+        end
+    end
+
+    if bestIdx and bestIdx > 1 and s1 > 0
+        and bestSave >= (s1 + minGain)
+        and bestSave >= (s1 * minRatio)
+    then
+        return {
+            conserveStep1 = true,
+            targetStepIdx = bestIdx,
+            targetNodeID = orderedNodes[bestIdx] and orderedNodes[bestIdx].id or nil,
+            reservedSavingsSec = math.floor(bestSave + 0.5),
+            deferredStep1SavingsSec = math.floor(s1 + 0.5),
+        }
+    elseif bestIdx == 1 and s1 > 0 then
+        return {
+            conserveStep1 = false,
+            targetStepIdx = 1,
+            targetNodeID = orderedNodes[1] and orderedNodes[1].id or nil,
+            reservedSavingsSec = math.floor(s1 + 0.5),
+        }
+    end
+    return nil
+end
+
+function CostModel:FormatPlanBreakdown(plan, snapshot, oracle)
+    if type(plan) ~= "table" or type(plan.orderedNodes) ~= "table" or #plan.orderedNodes == 0 then
+        return { "CostModel: No active plan steps." }
+    end
+    local preset = plan.preset or (CR.Config and CR.Config.Get and CR.Config:Get("autoPreset")) or "leveling"
+    local profile = self:GetProfile(preset)
+    local slot = self:ComputeSlotPressure(snapshot, nil, profile)
+    local lines = {
+        string.format("CostModel preset=%s | freeLogSlots=%s (pressure=%.2f, turninMult=%.2f, pickupMult=%.2f)",
+            tostring(preset), tostring(slot.freeSlots), slot.pressure, slot.turninScoreMult, slot.pickupScoreMult),
+    }
+    if plan.hearthReservation then
+        local hr = plan.hearthReservation
+        if hr.conserveStep1 then
+            lines[#lines + 1] = string.format("  Hearthstone RESERVED for Step #%d (%s, saves ~%ds vs Step 1's ~%ds)",
+                hr.targetStepIdx, tostring(hr.targetNodeID), hr.reservedSavingsSec or 0, hr.deferredStep1SavingsSec or 0)
+        else
+            lines[#lines + 1] = string.format("  Hearthstone READY on Step #1 (saves ~%ds)", hr.reservedSavingsSec or 0)
+        end
+    end
+
+    local pLevel = (snapshot and snapshot.level) or 1
+    local pos = snapshot and snapshot.position
+    local graph = plan.graph
+    local cqp = CR.Solver and CR.Solver.ClassQuestPlanner
+    local limit = math.min(#plan.orderedNodes, 5)
+    for i = 1, limit do
+        local n = plan.orderedNodes[i]
+        local loc = n and n.locations and n.locations[1]
+        local tSec, tMode = 0, "none"
+        if oracle and pos and loc then
+            tSec, tMode = oracle:EstimateTravelSeconds(pos, loc, snapshot)
+        end
+        local rec = n and n.questID and graph and graph.quests and graph.quests[n.questID]
+        local effXP, deltaStr, classStr = 0, "-", ""
+        if rec then
+            local isAct = (n.kind == "turnin") or (snapshot and snapshot.activeQuests and snapshot.activeQuests[n.questID] ~= nil)
+            local xpVal, xpMeta = self:ComputeEffectiveQuestXP(rec, pLevel, snapshot, profile, isAct)
+            effXP = math.floor(xpVal + 0.5)
+            deltaStr = string.format("%+d", xpMeta.delta or 0)
+            local cMeta = cqp and cqp:ClassifyQuest(rec, n.questID)
+            if cMeta then classStr = " [" .. tostring(cMeta.tier) .. "]" end
+        end
+        lines[#lines + 1] = string.format("  %d. %s | travel=%.0fs (%s) | effXP=%d (dLvl=%s)%s",
+            i, tostring(n and n.id), tSec or 0, tostring(tMode), effXP, deltaStr, classStr)
+        if loc then pos = loc end
+    end
+    return lines
+end
+
+function CostModel:PrintPlanBreakdown(plan, snapshot, oracle)
+    for _, line in ipairs(self:FormatPlanBreakdown(plan, snapshot, oracle)) do
+        CR:Print(line)
+    end
+end

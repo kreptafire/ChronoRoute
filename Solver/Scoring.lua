@@ -43,12 +43,33 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
     local playerLevel = (snapshot and snapshot.level) or 1
 
     local travelSec = oracle:EstimateTravelSeconds(fromPos, cluster, snapshot)
-    local denom = math.max(5, travelSec + (cluster.estimatedWorkSeconds or 10))
+    local cm = CR.Solver and CR.Solver.CostModel
+    local profile = cm and cm:GetProfile(preset) or nil
+    local effWorkSec = (cm and cm:EstimateClusterWorkSeconds(cluster, snapshot, profile))
+        or (cluster.estimatedWorkSeconds or 10)
+    local denom = math.max(5, travelSec + effWorkSec)
 
     local totalXP = 0
     local totalRep = 0
     local questCount = 0
     local turninCount = 0
+    local turninQuests = {}
+    local dungeonNonTurninCount = 0
+    local allUnlocatable = #(cluster.nodes or {}) > 0
+    for _, node in ipairs(cluster.nodes or {}) do
+        if node.kind == "turnin" then
+            turninCount = turninCount + 1
+            if node.questID then turninQuests[node.questID] = true end
+        end
+        local q = node.questID and cluster.quests and cluster.quests[node.questID]
+        if q and q.isDungeon and node.kind ~= "turnin" then
+            dungeonNonTurninCount = dungeonNonTurninCount + 1
+        end
+        if node.kind == "turnin" or (node.locations and #node.locations > 0) then
+            allUnlocatable = false
+        end
+    end
+
     local hasGreyOnly = true
     local allRepeatable = true
     local hasActiveWork = false
@@ -80,11 +101,17 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
         elseif cStatus ~= "deferred" then
             hasNonDeferredQuest = true
         end
-        local xp = self:EstimateQuestXP(quest, playerLevel)
+        local xp
+        if cm then
+            xp = cm:ComputeEffectiveQuestXP(quest, playerLevel, snapshot, profile, isActive or turninQuests[qID] == true)
+        else
+            xp = self:EstimateQuestXP(quest, playerLevel)
+        end
         if xp > 0 then
             hasGreyOnly = false
             local chainMult = quest.isChainBottleneck and 1.12 or 1.0
-            totalXP = totalXP + (xp + 0.6 * (quest.downstreamXP or 0)) * chainMult
+            local chainFactor = (profile and profile.chainFactor) or 0.6
+            totalXP = totalXP + (xp + chainFactor * (quest.downstreamXP or 0)) * chainMult
         else
             totalXP = totalXP + xp
         end
@@ -117,24 +144,6 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
                     totalRep = totalRep + 0.6 * downAmt
                 end
             end
-        end
-    end
-
-    for _, node in ipairs(cluster.nodes or {}) do
-        if node.kind == "turnin" then
-            turninCount = turninCount + 1
-        end
-    end
-
-    local dungeonNonTurninCount = 0
-    local allUnlocatable = #(cluster.nodes or {}) > 0
-    for _, node in ipairs(cluster.nodes or {}) do
-        local q = node.questID and cluster.quests and cluster.quests[node.questID]
-        if q and q.isDungeon and node.kind ~= "turnin" then
-            dungeonNonTurninCount = dungeonNonTurninCount + 1
-        end
-        if node.kind == "turnin" or (node.locations and #node.locations > 0) then
-            allUnlocatable = false
         end
     end
 
@@ -181,7 +190,18 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
         score = (totalXP + questCount * 500) / denom
     end
 
-    if collapsed and collapsed.logPressure and turninCount > 0 then
+    if cm and mode == "auto" and preset ~= "turnins" then
+        local slot = cm:ComputeSlotPressure(snapshot, nil, profile)
+        if turninCount > 0 then
+            local mult = slot.turninScoreMult
+            if collapsed and collapsed.logPressure and mult < 2.5 then
+                mult = 2.5
+            end
+            score = score * mult
+        elseif not hasActiveWork and slot.pressure > 0 then
+            score = score * slot.pickupScoreMult
+        end
+    elseif collapsed and collapsed.logPressure and turninCount > 0 then
         score = score * 2.5
     end
     if turninCount > 0 then
@@ -216,7 +236,7 @@ function Scoring:RankClusters(clusters, fromPos, snapshot, config, oracle, colla
                 travelSec = travelSec,
                 denom = denom,
                 intrinsicReward = baseScore * denom,
-                workSec = math.max(5, cluster.estimatedWorkSeconds or 10),
+                workSec = math.max(5, denom - travelSec),
                 corridorBonus = 0,
                 corridorValue = baseScore * denom,
                 corridorRate = baseScore,

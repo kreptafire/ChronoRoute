@@ -98,8 +98,14 @@ function EventBus:DispatchPlan(plan, snapshot)
         and CR.UI.TrackerDock:ResolveLocationDetails(first, plan and plan.graph, snapshot) or nil
 
     if first and targetLoc and snapshot and snapshot.position and CR.Navigation.TravelOracle then
-        journey = CR.Navigation.TravelOracle:PlanJourney(snapshot.position, targetLoc, snapshot)
-        activeLeg, activeLegIdx = CR.Navigation.TravelOracle:GetActiveLeg(journey, snapshot.position, snapshot)
+        local journeySnap = snapshot
+        if plan and plan.hearthReservation and plan.hearthReservation.conserveStep1 == true and snapshot.hearthReady then
+            journeySnap = {}
+            for k, v in pairs(snapshot) do journeySnap[k] = v end
+            journeySnap.hearthReady = false
+        end
+        journey = CR.Navigation.TravelOracle:PlanJourney(snapshot.position, targetLoc, journeySnap)
+        activeLeg, activeLegIdx = CR.Navigation.TravelOracle:GetActiveLeg(journey, snapshot.position, journeySnap)
         local isTravelPhase = journey and ((journey.legs and #journey.legs > 1) or (activeLeg and activeLeg.kind ~= "walk"))
         local steerPos = (isTravelPhase and activeLeg and activeLeg.to) or targetLoc
 
@@ -122,7 +128,7 @@ function EventBus:DispatchPlan(plan, snapshot)
         self._lastSteerNodeID = first.id
 
         local legKind = (activeLeg and activeLeg.kind) or (journey and journey.mode) or "walk"
-        local isTransportLeg = (legKind == "taxi" or legKind == "boat" or legKind == "zeppelin" or legKind == "spell" or legKind == "hearth")
+        local isTransportLeg = (legKind == "taxi" or legKind == "boat" or legKind == "zeppelin" or legKind == "tram" or legKind == "spell" or legKind == "item_teleport" or legKind == "hearth")
         local inQuestArea = (areaRes and areaRes.mode == "in_area") == true
 
         if isTransportLeg then

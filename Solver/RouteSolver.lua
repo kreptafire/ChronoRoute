@@ -1853,23 +1853,29 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                 end
                             end
 
-                            local classBonus = 0
-                            local cqpRoll = CR.Solver and CR.Solver.ClassQuestPlanner
-                            if cqpRoll and cqpRoll:IsEnabled(config) and node.questID then
-                                local qRec = collapsed.graph.quests and collapsed.graph.quests[node.questID]
-                                if qRec then
-                                    local pLvl = (snapshot and snapshot.level) or 1
-                                    local isAct = snapshot and snapshot.activeQuests and snapshot.activeQuests[node.questID] ~= nil
-                                    local cStatus = cqpRoll:EvaluateTiming(qRec, pLvl, isAct, node.questID)
-                                    if cStatus == "active_critical" then
-                                        classBonus = -180
-                                    elseif cStatus == "active_recommended" then
-                                        classBonus = -25
+                            local cmRoll = CR.Solver and CR.Solver.CostModel
+                            if cmRoll and cmRoll.EvaluateMicroNode then
+                                local simFreeSlots = hasExplicitCap and math.max(0, logCap - simLogCount) or nil
+                                cost = cmRoll:EvaluateMicroNode(node, t, collapsed, snapshot, config, simFreeSlots, holdbackPenalty, contBonus, nodeMacroBonus[node.id])
+                            else
+                                local classBonus = 0
+                                local cqpRoll = CR.Solver and CR.Solver.ClassQuestPlanner
+                                if cqpRoll and cqpRoll:IsEnabled(config) and node.questID then
+                                    local qRec = collapsed.graph.quests and collapsed.graph.quests[node.questID]
+                                    if qRec then
+                                        local pLvl = (snapshot and snapshot.level) or 1
+                                        local isAct = snapshot and snapshot.activeQuests and snapshot.activeQuests[node.questID] ~= nil
+                                        local cStatus = cqpRoll:EvaluateTiming(qRec, pLvl, isAct, node.questID)
+                                        if cStatus == "active_critical" then
+                                            classBonus = -180
+                                        elseif cStatus == "active_recommended" then
+                                            classBonus = -25
+                                        end
                                     end
                                 end
-                            end
 
-                            cost = t + kindWeight + holdbackPenalty + contBonus + classBonus + (nodeMacroBonus[node.id] or 0)
+                                cost = t + kindWeight + holdbackPenalty + contBonus + classBonus + (nodeMacroBonus[node.id] or 0)
+                            end
                         end
                         if cost < bestCost - 1e-6
                             or (math.abs(cost - bestCost) <= 1e-6 and bestIdx and tostring(node.id) < tostring(remaining[bestIdx].id))
@@ -1951,6 +1957,10 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
 
         orderedNodes = self:MergeColocatedObjectives(orderedNodes)
 
+        local hearthReservation = CR.Solver.CostModel and CR.Solver.CostModel.SelectOptimalHearthStep
+            and CR.Solver.CostModel:SelectOptimalHearthStep(orderedNodes, initialPos, snapshot, oracle, config)
+            or nil
+
         local activeQuestIDs = ExtractActiveQuestIDs(snapshot)
 
         return {
@@ -1965,6 +1975,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             clusters = orderedClusters,
             orderedNodes = orderedNodes,
             activeQuestIDs = activeQuestIDs,
+            hearthReservation = hearthReservation,
             totalSeconds = totalSeconds,
         }
     end)

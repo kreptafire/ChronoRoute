@@ -203,10 +203,50 @@ function CharacterAPI:GetPosition()
 end
 
 local TRACKED_TRAVEL_SPELLS = {
-    3561, 3562, 3565, 3567, 3563, 3566, 49359, 49358, -- Mage teleports
+    3561, 3562, 3565, 3567, 3563, 3566, 49359, 49358, -- Mage teleports (Capitals + Theramore/Stonard)
+    32271, 32272, 33690, 35715, 53140, -- Exodar/Silvermoon/Shattrath/Dalaran teleports
     18960, -- Druid Teleport: Moonglade
+    193753, -- Druid Dreamwalk
+    50977, -- Death Knight Death Gate
+    126892, -- Monk Zen Pilgrimage
     556,   -- Shaman Astral Recall
 }
+
+function CharacterAPI:GetReadyTeleportItems()
+    local ready = {}
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local itemTPs = net and net.ITEM_TELEPORTS
+    if type(itemTPs) ~= "table" then
+        return ready
+    end
+    local getCount = (_G.C_Item and _G.C_Item.GetItemCount) or _G.GetItemCount
+    if type(getCount) ~= "function" then
+        return ready
+    end
+    local getCD = (_G.C_Container and _G.C_Container.GetItemCooldown) or _G.GetItemCooldown
+    local now = _G.GetTime and _G.GetTime() or 0
+    for _, tp in ipairs(itemTPs) do
+        local itemID = tp and tp.itemID
+        if itemID then
+            local okCnt, count = pcall(getCount, itemID)
+            if okCnt and IsSafeNumber(count) and count > 0 then
+                local isReady = true
+                if type(getCD) == "function" then
+                    local okCD, start, duration = pcall(getCD, itemID)
+                    if okCD and IsSafeNumber(start) and IsSafeNumber(duration) and duration > 1.5 and start > 0 and IsSafeNumber(now) then
+                        if (start + duration) > now then
+                            isReady = false
+                        end
+                    end
+                end
+                if isReady then
+                    ready[itemID] = true
+                end
+            end
+        end
+    end
+    return ready
+end
 
 local function IsSpellKnownCompat(spellID)
     if _G.C_SpellBook and type(_G.C_SpellBook.IsSpellKnown) == "function" then
@@ -374,10 +414,22 @@ function CharacterAPI:GetCharacterSnapshot()
     local graveyardPos = isGhost and self._lastGraveyardPos or nil
     local trashCount = self:GetTrashInfo()
     local lowestDurability, damagedSlots = self:GetDurabilityInfo()
+    local readyTeleportItems = self:GetReadyTeleportItems()
+    local inGroup = ((_G.IsInGroup and _G.IsInGroup() == true)
+        or (_G.GetNumGroupMembers and (_G.GetNumGroupMembers() or 0) > 1)) == true
+    local rawXP = _G.UnitXP and _G.UnitXP("player")
+    local rawXPMax = _G.UnitXPMax and _G.UnitXPMax("player")
+    local xp = IsSafeNumber(rawXP) and rawXP or nil
+    local xpMax = (IsSafeNumber(rawXPMax) and rawXPMax > 0) and rawXPMax or nil
+    local xpPct = (xp and xpMax) and math.min(1, math.max(0, xp / xpMax)) or 0
 
     return {
         flavor = Flavor:GetProfile(),
         level = level,
+        xp = xp,
+        xpMax = xpMax,
+        xpPct = xpPct,
+        inGroup = inGroup,
         faction = faction,
         raceID = raceID,
         raceFile = raceFile,
@@ -411,6 +463,7 @@ function CharacterAPI:GetCharacterSnapshot()
         hearthSourceKind = hsSource,
         hearthSourceID = hsID,
         knownSpells = knownSpells,
+        readyTeleportItems = readyTeleportItems,
         knownFlightNodes = knownFlightNodes,
     }
 end

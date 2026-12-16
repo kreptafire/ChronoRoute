@@ -343,6 +343,12 @@ function CR:HandleSlashCommand(raw)
                 self:Print("No skipped steps to restore.")
             end
         end
+    elseif cmd == "cost" then
+        if self.Solver and self.Solver.CostModel and self.Solver.CostModel.PrintPlanBreakdown then
+            self.Solver.CostModel:PrintPlanBreakdown(self.currentPlan, self.lastSnapshot, self.Navigation.TravelOracle)
+        else
+            self:Print("CostModel module unavailable.")
+        end
     elseif cmd == "debug" then
         local nextVal = not self.Config:Get("debug")
         self.Config:Set("debug", nextVal)
@@ -376,7 +382,7 @@ function CR:HandleSlashCommand(raw)
             "v%s | flavor=%s | mode=%s (%s / %s) | logCap=%s | planSteps=%d",
             self.version, flavor, mode, preset, subMode, tostring(logCap), planCount
         ))
-        self:Print("Commands: /cr mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation|turnins> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | debug | perf [reset|on|off]")
+        self:Print("Commands: /cr mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation|turnins> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | cost | debug | perf [reset|on|off]")
     end
 end
 
