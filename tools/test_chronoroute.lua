@@ -6369,4 +6369,180 @@ do
     CR.Config:Set("includeProfessions", savedIncludeP)
 end
 
+print("[Test 49] Auctionator AH pricing, junk sell protection, dual-row VendorAlertBar & AH detour")
+do
+    local vr = assert(CR.Automation.VendorRouting, "VendorRouting required")
+    local vb = assert(CR.UI.VendorAlertBar, "VendorAlertBar required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+
+    local savedAuc = _G.Auctionator
+    local savedContainer = _G.C_Container
+    local savedItem = _G.C_Item
+    local savedGetInfo = _G.GetItemInfo
+    local savedNumSlots = _G.GetContainerNumSlots
+    local savedUseItem = _G.UseContainerItem
+    local savedPrint = CR.Print
+    local savedOVR = vr._serviceOverride
+    local savedCD = vr._recentMerchantVisitUntil
+    local savedAHCD = vr._recentAHVisitUntil
+    local savedReqV = vr._userRequestedDetour
+    local savedReqA = vr._userRequestedAHDetour
+    local savedVBFrame = vb.frame
+    local savedMarkDirty = CR.EventBus.MarkDirty
+    local savedModeV = CR.Config:Get("vendorRoutingMode")
+    local savedBannerV = CR.Config:Get("showVendorBanner")
+
+    CR.Config:Set("vendorRoutingMode", "notify")
+    CR.Config:Set("showVendorBanner", true)
+    vr._recentMerchantVisitUntil = 0
+    vr._recentAHVisitUntil = 0
+    vr._userRequestedDetour = false
+    vr._userRequestedAHDetour = false
+    vr._dismissedSig = nil
+    vr._dismissedAHSig = nil
+    CR.EventBus.MarkDirty = function() end
+    CR.Print = function() end
+
+    -- Mock Auctionator.API.v1:
+    --   77001 = BoE Green Sword (vendor 40s, AH 8g)
+    --   77002 = Rare Collector Grey (vendor 20s, AH 12g -> must NOT auto-sell!)
+    --   77003 = Plain Grey Junk (vendor 10s, AH 5s -> safe to sell)
+    --   77004 = Marginal Herb (vendor 50s, AH 58s -> net after cut+deposit <= vendor+minProfit -> not worth AH)
+    local mockPrices = {
+        [77001] = { ah = 80000,  vp = 4000, q = 2, cid = 2, scid = 7, bt = 2, name = "Green BoE Blade" },
+        [77002] = { ah = 120000, vp = 2000, q = 0, cid = 4, scid = 0, bt = 0, name = "Collector Grey Item" },
+        [77003] = { ah = 500,    vp = 1000, q = 0, cid = 0, scid = 0, bt = 0, name = "Worthless Grey Trash" },
+        [77004] = { ah = 5800,   vp = 5000, q = 1, cid = 7, scid = 9, bt = 0, name = "Marginal Herb" },
+    }
+    _G.Auctionator = {
+        API = {
+            v1 = {
+                GetAuctionPriceByItemID = function(caller, id)
+                    assertTrue(type(caller) == "string" and caller ~= "", "Auctionator API requires callerID")
+                    return mockPrices[id] and mockPrices[id].ah or nil
+                end,
+                GetVendorPriceByItemID = function(caller, id)
+                    return mockPrices[id] and mockPrices[id].vp or nil
+                end,
+            },
+        },
+    }
+
+    -- 1) Profit calculation accuracy & boundary rejections
+    local pGreen = vr:EvaluateItemAuctionProfit(77001, nil, 1, 2, false, 2, 7)
+    assertTrue(pGreen ~= nil and pGreen.isWorthAH == true and pGreen.netGain > 70000, "8g BoE vs 40s vendor must be AH-worthy")
+    local pMarg = vr:EvaluateItemAuctionProfit(77004, nil, 1, 1, false, 7, 9)
+    assertTrue(pMarg ~= nil and pMarg.isWorthAH == false, "Marginal item below profit threshold after cut+deposit must not route to AH")
+    assertEq(vr:EvaluateItemAuctionProfit(77001, nil, 1, 2, true, 2, 7), nil, "Soulbound item must never be appraised for AH")
+    assertEq(vr:EvaluateItemAuctionProfit(77001, nil, 1, 1, false, 12, 0), nil, "Quest item must never be appraised for AH")
+    assertEq(vr:EvaluateItemAuctionProfit(77001, nil, 1, 1, false, 0, 5), nil, "Food/drink consumable must be excluded")
+
+    -- 2) Bag scan & auto-sell protection on OnMerchantShow
+    local bagSlots = {
+        { itemID = 77001, quality = 2, stackCount = 1, isBound = false },
+        { itemID = 77002, quality = 0, stackCount = 1, isBound = false },
+        { itemID = 77003, quality = 0, stackCount = 1, isBound = false },
+        { itemID = 77004, quality = 1, stackCount = 1, isBound = false },
+    }
+    local soldSlots = {}
+    _G.C_Container = {
+        GetContainerNumSlots = function(b) return (b == 0) and #bagSlots or 0 end,
+        GetContainerItemInfo = function(b, s) return (b == 0) and bagSlots[s] or nil end,
+        GetContainerItemQuestInfo = function() return { isQuestItem = false } end,
+        UseContainerItem = function(b, s) soldSlots[#soldSlots + 1] = b .. ":" .. s end,
+    }
+    _G.C_Item = {
+        GetItemInfo = function(id)
+            local m = mockPrices[id]
+            if m then return m.name, nil, m.q, 1, 1, "", "", 1, "", "", m.vp, m.cid, m.scid, m.bt end
+        end,
+    }
+    _G.GetItemInfo = _G.C_Item.GetItemInfo
+    _G.GetContainerNumSlots = _G.C_Container.GetContainerNumSlots
+    _G.UseContainerItem = _G.C_Container.UseContainerItem
+
+    local bagSummary = vr:ScanBagsForAuctionItems()
+    assertEq(bagSummary.itemCount, 2, "ScanBagsForAuctionItems must find BoE green + valuable collector grey (2 items)")
+    assertEq(bagSummary.heldGreyCount, 1, "Must count 1 AH-worthy grey item to protect")
+    assertTrue(bagSummary.totalGainCopper > 180000, "Net gain over vendor must exceed 18g")
+
+    vr:OnMerchantShow()
+    assertEq(#soldSlots, 1, "OnMerchantShow must sell only 1 plain grey trash slot")
+    assertEq(soldSlots[1], "0:3", "OnMerchantShow must sell slot 3 (Worthless Grey) and protect slot 2 (12g Grey)")
+    assertEq(vr._lastProtectedGreyCount, 1, "VendorRouting must record 1 protected grey item")
+
+    -- 3) Non-disruptive AH alert + Dual-row VendorAlertBar + RequestAHDetour / OnAuctionHouseClosed resume
+    vr._recentMerchantVisitUntil = 0
+    vr._serviceOverride = {
+        { faction = "A", mapID = 1453, mapName = "Stormwind City", name = "Aldric Moore", npcID = 1285, service = "repair", x = 56.6, y = 61.5 },
+    }
+    local swSnap = {
+        flavor = "forever", faction = "Alliance",
+        position = { uiMapID = 1453, instanceID = 0, x = 57.0, y = 62.0, mapX = 57.0, mapY = 62.0, coordSpace = "map" },
+        freeBagSlots = 8, trashCount = 1, hasTrash = true, lowestDurability = 80, damagedSlots = 2, hasDamagedGear = true,
+        ahSummary = bagSummary,
+    }
+    local qStep = { id = "obj:101:1", kind = "objective", questID = 101, locations = { swSnap.position } }
+    local pDual = vr:InjectVendorStep({ orderedNodes = { qStep }, graph = { quests = {} } }, swSnap)
+    assertEq(pDual.orderedNodes[1].id, "obj:101:1", "Default notify mode keeps quest Step #1 active even with 18g AH loot")
+    assertTrue(pDual.vendorRecommendation ~= nil and pDual.ahRecommendation ~= nil, "Both vendor & AH recommendations must populate")
+    assertEq(pDual.ahRecommendation.npcID, 8719, "Alliance in Stormwind must pick Auctioneer Fitch (8719)")
+
+    local function MakeMockRow()
+        return {
+            titleTxt = { SetText = function(s, t) s._t = t end },
+            infoTxt = { SetText = function(s, t) s._t = t end },
+            _shown = false,
+            Show = function(s) s._shown = true end,
+            Hide = function(s) s._shown = false end,
+            IsShown = function(s) return s._shown end,
+            ClearAllPoints = function() end,
+            SetPoint = function() end,
+        }
+    end
+    local vRow, aRow = MakeMockRow(), MakeMockRow()
+    local dualMock = {
+        _w = 240, _h = 56, _shown = false, _points = {},
+        SetWidth = function(s, w) s._w = w end, GetWidth = function(s) return s._w end,
+        SetHeight = function(s, h) s._h = h end, GetHeight = function(s) return s._h end,
+        ClearAllPoints = function(s) s._points = {} end,
+        SetPoint = function(s, p, rel, rp, x, y) s._points[#s._points + 1] = { p = p, rel = rel } end,
+        Show = function(s) s._shown = true end, Hide = function(s) s._shown = false end, IsShown = function(s) return s._shown end,
+        header = { SetWidth = function() end, Text = { SetText = function(s, t) s._t = t end } },
+        body = {},
+        vendorBtn = vRow, button = vRow, ahBtn = aRow,
+    }
+    vb.frame = dualMock
+    local hDual = vb:Refresh({ GetWidth = function() return 264 end }, swSnap, pDual, 264)
+    assertEq(hDual, 101, "Dual-row Vendor + AH alert bar must expand cleanly to 98+3=101px")
+    assertTrue(vRow:IsShown() and aRow:IsShown(), "Both Vendor and AH rows must be visible")
+    assertEq(dualMock.header.Text._t, "Repair & Auction", "Header must say 'Repair & Auction' when both rows shown")
+
+    vr:RequestAHDetour()
+    local pAH = vr:InjectVendorStep({ orderedNodes = { qStep }, graph = { quests = {} } }, swSnap)
+    assertEq(pAH.orderedNodes[1].kind, "auction", "RequestAHDetour must promote auctioneer to Step #1")
+    assertEq(ml:GetRouteStyle("auction").badge, "AH", "Auction marker badge must be 'AH'")
+    assertTrue(td:FormatNodeLine(pAH.orderedNodes[1]):find("Auction House:", 1, true) ~= nil, "TrackerDock must format Auction House step")
+    vr:OnAuctionHouseClosed()
+    assertEq(vr:IsAHDetourActive(), false, "Closing Auction House must resume quest route automatically")
+
+    CR.Print = savedPrint
+    CR.EventBus.MarkDirty = savedMarkDirty
+    vb.frame = savedVBFrame
+    _G.Auctionator = savedAuc
+    _G.C_Container = savedContainer
+    _G.C_Item = savedItem
+    _G.GetItemInfo = savedGetInfo
+    _G.GetContainerNumSlots = savedNumSlots
+    _G.UseContainerItem = savedUseItem
+    vr._serviceOverride = savedOVR
+    vr._recentMerchantVisitUntil = savedCD
+    vr._recentAHVisitUntil = savedAHCD
+    vr._userRequestedDetour = savedReqV
+    vr._userRequestedAHDetour = savedReqA
+    CR.Config:Set("vendorRoutingMode", savedModeV)
+    CR.Config:Set("showVendorBanner", savedBannerV)
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

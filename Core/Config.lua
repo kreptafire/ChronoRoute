@@ -19,6 +19,12 @@ Config.DEFAULTS = {
     autoRepairCriticalPct = 25,
     autoSellTrash = true,
     autoRepairGear = true,
+    enableAuctionatorPricing = true,
+    ahCutPct = 0.05,
+    ahDepositPct = 0.15,
+    ahMinItemProfitCopper = 5000,
+    ahNotifyMinTotalGainCopper = 50000,
+    ahVicinityYards = 450,
     autoHearthRouting = true,
     autoTrainSkills = true,
     showArrow = true,
@@ -243,7 +249,7 @@ function Config:SaveCommittedPlan(plan)
     for _, node in ipairs(plan.orderedNodes) do
         if #nodes >= 30 then break end
         local k = node and node.kind
-        local isEphemeral = (k == "vendor" or k == "bind_hearth" or k == "dead_release" or k == "corpse_run" or k == "spirit_healer" or k == "prof_trainer" or k == "prof_recipe")
+        local isEphemeral = (k == "vendor" or k == "auction" or k == "bind_hearth" or k == "dead_release" or k == "corpse_run" or k == "spirit_healer" or k == "prof_trainer" or k == "prof_recipe")
         if node and node.id and not isEphemeral then
             local objCopy = nil
             if type(node.objectiveIndices) == "table" and #node.objectiveIndices > 0 then

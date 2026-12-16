@@ -1314,7 +1314,7 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
 
     for _, prevNode in ipairs(prevPlan.orderedNodes) do
         local k = prevNode and prevNode.kind
-        local isEphemeral = (k == "vendor" or k == "bind_hearth" or k == "dead_release" or k == "corpse_run" or k == "spirit_healer" or k == "prof_trainer" or k == "prof_recipe")
+        local isEphemeral = (k == "vendor" or k == "auction" or k == "bind_hearth" or k == "dead_release" or k == "corpse_run" or k == "spirit_healer" or k == "prof_trainer" or k == "prof_recipe")
         local dropNewlyAccepted = prevNode and prevNode.questID
             and newlyAcceptedQuests[prevNode.questID] == true
             and prevNode.questID ~= pinnedID

@@ -1,11 +1,42 @@
--- Non-disruptive Vendor & Repair notification bar anchored with TrackerDock/XPBuffBar/DungeonRecommendBar.
--- Shows when trash/low-durability or bags-full conditions apply; clicking authorizes/cancels vendor detour.
+-- Non-disruptive Vendor/Repair + Auction House notification bar anchored with TrackerDock/XPBuffBar/DungeonRecommendBar.
+-- Shows Repair & Sell row and/or Auction House profit row (via Auctionator); clicking authorizes/cancels detour.
 local _, CR = ...
 CR = CR or _G.ChronoRoute
 
 local VendorAlertBar = {}
 CR.UI = CR.UI or {}
 CR.UI.VendorAlertBar = VendorAlertBar
+
+local function CreateRowButton(name, body, iconTexture, infoColor)
+    local btn = _G.CreateFrame("Button", name, body)
+    btn:SetHeight(32)
+    if btn.EnableMouse then btn:EnableMouse(true) end
+    if btn.RegisterForClicks then btn:RegisterForClicks("LeftButtonUp") end
+    if btn.SetFrameLevel then btn:SetFrameLevel((body:GetFrameLevel() or 1) + 5) end
+    btn:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD")
+
+    local icon = btn:CreateTexture(nil, "ARTWORK")
+    icon:SetSize(20, 20)
+    icon:SetPoint("LEFT", btn, "LEFT", 4, 0)
+    icon:SetTexture(iconTexture)
+    icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    btn.icon = icon
+
+    local titleTxt = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    titleTxt:SetPoint("TOPLEFT", icon, "TOPRIGHT", 6, 2)
+    titleTxt:SetPoint("RIGHT", btn, "RIGHT", -4, 0)
+    titleTxt:SetJustifyH("LEFT")
+    titleTxt:SetTextColor(1, 0.85, 0.25)
+    btn.titleTxt = titleTxt
+
+    local infoTxt = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    infoTxt:SetPoint("TOPLEFT", titleTxt, "BOTTOMLEFT", 0, -2)
+    infoTxt:SetPoint("RIGHT", btn, "RIGHT", -4, 0)
+    infoTxt:SetJustifyH("LEFT")
+    infoTxt:SetTextColor(infoColor[1], infoColor[2], infoColor[3])
+    btn.infoTxt = infoTxt
+    return btn
+end
 
 function VendorAlertBar:EnsureFrame()
     if self.frame or not _G.CreateFrame or not _G.UIParent then return self.frame end
@@ -43,10 +74,17 @@ function VendorAlertBar:EnsureFrame()
     closeBtn:SetPoint("RIGHT", header, "RIGHT", -2, 0)
     closeBtn:SetScript("OnClick", function()
         local vr = CR.Automation and CR.Automation.VendorRouting
-        if vr and vr.IsDetourActive and vr:IsDetourActive() and vr.CancelVendorDetour then
-            vr:CancelVendorDetour()
-        elseif vr and vr.DismissCurrentBanner then
-            vr:DismissCurrentBanner(VendorAlertBar._currentSig)
+        if vr then
+            if vr.IsDetourActive and vr:IsDetourActive() and vr.CancelVendorDetour then
+                vr:CancelVendorDetour()
+            elseif VendorAlertBar._currentSig and vr.DismissCurrentBanner then
+                vr:DismissCurrentBanner(VendorAlertBar._currentSig)
+            end
+            if vr.IsAHDetourActive and vr:IsAHDetourActive() and vr.CancelAHDetour then
+                vr:CancelAHDetour()
+            elseif VendorAlertBar._currentAHSig and vr.DismissCurrentAHBanner then
+                vr:DismissCurrentAHBanner(VendorAlertBar._currentAHSig)
+            end
         end
         if VendorAlertBar.frame and VendorAlertBar.frame.Hide then
             VendorAlertBar.frame:Hide()
@@ -74,36 +112,10 @@ function VendorAlertBar:EnsureFrame()
     divider:SetHeight(1)
     divider:SetColorTexture(0.55, 0.44, 0.20, 0.45)
 
-    local btn = _G.CreateFrame("Button", "ChronoRouteVendorAlertBtn", body)
-    btn:SetPoint("TOPLEFT", body, "TOPLEFT", 4, -3)
-    btn:SetPoint("BOTTOMRIGHT", body, "BOTTOMRIGHT", -4, 3)
-    if btn.EnableMouse then btn:EnableMouse(true) end
-    if btn.RegisterForClicks then btn:RegisterForClicks("LeftButtonUp") end
-    if btn.SetFrameLevel then btn:SetFrameLevel((body:GetFrameLevel() or 1) + 5) end
-    btn:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD")
-
-    local icon = btn:CreateTexture(nil, "ARTWORK")
-    icon:SetSize(20, 20)
-    icon:SetPoint("LEFT", btn, "LEFT", 4, 0)
-    icon:SetTexture("Interface\\Icons\\INV_Misc_Coin_01")
-    icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-    btn.icon = icon
-
-    local titleTxt = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    titleTxt:SetPoint("TOPLEFT", icon, "TOPRIGHT", 6, 2)
-    titleTxt:SetPoint("RIGHT", btn, "RIGHT", -4, 0)
-    titleTxt:SetJustifyH("LEFT")
-    titleTxt:SetTextColor(1, 0.85, 0.25)
-    btn.titleTxt = titleTxt
-
-    local infoTxt = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    infoTxt:SetPoint("TOPLEFT", titleTxt, "BOTTOMLEFT", 0, -2)
-    infoTxt:SetPoint("RIGHT", btn, "RIGHT", -4, 0)
-    infoTxt:SetJustifyH("LEFT")
-    infoTxt:SetTextColor(0.55, 0.92, 0.65)
-    btn.infoTxt = infoTxt
-
-    btn:SetScript("OnClick", function()
+    local vBtn = CreateRowButton("ChronoRouteVendorAlertBtn", body, "Interface\\Icons\\INV_Misc_Coin_01", { 0.55, 0.92, 0.65 })
+    vBtn:SetPoint("TOPLEFT", body, "TOPLEFT", 4, -3)
+    vBtn:SetPoint("TOPRIGHT", body, "TOPRIGHT", -4, -3)
+    vBtn:SetScript("OnClick", function()
         local vr = CR.Automation and CR.Automation.VendorRouting
         if not vr then return end
         if vr.IsDetourActive and vr:IsDetourActive() and vr.CancelVendorDetour then
@@ -112,20 +124,47 @@ function VendorAlertBar:EnsureFrame()
             vr:RequestVendorDetour()
         end
     end)
-    btn:SetScript("OnEnter", function(selfBtn)
+    vBtn:SetScript("OnEnter", function(selfBtn)
         if _G.GameTooltip and VendorAlertBar._currentNode then
             local node = VendorAlertBar._currentNode
             _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
             _G.GameTooltip:SetText(node.vendorName or "Vendor")
-            _G.GameTooltip:AddLine("Click to route to this vendor and automatically resume your quest route afterward.", 1, 1, 1, true)
+            _G.GameTooltip:AddLine("Click to route to this vendor (AH-profitable items protected via Auctionator) and resume quests afterward.", 1, 1, 1, true)
             _G.GameTooltip:Show()
         end
     end)
-    btn:SetScript("OnLeave", function()
-        if _G.GameTooltip then _G.GameTooltip:Hide() end
-    end)
+    vBtn:SetScript("OnLeave", function() if _G.GameTooltip then _G.GameTooltip:Hide() end end)
 
-    f.button = btn
+    local ahBtn = CreateRowButton("ChronoRouteAHAlertBtn", body, "Interface\\Icons\\INV_Misc_Coin_02", { 1.00, 0.85, 0.35 })
+    ahBtn:SetPoint("TOPLEFT", vBtn, "BOTTOMLEFT", 0, -2)
+    ahBtn:SetPoint("TOPRIGHT", vBtn, "BOTTOMRIGHT", 0, -2)
+    ahBtn:SetScript("OnClick", function()
+        local vr = CR.Automation and CR.Automation.VendorRouting
+        if not vr then return end
+        if vr.IsAHDetourActive and vr:IsAHDetourActive() and vr.CancelAHDetour then
+            vr:CancelAHDetour()
+        elseif vr.RequestAHDetour then
+            vr:RequestAHDetour()
+        end
+    end)
+    ahBtn:SetScript("OnEnter", function(selfBtn)
+        if _G.GameTooltip and VendorAlertBar._currentAHNode then
+            local node = VendorAlertBar._currentAHNode
+            local vr = CR.Automation and CR.Automation.VendorRouting
+            _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
+            _G.GameTooltip:SetText(node.auctioneerName or "Auctioneer")
+            if node.topItemName and vr and vr.FormatCopper then
+                _G.GameTooltip:AddLine(string.format("Top item: %s (+%s net)", node.topItemName, vr:FormatCopper(node.topItemGainCopper)), 1, 0.85, 0.3, true)
+            end
+            _G.GameTooltip:AddLine("Click to route to the Auction House and auto-resume your quest route when finished.", 1, 1, 1, true)
+            _G.GameTooltip:Show()
+        end
+    end)
+    ahBtn:SetScript("OnLeave", function() if _G.GameTooltip then _G.GameTooltip:Hide() end end)
+
+    f.button = vBtn
+    f.vendorBtn = vBtn
+    f.ahBtn = ahBtn
     f:Hide()
     self.frame = f
     return f
@@ -152,7 +191,7 @@ function VendorAlertBar:AnchorBelow(anchorFrame, explicitWidth)
     end
 end
 
-local function FormatBannerText(node, detourActive)
+local function FormatVendorRowText(node, detourActive)
     local vName = node.vendorName or "Vendor"
     local title
     if detourActive then
@@ -190,22 +229,34 @@ local function FormatBannerText(node, detourActive)
     return title, info
 end
 
+local function FormatAHRowText(node, ahActive, vr)
+    local aucName = node.auctioneerName or "Auctioneer"
+    local gainStr = (vr and vr.FormatCopper and vr:FormatCopper(node.totalGainCopper)) or "profit"
+    local title = ahActive and ("Routing AH: " .. aucName) or ("Auction House — " .. aucName)
+    local summary = string.format("%d item%s · +%s", node.itemCount or 0, (node.itemCount or 0) == 1 and "" or "s", gainStr)
+    if type(node.distanceYards) == "number" and node.distanceYards < math.huge then
+        summary = summary .. " · " .. math.floor(node.distanceYards + 0.5) .. "y"
+    end
+    local action = ahActive and "Click to resume quest route" or "Click to route"
+    return title, summary .. " — " .. action
+end
+
 function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
     local f = self:EnsureFrame()
     if not f then return 0 end
     if anchorFrame then self:AnchorBelow(anchorFrame, explicitWidth) end
 
     if CR.Config and CR.Config.Get and CR.Config:Get("showVendorBanner") == false then
-        self._currentNode = nil
-        self._currentSig = nil
+        self._currentNode, self._currentSig = nil, nil
+        self._currentAHNode, self._currentAHSig = nil, nil
         f:Hide()
         return 0
     end
 
     local vr = CR.Automation and CR.Automation.VendorRouting
     if not vr or type(vr.GetBannerRecommendation) ~= "function" then
-        self._currentNode = nil
-        self._currentSig = nil
+        self._currentNode, self._currentSig = nil, nil
+        self._currentAHNode, self._currentAHSig = nil, nil
         f:Hide()
         return 0
     end
@@ -219,18 +270,68 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
         skippedNodes = sn
     end
 
-    local node, sig, detourActive = vr:GetBannerRecommendation(snapshot, plan, skippedNodes)
-    self._currentNode = node
-    self._currentSig = sig
-    if not node then
+    local vNode, vSig, vActive = vr:GetBannerRecommendation(snapshot, plan, skippedNodes)
+    local aNode, aSig, aActive = nil, nil, false
+    if vr.GetAHBannerRecommendation then
+        aNode, aSig, aActive = vr:GetAHBannerRecommendation(snapshot, plan, skippedNodes)
+    end
+    self._currentNode, self._currentSig = vNode, vSig
+    self._currentAHNode, self._currentAHSig = aNode, aSig
+
+    if not vNode and not aNode then
         f:Hide()
         return 0
     end
 
-    local title, info = FormatBannerText(node, detourActive)
-    f.button.titleTxt:SetText(title)
-    f.button.infoTxt:SetText(info)
-    local totalH = 62
+    if f.header and f.header.Text and f.header.Text.SetText then
+        if vNode and aNode then
+            f.header.Text:SetText("Repair & Auction")
+        elseif aNode then
+            f.header.Text:SetText("Auction House")
+        else
+            f.header.Text:SetText("Repair & Sell")
+        end
+    end
+
+    local vBtn = f.vendorBtn or f.button
+    local ahBtn = f.ahBtn
+    local rowsShown = 0
+    if vNode and vBtn then
+        local title, info = FormatVendorRowText(vNode, vActive)
+        vBtn.titleTxt:SetText(title)
+        vBtn.infoTxt:SetText(info)
+        if vBtn.ClearAllPoints and f.body then
+            vBtn:ClearAllPoints()
+            vBtn:SetPoint("TOPLEFT", f.body, "TOPLEFT", 4, -3)
+            vBtn:SetPoint("TOPRIGHT", f.body, "TOPRIGHT", -4, -3)
+        end
+        if vBtn.Show then vBtn:Show() end
+        rowsShown = rowsShown + 1
+    elseif vBtn and vBtn.Hide then
+        vBtn:Hide()
+    end
+
+    if aNode and ahBtn then
+        local title, info = FormatAHRowText(aNode, aActive, vr)
+        ahBtn.titleTxt:SetText(title)
+        ahBtn.infoTxt:SetText(info)
+        if ahBtn.ClearAllPoints and f.body then
+            ahBtn:ClearAllPoints()
+            if vNode and vBtn then
+                ahBtn:SetPoint("TOPLEFT", vBtn, "BOTTOMLEFT", 0, -2)
+                ahBtn:SetPoint("TOPRIGHT", vBtn, "BOTTOMRIGHT", 0, -2)
+            else
+                ahBtn:SetPoint("TOPLEFT", f.body, "TOPLEFT", 4, -3)
+                ahBtn:SetPoint("TOPRIGHT", f.body, "TOPRIGHT", -4, -3)
+            end
+        end
+        if ahBtn.Show then ahBtn:Show() end
+        rowsShown = rowsShown + 1
+    elseif ahBtn and ahBtn.Hide then
+        ahBtn:Hide()
+    end
+
+    local totalH = (rowsShown >= 2) and 98 or 62
     f:SetHeight(totalH)
     f:Show()
     return totalH + 3

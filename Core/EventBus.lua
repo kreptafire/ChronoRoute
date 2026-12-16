@@ -38,6 +38,8 @@ EventBus.EVENTS = {
     "UPDATE_INVENTORY_DURABILITY",
     "MERCHANT_SHOW",
     "MERCHANT_CLOSED",
+    "AUCTION_HOUSE_SHOW",
+    "AUCTION_HOUSE_CLOSED",
     "ZONE_CHANGED_NEW_AREA",
     "HEARTHSTONE_BOUND",
     "SKILL_LINES_CHANGED",
@@ -180,7 +182,7 @@ function EventBus:DispatchPlan(plan, snapshot)
         local markerKind = legKind
         if not isTravelPhase then
             if first.kind == "bind_hearth" or first.kind == "corpse_run" or first.kind == "spirit_healer"
-                or first.kind == "dead_release" or first.kind == "vendor"
+                or first.kind == "dead_release" or first.kind == "vendor" or first.kind == "auction"
                 or first.kind == "prof_trainer" or first.kind == "prof_recipe"
             then
                 markerKind = first.kind
@@ -575,6 +577,9 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
         if cap.GetFreeBagSlots then
             evalSnap.freeBagSlots = cap:GetFreeBagSlots()
         end
+        if CR.Automation and CR.Automation.VendorRouting and CR.Automation.VendorRouting.ScanBagsForAuctionItems then
+            evalSnap.ahSummary = CR.Automation.VendorRouting:ScanBagsForAuctionItems()
+        end
     end
     if hasLiveDur and cap and cap.GetDurabilityInfo then
         local ld, ds = cap:GetDurabilityInfo()
@@ -628,6 +633,7 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
         prevSnap.trashCount = evalSnap.trashCount
         prevSnap.hasTrash = evalSnap.hasTrash
         prevSnap.freeBagSlots = evalSnap.freeBagSlots
+        prevSnap.ahSummary = evalSnap.ahSummary
         prevSnap.lowestDurability = evalSnap.lowestDurability
         prevSnap.damagedSlots = evalSnap.damagedSlots
         prevSnap.hasDamagedGear = evalSnap.hasDamagedGear
@@ -1067,6 +1073,11 @@ if _G.CreateFrame then
         elseif event == "MERCHANT_CLOSED" then
             if CR.Automation.VendorRouting and CR.Automation.VendorRouting.OnMerchantClosed then
                 CR.Automation.VendorRouting:OnMerchantClosed()
+            end
+            return
+        elseif event == "AUCTION_HOUSE_CLOSED" then
+            if CR.Automation.VendorRouting and CR.Automation.VendorRouting.OnAuctionHouseClosed then
+                CR.Automation.VendorRouting:OnAuctionHouseClosed()
             end
             return
         elseif event == "BAG_UPDATE_DELAYED" or event == "UPDATE_INVENTORY_DURABILITY" then

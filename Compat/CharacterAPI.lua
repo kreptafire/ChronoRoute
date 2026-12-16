@@ -463,6 +463,8 @@ function CharacterAPI:GetCharacterSnapshot()
     local skills, skillCaps = self:GetSkills()
     local trashCount = self:GetTrashInfo()
     local lowestDurability, damagedSlots = self:GetDurabilityInfo()
+    local vr = CR.Automation and CR.Automation.VendorRouting
+    local ahSummary = (vr and vr.ScanBagsForAuctionItems and vr:ScanBagsForAuctionItems()) or nil
     local readyTeleportItems = self:GetReadyTeleportItems()
     local inGroup = ((_G.IsInGroup and _G.IsInGroup() == true)
         or (_G.GetNumGroupMembers and (_G.GetNumGroupMembers() or 0) > 1)) == true
@@ -501,6 +503,7 @@ function CharacterAPI:GetCharacterSnapshot()
         freeBagSlots = self:GetFreeBagSlots(),
         trashCount = trashCount,
         hasTrash = trashCount > 0,
+        ahSummary = ahSummary,
         lowestDurability = lowestDurability,
         damagedSlots = damagedSlots,
         hasDamagedGear = damagedSlots > 0,

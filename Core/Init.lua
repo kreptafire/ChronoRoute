@@ -362,6 +362,34 @@ function CR:HandleSlashCommand(raw)
             vr:RequestVendorDetour()
             self:Print("Routing to nearest vendor/repair; will resume quest route after closing merchant.")
         end
+    elseif cmd == "ah" then
+        local vr = self.Automation and self.Automation.VendorRouting
+        if not vr then
+            self:Print("VendorRouting unavailable.")
+        elseif arg and arg:lower() == "go" then
+            if vr.IsAHDetourActive and vr:IsAHDetourActive() then
+                vr:CancelAHDetour()
+                self:Print("Cancelled AH detour; resuming quest route.")
+            elseif vr.RequestAHDetour then
+                vr:RequestAHDetour()
+                self:Print("Routing to nearest Auctioneer; will resume quest route after closing AH.")
+            end
+        elseif not vr:IsAuctionatorAvailable() then
+            self:Print("Auctionator API not detected. Install/enable Auctionator and scan the AH to appraise bag items.")
+        else
+            local sum = vr:ScanBagsForAuctionItems()
+            if (sum.itemCount or 0) == 0 then
+                self:Print("No bag items currently exceed vendor price + AH cut.")
+            else
+                self:Print(string.format("Auctionator appraisal: %d items, net +%s over vendor (total net %s):",
+                    sum.itemCount, vr:FormatCopper(sum.totalGainCopper), vr:FormatCopper(sum.totalNetAHCopper)))
+                for i = 1, math.min(5, #sum.items) do
+                    local it = sum.items[i]
+                    self:Print(string.format("  %dx %s: +%s net over vendor", it.qty or 1, it.itemLink or it.name, vr:FormatCopper(it.netGain)))
+                end
+                self:Print("Type /cr ah go (or click Auction House banner) to route to the AH.")
+            end
+        end
     elseif cmd == "cost" then
         if self.Solver and self.Solver.CostModel and self.Solver.CostModel.PrintPlanBreakdown then
             self.Solver.CostModel:PrintPlanBreakdown(self.currentPlan, self.lastSnapshot, self.Navigation.TravelOracle)
@@ -401,7 +429,7 @@ function CR:HandleSlashCommand(raw)
             "v%s | flavor=%s | mode=%s (%s / %s) | logCap=%s | planSteps=%d",
             self.version, flavor, mode, preset, subMode, tostring(logCap), planCount
         ))
-        self:Print("Commands: /cr mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation|turnins> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | prof | vendor | cost | debug | perf [reset|on|off]")
+        self:Print("Commands: /cr mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation|turnins> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | prof | vendor | ah [go] | cost | debug | perf [reset|on|off]")
     end
 end
 

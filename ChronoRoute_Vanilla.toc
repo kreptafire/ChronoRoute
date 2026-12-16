@@ -3,7 +3,7 @@
 ## Notes: Live Quest-Graph & Multi-Modal Route Optimizer (Auto & Target Modes)
 ## Author: Krepta
 ## Version: 0.1.0
-## OptionalDeps: LibAPRNavigation, QuestieDB, Questie, BtWQuests, APR
+## OptionalDeps: LibAPRNavigation, QuestieDB, Questie, BtWQuests, APR, Auctionator
 ## SavedVariables: ChronoRouteDB
 ## SavedVariablesPerCharacter: ChronoRouteCharDB
 ## Category-enUS: Quests

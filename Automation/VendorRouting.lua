@@ -33,6 +33,251 @@ VendorRouting.FALLBACK_VENDORS = {
 VendorRouting._indexByFlavor = {}
 VendorRouting._userRequestedDetour = false
 VendorRouting._dismissedSig = nil
+VendorRouting._userRequestedAHDetour = false
+VendorRouting._dismissedAHSig = nil
+VendorRouting._recentAHVisitUntil = 0
+
+VendorRouting.AUCTIONEERS = {
+    { faction = "A", mapID = 1453, mapName = "Stormwind City",     name = "Auctioneer Fitch",    npcID = 8719,  x = 61.4, y = 71.2 },
+    { faction = "A", mapID = 1455, mapName = "Ironforge",          name = "Auctioneer Buckler",  npcID = 8670,  x = 25.8, y = 75.5 },
+    { faction = "A", mapID = 1457, mapName = "Darnassus",          name = "Auctioneer Golothas", npcID = 8723,  x = 56.6, y = 52.8 },
+    { faction = "H", mapID = 1454, mapName = "Orgrimmar",          name = "Auctioneer Wabang",   npcID = 8724,  x = 55.8, y = 64.0 },
+    { faction = "H", mapID = 1456, mapName = "Thunder Bluff",      name = "Auctioneer Stampi",   npcID = 8672,  x = 40.2, y = 51.8 },
+    { faction = "H", mapID = 1458, mapName = "Undercity",          name = "Auctioneer Stockton", npcID = 8721,  x = 60.8, y = 48.2 },
+    { faction = "B", mapID = 1446, mapName = "Tanaris",            name = "Auctioneer Beardo",   npcID = 9859,  x = 52.4, y = 28.0, neutral = true },
+    { faction = "B", mapID = 1452, mapName = "Winterspring",       name = "Auctioneer Grizzlin", npcID = 15678, x = 61.2, y = 38.4, neutral = true },
+    { faction = "B", mapID = 1434, mapName = "Stranglethorn Vale", name = "Auctioneer Graves",   npcID = 9858,  x = 27.0, y = 76.9, neutral = true },
+}
+
+function VendorRouting:FormatCopper(copper)
+    local c = math.floor(math.max(0, tonumber(copper) or 0) + 0.5)
+    local g = math.floor(c / 10000)
+    local s = math.floor((c % 10000) / 100)
+    local remC = c % 100
+    if g > 0 then
+        return s > 0 and string.format("%dg %ds", g, s) or string.format("%dg", g)
+    elseif s > 0 then
+        return string.format("%ds", s)
+    end
+    return string.format("%dc", remC)
+end
+
+function VendorRouting:IsAuctionatorAvailable()
+    if CR.Config and CR.Config.Get and CR.Config:Get("enableAuctionatorPricing") == false then
+        return false
+    end
+    local api = _G.Auctionator and _G.Auctionator.API and _G.Auctionator.API.v1
+    return type(api) == "table" and (type(api.GetAuctionPriceByItemID) == "function" or type(api.GetAuctionPriceByItemLink) == "function")
+end
+
+function VendorRouting:GetAuctionatorPrices(itemID, itemLink)
+    if not self:IsAuctionatorAvailable() then
+        return nil, nil
+    end
+    local api = _G.Auctionator.API.v1
+    local ahUnit = nil
+    if type(itemLink) == "string" and itemLink ~= "" and type(api.GetAuctionPriceByItemLink) == "function" then
+        local ok, p = pcall(api.GetAuctionPriceByItemLink, "ChronoRoute", itemLink)
+        if ok and type(p) == "number" and p > 0 then ahUnit = p end
+    end
+    if not ahUnit and type(itemID) == "number" and itemID > 0 and type(api.GetAuctionPriceByItemID) == "function" then
+        local ok, p = pcall(api.GetAuctionPriceByItemID, "ChronoRoute", itemID)
+        if ok and type(p) == "number" and p > 0 then ahUnit = p end
+    end
+
+    local vendorUnit = nil
+    if type(itemLink) == "string" and itemLink ~= "" and type(api.GetVendorPriceByItemLink) == "function" then
+        local ok, vp = pcall(api.GetVendorPriceByItemLink, "ChronoRoute", itemLink)
+        if ok and type(vp) == "number" and vp >= 0 then vendorUnit = vp end
+    end
+    if vendorUnit == nil and type(itemID) == "number" and itemID > 0 and type(api.GetVendorPriceByItemID) == "function" then
+        local ok, vp = pcall(api.GetVendorPriceByItemID, "ChronoRoute", itemID)
+        if ok and type(vp) == "number" and vp >= 0 then vendorUnit = vp end
+    end
+    if vendorUnit == nil then
+        local getInfo = (_G.C_Item and _G.C_Item.GetItemInfo) or _G.GetItemInfo
+        if type(getInfo) == "function" and (itemLink or itemID) then
+            local ok, _, _, _, _, _, _, _, _, _, _, sellPrice = pcall(getInfo, itemLink or itemID)
+            if ok and type(sellPrice) == "number" and sellPrice >= 0 then
+                vendorUnit = sellPrice
+            end
+        end
+    end
+    return ahUnit, vendorUnit
+end
+
+function VendorRouting:EvaluateItemAuctionProfit(itemID, itemLink, stackCount, quality, isBound, classID, subClassID, ahCutPct)
+    if isBound == true or itemID == 6948 then
+        return nil
+    end
+    if classID == 12 or classID == 6 or (classID == 0 and subClassID == 5) then
+        return nil
+    end
+    local ahUnit, vendorUnit = self:GetAuctionatorPrices(itemID, itemLink)
+    if type(ahUnit) ~= "number" or ahUnit <= 0 then
+        return nil
+    end
+
+    local cut = ahCutPct or (CR.Config and CR.Config.Get and CR.Config:Get("ahCutPct")) or 0.05
+    local depPct = (CR.Config and CR.Config.Get and CR.Config:Get("ahDepositPct")) or 0.15
+    local qty = math.max(1, tonumber(stackCount) or 1)
+    local vUnit = math.max(0, tonumber(vendorUnit) or 0)
+    local vendorTotal = math.floor(vUnit * qty)
+    local grossAH = math.floor(ahUnit * qty)
+    local ahCutCopper = math.floor(grossAH * cut)
+    local depositCopper = math.floor(vendorTotal * depPct)
+    local netAH = grossAH - ahCutCopper - depositCopper
+    local netGain = netAH - vendorTotal
+    local minGain = (CR.Config and CR.Config.Get and CR.Config:Get("ahMinItemProfitCopper")) or 5000
+
+    return {
+        isWorthAH = (netAH > vendorTotal) and (netGain >= minGain),
+        ahUnit = ahUnit,
+        vendorUnit = vUnit,
+        vendorTotal = vendorTotal,
+        netAH = netAH,
+        netGain = netGain,
+        qty = qty,
+    }
+end
+
+local function ReadSlotDetails(bag, slot)
+    local cInfo = _G.C_Container and _G.C_Container.GetContainerItemInfo
+    local legInfo = _G.GetContainerItemInfo
+    local itemID, itemLink, stackCount, quality, isBound, noValue
+    if type(cInfo) == "function" then
+        local ok, info = pcall(cInfo, bag, slot)
+        if ok and type(info) == "table" then
+            itemID = info.itemID
+            itemLink = info.hyperlink
+            stackCount = info.stackCount
+            quality = info.quality
+            isBound = info.isBound
+            noValue = info.hasNoValue
+        end
+    elseif type(legInfo) == "function" then
+        local ok, _, cnt, _, q, _, _, link, _, nv, id, bound = pcall(legInfo, bag, slot)
+        if ok then
+            stackCount, quality, itemLink, noValue, itemID, isBound = cnt, q, link, nv, id, bound
+        end
+    end
+    if not itemID and type(itemLink) == "string" then
+        itemID = tonumber(itemLink:match("item:(%d+)"))
+    end
+    return itemID, itemLink, stackCount or 1, quality, isBound == true, noValue == true
+end
+
+local function IsSlotQuestItem(bag, slot)
+    local cQuest = _G.C_Container and _G.C_Container.GetContainerItemQuestInfo
+    if type(cQuest) == "function" then
+        local ok, qInfo = pcall(cQuest, bag, slot)
+        if ok and type(qInfo) == "table" and qInfo.isQuestItem == true then
+            return true
+        end
+    elseif type(_G.GetContainerItemQuestInfo) == "function" then
+        local ok, isQuest = pcall(_G.GetContainerItemQuestInfo, bag, slot)
+        if ok and isQuest == true then
+            return true
+        end
+    end
+    return false
+end
+
+function VendorRouting:ScanBagsForAuctionItems(ahCutPct)
+    local summary = {
+        items = {},
+        itemCount = 0,
+        totalVendorCopper = 0,
+        totalNetAHCopper = 0,
+        totalGainCopper = 0,
+        heldGreyCount = 0,
+    }
+    if not self:IsAuctionatorAvailable() then
+        return summary
+    end
+    local getNumSlots = (_G.C_Container and _G.C_Container.GetContainerNumSlots) or _G.GetContainerNumSlots
+    if type(getNumSlots) ~= "function" then
+        return summary
+    end
+    local getInfo = (_G.C_Item and _G.C_Item.GetItemInfo) or _G.GetItemInfo
+    local maxBag = _G.NUM_BAG_SLOTS or 4
+    for bag = 0, maxBag do
+        local okN, numSlots = pcall(getNumSlots, bag)
+        if okN and type(numSlots) == "number" and numSlots > 0 then
+            for slot = 1, numSlots do
+                local itemID, itemLink, stackCount, quality, isBound = ReadSlotDetails(bag, slot)
+                if itemID and not IsSlotQuestItem(bag, slot) then
+                    local itemName, classID, subClassID, bindType
+                    if type(getInfo) == "function" then
+                        local okG, n, _, q2, _, _, _, _, _, _, _, _, cid, scid, bt = pcall(getInfo, itemLink or itemID)
+                        if okG then
+                            itemName = n
+                            if quality == nil then quality = q2 end
+                            classID, subClassID, bindType = cid, scid, bt
+                        end
+                    end
+                    local effectiveBound = isBound or (bindType == 1)
+                    if not effectiveBound then
+                        local res = self:EvaluateItemAuctionProfit(itemID, itemLink, stackCount, quality, false, classID, subClassID, ahCutPct)
+                        if res and res.isWorthAH then
+                            summary.itemCount = summary.itemCount + 1
+                            summary.totalVendorCopper = summary.totalVendorCopper + res.vendorTotal
+                            summary.totalNetAHCopper = summary.totalNetAHCopper + res.netAH
+                            summary.totalGainCopper = summary.totalGainCopper + res.netGain
+                            if quality == 0 then
+                                summary.heldGreyCount = summary.heldGreyCount + 1
+                            end
+                            summary.items[#summary.items + 1] = {
+                                bag = bag,
+                                slot = slot,
+                                itemID = itemID,
+                                itemLink = itemLink,
+                                name = itemName or ("Item #" .. tostring(itemID)),
+                                quality = quality,
+                                qty = res.qty,
+                                vendorTotal = res.vendorTotal,
+                                netAH = res.netAH,
+                                netGain = res.netGain,
+                            }
+                        end
+                    end
+                end
+            end
+        end
+    end
+    table.sort(summary.items, function(a, b)
+        if a.netGain ~= b.netGain then return a.netGain > b.netGain end
+        return (a.itemID or 0) < (b.itemID or 0)
+    end)
+    return summary
+end
+
+function VendorRouting:IsAHDetourActive()
+    return self._userRequestedAHDetour == true
+end
+
+function VendorRouting:RequestAHDetour()
+    self._userRequestedAHDetour = true
+    self._userRequestedDetour = false
+    self._dismissedAHSig = nil
+    self._recentAHVisitUntil = 0
+    if CR.EventBus and CR.EventBus.MarkDirty then
+        CR.EventBus:MarkDirty("ah_banner_click", true)
+    end
+    return true
+end
+
+function VendorRouting:CancelAHDetour()
+    self._userRequestedAHDetour = false
+    if CR.EventBus and CR.EventBus.MarkDirty then
+        CR.EventBus:MarkDirty("ah_banner_cancel", true)
+    end
+    return true
+end
+
+function VendorRouting:DismissCurrentAHBanner(sig)
+    self._dismissedAHSig = sig
+end
 
 function VendorRouting:IsDetourActive()
     return self._userRequestedDetour == true
@@ -447,9 +692,154 @@ function VendorRouting:EvaluateNeed(snapshot, currentPlan, skippedNodes, opts)
     }
 end
 
+function VendorRouting:FindNearestAuctioneer(pos, faction)
+    if not pos then return nil, math.huge end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local wPos = (net and net.ToWorldPos and net:ToWorldPos(pos)) or pos
+    local hasWorldPos = wPos and type(wPos.x) == "number" and type(wPos.y) == "number"
+        and (math.abs(wPos.x) > 100 or math.abs(wPos.y) > 100)
+    local posInst = (wPos and wPos.instanceID) or pos.instanceID
+        or (pos.uiMapID and net and net.GetInstanceForMap and net:GetInstanceForMap(pos.uiMapID))
+    local posMapX = pos.mapX or ((pos.coordSpace == "map") and pos.x)
+    local posMapY = pos.mapY or ((pos.coordSpace == "map") and pos.y)
+
+    local best, bestDistSq = nil, math.huge
+    for _, rec in ipairs(self.AUCTIONEERS) do
+        if IsFactionCompatible(rec.faction, faction) then
+            local recInst = rec._instID or (rec.mapID and net and net.GetInstanceForMap and net:GetInstanceForMap(rec.mapID))
+            if not posInst or not recInst or posInst == recInst then
+                -- Neutral Goblin AHs charge 15% cut: only pick them if inside or right next to that neutral hub
+                local neutralAllowed = (not rec.neutral) or (pos.uiMapID == rec.mapID)
+                if neutralAllowed then
+                    local dSq = math.huge
+                    if hasWorldPos then
+                        local wx, wy = ResolveVendorWorld(rec, net)
+                        if wx and wy then
+                            local dx, dy = wPos.x - wx, wPos.y - wy
+                            dSq = dx * dx + dy * dy
+                        end
+                    end
+                    if dSq == math.huge and pos.uiMapID and rec.mapID and pos.uiMapID == rec.mapID and posMapX and posMapY then
+                        local dx = (posMapX - rec.x) * 40
+                        local dy = (posMapY - rec.y) * 40
+                        dSq = dx * dx + dy * dy
+                    end
+                    if dSq < bestDistSq then
+                        bestDistSq = dSq
+                        best = rec
+                    end
+                end
+            end
+        end
+    end
+    if not best then
+        for _, rec in ipairs(self.AUCTIONEERS) do
+            if not rec.neutral and IsFactionCompatible(rec.faction, faction) then
+                return rec, math.huge
+            end
+        end
+    end
+    local dist = (bestDistSq < math.huge) and math.sqrt(bestDistSq) or math.huge
+    return best, dist
+end
+
+function VendorRouting:EvaluateAuctionNeed(snapshot, currentPlan, skippedNodes, opts)
+    if not self:IsAuctionatorAvailable() then
+        return nil
+    end
+    if not snapshot or not snapshot.position or snapshot.onTaxi
+        or snapshot.isDeadOrGhost or snapshot.isDead or snapshot.isGhost
+        or (_G.UnitIsDeadOrGhost and _G.UnitIsDeadOrGhost("player") == true)
+    then
+        return nil
+    end
+    local forceRoute = (self._userRequestedAHDetour == true) or (opts and opts.forceRoute == true)
+    local now = _G.GetTime and _G.GetTime() or 0
+    if not forceRoute and (self._recentAHVisitUntil or 0) > now then
+        return nil
+    end
+
+    local ahSummary = snapshot.ahSummary or self:ScanBagsForAuctionItems()
+    if not ahSummary or (ahSummary.itemCount or 0) <= 0 then
+        return nil
+    end
+
+    local auc, dist = self:FindNearestAuctioneer(snapshot.position, snapshot.faction)
+    if not auc then
+        return nil
+    end
+    local nid = "auction:" .. tostring(auc.npcID or auc.name)
+    if skippedNodes and skippedNodes[nid] and not forceRoute then
+        return nil
+    end
+
+    local totalGain = ahSummary.totalGainCopper or 0
+    local minTotalGain = (CR.Config and CR.Config.Get and CR.Config:Get("ahNotifyMinTotalGainCopper")) or 50000
+    local ahVicinity = (CR.Config and CR.Config.Get and CR.Config:Get("ahVicinityYards")) or 450
+    local nearAH = (dist <= ahVicinity) and (totalGain >= 10000)
+    local lowSlotsAH = (type(snapshot.freeBagSlots) == "number" and snapshot.freeBagSlots <= 4 and ahSummary.itemCount >= 2 and totalGain >= 10000)
+    if not forceRoute and totalGain < minTotalGain and not nearAH and not lowSlotsAH then
+        return nil
+    end
+
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local instID = (auc.mapID and net and net.GetInstanceForMap and net:GetInstanceForMap(auc.mapID)) or 1
+    local topItem = ahSummary.items and ahSummary.items[1]
+    return {
+        id = nid,
+        kind = "auction",
+        auctioneerName = auc.name,
+        npcID = auc.npcID,
+        isNeutralAH = auc.neutral == true,
+        itemCount = ahSummary.itemCount,
+        totalVendorCopper = ahSummary.totalVendorCopper,
+        totalNetAHCopper = ahSummary.totalNetAHCopper,
+        totalGainCopper = totalGain,
+        heldGreyCount = ahSummary.heldGreyCount or 0,
+        topItemName = topItem and topItem.name or nil,
+        topItemGainCopper = topItem and topItem.netGain or 0,
+        distanceYards = dist,
+        estimatedWorkSeconds = 20,
+        locations = {
+            {
+                uiMapID = auc.mapID,
+                instanceID = instID,
+                x = auc.x,
+                y = auc.y,
+                mapX = auc.x,
+                mapY = auc.y,
+                coordSpace = "map",
+                npcID = auc.npcID,
+            },
+        },
+    }
+end
+
 local function BuildBannerSig(node)
     if not node then return nil end
-    return string.format("%s:%s:%s", tostring(node.id), node.urgent and "1" or "0", tostring(node.reason or ""))
+    return string.format("%s:%s:%s:%s", tostring(node.id), node.urgent and "1" or "0", tostring(node.reason or ""), tostring(node.itemCount or ""))
+end
+
+function VendorRouting:GetAHBannerRecommendation(snapshot, currentPlan, skippedNodes)
+    if self._userRequestedAHDetour == true then
+        local activeNode = (currentPlan and currentPlan.orderedNodes and currentPlan.orderedNodes[1]
+            and currentPlan.orderedNodes[1].kind == "auction" and currentPlan.orderedNodes[1])
+            or self:EvaluateAuctionNeed(snapshot, currentPlan, skippedNodes, { forceRoute = true })
+        if activeNode then
+            return activeNode, BuildBannerSig(activeNode), true
+        end
+        return nil, nil, false
+    end
+    local node = (currentPlan and currentPlan.ahRecommendation)
+        or self:EvaluateAuctionNeed(snapshot, currentPlan, skippedNodes)
+    if not node then
+        return nil, nil, false
+    end
+    local sig = BuildBannerSig(node)
+    if self._dismissedAHSig and self._dismissedAHSig == sig then
+        return nil, sig, false
+    end
+    return node, sig, false
 end
 
 function VendorRouting:GetBannerRecommendation(snapshot, currentPlan, skippedNodes)
@@ -485,22 +875,27 @@ function VendorRouting:InjectVendorStep(plan, snapshot, skippedNodes)
         return plan
     end
 
-    local node = self:EvaluateNeed(snapshot, plan, skippedNodes)
+    local vendorNode = self:EvaluateNeed(snapshot, plan, skippedNodes)
+    local ahNode = self:EvaluateAuctionNeed(snapshot, plan, skippedNodes)
     local cleaned = {}
     for _, existing in ipairs(plan.orderedNodes) do
-        if existing and existing.kind ~= "vendor" then
+        if existing and existing.kind ~= "vendor" and existing.kind ~= "auction" then
             cleaned[#cleaned + 1] = existing
         end
     end
 
-    plan.vendorRecommendation = node
+    plan.vendorRecommendation = vendorNode
+    plan.ahRecommendation = ahNode
+    plan.vendorStepActive = nil
+    plan.ahStepActive = nil
+
     local vendorMode = (CR.Config and CR.Config.Get and CR.Config:Get("vendorRoutingMode")) or "notify"
-    local shouldInject = (node ~= nil) and (vendorMode == "auto" or self._userRequestedDetour == true)
-    if shouldInject then
-        table.insert(cleaned, 1, node)
+    if self._userRequestedAHDetour == true and ahNode then
+        table.insert(cleaned, 1, ahNode)
+        plan.ahStepActive = true
+    elseif vendorNode and (vendorMode == "auto" or self._userRequestedDetour == true) then
+        table.insert(cleaned, 1, vendorNode)
         plan.vendorStepActive = true
-    else
-        plan.vendorStepActive = nil
     end
     plan.orderedNodes = cleaned
     return plan
@@ -511,23 +906,30 @@ function VendorRouting:ShouldRefreshBanner(currentPlan, pos, snapshot)
         return false
     end
     local vendorMode = (CR.Config and CR.Config.Get and CR.Config:Get("vendorRoutingMode")) or "notify"
-    if vendorMode == "auto" and self._userRequestedDetour ~= true then
+    if vendorMode == "auto" and self._userRequestedDetour ~= true and self._userRequestedAHDetour ~= true then
         return false
     end
-    local oldRec = currentPlan and currentPlan.vendorRecommendation
-    local oldSig = BuildBannerSig(oldRec)
     local evalSnap = {}
     if type(snapshot) == "table" then
         for k, v in pairs(snapshot) do evalSnap[k] = v end
     end
     evalSnap.position = pos or evalSnap.position
-    local newRec = self:EvaluateNeed(evalSnap, currentPlan, nil)
-    local newSig = BuildBannerSig(newRec)
-    if oldSig ~= newSig then
-        if currentPlan then currentPlan.vendorRecommendation = newRec end
-        return true
+
+    local changed = false
+    local oldV = currentPlan and currentPlan.vendorRecommendation
+    local newV = self:EvaluateNeed(evalSnap, currentPlan, nil)
+    if BuildBannerSig(oldV) ~= BuildBannerSig(newV) then
+        if currentPlan then currentPlan.vendorRecommendation = newV end
+        changed = true
     end
-    return false
+
+    local oldA = currentPlan and currentPlan.ahRecommendation
+    local newA = self:EvaluateAuctionNeed(evalSnap, currentPlan, nil)
+    if BuildBannerSig(oldA) ~= BuildBannerSig(newA) then
+        if currentPlan then currentPlan.ahRecommendation = newA end
+        changed = true
+    end
+    return changed
 end
 
 function VendorRouting:ShouldTriggerLiveUpdate(currentPlan, pos, snapshot, useSnapshotCache)
@@ -535,7 +937,7 @@ function VendorRouting:ShouldTriggerLiveUpdate(currentPlan, pos, snapshot, useSn
         return false
     end
     local vendorMode = (CR.Config and CR.Config.Get and CR.Config:Get("vendorRoutingMode")) or "notify"
-    if vendorMode ~= "auto" and self._userRequestedDetour ~= true then
+    if vendorMode ~= "auto" and self._userRequestedDetour ~= true and self._userRequestedAHDetour ~= true then
         return false
     end
     if (snapshot and (snapshot.isDeadOrGhost or snapshot.isDead or snapshot.isGhost))
@@ -613,33 +1015,66 @@ function VendorRouting:OnMerchantShow()
     local repairGear = not (CR.Config and CR.Config.Get and CR.Config:Get("autoRepairGear") == false)
 
     if sellTrash then
-        if _G.C_MerchantFrame and type(_G.C_MerchantFrame.SellAllJunkItems) == "function" then
+        local protectedCount = 0
+        local ahAvailable = self:IsAuctionatorAvailable()
+        local getNumSlots = (_G.C_Container and _G.C_Container.GetContainerNumSlots) or _G.GetContainerNumSlots
+        local useItem = (_G.C_Container and _G.C_Container.UseContainerItem) or _G.UseContainerItem
+        local getInfo = (_G.C_Item and _G.C_Item.GetItemInfo) or _G.GetItemInfo
+        local hasProtectedGrey = false
+
+        if ahAvailable and type(getNumSlots) == "function" then
+            local maxBag = _G.NUM_BAG_SLOTS or 4
+            for bag = 0, maxBag do
+                local okN, numSlots = pcall(getNumSlots, bag)
+                if okN and type(numSlots) == "number" and numSlots > 0 then
+                    for slot = 1, numSlots do
+                        local itemID, itemLink, stackCount, quality, isBound, noValue = ReadSlotDetails(bag, slot)
+                        if quality == 0 and not noValue and itemID then
+                            local classID, subClassID, bindType
+                            if type(getInfo) == "function" then
+                                local okG, _, _, _, _, _, _, _, _, _, _, _, cid, scid, bt = pcall(getInfo, itemLink or itemID)
+                                if okG then classID, subClassID, bindType = cid, scid, bt end
+                            end
+                            local res = self:EvaluateItemAuctionProfit(itemID, itemLink, stackCount, 0, isBound or (bindType == 1), classID, subClassID)
+                            if res and res.isWorthAH then
+                                hasProtectedGrey = true
+                                break
+                            end
+                        end
+                    end
+                end
+                if hasProtectedGrey then break end
+            end
+        end
+
+        if not hasProtectedGrey and _G.C_MerchantFrame and type(_G.C_MerchantFrame.SellAllJunkItems) == "function" then
             pcall(_G.C_MerchantFrame.SellAllJunkItems)
-        else
-            local getNumSlots = (_G.C_Container and _G.C_Container.GetContainerNumSlots) or _G.GetContainerNumSlots
-            local cInfo = _G.C_Container and _G.C_Container.GetContainerItemInfo
-            local useItem = (_G.C_Container and _G.C_Container.UseContainerItem) or _G.UseContainerItem
-            if type(getNumSlots) == "function" and type(useItem) == "function" then
-                local maxBag = _G.NUM_BAG_SLOTS or 4
-                for bag = 0, maxBag do
-                    local okN, numSlots = pcall(getNumSlots, bag)
-                    if okN and type(numSlots) == "number" and numSlots > 0 then
-                        for slot = 1, numSlots do
-                            local quality, noValue
-                            if type(cInfo) == "function" then
-                                local okI, info = pcall(cInfo, bag, slot)
-                                if okI and type(info) == "table" then
-                                    quality = info.quality
-                                    noValue = info.hasNoValue
+        elseif type(getNumSlots) == "function" and type(useItem) == "function" then
+            local maxBag = _G.NUM_BAG_SLOTS or 4
+            for bag = 0, maxBag do
+                local okN, numSlots = pcall(getNumSlots, bag)
+                if okN and type(numSlots) == "number" and numSlots > 0 then
+                    for slot = 1, numSlots do
+                        local itemID, itemLink, stackCount, quality, isBound, noValue = ReadSlotDetails(bag, slot)
+                        if quality == 0 and not noValue then
+                            local skipForAH = false
+                            if ahAvailable and itemID then
+                                local itemName, classID, subClassID, bindType
+                                if type(getInfo) == "function" then
+                                    local okG, n, _, _, _, _, _, _, _, _, _, _, cid, scid, bt = pcall(getInfo, itemLink or itemID)
+                                    if okG then itemName, classID, subClassID, bindType = n, cid, scid, bt end
                                 end
-                            elseif type(_G.GetContainerItemInfo) == "function" then
-                                local okI, _, _, _, q, _, _, _, _, nv = pcall(_G.GetContainerItemInfo, bag, slot)
-                                if okI then
-                                    quality = q
-                                    noValue = nv
+                                local res = self:EvaluateItemAuctionProfit(itemID, itemLink, stackCount, 0, isBound or (bindType == 1), classID, subClassID)
+                                if res and res.isWorthAH then
+                                    skipForAH = true
+                                    protectedCount = protectedCount + 1
+                                    if CR.Print then
+                                        CR:Print(string.format("Kept %s for AH (+%s over vendor)",
+                                            tostring(itemLink or itemName or ("item #" .. itemID)), self:FormatCopper(res.netGain)))
+                                    end
                                 end
                             end
-                            if quality == 0 and not noValue then
+                            if not skipForAH then
                                 pcall(useItem, bag, slot)
                             end
                         end
@@ -647,6 +1082,7 @@ function VendorRouting:OnMerchantShow()
                 end
             end
         end
+        self._lastProtectedGreyCount = protectedCount
     end
 
     if repairGear and type(_G.CanMerchantRepair) == "function" and _G.CanMerchantRepair() then
@@ -674,5 +1110,16 @@ function VendorRouting:OnMerchantClosed()
     self._recentMerchantVisitUntil = now + self.MERCHANT_COOLDOWN_SEC
     if CR.EventBus and CR.EventBus.MarkDirty then
         CR.EventBus:MarkDirty(wasDetour and "merchant_detour_resumed" or "merchant_closed", true)
+    end
+end
+
+function VendorRouting:OnAuctionHouseClosed()
+    local wasDetour = (self._userRequestedAHDetour == true)
+    self._userRequestedAHDetour = false
+    self._dismissedAHSig = nil
+    local now = _G.GetTime and _G.GetTime() or 0
+    self._recentAHVisitUntil = now + self.MERCHANT_COOLDOWN_SEC
+    if CR.EventBus and CR.EventBus.MarkDirty then
+        CR.EventBus:MarkDirty(wasDetour and "ah_detour_resumed" or "ah_closed", true)
     end
 end

@@ -331,6 +331,15 @@ function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
             line1 = line1 .. " — " .. node.note
         end
         return placePart and (line1 .. "\nAt: " .. placePart) or line1
+    elseif node.kind == "auction" then
+        local vr = CR.Automation and CR.Automation.VendorRouting
+        local gainStr = (vr and vr.FormatCopper and vr:FormatCopper(node.totalGainCopper)) or "profit"
+        local line1 = string.format("%d item%s (+%s over vendor)",
+            node.itemCount or 0, (node.itemCount or 0) == 1 and "" or "s", gainStr)
+        if node.topItemName then
+            line1 = line1 .. "\nTop: " .. node.topItemName
+        end
+        return placePart and (line1 .. "\nAt: " .. placePart) or line1
     end
     return placePart
 end
@@ -381,6 +390,11 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot)
             tostring(node.profName or "Profession"), tostring(node.trainerName or "Trainer"), node.rank or 0, node.nextCap or 150)
     elseif node.kind == "prof_recipe" then
         return "|cff66ee99Buy Recipe:|r " .. tostring(node.recipeName or "Pattern")
+    elseif node.kind == "auction" then
+        local vr = CR.Automation and CR.Automation.VendorRouting
+        local gainStr = (vr and vr.FormatCopper and vr:FormatCopper(node.totalGainCopper)) or "profit"
+        return string.format("|cffffd200Auction House:|r %s (%d items, +%s)",
+            tostring(node.auctioneerName or "Auctioneer"), node.itemCount or 0, gainStr)
     end
     local rec = graph and graph.quests and node.questID and graph.quests[node.questID]
     local qName = (rec and rec.name) or ("Quest " .. tostring(node.questID or ""))
