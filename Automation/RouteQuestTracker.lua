@@ -121,16 +121,22 @@ local function GetManualPriorityMap()
 end
 
 function RouteQuestTracker:SyncWatches(plan, snapshot)
+    local prof = CR.Profiler
+    local p0, pm0 = prof and prof:Begin("RouteQuestTracker:SyncWatches")
+    local untracked, tracked, superChanged = 0, 0, false
+
     local activeQuests = (snapshot and snapshot.activeQuests)
         or (CR.Compat.QuestAPI and CR.Compat.QuestAPI:GetActiveQuests())
         or {}
     local order, firstActive = self:BuildRouteOrder(plan, activeQuests)
 
     if CR.Config and CR.Config.Get and CR.Config:Get("autoTrackRouteQuests") == false then
+        if prof and p0 then prof:End("RouteQuestTracker:SyncWatches", p0, pm0, "disabled") end
         return order, firstActive
     end
     if _G.InCombatLockdown and _G.InCombatLockdown() then
         self._pendingSync = true
+        if prof and p0 then prof:End("RouteQuestTracker:SyncWatches", p0, pm0, "combat") end
         return order, firstActive
     end
 
@@ -155,12 +161,14 @@ function RouteQuestTracker:SyncWatches(plan, snapshot)
         and type(_G.C_QuestLog.GetNumQuestWatches) == "function"
         and type(_G.C_QuestLog.GetQuestIDForQuestWatchIndex) == "function"
     local currentWatches = {}
+    local currentSet = {}
     if canQueryWatches then
         local numW = _G.C_QuestLog.GetNumQuestWatches() or 0
         for i = 1, numW do
             local qID = _G.C_QuestLog.GetQuestIDForQuestWatchIndex(i)
             if type(qID) == "number" and qID > 0 then
                 currentWatches[#currentWatches + 1] = qID
+                currentSet[qID] = true
             end
         end
     end
@@ -197,17 +205,37 @@ function RouteQuestTracker:SyncWatches(plan, snapshot)
                         end
                     end
                 end
-                if not sameOrder then
+                local sameSet = (#currentWatches == #desiredList)
+                if sameSet then
+                    for i = 1, #desiredList do
+                        if not currentSet[desiredList[i]] then
+                            sameSet = false
+                            break
+                        end
+                    end
+                end
+                local sigParts = {}
+                for i = 1, #desiredList do
+                    sigParts[i] = tostring(desiredList[i])
+                end
+                local desiredSig = table.concat(sigParts, ",")
+
+                if sameOrder or (sameSet and self._lastSyncedWatchSig == desiredSig) then
+                    self._lastSyncedWatchSig = desiredSig
+                else
                     self._syncingWatches = true
                     local now = (_G.GetTime and _G.GetTime()) or 0
                     self._ignoreWatchUpdateUntil = now + 0.5
                     for i = #currentWatches, 1, -1 do
                         qapi:UntrackQuest(currentWatches[i])
+                        untracked = untracked + 1
                     end
                     for _, qID in ipairs(desiredList) do
                         qapi:TrackQuest(qID)
+                        tracked = tracked + 1
                     end
                     self._syncingWatches = false
+                    self._lastSyncedWatchSig = desiredSig
                     if _G.QuestObjectiveTracker and type(_G.QuestObjectiveTracker.MarkDirty) == "function" then
                         pcall(_G.QuestObjectiveTracker.MarkDirty, _G.QuestObjectiveTracker)
                     end
@@ -218,6 +246,7 @@ function RouteQuestTracker:SyncWatches(plan, snapshot)
             else
                 for _, qID in ipairs(desiredList) do
                     qapi:TrackQuest(qID)
+                    tracked = tracked + 1
                 end
             end
         end
@@ -233,11 +262,19 @@ function RouteQuestTracker:SyncWatches(plan, snapshot)
             end
         end
         if superTrackID then
-            self._lastAutoSuperTrackID = superTrackID
-            local now = (_G.GetTime and _G.GetTime()) or 0
-            self._internalSuperTrackUntil = now + 1.5
-            qapi:SuperTrackQuest(superTrackID)
+            local curSuper = (_G.C_SuperTrack and type(_G.C_SuperTrack.GetSuperTrackedQuestID) == "function")
+                and _G.C_SuperTrack.GetSuperTrackedQuestID() or nil
+            if curSuper ~= superTrackID then
+                self._lastAutoSuperTrackID = superTrackID
+                local now = (_G.GetTime and _G.GetTime()) or 0
+                self._internalSuperTrackUntil = now + 1.5
+                qapi:SuperTrackQuest(superTrackID)
+                superChanged = true
+            end
         end
+    end
+    if prof and p0 then
+        prof:End("RouteQuestTracker:SyncWatches", p0, pm0, string.format("u=%d,t=%d,st=%d", untracked, tracked, superChanged and 1 or 0))
     end
     return order, firstActive
 end

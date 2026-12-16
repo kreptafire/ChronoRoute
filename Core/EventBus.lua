@@ -309,7 +309,7 @@ function EventBus:DispatchPlan(plan, snapshot)
         CR.UI.TrackerDock:Refresh(plan, journey, activeLegIdx)
     end
     if prof and dt0 then
-        prof:End("EventBus:DispatchPlan", dt0, dm0)
+        prof:End("EventBus:DispatchPlan", dt0, dm0, self.lastReason)
     end
 end
 

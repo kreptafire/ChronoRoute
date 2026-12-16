@@ -71,8 +71,13 @@ end
 
 function CR:ReturnToAutoMode()
     self.Config:Init()
+    local curMode = self.Config:Get("mode")
+    local curPreset = self.Config:Get("autoPreset")
     self.Config:ClearTargets()
     self.Config:Set("mode", "auto")
+    if curMode == "auto" and curPreset == "turnins" then
+        self.Config:Set("autoPreset", "leveling")
+    end
     if CR.UI and CR.UI.DungeonRecommendBar then
         CR.UI.DungeonRecommendBar._dismissed = false
     end
@@ -223,10 +228,15 @@ function CR:HandleSlashCommand(raw)
         self.Config:Set("mode", arg)
         self:Print("Mode set to:", arg)
         if self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_mode", true) end
-    elseif cmd == "preset" and (arg == "leveling" or arg == "dungeons" or arg == "completionist" or arg == "reputation") then
+    elseif cmd == "preset" and (arg == "leveling" or arg == "dungeons" or arg == "completionist" or arg == "reputation" or arg == "turnins") then
         self.Config:Set("autoPreset", arg)
         self.Config:Set("mode", "auto")
         self:Print("Auto preset set to:", arg)
+        if self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_preset", true) end
+    elseif cmd == "turnins" then
+        self.Config:Set("autoPreset", "turnins")
+        self.Config:Set("mode", "auto")
+        self:Print("Auto preset set to: Turn In All Completed Quests")
         if self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_preset", true) end
     elseif cmd == "submode" and (arg == "focused" or arg == "recommended") then
         self.Config:Set("targetSubMode", arg)
@@ -366,7 +376,7 @@ function CR:HandleSlashCommand(raw)
             "v%s | flavor=%s | mode=%s (%s / %s) | logCap=%s | planSteps=%d",
             self.version, flavor, mode, preset, subMode, tostring(logCap), planCount
         ))
-        self:Print("Commands: /cr mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation> | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | debug | perf [reset|on|off]")
+        self:Print("Commands: /cr mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation|turnins> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | debug | perf [reset|on|off]")
     end
 end
 

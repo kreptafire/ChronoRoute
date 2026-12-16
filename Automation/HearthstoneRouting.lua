@@ -108,28 +108,101 @@ local function MakeInnPos(rec)
     }
 end
 
+local function NormalizeFactionTag(f)
+    if f == "A" or f == "Alliance" then return "A" end
+    if f == "H" or f == "Horde" then return "H" end
+    return "B"
+end
+
+local function BuildMergedInnRecords(listA, listB)
+    local npcHasA, npcHasH = {}, {}
+    for pass = 1, 2 do
+        local list = (pass == 1) and listA or listB
+        if type(list) == "table" then
+            for _, rec in ipairs(list) do
+                if type(rec) == "table" and type(rec.mapID) == "number" and type(rec.x) == "number" and type(rec.y) == "number" then
+                    local npcKey = tostring(rec.npcID or rec.name or "") .. ":" .. tostring(rec.mapID)
+                    local fTag = NormalizeFactionTag(rec.faction)
+                    if fTag == "A" then
+                        npcHasA[npcKey] = true
+                    elseif fTag == "H" then
+                        npcHasH[npcKey] = true
+                    end
+                end
+            end
+        end
+    end
+
+    local all = {}
+    local seen = {}
+    local function addRec(rec)
+        if type(rec) ~= "table" or rec.service ~= "inn" then return end
+        if type(rec.x) ~= "number" or type(rec.y) ~= "number" or type(rec.mapID) ~= "number" then return end
+        local dKey = tostring(rec.npcID or rec.name or "") .. ":" .. tostring(rec.mapID)
+        local resolvedFaction
+        if npcHasA[dKey] and not npcHasH[dKey] then
+            resolvedFaction = "A"
+        elseif npcHasH[dKey] and not npcHasA[dKey] then
+            resolvedFaction = "H"
+        elseif npcHasA[dKey] and npcHasH[dKey] then
+            resolvedFaction = "B"
+        else
+            resolvedFaction = NormalizeFactionTag(rec.faction)
+        end
+        local idx = seen[dKey]
+        if not idx then
+            local copy = {}
+            for k, v in pairs(rec) do copy[k] = v end
+            copy.faction = resolvedFaction
+            all[#all + 1] = copy
+            seen[dKey] = #all
+        else
+            local cur = all[idx]
+            if cur.z == nil and type(rec.z) == "number" then
+                local merged = {}
+                for k, v in pairs(rec) do merged[k] = v end
+                merged.faction = resolvedFaction
+                if not merged.hubName and cur.hubName then
+                    merged.hubName = cur.hubName
+                end
+                all[idx] = merged
+            elseif rec.hubName and not cur.hubName then
+                cur.hubName = rec.hubName
+            end
+        end
+    end
+
+    for pass = 1, 2 do
+        local list = (pass == 1) and listA or listB
+        if type(list) == "table" then
+            for _, rec in ipairs(list) do
+                addRec(rec)
+            end
+        end
+    end
+    return all
+end
+
 function HearthstoneRouting:GetInnIndexForFlavor(flavor)
     if type(self._serviceOverride) == "table" then
-        local all, byMap, byInst, byName = {}, {}, {}, {}
+        local all = BuildMergedInnRecords(self._serviceOverride, nil)
+        local byMap, byInst, byName = {}, {}, {}
         local net = CR.Navigation and CR.Navigation.TravelNetwork
-        for _, rec in ipairs(self._serviceOverride) do
-            if type(rec) == "table" and rec.service == "inn" and type(rec.mapID) == "number" and type(rec.x) == "number" and type(rec.y) == "number" then
-                all[#all + 1] = rec
-                local mb = byMap[rec.mapID]
-                if not mb then mb = {}; byMap[rec.mapID] = mb end
-                mb[#mb + 1] = rec
-                local instID = rec._instID or rec.instanceID or (net and net.GetInstanceForMap and net:GetInstanceForMap(rec.mapID)) or 1
-                rec._instID = instID
-                local ib = byInst[instID]
-                if not ib then ib = {}; byInst[instID] = ib end
-                ib[#ib + 1] = rec
-                for _, candName in ipairs({ rec.hubName, rec.mapName, rec.name }) do
-                    local nk = NormalizeName(candName)
-                    if nk then
-                        local nb = byName[nk]
-                        if not nb then nb = {}; byName[nk] = nb end
-                        nb[#nb + 1] = rec
-                    end
+        for _, rec in ipairs(all) do
+            local mb = byMap[rec.mapID]
+            if not mb then mb = {}; byMap[rec.mapID] = mb end
+            mb[#mb + 1] = rec
+            local instID = rec._instID or rec.instanceID or (net and net.GetInstanceForMap and net:GetInstanceForMap(rec.mapID)) or 1
+            rec._instID = instID
+            local ib = byInst[instID]
+            if not ib then ib = {}; byInst[instID] = ib end
+            ib[#ib + 1] = rec
+            for _, candName in ipairs({ rec.hubName, rec.mapName, rec.name }) do
+                local nk = NormalizeName(candName)
+                if nk then
+                    local nb = byName[nk]
+                    if not nb then nb = {}; byName[nk] = nb end
+                    nb[#nb + 1] = rec
                 end
             end
         end
@@ -150,39 +223,7 @@ function HearthstoneRouting:GetInnIndexForFlavor(flavor)
         return cached
     end
 
-    local all = {}
-    local seen = {}
-    local function addRec(rec)
-        if type(rec) ~= "table" or rec.service ~= "inn" then return end
-        if type(rec.x) ~= "number" or type(rec.y) ~= "number" or type(rec.mapID) ~= "number" then return end
-        local dKey = tostring(rec.npcID or rec.name or "") .. ":" .. tostring(rec.mapID)
-        local idx = seen[dKey]
-        if not idx then
-            all[#all + 1] = rec
-            seen[dKey] = #all
-        else
-            local cur = all[idx]
-            local merged = cur
-            if cur.z == nil and type(rec.z) == "number" then
-                merged = rec
-                if not merged.hubName and cur.hubName then
-                    merged.hubName = cur.hubName
-                end
-            elseif rec.hubName and not cur.hubName then
-                cur.hubName = rec.hubName
-            end
-            all[idx] = merged
-        end
-    end
-
-    if type(rawList) == "table" then
-        for _, rec in ipairs(rawList) do
-            addRec(rec)
-        end
-    end
-    for _, rec in ipairs(self.FALLBACK_INNS) do
-        addRec(rec)
-    end
+    local all = BuildMergedInnRecords(rawList, self.FALLBACK_INNS)
 
     local byMap, byInst, byName = {}, {}, {}
     local net = CR.Navigation and CR.Navigation.TravelNetwork

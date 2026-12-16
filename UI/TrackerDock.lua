@@ -112,6 +112,7 @@ local function FormatModeLabel()
         dungeons = "Auto: Lvling+Dungeons",
         completionist = "Auto: Completionist",
         reputation = "Auto: Reputation",
+        turnins = "Auto: Turn In All",
     }
     return labels[preset] or ("Auto: " .. tostring(preset))
 end
@@ -698,7 +699,12 @@ function TrackerDock:InstallTrackerHooks()
         if type(tracker.Update) == "function" then
             _G.hooksecurefunc(tracker, "Update", function()
                 if not self._isRepositioningHost and not IsEditModeActive() then
-                    TrackerDock:Relayout()
+                    local st = self._hostState
+                    if not st or HostMovedExternally(tracker, st)
+                        or (st.targetHeight and math.abs((tracker:GetHeight() or 0) - st.targetHeight) > 1)
+                    then
+                        TrackerDock:ScheduleRelayout(0.1)
+                    end
                 end
             end)
         end
@@ -765,19 +771,21 @@ end
 
 function TrackerDock:Relayout()
     local prof = CR.Profiler
-    local t0, m0 = prof and prof:Begin("TrackerDock:Refresh")
+    local t0, m0 = prof and prof:Begin("TrackerDock:Relayout")
     local f = self:EnsureFrame()
     if not f then
-        if prof and t0 then prof:End("TrackerDock:Refresh", t0, m0) end
+        if prof and t0 then prof:End("TrackerDock:Relayout", t0, m0, "no_frame") end
         return
     end
 
     if _G.InCombatLockdown and _G.InCombatLockdown() then
         self._pendingRelayout = true
+        if prof and t0 then prof:End("TrackerDock:Relayout", t0, m0, "combat") end
         return
     end
     if IsEditModeActive() then
         self:ReleaseHost(false)
+        if prof and t0 then prof:End("TrackerDock:Relayout", t0, m0, "edit_mode") end
         return
     end
 
@@ -803,6 +811,7 @@ function TrackerDock:Relayout()
                     self:Relayout()
                 end)
             end
+            if prof and t0 then prof:End("TrackerDock:Relayout", t0, m0, "no_geom") end
             return
         end
 
@@ -814,7 +823,10 @@ function TrackerDock:Relayout()
                 self:ReleaseHost(moved and not displayChanged)
                 st = nil
                 hx, hTop, hScale = GetScreenGeometry(host)
-                if not hx or not hTop or not hScale then return end
+                if not hx or not hTop or not hScale then
+                    if prof and t0 then prof:End("TrackerDock:Relayout", t0, m0, "released_no_geom") end
+                    return
+                end
             end
         end
 
@@ -854,23 +866,39 @@ function TrackerDock:Relayout()
         end
 
         local visualWidth, visualXOffset = GetVisualBounds(host)
-        f:SetWidth(visualWidth)
-        if f.header and f.header.SetWidth then
-            f.header:SetWidth(visualWidth)
-        end
-
         local dockScale = (f.GetEffectiveScale and uiParent.GetEffectiveScale and (f:GetEffectiveScale() / uiParent:GetEffectiveScale())) or 1
         if dockScale <= 0 then dockScale = 1 end
 
         local dockX = (st.baseX + visualXOffset) / dockScale
         local dockY = (st.baseTop - screenH) / dockScale
-        f:ClearAllPoints()
-        f:SetPoint("TOP", uiParent, "TOPLEFT", dockX, dockY)
-
-        if CR.UI.XPBuffBar and CR.UI.XPBuffBar.AnchorBelow then
-            CR.UI.XPBuffBar:AnchorBelow(f)
+        local dockMoved = not (st.lastDockW and math.abs(st.lastDockW - visualWidth) <= 0.5
+            and st.lastDockX and math.abs(st.lastDockX - dockX) <= 0.5
+            and st.lastDockY and math.abs(st.lastDockY - dockY) <= 0.5)
+        if dockMoved then
+            f:SetWidth(visualWidth)
+            if f.header and f.header.SetWidth then
+                f.header:SetWidth(visualWidth)
+            end
+            f:ClearAllPoints()
+            f:SetPoint("TOP", uiParent, "TOPLEFT", dockX, dockY)
+            st.lastDockW = visualWidth
+            st.lastDockX = dockX
+            st.lastDockY = dockY
         end
-        local xpH = (CR.UI.XPBuffBar and CR.UI.XPBuffBar.Refresh and CR.UI.XPBuffBar:Refresh(f)) or 0
+
+        local xpH = 0
+        if CR.UI.XPBuffBar then
+            if CR.UI.XPBuffBar.RefreshIfChanged then
+                if dockMoved and CR.UI.XPBuffBar.AnchorBelow then
+                    CR.UI.XPBuffBar:AnchorBelow(f)
+                end
+                CR.UI.XPBuffBar:RefreshIfChanged(f)
+                xpH = (CR.UI.XPBuffBar.GetActiveHeight and CR.UI.XPBuffBar:GetActiveHeight()) or 0
+            elseif CR.UI.XPBuffBar.Refresh then
+                if CR.UI.XPBuffBar.AnchorBelow then CR.UI.XPBuffBar:AnchorBelow(f) end
+                xpH = CR.UI.XPBuffBar:Refresh(f) or 0
+            end
+        end
         local dungeonAnchor = (xpH > 0 and CR.UI.XPBuffBar and CR.UI.XPBuffBar.frame) or f
         local dungeonH = (CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.Refresh
             and CR.UI.DungeonRecommendBar:Refresh(dungeonAnchor, CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph)) or 0
@@ -887,23 +915,33 @@ function TrackerDock:Relayout()
         local targetH = math.max(minVisible, math.min(st.rootHeight, budgetH, screenLim))
         st.targetHeight = targetH
 
-        self._isRepositioningHost = true
-        if host.SetClampedToScreen then
-            host:SetClampedToScreen(false)
-        end
-        if st.editModeHeight ~= nil then
-            host.editModeHeight = targetH
-        end
-        if host.SetHeight then
-            host:SetHeight(targetH)
-        end
         local appliedX = st.baseX / st.scale
         local appliedY = (trackerTop - screenH) / st.scale
-        host:ClearAllPoints()
-        host:SetPoint("TOP", uiParent, "TOPLEFT", appliedX, appliedY)
-        st.appliedX = appliedX
-        st.appliedY = appliedY
-        self._isRepositioningHost = false
+        local hostChanged = dockMoved
+            or HostMovedExternally(host, st)
+            or not st.appliedX or math.abs(st.appliedX - appliedX) > 0.5
+            or not st.appliedY or math.abs(st.appliedY - appliedY) > 0.5
+            or not st.lastAppliedH or math.abs(st.lastAppliedH - targetH) > 0.5
+            or (host.GetHeight and math.abs((host:GetHeight() or 0) - targetH) > 0.5)
+        if hostChanged then
+            self._isRepositioningHost = true
+            if host.SetClampedToScreen then
+                host:SetClampedToScreen(false)
+            end
+            if st.editModeHeight ~= nil then
+                host.editModeHeight = targetH
+            end
+            if host.SetHeight then
+                host:SetHeight(targetH)
+            end
+            host:ClearAllPoints()
+            host:SetPoint("TOP", uiParent, "TOPLEFT", appliedX, appliedY)
+            st.appliedX = appliedX
+            st.appliedY = appliedY
+            st.lastAppliedH = targetH
+            self._isRepositioningHost = false
+        end
+        if prof and t0 then prof:End("TrackerDock:Relayout", t0, m0, hostChanged and "moved" or "skip") end
         return
     end
 
@@ -911,11 +949,20 @@ function TrackerDock:Relayout()
     f:SetWidth(240)
     f:ClearAllPoints()
     f:SetPoint("TOPRIGHT", uiParent, "TOPRIGHT", -28, -220)
-    local xpH = (CR.UI.XPBuffBar and CR.UI.XPBuffBar.Refresh and CR.UI.XPBuffBar:Refresh(f)) or 0
+    local xpH = 0
+    if CR.UI.XPBuffBar then
+        if CR.UI.XPBuffBar.RefreshIfChanged then
+            CR.UI.XPBuffBar:RefreshIfChanged(f)
+            xpH = (CR.UI.XPBuffBar.GetActiveHeight and CR.UI.XPBuffBar:GetActiveHeight()) or 0
+        elseif CR.UI.XPBuffBar.Refresh then
+            xpH = CR.UI.XPBuffBar:Refresh(f) or 0
+        end
+    end
     local dungeonAnchor = (xpH > 0 and CR.UI.XPBuffBar and CR.UI.XPBuffBar.frame) or f
     if CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.Refresh then
         CR.UI.DungeonRecommendBar:Refresh(dungeonAnchor, CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph)
     end
+    if prof and t0 then prof:End("TrackerDock:Relayout", t0, m0, "standalone") end
 end
 
 function TrackerDock:FormatPosPlace(pos)
@@ -1014,6 +1061,7 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
     SetButtonEnabledState(f.nextBtn, #nodes >= 1)
 
     local mode = CR.Config and CR.Config.Get and CR.Config:Get("mode") or "auto"
+    local preset = CR.Config and CR.Config.Get and CR.Config:Get("autoPreset") or "leveling"
     local collapsed = CR.Config and CR.Config.Get and CR.Config:Get("trackerDockCollapsed")
     local modeStr = FormatModeLabel()
     if skippedCount > 0 then
@@ -1021,7 +1069,10 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
     end
     f.modeText:SetText(modeStr)
     if f.returnBtn then
-        local showReturn = (not collapsed) and (mode == "target" or mode == "dungeon_prep")
+        local showReturn = (not collapsed) and (mode == "target" or mode == "dungeon_prep" or (mode == "auto" and preset == "turnins"))
+        if f.returnBtn.SetText then
+            f.returnBtn:SetText((mode == "auto" and preset == "turnins") and "Back to Leveling" or "Return to Auto")
+        end
         f.returnBtn:SetShown(showReturn)
         if f.body then
             f.modeText:ClearAllPoints()
@@ -1069,8 +1120,13 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
         dirStr = self:FormatPosPlace(activeLeg.to)
         if dirStr then dirStr = "To: " .. dirStr end
     else
-        primaryLine = self:FormatNodeLine(first, graph, CR.lastSnapshot)
-        dirStr = first and self:ResolveLocationDetails(first, graph, CR.lastSnapshot) or nil
+        if not first and mode == "auto" and preset == "turnins" then
+            primaryLine = "|cffffd200All completed quests turned in!|r"
+            dirStr = nil
+        else
+            primaryLine = self:FormatNodeLine(first, graph, CR.lastSnapshot)
+            dirStr = first and self:ResolveLocationDetails(first, graph, CR.lastSnapshot) or nil
+        end
     end
     f.stepText:SetText(primaryLine)
 
@@ -1087,6 +1143,8 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
     local preview = self:BuildPreviewLines(plan, journey, activeLegIdx, 3)
     if #preview > 0 then
         f.subText:SetText(table.concat(preview, "\n"))
+    elseif not first and mode == "auto" and preset == "turnins" then
+        f.subText:SetText("Click 'Back to Leveling' to resume")
     else
         f.subText:SetText(first and "Final step in queue" or "Click gear icon for Modes & Dungeons")
     end

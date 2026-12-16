@@ -74,6 +74,75 @@ local function ResolveVendorWorld(rec, net)
     return nil, nil, rec._instID or rec.instanceID
 end
 
+local function NormalizeFactionTag(f)
+    if f == "A" or f == "Alliance" then return "A" end
+    if f == "H" or f == "Horde" then return "H" end
+    return "B"
+end
+
+local function BuildMergedVendorRecords(listA, listB)
+    local npcHasA, npcHasH = {}, {}
+    for pass = 1, 2 do
+        local list = (pass == 1) and listA or listB
+        if type(list) == "table" then
+            for _, rec in ipairs(list) do
+                if type(rec) == "table" and type(rec.mapID) == "number" and type(rec.x) == "number" and type(rec.y) == "number" then
+                    local npcKey = tostring(rec.npcID or rec.name or "") .. ":" .. tostring(rec.mapID)
+                    local fTag = NormalizeFactionTag(rec.faction)
+                    if fTag == "A" then
+                        npcHasA[npcKey] = true
+                    elseif fTag == "H" then
+                        npcHasH[npcKey] = true
+                    end
+                end
+            end
+        end
+    end
+
+    local all = {}
+    local seen = {}
+    local function addRec(rec)
+        if type(rec) ~= "table" then return end
+        if rec.service ~= "repair" and rec.service ~= "vendor" then return end
+        if type(rec.x) ~= "number" or type(rec.y) ~= "number" or type(rec.mapID) ~= "number" then return end
+        local npcKey = tostring(rec.npcID or rec.name or "") .. ":" .. tostring(rec.mapID)
+        local dKey = npcKey .. ":" .. tostring(rec.service)
+        local resolvedFaction
+        if npcHasA[npcKey] and not npcHasH[npcKey] then
+            resolvedFaction = "A"
+        elseif npcHasH[npcKey] and not npcHasA[npcKey] then
+            resolvedFaction = "H"
+        elseif npcHasA[npcKey] and npcHasH[npcKey] then
+            resolvedFaction = "B"
+        else
+            resolvedFaction = NormalizeFactionTag(rec.faction)
+        end
+        local idx = seen[dKey]
+        if not idx then
+            local copy = {}
+            for k, v in pairs(rec) do copy[k] = v end
+            copy.faction = resolvedFaction
+            all[#all + 1] = copy
+            seen[dKey] = #all
+        elseif all[idx].z == nil and type(rec.z) == "number" then
+            local copy = {}
+            for k, v in pairs(rec) do copy[k] = v end
+            copy.faction = resolvedFaction
+            all[idx] = copy
+        end
+    end
+
+    for pass = 1, 2 do
+        local list = (pass == 1) and listA or listB
+        if type(list) == "table" then
+            for _, rec in ipairs(list) do
+                addRec(rec)
+            end
+        end
+    end
+    return all
+end
+
 function VendorRouting:GetVendorIndexForFlavor(flavor)
     local key = NormalizeFlavorKey(flavor)
     local aprNav = nil
@@ -89,30 +158,7 @@ function VendorRouting:GetVendorIndexForFlavor(flavor)
         return cached
     end
 
-    local all = {}
-    local seen = {}
-    local function addRec(rec)
-        if type(rec) ~= "table" then return end
-        if rec.service ~= "repair" and rec.service ~= "vendor" then return end
-        if type(rec.x) ~= "number" or type(rec.y) ~= "number" or type(rec.mapID) ~= "number" then return end
-        local dKey = tostring(rec.npcID or rec.name or "") .. ":" .. tostring(rec.mapID) .. ":" .. tostring(rec.service)
-        local idx = seen[dKey]
-        if not idx then
-            all[#all + 1] = rec
-            seen[dKey] = #all
-        elseif all[idx].z == nil and type(rec.z) == "number" then
-            all[idx] = rec
-        end
-    end
-
-    if type(rawList) == "table" then
-        for _, rec in ipairs(rawList) do
-            addRec(rec)
-        end
-    end
-    for _, rec in ipairs(self.FALLBACK_VENDORS) do
-        addRec(rec)
-    end
+    local all = BuildMergedVendorRecords(rawList, self.FALLBACK_VENDORS)
 
     local byMap = {}
     local byInst = {}
@@ -141,7 +187,7 @@ end
 
 function VendorRouting:GetVendorsForFlavor(flavor)
     if type(self._serviceOverride) == "table" then
-        return self._serviceOverride
+        return BuildMergedVendorRecords(self._serviceOverride, nil)
     end
     return self:GetVendorIndexForFlavor(flavor).all
 end
@@ -206,7 +252,7 @@ function VendorRouting:FindNearestVendor(pos, faction, flavor, requireRepair, ma
     end
 
     if type(self._serviceOverride) == "table" then
-        scanList(self._serviceOverride)
+        scanList(BuildMergedVendorRecords(self._serviceOverride, nil))
     else
         local index = self:GetVendorIndexForFlavor(flavor)
         local mapList = pos.uiMapID and index.byMap and index.byMap[pos.uiMapID]
@@ -395,7 +441,7 @@ function VendorRouting:InjectVendorStep(plan, snapshot, skippedNodes)
     return plan
 end
 
-function VendorRouting:ShouldTriggerLiveUpdate(currentPlan, pos, snapshot)
+function VendorRouting:ShouldTriggerLiveUpdate(currentPlan, pos, snapshot, useSnapshotCache)
     if CR.Config and CR.Config.Get and CR.Config:Get("autoVendorRouting") == false then
         return false
     end
@@ -409,31 +455,38 @@ function VendorRouting:ShouldTriggerLiveUpdate(currentPlan, pos, snapshot)
     end
 
     local head = currentPlan.orderedNodes[1]
-    local hasVendor = (head ~= nil and head.kind == "vendor")
+    local second = currentPlan.orderedNodes[2]
+    local hasVendor = (head ~= nil and head.kind == "vendor") or (second ~= nil and second.kind == "vendor")
 
-    local cap = CR.Compat and CR.Compat.CharacterAPI
-    local hasLiveBags = (_G.C_Container and type(_G.C_Container.GetContainerNumSlots) == "function")
-        or type(_G.GetContainerNumSlots) == "function"
-    local hasLiveDur = type(_G.GetInventoryItemDurability) == "function"
-
-    local trashCount
-    if hasLiveBags and cap and cap.GetTrashInfo then
-        trashCount = cap:GetTrashInfo()
+    local trashCount, lowestDur, damagedSlots, freeSlots
+    if useSnapshotCache and type(snapshot) == "table" and snapshot.trashCount ~= nil then
+        trashCount = snapshot.trashCount or 0
+        lowestDur = snapshot.lowestDurability or 100
+        damagedSlots = snapshot.damagedSlots or 0
+        freeSlots = snapshot.freeBagSlots
     else
-        trashCount = (snapshot and snapshot.trashCount) or 0
-    end
+        local cap = CR.Compat and CR.Compat.CharacterAPI
+        local hasLiveBags = (_G.C_Container and type(_G.C_Container.GetContainerNumSlots) == "function")
+            or type(_G.GetContainerNumSlots) == "function"
+        local hasLiveDur = type(_G.GetInventoryItemDurability) == "function"
 
-    local lowestDur, damagedSlots
-    if hasLiveDur and cap and cap.GetDurabilityInfo then
-        lowestDur, damagedSlots = cap:GetDurabilityInfo()
-    else
-        lowestDur = (snapshot and snapshot.lowestDurability) or 100
-        damagedSlots = (snapshot and snapshot.damagedSlots) or 0
-    end
+        if hasLiveBags and cap and cap.GetTrashInfo then
+            trashCount = cap:GetTrashInfo()
+        else
+            trashCount = (snapshot and snapshot.trashCount) or 0
+        end
 
-    local freeSlots = (hasLiveBags and cap and cap.GetFreeBagSlots and cap:GetFreeBagSlots()) or nil
-    if freeSlots == nil then
-        freeSlots = snapshot and snapshot.freeBagSlots
+        if hasLiveDur and cap and cap.GetDurabilityInfo then
+            lowestDur, damagedSlots = cap:GetDurabilityInfo()
+        else
+            lowestDur = (snapshot and snapshot.lowestDurability) or 100
+            damagedSlots = (snapshot and snapshot.damagedSlots) or 0
+        end
+
+        freeSlots = (hasLiveBags and cap and cap.GetFreeBagSlots and cap:GetFreeBagSlots()) or nil
+        if freeSlots == nil then
+            freeSlots = snapshot and snapshot.freeBagSlots
+        end
     end
 
     local evalSnap = {

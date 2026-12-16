@@ -161,10 +161,13 @@ end
 local function ColorForAngle(absAngle)
     local perc = math.abs((math.pi - absAngle) / math.pi)
     if perc >= 0.5 then
-        return (1 - perc) * 2, 1, 0
+        local t = (perc - 0.5) * 2
+        return 1.0, 0.52 + 0.32 * t, 0.08 + 0.10 * t
     end
-    return 1, perc * 2, 0
+    local t = perc * 2
+    return 0.92 + 0.08 * t, 0.16 + 0.36 * t, 0.12 - 0.04 * t
 end
+Arrow.ColorForAngle = ColorForAngle
 
 function Arrow:EnsureFrame()
     if self.frame or not _G.CreateFrame or not _G.UIParent then return self.frame end
@@ -420,20 +423,38 @@ if _G.CreateFrame then
                 if not onTaxi and pos and CR.currentPlan and CR.currentPlan.orderedNodes
                     and CR.EventBus and CR.EventBus.MarkDirty
                 then
-                    local now = _G.GetTime and _G.GetTime() or 0
-                    if (now - (Arrow._lastProxTrigger or 0)) >= 3.0 then
-                        if CR.Automation and CR.Automation.VendorRouting
-                            and CR.Automation.VendorRouting.ShouldTriggerLiveUpdate
-                            and CR.Automation.VendorRouting:ShouldTriggerLiveUpdate(CR.currentPlan, pos, CR.lastSnapshot)
-                        then
-                            Arrow._lastProxTrigger = now
-                            CR.EventBus:MarkDirty("vendor_proximity", true)
-                        elseif #CR.currentPlan.orderedNodes >= 2
-                            and CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.ShouldTriggerProximityPromotion
-                            and CR.Solver.RouteSolver:ShouldTriggerProximityPromotion(CR.currentPlan, pos, CR.lastSnapshot)
-                        then
-                            Arrow._lastProxTrigger = now
-                            CR.EventBus:MarkDirty("proximity_step", true)
+                    local net = CR.Navigation and CR.Navigation.TravelNetwork
+                    local wp = (net and net.ToWorldPos and net:ToWorldPos(pos)) or pos
+                    local px = (wp and wp.x) or pos.x or 0
+                    local py = (wp and wp.y) or pos.y or 0
+                    local pMap = pos.uiMapID or 0
+                    local dx = px - (Arrow._lastProxX or 0)
+                    local dy = py - (Arrow._lastProxY or 0)
+                    local dSq = dx * dx + dy * dy
+                    local scaleSq = (math.abs(px) <= 100 and math.abs(py) <= 100 and pMap > 0) and (dSq * 1600) or dSq
+                    local moved = (Arrow._lastProxPlan ~= CR.currentPlan)
+                        or (Arrow._lastProxMap ~= pMap)
+                        or (scaleSq >= 144)
+                    if moved then
+                        local now = _G.GetTime and _G.GetTime() or 0
+                        if (now - (Arrow._lastProxTrigger or 0)) >= 3.0 then
+                            Arrow._lastProxX = px
+                            Arrow._lastProxY = py
+                            Arrow._lastProxMap = pMap
+                            Arrow._lastProxPlan = CR.currentPlan
+                            if CR.Automation and CR.Automation.VendorRouting
+                                and CR.Automation.VendorRouting.ShouldTriggerLiveUpdate
+                                and CR.Automation.VendorRouting:ShouldTriggerLiveUpdate(CR.currentPlan, pos, CR.lastSnapshot, true)
+                            then
+                                Arrow._lastProxTrigger = now
+                                CR.EventBus:MarkDirty("vendor_proximity", true)
+                            elseif #CR.currentPlan.orderedNodes >= 2
+                                and CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.ShouldTriggerProximityPromotion
+                                and CR.Solver.RouteSolver:ShouldTriggerProximityPromotion(CR.currentPlan, pos, CR.lastSnapshot)
+                            then
+                                Arrow._lastProxTrigger = now
+                                CR.EventBus:MarkDirty("proximity_step", true)
+                            end
                         end
                     end
                 end

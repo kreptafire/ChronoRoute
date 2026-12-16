@@ -5424,4 +5424,417 @@ do
     xpBar._pendingCombatRefresh = nil
 end
 
+-- Test 43: Gold palette, solid minimap line & joint caps, local-vs-far priority, and Hyjal Horde vendor/inn faction fix
+do
+    print("[Test 43] Gold theme, unbroken minimap lines, local quest priority & Hyjal Horde vendor filtering")
+    local ml = CR.Navigation.MapLines
+    local arr = CR.Navigation.Arrow
+    local rs = CR.Solver.RouteSolver
+    local qg = CR.Graph.QuestGraph
+    local lc = CR.Graph.LiveCollapse
+    local sc = CR.Graph.SpatialCluster
+    local oracle = CR.Navigation.TravelOracle
+    local vr = CR.Automation.VendorRouting
+    local hr = CR.Automation.HearthstoneRouting
+
+    -- 1) Gold theme assertions (MapLines + Arrow)
+    local function assertGold(c, label)
+        assertTrue(type(c) == "table" and c[1] > 0.90 and c[2] > 0.70 and c[3] < 0.35 and c[1] >= c[2],
+            label .. " must be gold, got {" .. tostring(c and c[1]) .. ", " .. tostring(c and c[2]) .. ", " .. tostring(c and c[3]) .. "}")
+    end
+    assertGold(ml.LINE_COLOR, "MapLines.LINE_COLOR")
+    assertGold(ml.MARKER_COLOR, "MapLines.MARKER_COLOR")
+    assertGold(ml.AREA_OUTLINE_PRIMARY_COLOR, "MapLines.AREA_OUTLINE_PRIMARY_COLOR")
+    assertGold(ml.AREA_FILL_PRIMARY_COLOR, "MapLines.AREA_FILL_PRIMARY_COLOR")
+    assertGold(ml.AREA_BRANCH_COLOR, "MapLines.AREA_BRANCH_COLOR")
+
+    assertTrue(type(arr.ColorForAngle) == "function", "Arrow.ColorForAngle must be exposed")
+    local gr, gg, gb = arr.ColorForAngle(0)
+    assertTrue(gr >= 0.95 and gg >= 0.80 and gb <= 0.25, "On-target Arrow heading must be gleaming gold")
+    local rr, rg, rb = arr.ColorForAngle(math.pi)
+    assertTrue(rr > 0.85 and rg < 0.25 and rb < 0.20, "Opposite Arrow heading must blend to red")
+
+    -- 2) Unbroken Minimap polyline + joint caps + micro-segment coalescing
+    local savedMM = _G.Minimap
+    local savedCF = _G.CreateFrame
+    local savedMMLineFrame = ml.minimapLineFrame
+    local savedMMPool = ml.minimapPool
+    local savedMMAreaPool = ml.minimapAreaPool
+    local savedMMFillPool = ml.minimapFillPool
+    local savedMMBranchPool = ml.minimapBranchPool
+    local savedMMMarker = ml.minimapMarker
+    local savedAreas = ml.objectiveAreas
+    local savedKind = ml.routeKind
+    local savedTravelPhase = ml.isTravelPhase
+
+    local function MakeMockDrawObj()
+        local obj = { _shown = false }
+        function obj:Show() self._shown = true end
+        function obj:Hide() self._shown = false end
+        function obj:IsShown() return self._shown == true end
+        function obj:SetColorTexture() end
+        function obj:SetVertexColor() end
+        function obj:SetTexture() end
+        function obj:SetSnapToPixelGrid() end
+        function obj:SetTexelSnappingBias() end
+        function obj:SetThickness() end
+        function obj:SetSize() end
+        function obj:ClearAllPoints() end
+        function obj:SetAllPoints() end
+        function obj:SetPoint() end
+        function obj:SetStartPoint() end
+        function obj:SetEndPoint() end
+        function obj:SetFrameLevel() end
+        function obj:GetFrameLevel() return 10 end
+        function obj:SetParent() end
+        function obj:EnableMouse(v) self._mouse = v end
+        function obj:SetScript() end
+        function obj:SetText() end
+        function obj:SetTextColor() end
+        function obj:CreateFontString() return MakeMockDrawObj() end
+        function obj:CreateLine() return MakeMockDrawObj() end
+        function obj:CreateTexture() return MakeMockDrawObj() end
+        return obj
+    end
+
+    local mockMM = MakeMockDrawObj()
+    mockMM:Show()
+    mockMM.GetWidth = function() return 140 end
+    mockMM.GetHeight = function() return 140 end
+    mockMM.GetZoom = function() return 2 end
+    _G.Minimap = mockMM
+    _G.CreateFrame = function() return MakeMockDrawObj() end
+    ml.minimapLineFrame = nil
+    ml.minimapPool = {}
+    ml.minimapAreaPool = {}
+    ml.minimapFillPool = {}
+    ml.minimapBranchPool = {}
+    ml.minimapMarker = nil
+    ml.objectiveAreas = nil
+    ml.routeKind = "walk"
+    ml.isTravelPhase = false
+
+    local densePts = {}
+    for i = 1, 20 do
+        local t = (i - 1) / 19
+        densePts[i] = { uiMapID = 2482, instanceID = 1, mapX = 50 + t * 2.0, mapY = 50 + math.sin(t * 2) * 0.6, x = 50 + t * 2.0, y = 50 + math.sin(t * 2) * 0.6, coordSpace = "map" }
+    end
+    ml:UpdateMinimap(densePts, densePts[1], false)
+    assertTrue(ml.minimapLineFrame ~= nil and ml.minimapLineFrame._mouse == false, "Minimap must use non-mouse overlay frame")
+    local shownMM = 0
+    for _, seg in ipairs(ml.minimapPool) do
+        if seg and seg.line and seg.line:IsShown() then
+            shownMM = shownMM + 1
+            assertTrue(seg.cap and seg.cap:IsShown(), "Every visible solid Minimap segment must display a round joint cap")
+        end
+    end
+    assertTrue(shownMM >= 1 and shownMM < 18, "Micro-segment coalescing must simplify 20 dense points to <18 solid segments (got " .. tostring(shownMM) .. ")")
+
+    _G.Minimap = savedMM
+    _G.CreateFrame = savedCF
+    ml.minimapLineFrame = savedMMLineFrame
+    ml.minimapPool = savedMMPool
+    ml.minimapAreaPool = savedMMAreaPool
+    ml.minimapFillPool = savedMMFillPool
+    ml.minimapBranchPool = savedMMBranchPool
+    ml.minimapMarker = savedMMMarker
+    ml.objectiveAreas = savedAreas
+    ml.routeKind = savedKind
+    ml.isTravelPhase = savedTravelPhase
+
+    -- 3) Mount Hyjal: nearby active quest 91754 must beat 1.0km far pickup 92702 + turnin 92094 in BOTH fresh solve & StabilizePlan
+    local hyjalG = qg:New():BuildFromRecords({
+        [91754] = {
+            questID = 91754, name = "Rub Some Dirt In It", minLevel = 54, questLevel = 56, rewardXP = 4000,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 54.05, y = 84.39, coordSpace = "map" } },
+            finishers = { { uiMapID = 2482, instanceID = 1, x = 54.05, y = 84.39, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "loot", locations = { { uiMapID = 2482, instanceID = 1, x = 61.1, y = 83.98, coordSpace = "map" } } } },
+        },
+        [92702] = {
+            questID = 92702, name = "Branch Out", minLevel = 54, questLevel = 56, rewardXP = 4000,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 25.31, y = 75.87, coordSpace = "map" } },
+            finishers = { { uiMapID = 2482, instanceID = 1, x = 25.31, y = 75.87, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "loot", locations = { { uiMapID = 2482, instanceID = 1, x = 24.75, y = 77.68, coordSpace = "map" } } } },
+        },
+        [92094] = {
+            questID = 92094, name = "Rocket Gnomes", minLevel = 52, questLevel = 57, rewardXP = 4000,
+            starters = { { uiMapID = 1452, instanceID = 1, x = 27.69, y = 44.06, coordSpace = "map" } },
+            finishers = { { uiMapID = 2482, instanceID = 1, x = 25.31, y = 75.87, coordSpace = "map" } },
+        },
+        [5158] = {
+            questID = 5158, name = "Seeking Spiritual Aid", minLevel = 50, questLevel = 52, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 51.0, y = 82.0, coordSpace = "map" } },
+            finishers = { { uiMapID = 1413, instanceID = 1, x = 65.8, y = 43.8, coordSpace = "map" } },
+        },
+        [96601] = {
+            questID = 96601, name = "Tail Hyjal Pickup", minLevel = 54, questLevel = 56, rewardXP = 4000,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 71.0, y = 51.0, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 2482, instanceID = 1, x = 72.0, y = 52.0, coordSpace = "map" } } } },
+        },
+    })
+    local hyjalSnap = {
+        flavor = "forever", level = 55, faction = "Alliance",
+        position = { uiMapID = 2482, instanceID = 1, x = 53.95, y = 84.19, mapX = 53.95, mapY = 84.19, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 22, freeLogSlots = 18,
+        activeQuests = {
+            [91754] = { questID = 91754, isComplete = false, objectives = { { text = "0/1 Dirt", finished = false } } },
+            [92094] = { questID = 92094, isComplete = true, objectives = {} },
+            [5158] = { questID = 5158, isComplete = true, objectives = {} },
+        },
+        completedQuests = {}, reputations = {}, knownFlightNodes = {},
+    }
+    local hyjalCfg = { mode = "auto", autoPreset = "leveling" }
+    local hyjalSig = rs:ComputeModeSignature(hyjalCfg)
+    local hyjalCol = lc:Collapse(hyjalG, hyjalSnap, {})
+    local hyjalClu = sc:Build(hyjalCol, false)
+    local hyjalFresh = rs:CreateSolveJob(hyjalCol, hyjalClu, hyjalSnap, hyjalCfg, oracle):RunToCompletion()
+    assertEq(hyjalFresh.orderedNodes[1].id, "obj:91754:1", "Fresh Hyjal solve must do nearby obj:91754:1 before 1km Branch Out pickup")
+
+    local staleHyjalPrev = {
+        mode = "auto", preset = "leveling", modeSignature = hyjalSig, originInstanceID = 1,
+        graph = hyjalG,
+        activeQuestIDs = { [92094] = true, [5158] = true },
+        orderedNodes = {
+            hyjalG.nodes["pickup:92702"],
+            hyjalG.nodes["turnin:92094"],
+            hyjalG.nodes["turnin:5158"],
+            hyjalG.nodes["pickup:96601"],
+        },
+    }
+    local hyjalStab = rs:StabilizePlan(staleHyjalPrev, hyjalFresh, hyjalCol, hyjalSnap, {
+        forceReplan = false, modeSignature = hyjalSig, oracle = oracle,
+    })
+    assertEq(hyjalStab.orderedNodes[1].id, "obj:91754:1", "StabilizePlan must escape stale far pickup:92702 head for nearby accepted Hyjal quest")
+
+    -- 4) Duplicate-row Horde town vendor & inn faction merging in Mount Hyjal
+    local savedVROver = vr._serviceOverride
+    local savedHROver = hr._serviceOverride
+    local hyjalServices = {
+        { faction = "B", mapID = 2482, mapName = "Mount Hyjal", name = "Chagrak Hammerstrike", npcID = 265883, service = "repair", x = 13.4, y = 52.4 },
+        { faction = "H", mapID = 2482, mapName = "Mount Hyjal", name = "Chagrak Hammerstrike", npcID = 265883, service = "repair", x = 13.73, y = 52.55 },
+        { faction = "A", mapID = 2482, mapName = "Mount Hyjal", name = "Trigg Ironhand", npcID = 265866, service = "repair", x = 15.6, y = 50.6 },
+        { faction = "B", mapID = 2482, mapName = "Mount Hyjal", name = "Ortak Lomgok", npcID = 244512, service = "inn", x = 12.8, y = 52.4 },
+        { faction = "H", mapID = 2482, mapName = "Mount Hyjal", name = "Ortak Lomgok", npcID = 244512, service = "inn", x = 12.93, y = 52.85 },
+        { faction = "A", mapID = 2482, mapName = "Mount Hyjal", name = "Caitir Flinthew", npcID = 258380, service = "inn", x = 15.6, y = 50.4 },
+    }
+    vr._serviceOverride = hyjalServices
+    hr._serviceOverride = hyjalServices
+    local hordeTownPlayerPos = { uiMapID = 2482, instanceID = 1, x = 13.5, y = 52.4, mapX = 13.5, mapY = 52.4, coordSpace = "map" }
+
+    local allyRepair = vr:FindNearestVendor(hordeTownPlayerPos, "Alliance", "forever", true)
+    assertEq(allyRepair and allyRepair.name, "Trigg Ironhand", "Alliance player next to Horde camp must route to Trigg Ironhand, NEVER Chagrak Hammerstrike")
+    local hordeRepair = vr:FindNearestVendor(hordeTownPlayerPos, "Horde", "forever", true)
+    assertEq(hordeRepair and hordeRepair.name, "Chagrak Hammerstrike", "Horde player next to Horde camp still resolves Chagrak Hammerstrike")
+
+    local allyInn = hr:FindNearestInn(hordeTownPlayerPos, "Alliance", "forever")
+    assertEq(allyInn and allyInn.name, "Caitir Flinthew", "Alliance player next to Horde camp must resolve Caitir Flinthew inn, NEVER Ortak Lomgok")
+    local hordeInn = hr:FindNearestInn(hordeTownPlayerPos, "Horde", "forever")
+    assertEq(hordeInn and hordeInn.name, "Ortak Lomgok", "Horde player next to Horde camp still resolves Ortak Lomgok inn")
+
+    vr._serviceOverride = savedVROver
+    hr._serviceOverride = savedHROver
+end
+
+-- Test 44: "Turn In All Completed Quests" mode (optimal multi-zone tour + Hearthstone + zero pickups + slash/UI integration)
+do
+    print("[Test 44] Turn In All Completed Quests mode & optimal multi-zone tour")
+    local rs = CR.Solver.RouteSolver
+    local qg = CR.Graph.QuestGraph
+    local lc = CR.Graph.LiveCollapse
+    local sc = CR.Graph.SpatialCluster
+    local oracle = CR.Navigation.TravelOracle
+
+    local gTurn = qg:New():BuildFromRecords({
+        [96001] = {
+            questID = 96001, name = "Local Turnin", minLevel = 50, questLevel = 55, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 62.2, y = 24.4, coordSpace = "map" } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 62.2, y = 24.4, coordSpace = "map" } },
+        },
+        [96002] = {
+            questID = 96002, name = "Winterspring Turnin A", minLevel = 50, questLevel = 56, rewardXP = 4000,
+            starters = { { uiMapID = 1452, instanceID = 1, x = 60, y = 38, coordSpace = "map" } },
+            finishers = { { uiMapID = 1452, instanceID = 1, x = 60, y = 38, coordSpace = "map" } },
+        },
+        [96003] = {
+            questID = 96003, name = "Winterspring Turnin B", minLevel = 50, questLevel = 56, rewardXP = 4000,
+            starters = { { uiMapID = 1452, instanceID = 1, x = 61, y = 39, coordSpace = "map" } },
+            finishers = { { uiMapID = 1452, instanceID = 1, x = 61, y = 39, coordSpace = "map" } },
+        },
+        [96004] = {
+            questID = 96004, name = "Hearth Hub Turnin", minLevel = 50, questLevel = 55, rewardXP = 4000,
+            starters = { { uiMapID = 1439, instanceID = 1, x = 37, y = 44, coordSpace = "map" } },
+            finishers = { { uiMapID = 1439, instanceID = 1, x = 37, y = 44, coordSpace = "map" } },
+        },
+        [96005] = {
+            questID = 96005, name = "Incomplete Active", minLevel = 50, questLevel = 55, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 50, y = 80, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 50.5, y = 80.5, coordSpace = "map" } } } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 50, y = 80, coordSpace = "map" } },
+        },
+        [96006] = {
+            questID = 96006, name = "Side Pickup Underfoot", minLevel = 50, questLevel = 55, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 50.2, y = 82, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 55, y = 82, coordSpace = "map" } } } },
+        },
+        [96007] = {
+            questID = 96007, name = "Followup Chain Pickup", minLevel = 50, questLevel = 55, rewardXP = 4000,
+            prereqAll = { 96001 },
+            starters = { { uiMapID = 1448, instanceID = 1, x = 51, y = 82, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 56, y = 80, coordSpace = "map" } } } },
+        },
+    })
+    local auberdineBind = { uiMapID = 1439, instanceID = 1, x = 37, y = 44, mapX = 37, mapY = 44, coordSpace = "map" }
+    local turnSnap = {
+        flavor = "forever", level = 55, faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 62.0, y = 24.0, mapX = 62.0, mapY = 24.0, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 15, freeLogSlots = 25,
+        hearthReady = true, hearthCooldownRemaining = 0, hearthSourceKind = "item", hearthSourceID = 6948,
+        hearthBindPos = auberdineBind, hearthBindLocation = "Auberdine",
+        knownFlightNodes = { [49] = true, [52] = true, [26] = true },
+        activeQuests = {
+            [96001] = { questID = 96001, isComplete = true, objectives = {} },
+            [96002] = { questID = 96002, isComplete = true, objectives = {} },
+            [96003] = { questID = 96003, isComplete = true, objectives = {} },
+            [96004] = { questID = 96004, isComplete = true, objectives = {} },
+            [96005] = { questID = 96005, isComplete = false, objectives = { { text = "0/8 Incomplete", finished = false } } },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    local cfgTurn = { mode = "auto", autoPreset = "turnins" }
+    local turnSig = rs:ComputeModeSignature(cfgTurn)
+    local colTurn = lc:Collapse(gTurn, turnSnap, {})
+    local cluTurn = sc:Build(colTurn, false)
+    oracle:ClearCache()
+    local turnPlan = rs:CreateSolveJob(colTurn, cluTurn, turnSnap, cfgTurn, oracle):RunToCompletion()
+
+    assertEq(#turnPlan.orderedNodes, 4, "Turn In All mode must include all 4 completed turn-ins and NOTHING else")
+    for _, n in ipairs(turnPlan.orderedNodes) do
+        assertEq(n.kind, "turnin", "Every node in Turn In All mode must be a turnin, got " .. tostring(n.id))
+    end
+    assertEq(turnPlan.orderedNodes[1].id, "turnin:96001", "Local completed quest must turn in first")
+    assertTrue((turnPlan.orderedNodes[2].id == "turnin:96002" and turnPlan.orderedNodes[3].id == "turnin:96003")
+        or (turnPlan.orderedNodes[2].id == "turnin:96003" and turnPlan.orderedNodes[3].id == "turnin:96002"),
+        "Distant Winterspring pair must be visited together before burning Hearthstone home")
+    assertEq(turnPlan.orderedNodes[4].id, "turnin:96004", "SOP must save Hearthstone turnin at bound hub for last so Hearth jumps straight back")
+
+    -- Verify turning in 96001 never weaves follow-up pickup 96007 while in Turn In All mode
+    local afterSnap = {
+        flavor = "forever", level = 55, faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 51, y = 82, mapX = 51, mapY = 82, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 14, freeLogSlots = 26,
+        hearthReady = true, hearthCooldownRemaining = 0, hearthSourceKind = "item", hearthSourceID = 6948,
+        hearthBindPos = auberdineBind, hearthBindLocation = "Auberdine",
+        knownFlightNodes = turnSnap.knownFlightNodes,
+        activeQuests = {
+            [96002] = turnSnap.activeQuests[96002],
+            [96003] = turnSnap.activeQuests[96003],
+            [96004] = turnSnap.activeQuests[96004],
+            [96005] = turnSnap.activeQuests[96005],
+        },
+        completedQuests = { [96001] = true }, reputations = {},
+    }
+    local colAfter = lc:Collapse(gTurn, afterSnap, {})
+    local cluAfter = sc:Build(colAfter, false)
+    local freshAfter = rs:CreateSolveJob(colAfter, cluAfter, afterSnap, cfgTurn, oracle):RunToCompletion()
+    local stabAfter = rs:StabilizePlan(turnPlan, freshAfter, colAfter, afterSnap, {
+        forceReplan = false, modeSignature = turnSig, oracle = oracle, turnedInQuests = { [96001] = true },
+    })
+    assertEq(#stabAfter.orderedNodes, 3, "Remaining Turn In All plan after 96001 turn-in must have exact 3 turnins")
+    assertNotContainsNode(stabAfter.orderedNodes, "pickup:96007", "Turn In All mode must NEVER promote follow-up pickups after turnin")
+
+    -- Verify slash command /cr turnins and ReturnToAutoMode recovery
+    local savedMode = CR.Config:Get("mode")
+    local savedPreset = CR.Config:Get("autoPreset")
+    local savedEB = CR.EventBus.MarkDirty
+    CR.EventBus.MarkDirty = function() end
+    CR:HandleSlashCommand("turnins")
+    assertEq(CR.Config:Get("mode"), "auto", "/cr turnins must set mode=auto")
+    assertEq(CR.Config:Get("autoPreset"), "turnins", "/cr turnins must set autoPreset=turnins")
+    CR:ReturnToAutoMode()
+    assertEq(CR.Config:Get("mode"), "auto", "ReturnToAutoMode preserves mode=auto")
+    assertEq(CR.Config:Get("autoPreset"), "leveling", "ReturnToAutoMode from turnins must switch back to leveling")
+    CR.EventBus.MarkDirty = savedEB
+    CR.Config:Set("mode", savedMode)
+    CR.Config:Set("autoPreset", savedPreset)
+
+    -- Stutter-regression checks:
+    -- A) SyncWatches must do 0 Untrack/Track/MarkDirty/SuperTrack calls when same set is already synced even with different Blizzard watch index order
+    local rqt = CR.Automation.RouteQuestTracker
+    local vr = CR.Automation.VendorRouting
+    local savedQL = _G.C_QuestLog
+    local savedST = _G.C_SuperTrack
+    local savedOT = _G.QuestObjectiveTracker
+    local savedOTF = _G.ObjectiveTrackerFrame
+    local savedChar = CR.Config.charDb
+    local savedVR = vr._serviceOverride
+
+    local watchedList = { 96001, 96002 }
+    local addCalls, remCalls, dirtyCalls, stCalls = 0, 0, 0, 0
+    local activeST = nil
+    _G.ObjectiveTrackerFrame = { GetHeight = function() return 500 end }
+    _G.QuestObjectiveTracker = { MarkDirty = function() dirtyCalls = dirtyCalls + 1 end }
+    _G.C_QuestLog = {
+        GetNumQuestWatches = function() return #watchedList end,
+        GetQuestIDForQuestWatchIndex = function(i) return watchedList[i] end,
+        AddQuestWatch = function(qID) addCalls = addCalls + 1; watchedList[#watchedList + 1] = qID end,
+        RemoveQuestWatch = function(qID)
+            remCalls = remCalls + 1
+            for idx = #watchedList, 1, -1 do
+                if watchedList[idx] == qID then table.remove(watchedList, idx) end
+            end
+        end,
+    }
+    _G.C_SuperTrack = {
+        GetSuperTrackedQuestID = function() return activeST end,
+        SetSuperTrackedQuestID = function(qID) stCalls = stCalls + 1; activeST = qID end,
+    }
+    local syncPlan = { orderedNodes = { gTurn.nodes["turnin:96001"], gTurn.nodes["turnin:96002"] } }
+    local syncSnap = { activeQuests = { [96001] = turnSnap.activeQuests[96001], [96002] = turnSnap.activeQuests[96002] } }
+    rqt._lastSyncedWatchSig = nil
+    rqt:SyncWatches(syncPlan, syncSnap)
+    assertEq(stCalls, 1, "Initial SyncWatches sets super-track once")
+
+    -- Re-shuffle Blizzard watch indices internally to simulate Campaign/Blizzard watch index ordering mismatch
+    watchedList = { 96002, 96001 }
+    local pAdd, pRem, pDirty, pST = addCalls, remCalls, dirtyCalls, stCalls
+    rqt:SyncWatches(syncPlan, syncSnap)
+    assertEq(addCalls, pAdd, "Subsequent SyncWatches with same set & synced sig must do 0 AddQuestWatch calls")
+    assertEq(remCalls, pRem, "Subsequent SyncWatches with same set & synced sig must do 0 RemoveQuestWatch calls")
+    assertEq(dirtyCalls, pDirty, "Subsequent SyncWatches with same set & synced sig must do 0 MarkDirty calls")
+    assertEq(stCalls, pST, "SyncWatches must not call SetSuperTrackedQuestID when already super-tracking Step #1")
+
+    -- B) ShouldTriggerProximityPromotion returns false when manualPinnedQuestID is at Step #1
+    CR.Config.charDb = CR.Config.charDb or {}
+    local savedPin = CR.Config.charDb.manualPinnedQuestID
+    CR.Config.charDb.manualPinnedQuestID = 96001
+    local pinPlan = { orderedNodes = { gTurn.nodes["turnin:96001"], gTurn.nodes["turnin:96002"] } }
+    assertEq(rs:ShouldTriggerProximityPromotion(pinPlan, turnSnap.position, turnSnap), false,
+        "Manual pinned quest at Step #1 must suppress proximity step promotion")
+    CR.Config.charDb.manualPinnedQuestID = savedPin
+
+    -- C) ShouldTriggerLiveUpdate sees vendor at orderedNodes[2] behind bind_hearth at orderedNodes[1] (no 3s infinite loop)
+    vr._serviceOverride = {
+        { faction = "A", mapID = 1448, mapName = "Felwood", name = "Trull", npcID = 11104, service = "repair", x = 62.2, y = 24.2 },
+    }
+    local bhPlan = {
+        orderedNodes = {
+            { id = "bind_hearth:1", kind = "bind_hearth", locations = { turnSnap.position } },
+            { id = "vendor:11104", kind = "vendor", npcID = 11104, locations = { turnSnap.position } },
+        },
+    }
+    local vrSnap = {
+        flavor = "forever", faction = "Alliance", position = turnSnap.position,
+        trashCount = 3, hasTrash = true, freeBagSlots = 12, lowestDurability = 100, damagedSlots = 0,
+    }
+    assertEq(vr:ShouldTriggerLiveUpdate(bhPlan, turnSnap.position, vrSnap, true), false,
+        "ShouldTriggerLiveUpdate must see vendor at slot #2 behind bind_hearth so it never loops every 3s")
+
+    _G.C_QuestLog = savedQL
+    _G.C_SuperTrack = savedST
+    _G.QuestObjectiveTracker = savedOT
+    _G.ObjectiveTrackerFrame = savedOTF
+    CR.Config.charDb = savedChar
+    vr._serviceOverride = savedVR
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

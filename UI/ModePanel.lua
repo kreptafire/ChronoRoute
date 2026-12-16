@@ -10,6 +10,7 @@ local AUTO_PRESETS = {
     { id = "dungeons",      label = "Leveling + Relevant Dungeons" },
     { id = "completionist", label = "Completionist (All Unfinished)" },
     { id = "reputation",    label = "Reputation / Faction Unlock" },
+    { id = "turnins",       label = "Turn In All Completed Quests" },
 }
 
 local function TriggerResolve(reason)
@@ -210,7 +211,7 @@ function ModePanel:RefreshDungeonList()
             row:SetPoint("TOPLEFT", dp.scrollContent, "TOPLEFT", 2, -(idx - 1) * 24)
             dp.rows[idx] = row
         end
-        local prefix = (selectedID == d.id) and "|cff33ff66> |r" or ""
+        local prefix = (selectedID == d.id) and "|cffffd200> |r" or ""
         row:SetText(string.format("%s[%d-%d] %s (%d missing / %d)", prefix, d.minLevel, d.maxLevel, d.name, d.missingCount, d.totalEligible))
         row:SetScript("OnClick", function()
             CR.Config:Set("selectedDungeonID", d.id)

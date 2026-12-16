@@ -14,22 +14,22 @@ local function IsSafeNumber(v)
     return v == v
 end
 
-MapLines.LINE_COLOR = { 0.18, 0.92, 0.42, 0.9 }
-MapLines.MARKER_COLOR = { 0.18, 0.92, 0.42, 1.0 }
+MapLines.LINE_COLOR = { 1.00, 0.82, 0.16, 0.94 }
+MapLines.MARKER_COLOR = { 1.00, 0.84, 0.18, 1.00 }
 MapLines.MARKER_TEXTURE = "Interface\\AddOns\\ChronoRoute\\Assets\\Icon.tga"
 MapLines.CAP_TEXTURE = "Interface\\AddOns\\ChronoRoute\\Assets\\route-line-cap.tga"
 MapLines.WORLD_THICKNESS = 2.6
 MapLines.BATTLEFIELD_THICKNESS = 2.0
-MapLines.MINIMAP_THICKNESS = 2.2
+MapLines.MINIMAP_THICKNESS = 2.6
 MapLines.WORLD_MARKER_SIZE = 18
 MapLines.BATTLEFIELD_MARKER_SIZE = 14
 MapLines.UPDATE_INTERVAL = 0.066 -- ~15 Hz for smooth, low-overhead real-time guidance
 
 MapLines.ROUTE_STYLES = {
-    walk          = { color = { 0.18, 0.92, 0.42, 0.90 }, markerColor = { 0.18, 0.92, 0.42, 1.0 }, dashed = false, badge = "1" },
-    discover_fp   = { color = { 0.18, 0.92, 0.42, 0.90 }, markerColor = { 0.18, 0.92, 0.42, 1.0 }, dashed = false, badge = "1" },
-    vendor        = { color = { 0.18, 0.92, 0.42, 0.90 }, markerColor = { 1.00, 0.82, 0.18, 1.0 }, dashed = false, badge = "$" },
-    bind_hearth   = { color = { 0.18, 0.92, 0.42, 0.90 }, markerColor = { 0.35, 0.85, 1.00, 1.0 }, dashed = false, badge = "HS" },
+    walk          = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "1" },
+    discover_fp   = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "1" },
+    vendor        = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "$" },
+    bind_hearth   = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 0.35, 0.85, 1.00, 1.0 }, dashed = false, badge = "HS" },
     corpse_run    = { color = { 0.65, 0.82, 1.00, 0.92 }, markerColor = { 0.65, 0.82, 1.00, 1.0 }, dashed = false, badge = "RIP" },
     spirit_healer = { color = { 0.85, 0.92, 1.00, 0.92 }, markerColor = { 0.95, 0.85, 0.45, 1.0 }, dashed = false, badge = "GY" },
     dead_release  = { color = { 0.85, 0.40, 0.40, 0.90 }, markerColor = { 0.95, 0.35, 0.35, 1.0 }, dashed = false, badge = "RIP" },
@@ -49,16 +49,17 @@ local MINIMAP_SIZES = {
     outdoor = { [0] = 466.67, 400, 333.33, 266.67, 200, 133.33 },
 }
 
-MapLines.AREA_OUTLINE_PRIMARY_GLOW = { 0.06, 0.78, 0.16, 0.34 }
-MapLines.AREA_OUTLINE_PRIMARY_COLOR = { 0.18, 1.00, 0.26, 0.98 }
-MapLines.AREA_OUTLINE_SECONDARY_GLOW = { 0.06, 0.72, 0.15, 0.22 }
-MapLines.AREA_OUTLINE_SECONDARY_COLOR = { 0.20, 0.94, 0.28, 0.74 }
-MapLines.AREA_FILL_PRIMARY_COLOR = { 0.15, 0.98, 0.25, 0.14 }
-MapLines.AREA_FILL_SECONDARY_COLOR = { 0.18, 0.92, 0.28, 0.08 }
+MapLines.AREA_OUTLINE_PRIMARY_GLOW = { 0.88, 0.58, 0.04, 0.38 }
+MapLines.AREA_OUTLINE_PRIMARY_COLOR = { 1.00, 0.86, 0.22, 0.98 }
+MapLines.AREA_OUTLINE_SECONDARY_GLOW = { 0.82, 0.54, 0.05, 0.24 }
+MapLines.AREA_OUTLINE_SECONDARY_COLOR = { 0.96, 0.78, 0.22, 0.78 }
+MapLines.AREA_FILL_PRIMARY_COLOR = { 1.00, 0.82, 0.15, 0.14 }
+MapLines.AREA_FILL_SECONDARY_COLOR = { 0.96, 0.76, 0.18, 0.08 }
 MapLines.FILL_SCANLINES_WORLD = 24
 MapLines.FILL_SCANLINES_MINIMAP = 14
-MapLines.AREA_BRANCH_COLOR = { 0.18, 0.96, 0.28, 0.60 }
+MapLines.AREA_BRANCH_COLOR = { 1.00, 0.82, 0.20, 0.65 }
 local _projX, _projY = {}, {}
+local _mmPtsX, _mmPtsY, _mmSimpX, _mmSimpY = {}, {}, {}, {}
 MapLines.worldPool = {}
 MapLines.worldAreaPool = {}
 MapLines.worldFillPool = {}
@@ -286,6 +287,36 @@ function MapLines:EnsureWorldLineFrame(canvas)
     return self:EnsureMapLineFrame(_G.WorldMapFrame, "worldLineFrame", canvas)
 end
 
+function MapLines:EnsureMinimapLineFrame(mm)
+    if not mm then return nil end
+    local frame = self.minimapLineFrame
+    if not frame and _G.CreateFrame then
+        frame = _G.CreateFrame("Frame", nil, mm)
+        if frame then
+            if frame.SetAllPoints then frame:SetAllPoints(mm) end
+            if frame.EnableMouse then frame:EnableMouse(false) end
+            self.minimapLineFrame = frame
+        end
+    elseif frame then
+        if frame.GetParent and frame:GetParent() ~= mm and frame.SetParent then
+            frame:SetParent(mm)
+            if frame.ClearAllPoints then frame:ClearAllPoints() end
+            if frame.SetAllPoints then frame:SetAllPoints(mm) end
+        end
+        if frame.EnableMouse then frame:EnableMouse(false) end
+    end
+    if frame and frame.SetFrameLevel then
+        local mmLevel = (mm.GetFrameLevel and mm:GetFrameLevel()) or 1
+        local level = (IsSafeNumber(mmLevel) and mmLevel or 1) + 6
+        local curLevel = frame.GetFrameLevel and frame:GetFrameLevel()
+        if curLevel ~= level then
+            frame:SetFrameLevel(level)
+        end
+    end
+    if frame and frame.Show then frame:Show() end
+    return frame or mm
+end
+
 local function ConfigureMarkerButton(btn, title, subtitle)
     btn.markerTitle = title
     btn.markerSubtitle = subtitle
@@ -315,7 +346,7 @@ local function EnsureMarkerFrame(existing, parent, size, level, badgeText, color
         btn:SetScript("OnEnter", function(selfBtn)
             if not _G.GameTooltip or not selfBtn.markerTitle or selfBtn.markerTitle == "" then return end
             _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_BOTTOM")
-            _G.GameTooltip:SetText(selfBtn.markerTitle, 0.2, 0.95, 0.45)
+            _G.GameTooltip:SetText(selfBtn.markerTitle, 1.00, 0.84, 0.20)
             if selfBtn.markerSubtitle and selfBtn.markerSubtitle ~= "" then
                 _G.GameTooltip:AddLine(selfBtn.markerSubtitle, 1, 0.92, 0.72, true)
             end
@@ -360,12 +391,23 @@ local function ApplySegmentColor(obj, c)
     lineColorCache[obj] = c
 end
 
+local function HideSegment(seg)
+    if not seg then return end
+    if seg.line and seg.line.Hide then seg.line:Hide() end
+    if seg.cap and seg.cap.Hide then seg.cap:Hide() end
+    if seg.Hide then seg:Hide() end
+end
+
 local function AcquireWorldSegment(pool, parent, idx, thickness, color)
     local c = color or MapLines.LINE_COLOR
     local seg = pool[idx]
     if not seg and parent and parent.CreateLine then
         local line = parent:CreateLine(nil, "OVERLAY")
-        ApplySegmentColor(line, c)
+        if line then
+            ApplySegmentColor(line, c)
+            if line.SetSnapToPixelGrid then line:SetSnapToPixelGrid(false) end
+            if line.SetTexelSnappingBias then line:SetTexelSnappingBias(0) end
+        end
         local cap = parent.CreateTexture and parent:CreateTexture(nil, "OVERLAY") or nil
         if cap then
             cap:SetTexture(MapLines.CAP_TEXTURE)
@@ -391,16 +433,38 @@ end
 
 local function AcquireMinimapLine(pool, parent, idx, thickness, color)
     local c = color or MapLines.LINE_COLOR
-    local line = pool[idx]
-    if not line and parent and parent.CreateLine then
-        line = parent:CreateLine(nil, "OVERLAY")
-        pool[idx] = line
+    local seg = pool[idx]
+    if not seg and parent and parent.CreateLine then
+        local line = parent:CreateLine(nil, "OVERLAY")
+        if line then
+            ApplySegmentColor(line, c)
+            if line.SetSnapToPixelGrid then line:SetSnapToPixelGrid(false) end
+            if line.SetTexelSnappingBias then line:SetTexelSnappingBias(0) end
+        end
+        local cap = parent.CreateTexture and parent:CreateTexture(nil, "OVERLAY") or nil
+        if cap then
+            cap:SetTexture(MapLines.CAP_TEXTURE)
+            ApplySegmentColor(cap, c)
+            if cap.SetSnapToPixelGrid then cap:SetSnapToPixelGrid(false) end
+            if cap.SetTexelSnappingBias then cap:SetTexelSnappingBias(0) end
+        end
+        seg = { line = line, cap = cap }
+        pool[idx] = seg
     end
-    if line then
-        ApplySegmentColor(line, c)
-        if line.SetThickness then line:SetThickness(thickness) end
+    if seg then
+        if seg.line then
+            ApplySegmentColor(seg.line, c)
+            if seg.line.SetThickness then seg.line:SetThickness(thickness) end
+        elseif seg.SetColorTexture or seg.SetVertexColor then
+            ApplySegmentColor(seg, c)
+            if seg.SetThickness then seg:SetThickness(thickness) end
+        end
+        if seg.cap then
+            ApplySegmentColor(seg.cap, c)
+            if seg.cap.SetSize then seg.cap:SetSize(thickness, thickness) end
+        end
     end
-    return line
+    return seg
 end
 
 local function AcquireFillTexture(pool, parent, idx, color)
@@ -1429,6 +1493,7 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
         self.minimapMarker:Hide()
     end
 
+    local mmCanvas = self:EnsureMinimapLineFrame(mm) or mm
     local usedArea = 0
     local usedFill = 0
     local usedBranch = 0
@@ -1445,7 +1510,7 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
                     end
 
                     local fillColor = area.isPrimary and self.AREA_FILL_PRIMARY_COLOR or self.AREA_FILL_SECONDARY_COLOR
-                    usedFill = FillPolygonCircle(self.minimapFillPool, mm, usedFill, _projX, _projY, n, mmW, mmH, fillColor, self.FILL_SCANLINES_MINIMAP, 0.94)
+                    usedFill = FillPolygonCircle(self.minimapFillPool, mmCanvas, usedFill, _projX, _projY, n, mmW, mmH, fillColor, self.FILL_SCANLINES_MINIMAP, 0.94)
 
                     local borderColor = area.isPrimary and self.AREA_OUTLINE_PRIMARY_COLOR or self.AREA_OUTLINE_SECONDARY_COLOR
                     local borderThick = self.MINIMAP_THICKNESS * (area.isPrimary and 1.15 or 0.85)
@@ -1456,11 +1521,18 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
                             local cax, cay, cbx, cby = self:ClipSegmentCircle(ax, ay, bx, by, 0.94)
                             if cax then
                                 usedArea = usedArea + 1
-                                local line = AcquireMinimapLine(self.minimapAreaPool, mm, usedArea, borderThick, borderColor)
+                                local seg = AcquireMinimapLine(self.minimapAreaPool, mmCanvas, usedArea, borderThick, borderColor)
+                                local line = seg and seg.line
                                 if line then
-                                    line:SetStartPoint("CENTER", mm, cax * mmW, cay * mmH)
-                                    line:SetEndPoint("CENTER", mm, cbx * mmW, cby * mmH)
+                                    local bxPx, byPx = cbx * mmW, cby * mmH
+                                    line:SetStartPoint("CENTER", mmCanvas, cax * mmW, cay * mmH)
+                                    line:SetEndPoint("CENTER", mmCanvas, bxPx, byPx)
                                     line:Show()
+                                    if seg.cap then
+                                        seg.cap:ClearAllPoints()
+                                        seg.cap:SetPoint("CENTER", mmCanvas, "CENTER", bxPx, byPx)
+                                        seg.cap:Show()
+                                    end
                                 end
                             end
                         end
@@ -1486,11 +1558,13 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
                                             local t0 = d / count
                                             local t1 = (d + 0.55) / count
                                             usedBranch = usedBranch + 1
-                                            local line = AcquireMinimapLine(self.minimapBranchPool, mm, usedBranch, self.MINIMAP_THICKNESS * 0.72, self.AREA_BRANCH_COLOR)
+                                            local seg = AcquireMinimapLine(self.minimapBranchPool, mmCanvas, usedBranch, self.MINIMAP_THICKNESS * 0.72, self.AREA_BRANCH_COLOR)
+                                            local line = seg and seg.line
                                             if line then
-                                                line:SetStartPoint("CENTER", mm, axPx + dxPx * t0, ayPx + dyPx * t0)
-                                                line:SetEndPoint("CENTER", mm, axPx + dxPx * t1, ayPx + dyPx * t1)
+                                                line:SetStartPoint("CENTER", mmCanvas, axPx + dxPx * t0, ayPx + dyPx * t0)
+                                                line:SetEndPoint("CENTER", mmCanvas, axPx + dxPx * t1, ayPx + dyPx * t1)
                                                 line:Show()
+                                                if seg.cap and seg.cap.Hide then seg.cap:Hide() end
                                             end
                                         end
                                     end
@@ -1503,13 +1577,13 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
             end
         end
         for i = usedArea + 1, #self.minimapAreaPool do
-            self.minimapAreaPool[i]:Hide()
+            HideSegment(self.minimapAreaPool[i])
         end
         for i = usedFill + 1, #self.minimapFillPool do
             self.minimapFillPool[i]:Hide()
         end
         for i = usedBranch + 1, #self.minimapBranchPool do
-            self.minimapBranchPool[i]:Hide()
+            HideSegment(self.minimapBranchPool[i])
         end
     else
         self:HidePool(self.minimapAreaPool)
@@ -1528,15 +1602,15 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
 
     local color = style.color
     local used = 0
-    local px, py = ProjectMinimapNormalized(pts[1], wp, net, radius, rotate, sinF, cosF)
-    for i = 2, #pts do
-        local nx, ny = ProjectMinimapNormalized(pts[i], wp, net, radius, rotate, sinF, cosF)
-        if px and py and nx and ny then
-            local cax, cay, cbx, cby = self:ClipSegmentCircle(px, py, nx, ny, 0.94)
-            if cax then
-                local axPx, ayPx = cax * mmW, cay * mmH
-                local bxPx, byPx = cbx * mmW, cby * mmH
-                if style.dashed then
+    if style.dashed then
+        local px, py = ProjectMinimapNormalized(pts[1], wp, net, radius, rotate, sinF, cosF)
+        for i = 2, #pts do
+            local nx, ny = ProjectMinimapNormalized(pts[i], wp, net, radius, rotate, sinF, cosF)
+            if px and py and nx and ny then
+                local cax, cay, cbx, cby = self:ClipSegmentCircle(px, py, nx, ny, 0.94)
+                if cax then
+                    local axPx, ayPx = cax * mmW, cay * mmH
+                    local bxPx, byPx = cbx * mmW, cby * mmH
                     local dxPx, dyPx = bxPx - axPx, byPx - ayPx
                     local segLen = math.sqrt(dxPx * dxPx + dyPx * dyPx)
                     local count = math.min(16, math.max(1, math.ceil(segLen / 10)))
@@ -1544,28 +1618,86 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
                         local t0 = d / count
                         local t1 = (d + 0.55) / count
                         used = used + 1
-                        local line = AcquireMinimapLine(self.minimapPool, mm, used, self.MINIMAP_THICKNESS, color)
+                        local seg = AcquireMinimapLine(self.minimapPool, mmCanvas, used, self.MINIMAP_THICKNESS, color)
+                        local line = seg and seg.line
                         if line then
-                            line:SetStartPoint("CENTER", mm, axPx + dxPx * t0, ayPx + dyPx * t0)
-                            line:SetEndPoint("CENTER", mm, axPx + dxPx * t1, ayPx + dyPx * t1)
+                            line:SetStartPoint("CENTER", mmCanvas, axPx + dxPx * t0, ayPx + dyPx * t0)
+                            line:SetEndPoint("CENTER", mmCanvas, axPx + dxPx * t1, ayPx + dyPx * t1)
                             line:Show()
+                            if seg.cap and seg.cap.Hide then seg.cap:Hide() end
                         end
                     end
-                else
+                end
+            end
+            px, py = nx, ny
+        end
+    else
+        -- Project all valid same-instance points without breaking the chain on isolated nil vertices
+        local pCount = 0
+        for i = 1, #pts do
+            local nx, ny = ProjectMinimapNormalized(pts[i], wp, net, radius, rotate, sinF, cosF)
+            if nx and ny then
+                pCount = pCount + 1
+                _mmPtsX[pCount] = nx
+                _mmPtsY[pCount] = ny
+            end
+        end
+        if pCount >= 2 then
+            -- Coalesce sub-pixel curved micro-segments (< 3px) so WoW Line shaders never drop segments on Minimap
+            local simpCount = 1
+            _mmSimpX[1] = _mmPtsX[1]
+            _mmSimpY[1] = _mmPtsY[1]
+            local lastX, lastY = _mmPtsX[1], _mmPtsY[1]
+            local lastInside = (lastX * lastX + lastY * lastY) <= 0.8836 -- 0.94^2
+            for i = 2, pCount - 1 do
+                local cx, cy = _mmPtsX[i], _mmPtsY[i]
+                local curInside = (cx * cx + cy * cy) <= 0.8836
+                local dxPx = (cx - lastX) * mmW
+                local dyPx = (cy - lastY) * mmH
+                if (dxPx * dxPx + dyPx * dyPx) >= 9.0 or curInside ~= lastInside then
+                    simpCount = simpCount + 1
+                    _mmSimpX[simpCount] = cx
+                    _mmSimpY[simpCount] = cy
+                    lastX, lastY = cx, cy
+                    lastInside = curInside
+                end
+            end
+            local endX, endY = _mmPtsX[pCount], _mmPtsY[pCount]
+            local endDx = (endX - lastX) * mmW
+            local endDy = (endY - lastY) * mmH
+            if simpCount == 1 or (endDx * endDx + endDy * endDy) > 0.25 then
+                simpCount = simpCount + 1
+                _mmSimpX[simpCount] = endX
+                _mmSimpY[simpCount] = endY
+            else
+                _mmSimpX[simpCount] = endX
+                _mmSimpY[simpCount] = endY
+            end
+
+            for i = 1, simpCount - 1 do
+                local cax, cay, cbx, cby = self:ClipSegmentCircle(_mmSimpX[i], _mmSimpY[i], _mmSimpX[i + 1], _mmSimpY[i + 1], 0.94)
+                if cax then
+                    local axPx, ayPx = cax * mmW, cay * mmH
+                    local bxPx, byPx = cbx * mmW, cby * mmH
                     used = used + 1
-                    local line = AcquireMinimapLine(self.minimapPool, mm, used, self.MINIMAP_THICKNESS, color)
+                    local seg = AcquireMinimapLine(self.minimapPool, mmCanvas, used, self.MINIMAP_THICKNESS, color)
+                    local line = seg and seg.line
                     if line then
-                        line:SetStartPoint("CENTER", mm, axPx, ayPx)
-                        line:SetEndPoint("CENTER", mm, bxPx, byPx)
+                        line:SetStartPoint("CENTER", mmCanvas, axPx, ayPx)
+                        line:SetEndPoint("CENTER", mmCanvas, bxPx, byPx)
                         line:Show()
+                        if seg.cap then
+                            seg.cap:ClearAllPoints()
+                            seg.cap:SetPoint("CENTER", mmCanvas, "CENTER", bxPx, byPx)
+                            seg.cap:Show()
+                        end
                     end
                 end
             end
         end
-        px, py = nx, ny
     end
     for i = used + 1, #self.minimapPool do
-        self.minimapPool[i]:Hide()
+        HideSegment(self.minimapPool[i])
     end
 end
 
