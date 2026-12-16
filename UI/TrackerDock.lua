@@ -425,6 +425,13 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot)
         if node.isInteriorFinisher or (rec and rec.hasInteriorFinisher) then
             return "|cffffd200Dungeon:|r " .. qName
         end
+        if rec and rec.isDirectTurnin then
+            snapshot = snapshot or CR.lastSnapshot
+            local active = snapshot and snapshot.activeQuests and node.questID and snapshot.activeQuests[node.questID]
+            if not active then
+                return "|cffffd200Deliver:|r " .. qName
+            end
+        end
         return "|cffffd200Turn in:|r " .. qName
     elseif node.kind == "objective" then
         snapshot = snapshot or CR.lastSnapshot
@@ -432,7 +439,7 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot)
         if rec and rec.isDirectTurnin and not active and node.itemID then
             local lc = CR.Graph and CR.Graph.LiveCollapse
             local have = lc and lc.GetBagItemCount and lc:GetBagItemCount(node.itemID, snapshot) or 0
-            local need = lc and lc.GetRequiredItemCount and lc:GetRequiredItemCount(node) or 5
+            local need = lc and lc.GetRequiredItemCount and lc:GetRequiredItemCount(node, rec) or 1
             local itemName = QueryItemNameCompat(node.itemID)
             if itemName then
                 return string.format("|cffffd200Collect:|r %s (%d/%d)", itemName, have, need)

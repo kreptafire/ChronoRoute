@@ -182,7 +182,67 @@ function Provider:BuildRecord(qID)
     local repReward = SafeRead(qdb, "GetReputationReward", qID)
     local zoneOrSort = SafeRead(qdb, "GetZoneOrSort", qID)
     local specialFlags = SafeRead(qdb, "GetSpecialFlags", qID)
+    local objText = SafeRead(qdb, "GetObjectivesText", qID)
     local rawObjectives = SafeRead(qdb, "GetObjectives", qID)
+
+    local starterIDs = {}
+    local starterCount = 0
+    if type(startedBy) == "table" then
+        for _, grp in ipairs({ startedBy[1] or startedBy.npcIds, startedBy[2] or startedBy.objectIds }) do
+            if type(grp) == "table" then
+                for _, eid in ipairs(grp) do
+                    local n = tonumber(eid)
+                    if n and n > 0 and not starterIDs[n] then
+                        starterIDs[n] = true
+                        starterCount = starterCount + 1
+                    end
+                end
+            end
+        end
+    end
+    local finisherCount = 0
+    local sharesStarterFinisher = starterCount > 0
+    if type(finishedBy) == "table" then
+        local matched = false
+        for _, grp in ipairs({ finishedBy[1] or finishedBy.npcIds, finishedBy[2] or finishedBy.objectIds }) do
+            if type(grp) == "table" then
+                for _, eid in ipairs(grp) do
+                    local n = tonumber(eid)
+                    if n and n > 0 then
+                        finisherCount = finisherCount + 1
+                        if starterIDs[n] then matched = true end
+                    end
+                end
+            end
+        end
+        if finisherCount > 0 then
+            sharesStarterFinisher = matched
+        end
+    end
+    local hasObjText = false
+    if type(objText) == "table" then
+        for _, t in ipairs(objText) do
+            if type(t) == "string" and t:match("%S") then
+                hasObjText = true
+                break
+            end
+        end
+    elseif type(objText) == "string" and objText:match("%S") then
+        hasObjText = true
+    end
+    local hasLootObj = type(rawObjectives) == "table"
+        and type(rawObjectives[3] or rawObjectives["3"]) == "table"
+        and #(rawObjectives[3] or rawObjectives["3"]) > 0
+    local hasNonLootObj = type(rawObjectives) == "table" and (
+        (type(rawObjectives[1] or rawObjectives["1"]) == "table" and #(rawObjectives[1] or rawObjectives["1"]) > 0)
+        or (type(rawObjectives[2] or rawObjectives["2"]) == "table" and #(rawObjectives[2] or rawObjectives["2"]) > 0)
+        or (type(rawObjectives[5] or rawObjectives["5"]) == "table" and #(rawObjectives[5] or rawObjectives["5"]) > 0)
+    )
+    local isRepeatable = type(specialFlags) == "number" and (specialFlags % 2 == 1) or false
+    local isDirectTurnin = sharesStarterFinisher and (
+        (isRepeatable and hasLootObj)
+        or (not hasObjText and hasLootObj and not hasNonLootObj)
+    )
 
     local starters = {}
     if type(startedBy) == "table" then
@@ -255,7 +315,8 @@ function Provider:BuildRecord(qID)
         questLevel = qLevel or reqLevel or 1,
         maxLevel = reqMaxLevel,
         zoneMapID = type(zoneOrSort) == "number" and zoneOrSort > 0 and zoneOrSort or nil,
-        isRepeatable = type(specialFlags) == "number" and (specialFlags % 2 == 1) or false,
+        isRepeatable = isRepeatable,
+        isDirectTurnin = isDirectTurnin,
         prereqAll = type(preGroup) == "table" and preGroup or {},
         prereqAny = type(preSingle) == "table" and preSingle or {},
         parentQuestID = type(parentQuest) == "number" and parentQuest > 0 and parentQuest or nil,

@@ -420,8 +420,8 @@ local function ComputeQuestBagSignature(plan, snapshot)
                             if not sigSeen[key] then
                                 sigSeen[key] = true
                                 local have = lc:GetBagItemCount(ob.itemID, snapshot) or 0
-                                local need = tonumber(ob.need) or 1
-                                sigParts[#sigParts + 1] = key .. ":" .. (have >= need and "1" or "0")
+                                local need = (lc.GetRequiredItemCount and lc:GetRequiredItemCount(ob, rec)) or tonumber(ob.itemCount) or 1
+                                sigParts[#sigParts + 1] = key .. ":" .. tostring(math.min(have, need)) .. "/" .. tostring(need)
                             end
                         end
                     end

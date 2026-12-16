@@ -464,6 +464,8 @@ function main() {
 
         const startedBy = decodeField(`X-Quest-${qid}-2`, false);
         const finishedBy = decodeField(`X-Quest-${qid}-3`, false);
+        const objText = decodeField(`X-Quest-${qid}-8`, false);
+        const hasObjText = Array.isArray(objText) && objText.some((t) => typeof t === "string" && t.trim().length > 0);
         const triggerEnd = decodeField(`X-Quest-${qid}-9`, false);
         const rawObjectives = decodeField(`X-Quest-${qid}-10`, false);
         const preGroup = decodeField(`X-Quest-${qid}-12`, false);
@@ -645,9 +647,31 @@ function main() {
         }
 
         const isRepeatable = (specialFlags % 2) === 1;
-        const sharesStarterFinisher = finisherEntityIDs.size === 0
-            || Array.from(starterEntityIDs).some((id) => finisherEntityIDs.has(id));
-        const isDirectTurnin = isRepeatable && sharesStarterFinisher && objectives.some((o) => o.kind === "loot");
+        const sharesStarterFinisher = starterEntityIDs.size > 0 && (
+            finisherEntityIDs.size === 0
+            || Array.from(starterEntityIDs).some((id) => finisherEntityIDs.has(id))
+        );
+        const hasLootObj = objectives.some((o) => o.kind === "loot");
+        const onlyLootObjs = objectives.length > 0 && objectives.every((o) => o.kind === "loot");
+        const isDirectTurnin = sharesStarterFinisher && (
+            (isRepeatable && hasLootObj)
+            || (!hasObjText && onlyLootObjs)
+        );
+        const isSeasonalEvent = SEASONAL_SORTS.has(zoneOrSort);
+
+        if (isDirectTurnin && !isRepeatable && !isDungeon && !isSeasonalEvent) {
+            const BULK_DONATION_ITEMS = new Set([2592, 4306, 4338, 14047, 12359, 3577, 6037, 7910]);
+            for (const o of objectives) {
+                if (o.kind === "loot" && (!o.itemID || !BULK_DONATION_ITEMS.has(o.itemID))) {
+                    for (const l of o.locs || []) {
+                        if (l && l.m > 0) {
+                            if (!byZone.has(l.m)) byZone.set(l.m, new Set());
+                            byZone.get(l.m).add(qid);
+                        }
+                    }
+                }
+            }
+        }
 
         quests.set(qid, {
             qid,
@@ -674,7 +698,7 @@ function main() {
             repReward: parsedRepReward,
             isRepeatable,
             isDirectTurnin,
-            isSeasonalEvent: SEASONAL_SORTS.has(zoneOrSort),
+            isSeasonalEvent,
             starters,
             starterItemID,
             finishers,

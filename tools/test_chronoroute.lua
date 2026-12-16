@@ -7014,4 +7014,106 @@ do
     CR.lastSnapshot = savedSnap
 end
 
+print("[Test 52] Non-Repeatable Direct-Turnin Delivery Quests (The Super Egg-O-Matic 2741 & Field/Cloth Deliveries)")
+do
+    local ds = assert(CR.PrebuiltGraphs and CR.PrebuiltGraphs.forever, "Graph_Forever must be loaded")
+    assertEq(ds.quests[2741] and ds.quests[2741].dt, true, "The Super Egg-O-Matic (2741) must be tagged dt=true")
+    assertEq(ds.quests[4144] and ds.quests[4144].dt, true, "Bloodpetal Sprouts (4144) must be tagged dt=true")
+    assertEq(ds.quests[5882] and ds.quests[5882].dt, true, "Salve via Hunting (5882) must be tagged dt=true")
+    assertEq(ds.quests[7791] and ds.quests[7791].dt, true, "A Donation of Wool (7791) must be tagged dt=true")
+    assertEq(ds.quests[4787] and ds.quests[4787].dt, nil, "Normal quest The Ancient Egg (4787) must NOT be dt=true")
+    assertEq(ds.quests[815] and ds.quests[815].dt, nil, "Normal quest Break a Few Eggs (815) must NOT be dt=true")
+
+    local function hasID(list, target)
+        for _, id in ipairs(list or {}) do
+            if id == target then return true end
+        end
+        return false
+    end
+    assertTrue(hasID(ds.byZone[1444], 2741), "Feralas (1444) byZone must index 2741 so collecting Hippogryph Egg is discoverable in Feralas")
+    assertTrue(not hasID(ds.byZone[1413], 7791), "The Barrens (1413) must NOT index Stormwind bulk cloth donation 7791")
+
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph must exist")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse must exist")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster must exist")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver must exist")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock must exist")
+    local oracle = CR.Navigation.TravelOracle
+
+    local savedMode = CR.Config:Get("mode")
+    local savedPreset = CR.Config:Get("autoPreset")
+    local savedSub = CR.Config:Get("targetSubMode")
+    local savedTargets = CR.Config:GetTargetQuests()
+    local savedSnap = CR.lastSnapshot
+
+    local baseSnap = {
+        flavor = "forever",
+        level = 48,
+        faction = "Alliance",
+        raceFile = "NightElf",
+        raceID = 4,
+        classFile = "DRUID",
+        classID = 11,
+        position = { uiMapID = 1446, instanceID = 1, x = 52.4, y = 27.0, coordSpace = "map" },
+        questLogCap = 40,
+        questLogCount = 5,
+        freeLogSlots = 35,
+        activeQuests = {},
+        completedQuests = {},
+        reputations = {},
+        bagItems = {},
+    }
+
+    local records = CR.Providers.Registry:CollectQuests(baseSnap, { fullGraph = false, zones = { 1446, 1444 }, questIDs = { 2741 } })
+    assertEq(records[2741] and records[2741].isDirectTurnin, true, "PrebuiltGraph must mark 2741 isDirectTurnin=true")
+    local graph = qg:New():BuildFromRecords(records)
+
+    -- Case A: 0 Hippogryph Eggs in bags -> pickup skipped, Collect (0/1) ready, Deliver pending!
+    CR.lastSnapshot = baseSnap
+    local colEmpty = lc:Collapse(graph, baseSnap, { targetSet = { [2741] = true } })
+    assertEq(colEmpty.nodeStates["pickup:2741"].status, "done", "Direct-turnin 2741 must skip pickup:2741")
+    assertEq(colEmpty.nodeStates["obj:2741:1"].status, "ready", "With 0 eggs, obj:2741:1 must be ready")
+    assertEq(colEmpty.nodeStates["turnin:2741"].status, "pending", "With 0 eggs, turnin:2741 must wait until egg is collected")
+    assertEq(lc:GetRequiredItemCount(graph.nodes["obj:2741:1"], records[2741]), 1, "Super Egg-O-Matic must require 1 egg (not 5)")
+
+    local colEmptyPlan = rs:CreateSolveJob(colEmpty, sc:Build(colEmpty, true), baseSnap, {
+        mode = "target", targetSubMode = "focused", targetQuests = { 2741 },
+    }, oracle):RunToCompletion()
+    assertNotContainsNode(colEmptyPlan.orderedNodes, "pickup:2741", "Must never instruct Pick up: The Super Egg-O-Matic")
+    assertEq(colEmptyPlan.orderedNodes[1].id, "obj:2741:1", "Step 1 with 0 eggs must collect Hippogryph Egg in Feralas")
+    local collectLine = td:FormatNodeLine(colEmptyPlan.orderedNodes[1], graph, baseSnap)
+    assertTrue(collectLine:find("Collect", 1, true) ~= nil and collectLine:find("(0/1)", 1, true) ~= nil,
+        "Objective step must display Collect ... (0/1), got: " .. tostring(collectLine))
+
+    -- Case B: 1 Hippogryph Egg in bags -> Collect done, Deliver ready at Gadgetzan!
+    local fullSnap = {
+        flavor = baseSnap.flavor, level = baseSnap.level, faction = baseSnap.faction,
+        raceFile = baseSnap.raceFile, raceID = baseSnap.raceID, classFile = baseSnap.classFile, classID = baseSnap.classID,
+        position = baseSnap.position, questLogCap = 40, questLogCount = 5, freeLogSlots = 35,
+        activeQuests = {}, completedQuests = {}, reputations = {},
+        bagItems = { [8564] = 1 },
+    }
+    CR.lastSnapshot = fullSnap
+    local colFull = lc:Collapse(graph, fullSnap, { targetSet = { [2741] = true } })
+    assertEq(colFull.nodeStates["obj:2741:1"].status, "done", "With 1 Hippogryph Egg, obj:2741:1 must be done")
+    assertEq(colFull.nodeStates["turnin:2741"].status, "ready", "With 1 Hippogryph Egg, turnin:2741 must be ready")
+
+    local colFullPlan = rs:CreateSolveJob(colFull, sc:Build(colFull, true), fullSnap, {
+        mode = "target", targetSubMode = "focused", targetQuests = { 2741 },
+    }, oracle):RunToCompletion()
+    assertEq(colFullPlan.orderedNodes[1].id, "turnin:2741", "With egg in bags, Gadgetzan Egg-O-Matic step must be Step 1")
+    local deliverLine = td:FormatNodeLine(colFullPlan.orderedNodes[1], graph, fullSnap)
+    assertTrue(deliverLine:find("Deliver:", 1, true) ~= nil and deliverLine:find("Pick up:", 1, true) == nil,
+        "Delivery step must display 'Deliver: The Super Egg-O-Matic', not 'Pick up:' (got: " .. tostring(deliverLine) .. ")")
+
+    CR.Config:Set("mode", savedMode)
+    CR.Config:Set("autoPreset", savedPreset)
+    CR.Config:Set("targetSubMode", savedSub)
+    CR.Config:ClearTargets()
+    for _, tq in ipairs(savedTargets or {}) do
+        CR.Config:AddTargetQuest(tq)
+    end
+    CR.lastSnapshot = savedSnap
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

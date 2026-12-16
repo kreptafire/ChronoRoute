@@ -23,6 +23,20 @@ local function IsCompleted(qID, snapshot)
 end
 
 LiveCollapse.DIRECT_TURNIN_COUNTS = {
+    [8564]  = 1,  -- Hippogryph Egg (The Super Egg-O-Matic)
+    [12739] = 1,  -- Key (Locked Away)
+    [18250] = 1,  -- Gordok Shackle Key (Free Knot!)
+    [11315] = 3,  -- Bloodpetal Sprout
+    [11515] = 6,  -- Corrupted Soul Shard (Salve via Hunting)
+    [11513] = 4,  -- Tainted Vitriol (Salve via Mining)
+    [11514] = 4,  -- Fel Creep (Salve via Gathering)
+    [11512] = 5,  -- Patch of Tainted Skin (Salve via Skinning)
+    [11174] = 1,  -- Lesser Nether Essence (Salve via Disenchanting)
+    [2592]  = 60, -- Wool Cloth (A Donation of Wool)
+    [4306]  = 60, -- Silk Cloth (A Donation of Silk)
+    [4338]  = 60, -- Mageweave Cloth (A Donation of Mageweave)
+    [14047] = 60, -- Runecloth (A Donation of Runecloth)
+    [12359] = 20, -- Thorium Bar (Imperial Plate)
     [21377] = 5,  -- Deadwood Headdress Feather (Feathers for Grazle / Nafien)
     [21383] = 5,  -- Winterfall Spirit Beads (Beads for Salfa)
     [20404] = 10, -- Encrypted Twilight Text
@@ -50,16 +64,23 @@ function LiveCollapse:GetBagItemCount(itemID, snapshot)
     return 0
 end
 
-function LiveCollapse:GetRequiredItemCount(objOrNode)
+function LiveCollapse:GetRequiredItemCount(objOrNode, rec)
+    local itemID = nil
     if type(objOrNode) == "table" then
         if type(objOrNode.itemCount) == "number" and objOrNode.itemCount > 0 then
             return objOrNode.itemCount
         end
-        if type(objOrNode.itemID) == "number" then
-            return self.DIRECT_TURNIN_COUNTS[objOrNode.itemID] or 5
-        end
+        itemID = objOrNode.itemID
     elseif type(objOrNode) == "number" then
-        return self.DIRECT_TURNIN_COUNTS[objOrNode] or 5
+        itemID = objOrNode
+    end
+    if type(itemID) == "number" and self.DIRECT_TURNIN_COUNTS[itemID] then
+        return self.DIRECT_TURNIN_COUNTS[itemID]
+    end
+    if rec and rec.isRepeatable == false then
+        return 1
+    elseif rec and rec.isRepeatable == true then
+        return 5
     end
     return 1
 end
@@ -414,8 +435,15 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                         return ArePrereqsMet(rec, snapshot)
                     end
                     if node.kind == "pickup" then
-                        state.status = "done"
-                        state.reason = "direct_turnin_skipped"
+                        local ok, gateReason = checkGate()
+                        if not ok then
+                            state.status = "locked"
+                            state.reason = gateReason
+                            lockedNodes[#lockedNodes + 1] = node
+                        else
+                            state.status = "done"
+                            state.reason = "direct_turnin_skipped"
+                        end
                     elseif node.kind == "objective" then
                         local ok, gateReason = checkGate()
                         if not ok then
@@ -423,7 +451,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                             state.reason = gateReason
                             lockedNodes[#lockedNodes + 1] = node
                         else
-                            local need = self:GetRequiredItemCount(node)
+                            local need = self:GetRequiredItemCount(node, rec)
                             local have = self:GetBagItemCount(node.itemID, snapshot)
                             if node.itemID and have >= need then
                                 state.status = "done"
@@ -450,7 +478,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                         else
                             local allBagsReady = #(rec.objectives or {}) > 0
                             for _, o in ipairs(rec.objectives or {}) do
-                                if not o.itemID or self:GetBagItemCount(o.itemID, snapshot) < self:GetRequiredItemCount(o) then
+                                if not o.itemID or self:GetBagItemCount(o.itemID, snapshot) < self:GetRequiredItemCount(o, rec) then
                                     allBagsReady = false
                                     break
                                 end
