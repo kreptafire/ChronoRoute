@@ -2033,4 +2033,248 @@ do
     CR.Config:ClearSkippedSteps()
 end
 
+print("[Test 24] SkipCurrentStep immediately switches line/arrow/marker to next quest and rejects stale callbacks")
+do
+    local savedLibStub = _G.LibStub
+    local ml = CR.Navigation.MapLines
+    local arr = CR.Navigation.Arrow
+    local tp = CR.Navigation.TerrainPathfinder
+
+    local mockLib = {
+        ForeverNavigation = {
+            HasMap = function(inst) return inst == 1 end,
+            Route = function(inst, from, to)
+                -- Yield on Quest A (to.x < 6100), resolve immediately with road curve on Quest B (to.x >= 6100)
+                if to.x < 6100 then
+                    coroutine.yield()
+                    return {
+                        state = "ready",
+                        path = {
+                            { x = from.x, y = from.y, z = 10 },
+                            { x = from.x + 40, y = from.y - 90, z = 10 },
+                            { x = to.x, y = to.y, z = 10 },
+                        },
+                    }
+                end
+                return {
+                    state = "ready",
+                    path = {
+                        { x = from.x, y = from.y, z = 10 },
+                        { x = from.x + 80, y = from.y + 120, z = 10 },
+                        { x = to.x, y = to.y, z = 10 },
+                    },
+                }
+            end,
+        },
+    }
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then return mockLib end
+        return nil
+    end
+
+    tp:Cancel()
+    tp:ClearCache()
+    ml:Clear()
+    arr:Clear()
+    CR.Config:Init()
+    CR.Config:ClearSkippedSteps()
+    CR.EventBus._lastSteerKey = nil
+
+    local graph = CR.Graph.QuestGraph:New()
+    local qA = {
+        questID = 99101,
+        name = "Skipped First Quest",
+        minLevel = 50,
+        questLevel = 54,
+        starters = { { uiMapID = 1448, instanceID = 1, x = 6020, y = -2000 } },
+        finishers = { { uiMapID = 1448, instanceID = 1, x = 6020, y = -2000 } },
+        objectives = {},
+    }
+    local qB = {
+        questID = 99102,
+        name = "Next Quest After Skip",
+        minLevel = 50,
+        questLevel = 54,
+        starters = { { uiMapID = 1448, instanceID = 1, x = 6260, y = -1820 } },
+        finishers = { { uiMapID = 1448, instanceID = 1, x = 6260, y = -1820 } },
+        objectives = {},
+    }
+    graph:AddQuestRecord(qA)
+    graph:AddQuestRecord(qB)
+
+    local plan = {
+        mode = "auto",
+        preset = "leveling",
+        graph = graph,
+        orderedNodes = {
+            graph.nodes["pickup:99101"],
+            graph.nodes["pickup:99102"],
+        },
+    }
+    local snap = {
+        faction = "Alliance",
+        level = 54,
+        onTaxi = false,
+        position = { uiMapID = 1448, instanceID = 1, x = 5900, y = -2000 },
+        activeQuests = {},
+    }
+
+    CR.EventBus:DispatchPlan(plan, snap)
+    assertTrue(tp.activeJob ~= nil, "Quest A must have an active yielded terrain job before skip")
+    assertTrue(ml.targetMarker and ml.targetMarker.title:find("Skipped First Quest", 1, true) ~= nil,
+        "Marker initially targets Quest A")
+
+    -- Skip Quest A while its terrain job is still yielded
+    local oldJob = tp.activeJob
+    local okSkip = CR:SkipCurrentStep()
+    assertEq(okSkip, true, "SkipCurrentStep must succeed")
+    assertTrue(tp.activeJob == nil or tp.activeJob ~= oldJob, "Old Quest A terrain job must be cancelled on skip")
+    assertTrue(ml.targetMarker and ml.targetMarker.title:find("Next Quest After Skip", 1, true) ~= nil,
+        "After skip, green circle marker must point to Quest B, got: " .. tostring(ml.targetMarker and ml.targetMarker.title))
+    assertTrue(arr.target and math.abs(arr.target.pos.x - 6260) < 1,
+        "After skip, Arrow target must point to Quest B (x=6260), got x=" .. tostring(arr.target and arr.target.pos.x))
+    assertEq(#ml.rawPoints, 3, "Quest B curved smart path must be active on MapLines immediately")
+    assertTrue(ml.rawPoints[2].y > -2000, "Quest B curved path midpoint must reflect Quest B's road bend (+y)")
+
+    -- Even if old Quest A callback is invoked stale, it must NOT overwrite Quest B
+    if oldJob and oldJob.onReady then
+        oldJob.onReady({ { instanceID = 1, x = 5900, y = -2000 }, { instanceID = 1, x = 6020, y = -2999 } }, true)
+    end
+    assertTrue(ml.rawPoints[#ml.rawPoints].x > 6200, "Stale Quest A callback must NEVER overwrite Quest B's MapLines")
+
+    CR.Config:ClearSkippedSteps()
+    tp:Cancel()
+    tp:ClearCache()
+    ml:Clear()
+    arr:Clear()
+    _G.LibStub = savedLibStub
+end
+
+print("[Test 25] Smart curved path persists across re-solves, 16y bucket drift, and retries after combat")
+do
+    local savedLibStub = _G.LibStub
+    local ml = CR.Navigation.MapLines
+    local arr = CR.Navigation.Arrow
+    local tp = CR.Navigation.TerrainPathfinder
+
+    local routeCalls = 0
+    local combatLocked = false
+    local mockLib = {
+        ForeverNavigation = {
+            HasMap = function(inst) return inst == 1 end,
+            Route = function(inst, from, to)
+                routeCalls = routeCalls + 1
+                if combatLocked then
+                    return { state = "unavailable", reason = "data" }
+                end
+                if to.x >= 6500 then
+                    coroutine.yield() -- simulate multi-frame yield
+                end
+                return {
+                    state = "ready",
+                    path = {
+                        { x = from.x, y = from.y, z = 10 },
+                        { x = from.x + 100, y = from.y + 150, z = 12 }, -- curved bend
+                        { x = to.x, y = to.y, z = 12 },
+                    },
+                }
+            end,
+        },
+    }
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then return mockLib end
+        return nil
+    end
+
+    tp:Cancel()
+    tp:ClearCache()
+    ml:Clear()
+    arr:Clear()
+    CR.EventBus._lastSteerKey = nil
+
+    local graph = CR.Graph.QuestGraph:New()
+    graph:AddQuestRecord({
+        questID = 99201,
+        name = "Curved Road Persistence",
+        minLevel = 50,
+        questLevel = 54,
+        starters = { { uiMapID = 1448, instanceID = 1, x = 6350, y = -2000 } },
+        finishers = { { uiMapID = 1448, instanceID = 1, x = 6350, y = -2000 } },
+        objectives = {},
+    })
+    graph:AddQuestRecord({
+        questID = 99202,
+        name = "Yielded Road Destination",
+        minLevel = 50,
+        questLevel = 54,
+        starters = { { uiMapID = 1448, instanceID = 1, x = 6600, y = -2000 } },
+        finishers = { { uiMapID = 1448, instanceID = 1, x = 6600, y = -2000 } },
+        objectives = {},
+    })
+
+    local snap1 = {
+        faction = "Alliance",
+        level = 54,
+        onTaxi = false,
+        position = { uiMapID = 1448, instanceID = 1, x = 6000, y = -2000 },
+        activeQuests = {},
+    }
+    local plan1 = { mode = "auto", preset = "leveling", graph = graph, orderedNodes = { graph.nodes["pickup:99201"] } }
+    CR.EventBus:DispatchPlan(plan1, snap1)
+    assertEq(#ml.rawPoints, 3, "Initial smart road path must have 3 curved vertices")
+    assertEq(ml.rawPoints[2].y, -1850, "Curved road midpoint must reflect +150y bend")
+
+    -- Re-dispatch a new plan table for SAME destination after moving 22y (> 16y bucket, < 45y off-path)
+    local callsBefore = routeCalls
+    local snapMoved = {
+        faction = "Alliance",
+        level = 54,
+        onTaxi = false,
+        position = { uiMapID = 1448, instanceID = 1, x = 6022, y = -1967 },
+        activeQuests = {},
+    }
+    local plan2 = { mode = "auto", preset = "leveling", graph = graph, orderedNodes = { graph.nodes["pickup:99201"] } }
+    CR.EventBus:DispatchPlan(plan2, snapMoved)
+    assertEq(routeCalls, callsBefore, "Re-dispatch within 45y must reuse curved path without re-running A*")
+    assertEq(#ml.rawPoints, 3, "Curved road path must NEVER revert to linear polyline on re-dispatch")
+    assertEq(ml.rawPoints[2].y, -1850, "Curved midpoint must stay preserved after re-dispatch")
+
+    -- Yielded A* job survives same-destination re-dispatch across 16y bucket move and updates new plan
+    local planYield1 = { mode = "auto", preset = "leveling", graph = graph, orderedNodes = { graph.nodes["pickup:99202"] } }
+    CR.EventBus:DispatchPlan(planYield1, snap1)
+    local firstJob = tp.activeJob
+    assertTrue(firstJob ~= nil, "Far destination must start yielded A* job")
+    local planYield2 = { mode = "auto", preset = "leveling", graph = graph, orderedNodes = { graph.nodes["pickup:99202"] } }
+    CR.EventBus:DispatchPlan(planYield2, snapMoved)
+    assertEq(tp.activeJob, firstJob, "Same-destination re-dispatch across 16y bucket must reuse active A* job")
+    tp:StepActiveJob(5)
+    assertEq(#ml.rawPoints, 3, "Yielded A* completion must update MapLines even after CR.currentPlan changed to planYield2")
+    assertEq(ml.rawPoints[2].y, -1850, "Yielded A* completion must apply curved bend to MapLines")
+
+    -- Combat lockdown unavailable result automatically retries on OnCombatEnd
+    tp:Cancel()
+    tp:ClearCache()
+    ml:Clear()
+    CR.EventBus._lastSteerKey = nil
+    combatLocked = true
+    local planCombat = { mode = "auto", preset = "leveling", graph = graph, orderedNodes = { graph.nodes["pickup:99201"] } }
+    CR.EventBus:DispatchPlan(planCombat, snap1)
+    assertTrue(tp._pendingCombatRetry ~= nil, "Unavailable result (combat lockdown) must queue pending combat retry")
+    assertEq(#ml.rawPoints, 9, "While combat-blocked, smooth fallback placeholder renders")
+
+    combatLocked = false
+    CR.lastSnapshot = snap1
+    local retried = tp:OnCombatEnd(snap1.position, snap1)
+    assertEq(retried, true, "OnCombatEnd must trigger pending smart terrain retry")
+    assertEq(#ml.rawPoints, 3, "OnCombatEnd must upgrade placeholder line back to smart curved road path")
+    assertEq(ml.rawPoints[2].y, -1850)
+
+    tp:Cancel()
+    tp:ClearCache()
+    ml:Clear()
+    arr:Clear()
+    CR.EventBus._lastSteerKey = nil
+    _G.LibStub = savedLibStub
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

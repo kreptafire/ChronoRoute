@@ -164,6 +164,64 @@ function TerrainPathfinder:Cancel()
     self.activeStyle = nil
     self.activeOpts = nil
     self.activeOnReady = nil
+    self._pendingCombatRetry = nil
+end
+
+function TerrainPathfinder:ComputeDestKey(toPos, opts)
+    if not toPos then return nil, nil, nil end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local wTo = (net and net.ToWorldPos and net:ToWorldPos(toPos)) or toPos
+    if not wTo or type(wTo.x) ~= "number" or type(wTo.y) ~= "number" then
+        return nil, nil, nil
+    end
+    local inst = wTo.instanceID or 1
+    local style = (opts and opts.inQuestArea) and "fastest" or "balanced"
+    local destKey = string.format("%d:%.1f:%.1f:%s", inst, wTo.x, wTo.y, style)
+    return destKey, wTo, style
+end
+
+function TerrainPathfinder:GetReusablePath(fromPos, toPos, snapshot, opts)
+    if not fromPos or not toPos then return nil end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local wFrom = (net and net.ToWorldPos and net:ToWorldPos(fromPos)) or fromPos
+    local destKey, wTo, style = self:ComputeDestKey(toPos, opts)
+    if not wFrom or not wTo or not destKey or type(wFrom.x) ~= "number" then
+        return nil
+    end
+    local inst = wFrom.instanceID or 1
+    if inst ~= (wTo.instanceID or 1) or not self:IsAvailable(inst) then
+        return nil
+    end
+    if self.activeDestKey == destKey and self.activePath and #self.activePath >= 2 then
+        if (snapshot and snapshot.onTaxi) or self:DistanceToPolyline(wFrom, self.activePath) <= self.OFF_PATH_YARDS then
+            return self.activePath
+        end
+    end
+    local faction = (snapshot and snapshot.faction) or "Alliance"
+    local bx = math.floor((wFrom.x or 0) / self.START_BUCKET_YARDS)
+    local by = math.floor((wFrom.y or 0) / self.START_BUCKET_YARDS)
+    local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s", inst, bx, by, wTo.x, wTo.y, style, faction)
+    local cached = pathCache[cacheKey]
+    if cached and #cached >= 2 then
+        self.activeDestKey = destKey
+        self.activePath = cached
+        self.activeTo = wTo
+        self.activeStyle = style
+        self.activeOpts = opts
+        return cached
+    end
+    return nil
+end
+
+function TerrainPathfinder:OnCombatEnd(playerPos, snapshot)
+    local retry = self._pendingCombatRetry
+    if not retry then return false end
+    if _G.InCombatLockdown and _G.InCombatLockdown() then return false end
+    self._pendingCombatRetry = nil
+    local pos = playerPos or (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition())
+    local snap = snapshot or CR.lastSnapshot
+    if not pos or not retry.toPos then return false end
+    return self:RequestPath(pos, retry.toPos, snap, retry.opts, retry.onReady)
 end
 
 function TerrainPathfinder:StepActiveJob(budgetMs)
@@ -188,6 +246,7 @@ function TerrainPathfinder:StepActiveJob(budgetMs)
             local norm = self:NormalizePath(res.path, job.instanceID, job.fromPos, job.toPos)
             if #norm >= 2 then
                 CachePut(job.cacheKey, norm)
+                self._pendingCombatRetry = nil
                 self.activeDestKey = job.destKey
                 self.activePath = norm
                 self.activeTo = job.toPos
@@ -197,6 +256,13 @@ function TerrainPathfinder:StepActiveJob(budgetMs)
                     job.onReady(norm, true)
                 end
             end
+        elseif type(res) == "table" and res.state == "unavailable" then
+            self._pendingCombatRetry = {
+                toPos = job.toPos,
+                opts = job.opts,
+                onReady = job.onReady,
+                destKey = job.destKey,
+            }
         end
         return false
     end
@@ -210,8 +276,8 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
     end
     local net = CR.Navigation and CR.Navigation.TravelNetwork
     local wFrom = (net and net.ToWorldPos and net:ToWorldPos(fromPos)) or fromPos
-    local wTo = (net and net.ToWorldPos and net:ToWorldPos(toPos)) or toPos
-    if not wFrom or not wTo or type(wFrom.x) ~= "number" or type(wTo.x) ~= "number" then
+    local destKey, wTo, style = self:ComputeDestKey(toPos, opts)
+    if not wFrom or not wTo or not destKey or type(wFrom.x) ~= "number" or type(wTo.x) ~= "number" then
         self:Cancel()
         return false
     end
@@ -224,45 +290,32 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
         return false
     end
 
-    local style = (opts and opts.inQuestArea) and "fastest" or "balanced"
+    if (self.activeDestKey and self.activeDestKey ~= destKey) or (self.activeJob and self.activeJob.destKey ~= destKey) then
+        self.activeJob = nil
+        self.activePath = nil
+        self.activeDestKey = nil
+        self._pendingCombatRetry = nil
+    end
+
+    -- Never cancel/restart an in-flight A* job for the SAME destination just because player crossed a 16y bucket
+    if self.activeJob and self.activeJob.destKey == destKey then
+        self.activeJob.onReady = onReady
+        self.activeOnReady = onReady
+        return true
+    end
+
+    local reusable = self:GetReusablePath(wFrom, wTo, snapshot, opts)
+    if reusable then
+        self.activeOnReady = onReady
+        if type(onReady) == "function" then onReady(reusable, true) end
+        return true
+    end
+
     local faction = (snapshot and snapshot.faction) or "Alliance"
     local level = (snapshot and snapshot.level) or 1
-    local destKey = string.format("%d:%.1f:%.1f:%s", inst, wTo.x, wTo.y, style)
-
-    if snapshot and snapshot.onTaxi and self.activeDestKey == destKey and self.activePath then
-        self.activeOnReady = onReady
-        if type(onReady) == "function" then onReady(self.activePath, true) end
-        return true
-    end
-
-    if self.activeDestKey == destKey and self.activePath and self:DistanceToPolyline(wFrom, self.activePath) <= self.OFF_PATH_YARDS then
-        self.activeOnReady = onReady
-        if type(onReady) == "function" then onReady(self.activePath, true) end
-        return true
-    end
-
     local bx = math.floor((wFrom.x or 0) / self.START_BUCKET_YARDS)
     local by = math.floor((wFrom.y or 0) / self.START_BUCKET_YARDS)
     local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s", inst, bx, by, wTo.x, wTo.y, style, faction)
-
-    local cached = pathCache[cacheKey]
-    if cached and #cached >= 2 then
-        self.activeJob = nil
-        self.activeDestKey = destKey
-        self.activePath = cached
-        self.activeTo = wTo
-        self.activeStyle = style
-        self.activeOpts = opts
-        self.activeOnReady = onReady
-        if type(onReady) == "function" then onReady(cached, true) end
-        return true
-    end
-
-    -- Reuse an in-flight job if heading to same dest from same bucket
-    if self.activeJob and self.activeJob.cacheKey == cacheKey then
-        self.activeJob.onReady = onReady
-        return true
-    end
 
     local engine = GetEngine()
     if not engine then return false end

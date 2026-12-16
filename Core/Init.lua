@@ -125,6 +125,19 @@ function CR:SkipCurrentStep()
 
     self.Config:PushSkippedStep(entry)
 
+    if self.EventBus then
+        self.EventBus.activeJob = nil
+        self.EventBus._lastSteerKey = nil
+    end
+    if self.Navigation and self.Navigation.TerrainPathfinder and self.Navigation.TerrainPathfinder.Cancel then
+        self.Navigation.TerrainPathfinder:Cancel()
+    end
+
+    if self.Config.charDb and self.Config.charDb.manualPinnedQuestID and first.questID == self.Config.charDb.manualPinnedQuestID then
+        self.Config:ClearTargets()
+        self.Config:Set("mode", "auto")
+    end
+
     local removeSet = {}
     if entry.nodeId then removeSet[entry.nodeId] = true end
     if type(entry.nodeIds) == "table" then
@@ -144,6 +157,13 @@ function CR:SkipCurrentStep()
         plan.orderedNodes = remaining
     end
 
+    if self.lastSnapshot and self.Compat and self.Compat.CharacterAPI and self.Compat.CharacterAPI.GetPosition then
+        local livePos = self.Compat.CharacterAPI:GetPosition()
+        if livePos and (livePos.uiMapID or (livePos.x and livePos.x ~= 0) or (livePos.y and livePos.y ~= 0)) then
+            self.lastSnapshot.position = livePos
+        end
+    end
+
     if self.EventBus and self.EventBus.DispatchPlan and self.lastSnapshot then
         self.EventBus:DispatchPlan(plan, self.lastSnapshot)
     elseif self.UI and self.UI.TrackerDock and self.UI.TrackerDock.Refresh then
@@ -159,6 +179,13 @@ function CR:UnskipLastStep()
     self.Config:Init()
     local popped = self.Config:PopSkippedStep()
     if not popped then return false end
+    if self.EventBus then
+        self.EventBus.activeJob = nil
+        self.EventBus._lastSteerKey = nil
+    end
+    if self.Navigation and self.Navigation.TerrainPathfinder and self.Navigation.TerrainPathfinder.Cancel then
+        self.Navigation.TerrainPathfinder:Cancel()
+    end
     if self.EventBus and self.EventBus.MarkDirty and _G.C_Timer and _G.C_Timer.After then
         self.EventBus:MarkDirty("unskip_step", true)
     elseif self.UI and self.UI.TrackerDock and self.UI.TrackerDock.Refresh then
@@ -172,6 +199,13 @@ function CR:ClearSkippedSteps()
     local list = self.Config:GetSkippedSteps()
     if #list == 0 then return false end
     self.Config:ClearSkippedSteps()
+    if self.EventBus then
+        self.EventBus.activeJob = nil
+        self.EventBus._lastSteerKey = nil
+    end
+    if self.Navigation and self.Navigation.TerrainPathfinder and self.Navigation.TerrainPathfinder.Cancel then
+        self.Navigation.TerrainPathfinder:Cancel()
+    end
     if self.EventBus and self.EventBus.MarkDirty and _G.C_Timer and _G.C_Timer.After then
         self.EventBus:MarkDirty("clear_skips", true)
     elseif self.UI and self.UI.TrackerDock and self.UI.TrackerDock.Refresh then

@@ -70,7 +70,37 @@ function EventBus:DispatchPlan(plan, snapshot)
         activeLeg, activeLegIdx = CR.Navigation.TravelOracle:GetActiveLeg(journey, snapshot.position, snapshot)
         local isTravelPhase = journey and ((journey.legs and #journey.legs > 1) or (activeLeg and activeLeg.kind ~= "walk"))
         local steerPos = (isTravelPhase and activeLeg and activeLeg.to) or targetLoc
-        polyline = CR.Navigation.TravelOracle:GetGroundPolyline(snapshot.position, steerPos, snapshot)
+
+        local net = CR.Navigation.TravelNetwork
+        local wSteer = (net and net.ToWorldPos and net:ToWorldPos(steerPos)) or steerPos
+        local steerKey = string.format("%s:%d:%.1f:%.1f",
+            tostring(first.id),
+            (wSteer and wSteer.instanceID) or 1,
+            tonumber(wSteer and wSteer.x) or 0,
+            tonumber(wSteer and wSteer.y) or 0
+        )
+        local destChanged = (self._lastSteerKey ~= steerKey)
+        if destChanged then
+            if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.Cancel then
+                CR.Navigation.TerrainPathfinder:Cancel()
+            end
+            self._lastSteerKey = steerKey
+        end
+
+        local inQuestArea = (areaRes and areaRes.mode == "in_area") == true
+        local reusable = CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.GetReusablePath
+            and CR.Navigation.TerrainPathfinder:GetReusablePath(snapshot.position, steerPos, snapshot, { inQuestArea = inQuestArea })
+            or nil
+        if reusable and #reusable >= 2 then
+            polyline = reusable
+        elseif not destChanged
+            and CR.Navigation.MapLines and CR.Navigation.MapLines.rawPoints and #CR.Navigation.MapLines.rawPoints >= 2
+            and CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.activeJob
+        then
+            polyline = CR.Navigation.MapLines.rawPoints
+        else
+            polyline = CR.Navigation.TravelOracle:GetGroundPolyline(snapshot.position, steerPos, snapshot)
+        end
 
         local title
         local subtitle
@@ -113,14 +143,13 @@ function EventBus:DispatchPlan(plan, snapshot)
             })
         end
         if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.RequestPath then
-            local inQuestArea = (areaRes and areaRes.mode == "in_area") == true
             CR.Navigation.TerrainPathfinder:RequestPath(
                 snapshot.position,
                 steerPos,
                 snapshot,
                 { inQuestArea = inQuestArea },
                 function(smartPoints)
-                    if CR.currentPlan ~= plan or type(smartPoints) ~= "table" or #smartPoints < 2 then
+                    if EventBus._lastSteerKey ~= steerKey or type(smartPoints) ~= "table" or #smartPoints < 2 then
                         return
                     end
                     if CR.Navigation.MapLines and CR.Navigation.MapLines.SetRoute then
@@ -133,6 +162,7 @@ function EventBus:DispatchPlan(plan, snapshot)
             )
         end
     else
+        self._lastSteerKey = nil
         if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.Cancel then
             CR.Navigation.TerrainPathfinder:Cancel()
         end
@@ -147,13 +177,20 @@ function EventBus:DispatchPlan(plan, snapshot)
     end
 end
 
-local function FilterSkippedPlanNodes(plan, skippedNodes)
-    if not plan or type(plan.orderedNodes) ~= "table" or not skippedNodes or not next(skippedNodes) then
+local function FilterSkippedPlanNodes(plan, skippedNodes, skippedQuests)
+    if not plan or type(plan.orderedNodes) ~= "table" then
+        return plan
+    end
+    local hasNodes = skippedNodes and next(skippedNodes) ~= nil
+    local hasQuests = skippedQuests and next(skippedQuests) ~= nil
+    if not hasNodes and not hasQuests then
         return plan
     end
     local filtered = {}
     for _, node in ipairs(plan.orderedNodes) do
-        if node and not skippedNodes[node.id] then
+        local dropNode = hasNodes and skippedNodes[node.id]
+        local dropQuest = hasQuests and node.questID and skippedQuests[node.questID]
+        if node and not dropNode and not dropQuest then
             filtered[#filtered + 1] = node
         end
     end
@@ -203,7 +240,7 @@ function CR:RunSolveNow(options)
     local job = self.Solver.RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, self.Navigation.TravelOracle)
     self.currentJob = job
     local plan = job:RunToCompletion()
-    FilterSkippedPlanNodes(plan, skippedNodes)
+    FilterSkippedPlanNodes(plan, skippedNodes, skippedQuests)
     EventBus:DispatchPlan(plan, snapshot)
     return plan, collapsed, clusters
 end
@@ -217,7 +254,9 @@ function EventBus:PumpJob()
     local status, plan = job:Step()
     if status == "ready" then
         self.activeJob = nil
-        FilterSkippedPlanNodes(plan, self._pendingSkippedNodes)
+        local active = self._pendingSnapshot and self._pendingSnapshot.activeQuests
+        local sq, sn = CR.Config and CR.Config.GetSkippedLookup and CR.Config:GetSkippedLookup(active)
+        FilterSkippedPlanNodes(plan, sn or self._pendingSkippedNodes, sq)
         self._pendingSkippedNodes = nil
         self:DispatchPlan(plan, self._pendingSnapshot)
         CR:Debug("Solve complete. Steps:", plan and #plan.orderedNodes or 0)
@@ -325,13 +364,17 @@ if _G.CreateFrame then
             end
         elseif event == "PLAYER_REGEN_ENABLED" then
             if CR.Automation.RouteQuestTracker then CR.Automation.RouteQuestTracker:OnCombatEnd() end
+            if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.OnCombatEnd then
+                local pos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
+                CR.Navigation.TerrainPathfinder:OnCombatEnd(pos, CR.lastSnapshot)
+            end
             if CR.UI.TrackerDock then CR.UI.TrackerDock:Relayout() end
             return
         elseif event == "UNIT_AURA" and arg1 ~= "player" then
             return
         elseif event == "UNIT_AURA" or event == "BAG_UPDATE_COOLDOWN" or event == "SPELL_UPDATE_COOLDOWN" then
             if CR.UI.TrackerDock then CR.UI.TrackerDock:Relayout() end
-            if event ~= "BAG_UPDATE_COOLDOWN" and event ~= "SPELL_UPDATE_COOLDOWN" then return end
+            return
         elseif event == "SUPER_TRACKING_CHANGED" then
             if CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.OnSuperTrackingChanged then
                 CR.Automation.RouteQuestTracker:OnSuperTrackingChanged()
