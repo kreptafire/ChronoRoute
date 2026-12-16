@@ -1041,4 +1041,115 @@ do
     _G.QuestieDB, _G.C_Map, _G.C_Item = savedQDB, savedCMap, savedCItem
 end
 
+print("[Test 15] Seasonal pruning (Moonglade Rabine Saturna vs Elune's Candle), Live MapLines, QuestieLoader & XPBuff clicks")
+do
+    local snapshot = {
+        flavor = "forever",
+        level = 55,
+        faction = "Alliance",
+        raceFile = "NightElf",
+        classFile = "DRUID",
+        position = { uiMapID = 1450, instanceID = 1, x = 51.64, y = 37.07, mapX = 51.64, mapY = 37.07 },
+        questLogCap = 40,
+        questLogCount = 10,
+        freeLogSlots = 30,
+        activeQuests = {
+            [6762] = { questID = 6762, title = "Rabine Saturna", isComplete = true, objectives = {} },
+        },
+        completedQuests = {},
+        reputations = {},
+        bagItems = {},
+    }
+
+    local records = CR.Providers.Registry:CollectQuests(snapshot, { zones = { 1450 } })
+    local graph = CR.Graph.QuestGraph:New():BuildFromRecords(records)
+    local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapshot, {})
+
+    assertEq(collapsed.nodeStates["pickup:8862"].status, "locked", "Elune's Candle (8862) seasonal quest must lock")
+    assertEq(collapsed.nodeStates["pickup:8862"].reason, "seasonal_event")
+    assertEq(collapsed.nodeStates["pickup:8868"].status, "locked", "Elune's Blessing (8868) seasonal quest must lock")
+    assertEq(collapsed.nodeStates["pickup:8868"].reason, "seasonal_event")
+
+    local clusters = CR.Graph.SpatialCluster:Build(collapsed, false)
+    local plan = CR.Solver.RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, {
+        mode = "auto",
+        autoPreset = "leveling",
+    }):RunToCompletion()
+
+    assertTrue(plan and #plan.orderedNodes > 0, "Moonglade solve must produce steps")
+    assertNotContainsNode(plan.orderedNodes, "pickup:8862", "Elune's Candle must never appear in Auto Leveling")
+    assertEq(plan.orderedNodes[1].id, "turnin:6762",
+        "First step in Moonglade facing Rabine Saturna must be turnin:6762, got " .. tostring(plan.orderedNodes[1].id))
+
+    -- Live MapLines anchoring: trims passed segments behind player and prepends live player coords
+    local poly = {
+        { instanceID = 1, x = 0, y = 0 },
+        { instanceID = 1, x = 50, y = 0 },
+        { instanceID = 1, x = 100, y = 0 },
+    }
+    local live = CR.Navigation.MapLines:BuildLivePoints(poly, { instanceID = 1, x = 60, y = 0 })
+    assertEq(#live, 2, "Passed segment (0->50) must be trimmed when player is at x=60")
+    assertEq(live[1].x, 60, "Live polyline must start at player's current x=60")
+    assertEq(live[2].x, 100, "Live polyline must continue to end x=100")
+
+    -- QuestieLoader NPC name resolution
+    local savedQLoader, savedCMap2 = _G.QuestieLoader, _G.C_Map
+    _G.QuestieLoader = {
+        ImportModule = function(_, modName)
+            if modName == "QuestieDB" then
+                return { QueryNPCSingle = function(id) return id == 11801 and "Rabine Saturna" or nil end }
+            end
+        end,
+    }
+    _G.C_Map = { GetMapInfo = function(id) return id == 1450 and { name = "Moonglade" } or nil end }
+    local rabineDir = CR.UI.TrackerDock:ResolveLocationDetails(graph.nodes["turnin:6762"], graph, snapshot)
+    assertTrue(rabineDir and rabineDir:find("Rabine Saturna", 1, true) and rabineDir:find("Moonglade", 1, true),
+        "QuestieLoader NPC lookup must resolve Rabine Saturna in Moonglade, got: " .. tostring(rabineDir))
+    _G.QuestieLoader, _G.C_Map = savedQLoader, savedCMap2
+
+    -- Clickable XPBuffBar row attributes & RegisterForClicks check
+    local savedCF, savedUL, savedItem, savedCont, savedTime = _G.CreateFrame, _G.UnitLevel, _G.C_Item, _G.C_Container, _G.GetTime
+    local savedXPFrame = CR.UI.XPBuffBar.frame
+    local clicksReg = nil
+    local attrs = {}
+    local mockRow = {
+        SetHeight = function() end,
+        EnableMouse = function() end,
+        RegisterForClicks = function(_, a, b) clicksReg = a .. "," .. b end,
+        SetFrameLevel = function() end,
+        SetHighlightTexture = function() end,
+        CreateTexture = function() return { SetSize = function() end, SetPoint = function() end, SetTexCoord = function() end, SetTexture = function() end } end,
+        CreateFontString = function() return { SetPoint = function() end, SetJustifyH = function() end, SetText = function() end } end,
+        ClearAllPoints = function() end,
+        SetPoint = function() end,
+        SetScript = function() end,
+        SetAttribute = function(_, k, v) attrs[k] = v end,
+        Show = function() end,
+        Hide = function() end,
+    }
+    local mockXPFrame = {
+        rows = {},
+        body = { GetFrameLevel = function() return 2 end },
+        header = { SetWidth = function() end },
+        ClearAllPoints = function() end,
+        SetPoint = function() end,
+        SetHeight = function() end,
+        Show = function() end,
+        Hide = function() end,
+    }
+    _G.UnitLevel = function() return 55 end
+    _G.GetTime = function() return 1000 end
+    _G.C_Item = { GetItemCount = function(id) return id == 211527 and 1 or 0 end, GetItemIconByID = function() return 134400 end }
+    _G.C_Container = { GetItemCooldown = function() return 0, 0 end }
+    _G.CreateFrame = function() return mockRow end
+    CR.UI.XPBuffBar.frame = mockXPFrame
+    CR.UI.XPBuffBar:Refresh(nil)
+    assertEq(clicksReg, "AnyUp,AnyDown", "XPBuffBar row must register AnyUp,AnyDown clicks")
+    assertEq(attrs["type"], "item", "XPBuffBar row must set secure type=item")
+    assertEq(attrs["item"], "item:211527", "XPBuffBar row must set item=item:211527")
+
+    CR.UI.XPBuffBar.frame = savedXPFrame
+    _G.CreateFrame, _G.UnitLevel, _G.C_Item, _G.C_Container, _G.GetTime = savedCF, savedUL, savedItem, savedCont, savedTime
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

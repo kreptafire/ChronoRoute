@@ -245,6 +245,10 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                         state.status = "locked"
                         state.reason = "no_starter_location"
                         lockedNodes[#lockedNodes + 1] = node
+                    elseif rec.isSeasonalEvent and not options.allowSeasonalEvents and not isExplicitTarget then
+                        state.status = "locked"
+                        state.reason = "seasonal_event"
+                        lockedNodes[#lockedNodes + 1] = node
                     elseif rec.isRepeatable and not options.allowRepeatable and not isExplicitTarget and not UnlocksGatedFaction(rec) then
                         state.status = "locked"
                         state.reason = "repeatable_skipped"

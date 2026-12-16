@@ -116,9 +116,20 @@ local function FormatModeLabel()
     return labels[preset] or ("Auto: " .. tostring(preset))
 end
 
+local function AcquireQuestieDB()
+    if _G.QuestieDB and (type(_G.QuestieDB.QueryNPCSingle) == "function" or type(_G.QuestieDB.QueryObjectSingle) == "function") then
+        return _G.QuestieDB
+    end
+    if _G.QuestieLoader and type(_G.QuestieLoader.ImportModule) == "function" then
+        local ok, mod = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieDB")
+        if ok and mod then return mod end
+    end
+    return nil
+end
+
 local function QueryEntityName(entityID, kind)
     if type(entityID) ~= "number" or entityID <= 0 then return nil end
-    local qdb = _G.QuestieDB
+    local qdb = AcquireQuestieDB()
     if qdb then
         if kind ~= "object" and type(qdb.QueryNPCSingle) == "function" then
             local ok, name = pcall(qdb.QueryNPCSingle, entityID, "name")

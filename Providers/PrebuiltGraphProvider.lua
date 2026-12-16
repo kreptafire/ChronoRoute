@@ -70,6 +70,7 @@ local function ExpandQuest(qID, raw)
         maxRep = raw.xr and { factionID = raw.xr[1], standing = raw.xr[2] } or nil,
         rewardRep = rewardRep,
         isRepeatable = raw.rp == true,
+        isSeasonalEvent = raw.ev == true,
         chainDepth = raw.cd or 0,
         downstreamXP = raw.dx or 0,
         starters = starters,
@@ -169,7 +170,7 @@ function Provider:CollectQuests(snapshot, options)
                     if net:GetInstanceForMap(z) == curInst then
                         for _, qID in ipairs(zQuests) do
                             local raw = ds.quests[qID]
-                            if raw and not raw.rp and (raw.ml or 1) <= pLevel and (raw.ql or raw.ml or 1) >= (pLevel - 10) then
+                            if raw and not raw.rp and not raw.ev and (raw.ml or 1) <= pLevel and (raw.ql or raw.ml or 1) >= (pLevel - 10) then
                                 addQuestWithPrereqs(qID, 0)
                             end
                         end

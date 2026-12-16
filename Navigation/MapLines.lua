@@ -99,23 +99,100 @@ local function AcquireLine(pool, parent, idx, thickness)
     return line
 end
 
+local MapRects = {}
+
+local function GetMapRect(mapID)
+    if MapRects[mapID] ~= nil then
+        return MapRects[mapID] or nil
+    end
+    if not _G.C_Map or type(_G.C_Map.GetWorldPosFromMapPos) ~= "function" or not _G.CreateVector2D then
+        MapRects[mapID] = false
+        return nil
+    end
+    local ok0, _, v0 = pcall(_G.C_Map.GetWorldPosFromMapPos, mapID, _G.CreateVector2D(0, 0))
+    local ok1, _, v1 = pcall(_G.C_Map.GetWorldPosFromMapPos, mapID, _G.CreateVector2D(1, 1))
+    if ok0 and ok1 and v0 and v1 and v0.GetXY and v1.GetXY then
+        local x0, y0 = v0:GetXY()
+        local x1, y1 = v1:GetXY()
+        if type(x0) == "number" and type(x1) == "number" and (x1 - x0) ~= 0 and (y1 - y0) ~= 0 then
+            local rect = { x0 = x0, y0 = y0, dx = x1 - x0, dy = y1 - y0 }
+            MapRects[mapID] = rect
+            return rect
+        end
+    end
+    MapRects[mapID] = false
+    return nil
+end
+
 local function ProjectToWorldMap(pt, mapID, width, height)
     if not pt or not mapID then return nil, nil end
-    local net = CR.Navigation.TravelNetwork
-    local wpt = net and net:ToWorldPos(pt) or pt
     if pt.uiMapID == mapID and pt.mapX and pt.mapY then
         return (pt.mapX / 100) * width, -(pt.mapY / 100) * height
     end
-    if _G.C_Map and type(_G.C_Map.GetMapPosFromWorldPos) == "function" and _G.CreateVector2D and wpt then
-        local ok, _, vec = pcall(_G.C_Map.GetMapPosFromWorldPos, wpt.instanceID or 1, mapID, _G.CreateVector2D(wpt.x or 0, wpt.y or 0))
-        if ok and vec and vec.GetXY then
-            local mx, my = vec:GetXY()
-            if type(mx) == "number" and type(my) == "number" and mx >= -0.05 and mx <= 1.05 and my >= -0.05 and my <= 1.05 then
-                return mx * width, -my * height
-            end
+    local net = CR.Navigation.TravelNetwork
+    local wpt = net and net:ToWorldPos(pt) or pt
+    local rect = GetMapRect(mapID)
+    if rect and wpt and type(wpt.x) == "number" and type(wpt.y) == "number" then
+        -- UnitPosition/GetWorldPos axes: x = North-South (mapY), y = West-East (mapX)
+        local mx = (wpt.y - rect.y0) / rect.dy
+        local my = (wpt.x - rect.x0) / rect.dx
+        if mx >= -0.05 and mx <= 1.05 and my >= -0.05 and my <= 1.05 then
+            return mx * width, -my * height
         end
     end
     return nil, nil
+end
+
+--- Anchors vertex 1 at playerPos and trims segments already passed behind the player.
+function MapLines:BuildLivePoints(pts, playerPos)
+    if type(pts) ~= "table" or #pts < 2 then return pts or {} end
+    if not playerPos then return pts end
+
+    local net = CR.Navigation.TravelNetwork
+    local wp = net and net:ToWorldPos(playerPos) or playerPos
+    if not wp then return pts end
+
+    local wPts = {}
+    for i, pt in ipairs(pts) do
+        wPts[i] = net and net:ToWorldPos(pt) or pt
+    end
+
+    local bestSeg = 1
+    local bestDistSq = math.huge
+    for i = 1, #wPts - 1 do
+        local a, b = wPts[i], wPts[i + 1]
+        if a and b and (a.instanceID or 1) == (wp.instanceID or 1) then
+            local dx = (b.x or 0) - (a.x or 0)
+            local dy = (b.y or 0) - (a.y or 0)
+            local len2 = dx * dx + dy * dy
+            local t = len2 > 0 and ((((wp.x or 0) - (a.x or 0)) * dx + ((wp.y or 0) - (a.y or 0)) * dy) / len2) or 0
+            if t < 0 then t = 0 elseif t > 1 then t = 1 end
+            local px = (a.x or 0) + t * dx
+            local py = (a.y or 0) + t * dy
+            local ox = (wp.x or 0) - px
+            local oy = (wp.y or 0) - py
+            local d2 = ox * ox + oy * oy
+            if d2 < bestDistSq then
+                bestDistSq = d2
+                bestSeg = i
+            end
+        end
+    end
+
+    local live = {
+        {
+            x = wp.x,
+            y = wp.y,
+            mapX = wp.mapX or playerPos.mapX,
+            mapY = wp.mapY or playerPos.mapY,
+            uiMapID = playerPos.uiMapID or wp.uiMapID,
+            instanceID = wp.instanceID or 1,
+        },
+    }
+    for i = bestSeg + 1, #wPts do
+        live[#live + 1] = wPts[i]
+    end
+    return live
 end
 
 function MapLines:UpdateWorldMap(pts)
@@ -224,7 +301,21 @@ function MapLines:UpdateMinimap(pts, playerPos)
 end
 
 function MapLines:RefreshNow()
-    if self.suppressed or (CR.Config and CR.Config.Get and CR.Config:Get("showMapLines") == false) then
+    if CR.Config and CR.Config.Get and CR.Config:Get("showMapLines") == false then
+        self:HidePool(self.worldPool)
+        self:HidePool(self.minimapPool)
+        return
+    end
+    local pos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
+    local suppressed = self.suppressed
+    local first = CR.currentPlan and CR.currentPlan.orderedNodes and CR.currentPlan.orderedNodes[1]
+    if first and pos and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.Evaluate then
+        local areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, pos, CR.currentPlan.graph)
+        if areaRes and areaRes.suppress ~= nil then
+            suppressed = areaRes.suppress == true
+        end
+    end
+    if suppressed then
         self:HidePool(self.worldPool)
         self:HidePool(self.minimapPool)
         return
@@ -235,9 +326,9 @@ function MapLines:RefreshNow()
         self:HidePool(self.minimapPool)
         return
     end
-    local pos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
-    self:UpdateWorldMap(pts)
-    self:UpdateMinimap(pts, pos)
+    local livePts = self:BuildLivePoints(pts, pos)
+    self:UpdateWorldMap(livePts)
+    self:UpdateMinimap(livePts, pos)
 end
 
 if _G.CreateFrame then

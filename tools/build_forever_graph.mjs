@@ -336,6 +336,18 @@ function resolveEntityLocations(idList, kind, decodeField, areaToMap, cache) {
     return out.slice(0, 3);
 }
 
+const SEASONAL_SORTS = new Set([
+    -641, // Nightmare Incursions
+    -369, // Midsummer
+    -368, // Scourge Invasion
+    -367, // AQ Commendation
+    -366, // Lunar Festival
+    -365, // AQ War Effort
+    -364, // Darkmoon Faire
+    -284, // Children's Week / Holiday
+    -22,  // Seasonal (Hallow's End / Winter Veil)
+]);
+
 function serializeNumArray(arr) {
     return `{${arr.filter((n) => typeof n === "number" && n > 0).join(",")}}`;
 }
@@ -530,6 +542,7 @@ function main() {
             maxRep: parsedMaxRep,
             repReward: parsedRepReward,
             isRepeatable: (specialFlags % 2) === 1,
+            isSeasonalEvent: SEASONAL_SORTS.has(zoneOrSort),
             starters,
             starterItemID,
             finishers,
@@ -607,6 +620,7 @@ function main() {
                 fields.push(`rr={${q.repReward.map(([fid, amt]) => `{${fid},${amt}}`).join(",")}}`);
             }
             if (q.isRepeatable) fields.push("rp=true");
+            if (q.isSeasonalEvent) fields.push("ev=true");
             const cd = depthMemo.get(q.qid) || 0;
             const dx = downXPMemo.get(q.qid) || 0;
             if (cd > 0) fields.push(`cd=${cd}`);

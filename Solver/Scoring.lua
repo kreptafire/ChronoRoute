@@ -65,8 +65,12 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
             hasActiveWork = true
         end
         local xp = self:EstimateQuestXP(quest, playerLevel)
-        if xp > 0 then hasGreyOnly = false end
-        totalXP = totalXP + xp
+        if xp > 0 then
+            hasGreyOnly = false
+            totalXP = totalXP + xp + 0.6 * (quest.downstreamXP or 0)
+        else
+            totalXP = totalXP + xp
+        end
 
         if quest.isDungeon then
             dungeonCount = dungeonCount + 1
@@ -138,9 +142,9 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
         score = score * 2.5
     end
     if turninCount > 0 then
-        score = score * 1.15
+        score = score * 1.50
     elseif hasActiveWork then
-        score = score * 1.25
+        score = score * 1.30
     end
 
     return score, travelSec

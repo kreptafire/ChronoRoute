@@ -136,6 +136,7 @@ function XPBuffBar:EnsureFrame()
     body:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", 0, 0)
     body:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8" })
     body:SetBackdropColor(0, 0, 0, 0.42)
+    if body.EnableMouse then body:EnableMouse(false) end
     f.body = body
 
     local divider = body:CreateTexture(nil, "ARTWORK")
@@ -195,48 +196,67 @@ function XPBuffBar:Refresh(anchorFrame)
     local inCombat = _G.InCombatLockdown and _G.InCombatLockdown()
     local yOffset = -4
     local parentBody = f.body or f
+    local baseLevel = (parentBody.GetFrameLevel and parentBody:GetFrameLevel()) or 1
     for idx, b in ipairs(bonuses) do
         local row = f.rows[idx]
         if not row then
             row = _G.CreateFrame("Button", "ChronoRouteXPBuffRow" .. idx, parentBody, "SecureActionButtonTemplate")
-            row:SetHeight(22)
-            row:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD")
-            local icon = row:CreateTexture(nil, "ARTWORK")
-            icon:SetSize(18, 18)
-            icon:SetPoint("LEFT", row, "LEFT", 4, 0)
-            icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-            row.icon = icon
-            local txt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-            txt:SetPoint("LEFT", icon, "RIGHT", 6, 0)
-            txt:SetPoint("RIGHT", row, "RIGHT", -4, 0)
-            txt:SetJustifyH("LEFT")
-            row.text = txt
+            if row.SetHeight then row:SetHeight(22) end
+            if row.EnableMouse then row:EnableMouse(true) end
+            if row.RegisterForClicks then row:RegisterForClicks("AnyUp", "AnyDown") end
+            if row.SetFrameLevel then row:SetFrameLevel(baseLevel + 5) end
+            if row.SetHighlightTexture then row:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD") end
+            local icon = row.CreateTexture and row:CreateTexture(nil, "ARTWORK")
+            if icon then
+                icon:SetSize(18, 18)
+                icon:SetPoint("LEFT", row, "LEFT", 4, 0)
+                if icon.SetTexCoord then icon:SetTexCoord(0.08, 0.92, 0.08, 0.92) end
+                row.icon = icon
+            end
+            local txt = row.CreateFontString and row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            if txt then
+                if icon then txt:SetPoint("LEFT", icon, "RIGHT", 6, 0) else txt:SetPoint("LEFT", row, "LEFT", 4, 0) end
+                txt:SetPoint("RIGHT", row, "RIGHT", -4, 0)
+                txt:SetJustifyH("LEFT")
+                row.text = txt
+            end
             f.rows[idx] = row
         end
         row:ClearAllPoints()
         row:SetPoint("TOPLEFT", parentBody, "TOPLEFT", 6, yOffset)
         row:SetPoint("TOPRIGHT", parentBody, "TOPRIGHT", -6, yOffset)
-        row.icon:SetTexture(b.icon)
-        row.text:SetText(b.label)
-        row:SetScript("OnEnter", function(btn)
-            if _G.GameTooltip and b.itemID then
-                _G.GameTooltip:SetOwner(btn, "ANCHOR_RIGHT")
-                _G.GameTooltip:SetItemByID(b.itemID)
-                _G.GameTooltip:Show()
-            end
-        end)
-        row:SetScript("OnLeave", function()
-            if _G.GameTooltip then _G.GameTooltip:Hide() end
-        end)
+        if row.SetFrameLevel then row:SetFrameLevel(baseLevel + 5) end
+        if row.RegisterForClicks then row:RegisterForClicks("AnyUp", "AnyDown") end
+        if row.icon and row.icon.SetTexture then row.icon:SetTexture(b.icon) end
+        if row.text and row.text.SetText then row.text:SetText(b.label) end
+        if row.SetScript then
+            row:SetScript("OnEnter", function(btn)
+                if _G.GameTooltip and b.itemID then
+                    _G.GameTooltip:SetOwner(btn, "ANCHOR_RIGHT")
+                    _G.GameTooltip:SetItemByID(b.itemID)
+                    _G.GameTooltip:Show()
+                end
+            end)
+            row:SetScript("OnLeave", function()
+                if _G.GameTooltip then _G.GameTooltip:Hide() end
+            end)
+            -- Use PostClick so SecureActionButton_OnClick for item actions is never overwritten
+            row:SetScript("PostClick", function()
+                if b.kind == "hint" and _G.C_PvP and type(_G.C_PvP.ToggleWarMode) == "function" then
+                    pcall(_G.C_PvP.ToggleWarMode)
+                end
+            end)
+        end
         if not inCombat and row.SetAttribute then
             if b.kind == "item" and b.itemID then
                 row:SetAttribute("type", "item")
                 row:SetAttribute("item", "item:" .. b.itemID)
             else
                 row:SetAttribute("type", nil)
+                row:SetAttribute("item", nil)
             end
         end
-        row:Show()
+        if row.Show then row:Show() end
         yOffset = yOffset - 24
     end
     for i = #bonuses + 1, #f.rows do
