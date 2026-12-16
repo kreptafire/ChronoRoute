@@ -690,15 +690,158 @@ function RouteSolver:PolishOrderWith2Opt(orderedNodes, startPos, collapsed, snap
     return self:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snapshot, oracle, maybeYield, opts)
 end
 
+local function ExtractActiveQuestIDs(snapshot)
+    local list = {}
+    local set = {}
+    for qID in pairs((snapshot and snapshot.activeQuests) or {}) do
+        if type(qID) == "number" and qID > 0 then
+            set[qID] = true
+            list[#list + 1] = qID
+        end
+    end
+    table.sort(list)
+    return list, set
+end
+
+local function MarkNodeDone(doneTbl, node)
+    if not node or not node.id then return end
+    doneTbl[node.id] = true
+    if node.kind == "objective" and type(node.objectiveIndices) == "table" then
+        for _, oi in ipairs(node.objectiveIndices) do
+            doneTbl["obj:" .. tostring(node.questID) .. ":" .. tostring(oi)] = true
+        end
+    end
+end
+
+local function PolishInsertedFrontBlocks(kept, frontInsertedIDs, startPos, collapsed, snapshot, oracle, minFloor)
+    local count = #kept
+    if count < 2 or not oracle or not startPos then
+        return kept
+    end
+    local graph = collapsed and collapsed.graph
+    if not graph then
+        return kept
+    end
+
+    local function isValidKept(seq)
+        local simDone = {}
+        local seenQuest = {}
+        for idx = 1, #seq do
+            local n = seq[idx]
+            if not IsNodeSatisfied(n, simDone, graph, snapshot, collapsed) then
+                return false
+            end
+            if n.questID then
+                local qState = seenQuest[n.questID]
+                if qState == "turnin" and (n.kind == "pickup" or n.kind == "objective") then
+                    return false
+                end
+                if n.kind == "turnin" then
+                    seenQuest[n.questID] = "turnin"
+                elseif not qState then
+                    seenQuest[n.questID] = n.kind
+                end
+            end
+            MarkNodeDone(simDone, n)
+        end
+        return true
+    end
+
+    local function evalKeptCost(seq)
+        local total = 0
+        local cPos = startPos
+        local prevNode = nil
+        local prevLoc = nil
+        for idx = 1, #seq do
+            local n = seq[idx]
+            local nextNode = seq[idx + 1]
+            local nextHint = nextNode and NodeLocation(nextNode) or nil
+            local loc = BestNodeLocation(n, cPos, nextHint, oracle, snapshot) or cPos
+            local t = oracle:EstimateTravelSeconds(cPos, loc, snapshot) or 0
+            local batchBonus = 0
+            if prevNode and prevNode.kind == "turnin" and n.kind == "turnin"
+                and prevLoc and loc and LocationPairDistance(prevLoc, loc) <= RouteSolver.HUB_BATCH_RADIUS_YARDS
+            then
+                batchBonus = -2.0
+            end
+            local tie = -0.02 * (#seq - idx)
+            total = total + t + (n.estimatedWorkSeconds or 6) + batchBonus + tie
+            prevNode = n
+            if loc then
+                prevLoc = loc
+                cPos = loc
+            end
+        end
+        return total
+    end
+
+    local bestCost = evalKeptCost(kept)
+    local maxBlock = math.min(3, count - 1)
+    for _ = 1, 2 do
+        local improved = false
+        for blockLen = 1, maxBlock do
+            local restarted = false
+            for i = minFloor, count - blockLen + 1 do
+                local allFront = true
+                for b = 0, blockLen - 1 do
+                    local bn = kept[i + b]
+                    if not (bn and bn.id and frontInsertedIDs[bn.id]) then
+                        allFront = false
+                        break
+                    end
+                end
+                if allFront then
+                    local rem = {}
+                    for k = 1, count do
+                        if k < i or k >= i + blockLen then
+                            rem[#rem + 1] = kept[k]
+                        end
+                    end
+                    for ins = minFloor, #rem + 1 do
+                        local cand = {}
+                        for k = 1, ins - 1 do cand[#cand + 1] = rem[k] end
+                        for b = 0, blockLen - 1 do cand[#cand + 1] = kept[i + b] end
+                        for k = ins, #rem do cand[#cand + 1] = rem[k] end
+                        local sameOrder = true
+                        for k = 1, count do
+                            if cand[k] ~= kept[k] then
+                                sameOrder = false
+                                break
+                            end
+                        end
+                        if not sameOrder and isValidKept(cand) then
+                            local candCost = evalKeptCost(cand)
+                            if candCost < (bestCost - 3.0) then
+                                kept = cand
+                                bestCost = candCost
+                                improved = true
+                                restarted = true
+                                break
+                            end
+                        end
+                    end
+                end
+                if restarted then break end
+            end
+        end
+        if not improved then
+            break
+        end
+    end
+    return kept
+end
+
 --- Preserves the committed step sequence across passive updates & inter-step travel so next steps do not reshuffle mid-route.
 function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opts)
     if type(freshPlan) ~= "table" then return freshPlan end
     opts = opts or {}
     local modeSig = opts.modeSignature or self:ComputeModeSignature(freshPlan)
     local curInst = (snapshot and snapshot.position and snapshot.position.instanceID) or 1
+    local currActiveList, currActiveSet = ExtractActiveQuestIDs(snapshot)
 
     freshPlan.modeSignature = modeSig
     freshPlan.originInstanceID = curInst
+    freshPlan.activeQuestIDs = freshPlan.activeQuestIDs or currActiveList
 
     if opts.forceReplan == true
         or type(prevPlan) ~= "table"
@@ -724,7 +867,153 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
     local skippedQuests = opts.skippedQuests or {}
     local graph = collapsed.graph
     local nodeStates = collapsed.nodeStates
+    local oracle = opts.oracle or (CR.Navigation and CR.Navigation.TravelOracle)
+    local questAPI = CR.Compat and CR.Compat.QuestAPI
 
+    local function isCompletedQuest(qID)
+        if not qID then return false end
+        if snapshot and snapshot.completedQuests and snapshot.completedQuests[qID] ~= nil then
+            return snapshot.completedQuests[qID] == true
+        end
+        if questAPI and questAPI.IsQuestCompleted then
+            return questAPI:IsQuestCompleted(qID) == true
+        end
+        return false
+    end
+
+    local prevActiveSet = nil
+    if type(prevPlan.activeQuestIDs) == "table" then
+        prevActiveSet = {}
+        for _, qID in ipairs(prevPlan.activeQuestIDs) do
+            if type(qID) == "number" and qID > 0 then
+                prevActiveSet[qID] = true
+            end
+        end
+    end
+
+    local newlyAcceptedQuests = {}
+    local newlyTurnedInQuests = {}
+    for qID in pairs(opts.acceptedQuests or {}) do
+        newlyAcceptedQuests[qID] = true
+    end
+    for qID in pairs(opts.turnedInQuests or {}) do
+        newlyTurnedInQuests[qID] = true
+    end
+    if prevActiveSet then
+        for qID in pairs(currActiveSet) do
+            if not prevActiveSet[qID] then
+                newlyAcceptedQuests[qID] = true
+            end
+        end
+        for qID in pairs(prevActiveSet) do
+            if not currActiveSet[qID] and isCompletedQuest(qID) then
+                newlyTurnedInQuests[qID] = true
+            end
+        end
+    end
+    for _, prevNode in ipairs(prevPlan.orderedNodes) do
+        if prevNode and prevNode.questID then
+            if prevNode.kind == "pickup" and currActiveSet[prevNode.questID] then
+                newlyAcceptedQuests[prevNode.questID] = true
+            elseif prevNode.kind == "turnin" and not currActiveSet[prevNode.questID] and isCompletedQuest(prevNode.questID) then
+                newlyTurnedInQuests[prevNode.questID] = true
+            end
+        end
+    end
+
+    local followUpQuests = {}
+    if next(newlyTurnedInQuests) ~= nil and type(graph.quests) == "table" then
+        local turnedInFactions = {}
+        local turnedInLocs = {}
+        for qID in pairs(newlyTurnedInQuests) do
+            local rec = graph.quests[qID]
+            if rec then
+                for _, rep in ipairs(rec.rewardRep or {}) do
+                    if type(rep.factionID) == "number" then
+                        turnedInFactions[rep.factionID] = true
+                    end
+                end
+                for _, loc in ipairs(rec.finishers or rec.starters or {}) do
+                    turnedInLocs[#turnedInLocs + 1] = loc
+                end
+            end
+        end
+
+        local sortedQIDs = SortedNumericKeys(graph.quests)
+        local hop1 = {}
+        for _, qID in ipairs(sortedQIDs) do
+            local rec = graph.quests[qID]
+            if rec then
+                local linked = false
+                for _, preID in ipairs(rec.prereqAll or {}) do
+                    if newlyTurnedInQuests[preID] then linked = true; break end
+                end
+                if not linked then
+                    for _, preID in ipairs(rec.prereqAny or {}) do
+                        if newlyTurnedInQuests[preID] then linked = true; break end
+                    end
+                end
+                if not linked and rec.parentQuestID and newlyTurnedInQuests[rec.parentQuestID] then
+                    linked = true
+                end
+                if not linked then
+                    for _, gate in ipairs({ rec.minRep, rec.finisherMinRep }) do
+                        if gate and gate.factionID and turnedInFactions[gate.factionID] then
+                            linked = true
+                            break
+                        end
+                    end
+                end
+                if not linked and not currActiveSet[qID] then
+                    local pNode = graph.nodes and graph.nodes["pickup:" .. tostring(qID)]
+                    for _, sLoc in ipairs((pNode and pNode.locations) or {}) do
+                        if snapshot and snapshot.position and LocationPairDistance(snapshot.position, sLoc) <= 60 then
+                            linked = true
+                            break
+                        end
+                        for _, tLoc in ipairs(turnedInLocs) do
+                            if LocationPairDistance(tLoc, sLoc) <= 60 then
+                                linked = true
+                                break
+                            end
+                        end
+                        if linked then break end
+                    end
+                end
+                if linked then
+                    hop1[qID] = true
+                    followUpQuests[qID] = true
+                end
+            end
+        end
+
+        if next(hop1) ~= nil then
+            for _, qID in ipairs(sortedQIDs) do
+                if not followUpQuests[qID] then
+                    local rec = graph.quests[qID]
+                    if rec then
+                        local linked = false
+                        for _, preID in ipairs(rec.prereqAll or {}) do
+                            if hop1[preID] then linked = true; break end
+                        end
+                        if not linked then
+                            for _, preID in ipairs(rec.prereqAny or {}) do
+                                if hop1[preID] then linked = true; break end
+                            end
+                        end
+                        if not linked and rec.parentQuestID and hop1[rec.parentQuestID] then
+                            linked = true
+                        end
+                        if linked then
+                            followUpQuests[qID] = true
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
     local kept = {}
     local presentIDs = {}
 
@@ -735,7 +1024,13 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
     end
 
     for _, prevNode in ipairs(prevPlan.orderedNodes) do
-        if prevNode and prevNode.id and prevNode.kind ~= "vendor" and not isSkipped(prevNode.id, prevNode.questID) then
+        local dropNewlyAccepted = prevNode and prevNode.questID
+            and newlyAcceptedQuests[prevNode.questID] == true
+            and prevNode.questID ~= pinnedID
+        if prevNode and prevNode.id and prevNode.kind ~= "vendor"
+            and not isSkipped(prevNode.id, prevNode.questID)
+            and not dropNewlyAccepted
+        then
             if prevNode.kind == "dungeon" then
                 local fn = freshByID[prevNode.id]
                 if fn then
@@ -822,8 +1117,9 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
         end
     end
 
-    -- Weave newly unlocked/discovered tail steps after the hard-committed window via cheapest valid insertion
-    local oracle = opts.oracle or (CR.Navigation and CR.Navigation.TravelOracle)
+    -- Weave newly accepted quests, follow-ups, or tail steps via cheapest valid insertion
+    local frontInsertedIDs = {}
+    local hasFrontInsert = false
     for _, fNode in ipairs(freshNodes) do
         if fNode and fNode.id and not isSkipped(fNode.id, fNode.questID) then
             local alreadyPresent = presentIDs[fNode.id] == true
@@ -838,21 +1134,23 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
             if not alreadyPresent then
                 local bestInsertPos = #kept + 1
                 local fLoc = NodeLocation(fNode)
-                if oracle and fLoc and #kept > self.HARD_COMMIT_WINDOW then
+                local isFrontEligible = (fNode.questID ~= nil)
+                    and (newlyAcceptedQuests[fNode.questID] == true
+                        or followUpQuests[fNode.questID] == true
+                        or currActiveSet[fNode.questID] == true)
+                local canEvaluate = oracle and fLoc and ((isFrontEligible and #kept >= 1) or (#kept > self.HARD_COMMIT_WINDOW))
+                if canEvaluate then
                     local bestDetour = math.huge
-                    local minPos = self.HARD_COMMIT_WINDOW + 1
+                    local minPos
+                    if isFrontEligible then
+                        minPos = (pinnedID and kept[1] and kept[1].questID == pinnedID and fNode.questID ~= pinnedID) and 2 or 1
+                    else
+                        minPos = self.HARD_COMMIT_WINDOW + 1
+                    end
                     for pos = minPos, #kept + 1 do
                         local doneBefore = {}
                         for k = 1, pos - 1 do
-                            local kn = kept[k]
-                            if kn and kn.id then
-                                doneBefore[kn.id] = true
-                                if kn.kind == "objective" and type(kn.objectiveIndices) == "table" then
-                                    for _, oi in ipairs(kn.objectiveIndices) do
-                                        doneBefore["obj:" .. tostring(kn.questID) .. ":" .. tostring(oi)] = true
-                                    end
-                                end
-                            end
+                            MarkNodeDone(doneBefore, kept[k])
                         end
                         local validPos = IsNodeSatisfied(fNode, doneBefore, graph, snapshot, collapsed)
                         if validPos and fNode.questID then
@@ -870,9 +1168,15 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
                             end
                         end
                         if validPos then
-                            local prevLoc = NodeLocation(kept[pos - 1])
+                            local prevLoc
+                            if pos == 1 then
+                                prevLoc = snapshot and snapshot.position
+                            else
+                                local hintFrom = (pos == 2) and (snapshot and snapshot.position) or nil
+                                prevLoc = BestNodeLocation(kept[pos - 1], hintFrom, nil, oracle, snapshot) or NodeLocation(kept[pos - 1])
+                            end
                             local nextNode = kept[pos]
-                            local nextLoc = nextNode and NodeLocation(nextNode)
+                            local nextLoc = nextNode and (BestNodeLocation(nextNode, prevLoc, nil, oracle, snapshot) or NodeLocation(nextNode))
                             local insLoc = BestNodeLocation(fNode, prevLoc, nextLoc, oracle, snapshot) or fLoc
                             local detour
                             if prevLoc and nextLoc then
@@ -882,6 +1186,12 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
                             elseif prevLoc then
                                 detour = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot)
                             end
+                            if detour and isFrontEligible then
+                                if pos == 1 and prevLoc and oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot) <= 6 then
+                                    detour = detour - 3.0
+                                end
+                                detour = detour - 0.15 * ((#kept + 2 - pos) / (#kept + 2))
+                            end
                             if detour and detour < bestDetour then
                                 bestDetour = detour
                                 bestInsertPos = pos
@@ -890,6 +1200,10 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
                     end
                 end
                 table.insert(kept, bestInsertPos, fNode)
+                if isFrontEligible then
+                    frontInsertedIDs[fNode.id] = true
+                    hasFrontInsert = true
+                end
                 presentIDs[fNode.id] = true
                 if fNode.kind == "objective" and type(fNode.objectiveIndices) == "table" then
                     for _, idx in ipairs(fNode.objectiveIndices) do
@@ -898,6 +1212,11 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
                 end
             end
         end
+    end
+
+    if hasFrontInsert and oracle and snapshot and snapshot.position and #kept >= 2 then
+        local minFloor = (pinnedID and kept[1] and kept[1].questID == pinnedID) and 2 or 1
+        kept = PolishInsertedFrontBlocks(kept, frontInsertedIDs, snapshot.position, collapsed, snapshot, oracle, minFloor)
     end
 
     -- Promote immediate underfoot Step #2 (or #3 objective) when player is already standing on top of it and Step #1 is far away
@@ -1190,6 +1509,8 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
 
         orderedNodes = self:MergeColocatedObjectives(orderedNodes)
 
+        local activeQuestIDs = ExtractActiveQuestIDs(snapshot)
+
         return {
             mode = (config and config.mode) or "auto",
             preset = (config and config.autoPreset) or "leveling",
@@ -1200,6 +1521,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             graph = collapsed.graph,
             clusters = orderedClusters,
             orderedNodes = orderedNodes,
+            activeQuestIDs = activeQuestIDs,
             totalSeconds = totalSeconds,
         }
     end)

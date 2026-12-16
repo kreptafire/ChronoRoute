@@ -214,7 +214,20 @@ function Config:SaveCommittedPlan(plan)
         return
     end
     local nodes = {}
-    local digestParts = { tostring(plan.modeSignature), tostring(plan.originInstanceID or 1) }
+    local activeCopy = nil
+    if type(plan.activeQuestIDs) == "table" then
+        activeCopy = {}
+        for _, qID in ipairs(plan.activeQuestIDs) do
+            if type(qID) == "number" and qID > 0 then
+                activeCopy[#activeCopy + 1] = qID
+            end
+        end
+    end
+    local digestParts = {
+        tostring(plan.modeSignature),
+        tostring(plan.originInstanceID or 1),
+        activeCopy and ("act:" .. table.concat(activeCopy, ",")) or "",
+    }
     for _, node in ipairs(plan.orderedNodes) do
         if #nodes >= 30 then break end
         if node and node.id and node.kind ~= "vendor" then
@@ -244,6 +257,7 @@ function Config:SaveCommittedPlan(plan)
         modeSignature = plan.modeSignature,
         originInstanceID = plan.originInstanceID,
         orderedNodes = nodes,
+        activeQuestIDs = activeCopy,
     }
 end
 

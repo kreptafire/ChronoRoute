@@ -4582,4 +4582,240 @@ do
     assertEq(capPlan.orderedNodes[2].id, "pickup:91401", "After turn-in frees a slot (39/40), pickup:91401 becomes Step #2")
 end
 
+print("[Test 38] Recalculate route priority on newly accepted quests and post-turn-in follow-up quests")
+do
+    local CR = _G.ChronoRoute
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local qapi = assert(CR.Compat.QuestAPI, "QuestAPI required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local cfg = { mode = "auto", autoPreset = "leveling", targetSubMode = "recommended" }
+    local modeSig = rs:ComputeModeSignature(cfg)
+
+    -- 1) Picking up a nearby new quest reprioritizes it ahead of committed route steps (even when #kept <= 4)
+    local gNear = qg:New():BuildFromRecords({
+        [91501] = {
+            questID = 91501, name = "East Camp A", minLevel = 50, questLevel = 54, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 75, y = 48, coordSpace = "map" } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 75, y = 48, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 68, y = 42, coordSpace = "map" } } } },
+        },
+        [91502] = {
+            questID = 91502, name = "East Camp B", minLevel = 50, questLevel = 54, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 75, y = 48, coordSpace = "map" } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 75, y = 48, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 72, y = 46, coordSpace = "map" } } } },
+        },
+        [91503] = {
+            questID = 91503, name = "Underfoot New Quest", minLevel = 50, questLevel = 54, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 50, y = 40, coordSpace = "map" } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 54, y = 41, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 52, y = 40, coordSpace = "map" } } } },
+        },
+    })
+    local prevPlanNear = {
+        mode = "auto", preset = "leveling", modeSignature = modeSig, originInstanceID = 1,
+        graph = gNear,
+        activeQuestIDs = { 91501, 91502 },
+        orderedNodes = {
+            gNear.nodes["obj:91501:1"],
+            gNear.nodes["obj:91502:1"],
+            gNear.nodes["turnin:91501"],
+            gNear.nodes["turnin:91502"],
+        },
+    }
+    local snapAcceptNear = {
+        level = 54, faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 50, y = 40, mapX = 50, mapY = 40, coordSpace = "map" },
+        activeQuests = {
+            [91501] = { questID = 91501, isComplete = false, objectives = { { text = "0/5 A", finished = false } } },
+            [91502] = { questID = 91502, isComplete = false, objectives = { { text = "0/5 B", finished = false } } },
+            [91503] = { questID = 91503, isComplete = false, objectives = { { text = "0/5 Near", finished = false } } },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    local colNear = lc:Collapse(gNear, snapAcceptNear, {})
+    local cluNear = sc:Build(colNear, false)
+    local freshNear = rs:CreateSolveJob(colNear, cluNear, snapAcceptNear, cfg, oracle):RunToCompletion()
+    local stabNear = rs:StabilizePlan(prevPlanNear, freshNear, colNear, snapAcceptNear, {
+        forceReplan = false, modeSignature = modeSig, oracle = oracle,
+    })
+    assertEq(stabNear.orderedNodes[1].id, "obj:91503:1", "Newly accepted nearby quest objective must promote to Step #1")
+    local idxMap1 = {}
+    for i, n in ipairs(stabNear.orderedNodes) do idxMap1[n.id] = i end
+    assertTrue(idxMap1["obj:91501:1"] < idxMap1["obj:91502:1"], "Existing committed steps A and B must preserve relative order")
+
+    -- Target Recommended mode includes pending turnin:91503 -> both obj:91503:1 and turnin:91503 promote ahead of East A & B
+    local cfgTargetRec = { mode = "target", autoPreset = "leveling", targetSubMode = "recommended", targetQuests = { 91501, 91502 } }
+    local targetSig = rs:ComputeModeSignature(cfgTargetRec)
+    local prevTargetNear = {
+        mode = "target", preset = "leveling", subMode = "recommended", modeSignature = targetSig, originInstanceID = 1,
+        graph = gNear, activeQuestIDs = { 91501, 91502 },
+        orderedNodes = { gNear.nodes["obj:91501:1"], gNear.nodes["obj:91502:1"], gNear.nodes["turnin:91501"], gNear.nodes["turnin:91502"] },
+    }
+    local colTargetNear = lc:Collapse(gNear, snapAcceptNear, { targetSet = { [91501] = true, [91502] = true } })
+    local cluTargetNear = sc:Build(colTargetNear, true)
+    local freshTargetNear = rs:CreateSolveJob(colTargetNear, cluTargetNear, snapAcceptNear, cfgTargetRec, oracle):RunToCompletion()
+    local stabTargetNear = rs:StabilizePlan(prevTargetNear, freshTargetNear, colTargetNear, snapAcceptNear, {
+        forceReplan = false, modeSignature = targetSig, oracle = oracle,
+    })
+    assertEq(stabTargetNear.orderedNodes[1].id, "obj:91503:1", "Target Recommended must promote newly accepted obj:91503:1 to Step #1")
+    assertEq(stabTargetNear.orderedNodes[2].id, "turnin:91503", "Target Recommended must promote coupled turnin:91503 ahead of East steps")
+
+    -- 2) Picking up a distant new quest weaves it after closer committed local steps
+    local gFar = qg:New():BuildFromRecords({
+        [91504] = {
+            questID = 91504, name = "Local Committed", minLevel = 50, questLevel = 54, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 54, y = 41, coordSpace = "map" } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 54, y = 41, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 52, y = 40, coordSpace = "map" } } } },
+        },
+        [91505] = {
+            questID = 91505, name = "Far Edge New Quest", minLevel = 50, questLevel = 54, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 50, y = 40, coordSpace = "map" } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 50, y = 93, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 50, y = 92, coordSpace = "map" } } } },
+        },
+    })
+    local prevPlanFar = {
+        mode = "auto", preset = "leveling", modeSignature = modeSig, originInstanceID = 1,
+        graph = gFar,
+        activeQuestIDs = { 91504 },
+        orderedNodes = {
+            gFar.nodes["obj:91504:1"],
+            gFar.nodes["turnin:91504"],
+        },
+    }
+    local snapAcceptFar = {
+        level = 54, faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 50, y = 40, mapX = 50, mapY = 40, coordSpace = "map" },
+        activeQuests = {
+            [91504] = { questID = 91504, isComplete = false, objectives = { { text = "0/5 Local", finished = false } } },
+            [91505] = { questID = 91505, isComplete = false, objectives = { { text = "0/5 Far", finished = false } } },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    local colFar = lc:Collapse(gFar, snapAcceptFar, {})
+    local cluFar = sc:Build(colFar, false)
+    local freshFar = rs:CreateSolveJob(colFar, cluFar, snapAcceptFar, cfg, oracle):RunToCompletion()
+    local stabFar = rs:StabilizePlan(prevPlanFar, freshFar, colFar, snapAcceptFar, {
+        forceReplan = false, modeSignature = modeSig, oracle = oracle,
+    })
+    assertEq(stabFar.orderedNodes[1].id, "obj:91504:1", "Local committed objective must remain Step #1 ahead of distant new quest")
+    assertEq(stabFar.orderedNodes[2].id, "turnin:91504", "Local committed turnin must remain Step #2 ahead of distant new quest")
+
+    -- 3) Turning in a quest immediately caches completion (bypassing IsQuestFlaggedCompleted lag),
+    --    promotes its follow-up pickup to Step #1, and upon accept promotes follow-up obj -> turnin ahead of East route
+    local savedCQL = _G.C_QuestLog
+    _G.C_QuestLog = {
+        IsQuestFlaggedCompleted = function() return false end, -- Simulate API flag lag after QUEST_TURNED_IN
+    }
+    qapi:ClearRecentlyCompleted()
+    qapi:MarkQuestCompleted(91511)
+    assertEq(qapi:IsQuestCompleted(91511), true, "QuestAPI:IsQuestCompleted must immediately recognize just-turned-in quest 91511")
+
+    local gFollow = qg:New():BuildFromRecords({
+        [91511] = {
+            questID = 91511, name = "Turnin Anchor", minLevel = 50, questLevel = 54, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 31, y = 45, coordSpace = "map" } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 31, y = 45, coordSpace = "map" } },
+            objectives = {},
+        },
+        [91512] = {
+            questID = 91512, name = "Follow-Up Quest", minLevel = 50, questLevel = 54, rewardXP = 4500,
+            prereqAll = { 91511 },
+            starters = { { uiMapID = 1448, instanceID = 1, x = 31, y = 45, coordSpace = "map" } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 31, y = 45, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 34, y = 44, coordSpace = "map" } } } },
+        },
+        [91513] = {
+            questID = 91513, name = "East Quest 1", minLevel = 50, questLevel = 54, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 62, y = 37, coordSpace = "map" } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 62, y = 37, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 65, y = 40, coordSpace = "map" } } } },
+        },
+        [91514] = {
+            questID = 91514, name = "East Quest 2", minLevel = 50, questLevel = 54, rewardXP = 4000,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 62, y = 37, coordSpace = "map" } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 62, y = 37, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 68, y = 45, coordSpace = "map" } } } },
+        },
+    })
+    local prevTurninPlan = {
+        mode = "auto", preset = "leveling", modeSignature = modeSig, originInstanceID = 1,
+        graph = gFollow,
+        activeQuestIDs = { 91511, 91513, 91514 },
+        orderedNodes = {
+            gFollow.nodes["turnin:91511"],
+            gFollow.nodes["obj:91513:1"],
+            gFollow.nodes["obj:91514:1"],
+            gFollow.nodes["turnin:91513"],
+        },
+    }
+    local snapAfterTurnin = {
+        level = 54, faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 31, y = 45, mapX = 31, mapY = 45, coordSpace = "map" },
+        activeQuests = {
+            [91513] = { questID = 91513, isComplete = false, objectives = { { text = "0/5 E1", finished = false } } },
+            [91514] = { questID = 91514, isComplete = false, objectives = { { text = "0/5 E2", finished = false } } },
+        },
+        completedQuests = nil, -- Intentionally nil so LiveCollapse & StabilizePlan query QuestAPI:IsQuestCompleted
+        reputations = {},
+    }
+    local colTurn = lc:Collapse(gFollow, snapAfterTurnin, {})
+    local cluTurn = sc:Build(colTurn, false)
+    local freshTurn = rs:CreateSolveJob(colTurn, cluTurn, snapAfterTurnin, cfg, oracle):RunToCompletion()
+    local stabTurn = rs:StabilizePlan(prevTurninPlan, freshTurn, colTurn, snapAfterTurnin, {
+        forceReplan = false, modeSignature = modeSig, oracle = oracle,
+    })
+    assertEq(stabTurn.orderedNodes[1].id, "pickup:91512", "Follow-up pickup:91512 right at turnin NPC must become Step #1 before East steps")
+
+    -- Accept follow-up 91512 -> obj:91512:1 (34,44) -> turnin:91512 (31,45) schedule before East ride (65,40)
+    local snapFollowAccept = {
+        level = 54, faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 31, y = 45, mapX = 31, mapY = 45, coordSpace = "map" },
+        activeQuests = {
+            [91512] = { questID = 91512, isComplete = false, objectives = { { text = "0/5 Follow", finished = false } } },
+            [91513] = { questID = 91513, isComplete = false, objectives = { { text = "0/5 E1", finished = false } } },
+            [91514] = { questID = 91514, isComplete = false, objectives = { { text = "0/5 E2", finished = false } } },
+        },
+        completedQuests = nil,
+        reputations = {},
+    }
+    local colFA = lc:Collapse(gFollow, snapFollowAccept, {})
+    local cluFA = sc:Build(colFA, false)
+    local freshFA = rs:CreateSolveJob(colFA, cluFA, snapFollowAccept, cfg, oracle):RunToCompletion()
+    local stabFA = rs:StabilizePlan(stabTurn, freshFA, colFA, snapFollowAccept, {
+        forceReplan = false, modeSignature = modeSig, oracle = oracle,
+    })
+    assertEq(stabFA.orderedNodes[1].id, "obj:91512:1", "Accepted follow-up objective near hub must become Step #1 ahead of East steps")
+    assertEq(stabFA.orderedNodes[2].id, "obj:91513:1", "East committed step follows accepted follow-up objective cleanly")
+
+    -- Complete follow-up 91512 objective -> turnin:91512 becomes Step #1 ahead of East steps
+    local snapFollowDone = {
+        level = 54, faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 34, y = 44, mapX = 34, mapY = 44, coordSpace = "map" },
+        activeQuests = {
+            [91512] = { questID = 91512, isComplete = true, objectives = { { text = "5/5 Follow", finished = true } } },
+            [91513] = { questID = 91513, isComplete = false, objectives = { { text = "0/5 E1", finished = false } } },
+            [91514] = { questID = 91514, isComplete = false, objectives = { { text = "0/5 E2", finished = false } } },
+        },
+        completedQuests = nil,
+        reputations = {},
+    }
+    local colFD = lc:Collapse(gFollow, snapFollowDone, {})
+    local cluFD = sc:Build(colFD, false)
+    local freshFD = rs:CreateSolveJob(colFD, cluFD, snapFollowDone, cfg, oracle):RunToCompletion()
+    local stabFD = rs:StabilizePlan(stabFA, freshFD, colFD, snapFollowDone, {
+        forceReplan = false, modeSignature = modeSig, oracle = oracle,
+    })
+    assertEq(stabFD.orderedNodes[1].id, "turnin:91512", "Ready follow-up turnin at nearby hub must precede distant East steps")
+    assertEq(stabFD.orderedNodes[2].id, "obj:91513:1", "East committed step follows follow-up turnin cleanly")
+
+    qapi:ClearRecentlyCompleted()
+    _G.C_QuestLog = savedCQL
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

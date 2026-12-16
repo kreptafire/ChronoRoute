@@ -16,8 +16,29 @@ function QuestAPI:GetMaxQuestLogCap()
     return 25
 end
 
+QuestAPI._recentlyCompleted = {}
+
+function QuestAPI:MarkQuestCompleted(questID)
+    if type(questID) == "number" and questID > 0 then
+        self._recentlyCompleted[questID] = (type(_G.GetTime) == "function" and (_G.GetTime() + 15)) or true
+    end
+end
+
+function QuestAPI:ClearRecentlyCompleted()
+    self._recentlyCompleted = {}
+end
+
 function QuestAPI:IsQuestCompleted(questID)
     if type(questID) ~= "number" or questID <= 0 then return false end
+    local recent = self._recentlyCompleted and self._recentlyCompleted[questID]
+    if recent == true then
+        return true
+    elseif type(recent) == "number" then
+        if type(_G.GetTime) == "function" and _G.GetTime() <= recent then
+            return true
+        end
+        self._recentlyCompleted[questID] = nil
+    end
     if _G.C_QuestLog and type(_G.C_QuestLog.IsQuestFlaggedCompleted) == "function" then
         return _G.C_QuestLog.IsQuestFlaggedCompleted(questID) == true
     end

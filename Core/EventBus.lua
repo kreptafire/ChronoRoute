@@ -641,44 +641,56 @@ function EventBus:HandleQuestProgressUpdate(event)
     local liveActive = qapi:GetActiveQuests() or {}
     local prevActive = prevSnap.activeQuests
     local structuralChange = false
+    local questSetChanged = false
     local progressChange = false
 
     for qID in pairs(prevActive) do
         if not liveActive[qID] then
             structuralChange = true
-            break
+            questSetChanged = true
+            if qapi.IsQuestCompleted and qapi:IsQuestCompleted(qID) then
+                self._pendingTurnedInQuests = self._pendingTurnedInQuests or {}
+                self._pendingTurnedInQuests[qID] = true
+            end
         end
     end
-    if not structuralChange then
-        for qID, lq in pairs(liveActive) do
-            local pq = prevActive[qID]
-            if not pq or (lq.isComplete == true) ~= (pq.isComplete == true) then
+    for qID, lq in pairs(liveActive) do
+        local pq = prevActive[qID]
+        if not pq then
+            structuralChange = true
+            questSetChanged = true
+            self._pendingAcceptedQuests = self._pendingAcceptedQuests or {}
+            self._pendingAcceptedQuests[qID] = true
+        elseif not structuralChange then
+            if (lq.isComplete == true) ~= (pq.isComplete == true) then
                 structuralChange = true
-                break
-            end
-            local lobjs = lq.objectives or {}
-            local pobjs = pq.objectives or {}
-            if #lobjs ~= #pobjs then
-                structuralChange = true
-                break
-            end
-            for oi, lo in ipairs(lobjs) do
-                local po = pobjs[oi]
-                local lDone = lo and (lo.finished == true or (type(lo.numRequired) == "number" and lo.numRequired > 0 and (lo.numFulfilled or 0) >= lo.numRequired)) == true
-                local pDone = po and (po.finished == true or (type(po.numRequired) == "number" and po.numRequired > 0 and (po.numFulfilled or 0) >= po.numRequired)) == true
-                if lDone ~= pDone then
+            else
+                local lobjs = lq.objectives or {}
+                local pobjs = pq.objectives or {}
+                if #lobjs ~= #pobjs then
                     structuralChange = true
-                    break
-                end
-                if (lo and lo.numFulfilled) ~= (po and po.numFulfilled) or (lo and lo.text) ~= (po and po.text) then
-                    progressChange = true
+                else
+                    for oi, lo in ipairs(lobjs) do
+                        local po = pobjs[oi]
+                        local lDone = lo and (lo.finished == true or (type(lo.numRequired) == "number" and lo.numRequired > 0 and (lo.numFulfilled or 0) >= lo.numRequired)) == true
+                        local pDone = po and (po.finished == true or (type(po.numRequired) == "number" and po.numRequired > 0 and (po.numFulfilled or 0) >= po.numRequired)) == true
+                        if lDone ~= pDone then
+                            structuralChange = true
+                            break
+                        end
+                        if (lo and lo.numFulfilled) ~= (po and po.numFulfilled) or (lo and lo.text) ~= (po and po.text) then
+                            progressChange = true
+                        end
+                    end
                 end
             end
-            if structuralChange then break end
         end
     end
 
     if structuralChange then
+        if questSetChanged then
+            self:InvalidateGraphCache()
+        end
         self._lastAreasKey = nil
         self._lastAreasResult = nil
         if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.InvalidateCache then
@@ -765,6 +777,10 @@ function CR:RunSolveNow(options)
     local plan = job:RunToCompletion()
     FilterSkippedPlanNodes(plan, skippedNodes, skippedQuests)
     local modeSig = self.Solver.RouteSolver.ComputeModeSignature and self.Solver.RouteSolver:ComputeModeSignature(config) or nil
+    local acceptedQuests = (options and options.acceptedQuests) or EventBus._pendingAcceptedQuests
+    local turnedInQuests = (options and options.turnedInQuests) or EventBus._pendingTurnedInQuests
+    EventBus._pendingAcceptedQuests = nil
+    EventBus._pendingTurnedInQuests = nil
     if self.Solver.RouteSolver.StabilizePlan then
         local sz0, szm0 = prof and prof:Begin("RouteSolver:StabilizePlan")
         local prevCommitted = self.currentPlan
@@ -775,6 +791,8 @@ function CR:RunSolveNow(options)
             modeSignature = modeSig,
             skippedNodes = skippedNodes,
             skippedQuests = skippedQuests,
+            acceptedQuests = acceptedQuests,
+            turnedInQuests = turnedInQuests,
             oracle = self.Navigation and self.Navigation.TravelOracle,
         })
         if prof and sz0 then prof:End("RouteSolver:StabilizePlan", sz0, szm0) end
@@ -813,6 +831,8 @@ function EventBus:PumpJob()
                 modeSignature = self._pendingModeSig,
                 skippedNodes = finalSkippedNodes,
                 skippedQuests = sq,
+                acceptedQuests = self._runAcceptedQuests,
+                turnedInQuests = self._runTurnedInQuests,
                 oracle = CR.Navigation and CR.Navigation.TravelOracle,
             })
             if prof and sz0 then prof:End("RouteSolver:StabilizePlan", sz0, szm0) end
@@ -828,6 +848,8 @@ function EventBus:PumpJob()
         self._pendingSkippedNodes = nil
         self._pendingCollapsed = nil
         self._pendingForceReplanRun = nil
+        self._runAcceptedQuests = nil
+        self._runTurnedInQuests = nil
         self:DispatchPlan(plan, self._pendingSnapshot)
         CR:Debug("Solve complete. Steps:", plan and #plan.orderedNodes or 0)
     elseif status == "running" and _G.C_Timer and _G.C_Timer.After then
@@ -853,6 +875,20 @@ function EventBus:MarkDirty(reason, immediate, customDelay)
             EventBus.dirty = nil
             local forceThisRun = EventBus._pendingForceReplan == true
             EventBus._pendingForceReplan = nil
+            if EventBus._pendingAcceptedQuests then
+                EventBus._runAcceptedQuests = EventBus._runAcceptedQuests or {}
+                for qID in pairs(EventBus._pendingAcceptedQuests) do
+                    EventBus._runAcceptedQuests[qID] = true
+                end
+                EventBus._pendingAcceptedQuests = nil
+            end
+            if EventBus._pendingTurnedInQuests then
+                EventBus._runTurnedInQuests = EventBus._runTurnedInQuests or {}
+                for qID in pairs(EventBus._pendingTurnedInQuests) do
+                    EventBus._runTurnedInQuests[qID] = true
+                end
+                EventBus._pendingTurnedInQuests = nil
+            end
             CR.Config:Init()
             local snapshot = CR.Compat.CharacterAPI:GetCharacterSnapshot()
             if CR.Navigation.TravelNetwork and snapshot.position and snapshot.position.uiMapID then
@@ -904,10 +940,13 @@ if _G.CreateFrame then
     for _, ev in ipairs(EventBus.EVENTS) do
         pcall(frame.RegisterEvent, frame, ev)
     end
-    frame:SetScript("OnEvent", function(_, event, arg1)
+    frame:SetScript("OnEvent", function(_, event, arg1, arg2)
         if event == "PLAYER_ENTERING_WORLD" then
             CR.Config:Init()
             EventBus:InvalidateGraphCache()
+            if CR.Compat.QuestAPI and CR.Compat.QuestAPI.ClearRecentlyCompleted then
+                CR.Compat.QuestAPI:ClearRecentlyCompleted()
+            end
             if CR.Compat.CharacterAPI then
                 if CR.Compat.CharacterAPI.InvalidateReputations then CR.Compat.CharacterAPI:InvalidateReputations() end
                 if CR.Compat.CharacterAPI.InvalidateSkills then CR.Compat.CharacterAPI:InvalidateSkills() end
@@ -1016,12 +1055,36 @@ if _G.CreateFrame then
             end
         elseif event == "QUEST_TURNED_IN" then
             CR.Config:Init()
+            if type(arg1) == "number" and arg1 > 0 then
+                if CR.Compat.QuestAPI and CR.Compat.QuestAPI.MarkQuestCompleted then
+                    CR.Compat.QuestAPI:MarkQuestCompleted(arg1)
+                end
+                EventBus._pendingTurnedInQuests = EventBus._pendingTurnedInQuests or {}
+                EventBus._pendingTurnedInQuests[arg1] = true
+            end
             EventBus:InvalidateGraphCache()
             if CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID and arg1 == CR.Config.charDb.manualPinnedQuestID then
                 CR.Config:ClearTargets()
                 CR.Config:Set("mode", "auto")
             end
-        elseif event == "QUEST_ACCEPTED" or event == "QUEST_REMOVED" or event == "PLAYER_LEVEL_UP" then
+            EventBus:MarkDirty(event, false, 0.20)
+            return
+        elseif event == "QUEST_ACCEPTED" then
+            CR.Config:Init()
+            local acceptedID = (type(arg2) == "number" and arg2 > 0 and arg2)
+                or (type(arg1) == "number" and arg1 > 0 and arg1)
+                or nil
+            if acceptedID then
+                EventBus._pendingAcceptedQuests = EventBus._pendingAcceptedQuests or {}
+                EventBus._pendingAcceptedQuests[acceptedID] = true
+                if CR.Config and CR.Config.RemoveSkippedForQuest then
+                    CR.Config:RemoveSkippedForQuest(acceptedID)
+                end
+            end
+            EventBus:InvalidateGraphCache()
+            EventBus:MarkDirty(event, false, 0.20)
+            return
+        elseif event == "QUEST_REMOVED" or event == "PLAYER_LEVEL_UP" then
             EventBus:InvalidateGraphCache()
         elseif event == "UPDATE_FACTION" then
             if CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.InvalidateReputations then
