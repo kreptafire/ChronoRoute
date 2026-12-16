@@ -156,6 +156,19 @@ function EventBus:DispatchPlan(plan, snapshot)
         local cleanTitle = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
         local suppress = (not isTravelPhase) and (areaRes and areaRes.suppress == true)
         local badge = (CR.Navigation.MapLines and CR.Navigation.MapLines.GetRouteStyle and CR.Navigation.MapLines:GetRouteStyle(legKind).badge) or "1"
+        local objectiveAreas = nil
+        if not isTravelPhase and first.kind == "objective"
+            and CR.Navigation.ObjectiveAreaGuidance
+            and CR.Navigation.ObjectiveAreaGuidance.BuildObjectiveAreas
+        then
+            objectiveAreas = CR.Navigation.ObjectiveAreaGuidance:BuildObjectiveAreas(
+                first, plan, snapshot.position, snapshot,
+                { steerPos = steerPos, title = cleanTitle, subtitle = subtitle }
+            )
+        end
+        if CR.Navigation.MapLines and CR.Navigation.MapLines.SetObjectiveAreas then
+            CR.Navigation.MapLines:SetObjectiveAreas(objectiveAreas, true)
+        end
         if CR.Navigation.MapLines and CR.Navigation.MapLines.SetRoute then
             CR.Navigation.MapLines:SetRoute(polyline, suppress, isTravelPhase, legKind)
         end

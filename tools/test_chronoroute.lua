@@ -2599,4 +2599,166 @@ do
     assertEq(skippedResult.orderedNodes[2].id, "pickup:99404", "Step 4 follows Step 3 after skip")
 end
 
+print("[Test 29] Fancy green-outlined quest objective areas, multi-area branches, and marker suppression")
+do
+    local CR = _G.ChronoRoute
+    local guid = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+
+    -- 1) Multi-spawn convex hull outline across 2 clusters (West camp = 5 spawns, East camp = 3 spawns)
+    local savedOverride = guid._spawnQueryOverride
+    guid:InvalidateCache()
+    guid._spawnQueryOverride = function(entityID, preferredKind, filterUiMapID)
+        if entityID == 7442 then
+            return {
+                [1452] = {
+                    { 28.0, 36.0 }, { 30.0, 35.0 }, { 32.0, 37.5 }, { 30.5, 40.0 }, { 28.2, 39.0 },
+                    { 66.0, 48.0 }, { 69.0, 47.0 }, { 68.5, 51.0 },
+                },
+            }
+        end
+        return nil
+    end
+
+    local killNode = {
+        id = "obj:5082:1",
+        kind = "objective",
+        questID = 5082,
+        objectiveKind = "kill",
+        locations = {
+            { uiMapID = 1452, instanceID = 1, x = 30.0, y = 37.5, npcID = 7442, coordSpace = "map" },
+        },
+    }
+    local fakePlan = {
+        orderedNodes = { killNode },
+        graph = { quests = { [5082] = { questID = 5082, name = "Threat of the Winterfall", objectives = {} } } },
+    }
+    local playerPos = { uiMapID = 1452, instanceID = 1, x = 20.0, y = 37.5, mapX = 20.0, mapY = 37.5, coordSpace = "map" }
+    local areas = guid:BuildObjectiveAreas(killNode, fakePlan, playerPos, nil, { steerPos = killNode.locations[1] })
+    assertTrue(type(areas) == "table" and #areas == 2, "2 distinct spawn clusters must yield 2 objective areas")
+    assertEq(areas[1].isPrimary, true, "Primary area closest to steerPos must be first")
+    assertEq(areas[2].isPrimary, false, "Secondary area must have isPrimary=false")
+    assertTrue(#areas[1].outline >= 6, "Primary convex hull must produce smoothed padded polygon (>= 6 vertices)")
+    assertTrue(#areas[2].outline >= 6, "Secondary convex hull must produce smoothed padded polygon (>= 6 vertices)")
+
+    -- 2) Single-spawn fallback ring produces 24-vertex smooth circle
+    guid._spawnQueryOverride = function() return nil end
+    local singleKillNode = {
+        id = "obj:99501:1",
+        kind = "objective",
+        questID = 99501,
+        objectiveKind = "kill",
+        locations = { { uiMapID = 1452, instanceID = 1, x = 40.0, y = 40.0, npcID = 99991, coordSpace = "map" } },
+    }
+    local singleAreas = guid:BuildObjectiveAreas(singleKillNode, nil, playerPos)
+    assertTrue(type(singleAreas) == "table" and #singleAreas == 1, "Single-spawn kill objective must still get a green area ring")
+    assertEq(#singleAreas[1].outline, 24, "Single-spawn fallback ring must have 24 vertices")
+
+    -- 3) Non-area steps (pickup, turnin, talk, single-point interact) must return nil
+    assertEq(guid:BuildObjectiveAreas({ id = "pickup:5082", kind = "pickup", questID = 5082, locations = killNode.locations }, fakePlan, playerPos), nil, "Pickup must not produce area outline")
+    assertEq(guid:BuildObjectiveAreas({ id = "turnin:5082", kind = "turnin", questID = 5082, locations = killNode.locations }, fakePlan, playerPos), nil, "Turnin must not produce area outline")
+    assertEq(guid:BuildObjectiveAreas({ id = "obj:99502:1", kind = "objective", questID = 99502, objectiveKind = "talk", locations = singleKillNode.locations }, nil, playerPos), nil, "Talk objective must not produce area outline")
+    assertEq(guid:BuildObjectiveAreas({ id = "obj:99503:1", kind = "objective", questID = 99503, objectiveKind = "interact", locations = singleKillNode.locations }, nil, playerPos), nil, "Single-point interact objective must keep point marker")
+
+    -- 4) Polyline trimming at primary area boundary & closest outline edge point for secondary branch
+    local rawRoute = {
+        { uiMapID = 1452, instanceID = 1, x = 20.0, y = 37.5, mapX = 20.0, mapY = 37.5, coordSpace = "map" },
+        { uiMapID = 1452, instanceID = 1, x = 25.0, y = 37.5, mapX = 25.0, mapY = 37.5, coordSpace = "map" },
+        areas[1].center,
+    }
+    local trimmed = ml:TrimPolylineAtArea(rawRoute, areas[1])
+    assertTrue(#trimmed >= 2, "Trimmed route must still reach the boundary edge")
+    local net = CR.Navigation.TravelNetwork
+    local lastDistToCenter = net:PlanarDistance(trimmed[#trimmed], areas[1].center)
+    assertTrue(lastDistToCenter > 15, "Trimmed route must stop at the outer green perimeter instead of center (" .. tostring(lastDistToCenter) .. ")")
+
+    local edgePt = ml:FindClosestOutlinePoint(areas[2], playerPos)
+    assertTrue(edgePt ~= nil and edgePt.x ~= nil, "FindClosestOutlinePoint must resolve boundary point on secondary area")
+
+    -- 5) Mock WorldMapFrame renders green outlines + branch into worldAreaPool and suppresses plain (1) marker
+    local savedCF = _G.CreateFrame
+    local savedWM = _G.WorldMapFrame
+    local savedAPI = CR.Compat.CharacterAPI
+
+    local function MakeMockObj()
+        local obj = { _shown = false }
+        function obj:Show() self._shown = true end
+        function obj:Hide() self._shown = false end
+        function obj:IsShown() return self._shown == true end
+        function obj:SetColorTexture() end
+        function obj:SetVertexColor() end
+        function obj:SetTexture() end
+        function obj:SetSnapToPixelGrid() end
+        function obj:SetTexelSnappingBias() end
+        function obj:SetThickness() end
+        function obj:SetSize() end
+        function obj:ClearAllPoints() end
+        function obj:SetAllPoints() end
+        function obj:SetPoint() end
+        function obj:SetStartPoint() end
+        function obj:SetEndPoint() end
+        function obj:SetParent() end
+        function obj:EnableMouse() end
+        function obj:SetFrameLevel(lvl) self._level = lvl end
+        function obj:GetFrameLevel() return self._level or 2020 end
+        function obj:SetScript() end
+        function obj:SetText() end
+        function obj:SetTextColor() end
+        function obj:CreateTexture() return MakeMockObj() end
+        function obj:CreateFontString() return MakeMockObj() end
+        function obj:CreateLine() return MakeMockObj() end
+        return obj
+    end
+
+    _G.CreateFrame = function() return MakeMockObj() end
+    local mockCanvas = MakeMockObj()
+    mockCanvas.GetWidth = function() return 1000 end
+    mockCanvas.GetHeight = function() return 660 end
+    _G.WorldMapFrame = {
+        IsShown = function() return true end,
+        GetMapID = function() return 1452 end,
+        GetCanvas = function() return mockCanvas end,
+        GetCanvasScale = function() return 1 end,
+    }
+    CR.Compat.CharacterAPI = {
+        GetPosition = function() return playerPos end,
+    }
+
+    ml:Clear()
+    ml:SetObjectiveAreas(areas, true)
+    ml:SetTargetMarker({ pos = areas[1].center, title = "Winterfall", kind = "walk", badge = "1" })
+    ml:SetRoute(rawRoute, false, false, "walk")
+
+    local visibleAreaSegs = 0
+    for _, seg in ipairs(ml.worldAreaPool) do
+        if seg.line and seg.line:IsShown() then
+            visibleAreaSegs = visibleAreaSegs + 1
+        end
+    end
+    assertTrue(visibleAreaSegs >= 12, "worldAreaPool must draw green outlines and secondary branch (" .. tostring(visibleAreaSegs) .. ")")
+    assertEq(ml.worldMarker and ml.worldMarker:IsShown() or false, false, "Plain (1) marker must be hidden when green objective areas are shown")
+
+    -- Switching back to point objective/pickup restores the crisp (1) marker and hides green areas
+    ml:SetObjectiveAreas(nil, true)
+    ml:SetRoute(rawRoute, false, false, "walk")
+    assertEq(ml.worldMarker and ml.worldMarker:IsShown(), true, "Marker must reappear for single-point pickups/turnins/flights")
+    local visibleAfterClear = 0
+    for _, seg in ipairs(ml.worldAreaPool) do
+        if seg.line and seg.line:IsShown() then
+            visibleAfterClear = visibleAfterClear + 1
+        end
+    end
+    assertEq(visibleAfterClear, 0, "worldAreaPool must hide when objectiveAreas is cleared")
+
+    ml:Clear()
+    assertEq(ml.objectiveAreas, nil, "MapLines:Clear must clear objectiveAreas")
+
+    -- Restore globals cleanly
+    _G.CreateFrame = savedCF
+    _G.WorldMapFrame = savedWM
+    CR.Compat.CharacterAPI = savedAPI
+    guid._spawnQueryOverride = savedOverride
+    guid:InvalidateCache()
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
