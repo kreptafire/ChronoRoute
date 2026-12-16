@@ -71,6 +71,61 @@ function CharacterAPI:GetFreeBagSlots()
     return free
 end
 
+function CharacterAPI:GetTrashInfo()
+    local getNumSlots = (_G.C_Container and _G.C_Container.GetContainerNumSlots) or _G.GetContainerNumSlots
+    if type(getNumSlots) ~= "function" then return 0 end
+    local cInfo = _G.C_Container and _G.C_Container.GetContainerItemInfo
+    local legInfo = _G.GetContainerItemInfo
+    local maxBag = _G.NUM_BAG_SLOTS or 4
+    local trashCount = 0
+    for bag = 0, maxBag do
+        local okN, numSlots = pcall(getNumSlots, bag)
+        if okN and IsSafeNumber(numSlots) and numSlots > 0 then
+            for slot = 1, numSlots do
+                local quality, noValue
+                if type(cInfo) == "function" then
+                    local okI, info = pcall(cInfo, bag, slot)
+                    if okI and type(info) == "table" then
+                        quality = info.quality
+                        noValue = info.hasNoValue
+                    end
+                elseif type(legInfo) == "function" then
+                    local okI, _, _, _, q, _, _, _, _, nv = pcall(legInfo, bag, slot)
+                    if okI then
+                        quality = q
+                        noValue = nv
+                    end
+                end
+                if IsSafeNumber(quality) and quality == 0 and not noValue then
+                    trashCount = trashCount + 1
+                end
+            end
+        end
+    end
+    return trashCount
+end
+
+function CharacterAPI:GetDurabilityInfo()
+    if type(_G.GetInventoryItemDurability) ~= "function" then
+        return 100, 0
+    end
+    local lowestPct = 100
+    local damagedSlots = 0
+    for slot = 1, 18 do
+        local ok, cur, max = pcall(_G.GetInventoryItemDurability, slot)
+        if ok and IsSafeNumber(cur) and IsSafeNumber(max) and max > 0 then
+            if cur < max then
+                damagedSlots = damagedSlots + 1
+                local pct = math.floor((cur / max) * 100 + 0.5)
+                if pct < lowestPct then
+                    lowestPct = pct
+                end
+            end
+        end
+    end
+    return lowestPct, damagedSlots
+end
+
 function CharacterAPI:GetPosition()
     local rawMapID = _G.C_Map and _G.C_Map.GetBestMapForUnit and _G.C_Map.GetBestMapForUnit("player")
     local safeMapID = IsSafeNumber(rawMapID) and rawMapID or nil
@@ -184,6 +239,8 @@ function CharacterAPI:GetCharacterSnapshot()
     local charDb = CR.Config and CR.Config.charDb
     local knownFlightNodes = (charDb and charDb.knownFlightNodes) or {}
     local bindPos = charDb and charDb.hearthBindPos or nil
+    local trashCount = self:GetTrashInfo()
+    local lowestDurability, damagedSlots = self:GetDurabilityInfo()
 
     return {
         flavor = Flavor:GetProfile(),
@@ -202,6 +259,11 @@ function CharacterAPI:GetCharacterSnapshot()
         reputations = self:GetReputations(),
         skills = self:GetSkills(),
         freeBagSlots = self:GetFreeBagSlots(),
+        trashCount = trashCount,
+        hasTrash = trashCount > 0,
+        lowestDurability = lowestDurability,
+        damagedSlots = damagedSlots,
+        hasDamagedGear = damagedSlots > 0,
         hearthBindLocation = _G.GetBindLocation and _G.GetBindLocation() or nil,
         hearthBindMapID = bindPos and bindPos.uiMapID or nil,
         hearthBindPos = bindPos,

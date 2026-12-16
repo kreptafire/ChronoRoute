@@ -2641,6 +2641,34 @@ do
     assertTrue(#areas[1].outline >= 6, "Primary convex hull must produce smoothed padded polygon (>= 6 vertices)")
     assertTrue(#areas[2].outline >= 6, "Secondary convex hull must produce smoothed padded polygon (>= 6 vertices)")
 
+    -- 1b) QuestieMap live objective dots: L-shaped concave cluster produces tight Marching Squares contour
+    local savedQMOverride = guid._questieMapOverride
+    guid._questieMapOverride = function(qID, mapID)
+        if qID == 5082 then
+            return {
+                { uiMapID = 1452, x = 30.0, y = 30.0 },
+                { uiMapID = 1452, x = 30.0, y = 34.0 },
+                { uiMapID = 1452, x = 30.0, y = 38.0 },
+                { uiMapID = 1452, x = 30.0, y = 42.0 },
+                { uiMapID = 1452, x = 30.0, y = 46.0 },
+                { uiMapID = 1452, x = 34.0, y = 46.0 },
+                { uiMapID = 1452, x = 38.0, y = 46.0 },
+                { uiMapID = 1452, x = 42.0, y = 46.0 },
+                { uiMapID = 1452, x = 46.0, y = 46.0 },
+            }
+        end
+        return {}
+    end
+    local lAreas = guid:BuildObjectiveAreas(killNode, fakePlan, playerPos, nil, { steerPos = killNode.locations[1] })
+    assertTrue(type(lAreas) == "table" and #lAreas == 1, "Connected L-shaped Questie pin cloud must form 1 concave area contour")
+    assertEq(lAreas[1].fromQuestiePins, true, "BuildObjectiveAreas must record fromQuestiePins=true when QuestieMap pins are used")
+    assertTrue(#lAreas[1].outline >= 12, "Marching Squares contour must have smooth multi-segment perimeter (>= 12 vertices)")
+    local onArmPt = { uiMapID = 1452, instanceID = 1, x = 30.0, y = 38.0, mapX = 30.0, mapY = 38.0, coordSpace = "map" }
+    local insideConvexCutoutPt = { uiMapID = 1452, instanceID = 1, x = 38.0, y = 40.0, mapX = 38.0, mapY = 40.0, coordSpace = "map" }
+    assertEq(guid:IsPointInArea(onArmPt, lAreas[1]), true, "Questie dot along L arm must be inside contour")
+    assertEq(guid:IsPointInArea(insideConvexCutoutPt, lAreas[1]), false, "Concave L notch must remain outside contour (no convex bloat)")
+    guid._questieMapOverride = savedQMOverride
+
     -- 2) Single-spawn fallback ring produces 24-vertex smooth circle
     guid._spawnQueryOverride = function() return nil end
     local singleKillNode = {
@@ -2758,6 +2786,7 @@ do
     _G.WorldMapFrame = savedWM
     CR.Compat.CharacterAPI = savedAPI
     guid._spawnQueryOverride = savedOverride
+    guid._questieMapOverride = savedQMOverride
     guid:InvalidateCache()
 end
 
@@ -3186,6 +3215,137 @@ do
     if cfg.charDb then cfg.charDb.manualPinnedQuestID = savedManualPin end
     cfg:Set("mode", savedTargetMode)
     _G.CreateFrame = savedCF
+end
+
+print("[Test 32] Opportunistic vicinity & urgent full-bag / low-durability vendor/repair routing")
+do
+    local CR = _G.ChronoRoute
+    local vr = assert(CR.Automation.VendorRouting, "VendorRouting required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+    local cfg = CR.Config
+    cfg:Init()
+
+    local savedServiceOverride = vr._serviceOverride
+    local savedCooldown = vr._recentMerchantVisitUntil
+    vr._recentMerchantVisitUntil = 0
+    vr._serviceOverride = {
+        { faction = "A", mapID = 1448, mapName = "Felwood", name = "Trull", npcID = 11104, service = "repair", x = 62.5, y = 24.4 },
+        { faction = "A", mapID = 1448, mapName = "Felwood", name = "Glenn", npcID = 11103, service = "vendor", x = 62.4, y = 24.3 },
+        { faction = "H", mapID = 1448, mapName = "Felwood", name = "Worb Strongbranch", npcID = 11105, service = "repair", x = 34.8, y = 53.1 },
+    }
+
+    local questStep = {
+        id = "obj:8461:1",
+        kind = "objective",
+        questID = 8461,
+        locations = { { uiMapID = 1448, instanceID = 1, x = 50.0, y = 50.0, coordSpace = "map" } },
+    }
+    local function MakePlan()
+        return { orderedNodes = { questStep }, graph = { quests = {} } }
+    end
+
+    -- 1) Opportunistic vicinity stop (~120y from Trull) with trash + damaged gear injects vendor Step #1
+    local nearPos = { uiMapID = 1448, instanceID = 1, x = 60.0, y = 26.0, mapX = 60.0, mapY = 26.0, coordSpace = "map" }
+    local snapNear = {
+        flavor = "forever",
+        faction = "Alliance",
+        position = nearPos,
+        freeBagSlots = 12,
+        trashCount = 3,
+        hasTrash = true,
+        lowestDurability = 85,
+        damagedSlots = 2,
+        hasDamagedGear = true,
+    }
+    local pNear = vr:InjectVendorStep(MakePlan(), snapNear)
+    assertEq(pNear.orderedNodes[1].kind, "vendor", "Entering repair vicinity with trash/damage must insert vendor Step #1")
+    assertEq(pNear.orderedNodes[1].urgent, false, "Vicinity vendor stop must have urgent=false")
+    assertEq(pNear.orderedNodes[1].npcID, 11104, "Friendly repair NPC Trull must be preferred over plain vendor")
+    assertEq(pNear.orderedNodes[1].needsRepair, true, "Damaged gear must set needsRepair=true")
+    assertEq(pNear.orderedNodes[1].hasTrash, true, "Trash in bags must set hasTrash=true")
+    assertEq(pNear.orderedNodes[2].id, "obj:8461:1", "Underlying quest step must shift cleanly to Step #2")
+
+    -- 2) Moving 500y away with room in bags does not nag
+    local farPos = { uiMapID = 1448, instanceID = 1, x = 50.0, y = 24.4, mapX = 50.0, mapY = 24.4, coordSpace = "map" }
+    local snapFar = {
+        flavor = "forever",
+        faction = "Alliance",
+        position = farPos,
+        freeBagSlots = 12,
+        trashCount = 3,
+        hasTrash = true,
+        lowestDurability = 85,
+        damagedSlots = 2,
+        hasDamagedGear = true,
+    }
+    local pFar = vr:InjectVendorStep(MakePlan(), snapFar)
+    assertEq(pFar.orderedNodes[1].id, "obj:8461:1", "Far away with ample bag space and decent gear must stay on quest step")
+
+    -- 3) Hysteresis: active at 170y stays active at 210y (< 240y exit), clears at 280y (> 240y exit)
+    local pos210 = { uiMapID = 1448, instanceID = 1, x = 57.25, y = 24.4, mapX = 57.25, mapY = 24.4, coordSpace = "map" } -- 5.25 * 40 = 210y
+    local pos280 = { uiMapID = 1448, instanceID = 1, x = 55.5, y = 24.4, mapX = 55.5, mapY = 24.4, coordSpace = "map" }   -- 7.0 * 40 = 280y
+    assertEq(vr:ShouldTriggerLiveUpdate(pNear, pos210, snapNear), false, "Hysteresis keeps active vendor stop at 210y (< 240y)")
+    assertEq(vr:ShouldTriggerLiveUpdate(pNear, pos280, snapNear), true, "Leaving beyond 240y exit threshold clears opportunistic vendor stop")
+
+    -- 4) Forceful bag-full and low-durability detours from 800y+ away (respecting faction!)
+    local snapFull = {
+        flavor = "forever",
+        faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 35.0, y = 53.0, mapX = 35.0, mapY = 53.0, coordSpace = "map" }, -- right next to Horde Worb, must pick Alliance Trull!
+        freeBagSlots = 2,
+        trashCount = 4,
+        hasTrash = true,
+        lowestDurability = 90,
+        damagedSlots = 1,
+        hasDamagedGear = true,
+    }
+    local pFull = vr:InjectVendorStep(MakePlan(), snapFull)
+    assertEq(pFull.orderedNodes[1].kind, "vendor", "Full bags must forcefully inject vendor detour from afar")
+    assertEq(pFull.orderedNodes[1].urgent, true, "Full bags vendor detour must set urgent=true")
+    assertEq(pFull.orderedNodes[1].reason, "bags_full", "Reason must be bags_full")
+    assertEq(pFull.orderedNodes[1].npcID, 11104, "Alliance player next to Horde repair NPC must route to Alliance Trull")
+
+    local snapBroken = {
+        flavor = "forever",
+        faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 40.0, y = 50.0, mapX = 40.0, mapY = 50.0, coordSpace = "map" },
+        freeBagSlots = 15,
+        trashCount = 0,
+        hasTrash = false,
+        lowestDurability = 20,
+        damagedSlots = 4,
+        hasDamagedGear = true,
+    }
+    local pBroken = vr:InjectVendorStep(MakePlan(), snapBroken)
+    assertEq(pBroken.orderedNodes[1].kind, "vendor", "Critical durability (<= 25%) must forcefully inject repair detour")
+    assertEq(pBroken.orderedNodes[1].urgent, true, "Critical durability detour must set urgent=true")
+    assertEq(pBroken.orderedNodes[1].reason, "low_durability", "Reason must be low_durability")
+
+    -- 5) Clean bags & gear next to repair NPC -> no vendor step; skipped node suppressed; formatting & badge '$'
+    local snapClean = {
+        flavor = "forever",
+        faction = "Alliance",
+        position = nearPos,
+        freeBagSlots = 12,
+        trashCount = 0,
+        hasTrash = false,
+        lowestDurability = 100,
+        damagedSlots = 0,
+        hasDamagedGear = false,
+    }
+    local pClean = vr:InjectVendorStep(MakePlan(), snapClean)
+    assertEq(pClean.orderedNodes[1].id, "obj:8461:1", "Clean gear & zero trash must not inject vendor step")
+
+    local pSkipped = vr:InjectVendorStep(MakePlan(), snapNear, { ["vendor:11104"] = true })
+    assertEq(pSkipped.orderedNodes[1].id, "obj:8461:1", "Skipped vendor node must remain suppressed")
+
+    local fmt = td:FormatNodeLine(pNear.orderedNodes[1], nil, snapNear)
+    assertTrue(fmt:find("Sell Trash & Repair:", 1, true) ~= nil and fmt:find("Trull", 1, true) ~= nil, "TrackerDock must format Sell Trash & Repair: Trull")
+    assertEq(ml:GetRouteStyle("vendor").badge, "$", "Vendor marker badge must be '$'")
+
+    vr._serviceOverride = savedServiceOverride
+    vr._recentMerchantVisitUntil = savedCooldown
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

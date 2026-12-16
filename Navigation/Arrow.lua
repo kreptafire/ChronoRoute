@@ -342,16 +342,24 @@ if _G.CreateFrame then
             end
             if proxAccum >= 1.0 then
                 proxAccum = 0
-                if not onTaxi and pos and CR.currentPlan and CR.currentPlan.orderedNodes and #CR.currentPlan.orderedNodes >= 2
-                    and CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.ShouldTriggerProximityPromotion
+                if not onTaxi and pos and CR.currentPlan and CR.currentPlan.orderedNodes
                     and CR.EventBus and CR.EventBus.MarkDirty
                 then
                     local now = _G.GetTime and _G.GetTime() or 0
-                    if (now - (Arrow._lastProxTrigger or 0)) >= 3.0
-                        and CR.Solver.RouteSolver:ShouldTriggerProximityPromotion(CR.currentPlan, pos, CR.lastSnapshot)
-                    then
-                        Arrow._lastProxTrigger = now
-                        CR.EventBus:MarkDirty("proximity_step", true)
+                    if (now - (Arrow._lastProxTrigger or 0)) >= 3.0 then
+                        if CR.Automation and CR.Automation.VendorRouting
+                            and CR.Automation.VendorRouting.ShouldTriggerLiveUpdate
+                            and CR.Automation.VendorRouting:ShouldTriggerLiveUpdate(CR.currentPlan, pos, CR.lastSnapshot)
+                        then
+                            Arrow._lastProxTrigger = now
+                            CR.EventBus:MarkDirty("vendor_proximity", true)
+                        elseif #CR.currentPlan.orderedNodes >= 2
+                            and CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.ShouldTriggerProximityPromotion
+                            and CR.Solver.RouteSolver:ShouldTriggerProximityPromotion(CR.currentPlan, pos, CR.lastSnapshot)
+                        then
+                            Arrow._lastProxTrigger = now
+                            CR.EventBus:MarkDirty("proximity_step", true)
+                        end
                     end
                 end
             end

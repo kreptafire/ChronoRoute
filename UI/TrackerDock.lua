@@ -236,6 +236,27 @@ function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
         if placePart then
             return "Entrance: " .. placePart
         end
+    elseif node.kind == "vendor" then
+        local summary = {}
+        if type(node.trashCount) == "number" and node.trashCount > 0 then
+            summary[#summary + 1] = string.format("%d trash", node.trashCount)
+        elseif node.hasTrash then
+            summary[#summary + 1] = "Sell trash"
+        end
+        if node.needsRepair and type(node.lowestDurability) == "number" and node.lowestDurability < 100 then
+            summary[#summary + 1] = string.format("Gear %d%%", node.lowestDurability)
+        end
+        if type(node.freeBagSlots) == "number" and (node.reason == "bags_full" or node.freeBagSlots <= 6) then
+            summary[#summary + 1] = string.format("%d free slots", node.freeBagSlots)
+        end
+        local detailLine = #summary > 0 and table.concat(summary, " · ") or nil
+        if detailLine and placePart then
+            return detailLine .. "\nAt: " .. placePart
+        elseif placePart then
+            return "At: " .. placePart
+        elseif detailLine then
+            return detailLine
+        end
     end
     return placePart
 end
@@ -256,6 +277,23 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot)
     if not node then return "All route objectives complete" end
     if node.kind == "dungeon" then
         return "|cffffd200Dungeon:|r " .. (node.label or "Enter Dungeon")
+    elseif node.kind == "vendor" then
+        local vName = node.vendorName or "Vendor"
+        local prefix
+        if node.needsRepair and node.hasTrash then
+            prefix = "|cffffd200Sell Trash & Repair:|r "
+        elseif node.needsRepair then
+            prefix = "|cffffd200Repair Gear:|r "
+        else
+            prefix = "|cffffd200Sell Trash:|r "
+        end
+        local suffix = ""
+        if node.urgent and node.reason == "bags_full" then
+            suffix = " |cffff5555(Bags Full)|r"
+        elseif node.urgent and node.reason == "low_durability" then
+            suffix = " |cffff5555(Low Gear)|r"
+        end
+        return prefix .. vName .. suffix
     end
     local rec = graph and graph.quests and node.questID and graph.quests[node.questID]
     local qName = (rec and rec.name) or ("Quest " .. tostring(node.questID or ""))

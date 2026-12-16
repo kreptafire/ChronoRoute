@@ -35,6 +35,9 @@ EventBus.EVENTS = {
     "PLAYER_LEVEL_UP",
     "UPDATE_FACTION",
     "BAG_UPDATE_DELAYED",
+    "UPDATE_INVENTORY_DURABILITY",
+    "MERCHANT_SHOW",
+    "MERCHANT_CLOSED",
     "ZONE_CHANGED_NEW_AREA",
     "HEARTHSTONE_BOUND",
     "SKILL_LINES_CHANGED",
@@ -157,7 +160,8 @@ function EventBus:DispatchPlan(plan, snapshot)
 
         local cleanTitle = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
         local suppress = (not isTravelPhase) and (areaRes and areaRes.suppress == true)
-        local badge = (CR.Navigation.MapLines and CR.Navigation.MapLines.GetRouteStyle and CR.Navigation.MapLines:GetRouteStyle(legKind).badge) or "1"
+        local markerKind = (not isTravelPhase and first.kind == "vendor") and "vendor" or legKind
+        local badge = (CR.Navigation.MapLines and CR.Navigation.MapLines.GetRouteStyle and CR.Navigation.MapLines:GetRouteStyle(markerKind).badge) or "1"
         local objectiveAreas = nil
         if not isTravelPhase and first.kind == "objective"
             and CR.Navigation.ObjectiveAreaGuidance
@@ -179,7 +183,7 @@ function EventBus:DispatchPlan(plan, snapshot)
                 pos = steerPos,
                 title = cleanTitle,
                 subtitle = subtitle,
-                kind = legKind,
+                kind = markerKind,
                 badge = badge,
             })
         end
@@ -301,6 +305,9 @@ function CR:RunSolveNow(options)
             skippedQuests = skippedQuests,
         })
     end
+    if self.Automation and self.Automation.VendorRouting and self.Automation.VendorRouting.InjectVendorStep then
+        plan = self.Automation.VendorRouting:InjectVendorStep(plan, snapshot, skippedNodes)
+    end
     EventBus:DispatchPlan(plan, snapshot)
     return plan, collapsed, clusters
 end
@@ -325,6 +332,9 @@ function EventBus:PumpJob()
                 skippedNodes = finalSkippedNodes,
                 skippedQuests = sq,
             })
+        end
+        if CR.Automation and CR.Automation.VendorRouting and CR.Automation.VendorRouting.InjectVendorStep then
+            plan = CR.Automation.VendorRouting:InjectVendorStep(plan, self._pendingSnapshot, finalSkippedNodes)
         end
         self._pendingSkippedNodes = nil
         self._pendingCollapsed = nil
@@ -436,6 +446,16 @@ if _G.CreateFrame then
             if CR.Navigation.TravelNetwork then
                 CR.Navigation.TravelNetwork:ObserveTaxiMap()
             end
+        elseif event == "MERCHANT_SHOW" then
+            if CR.Automation.VendorRouting and CR.Automation.VendorRouting.OnMerchantShow then
+                CR.Automation.VendorRouting:OnMerchantShow()
+            end
+            return
+        elseif event == "MERCHANT_CLOSED" then
+            if CR.Automation.VendorRouting and CR.Automation.VendorRouting.OnMerchantClosed then
+                CR.Automation.VendorRouting:OnMerchantClosed()
+            end
+            return
         elseif event == "HEARTHSTONE_BOUND" then
             CR.Config:Init()
             if CR.Compat.CharacterAPI and CR.Config.charDb then

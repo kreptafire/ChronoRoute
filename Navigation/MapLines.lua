@@ -28,6 +28,7 @@ MapLines.UPDATE_INTERVAL = 0.033 -- ~30 Hz for lag-free real-time guidance
 MapLines.ROUTE_STYLES = {
     walk        = { color = { 0.18, 0.92, 0.42, 0.90 }, markerColor = { 0.18, 0.92, 0.42, 1.0 }, dashed = false, badge = "1" },
     discover_fp = { color = { 0.18, 0.92, 0.42, 0.90 }, markerColor = { 0.18, 0.92, 0.42, 1.0 }, dashed = false, badge = "1" },
+    vendor      = { color = { 0.18, 0.92, 0.42, 0.90 }, markerColor = { 1.00, 0.82, 0.18, 1.0 }, dashed = false, badge = "$" },
     taxi        = { color = { 0.25, 0.80, 1.00, 0.92 }, markerColor = { 0.25, 0.80, 1.00, 1.0 }, dashed = true,  dashPx = 12, badge = "FP" },
     boat        = { color = { 0.10, 0.88, 0.92, 0.92 }, markerColor = { 0.10, 0.88, 0.92, 1.0 }, dashed = true,  dashPx = 12, badge = "B" },
     zeppelin    = { color = { 1.00, 0.68, 0.20, 0.92 }, markerColor = { 1.00, 0.68, 0.20, 1.0 }, dashed = true,  dashPx = 12, badge = "Z" },
@@ -44,11 +45,11 @@ local MINIMAP_SIZES = {
     outdoor = { [0] = 466.67, 400, 333.33, 266.67, 200, 133.33 },
 }
 
-MapLines.AREA_OUTLINE_PRIMARY_GLOW = { 0.12, 0.98, 0.48, 0.28 }
-MapLines.AREA_OUTLINE_PRIMARY_COLOR = { 0.22, 1.00, 0.52, 0.96 }
-MapLines.AREA_OUTLINE_SECONDARY_GLOW = { 0.12, 0.92, 0.45, 0.18 }
-MapLines.AREA_OUTLINE_SECONDARY_COLOR = { 0.20, 0.94, 0.48, 0.72 }
-MapLines.AREA_BRANCH_COLOR = { 0.22, 0.95, 0.50, 0.58 }
+MapLines.AREA_OUTLINE_PRIMARY_GLOW = { 0.06, 0.78, 0.16, 0.34 }
+MapLines.AREA_OUTLINE_PRIMARY_COLOR = { 0.18, 1.00, 0.26, 0.98 }
+MapLines.AREA_OUTLINE_SECONDARY_GLOW = { 0.06, 0.72, 0.15, 0.22 }
+MapLines.AREA_OUTLINE_SECONDARY_COLOR = { 0.20, 0.94, 0.28, 0.74 }
+MapLines.AREA_BRANCH_COLOR = { 0.18, 0.96, 0.28, 0.60 }
 MapLines.worldPool = {}
 MapLines.worldAreaPool = {}
 MapLines.battlefieldPool = {}

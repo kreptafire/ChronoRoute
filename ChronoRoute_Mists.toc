@@ -33,6 +33,7 @@ Solver\TargetSlicer.lua
 Solver\DungeonPrep.lua
 Solver\RouteSolver.lua
 Automation\RouteQuestTracker.lua
+Automation\VendorRouting.lua
 UI\XPBuffBar.lua
 UI\DungeonRecommendBar.lua
 UI\ModePanel.lua

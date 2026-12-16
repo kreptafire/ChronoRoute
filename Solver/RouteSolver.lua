@@ -492,7 +492,7 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
     end
 
     for _, prevNode in ipairs(prevPlan.orderedNodes) do
-        if prevNode and prevNode.id and not isSkipped(prevNode.id, prevNode.questID) then
+        if prevNode and prevNode.id and prevNode.kind ~= "vendor" and not isSkipped(prevNode.id, prevNode.questID) then
             if prevNode.kind == "dungeon" then
                 local fn = freshByID[prevNode.id]
                 if fn then

@@ -10,8 +10,8 @@ Guidance.FALLBACK_AREA_RADIUS = 120
 Guidance.OBJECT_NEARBY_RADIUS = 200
 Guidance.OBJECT_ARRIVAL_RADIUS = 12
 Guidance.RETARGET_HYSTERESIS = 35
-Guidance.AREA_CLUSTER_LINK_YARDS = 175
-Guidance.HULL_PADDING_YARDS = 45
+Guidance.AREA_CLUSTER_LINK_YARDS = 230
+Guidance.CONTOUR_RADIUS_YARDS = 85
 Guidance.SINGLE_POINT_RADIUS_YARDS = 95
 Guidance.MIN_AREA_RADIUS_YARDS = 70
 Guidance.MAX_OBJECTIVE_AREAS = 4
@@ -78,14 +78,12 @@ end
 
 function Guidance:IsPointInArea(pos, area)
     if not pos or not area then return false end
-    if area.center then
-        local cDist = PlanarDist(pos, area.center)
-        local rThresh = math.max(area.radiusYards or self.AREA_SPAWN_RADIUS, self.AREA_SPAWN_RADIUS)
-        if cDist <= rThresh then
-            return true
-        end
-    end
     if type(area.outline) ~= "table" or #area.outline < 3 then
+        if area.center then
+            local cDist = PlanarDist(pos, area.center)
+            local rThresh = math.max(area.radiusYards or self.AREA_SPAWN_RADIUS, self.AREA_SPAWN_RADIUS)
+            return cDist <= rThresh
+        end
         return false
     end
 
@@ -96,7 +94,14 @@ function Guidance:IsPointInArea(pos, area)
     local verts = {}
     for i, v in ipairs(area.outline) do
         local wv = ResolvePos2DForArea(v, net)
-        if not wv then return false end
+        if not wv then
+            if area.center then
+                local cDist = PlanarDist(pos, area.center)
+                local rThresh = math.max(area.radiusYards or self.AREA_SPAWN_RADIUS, self.AREA_SPAWN_RADIUS)
+                return cDist <= rThresh
+            end
+            return false
+        end
         verts[i] = wv
     end
 
@@ -337,6 +342,77 @@ function Guidance:QueryLiveEntitySpawns(entityID, preferredKind, filterUiMapID)
     return out
 end
 
+function Guidance:QueryQuestieMapObjectiveDots(questID, filterUiMapID)
+    if type(questID) ~= "number" or questID <= 0 then return {} end
+    if type(self._questieMapOverride) == "function" then
+        local custom = self._questieMapOverride(questID, filterUiMapID)
+        if type(custom) == "table" then
+            local out = {}
+            for _, pt in ipairs(custom) do
+                if type(pt) == "table" and type(pt.x) == "number" and type(pt.y) == "number"
+                    and (not filterUiMapID or not pt.uiMapID or pt.uiMapID == filterUiMapID)
+                then
+                    out[#out + 1] = {
+                        uiMapID = pt.uiMapID or filterUiMapID,
+                        instanceID = pt.instanceID or 1,
+                        x = pt.x,
+                        y = pt.y,
+                        mapX = pt.mapX or pt.x,
+                        mapY = pt.mapY or pt.y,
+                        coordSpace = "map",
+                    }
+                end
+            end
+            return out
+        end
+        return {}
+    end
+
+    if not _G.QuestieLoader or type(_G.QuestieLoader.ImportModule) ~= "function" then
+        return {}
+    end
+    local okM, qMap = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieMap")
+    if not okM or type(qMap) ~= "table" or type(qMap.questIdFrames) ~= "table" then
+        return {}
+    end
+    local frames = qMap.questIdFrames[questID]
+    if type(frames) ~= "table" then
+        return {}
+    end
+
+    local out = {}
+    for _, frameRef in pairs(frames) do
+        local icon = (type(frameRef) == "string" and _G[frameRef]) or frameRef
+        if type(icon) == "table" and not icon.miniMapIcon and not icon.hidden
+            and (not icon.IsShown or icon:IsShown())
+            and type(icon.x) == "number" and type(icon.y) == "number"
+            and type(icon.UiMapID) == "number"
+            and (not filterUiMapID or icon.UiMapID == filterUiMapID)
+        then
+            local d = icon.data
+            local isNonObjective = d and (
+                d.IsObjectiveNote == false
+                or d.Type == "available"
+                or d.Type == "complete"
+                or d.Type == "incomplete"
+                or d.Type == "manual"
+            )
+            if not isNonObjective then
+                out[#out + 1] = {
+                    uiMapID = icon.UiMapID,
+                    instanceID = 1,
+                    x = icon.x,
+                    y = icon.y,
+                    mapX = icon.x,
+                    mapY = icon.y,
+                    coordSpace = "map",
+                }
+            end
+        end
+    end
+    return out
+end
+
 local function Cross2D(o, a, b)
     return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
 end
@@ -407,6 +483,77 @@ local function ExpandHullOutward(hull, padding)
     return out
 end
 
+function Guidance:QueryQuestieMapObjectiveDots(questID, filterUiMapID)
+    if type(questID) ~= "number" or questID <= 0 then return {} end
+    if type(self._questieMapOverride) == "function" then
+        local custom = self._questieMapOverride(questID, filterUiMapID)
+        if type(custom) == "table" then
+            local out = {}
+            for _, pt in ipairs(custom) do
+                if type(pt) == "table" and type(pt.x) == "number" and type(pt.y) == "number"
+                    and (not filterUiMapID or not pt.uiMapID or pt.uiMapID == filterUiMapID)
+                then
+                    out[#out + 1] = {
+                        uiMapID = pt.uiMapID or filterUiMapID,
+                        instanceID = pt.instanceID or 1,
+                        x = pt.x,
+                        y = pt.y,
+                        mapX = pt.mapX or pt.x,
+                        mapY = pt.mapY or pt.y,
+                        coordSpace = "map",
+                    }
+                end
+            end
+            return out
+        end
+        return {}
+    end
+
+    if not _G.QuestieLoader or type(_G.QuestieLoader.ImportModule) ~= "function" then
+        return {}
+    end
+    local okM, qMap = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieMap")
+    if not okM or type(qMap) ~= "table" or type(qMap.questIdFrames) ~= "table" then
+        return {}
+    end
+    local frames = qMap.questIdFrames[questID]
+    if type(frames) ~= "table" then
+        return {}
+    end
+
+    local out = {}
+    for _, frameRef in pairs(frames) do
+        local icon = (type(frameRef) == "string" and _G[frameRef]) or frameRef
+        if type(icon) == "table" and not icon.miniMapIcon and not icon.hidden
+            and (not icon.IsShown or icon:IsShown())
+            and type(icon.x) == "number" and type(icon.y) == "number"
+            and type(icon.UiMapID) == "number"
+            and (not filterUiMapID or icon.UiMapID == filterUiMapID)
+        then
+            local d = icon.data
+            local isNonObjective = d and (
+                d.IsObjectiveNote == false
+                or d.Type == "available"
+                or d.Type == "complete"
+                or d.Type == "incomplete"
+                or d.Type == "manual"
+            )
+            if not isNonObjective then
+                out[#out + 1] = {
+                    uiMapID = icon.UiMapID,
+                    instanceID = 1,
+                    x = icon.x,
+                    y = icon.y,
+                    mapX = icon.x,
+                    mapY = icon.y,
+                    coordSpace = "map",
+                }
+            end
+        end
+    end
+    return out
+end
+
 local function SmoothClosedPolygon(poly, passes)
     local curr = poly
     for _ = 1, (passes or 1) do
@@ -435,6 +582,77 @@ local function BuildCirclePolygon(cx, cy, radius, segments)
     return out
 end
 
+function Guidance:QueryQuestieMapObjectiveDots(questID, filterUiMapID)
+    if type(questID) ~= "number" or questID <= 0 then return {} end
+    if type(self._questieMapOverride) == "function" then
+        local custom = self._questieMapOverride(questID, filterUiMapID)
+        if type(custom) == "table" then
+            local out = {}
+            for _, pt in ipairs(custom) do
+                if type(pt) == "table" and type(pt.x) == "number" and type(pt.y) == "number"
+                    and (not filterUiMapID or not pt.uiMapID or pt.uiMapID == filterUiMapID)
+                then
+                    out[#out + 1] = {
+                        uiMapID = pt.uiMapID or filterUiMapID,
+                        instanceID = pt.instanceID or 1,
+                        x = pt.x,
+                        y = pt.y,
+                        mapX = pt.mapX or pt.x,
+                        mapY = pt.mapY or pt.y,
+                        coordSpace = "map",
+                    }
+                end
+            end
+            return out
+        end
+        return {}
+    end
+
+    if not _G.QuestieLoader or type(_G.QuestieLoader.ImportModule) ~= "function" then
+        return {}
+    end
+    local okM, qMap = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieMap")
+    if not okM or type(qMap) ~= "table" or type(qMap.questIdFrames) ~= "table" then
+        return {}
+    end
+    local frames = qMap.questIdFrames[questID]
+    if type(frames) ~= "table" then
+        return {}
+    end
+
+    local out = {}
+    for _, frameRef in pairs(frames) do
+        local icon = (type(frameRef) == "string" and _G[frameRef]) or frameRef
+        if type(icon) == "table" and not icon.miniMapIcon and not icon.hidden
+            and (not icon.IsShown or icon:IsShown())
+            and type(icon.x) == "number" and type(icon.y) == "number"
+            and type(icon.UiMapID) == "number"
+            and (not filterUiMapID or icon.UiMapID == filterUiMapID)
+        then
+            local d = icon.data
+            local isNonObjective = d and (
+                d.IsObjectiveNote == false
+                or d.Type == "available"
+                or d.Type == "complete"
+                or d.Type == "incomplete"
+                or d.Type == "manual"
+            )
+            if not isNonObjective then
+                out[#out + 1] = {
+                    uiMapID = icon.UiMapID,
+                    instanceID = 1,
+                    x = icon.x,
+                    y = icon.y,
+                    mapX = icon.x,
+                    mapY = icon.y,
+                    coordSpace = "map",
+                }
+            end
+        end
+    end
+    return out
+end
+
 local function BuildCapsulePolygon(ax, ay, bx, by, radius, arcSteps)
     arcSteps = arcSteps or 8
     local dx, dy = bx - ax, by - ay
@@ -453,6 +671,265 @@ local function BuildCapsulePolygon(ax, ay, bx, by, radius, arcSteps)
         out[#out + 1] = { x = bx + math.cos(a) * radius, y = by + math.sin(a) * radius }
     end
     return out
+end
+
+function Guidance:QueryQuestieMapObjectiveDots(questID, filterUiMapID)
+    if type(questID) ~= "number" or questID <= 0 then return {} end
+    if type(self._questieMapOverride) == "function" then
+        local custom = self._questieMapOverride(questID, filterUiMapID)
+        if type(custom) == "table" then
+            local out = {}
+            for _, pt in ipairs(custom) do
+                if type(pt) == "table" and type(pt.x) == "number" and type(pt.y) == "number"
+                    and (not filterUiMapID or not pt.uiMapID or pt.uiMapID == filterUiMapID)
+                then
+                    out[#out + 1] = {
+                        uiMapID = pt.uiMapID or filterUiMapID,
+                        instanceID = pt.instanceID or 1,
+                        x = pt.x,
+                        y = pt.y,
+                        mapX = pt.mapX or pt.x,
+                        mapY = pt.mapY or pt.y,
+                        coordSpace = "map",
+                    }
+                end
+            end
+            return out
+        end
+        return {}
+    end
+
+    if not _G.QuestieLoader or type(_G.QuestieLoader.ImportModule) ~= "function" then
+        return {}
+    end
+    local okM, qMap = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieMap")
+    if not okM or type(qMap) ~= "table" or type(qMap.questIdFrames) ~= "table" then
+        return {}
+    end
+    local frames = qMap.questIdFrames[questID]
+    if type(frames) ~= "table" then
+        return {}
+    end
+
+    local out = {}
+    for _, frameRef in pairs(frames) do
+        local icon = (type(frameRef) == "string" and _G[frameRef]) or frameRef
+        if type(icon) == "table" and not icon.miniMapIcon and not icon.hidden
+            and (not icon.IsShown or icon:IsShown())
+            and type(icon.x) == "number" and type(icon.y) == "number"
+            and type(icon.UiMapID) == "number"
+            and (not filterUiMapID or icon.UiMapID == filterUiMapID)
+        then
+            local d = icon.data
+            local isNonObjective = d and (
+                d.IsObjectiveNote == false
+                or d.Type == "available"
+                or d.Type == "complete"
+                or d.Type == "incomplete"
+                or d.Type == "manual"
+            )
+            if not isNonObjective then
+                out[#out + 1] = {
+                    uiMapID = icon.UiMapID,
+                    instanceID = 1,
+                    x = icon.x,
+                    y = icon.y,
+                    mapX = icon.x,
+                    mapY = icon.y,
+                    coordSpace = "map",
+                }
+            end
+        end
+    end
+    return out
+end
+
+local function BuildMarchingSquaresContour(cluster, radius)
+    if type(cluster) ~= "table" or #cluster == 0 then return nil end
+    if #cluster == 1 then
+        return BuildCirclePolygon(cluster[1].x, cluster[1].y, radius, 24)
+    end
+
+    local minX, maxX = math.huge, -math.huge
+    local minY, maxY = math.huge, -math.huge
+    for _, p in ipairs(cluster) do
+        if p.x < minX then minX = p.x end
+        if p.x > maxX then maxX = p.x end
+        if p.y < minY then minY = p.y end
+        if p.y > maxY then maxY = p.y end
+    end
+
+    local pad = radius * 1.35
+    local x0, x1 = minX - pad, maxX + pad
+    local y0, y1 = minY - pad, maxY + pad
+    local spanX = math.max(x1 - x0, 1e-4)
+    local spanY = math.max(y1 - y0, 1e-4)
+    local maxSpan = math.max(spanX, spanY)
+
+    local nx = math.max(14, math.min(28, math.floor((spanX / maxSpan) * 24 + 0.5)))
+    local ny = math.max(14, math.min(28, math.floor((spanY / maxSpan) * 24 + 0.5)))
+    local dx = spanX / nx
+    local dy = spanY / ny
+
+    -- Sample scalar distance field on (nx+1) x (ny+1) grid
+    local val = {}
+    for ix = 0, nx do
+        local col = {}
+        local gx = x0 + ix * dx
+        for iy = 0, ny do
+            local gy = y0 + iy * dy
+            local bestD = math.huge
+            for _, p in ipairs(cluster) do
+                local d = math.sqrt((gx - p.x) ^ 2 + (gy - p.y) ^ 2)
+                if d < bestD then bestD = d end
+            end
+            col[iy] = bestD
+        end
+        val[ix] = col
+    end
+
+    local function edgeKey(ix, iy, edge)
+        if edge == 0 then
+            return "H:" .. ix .. ":" .. iy
+        elseif edge == 1 then
+            return "V:" .. (ix + 1) .. ":" .. iy
+        elseif edge == 2 then
+            return "H:" .. ix .. ":" .. (iy + 1)
+        else
+            return "V:" .. ix .. ":" .. iy
+        end
+    end
+
+    local function edgePt(ix, iy, edge)
+        local gx0 = x0 + ix * dx
+        local gy0 = y0 + iy * dy
+        local va, vb, ax, ay, bx, by
+        if edge == 0 then
+            va, vb = val[ix][iy], val[ix + 1][iy]
+            ax, ay, bx, by = gx0, gy0, gx0 + dx, gy0
+        elseif edge == 1 then
+            va, vb = val[ix + 1][iy], val[ix + 1][iy + 1]
+            ax, ay, bx, by = gx0 + dx, gy0, gx0 + dx, gy0 + dy
+        elseif edge == 2 then
+            va, vb = val[ix][iy + 1], val[ix + 1][iy + 1]
+            ax, ay, bx, by = gx0, gy0 + dy, gx0 + dx, gy0 + dy
+        else
+            va, vb = val[ix][iy], val[ix][iy + 1]
+            ax, ay, bx, by = gx0, gy0, gx0, gy0 + dy
+        end
+        local denom = vb - va
+        local t = math.abs(denom) > 1e-9 and ((radius - va) / denom) or 0.5
+        if t < 0.02 then t = 0.02 elseif t > 0.98 then t = 0.98 end
+        return { x = ax + t * (bx - ax), y = ay + t * (by - ay) }
+    end
+
+    -- Directed lookup keeping inside region on the LEFT side of (fromEdge -> toEdge)
+    local CASE_PAIRS = {
+        [1]  = { { 0, 3 } },
+        [2]  = { { 1, 0 } },
+        [3]  = { { 1, 3 } },
+        [4]  = { { 2, 1 } },
+        [6]  = { { 2, 0 } },
+        [7]  = { { 2, 3 } },
+        [8]  = { { 3, 2 } },
+        [9]  = { { 0, 2 } },
+        [11] = { { 1, 2 } },
+        [12] = { { 3, 1 } },
+        [13] = { { 0, 1 } },
+        [14] = { { 3, 0 } },
+    }
+
+    local adj = {}
+    local allEdges = {}
+    local function addDirectedEdge(fromK, toK, pt)
+        adj[fromK] = { to = toK, pt = pt }
+        allEdges[#allEdges + 1] = fromK
+    end
+
+    for ix = 0, nx - 1 do
+        for iy = 0, ny - 1 do
+            local vbl = val[ix][iy]
+            local vbr = val[ix + 1][iy]
+            local vtr = val[ix + 1][iy + 1]
+            local vtl = val[ix][iy + 1]
+            local mask = (vbl <= radius and 1 or 0)
+                + (vbr <= radius and 2 or 0)
+                + (vtr <= radius and 4 or 0)
+                + (vtl <= radius and 8 or 0)
+            if mask ~= 0 and mask ~= 15 then
+                local pairsList = CASE_PAIRS[mask]
+                if not pairsList then
+                    local centerVal = (vbl + vbr + vtr + vtl) * 0.25
+                    if mask == 5 then
+                        pairsList = (centerVal <= radius) and { { 2, 3 }, { 0, 1 } } or { { 0, 3 }, { 2, 1 } }
+                    elseif mask == 10 then
+                        pairsList = (centerVal <= radius) and { { 1, 2 }, { 3, 0 } } or { { 1, 0 }, { 3, 2 } }
+                    end
+                end
+                if pairsList then
+                    for _, pair in ipairs(pairsList) do
+                        local fk = edgeKey(ix, iy, pair[1])
+                        local tk = edgeKey(ix, iy, pair[2])
+                        addDirectedEdge(fk, tk, edgePt(ix, iy, pair[1]))
+                    end
+                end
+            end
+        end
+    end
+
+    local usedKeys = {}
+    local bestLoop = nil
+    for _, startK in ipairs(allEdges) do
+        if not usedKeys[startK] then
+            local loop = {}
+            local curK = startK
+            local safety = 0
+            local maxSteps = (nx + 2) * (ny + 2) * 4
+            while curK and not usedKeys[curK] and safety < maxSteps do
+                safety = safety + 1
+                usedKeys[curK] = true
+                local step = adj[curK]
+                if not step then break end
+                loop[#loop + 1] = step.pt
+                curK = step.to
+                if curK == startK then
+                    break
+                end
+            end
+            if curK == startK and #loop >= 6 and (not bestLoop or #loop > #bestLoop) then
+                bestLoop = loop
+            end
+        end
+    end
+
+    if not bestLoop or #bestLoop < 6 then
+        return nil
+    end
+
+    -- Decimate nearly-collinear tiny steps along cell corners while preserving silhouette shape
+    local minStepSq = (0.55 * math.min(dx, dy)) ^ 2
+    local simplified = { bestLoop[1] }
+    for i = 2, #bestLoop do
+        local prev = simplified[#simplified]
+        local curr = bestLoop[i]
+        local sdx, sdy = curr.x - prev.x, curr.y - prev.y
+        if (sdx * sdx + sdy * sdy) >= minStepSq then
+            simplified[#simplified + 1] = curr
+        end
+    end
+    if #simplified >= 8 then
+        local first = simplified[1]
+        local last = simplified[#simplified]
+        if ((first.x - last.x) ^ 2 + (first.y - last.y) ^ 2) < (minStepSq * 0.5) then
+            simplified[#simplified] = nil
+        end
+        bestLoop = simplified
+    end
+
+    if #bestLoop <= 44 then
+        bestLoop = SmoothClosedPolygon(bestLoop, 1)
+    end
+    return bestLoop
 end
 
 local function DeriveMapPctFromWorld(wx, wy, targetUiMapID, anchors)
@@ -523,34 +1000,40 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
         end
     end
 
-    if #collected == 0 then
-        return nil
-    end
-
     local steerPos = opts.steerPos
     local targetUiMapID = (steerPos and steerPos.uiMapID) or (collected[1] and collected[1].loc.uiMapID)
         or (playerPos and playerPos.uiMapID)
     local targetInstID = (steerPos and steerPos.instanceID) or (playerPos and playerPos.instanceID) or 1
 
-    -- Query live QuestieDB spawns for every entity ID tied to unfinished quest objectives
-    local seenEntities = {}
     local rawPoints = {}
-    for _, item in ipairs(collected) do
-        local loc = item.loc
-        if not targetUiMapID or not loc.uiMapID or loc.uiMapID == targetUiMapID then
-            rawPoints[#rawPoints + 1] = loc
+    local fromQuestiePins = false
+    local questieDots = qID and self:QueryQuestieMapObjectiveDots(qID, targetUiMapID) or {}
+    if #questieDots > 0 then
+        rawPoints = questieDots
+        fromQuestiePins = true
+    else
+        if #collected == 0 then
+            return nil
         end
-        local prefKind = (item.kind == "interact" or item.kind == "object") and "object" or "npc"
-        if loc.objID and not seenEntities["obj:" .. tostring(loc.objID)] then
-            seenEntities["obj:" .. tostring(loc.objID)] = true
-            for _, sp in ipairs(self:QueryLiveEntitySpawns(loc.objID, "object", targetUiMapID)) do
-                rawPoints[#rawPoints + 1] = sp
+        -- Query live QuestieDB spawns for every entity ID tied to unfinished quest objectives
+        local seenEntities = {}
+        for _, item in ipairs(collected) do
+            local loc = item.loc
+            if not targetUiMapID or not loc.uiMapID or loc.uiMapID == targetUiMapID then
+                rawPoints[#rawPoints + 1] = loc
             end
-        end
-        if loc.npcID and not seenEntities[prefKind .. ":" .. tostring(loc.npcID)] then
-            seenEntities[prefKind .. ":" .. tostring(loc.npcID)] = true
-            for _, sp in ipairs(self:QueryLiveEntitySpawns(loc.npcID, prefKind, targetUiMapID)) do
-                rawPoints[#rawPoints + 1] = sp
+            local prefKind = (item.kind == "interact" or item.kind == "object") and "object" or "npc"
+            if loc.objID and not seenEntities["obj:" .. tostring(loc.objID)] then
+                seenEntities["obj:" .. tostring(loc.objID)] = true
+                for _, sp in ipairs(self:QueryLiveEntitySpawns(loc.objID, "object", targetUiMapID)) do
+                    rawPoints[#rawPoints + 1] = sp
+                end
+            end
+            if loc.npcID and not seenEntities[prefKind .. ":" .. tostring(loc.npcID)] then
+                seenEntities[prefKind .. ":" .. tostring(loc.npcID)] = true
+                for _, sp in ipairs(self:QueryLiveEntitySpawns(loc.npcID, prefKind, targetUiMapID)) do
+                    rawPoints[#rawPoints + 1] = sp
+                end
             end
         end
     end
@@ -613,8 +1096,8 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
         return nil
     end
 
-    -- Deduplicate near-identical spawns so dense mob packs don't inflate hull cost
-    local dedupSq = (8 * scaleToUnit) ^ 2
+    -- Deduplicate near-identical spawns so dense mob packs don't inflate contour cost
+    local dedupSq = (10 * scaleToUnit) ^ 2
     local deduped = {}
     for _, p in ipairs(normalized) do
         local dup = false
@@ -679,25 +1162,16 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
             if d > maxR then maxR = d end
         end
 
+        local contourRadius = self.CONTOUR_RADIUS_YARDS * scaleToUnit
         local rawOutline
-        if #cluster >= 3 and maxR >= (25 * scaleToUnit) then
-            local hull = ComputeConvexHull(cluster)
-            if #hull >= 3 then
-                rawOutline = ExpandHullOutward(hull, self.HULL_PADDING_YARDS * scaleToUnit)
-                if #rawOutline < 10 then
-                    rawOutline = SmoothClosedPolygon(rawOutline, 1)
-                end
+        if #cluster == 1 then
+            rawOutline = BuildCirclePolygon(cx, cy, self.SINGLE_POINT_RADIUS_YARDS * scaleToUnit, 24)
+        else
+            rawOutline = BuildMarchingSquaresContour(cluster, contourRadius)
+            if not rawOutline or #rawOutline < 6 then
+                local rUnits = math.max(self.MIN_AREA_RADIUS_YARDS * scaleToUnit, maxR + contourRadius)
+                rawOutline = BuildCirclePolygon(cx, cy, rUnits, 24)
             end
-        elseif #cluster == 2 then
-            local d12 = math.sqrt((cluster[1].x - cluster[2].x) ^ 2 + (cluster[1].y - cluster[2].y) ^ 2)
-            if d12 >= (30 * scaleToUnit) then
-                rawOutline = BuildCapsulePolygon(cluster[1].x, cluster[1].y, cluster[2].x, cluster[2].y, 65 * scaleToUnit, 8)
-            end
-        end
-        if not rawOutline or #rawOutline < 3 then
-            local rUnits = (#cluster == 1 and self.SINGLE_POINT_RADIUS_YARDS * scaleToUnit)
-                or math.max(self.MIN_AREA_RADIUS_YARDS * scaleToUnit, math.min(130 * scaleToUnit, maxR + 55 * scaleToUnit))
-            rawOutline = BuildCirclePolygon(cx, cy, rUnits, 24)
         end
 
         local outline = {}
@@ -749,13 +1223,14 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
         }
 
         local radiusYards = (#cluster == 1) and self.SINGLE_POINT_RADIUS_YARDS
-            or math.max(self.MIN_AREA_RADIUS_YARDS, (maxR / scaleToUnit) + self.HULL_PADDING_YARDS)
+            or math.max(self.MIN_AREA_RADIUS_YARDS, (maxR / scaleToUnit) + self.CONTOUR_RADIUS_YARDS)
 
         areas[#areas + 1] = {
             center = centerPt,
             outline = outline,
             radiusYards = radiusYards,
             spawnCount = #cluster,
+            fromQuestiePins = fromQuestiePins,
             questID = qID,
             uiMapID = targetUiMapID,
             instanceID = targetInstID,
