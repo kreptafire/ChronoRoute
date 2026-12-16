@@ -57,6 +57,9 @@ function TerrainPathfinder:GetStatusInfo(instanceID)
         activeVertices = self.activePath and #self.activePath or 0,
         activeDestKey = self.activeDestKey,
         jobRunning = self.activeJob ~= nil,
+        lastState = self.lastRouteState,
+        lastReason = self.lastRouteReason,
+        lastApproach = self.lastUsedApproach == true,
     }
 end
 
@@ -224,6 +227,22 @@ function TerrainPathfinder:OnCombatEnd(playerPos, snapshot)
     return self:RequestPath(pos, retry.toPos, snap, retry.opts, retry.onReady)
 end
 
+local function IsUsableRouteResult(res)
+    return type(res) == "table"
+        and (res.state == "ready" or res.state == "partial")
+        and type(res.path) == "table"
+        and #res.path >= 2
+end
+
+local function CopyRouteOpts(routeOpts, goalPos)
+    local copy = {}
+    for k, v in pairs(routeOpts) do
+        copy[k] = v
+    end
+    copy.walkingGoal = goalPos
+    return copy
+end
+
 function TerrainPathfinder:StepActiveJob(budgetMs)
     local job = self.activeJob
     if not job then return false end
@@ -240,9 +259,10 @@ function TerrainPathfinder:StepActiveJob(budgetMs)
     end
     if coroutine.status(job.co) == "dead" then
         self.activeJob = nil
-        if type(res) == "table" and (res.state == "ready" or res.state == "partial")
-            and type(res.path) == "table" and #res.path >= 2
-        then
+        self.lastRouteState = type(res) == "table" and res.state or nil
+        self.lastRouteReason = type(res) == "table" and res.reason or nil
+        self.lastUsedApproach = type(res) == "table" and res._usedApproach == true or false
+        if IsUsableRouteResult(res) then
             local norm = self:NormalizePath(res.path, job.instanceID, job.fromPos, job.toPos)
             if #norm >= 2 then
                 CachePut(job.cacheKey, norm)
@@ -256,7 +276,9 @@ function TerrainPathfinder:StepActiveJob(budgetMs)
                     job.onReady(norm, true)
                 end
             end
-        elseif type(res) == "table" and res.state == "unavailable" then
+        elseif type(res) == "table" and res.state == "unavailable"
+            and (res.reason == "data" or (_G.InCombatLockdown and _G.InCombatLockdown()))
+        then
             self._pendingCombatRetry = {
                 toPos = job.toPos,
                 opts = job.opts,
@@ -320,8 +342,19 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
     local engine = GetEngine()
     if not engine then return false end
 
-    local fromArg = { instanceID = inst, x = wFrom.x, y = wFrom.y, z = fromPos.z }
-    local toArg = { instanceID = inst, x = wTo.x, y = wTo.y, z = toPos.z }
+    local fromArg = {
+        instanceID = inst,
+        x = wFrom.x,
+        y = wFrom.y,
+        z = fromPos.z or wFrom.z,
+        indoors = (_G.IsIndoors and _G.IsIndoors() == true) or nil,
+    }
+    local toArg = {
+        instanceID = inst,
+        x = wTo.x,
+        y = wTo.y,
+        z = toPos.z or wTo.z,
+    }
 
     local job
     local function work()
@@ -366,7 +399,49 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
         onReady = onReady,
         deadline = 0,
         co = coroutine.create(function()
-            return engine.Route(inst, fromArg, toArg, routeOpts, work)
+            local res = engine.Route(inst, fromArg, toArg, routeOpts, work)
+            if IsUsableRouteResult(res) then
+                return res
+            end
+            if type(res) == "table" and res.state == "unavailable" and res.reason == "data" then
+                return res
+            end
+
+            -- Retry without explicit goal height if NPC height landed off-mesh (e.g., booth counter)
+            if toArg.z ~= nil then
+                work()
+                local probeTo = { instanceID = inst, x = toArg.x, y = toArg.y }
+                local probeRes = engine.Route(inst, fromArg, probeTo, CopyRouteOpts(routeOpts, probeTo), work)
+                if IsUsableRouteResult(probeRes) then
+                    probeRes._usedApproach = true
+                    return probeRes
+                end
+            end
+
+            -- Probe nearby walkable approach spots around indoor/behind-counter NPCs
+            local dx = (fromArg.x or 0) - (toArg.x or 0)
+            local dy = (fromArg.y or 0) - (toArg.y or 0)
+            local len = math.sqrt(dx * dx + dy * dy)
+            local ux = (len > 0.001) and (dx / len) or 1
+            local uy = (len > 0.001) and (dy / len) or 0
+            local offsets = {
+                { ux * 6, uy * 6 },
+                { ux * 12, uy * 12 },
+                { -uy * 8, ux * 8 },
+                { uy * 8, -ux * 8 },
+                { -ux * 8, -uy * 8 },
+                { (ux - uy) * 10, (uy + ux) * 10 },
+            }
+            for _, off in ipairs(offsets) do
+                work()
+                local probeTo = { instanceID = inst, x = toArg.x + off[1], y = toArg.y + off[2] }
+                local probeRes = engine.Route(inst, fromArg, probeTo, CopyRouteOpts(routeOpts, probeTo), work)
+                if IsUsableRouteResult(probeRes) then
+                    probeRes._usedApproach = true
+                    return probeRes
+                end
+            end
+            return res
         end),
     }
 

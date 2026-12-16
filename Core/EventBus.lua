@@ -717,6 +717,12 @@ if _G.CreateFrame then
                 CR.Automation.RouteQuestTracker:OnSuperTrackingChanged()
             end
             return
+        elseif event == "QUEST_WATCH_UPDATE" then
+            if CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.IsSyncingWatches
+                and CR.Automation.RouteQuestTracker:IsSyncingWatches()
+            then
+                return
+            end
         elseif event == "QUEST_TURNED_IN" then
             CR.Config:Init()
             EventBus:InvalidateGraphCache()

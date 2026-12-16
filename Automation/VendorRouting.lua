@@ -76,9 +76,12 @@ function VendorRouting:GetVendorsForFlavor(flavor)
         if rec.service ~= "repair" and rec.service ~= "vendor" then return end
         if type(rec.x) ~= "number" or type(rec.y) ~= "number" or type(rec.mapID) ~= "number" then return end
         local dKey = tostring(rec.npcID or rec.name or "") .. ":" .. tostring(rec.mapID) .. ":" .. tostring(rec.service)
-        if not seen[dKey] then
-            seen[dKey] = true
+        local idx = seen[dKey]
+        if not idx then
             all[#all + 1] = rec
+            seen[dKey] = #all
+        elseif all[idx].z == nil and type(rec.z) == "number" then
+            all[idx] = rec
         end
     end
 
@@ -217,12 +220,43 @@ function VendorRouting:EvaluateNeed(snapshot, currentPlan, skippedNodes)
         return nil
     end
 
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    -- Keep the active vendor when a co-located shopkeeper is negligibly closer to avoid A* thrashing
+    if head and head.kind == "vendor" and head.locations and head.locations[1]
+        and not (skippedNodes and skippedNodes[head.id])
+        and (not hasDamagedGear or head.canRepair or vendor.service ~= "repair")
+    then
+        local hLoc = head.locations[1]
+        local headDist = (net and net.PlanarDistance) and net:PlanarDistance(snapshot.position, hLoc) or math.huge
+        if headDist == math.huge and snapshot.position.uiMapID and hLoc.uiMapID and snapshot.position.uiMapID == hLoc.uiMapID then
+            local ax = snapshot.position.mapX or ((snapshot.position.coordSpace == "map") and snapshot.position.x)
+            local ay = snapshot.position.mapY or ((snapshot.position.coordSpace == "map") and snapshot.position.y)
+            local hx = hLoc.mapX or hLoc.x
+            local hy = hLoc.mapY or hLoc.y
+            if ax and ay and hx and hy then
+                headDist = math.sqrt((ax - hx) ^ 2 + (ay - hy) ^ 2) * 40
+            end
+        end
+        if headDist < math.huge and (not maxYards or headDist <= maxYards) and headDist <= (dist + 40) then
+            vendor = {
+                npcID = head.npcID,
+                name = head.vendorName,
+                service = head.canRepair and "repair" or "vendor",
+                mapID = hLoc.uiMapID,
+                instanceID = hLoc.instanceID,
+                x = hLoc.mapX or hLoc.x,
+                y = hLoc.mapY or hLoc.y,
+                z = hLoc.z,
+            }
+            dist = headDist
+        end
+    end
+
     local nid = "vendor:" .. tostring(vendor.npcID or vendor.name or "npc")
     if skippedNodes and skippedNodes[nid] then
         return nil
     end
 
-    local net = CR.Navigation and CR.Navigation.TravelNetwork
     local instID = vendor.instanceID or (vendor.mapID and net and net.GetInstanceForMap and net:GetInstanceForMap(vendor.mapID)) or 1
     local reason = urgentBags and "bags_full"
         or (urgentRepair and "low_durability")
@@ -249,6 +283,7 @@ function VendorRouting:EvaluateNeed(snapshot, currentPlan, skippedNodes)
                 instanceID = instID,
                 x = vendor.x,
                 y = vendor.y,
+                z = (type(vendor.z) == "number") and vendor.z or nil,
                 mapX = vendor.x,
                 mapY = vendor.y,
                 coordSpace = "map",

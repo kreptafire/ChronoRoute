@@ -803,6 +803,86 @@ do
     _G.C_QuestLog = savedQL
     _G.C_SuperTrack = savedST
     _G.QuestObjectiveTracker = savedQOT
+
+    -- Overflow test: 12 watched quests with height-budgeted ObjectiveTrackerFrame (h=360 => cap=6)
+    -- promotes Step #1 turn-in (950) and Step #2 (951) to top of watch list and prevents echo re-solves.
+    local rqt = CR.Automation.RouteQuestTracker
+    local savedQL2 = _G.C_QuestLog
+    local savedST2 = _G.C_SuperTrack
+    local savedQOT2 = _G.QuestObjectiveTracker
+    local savedOTF2 = _G.ObjectiveTrackerFrame
+    local savedGT2 = _G.GetTime
+    local savedSync = rqt._syncingWatches
+    local savedIgnore = rqt._ignoreWatchUpdateUntil
+    _G.GetTime = function() return 5000 end
+
+    local watched = { 940, 941, 942, 943, 944, 945, 946, 947, 948, 949, 950, 951 }
+    local addCalls, removeCalls, markDirtyCalls = 0, 0, 0
+    local function findWatchIdx(qID)
+        for idx, id in ipairs(watched) do
+            if id == qID then return idx end
+        end
+        return nil
+    end
+    _G.ObjectiveTrackerFrame = {
+        GetHeight = function() return 360 end,
+    }
+    _G.QuestObjectiveTracker = {
+        MarkDirty = function() markDirtyCalls = markDirtyCalls + 1 end,
+    }
+    _G.C_QuestLog = {
+        GetNumQuestWatches = function() return #watched end,
+        GetQuestIDForQuestWatchIndex = function(i) return watched[i] end,
+        AddQuestWatch = function(qID)
+            addCalls = addCalls + 1
+            if not findWatchIdx(qID) then
+                watched[#watched + 1] = qID
+            end
+        end,
+        RemoveQuestWatch = function(qID)
+            removeCalls = removeCalls + 1
+            local idx = findWatchIdx(qID)
+            if idx then
+                table.remove(watched, idx)
+            end
+        end,
+    }
+    _G.C_SuperTrack = {
+        SetSuperTrackedQuestID = function() end,
+    }
+
+    local overflowActive = {}
+    for qid = 940, 951 do
+        overflowActive[qid] = { questID = qid, isComplete = (qid == 950) }
+    end
+    local overflowPlan = {
+        orderedNodes = {
+            { id = "turnin:950", kind = "turnin", questID = 950 },
+            { id = "obj:951:1", kind = "objective", questID = 951 },
+        },
+    }
+    local overflowSnap = { activeQuests = overflowActive }
+
+    rqt:SyncWatches(overflowPlan, overflowSnap)
+    assertEq(#watched, 6, "SyncWatches must cap watched quests to ObjectiveTracker height budget (6)")
+    assertEq(watched[1], 950, "Current turn-in quest 950 must be promoted to watch index 1")
+    assertEq(watched[2], 951, "Next quest 951 must be at watch index 2")
+    assertEq(markDirtyCalls, 1, "Reordering watches must MarkDirty QuestObjectiveTracker once")
+    assertEq(rqt:IsSyncingWatches(), true, "SyncWatches reorder must guard QUEST_WATCH_UPDATE echo")
+
+    local prevAdds, prevRemoves, prevDirty = addCalls, removeCalls, markDirtyCalls
+    rqt:SyncWatches(overflowPlan, overflowSnap)
+    assertEq(addCalls, prevAdds, "Repeated SyncWatches with identical watch order must not re-add")
+    assertEq(removeCalls, prevRemoves, "Repeated SyncWatches with identical watch order must not remove")
+    assertEq(markDirtyCalls, prevDirty, "Repeated SyncWatches with identical watch order must not MarkDirty")
+
+    rqt._syncingWatches = savedSync
+    rqt._ignoreWatchUpdateUntil = savedIgnore or 0
+    _G.GetTime = savedGT2
+    _G.ObjectiveTrackerFrame = savedOTF2
+    _G.QuestObjectiveTracker = savedQOT2
+    _G.C_SuperTrack = savedST2
+    _G.C_QuestLog = savedQL2
 end
 
 print("[Test 12] ObjectiveAreaGuidance, Arrow Lookahead/ETA & XPBuffBar Cooldown Filter")
@@ -3358,6 +3438,122 @@ do
     assertTrue(fmt:find("Sell Trash & Repair:", 1, true) ~= nil and fmt:find("Trull", 1, true) ~= nil, "TrackerDock must format Sell Trash & Repair: Trull")
     assertEq(ml:GetRouteStyle("vendor").badge, "$", "Vendor marker badge must be '$'")
 
+    -- 6) Elevation preservation on duplicate service records + active vendor stability + behind-counter smart approach
+    local net = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local arr = assert(CR.Navigation.Arrow, "Arrow required")
+    local savedLibStubV = _G.LibStub
+    local savedIndexByFlavor = vr._indexByFlavor
+    local savedPlanV = CR.currentPlan
+    local savedLastSnapV = CR.lastSnapshot
+    local savedSteerV = CR.EventBus._lastSteerKey
+
+    vr._serviceOverride = nil
+    vr._indexByFlavor = {}
+    local wVendorPos = net:ToWorldPos({ uiMapID = 1452, instanceID = 1, x = 61.72, y = 38.03, coordSpace = "map" })
+    local mockLibV = {
+        serviceLocations = {
+            forever = {
+                { faction = "B", mapID = 1452, mapName = "Winterspring", name = "Wixxrak", npcID = 11184, service = "repair", x = 61.70, y = 38.00 },
+                { faction = "B", mapID = 1452, mapName = "Winterspring", name = "Wixxrak", npcID = 11184, service = "repair", x = 61.72, y = 38.03, z = 721.5 },
+            },
+        },
+        ForeverNavigation = {
+            HasMap = function(inst) return inst == 1 end,
+            Route = function(inst, from, to)
+                local dToExact = math.sqrt(((to.x or 0) - wVendorPos.x) ^ 2 + ((to.y or 0) - wVendorPos.y) ^ 2)
+                if dToExact < 1.0 then
+                    return { state = "unavailable", reason = "surface" }
+                end
+                if dToExact >= 4.0 then
+                    return {
+                        state = "ready",
+                        path = {
+                            { x = from.x, y = from.y, z = 720.0 },
+                            { x = (from.x + to.x) * 0.5 + 35, y = (from.y + to.y) * 0.5 + 45, z = 720.5 },
+                            { x = to.x, y = to.y, z = 721.0 },
+                        },
+                    }
+                end
+                return { state = "no_path" }
+            end,
+        },
+    }
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then return mockLibV end
+        return nil
+    end
+
+    local loadedList = vr:GetVendorsForFlavor("forever")
+    local wixxRec = nil
+    for _, rec in ipairs(loadedList) do
+        if rec.npcID == 11184 and rec.mapID == 1452 then wixxRec = rec break end
+    end
+    assertTrue(wixxRec ~= nil and wixxRec.z == 721.5, "GetVendorsForFlavor must prefer duplicate service record that carries z")
+
+    local evalWinSnap = {
+        flavor = "forever",
+        faction = "Alliance",
+        position = { uiMapID = 1452, instanceID = 1, x = 58.0, y = 38.0, mapX = 58.0, mapY = 38.0, coordSpace = "map" },
+        freeBagSlots = 2,
+        trashCount = 5,
+        hasTrash = true,
+        lowestDurability = 80,
+        damagedSlots = 2,
+        hasDamagedGear = true,
+    }
+    local evalWixxNode = vr:EvaluateNeed(evalWinSnap, { orderedNodes = {} })
+    assertTrue(evalWixxNode ~= nil and evalWixxNode.locations and evalWixxNode.locations[1], "EvaluateNeed must resolve Wixxrak node")
+    assertEq(evalWixxNode.locations[1].z, 721.5, "Vendor node locations[1] must preserve vendor.z")
+    local wConverted = net:ToWorldPos(evalWixxNode.locations[1])
+    assertEq(wConverted.z, 721.5, "TravelNetwork:ToWorldPos must preserve z")
+
+    -- Active vendor stability: two vendors 20y apart; moving slightly closer to B keeps active vendor A
+    vr._serviceOverride = {
+        { faction = "A", mapID = 1452, name = "VendorA", npcID = 90001, service = "repair", x = 60.0, y = 38.0, z = 721.0 },
+        { faction = "A", mapID = 1452, name = "VendorB", npcID = 90002, service = "repair", x = 60.5, y = 38.0, z = 721.0 },
+    }
+    local snapAtA = {
+        flavor = "forever", faction = "Alliance",
+        position = { uiMapID = 1452, instanceID = 1, x = 59.9, y = 38.0, mapX = 59.9, mapY = 38.0, coordSpace = "map" },
+        freeBagSlots = 2, trashCount = 5, hasTrash = true, lowestDurability = 70, damagedSlots = 2, hasDamagedGear = true,
+    }
+    local planWithA = { orderedNodes = { vr:EvaluateNeed(snapAtA, { orderedNodes = {} }) } }
+    assertEq(planWithA.orderedNodes[1].npcID, 90001, "Initial closest vendor must be VendorA")
+    local snapSlightlyCloserToB = {
+        flavor = "forever", faction = "Alliance",
+        position = { uiMapID = 1452, instanceID = 1, x = 60.3, y = 38.0, mapX = 60.3, mapY = 38.0, coordSpace = "map" },
+        freeBagSlots = 2, trashCount = 5, hasTrash = true, lowestDurability = 70, damagedSlots = 2, hasDamagedGear = true,
+    }
+    local keptNode = vr:EvaluateNeed(snapSlightlyCloserToB, planWithA)
+    assertEq(keptNode.npcID, 90001, "Slightly closer co-located VendorB (within 40y) must keep active VendorA without thrashing")
+
+    -- Smart pathing to behind-counter vendor resolves approach point cleanly without combat retry
+    vr._serviceOverride = nil
+    vr._indexByFlavor = {}
+    tp:Cancel()
+    tp:ClearCache()
+    ml:Clear()
+    arr:Clear()
+    CR.EventBus._lastSteerKey = nil
+    local pBehind = vr:InjectVendorStep(MakePlan(), evalWinSnap)
+    CR.EventBus:DispatchPlan(pBehind, evalWinSnap)
+    assertTrue(#ml.rawPoints >= 3, "Vendor behind counter must receive curved smart approach path (" .. tostring(#ml.rawPoints) .. ")")
+    assertTrue(math.abs((ml.rawPoints[2].y or 0) - (((wVendorPos.y or 0) + (net:ToWorldPos(evalWinSnap.position).y or 0)) * 0.5)) > 15,
+        "Vendor rawPoints must reflect smart curved road bend rather than linear fallback")
+    assertEq(tp.lastUsedApproach, true, "TerrainPathfinder must record lastUsedApproach=true after probing approach spot")
+    assertEq(tp._pendingCombatRetry, nil, "Surface fallback resolution must not queue _pendingCombatRetry")
+    assertTrue(arr.target and arr.target.polyline and #arr.target.polyline >= 3, "Arrow.target.polyline must update with curved smart path")
+
+    tp:Cancel()
+    tp:ClearCache()
+    ml:Clear()
+    arr:Clear()
+    CR.EventBus._lastSteerKey = savedSteerV
+    CR.currentPlan = savedPlanV
+    CR.lastSnapshot = savedLastSnapV
+    _G.LibStub = savedLibStubV
+    vr._indexByFlavor = {}
     vr._serviceOverride = savedServiceOverride
     vr._recentMerchantVisitUntil = savedCooldown
 end

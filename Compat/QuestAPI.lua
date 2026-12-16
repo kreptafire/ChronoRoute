@@ -118,6 +118,15 @@ function QuestAPI:TrackQuest(questID)
     return false
 end
 
+function QuestAPI:UntrackQuest(questID)
+    if type(questID) ~= "number" or questID <= 0 then return false end
+    if _G.C_QuestLog and type(_G.C_QuestLog.RemoveQuestWatch) == "function" then
+        local ok = pcall(_G.C_QuestLog.RemoveQuestWatch, questID)
+        return ok
+    end
+    return false
+end
+
 function QuestAPI:SuperTrackQuest(questID)
     if type(questID) ~= "number" or questID <= 0 then return false end
     if _G.C_SuperTrack and type(_G.C_SuperTrack.SetSuperTrackedQuestID) == "function" then

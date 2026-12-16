@@ -305,10 +305,11 @@ function CR:HandleSlashCommand(raw)
         local pinned = self.Config and self.Config.charDb and self.Config.charDb.manualPinnedQuestID
         local hasMarker = (self.Navigation.MapLines and self.Navigation.MapLines.targetMarker ~= nil)
         self:Print(string.format(
-            "NavDebug: libAPR=%s engine=%s hasMap(%s)=%s pathVerts=%s marker=%s pinnedQuest=%s",
+            "NavDebug: libAPR=%s engine=%s hasMap(%s)=%s pathVerts=%s marker=%s pinnedQuest=%s lastState=%s(%s) approach=%s",
             tostring(status.libLoaded), tostring(status.engineLoaded), tostring(inst),
             tostring(status.hasMap), tostring(status.activeVertices or 0),
-            tostring(hasMarker), tostring(pinned)
+            tostring(hasMarker), tostring(pinned),
+            tostring(status.lastState), tostring(status.lastReason), tostring(status.lastApproach)
         ))
     elseif cmd == "skip" or cmd == "next" then
         local ok, entry = self:SkipCurrentStep()

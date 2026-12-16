@@ -282,6 +282,7 @@ function TravelNetwork:ToWorldPos(pos)
 
     local px = IsSafeNumber(pos.x) and pos.x or nil
     local py = IsSafeNumber(pos.y) and pos.y or nil
+    local pz = IsSafeNumber(pos.z) and pos.z or nil
     local pmx = IsSafeNumber(pos.mapX) and pos.mapX or nil
     local pmy = IsSafeNumber(pos.mapY) and pos.mapY or nil
 
@@ -291,7 +292,7 @@ function TravelNetwork:ToWorldPos(pos)
         if pos.instanceID == instID and (pos._isWorld == true or pos.uiMapID == uiMapID) then
             return pos
         end
-        return { instanceID = instID, uiMapID = uiMapID, x = px, y = py, mapX = pmx, mapY = pmy, _isWorld = true }
+        return { instanceID = instID, uiMapID = uiMapID, x = px, y = py, z = pz, mapX = pmx, mapY = pmy, _isWorld = true }
     end
 
     local mx = isMapSpace and px or pmx
@@ -302,7 +303,7 @@ function TravelNetwork:ToWorldPos(pos)
             if ok and IsSafeNumber(cInst) and vec and vec.GetXY then
                 local okXY, wy, wx = pcall(vec.GetXY, vec)
                 if okXY and IsSafeNumber(wy) and IsSafeNumber(wx) then
-                    return { instanceID = cInst, uiMapID = uiMapID, x = wy, y = wx, mapX = mx, mapY = my, _isWorld = true }
+                    return { instanceID = cInst, uiMapID = uiMapID, x = wy, y = wx, z = pz, mapX = mx, mapY = my, _isWorld = true }
                 end
             end
         end
@@ -311,7 +312,7 @@ function TravelNetwork:ToWorldPos(pos)
             -- Map X increases West->East (UnitPosition Y decreases), Map Y increases North->South (UnitPosition X decreases)
             local wx = anchor.x - (my - anchor.mapY) * 40
             local wy = anchor.y - (mx - anchor.mapX) * 40
-            return { instanceID = anchor.instanceID, uiMapID = uiMapID, x = wx, y = wy, mapX = mx, mapY = my, _isWorld = true }
+            return { instanceID = anchor.instanceID, uiMapID = uiMapID, x = wx, y = wy, z = pz, mapX = mx, mapY = my, _isWorld = true }
         end
     end
 
@@ -321,6 +322,7 @@ function TravelNetwork:ToWorldPos(pos)
             uiMapID = uiMapID,
             x = px,
             y = py,
+            z = pz,
             mapX = pmx,
             mapY = pmy,
         }

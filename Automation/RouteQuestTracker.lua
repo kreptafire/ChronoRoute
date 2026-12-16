@@ -8,9 +8,27 @@ CR.Automation.RouteQuestTracker = RouteQuestTracker
 RouteQuestTracker._isSorting = false
 RouteQuestTracker._sortPending = false
 RouteQuestTracker._hooksInstalled = false
+RouteQuestTracker._campaignHooked = false
 RouteQuestTracker._isSortingQuestLog = false
 RouteQuestTracker._questLogSortPending = false
 RouteQuestTracker._questLogHooksInstalled = false
+RouteQuestTracker._syncingWatches = false
+RouteQuestTracker._ignoreWatchUpdateUntil = 0
+
+function RouteQuestTracker:IsSyncingWatches()
+    if self._syncingWatches then return true end
+    local now = (_G.GetTime and _G.GetTime()) or 0
+    return now > 0 and now <= (self._ignoreWatchUpdateUntil or 0)
+end
+
+local function ComputeMaxTrackedQuests()
+    local host = _G.ObjectiveTrackerFrame or _G.QuestWatchFrame
+    local h = host and host.GetHeight and host:GetHeight()
+    if type(h) == "number" and h >= 120 then
+        return math.max(5, math.min(12, math.floor((h - 34) / 52)))
+    end
+    return 8
+end
 
 function RouteQuestTracker:BuildRouteOrder(plan, activeQuests)
     local order = {}
@@ -86,10 +104,76 @@ function RouteQuestTracker:SyncWatches(plan, snapshot)
     end
     table.sort(trackList, function(a, b) return a.rank < b.rank end)
 
+    local maxTracked = ComputeMaxTrackedQuests()
+    local desiredList = {}
+    local desiredSet = {}
+    for _, item in ipairs(trackList) do
+        if #desiredList >= maxTracked then break end
+        desiredList[#desiredList + 1] = item.questID
+        desiredSet[item.questID] = true
+    end
+
+    local canQueryWatches = _G.C_QuestLog
+        and type(_G.C_QuestLog.GetNumQuestWatches) == "function"
+        and type(_G.C_QuestLog.GetQuestIDForQuestWatchIndex) == "function"
+    local currentWatches = {}
+    if canQueryWatches then
+        local numW = _G.C_QuestLog.GetNumQuestWatches() or 0
+        for i = 1, numW do
+            local qID = _G.C_QuestLog.GetQuestIDForQuestWatchIndex(i)
+            if type(qID) == "number" and qID > 0 then
+                currentWatches[#currentWatches + 1] = qID
+            end
+        end
+    end
+
+    if #desiredList > 0 and #desiredList < maxTracked and #currentWatches > 0 then
+        for _, qID in ipairs(currentWatches) do
+            if #desiredList >= maxTracked then break end
+            if activeQuests[qID] and not desiredSet[qID] then
+                desiredList[#desiredList + 1] = qID
+                desiredSet[qID] = true
+            end
+        end
+    end
+
     local qapi = CR.Compat.QuestAPI
     if qapi then
-        for _, item in ipairs(trackList) do
-            qapi:TrackQuest(item.questID)
+        if #desiredList > 0 then
+            local canReorder = (_G.C_QuestLog and type(_G.C_QuestLog.RemoveQuestWatch) == "function") == true
+            if canReorder then
+                local sameOrder = (#currentWatches == #desiredList)
+                if sameOrder then
+                    for i = 1, #desiredList do
+                        if currentWatches[i] ~= desiredList[i] then
+                            sameOrder = false
+                            break
+                        end
+                    end
+                end
+                if not sameOrder then
+                    self._syncingWatches = true
+                    local now = (_G.GetTime and _G.GetTime()) or 0
+                    self._ignoreWatchUpdateUntil = now + 0.5
+                    for i = #currentWatches, 1, -1 do
+                        qapi:UntrackQuest(currentWatches[i])
+                    end
+                    for _, qID in ipairs(desiredList) do
+                        qapi:TrackQuest(qID)
+                    end
+                    self._syncingWatches = false
+                    if _G.QuestObjectiveTracker and type(_G.QuestObjectiveTracker.MarkDirty) == "function" then
+                        pcall(_G.QuestObjectiveTracker.MarkDirty, _G.QuestObjectiveTracker)
+                    end
+                    if _G.CampaignQuestObjectiveTracker and type(_G.CampaignQuestObjectiveTracker.MarkDirty) == "function" then
+                        pcall(_G.CampaignQuestObjectiveTracker.MarkDirty, _G.CampaignQuestObjectiveTracker)
+                    end
+                end
+            else
+                for _, qID in ipairs(desiredList) do
+                    qapi:TrackQuest(qID)
+                end
+            end
         end
         local superTrackID = firstActive
         if CR.Config and CR.Config.Get and CR.Config:Get("mode") == "target" then
@@ -125,27 +209,11 @@ local function GetQuestLevelCompat(qID)
     return 0
 end
 
-function RouteQuestTracker:SortQuestBlocks(trackerOverride)
-    if self._isSorting then return end
-    if CR.Config and CR.Config.Get and CR.Config:Get("routeSortTracker") == false then return end
-    if _G.InCombatLockdown and _G.InCombatLockdown() then
-        self._sortAfterCombat = true
-        return
-    end
-
-    local tracker = trackerOverride or _G.QuestObjectiveTracker
+local function SortSingleTracker(self, tracker, routeOrder, manualPrio)
     if not tracker or type(tracker.GetExistingBlock) ~= "function" then return end
-    if not _G.C_QuestLog or type(_G.C_QuestLog.GetNumQuestWatches) ~= "function" then return end
-
-    self._isSorting = true
     local numWatches = _G.C_QuestLog.GetNumQuestWatches() or 0
-    if numWatches <= 1 then
-        self._isSorting = false
-        return
-    end
+    if numWatches <= 1 then return end
 
-    local routeOrder = self.routeOrder or {}
-    local manualPrio = GetManualPriorityMap()
     local entries = {}
     for i = 1, numWatches do
         local qID = _G.C_QuestLog.GetQuestIDForQuestWatchIndex(i)
@@ -164,10 +232,7 @@ function RouteQuestTracker:SortQuestBlocks(trackerOverride)
         end
     end
 
-    if #entries <= 1 then
-        self._isSorting = false
-        return
-    end
+    if #entries <= 1 then return end
 
     table.sort(entries, function(a, b)
         if a.manualRank ~= b.manualRank then return a.manualRank < b.manualRank end
@@ -177,10 +242,7 @@ function RouteQuestTracker:SortQuestBlocks(trackerOverride)
     end)
 
     local parent = entries[1].block.GetParent and entries[1].block:GetParent()
-    if not parent then
-        self._isSorting = false
-        return
-    end
+    if not parent then return end
 
     -- Clear all points first to avoid cyclic anchors when reordering blocks
     for _, entry in ipairs(entries) do
@@ -199,7 +261,30 @@ function RouteQuestTracker:SortQuestBlocks(trackerOverride)
         end
         prevBlock = blk
     end
+end
 
+function RouteQuestTracker:SortQuestBlocks(trackerOverride)
+    if self._isSorting then return end
+    if CR.Config and CR.Config.Get and CR.Config:Get("routeSortTracker") == false then return end
+    if _G.InCombatLockdown and _G.InCombatLockdown() then
+        self._sortAfterCombat = true
+        return
+    end
+    if not _G.C_QuestLog or type(_G.C_QuestLog.GetNumQuestWatches) ~= "function" then return end
+
+    self._isSorting = true
+    local routeOrder = self.routeOrder or {}
+    local manualPrio = GetManualPriorityMap()
+    if trackerOverride then
+        SortSingleTracker(self, trackerOverride, routeOrder, manualPrio)
+    else
+        if _G.QuestObjectiveTracker then
+            SortSingleTracker(self, _G.QuestObjectiveTracker, routeOrder, manualPrio)
+        end
+        if _G.CampaignQuestObjectiveTracker then
+            SortSingleTracker(self, _G.CampaignQuestObjectiveTracker, routeOrder, manualPrio)
+        end
+    end
     self._isSorting = false
 end
 
@@ -572,6 +657,15 @@ function RouteQuestTracker:InstallHooks()
                 end)
             end
             self._hooksInstalled = true
+        end
+    end
+
+    if not self._campaignHooked and _G.CampaignQuestObjectiveTracker and _G.hooksecurefunc then
+        if type(_G.CampaignQuestObjectiveTracker.LayoutContents) == "function" then
+            _G.hooksecurefunc(_G.CampaignQuestObjectiveTracker, "LayoutContents", function()
+                RouteQuestTracker:ScheduleSort()
+            end)
+            self._campaignHooked = true
         end
     end
 
