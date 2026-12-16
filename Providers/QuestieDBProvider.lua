@@ -100,9 +100,13 @@ function Provider:AcquireLibrary()
     return nil
 end
 
-function Provider:IsAvailable(snapshot)
+function Provider:IsAvailable(snapshot, options)
     local flavor = snapshot and snapshot.flavor
     if flavor == "retail" then return false end
+    -- Skip slow runtime full-DB scan if the offline prebuilt graph is loaded
+    if not (options and options.forceRuntimeDB) and CR.Providers.PrebuiltGraph and CR.Providers.PrebuiltGraph:IsAvailable(snapshot) then
+        return false
+    end
     local lib = self:AcquireLibrary()
     return lib ~= nil and type(lib.Quest) == "table"
 end

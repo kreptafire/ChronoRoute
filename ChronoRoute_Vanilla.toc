@@ -14,7 +14,9 @@ Compat\QuestAPI.lua
 Compat\CharacterAPI.lua
 Core\Config.lua
 Graph\QuestGraph.lua
+Data\Graph_Forever.lua
 Providers\ProviderRegistry.lua
+Providers\PrebuiltGraphProvider.lua
 Providers\QuestieDBProvider.lua
 Providers\BtWQuestsProvider.lua
 Providers\NativeAPIProvider.lua

@@ -1,0 +1,614 @@
+#!/usr/bin/env node
+// Offline Quest Graph compiler for WoW Forever (reads QuestieDB_Forever.toc + support files).
+// Usage: node tools/build_forever_graph.mjs
+
+import fs from "node:fs";
+import path from "node:path";
+import zlib from "node:zlib";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CHRONO_ROOT = path.resolve(__dirname, "..");
+const QUESTIEDB_ROOT = path.resolve(CHRONO_ROOT, "..", "QuestieDB");
+const TOC_PATH = path.join(QUESTIEDB_ROOT, "QuestieDB_Forever.toc");
+const OUT_PATH = path.join(CHRONO_ROOT, "Data", "Graph_Forever.lua");
+
+// Minimal RFC 8949 CBOR decoder supporting major types 0-7
+function decodeCBOR(buf) {
+    let offset = 0;
+
+    function readUInt(n) {
+        let val = 0;
+        for (let i = 0; i < n; i++) {
+            val = val * 256 + buf[offset++];
+        }
+        return val;
+    }
+
+    function readBigUInt64() {
+        const hi = buf.readUInt32BE(offset);
+        const lo = buf.readUInt32BE(offset + 4);
+        offset += 8;
+        const combined = hi * 4294967296 + lo;
+        return Number.isSafeInteger(combined) ? combined : Number(BigInt(hi) * 4294967296n + BigInt(lo));
+    }
+
+    function readArg(info) {
+        if (info < 24) return info;
+        if (info === 24) return buf[offset++];
+        if (info === 25) return readUInt(2);
+        if (info === 26) {
+            const v = buf.readUInt32BE(offset);
+            offset += 4;
+            return v;
+        }
+        if (info === 27) return readBigUInt64();
+        throw new Error(`Unsupported CBOR length info: ${info} at ${offset}`);
+    }
+
+    function decodeFloat16(u16) {
+        const exp = (u16 & 0x7c00) >> 10;
+        const frac = u16 & 0x03ff;
+        const sign = (u16 & 0x8000) ? -1 : 1;
+        if (exp === 0) return sign * Math.pow(2, -14) * (frac / 1024);
+        if (exp === 0x1f) return frac ? NaN : sign * Infinity;
+        return sign * Math.pow(2, exp - 15) * (1 + frac / 1024);
+    }
+
+    function readValue() {
+        const initial = buf[offset++];
+        const major = initial >> 5;
+        const info = initial & 0x1f;
+
+        if (major === 0) {
+            return readArg(info);
+        }
+        if (major === 1) {
+            return -1 - readArg(info);
+        }
+        if (major === 2 || major === 3) {
+            if (info === 31) {
+                const chunks = [];
+                while (buf[offset] !== 0xff) {
+                    chunks.push(Buffer.from(readValue()));
+                }
+                offset++;
+                return Buffer.concat(chunks).toString("utf8");
+            }
+            const len = readArg(info);
+            const str = buf.subarray(offset, offset + len).toString("utf8");
+            offset += len;
+            return str;
+        }
+        if (major === 4) {
+            const arr = [];
+            if (info === 31) {
+                while (buf[offset] !== 0xff) arr.push(readValue());
+                offset++;
+                return arr;
+            }
+            const len = readArg(info);
+            for (let i = 0; i < len; i++) arr.push(readValue());
+            return arr;
+        }
+        if (major === 5) {
+            const obj = {};
+            if (info === 31) {
+                while (buf[offset] !== 0xff) {
+                    const k = readValue();
+                    obj[k] = readValue();
+                }
+                offset++;
+                return obj;
+            }
+            const len = readArg(info);
+            for (let i = 0; i < len; i++) {
+                const k = readValue();
+                obj[k] = readValue();
+            }
+            return obj;
+        }
+        if (major === 6) {
+            readArg(info); // tag
+            return readValue();
+        }
+        if (major === 7) {
+            if (info === 20) return false;
+            if (info === 21) return true;
+            if (info === 22) return null;
+            if (info === 23) return undefined;
+            if (info === 24) {
+                const v = buf[offset++];
+                return v;
+            }
+            if (info === 25) {
+                const u16 = buf.readUInt16BE(offset);
+                offset += 2;
+                return decodeFloat16(u16);
+            }
+            if (info === 26) {
+                const v = buf.readFloatBE(offset);
+                offset += 4;
+                return v;
+            }
+            if (info === 27) {
+                const v = buf.readDoubleBE(offset);
+                offset += 8;
+                return v;
+            }
+        }
+        throw new Error(`Unsupported CBOR major=${major} info=${info} at ${offset}`);
+    }
+
+    return readValue();
+}
+
+function parseTocMetadata(tocPath) {
+    const raw = fs.readFileSync(tocPath, "utf8");
+    const kv = Object.create(null);
+    for (const line of raw.split(/\r?\n/)) {
+        if (!line.startsWith("## X-")) continue;
+        const sep = line.indexOf(": ", 3);
+        if (sep === -1) continue;
+        const key = line.slice(3, sep);
+        const val = line.slice(sep + 2);
+        kv[key] = val;
+    }
+
+    function getStored(key) {
+        const val = kv[key];
+        if (!val) return null;
+        if (val.charCodeAt(0) !== 126) return val; // '~'
+        const m = val.match(/^~(\d+)~$/);
+        if (!m) return val;
+        const parts = Number(m[1]);
+        let acc = "";
+        for (let i = 1; i <= parts; i++) {
+            const p = kv[`${key}-${i}`];
+            if (!p) throw new Error(`Missing chunk ${key}-${i}`);
+            acc += p;
+        }
+        return acc;
+    }
+
+    function decodeField(key, compressed = false) {
+        const stored = getStored(key);
+        if (!stored) return null;
+        let bytes = Buffer.from(stored, "base64");
+        if (compressed) {
+            bytes = zlib.inflateSync(bytes);
+        }
+        return decodeCBOR(bytes);
+    }
+
+    return { kv, getStored, decodeField };
+}
+
+function parseAreaToUiMap(questieDbRoot) {
+    const p = path.join(questieDbRoot, "support", "Forever", "Zones", "areaIdToUiMapId.lua");
+    const content = fs.readFileSync(p, "utf8");
+    const map = new Map();
+    const overrideMap = new Map();
+    let inBase = false;
+    for (const line of content.split(/\r?\n/)) {
+        if (line.includes("ZoneDB.private.areaIdToUiMapId =")) {
+            inBase = true;
+            continue;
+        }
+        const m = line.match(/^\s*\[(\d+)\]\s*=\s*(\d+)/);
+        if (m) {
+            const areaId = Number(m[1]);
+            const uiMapId = Number(m[2]);
+            if (uiMapId > 0) {
+                if (inBase) map.set(areaId, uiMapId);
+                else overrideMap.set(areaId, uiMapId);
+            }
+        }
+    }
+    for (const [k, v] of overrideMap.entries()) map.set(k, v);
+    return map;
+}
+
+function parseDungeons(questieDbRoot) {
+    const p = path.join(questieDbRoot, "support", "Forever", "Zones", "dungeons.lua");
+    const content = fs.readFileSync(p, "utf8");
+    const dungeonInfo = new Map();
+    for (const line of content.split(/\r?\n/)) {
+        const m = line.match(/^\s*\[(\d+)\]\s*=\s*\{"([^"]+)",([^,]+),(\d+)/);
+        if (m) {
+            const areaId = Number(m[1]);
+            const name = m[2];
+            const parentArea = Number(m[4]);
+            dungeonInfo.set(areaId, { name, parentArea });
+            const altMatch = m[3].match(/\{([^}]+)\}/);
+            if (altMatch) {
+                for (const alt of altMatch[1].split(",")) {
+                    const altId = Number(alt.trim());
+                    if (altId > 0) dungeonInfo.set(altId, { name, parentArea });
+                }
+            }
+        }
+    }
+    return dungeonInfo;
+}
+
+function parseQuestXP(questieDbRoot) {
+    const xpMap = new Map();
+    for (const fname of ["xpDB-classic.lua", "xpDB-traces.lua"]) {
+        const p = path.join(questieDbRoot, "support", "Forever", "QuestXP", fname);
+        if (!fs.existsSync(p)) continue;
+        const content = fs.readFileSync(p, "utf8");
+        for (const line of content.split(/\r?\n/)) {
+            const m = line.match(/^\s*\[(\d+)\]\s*=\s*\{(-?\d+),\s*(\d+)\}/);
+            if (m) {
+                const qid = Number(m[1]);
+                const lvl = Number(m[2]);
+                const xp = Number(m[3]);
+                if (xp > 0) xpMap.set(qid, { level: lvl, xp });
+            }
+        }
+    }
+    return xpMap;
+}
+
+function luaString(s) {
+    return `"${String(s)
+        .replace(/\\/g, "\\\\")
+        .replace(/"/g, '\\"')
+        .replace(/\r/g, "")
+        .replace(/\n/g, "\\n")}"`;
+}
+
+function round2(n) {
+    return Math.round(n * 100) / 100;
+}
+
+function resolveEntityLocations(idList, kind, decodeField, areaToMap, cache) {
+    if (!Array.isArray(idList) || idList.length === 0) return [];
+    const prefix = kind === "npc" ? "X-Npc-" : "X-Object-";
+    const spawnField = kind === "npc" ? 7 : 4;
+    const out = [];
+    const seenZoneNpc = new Set();
+
+    for (const rawId of idList) {
+        const eid = Number(rawId);
+        if (!(eid > 0)) continue;
+        const cKey = `${kind}:${eid}`;
+        let spawns = cache.get(cKey);
+        if (spawns === undefined) {
+            spawns = decodeField(`${prefix}${eid}-${spawnField}`, false) || null;
+            cache.set(cKey, spawns);
+        }
+        if (!spawns || typeof spawns !== "object") continue;
+        for (const [areaStr, coords] of Object.entries(spawns)) {
+            const areaId = Number(areaStr);
+            const uiMapID = areaToMap.get(areaId);
+            if (!uiMapID || !Array.isArray(coords) || coords.length === 0) continue;
+            let sx = 0;
+            let sy = 0;
+            let count = 0;
+            for (const pt of coords) {
+                if (Array.isArray(pt) && typeof pt[0] === "number" && typeof pt[1] === "number" && pt[0] >= 0 && pt[1] >= 0) {
+                    sx += pt[0];
+                    sy += pt[1];
+                    count++;
+                }
+            }
+            if (count > 0) {
+                const dedupeKey = `${uiMapID}:${eid}`;
+                if (!seenZoneNpc.has(dedupeKey)) {
+                    seenZoneNpc.add(dedupeKey);
+                    out.push({
+                        m: uiMapID,
+                        x: round2(sx / count),
+                        y: round2(sy / count),
+                        id: eid,
+                    });
+                }
+            }
+        }
+    }
+    return out.slice(0, 3);
+}
+
+function serializeNumArray(arr) {
+    return `{${arr.filter((n) => typeof n === "number" && n > 0).join(",")}}`;
+}
+
+function serializeLocs(locs) {
+    const parts = locs.map((l) => `{m=${l.m},x=${l.x},y=${l.y},id=${l.id}}`);
+    return `{${parts.join(",")}}`;
+}
+
+function main() {
+    console.log("Reading QuestieDB_Forever.toc...");
+    const { decodeField } = parseTocMetadata(TOC_PATH);
+    const areaToMap = parseAreaToUiMap(QUESTIEDB_ROOT);
+    const dungeonAreas = parseDungeons(QUESTIEDB_ROOT);
+    const xpMap = parseQuestXP(QUESTIEDB_ROOT);
+
+    const questIds = decodeField("X-Quest-IDS", true);
+    if (!Array.isArray(questIds)) throw new Error("Failed to decode X-Quest-IDS");
+    console.log(`Decoded ${questIds.length} Quest IDs, ${areaToMap.size} zone mappings, ${xpMap.size} XP entries.`);
+
+    const entityCache = new Map();
+    const quests = new Map();
+    const children = new Map(); // preQuestID -> Set<childQuestID>
+    const repUnlockers = new Map(); // factionID -> Set<qID>
+    const byZone = new Map(); // uiMapID -> Set<qID>
+
+    let coordCount = 0;
+    let prereqEdgeCount = 0;
+    let repGatedCount = 0;
+    let dungeonQuestCount = 0;
+
+    for (const rawId of questIds) {
+        const qid = Number(rawId);
+        if (!(qid > 0)) continue;
+        const s = decodeField(`X-Quest-${qid}-S`, false);
+        if (!s || typeof s !== "object") continue;
+
+        const name = typeof s[1] === "string" && s[1].length > 0 ? s[1] : `Quest ${qid}`;
+        const minLevel = typeof s[4] === "number" ? s[4] : 1;
+        const questLevel = typeof s[5] === "number" ? s[5] : minLevel;
+        const maxLevel = typeof s[32] === "number" && s[32] > 0 ? s[32] : null;
+        const reqRaces = typeof s[6] === "number" && s[6] > 0 ? s[6] : null;
+        const reqClasses = typeof s[7] === "number" && s[7] > 0 ? s[7] : null;
+        const zoneOrSort = typeof s[17] === "number" ? s[17] : 0;
+        const specialFlags = typeof s[24] === "number" ? s[24] : 0;
+        const parentQuest = typeof s[25] === "number" && s[25] > 0 ? s[25] : null;
+        const nextInChain = typeof s[22] === "number" && s[22] > 0 ? s[22] : null;
+        const untilCompleted = typeof s[33] === "number" && s[33] > 0 ? s[33] : null;
+
+        const startedBy = decodeField(`X-Quest-${qid}-2`, false);
+        const finishedBy = decodeField(`X-Quest-${qid}-3`, false);
+        const rawObjectives = decodeField(`X-Quest-${qid}-10`, false);
+        const preGroup = decodeField(`X-Quest-${qid}-12`, false);
+        const preSingle = decodeField(`X-Quest-${qid}-13`, false);
+        const exclusiveTo = decodeField(`X-Quest-${qid}-16`, false);
+        const reqSkill = decodeField(`X-Quest-${qid}-18`, false);
+        const minRep = decodeField(`X-Quest-${qid}-19`, false);
+        const maxRep = decodeField(`X-Quest-${qid}-20`, false);
+        const repReward = decodeField(`X-Quest-${qid}-26`, false);
+
+        const starters = [];
+        if (startedBy && typeof startedBy === "object") {
+            const npcIds = Array.isArray(startedBy) ? startedBy[0] : startedBy[1];
+            const objIds = Array.isArray(startedBy) ? startedBy[1] : startedBy[2];
+            starters.push(...resolveEntityLocations(npcIds, "npc", decodeField, areaToMap, entityCache));
+            starters.push(...resolveEntityLocations(objIds, "object", decodeField, areaToMap, entityCache));
+        }
+        const finishers = [];
+        if (finishedBy && typeof finishedBy === "object") {
+            const npcIds = Array.isArray(finishedBy) ? finishedBy[0] : finishedBy[1];
+            const objIds = Array.isArray(finishedBy) ? finishedBy[1] : finishedBy[2];
+            finishers.push(...resolveEntityLocations(npcIds, "npc", decodeField, areaToMap, entityCache));
+            finishers.push(...resolveEntityLocations(objIds, "object", decodeField, areaToMap, entityCache));
+        }
+
+        const objectives = [];
+        if (rawObjectives && typeof rawObjectives === "object") {
+            for (const gKey of ["1", "2"]) {
+                const grp = rawObjectives[Number(gKey)];
+                if (!Array.isArray(grp)) continue;
+                const kind = gKey === "2" ? "interact" : "kill";
+                for (const entry of grp) {
+                    const eid = Array.isArray(entry) ? Number(entry[0]) : Number(entry);
+                    if (eid > 0) {
+                        const locs = resolveEntityLocations([eid], kind === "interact" ? "object" : "npc", decodeField, areaToMap, entityCache);
+                        objectives.push({ kind, locs });
+                    }
+                }
+            }
+        }
+
+        let zoneMapID = zoneOrSort > 0 ? areaToMap.get(zoneOrSort) || null : null;
+        const isDungeon = zoneOrSort > 0 && dungeonAreas.has(zoneOrSort);
+        if (!zoneMapID && isDungeon) {
+            const dInfo = dungeonAreas.get(zoneOrSort);
+            if (dInfo) zoneMapID = areaToMap.get(dInfo.parentArea) || null;
+        }
+        if (!zoneMapID && starters[0]) zoneMapID = starters[0].m;
+        if (!zoneMapID && finishers[0]) zoneMapID = finishers[0].m;
+        if (!zoneMapID && objectives[0] && objectives[0].locs[0]) zoneMapID = objectives[0].locs[0].m;
+
+        if (starters.length > 0 || finishers.length > 0 || objectives.some((o) => o.locs.length > 0)) {
+            coordCount++;
+        }
+
+        const prereqAll = Array.isArray(preGroup) ? preGroup.filter((n) => typeof n === "number" && n > 0) : [];
+        const prereqAny = Array.isArray(preSingle) ? preSingle.filter((n) => typeof n === "number" && n > 0) : [];
+        prereqEdgeCount += prereqAll.length + prereqAny.length;
+
+        for (const p of [...prereqAll, ...prereqAny]) {
+            if (!children.has(p)) children.set(p, new Set());
+            children.get(p).add(qid);
+        }
+
+        const blockedAfter = [];
+        if (nextInChain) blockedAfter.push(nextInChain);
+        if (untilCompleted && untilCompleted !== nextInChain) blockedAfter.push(untilCompleted);
+
+        const parsedRepReward = [];
+        if (Array.isArray(repReward)) {
+            for (const pair of repReward) {
+                if (Array.isArray(pair) && typeof pair[0] === "number" && typeof pair[1] === "number" && pair[1] > 0) {
+                    parsedRepReward.push([pair[0], pair[1]]);
+                    if (!repUnlockers.has(pair[0])) repUnlockers.set(pair[0], new Set());
+                    repUnlockers.get(pair[0]).add(qid);
+                }
+            }
+        }
+
+        let parsedMinRep = null;
+        if (Array.isArray(minRep) && typeof minRep[0] === "number") {
+            parsedMinRep = [minRep[0], typeof minRep[1] === "number" ? minRep[1] : 0];
+            repGatedCount++;
+        }
+
+        let parsedMaxRep = null;
+        if (Array.isArray(maxRep) && typeof maxRep[0] === "number") {
+            parsedMaxRep = [maxRep[0], typeof maxRep[1] === "number" ? maxRep[1] : 0];
+        }
+
+        const xpEntry = xpMap.get(qid);
+        const rewardXP = xpEntry ? xpEntry.xp : 0;
+
+        if (isDungeon) dungeonQuestCount++;
+        if (zoneMapID) {
+            if (!byZone.has(zoneMapID)) byZone.set(zoneMapID, new Set());
+            byZone.get(zoneMapID).add(qid);
+        }
+        for (const l of starters) {
+            if (!byZone.has(l.m)) byZone.set(l.m, new Set());
+            byZone.get(l.m).add(qid);
+        }
+
+        quests.set(qid, {
+            qid,
+            name,
+            minLevel,
+            questLevel,
+            maxLevel,
+            zoneMapID,
+            isDungeon,
+            dungeonMinLevel: isDungeon ? Math.max(1, questLevel - 4) : null,
+            dungeonMaxLevel: isDungeon ? questLevel + 3 : null,
+            rewardXP,
+            prereqAll,
+            prereqAny,
+            parentQuest,
+            exclusiveTo: Array.isArray(exclusiveTo) ? exclusiveTo.filter((n) => typeof n === "number" && n > 0) : [],
+            blockedAfter,
+            reqRaces,
+            reqClasses,
+            reqSkill: Array.isArray(reqSkill) && typeof reqSkill[0] === "number" ? [reqSkill[0], reqSkill[1] || 1] : null,
+            minRep: parsedMinRep,
+            maxRep: parsedMaxRep,
+            repReward: parsedRepReward,
+            isRepeatable: (specialFlags % 2) === 1,
+            starters,
+            finishers,
+            objectives: objectives.slice(0, 4),
+        });
+    }
+
+    // Memoized cycle-safe chainDepth & downstreamXP computation
+    const depthMemo = new Map();
+    const downXPMemo = new Map();
+    function computeChainStats(qid, stack = new Set()) {
+        if (depthMemo.has(qid)) return { depth: depthMemo.get(qid), dxp: downXPMemo.get(qid) };
+        if (stack.has(qid)) return { depth: 0, dxp: 0 };
+        stack.add(qid);
+        let maxChildDepth = 0;
+        let childXP = 0;
+        const cSet = children.get(qid);
+        if (cSet) {
+            for (const cid of cSet) {
+                const cRec = quests.get(cid);
+                const sub = computeChainStats(cid, stack);
+                if (sub.depth + 1 > maxChildDepth) maxChildDepth = sub.depth + 1;
+                if (cRec) {
+                    childXP += (cRec.rewardXP || 0) + 0.6 * sub.dxp;
+                }
+            }
+        }
+        stack.delete(qid);
+        depthMemo.set(qid, maxChildDepth);
+        downXPMemo.set(qid, Math.round(childXP));
+        return { depth: maxChildDepth, dxp: Math.round(childXP) };
+    }
+    for (const qid of quests.keys()) computeChainStats(qid);
+
+    // Emit chunked Lua 5.1 module
+    fs.mkdirSync(path.dirname(OUT_PATH), { recursive: true });
+    const lines = [];
+    lines.push("-- AUTO-GENERATED OFFLINE BY tools/build_forever_graph.mjs. DO NOT EDIT BY HAND.");
+    lines.push("local _, CR = ...");
+    lines.push("CR = CR or _G.ChronoRoute");
+    lines.push("CR.PrebuiltGraphs = CR.PrebuiltGraphs or {}");
+    lines.push("local Q, Z, R = {}, {}, {}");
+
+    const sortedIds = Array.from(quests.keys()).sort((a, b) => a - b);
+    const CHUNK_SIZE = 250;
+    for (let start = 0; start < sortedIds.length; start += CHUNK_SIZE) {
+        lines.push("do");
+        const end = Math.min(sortedIds.length, start + CHUNK_SIZE);
+        for (let i = start; i < end; i++) {
+            const q = quests.get(sortedIds[i]);
+            const fields = [
+                `n=${luaString(q.name)}`,
+                `ml=${q.minLevel}`,
+                `ql=${q.questLevel}`,
+            ];
+            if (q.maxLevel) fields.push(`xl=${q.maxLevel}`);
+            if (q.zoneMapID) fields.push(`z=${q.zoneMapID}`);
+            if (q.isDungeon) {
+                fields.push("d=true");
+                fields.push(`dl={${q.dungeonMinLevel},${q.dungeonMaxLevel}}`);
+            }
+            if (q.rewardXP > 0) fields.push(`xp=${q.rewardXP}`);
+            if (q.prereqAll.length > 0) fields.push(`pa=${serializeNumArray(q.prereqAll)}`);
+            if (q.prereqAny.length > 0) fields.push(`po=${serializeNumArray(q.prereqAny)}`);
+            if (q.parentQuest) fields.push(`pq=${q.parentQuest}`);
+            if (q.exclusiveTo.length > 0) fields.push(`ex=${serializeNumArray(q.exclusiveTo)}`);
+            if (q.blockedAfter.length > 0) fields.push(`ba=${serializeNumArray(q.blockedAfter)}`);
+            if (q.reqRaces) fields.push(`rm=${q.reqRaces}`);
+            if (q.reqClasses) fields.push(`cm=${q.reqClasses}`);
+            if (q.reqSkill) fields.push(`sk={${q.reqSkill[0]},${q.reqSkill[1]}}`);
+            if (q.minRep) fields.push(`mr={${q.minRep[0]},${q.minRep[1]}}`);
+            if (q.maxRep) fields.push(`xr={${q.maxRep[0]},${q.maxRep[1]}}`);
+            if (q.repReward.length > 0) {
+                fields.push(`rr={${q.repReward.map(([fid, amt]) => `{${fid},${amt}}`).join(",")}}`);
+            }
+            if (q.isRepeatable) fields.push("rp=true");
+            const cd = depthMemo.get(q.qid) || 0;
+            const dx = downXPMemo.get(q.qid) || 0;
+            if (cd > 0) fields.push(`cd=${cd}`);
+            if (dx > 0) fields.push(`dx=${dx}`);
+            if (q.starters.length > 0) fields.push(`st=${serializeLocs(q.starters)}`);
+            if (q.finishers.length > 0) fields.push(`fn=${serializeLocs(q.finishers)}`);
+            if (q.objectives.length > 0) {
+                const obParts = q.objectives.map((o) => `{k=${luaString(o.kind)},l=${serializeLocs(o.locs)}}`);
+                fields.push(`ob={${obParts.join(",")}}`);
+            }
+            lines.push(`Q[${q.qid}]={${fields.join(",")}}`);
+        }
+        lines.push("end");
+    }
+
+    const sortedZones = Array.from(byZone.keys()).sort((a, b) => a - b);
+    for (let start = 0; start < sortedZones.length; start += 50) {
+        lines.push("do");
+        for (let i = start; i < Math.min(sortedZones.length, start + 50); i++) {
+            const z = sortedZones[i];
+            const list = Array.from(byZone.get(z)).sort((a, b) => a - b);
+            lines.push(`Z[${z}]={${list.join(",")}}`);
+        }
+        lines.push("end");
+    }
+
+    lines.push("do");
+    for (const fid of Array.from(repUnlockers.keys()).sort((a, b) => a - b)) {
+        const list = Array.from(repUnlockers.get(fid)).sort((a, b) => a - b);
+        lines.push(`R[${fid}]={${list.join(",")}}`);
+    }
+    lines.push("end");
+
+    lines.push("CR.PrebuiltGraphs.forever = {");
+    lines.push(`    meta = { flavor = "forever", questCount = ${quests.size}, prereqEdges = ${prereqEdgeCount}, zones = ${sortedZones.length} },`);
+    lines.push("    quests = Q,");
+    lines.push("    byZone = Z,");
+    lines.push("    repUnlockers = R,");
+    lines.push("}");
+
+    fs.writeFileSync(OUT_PATH, lines.join("\n") + "\n", "utf8");
+    const sizeKB = Math.round(fs.statSync(OUT_PATH).size / 1024);
+    console.log(
+        `Built Data/Graph_Forever.lua (${sizeKB} KB): ${quests.size} quests (${coordCount} with coords), ` +
+        `${prereqEdgeCount} prereq edges, ${dungeonQuestCount} dungeon quests, ` +
+        `${repGatedCount} rep-gated quests, ${repUnlockers.size} rep factions, ${sortedZones.length} zones.`
+    );
+}
+
+main();

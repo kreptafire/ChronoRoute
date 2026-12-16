@@ -13,6 +13,9 @@ function Scoring:EstimateQuestXP(quest, playerLevel)
         return quest.rewardXP
     end
     local qLevel = quest.questLevel or quest.minLevel or playerLevel or 1
+    if quest.maxLevel and playerLevel then
+        qLevel = math.max(qLevel, math.min(playerLevel, quest.maxLevel))
+    end
     if playerLevel and qLevel <= (playerLevel - self.GREY_OFFSET) then
         return 0
     end

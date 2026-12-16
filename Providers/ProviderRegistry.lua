@@ -77,7 +77,7 @@ function Registry:CollectQuests(snapshot, options)
     local records = {}
     local activeSources = {}
     for _, provider in ipairs(self.providers) do
-        if provider:IsAvailable(snapshot) then
+        if provider:IsAvailable(snapshot, options) then
             activeSources[#activeSources + 1] = provider.name
             local contributed = provider:CollectQuests(snapshot, options) or {}
             for qID, rec in pairs(contributed) do

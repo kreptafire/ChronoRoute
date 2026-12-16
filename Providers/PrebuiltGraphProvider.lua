@@ -1,0 +1,163 @@
+-- Offline-compiled Quest Graph provider (Forever QuestieDB + Retail BtWQuests).
+-- Priority 120: eliminates expensive runtime DB scanning on login/reload.
+local _, CR = ...
+CR = CR or _G.ChronoRoute
+
+local Provider = {
+    name = "PrebuiltGraph",
+    priority = 120,
+}
+CR.Providers.PrebuiltGraph = Provider
+
+local function ExpandLocations(compactLocs)
+    if type(compactLocs) ~= "table" or #compactLocs == 0 then return {} end
+    local out = {}
+    for _, l in ipairs(compactLocs) do
+        out[#out + 1] = {
+            uiMapID = l.m,
+            instanceID = 1,
+            x = l.x,
+            y = l.y,
+            npcID = l.id,
+            coordSpace = "map",
+        }
+    end
+    return out
+end
+
+local function ExpandQuest(qID, raw)
+    local starters = ExpandLocations(raw.st)
+    local finishers = raw.fn and ExpandLocations(raw.fn) or starters
+    local objectives = {}
+    if type(raw.ob) == "table" then
+        for idx, ob in ipairs(raw.ob) do
+            objectives[#objectives + 1] = {
+                index = idx,
+                kind = ob.k or "kill",
+                locations = ExpandLocations(ob.l),
+            }
+        end
+    end
+    local rewardRep = {}
+    if type(raw.rr) == "table" then
+        for _, pair in ipairs(raw.rr) do
+            rewardRep[#rewardRep + 1] = { factionID = pair[1], amount = pair[2] }
+        end
+    end
+    return {
+        questID = qID,
+        name = raw.n or ("Quest " .. qID),
+        source = "PrebuiltGraph",
+        minLevel = raw.ml or 1,
+        questLevel = raw.ql or raw.ml or 1,
+        maxLevel = raw.xl,
+        zoneMapID = raw.z,
+        isDungeon = raw.d == true,
+        dungeonMinLevel = raw.dl and raw.dl[1] or nil,
+        dungeonMaxLevel = raw.dl and raw.dl[2] or nil,
+        rewardXP = raw.xp or 0,
+        prereqAll = raw.pa or {},
+        prereqAny = raw.po or {},
+        parentQuestID = raw.pq,
+        exclusiveWith = raw.ex or {},
+        blockedAfter = raw.ba or {},
+        reqRaceMask = raw.rm,
+        reqClassMask = raw.cm,
+        reqFaction = raw.fc,
+        reqSkill = raw.sk and { skillID = raw.sk[1], rank = raw.sk[2] } or nil,
+        minRep = raw.mr and { factionID = raw.mr[1], standing = raw.mr[2] } or nil,
+        maxRep = raw.xr and { factionID = raw.xr[1], standing = raw.xr[2] } or nil,
+        rewardRep = rewardRep,
+        isRepeatable = raw.rp == true,
+        chainDepth = raw.cd or 0,
+        downstreamXP = raw.dx or 0,
+        starters = starters,
+        finishers = finishers,
+        objectives = objectives,
+    }
+end
+
+function Provider:GetDataset(flavor)
+    local graphs = CR.PrebuiltGraphs
+    if type(graphs) ~= "table" then return nil end
+    if graphs[flavor] then return graphs[flavor] end
+    if (flavor == "vanilla" or flavor == "classic") and graphs.forever then
+        return graphs.forever
+    end
+    return nil
+end
+
+function Provider:IsAvailable(snapshot)
+    local flavor = snapshot and snapshot.flavor or "forever"
+    return self:GetDataset(flavor) ~= nil
+end
+
+function Provider:CollectQuests(snapshot, options)
+    options = options or {}
+    local flavor = snapshot and snapshot.flavor or "forever"
+    local ds = self:GetDataset(flavor)
+    if not ds or type(ds.quests) ~= "table" then return {} end
+
+    local wanted = {}
+    local function addQuestWithPrereqs(qID, depth)
+        if type(qID) ~= "number" or qID <= 0 or wanted[qID] or (depth or 0) > 12 then return end
+        local raw = ds.quests[qID]
+        if not raw then return end
+        wanted[qID] = true
+        for _, p in ipairs(raw.pa or {}) do addQuestWithPrereqs(p, (depth or 0) + 1) end
+        for _, p in ipairs(raw.po or {}) do addQuestWithPrereqs(p, (depth or 0) + 1) end
+        if raw.pq then addQuestWithPrereqs(raw.pq, (depth or 0) + 1) end
+        -- Pull in reputation unlockers if quest is rep-gated
+        if raw.mr and ds.repUnlockers and ds.repUnlockers[raw.mr[1]] then
+            for _, uqID in ipairs(ds.repUnlockers[raw.mr[1]]) do
+                addQuestWithPrereqs(uqID, (depth or 0) + 1)
+            end
+        end
+    end
+
+    local useFull = options.fullGraph == true
+    local configMode = CR.Config and CR.Config.Get and CR.Config:Get("mode")
+    local configPreset = CR.Config and CR.Config.Get and CR.Config:Get("autoPreset")
+    if not useFull and configMode == "auto" and (configPreset == "completionist" or configPreset == "reputation" or configPreset == "dungeons") then
+        useFull = true
+    end
+
+    if useFull then
+        for qID, raw in pairs(ds.quests) do
+            wanted[qID] = true
+        end
+    else
+        -- Scope fast working set: current zone, explicit zones, active quest log, and targets (+ transitive prereqs & rep unlockers)
+        local zones = {}
+        if options.zones then
+            for _, z in ipairs(options.zones) do zones[z] = true end
+        elseif snapshot and snapshot.position and snapshot.position.uiMapID then
+            zones[snapshot.position.uiMapID] = true
+        end
+        for z in pairs(zones) do
+            for _, qID in ipairs((ds.byZone and ds.byZone[z]) or {}) do
+                addQuestWithPrereqs(qID, 0)
+            end
+        end
+        for qID in pairs((snapshot and snapshot.activeQuests) or {}) do
+            addQuestWithPrereqs(qID, 0)
+        end
+        for _, qID in ipairs(options.questIDs or (CR.Config and CR.Config.GetTargetQuests and CR.Config:GetTargetQuests()) or {}) do
+            addQuestWithPrereqs(qID, 0)
+        end
+        if not next(wanted) then
+            for qID in pairs(ds.quests) do wanted[qID] = true end
+        end
+    end
+
+    local records = {}
+    for qID in pairs(wanted) do
+        local raw = ds.quests[qID]
+        if raw then
+            records[qID] = ExpandQuest(qID, raw)
+        end
+    end
+    return records
+end
+
+CR.Providers.Registry:Register(Provider)

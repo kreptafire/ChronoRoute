@@ -8,6 +8,8 @@ CR.Graph.SpatialCluster = SpatialCluster
 SpatialCluster.HUB_RADIUS_YARDS = 80
 SpatialCluster.AREA_RADIUS_YARDS = 150
 
+local MAP_PCT_TO_YARDS = 40
+
 local function PrimaryLocation(node, playerPos)
     local locs = node and node.locations
     if type(locs) ~= "table" or #locs == 0 then
@@ -17,8 +19,11 @@ local function PrimaryLocation(node, playerPos)
         local best, bestDistSq = locs[1], math.huge
         for _, loc in ipairs(locs) do
             if loc.uiMapID == playerPos.uiMapID and (loc.x ~= 0 or loc.y ~= 0) then
-                local dx = (loc.x or 0) - (playerPos.x or 0)
-                local dy = (loc.y or 0) - (playerPos.y or 0)
+                local px = loc.coordSpace == "map" and (playerPos.mapX or playerPos.x or 0) or (playerPos.x or 0)
+                local py = loc.coordSpace == "map" and (playerPos.mapY or playerPos.y or 0) or (playerPos.y or 0)
+                local scale = loc.coordSpace == "map" and MAP_PCT_TO_YARDS or 1
+                local dx = ((loc.x or 0) - px) * scale
+                local dy = ((loc.y or 0) - py) * scale
                 local d2 = dx * dx + dy * dy
                 if d2 < bestDistSq then
                     best, bestDistSq = loc, d2
@@ -38,8 +43,9 @@ local function DistSq(a, b)
     if (a.x == 0 and a.y == 0) or (b.x == 0 and b.y == 0) then
         return math.huge
     end
-    local dx = (a.x or 0) - (b.x or 0)
-    local dy = (a.y or 0) - (b.y or 0)
+    local scale = (a.coordSpace == "map" or b.coordSpace == "map") and MAP_PCT_TO_YARDS or 1
+    local dx = ((a.x or 0) - (b.x or 0)) * scale
+    local dy = ((a.y or 0) - (b.y or 0)) * scale
     return dx * dx + dy * dy
 end
 
@@ -91,9 +97,11 @@ function SpatialCluster:Build(collapsed, includeAllEligible)
                     id = key,
                     kind = "dungeon",
                     zoneMapID = (loc and loc.uiMapID) or (quest and quest.zoneMapID),
+                    uiMapID = (loc and loc.uiMapID) or (quest and quest.zoneMapID),
                     instanceID = (quest and quest.instanceID) or (loc and loc.instanceID) or 0,
                     x = (loc and loc.x) or 0,
                     y = (loc and loc.y) or 0,
+                    coordSpace = loc and loc.coordSpace or nil,
                     nodes = {},
                     quests = {},
                     estimatedWorkSeconds = 0,
@@ -120,6 +128,7 @@ function SpatialCluster:Build(collapsed, includeAllEligible)
                     instanceID = (loc and loc.instanceID) or (quest and quest.instanceID) or 1,
                     x = (loc and loc.x) or 0,
                     y = (loc and loc.y) or 0,
+                    coordSpace = loc and loc.coordSpace or nil,
                     nodes = {},
                     quests = {},
                     estimatedWorkSeconds = 0,

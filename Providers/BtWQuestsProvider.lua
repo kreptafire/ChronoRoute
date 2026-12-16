@@ -27,7 +27,10 @@ function Provider:GetPlayer()
     return nil
 end
 
-function Provider:IsAvailable()
+function Provider:IsAvailable(snapshot, options)
+    if not (options and options.forceRuntimeDB) and CR.Providers.PrebuiltGraph and CR.Providers.PrebuiltGraph:IsAvailable(snapshot) then
+        return false
+    end
     local db = self:GetDatabase()
     return type(db) == "table" and type(db.GetQuestItem) == "function"
 end

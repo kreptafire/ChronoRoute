@@ -64,6 +64,17 @@ end
 
 function CharacterAPI:GetPosition()
     local mapID = _G.C_Map and _G.C_Map.GetBestMapForUnit and _G.C_Map.GetBestMapForUnit("player")
+    local mapX, mapY
+    if type(mapID) == "number" and _G.C_Map and _G.C_Map.GetPlayerMapPosition then
+        local ok, vec = pcall(_G.C_Map.GetPlayerMapPosition, mapID, "player")
+        if ok and vec and vec.GetXY then
+            local px, py = vec:GetXY()
+            if type(px) == "number" and type(py) == "number" then
+                mapX = px * 100
+                mapY = py * 100
+            end
+        end
+    end
     local wy, wx, _, instanceID
     if _G.UnitPosition then
         wy, wx, _, instanceID = _G.UnitPosition("player")
@@ -71,8 +82,10 @@ function CharacterAPI:GetPosition()
     return {
         uiMapID = type(mapID) == "number" and mapID or nil,
         instanceID = type(instanceID) == "number" and instanceID or 1,
-        x = type(wy) == "number" and wy or 0,
-        y = type(wx) == "number" and wx or 0,
+        x = type(wy) == "number" and wy or (mapX or 0),
+        y = type(wx) == "number" and wx or (mapY or 0),
+        mapX = mapX,
+        mapY = mapY,
     }
 end
 

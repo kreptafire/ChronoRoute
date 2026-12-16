@@ -44,39 +44,53 @@ do
         { file = "ChronoRoute_Mists.toc", expect = "50500" },
         { file = "ChronoRoute_Mainline.toc", expect = "120105" },
     }
-    local firstLuaList = nil
+    local sharedBaseline = nil
+    local camelotFiles = {}
     for _, entry in ipairs(tocs) do
         local f = assert(io.open(entry.file, "r"), "Missing TOC: " .. entry.file)
         local content = f:read("*a")
         f:close()
         assertTrue(content:find(entry.expect, 1, true) ~= nil, entry.file .. " must declare interface " .. entry.expect)
-        local luaFiles = {}
+        local sharedList = {}
+        local allFiles = {}
+        local dataCount = 0
         for line in content:gmatch("[^\r\n]+") do
             local trimmed = line:match("^%s*(.-)%s*$")
             if trimmed ~= "" and trimmed:sub(1, 1) ~= "#" and trimmed:match("%.lua$") then
                 local norm = trimmed:gsub("\\", "/")
-                luaFiles[#luaFiles + 1] = norm
+                allFiles[#allFiles + 1] = norm
+                if norm:match("^Data/Graph_") then
+                    dataCount = dataCount + 1
+                else
+                    sharedList[#sharedList + 1] = norm
+                end
                 local check = io.open(norm, "r")
                 assertTrue(check ~= nil, "TOC references missing file: " .. norm)
                 check:close()
             end
         end
-        assertTrue(#luaFiles >= 15, entry.file .. " must list all core modules")
-        if not firstLuaList then
-            firstLuaList = table.concat(luaFiles, "\n")
+        assertEq(dataCount, 1, entry.file .. " must load exactly 1 flavor prebuilt graph")
+        assertTrue(#sharedList >= 16, entry.file .. " must list all core modules")
+        if not sharedBaseline then
+            sharedBaseline = table.concat(sharedList, "\n")
+            camelotFiles = allFiles
         else
-            assertEq(table.concat(luaFiles, "\n"), firstLuaList, entry.file .. " load list must match ChronoRoute.toc")
+            assertEq(table.concat(sharedList, "\n"), sharedBaseline, entry.file .. " shared module list must match ChronoRoute.toc")
         end
     end
 
-    -- Load every module in TOC order
+    -- Load every module in Camelot TOC order
     _G.ChronoRoute = nil
     _G.SLASH_CHRONOROUTE1 = nil
     _G.SlashCmdList = {}
-    for line in firstLuaList:gmatch("[^\r\n]+") do
-        LoadFile(line)
+    for _, path in ipairs(camelotFiles) do
+        LoadFile(path)
     end
     assertTrue(type(_G.ChronoRoute) == "table", "ChronoRoute namespace must initialize")
+    assertTrue(type(_G.ChronoRoute.PrebuiltGraphs.forever) == "table", "Graph_Forever must register on ChronoRoute.PrebuiltGraphs")
+    -- Clear PrebuiltGraphs temporarily so Test 3 exercises runtime QuestieDB + BtWQuests providers
+    _G.ChronoRoute._savedForeverPrebuilt = _G.ChronoRoute.PrebuiltGraphs.forever
+    _G.ChronoRoute.PrebuiltGraphs.forever = nil
 end
 
 local CR = _G.ChronoRoute
@@ -476,6 +490,110 @@ do
     _G.debugprofilestop = nil
     assertEq(slicedJob.status, "ready", "Sliced solver job must reach ready status")
     assertTrue(yieldCount >= 2, "Coroutine solver must yield across 5ms slices")
+end
+
+print("[Test 7] Prebuilt Forever Graph (real QuestieDB Forever data end-to-end solve)")
+do
+    CR.PrebuiltGraphs.forever = CR._savedForeverPrebuilt
+    local ds = CR.PrebuiltGraphs.forever
+    assertTrue(type(ds) == "table" and ds.meta.questCount > 5000,
+        "Prebuilt Forever graph must contain >5000 real QuestieDB quests, got " .. tostring(ds and ds.meta and ds.meta.questCount))
+    assertTrue(ds.byZone[1448] ~= nil and #ds.byZone[1448] > 10, "Felwood (1448) must have real quests indexed")
+    assertTrue(ds.repUnlockers[576] ~= nil and #ds.repUnlockers[576] >= 1,
+        "Timbermaw Hold (faction 576) rep unlockers must be pre-indexed")
+
+    local snapshot = {
+        flavor = "forever",
+        level = 55,
+        faction = "Alliance",
+        raceFile = "NightElf",
+        classFile = "DRUID",
+        position = { uiMapID = 1448, instanceID = 1, x = 51.3, y = 81.5, mapX = 51.3, mapY = 81.5 },
+        questLogCap = 40,
+        questLogCount = 12,
+        freeLogSlots = 28,
+        activeQuests = {},
+        completedQuests = {},
+        reputations = { [576] = -1500 },
+    }
+    local records, sources = CR.Providers.Registry:CollectQuests(snapshot, { zones = { 1448 } })
+    assertEq(sources[1], "PrebuiltGraph", "Forever solve must use PrebuiltGraph priority 1")
+    local graph = CR.Graph.QuestGraph:New():BuildFromRecords(records)
+    local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapshot, {})
+    local clusters = CR.Graph.SpatialCluster:Build(collapsed, false)
+    assertTrue(#clusters >= 2, "Real Felwood graph must yield multiple spatial clusters (got " .. #clusters .. ")")
+
+    local plan = CR.Solver.RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, {
+        mode = "auto",
+        autoPreset = "leveling",
+    }):RunToCompletion()
+    assertTrue(plan and #plan.orderedNodes > 0, "Real Forever Felwood solve must produce ordered steps")
+end
+
+print("[Test 8] Prebuilt Retail Graph (real BtWQuests Retail data end-to-end solve)")
+do
+    LoadFile("Data/Graph_Retail.lua")
+    local ds = CR.PrebuiltGraphs.retail
+    assertTrue(type(ds) == "table" and ds.meta.questCount > 15000,
+        "Prebuilt Retail graph must contain >15000 BtWQuests quests, got " .. tostring(ds and ds.meta and ds.meta.questCount))
+    assertTrue(ds.meta.prereqEdges > 10000, "Prebuilt Retail graph must contain >10000 prereq edges")
+
+    -- Use Isle of Dorn (2248, The War Within level 70 starter zone)
+    local testZone = 2248
+    assertTrue(ds.byZone[testZone] ~= nil and #ds.byZone[testZone] >= 50,
+        "Retail Isle of Dorn (2248) must have >=50 quests in prebuilt graph")
+
+    local snapshot = {
+        flavor = "retail",
+        level = 70,
+        faction = "Alliance",
+        raceFile = "NightElf",
+        classFile = "DRUID",
+        position = { uiMapID = testZone, instanceID = 1, x = 42, y = 74, mapX = 42, mapY = 74 },
+        questLogCap = 35,
+        questLogCount = 5,
+        freeLogSlots = 30,
+        activeQuests = {},
+        completedQuests = {},
+        reputations = {},
+    }
+    local records, sources = CR.Providers.Registry:CollectQuests(snapshot, { zones = { testZone } })
+    assertEq(sources[1], "PrebuiltGraph", "Retail solve must use PrebuiltGraph priority 1")
+    local graph = CR.Graph.QuestGraph:New():BuildFromRecords(records)
+    local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapshot, {})
+    local clusters = CR.Graph.SpatialCluster:Build(collapsed, false)
+    assertTrue(#clusters >= 1, "Retail zone must yield >=1 spatial clusters")
+
+    local plan = CR.Solver.RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, {
+        mode = "auto",
+        autoPreset = "leveling",
+    }):RunToCompletion()
+    assertTrue(plan and #plan.orderedNodes > 0, "Real Retail zone solve must produce ordered steps")
+
+    -- Also verify Chromie-scaled Dragonflight Waking Shores (2022) at level 60 resolves non-empty XP steps
+    local dfSnap = {
+        flavor = "retail",
+        level = 60,
+        faction = "Alliance",
+        raceFile = "NightElf",
+        classFile = "DRUID",
+        position = { uiMapID = 2022, instanceID = 1, x = 50, y = 50, mapX = 50, mapY = 50 },
+        questLogCap = 35,
+        questLogCount = 0,
+        freeLogSlots = 35,
+        activeQuests = {},
+        completedQuests = {},
+        reputations = {},
+    }
+    local dfRecords = CR.Providers.Registry:CollectQuests(dfSnap, { zones = { 2022 } })
+    local dfGraph = CR.Graph.QuestGraph:New():BuildFromRecords(dfRecords)
+    local dfCollapsed = CR.Graph.LiveCollapse:Collapse(dfGraph, dfSnap, {})
+    local dfClusters = CR.Graph.SpatialCluster:Build(dfCollapsed, false)
+    local dfPlan = CR.Solver.RouteSolver:CreateSolveJob(dfCollapsed, dfClusters, dfSnap, {
+        mode = "auto",
+        autoPreset = "leveling",
+    }):RunToCompletion()
+    assertTrue(dfPlan and #dfPlan.orderedNodes > 0, "Dragonflight scaled zone at level 60 must produce ordered steps")
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

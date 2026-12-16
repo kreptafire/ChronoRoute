@@ -10,16 +10,38 @@ TravelOracle.MOONGLADE_MAP_ID = 1450
 TravelOracle.MOONGLADE_POS = { uiMapID = 1450, instanceID = 1, x = 7950, y = -2600 }
 TravelOracle.GROUND_SPEED_YPS = 11.2
 
+local MAP_PCT_TO_YARDS = 40
+
+local function ExtractCoords(pt, wantMapSpace)
+    if wantMapSpace then
+        if pt.coordSpace == "map" or (pt.mapX == nil and pt.x and pt.y and pt.x >= 0 and pt.x <= 100 and pt.y >= 0 and pt.y <= 100) then
+            return pt.x or 0, pt.y or 0
+        elseif pt.mapX ~= nil and pt.mapY ~= nil then
+            return pt.mapX, pt.mapY
+        end
+        return nil, nil
+    end
+    return pt.x or 0, pt.y or 0
+end
+
 local function EuclideanDist(a, b)
     if not a or not b then return math.huge end
     if (a.instanceID or 1) ~= (b.instanceID or 1) then return math.huge end
-    if (a.x == 0 and a.y == 0) or (b.x == 0 and b.y == 0) then
+    local wantMap = (a.coordSpace == "map" or b.coordSpace == "map")
+    if a.uiMapID and b.uiMapID and a.uiMapID ~= b.uiMapID and wantMap then
+        -- Cross-zone distance estimate when coordinates are local map percentages
+        return 1800
+    end
+    local ax, ay = ExtractCoords(a, wantMap)
+    local bx, by = ExtractCoords(b, wantMap)
+    if not ax or not bx or (ax == 0 and ay == 0) or (bx == 0 and by == 0) then
         if a.uiMapID and b.uiMapID and a.uiMapID == b.uiMapID then
             return 250
         end
         return 1800
     end
-    return math.sqrt(((a.x or 0) - (b.x or 0)) ^ 2 + ((a.y or 0) - (b.y or 0)) ^ 2)
+    local scale = wantMap and MAP_PCT_TO_YARDS or 1
+    return math.sqrt((ax - bx) ^ 2 + (ay - by) ^ 2) * scale
 end
 
 function TravelOracle:RegisterFlightNetwork(network)
