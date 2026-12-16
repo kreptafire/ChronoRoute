@@ -9,13 +9,16 @@ RouteSolver.SAME_AREA_RADIUS_YARDS = 220
 RouteSolver.INTERACT_AREA_RADIUS_YARDS = 45
 RouteSolver.PROXIMITY_HEAD_FAR_YARDS = 200
 RouteSolver.PROXIMITY_ON_TOP_NPC_YARDS = 45
+RouteSolver.PROXIMITY_ON_TOP_TURNIN_YARDS = 160
 RouteSolver.PROXIMITY_ON_TOP_AREA_YARDS = 105
 RouteSolver.HARD_COMMIT_WINDOW = 4
 RouteSolver.TWO_OPT_MIN_SAVINGS_SEC = 15
 RouteSolver.HUB_BATCH_RADIUS_YARDS = 85
 RouteSolver.HUB_HOLDBACK_MAX_FIELD_SEC = 120
 RouteSolver.SOP_WINDOW_LIMIT = 14
-RouteSolver.EN_ROUTE_TURNIN_MAX_DETOUR_SEC = 20
+RouteSolver.EN_ROUTE_TURNIN_MAX_DETOUR_SEC = 30
+RouteSolver.PRE_DEPARTURE_TURNIN_MAX_LEG_SEC = 45
+RouteSolver.PRE_DEPARTURE_TURNIN_MAX_DETOUR_SEC = 90
 RouteSolver.EN_ROUTE_PICKUP_MAX_DETOUR_SEC = 18
 RouteSolver.EN_ROUTE_PICKUP_MATCH_YARDS = 350
 RouteSolver.EN_ROUTE_PICKUP_HORIZON_STEPS = 5
@@ -511,7 +514,7 @@ function RouteSolver:FindProximityPromotedIndex(orderedNodes, collapsed, snapsho
     end
 
     local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
-    local maxScan = math.min(3, #orderedNodes)
+    local maxScan = math.min(12, #orderedNodes)
     local bestIdx = nil
     local bestDist = math.huge
 
@@ -521,10 +524,10 @@ function RouteSolver:FindProximityPromotedIndex(orderedNodes, collapsed, snapsho
             local blockedByPin = pinnedID and head and head.questID == pinnedID and cand.questID ~= pinnedID
             if not blockedByPin then
                 local limit = nil
-                if cand.kind == "objective" then
+                if cand.kind == "objective" and i <= 3 then
                     limit = self.PROXIMITY_ON_TOP_AREA_YARDS
-                elseif i == 2 and cand.kind == "turnin" then
-                    limit = self.PROXIMITY_ON_TOP_NPC_YARDS
+                elseif cand.kind == "turnin" and not cand.isInteriorFinisher and not cand.isMissingFinisher then
+                    limit = self.PROXIMITY_ON_TOP_TURNIN_YARDS or self.PROXIMITY_ON_TOP_NPC_YARDS or 160
                 end
                 if limit then
                     local d = MinNodeDistanceYards(cand, pos)
@@ -954,9 +957,10 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
     end
     table.sort(readyNodes, function(a, b) return tostring(a.id) < tostring(b.id) end)
 
-    -- Pass A: Always turn in ready quests that are genuinely on the way
-    local turninMaxScan = 8
-    local turninMaxExtraYards = (self.EN_ROUTE_TURNIN_MAX_DETOUR_SEC + 15) * 16
+    -- Pass A: Always turn in ready quests that are genuinely on the way or nearby before departing
+    local turninMaxScan = 12
+    local baseExtraYards = ((self.EN_ROUTE_TURNIN_MAX_DETOUR_SEC or 30) + 25) * 16
+    local departExtraYards = ((self.PRE_DEPARTURE_TURNIN_MAX_DETOUR_SEC or 90) + 25) * 16
     for _, tNode in ipairs(readyNodes) do
         local tRec = tNode.questID and graph.quests and graph.quests[tNode.questID]
         local isSpecialTurnin = tNode.isInteriorFinisher or tNode.isMissingFinisher
@@ -972,23 +976,37 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                         local prevLoc = (pos == 1) and startPos or NodeLocation(orderedNodes[pos - 1])
                         local nextLoc = nextNode and NodeLocation(nextNode)
                         local insLoc = BestNodeLocation(tNode, prevLoc, nextLoc, oracle, snapshot) or NodeLocation(tNode)
+                        local sameZoneIns = prevLoc and insLoc and prevLoc.uiMapID ~= nil and insLoc.uiMapID ~= nil and prevLoc.uiMapID == insLoc.uiMapID
+                        local isZoneDeparture = sameZoneIns and nextLoc and (nextLoc.uiMapID == nil or nextLoc.uiMapID ~= prevLoc.uiMapID)
                         if prevLoc and nextLoc and insLoc
-                            and (prevLoc.instanceID or 1) == (nextLoc.instanceID or 1)
                             and (insLoc.instanceID or 1) == (prevLoc.instanceID or 1)
+                            and ((prevLoc.instanceID or 1) == (nextLoc.instanceID or 1) or (pos == minFloor and sameZoneIns))
                         then
                             local dDirect = LocationPairDistance(prevLoc, nextLoc)
                             local dA = LocationPairDistance(prevLoc, insLoc)
                             local dB = LocationPairDistance(insLoc, nextLoc)
-                            if dDirect == math.huge or dA == math.huge or dB == math.huge or (dA + dB - dDirect) <= turninMaxExtraYards then
+                            local maxExtra = isZoneDeparture and departExtraYards or baseExtraYards
+                            if dDirect == math.huge or dA == math.huge or dB == math.huge or (dA + dB - dDirect) <= maxExtra then
                                 local doneBefore = buildDoneBefore(pos)
                                 if IsNodeSatisfied(tNode, doneBefore, graph, snapshot, collapsed) then
                                     local directSec = oracle:EstimateTravelSeconds(prevLoc, nextLoc, snapshot)
                                     local legA = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot)
                                     local legB = oracle:EstimateTravelSeconds(insLoc, nextLoc, snapshot)
                                     local detour = (legA + legB) - directSec
-                                    if detour <= self.EN_ROUTE_TURNIN_MAX_DETOUR_SEC and legA <= (directSec + 12) then
-                                        if detour < bestDetour - 1e-6 then
-                                            bestDetour = detour
+                                    local standardOK = detour <= (self.EN_ROUTE_TURNIN_MAX_DETOUR_SEC or 30) and legA <= (directSec + 15)
+                                    local immediateOK = (pos == minFloor) and legA <= 15 and directSec >= 35 and detour <= 45
+                                    local preDepartOK = sameZoneIns
+                                        and (isZoneDeparture or directSec >= 75)
+                                        and legA <= (self.PRE_DEPARTURE_TURNIN_MAX_LEG_SEC or 45)
+                                        and detour <= (self.PRE_DEPARTURE_TURNIN_MAX_DETOUR_SEC or 90)
+                                        and legA <= (directSec * 0.65)
+                                    if standardOK or immediateOK or preDepartOK then
+                                        local rankDetour = detour
+                                        if pos == minFloor and sameZoneIns and legA <= 25 then
+                                            rankDetour = rankDetour - 15
+                                        end
+                                        if rankDetour < bestDetour - 1e-6 then
+                                            bestDetour = rankDetour
                                             bestPos = pos
                                         end
                                     end
@@ -1555,6 +1573,18 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
                     and freshTravel <= 35 and freshTravel <= (headTravel - 35)
                 then
                     return freshPlan
+                end
+                if freshHead.kind == "turnin" and freshTravel <= 45 then
+                    if head.kind ~= "turnin" and headTravel >= 60 and freshTravel <= (headTravel - 30) then
+                        return freshPlan
+                    end
+                    if head.kind == "turnin"
+                        and freshLoc.uiMapID and snapshot.position.uiMapID and freshLoc.uiMapID == snapshot.position.uiMapID
+                        and (not headLoc.uiMapID or headLoc.uiMapID ~= snapshot.position.uiMapID or headTravel >= 90)
+                        and freshTravel <= (headTravel - 35)
+                    then
+                        return freshPlan
+                    end
                 end
             end
         end

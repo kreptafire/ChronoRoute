@@ -7863,4 +7863,122 @@ do
     CR.PrebuiltGraphs.forever = savedForever
 end
 
+print("[Test 57] Aggressive nearby & pre-departure turn-in preemption (Silithus vs nearby turn-in)")
+do
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local cfg = { mode = "auto", autoPreset = "leveling", targetSubMode = "recommended" }
+    local modeSig = rs:ComputeModeSignature(cfg)
+
+    -- Tanaris (1446) Gadgetzan player position & Silithus (1451) turn-in target
+    local posGadget = { uiMapID = 1446, instanceID = 1, x = 52.0, y = 27.0, mapX = 52.0, mapY = 27.0, coordSpace = "map" }
+    local posNearTurn = { uiMapID = 1446, instanceID = 1, x = 51.0, y = 29.0, mapX = 51.0, mapY = 29.0, coordSpace = "map" }
+    local posMidObj1 = { uiMapID = 1446, instanceID = 1, x = 60.0, y = 45.0, mapX = 60.0, mapY = 45.0, coordSpace = "map" }
+    local posMidObj2 = { uiMapID = 1446, instanceID = 1, x = 65.0, y = 55.0, mapX = 65.0, mapY = 55.0, coordSpace = "map" }
+    local posSilithus = { uiMapID = 1451, instanceID = 1, x = 50.0, y = 36.0, mapX = 50.0, mapY = 36.0, coordSpace = "map" }
+    local posDepartSide = { uiMapID = 1446, instanceID = 1, x = 48.0, y = 29.0, mapX = 48.0, mapY = 29.0, coordSpace = "map" }
+
+    local gTurnPrio = qg:New():BuildFromRecords({
+        [99901] = {
+            questID = 99901, name = "Wasteland Silithus", minLevel = 52, questLevel = 55, rewardXP = 5000,
+            starters = { posSilithus }, finishers = { posSilithus }, objectives = {},
+        },
+        [99902] = {
+            questID = 99902, name = "Gadgetzan Nearby Turnin", minLevel = 50, questLevel = 53, rewardXP = 3600,
+            starters = { posNearTurn }, finishers = { posNearTurn }, objectives = {},
+        },
+        [99903] = {
+            questID = 99903, name = "Tanaris Mid Obj A", minLevel = 50, questLevel = 53, rewardXP = 3500,
+            starters = { posMidObj1 }, objectives = { { index = 1, kind = "kill", locations = { posMidObj1 } } },
+        },
+        [99904] = {
+            questID = 99904, name = "Tanaris Mid Obj B", minLevel = 50, questLevel = 53, rewardXP = 3500,
+            starters = { posMidObj2 }, objectives = { { index = 1, kind = "kill", locations = { posMidObj2 } } },
+        },
+    })
+    local snapTanaris = {
+        flavor = "forever", level = 55, faction = "Alliance",
+        position = posGadget,
+        questLogCap = 40, questLogCount = 12, freeLogSlots = 28,
+        activeQuests = {
+            [99901] = { questID = 99901, isComplete = true, objectives = {} },
+            [99902] = { questID = 99902, isComplete = true, objectives = {} },
+            [99903] = { questID = 99903, isComplete = false, objectives = { { text = "0/5", finished = false } } },
+            [99904] = { questID = 99904, isComplete = false, objectives = { { text = "0/5", finished = false } } },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    local colTP = lc:Collapse(gTurnPrio, snapTanaris, {})
+    local cluTP = sc:Build(colTP, false)
+    local freshTP = rs:CreateSolveJob(colTP, cluTP, snapTanaris, cfg, oracle):RunToCompletion()
+    assertEq(freshTP.orderedNodes[1].id, "turnin:99902", "Fresh solve must put nearby Gadgetzan turn-in before Silithus")
+
+    -- 1a) prevPlan committed head is Silithus while nearby turnin is at index 4 -> StabilizePlan must preempt immediately
+    local prevLater = {
+        mode = "auto", preset = "leveling", modeSignature = modeSig, originInstanceID = 1,
+        graph = gTurnPrio, activeQuestIDs = { 99901, 99902, 99903, 99904 },
+        orderedNodes = {
+            gTurnPrio.nodes["turnin:99901"],
+            gTurnPrio.nodes["obj:99903:1"],
+            gTurnPrio.nodes["obj:99904:1"],
+            gTurnPrio.nodes["turnin:99902"],
+        },
+    }
+    local stabLater = rs:StabilizePlan(prevLater, freshTP, colTP, snapTanaris, { forceReplan = false, modeSignature = modeSig, oracle = oracle })
+    assertEq(stabLater.orderedNodes[1].id, "turnin:99902", "StabilizePlan must turn in nearby Gadgetzan quest before traveling to Silithus (index 4 case)")
+
+    -- 1b) prevPlan didn't have turnin:99902 yet (newly completed nearby turnin) -> StabilizePlan puts it first
+    local prevAbsent = {
+        mode = "auto", preset = "leveling", modeSignature = modeSig, originInstanceID = 1,
+        graph = gTurnPrio, activeQuestIDs = { 99901, 99903, 99904 },
+        orderedNodes = {
+            gTurnPrio.nodes["turnin:99901"],
+            gTurnPrio.nodes["obj:99903:1"],
+            gTurnPrio.nodes["obj:99904:1"],
+        },
+    }
+    local stabAbsent = rs:StabilizePlan(prevAbsent, freshTP, colTP, snapTanaris, { forceReplan = false, modeSignature = modeSig, oracle = oracle })
+    assertEq(stabAbsent.orderedNodes[1].id, "turnin:99902", "StabilizePlan must preempt Silithus for newly ready nearby turn-in")
+
+    -- 2) Pre-departure Pass A weaving: nearby same-zone turn-in (> 20s detour, <= 45s leg) weaves before departing to Silithus
+    local gDepart = qg:New():BuildFromRecords({
+        [99911] = {
+            questID = 99911, name = "Depart To Silithus", minLevel = 52, questLevel = 55, rewardXP = 5000,
+            starters = { posSilithus }, finishers = { posSilithus }, objectives = {},
+        },
+        [99912] = {
+            questID = 99912, name = "Pre-Departure Side Turnin", minLevel = 50, questLevel = 53, rewardXP = 3600,
+            starters = { posDepartSide }, finishers = { posDepartSide }, objectives = {},
+        },
+    })
+    local snapDepart = {
+        flavor = "forever", level = 55, faction = "Alliance",
+        position = posGadget,
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = {
+            [99911] = { questID = 99911, isComplete = true, objectives = {} },
+            [99912] = { questID = 99912, isComplete = true, objectives = {} },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    local colDepart = lc:Collapse(gDepart, snapDepart, {})
+    local wovenDepart = rs:WeaveEnRouteTurninsAndPickups({ gDepart.nodes["turnin:99911"] }, posGadget, colDepart, snapDepart, cfg, oracle, {})
+    assertEq(wovenDepart[1].id, "turnin:99912", "Pass A must weave pre-departure same-zone turn-in before leaving zone for Silithus")
+    assertEq(wovenDepart[2].id, "turnin:99911", "Silithus turn-in must follow pre-departure turn-in")
+
+    -- 3) FindProximityPromotedIndex scans ready turn-ins beyond index 2 (index 4 within 160y)
+    local nearUnderfoot = { uiMapID = 1446, instanceID = 1, x = 52.05, y = 27.05, coordSpace = "map" }
+    local promNodes = {
+        { id = "turnin:99901", kind = "turnin", questID = 99901, locations = { posSilithus } },
+        { id = "obj:99903:1", kind = "objective", questID = 99903, locations = { posMidObj1 } },
+        { id = "obj:99904:1", kind = "objective", questID = 99904, locations = { posMidObj2 } },
+        { id = "turnin:99902", kind = "turnin", questID = 99902, locations = { nearUnderfoot } },
+    }
+    local promIdx = rs:FindProximityPromotedIndex(promNodes, colTP, snapTanaris)
+    assertEq(promIdx, 4, "FindProximityPromotedIndex must detect underfoot/nearby ready turn-in at index 4")
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

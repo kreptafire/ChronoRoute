@@ -242,7 +242,10 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
         score = score * 2.5
     end
     if turninCount > 0 then
-        score = score * 1.50
+        score = score * 1.85
+        if travelSec <= 45 then
+            score = score * 1.25
+        end
     elseif hasActiveWork and not hasGreyOnly then
         score = score * 1.30
     end
