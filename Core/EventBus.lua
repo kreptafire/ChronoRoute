@@ -1,4 +1,4 @@
--- Reactive event bus that incrementally re-collapses and re-solves on character/quest events.
+-- Reactive event bus that incrementally re-collapses, re-solves, and updates Navigation & UI outputs.
 local _, CR = ...
 CR = CR or _G.ChronoRoute
 
@@ -16,11 +16,84 @@ EventBus.EVENTS = {
     "ZONE_CHANGED_NEW_AREA",
     "HEARTHSTONE_BOUND",
     "SKILL_LINES_CHANGED",
+    "TAXIMAP_OPENED",
+    "PLAYER_REGEN_ENABLED",
+    "UNIT_AURA",
+    "BAG_UPDATE_COOLDOWN",
+    "SPELL_UPDATE_COOLDOWN",
+    "PLAYER_CONTROL_GAINED",
+    "PLAYER_CONTROL_LOST",
+    "ADDON_LOADED",
 }
+
+local function PrimaryLoc(node)
+    return node and node.locations and node.locations[1] or nil
+end
+
+function EventBus:DispatchPlan(plan, snapshot)
+    CR.currentPlan = plan
+    CR.lastSnapshot = snapshot
+
+    if CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.OnPlanUpdated then
+        CR.Automation.RouteQuestTracker:OnPlanUpdated(plan, snapshot)
+    end
+
+    local first = plan and plan.orderedNodes and plan.orderedNodes[1]
+    local targetLoc = PrimaryLoc(first)
+    local areaRes = nil
+    if CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.Evaluate and first then
+        areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, snapshot and snapshot.position, plan and plan.graph)
+        if areaRes and areaRes.target then
+            targetLoc = areaRes.target
+        end
+    end
+
+    local journey = nil
+    local polyline = {}
+    if first and targetLoc and snapshot and snapshot.position and CR.Navigation.TravelOracle then
+        journey = CR.Navigation.TravelOracle:PlanJourney(snapshot.position, targetLoc, snapshot)
+        local leg1 = journey and journey.legs and journey.legs[1]
+        local steerPos = (leg1 and leg1.kind ~= "walk" and leg1.to) or targetLoc
+        polyline = CR.Navigation.TravelOracle:GetGroundPolyline(snapshot.position, steerPos, snapshot)
+
+        local title = (CR.UI.TrackerDock and CR.UI.TrackerDock.FormatNodeLine and CR.UI.TrackerDock:FormatNodeLine(first, plan.graph)) or first.id
+        local subtitle = nil
+        if areaRes and areaRes.label then
+            subtitle = areaRes.label
+        elseif leg1 and leg1.kind ~= "walk" then
+            subtitle = leg1.label
+        end
+
+        if CR.Navigation.MapLines and CR.Navigation.MapLines.SetRoute then
+            CR.Navigation.MapLines:SetRoute(polyline, areaRes and areaRes.suppress == true)
+        end
+        if CR.Navigation.Arrow and CR.Navigation.Arrow.SetTarget then
+            CR.Navigation.Arrow:SetTarget({
+                pos = steerPos,
+                polyline = polyline,
+                title = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""),
+                subtitle = subtitle,
+                travelMode = (leg1 and leg1.kind) or (journey and journey.mode) or "walk",
+                suppressed = areaRes and areaRes.suppress == true,
+            })
+        end
+    else
+        if CR.Navigation.MapLines and CR.Navigation.MapLines.Clear then CR.Navigation.MapLines:Clear() end
+        if CR.Navigation.Arrow and CR.Navigation.Arrow.Clear then CR.Navigation.Arrow:Clear() end
+    end
+
+    CR.activeJourney = journey
+    if CR.UI.TrackerDock and CR.UI.TrackerDock.Refresh then
+        CR.UI.TrackerDock:Refresh(plan, journey)
+    end
+end
 
 function CR:RunSolveNow(options)
     self.Config:Init()
     local snapshot = self.Compat.CharacterAPI:GetCharacterSnapshot()
+    if self.Navigation.TravelNetwork and snapshot.position and snapshot.position.uiMapID then
+        self.Navigation.TravelNetwork:HydrateFromClient(snapshot.position.uiMapID)
+    end
     local records = self.Providers.Registry:CollectQuests(snapshot, options)
     local graph = self.Graph.QuestGraph:New():BuildFromRecords(records)
     local targets = self.Config:GetTargetQuests()
@@ -28,12 +101,14 @@ function CR:RunSolveNow(options)
     for _, qID in ipairs(targets) do targetSet[qID] = true end
 
     local collapsed = self.Graph.LiveCollapse:Collapse(graph, snapshot, { targetSet = targetSet })
-    local includeAll = self.Config:Get("mode") == "target"
+    local mode = self.Config:Get("mode")
+    local includeAll = mode == "target" or mode == "dungeon_prep"
     local clusters = self.Graph.SpatialCluster:Build(collapsed, includeAll)
     local config = {
-        mode = self.Config:Get("mode"),
+        mode = mode,
         autoPreset = self.Config:Get("autoPreset"),
         targetSubMode = self.Config:Get("targetSubMode"),
+        selectedDungeonID = self.Config:Get("selectedDungeonID"),
         reputationFactionID = self.Config:Get("reputationFactionID"),
         targetQuests = targets,
         detourRatio = self.Config:Get("detourRatio"),
@@ -41,7 +116,9 @@ function CR:RunSolveNow(options)
     }
     local job = self.Solver.RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, self.Navigation.TravelOracle)
     self.currentJob = job
-    return job:RunToCompletion(), collapsed, clusters
+    local plan = job:RunToCompletion()
+    EventBus:DispatchPlan(plan, snapshot)
+    return plan, collapsed, clusters
 end
 
 function EventBus:PumpJob()
@@ -52,8 +129,8 @@ function EventBus:PumpJob()
     end
     local status, plan = job:Step()
     if status == "ready" then
-        CR.currentPlan = plan
         self.activeJob = nil
+        self:DispatchPlan(plan, self._pendingSnapshot)
         CR:Debug("Solve complete. Steps:", plan and #plan.orderedNodes or 0)
     elseif status == "running" and _G.C_Timer and _G.C_Timer.After then
         _G.C_Timer.After(0, function() EventBus:PumpJob() end)
@@ -75,22 +152,28 @@ function EventBus:MarkDirty(reason, immediate)
             EventBus.dirty = nil
             CR.Config:Init()
             local snapshot = CR.Compat.CharacterAPI:GetCharacterSnapshot()
+            if CR.Navigation.TravelNetwork and snapshot.position and snapshot.position.uiMapID then
+                CR.Navigation.TravelNetwork:HydrateFromClient(snapshot.position.uiMapID)
+            end
             local records = CR.Providers.Registry:CollectQuests(snapshot)
             local graph = CR.Graph.QuestGraph:New():BuildFromRecords(records)
             local targets = CR.Config:GetTargetQuests()
             local targetSet = {}
             for _, qID in ipairs(targets) do targetSet[qID] = true end
             local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapshot, { targetSet = targetSet })
-            local clusters = CR.Graph.SpatialCluster:Build(collapsed, CR.Config:Get("mode") == "target")
+            local mode = CR.Config:Get("mode")
+            local clusters = CR.Graph.SpatialCluster:Build(collapsed, mode == "target" or mode == "dungeon_prep")
             local cfg = {
-                mode = CR.Config:Get("mode"),
+                mode = mode,
                 autoPreset = CR.Config:Get("autoPreset"),
                 targetSubMode = CR.Config:Get("targetSubMode"),
+                selectedDungeonID = CR.Config:Get("selectedDungeonID"),
                 reputationFactionID = CR.Config:Get("reputationFactionID"),
                 targetQuests = targets,
                 detourRatio = CR.Config:Get("detourRatio"),
                 solverBudgetMs = CR.Config:Get("solverBudgetMs"),
             }
+            EventBus._pendingSnapshot = snapshot
             EventBus.activeJob = CR.Solver.RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, cfg, CR.Navigation.TravelOracle)
             EventBus:PumpJob()
         end)
@@ -102,9 +185,35 @@ if _G.CreateFrame then
     for _, ev in ipairs(EventBus.EVENTS) do
         pcall(frame.RegisterEvent, frame, ev)
     end
-    frame:SetScript("OnEvent", function(_, event)
+    frame:SetScript("OnEvent", function(_, event, arg1)
         if event == "PLAYER_ENTERING_WORLD" then
             CR.Config:Init()
+            if CR.Automation.RouteQuestTracker then CR.Automation.RouteQuestTracker:InstallHooks() end
+            if CR.UI.TrackerDock then CR.UI.TrackerDock:InstallTrackerHooks() end
+        elseif event == "ADDON_LOADED" then
+            if CR.Automation.RouteQuestTracker then CR.Automation.RouteQuestTracker:InstallHooks() end
+            if CR.UI.TrackerDock then CR.UI.TrackerDock:InstallTrackerHooks() end
+            return
+        elseif event == "TAXIMAP_OPENED" then
+            if CR.Navigation.TravelNetwork then
+                CR.Navigation.TravelNetwork:ObserveTaxiMap()
+            end
+        elseif event == "HEARTHSTONE_BOUND" then
+            CR.Config:Init()
+            if CR.Compat.CharacterAPI and CR.Config.charDb then
+                CR.Config.charDb.hearthBindPos = CR.Compat.CharacterAPI:GetPosition()
+            end
+        elseif event == "PLAYER_REGEN_ENABLED" then
+            if CR.Automation.RouteQuestTracker then CR.Automation.RouteQuestTracker:OnCombatEnd() end
+            if CR.UI.TrackerDock then CR.UI.TrackerDock:Relayout() end
+            return
+        elseif event == "UNIT_AURA" and arg1 ~= "player" then
+            return
+        elseif event == "UNIT_AURA" or event == "BAG_UPDATE_COOLDOWN" or event == "SPELL_UPDATE_COOLDOWN" then
+            if CR.UI.TrackerDock then CR.UI.TrackerDock:Relayout() end
+            if event ~= "BAG_UPDATE_COOLDOWN" and event ~= "SPELL_UPDATE_COOLDOWN" then return end
+        elseif event == "QUEST_LOG_UPDATE" then
+            if CR.Navigation.ObjectiveAreaGuidance then CR.Navigation.ObjectiveAreaGuidance:InvalidateCache() end
         end
         EventBus:MarkDirty(event, false)
     end)

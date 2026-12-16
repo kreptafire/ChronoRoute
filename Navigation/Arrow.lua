@@ -1,0 +1,269 @@
+-- Built-in Crazy Arrow with smart-path lookahead, live ETA, and brief NPC/objective descriptions.
+local _, CR = ...
+CR = CR or _G.ChronoRoute
+
+local Arrow = {}
+CR.Navigation.Arrow = Arrow
+
+Arrow.TEXTURE_PATH = "Interface\\AddOns\\ChronoRoute\\Assets\\Arrow.blp"
+Arrow.TEXTURE_COLUMNS = 9
+Arrow.TEXTURE_ROWS = 12
+Arrow.CELL_WIDTH = 56
+Arrow.CELL_HEIGHT = 42
+Arrow.LOOKAHEAD_YARDS = 25
+Arrow.OFF_PATH_YARDS = 45
+Arrow.UPDATE_INTERVAL = 0.033
+
+local FULL_TURN = 2 * math.pi
+local TOTAL_CELLS = Arrow.TEXTURE_COLUMNS * Arrow.TEXTURE_ROWS
+
+function Arrow:FormatDistance(yards)
+    if not yards or yards == math.huge then return "--" end
+    if yards >= 1000 then
+        return string.format("%.1f km", yards / 1000)
+    end
+    return string.format("%d yds", math.floor(yards + 0.5))
+end
+
+function Arrow:FormatETA(seconds)
+    if not seconds or seconds <= 0 or seconds == math.huge then return nil end
+    local total = math.floor(seconds + 0.5)
+    local h = math.floor(total / 3600)
+    local m = math.floor((total % 3600) / 60)
+    local s = total % 60
+    if h > 0 then
+        return string.format("%d:%02d:%02d", h, m, s)
+    end
+    return string.format("%d:%02d", m, s)
+end
+
+function Arrow:GetEffectiveSpeedYPS(mode)
+    if mode == "taxi" then return 32 end
+    if _G.GetUnitSpeed then
+        local cur, runSp, flySp, swimSp = _G.GetUnitSpeed("player")
+        if cur and cur > 0.5 then return cur end
+        if _G.IsFlying and _G.IsFlying() and flySp and flySp > 0 then return flySp end
+        if _G.IsSwimming and _G.IsSwimming() and swimSp and swimSp > 0 then return swimSp end
+        if runSp and runSp > 0 then return runSp end
+    end
+    return 11.2
+end
+
+function Arrow:FormatDistanceAndETA(yards, mode)
+    local distStr = self:FormatDistance(yards)
+    local showETA = not (CR.Config and CR.Config.Get and CR.Config:Get("showArrowETA") == false)
+    if not showETA or not yards or yards == math.huge then
+        return distStr
+    end
+    local speed = self:GetEffectiveSpeedYPS(mode)
+    local eta = self:FormatETA(yards / math.max(1, speed))
+    return eta and (distStr .. " (" .. eta .. ")") or distStr
+end
+
+--- Finds closest projection on path polyline and advances `lookAhead` yards forward along it.
+function Arrow:ResolveLookaheadTarget(polyline, playerW, lookAhead)
+    if type(polyline) ~= "table" or #polyline < 2 or not playerW then
+        return nil
+    end
+    lookAhead = lookAhead or self.LOOKAHEAD_YARDS
+    local net = CR.Navigation.TravelNetwork
+
+    local bestSeg = 1
+    local bestT = 0
+    local bestDistSq = math.huge
+    local bestProjX, bestProjY = polyline[1].x, polyline[1].y
+
+    local wPts = {}
+    for i, pt in ipairs(polyline) do
+        wPts[i] = net and net:ToWorldPos(pt) or pt
+    end
+
+    for i = 1, #wPts - 1 do
+        local a, b = wPts[i], wPts[i + 1]
+        if a and b and (a.instanceID or 1) == (playerW.instanceID or 1) then
+            local dx = b.x - a.x
+            local dy = b.y - a.y
+            local len2 = dx * dx + dy * dy
+            local t = len2 > 0 and (((playerW.x - a.x) * dx + (playerW.y - a.y) * dy) / len2) or 0
+            if t < 0 then t = 0 elseif t > 1 then t = 1 end
+            local px = a.x + t * dx
+            local py = a.y + t * dy
+            local ox = playerW.x - px
+            local oy = playerW.y - py
+            local d2 = ox * ox + oy * oy
+            if d2 < bestDistSq then
+                bestDistSq = d2
+                bestSeg = i
+                bestT = t
+                bestProjX, bestProjY = px, py
+            end
+        end
+    end
+
+    if bestDistSq == math.huge then return nil end
+    if bestDistSq > (self.OFF_PATH_YARDS * self.OFF_PATH_YARDS) then
+        return { x = bestProjX, y = bestProjY, instanceID = playerW.instanceID or 1 }
+    end
+
+    local remaining = lookAhead
+    for i = bestSeg, #wPts - 1 do
+        local a, b = wPts[i], wPts[i + 1]
+        local startT = (i == bestSeg) and bestT or 0
+        local segLen = math.sqrt((b.x - a.x) ^ 2 + (b.y - a.y) ^ 2)
+        local avail = segLen * (1 - startT)
+        if avail >= remaining and segLen > 0 then
+            local tFinal = startT + (remaining / segLen)
+            return {
+                x = a.x + tFinal * (b.x - a.x),
+                y = a.y + tFinal * (b.y - a.y),
+                instanceID = playerW.instanceID or 1,
+            }
+        end
+        remaining = remaining - avail
+    end
+
+    local last = wPts[#wPts]
+    return { x = last.x, y = last.y, instanceID = playerW.instanceID or 1 }
+end
+
+local function ColorForAngle(absAngle)
+    local perc = math.abs((math.pi - absAngle) / math.pi)
+    if perc >= 0.5 then
+        return (1 - perc) * 2, 1, 0
+    end
+    return 1, perc * 2, 0
+end
+
+function Arrow:EnsureFrame()
+    if self.frame or not _G.CreateFrame or not _G.UIParent then return self.frame end
+
+    local f = _G.CreateFrame("Frame", "ChronoRouteArrowFrame", _G.UIParent)
+    f:SetSize(72, 92)
+    f:SetClampedToScreen(true)
+    f:SetMovable(true)
+    f:EnableMouse(true)
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", function(selfFrame) selfFrame:StartMoving() end)
+    f:SetScript("OnDragStop", function(selfFrame)
+        selfFrame:StopMovingOrSizing()
+        local p, _, rp, x, y = selfFrame:GetPoint(1)
+        if CR.Config and CR.Config.Set then
+            CR.Config:Set("arrowPos", { p = p, rp = rp, x = x, y = y })
+        end
+    end)
+
+    local savedPos = CR.Config and CR.Config.Get and CR.Config:Get("arrowPos")
+    if savedPos and savedPos.p then
+        f:SetPoint(savedPos.p, _G.UIParent, savedPos.rp or savedPos.p, savedPos.x or 0, savedPos.y or 180)
+    else
+        f:SetPoint("TOP", _G.UIParent, "TOP", 0, -90)
+    end
+
+    local tex = f:CreateTexture(nil, "OVERLAY")
+    tex:SetSize(self.CELL_WIDTH, self.CELL_HEIGHT)
+    tex:SetPoint("TOP", f, "TOP", 0, 0)
+    tex:SetTexture(self.TEXTURE_PATH)
+    f.arrow = tex
+
+    local distText = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    distText:SetPoint("TOP", tex, "BOTTOM", 0, -2)
+    distText:SetWidth(240)
+    distText:SetJustifyH("CENTER")
+    f.distText = distText
+
+    local descText = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    descText:SetPoint("TOP", distText, "BOTTOM", 0, -2)
+    descText:SetWidth(280)
+    descText:SetJustifyH("CENTER")
+    descText:SetTextColor(1, 0.92, 0.65)
+    f.descText = descText
+
+    f:Hide()
+    self.frame = f
+    return f
+end
+
+--- target = { pos, polyline, title, subtitle, travelMode, suppressed }
+function Arrow:SetTarget(target)
+    self.target = target
+    self:RefreshNow()
+end
+
+function Arrow:Clear()
+    self.target = nil
+    if self.frame then self.frame:Hide() end
+end
+
+function Arrow:RefreshNow()
+    local f = self:EnsureFrame()
+    if not f then return end
+    if (CR.Config and CR.Config.Get and CR.Config:Get("showArrow") == false) or not self.target or not self.target.pos then
+        f:Hide()
+        return
+    end
+    if self.target.suppressed then
+        f.arrow:Hide()
+        f.distText:SetText("")
+        f.descText:SetText(self.target.title or "In Quest Area")
+        f:Show()
+        return
+    end
+
+    f.arrow:Show()
+    local playerPos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
+    local net = CR.Navigation.TravelNetwork
+    local wp = net and net:ToWorldPos(playerPos) or playerPos
+    local wt = net and net:ToWorldPos(self.target.pos) or self.target.pos
+    if not wp or not wt or (wp.instanceID or 1) ~= (wt.instanceID or 1) then
+        f.distText:SetText("Cross-Continent")
+        f.descText:SetText(self.target.title or "Follow Route")
+        f:Show()
+        return
+    end
+
+    local finalDist = math.sqrt((wt.x - wp.x) ^ 2 + (wt.y - wp.y) ^ 2)
+    local aim = self:ResolveLookaheadTarget(self.target.polyline, wp, self.LOOKAHEAD_YARDS) or wt
+
+    -- Bearing in WoW UnitPosition axes: x=North, y=West
+    local westDelta = aim.y - wp.y
+    local northDelta = aim.x - wp.x
+    local bearing = math.atan2(westDelta, northDelta)
+    local facing = (_G.GetPlayerFacing and _G.GetPlayerFacing()) or 0
+    local relAngle = ((bearing - facing) + math.pi) % FULL_TURN - math.pi
+
+    local r, g, b = ColorForAngle(math.abs(relAngle))
+    f.arrow:SetVertexColor(r, g, b)
+
+    local cell = math.floor(relAngle / FULL_TURN * TOTAL_CELLS + 0.5) % TOTAL_CELLS
+    if self._lastCell ~= cell then
+        local col = cell % self.TEXTURE_COLUMNS
+        local row = math.floor(cell / self.TEXTURE_COLUMNS)
+        f.arrow:SetTexCoord(
+            (col * self.CELL_WIDTH) / 512,
+            ((col + 1) * self.CELL_WIDTH) / 512,
+            (row * self.CELL_HEIGHT) / 512,
+            ((row + 1) * self.CELL_HEIGHT) / 512
+        )
+        self._lastCell = cell
+    end
+
+    f.distText:SetText(self:FormatDistanceAndETA(finalDist, self.target.travelMode))
+    local title = self.target.title or ""
+    local sub = self.target.subtitle
+    f.descText:SetText(sub and (title .. "\n" .. sub) or title)
+    f:Show()
+end
+
+if _G.CreateFrame then
+    local ticker = _G.CreateFrame("Frame")
+    local accum = 0
+    ticker:SetScript("OnUpdate", function(_, elapsed)
+        accum = accum + (elapsed or 0)
+        if accum < Arrow.UPDATE_INTERVAL then return end
+        accum = 0
+        if Arrow.target then
+            Arrow:RefreshNow()
+        end
+    end)
+    Arrow.ticker = ticker
+end

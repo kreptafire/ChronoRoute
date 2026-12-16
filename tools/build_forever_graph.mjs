@@ -212,24 +212,49 @@ function parseAreaToUiMap(questieDbRoot) {
 function parseDungeons(questieDbRoot) {
     const p = path.join(questieDbRoot, "support", "Forever", "Zones", "dungeons.lua");
     const content = fs.readFileSync(p, "utf8");
-    const dungeonInfo = new Map();
+    const dungeonInfo = new Map(); // anyAreaId -> { canonicalId, name, parentArea }
+    const canonicalDungeons = new Map(); // canonicalId -> { id, name, parentArea, rawEntrances: [{ areaId, x, y }] }
+    let inBase = true;
     for (const line of content.split(/\r?\n/)) {
-        const m = line.match(/^\s*\[(\d+)\]\s*=\s*\{"([^"]+)",([^,]+),(\d+)/);
+        if (line.includes("if Expansions.Current >=") && line.includes("Cata")) {
+            inBase = false;
+        }
+        if (!inBase) continue;
+        const m = line.match(/^\s*\[(\d+)\]\s*=\s*\{"([^"]+)",\s*(nil|\{[^}]*\}),\s*(\d+),\s*(.+)$/);
         if (m) {
             const areaId = Number(m[1]);
             const name = m[2];
             const parentArea = Number(m[4]);
-            dungeonInfo.set(areaId, { name, parentArea });
+            const rest = m[5];
+            const rawEntrances = [];
+            const entRegex = /\{(\d+),\s*([\d.]+),\s*([\d.]+)\}/g;
+            let em;
+            while ((em = entRegex.exec(rest)) !== null) {
+                rawEntrances.push({
+                    areaId: Number(em[1]),
+                    x: Number(em[2]),
+                    y: Number(em[3]),
+                });
+            }
+            canonicalDungeons.set(areaId, {
+                id: areaId,
+                name,
+                parentArea,
+                rawEntrances,
+            });
+            dungeonInfo.set(areaId, { canonicalId: areaId, name, parentArea });
             const altMatch = m[3].match(/\{([^}]+)\}/);
             if (altMatch) {
                 for (const alt of altMatch[1].split(",")) {
                     const altId = Number(alt.trim());
-                    if (altId > 0) dungeonInfo.set(altId, { name, parentArea });
+                    if (altId > 0) {
+                        dungeonInfo.set(altId, { canonicalId: areaId, name, parentArea });
+                    }
                 }
             }
         }
     }
-    return dungeonInfo;
+    return { dungeonInfo, canonicalDungeons };
 }
 
 function parseQuestXP(questieDbRoot) {
@@ -324,7 +349,8 @@ function main() {
     console.log("Reading QuestieDB_Forever.toc...");
     const { decodeField } = parseTocMetadata(TOC_PATH);
     const areaToMap = parseAreaToUiMap(QUESTIEDB_ROOT);
-    const dungeonAreas = parseDungeons(QUESTIEDB_ROOT);
+    const { dungeonInfo: dungeonAreas, canonicalDungeons } = parseDungeons(QUESTIEDB_ROOT);
+    const dungeonQuestBuckets = new Map(); // canonicalId -> Set<qID>
     const xpMap = parseQuestXP(QUESTIEDB_ROOT);
 
     const questIds = decodeField("X-Quest-IDS", true);
@@ -403,10 +429,11 @@ function main() {
         }
 
         let zoneMapID = zoneOrSort > 0 ? areaToMap.get(zoneOrSort) || null : null;
-        const isDungeon = zoneOrSort > 0 && dungeonAreas.has(zoneOrSort);
-        if (!zoneMapID && isDungeon) {
-            const dInfo = dungeonAreas.get(zoneOrSort);
-            if (dInfo) zoneMapID = areaToMap.get(dInfo.parentArea) || null;
+        const dInfo = zoneOrSort > 0 ? dungeonAreas.get(zoneOrSort) : null;
+        const isDungeon = dInfo != null;
+        const dungeonID = dInfo ? dInfo.canonicalId : null;
+        if (!zoneMapID && dInfo) {
+            zoneMapID = areaToMap.get(dInfo.parentArea) || null;
         }
         if (!zoneMapID && starters[0]) zoneMapID = starters[0].m;
         if (!zoneMapID && finishers[0]) zoneMapID = finishers[0].m;
@@ -454,7 +481,11 @@ function main() {
         const xpEntry = xpMap.get(qid);
         const rewardXP = xpEntry ? xpEntry.xp : 0;
 
-        if (isDungeon) dungeonQuestCount++;
+        if (isDungeon && dungeonID) {
+            dungeonQuestCount++;
+            if (!dungeonQuestBuckets.has(dungeonID)) dungeonQuestBuckets.set(dungeonID, new Set());
+            dungeonQuestBuckets.get(dungeonID).add(qid);
+        }
         if (zoneMapID) {
             if (!byZone.has(zoneMapID)) byZone.set(zoneMapID, new Set());
             byZone.get(zoneMapID).add(qid);
@@ -472,6 +503,7 @@ function main() {
             maxLevel,
             zoneMapID,
             isDungeon,
+            dungeonID,
             dungeonMinLevel: isDungeon ? Math.max(1, questLevel - 4) : null,
             dungeonMaxLevel: isDungeon ? questLevel + 3 : null,
             rewardXP,
@@ -527,7 +559,7 @@ function main() {
     lines.push("local _, CR = ...");
     lines.push("CR = CR or _G.ChronoRoute");
     lines.push("CR.PrebuiltGraphs = CR.PrebuiltGraphs or {}");
-    lines.push("local Q, Z, R = {}, {}, {}");
+    lines.push("local Q, Z, R, D = {}, {}, {}, {}");
 
     const sortedIds = Array.from(quests.keys()).sort((a, b) => a - b);
     const CHUNK_SIZE = 250;
@@ -545,6 +577,7 @@ function main() {
             if (q.zoneMapID) fields.push(`z=${q.zoneMapID}`);
             if (q.isDungeon) {
                 fields.push("d=true");
+                if (q.dungeonID) fields.push(`di=${q.dungeonID}`);
                 fields.push(`dl={${q.dungeonMinLevel},${q.dungeonMaxLevel}}`);
             }
             if (q.rewardXP > 0) fields.push(`xp=${q.rewardXP}`);
@@ -595,11 +628,60 @@ function main() {
     }
     lines.push("end");
 
+    const sortedDungeonIds = Array.from(dungeonQuestBuckets.keys()).sort((a, b) => a - b);
+    for (let start = 0; start < sortedDungeonIds.length; start += 40) {
+        lines.push("do");
+        for (let i = start; i < Math.min(sortedDungeonIds.length, start + 40); i++) {
+            const did = sortedDungeonIds[i];
+            const dMeta = canonicalDungeons.get(did);
+            const qList = Array.from(dungeonQuestBuckets.get(did)).sort((a, b) => a - b);
+            let minLvl = 999;
+            let maxLvl = 0;
+            for (const qid of qList) {
+                const q = quests.get(qid);
+                if (q && !q.isRepeatable) {
+                    const ql = q.questLevel > 0 ? q.questLevel : q.minLevel;
+                    if (ql > 0 && ql < minLvl) minLvl = ql;
+                    if (ql > maxLvl) maxLvl = ql;
+                }
+            }
+            if (minLvl === 999) {
+                for (const qid of qList) {
+                    const q = quests.get(qid);
+                    if (q) {
+                        const ql = q.questLevel > 0 ? q.questLevel : q.minLevel;
+                        if (ql > 0 && ql < minLvl) minLvl = ql;
+                        if (ql > maxLvl) maxLvl = ql;
+                    }
+                }
+            }
+            if (minLvl === 999) minLvl = 1;
+            if (maxLvl === 0) maxLvl = 60;
+            const ml = Math.max(1, minLvl - 3);
+            const xl = Math.min(60, maxLvl + 3);
+            const parentUiMapID = (dMeta && areaToMap.get(dMeta.parentArea)) || 0;
+            let entField = "";
+            if (dMeta && dMeta.rawEntrances && dMeta.rawEntrances.length > 0) {
+                for (const re of dMeta.rawEntrances) {
+                    const mId = areaToMap.get(re.areaId) || parentUiMapID;
+                    if (mId > 0) {
+                        entField = `,ent={m=${mId},x=${round2(re.x)},y=${round2(re.y)}}`;
+                        break;
+                    }
+                }
+            }
+            const dName = (dMeta && dMeta.name) || `Dungeon ${did}`;
+            lines.push(`D[${did}]={n=${luaString(dName)},ml=${ml},xl=${xl},z=${parentUiMapID}${entField},q={${qList.join(",")}}}`);
+        }
+        lines.push("end");
+    }
+
     lines.push("CR.PrebuiltGraphs.forever = {");
-    lines.push(`    meta = { flavor = "forever", questCount = ${quests.size}, prereqEdges = ${prereqEdgeCount}, zones = ${sortedZones.length} },`);
+    lines.push(`    meta = { flavor = "forever", questCount = ${quests.size}, prereqEdges = ${prereqEdgeCount}, zones = ${sortedZones.length}, dungeons = ${sortedDungeonIds.length} },`);
     lines.push("    quests = Q,");
     lines.push("    byZone = Z,");
     lines.push("    repUnlockers = R,");
+    lines.push("    dungeons = D,");
     lines.push("}");
 
     fs.writeFileSync(OUT_PATH, lines.join("\n") + "\n", "utf8");

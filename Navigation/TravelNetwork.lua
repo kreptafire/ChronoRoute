@@ -1,0 +1,393 @@
+-- Standalone multi-modal travel network (flight points, Druid Moonglade FP, boats, zeppelins, teleports).
+local _, CR = ...
+CR = CR or _G.ChronoRoute
+
+local TravelNetwork = {}
+CR.Navigation.TravelNetwork = TravelNetwork
+
+local function Node(id, name, faction, uiMapID, instanceID, x, y, mxPct, myPct, extra)
+    local t = {
+        nodeID = id,
+        name = name,
+        faction = faction,
+        uiMapID = uiMapID,
+        instanceID = instanceID,
+        x = x,
+        y = y,
+        mapX = mxPct,
+        mapY = myPct,
+    }
+    if extra then
+        for k, v in pairs(extra) do t[k] = v end
+    end
+    return t
+end
+
+-- World coords use WoW UnitPosition orientation: x = North-South (+N/-S), y = West-East (+W/-E).
+TravelNetwork.FLIGHT_NODES = {
+    -- Eastern Kingdoms (instanceID = 0)
+    [2]    = Node(2,    "Stormwind, Elwynn",                "Alliance", 1453, 0, -8832.50,   484.20, 71.6, 72.3),
+    [4]    = Node(4,    "Sentinel Hill, Westfall",          "Alliance", 1436, 0, -10628.50, 1037.42, 56.6, 52.7),
+    [5]    = Node(5,    "Lakeshire, Redridge",              "Alliance", 1433, 0, -9435.06, -2234.89, 25.3, 59.0),
+    [6]    = Node(6,    "Ironforge, Dun Morogh",            "Alliance", 1455, 0, -4821.13, -1152.40, 55.9, 47.9),
+    [7]    = Node(7,    "Menethil Harbor, Wetlands",        "Alliance", 1437, 0, -3793.40,  -782.45,  9.5, 59.7),
+    [8]    = Node(8,    "Thelsamar, Loch Modan",            "Alliance", 1432, 0, -5424.95, -2929.93, 33.9, 50.8),
+    [10]   = Node(10,   "The Sepulcher, Silverpine Forest", "Horde",    1421, 0,   474.43,  1533.96, 45.6, 42.4),
+    [11]   = Node(11,   "Undercity, Tirisfal",              "Horde",    1458, 0,  1567.11,   266.39, 63.1, 48.3),
+    [12]   = Node(12,   "Darkshire, Duskwood",              "Alliance", 1431, 0, -10513.83, -1258.79, 77.6, 44.4),
+    [13]   = Node(13,   "Tarren Mill, Hillsbrad",           "Horde",    1424, 0,    -1.07,  -859.73, 60.2, 18.8),
+    [14]   = Node(14,   "Southshore, Hillsbrad",            "Alliance", 1424, 0,  -715.14,  -512.15, 49.4, 52.1),
+    [16]   = Node(16,   "Refuge Pointe, Arathi",            "Alliance", 1417, 0, -1239.49, -2512.95, 45.8, 46.1),
+    [17]   = Node(17,   "Hammerfall, Arathi",               "Horde",    1417, 0,  -915.73, -3498.27, 73.1, 32.6),
+    [18]   = Node(18,   "Booty Bay, Stranglethorn",         "Horde",    1434, 0, -14444.46,  510.66, 26.8, 77.0),
+    [19]   = Node(19,   "Booty Bay, Stranglethorn",         "Alliance", 1434, 0, -14474.24,  465.99, 27.5, 77.7),
+    [20]   = Node(20,   "Grom'gol, Stranglethorn",          "Horde",    1434, 0, -12415.22,  146.93, 32.5, 29.3),
+    [21]   = Node(21,   "Kargath, Badlands",                "Horde",    1418, 0, -6634.17, -2181.15,  4.1, 44.9),
+    [43]   = Node(43,   "Aerie Peak, The Hinterlands",      "Alliance", 1425, 0,   282.07, -2001.23, 11.1, 46.1),
+    [45]   = Node(45,   "Nethergarde Keep, Blasted Lands",  "Alliance", 1419, 0, -11110.19, -3437.09, 65.5, 24.4),
+    [56]   = Node(56,   "Stonard, Swamp of Sorrows",        "Horde",    1435, 0, -10457.29, -3280.34, 46.1, 54.7),
+    [66]   = Node(66,   "Chillwind Camp, Western Plaguelands", "Alliance", 1422, 0, 928.25, -1429.07, 42.9, 85.0),
+    [67]   = Node(67,   "Light's Hope Chapel, Eastern Plaguelands", "Alliance", 1423, 0, 2269.80, -5340.84, 71.7, 49.6),
+    [68]   = Node(68,   "Light's Hope Chapel, Eastern Plaguelands", "Horde",    1423, 0, 2327.13, -5284.92, 70.4, 47.6),
+    [70]   = Node(70,   "Flame Crest, Burning Steppes",     "Horde",    1428, 0, -7503.65, -2188.20, 65.6, 24.2),
+    [71]   = Node(71,   "Morgan's Vigil, Burning Steppes",  "Alliance", 1428, 0, -8365.07, -2736.92, 84.4, 68.3),
+    [74]   = Node(74,   "Thorium Point, Searing Gorge",     "Alliance", 1427, 0, -6559.06, -1169.32, 37.9, 30.4),
+    [75]   = Node(75,   "Thorium Point, Searing Gorge",     "Horde",    1427, 0, -6555.18, -1099.39, 34.8, 30.6),
+    [76]   = Node(76,   "Revantusk Village, The Hinterlands", "Horde",  1425, 0,  -635.43, -4720.45, 81.7, 81.9),
+
+    -- Kalimdor (instanceID = 1)
+    [22]   = Node(22,   "Thunder Bluff, Mulgore",           "Horde",    1456, 1, -1196.75,    26.07, 46.7, 49.9),
+    [23]   = Node(23,   "Orgrimmar, Durotar",               "Horde",    1454, 1,  1676.25, -4313.46, 45.3, 63.7),
+    [25]   = Node(25,   "Crossroads, The Barrens",          "Horde",    1413, 1,  -441.40, -2595.75, 51.5, 30.4),
+    [26]   = Node(26,   "Auberdine, Darkshore",             "Alliance", 1439, 1,  6343.01,   561.40, 36.4, 45.6),
+    [27]   = Node(27,   "Rut'theran Village, Teldrassil",   "Alliance", 1438, 1,  8640.58,   841.10, 58.4, 93.9),
+    [28]   = Node(28,   "Astranaar, Ashenvale",             "Alliance", 1440, 1,  2827.92,  -283.73, 34.5, 48.0),
+    [29]   = Node(29,   "Sun Rock Retreat, Stonetalon",     "Horde",    1442, 1,   968.13,  1042.47, 45.2, 59.9),
+    [30]   = Node(30,   "Freewind Post, Thousand Needles",  "Horde",    1441, 1, -5406.93, -2413.33, 45.0, 49.1),
+    [31]   = Node(31,   "Thalanaar, Feralas",               "Alliance", 1444, 1, -4491.19,  -778.37, 89.5, 45.9),
+    [32]   = Node(32,   "Theramore, Dustwallow Marsh",      "Alliance", 1445, 1, -3828.83, -4517.49, 67.5, 51.2),
+    [33]   = Node(33,   "Stonetalon Peak, Stonetalon",      "Alliance", 1442, 1,  2682.84,  1466.44, 36.5,  7.2),
+    [37]   = Node(37,   "Nijel's Point, Desolace",          "Alliance", 1443, 1,   136.40,  1326.33, 64.7, 10.4),
+    [38]   = Node(38,   "Shadowprey Village, Desolace",     "Horde",    1443, 1, -1766.37,  3262.23, 21.6, 74.0),
+    [39]   = Node(39,   "Gadgetzan, Tanaris",               "Alliance", 1446, 1, -7224.87, -3738.16, 51.0, 29.3),
+    [40]   = Node(40,   "Gadgetzan, Tanaris",               "Horde",    1446, 1, -7048.00, -3779.15, 51.6, 25.5),
+    [41]   = Node(41,   "Feathermoon, Feralas",             "Alliance", 1444, 1, -4372.90,  3335.82, 30.3, 43.3),
+    [42]   = Node(42,   "Camp Mojache, Feralas",            "Horde",    1444, 1, -4422.01,   197.89, 75.4, 44.3),
+    [44]   = Node(44,   "Valormok, Azshara",                "Horde",    1447, 1,  3661.19, -4392.67, 22.0, 49.7),
+    [48]   = Node(48,   "Bloodvenom Post, Felwood",         "Horde",    1448, 1,  5067.17,  -336.33, 34.4, 53.9),
+    [49]   = Node(49,   "Moonglade",                        "Alliance", 1450, 1,  7454.82, -2491.60, 47.9, 67.1),
+    [52]   = Node(52,   "Everlook, Winterspring",           "Alliance", 1452, 1,  6800.51, -4742.38, 62.3, 36.6),
+    [53]   = Node(53,   "Everlook, Winterspring",           "Horde",    1452, 1,  6815.13, -4612.17, 60.5, 36.3),
+    [55]   = Node(55,   "Brackenwall Village, Dustwallow",  "Horde",    1445, 1, -3146.33, -2844.00, 35.6, 31.8),
+    [58]   = Node(58,   "Zoram'gar Outpost, Ashenvale",     "Horde",    1440, 1,  3373.73,   994.16, 12.2, 33.8),
+    [61]   = Node(61,   "Splintertree Post, Ashenvale",     "Horde",    1440, 1,  2301.32, -2526.97, 73.3, 61.7),
+    [64]   = Node(64,   "Talrendis Point, Azshara",         "Alliance", 1447, 1,  2721.20, -3880.51, 11.9, 77.5),
+    [65]   = Node(65,   "Talonbranch Glade, Felwood",       "Alliance", 1448, 1,  6204.06, -1951.39, 62.5, 24.2),
+    [69]   = Node(69,   "Moonglade",                        "Horde",    1450, 1,  7470.92, -2124.53, 32.2, 66.3),
+    [72]   = Node(72,   "Cenarion Hold, Silithus",          "Alliance", 1451, 1, -6762.06,   771.45, 50.7, 34.6),
+    [73]   = Node(73,   "Cenarion Hold, Silithus",          "Horde",    1451, 1, -6810.84,   837.63, 48.8, 36.7),
+    [77]   = Node(77,   "Camp Taurajo, The Barrens",        "Horde",    1413, 1, -2387.20, -1886.42, 44.5, 59.1),
+    [79]   = Node(79,   "Marshal's Refuge, Un'Goro Crater", "Neutral",  1449, 1, -6114.67, -1142.77, 45.3,  6.0),
+    [80]   = Node(80,   "Ratchet, The Barrens",             "Neutral",  1413, 1,  -894.07, -3771.22, 63.1, 37.1),
+
+    -- Special Druid-only Nighthaven flight master (only flies to Rut'theran [27] or Thunder Bluff [22])
+    ["druid_moonglade_alliance"] = Node("druid_moonglade_alliance", "Moonglade (Druid FP)", "Alliance", 1450, 1, 7950.0, -2600.0, 44.1, 45.2, {
+        druidOnly = true,
+        alwaysKnown = true,
+        directTargets = { [27] = 140 },
+    }),
+    ["druid_moonglade_horde"] = Node("druid_moonglade_horde", "Moonglade (Druid FP)", "Horde", 1450, 1, 7945.0, -2605.0, 44.3, 45.6, {
+        druidOnly = true,
+        alwaysKnown = true,
+        directTargets = { [22] = 270 },
+    }),
+}
+
+-- Map uiMapID -> continent instanceID (0 = EK, 1 = Kalimdor) for map-space coordinates
+TravelNetwork.MAP_INSTANCE = {
+    [1416] = 0, [1417] = 0, [1418] = 0, [1419] = 0, [1420] = 0, [1421] = 0, [1422] = 0,
+    [1423] = 0, [1424] = 0, [1425] = 0, [1426] = 0, [1427] = 0, [1428] = 0, [1429] = 0,
+    [1430] = 0, [1431] = 0, [1432] = 0, [1433] = 0, [1434] = 0, [1435] = 0, [1436] = 0,
+    [1437] = 0, [1453] = 0, [1455] = 0, [1458] = 0, [2548] = 0,
+    [1411] = 1, [1412] = 1, [1413] = 1, [1414] = 1, [1415] = 0, [1438] = 1, [1439] = 1,
+    [1440] = 1, [1441] = 1, [1442] = 1, [1443] = 1, [1444] = 1, [1445] = 1, [1446] = 1,
+    [1447] = 1, [1448] = 1, [1449] = 1, [1450] = 1, [1451] = 1, [1452] = 1, [1454] = 1,
+    [1456] = 1, [1457] = 1, [2482] = 1,
+}
+
+TravelNetwork.TRANSPORTS = {
+    -- Alliance Boats
+    {
+        id = "boat_stormwind_auberdine",
+        kind = "boat",
+        label = "Boat: Stormwind Harbor <-> Auberdine",
+        faction = "Alliance",
+        bidirectional = true,
+        from = { uiMapID = 1453, instanceID = 0, x = -8300, y = 1400, mapX = 22.55, mapY = 56.13 },
+        to   = { uiMapID = 1439, instanceID = 1, x = 6440,  y = 660,  mapX = 30.77, mapY = 41.01 },
+        seconds = 180,
+    },
+    {
+        id = "boat_menethil_auberdine",
+        kind = "boat",
+        label = "Boat: Menethil Harbor -> Auberdine",
+        faction = "Alliance",
+        bidirectional = false,
+        from = { uiMapID = 1437, instanceID = 0, x = -3720, y = -640, mapX = 4.64,  mapY = 57.16 },
+        to   = { uiMapID = 1439, instanceID = 1, x = 6400,  y = 610,  mapX = 32.37, mapY = 43.81 },
+        seconds = 290,
+    },
+    {
+        id = "boat_menethil_theramore",
+        kind = "boat",
+        label = "Boat: Menethil Harbor <-> Theramore",
+        faction = "Alliance",
+        bidirectional = true,
+        from = { uiMapID = 1437, instanceID = 0, x = -3895, y = -610, mapX = 5.09,  mapY = 63.51 },
+        to   = { uiMapID = 1445, instanceID = 1, x = -4010, y = -4710, mapX = 71.50, mapY = 56.35 },
+        seconds = 370,
+    },
+    {
+        id = "boat_auberdine_ruttheran",
+        kind = "boat",
+        label = "Boat: Auberdine <-> Rut'theran Village",
+        faction = "Alliance",
+        bidirectional = true,
+        from = { uiMapID = 1439, instanceID = 1, x = 6560,  y = 580,  mapX = 33.18, mapY = 40.13 },
+        to   = { uiMapID = 1438, instanceID = 1, x = 8600,  y = 820,  mapX = 54.88, mapY = 96.71 },
+        seconds = 190,
+    },
+    -- Neutral Boat
+    {
+        id = "boat_bootybay_ratchet",
+        kind = "boat",
+        label = "Boat: Booty Bay <-> Ratchet",
+        faction = nil,
+        bidirectional = true,
+        from = { uiMapID = 1434, instanceID = 0, x = -14280, y = 550,  mapX = 25.95, mapY = 73.16 },
+        to   = { uiMapID = 1413, instanceID = 1, x = -990,   y = -3820, mapX = 63.62, mapY = 38.63 },
+        seconds = 250,
+    },
+    -- Horde Zeppelins
+    {
+        id = "zep_undercity_orgrimmar",
+        kind = "zeppelin",
+        label = "Zeppelin: Undercity <-> Orgrimmar",
+        faction = "Horde",
+        bidirectional = true,
+        from = { uiMapID = 1420, instanceID = 0, x = 2089, y = 281,   mapX = 60.6, mapY = 58.7 },
+        to   = { uiMapID = 1411, instanceID = 1, x = 1333, y = -4624, mapX = 50.8, mapY = 13.8 },
+        seconds = 300,
+    },
+    {
+        id = "zep_orgrimmar_gromgol",
+        kind = "zeppelin",
+        label = "Zeppelin: Orgrimmar <-> Grom'gol",
+        faction = "Horde",
+        bidirectional = true,
+        from = { uiMapID = 1411, instanceID = 1, x = 1350,   y = -4640, mapX = 50.7, mapY = 12.8 },
+        to   = { uiMapID = 1434, instanceID = 0, x = -12415, y = 220,   mapX = 31.3, mapY = 30.1 },
+        seconds = 250,
+    },
+    {
+        id = "zep_undercity_gromgol",
+        kind = "zeppelin",
+        label = "Zeppelin: Undercity <-> Grom'gol",
+        faction = "Horde",
+        bidirectional = true,
+        from = { uiMapID = 1420, instanceID = 0, x = 2060,   y = 240, mapX = 61.9, mapY = 59.1 },
+        to   = { uiMapID = 1434, instanceID = 0, x = -12400, y = 200, mapX = 31.6, mapY = 29.2 },
+        seconds = 240,
+    },
+}
+
+TravelNetwork.TELEPORTS = {
+    { spellID = 18960, name = "Teleport: Moonglade", classFile = "DRUID", castSeconds = 12, to = { uiMapID = 1450, instanceID = 1, x = 7995.56, y = -2679.75, mapX = 56.2, mapY = 32.0 } },
+    { spellID = 3561,  name = "Teleport: Stormwind", faction = "Alliance", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1453, instanceID = 0, x = -8998.14, y = 861.25, mapX = 40.0, mapY = 79.0 } },
+    { spellID = 3562,  name = "Teleport: Ironforge", faction = "Alliance", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1455, instanceID = 0, x = -4613.71, y = -915.29, mapX = 27.0, mapY = 7.0 } },
+    { spellID = 3565,  name = "Teleport: Darnassus", faction = "Alliance", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1457, instanceID = 1, x = 9656.54,  y = 2518.26, mapX = 40.0, mapY = 82.0 } },
+    { spellID = 3567,  name = "Teleport: Orgrimmar", faction = "Horde", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1454, instanceID = 1, x = 1676.21,  y = -4315.29, mapX = 45.3, mapY = 63.7 } },
+    { spellID = 3563,  name = "Teleport: Undercity", faction = "Horde", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1458, instanceID = 0, x = 1773.42,  y = 61.74,    mapX = 85.0, mapY = 26.0 } },
+    { spellID = 3566,  name = "Teleport: Thunder Bluff", faction = "Horde", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1456, instanceID = 1, x = -967.38,  y = 284.82,   mapX = 22.0, mapY = 14.0 } },
+}
+
+-- Build fast lookup of one anchor flight node per uiMapID for offline cross-zone world estimation
+local ZONE_ANCHORS = {}
+for _, node in pairs(TravelNetwork.FLIGHT_NODES) do
+    if node.uiMapID and not ZONE_ANCHORS[node.uiMapID] then
+        ZONE_ANCHORS[node.uiMapID] = node
+    end
+end
+
+function TravelNetwork:GetInstanceForMap(uiMapID)
+    if not uiMapID then return nil end
+    if self.MAP_INSTANCE[uiMapID] ~= nil then
+        return self.MAP_INSTANCE[uiMapID]
+    end
+    if _G.C_Map and type(_G.C_Map.GetWorldPosFromMapPos) == "function" and _G.CreateVector2D then
+        local ok, instID = pcall(_G.C_Map.GetWorldPosFromMapPos, uiMapID, _G.CreateVector2D(0.5, 0.5))
+        if ok and type(instID) == "number" then
+            self.MAP_INSTANCE[uiMapID] = instID
+            return instID
+        end
+    end
+    return nil
+end
+
+--- Converts any position ({uiMapID, x, y, coordSpace} or {instanceID, x, y, mapX, mapY}) to continent world coords + instanceID.
+function TravelNetwork:ToWorldPos(pos)
+    if not pos then return nil end
+    local uiMapID = pos.uiMapID
+    local instID = pos.instanceID
+    if not instID or instID == 1 then
+        local inferred = self:GetInstanceForMap(uiMapID)
+        if inferred ~= nil then instID = inferred end
+    end
+    instID = instID or 1
+
+    local isMapSpace = (pos.coordSpace == "map")
+        or (pos.x and pos.y and pos.x >= 0 and pos.x <= 100 and pos.y >= 0 and pos.y <= 100)
+    if not isMapSpace and type(pos.x) == "number" and type(pos.y) == "number" and (math.abs(pos.x) > 100 or math.abs(pos.y) > 100) then
+        return { instanceID = instID, uiMapID = uiMapID, x = pos.x, y = pos.y, mapX = pos.mapX, mapY = pos.mapY }
+    end
+
+    local mx = isMapSpace and pos.x or pos.mapX
+    local my = isMapSpace and pos.y or pos.mapY
+    if uiMapID and type(mx) == "number" and type(my) == "number" then
+        if _G.C_Map and type(_G.C_Map.GetWorldPosFromMapPos) == "function" and _G.CreateVector2D then
+            local ok, cInst, vec = pcall(_G.C_Map.GetWorldPosFromMapPos, uiMapID, _G.CreateVector2D(mx / 100, my / 100))
+            if ok and type(cInst) == "number" and vec and vec.GetXY then
+                local wy, wx = vec:GetXY()
+                if type(wy) == "number" and type(wx) == "number" then
+                    return { instanceID = cInst, uiMapID = uiMapID, x = wy, y = wx, mapX = mx, mapY = my }
+                end
+            end
+        end
+        local anchor = ZONE_ANCHORS[uiMapID]
+        if anchor then
+            -- Map X increases West->East (UnitPosition Y decreases), Map Y increases North->South (UnitPosition X decreases)
+            local wx = anchor.x - (my - anchor.mapY) * 40
+            local wy = anchor.y - (mx - anchor.mapX) * 40
+            return { instanceID = anchor.instanceID, uiMapID = uiMapID, x = wx, y = wy, mapX = mx, mapY = my }
+        end
+    end
+
+    return {
+        instanceID = instID,
+        uiMapID = uiMapID,
+        x = pos.x or 0,
+        y = pos.y or 0,
+        mapX = mx,
+        mapY = my,
+    }
+end
+
+function TravelNetwork:PlanarDistance(a, b)
+    local wa = self:ToWorldPos(a)
+    local wb = self:ToWorldPos(b)
+    if not wa or not wb or wa.instanceID ~= wb.instanceID then
+        return math.huge
+    end
+    local dx = wa.x - wb.x
+    local dy = wa.y - wb.y
+    return math.sqrt(dx * dx + dy * dy)
+end
+
+function TravelNetwork:IsFactionMatch(nodeFaction, playerFaction)
+    if not nodeFaction or nodeFaction == "Neutral" then return true end
+    if not playerFaction or playerFaction == "" then return true end
+    return nodeFaction == playerFaction
+end
+
+function TravelNetwork:IsFlightNodeKnown(node, snapshot)
+    if not node then return false end
+    if node.druidOnly then
+        return snapshot and snapshot.classFile == "DRUID" and ((snapshot.level or 1) >= 10)
+    end
+    if node.alwaysKnown then return true end
+    local known = snapshot and (snapshot.knownFlightNodes or snapshot.knownTaxiNodes)
+    if known then
+        if known[node.nodeID] ~= nil then return known[node.nodeID] == true end
+        if node.name and known[node.name] ~= nil then return known[node.name] == true end
+    end
+    local charDb = CR.Config and CR.Config.charDb and CR.Config.charDb.knownFlightNodes
+    if charDb then
+        if charDb[node.nodeID] ~= nil then return charDb[node.nodeID] == true end
+        if node.name and charDb[node.name] ~= nil then return charDb[node.name] == true end
+    end
+    return false
+end
+
+function TravelNetwork:EstimateFlightDuration(fromNode, toNode)
+    if fromNode.directTargets then
+        local direct = fromNode.directTargets[toNode.nodeID]
+        if direct then return direct end
+        return nil
+    end
+    if toNode.druidOnly then return nil end
+    if fromNode.instanceID ~= toNode.instanceID then return nil end
+    local dx = (fromNode.x or 0) - (toNode.x or 0)
+    local dy = (fromNode.y or 0) - (toNode.y or 0)
+    local dist = math.sqrt(dx * dx + dy * dy)
+    return math.max(15, math.floor(dist / 32 + 0.5))
+end
+
+function TravelNetwork:ObserveTaxiMap()
+    if type(_G.NumTaxiNodes) ~= "function" or type(_G.TaxiNodeName) ~= "function" then return 0 end
+    CR.Config:Init()
+    local db = CR.Config.charDb.knownFlightNodes
+    local count = _G.NumTaxiNodes() or 0
+    local updated = 0
+    for i = 1, count do
+        local tType = _G.TaxiNodeGetType and _G.TaxiNodeGetType(i)
+        local name = _G.TaxiNodeName(i)
+        if name and (tType == "CURRENT" or tType == "REACHABLE") then
+            db[name] = true
+            updated = updated + 1
+            for nodeID, node in pairs(self.FLIGHT_NODES) do
+                if type(nodeID) == "number" and node.name == name then
+                    db[nodeID] = true
+                end
+            end
+        end
+    end
+    return updated
+end
+
+function TravelNetwork:HydrateFromClient(uiMapID)
+    if not uiMapID or not _G.C_TaxiMap or type(_G.C_TaxiMap.GetTaxiNodesForMap) ~= "function" then
+        return 0
+    end
+    local ok, nodes = pcall(_G.C_TaxiMap.GetTaxiNodesForMap, uiMapID)
+    if not ok or type(nodes) ~= "table" then return 0 end
+    local instID = self:GetInstanceForMap(uiMapID) or 1
+    local faction = (_G.UnitFactionGroup and _G.UnitFactionGroup("player")) or "Alliance"
+    local added = 0
+    for _, info in ipairs(nodes) do
+        local nid = info.nodeID
+        if type(nid) == "number" and info.position and info.position.GetXY then
+            local mx, my = info.position:GetXY()
+            if type(mx) == "number" and type(my) == "number" and not self.FLIGHT_NODES[nid] then
+                local wpos = self:ToWorldPos({ uiMapID = uiMapID, x = mx * 100, y = my * 100, coordSpace = "map" })
+                self.FLIGHT_NODES[nid] = Node(
+                    nid,
+                    info.name or ("Flight Master " .. nid),
+                    faction,
+                    uiMapID,
+                    (wpos and wpos.instanceID) or instID,
+                    (wpos and wpos.x) or 0,
+                    (wpos and wpos.y) or 0,
+                    mx * 100,
+                    my * 100
+                )
+                added = added + 1
+            end
+            if info.state == 0 or info.state == 1 then -- Current or Reachable in modern TaxiMap API
+                CR.Config:Init()
+                CR.Config.charDb.knownFlightNodes[nid] = true
+                if info.name then CR.Config.charDb.knownFlightNodes[info.name] = true end
+            end
+        end
+    end
+    return added
+end

@@ -7,11 +7,34 @@ CR.Solver.RouteSolver = RouteSolver
 
 local function BuildClusterOrder(clusters, fromPos, snapshot, config, oracle, collapsed)
     local mode = (config and config.mode) or "auto"
+    if mode == "dungeon_prep" and CR.Solver.DungeonPrep then
+        local dungeonID = config.selectedDungeonID or (CR.Config and CR.Config:Get("selectedDungeonID"))
+        local spec = CR.Solver.DungeonPrep:BuildPlanSpec(collapsed.graph, collapsed, dungeonID, snapshot)
+        local subMode = config.targetSubMode or "recommended"
+        -- Restrict clusters in Focused mode, or weave low-detour active log turn-ins in Recommended mode
+        local allowed = {}
+        for _, c in ipairs(clusters) do
+            local keep = false
+            for qID, _ in pairs(c.quests or {}) do
+                if spec.outsidePrereqSet[qID] or spec.dungeonPickupOnlySet[qID] then
+                    keep = true
+                    break
+                elseif subMode == "recommended" and snapshot.activeQuests and snapshot.activeQuests[qID] then
+                    keep = true
+                    break
+                end
+            end
+            if keep then allowed[#allowed + 1] = c end
+        end
+        local selected = CR.Solver.TargetSlicer:SelectClusters(allowed, spec.closure, subMode, fromPos, snapshot, config, oracle)
+        return selected, spec.closure, spec
+    end
+
     if mode == "target" then
         local targets = config.targetQuests or CR.Config:GetTargetQuests()
         local closure = CR.Solver.TargetSlicer:ComputePrerequisiteClosure(collapsed.graph, collapsed, targets, snapshot)
         local subMode = config.targetSubMode or "recommended"
-        return CR.Solver.TargetSlicer:SelectClusters(clusters, closure, subMode, fromPos, snapshot, config, oracle), closure
+        return CR.Solver.TargetSlicer:SelectClusters(clusters, closure, subMode, fromPos, snapshot, config, oracle), closure, nil
     end
 
     -- Auto Mode: greedy macro ranking over eligible SpatialClusters
@@ -31,11 +54,23 @@ local function BuildClusterOrder(clusters, fromPos, snapshot, config, oracle, co
     for i = 1, math.min(#scored, 25) do
         ordered[#ordered + 1] = scored[i].cluster
     end
-    return ordered, nil
+    return ordered, nil, nil
 end
 
 local function IsNodeSatisfied(node, doneNodes, graph, snapshot, collapsed)
     if doneNodes[node.id] then return false end
+    if node.kind == "dungeon" then
+        for qID in pairs(node.requiredPickups or {}) do
+            local active = snapshot.activeQuests and snapshot.activeQuests[qID]
+            local done = (doneNodes["pickup:" .. qID] == true)
+                or (snapshot.completedQuests and snapshot.completedQuests[qID])
+                or (CR.Compat.QuestAPI and CR.Compat.QuestAPI:IsQuestCompleted(qID))
+            if not active and not done then
+                return false
+            end
+        end
+        return true
+    end
     local rec = graph.quests[node.questID]
     if not rec then return false end
 
@@ -112,6 +147,7 @@ end
 
 function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracle)
     oracle = oracle or CR.Navigation.TravelOracle
+    if oracle and oracle.ClearCache then oracle:ClearCache() end
     local budgetMs = (config and config.solverBudgetMs) or 5
     local job = {
         status = "running",
@@ -128,22 +164,66 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         end
 
         local curPos = (snapshot and snapshot.position) or { uiMapID = 1448, instanceID = 1, x = 0, y = 0 }
-        local orderedClusters, closureSet = BuildClusterOrder(clusters, curPos, snapshot, config, oracle, collapsed)
+        local orderedClusters, closureSet, dungeonSpec = BuildClusterOrder(clusters, curPos, snapshot, config, oracle, collapsed)
         maybeYield()
 
-        -- Collect candidate nodes from ordered clusters (and closure dependencies in Target mode)
+        -- Collect candidate nodes from ordered clusters (and closure dependencies in Target / Dungeon Prep modes)
         local candidateNodes = {}
         local seenNode = {}
+        local function isForbiddenInsideDungeonNode(node)
+            return dungeonSpec
+                and node.questID
+                and dungeonSpec.dungeonPickupOnlySet[node.questID]
+                and node.kind ~= "pickup"
+        end
         for _, c in ipairs(orderedClusters) do
             for _, node in ipairs(c.nodes or {}) do
-                if not seenNode[node.id] then
+                if not seenNode[node.id] and not isForbiddenInsideDungeonNode(node) then
                     seenNode[node.id] = true
                     candidateNodes[#candidateNodes + 1] = node
                 end
             end
         end
 
-        if closureSet then
+        if dungeonSpec then
+            -- Pickup-only for missing dungeon quests
+            for qID in pairs(dungeonSpec.dungeonPickupOnlySet) do
+                local nid = "pickup:" .. qID
+                local node = collapsed.graph.nodes[nid]
+                local st = collapsed.nodeStates[nid]
+                if node and (not st or st.status ~= "done") and not seenNode[nid] then
+                    seenNode[nid] = true
+                    candidateNodes[#candidateNodes + 1] = node
+                end
+            end
+            -- Full chains for outside prerequisites / rep unlockers
+            for qID in pairs(dungeonSpec.outsidePrereqSet) do
+                for _, nid in ipairs({ "pickup:" .. qID, "turnin:" .. qID }) do
+                    local node = collapsed.graph.nodes[nid]
+                    local st = collapsed.nodeStates[nid]
+                    if node and (not st or st.status ~= "done") and not seenNode[nid] then
+                        seenNode[nid] = true
+                        candidateNodes[#candidateNodes + 1] = node
+                    end
+                end
+                local rec = collapsed.graph.quests[qID]
+                if rec then
+                    for idx, obj in ipairs(rec.objectives or {}) do
+                        local nid = "obj:" .. qID .. ":" .. (obj.index or idx)
+                        local node = collapsed.graph.nodes[nid]
+                        local st = collapsed.nodeStates[nid]
+                        if node and (not st or st.status ~= "done") and not seenNode[nid] then
+                            seenNode[nid] = true
+                            candidateNodes[#candidateNodes + 1] = node
+                        end
+                    end
+                end
+            end
+            if dungeonSpec.entranceNode and not seenNode[dungeonSpec.entranceNode.id] then
+                seenNode[dungeonSpec.entranceNode.id] = true
+                candidateNodes[#candidateNodes + 1] = dungeonSpec.entranceNode
+            end
+        elseif closureSet then
             -- Ensure full pickup -> obj -> turnin chain exists for every quest in target closure
             for qID in pairs(closureSet) do
                 for _, nid in ipairs({ "pickup:" .. qID, "turnin:" .. qID }) do
@@ -207,6 +287,10 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             mode = (config and config.mode) or "auto",
             preset = (config and config.autoPreset) or "leveling",
             subMode = (config and config.targetSubMode) or "recommended",
+            dungeonID = dungeonSpec and dungeonSpec.dungeonID or nil,
+            dungeonName = dungeonSpec and dungeonSpec.dungeonName or nil,
+            logWarning = dungeonSpec and dungeonSpec.logWarning or nil,
+            graph = collapsed.graph,
             clusters = orderedClusters,
             orderedNodes = orderedNodes,
             totalSeconds = totalSeconds,

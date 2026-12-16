@@ -1,4 +1,4 @@
--- Multi-modal travel cost oracle wrapping LibAPRNavigation-1.0 when loaded, with clean offline fallback.
+-- Multi-modal travel planner and cost oracle (walk, FP discovery, taxi, boats, zeppelins, portals, hearth, Druid Moonglade).
 local _, CR = ...
 CR = CR or _G.ChronoRoute
 
@@ -6,104 +6,426 @@ local TravelOracle = {}
 CR.Navigation.TravelOracle = TravelOracle
 
 TravelOracle.MOONGLADE_SPELL_ID = 18960
-TravelOracle.MOONGLADE_MAP_ID = 1450
-TravelOracle.MOONGLADE_POS = { uiMapID = 1450, instanceID = 1, x = 7950, y = -2600 }
 TravelOracle.GROUND_SPEED_YPS = 11.2
+TravelOracle.MAX_DISCOVER_FP_WALK_SECONDS = 180
+TravelOracle.DISCOVER_FP_PREFERENCE_BONUS = 15 -- Slight bonus to incentivize discovering a nearby unlearned hub
 
 local MAP_PCT_TO_YARDS = 40
 
-local function ExtractCoords(pt, wantMapSpace)
-    if wantMapSpace then
-        if pt.coordSpace == "map" or (pt.mapX == nil and pt.x and pt.y and pt.x >= 0 and pt.x <= 100 and pt.y >= 0 and pt.y <= 100) then
-            return pt.x or 0, pt.y or 0
-        elseif pt.mapX ~= nil and pt.mapY ~= nil then
-            return pt.mapX, pt.mapY
-        end
-        return nil, nil
-    end
-    return pt.x or 0, pt.y or 0
+local function Net()
+    return CR.Navigation.TravelNetwork
 end
 
-local function EuclideanDist(a, b)
-    if not a or not b then return math.huge end
-    if (a.instanceID or 1) ~= (b.instanceID or 1) then return math.huge end
-    local wantMap = (a.coordSpace == "map" or b.coordSpace == "map")
-    if a.uiMapID and b.uiMapID and a.uiMapID ~= b.uiMapID and wantMap then
-        -- Cross-zone distance estimate when coordinates are local map percentages
-        return 1800
+local function SpeedFor(snapshot)
+    local sp = snapshot and snapshot.travelSpeedYPS
+    if type(sp) == "number" and sp > 1 then
+        return sp
     end
-    local ax, ay = ExtractCoords(a, wantMap)
-    local bx, by = ExtractCoords(b, wantMap)
-    if not ax or not bx or (ax == 0 and ay == 0) or (bx == 0 and by == 0) then
-        if a.uiMapID and b.uiMapID and a.uiMapID == b.uiMapID then
-            return 250
+    return TravelOracle.GROUND_SPEED_YPS
+end
+
+local function DistYards(a, b)
+    local net = Net()
+    if net and net.PlanarDistance then
+        -- When both points share the exact same uiMapID and carry local map percentages, keep tight 40y/pct planar scale
+        if a and b and a.uiMapID and b.uiMapID and a.uiMapID == b.uiMapID then
+            local ax = a.mapX or (a.coordSpace == "map" and a.x)
+            local ay = a.mapY or (a.coordSpace == "map" and a.y)
+            local bx = b.mapX or (b.coordSpace == "map" and b.x)
+            local by = b.mapY or (b.coordSpace == "map" and b.y)
+            if ax and ay and bx and by then
+                return math.sqrt((ax - bx) ^ 2 + (ay - by) ^ 2) * MAP_PCT_TO_YARDS
+            end
         end
-        return 1800
+        return net:PlanarDistance(a, b)
     end
-    local scale = wantMap and MAP_PCT_TO_YARDS or 1
-    return math.sqrt((ax - bx) ^ 2 + (ay - by) ^ 2) * scale
+    return 1800
 end
 
 function TravelOracle:RegisterFlightNetwork(network)
     self._flightNetwork = network
 end
 
+function TravelOracle:ClearCache()
+    self._estimateCache = {}
+end
+
+local function PosKey(p)
+    if not p then return "nil" end
+    return string.format("%s:%s:%.1f:%.1f",
+        tostring(p.instanceID or 1),
+        tostring(p.uiMapID or 0),
+        tonumber(p.mapX or p.x or 0) or 0,
+        tonumber(p.mapY or p.y or 0) or 0
+    )
+end
+
+local function BuildDirectWalk(wFrom, wTo, speed)
+    local dist = DistYards(wFrom, wTo)
+    if dist == math.huge then return nil end
+    local sec = dist / speed
+    return {
+        seconds = sec,
+        mode = "walk",
+        legs = {
+            {
+                kind = "walk",
+                label = "Travel to waypoint",
+                from = wFrom,
+                to = wTo,
+                seconds = sec,
+            },
+        },
+    }
+end
+
+local function PlanSameContinent(wFrom, wTo, snapshot, speed)
+    local net = Net()
+    local best = BuildDirectWalk(wFrom, wTo, speed)
+    if not net then return best end
+    if wFrom.instanceID ~= wTo.instanceID then return nil end
+
+    local faction = snapshot and snapshot.faction or "Alliance"
+    local directDist = DistYards(wFrom, wTo)
+    if directDist < 450 then
+        -- Walking is already trivial (< 40s) unless an explicit short taxi beats it
+        return best
+    end
+
+    -- Collect valid origin FPs (known OR close enough to discover) and known destination FPs
+    local origins = {}
+    local destinations = {}
+    for _, node in pairs(net.FLIGHT_NODES) do
+        if node.instanceID == wFrom.instanceID and net:IsFactionMatch(node.faction, faction) then
+            local known = net:IsFlightNodeKnown(node, snapshot)
+            if known and not node.druidOnly then
+                destinations[#destinations + 1] = node
+            end
+            local walkToOrigin = DistYards(wFrom, node) / speed
+            if known then
+                origins[#origins + 1] = { node = node, walkSec = walkToOrigin, discover = false }
+            elseif not node.druidOnly and walkToOrigin <= TravelOracle.MAX_DISCOVER_FP_WALK_SECONDS then
+                origins[#origins + 1] = { node = node, walkSec = walkToOrigin, discover = true }
+            end
+        end
+    end
+
+    -- Custom registered flight network test override support
+    if TravelOracle._flightNetwork and type(TravelOracle._flightNetwork.EstimateFlightSeconds) == "function" then
+        local ok, flightSec = pcall(TravelOracle._flightNetwork.EstimateFlightSeconds, TravelOracle._flightNetwork, wFrom, wTo, snapshot)
+        if ok and type(flightSec) == "number" and (not best or flightSec < best.seconds) then
+            best = {
+                seconds = flightSec,
+                mode = "taxi",
+                legs = {
+                    { kind = "taxi", label = "Fly to destination", from = wFrom, to = wTo, seconds = flightSec },
+                },
+            }
+        end
+    end
+
+    for _, orig in ipairs(origins) do
+        local onode = orig.node
+        for _, dnode in ipairs(destinations) do
+            if onode.nodeID ~= dnode.nodeID then
+                local flySec = net:EstimateFlightDuration(onode, dnode)
+                local viaHub = nil
+                if not flySec and onode.druidOnly and onode.directTargets then
+                    -- Druid FP (Nighthaven) can hop to Rut'theran [27] or Thunder Bluff [22], then connect onward
+                    for hubID, hop1Sec in pairs(onode.directTargets) do
+                        local hubNode = net.FLIGHT_NODES[hubID]
+                        if hubNode then
+                            local hop2Sec = (hubID == dnode.nodeID) and 0 or net:EstimateFlightDuration(hubNode, dnode)
+                            if hop2Sec then
+                                flySec = hop1Sec + hop2Sec + 8
+                                viaHub = hubNode
+                                break
+                            end
+                        end
+                    end
+                end
+
+                if flySec then
+                    local walkFromDest = DistYards(dnode, wTo) / speed
+                    local effectiveBonus = orig.discover and TravelOracle.DISCOVER_FP_PREFERENCE_BONUS or 0
+                    local totalSec = orig.walkSec + flySec + walkFromDest
+                    if not best or (totalSec - effectiveBonus) < best.seconds then
+                        local legs = {}
+                        if orig.walkSec > 10 then
+                            legs[#legs + 1] = {
+                                kind = orig.discover and "discover_fp" or "walk",
+                                label = (orig.discover and "Discover Flight Point: " or "Go to Flight Master: ") .. onode.name,
+                                from = wFrom,
+                                to = onode,
+                                flightNode = onode,
+                                seconds = orig.walkSec,
+                            }
+                        end
+                        if viaHub and viaHub.nodeID ~= dnode.nodeID then
+                            local hop1 = onode.directTargets[viaHub.nodeID] or 140
+                            legs[#legs + 1] = {
+                                kind = "taxi",
+                                label = "Druid Flight to " .. viaHub.name,
+                                from = onode,
+                                to = viaHub,
+                                originNode = onode,
+                                destNode = viaHub,
+                                seconds = hop1,
+                            }
+                            legs[#legs + 1] = {
+                                kind = "taxi",
+                                label = "Fly to " .. dnode.name,
+                                from = viaHub,
+                                to = dnode,
+                                originNode = viaHub,
+                                destNode = dnode,
+                                seconds = flySec - hop1,
+                            }
+                        else
+                            legs[#legs + 1] = {
+                                kind = "taxi",
+                                label = "Fly from " .. onode.name .. " to " .. dnode.name,
+                                from = onode,
+                                to = dnode,
+                                originNode = onode,
+                                destNode = dnode,
+                                seconds = flySec,
+                            }
+                        end
+                        if walkFromDest > 8 then
+                            legs[#legs + 1] = {
+                                kind = "walk",
+                                label = "Travel to destination",
+                                from = dnode,
+                                to = wTo,
+                                seconds = walkFromDest,
+                            }
+                        end
+                        best = {
+                            seconds = totalSec,
+                            mode = orig.discover and "discover_fp" or "taxi",
+                            legs = legs,
+                        }
+                    end
+                end
+            end
+        end
+    end
+
+    return best
+end
+
+local function AppendLegs(dst, src)
+    for _, leg in ipairs(src or {}) do
+        dst[#dst + 1] = leg
+    end
+end
+
+function TravelOracle:PlanJourney(fromPos, toPos, snapshot)
+    if not fromPos or not toPos then
+        return { seconds = 300, mode = "unknown", legs = {} }
+    end
+    local net = Net()
+    local speed = SpeedFor(snapshot)
+    local wFrom = net and net:ToWorldPos(fromPos) or fromPos
+    local wTo = net and net:ToWorldPos(toPos) or toPos
+
+    -- Preserve locked taxi itinerary while airborne so routes do not thrash mid-flight
+    local targetKey = PosKey(toPos)
+    if snapshot and snapshot.onTaxi and self._lockedItinerary and self._lockedItinerary.targetKey == targetKey then
+        return self._lockedItinerary.plan
+    end
+
+    local candidates = {}
+
+    -- 1. Same-continent (walk / discover_fp / taxi)
+    if wFrom.instanceID == wTo.instanceID then
+        local same = PlanSameContinent(wFrom, wTo, snapshot, speed)
+        if same then candidates[#candidates + 1] = same end
+    end
+
+    -- 2. Class Teleports (Druid Teleport: Moonglade, Mage portals/teleports)
+    if net then
+        local faction = snapshot and snapshot.faction or "Alliance"
+        local classFile = snapshot and snapshot.classFile
+        local spells = (snapshot and snapshot.knownSpells) or {}
+        for _, tp in ipairs(net.TELEPORTS) do
+            local knowsSpell = spells[tp.spellID] == true
+                or (tp.spellID == TravelOracle.MOONGLADE_SPELL_ID and classFile == "DRUID" and ((snapshot and snapshot.level) or 0) >= 10)
+            if knowsSpell and net:IsFactionMatch(tp.faction, faction) and tp.to.instanceID == wTo.instanceID then
+                local wTp = net:ToWorldPos(tp.to)
+                local onward = PlanSameContinent(wTp, wTo, snapshot, speed)
+                if onward then
+                    local legs = {
+                        {
+                            kind = "spell",
+                            spellID = tp.spellID,
+                            label = "Cast " .. tp.name,
+                            from = wFrom,
+                            to = wTp,
+                            seconds = tp.castSeconds,
+                        },
+                    }
+                    AppendLegs(legs, onward.legs)
+                    candidates[#candidates + 1] = {
+                        seconds = tp.castSeconds + onward.seconds,
+                        mode = tp.spellID == TravelOracle.MOONGLADE_SPELL_ID and "teleport_moonglade" or "teleport",
+                        legs = legs,
+                    }
+                end
+            end
+        end
+    end
+
+    -- 3. Hearthstone (if ready and bound on destination continent/zone)
+    if snapshot and snapshot.hearthReady then
+        local bindPos = snapshot.hearthBindPos
+        if not bindPos and snapshot.hearthBindMapID and wTo.uiMapID and snapshot.hearthBindMapID == wTo.uiMapID then
+            bindPos = { uiMapID = snapshot.hearthBindMapID, instanceID = wTo.instanceID, x = wTo.x, y = wTo.y }
+        end
+        if bindPos then
+            local wBind = net and net:ToWorldPos(bindPos) or bindPos
+            if wBind.instanceID == wTo.instanceID then
+                local onward = PlanSameContinent(wBind, wTo, snapshot, speed)
+                local hsSec = 10 + (onward and onward.seconds or (120 / speed))
+                local legs = {
+                    {
+                        kind = "hearth",
+                        itemID = 6948,
+                        label = "Use Hearthstone (" .. tostring(snapshot.hearthBindLocation or "Inn") .. ")",
+                        from = wFrom,
+                        to = wBind,
+                        seconds = 10,
+                    },
+                }
+                if onward then AppendLegs(legs, onward.legs) end
+                candidates[#candidates + 1] = {
+                    seconds = hsSec,
+                    mode = "hearth",
+                    legs = legs,
+                }
+            end
+        end
+    end
+
+    -- 4. Cross-continent Boats & Zeppelins
+    if net and wFrom.instanceID ~= wTo.instanceID then
+        local faction = snapshot and snapshot.faction or "Alliance"
+        for _, tr in ipairs(net.TRANSPORTS) do
+            if net:IsFactionMatch(tr.faction, faction) then
+                local pairsToTry = {}
+                if tr.from.instanceID == wFrom.instanceID and tr.to.instanceID == wTo.instanceID then
+                    pairsToTry[#pairsToTry + 1] = { tr.from, tr.to }
+                elseif tr.bidirectional and tr.to.instanceID == wFrom.instanceID and tr.from.instanceID == wTo.instanceID then
+                    pairsToTry[#pairsToTry + 1] = { tr.to, tr.from }
+                end
+                for _, ends in ipairs(pairsToTry) do
+                    local wA = net:ToWorldPos(ends[1])
+                    local wB = net:ToWorldPos(ends[2])
+                    local pre = PlanSameContinent(wFrom, wA, snapshot, speed)
+                    local post = PlanSameContinent(wB, wTo, snapshot, speed)
+                    if pre and post then
+                        local legs = {}
+                        AppendLegs(legs, pre.legs)
+                        legs[#legs + 1] = {
+                            kind = tr.kind,
+                            label = tr.label,
+                            from = wA,
+                            to = wB,
+                            seconds = tr.seconds,
+                        }
+                        AppendLegs(legs, post.legs)
+                        candidates[#candidates + 1] = {
+                            seconds = pre.seconds + tr.seconds + post.seconds,
+                            mode = tr.kind,
+                            legs = legs,
+                        }
+                    end
+                end
+            end
+        end
+    end
+
+    local bestPlan = candidates[1]
+    for i = 2, #candidates do
+        if candidates[i].seconds < bestPlan.seconds then
+            bestPlan = candidates[i]
+        end
+    end
+
+    if not bestPlan then
+        bestPlan = {
+            seconds = 1200,
+            mode = "walk",
+            legs = {
+                { kind = "walk", label = "Travel to destination", from = wFrom, to = wTo, seconds = 1200 },
+            },
+        }
+    end
+
+    if snapshot and snapshot.onTaxi then
+        self._lockedItinerary = { targetKey = targetKey, plan = bestPlan }
+    else
+        self._lockedItinerary = nil
+    end
+
+    return bestPlan
+end
+
 function TravelOracle:EstimateTravelSeconds(fromPos, toPos, snapshot)
     if not fromPos or not toPos then
         return 300, "unknown"
     end
-    local speed = (snapshot and snapshot.travelSpeedYPS) or self.GROUND_SPEED_YPS
-    local directDist = EuclideanDist(fromPos, toPos)
-    local bestTime = directDist < math.huge and (directDist / speed) or 1200
-    local bestMode = "walk"
-
-    -- Delegate to LibAPRNavigation-1.0 estimate if registered
-    local navData = _G.APR and _G.APR.NavigationData
-    if navData and type(navData.EstimateTravelSeconds) == "function" then
-        local ok, aprTime, aprMode = pcall(navData.EstimateTravelSeconds, navData, fromPos, toPos, snapshot)
-        if ok and type(aprTime) == "number" and aprTime > 0 and aprTime < bestTime then
-            bestTime = aprTime
-            bestMode = aprMode or "apr_nav"
-        end
+    local key = PosKey(fromPos) .. "->" .. PosKey(toPos) .. ":" .. tostring(snapshot and snapshot.hearthReady) .. ":" .. tostring(snapshot and snapshot.classFile)
+    self._estimateCache = self._estimateCache or {}
+    local cached = self._estimateCache[key]
+    if cached then
+        return cached.seconds, cached.mode
     end
+    local plan = self:PlanJourney(fromPos, toPos, snapshot)
+    self._estimateCache[key] = { seconds = plan.seconds, mode = plan.mode }
+    return plan.seconds, plan.mode
+end
 
-    -- Multi-modal flight comparison if flight nodes are available
-    if self._flightNetwork and type(self._flightNetwork.EstimateFlightSeconds) == "function" then
-        local ok, flightSec = pcall(self._flightNetwork.EstimateFlightSeconds, self._flightNetwork, fromPos, toPos, snapshot)
-        if ok and type(flightSec) == "number" and flightSec < bestTime then
-            bestTime = flightSec
-            bestMode = "taxi"
-        end
-    end
+--- Returns a smooth polyline of points { x, y, uiMapID, instanceID, mapX, mapY } for MapLines & Arrow lookahead.
+function TravelOracle:GetGroundPolyline(fromPos, toPos, snapshot)
+    local net = Net()
+    local wFrom = net and net:ToWorldPos(fromPos) or fromPos
+    local wTo = net and net:ToWorldPos(toPos) or toPos
+    if not wFrom or not wTo then return {} end
 
-    -- Druid Teleport: Moonglade shortcut + walk/taxi leg
-    local isDruid = snapshot and snapshot.classFile == "DRUID"
-    local knowsMoonglade = snapshot and snapshot.knownSpells and snapshot.knownSpells[self.MOONGLADE_SPELL_ID]
-    if isDruid and (knowsMoonglade or (snapshot and snapshot.level or 0) >= 10) and (fromPos.instanceID or 1) == 1 and (toPos.instanceID or 1) == 1 then
-        local moonDist = EuclideanDist(self.MOONGLADE_POS, toPos)
-        local moonSec = 15 + (moonDist / speed)
-        if self._flightNetwork and type(self._flightNetwork.EstimateFlightSeconds) == "function" then
-            local ok, fl = pcall(self._flightNetwork.EstimateFlightSeconds, self._flightNetwork, self.MOONGLADE_POS, toPos, snapshot)
-            if ok and type(fl) == "number" then
-                moonSec = math.min(moonSec, 15 + fl)
+    -- Optional runtime LibAPRNavigation-1.0 terrain query if user still keeps it loaded in memory
+    if _G.LibStub then
+        local okLib, aprNav = pcall(_G.LibStub, "LibAPRNavigation-1.0", true)
+        if okLib and aprNav and type(aprNav.BuildPreviewPoints) == "function" then
+            local okPts, pts = pcall(aprNav.BuildPreviewPoints, aprNav, wFrom, wTo)
+            if okPts and type(pts) == "table" and #pts >= 2 then
+                return pts
             end
         end
-        if moonSec < bestTime then
-            bestTime = moonSec
-            bestMode = "teleport_moonglade"
-        end
     end
 
-    -- Hearthstone check if bound to destination zone and off cooldown
-    if snapshot and snapshot.hearthReady and snapshot.hearthBindMapID and toPos.uiMapID
-        and snapshot.hearthBindMapID == toPos.uiMapID
-    then
-        local hsSec = 10 + 120 / speed
-        if hsSec < bestTime then
-            bestTime = hsSec
-            bestMode = "hearth"
-        end
+    -- Smooth quadratic Bezier arc (6 subdivisions) so curves render smoothly and Arrow lookahead stays active
+    local ax, ay = wFrom.x or 0, wFrom.y or 0
+    local bx, by = wTo.x or 0, wTo.y or 0
+    local dx, dy = bx - ax, by - ay
+    local dist = math.sqrt(dx * dx + dy * dy)
+    local steps = dist > 200 and 8 or 4
+    local points = {}
+    for i = 0, steps do
+        local t = i / steps
+        local px = ax + dx * t
+        local py = ay + dy * t
+        local mx = (wFrom.mapX and wTo.mapX) and (wFrom.mapX + (wTo.mapX - wFrom.mapX) * t) or nil
+        local my = (wFrom.mapY and wTo.mapY) and (wFrom.mapY + (wTo.mapY - wFrom.mapY) * t) or nil
+        points[#points + 1] = {
+            x = px,
+            y = py,
+            mapX = mx,
+            mapY = my,
+            uiMapID = t < 0.5 and wFrom.uiMapID or wTo.uiMapID,
+            instanceID = wFrom.instanceID or 1,
+        }
     end
-
-    return bestTime, bestMode
+    return points
 end

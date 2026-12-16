@@ -1,0 +1,203 @@
+-- Auto-tracks quests along the active ChronoRoute plan and sorts Blizzard's QuestObjectiveTracker in exact route order (no taint).
+local _, CR = ...
+CR = CR or _G.ChronoRoute
+
+local RouteQuestTracker = {}
+CR.Automation.RouteQuestTracker = RouteQuestTracker
+
+RouteQuestTracker._isSorting = false
+RouteQuestTracker._sortPending = false
+RouteQuestTracker._hooksInstalled = false
+
+function RouteQuestTracker:BuildRouteOrder(plan, activeQuests)
+    local order = {}
+    local firstActiveQuestID = nil
+    local rank = 0
+    if plan and type(plan.orderedNodes) == "table" then
+        for _, node in ipairs(plan.orderedNodes) do
+            local qID = node.questID
+            if type(qID) == "number" and qID > 0 then
+                if not order[qID] then
+                    rank = rank + 1
+                    order[qID] = rank
+                end
+                if not firstActiveQuestID and activeQuests and activeQuests[qID] then
+                    firstActiveQuestID = qID
+                end
+            end
+        end
+    end
+    self.routeOrder = order
+    self.firstActiveQuestID = firstActiveQuestID
+    return order, firstActiveQuestID
+end
+
+function RouteQuestTracker:SyncWatches(plan, snapshot)
+    local activeQuests = (snapshot and snapshot.activeQuests)
+        or (CR.Compat.QuestAPI and CR.Compat.QuestAPI:GetActiveQuests())
+        or {}
+    local order, firstActive = self:BuildRouteOrder(plan, activeQuests)
+
+    if CR.Config and CR.Config.Get and CR.Config:Get("autoTrackRouteQuests") == false then
+        return order, firstActive
+    end
+    if _G.InCombatLockdown and _G.InCombatLockdown() then
+        self._pendingSync = true
+        return order, firstActive
+    end
+
+    local trackList = {}
+    for qID, rank in pairs(order) do
+        if activeQuests[qID] then
+            trackList[#trackList + 1] = { questID = qID, rank = rank }
+        end
+    end
+    table.sort(trackList, function(a, b) return a.rank < b.rank end)
+
+    local qapi = CR.Compat.QuestAPI
+    if qapi then
+        for _, item in ipairs(trackList) do
+            qapi:TrackQuest(item.questID)
+        end
+        if firstActive then
+            qapi:SuperTrackQuest(firstActive)
+        end
+    end
+    return order, firstActive
+end
+
+local function GetQuestLevelCompat(qID)
+    if _G.C_QuestLog and type(_G.C_QuestLog.GetLogIndexForQuestID) == "function"
+        and type(_G.C_QuestLog.GetInfo) == "function"
+    then
+        local idx = _G.C_QuestLog.GetLogIndexForQuestID(qID)
+        if idx then
+            local info = _G.C_QuestLog.GetInfo(idx)
+            if info and type(info.level) == "number" then return info.level end
+        end
+    end
+    return 0
+end
+
+function RouteQuestTracker:SortQuestBlocks(trackerOverride)
+    if self._isSorting then return end
+    if CR.Config and CR.Config.Get and CR.Config:Get("routeSortTracker") == false then return end
+    if _G.InCombatLockdown and _G.InCombatLockdown() then
+        self._sortAfterCombat = true
+        return
+    end
+
+    local tracker = trackerOverride or _G.QuestObjectiveTracker
+    if not tracker or type(tracker.GetExistingBlock) ~= "function" then return end
+    if not _G.C_QuestLog or type(_G.C_QuestLog.GetNumQuestWatches) ~= "function" then return end
+
+    self._isSorting = true
+    local numWatches = _G.C_QuestLog.GetNumQuestWatches() or 0
+    if numWatches <= 1 then
+        self._isSorting = false
+        return
+    end
+
+    local routeOrder = self.routeOrder or {}
+    local entries = {}
+    for i = 1, numWatches do
+        local qID = _G.C_QuestLog.GetQuestIDForQuestWatchIndex(i)
+        if type(qID) == "number" and qID > 0 then
+            local block = tracker:GetExistingBlock(qID)
+            if block and (not block.IsShown or block:IsShown()) then
+                entries[#entries + 1] = {
+                    questID = qID,
+                    block = block,
+                    routeRank = routeOrder[qID] or 999999,
+                    level = GetQuestLevelCompat(qID),
+                    watchIndex = i,
+                }
+            end
+        end
+    end
+
+    if #entries <= 1 then
+        self._isSorting = false
+        return
+    end
+
+    table.sort(entries, function(a, b)
+        if a.routeRank ~= b.routeRank then return a.routeRank < b.routeRank end
+        if a.level ~= b.level then return a.level < b.level end
+        return a.watchIndex < b.watchIndex
+    end)
+
+    local parent = entries[1].block.GetParent and entries[1].block:GetParent()
+    if not parent then
+        self._isSorting = false
+        return
+    end
+
+    -- Clear all points first to avoid cyclic anchors when reordering blocks
+    for _, entry in ipairs(entries) do
+        entry.block:ClearAllPoints()
+    end
+
+    local prevBlock = nil
+    for _, entry in ipairs(entries) do
+        local blk = entry.block
+        blk:SetPoint("LEFT", parent, "LEFT", 20, 0)
+        blk:SetPoint("RIGHT", parent, "RIGHT", 0, 0)
+        if not prevBlock then
+            blk:SetPoint("TOP", parent, "TOP", 0, -10)
+        else
+            blk:SetPoint("TOP", prevBlock, "BOTTOM", 0, -10)
+        end
+        prevBlock = blk
+    end
+
+    self._isSorting = false
+end
+
+function RouteQuestTracker:ScheduleSort()
+    if self._sortPending then return end
+    self._sortPending = true
+    local function run()
+        self._sortPending = false
+        self:SortQuestBlocks()
+    end
+    if _G.C_Timer and type(_G.C_Timer.After) == "function" then
+        _G.C_Timer.After(0, run)
+    else
+        run()
+    end
+end
+
+function RouteQuestTracker:InstallHooks()
+    if self._hooksInstalled then return true end
+    local tracker = _G.QuestObjectiveTracker
+    if tracker and type(tracker.LayoutContents) == "function" and _G.hooksecurefunc then
+        _G.hooksecurefunc(tracker, "LayoutContents", function()
+            RouteQuestTracker:ScheduleSort()
+        end)
+        self._hooksInstalled = true
+        return true
+    end
+    return false
+end
+
+function RouteQuestTracker:OnPlanUpdated(plan, snapshot)
+    self:SyncWatches(plan, snapshot)
+    self:InstallHooks()
+    self:ScheduleSort()
+end
+
+function RouteQuestTracker:OnCombatEnd()
+    if self._pendingSync then
+        self._pendingSync = nil
+        if CR.currentPlan then
+            self:SyncWatches(CR.currentPlan)
+        end
+    end
+    if self._sortAfterCombat then
+        self._sortAfterCombat = nil
+        self:ScheduleSort()
+    end
+end
+
+RouteQuestTracker:InstallHooks()

@@ -12,6 +12,8 @@ CR.Providers = CR.Providers or {}
 CR.Graph = CR.Graph or {}
 CR.Navigation = CR.Navigation or {}
 CR.Solver = CR.Solver or {}
+CR.Automation = CR.Automation or {}
+CR.UI = CR.UI or {}
 CR.Config = CR.Config or {}
 CR.EventBus = CR.EventBus or {}
 
@@ -39,18 +41,64 @@ function CR:HandleSlashCommand(raw)
     local cmd, arg = input:match("^(%S+)%s*(.-)$")
     cmd = cmd and cmd:lower() or "status"
 
-    if cmd == "mode" and (arg == "auto" or arg == "target") then
+    if cmd == "mode" and (arg == "auto" or arg == "target" or arg == "dungeon_prep") then
         self.Config:Set("mode", arg)
         self:Print("Mode set to:", arg)
         if self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_mode", true) end
     elseif cmd == "preset" and (arg == "leveling" or arg == "dungeons" or arg == "completionist" or arg == "reputation") then
         self.Config:Set("autoPreset", arg)
+        self.Config:Set("mode", "auto")
         self:Print("Auto preset set to:", arg)
         if self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_preset", true) end
     elseif cmd == "submode" and (arg == "focused" or arg == "recommended") then
         self.Config:Set("targetSubMode", arg)
         self:Print("Target sub-mode set to:", arg)
         if self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_submode", true) end
+    elseif cmd == "dungeon" then
+        local dp = self.Solver and self.Solver.DungeonPrep
+        if not dp then
+            self:Print("DungeonPrep module not loaded.")
+        elseif arg == "" then
+            self:Print("Usage: /cr dungeon <name or areaID> | /cr dungeons")
+        else
+            local snapshot = self.Compat.CharacterAPI and self.Compat.CharacterAPI:GetCharacterSnapshot() or {}
+            local list = dp:ListDungeons(snapshot, nil, { includeAll = true })
+            local exactId = tonumber(arg)
+            local needle = arg:lower()
+            local match
+            for _, d in ipairs(list) do
+                if (exactId and d.id == exactId) or (d.name and d.name:lower():find(needle, 1, true)) then
+                    match = d
+                    break
+                end
+            end
+            if match then
+                self.Config:Set("selectedDungeonID", match.id)
+                self.Config:Set("mode", "dungeon_prep")
+                self:Print(string.format("Dungeon Prep set to: %s (%d missing / %d total eligible)", match.name, match.missingCount, match.totalEligible))
+                if self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_dungeon", true) end
+            else
+                self:Print("No matching dungeon found for:", arg)
+            end
+        end
+    elseif cmd == "dungeons" then
+        local dp = self.Solver and self.Solver.DungeonPrep
+        local snapshot = self.Compat.CharacterAPI and self.Compat.CharacterAPI:GetCharacterSnapshot() or {}
+        if dp then
+            local list = dp:ListDungeons(snapshot, nil, { includeAll = false })
+            self:Print("Level-relevant dungeons (" .. #list .. "):")
+            for i = 1, math.min(#list, 12) do
+                local d = list[i]
+                self:Print(string.format("  [%d] %s (%d-%d): %d missing / %d active / %d done",
+                    d.id, d.name, d.minLevel, d.maxLevel, d.missingCount, d.activeCount, d.completedCount))
+            end
+        end
+    elseif cmd == "ui" then
+        if self.UI and self.UI.ModePanel and self.UI.ModePanel.Toggle then
+            self.UI.ModePanel:Toggle()
+        else
+            self:Print("ModePanel UI not loaded.")
+        end
     elseif cmd == "target" then
         local qID = tonumber(arg)
         if qID then
@@ -86,7 +134,7 @@ function CR:HandleSlashCommand(raw)
             "v%s | flavor=%s | mode=%s (%s / %s) | logCap=%s | planSteps=%d",
             self.version, flavor, mode, preset, subMode, tostring(logCap), planCount
         ))
-        self:Print("Commands: /cr mode <auto|target> | preset <leveling|dungeons|completionist|reputation> | submode <focused|recommended> | target <questID> | clear | solve | debug")
+        self:Print("Commands: /cr mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation> | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | ui | clear | solve | debug")
     end
 end
 

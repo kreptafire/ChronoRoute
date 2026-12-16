@@ -70,7 +70,7 @@ do
             end
         end
         assertEq(dataCount, 1, entry.file .. " must load exactly 1 flavor prebuilt graph")
-        assertTrue(#sharedList >= 16, entry.file .. " must list all core modules")
+        assertTrue(#sharedList >= 25, entry.file .. " must list all core, nav, automation, and UI modules")
         if not sharedBaseline then
             sharedBaseline = table.concat(sharedList, "\n")
             camelotFiles = allFiles
@@ -88,6 +88,8 @@ do
     end
     assertTrue(type(_G.ChronoRoute) == "table", "ChronoRoute namespace must initialize")
     assertTrue(type(_G.ChronoRoute.PrebuiltGraphs.forever) == "table", "Graph_Forever must register on ChronoRoute.PrebuiltGraphs")
+    local arrowAsset = assert(io.open("Assets/Arrow.blp", "rb"), "Assets/Arrow.blp must exist")
+    arrowAsset:close()
     -- Clear PrebuiltGraphs temporarily so Test 3 exercises runtime QuestieDB + BtWQuests providers
     _G.ChronoRoute._savedForeverPrebuilt = _G.ChronoRoute.PrebuiltGraphs.forever
     _G.ChronoRoute.PrebuiltGraphs.forever = nil
@@ -594,6 +596,279 @@ do
         autoPreset = "leveling",
     }):RunToCompletion()
     assertTrue(dfPlan and #dfPlan.orderedNodes > 0, "Dragonflight scaled zone at level 60 must produce ordered steps")
+end
+
+print("[Test 9] Dungeon Prep Mode (missing pickups + outside prereqs + entrance node)")
+do
+    local snapshot = {
+        flavor = "forever",
+        level = 53,
+        faction = "Alliance",
+        raceFile = "NightElf",
+        classFile = "DRUID",
+        position = { uiMapID = 1453, instanceID = 0, x = 50, y = 50, mapX = 50, mapY = 50 },
+        questLogCap = 40,
+        questLogCount = 10,
+        freeLogSlots = 30,
+        activeQuests = {},
+        completedQuests = {},
+        reputations = {},
+    }
+    local relList = CR.Solver.DungeonPrep:ListDungeons(snapshot, nil, { includeAll = false })
+    local foundST, foundDM = false, false
+    for _, d in ipairs(relList) do
+        if d.id == 1477 then foundST = true end
+        if d.id == 1581 then foundDM = true end
+    end
+    assertTrue(foundST, "Sunken Temple (1477) must be level-relevant at lvl 53")
+    assertTrue(not foundDM, "Deadmines (1581) must be excluded from level-relevant dungeon list at lvl 53")
+
+    local ds = CR.PrebuiltGraphs.forever
+    local stMeta = ds.dungeons[1477]
+    assertTrue(stMeta ~= nil and #stMeta.q >= 4, "Graph_Forever must index Sunken Temple quests")
+
+    -- Collect quests and pick 1 active + 1 completed Sunken Temple quest to verify filtering
+    local records = CR.Providers.Registry:CollectQuests(snapshot, { dungeonID = 1477 })
+    local eligibleIDs = {}
+    for _, qID in ipairs(stMeta.q) do
+        local rec = records[qID]
+        if rec and (not rec.reqFaction or rec.reqFaction == "Alliance") then
+            local qdb = CR.Providers.QuestieDB
+            local playerRace = qdb:GetRaceMask(snapshot.raceID, snapshot.raceFile, snapshot.faction)
+            if not rec.reqRaceMask or qdb.MasksOverlap(rec.reqRaceMask, playerRace) then
+                eligibleIDs[#eligibleIDs + 1] = qID
+            end
+        end
+    end
+    assertTrue(#eligibleIDs >= 3, "Expected >=3 eligible Sunken Temple quests for lvl 53 Alliance")
+    snapshot.activeQuests[eligibleIDs[1]] = { questID = eligibleIDs[1], title = "Active ST Quest", isComplete = false, objectives = {} }
+    snapshot.completedQuests[eligibleIDs[2]] = true
+
+    local graph = CR.Graph.QuestGraph:New():BuildFromRecords(records)
+    local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapshot, {})
+    local clusters = CR.Graph.SpatialCluster:Build(collapsed, true)
+    local plan = CR.Solver.RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, {
+        mode = "dungeon_prep",
+        targetSubMode = "focused",
+        selectedDungeonID = 1477,
+    }):RunToCompletion()
+
+    assertTrue(plan and #plan.orderedNodes >= 2, "Dungeon Prep plan must include pickups + entrance")
+    assertNotContainsNode(plan.orderedNodes, "pickup:" .. eligibleIDs[1], "Already-active dungeon quest pickup must be skipped")
+    assertNotContainsNode(plan.orderedNodes, "pickup:" .. eligibleIDs[2], "Already-completed dungeon quest pickup must be skipped")
+    assertContainsNode(plan.orderedNodes, "pickup:" .. eligibleIDs[3], "Missing dungeon quest must be in pickup plan")
+    assertNotContainsNode(plan.orderedNodes, "turnin:" .. eligibleIDs[3], "Inside-dungeon turnin must NOT be queued by Dungeon Prep")
+    local lastNode = plan.orderedNodes[#plan.orderedNodes]
+    assertEq(lastNode.id, "dungeon:1477", "Final node in Dungeon Prep must be Enter Sunken Temple")
+
+    -- Verify low quest log slot warning triggers when freeLogSlots is too small
+    snapshot.freeLogSlots = 0
+    local spec = CR.Solver.DungeonPrep:BuildPlanSpec(graph, collapsed, 1477, snapshot)
+    assertTrue(spec.logWarning ~= nil and spec.logWarning:find("free quest log slots", 1, true) ~= nil,
+        "Expected logWarning when freeLogSlots < missing dungeon quests")
+end
+
+print("[Test 10] Multi-Modal TravelOracle (Moonglade FP, FP Discovery, Mid-Flight Lock, Hearth)")
+do
+    local oracle = CR.Navigation.TravelOracle
+    local net = CR.Navigation.TravelNetwork
+
+    -- Case A: Druid at Nighthaven Moonglade going to Feralas with Regular Moonglade FP (49) & Feathermoon (41) known
+    local druidAtNighthaven = { uiMapID = 1450, instanceID = 1, x = 7950, y = -2600, mapX = 44.1, mapY = 45.2 }
+    local feralasTarget = { uiMapID = 1444, instanceID = 1, x = -4380, y = 3300, mapX = 31.0, mapY = 44.0 }
+    local snapKnown49 = {
+        faction = "Alliance",
+        classFile = "DRUID",
+        level = 55,
+        knownFlightNodes = { [49] = true, [41] = true, [26] = true, [27] = true },
+        hearthReady = false,
+    }
+    local planKnown = oracle:PlanJourney(druidAtNighthaven, feralasTarget, snapKnown49)
+    local foundTaxi = nil
+    for _, leg in ipairs(planKnown.legs) do
+        if leg.kind == "taxi" then foundTaxi = leg; break end
+    end
+    assertTrue(foundTaxi ~= nil, "Expected taxi leg from Moonglade to Feralas")
+    assertEq(foundTaxi.originNode.nodeID, 49, "Must depart from Moonglade FP (49), never Auberdine (26)")
+
+    -- Case B: Regular Moonglade FP (49) UNKNOWN, Astranaar (28) known -> must prioritize discover_fp (49) + direct fly
+    local ashenvaleTarget = { uiMapID = 1440, instanceID = 1, x = 2850, y = -300, mapX = 35.0, mapY = 48.0 }
+    local snapUnknown49 = {
+        faction = "Alliance",
+        classFile = "DRUID",
+        level = 55,
+        knownFlightNodes = { [28] = true, [27] = true },
+        hearthReady = false,
+    }
+    local planDisc = oracle:PlanJourney(druidAtNighthaven, ashenvaleTarget, snapUnknown49)
+    assertEq(planDisc.legs[1].kind, "discover_fp", "Must emit discover_fp for Regular Moonglade FP when faster than Rut'theran hop")
+    assertEq(planDisc.legs[1].flightNode.nodeID, 49, "Discovered FP must be Moonglade (49)")
+
+    -- Case C: Mid-flight route lock preserves active itinerary while onTaxi = true
+    snapKnown49.onTaxi = true
+    oracle:PlanJourney(druidAtNighthaven, feralasTarget, snapKnown49)
+    local lockedAgain = oracle:PlanJourney({ uiMapID = 1440, instanceID = 1, x = 2800, y = -280 }, feralasTarget, snapKnown49)
+    assertEq(lockedAgain.legs[1].flightNode and lockedAgain.legs[1].flightNode.nodeID or lockedAgain.legs[2].originNode.nodeID, 49,
+        "Mid-flight lock must keep original itinerary stable while airborne")
+    snapKnown49.onTaxi = false
+    oracle._lockedItinerary = nil
+
+    -- Case D: Hearthstone shortcut wins when bound in destination zone and off cooldown
+    local snapHearth = {
+        faction = "Alliance",
+        classFile = "WARRIOR",
+        level = 55,
+        knownFlightNodes = {},
+        hearthReady = true,
+        hearthBindLocation = "Gadgetzan",
+        hearthBindMapID = 1446,
+        hearthBindPos = { uiMapID = 1446, instanceID = 1, x = -7200, y = -3700 },
+    }
+    local tanarisTarget = { uiMapID = 1446, instanceID = 1, x = -7150, y = -3750 }
+    local darkshorePos = { uiMapID = 1439, instanceID = 1, x = 6343, y = 561 }
+    local planHS = oracle:PlanJourney(darkshorePos, tanarisTarget, snapHearth)
+    assertEq(planHS.legs[1].kind, "hearth", "Ready Hearthstone bound to destination zone must win")
+end
+
+print("[Test 11] RouteQuestTracker (auto-watch, super-track, and route-ordered block sorting)")
+do
+    local savedQL = _G.C_QuestLog
+    local savedST = _G.C_SuperTrack
+    local savedQOT = _G.QuestObjectiveTracker
+
+    local watchedList = { 901, 903, 902 }
+    local addedWatches = {}
+    local superTrackedID = nil
+    local mockBlocks = {}
+    local parentFrame = { name = "MockTrackerParent" }
+
+    for _, qid in ipairs(watchedList) do
+        mockBlocks[qid] = {
+            qid = qid,
+            cleared = false,
+            points = {},
+            GetParent = function() return parentFrame end,
+            ClearAllPoints = function(self) self.cleared = true; self.points = {} end,
+            SetPoint = function(self, pt, rel, relPt, x, y)
+                self.points[#self.points + 1] = { pt = pt, rel = rel, relPt = relPt, x = x, y = y }
+            end,
+        }
+    end
+
+    _G.C_QuestLog = {
+        AddQuestWatch = function(qID) addedWatches[#addedWatches + 1] = qID end,
+        GetNumQuestWatches = function() return #watchedList end,
+        GetQuestIDForQuestWatchIndex = function(i) return watchedList[i] end,
+        GetLogIndexForQuestID = function(i) return i end,
+        GetInfo = function(idx) return { level = idx == 903 and 10 or 50 } end,
+    }
+    _G.C_SuperTrack = {
+        SetSuperTrackedQuestID = function(qID) superTrackedID = qID end,
+    }
+    _G.QuestObjectiveTracker = {
+        GetExistingBlock = function(_, qID) return mockBlocks[qID] end,
+    }
+
+    local mockPlan = {
+        orderedNodes = {
+            { id = "pickup:902", kind = "pickup", questID = 902 },
+            { id = "turnin:901", kind = "turnin", questID = 901 },
+        },
+    }
+    local mockSnap = {
+        activeQuests = {
+            [901] = { questID = 901 },
+            [902] = { questID = 902 },
+            [903] = { questID = 903 },
+        },
+    }
+
+    CR.Automation.RouteQuestTracker:SyncWatches(mockPlan, mockSnap)
+    assertEq(addedWatches[1], 902, "Earliest routed quest 902 must be watched first")
+    assertEq(addedWatches[2], 901, "Second routed quest 901 must be watched second")
+    assertEq(superTrackedID, 902, "Earliest active routed quest 902 must be super-tracked")
+
+    CR.Automation.RouteQuestTracker:SortQuestBlocks()
+    assertTrue(mockBlocks[902].cleared and mockBlocks[901].cleared and mockBlocks[903].cleared,
+        "SortQuestBlocks must clear all points before re-anchoring")
+    -- Anchor chain must be parent -> 902 -> 901 -> 903
+    assertEq(mockBlocks[902].points[3].rel, parentFrame, "First block 902 must anchor TOP to parentFrame")
+    assertEq(mockBlocks[901].points[3].rel, mockBlocks[902], "Second block 901 must anchor TOP to 902 BOTTOM")
+    assertEq(mockBlocks[903].points[3].rel, mockBlocks[901], "Unrouted block 903 must anchor after routed 901")
+
+    _G.C_QuestLog = savedQL
+    _G.C_SuperTrack = savedST
+    _G.QuestObjectiveTracker = savedQOT
+end
+
+print("[Test 12] ObjectiveAreaGuidance, Arrow Lookahead/ETA & XPBuffBar Cooldown Filter")
+do
+    local g = CR.Navigation.ObjectiveAreaGuidance
+    local graph = { quests = { [777] = { questID = 777, name = "Jaedenar Purge" } } }
+    local killNode = {
+        id = "obj:777:1",
+        kind = "objective",
+        questID = 777,
+        objectiveKind = "kill",
+        locations = {
+            { uiMapID = 1448, instanceID = 1, x = 5000, y = -300 },
+            { uiMapID = 1448, instanceID = 1, x = 5300, y = -300 },
+        },
+    }
+    local inArea = g:Evaluate(killNode, { uiMapID = 1448, instanceID = 1, x = 5020, y = -310 }, graph)
+    assertEq(inArea.mode, "in_area", "Player within 95y of kill spawn must enter in_area")
+    assertEq(inArea.suppress, true, "Kill quest inside area must suppress main line")
+
+    local outArea = g:Evaluate(killNode, { uiMapID = 1448, instanceID = 1, x = 4500, y = -300 }, graph)
+    assertEq(outArea.mode, "move_to_area", "Player outside kill area must get move_to_area")
+    assertEq(outArea.suppress, false, "Moving to area must not suppress route line")
+
+    local objNode = {
+        id = "obj:777:2",
+        kind = "objective",
+        questID = 777,
+        objectiveKind = "interact",
+        locations = { { uiMapID = 1448, instanceID = 1, x = 5100, y = -300 } },
+    }
+    local directObj = g:Evaluate(objNode, { uiMapID = 1448, instanceID = 1, x = 5020, y = -300 }, graph)
+    assertEq(directObj.mode, "direct_object", "Interact object within 200y must remain targeted directly")
+    assertEq(directObj.suppress, false, "Nearby interact object must not suppress arrow")
+
+    -- Arrow lookahead & ETA formatting
+    local arrow = CR.Navigation.Arrow
+    local poly = {
+        { instanceID = 1, x = 0, y = 0 },
+        { instanceID = 1, x = 100, y = 0 },
+        { instanceID = 1, x = 100, y = 100 },
+    }
+    local aim = arrow:ResolveLookaheadTarget(poly, { instanceID = 1, x = 50, y = 0 }, 25)
+    assertTrue(aim ~= nil and math.abs(aim.x - 75) < 1, "25y lookahead from x=50 must target x=75 along curve")
+    local farAim = arrow:ResolveLookaheadTarget(poly, { instanceID = 1, x = 20, y = 60 }, 25)
+    assertTrue(farAim ~= nil and math.abs(farAim.x - 20) < 1 and math.abs(farAim.y) < 1, "Off-path (>45y) must steer directly back onto nearest path point (20,0)")
+    local etaText = arrow:FormatDistanceAndETA(224, "walk")
+    assertTrue(etaText:find("224 yds", 1, true) ~= nil and etaText:find("(", 1, true) ~= nil,
+        "ETA string must include yards and formatted time, got " .. tostring(etaText))
+
+    -- XPBuffBar strict cooldown filter
+    local savedUL, savedItem, savedCont, savedTime = _G.UnitLevel, _G.C_Item, _G.C_Container, _G.GetTime
+    _G.UnitLevel = function() return 55 end
+    _G.GetTime = function() return 1000 end
+    _G.C_Item = {
+        GetItemCount = function(id) return id == 211527 and 1 or 0 end,
+        GetItemIconByID = function() return 134400 end,
+    }
+    _G.C_Container = {
+        GetItemCooldown = function() return 950, 120 end, -- Still on cooldown (1070 > 1000)
+    }
+    local onCD = CR.UI.XPBuffBar:GetActionableBonuses()
+    assertEq(#onCD, 0, "Cozy Sleeping Bag on cooldown must be excluded from XPBuffBar")
+
+    _G.C_Container.GetItemCooldown = function() return 0, 0 end
+    local readyBonuses = CR.UI.XPBuffBar:GetActionableBonuses()
+    assertEq(#readyBonuses, 1, "Cozy Sleeping Bag off cooldown must appear in XPBuffBar")
+    assertEq(readyBonuses[1].itemID, 211527, "Expected Cozy Sleeping Bag itemID 211527")
+
+    _G.UnitLevel, _G.C_Item, _G.C_Container, _G.GetTime = savedUL, savedItem, savedCont, savedTime
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

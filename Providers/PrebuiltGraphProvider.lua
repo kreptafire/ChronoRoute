@@ -53,6 +53,7 @@ local function ExpandQuest(qID, raw)
         maxLevel = raw.xl,
         zoneMapID = raw.z,
         isDungeon = raw.d == true,
+        dungeonID = raw.di,
         dungeonMinLevel = raw.dl and raw.dl[1] or nil,
         dungeonMaxLevel = raw.dl and raw.dl[2] or nil,
         rewardXP = raw.xp or 0,
@@ -87,6 +88,11 @@ function Provider:GetDataset(flavor)
     return nil
 end
 
+function Provider:GetDungeonCatalog(flavor)
+    local ds = self:GetDataset(flavor or (CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever")
+    return (ds and ds.dungeons) or {}
+end
+
 function Provider:IsAvailable(snapshot)
     local flavor = snapshot and snapshot.flavor or "forever"
     return self:GetDataset(flavor) ~= nil
@@ -118,6 +124,7 @@ function Provider:CollectQuests(snapshot, options)
     local useFull = options.fullGraph == true
     local configMode = CR.Config and CR.Config.Get and CR.Config:Get("mode")
     local configPreset = CR.Config and CR.Config.Get and CR.Config:Get("autoPreset")
+    local dungeonID = options.dungeonID or (configMode == "dungeon_prep" and CR.Config and CR.Config.Get and CR.Config:Get("selectedDungeonID"))
     if not useFull and configMode == "auto" and (configPreset == "completionist" or configPreset == "reputation" or configPreset == "dungeons") then
         useFull = true
     end
@@ -127,7 +134,12 @@ function Provider:CollectQuests(snapshot, options)
             wanted[qID] = true
         end
     else
-        -- Scope fast working set: current zone, explicit zones, active quest log, and targets (+ transitive prereqs & rep unlockers)
+        -- Scope fast working set: dungeon quests, current zone, explicit zones, active quest log, and targets (+ transitive prereqs & rep unlockers)
+        if dungeonID and ds.dungeons and ds.dungeons[dungeonID] then
+            for _, qID in ipairs(ds.dungeons[dungeonID].q or {}) do
+                addQuestWithPrereqs(qID, 0)
+            end
+        end
         local zones = {}
         if options.zones then
             for _, z in ipairs(options.zones) do zones[z] = true end

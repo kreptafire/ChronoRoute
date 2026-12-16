@@ -1,0 +1,212 @@
+-- Dungeon Prep Mode: collects all missing eligible quests (plus outside prerequisites) before entering a dungeon.
+local _, CR = ...
+CR = CR or _G.ChronoRoute
+
+local DungeonPrep = {}
+CR.Solver.DungeonPrep = DungeonPrep
+
+-- Exclude pure PvP battlegrounds and non-dungeon transit zones from default listings unless requested
+local NON_DUNGEON_IDS = {
+    [2257] = true, -- Deeprun Tram
+    [2597] = true, -- Alterac Valley
+    [3277] = true, -- Warsong Gulch
+    [3358] = true, -- Arathi Basin
+}
+
+local function IsCompleted(qID, snapshot)
+    if snapshot and snapshot.completedQuests and snapshot.completedQuests[qID] ~= nil then
+        return snapshot.completedQuests[qID] == true
+    end
+    if CR.Compat.QuestAPI and CR.Compat.QuestAPI.IsQuestCompleted then
+        return CR.Compat.QuestAPI:IsQuestCompleted(qID)
+    end
+    return false
+end
+
+local function IsQuestEligibleBasic(rawOrRec, snapshot)
+    if not rawOrRec or not snapshot then return true end
+    local minLvl = rawOrRec.ml or rawOrRec.minLevel or 1
+    if (snapshot.level or 1) < minLvl then return false end
+    local maxLvl = rawOrRec.xl or rawOrRec.maxLevel
+    if maxLvl and (snapshot.level or 1) > maxLvl then return false end
+    local reqFaction = rawOrRec.fc or rawOrRec.reqFaction
+    if reqFaction and snapshot.faction and reqFaction ~= snapshot.faction then return false end
+    local qdb = CR.Providers and CR.Providers.QuestieDB
+    local rm = rawOrRec.rm or rawOrRec.reqRaceMask
+    if rm and qdb then
+        local playerRace = qdb:GetRaceMask(snapshot.raceID, snapshot.raceFile, snapshot.faction)
+        if playerRace and not qdb.MasksOverlap(rm, playerRace) then
+            return false
+        end
+    end
+    local cm = rawOrRec.cm or rawOrRec.reqClassMask
+    if cm and qdb then
+        local playerClass = qdb:GetClassMask(snapshot.classFile)
+        if playerClass and not qdb.MasksOverlap(cm, playerClass) then
+            return false
+        end
+    end
+    return true
+end
+
+function DungeonPrep:GetCatalog(snapshot)
+    local pg = CR.Providers and CR.Providers.PrebuiltGraph
+    local flavor = (snapshot and snapshot.flavor) or (CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever"
+    if pg and pg.GetDungeonCatalog then
+        return pg:GetDungeonCatalog(flavor)
+    end
+    return {}
+end
+
+function DungeonPrep:ListDungeons(snapshot, graph, options)
+    snapshot = snapshot or {}
+    options = options or {}
+    local includeAll = options.includeAll == true
+    local playerLevel = snapshot.level or 1
+    local activeQuests = snapshot.activeQuests or {}
+    local pbg = CR.Providers and CR.Providers.PrebuiltGraph
+    local ds = pbg and pbg:GetDataset(snapshot.flavor or (CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever")
+    local catalog = (ds and ds.dungeons) or {}
+    local rawQuests = (ds and ds.quests) or {}
+
+    local out = {}
+    for did, meta in pairs(catalog) do
+        if not NON_DUNGEON_IDS[did] then
+            local ml = meta.ml or 1
+            local xl = meta.xl or 60
+            local totalEligible, missingCount, activeCount, completedCount = 0, 0, 0, 0
+            for _, qID in ipairs(meta.q or {}) do
+                local qObj = (graph and graph.quests and graph.quests[qID]) or rawQuests[qID]
+                if qObj and IsQuestEligibleBasic(qObj, snapshot) then
+                    totalEligible = totalEligible + 1
+                    if IsCompleted(qID, snapshot) then
+                        completedCount = completedCount + 1
+                    elseif activeQuests[qID] then
+                        activeCount = activeCount + 1
+                    else
+                        missingCount = missingCount + 1
+                    end
+                end
+            end
+
+            local relevant = playerLevel >= (ml - 4) and playerLevel <= (xl + 5)
+            if includeAll or (relevant and totalEligible > 0) then
+                local ent = meta.ent and {
+                    uiMapID = meta.ent.m,
+                    instanceID = 1,
+                    x = meta.ent.x,
+                    y = meta.ent.y,
+                    coordSpace = "map",
+                } or nil
+                out[#out + 1] = {
+                    id = did,
+                    name = meta.n or ("Dungeon " .. did),
+                    minLevel = ml,
+                    maxLevel = xl,
+                    zoneMapID = meta.z,
+                    entrance = ent,
+                    relevant = relevant,
+                    totalEligible = totalEligible,
+                    missingCount = missingCount,
+                    activeCount = activeCount,
+                    completedCount = completedCount,
+                }
+            end
+        end
+    end
+
+    table.sort(out, function(a, b)
+        if a.relevant ~= b.relevant then return a.relevant end
+        if a.minLevel ~= b.minLevel then return a.minLevel < b.minLevel end
+        return a.name < b.name
+    end)
+    return out
+end
+
+--- Builds pickup-only nodes for missing dungeon quests plus full pickup->obj->turnin chains for outside prereqs,
+--- ending with a synthetic "Enter <Dungeon>" entrance node.
+function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot)
+    snapshot = snapshot or {}
+    local activeQuests = snapshot.activeQuests or {}
+    local eligible = (collapsed and collapsed.eligibleQuests) or (graph and graph.quests) or {}
+    local catalog = self:GetCatalog(snapshot)
+    local dMeta = dungeonID and catalog[dungeonID] or nil
+
+    local missingDungeonQuests = {}
+    local dungeonPickupOnlySet = {}
+
+    if dMeta and type(dMeta.q) == "table" then
+        for _, qID in ipairs(dMeta.q) do
+            local rec = eligible[qID]
+            if rec and not IsCompleted(qID, snapshot) and not activeQuests[qID] then
+                missingDungeonQuests[#missingDungeonQuests + 1] = qID
+                dungeonPickupOnlySet[qID] = true
+            end
+        end
+    else
+        for qID, rec in pairs(eligible) do
+            if rec.isDungeon and (rec.dungeonID == dungeonID or rec.instanceID == dungeonID or rec.zoneMapID == dungeonID) then
+                if not IsCompleted(qID, snapshot) and not activeQuests[qID] then
+                    missingDungeonQuests[#missingDungeonQuests + 1] = qID
+                    dungeonPickupOnlySet[qID] = true
+                end
+            end
+        end
+    end
+
+    table.sort(missingDungeonQuests)
+
+    local closure = {}
+    if CR.Solver.TargetSlicer and CR.Solver.TargetSlicer.ComputePrerequisiteClosure then
+        closure = CR.Solver.TargetSlicer:ComputePrerequisiteClosure(graph, collapsed, missingDungeonQuests, snapshot)
+    end
+
+    -- Partition closure into pickup-only dungeon quests vs full outside prerequisites
+    local outsidePrereqSet = {}
+    for qID in pairs(closure) do
+        if not dungeonPickupOnlySet[qID] then
+            outsidePrereqSet[qID] = true
+        end
+    end
+
+    local entranceLoc = dMeta and dMeta.ent and {
+        uiMapID = dMeta.ent.m,
+        instanceID = 1,
+        x = dMeta.ent.x,
+        y = dMeta.ent.y,
+        coordSpace = "map",
+    } or nil
+
+    local entranceNode = {
+        id = "dungeon:" .. tostring(dungeonID or 0),
+        kind = "dungeon",
+        dungeonID = dungeonID,
+        label = "Enter " .. ((dMeta and dMeta.n) or ("Dungeon " .. tostring(dungeonID or ""))),
+        locations = entranceLoc and { entranceLoc } or {},
+        estimatedWorkSeconds = 5,
+        requiredPickups = dungeonPickupOnlySet,
+    }
+
+    local cap = snapshot.questLogCap or 25
+    local count = snapshot.questLogCount or 0
+    local freeSlots = snapshot.freeLogSlots ~= nil and snapshot.freeLogSlots or math.max(0, cap - count)
+    local logWarning
+    if #missingDungeonQuests > freeSlots then
+        logWarning = string.format(
+            "Need %d free quest log slots (%d free) — turn in quests first",
+            #missingDungeonQuests, freeSlots
+        )
+    end
+
+    return {
+        dungeonID = dungeonID,
+        dungeonName = (dMeta and dMeta.n) or ("Dungeon " .. tostring(dungeonID or "")),
+        missingDungeonQuests = missingDungeonQuests,
+        dungeonPickupOnlySet = dungeonPickupOnlySet,
+        outsidePrereqSet = outsidePrereqSet,
+        closure = closure,
+        entranceNode = entranceNode,
+        freeSlots = freeSlots,
+        logWarning = logWarning,
+    }
+end

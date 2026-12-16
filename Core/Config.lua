@@ -5,9 +5,10 @@ CR = CR or _G.ChronoRoute
 local Config = CR.Config
 Config.DEFAULTS = {
     enabled = true,
-    mode = "auto",                  -- "auto" | "target"
+    mode = "auto",                  -- "auto" | "target" | "dungeon_prep"
     autoPreset = "leveling",        -- "leveling" | "dungeons" | "completionist" | "reputation"
     targetSubMode = "recommended",  -- "focused" | "recommended"
+    selectedDungeonID = nil,
     reputationFactionID = nil,
     detourRatio = 0.25,
     solverBudgetMs = 5,
@@ -16,11 +17,20 @@ Config.DEFAULTS = {
     autoTrainSkills = true,
     showArrow = true,
     showArrowETA = true,
+    showMapLines = true,
+    routeSortTracker = true,
+    autoTrackRouteQuests = true,
+    showXPBuffs = true,
+    arrowScale = 1.0,
+    arrowPos = nil,
+    trackerDockCollapsed = false,
     debug = false,
 }
 
 Config.CHAR_DEFAULTS = {
     targetQuests = {},
+    knownFlightNodes = {},
+    hearthBindPos = nil,
 }
 
 local function ApplyDefaults(dst, defaults)

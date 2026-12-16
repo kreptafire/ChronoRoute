@@ -89,6 +89,41 @@ function CharacterAPI:GetPosition()
     }
 end
 
+local TRACKED_TRAVEL_SPELLS = {
+    3561, 3562, 3565, 3567, 3563, 3566, 49359, 49358, -- Mage teleports
+    18960, -- Druid Teleport: Moonglade
+    556,   -- Shaman Astral Recall
+}
+
+local function IsSpellKnownCompat(spellID)
+    if _G.C_SpellBook and type(_G.C_SpellBook.IsSpellKnown) == "function" then
+        local ok, res = pcall(_G.C_SpellBook.IsSpellKnown, spellID)
+        if ok and res ~= nil then return res == true end
+    end
+    if type(_G.IsPlayerSpell) == "function" then
+        local ok, res = pcall(_G.IsPlayerSpell, spellID)
+        if ok and res == true then return true end
+    end
+    if type(_G.IsSpellKnown) == "function" then
+        local ok, res = pcall(_G.IsSpellKnown, spellID)
+        if ok and res == true then return true end
+    end
+    return false
+end
+
+function CharacterAPI:GetHearthstoneReady()
+    local getCD = (_G.C_Container and _G.C_Container.GetItemCooldown) or _G.GetItemCooldown
+    if type(getCD) ~= "function" then return true end
+    local ok, start, duration = pcall(getCD, 6948)
+    if ok and type(start) == "number" and type(duration) == "number" and start > 0 and duration > 1.5 then
+        local now = _G.GetTime and _G.GetTime() or 0
+        if (start + duration) > now then
+            return false
+        end
+    end
+    return true
+end
+
 function CharacterAPI:GetCharacterSnapshot()
     local QuestAPI = CR.Compat.QuestAPI
     local Flavor = CR.Compat.Flavor
@@ -102,6 +137,17 @@ function CharacterAPI:GetCharacterSnapshot()
     local logCap = QuestAPI:GetMaxQuestLogCap()
     local pos = self:GetPosition()
 
+    local knownSpells = {}
+    for _, spellID in ipairs(TRACKED_TRAVEL_SPELLS) do
+        if IsSpellKnownCompat(spellID) then
+            knownSpells[spellID] = true
+        end
+    end
+
+    local charDb = CR.Config and CR.Config.charDb
+    local knownFlightNodes = (charDb and charDb.knownFlightNodes) or {}
+    local bindPos = charDb and charDb.hearthBindPos or nil
+
     return {
         flavor = Flavor:GetProfile(),
         level = level,
@@ -111,6 +157,7 @@ function CharacterAPI:GetCharacterSnapshot()
         classFile = classFile,
         classID = classID,
         position = pos,
+        onTaxi = _G.UnitOnTaxi and _G.UnitOnTaxi("player") == true or false,
         questLogCount = activeCount,
         questLogCap = logCap,
         freeLogSlots = math.max(0, logCap - activeCount),
@@ -119,8 +166,10 @@ function CharacterAPI:GetCharacterSnapshot()
         skills = self:GetSkills(),
         freeBagSlots = self:GetFreeBagSlots(),
         hearthBindLocation = _G.GetBindLocation and _G.GetBindLocation() or nil,
-        hearthReady = true,
-        knownSpells = {},
-        knownTaxiNodes = {},
+        hearthBindMapID = bindPos and bindPos.uiMapID or nil,
+        hearthBindPos = bindPos,
+        hearthReady = self:GetHearthstoneReady(),
+        knownSpells = knownSpells,
+        knownFlightNodes = knownFlightNodes,
     }
 end

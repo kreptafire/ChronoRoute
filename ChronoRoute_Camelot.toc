@@ -22,8 +22,17 @@ Providers\BtWQuestsProvider.lua
 Providers\NativeAPIProvider.lua
 Graph\LiveCollapse.lua
 Graph\SpatialCluster.lua
+Navigation\TravelNetwork.lua
 Navigation\TravelOracle.lua
+Navigation\ObjectiveAreaGuidance.lua
+Navigation\MapLines.lua
+Navigation\Arrow.lua
 Solver\Scoring.lua
 Solver\TargetSlicer.lua
+Solver\DungeonPrep.lua
 Solver\RouteSolver.lua
+Automation\RouteQuestTracker.lua
+UI\XPBuffBar.lua
+UI\ModePanel.lua
+UI\TrackerDock.lua
 Core\EventBus.lua
