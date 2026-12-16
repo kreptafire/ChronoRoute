@@ -258,6 +258,9 @@ function EventBus:DispatchPlan(plan, snapshot)
 
     CR.activeJourney = journey
     CR.activeLegIdx = activeLegIdx
+    if CR.Config and CR.Config.SaveCommittedPlan and plan and plan.modeSignature then
+        CR.Config:SaveCommittedPlan(plan)
+    end
     if CR.UI.TrackerDock and CR.UI.TrackerDock.Refresh then
         CR.UI.TrackerDock:Refresh(plan, journey, activeLegIdx)
     end
@@ -304,11 +307,14 @@ local function ComputeProviderKey(snapshot, options)
 end
 
 local function ComputeQuestBagSignature(plan, snapshot)
-    if not plan or not plan.graph or not plan.graph.quests then return "" end
+    if not plan or not plan.graph or not plan.graph.quests then
+        return "", "", ""
+    end
     local lc = CR.Graph and CR.Graph.LiveCollapse
-    if not lc or not lc.GetBagItemCount then return "" end
     local itemIDs = {}
     local seen = {}
+    local questIDs = {}
+    local seenQuests = {}
     local function addItem(id)
         if type(id) == "number" and id > 0 and not seen[id] then
             seen[id] = true
@@ -317,7 +323,12 @@ local function ComputeQuestBagSignature(plan, snapshot)
     end
     for _, node in ipairs(plan.orderedNodes or {}) do
         if type(node.itemID) == "number" then addItem(node.itemID) end
-        local rec = node.questID and plan.graph.quests[node.questID]
+        local qID = node.questID
+        if type(qID) == "number" and qID > 0 and not seenQuests[qID] then
+            seenQuests[qID] = true
+            questIDs[#questIDs + 1] = qID
+        end
+        local rec = qID and plan.graph.quests[qID]
         if rec then
             if type(rec.starterItemID) == "number" then addItem(rec.starterItemID) end
             for _, ob in ipairs(rec.objectives or {}) do
@@ -325,13 +336,55 @@ local function ComputeQuestBagSignature(plan, snapshot)
             end
         end
     end
-    if #itemIDs == 0 then return "" end
-    table.sort(itemIDs)
-    local parts = {}
-    for i, id in ipairs(itemIDs) do
-        parts[i] = tostring(id) .. ":" .. tostring(lc:GetBagItemCount(id, snapshot) or 0)
+
+    local itemSig = ""
+    if #itemIDs > 0 and lc and lc.GetBagItemCount then
+        table.sort(itemIDs)
+        local parts = {}
+        for i, id in ipairs(itemIDs) do
+            parts[i] = tostring(id) .. ":" .. tostring(lc:GetBagItemCount(id, snapshot) or 0)
+        end
+        itemSig = table.concat(parts, ",")
     end
-    return table.concat(parts, ",")
+
+    local objParts = {}
+    local finParts = {}
+    local hasLiveObjAPI = _G.C_QuestLog and type(_G.C_QuestLog.GetQuestObjectives) == "function"
+    local qapi = CR.Compat and CR.Compat.QuestAPI
+    if #questIDs > 0 and snapshot and snapshot.activeQuests then
+        table.sort(questIDs)
+        for _, qID in ipairs(questIDs) do
+            local active = snapshot.activeQuests[qID]
+            if active then
+                local objs = nil
+                if hasLiveObjAPI and qapi and qapi.GetQuestObjectives then
+                    objs = qapi:GetQuestObjectives(qID)
+                    if type(objs) == "table" and #objs > 0 then
+                        active.objectives = objs
+                    else
+                        objs = active.objectives
+                    end
+                else
+                    objs = active.objectives
+                end
+                if type(objs) == "table" then
+                    for idx, o in ipairs(objs) do
+                        local f = o and o.numFulfilled or 0
+                        local r = o and o.numRequired or 0
+                        local done = (o and (o.finished == true or (type(r) == "number" and r > 0 and (f or 0) >= r))) == true
+                        objParts[#objParts + 1] = string.format("%d:%d:%s/%s:%d",
+                            qID, idx, tostring(f), tostring(r), done and 1 or 0
+                        )
+                        if done then
+                            finParts[#finParts + 1] = tostring(qID) .. ":" .. tostring(idx)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return itemSig, table.concat(objParts, ","), table.concat(finParts, ",")
 end
 
 function EventBus:GetOrBuildGraph(snapshot, options)
@@ -422,14 +475,38 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
         evalSnap.hasDamagedGear = (ds or 0) > 0 or (ld or 100) < 100
     end
 
-    -- Check if any quest-related item (direct-turnin, loot objective, starter item) changed count
-    local newBagSig = ComputeQuestBagSignature(plan, evalSnap)
-    if self._lastQuestBagSig ~= nil and newBagSig ~= self._lastQuestBagSig then
+    -- Check if any quest-related item or active quest objective changed count/completion
+    local newBagSig, newObjSig, newFinSig = ComputeQuestBagSignature(plan, evalSnap)
+    local samePlanSig = (self._lastQuestSigPlan == nil or self._lastQuestSigPlan == plan)
+    if samePlanSig and ((self._lastQuestBagSig ~= nil and newBagSig ~= self._lastQuestBagSig)
+        or (self._lastQuestObjFinSig ~= nil and newFinSig ~= self._lastQuestObjFinSig))
+    then
+        self._lastQuestSigPlan = plan
         self._lastQuestBagSig = newBagSig
+        self._lastQuestObjSig = newObjSig
+        self._lastQuestObjFinSig = newFinSig
         self:MarkDirty("bag_quest_item", false)
         return "full_solve"
     end
+    if samePlanSig and self._lastQuestObjSig ~= nil and newObjSig ~= self._lastQuestObjSig then
+        if prevSnap and type(prevSnap.activeQuests) == "table" and type(evalSnap.activeQuests) == "table" then
+            for qID, eq in pairs(evalSnap.activeQuests) do
+                if prevSnap.activeQuests[qID] and eq and eq.objectives then
+                    prevSnap.activeQuests[qID].objectives = eq.objectives
+                end
+            end
+        end
+        self._lastQuestSigPlan = plan
+        self._lastQuestBagSig = newBagSig
+        self._lastQuestObjSig = newObjSig
+        self._lastQuestObjFinSig = newFinSig
+        self:DispatchPlan(plan, evalSnap)
+        return "objective_progress"
+    end
+    self._lastQuestSigPlan = plan
     self._lastQuestBagSig = newBagSig
+    self._lastQuestObjSig = newObjSig
+    self._lastQuestObjFinSig = newFinSig
 
     if prevSnap then
         prevSnap.trashCount = evalSnap.trashCount
@@ -498,17 +575,25 @@ function CR:RunSolveNow(options)
     FilterSkippedPlanNodes(plan, skippedNodes, skippedQuests)
     local modeSig = self.Solver.RouteSolver.ComputeModeSignature and self.Solver.RouteSolver:ComputeModeSignature(config) or nil
     if self.Solver.RouteSolver.StabilizePlan then
-        plan = self.Solver.RouteSolver:StabilizePlan(self.currentPlan, plan, collapsed, snapshot, {
+        local prevCommitted = self.currentPlan
+            or ((options and options.preservePlan) and self.Config and self.Config.GetCommittedPlan and self.Config:GetCommittedPlan())
+            or nil
+        plan = self.Solver.RouteSolver:StabilizePlan(prevCommitted, plan, collapsed, snapshot, {
             forceReplan = not (options and options.preservePlan == true),
             modeSignature = modeSig,
             skippedNodes = skippedNodes,
             skippedQuests = skippedQuests,
+            oracle = self.Navigation and self.Navigation.TravelOracle,
         })
     end
     if self.Automation and self.Automation.VendorRouting and self.Automation.VendorRouting.InjectVendorStep then
         plan = self.Automation.VendorRouting:InjectVendorStep(plan, snapshot, skippedNodes)
     end
-    EventBus._lastQuestBagSig = ComputeQuestBagSignature(plan, snapshot)
+    local bagSig, objSig, finSig = ComputeQuestBagSignature(plan, snapshot)
+    EventBus._lastQuestSigPlan = plan
+    EventBus._lastQuestBagSig = bagSig
+    EventBus._lastQuestObjSig = objSig
+    EventBus._lastQuestObjFinSig = finSig
     EventBus:DispatchPlan(plan, snapshot)
     return plan, collapsed, clusters
 end
@@ -527,17 +612,23 @@ function EventBus:PumpJob()
         local finalSkippedNodes = sn or self._pendingSkippedNodes
         FilterSkippedPlanNodes(plan, finalSkippedNodes, sq)
         if CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.StabilizePlan then
-            plan = CR.Solver.RouteSolver:StabilizePlan(CR.currentPlan, plan, self._pendingCollapsed, self._pendingSnapshot, {
+            local prevCommitted = CR.currentPlan or (CR.Config and CR.Config.GetCommittedPlan and CR.Config:GetCommittedPlan())
+            plan = CR.Solver.RouteSolver:StabilizePlan(prevCommitted, plan, self._pendingCollapsed, self._pendingSnapshot, {
                 forceReplan = self._pendingForceReplanRun == true,
                 modeSignature = self._pendingModeSig,
                 skippedNodes = finalSkippedNodes,
                 skippedQuests = sq,
+                oracle = CR.Navigation and CR.Navigation.TravelOracle,
             })
         end
         if CR.Automation and CR.Automation.VendorRouting and CR.Automation.VendorRouting.InjectVendorStep then
             plan = CR.Automation.VendorRouting:InjectVendorStep(plan, self._pendingSnapshot, finalSkippedNodes)
         end
-        self._lastQuestBagSig = ComputeQuestBagSignature(plan, self._pendingSnapshot)
+        local bagSig, objSig, finSig = ComputeQuestBagSignature(plan, self._pendingSnapshot)
+        self._lastQuestSigPlan = plan
+        self._lastQuestBagSig = bagSig
+        self._lastQuestObjSig = objSig
+        self._lastQuestObjFinSig = finSig
         self._pendingSkippedNodes = nil
         self._pendingCollapsed = nil
         self._pendingForceReplanRun = nil

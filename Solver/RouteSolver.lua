@@ -10,6 +10,17 @@ RouteSolver.INTERACT_AREA_RADIUS_YARDS = 45
 RouteSolver.PROXIMITY_HEAD_FAR_YARDS = 200
 RouteSolver.PROXIMITY_ON_TOP_NPC_YARDS = 45
 RouteSolver.PROXIMITY_ON_TOP_AREA_YARDS = 105
+RouteSolver.HARD_COMMIT_WINDOW = 4
+RouteSolver.TWO_OPT_MIN_SAVINGS_SEC = 15
+
+local function SortedNumericKeys(tbl)
+    local keys = {}
+    for k in pairs(tbl or {}) do
+        keys[#keys + 1] = k
+    end
+    table.sort(keys)
+    return keys
+end
 
 local function LocationPairDistance(la, lb)
     if not la or not lb then return math.huge end
@@ -192,8 +203,9 @@ local function BuildClusterOrder(clusters, fromPos, snapshot, config, oracle, co
         end
     end
     table.sort(scored, function(a, b)
-        if a.score ~= b.score then return a.score > b.score end
-        return a.travelSec < b.travelSec
+        if math.abs(a.score - b.score) > 1e-6 then return a.score > b.score end
+        if math.abs(a.travelSec - b.travelSec) > 1e-6 then return a.travelSec < b.travelSec end
+        return tostring(a.cluster.id) < tostring(b.cluster.id)
     end)
 
     local ordered = {}
@@ -447,6 +459,76 @@ function RouteSolver:ShouldTriggerProximityPromotion(plan, pos, snapshot)
     return self:FindProximityPromotedIndex(plan.orderedNodes, nil, evalSnap) ~= nil
 end
 
+function RouteSolver:PolishOrderWith2Opt(orderedNodes, startPos, collapsed, snapshot, oracle, maybeYield)
+    local limit = math.min(#orderedNodes, 18)
+    if limit < 4 or not oracle then
+        return orderedNodes
+    end
+    local graph = collapsed and collapsed.graph
+    if not graph then
+        return orderedNodes
+    end
+
+    local function isPrefixPrecedenceValid(seq)
+        local simDone = {}
+        for idx = 1, limit do
+            local n = seq[idx]
+            if not IsNodeSatisfied(n, simDone, graph, snapshot, collapsed) then
+                return false
+            end
+            simDone[n.id] = true
+        end
+        return true
+    end
+
+    local function evaluatePrefixCost(seq)
+        local total = 0
+        local cPos = startPos
+        for idx = 1, limit do
+            local n = seq[idx]
+            local loc = NodeLocation(n) or cPos
+            local t = oracle:EstimateTravelSeconds(cPos, loc, snapshot)
+            local kindWeight = (n.kind == "turnin" and -20) or (n.kind == "pickup" and -5) or 0
+            total = total + t + (n.estimatedWorkSeconds or 6) + kindWeight
+            if loc then cPos = loc end
+            if maybeYield then maybeYield() end
+        end
+        return total
+    end
+
+    local bestCost = evaluatePrefixCost(orderedNodes)
+    for _ = 1, 2 do
+        local improved = false
+        for i = 1, limit - 1 do
+            for j = i + 1, limit do
+                local cand = {}
+                for k = 1, limit do
+                    if k >= i and k <= j then
+                        cand[k] = orderedNodes[j - (k - i)]
+                    else
+                        cand[k] = orderedNodes[k]
+                    end
+                end
+                if isPrefixPrecedenceValid(cand) then
+                    local candCost = evaluatePrefixCost(cand)
+                    if candCost < (bestCost - self.TWO_OPT_MIN_SAVINGS_SEC) then
+                        for k = 1, limit do
+                            orderedNodes[k] = cand[k]
+                        end
+                        bestCost = candCost
+                        improved = true
+                    end
+                end
+                if maybeYield then maybeYield() end
+            end
+        end
+        if not improved then
+            break
+        end
+    end
+    return orderedNodes
+end
+
 --- Preserves the committed step sequence across passive updates & inter-step travel so next steps do not reshuffle mid-route.
 function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opts)
     if type(freshPlan) ~= "table" then return freshPlan end
@@ -579,7 +661,8 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
         end
     end
 
-    -- Append newly unlocked/discovered tail steps without reordering committed steps
+    -- Weave newly unlocked/discovered tail steps after the hard-committed window via cheapest valid insertion
+    local oracle = opts.oracle or (CR.Navigation and CR.Navigation.TravelOracle)
     for _, fNode in ipairs(freshNodes) do
         if fNode and fNode.id and not isSkipped(fNode.id, fNode.questID) then
             local alreadyPresent = presentIDs[fNode.id] == true
@@ -592,7 +675,59 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
                 end
             end
             if not alreadyPresent then
-                kept[#kept + 1] = fNode
+                local bestInsertPos = #kept + 1
+                local fLoc = NodeLocation(fNode)
+                if oracle and fLoc and #kept > self.HARD_COMMIT_WINDOW then
+                    local bestDetour = math.huge
+                    local minPos = self.HARD_COMMIT_WINDOW + 1
+                    for pos = minPos, #kept + 1 do
+                        local doneBefore = {}
+                        for k = 1, pos - 1 do
+                            local kn = kept[k]
+                            if kn and kn.id then
+                                doneBefore[kn.id] = true
+                                if kn.kind == "objective" and type(kn.objectiveIndices) == "table" then
+                                    for _, oi in ipairs(kn.objectiveIndices) do
+                                        doneBefore["obj:" .. tostring(kn.questID) .. ":" .. tostring(oi)] = true
+                                    end
+                                end
+                            end
+                        end
+                        local validPos = IsNodeSatisfied(fNode, doneBefore, graph, snapshot, collapsed)
+                        if validPos and fNode.questID then
+                            for k = pos, #kept do
+                                local later = kept[k]
+                                if later and later.questID == fNode.questID then
+                                    if fNode.kind == "pickup" and (later.kind == "objective" or later.kind == "turnin") then
+                                        validPos = false
+                                        break
+                                    elseif fNode.kind == "objective" and later.kind == "turnin" then
+                                        validPos = false
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                        if validPos then
+                            local prevLoc = NodeLocation(kept[pos - 1])
+                            local nextNode = kept[pos]
+                            local nextLoc = nextNode and NodeLocation(nextNode)
+                            local detour
+                            if prevLoc and nextLoc then
+                                detour = oracle:EstimateTravelSeconds(prevLoc, fLoc, snapshot)
+                                    + oracle:EstimateTravelSeconds(fLoc, nextLoc, snapshot)
+                                    - oracle:EstimateTravelSeconds(prevLoc, nextLoc, snapshot)
+                            elseif prevLoc then
+                                detour = oracle:EstimateTravelSeconds(prevLoc, fLoc, snapshot)
+                            end
+                            if detour and detour < bestDetour then
+                                bestDetour = detour
+                                bestInsertPos = pos
+                            end
+                        end
+                    end
+                end
+                table.insert(kept, bestInsertPos, fNode)
                 presentIDs[fNode.id] = true
                 if fNode.kind == "objective" and type(fNode.objectiveIndices) == "table" then
                     for _, idx in ipairs(fNode.objectiveIndices) do
@@ -635,7 +770,8 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             end
         end
 
-        local curPos = (snapshot and snapshot.position) or { uiMapID = 1448, instanceID = 1, x = 0, y = 0 }
+        local initialPos = (snapshot and snapshot.position) or { uiMapID = 1448, instanceID = 1, x = 0, y = 0 }
+        local curPos = initialPos
         local orderedClusters, closureSet, dungeonSpec = BuildClusterOrder(clusters, curPos, snapshot, config, oracle, collapsed)
         maybeYield()
 
@@ -669,7 +805,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
 
         if dungeonSpec then
             -- Pickup-only for missing dungeon quests
-            for qID in pairs(dungeonSpec.dungeonPickupOnlySet) do
+            for _, qID in ipairs(SortedNumericKeys(dungeonSpec.dungeonPickupOnlySet)) do
                 local nid = "pickup:" .. qID
                 local node = collapsed.graph.nodes[nid]
                 local st = collapsed.nodeStates[nid]
@@ -679,7 +815,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                 end
             end
             -- Full chains for outside prerequisites / rep unlockers
-            for qID in pairs(dungeonSpec.outsidePrereqSet) do
+            for _, qID in ipairs(SortedNumericKeys(dungeonSpec.outsidePrereqSet)) do
                 for _, nid in ipairs({ "pickup:" .. qID, "turnin:" .. qID }) do
                     local node = collapsed.graph.nodes[nid]
                     local st = collapsed.nodeStates[nid]
@@ -707,7 +843,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             end
         elseif closureSet then
             -- Ensure full pickup -> obj -> turnin chain exists for every quest in target closure
-            for qID in pairs(closureSet) do
+            for _, qID in ipairs(SortedNumericKeys(closureSet)) do
                 for _, nid in ipairs({ "pickup:" .. qID, "turnin:" .. qID }) do
                     local node = collapsed.graph.nodes[nid]
                     local st = collapsed.nodeStates[nid]
@@ -749,7 +885,9 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                     -- Prioritize turnins slightly, then pickups/unlockers, then shortest travel
                     local kindWeight = (node.kind == "turnin" and -20) or (node.kind == "pickup" and -5) or 0
                     local cost = t + (node.estimatedWorkSeconds or 6) + kindWeight
-                    if cost < bestCost then
+                    if cost < bestCost - 1e-6
+                        or (math.abs(cost - bestCost) <= 1e-6 and bestIdx and tostring(node.id) < tostring(remaining[bestIdx].id))
+                    then
                         bestIdx, bestCost, bestTravel = i, cost, t
                     end
                 end
@@ -765,6 +903,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             if chosenLoc then curPos = chosenLoc end
         end
 
+        orderedNodes = self:PolishOrderWith2Opt(orderedNodes, initialPos, collapsed, snapshot, oracle, maybeYield)
         orderedNodes = self:MergeColocatedObjectives(orderedNodes)
 
         return {

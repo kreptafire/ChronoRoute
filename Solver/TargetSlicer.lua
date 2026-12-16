@@ -110,7 +110,9 @@ function TargetSlicer:SelectClusters(clusters, closureSet, subMode, fromPos, sna
         local bestIdx, bestT = 1, math.huge
         for i, b in ipairs(remaining) do
             local t = oracle:EstimateTravelSeconds(cur, b, snapshot)
-            if t < bestT then bestIdx, bestT = i, t end
+            if t < bestT or (math.abs(t - bestT) < 1e-6 and tostring(b.id) < tostring(remaining[bestIdx].id)) then
+                bestIdx, bestT = i, t
+            end
         end
         local chosen = table.remove(remaining, bestIdx)
         ordered[#ordered + 1] = chosen

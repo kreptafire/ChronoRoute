@@ -153,6 +153,31 @@ local function QueryZoneName(uiMapID)
     return nil
 end
 
+local function ResolveLiveObjectiveText(node, active)
+    local objs = (active and type(active.objectives) == "table" and #active.objectives > 0) and active.objectives or nil
+    if not objs and active and node and node.questID and CR.Compat and CR.Compat.QuestAPI and CR.Compat.QuestAPI.GetQuestObjectives then
+        local fetched = CR.Compat.QuestAPI:GetQuestObjectives(node.questID)
+        if type(fetched) == "table" and #fetched > 0 then
+            objs = fetched
+        end
+    end
+    if objs then
+        local o = objs[node and node.objectiveIndex or 1]
+        if not o or o.finished then
+            for _, cand in ipairs(objs) do
+                if cand and not cand.finished and type(cand.text) == "string" and cand.text ~= "" then
+                    o = cand
+                    break
+                end
+            end
+        end
+        if o and type(o.text) == "string" and o.text ~= "" then
+            return o.text
+        end
+    end
+    return node and node.text or nil
+end
+
 function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
     if not node then return nil end
     local rec = graph and graph.quests and node.questID and graph.quests[node.questID]
@@ -197,10 +222,17 @@ function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
         end
     elseif node.kind == "objective" then
         local active = snapshot and snapshot.activeQuests and node.questID and snapshot.activeQuests[node.questID]
-        if node.objectiveIndices and #node.objectiveIndices > 1 and active and type(active.objectives) == "table" then
+        local liveObjs = (active and type(active.objectives) == "table" and #active.objectives > 0) and active.objectives or nil
+        if not liveObjs and active and node.questID and CR.Compat and CR.Compat.QuestAPI and CR.Compat.QuestAPI.GetQuestObjectives then
+            local fetched = CR.Compat.QuestAPI:GetQuestObjectives(node.questID)
+            if type(fetched) == "table" and #fetched > 0 then
+                liveObjs = fetched
+            end
+        end
+        if node.objectiveIndices and #node.objectiveIndices > 1 and liveObjs then
             local lines = {}
             for _, objIdx in ipairs(node.objectiveIndices) do
-                local o = active.objectives[objIdx]
+                local o = liveObjs[objIdx]
                 if o and not o.finished and type(o.text) == "string" and o.text ~= "" then
                     lines[#lines + 1] = "- " .. o.text
                 end
@@ -210,21 +242,7 @@ function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
                 return placePart and (textBlock .. "\n" .. placePart) or textBlock
             end
         end
-        local objText = node.text
-        if active and type(active.objectives) == "table" then
-            local o = active.objectives[node.objectiveIndex or 1]
-            if not o or o.finished then
-                for _, cand in ipairs(active.objectives) do
-                    if cand and not cand.finished and cand.text and cand.text ~= "" then
-                        o = cand
-                        break
-                    end
-                end
-            end
-            if o and type(o.text) == "string" and o.text ~= "" then
-                objText = o.text
-            end
-        end
+        local objText = ResolveLiveObjectiveText(node, active)
         if objText and placePart then
             return "- " .. objText .. "\n" .. placePart
         elseif objText then
@@ -317,7 +335,8 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot)
         if node.objectiveIndices and #node.objectiveIndices > 1 then
             return "|cffffd200Objective:|r " .. qName
         end
-        local extra = node.text and (": " .. node.text) or ""
+        local liveText = ResolveLiveObjectiveText(node, active)
+        local extra = liveText and (": " .. liveText) or ""
         return "|cffffd200Objective:|r " .. qName .. extra
     end
     return qName

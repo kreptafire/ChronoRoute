@@ -39,6 +39,7 @@ Config.CHAR_DEFAULTS = {
     knownFlightNodes = {},
     hearthBindPos = nil,
     skippedSteps = {},
+    committedPlan = nil,
 }
 
 local function ApplyDefaults(dst, defaults)
@@ -195,4 +196,58 @@ function Config:PruneResolvedSkips(snapshot)
             table.remove(list, i)
         end
     end
+end
+
+function Config:GetCommittedPlan()
+    if not self.charDb then self:Init() end
+    local saved = self.charDb and self.charDb.committedPlan
+    if type(saved) ~= "table" or type(saved.orderedNodes) ~= "table" or #saved.orderedNodes == 0 then
+        return nil
+    end
+    return saved
+end
+
+function Config:SaveCommittedPlan(plan)
+    if not self.charDb then self:Init() end
+    if type(plan) ~= "table" or type(plan.orderedNodes) ~= "table" or not plan.modeSignature then
+        return
+    end
+    local nodes = {}
+    local digestParts = { tostring(plan.modeSignature), tostring(plan.originInstanceID or 1) }
+    for _, node in ipairs(plan.orderedNodes) do
+        if #nodes >= 30 then break end
+        if node and node.id and node.kind ~= "vendor" then
+            local objCopy = nil
+            if type(node.objectiveIndices) == "table" and #node.objectiveIndices > 0 then
+                objCopy = {}
+                for i, idx in ipairs(node.objectiveIndices) do
+                    objCopy[i] = idx
+                end
+            end
+            nodes[#nodes + 1] = {
+                id = node.id,
+                kind = node.kind,
+                questID = node.questID,
+                objectiveIndices = objCopy,
+            }
+            digestParts[#digestParts + 1] = tostring(node.id)
+        end
+    end
+    if #nodes == 0 then return end
+    local digest = table.concat(digestParts, "|")
+    if self._lastCommittedDigest == digest and self.charDb.committedPlan then
+        return
+    end
+    self._lastCommittedDigest = digest
+    self.charDb.committedPlan = {
+        modeSignature = plan.modeSignature,
+        originInstanceID = plan.originInstanceID,
+        orderedNodes = nodes,
+    }
+end
+
+function Config:ClearCommittedPlan()
+    if not self.charDb then self:Init() end
+    self.charDb.committedPlan = nil
+    self._lastCommittedDigest = nil
 end

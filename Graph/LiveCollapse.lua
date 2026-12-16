@@ -280,7 +280,14 @@ function LiveCollapse:Collapse(graph, snapshot, options)
     local questRepGate = {}
     local gatedFactions = {}
 
-    for qID, rec in pairs(graph.quests) do
+    local sortedQIDs = {}
+    for qID in pairs(graph.quests) do
+        sortedQIDs[#sortedQIDs + 1] = qID
+    end
+    table.sort(sortedQIDs)
+
+    for _, qID in ipairs(sortedQIDs) do
+        local rec = graph.quests[qID]
         if skippedQuests and skippedQuests[qID] and not activeQuests[qID] then
             prunedReasons[qID] = "user_skipped"
         else

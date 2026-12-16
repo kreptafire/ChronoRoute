@@ -3745,4 +3745,193 @@ do
     CR.Compat.CharacterAPI = savedCap2
 end
 
+print("[Test 34] Live item-objective progress, persisted reload commitment, determinism & 2-opt route polish")
+do
+    local CR = _G.ChronoRoute
+    local rs = CR.Solver.RouteSolver
+    local eb = CR.EventBus
+    local td = CR.UI.TrackerDock
+    local arr = CR.Navigation.Arrow
+    local cfg = CR.Config
+
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedCap = CR.Compat.CharacterAPI
+    local savedCQL = _G.C_QuestLog
+    local savedArrTarget = arr.target
+    local savedBagSig = eb._lastQuestBagSig
+    local savedObjSig = eb._lastQuestObjSig
+    local savedFinSig = eb._lastQuestObjFinSig
+    local savedDirty = eb.dirty
+    local savedCommitted = cfg.GetCommittedPlan and cfg:GetCommittedPlan()
+    local savedDigest = cfg._lastCommittedDigest
+
+    -- 1) Live item-objective progress updates TrackerDock & Arrow even without itemID
+    local graphObj = CR.Graph.QuestGraph:New()
+    graphObj:AddQuestRecord({
+        questID = 8111,
+        name = "Haze of Evil",
+        minLevel = 50,
+        questLevel = 52,
+        starters = { { uiMapID = 1448, instanceID = 1, x = 40, y = 40, coordSpace = "map" } },
+        finishers = { { uiMapID = 1448, instanceID = 1, x = 40, y = 40, coordSpace = "map" } },
+        objectives = {
+            { index = 1, kind = "item", text = "0/5 Atal'ai Haze", locations = { { uiMapID = 1448, instanceID = 1, x = 45, y = 45, coordSpace = "map" } } },
+        },
+    })
+
+    local liveObjs = {
+        { text = "0/5 Atal'ai Haze", type = "item", numFulfilled = 0, numRequired = 5, finished = false },
+    }
+    _G.C_QuestLog = {
+        GetQuestObjectives = function(qID)
+            if qID == 8111 then return liveObjs end
+            return {}
+        end,
+    }
+    local pPos = { uiMapID = 1448, instanceID = 1, x = 40, y = 40, mapX = 40, mapY = 40, coordSpace = "map" }
+    CR.Compat.CharacterAPI = { GetPosition = function() return pPos end }
+
+    CR.lastSnapshot = {
+        level = 52,
+        faction = "Alliance",
+        position = pPos,
+        activeQuests = {
+            [8111] = {
+                questID = 8111,
+                title = "Haze of Evil",
+                isComplete = false,
+                objectives = { { text = "0/5 Atal'ai Haze", numFulfilled = 0, numRequired = 5, finished = false } },
+            },
+        },
+    }
+    CR.currentPlan = {
+        mode = "auto",
+        preset = "leveling",
+        modeSignature = "auto|leveling|recommended",
+        originInstanceID = 1,
+        graph = graphObj,
+        orderedNodes = { graphObj.nodes["obj:8111:1"] },
+    }
+    eb._lastQuestBagSig = nil
+    eb._lastQuestObjSig = nil
+    eb._lastQuestObjFinSig = nil
+    eb.dirty = nil
+
+    -- Prime baseline objective signatures
+    assertEq(eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED"), "noop", "Initial baseline check returns noop and seeds objective sigs")
+
+    -- Loot 3/5 quest items without any itemID on the graph node
+    liveObjs = {
+        { text = "3/5 Atal'ai Haze", type = "item", numFulfilled = 3, numRequired = 5, finished = false },
+    }
+    local progRes = eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED")
+    assertEq(progRes, "objective_progress", "Looting item-objective progress must trigger fast objective_progress refresh")
+    local dockLine = td:FormatNodeLine(CR.currentPlan.orderedNodes[1], CR.currentPlan.graph, CR.lastSnapshot)
+    assertTrue(dockLine:find("3/5 Atal'ai Haze", 1, true) ~= nil, "TrackerDock must render live 3/5 item progress, got: " .. tostring(dockLine))
+    assertTrue(arr.target and arr.target.title and arr.target.title:find("3/5 Atal'ai Haze", 1, true) ~= nil,
+        "Arrow target title must render live 3/5 item progress, got: " .. tostring(arr.target and arr.target.title))
+
+    -- Complete 5/5 quest items -> marks dirty for full solve to turn-in
+    liveObjs = {
+        { text = "5/5 Atal'ai Haze", type = "item", numFulfilled = 5, numRequired = 5, finished = true },
+    }
+    local finRes = eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED")
+    assertEq(finRes, "full_solve", "Completing item objective (finished=true) must trigger full_solve to advance to turn-in")
+    assertEq(eb.dirty, true, "Completing item objective must mark EventBus dirty")
+
+    -- 2) Reload persistence: committedPlan survives nil CR.currentPlan (/reload) cleanly
+    local reloadGraph = CR.Graph.QuestGraph:New()
+    reloadGraph:AddQuestRecord({
+        questID = 99601, name = "Committed Turnin", minLevel = 50, questLevel = 54,
+        starters = { { uiMapID = 1448, instanceID = 1, x = 80, y = 80, coordSpace = "map" } },
+        finishers = { { uiMapID = 1448, instanceID = 1, x = 80, y = 80, coordSpace = "map" } },
+        objectives = {},
+    })
+    reloadGraph:AddQuestRecord({
+        questID = 99602, name = "Committed Obj", minLevel = 50, questLevel = 54,
+        starters = { { uiMapID = 1448, instanceID = 1, x = 75, y = 75, coordSpace = "map" } },
+        objectives = { { kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 75, y = 75, coordSpace = "map" } } } },
+    })
+    reloadGraph:AddQuestRecord({
+        questID = 99603, name = "Later Nearby Pickup", minLevel = 50, questLevel = 54,
+        starters = { { uiMapID = 1448, instanceID = 1, x = 45, y = 45, coordSpace = "map" } },
+        objectives = {},
+    })
+    local rCfg = { mode = "auto", autoPreset = "leveling", targetSubMode = "recommended" }
+    local rSig = rs:ComputeModeSignature(rCfg)
+    cfg:SaveCommittedPlan({
+        modeSignature = rSig,
+        originInstanceID = 1,
+        orderedNodes = {
+            reloadGraph.nodes["turnin:99601"],
+            reloadGraph.nodes["obj:99602:1"],
+            reloadGraph.nodes["pickup:99603"],
+        },
+    })
+    -- Simulate /reload: clear in-memory currentPlan and SaveCommittedPlan digest
+    CR.currentPlan = nil
+    cfg._lastCommittedDigest = nil
+    local restoredCommitted = cfg:GetCommittedPlan()
+    assertTrue(restoredCommitted ~= nil and #restoredCommitted.orderedNodes == 3, "Committed plan must persist in SavedVariables across reload")
+    local snapReload = {
+        level = 54, faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 45, y = 45, mapX = 45, mapY = 45 },
+        activeQuests = {
+            [99601] = { questID = 99601, isComplete = true, objectives = {} },
+            [99602] = { questID = 99602, isComplete = false, objectives = { { text = "0/5", finished = false } } },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    local colR = CR.Graph.LiveCollapse:Collapse(reloadGraph, snapReload, {})
+    local cluR = CR.Graph.SpatialCluster:Build(colR, false)
+    local freshR = rs:CreateSolveJob(colR, cluR, snapReload, rCfg, CR.Navigation.TravelOracle):RunToCompletion()
+    local reloadedPlan = rs:StabilizePlan(restoredCommitted, freshR, colR, snapReload, {
+        forceReplan = false,
+        modeSignature = rSig,
+        oracle = CR.Navigation.TravelOracle,
+    })
+    assertEq(reloadedPlan.committedPreserved, true, "Reload with persisted committedPlan must preserve route commitment")
+    assertEq(reloadedPlan.orderedNodes[1].id, "turnin:99601", "Reloaded plan must keep Step 1 turnin:99601 at top")
+    assertEq(reloadedPlan.orderedNodes[2].id, "obj:99602:1", "Reloaded plan must keep Step 2 obj:99602:1 second")
+    assertEq(reloadedPlan.orderedNodes[3].id, "pickup:99603", "Reloaded plan must keep Step 3 pickup:99603 third")
+
+    -- 3) 2-Opt zig-zag elimination + precedence preservation + deterministic output
+    local optGraph = CR.Graph.QuestGraph:New()
+    optGraph:AddQuestRecord({ questID = 99701, name = "A", minLevel = 50, questLevel = 54, starters = { { uiMapID = 1448, instanceID = 1, x = 10, y = 50, coordSpace = "map" } }, objectives = {} })
+    optGraph:AddQuestRecord({ questID = 99702, name = "B", minLevel = 50, questLevel = 54, starters = { { uiMapID = 1448, instanceID = 1, x = 90, y = 50, coordSpace = "map" } }, objectives = {} })
+    optGraph:AddQuestRecord({ questID = 99703, name = "C", minLevel = 50, questLevel = 54, starters = { { uiMapID = 1448, instanceID = 1, x = 20, y = 50, coordSpace = "map" } }, objectives = {} })
+    optGraph:AddQuestRecord({ questID = 99704, name = "D", minLevel = 50, questLevel = 54, starters = { { uiMapID = 1448, instanceID = 1, x = 95, y = 50, coordSpace = "map" } }, objectives = {} })
+    local optSnap = {
+        level = 54, faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 5, y = 50, mapX = 5, mapY = 50 },
+        activeQuests = {}, completedQuests = {}, reputations = {},
+    }
+    local optCol = CR.Graph.LiveCollapse:Collapse(optGraph, optSnap, {})
+    local zigzag = {
+        optGraph.nodes["pickup:99701"], -- x=10
+        optGraph.nodes["pickup:99702"], -- x=90 (zig-zag!)
+        optGraph.nodes["pickup:99703"], -- x=20 (zig-zag!)
+        optGraph.nodes["pickup:99704"], -- x=95
+    }
+    local polished = rs:PolishOrderWith2Opt(zigzag, optSnap.position, optCol, optSnap, CR.Navigation.TravelOracle)
+    assertEq(polished[1].id, "pickup:99701", "2-opt must start at nearest stop x=10")
+    assertEq(polished[2].id, "pickup:99703", "2-opt must uncross zig-zag so x=20 follows x=10")
+    assertEq(polished[3].id, "pickup:99702", "2-opt must visit x=90 third")
+    assertEq(polished[4].id, "pickup:99704", "2-opt must end at x=95 fourth")
+
+    -- Restore globals cleanly
+    eb._lastQuestBagSig = savedBagSig
+    eb._lastQuestObjSig = savedObjSig
+    eb._lastQuestObjFinSig = savedFinSig
+    eb.dirty = savedDirty
+    arr.target = savedArrTarget
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    CR.Compat.CharacterAPI = savedCap
+    _G.C_QuestLog = savedCQL
+    if cfg.charDb then cfg.charDb.committedPlan = savedCommitted end
+    cfg._lastCommittedDigest = savedDigest
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
