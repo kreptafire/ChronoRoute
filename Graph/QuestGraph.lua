@@ -14,6 +14,7 @@ function QuestGraph:New()
         edges = {},
         outEdges = {},
         inEdges = {},
+        unlocks = {}, -- [prereqQuestID] = { childQuestID, ... }
         repUnlockers = {}, -- [factionID] = { questID = true }
         componentStats = {},
     }, self)
@@ -203,6 +204,7 @@ function QuestGraph:AnalyzeConnectivity()
     for _, list in pairs(unlocks) do
         table.sort(list)
     end
+    self.unlocks = unlocks
 
     self.componentStats = {}
     local visitedComp = {}

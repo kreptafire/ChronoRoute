@@ -140,6 +140,54 @@ function Provider:IsAvailable(snapshot)
     return self:GetDataset(flavor) ~= nil
 end
 
+local function EnsureUnlocksIndex(ds)
+    if type(ds) ~= "table" then return {} end
+    if ds._unlocksIndex then return ds._unlocksIndex end
+    local idx = {}
+    local seen = {}
+    local function link(preID, childID)
+        if type(preID) ~= "number" or preID <= 0 or preID == childID then return end
+        local bucket = idx[preID]
+        local bSeen = seen[preID]
+        if not bucket then
+            bucket = {}
+            bSeen = {}
+            idx[preID] = bucket
+            seen[preID] = bSeen
+        end
+        if not bSeen[childID] then
+            bSeen[childID] = true
+            bucket[#bucket + 1] = childID
+        end
+    end
+    for qID, raw in pairs(ds.quests or {}) do
+        if type(qID) == "number" and type(raw) == "table" then
+            for _, p in ipairs(raw.pa or {}) do link(p, qID) end
+            for _, p in ipairs(raw.po or {}) do link(p, qID) end
+            if raw.pq then link(raw.pq, qID) end
+        end
+    end
+    for _, bucket in pairs(idx) do
+        table.sort(bucket)
+    end
+    ds._unlocksIndex = idx
+    return idx
+end
+
+function Provider:GetUnlocksIndex(flavor)
+    local ds = self:GetDataset(flavor or (CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever")
+    if not ds then return {}, nil end
+    return EnsureUnlocksIndex(ds), ds.quests
+end
+
+function Provider:GetQuestRecord(qID, flavor)
+    local f = flavor or (CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever"
+    local ds = self:GetDataset(f)
+    local raw = ds and ds.quests and ds.quests[qID]
+    if type(raw) ~= "table" then return nil end
+    return ExpandQuest(qID, raw, ds, f)
+end
+
 local CLASS_BITS = { 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024 }
 local function EnsureClassIndex(ds)
     if ds._byClassMask then return ds._byClassMask end

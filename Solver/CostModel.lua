@@ -8,6 +8,20 @@ local CostModel = {}
 CR.Solver = CR.Solver or {}
 CR.Solver.CostModel = CostModel
 
+CostModel.GREY_BRIDGE_MIN_DOWNSTREAM_XP = 1500
+CostModel.GREY_BRIDGE_MAX_DENOM_SEC = 180
+CostModel.GREY_BRIDGE_MIN_XPS = 25
+
+function CostModel:GetGreyDeltaThreshold(playerLevel)
+    local lvl = tonumber(playerLevel) or 1
+    if lvl <= 5 then
+        return 5
+    elseif lvl <= 39 then
+        return math.floor(lvl / 10) + 5
+    end
+    return math.min(10, math.floor(lvl / 5) + 1)
+end
+
 CostModel.PROFILES = {
     leveling = {
         xpWeight = 1.0,
@@ -133,7 +147,7 @@ function CostModel:ComputeEffectiveQuestXP(quest, playerLevel, snapshot, profile
         }
     end
 
-    -- 1. Green-quest XP decay curve
+    -- 1. Green/grey quest XP decay curve down to Classic 10% XP floor
     local decayFactor
     if delta >= -5 then
         decayFactor = 1.00
@@ -143,13 +157,20 @@ function CostModel:ComputeEffectiveQuestXP(quest, playerLevel, snapshot, profile
         decayFactor = 0.60
     elseif delta == -8 then
         decayFactor = 0.40
-    else
+    elseif delta == -9 then
         decayFactor = 0.20
+    else
+        decayFactor = 0.10
     end
+
+    local greyThreshold = self:GetGreyDeltaThreshold(pLevel)
+    local isGrey = (delta <= -greyThreshold)
 
     -- 2. Optimal-level bell curve (sweet spot is qLevel - 2 .. qLevel + 1)
     local rawBell
-    if delta >= -2 and delta <= 1 then
+    if isGrey then
+        rawBell = 0.25
+    elseif delta >= -2 and delta <= 1 then
         rawBell = 1.08
     elseif delta == -3 or delta == 2 then
         rawBell = 1.00
@@ -191,7 +212,135 @@ function CostModel:ComputeEffectiveQuestXP(quest, playerLevel, snapshot, profile
         decayFactor = decayFactor,
         levelEfficiency = levelEfficiency,
         urgencyMult = urgencyMult,
+        isGrey = isGrey,
+        greyThreshold = greyThreshold,
     }
+end
+
+function CostModel:ComputeEffectiveDownstreamXP(quest, playerLevel, snapshot, profile, graph)
+    if not quest or quest.isRepeatable or quest.isSeasonalEvent then
+        return 0, 0
+    end
+    local qID = quest.questID
+    local graphUnlocks = graph and graph.unlocks
+    local provider = CR.Providers and CR.Providers.PrebuiltGraph
+    local flavor = (snapshot and snapshot.flavor)
+        or (CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor:GetProfile())
+        or "forever"
+    local preUnlocks, preQuests = nil, nil
+    if provider and provider.GetUnlocksIndex and provider.IsAvailable and provider:IsAvailable(snapshot or { flavor = flavor }) then
+        preUnlocks, preQuests = provider:GetUnlocksIndex(flavor)
+    end
+
+    local hasGraphChildren = qID and graphUnlocks and type(graphUnlocks[qID]) == "table" and #graphUnlocks[qID] > 0
+    local hasPreChildren = qID and preUnlocks and type(preUnlocks[qID]) == "table" and #preUnlocks[qID] > 0
+
+    if hasGraphChildren or hasPreChildren then
+        local completed = (snapshot and snapshot.completedQuests) or {}
+        local pFaction = snapshot and snapshot.faction
+        local visited = { [qID] = true }
+        local queue = { { id = qID, depth = 0 } }
+        local head = 1
+        local totalEff = 0
+        local nonGreyEff = 0
+        local maxNodes = 24
+        local seenChildren = 0
+
+        local function buildRec(cid)
+            if graph and graph.quests and graph.quests[cid] then
+                return graph.quests[cid]
+            end
+            local raw = preQuests and preQuests[cid]
+            if type(raw) ~= "table" then return nil end
+            return {
+                questID = cid,
+                minLevel = raw.ml or 1,
+                questLevel = raw.ql or raw.ml or 1,
+                rewardXP = raw.xp or 0,
+                isRepeatable = raw.rp == true,
+                isDungeon = raw.d == true,
+                isSeasonalEvent = raw.ev == true,
+                reqFaction = raw.fc,
+            }
+        end
+
+        local function enqueueChildren(currID, nextDepth)
+            if nextDepth > 6 or seenChildren >= maxNodes then return end
+            local lists = {}
+            if graphUnlocks and graphUnlocks[currID] then lists[#lists + 1] = graphUnlocks[currID] end
+            if preUnlocks and preUnlocks[currID] then lists[#lists + 1] = preUnlocks[currID] end
+            for _, list in ipairs(lists) do
+                for _, cid in ipairs(list) do
+                    if seenChildren >= maxNodes then break end
+                    if type(cid) == "number" and not visited[cid] and not completed[cid] then
+                        visited[cid] = true
+                        local cRec = buildRec(cid)
+                        if cRec and not cRec.isRepeatable and not cRec.isSeasonalEvent and not cRec.isDungeon
+                            and (not cRec.reqFaction or not pFaction or cRec.reqFaction == pFaction)
+                        then
+                            seenChildren = seenChildren + 1
+                            queue[#queue + 1] = { id = cid, depth = nextDepth, rec = cRec }
+                        end
+                    end
+                end
+            end
+        end
+
+        while head <= #queue do
+            local item = queue[head]
+            head = head + 1
+            if item.rec then
+                local childXP, childMeta = self:ComputeEffectiveQuestXP(item.rec, playerLevel, snapshot, profile, false)
+                local hopMult = 0.85 ^ math.max(0, (item.depth or 1) - 1)
+                local weighted = childXP * hopMult
+                totalEff = totalEff + weighted
+                if not (childMeta and childMeta.isGrey) and childXP > 0 then
+                    nonGreyEff = nonGreyEff + weighted
+                end
+            end
+            enqueueChildren(item.id, (item.depth or 0) + 1)
+        end
+        return totalEff, nonGreyEff
+    end
+
+    if type(quest.nonGreyDownstreamXP) == "number" then
+        return quest.nonGreyDownstreamXP, quest.nonGreyDownstreamXP
+    end
+    local rawDown = quest.downstreamXP or 0
+    if rawDown <= 0 then
+        return 0, 0
+    end
+    local _, qMeta = self:ComputeEffectiveQuestXP(quest, playerLevel, snapshot, profile, false)
+    if qMeta and qMeta.isGrey then
+        return 0, 0
+    end
+    local scaled = rawDown * ((qMeta and qMeta.decayFactor) or 1.0)
+    return scaled, scaled
+end
+
+function CostModel:IsWorthwhileGreyBridge(quest, playerLevel, snapshot, profile, graph, denomSec, nonGreyDownstreamXP, chainFactor)
+    if not quest or quest.isRepeatable or quest.isSeasonalEvent or quest.isDungeon then
+        return false
+    end
+    local _, qMeta = self:ComputeEffectiveQuestXP(quest, playerLevel, snapshot, profile, false)
+    if not (qMeta and qMeta.isGrey) then
+        return false
+    end
+    local ngDown = nonGreyDownstreamXP
+    if ngDown == nil then
+        local _, computedNG = self:ComputeEffectiveDownstreamXP(quest, playerLevel, snapshot, profile, graph)
+        ngDown = computedNG
+    end
+    if (ngDown or 0) < (self.GREY_BRIDGE_MIN_DOWNSTREAM_XP or 1500) then
+        return false
+    end
+    local dSec = tonumber(denomSec) or 60
+    if dSec > (self.GREY_BRIDGE_MAX_DENOM_SEC or 180) then
+        return false
+    end
+    local cf = chainFactor or (profile and profile.chainFactor) or 0.60
+    local bridgeXps = (cf * ngDown) / math.max(15, dSec)
+    return bridgeXps >= (self.GREY_BRIDGE_MIN_XPS or 25)
 end
 
 function CostModel:EstimateClusterWorkSeconds(cluster, snapshot, profile)

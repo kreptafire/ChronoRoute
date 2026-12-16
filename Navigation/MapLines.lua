@@ -59,10 +59,10 @@ MapLines.AREA_OUTLINE_PRIMARY_GLOW = { 0.88, 0.58, 0.04, 0.38 }
 MapLines.AREA_OUTLINE_PRIMARY_COLOR = { 1.00, 0.86, 0.22, 0.98 }
 MapLines.AREA_OUTLINE_SECONDARY_GLOW = { 0.82, 0.54, 0.05, 0.24 }
 MapLines.AREA_OUTLINE_SECONDARY_COLOR = { 0.96, 0.78, 0.22, 0.78 }
-MapLines.AREA_FILL_PRIMARY_COLOR = { 1.00, 0.82, 0.15, 0.14 }
-MapLines.AREA_FILL_SECONDARY_COLOR = { 0.96, 0.76, 0.18, 0.08 }
-MapLines.FILL_SCANLINES_WORLD = 24
-MapLines.FILL_SCANLINES_MINIMAP = 14
+MapLines.AREA_FILL_PRIMARY_COLOR = { 1.00, 0.74, 0.04, 0.28 }
+MapLines.AREA_FILL_SECONDARY_COLOR = { 0.96, 0.72, 0.06, 0.18 }
+MapLines.FILL_SCANLINES_WORLD = 32
+MapLines.FILL_SCANLINES_MINIMAP = 18
 MapLines.AREA_BRANCH_COLOR = { 1.00, 0.82, 0.20, 0.65 }
 local _projX, _projY = {}, {}
 local _mmPtsX, _mmPtsY, _mmSimpX, _mmSimpY = {}, {}, {}, {}
@@ -477,7 +477,7 @@ local function AcquireFillTexture(pool, parent, idx, color)
     local c = color or MapLines.AREA_FILL_PRIMARY_COLOR
     local tex = pool[idx]
     if not tex and parent and parent.CreateTexture then
-        tex = parent:CreateTexture(nil, "ARTWORK")
+        tex = parent:CreateTexture(nil, "ARTWORK", nil, -2)
         if tex then
             if tex.SetSnapToPixelGrid then tex:SetSnapToPixelGrid(false) end
             if tex.SetTexelSnappingBias then tex:SetTexelSnappingBias(0) end
@@ -521,7 +521,7 @@ local function FillPolygonRect(pool, container, usedFill, projX, projY, n, w, h,
     local numStrips = math.min(maxScanlines or 36, math.max(4, math.ceil(pxHeight / 2.5)))
     local spanY = maxY - minY
     local stepNorm = spanY / numStrips
-    local stripPx = (pxHeight / numStrips) + 0.5
+    local stripPx = (pxHeight / numStrips) + 0.2
 
     for s = 0, numStrips - 1 do
         local yMid = minY + (s + 0.5) * stepNorm
@@ -574,7 +574,7 @@ local function FillPolygonCircle(pool, mm, usedFill, projX, projY, n, mmW, mmH, 
     local pxHeight = (maxY - minY) * mmH
     local numStrips = math.min(maxScanlines or 24, math.max(4, math.ceil(pxHeight / 2.5)))
     local stepNorm = (maxY - minY) / numStrips
-    local stripPx = (pxHeight / numStrips) + 0.5
+    local stripPx = (pxHeight / numStrips) + 0.2
     local maxR2 = maxR * maxR
 
     for s = 0, numStrips - 1 do
@@ -1196,13 +1196,13 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
                         _projX[i], _projY[i] = ProjectToWorldMapNormalized(outlineSrc[i] or area.outline[i], mapID)
                     end
 
-                    -- Pass 0: Light translucent green interior fill (ARTWORK layer underneath OVERLAY borders)
+                    -- Pass 0: Light translucent gold interior fill (ARTWORK sublayer -2 underneath OVERLAY borders)
                     if fillPool then
                         local fillColor = area.isPrimary and self.AREA_FILL_PRIMARY_COLOR or self.AREA_FILL_SECONDARY_COLOR
                         usedFill = FillPolygonRect(fillPool, container, usedFill, _projX, _projY, n, w, h, fillColor, self.FILL_SCANLINES_WORLD)
                     end
 
-                    -- Pass 1: Soft outer green halo
+                    -- Pass 1: Soft outer gold halo
                     local glowColor = area.isPrimary and self.AREA_OUTLINE_PRIMARY_GLOW or self.AREA_OUTLINE_SECONDARY_GLOW
                     local glowThick = baseThickness * (area.isPrimary and 2.3 or 1.8) * invScale
                     for i = 1, n do
@@ -1223,7 +1223,7 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
                         end
                     end
 
-                    -- Pass 2: Crisp green perimeter outline
+                    -- Pass 2: Crisp gold perimeter outline
                     local coreColor = area.isPrimary and self.AREA_OUTLINE_PRIMARY_COLOR or self.AREA_OUTLINE_SECONDARY_COLOR
                     local coreThick = baseThickness * (area.isPrimary and 1.05 or 0.82) * invScale
                     for i = 1, n do

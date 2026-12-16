@@ -1028,14 +1028,26 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                 local isDeferredClass = cqp and cqp:IsEnabled(config) and rec
                     and cqp:EvaluateTiming(rec, playerLevel, false, pNode.questID) == "deferred"
                 local scoring = CR.Solver and CR.Solver.Scoring
+                local cm = CR.Solver and CR.Solver.CostModel
                 local isRelevantDungeonPickup = strictOutdoor and rec and rec.isDungeon
                     and not rec.isRepeatable and not rec.isSeasonalEvent
                     and scoring and scoring:IsLevelRelevantDungeon(rec, playerLevel)
                     and (freeSlots == nil or freeSlots >= (self.EN_ROUTE_DUNGEON_PICKUP_MIN_FREE_SLOTS or 4))
+                local isSkippedGrey = false
+                if strictOutdoor and rec then
+                    if cm then
+                        local _, xpMeta = cm:ComputeEffectiveQuestXP(rec, playerLevel, snapshot, nil, false)
+                        if xpMeta and xpMeta.isGrey then
+                            isSkippedGrey = not cm:IsWorthwhileGreyBridge(rec, playerLevel, snapshot, nil, graph, 60)
+                        end
+                    elseif scoring and scoring:EstimateQuestXP(rec, playerLevel) <= 0 then
+                        isSkippedGrey = true
+                    end
+                end
                 local skipStrict = (strictOutdoor and rec and (
                     (rec.isDungeon and not isRelevantDungeonPickup)
                     or rec.isRepeatable
-                    or (scoring and scoring:EstimateQuestXP(rec, playerLevel) <= 0)
+                    or isSkippedGrey
                 )) or isDeferredClass
                 if st and not st.suppressed and rec and pLoc and not skipStrict then
                     if isRelevantDungeonPickup then
@@ -1368,6 +1380,11 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
     local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
     local strictOutdoor = (freshPlan.mode == "auto" and freshPlan.preset == "leveling")
     local isDungeonPrep = (freshPlan.mode == "dungeon_prep")
+    local stabLevel = (snapshot and snapshot.level) or 1
+    local cmStab = CR.Solver and CR.Solver.CostModel
+    local cqpStab = CR.Solver and CR.Solver.ClassQuestPlanner
+    local cqpCfg = (opts and opts.config) or (CR.Config and CR.Config.GetAll and CR.Config:GetAll())
+    local cqpEnabledStab = cqpStab and cqpStab:IsEnabled(cqpCfg)
     local function isAllowedInPlan(node, qRec)
         if not node then return false end
         if strictOutdoor then
@@ -1378,6 +1395,20 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
             end
             if (node.kind == "objective" or node.kind == "turnin") and #(node.locations or {}) == 0 then
                 return false
+            end
+            if qRec and (node.kind == "objective" or node.kind == "pickup") and node.questID ~= pinnedID then
+                if cmStab then
+                    local _, xpMeta = cmStab:ComputeEffectiveQuestXP(qRec, stabLevel, snapshot, nil, node.kind == "objective")
+                    if xpMeta and xpMeta.isGrey then
+                        local isCritClass = cqpEnabledStab
+                            and cqpStab:EvaluateTiming(qRec, stabLevel, node.kind == "objective", node.questID) == "active_critical"
+                        if not isCritClass and not cmStab:IsWorthwhileGreyBridge(qRec, stabLevel, snapshot, nil, graph, 120) then
+                            return false
+                        end
+                    end
+                elseif CR.Solver and CR.Solver.Scoring and CR.Solver.Scoring:EstimateQuestXP(qRec, stabLevel) <= 0 then
+                    return false
+                end
             end
         elseif isTurninAll then
             if node.kind ~= "turnin" then return false end

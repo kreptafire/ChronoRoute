@@ -7551,4 +7551,316 @@ do
     CR.Config:Set("xpBuffRefreshLeadSeconds", savedLead)
 end
 
+print("[Test 56] Grey quests vs fast grey-prereq bridges and visible golden interior fill")
+do
+    local cm = assert(CR.Solver.CostModel, "CostModel must be loaded")
+    local scoring = assert(CR.Solver.Scoring, "Scoring must be loaded")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver must be loaded")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph must be loaded")
+    local pre = assert(CR.Providers.PrebuiltGraph, "PrebuiltGraph provider must be loaded")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle must be loaded")
+    local ml = assert(CR.Navigation.MapLines, "MapLines must be loaded")
+    local savedForever = CR.PrebuiltGraphs and CR.PrebuiltGraphs.forever
+    CR.PrebuiltGraphs = CR.PrebuiltGraphs or {}
+    if not CR.PrebuiltGraphs.forever then
+        CR.PrebuiltGraphs.forever = CR._savedForeverPrebuilt
+    end
+
+    -- 1. Real Graph_Forever Shimmering Flats level 30 quests at playerLevel 55
+    local snap55 = {
+        flavor = "forever",
+        level = 55,
+        xpPct = 0.35,
+        inGroup = false,
+        faction = "Alliance",
+        questLogCount = 24,
+        questLogCap = 40,
+        freeLogSlots = 16,
+        position = { uiMapID = 1441, instanceID = 1, x = 78.0, y = 75.0, coordSpace = "map" },
+        completedQuests = {},
+        activeQuests = { [1104] = true, [1105] = true, [1110] = true, [1175] = true, [1176] = true, [3914] = true },
+    }
+    local prof = cm:GetProfile("leveling")
+    for _, qID in ipairs({ 1104, 1105, 1110, 1175, 1176 }) do
+        local rec = pre:GetQuestRecord(qID, "forever")
+        assertTrue(rec ~= nil, "Must expand forever quest " .. tostring(qID))
+        local effXP, meta = cm:ComputeEffectiveQuestXP(rec, 55, snap55, prof, true)
+        assertEq(meta.isGrey, true, "Quest " .. tostring(qID) .. " must be grey at level 55")
+        assertEq(meta.decayFactor, 0.10, "Quest " .. tostring(qID) .. " must decay to 10% floor at level 55")
+        assertTrue(effXP < (rec.rewardXP or 2000) * 0.05, "Grey quest effective XP must reflect 10% * 0.25 bell")
+        local _, ngDown = cm:ComputeEffectiveDownstreamXP(rec, 55, snap55, prof, nil)
+        assertEq(ngDown, 0, "Quest " .. tostring(qID) .. " nonGreyDownstreamXP must be 0 at level 55")
+    end
+
+    -- Cluster of active Shimmering Flats grey quests at 0 travel must be rejected (-1) in Auto: Leveling
+    local q1104 = pre:GetQuestRecord(1104, "forever")
+    local q1105 = pre:GetQuestRecord(1105, "forever")
+    local q3914 = pre:GetQuestRecord(3914, "forever")
+    local greyCluster = {
+        id = "c_shimmer_grey",
+        kind = "area",
+        estimatedWorkSeconds = 40,
+        quests = { [1104] = q1104, [1105] = q1105 },
+        nodes = {
+            { id = "obj:1104:1", kind = "objective", questID = 1104, locations = { snap55.position } },
+            { id = "obj:1105:1", kind = "objective", questID = 1105, locations = { snap55.position } },
+        },
+        uiMapID = snap55.position.uiMapID,
+        instanceID = snap55.position.instanceID,
+        x = snap55.position.x,
+        y = snap55.position.y,
+        coordSpace = snap55.position.coordSpace,
+    }
+    local greyScore = scoring:ScoreCluster(greyCluster, snap55.position, snap55, { mode = "auto", preset = "leveling" }, oracle, nil)
+    assertEq(greyScore, -1, "Active Shimmering Flats grey quest cluster must score -1 at level 55")
+
+    local linkensCluster = {
+        id = "c_linken_52",
+        kind = "point",
+        estimatedWorkSeconds = 30,
+        quests = { [3914] = q3914 },
+        nodes = { { id = "turnin:3914", kind = "turnin", questID = 3914, locations = { { uiMapID = 1449, instanceID = 1, x = 44.0, y = 10.0, coordSpace = "map" } } } },
+        uiMapID = 1449,
+        instanceID = 1,
+        x = 44.0,
+        y = 10.0,
+        coordSpace = "map",
+    }
+    local linkenScore = scoring:ScoreCluster(linkensCluster, snap55.position, snap55, { mode = "auto", preset = "leveling" }, oracle, nil)
+    assertTrue(linkenScore > 0, "Level 52 active/turnin quest must score > 0 while Shimmering Flats grey quests score -1")
+
+    -- 2. Synthetic fast grey prerequisite bridge vs slow grey prerequisite vs completed followup
+    local bridgeGraph = qg:New()
+    local posNear = { uiMapID = 1449, instanceID = 1, x = 45.0, y = 45.0, coordSpace = "map" }
+    local posFar  = { uiMapID = 1449, instanceID = 1, x = 95.0, y = 95.0, coordSpace = "map" }
+    local qBridgePre = {
+        questID = 99801, name = "Fast Grey Breadcrumb", minLevel = 18, questLevel = 20, rewardXP = 800,
+        prereqAll = {}, prereqAny = {},
+        starters = { posNear }, finishers = { posNear },
+        objectives = { { index = 1, kind = "talk", locations = { posNear } } },
+    }
+    local qBridgeNext = {
+        questID = 99802, name = "Lvl 54 Followup", minLevel = 52, questLevel = 54, rewardXP = 6000,
+        prereqAll = { 99801 }, prereqAny = {},
+        starters = { posNear }, finishers = { posNear },
+        objectives = { { index = 1, kind = "kill", locations = { posNear } } },
+    }
+    bridgeGraph:AddQuestRecord(qBridgePre)
+    bridgeGraph:AddQuestRecord(qBridgeNext)
+    bridgeGraph:AnalyzeConnectivity()
+    local collapsedBridge = { graph = bridgeGraph, nodeStates = {} }
+
+    local bridgeFastCluster = {
+        id = "c_bridge_fast",
+        kind = "point",
+        estimatedWorkSeconds = 15,
+        quests = { [99801] = qBridgePre },
+        nodes = { { id = "pickup:99801", kind = "pickup", questID = 99801, locations = { posNear } } },
+        uiMapID = posNear.uiMapID,
+        instanceID = posNear.instanceID,
+        x = posNear.x,
+        y = posNear.y,
+        coordSpace = posNear.coordSpace,
+    }
+    local fastBridgeScore = scoring:ScoreCluster(
+        bridgeFastCluster,
+        posNear,
+        { level = 55, flavor = "forever", completedQuests = {}, activeQuests = {}, position = posNear },
+        { mode = "auto", preset = "leveling" },
+        oracle,
+        collapsedBridge
+    )
+    assertTrue(fastBridgeScore > 0, "Fast grey prereq unlocking lvl 54 quest (6000 XP) must score > 0 (" .. tostring(fastBridgeScore) .. ")")
+
+    local bridgeSlowCluster = {
+        id = "c_bridge_slow",
+        kind = "area",
+        estimatedWorkSeconds = 260,
+        quests = { [99801] = qBridgePre },
+        nodes = { { id = "obj:99801:1", kind = "objective", questID = 99801, locations = { posFar } } },
+        uiMapID = posFar.uiMapID,
+        instanceID = posFar.instanceID,
+        x = posFar.x,
+        y = posFar.y,
+        coordSpace = posFar.coordSpace,
+    }
+    local slowBridgeScore = scoring:ScoreCluster(
+        bridgeSlowCluster,
+        posNear,
+        { level = 55, flavor = "forever", completedQuests = {}, activeQuests = {}, position = posNear },
+        { mode = "auto", preset = "leveling" },
+        oracle,
+        collapsedBridge
+    )
+    assertEq(slowBridgeScore, -1, "Slow grey prereq (> 180s denom) must still be rejected (-1)")
+
+    local doneFollowupScore = scoring:ScoreCluster(
+        bridgeFastCluster,
+        posNear,
+        { level = 55, flavor = "forever", completedQuests = { [99802] = true }, activeQuests = {}, position = posNear },
+        { mode = "auto", preset = "leveling" },
+        oracle,
+        collapsedBridge
+    )
+    assertEq(doneFollowupScore, -1, "Grey prereq whose non-grey followup is already completed must be rejected (-1)")
+
+    -- 3. StabilizePlan purges stale grey objective/pickup nodes while keeping completed grey turnin
+    local staleGraph = qg:New()
+    staleGraph:AddQuestRecord(q1104)
+    staleGraph:AddQuestRecord(q1105)
+    local qDoneGrey = {
+        questID = 99803, name = "Ready Grey Turnin", minLevel = 28, questLevel = 30, rewardXP = 1800,
+        starters = { posNear }, finishers = { posNear }, objectives = {},
+    }
+    staleGraph:AddQuestRecord(qDoneGrey)
+    staleGraph:AnalyzeConnectivity()
+    local staleStates = {
+        ["obj:1104:1"] = { status = "ready" },
+        ["pickup:1105"] = { status = "ready" },
+        ["turnin:99803"] = { status = "ready" },
+    }
+    local prevPlan = {
+        mode = "auto",
+        preset = "leveling",
+        modeSignature = rs:ComputeModeSignature({ mode = "auto", preset = "leveling" }),
+        orderedNodes = {
+            { id = "obj:1104:1", kind = "objective", questID = 1104, locations = { snap55.position } },
+            { id = "pickup:1105", kind = "pickup", questID = 1105, locations = { snap55.position } },
+            { id = "turnin:99803", kind = "turnin", questID = 99803, locations = { posNear } },
+        },
+    }
+    local freshPlan = {
+        mode = "auto",
+        preset = "leveling",
+        orderedNodes = {
+            { id = "turnin:99803", kind = "turnin", questID = 99803, locations = { posNear } },
+        },
+    }
+    local stabSnap = {
+        flavor = "forever",
+        level = 55,
+        position = posNear,
+        activeQuests = { [1104] = true, [99803] = { complete = true } },
+        completedQuests = {},
+    }
+    local stabilized = rs:StabilizePlan(prevPlan, freshPlan, { graph = staleGraph, nodeStates = staleStates }, stabSnap, { config = { mode = "auto", preset = "leveling" } })
+    assertNotContainsNode(stabilized.orderedNodes, "obj:1104:1", "StabilizePlan must purge stale non-bridge grey objective")
+    assertNotContainsNode(stabilized.orderedNodes, "pickup:1105", "StabilizePlan must purge stale non-bridge grey pickup")
+    assertContainsNode(stabilized.orderedNodes, "turnin:99803", "StabilizePlan must keep ready turnin node")
+
+    -- 3b. En-route Pass B skips ordinary grey pickups and weaves fast grey-prereq bridge pickups
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse must be loaded")
+    local passBGraph = qg:New():BuildFromRecords({
+        [99810] = {
+            questID = 99810, name = "Main Level 54 Objective", minLevel = 52, questLevel = 54, rewardXP = 4000,
+            starters = { posNear }, finishers = { posNear },
+            objectives = { { index = 1, kind = "kill", locations = { posNear } } },
+        },
+        [99811] = {
+            questID = 99811, name = "Plain Grey Side Pickup", minLevel = 20, questLevel = 22, rewardXP = 900,
+            starters = { posNear }, finishers = { posNear },
+            objectives = { { index = 1, kind = "kill", locations = { posNear } } },
+        },
+        [99812] = {
+            questID = 99812, name = "Fast Grey Bridge Pickup", minLevel = 18, questLevel = 20, rewardXP = 800,
+            starters = { posNear }, finishers = { posNear },
+            objectives = { { index = 1, kind = "kill", locations = { posNear } } },
+        },
+        [99813] = {
+            questID = 99813, name = "Worthwhile Bridge Payoff", minLevel = 52, questLevel = 54, rewardXP = 6000,
+            prereqAll = { 99812 },
+            starters = { posNear }, finishers = { posNear },
+            objectives = { { index = 1, kind = "kill", locations = { posNear } } },
+        },
+    })
+    local passBSnap = {
+        flavor = "forever", level = 55, faction = "Alliance",
+        position = posNear, questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = { [99810] = { questID = 99810, isComplete = false, objectives = { { text = "0/5", finished = false } } } },
+        completedQuests = {}, reputations = {},
+    }
+    local passBCol = lc:Collapse(passBGraph, passBSnap, {})
+    local wovenGrey = rs:WeaveEnRouteTurninsAndPickups({ passBGraph.nodes["obj:99810:1"] }, posNear, passBCol, passBSnap, { mode = "auto", preset = "leveling" }, oracle, {})
+    assertNotContainsNode(wovenGrey, "pickup:99811", "En-route Pass B must skip ordinary grey pickup")
+    assertContainsNode(wovenGrey, "pickup:99812", "En-route Pass B must allow fast grey-prereq bridge pickup")
+
+    -- 4. Golden transparent interior shading inside objective borders
+    assertTrue(ml.AREA_FILL_PRIMARY_COLOR[4] >= 0.24 and ml.AREA_FILL_PRIMARY_COLOR[4] <= 0.35,
+        "AREA_FILL_PRIMARY_COLOR alpha must be clearly visible yet translucent (got " .. tostring(ml.AREA_FILL_PRIMARY_COLOR[4]) .. ")")
+    assertTrue(ml.AREA_FILL_SECONDARY_COLOR[4] >= 0.14 and ml.AREA_FILL_SECONDARY_COLOR[4] < ml.AREA_FILL_PRIMARY_COLOR[4],
+        "AREA_FILL_SECONDARY_COLOR alpha must be >= 0.14 and subtler than primary")
+    assertTrue(ml.FILL_SCANLINES_WORLD >= 28 and ml.FILL_SCANLINES_MINIMAP >= 16, "Scanline density must prevent blocky fill gaps")
+
+    local savedCF = _G.CreateFrame
+    local savedWM = _G.WorldMapFrame
+    local savedAPI = CR.Compat.CharacterAPI
+    local savedWP = ml.worldPool
+    local savedWAP = ml.worldAreaPool
+    local savedWFP = ml.worldFillPool
+    local savedWBP = ml.worldBranchPool
+    local savedWLF = ml.worldLineFrame
+    local maxFillAlpha = 0
+    local function MakeGoldMock()
+        local obj = { _shown = false }
+        function obj:Show() self._shown = true end
+        function obj:Hide() self._shown = false end
+        function obj:IsShown() return self._shown == true end
+        function obj:SetColorTexture(r, g, b, a)
+            if r > 0.90 and g >= 0.70 and b < 0.35 and (a or 0) > maxFillAlpha then
+                maxFillAlpha = a
+            end
+        end
+        function obj:SetVertexColor() end
+        function obj:SetTexture() end
+        function obj:SetSnapToPixelGrid() end
+        function obj:SetTexelSnappingBias() end
+        function obj:SetThickness() end
+        function obj:SetSize() end
+        function obj:ClearAllPoints() end
+        function obj:SetAllPoints() end
+        function obj:SetPoint() end
+        function obj:SetStartPoint() end
+        function obj:SetEndPoint() end
+        function obj:EnableMouse() end
+        function obj:SetFrameLevel() end
+        function obj:GetFrameLevel() return 2050 end
+        function obj:CreateTexture() return MakeGoldMock() end
+        function obj:CreateLine() return MakeGoldMock() end
+        function obj:CreateFontString() return MakeGoldMock() end
+        return obj
+    end
+    ml.worldPool, ml.worldAreaPool, ml.worldFillPool, ml.worldBranchPool = {}, {}, {}, {}
+    ml.worldLineFrame = nil
+    _G.CreateFrame = function() return MakeGoldMock() end
+    local mockCanvas = MakeGoldMock()
+    mockCanvas.GetWidth = function() return 1000 end
+    mockCanvas.GetHeight = function() return 660 end
+    _G.WorldMapFrame = {
+        IsShown = function() return true end,
+        GetMapID = function() return 1441 end,
+        GetCanvas = function() return mockCanvas end,
+        GetCanvasScale = function() return 1 end,
+    }
+    local pCenter = { uiMapID = 1441, instanceID = 1, x = 78.0, y = 75.0, coordSpace = "map" }
+    CR.Compat.CharacterAPI = { GetPosition = function() return pCenter end }
+    local goldOutline = {}
+    for k = 1, 16 do
+        local ang = (k - 1) * (2 * math.pi / 16)
+        goldOutline[k] = { uiMapID = 1441, instanceID = 1, x = 78.0 + 3.0 * math.cos(ang), y = 75.0 + 3.0 * math.sin(ang), coordSpace = "map" }
+    end
+    ml:Clear()
+    ml:SetObjectiveAreas({ { isPrimary = true, center = pCenter, radiusYards = 85, outline = goldOutline } }, true)
+    ml:SetRoute({ pCenter, goldOutline[1] }, false, false, "walk")
+    assertTrue(#ml.worldFillPool >= 4, "Golden objective fill pool must create scanline textures")
+    assertTrue(maxFillAlpha >= 0.24, "Rendered fill scanlines must apply visible golden alpha >= 0.24")
+
+    ml:Clear()
+    _G.CreateFrame = savedCF
+    _G.WorldMapFrame = savedWM
+    CR.Compat.CharacterAPI = savedAPI
+    ml.worldPool, ml.worldAreaPool, ml.worldFillPool, ml.worldBranchPool = savedWP, savedWAP, savedWFP, savedWBP
+    ml.worldLineFrame = savedWLF
+    CR.PrebuiltGraphs.forever = savedForever
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

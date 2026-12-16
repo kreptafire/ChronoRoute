@@ -73,6 +73,7 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
     end
 
     local hasGreyOnly = true
+    local nonGreyDownstreamSum = 0
     local allRepeatable = true
     local hasActiveWork = false
     local dungeonCount = 0
@@ -115,17 +116,25 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
                 hasRecommendedProf = true
             end
         end
-        local xp
+        local xp, xpMeta
+        local effDownstream, nonGreyDownstream
         if cm then
-            xp = cm:ComputeEffectiveQuestXP(quest, playerLevel, snapshot, profile, isActive or turninQuests[qID] == true)
+            xp, xpMeta = cm:ComputeEffectiveQuestXP(quest, playerLevel, snapshot, profile, isActive or turninQuests[qID] == true)
+            effDownstream, nonGreyDownstream = cm:ComputeEffectiveDownstreamXP(quest, playerLevel, snapshot, profile, collapsed and collapsed.graph)
         else
             xp = self:EstimateQuestXP(quest, playerLevel)
+            effDownstream = quest.downstreamXP or 0
+            nonGreyDownstream = (xp > 0) and effDownstream or 0
         end
-        if xp > 0 then
+        local isGreyQuest = (xpMeta and xpMeta.isGrey == true) or (xp <= 0)
+        nonGreyDownstreamSum = nonGreyDownstreamSum + (nonGreyDownstream or 0)
+        if not isGreyQuest and xp > 0 then
             hasGreyOnly = false
+        end
+        if xp > 0 or (effDownstream or 0) > 0 then
             local chainMult = quest.isChainBottleneck and 1.12 or 1.0
             local chainFactor = (profile and profile.chainFactor) or 0.6
-            totalXP = totalXP + (xp + chainFactor * (quest.downstreamXP or 0)) * chainMult
+            totalXP = totalXP + (xp + chainFactor * (effDownstream or 0)) * chainMult
         else
             totalXP = totalXP + xp
         end
@@ -170,7 +179,15 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
             if cqpEnabled and questCount > 0 and not hasNonDeferredQuest and not hasActiveWork and turninCount == 0 then
                 return -1, travelSec
             end
-            if hasGreyOnly and turninCount == 0 and not unlocksGate and not hasCriticalClass then return -1, travelSec end
+            if hasGreyOnly and turninCount == 0 and not unlocksGate and not hasCriticalClass then
+                local isBridge = cm
+                    and nonGreyDownstreamSum >= (cm.GREY_BRIDGE_MIN_DOWNSTREAM_XP or 1500)
+                    and denom <= (cm.GREY_BRIDGE_MAX_DENOM_SEC or 180)
+                    and ((totalXP / denom) >= (cm.GREY_BRIDGE_MIN_XPS or 25))
+                if not isBridge then
+                    return -1, travelSec
+                end
+            end
             score = (totalXP + (unlocksGate and 1500 or 0)) / denom
         elseif preset == "dungeons" then
             if dungeonCount > 0 and relevantDungeonCount == 0 then
@@ -182,7 +199,13 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
                 return -1, travelSec
             end
             if hasGreyOnly and turninCount == 0 and relevantDungeonCount == 0 and not unlocksGate and not hasCriticalClass then
-                return -1, travelSec
+                local isBridge = cm
+                    and nonGreyDownstreamSum >= (cm.GREY_BRIDGE_MIN_DOWNSTREAM_XP or 1500)
+                    and denom <= (cm.GREY_BRIDGE_MAX_DENOM_SEC or 180)
+                    and ((totalXP / denom) >= (cm.GREY_BRIDGE_MIN_XPS or 25))
+                if not isBridge then
+                    return -1, travelSec
+                end
             end
             local dungeonBonus = relevantDungeonCount > 0 and 1.35 or 1.0
             score = ((totalXP + (relevantDungeonCount * 1500)) * dungeonBonus) / denom
@@ -220,7 +243,7 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
     end
     if turninCount > 0 then
         score = score * 1.50
-    elseif hasActiveWork then
+    elseif hasActiveWork and not hasGreyOnly then
         score = score * 1.30
     end
     if (cluster.localLoopCount or 0) > 0 then
