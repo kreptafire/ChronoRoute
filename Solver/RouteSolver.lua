@@ -1745,9 +1745,11 @@ end
 function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracle)
     oracle = oracle or CR.Navigation.TravelOracle
     if oracle and oracle.ClearCache then oracle:ClearCache() end
-    local budgetMs = (config and config.solverBudgetMs) or 5
+    local budgetMs = (config and config.solverBudgetMs) or 1.5
     local job = {
         status = "running",
+        progress = 0,
+        stage = "macro",
         plan = nil,
     }
 
@@ -1767,6 +1769,8 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         local curPreset = (config and config.autoPreset) or "leveling"
         local isTurninAll = (curMode == "auto" and curPreset == "turnins")
 
+        job.progress = 0.05
+        job.stage = "macro"
         local orderedClusters, closureSet, dungeonSpec, macroClusterBonus
         if not isTurninAll then
             local pM0, pM1 = prof and prof:Begin("SolveMacro")
@@ -1776,6 +1780,8 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         else
             orderedClusters = {}
         end
+        job.progress = 0.18
+        job.stage = "candidates"
 
         -- Collect candidate nodes from ordered clusters (and closure dependencies in Target / Dungeon Prep modes)
         -- In "turnins" mode, gather ALL ready turn-in nodes for active/direct-turnin quests across every zone.
@@ -1928,9 +1934,12 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         local rolloutReadyAt = rolloutHearthCtx and rolloutHearthCtx.initReadyAt or nil
 
         local pR0, pR1 = prof and prof:Begin("SolveRollout")
+        local totalRollout = math.max(1, #remaining)
         local safety = 0
+        job.stage = "rollout"
         while #remaining > 0 and safety < 256 do
             safety = safety + 1
+            job.progress = 0.20 + 0.58 * (math.min(safety, totalRollout) / totalRollout)
             local evalSnap = snapshot
             if rolloutHearthCtx then
                 rolloutHearthCtx.stepSnap.hearthReady = (not rolloutHearthUsed) and (rolloutElapsed >= rolloutReadyAt)
@@ -2087,6 +2096,8 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         if prof then prof:End("SolveRollout", pR0, pR1) end
 
         local pS0, pS1 = prof and prof:Begin("SolveSOP")
+        job.progress = 0.80
+        job.stage = "polish"
         if isTurninAll then
             orderedNodes = self:PolishOrderWithSOP(orderedNodes, initialPos, collapsed, snapshot, oracle, maybeYield, {
                 minSavingsSec = 2,
@@ -2100,6 +2111,8 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             })
         end
         if prof then prof:End("SolveSOP", pS0, pS1) end
+        job.progress = 0.92
+        job.stage = "finalize"
 
         local totalSeconds = 0
         local evalPos = initialPos
@@ -2163,6 +2176,8 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         end
         if coroutine.status(co) == "dead" then
             self.status = "ready"
+            self.progress = 1
+            self.stage = "done"
             self.plan = res
             return "ready", res
         end

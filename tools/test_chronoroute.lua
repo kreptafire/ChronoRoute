@@ -9247,4 +9247,206 @@ do
     _G.GetTime = savedGT
 end
 
+print("[Test 64] Gentle 1.5ms multi-frame route solving & TrackerDock circular calculating indicator")
+do
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+
+    -- 1) Gentle frame budgets & migration of legacy solverBudgetMs=5 -> 1.5
+    assertEq(CR.Config.DEFAULTS.solverBudgetMs, 1.5, "Default solverBudgetMs must be 1.5ms for smooth FPS")
+    assertEq(tp.BUDGET_MS, 1.0, "TerrainPathfinder BUDGET_MS must be 1.0ms")
+    assertEq(tp.BRANCH_BUDGET_MS, 0.6, "TerrainPathfinder BRANCH_BUDGET_MS must be 0.6ms")
+    local savedLegacyDB = _G.ChronoRouteDB
+    _G.ChronoRouteDB = { solverBudgetMs = 5 }
+    CR.Config:Init()
+    assertEq(CR.Config:Get("solverBudgetMs"), 1.5, "Config:Init must migrate legacy solverBudgetMs=5 to 1.5ms")
+    assertEq(_G.ChronoRouteDB._migratedSmoothSolverBudget, true, "Migration flag must be recorded")
+    _G.ChronoRouteDB = savedLegacyDB
+    CR.Config:Init()
+
+    -- 2) RouteSolver:CreateSolveJob reports monotonic progress (0 -> intermediate -> 1.0) across yields
+    local p64 = { uiMapID = 1448, instanceID = 1, x = 50.0, y = 50.0, mapX = 50.0, mapY = 50.0, coordSpace = "map" }
+    local g64 = qg:New():BuildFromRecords({
+        [99641] = { questID = 99641, name = "Alpha Quest", minLevel = 50, questLevel = 52,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 51, y = 50, mapX = 51, mapY = 50, coordSpace = "map" } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 51, y = 50, mapX = 51, mapY = 50, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 52, y = 51, mapX = 52, mapY = 51, coordSpace = "map" } } } } },
+        [99642] = { questID = 99642, name = "Beta Quest", minLevel = 50, questLevel = 52,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 53, y = 50, mapX = 53, mapY = 50, coordSpace = "map" } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 53, y = 50, mapX = 53, mapY = 50, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 54, y = 51, mapX = 54, mapY = 51, coordSpace = "map" } } } } },
+        [99643] = { questID = 99643, name = "Gamma Quest", minLevel = 50, questLevel = 52,
+            starters = { { uiMapID = 1448, instanceID = 1, x = 55, y = 50, mapX = 55, mapY = 50, coordSpace = "map" } },
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 55, y = 50, mapX = 55, mapY = 50, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 56, y = 51, mapX = 56, mapY = 51, coordSpace = "map" } } } } },
+    })
+    local snap64 = { flavor = "forever", faction = "Alliance", level = 52, position = p64, activeQuests = {}, completedQuests = {} }
+    local col64 = lc:Collapse(g64, snap64, { targetSet = {} })
+    local clu64 = sc:Build(col64, false)
+
+    local savedProfStop = _G.debugprofilestop
+    local fakeProfMs = 0
+    _G.debugprofilestop = function()
+        fakeProfMs = fakeProfMs + 2.0
+        return fakeProfMs
+    end
+    local job = rs:CreateSolveJob(col64, clu64, snap64, { mode = "auto", autoPreset = "leveling", solverBudgetMs = 1.5 }, oracle)
+    assertEq(job.progress, 0, "Fresh solve job must start at progress=0")
+    local progSteps, safety = {}, 0
+    while job.status == "running" and safety < 40 do
+        safety = safety + 1
+        job:Step()
+        progSteps[#progSteps + 1] = job.progress
+    end
+    _G.debugprofilestop = savedProfStop
+    assertEq(job.status, "ready", "Yielded solve job must complete cleanly")
+    assertEq(job.progress, 1, "Completed solve job must reach progress=1")
+    assertEq(job.stage, "done", "Completed solve job stage must be 'done'")
+    assertTrue(#progSteps >= 3, "Forced 2ms slices with 1.5ms budget must yield across >=3 frames (got " .. #progSteps .. ")")
+    for i = 2, #progSteps do
+        assertTrue(progSteps[i] >= progSteps[i - 1], "Solver progress must be monotonically non-decreasing")
+    end
+
+    -- 3) EventBus staged MarkDirty pipeline + 4) TrackerDock circular calculating indicator (zero Relayout)
+    local savedTDFrame = td.frame
+    local savedTDRelayout = td.Relayout
+    local savedTDSetCalc = td.SetCalculatingState
+    local savedGetSnap = cap.GetCharacterSnapshot
+    local savedGetGraph = eb.GetOrBuildGraph
+    local savedDispatch = eb.DispatchPlan
+    local savedTimer = _G.C_Timer
+    local savedCF = _G.CreateFrame
+    local savedUI = _G.UIParent
+
+    local relayoutCalls = 0
+    td.Relayout = function() relayoutCalls = relayoutCalls + 1 end
+
+    local function MakeUIMock(kind, name, parent)
+        local o = { _kind = kind, _name = name, _parent = parent, _shown = false, _alpha = 1, _rot = 0, _scripts = {}, _pts = {} }
+        function o:SetSize(w, h) self._w, self._h = w, h end
+        function o:SetHeight(h) self._h = h end
+        function o:SetWidth(w) self._w = w end
+        function o:EnableMouse() end
+        function o:SetClampedToScreen() end
+        function o:SetPoint(...) self._pts[#self._pts + 1] = { ... } end
+        function o:ClearAllPoints() self._pts = {} end
+        function o:SetAllPoints() end
+        function o:SetBackdrop() end
+        function o:SetBackdropColor() end
+        function o:SetTexture(t) self._tex = t end
+        function o:SetColorTexture(r, g, b, a) self._color = { r, g, b, a } end
+        function o:SetVertexColor(r, g, b, a) self._vc = { r, g, b, a } end
+        function o:SetBlendMode(m) self._bm = m end
+        function o:SetAlpha(a) self._alpha = a end
+        function o:GetAlpha() return self._alpha end
+        function o:Show() self._shown = true end
+        function o:Hide() self._shown = false end
+        function o:IsShown() return self._shown end
+        function o:SetShown(v) self._shown = (v == true) end
+        function o:SetText(t) self._text = t end
+        function o:SetTextColor() end
+        function o:SetJustifyH() end
+        function o:SetWordWrap() end
+        function o:SetRotation(r) self._rot = r end
+        function o:SetHideCountdownNumbers() end
+        function o:SetDrawBling() end
+        function o:SetDrawEdge() end
+        function o:SetDrawSwipe() end
+        function o:SetReverse() end
+        function o:SetSwipeTexture() end
+        function o:SetSwipeColor() end
+        function o:SetCooldown(start, dur) self._cdStart, self._cdDur = start, dur; self._cdCalls = (self._cdCalls or 0) + 1 end
+        function o:Pause() self._paused = true end
+        function o:SetScript(ev, fn) self._scripts[ev] = fn end
+        function o:CreateTexture() return MakeUIMock("Texture", nil, self) end
+        function o:CreateFontString() return MakeUIMock("FontString", nil, self) end
+        function o:GetNormalTexture() return MakeUIMock("Texture", nil, self) end
+        return o
+    end
+    _G.UIParent = MakeUIMock("Frame", "UIParent")
+    _G.CreateFrame = function(kind, name, parent) return MakeUIMock(kind, name, parent) end
+    td.frame = nil
+    td._calcActive = false
+    td._calcAnchorReturnShown = nil
+    local dockF = td:EnsureFrame()
+    assertTrue(dockF.calcFrame ~= nil and dockF.calcFrame.cooldown ~= nil and dockF.calcFrame.spinner ~= nil,
+        "TrackerDock must pre-allocate calcFrame with cooldown ring and spinner")
+    assertEq(dockF.calcFrame._alpha, 0, "calcFrame must start hidden with alpha=0")
+
+    local calcEvents = {}
+    local origSetCalc = td.SetCalculatingState
+    td.SetCalculatingState = function(selfTD, active, progress, stage)
+        calcEvents[#calcEvents + 1] = { active = active, progress = progress, stage = stage }
+        origSetCalc(selfTD, active, progress, stage)
+    end
+
+    local scheduledQueue = {}
+    _G.C_Timer = {
+        After = function(_, fn) scheduledQueue[#scheduledQueue + 1] = fn end,
+    }
+    cap.GetCharacterSnapshot = function() return snap64 end
+    eb.GetOrBuildGraph = function() return g64 end
+    local dispatchedCount = 0
+    eb.DispatchPlan = function(_, p) dispatchedCount = dispatchedCount + 1; CR.currentPlan = p end
+
+    eb.dirty = nil
+    eb.timerPending = nil
+    eb.activeJob = nil
+    eb:MarkDirty("test64_paced", true)
+
+    local drainedFrames = 0
+    local maxActiveFrac = 0
+    local sawSpinnerOnUpdate = false
+    while #scheduledQueue > 0 and drainedFrames < 30 do
+        drainedFrames = drainedFrames + 1
+        local fn = table.remove(scheduledQueue, 1)
+        fn()
+        if td._calcActive then
+            if (td._calcProgress or 0) > maxActiveFrac then
+                maxActiveFrac = td._calcProgress
+            end
+            assertEq(dockF.calcFrame._alpha, 1, "Active solve stage must show calcFrame at alpha=1")
+            if dockF.calcFrame._scripts.OnUpdate then
+                dockF.calcFrame._scripts.OnUpdate(dockF.calcFrame, 0.26)
+                sawSpinnerOnUpdate = true
+            end
+        end
+    end
+
+    assertTrue(drainedFrames >= 4, "Multi-stage EventBus pipeline must spread solve work across >=4 frames (got " .. drainedFrames .. ")")
+    assertEq(dispatchedCount, 1, "Paced EventBus pipeline must complete and dispatch final plan once")
+    assertTrue(maxActiveFrac >= 0.34, "Progress ring must advance cleanly through solve stages")
+    assertTrue(#calcEvents >= 4 and calcEvents[#calcEvents].active == false and calcEvents[#calcEvents].progress == 1.0,
+        "Calculating indicator must finalize with active=false, progress=1.0")
+    assertEq(dockF.calcFrame._alpha, 0, "calcFrame must fade back to alpha=0 on solve completion")
+    assertEq(dockF.calcFrame._scripts.OnUpdate, nil, "calcFrame OnUpdate must detach completely when idle (zero idle CPU)")
+    assertTrue(sawSpinnerOnUpdate and dockF.calcFrame.spinner._rot ~= 0, "calcFrame spinner must animate smoothly during calculation")
+    assertTrue((dockF.calcFrame.cooldown._cdCalls or 0) >= 3, "Cooldown swipe ring must update progressively across stages")
+    assertEq(relayoutCalls, 0, "Calculating ring animation must NEVER call TrackerDock:Relayout")
+
+    -- Restore
+    _G.debugprofilestop = savedProfStop
+    _G.C_Timer = savedTimer
+    _G.CreateFrame = savedCF
+    _G.UIParent = savedUI
+    td.frame = savedTDFrame
+    td.Relayout = savedTDRelayout
+    td.SetCalculatingState = savedTDSetCalc
+    td._calcActive = false
+    td._calcAnchorReturnShown = nil
+    cap.GetCharacterSnapshot = savedGetSnap
+    eb.GetOrBuildGraph = savedGetGraph
+    eb.DispatchPlan = savedDispatch
+    eb.dirty = nil
+    eb.timerPending = nil
+    eb.activeJob = nil
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

@@ -1074,15 +1074,24 @@ function CR:RunSolveNow(options)
     return plan, collapsed, clusters
 end
 
+local function NotifyCalculatingProgress(active, progress, stageLabel)
+    local td = CR.UI and CR.UI.TrackerDock
+    if td and type(td.SetCalculatingState) == "function" then
+        td:SetCalculatingState(active == true, progress, stageLabel)
+    end
+end
+
 function EventBus:PumpJob()
     local job = self.activeJob
     if not job or job.status ~= "running" then
         self.activeJob = nil
+        NotifyCalculatingProgress(false, 0)
         return
     end
     local prof = CR.Profiler
     local status, plan = job:Step()
     if status == "ready" then
+        NotifyCalculatingProgress(true, 0.94, "Finalizing")
         self.activeJob = nil
         local active = self._pendingSnapshot and self._pendingSnapshot.activeQuests
         local sq, sn = CR.Config and CR.Config.GetSkippedLookup and CR.Config:GetSkippedLookup(active)
@@ -1125,11 +1134,19 @@ function EventBus:PumpJob()
         self._runAcceptedQuests = nil
         self._runTurnedInQuests = nil
         self:DispatchPlan(plan, self._pendingSnapshot)
+        NotifyCalculatingProgress(false, 1.0)
         CR:Debug("Solve complete. Steps:", plan and #plan.orderedNodes or 0)
     elseif status == "running" and _G.C_Timer and _G.C_Timer.After then
-        _G.C_Timer.After(0, function() EventBus:PumpJob() end)
+        local pct = 0.35 + 0.55 * math.max(0, math.min(1, tonumber(job.progress) or 0))
+        NotifyCalculatingProgress(true, pct, "Calculating")
+        _G.C_Timer.After(0, function()
+            if EventBus.activeJob == job then
+                EventBus:PumpJob()
+            end
+        end)
     else
         self.activeJob = nil
+        NotifyCalculatingProgress(false, 0)
     end
 end
 
@@ -1156,6 +1173,10 @@ function EventBus:MarkDirty(reason, immediate, customDelay)
             EventBus._pendingDelay = nil
             if not EventBus.dirty then return end
             EventBus.dirty = nil
+            EventBus.activeJob = nil
+            EventBus._solvePipelineSeq = (EventBus._solvePipelineSeq or 0) + 1
+            local pipeSeq = EventBus._solvePipelineSeq
+
             local forceThisRun = EventBus._pendingForceReplan == true
             EventBus._pendingForceReplan = nil
             if EventBus._pendingAcceptedQuests then
@@ -1172,6 +1193,9 @@ function EventBus:MarkDirty(reason, immediate, customDelay)
                 end
                 EventBus._pendingTurnedInQuests = nil
             end
+
+            -- Stage 1: Lightweight character & quest log snapshot
+            NotifyCalculatingProgress(true, 0.08, "Reading quests")
             CR.Config:Init()
             local snapshot = CR.Compat.CharacterAPI:GetCharacterSnapshot()
             if CR.Navigation.TravelNetwork and snapshot.position and snapshot.position.uiMapID then
@@ -1179,41 +1203,69 @@ function EventBus:MarkDirty(reason, immediate, customDelay)
             end
             CR.Config:PruneResolvedSkips(snapshot)
             local skippedQuests, skippedNodes = CR.Config:GetSkippedLookup(snapshot.activeQuests)
-            local graph = EventBus:GetOrBuildGraph(snapshot)
-            local targets = CR.Config:GetTargetQuests()
-            local targetSet = {}
-            for _, qID in ipairs(targets) do targetSet[qID] = true end
-            local mode = CR.Config:Get("mode")
-            local preset = CR.Config:Get("autoPreset")
-            local pinnedID = CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
-            local subMode = CR.Config:Get("targetSubMode")
-            if mode == "target" and pinnedID and targets[1] == pinnedID then
-                subMode = "focused"
+
+            local function runStage3(graph)
+                if pipeSeq ~= EventBus._solvePipelineSeq then return end
+                NotifyCalculatingProgress(true, 0.34, "Clustering")
+                local targets = CR.Config:GetTargetQuests()
+                local targetSet = {}
+                for _, qID in ipairs(targets) do targetSet[qID] = true end
+                local mode = CR.Config:Get("mode")
+                local preset = CR.Config:Get("autoPreset")
+                local pinnedID = CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+                local subMode = CR.Config:Get("targetSubMode")
+                if mode == "target" and pinnedID and targets[1] == pinnedID then
+                    subMode = "focused"
+                end
+                local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapshot, {
+                    targetSet = targetSet,
+                    allowRepeatable = (mode == "auto" and preset == "reputation"),
+                    skippedQuests = skippedQuests,
+                    skippedNodes = skippedNodes,
+                })
+                local clusters = CR.Graph.SpatialCluster:Build(collapsed, mode == "target" or mode == "dungeon_prep")
+                local cfg = {
+                    mode = mode,
+                    autoPreset = preset,
+                    targetSubMode = subMode,
+                    selectedDungeonID = CR.Config:Get("selectedDungeonID"),
+                    reputationFactionID = CR.Config:Get("reputationFactionID"),
+                    targetQuests = targets,
+                    detourRatio = CR.Config:Get("detourRatio"),
+                    solverBudgetMs = CR.Config:Get("solverBudgetMs"),
+                }
+                EventBus._pendingSnapshot = snapshot
+                EventBus._pendingSkippedNodes = skippedNodes
+                EventBus._pendingCollapsed = collapsed
+                EventBus._pendingModeSig = CR.Solver.RouteSolver.ComputeModeSignature and CR.Solver.RouteSolver:ComputeModeSignature(cfg) or nil
+                EventBus._pendingForceReplanRun = forceThisRun
+                local job = CR.Solver.RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, cfg, CR.Navigation.TravelOracle)
+                EventBus.activeJob = job
+                if _G.C_Timer and _G.C_Timer.After then
+                    _G.C_Timer.After(0, function()
+                        if pipeSeq == EventBus._solvePipelineSeq and EventBus.activeJob == job then
+                            EventBus:PumpJob()
+                        end
+                    end)
+                else
+                    EventBus:PumpJob()
+                end
             end
-            local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapshot, {
-                targetSet = targetSet,
-                allowRepeatable = (mode == "auto" and preset == "reputation"),
-                skippedQuests = skippedQuests,
-                skippedNodes = skippedNodes,
-            })
-            local clusters = CR.Graph.SpatialCluster:Build(collapsed, mode == "target" or mode == "dungeon_prep")
-            local cfg = {
-                mode = mode,
-                autoPreset = preset,
-                targetSubMode = subMode,
-                selectedDungeonID = CR.Config:Get("selectedDungeonID"),
-                reputationFactionID = CR.Config:Get("reputationFactionID"),
-                targetQuests = targets,
-                detourRatio = CR.Config:Get("detourRatio"),
-                solverBudgetMs = CR.Config:Get("solverBudgetMs"),
-            }
-            EventBus._pendingSnapshot = snapshot
-            EventBus._pendingSkippedNodes = skippedNodes
-            EventBus._pendingCollapsed = collapsed
-            EventBus._pendingModeSig = CR.Solver.RouteSolver.ComputeModeSignature and CR.Solver.RouteSolver:ComputeModeSignature(cfg) or nil
-            EventBus._pendingForceReplanRun = forceThisRun
-            EventBus.activeJob = CR.Solver.RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, cfg, CR.Navigation.TravelOracle)
-            EventBus:PumpJob()
+
+            local function runStage2()
+                if pipeSeq ~= EventBus._solvePipelineSeq then return end
+                NotifyCalculatingProgress(true, 0.22, "Loading graph")
+                local graph = EventBus:GetOrBuildGraph(snapshot)
+                if _G.C_Timer and _G.C_Timer.After then
+                    _G.C_Timer.After(0, function()
+                        runStage3(graph)
+                    end)
+                else
+                    runStage3(graph)
+                end
+            end
+
+            _G.C_Timer.After(0, runStage2)
         end)
     end
 end
