@@ -7116,4 +7116,149 @@ do
     CR.lastSnapshot = savedSnap
 end
 
+print("[Test 53] Accurate Corpse Reachability (Standing on Corpse / Fallback) & Ghost-Required Quests (Meet at the Grave 3912)")
+do
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+    local dr = assert(CR.Automation.DeathRouting, "DeathRouting required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local oracle = CR.Navigation.TravelOracle
+
+    local savedDI = _G.C_DeathInfo
+    local savedMap = _G.C_Map
+    local savedPopup = _G.StaticPopup_Visible
+    local savedLastDeath = cap._lastDeathPos
+    local savedInRange = cap._corpseInRange
+    local savedAliveMap = cap._lastAliveMapID
+    local savedGYPos = cap._lastGraveyardPos
+
+    -- 1. Standing on corpse with corpseInRange=true even when corpsePos is nil -> NOT corpse_unreachable!
+    local tanarisPos = { uiMapID = 1446, instanceID = 1, x = 53.9, y = 29.0, mapX = 53.9, mapY = 29.0, coordSpace = "map" }
+    local onCorpseNoPosSnap = {
+        flavor = "forever", level = 55, faction = "Alliance",
+        isDead = false, isGhost = true, isDeadOrGhost = true,
+        position = tanarisPos, corpsePos = nil, corpseInRange = true,
+    }
+    local dStanding = dr:EvaluateDeath(onCorpseNoPosSnap, { orderedNodes = {} }, oracle)
+    assertTrue(dStanding ~= nil and dStanding.kind == "corpse_run" and dStanding.reason == "at_corpse",
+        "Standing on corpse with corpseInRange=true must return corpse_run reason=at_corpse (never corpse_unreachable)")
+    assertTrue(td:FormatNodeLine(dStanding):find("Click Accept at Corpse", 1, true) ~= nil,
+        "TrackerDock must show Click Accept at Corpse when at corpse")
+
+    -- Mismatched instanceID on same uiMapID + distance <= 40y must still evaluate as at_corpse
+    local sameMapDiffInstSnap = {
+        flavor = "forever", level = 55, faction = "Alliance",
+        isDead = false, isGhost = true, isDeadOrGhost = true,
+        position = { uiMapID = 1428, instanceID = 0, x = -7100, y = -900, mapX = 45.0, mapY = 50.0 },
+        corpsePos = { uiMapID = 1428, instanceID = 1, x = 45.2, y = 50.1, mapX = 45.2, mapY = 50.1, coordSpace = "map" },
+    }
+    local dDiffInst = dr:EvaluateDeath(sameMapDiffInstSnap, { orderedNodes = {} }, oracle)
+    assertTrue(dDiffInst ~= nil and dDiffInst.kind == "corpse_run" and dDiffInst.reason == "at_corpse",
+        "Mismatched instanceID on same uiMapID within 40y must NOT trigger false corpse_unreachable")
+
+    -- Mixed world coords (pos without mapX/coordSpace) vs map corpse coords must not explode PlanarDistYards
+    local dMixed = dr:EvaluateDeath({
+        flavor = "forever", level = 55, faction = "Alliance",
+        isDead = false, isGhost = true, isDeadOrGhost = true,
+        position = { uiMapID = 1428, instanceID = 0, x = -7100, y = -900, mapX = 45.1, mapY = 50.0 },
+        corpsePos = { uiMapID = 1428, instanceID = 0, x = 45.3, y = 50.0, coordSpace = "map" },
+    }, { orderedNodes = {} }, oracle)
+    assertTrue(dMixed ~= nil and dMixed.kind == "corpse_run" and dMixed.reason == "at_corpse",
+        "Mixed world-coord position + map-coord corpsePos at ~8y must detect at_corpse instead of giant world distance")
+
+    -- 2. CharacterAPI:GetCorpsePosition fallback to _lastDeathPos and instanceID inheritance on same uiMapID
+    cap._lastAliveMapID = 1428
+    cap._lastDeathPos = { uiMapID = 1428, instanceID = 0, x = -7100, y = -900, mapX = 45.0, mapY = 50.0 }
+    cap._corpseInRange = false
+    _G.C_DeathInfo = { GetCorpseMapPosition = function() return nil end }
+    local playerEKPos = { uiMapID = 1428, instanceID = 0, x = -7080, y = -890, mapX = 45.5, mapY = 50.2 }
+    local fbCorpse = cap:GetCorpsePosition(1428, playerEKPos)
+    assertTrue(fbCorpse ~= nil and fbCorpse.uiMapID == 1428 and fbCorpse.instanceID == 0,
+        "GetCorpsePosition must fall back to _lastDeathPos when GetCorpseMapPosition returns nil")
+
+    _G.C_DeathInfo = {
+        GetCorpseMapPosition = function(m)
+            if m == 1428 then
+                return { GetXY = function() return 0.45, 0.50 end }
+            end
+        end,
+    }
+    local ekCorpse = cap:GetCorpsePosition(1428, playerEKPos)
+    assertTrue(ekCorpse ~= nil and ekCorpse.instanceID == 0 and ekCorpse.coordSpace == "map",
+        "GetCorpsePosition on Eastern Kingdoms (inst=0) must inherit playerPos.instanceID=0 instead of hardcoded 1")
+
+    -- 3. Ghost-required quest [3912] Meet at the Grave in Tanaris -> stay ghost, turnin:3912 Step 1, strip vendor/bind
+    local recs = CR.Providers.PrebuiltGraph:CollectQuests({ flavor = "forever", position = tanarisPos }, { questIDs = { 3912, 3913 } })
+    local qg = CR.Graph.QuestGraph:New():BuildFromRecords(recs)
+    local turnin3912 = assert(qg.nodes["turnin:3912"], "Graph must include turnin:3912")
+    local pickup3913 = assert(qg.nodes["pickup:3913"], "Graph must include pickup:3913")
+    local turnin3913 = assert(qg.nodes["turnin:3913"], "Graph must include turnin:3913")
+
+    local farCorpseTanaris = { uiMapID = 1446, instanceID = 1, x = 80.0, y = 20.0, mapX = 80.0, mapY = 20.0, coordSpace = "map" }
+    local ghost3912Snap = {
+        flavor = "forever", level = 55, faction = "Alliance",
+        isDead = false, isGhost = true, isDeadOrGhost = true,
+        position = tanarisPos, corpsePos = farCorpseTanaris, graveyardPos = tanarisPos,
+        completedQuests = {},
+        activeQuests = { [3912] = { questID = 3912, title = "Meet at the Grave", isComplete = true, objectives = {} } },
+    }
+    local vendorStep = { id = "vendor:1", kind = "vendor", vendorName = "Vendor" }
+    local regularStep = { id = "obj:100:1", kind = "objective", questID = 100, locations = { tanarisPos } }
+    local plan3912 = dr:InjectDeathStep({ graph = qg, orderedNodes = { vendorStep, regularStep, turnin3912 } }, ghost3912Snap, oracle)
+    assertEq(plan3912.ghostQuestActive, true, "Ghost player with Meet at the Grave in Tanaris must keep ghost form")
+    assertEq(plan3912.deathStepActive, nil, "Must NOT inject corpse_run or spirit_healer while Meet at the Grave is pending")
+    assertEq(plan3912.orderedNodes[1].id, "turnin:3912", "turnin:3912 (Gaeriyan) must be Step 1")
+    assertNotContainsNode(plan3912.orderedNodes, "vendor:1", "Vendor step must still stay stripped while ghost")
+    assertNotContainsNode(plan3912.orderedNodes, "death:corpse_run", "corpse_run must not appear during ghost quest")
+    assertNotContainsNode(plan3912.orderedNodes, "death:spirit_healer", "spirit_healer must not appear during ghost quest")
+
+    -- 4. Immediately after turning in 3912 -> pickup:3913 (from ghost NPC Gaeriyan 9299) keeps player in ghost form even before next solve
+    local ghost3913PickupSnap = {
+        flavor = "forever", level = 55, faction = "Alliance",
+        isDead = false, isGhost = true, isDeadOrGhost = true,
+        position = tanarisPos, corpsePos = farCorpseTanaris, graveyardPos = tanarisPos,
+        completedQuests = { [3912] = true },
+        activeQuests = {},
+    }
+    local plan3913Pickup = dr:InjectDeathStep({ graph = qg, orderedNodes = { regularStep } }, ghost3913PickupSnap, oracle)
+    assertEq(plan3913Pickup.ghostQuestActive, true, "Ghost player with completed 3912 must stay ghost to accept 3913 A Grave Situation")
+    assertEq(plan3913Pickup.orderedNodes[1].id, "pickup:3913", "pickup:3913 from Gaeriyan must be promoted to Step 1")
+
+    -- 5. Once 3913 is accepted, player needs to resurrect to examine gravestone (turnin:3913 is NOT ghost-required) -> resumes corpse_run
+    local ghostAfterAcceptSnap = {
+        flavor = "forever", level = 55, faction = "Alliance",
+        isDead = false, isGhost = true, isDeadOrGhost = true,
+        position = tanarisPos, corpsePos = { uiMapID = 1446, instanceID = 1, x = 58.0, y = 29.0, mapX = 58.0, mapY = 29.0, coordSpace = "map" },
+        graveyardPos = tanarisPos,
+        completedQuests = { [3912] = true },
+        activeQuests = { [3913] = { questID = 3913, title = "A Grave Situation", isComplete = true, objectives = {} } },
+    }
+    local planAfterAccept = dr:InjectDeathStep({ graph = qg, orderedNodes = { turnin3913 } }, ghostAfterAcceptSnap, oracle)
+    assertEq(planAfterAccept.ghostQuestActive, nil, "Once 3913 is picked up, ghostQuestActive clears so player resurrects for gravestone turn-in")
+    assertEq(planAfterAccept.deathStepActive, true, "Corpse run must resume after accepting 3913")
+    assertEq(planAfterAccept.orderedNodes[1].kind, "corpse_run", "Step 1 resumes corpse_run to resurrect")
+
+    -- 6. Dying in a distant zone (Winterspring 1452) while 3912 sits in log does NOT force a cross-continent ghost walk
+    local wsPos = { uiMapID = 1452, instanceID = 1, x = 60.0, y = 50.0, mapX = 60.0, mapY = 50.0, coordSpace = "map" }
+    local wsSnap = {
+        flavor = "forever", level = 55, faction = "Alliance",
+        isDead = false, isGhost = true, isDeadOrGhost = true,
+        position = wsPos,
+        corpsePos = { uiMapID = 1452, instanceID = 1, x = 62.0, y = 50.0, mapX = 62.0, mapY = 50.0, coordSpace = "map" },
+        graveyardPos = wsPos,
+        completedQuests = {},
+        activeQuests = { [3912] = { questID = 3912, title = "Meet at the Grave", isComplete = true, objectives = {} } },
+    }
+    local planFarWS = dr:InjectDeathStep({ graph = qg, orderedNodes = { turnin3912 } }, wsSnap, oracle)
+    assertEq(planFarWS.ghostQuestActive, nil, "Dying in distant Winterspring must NOT suppress local corpse_run for Tanaris 3912")
+    assertEq(planFarWS.orderedNodes[1].kind, "corpse_run", "Distant Winterspring death resumes normal corpse_run")
+
+    _G.C_DeathInfo = savedDI
+    _G.C_Map = savedMap
+    _G.StaticPopup_Visible = savedPopup
+    cap._lastDeathPos = savedLastDeath
+    cap._corpseInRange = savedInRange
+    cap._lastAliveMapID = savedAliveMap
+    cap._lastGraveyardPos = savedGYPos
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

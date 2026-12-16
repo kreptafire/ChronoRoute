@@ -377,42 +377,75 @@ function CharacterAPI:GetHearthstoneReady()
     return ready
 end
 
-function CharacterAPI:GetCorpsePosition(uiMapID)
+function CharacterAPI:GetCorpsePosition(uiMapID, playerPos)
     local di = _G.C_DeathInfo
-    if not di or type(di.GetCorpseMapPosition) ~= "function" then
-        return nil
-    end
-    local mapID = IsSafeNumber(uiMapID) and uiMapID or self._lastAliveMapID
-    if not mapID then
-        local rawMap = _G.C_Map and _G.C_Map.GetBestMapForUnit and _G.C_Map.GetBestMapForUnit("player")
-        mapID = IsSafeNumber(rawMap) and rawMap or nil
-    end
-    if not mapID then return nil end
+    if di and type(di.GetCorpseMapPosition) == "function" then
+        local candidates = {}
+        local seen = {}
+        local function addCand(m)
+            if IsSafeNumber(m) and m > 0 and not seen[m] then
+                seen[m] = true
+                candidates[#candidates + 1] = m
+            end
+        end
+        addCand(uiMapID)
+        addCand(self._lastAliveMapID)
+        addCand(self._lastDeathPos and self._lastDeathPos.uiMapID)
+        if _G.C_Map and type(_G.C_Map.GetMapInfo) == "function" then
+            for i = 1, #candidates do
+                local okI, info = pcall(_G.C_Map.GetMapInfo, candidates[i])
+                if okI and type(info) == "table" and IsSafeNumber(info.parentMapID) then
+                    addCand(info.parentMapID)
+                end
+            end
+        end
 
-    local ok, vec = pcall(di.GetCorpseMapPosition, mapID)
-    if (not ok or not vec) and self._lastAliveMapID and self._lastAliveMapID ~= mapID then
-        mapID = self._lastAliveMapID
-        ok, vec = pcall(di.GetCorpseMapPosition, mapID)
-    end
-    if not ok or not vec or type(vec.GetXY) ~= "function" then
-        return nil
-    end
-    local okXY, cx, cy = pcall(vec.GetXY, vec)
-    if not okXY or not IsSafeNumber(cx) or not IsSafeNumber(cy) or (cx <= 0 and cy <= 0) then
-        return nil
+        for _, candMapID in ipairs(candidates) do
+            local ok, vec = pcall(di.GetCorpseMapPosition, candMapID)
+            if ok and vec and type(vec.GetXY) == "function" then
+                local okXY, cx, cy = pcall(vec.GetXY, vec)
+                if okXY and IsSafeNumber(cx) and IsSafeNumber(cy) and (cx > 0 or cy > 0) then
+                    local net = CR.Navigation and CR.Navigation.TravelNetwork
+                    local instID = nil
+                    if playerPos and playerPos.uiMapID == candMapID and IsSafeNumber(playerPos.instanceID) then
+                        instID = playerPos.instanceID
+                    elseif self._lastDeathPos and self._lastDeathPos.uiMapID == candMapID and IsSafeNumber(self._lastDeathPos.instanceID) then
+                        instID = self._lastDeathPos.instanceID
+                    else
+                        instID = (net and net.GetInstanceForMap and net:GetInstanceForMap(candMapID))
+                            or (playerPos and playerPos.instanceID)
+                            or 1
+                    end
+                    local out = {
+                        uiMapID = candMapID,
+                        instanceID = instID,
+                        x = cx * 100,
+                        y = cy * 100,
+                        mapX = cx * 100,
+                        mapY = cy * 100,
+                        coordSpace = "map",
+                    }
+                    if self._lastDeathPos and self._lastDeathPos.uiMapID == candMapID
+                        and self._lastDeathPos.coordSpace ~= "map"
+                        and IsSafeNumber(self._lastDeathPos.x) and IsSafeNumber(self._lastDeathPos.y)
+                    then
+                        out.worldX = self._lastDeathPos.x
+                        out.worldY = self._lastDeathPos.y
+                    end
+                    return out
+                end
+            end
+        end
     end
 
-    local net = CR.Navigation and CR.Navigation.TravelNetwork
-    local instID = (net and net.GetInstanceForMap and net:GetInstanceForMap(mapID)) or 1
-    return {
-        uiMapID = mapID,
-        instanceID = instID,
-        x = cx * 100,
-        y = cy * 100,
-        mapX = cx * 100,
-        mapY = cy * 100,
-        coordSpace = "map",
-    }
+    if self._lastDeathPos then
+        return self._lastDeathPos
+    end
+    local popupVisible = _G.StaticPopup_Visible and _G.StaticPopup_Visible("RECOVER_CORPSE") ~= nil
+    if (self._corpseInRange == true or popupVisible) and playerPos then
+        return playerPos
+    end
+    return nil
 end
 
 function CharacterAPI:GetCharacterSnapshot()
@@ -456,9 +489,14 @@ function CharacterAPI:GetCharacterSnapshot()
         if pos and IsSafeNumber(pos.uiMapID) then
             self._lastAliveMapID = pos.uiMapID
         end
+        self._lastDeathPos = nil
         self._lastGraveyardPos = nil
+        self._corpseInRange = false
+    elseif isDead and not isGhost and pos then
+        self._lastDeathPos = pos
     end
-    local corpsePos = isGhost and self:GetCorpsePosition(pos and pos.uiMapID) or nil
+    local corpsePos = isGhost and self:GetCorpsePosition(pos and pos.uiMapID, pos) or nil
+    local corpseInRange = (isGhost and ((self._corpseInRange == true) or (_G.StaticPopup_Visible and _G.StaticPopup_Visible("RECOVER_CORPSE") ~= nil))) or false
     local graveyardPos = isGhost and self._lastGraveyardPos or nil
     local skills, skillCaps = self:GetSkills()
     local trashCount = self:GetTrashInfo()
@@ -492,6 +530,7 @@ function CharacterAPI:GetCharacterSnapshot()
         isGhost = isGhost,
         isDeadOrGhost = isDeadOrGhost,
         corpsePos = corpsePos,
+        corpseInRange = corpseInRange,
         graveyardPos = graveyardPos,
         questLogCount = activeCount,
         questLogCap = logCap,

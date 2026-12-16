@@ -11,22 +11,52 @@ DeathRouting.WISP_SPEED_MULT = 1.50
 DeathRouting.SICKNESS_PENALTY_CLASSIC_SEC = 630 -- 10 min debuff (-75% stats) + repair cost penalty
 DeathRouting.SICKNESS_PENALTY_RETAIL_SEC = 85   -- 1 min debuff + repair cost penalty
 DeathRouting.SPIRIT_HEALER_WIN_MARGIN_SEC = 10
+DeathRouting.AT_CORPSE_RADIUS_YARDS = 40
+DeathRouting.GHOST_QUEST_MAX_DIST_YARDS = 1000
+
+-- NPCs & quest steps that can only be interacted with while in Ghost form (e.g. Tanaris Gaeriyan, BRD Franclorn)
+DeathRouting.GHOST_ONLY_NPCS = {
+    [9299] = true, -- Gaeriyan (Meet at the Grave / A Grave Situation)
+    [8888] = true, -- Franclorn Forgewright (Dark Iron Legacy)
+}
+
+DeathRouting.GHOST_REQUIRED_STEPS = {
+    [3912] = { turnin = true },                 -- Meet at the Grave -> turn in to Gaeriyan
+    [3913] = { pickup = true },                 -- A Grave Situation -> accept from Gaeriyan while still ghost
+    [3801] = { pickup = true, turnin = true },  -- Dark Iron Legacy -> accept & turn in to Franclorn
+    [3802] = { pickup = true },                 -- Dark Iron Legacy -> accept from Franclorn
+}
 
 local MAP_PCT_TO_YARDS = 40
+
+local function ExtractMapCoords(p)
+    if type(p) ~= "table" then return nil, nil end
+    if type(p.mapX) == "number" and type(p.mapY) == "number" and (p.mapX ~= 0 or p.mapY ~= 0) then
+        return p.mapX, p.mapY
+    end
+    if type(p.x) == "number" and type(p.y) == "number" and (p.x ~= 0 or p.y ~= 0)
+        and (p.coordSpace == "map" or (math.abs(p.x) <= 100 and math.abs(p.y) <= 100))
+    then
+        return p.x, p.y
+    end
+    return nil, nil
+end
 
 local function PlanarDistYards(a, b)
     if not a or not b then return math.huge end
     if a.uiMapID and b.uiMapID and a.uiMapID == b.uiMapID then
-        local ax = a.mapX or (a.coordSpace == "map" and a.x) or a.x
-        local ay = a.mapY or (a.coordSpace == "map" and a.y) or a.y
-        local bx = b.mapX or (b.coordSpace == "map" and b.x) or b.x
-        local by = b.mapY or (b.coordSpace == "map" and b.y) or b.y
-        if ax and ay and bx and by and (ax ~= 0 or ay ~= 0) and (bx ~= 0 or by ~= 0) then
-            local scale = (a.coordSpace == "map" or b.coordSpace == "map"
-                or (math.abs(ax) <= 100 and math.abs(ay) <= 100 and math.abs(bx) <= 100 and math.abs(by) <= 100))
-                and MAP_PCT_TO_YARDS or 1
-            return math.sqrt((ax - bx) ^ 2 + (ay - by) ^ 2) * scale
+        local ax, ay = ExtractMapCoords(a)
+        local bx, by = ExtractMapCoords(b)
+        if ax and ay and bx and by then
+            return math.sqrt((ax - bx) ^ 2 + (ay - by) ^ 2) * MAP_PCT_TO_YARDS
         end
+    end
+    local aWorld = a.coordSpace ~= "map" and type(a.x) == "number" and type(a.y) == "number"
+        and (math.abs(a.x) > 100 or math.abs(a.y) > 100)
+    local bWorld = b.coordSpace ~= "map" and type(b.x) == "number" and type(b.y) == "number"
+        and (math.abs(b.x) > 100 or math.abs(b.y) > 100)
+    if aWorld and bWorld and (a.instanceID or 1) == (b.instanceID or 1) then
+        return math.sqrt((a.x - b.x) ^ 2 + (a.y - b.y) ^ 2)
     end
     local net = CR.Navigation and CR.Navigation.TravelNetwork
     if net and net.PlanarDistance then
@@ -98,20 +128,125 @@ local function FirstQuestLocation(plan)
     return nil
 end
 
+local function IsCompletedQuest(qID, snapshot)
+    if type(qID) ~= "number" or qID <= 0 then return false end
+    if snapshot and snapshot.completedQuests and snapshot.completedQuests[qID] ~= nil then
+        return snapshot.completedQuests[qID] == true
+    end
+    if CR.Compat and CR.Compat.QuestAPI and CR.Compat.QuestAPI.IsQuestCompleted then
+        return CR.Compat.QuestAPI:IsQuestCompleted(qID) == true
+    end
+    return false
+end
+
+function DeathRouting:IsGhostRequiredNode(node)
+    if type(node) ~= "table" then return false end
+    local qSteps = node.questID and self.GHOST_REQUIRED_STEPS[node.questID]
+    if qSteps and node.kind and qSteps[node.kind] then
+        return true
+    end
+    for _, loc in ipairs(node.locations or {}) do
+        if loc and loc.npcID and self.GHOST_ONLY_NPCS[loc.npcID] then
+            return true
+        end
+    end
+    return false
+end
+
+function DeathRouting:FindPendingGhostStep(plan, snapshot)
+    if type(plan) ~= "table" then return nil end
+    local pos = snapshot and snapshot.position
+    local activeQuests = (snapshot and snapshot.activeQuests) or {}
+
+    local function isNodeNearby(node)
+        local locs = node and node.locations
+        if type(locs) ~= "table" or #locs == 0 then return true end
+        if not pos then return true end
+        for _, loc in ipairs(locs) do
+            if (pos.uiMapID and loc.uiMapID and pos.uiMapID == loc.uiMapID)
+                or PlanarDistYards(pos, loc) <= self.GHOST_QUEST_MAX_DIST_YARDS
+            then
+                return true
+            end
+        end
+        return false
+    end
+
+    for _, node in ipairs(plan.orderedNodes or {}) do
+        if self:IsGhostRequiredNode(node) and isNodeNearby(node) then
+            return node
+        end
+    end
+
+    local graph = plan.graph
+    if graph and type(graph.nodes) == "table" then
+        local function arePrereqsDone(rec)
+            if not rec then return false end
+            for _, preID in ipairs(rec.prereqAll or {}) do
+                if not IsCompletedQuest(preID, snapshot) then return false end
+            end
+            local anyList = rec.prereqAny or {}
+            if #anyList > 0 then
+                local anyOk = false
+                for _, preID in ipairs(anyList) do
+                    if IsCompletedQuest(preID, snapshot) then
+                        anyOk = true
+                        break
+                    end
+                end
+                if not anyOk then return false end
+            end
+            return true
+        end
+
+        local keys = {}
+        for nid, node in pairs(graph.nodes) do
+            if self:IsGhostRequiredNode(node) then
+                keys[#keys + 1] = nid
+            end
+        end
+        table.sort(keys)
+        for _, nid in ipairs(keys) do
+            local node = graph.nodes[nid]
+            local qID = node.questID
+            if qID and isNodeNearby(node) and not IsCompletedQuest(qID, snapshot) then
+                local isActive = activeQuests[qID] ~= nil
+                if node.kind == "turnin" and isActive then
+                    return node
+                elseif node.kind == "pickup" and not isActive then
+                    local rec = graph.quests and graph.quests[qID]
+                    if arePrereqsDone(rec) then
+                        return node
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
 function DeathRouting:EvaluateDeath(snapshot, plan, oracle)
     if not snapshot or not (snapshot.isDeadOrGhost or snapshot.isDead or snapshot.isGhost) then
-        return nil
+        return nil, nil
     end
 
     if snapshot.isDead and not snapshot.isGhost then
+        local ghostStep = self:FindPendingGhostStep(plan, snapshot)
         return {
             id = "death:release",
             kind = "dead_release",
             label = "Release Spirit",
-            detail = "Click Release Spirit to evaluate Corpse Run vs Spirit Healer",
+            detail = ghostStep
+                and "Release Spirit to complete ghost quest"
+                or "Click Release Spirit to evaluate Corpse Run vs Spirit Healer",
             estimatedWorkSeconds = 2,
             locations = snapshot.position and { snapshot.position } or {},
-        }
+        }, nil
+    end
+
+    local pendingGhost = self:FindPendingGhostStep(plan, snapshot)
+    if pendingGhost then
+        return nil, pendingGhost
     end
 
     local pos = snapshot.position
@@ -124,10 +259,27 @@ function DeathRouting:EvaluateDeath(snapshot, plan, oracle)
     local sicknessDisplaySec = (level <= 10) and 0 or (isRetail and 60 or 600)
     local sicknessPenalty = (level <= 10) and 0 or (isRetail and self.SICKNESS_PENALTY_RETAIL_SEC or self.SICKNESS_PENALTY_CLASSIC_SEC)
 
+    local atCorpsePopup = (snapshot.corpseInRange == true)
+        or (_G.StaticPopup_Visible and _G.StaticPopup_Visible("RECOVER_CORPSE") ~= nil)
     local posInst = pos and pos.instanceID
     local corpseInst = corpsePos and corpsePos.instanceID
-    local corpseSameInst = corpsePos and (not posInst or not corpseInst or posInst == corpseInst)
+    local sameMap = (pos and corpsePos and pos.uiMapID and corpsePos.uiMapID and pos.uiMapID == corpsePos.uiMapID) == true
+    local corpseSameInst = corpsePos and (sameMap or not posInst or not corpseInst or posInst == corpseInst)
     local corpseDist = (pos and corpseSameInst) and PlanarDistYards(pos, corpsePos) or math.huge
+
+    if atCorpsePopup or (corpseDist <= self.AT_CORPSE_RADIUS_YARDS) then
+        local targetPos = corpsePos or pos
+        return {
+            id = "death:corpse_run",
+            kind = "corpse_run",
+            reason = "at_corpse",
+            corpseRunSeconds = 0,
+            sicknessSeconds = sicknessDisplaySec,
+            distanceYards = (corpseDist < math.huge) and corpseDist or 0,
+            estimatedWorkSeconds = 2,
+            locations = targetPos and { targetPos } or {},
+        }, nil
+    end
 
     if not corpseSameInst or corpseDist == math.huge then
         return {
@@ -138,7 +290,7 @@ function DeathRouting:EvaluateDeath(snapshot, plan, oracle)
             corpseRunSeconds = nil,
             estimatedWorkSeconds = 4,
             locations = gyPos and { gyPos } or {},
-        }
+        }, nil
     end
 
     local corpseRunSec = corpseDist / ghostSpeed
@@ -162,7 +314,7 @@ function DeathRouting:EvaluateDeath(snapshot, plan, oracle)
             sicknessSeconds = sicknessDisplaySec,
             estimatedWorkSeconds = 4,
             locations = gyPos and { gyPos } or {},
-        }
+        }, nil
     end
 
     return {
@@ -174,7 +326,7 @@ function DeathRouting:EvaluateDeath(snapshot, plan, oracle)
         distanceYards = corpseDist,
         estimatedWorkSeconds = 4,
         locations = { corpsePos },
-    }
+    }, nil
 end
 
 function DeathRouting:InjectDeathStep(plan, snapshot, oracle)
@@ -182,24 +334,35 @@ function DeathRouting:InjectDeathStep(plan, snapshot, oracle)
         return plan
     end
 
-    local deathNode = self:EvaluateDeath(snapshot, plan, oracle)
+    local deathNode, ghostNode = self:EvaluateDeath(snapshot, plan, oracle)
+    local suppressAutomation = (deathNode ~= nil) or (ghostNode ~= nil)
     local cleaned = {}
     for _, existing in ipairs(plan.orderedNodes) do
         local k = existing and existing.kind
         local isDeathKind = (k == "dead_release" or k == "corpse_run" or k == "spirit_healer")
-        local suppressLiveAutomation = deathNode and (k == "vendor" or k == "bind_hearth")
-        if existing and not isDeathKind and not suppressLiveAutomation then
+        local suppressLiveAutomation = suppressAutomation
+            and (k == "vendor" or k == "auction" or k == "bind_hearth" or k == "prof_trainer" or k == "prof_recipe")
+        local isSameGhost = ghostNode and existing.id and existing.id == ghostNode.id
+        if existing and not isDeathKind and not suppressLiveAutomation and not isSameGhost then
             cleaned[#cleaned + 1] = existing
         end
     end
 
-    if deathNode then
+    if ghostNode then
+        table.insert(cleaned, 1, ghostNode)
+        plan.ghostQuestActive = true
+        plan.deathStepActive = nil
+        plan.vendorStepActive = nil
+        plan.hearthBindRecommended = nil
+    elseif deathNode then
         table.insert(cleaned, 1, deathNode)
         plan.deathStepActive = true
+        plan.ghostQuestActive = nil
         plan.vendorStepActive = nil
         plan.hearthBindRecommended = nil
     else
         plan.deathStepActive = nil
+        plan.ghostQuestActive = nil
     end
     plan.orderedNodes = cleaned
     return plan

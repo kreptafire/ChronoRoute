@@ -304,6 +304,10 @@ function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
     elseif node.kind == "dead_release" then
         return node.detail or "Click Release Spirit to evaluate Corpse Run vs Spirit Healer"
     elseif node.kind == "corpse_run" then
+        if node.reason == "at_corpse" then
+            return placePart and ("Standing at your corpse — resurrect now\nAt: " .. placePart)
+                or "Standing at your corpse — resurrect now"
+        end
         local runTxt = FormatDurationShort(node.corpseRunSeconds)
         local sickTxt = (type(node.sicknessSeconds) == "number" and node.sicknessSeconds > 0)
             and FormatDurationShort(node.sicknessSeconds)
@@ -387,6 +391,9 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot)
     elseif node.kind == "dead_release" then
         return "|cffff5555You Died:|r Release Spirit"
     elseif node.kind == "corpse_run" then
+        if node.reason == "at_corpse" then
+            return "|cff88ccffResurrect:|r Click Accept at Corpse"
+        end
         return "|cff88ccffRetrieve Corpse:|r Run to Body"
     elseif node.kind == "spirit_healer" then
         return "|cffffd200Resurrect:|r Talk to Spirit Healer"

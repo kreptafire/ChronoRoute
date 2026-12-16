@@ -48,6 +48,8 @@ EventBus.EVENTS = {
     "PLAYER_DEAD",
     "PLAYER_ALIVE",
     "PLAYER_UNGHOST",
+    "CORPSE_IN_RANGE",
+    "CORPSE_OUT_OF_RANGE",
     "UNIT_AURA",
     "BAG_UPDATE_COOLDOWN",
     "SPELL_UPDATE_COOLDOWN",
@@ -1092,6 +1094,13 @@ if _G.CreateFrame then
             end
             return
         elseif event == "PLAYER_DEAD" then
+            if CR.Compat and CR.Compat.CharacterAPI then
+                local pos = CR.Compat.CharacterAPI:GetPosition()
+                if pos then
+                    CR.Compat.CharacterAPI._lastDeathPos = pos
+                end
+                CR.Compat.CharacterAPI._corpseInRange = false
+            end
             EventBus:MarkDirty(event, true)
             return
         elseif event == "PLAYER_ALIVE" then
@@ -1099,16 +1108,32 @@ if _G.CreateFrame then
                 if _G.UnitIsGhost and _G.UnitIsGhost("player") == true then
                     CR.Compat.CharacterAPI._lastGraveyardPos = CR.Compat.CharacterAPI:GetPosition()
                 else
+                    CR.Compat.CharacterAPI._lastDeathPos = nil
                     CR.Compat.CharacterAPI._lastGraveyardPos = nil
+                    CR.Compat.CharacterAPI._corpseInRange = false
                 end
             end
             EventBus:MarkDirty(event, true)
             return
         elseif event == "PLAYER_UNGHOST" then
             if CR.Compat and CR.Compat.CharacterAPI then
+                CR.Compat.CharacterAPI._lastDeathPos = nil
                 CR.Compat.CharacterAPI._lastGraveyardPos = nil
+                CR.Compat.CharacterAPI._corpseInRange = false
             end
             EventBus:MarkDirty(event, true)
+            return
+        elseif event == "CORPSE_IN_RANGE" then
+            if CR.Compat and CR.Compat.CharacterAPI then
+                CR.Compat.CharacterAPI._corpseInRange = true
+            end
+            EventBus:MarkDirty(event, true)
+            return
+        elseif event == "CORPSE_OUT_OF_RANGE" then
+            if CR.Compat and CR.Compat.CharacterAPI then
+                CR.Compat.CharacterAPI._corpseInRange = false
+            end
+            EventBus:MarkDirty(event, false)
             return
         elseif event == "HEARTHSTONE_BOUND" then
             CR.Config:Init()
