@@ -1803,8 +1803,10 @@ do
     assertEq(#objNodesF[1].locations, 3, "Merged Deadwood step must combine all 3 camp spawn locations")
 
     local detailsF = CR.UI.TrackerDock:ResolveLocationDetails(objNodesF[1], grF, snapFelwood)
-    assertTrue(detailsF:find("Den Watcher", 1, true) ~= nil and detailsF:find("Avenger", 1, true) ~= nil and detailsF:find("Shaman", 1, true) ~= nil,
-        "Merged Deadwood details must show all 3 unfinished kill lines, got: " .. tostring(detailsF))
+    assertTrue(detailsF ~= nil and detailsF:find("Area:", 1, true) ~= nil,
+        "Merged Deadwood details must show Area location cleanly, got: " .. tostring(detailsF))
+    assertTrue(detailsF:find("Den Watcher", 1, true) == nil and detailsF:find("Avenger", 1, true) == nil and detailsF:find("Shaman", 1, true) == nil,
+        "TrackerDock details must omit duplicate objective progress counters, got: " .. tostring(detailsF))
 
     -- 2. Threat of the Winterfall (5082): west camp (Pathfinders+Totemics, 33y) merge; east camp (Den Watchers, ~860y) stays separate
     local snapWS = {
@@ -3878,11 +3880,10 @@ do
         { text = "3/5 Atal'ai Haze", type = "item", numFulfilled = 3, numRequired = 5, finished = false },
     }
     local progRes = eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED")
-    assertEq(progRes, "objective_progress", "Looting item-objective progress must trigger fast objective_progress refresh")
+    assertEq(progRes, "objective_progress", "Looting item-objective progress must return objective_progress without full solve")
     local dockLine = td:FormatNodeLine(CR.currentPlan.orderedNodes[1], CR.currentPlan.graph, CR.lastSnapshot)
-    assertTrue(dockLine:find("3/5 Atal'ai Haze", 1, true) ~= nil, "TrackerDock must render live 3/5 item progress, got: " .. tostring(dockLine))
-    assertTrue(arr.target and arr.target.title and arr.target.title:find("3/5 Atal'ai Haze", 1, true) ~= nil,
-        "Arrow target title must render live 3/5 item progress, got: " .. tostring(arr.target and arr.target.title))
+    assertTrue(dockLine:find("Objective:", 1, true) ~= nil and dockLine:find("3/5 Atal'ai Haze", 1, true) == nil,
+        "TrackerDock must keep clean quest title without live 3/5 counter, got: " .. tostring(dockLine))
 
     -- Complete 5/5 quest items -> marks dirty for full solve to turn-in
     liveObjs = {
@@ -4328,7 +4329,7 @@ do
     }
     CR.currentPlan = { mode = "auto", preset = "leveling", graph = qGraph, orderedNodes = { qGraph.nodes["obj:8201:1"] } }
     ml.isTravelPhase = false
-    arr.target = { pos = CR.lastSnapshot.position, title = "Objective: Winterfall Activity: 2/8 Winterfall Shaman slain", travelMode = "walk" }
+    arr.target = { pos = CR.lastSnapshot.position, title = "Objective: Winterfall Activity", travelMode = "walk" }
     eb._lastAreasKey = "keep_me"
     eb._lastAreasResult = false
     eb.dirty = nil
@@ -4338,8 +4339,8 @@ do
     assertEq(eb._lastAreasKey, "keep_me", "Unchanged QUEST_LOG_UPDATE must keep area cache key")
 
     mockObjs = { { text = "3/8 Winterfall Shaman slain", numFulfilled = 3, numRequired = 8, finished = false } }
-    assertEq(eb:HandleQuestProgressUpdate("QUEST_LOG_UPDATE"), "objective_progress", "Partial progress 2/8 -> 3/8 must update UI without full solve")
-    assertTrue(arr.target.title:find("3/8", 1, true) ~= nil, "Arrow title must update in-place to 3/8, got: " .. tostring(arr.target.title))
+    assertEq(eb:HandleQuestProgressUpdate("QUEST_LOG_UPDATE"), "objective_progress", "Partial progress 2/8 -> 3/8 must update state without full solve or UI redraw")
+    assertEq(arr.target.title, "Objective: Winterfall Activity", "Arrow title must stay progress-free (no 3/8 redraw churn)")
     assertEq(CR.lastSnapshot.activeQuests[8201].objectives[1].numFulfilled, 3, "Snapshot activeQuests must reflect 3/8 progress")
     assertEq(eb.dirty, nil, "Partial progress must not queue full solve")
     assertEq(eb._lastAreasKey, "keep_me", "Partial progress must preserve green objective area cache")
@@ -8066,13 +8067,13 @@ do
     assertTrue(grpDisp.title:find("Area Objectives (2 quests)", 1, true) ~= nil, "Title must say Area Objectives (2 quests)")
     assertTrue(grpDisp.details:find("Securing the Supply Lines", 1, true) ~= nil and grpDisp.details:find("Deadly Desert Venom", 1, true) ~= nil,
         "TrackerDock details must include both quest names")
-    assertTrue(grpDisp.details:find("0/15 Dredge Striker slain", 1, true) ~= nil
-        and grpDisp.details:find("0/8 Stonelash Scorpid Stinger", 1, true) ~= nil
-        and grpDisp.details:find("0/8 Sand Skimmer Fang", 1, true) ~= nil,
-        "TrackerDock details must list all active objective counters from overlapping quests")
+    assertTrue(grpDisp.details:find("0/15", 1, true) == nil
+        and grpDisp.details:find("0/8", 1, true) == nil,
+        "TrackerDock grouped details must omit progress counters (left to Blizzard tracker)")
     assertTrue(grpDisp.arrowSummary:find("Securing the Supply Lines", 1, true) ~= nil
-        and grpDisp.arrowSummary:find("Deadly Desert Venom", 1, true) ~= nil,
-        "Arrow summary must contain both grouped quests")
+        and grpDisp.arrowSummary:find("Deadly Desert Venom", 1, true) ~= nil
+        and grpDisp.arrowSummary:find("0/15", 1, true) == nil,
+        "Arrow summary must contain both grouped quest names without progress counters")
 
     -- Preview lines must NOT repeat the second collapsed area quest as '2.'
     local prevLines = td:BuildPreviewLines(ovPlan, nil, 1, 3, grpDisp.questSet)
@@ -8132,16 +8133,15 @@ do
         and savedDescText:find("Deadly Desert Venom", 1, true) ~= nil,
         "Arrow descText inside area must show grouped quest progress lines (got " .. tostring(savedDescText) .. ")")
 
-    -- Advance objective progress -> RefreshObjectiveProgressUI updates both Arrow & TrackerDock
+    -- Advance objective progress -> HandleQuestProgressUpdate tracks progress with zero UI redraws while Blizzard tracker shows counters
     ovSnap.activeQuests[99951].objectives[1].text = "3/15 Dredge Striker slain"
     ovSnap.activeQuests[99951].objectives[1].numFulfilled = 3
-    eb:RefreshObjectiveProgressUI(ovPlan, ovSnap)
-    assertTrue(type(savedDescText) == "string" and savedDescText:find("3/15 Dredge Striker slain", 1, true) ~= nil,
-        "RefreshObjectiveProgressUI must update grouped quest progress under Crazy Arrow")
+    td:Refresh(ovPlan, nil, 1)
     assertTrue(type(savedTDStep) == "string" and savedTDStep:find("Area Objectives (2 quests)", 1, true) ~= nil,
         "TrackerDock header must display Area Objectives (2 quests)")
-    assertTrue(type(savedTDDir) == "string" and savedTDDir:find("3/15 Dredge Striker slain", 1, true) ~= nil,
-        "TrackerDock details must update grouped quest progress")
+    assertTrue(type(savedTDDir) == "string" and savedTDDir:find("Securing the Supply Lines", 1, true) ~= nil
+        and savedTDDir:find("3/15", 1, true) == nil,
+        "TrackerDock details must list grouped quest names cleanly without progress clutter")
     assertTrue(type(savedTDSub) == "string" and savedTDSub:find("Wasteland", 1, true) ~= nil,
         "TrackerDock preview after grouped block must advance directly to Wasteland")
 
@@ -8196,6 +8196,179 @@ do
 
     _G.QuestieLoader = savedQL
     CR.PrebuiltGraphs.forever = savedForever
+end
+
+print("[Test 59] Zero-stutter QUEST_WATCH_UPDATE/loot handling, progress-free ChronoRoute UI & Blizzard Objective Tracker gold highlight")
+do
+    local eb = assert(CR.EventBus, "EventBus required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local arr = assert(CR.Navigation.Arrow, "Arrow required")
+    local rqt = assert(CR.Automation.RouteQuestTracker, "RouteQuestTracker required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local qapi = assert(CR.Compat.QuestAPI, "QuestAPI required")
+
+    local posArea = { uiMapID = 1451, instanceID = 1, x = 42.5, y = 48.0, mapX = 42.5, mapY = 48.0, coordSpace = "map" }
+    local posOther = { uiMapID = 1451, instanceID = 1, x = 68.0, y = 72.0, mapX = 68.0, mapY = 72.0, coordSpace = "map" }
+    local g59 = qg:New():BuildFromRecords({
+        [99961] = {
+            questID = 99961, name = "Gold Highlight Alpha", minLevel = 52, questLevel = 55,
+            objectives = { { index = 1, kind = "kill", locations = { posArea } } },
+        },
+        [99962] = {
+            questID = 99962, name = "Gold Highlight Beta", minLevel = 52, questLevel = 55,
+            objectives = { { index = 1, kind = "loot", locations = { posArea } } },
+        },
+        [99963] = {
+            questID = 99963, name = "Distant Side Quest", minLevel = 52, questLevel = 55,
+            objectives = { { index = 1, kind = "kill", locations = { posOther } } },
+        },
+        [99964] = {
+            questID = 99964, name = "Direct Field Delivery", minLevel = 52, questLevel = 55, isDirectTurnin = true,
+            objectives = { { index = 1, kind = "loot", itemID = 77964, itemCount = 5, locations = { posOther } } },
+        },
+    })
+    local plan59 = {
+        mode = "auto",
+        preset = "leveling",
+        graph = g59,
+        orderedNodes = {
+            g59.nodes["obj:99961:1"],
+            g59.nodes["obj:99962:1"],
+            g59.nodes["obj:99963:1"],
+        },
+    }
+    local objs1 = { { text = "0/15 Mob slain", numFulfilled = 0, numRequired = 15, finished = false } }
+    local snap59 = {
+        position = posArea,
+        activeQuests = {
+            [99961] = { questID = 99961, isComplete = false, objectives = objs1 },
+            [99962] = { questID = 99962, isComplete = false, objectives = { { text = "0/8 Venom", numFulfilled = 0, numRequired = 8, finished = false } } },
+            [99963] = { questID = 99963, isComplete = false, objectives = { { text = "0/10 Other", numFulfilled = 0, numRequired = 10, finished = false } } },
+        },
+        bagItems = { [77964] = 2 },
+    }
+
+    -- 1) TrackerDock omits live progress counters for active quests but preserves Collect (have/need) for unaccepted direct turnins
+    local activeLine = td:FormatNodeLine(g59.nodes["obj:99961:1"], g59, snap59)
+    assertEq(activeLine, "|cffffd200Objective:|r Gold Highlight Alpha", "Active objective FormatNodeLine must omit counter text")
+    local savedCItem = _G.C_Item
+    _G.C_Item = { GetItemNameByID = function(id) return id == 77964 and "Silithid Husk" or nil end }
+    local directLine = td:FormatNodeLine(g59.nodes["obj:99964:1"], g59, snap59)
+    assertEq(directLine, "|cffffd200Collect:|r Silithid Husk (2/5)", "Unaccepted direct turnin must keep bag count display")
+    _G.C_Item = savedCItem
+
+    -- 2) QUEST_WATCH_UPDATE must route through HandleQuestProgressUpdate without marking dirty, and partial progress invokes 0 UI redraws
+    local savedPlan, savedSnap, savedDirty = CR.currentPlan, CR.lastSnapshot, eb.dirty
+    local savedGetActive = qapi.GetActiveQuests
+    local savedTDRefresh, savedTDRelayout = td.Refresh, td.Relayout
+    local savedArrUpdate = arr.UpdateLabels
+    local savedWatchSync = rqt.IsSyncingWatches
+    local savedAreaRes = CR.lastAreaRes
+    local savedTimer = _G.C_Timer
+    local savedGT = _G.GetTime
+    local savedScan = CR.Automation.VendorRouting and CR.Automation.VendorRouting.ScanBagsForAuctionItems
+
+    local uiRedrawCount = 0
+    td.Refresh = function() uiRedrawCount = uiRedrawCount + 1 end
+    td.Relayout = function() uiRedrawCount = uiRedrawCount + 1 end
+    arr.UpdateLabels = function() uiRedrawCount = uiRedrawCount + 1 end
+    rqt.IsSyncingWatches = function() return false end
+    _G.C_Timer = nil
+    local ahScanCalls = 0
+    local mockTime = 100
+    _G.GetTime = function() return mockTime end
+    if CR.Automation.VendorRouting then
+        CR.Automation.VendorRouting.ScanBagsForAuctionItems = function()
+            ahScanCalls = ahScanCalls + 1
+            return { itemCount = 0, totalGainCopper = 0, heldGreyCount = 0 }
+        end
+    end
+    qapi.GetActiveQuests = function() return snap59.activeQuests end
+
+    CR.currentPlan = plan59
+    CR.lastSnapshot = snap59
+    eb.dirty = nil
+    eb._lastAHBagScanAt = 0
+
+    -- Advance partial kill progress -> trigger QUEST_WATCH_UPDATE via EventBus OnEvent handler
+    snap59.activeQuests[99961].objectives = { { text = "1/15 Mob slain", numFulfilled = 1, numRequired = 15, finished = false } }
+    local onEventFn = eb.frame and eb.frame.GetScript and eb.frame:GetScript("OnEvent")
+    if onEventFn then
+        onEventFn(eb.frame, "QUEST_WATCH_UPDATE", 99961)
+    else
+        eb:HandleQuestProgressUpdate("QUEST_WATCH_UPDATE")
+    end
+    assertEq(eb.dirty, nil, "QUEST_WATCH_UPDATE on kill/loot must NEVER mark EventBus dirty for full solve")
+    assertEq(uiRedrawCount, 0, "Partial quest progress must execute zero TrackerDock/Arrow UI redraws")
+
+    -- Rapid BAG_UPDATE_DELAYED events within < 2s must throttle Auctionator bag scan to at most 1 call
+    eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED")
+    eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED")
+    assertTrue(ahScanCalls <= 1, "Rapid loot BAG_UPDATE_DELAYED must throttle Auctionator bag scan (" .. tostring(ahScanCalls) .. ")")
+
+    -- 3) Blizzard Objective Tracker gold highlight: taint-free, supports overlapping multi-quest highlight & cleanup
+    local function MakeMockTrackerBlock()
+        local blk = { _shown = true, _points = {}, _textures = {} }
+        function blk:IsShown() return self._shown == true end
+        function blk:SetPoint() end
+        function blk:ClearAllPoints() end
+        function blk:CreateTexture()
+            local t = { _shown = false }
+            function t:SetColorTexture(r, g, b, a) self._color = { r, g, b, a } end
+            function t:SetVertexColor(r, g, b, a) self._color = { r, g, b, a } end
+            function t:SetPoint() end
+            function t:SetWidth() end
+            function t:SetHeight() end
+            function t:Show() self._shown = true end
+            function t:Hide() self._shown = false end
+            function t:IsShown() return self._shown == true end
+            self._textures[#self._textures + 1] = t
+            return t
+        end
+        return blk
+    end
+    local blkA = MakeMockTrackerBlock()
+    local blkB = MakeMockTrackerBlock()
+    local blkC = MakeMockTrackerBlock()
+    local mockBlocks = { [99961] = blkA, [99962] = blkB, [99963] = blkC }
+    local mockTracker = {
+        GetExistingBlock = function(_, qID) return mockBlocks[qID] end,
+    }
+
+    -- Case A: Overlapping area quests (in_area): BOTH top blocks 99961 and 99962 highlight in gold; 99963 stays unhighlighted
+    CR.lastAreaRes = { mode = "in_area", suppress = true }
+    rqt:UpdateActiveHighlights(plan59, snap59, mockTracker)
+    local stA = rqt:GetBlockHighlightState(blkA)
+    local stB = rqt:GetBlockHighlightState(blkB)
+    local stC = rqt:GetBlockHighlightState(blkC)
+    assertTrue(stA ~= nil and stA.visible == true, "Top overlapping quest block 99961 must highlight in gold")
+    assertTrue(stB ~= nil and stB.visible == true, "Overlapping area quest block 99962 must also highlight in gold")
+    assertEq(stC and stC.visible or false, false, "Off-area quest block 99963 must NOT be highlighted")
+    assertEq(blkA.crHighlight, nil, "Blizzard block table must remain completely unmodified (taint-free)")
+    assertEq(stA.bg._color[1] > 0.90 and stA.bar._color[1] > 0.90, true, "Highlight backdrop & accent bar must use ChronoRoute gold colors")
+
+    -- Case B: Switching to distant single quest 99963 highlights ONLY 99963 and hides 99961/99962
+    CR.lastAreaRes = nil
+    local planSingle = { mode = "auto", preset = "leveling", graph = g59, orderedNodes = { g59.nodes["obj:99963:1"] } }
+    local snapRemote = { position = posArea, activeQuests = snap59.activeQuests }
+    rqt:UpdateActiveHighlights(planSingle, snapRemote, mockTracker)
+    assertEq(rqt:GetBlockHighlightState(blkA).visible, false, "Leaving previous quest must clear 99961 highlight")
+    assertEq(rqt:GetBlockHighlightState(blkB).visible, false, "Leaving previous area must clear 99962 highlight")
+    assertEq(rqt:GetBlockHighlightState(blkC).visible, true, "New active quest block 99963 must be highlighted")
+
+    -- Restore mocks & clean highlights
+    rqt:UpdateActiveHighlights({ orderedNodes = {} }, snapRemote, mockTracker)
+    CR.currentPlan, CR.lastSnapshot, eb.dirty = savedPlan, savedSnap, savedDirty
+    CR.lastAreaRes = savedAreaRes
+    qapi.GetActiveQuests = savedGetActive
+    td.Refresh, td.Relayout = savedTDRefresh, savedTDRelayout
+    arr.UpdateLabels = savedArrUpdate
+    rqt.IsSyncingWatches = savedWatchSync
+    _G.C_Timer = savedTimer
+    _G.GetTime = savedGT
+    if CR.Automation.VendorRouting and savedScan then
+        CR.Automation.VendorRouting.ScanBagsForAuctionItems = savedScan
+    end
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

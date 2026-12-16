@@ -288,33 +288,7 @@ function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
             return "At: " .. placePart
         end
     elseif node.kind == "objective" then
-        local active = snapshot and snapshot.activeQuests and node.questID and snapshot.activeQuests[node.questID]
-        local liveObjs = (active and type(active.objectives) == "table" and #active.objectives > 0) and active.objectives or nil
-        if not liveObjs and active and node.questID and CR.Compat and CR.Compat.QuestAPI and CR.Compat.QuestAPI.GetQuestObjectives then
-            local fetched = CR.Compat.QuestAPI:GetQuestObjectives(node.questID)
-            if type(fetched) == "table" and #fetched > 0 then
-                liveObjs = fetched
-            end
-        end
-        if node.objectiveIndices and #node.objectiveIndices > 1 and liveObjs then
-            local lines = {}
-            for _, objIdx in ipairs(node.objectiveIndices) do
-                local o = liveObjs[objIdx]
-                if o and not o.finished and type(o.text) == "string" and o.text ~= "" then
-                    lines[#lines + 1] = "- " .. o.text
-                end
-            end
-            if #lines > 0 then
-                local textBlock = table.concat(lines, "\n")
-                return placePart and (textBlock .. "\n" .. placePart) or textBlock
-            end
-        end
-        local objText = ResolveLiveObjectiveText(node, active)
-        if objText and placePart then
-            return "- " .. objText .. "\n" .. placePart
-        elseif objText then
-            return "- " .. objText
-        elseif placePart then
+        if placePart then
             return "Area: " .. placePart
         end
     elseif node.kind == "dungeon" then
@@ -501,12 +475,7 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot)
             end
             return string.format("|cffffd200Collect for %s:|r (%d/%d)", qName, have, need)
         end
-        if node.objectiveIndices and #node.objectiveIndices > 1 then
-            return "|cffffd200Objective:|r " .. qName
-        end
-        local liveText = ResolveLiveObjectiveText(node, active)
-        local extra = liveText and (": " .. liveText) or ""
-        return "|cffffd200Objective:|r " .. qName .. extra
+        return "|cffffd200Objective:|r " .. qName
     end
     return qName
 end
@@ -1277,25 +1246,8 @@ function TrackerDock:BuildAreaGroupDisplay(plan, snapshot, areaRes)
     for _, grp in ipairs(grouped.quests) do
         local rec = graph and graph.quests and grp.questID and graph.quests[grp.questID]
         local qName = (rec and rec.name) or ("Quest " .. tostring(grp.questID))
-        local objLines = self:ResolveGroupedObjectivesForQuest(grp, graph, snapshot)
-
         detailLines[#detailLines + 1] = "|cffffd200•|r " .. qName
-        if #objLines > 0 then
-            for _, ot in ipairs(objLines) do
-                detailLines[#detailLines + 1] = "  - " .. ot
-            end
-            local arrowObjs = {}
-            for k = 1, math.min(#objLines, 2) do
-                arrowObjs[k] = objLines[k]
-            end
-            if #objLines > 2 then
-                arrowObjs[#arrowObjs + 1] = string.format("+%d more", #objLines - 2)
-            end
-            arrowLines[#arrowLines + 1] = qName .. ": " .. table.concat(arrowObjs, ", ")
-        else
-            detailLines[#detailLines + 1] = "  - In area"
-            arrowLines[#arrowLines + 1] = qName
-        end
+        arrowLines[#arrowLines + 1] = "• " .. qName
     end
 
     local loc = first and first.locations and first.locations[1]

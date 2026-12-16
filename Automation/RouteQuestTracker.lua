@@ -18,6 +18,151 @@ RouteQuestTracker._adaptiveMaxWatches = nil
 RouteQuestTracker._lastTrackerHeight = nil
 RouteQuestTracker._clipTrimAttempts = 0
 
+RouteQuestTracker.HIGHLIGHT_BG_COLOR = { 0.96, 0.72, 0.06, 0.18 }
+RouteQuestTracker.HIGHLIGHT_BAR_COLOR = { 1.00, 0.84, 0.18, 0.95 }
+RouteQuestTracker.HIGHLIGHT_BORDER_COLOR = { 0.96, 0.78, 0.22, 0.50 }
+
+local blockHighlights = setmetatable({}, { __mode = "k" })
+local highlightedBlocks = setmetatable({}, { __mode = "k" })
+
+local function ApplyTexColor(tex, c)
+    if not tex or not c then return end
+    if type(tex.SetColorTexture) == "function" then
+        tex:SetColorTexture(c[1], c[2], c[3], c[4])
+    elseif type(tex.SetVertexColor) == "function" then
+        tex:SetVertexColor(c[1], c[2], c[3], c[4])
+    end
+end
+
+local function EnsureBlockHighlight(block)
+    if not block or type(block.CreateTexture) ~= "function" then
+        return nil
+    end
+    local hl = blockHighlights[block]
+    if hl then
+        return hl
+    end
+    local bg = block:CreateTexture(nil, "BACKGROUND")
+    if bg then
+        ApplyTexColor(bg, RouteQuestTracker.HIGHLIGHT_BG_COLOR)
+        if bg.SetPoint then
+            bg:SetPoint("TOPLEFT", block, "TOPLEFT", -6, 3)
+            bg:SetPoint("BOTTOMRIGHT", block, "BOTTOMRIGHT", 4, -3)
+        end
+    end
+    local bar = block:CreateTexture(nil, "BORDER")
+    if bar then
+        ApplyTexColor(bar, RouteQuestTracker.HIGHLIGHT_BAR_COLOR)
+        if bar.SetWidth then bar:SetWidth(3) end
+        if bar.SetPoint then
+            bar:SetPoint("TOPLEFT", block, "TOPLEFT", -6, 3)
+            bar:SetPoint("BOTTOMLEFT", block, "BOTTOMLEFT", -6, -3)
+        end
+    end
+    local top = block:CreateTexture(nil, "BORDER")
+    if top then
+        ApplyTexColor(top, RouteQuestTracker.HIGHLIGHT_BORDER_COLOR)
+        if top.SetHeight then top:SetHeight(1) end
+        if top.SetPoint then
+            top:SetPoint("TOPLEFT", block, "TOPLEFT", -6, 3)
+            top:SetPoint("TOPRIGHT", block, "TOPRIGHT", 4, 3)
+        end
+    end
+    local bottom = block:CreateTexture(nil, "BORDER")
+    if bottom then
+        ApplyTexColor(bottom, RouteQuestTracker.HIGHLIGHT_BORDER_COLOR)
+        if bottom.SetHeight then bottom:SetHeight(1) end
+        if bottom.SetPoint then
+            bottom:SetPoint("BOTTOMLEFT", block, "BOTTOMLEFT", -6, -3)
+            bottom:SetPoint("BOTTOMRIGHT", block, "BOTTOMRIGHT", 4, -3)
+        end
+    end
+    hl = { bg = bg, bar = bar, top = top, bottom = bottom, visible = false }
+    blockHighlights[block] = hl
+    return hl
+end
+
+local function SetBlockHighlightShown(block, shown)
+    if not block then return end
+    local hl = blockHighlights[block]
+    if shown then
+        hl = hl or EnsureBlockHighlight(block)
+        if not hl or hl.visible == true then return end
+        if hl.bg and hl.bg.Show then hl.bg:Show() end
+        if hl.bar and hl.bar.Show then hl.bar:Show() end
+        if hl.top and hl.top.Show then hl.top:Show() end
+        if hl.bottom and hl.bottom.Show then hl.bottom:Show() end
+        hl.visible = true
+        highlightedBlocks[block] = true
+    else
+        if not hl or hl.visible == false then
+            highlightedBlocks[block] = nil
+            return
+        end
+        if hl.bg and hl.bg.Hide then hl.bg:Hide() end
+        if hl.bar and hl.bar.Hide then hl.bar:Hide() end
+        if hl.top and hl.top.Hide then hl.top:Hide() end
+        if hl.bottom and hl.bottom.Hide then hl.bottom:Hide() end
+        hl.visible = false
+        highlightedBlocks[block] = nil
+    end
+end
+
+function RouteQuestTracker:GetBlockHighlightState(block)
+    return block and blockHighlights[block] or nil
+end
+
+function RouteQuestTracker:ComputeActiveHighlightSet(plan, snapshot)
+    local out = {}
+    local first = plan and plan.orderedNodes and plan.orderedNodes[1]
+    if not first then
+        return out
+    end
+    local td = CR.UI and CR.UI.TrackerDock
+    if first.kind == "objective" and td and td.CollectOverlappingAreaQuests then
+        local grouped = td:CollectOverlappingAreaQuests(plan, snapshot, CR.lastAreaRes)
+        if grouped and type(grouped.questSet) == "table" and next(grouped.questSet) ~= nil then
+            return grouped.questSet
+        end
+    end
+    local activeQuests = snapshot and snapshot.activeQuests
+    if type(first.questID) == "number" and first.questID > 0 and activeQuests and activeQuests[first.questID] then
+        out[first.questID] = true
+    end
+    return out
+end
+
+function RouteQuestTracker:UpdateActiveHighlights(plan, snapshot, trackerOverride)
+    if plan ~= nil then
+        self.activeHighlightSet = self:ComputeActiveHighlightSet(plan, snapshot or CR.lastSnapshot)
+    end
+    local activeSet = self.activeHighlightSet or {}
+    local desiredBlocks = {}
+    local trackers = trackerOverride and { trackerOverride } or { _G.QuestObjectiveTracker, _G.CampaignQuestObjectiveTracker }
+    for _, trk in ipairs(trackers) do
+        if trk and type(trk.GetExistingBlock) == "function" then
+            for qID in pairs(activeSet) do
+                local blk = trk:GetExistingBlock(qID)
+                if blk and (not blk.IsShown or blk:IsShown() == true) then
+                    desiredBlocks[blk] = true
+                end
+            end
+        end
+    end
+    local toHide = {}
+    for blk in pairs(highlightedBlocks) do
+        if not desiredBlocks[blk] then
+            toHide[#toHide + 1] = blk
+        end
+    end
+    for _, blk in ipairs(toHide) do
+        SetBlockHighlightShown(blk, false)
+    end
+    for blk in pairs(desiredBlocks) do
+        SetBlockHighlightShown(blk, true)
+    end
+end
+
 function RouteQuestTracker:IsSyncingWatches()
     if self._syncingWatches then return true end
     local now = (_G.GetTime and _G.GetTime()) or 0
@@ -452,6 +597,7 @@ function RouteQuestTracker:SortQuestBlocks(trackerOverride)
             SortSingleTracker(self, _G.CampaignQuestObjectiveTracker, routeOrder, manualPrio)
         end
     end
+    self:UpdateActiveHighlights(nil, nil, trackerOverride)
     self._isSorting = false
     if prof and t0 then prof:End("RouteQuestTracker:SortQuestBlocks", t0, m0) end
 end
@@ -879,6 +1025,7 @@ end
 
 function RouteQuestTracker:OnPlanUpdated(plan, snapshot)
     self:SyncWatches(plan, snapshot)
+    self:UpdateActiveHighlights(plan, snapshot)
     self:InstallHooks()
     self:ScheduleSort()
 end

@@ -324,6 +324,10 @@ function EventBus:DispatchPlan(plan, snapshot)
         if CR.Navigation.Arrow and CR.Navigation.Arrow.Clear then CR.Navigation.Arrow:Clear() end
     end
 
+    if CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.UpdateActiveHighlights then
+        CR.Automation.RouteQuestTracker:UpdateActiveHighlights(plan, snapshot)
+    end
+
     CR.activeJourney = journey
     CR.activeLegIdx = activeLegIdx
     if CR.Config and CR.Config.SaveCommittedPlan and plan and plan.modeSignature then
@@ -605,7 +609,14 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
             evalSnap.freeBagSlots = cap:GetFreeBagSlots()
         end
         if CR.Automation and CR.Automation.VendorRouting and CR.Automation.VendorRouting.ScanBagsForAuctionItems then
-            evalSnap.ahSummary = CR.Automation.VendorRouting:ScanBagsForAuctionItems()
+            local inCombat = _G.InCombatLockdown and _G.InCombatLockdown() == true
+            local now = (_G.GetTime and _G.GetTime()) or 0
+            if not inCombat and (now == 0 or (now - (self._lastAHBagScanAt or 0)) >= 2.0) then
+                evalSnap.ahSummary = CR.Automation.VendorRouting:ScanBagsForAuctionItems()
+                self._lastAHBagScanAt = now
+            elseif prevSnap and prevSnap.ahSummary then
+                evalSnap.ahSummary = prevSnap.ahSummary
+            end
         end
     end
     if hasLiveDur and cap and cap.GetDurabilityInfo then
@@ -644,7 +655,6 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
         self._lastQuestBagSig = newBagSig
         self._lastQuestObjSig = newObjSig
         self._lastQuestObjFinSig = newFinSig
-        self:RefreshObjectiveProgressUI(plan, evalSnap)
         if prof and t0 then
             local ms, kb = prof:End("HandleBagOrDurabilityUpdate", t0, m0, "obj_prog")
             prof:RecordEvent(event or "BAG_UPDATE_DELAYED", "objective_progress", ms, kb)
@@ -796,7 +806,6 @@ function EventBus:HandleQuestProgressUpdate(event)
         self._lastQuestBagSig = bagSig
         self._lastQuestObjSig = objSig
         self._lastQuestObjFinSig = finSig
-        self:RefreshObjectiveProgressUI(plan, prevSnap)
         if prof and t0 then
             local ms, kb = prof:End("HandleQuestProgressUpdate", t0, m0, "progress")
             prof:RecordEvent(event or "QUEST_LOG_UPDATE", "objective_progress", ms, kb)
@@ -1110,7 +1119,7 @@ if _G.CreateFrame then
         elseif event == "BAG_UPDATE_DELAYED" or event == "UPDATE_INVENTORY_DURABILITY" then
             if not EventBus._bagCheckPending and _G.C_Timer and _G.C_Timer.After then
                 EventBus._bagCheckPending = true
-                _G.C_Timer.After(0.2, function()
+                _G.C_Timer.After(0.35, function()
                     EventBus._bagCheckPending = nil
                     EventBus:HandleBagOrDurabilityUpdate(event)
                 end)
@@ -1230,6 +1239,16 @@ if _G.CreateFrame then
             then
                 return
             end
+            if not EventBus._questProgPending and _G.C_Timer and _G.C_Timer.After then
+                EventBus._questProgPending = true
+                _G.C_Timer.After(0.15, function()
+                    EventBus._questProgPending = nil
+                    EventBus:HandleQuestProgressUpdate(event)
+                end)
+            elseif not (_G.C_Timer and _G.C_Timer.After) then
+                EventBus:HandleQuestProgressUpdate(event)
+            end
+            return
         elseif event == "QUEST_TURNED_IN" then
             CR.Config:Init()
             if type(arg1) == "number" and arg1 > 0 then
