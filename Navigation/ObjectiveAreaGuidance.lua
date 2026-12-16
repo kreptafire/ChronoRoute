@@ -47,6 +47,7 @@ end
 function Guidance:InvalidateCache()
     self._lastTargetKey = nil
     self._lastQuestID = nil
+    self._questSpawnCache = {}
 end
 
 local function ResolvePos2DForArea(pt, net)
@@ -249,6 +250,7 @@ function Guidance:Evaluate(activeNode, playerPos, graph, objectiveAreas)
 end
 
 Guidance._entitySpawnCache = {}
+Guidance._questSpawnCache = {}
 
 local function ResolveAreaToUiMap(areaID)
     if type(areaID) ~= "number" then return nil end
@@ -413,6 +415,98 @@ function Guidance:QueryQuestieMapObjectiveDots(questID, filterUiMapID)
                 }
             end
         end
+    end
+    return out
+end
+
+function Guidance:GetQuestSpawnPoints(questID, nodes, graph, uiMapID, snapshot)
+    if type(questID) ~= "number" or questID <= 0 then return {} end
+    local allowCache = type(self._spawnQueryOverride) ~= "function" and type(self._questieMapOverride) ~= "function"
+    local cacheKey = tostring(questID) .. ":" .. tostring(uiMapID or 0)
+    self._questSpawnCache = self._questSpawnCache or {}
+    if allowCache and self._questSpawnCache[cacheKey] ~= nil then
+        return self._questSpawnCache[cacheKey]
+    end
+
+    local out = {}
+    local seenCells = {}
+    local function pushPt(pt)
+        if type(pt) ~= "table" then return end
+        local mx = pt.mapX or pt.x
+        local my = pt.mapY or pt.y
+        if type(mx) ~= "number" or type(my) ~= "number" then return end
+        local m = pt.uiMapID or uiMapID or 0
+        if uiMapID and m ~= 0 and m ~= uiMapID then return end
+        local isMap = (pt.coordSpace == "map") or (math.abs(mx) <= 100 and math.abs(my) <= 100)
+        local step = isMap and 1.5 or 60
+        local cKey = tostring(m) .. ":" .. tostring(math.floor(mx / step)) .. ":" .. tostring(math.floor(my / step))
+        if not seenCells[cKey] then
+            seenCells[cKey] = true
+            out[#out + 1] = pt
+        end
+    end
+
+    for _, pt in ipairs(self:QueryQuestieMapObjectiveDots(questID, uiMapID)) do
+        pushPt(pt)
+    end
+
+    local seenEntities = {}
+    local lc = CR.Graph and CR.Graph.LiveCollapse
+    local qState = snapshot and snapshot.activeQuests and snapshot.activeQuests[questID]
+
+    local function collectLoc(loc, defaultKind)
+        if not loc then return end
+        if not uiMapID or not loc.uiMapID or loc.uiMapID == uiMapID then
+            pushPt(loc)
+        end
+        local prefKind = (defaultKind == "interact" or defaultKind == "object") and "object" or "npc"
+        if loc.objID and not seenEntities["obj:" .. tostring(loc.objID)] then
+            seenEntities["obj:" .. tostring(loc.objID)] = true
+            for _, sp in ipairs(self:QueryLiveEntitySpawns(loc.objID, "object", uiMapID)) do
+                pushPt(sp)
+            end
+        end
+        if loc.npcID and not seenEntities[prefKind .. ":" .. tostring(loc.npcID)] then
+            seenEntities[prefKind .. ":" .. tostring(loc.npcID)] = true
+            for _, sp in ipairs(self:QueryLiveEntitySpawns(loc.npcID, prefKind, uiMapID)) do
+                pushPt(sp)
+            end
+        end
+    end
+
+    if type(nodes) == "table" then
+        for _, n in ipairs(nodes) do
+            if n and n.questID == questID and type(n.locations) == "table" then
+                for _, loc in ipairs(n.locations) do
+                    collectLoc(loc, n.objectiveKind)
+                end
+            end
+        end
+    end
+
+    local rec = graph and graph.quests and graph.quests[questID]
+    if rec and type(rec.objectives) == "table" then
+        local obStates = qState and qState.objectives
+        for idx, ob in ipairs(rec.objectives) do
+            local st = obStates and obStates[idx]
+            local done = (st and st.finished)
+                or (qState and lc and lc.IsQuestObjectiveFinished and lc:IsQuestObjectiveFinished({
+                    objectiveIndex = idx,
+                    itemID = ob.itemID,
+                    locations = ob.locations,
+                    objectiveKind = ob.kind,
+                    text = ob.text,
+                }, ob, qState))
+            if not done then
+                for _, loc in ipairs(ob.locations or {}) do
+                    collectLoc(loc, ob.kind)
+                end
+            end
+        end
+    end
+
+    if allowCache then
+        self._questSpawnCache[cacheKey] = out
     end
     return out
 end

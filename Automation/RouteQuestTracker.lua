@@ -21,9 +21,115 @@ RouteQuestTracker._clipTrimAttempts = 0
 RouteQuestTracker.HIGHLIGHT_BG_COLOR = { 0.96, 0.72, 0.06, 0.18 }
 RouteQuestTracker.HIGHLIGHT_BAR_COLOR = { 1.00, 0.84, 0.18, 0.95 }
 RouteQuestTracker.HIGHLIGHT_BORDER_COLOR = { 0.96, 0.78, 0.22, 0.50 }
+RouteQuestTracker.HIGHLIGHT_HEADER_TEXT_COLOR = { 1.00, 0.90, 0.35, 1.00 }
 
 local blockHighlights = setmetatable({}, { __mode = "k" })
 local highlightedBlocks = setmetatable({}, { __mode = "k" })
+local blockFontState = setmetatable({}, { __mode = "k" })
+
+local function AddOutlineFlag(flags)
+    local f = (type(flags) == "string") and flags or ""
+    if f:find("OUTLINE", 1, true) then
+        return f
+    elseif f ~= "" then
+        return f .. ",OUTLINE"
+    end
+    return "OUTLINE"
+end
+
+local function ApplyFontBold(fs, isHeader, styledList)
+    if not fs or type(fs.GetFont) ~= "function" or type(fs.SetFont) ~= "function" then
+        return
+    end
+    local okF, path, size, flags = pcall(fs.GetFont, fs)
+    if not okF or not path then
+        return
+    end
+    local st = blockFontState[fs]
+    if not st then
+        local r, g, b, a
+        if isHeader and type(fs.GetTextColor) == "function" then
+            local okC, cr, cg, cb, ca = pcall(fs.GetTextColor, fs)
+            if okC then r, g, b, a = cr, cg, cb, ca end
+        end
+        local sx, sy, sr, sg, sb, sa
+        if type(fs.GetShadowOffset) == "function" then
+            local okS, ox, oy = pcall(fs.GetShadowOffset, fs)
+            if okS then sx, sy = ox, oy end
+        end
+        if type(fs.GetShadowColor) == "function" then
+            local okSC, cr, cg, cb, ca = pcall(fs.GetShadowColor, fs)
+            if okSC then sr, sg, sb, sa = cr, cg, cb, ca end
+        end
+        st = {
+            path = path,
+            size = size or 12,
+            flags = flags or "",
+            isHeader = isHeader == true,
+            r = r, g = g, b = b, a = a,
+            sx = sx, sy = sy,
+            sr = sr, sg = sg, sb = sb, sa = sa,
+        }
+        blockFontState[fs] = st
+    end
+    local targetSize = st.isHeader and ((st.size or 12) + 1) or (st.size or 12)
+    local targetFlags = AddOutlineFlag(st.flags)
+    if size ~= targetSize or (flags or "") ~= targetFlags then
+        pcall(fs.SetFont, fs, st.path, targetSize, targetFlags)
+    end
+    if type(fs.SetShadowOffset) == "function" then
+        pcall(fs.SetShadowOffset, fs, 1, -1)
+    end
+    if type(fs.SetShadowColor) == "function" then
+        pcall(fs.SetShadowColor, fs, 0, 0, 0, 0.95)
+    end
+    if st.isHeader and type(fs.SetTextColor) == "function" then
+        local c = RouteQuestTracker.HIGHLIGHT_HEADER_TEXT_COLOR
+        pcall(fs.SetTextColor, fs, c[1], c[2], c[3], c[4])
+    end
+    styledList[fs] = true
+end
+
+local function RestoreBlockFonts(hl)
+    if not hl or not hl.styledFonts then return end
+    for fs in pairs(hl.styledFonts) do
+        local st = blockFontState[fs]
+        if st and fs then
+            if type(fs.SetFont) == "function" and st.path then
+                pcall(fs.SetFont, fs, st.path, st.size, st.flags)
+            end
+            if type(fs.SetShadowOffset) == "function" then
+                pcall(fs.SetShadowOffset, fs, st.sx or 1, st.sy or -1)
+            end
+            if type(fs.SetShadowColor) == "function" and st.sr then
+                pcall(fs.SetShadowColor, fs, st.sr, st.sg, st.sb, st.sa or 1)
+            end
+            if st.isHeader and st.r and type(fs.SetTextColor) == "function" then
+                pcall(fs.SetTextColor, fs, st.r, st.g, st.b, st.a or 1)
+            end
+        end
+        blockFontState[fs] = nil
+    end
+    hl.styledFonts = nil
+    hl.boldApplied = false
+end
+
+local function ApplyBlockBoldStyle(block, hl)
+    if not block or not hl then return end
+    hl.styledFonts = hl.styledFonts or {}
+    local headerFS = block.HeaderText or block.headerText or block.Text
+    if headerFS then
+        ApplyFontBold(headerFS, true, hl.styledFonts)
+    end
+    if type(block.lines) == "table" then
+        for _, line in pairs(block.lines) do
+            if type(line) == "table" and line.Text then
+                ApplyFontBold(line.Text, false, hl.styledFonts)
+            end
+        end
+    end
+    hl.boldApplied = true
+end
 
 local function ApplyTexColor(tex, c)
     if not tex or not c then return end
@@ -77,7 +183,7 @@ local function EnsureBlockHighlight(block)
             bottom:SetPoint("BOTTOMRIGHT", block, "BOTTOMRIGHT", 4, -3)
         end
     end
-    hl = { bg = bg, bar = bar, top = top, bottom = bottom, visible = false }
+    hl = { bg = bg, bar = bar, top = top, bottom = bottom, visible = false, boldApplied = false }
     blockHighlights[block] = hl
     return hl
 end
@@ -87,13 +193,16 @@ local function SetBlockHighlightShown(block, shown)
     local hl = blockHighlights[block]
     if shown then
         hl = hl or EnsureBlockHighlight(block)
-        if not hl or hl.visible == true then return end
-        if hl.bg and hl.bg.Show then hl.bg:Show() end
-        if hl.bar and hl.bar.Show then hl.bar:Show() end
-        if hl.top and hl.top.Show then hl.top:Show() end
-        if hl.bottom and hl.bottom.Show then hl.bottom:Show() end
-        hl.visible = true
-        highlightedBlocks[block] = true
+        if not hl then return end
+        if not hl.visible then
+            if hl.bg and hl.bg.Show then hl.bg:Show() end
+            if hl.bar and hl.bar.Show then hl.bar:Show() end
+            if hl.top and hl.top.Show then hl.top:Show() end
+            if hl.bottom and hl.bottom.Show then hl.bottom:Show() end
+            hl.visible = true
+            highlightedBlocks[block] = true
+        end
+        ApplyBlockBoldStyle(block, hl)
     else
         if not hl or hl.visible == false then
             highlightedBlocks[block] = nil
@@ -103,6 +212,7 @@ local function SetBlockHighlightShown(block, shown)
         if hl.bar and hl.bar.Hide then hl.bar:Hide() end
         if hl.top and hl.top.Hide then hl.top:Hide() end
         if hl.bottom and hl.bottom.Hide then hl.bottom:Hide() end
+        RestoreBlockFonts(hl)
         hl.visible = false
         highlightedBlocks[block] = nil
     end

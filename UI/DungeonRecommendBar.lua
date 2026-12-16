@@ -176,10 +176,16 @@ function DungeonRecommendBar:AnchorBelow(anchorFrame, explicitWidth)
     end
     local f = self:EnsureFrame()
     if not f then return end
+    local w = explicitWidth or (anchorFrame.GetWidth and anchorFrame:GetWidth()) or 0
+    if self._lastFrame == f and self._lastAnchor == anchorFrame and self._lastAnchorWidth == w then
+        return
+    end
+    self._lastFrame = f
+    self._lastAnchor = anchorFrame
+    self._lastAnchorWidth = w
     f:ClearAllPoints()
     f:SetPoint("TOPLEFT", anchorFrame, "BOTTOMLEFT", 0, -3)
     f:SetPoint("TOPRIGHT", anchorFrame, "BOTTOMRIGHT", 0, -3)
-    local w = explicitWidth or (anchorFrame.GetWidth and anchorFrame:GetWidth())
     if type(w) == "number" and w > 0 then
         if f.SetWidth then f:SetWidth(w) end
         if f.header and f.header.SetWidth then
@@ -196,18 +202,37 @@ function DungeonRecommendBar:Refresh(anchorFrame, snapshot, graph, explicitWidth
     local rec = self:GetRecommendedDungeon(snapshot, graph)
     self._currentRec = rec
     if not rec then
-        f:Hide()
+        if self._lastFrame ~= f or self._lastVisible ~= false then
+            f:Hide()
+            self._lastFrame = f
+            self._lastVisible = false
+            self._lastRenderSig = "hidden"
+            self._lastHeight = 0
+        end
         return 0
     end
 
-    f.button.titleTxt:SetText(string.format("%s (%d-%d)", rec.name, rec.minLevel, rec.maxLevel))
+    local title = string.format("%s (%d-%d)", rec.name, rec.minLevel, rec.maxLevel)
+    local info
     if (rec.missingCount or 0) > 0 then
-        f.button.infoTxt:SetText(string.format("%d active, %d missing — Click to prep", rec.activeCount or 0, rec.missingCount or 0))
+        info = string.format("%d active, %d missing — Click to prep", rec.activeCount or 0, rec.missingCount or 0)
     else
-        f.button.infoTxt:SetText(string.format("%d active, ready! — Click to enter", rec.activeCount or 0))
+        info = string.format("%d active, ready! — Click to enter", rec.activeCount or 0)
     end
     local totalH = 62
+    local w = explicitWidth or (anchorFrame and anchorFrame.GetWidth and anchorFrame:GetWidth()) or 0
+    local renderSig = table.concat({ title, info, tostring(anchorFrame), tostring(w) }, "\31")
+    if self._lastFrame == f and self._lastVisible == true and self._lastRenderSig == renderSig then
+        return self._lastHeight or (totalH + 3)
+    end
+
+    f.button.titleTxt:SetText(title)
+    f.button.infoTxt:SetText(info)
     f:SetHeight(totalH)
     f:Show()
-    return totalH + 3
+    self._lastFrame = f
+    self._lastVisible = true
+    self._lastRenderSig = renderSig
+    self._lastHeight = totalH + 3
+    return self._lastHeight
 end

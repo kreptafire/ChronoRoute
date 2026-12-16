@@ -10,6 +10,7 @@ TrackerDock.MIN_TRACKER_HEIGHT = 180
 TrackerDock.GAP = 4
 TrackerDock.OVERLAP_AREA_RADIUS_YARDS = 260
 TrackerDock.PLAYER_IN_AREA_RADIUS_YARDS = 320
+TrackerDock.PLAYER_LIVE_SPAWN_RADIUS_YARDS = 240
 TrackerDock.MAX_OVERLAP_GROUP_QUESTS = 4
 
 local function LocDistYards(a, b)
@@ -1126,45 +1127,87 @@ function TrackerDock:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
         return nil
     end
     local playerPos = snapshot and snapshot.position
+    local firstMapID = first.locations and first.locations[1] and first.locations[1].uiMapID
+    local guidance = CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
+    local graph = plan and plan.graph
+    local maxScan = math.min(#nodes, 24)
+    local maxQuests = self.MAX_OVERLAP_GROUP_QUESTS or 4
+    local overlapRadius = self.OVERLAP_AREA_RADIUS_YARDS or 260
+    local playerRadius = self.PLAYER_IN_AREA_RADIUS_YARDS or 320
+    local liveSpawnRadius = self.PLAYER_LIVE_SPAWN_RADIUS_YARDS or 240
+
+    local nodesByQuest = {}
+    for i = 1, maxScan do
+        local cand = nodes[i]
+        if cand and cand.kind == "objective" and cand.questID then
+            local qList = nodesByQuest[cand.questID]
+            if not qList then
+                qList = {}
+                nodesByQuest[cand.questID] = qList
+            end
+            qList[#qList + 1] = cand
+        end
+    end
+
+    local spawnsByQuest = {}
+    local function getSpawns(qID)
+        local cached = spawnsByQuest[qID]
+        if cached ~= nil then
+            return cached
+        end
+        if guidance and type(guidance.GetQuestSpawnPoints) == "function" then
+            cached = guidance:GetQuestSpawnPoints(qID, nodesByQuest[qID], graph, firstMapID, snapshot) or {}
+        else
+            cached = {}
+        end
+        spawnsByQuest[qID] = cached
+        return cached
+    end
+
     local inOrNearArea = (areaRes and areaRes.mode == "in_area")
-        or (playerPos ~= nil and MinLocToListDist(playerPos, first.locations) <= (self.PLAYER_IN_AREA_RADIUS_YARDS or 320))
+        or (playerPos ~= nil and MinLocToListDist(playerPos, first.locations) <= playerRadius)
+    if not inOrNearArea and playerPos ~= nil then
+        inOrNearArea = (MinLocToListDist(playerPos, getSpawns(first.questID)) <= playerRadius)
+    end
     if not inOrNearArea then
         return nil
     end
 
-    local firstMapID = first.locations and first.locations[1] and first.locations[1].uiMapID
     local groups = {}
     local byQuest = {}
     local questSet = {}
     local nodeSet = {}
-    local maxQuests = self.MAX_OVERLAP_GROUP_QUESTS or 4
-    local maxScan = math.min(#nodes, 12)
-    local overlapRadius = self.OVERLAP_AREA_RADIUS_YARDS or 260
-    local playerRadius = self.PLAYER_IN_AREA_RADIUS_YARDS or 320
+    local activeQuests = snapshot and snapshot.activeQuests
+    local eb = CR.EventBus
 
     for i = 1, maxScan do
         local cand = nodes[i]
         if cand and cand.kind == "objective" and cand.questID then
-            local candMapID = cand.locations and cand.locations[1] and cand.locations[1].uiMapID
-            local sameZone = (not firstMapID or not candMapID or firstMapID == candMapID)
-            if sameZone then
-                local matches = (i == 1)
-                    or (cand.questID == first.questID)
-                    or (ListsOverlapDist(first.locations, cand.locations) <= overlapRadius)
-                    or (playerPos ~= nil and MinLocToListDist(playerPos, cand.locations) <= playerRadius)
-                if matches then
-                    local grp = byQuest[cand.questID]
-                    if not grp then
-                        if #groups < maxQuests then
-                            grp = { questID = cand.questID, nodes = {} }
-                            groups[#groups + 1] = grp
-                            byQuest[cand.questID] = grp
-                            questSet[cand.questID] = true
+            local candAQ = activeQuests and activeQuests[cand.questID]
+            if i == 1 or cand.questID == first.questID or not (candAQ and candAQ.isComplete == true) then
+                local candMapID = cand.locations and cand.locations[1] and cand.locations[1].uiMapID
+                local sameZone = (not firstMapID or not candMapID or firstMapID == candMapID)
+                if sameZone then
+                    local matches = (i == 1)
+                        or (cand.questID == first.questID)
+                        or (ListsOverlapDist(first.locations, cand.locations) <= overlapRadius)
+                        or (playerPos ~= nil and MinLocToListDist(playerPos, cand.locations) <= playerRadius)
+                        or (playerPos ~= nil and MinLocToListDist(playerPos, getSpawns(cand.questID)) <= liveSpawnRadius)
+                        or (eb and eb.IsQuestRecentlyProgressedNear and eb:IsQuestRecentlyProgressedNear(cand.questID, playerPos))
+                    if matches then
+                        local grp = byQuest[cand.questID]
+                        if not grp then
+                            if #groups < maxQuests then
+                                grp = { questID = cand.questID, nodes = {} }
+                                groups[#groups + 1] = grp
+                                byQuest[cand.questID] = grp
+                                questSet[cand.questID] = true
+                            end
                         end
-                    end
-                    if grp then
-                        grp.nodes[#grp.nodes + 1] = cand
-                        if cand.id then nodeSet[cand.id] = true end
+                        if grp then
+                            grp.nodes[#grp.nodes + 1] = cand
+                            if cand.id then nodeSet[cand.id] = true end
+                        end
                     end
                 end
             end

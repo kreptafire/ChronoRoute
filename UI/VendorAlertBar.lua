@@ -179,10 +179,16 @@ function VendorAlertBar:AnchorBelow(anchorFrame, explicitWidth)
     end
     local f = self:EnsureFrame()
     if not f then return end
+    local w = explicitWidth or (anchorFrame.GetWidth and anchorFrame:GetWidth()) or 0
+    if self._lastFrame == f and self._lastAnchor == anchorFrame and self._lastAnchorWidth == w then
+        return
+    end
+    self._lastFrame = f
+    self._lastAnchor = anchorFrame
+    self._lastAnchorWidth = w
     f:ClearAllPoints()
     f:SetPoint("TOPLEFT", anchorFrame, "BOTTOMLEFT", 0, -3)
     f:SetPoint("TOPRIGHT", anchorFrame, "BOTTOMRIGHT", 0, -3)
-    local w = explicitWidth or (anchorFrame.GetWidth and anchorFrame:GetWidth())
     if type(w) == "number" and w > 0 then
         if f.SetWidth then f:SetWidth(w) end
         if f.header and f.header.SetWidth then
@@ -241,6 +247,16 @@ local function FormatAHRowText(node, ahActive, vr)
     return title, summary .. " — " .. action
 end
 
+local function HideAlertFrame(self, f)
+    if self._lastFrame ~= f or self._lastVisible ~= false then
+        f:Hide()
+        self._lastFrame = f
+        self._lastVisible = false
+        self._lastRenderSig = "hidden"
+        self._lastHeight = 0
+    end
+end
+
 function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
     local f = self:EnsureFrame()
     if not f then return 0 end
@@ -249,7 +265,7 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
     if CR.Config and CR.Config.Get and CR.Config:Get("showVendorBanner") == false then
         self._currentNode, self._currentSig = nil, nil
         self._currentAHNode, self._currentAHSig = nil, nil
-        f:Hide()
+        HideAlertFrame(self, f)
         return 0
     end
 
@@ -257,7 +273,7 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
     if not vr or type(vr.GetBannerRecommendation) ~= "function" then
         self._currentNode, self._currentSig = nil, nil
         self._currentAHNode, self._currentAHSig = nil, nil
-        f:Hide()
+        HideAlertFrame(self, f)
         return 0
     end
 
@@ -279,60 +295,86 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
     self._currentAHNode, self._currentAHSig = aNode, aSig
 
     if not vNode and not aNode then
-        f:Hide()
+        HideAlertFrame(self, f)
         return 0
-    end
-
-    if f.header and f.header.Text and f.header.Text.SetText then
-        if vNode and aNode then
-            f.header.Text:SetText("Repair & Auction")
-        elseif aNode then
-            f.header.Text:SetText("Auction House")
-        else
-            f.header.Text:SetText("Repair & Sell")
-        end
     end
 
     local vBtn = f.vendorBtn or f.button
     local ahBtn = f.ahBtn
-    local rowsShown = 0
+    local headerText = (vNode and aNode) and "Repair & Auction" or (aNode and "Auction House" or "Repair & Sell")
+    local vTitle, vInfo = "", ""
     if vNode and vBtn then
-        local title, info = FormatVendorRowText(vNode, vActive)
-        vBtn.titleTxt:SetText(title)
-        vBtn.infoTxt:SetText(info)
-        if vBtn.ClearAllPoints and f.body then
+        vTitle, vInfo = FormatVendorRowText(vNode, vActive)
+    end
+    local aTitle, aInfo = "", ""
+    if aNode and ahBtn then
+        aTitle, aInfo = FormatAHRowText(aNode, aActive, vr)
+    end
+    local rowsShown = ((vNode and vBtn) and 1 or 0) + ((aNode and ahBtn) and 1 or 0)
+    local totalH = (rowsShown >= 2) and 98 or 62
+    local w = explicitWidth or (anchorFrame and anchorFrame.GetWidth and anchorFrame:GetWidth()) or 0
+    local renderSig = table.concat({
+        vNode and "1" or "0",
+        aNode and "1" or "0",
+        vActive and "1" or "0",
+        aActive and "1" or "0",
+        headerText,
+        vTitle,
+        vInfo,
+        aTitle,
+        aInfo,
+        tostring(totalH),
+        tostring(anchorFrame),
+        tostring(w),
+    }, "\31")
+    if self._lastFrame == f and self._lastVisible == true and self._lastRenderSig == renderSig then
+        return self._lastHeight or (totalH + 3)
+    end
+
+    if f.header and f.header.Text and f.header.Text.SetText then
+        f.header.Text:SetText(headerText)
+    end
+
+    local frameChanged = (self._lastFrame ~= f)
+    if vNode and vBtn then
+        vBtn.titleTxt:SetText(vTitle)
+        vBtn.infoTxt:SetText(vInfo)
+        if vBtn.ClearAllPoints and f.body and (frameChanged or not self._vBtnAnchored) then
             vBtn:ClearAllPoints()
             vBtn:SetPoint("TOPLEFT", f.body, "TOPLEFT", 4, -3)
             vBtn:SetPoint("TOPRIGHT", f.body, "TOPRIGHT", -4, -3)
+            self._vBtnAnchored = true
         end
         if vBtn.Show then vBtn:Show() end
-        rowsShown = rowsShown + 1
     elseif vBtn and vBtn.Hide then
         vBtn:Hide()
     end
 
     if aNode and ahBtn then
-        local title, info = FormatAHRowText(aNode, aActive, vr)
-        ahBtn.titleTxt:SetText(title)
-        ahBtn.infoTxt:SetText(info)
-        if ahBtn.ClearAllPoints and f.body then
+        ahBtn.titleTxt:SetText(aTitle)
+        ahBtn.infoTxt:SetText(aInfo)
+        local anchoredToVendor = (vNode ~= nil and vBtn ~= nil)
+        if ahBtn.ClearAllPoints and f.body and (frameChanged or self._lastAhAnchoredToVendor ~= anchoredToVendor) then
             ahBtn:ClearAllPoints()
-            if vNode and vBtn then
+            if anchoredToVendor then
                 ahBtn:SetPoint("TOPLEFT", vBtn, "BOTTOMLEFT", 0, -2)
                 ahBtn:SetPoint("TOPRIGHT", vBtn, "BOTTOMRIGHT", 0, -2)
             else
                 ahBtn:SetPoint("TOPLEFT", f.body, "TOPLEFT", 4, -3)
                 ahBtn:SetPoint("TOPRIGHT", f.body, "TOPRIGHT", -4, -3)
             end
+            self._lastAhAnchoredToVendor = anchoredToVendor
         end
         if ahBtn.Show then ahBtn:Show() end
-        rowsShown = rowsShown + 1
     elseif ahBtn and ahBtn.Hide then
         ahBtn:Hide()
     end
 
-    local totalH = (rowsShown >= 2) and 98 or 62
     f:SetHeight(totalH)
     f:Show()
-    return totalH + 3
+    self._lastFrame = f
+    self._lastVisible = true
+    self._lastRenderSig = renderSig
+    self._lastHeight = totalH + 3
+    return self._lastHeight
 end

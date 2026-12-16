@@ -37,6 +37,7 @@ Config.DEFAULTS = {
     xpBuffRefreshLeadSeconds = 300,
     showDungeonBanner = true,
     showVendorBanner = true,
+    showAHBagMarkers = true,
     showQuestTips = true,
     includeClassQuests = true,
     includeProfessions = true,

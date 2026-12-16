@@ -8607,4 +8607,569 @@ do
     CR.Config:Set("arrowPos", savedPos)
 end
 
+print("[Test 61] AH bag markers (Baganator + Blizzard alpha + tooltip + merchant), zero-stutter detour fast-path, UI/pool prewarm & bold active quest text")
+do
+    local vr = assert(CR.Automation.VendorRouting, "VendorRouting required")
+    local vb = assert(CR.UI.VendorAlertBar, "VendorAlertBar required")
+    local dr = assert(CR.UI.DungeonRecommendBar, "DungeonRecommendBar required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local rqt = assert(CR.Automation.RouteQuestTracker, "RouteQuestTracker required")
+
+    -- Save globals & state
+    local savedAuc = _G.Auctionator
+    local savedBag = _G.Baganator
+    local savedContainer = _G.C_Container
+    local savedItem = _G.C_Item
+    local savedGetInfo = _G.GetItemInfo
+    local savedNumSlots = _G.GetContainerNumSlots
+    local savedCF = _G.CreateFrame
+    local savedCombined = _G.ContainerFrameCombinedBags
+    local savedCF1 = _G.ContainerFrame1
+    local savedCF1Item1 = _G.ContainerFrame1Item1
+    local savedCF1Item2 = _G.ContainerFrame1Item2
+    local savedGT = _G.GameTooltip
+    local savedTDP = _G.TooltipDataProcessor
+    local savedEnum = _G.Enum
+    local savedWM = _G.WorldMapFrame
+    local savedMM = _G.Minimap
+    local savedPrint = CR.Print
+    local savedMarkDirty = eb.MarkDirty
+    local savedDispatch = eb.DispatchPlan
+    local savedRqtUpdate = rqt.OnPlanUpdated
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedVBFrame = vb.frame
+    local savedDRFrame = dr.frame
+    local savedShowBagMarkers = CR.Config:Get("showAHBagMarkers")
+    local savedBaganatorReg = vr._baganatorRegistered
+    local savedBaganatorCB = vr._baganatorCallbacks
+    local savedTooltipHooked = vr._tooltipHooked
+    local savedLastAHSum = vr._lastAHSummary
+    local savedDetour, savedAHDetour = vr._userRequestedDetour, vr._userRequestedAHDetour
+    local savedOVR = vr._serviceOverride
+
+    CR.Config:Set("showAHBagMarkers", true)
+    vr._baganatorRegistered = false
+    vr._baganatorCallbacks = nil
+    vr._tooltipHooked = false
+
+    -- 1) Baganator + Blizzard default bag AH item markers + tooltip + merchant reminder
+    local bagItems = {
+        [0] = {
+            [1] = { itemID = 77001, itemLink = "|cff1eff00|Hitem:77001::::::::60:::::::|h[Rich BoE]|h|r", stackCount = 1, quality = 2, isBound = false },
+            [2] = { itemID = 77002, itemLink = "|cff9d9d9d|Hitem:77002::::::::60:::::::|h[Vendor Trash]|h|r", stackCount = 1, quality = 0, isBound = false },
+        },
+    }
+    local itemDB = {
+        [77001] = { name = "Rich BoE", q = 2, sell = 1000, cid = 4, scid = 1, bt = 2, ah = 80000 },
+        [77002] = { name = "Vendor Trash", q = 0, sell = 500, cid = 15, scid = 0, bt = 0, ah = 100 },
+    }
+    _G.C_Container = {
+        GetContainerNumSlots = function(b) return b == 0 and 2 or 0 end,
+        GetContainerItemInfo = function(b, s) return bagItems[b] and bagItems[b][s] or nil end,
+        GetContainerItemQuestInfo = function() return { isQuestItem = false } end,
+    }
+    _G.C_Item = {
+        GetItemInfo = function(arg)
+            local id = type(arg) == "number" and arg or tonumber(tostring(arg):match("item:(%d+)"))
+            local row = itemDB[id]
+            if not row then return nil end
+            return row.name, nil, row.q, 60, 50, nil, nil, 1, nil, nil, row.sell, row.cid, row.scid, row.bt
+        end,
+    }
+    _G.GetItemInfo = _G.C_Item.GetItemInfo
+    _G.Auctionator = {
+        API = {
+            v1 = {
+                GetAuctionPriceByItemLink = function(_, link)
+                    local id = tonumber(tostring(link):match("item:(%d+)"))
+                    return itemDB[id] and itemDB[id].ah or nil
+                end,
+                GetAuctionPriceByItemID = function(_, id)
+                    return itemDB[id] and itemDB[id].ah or nil
+                end,
+                GetVendorPriceByItemID = function(_, id)
+                    return itemDB[id] and itemDB[id].sell or nil
+                end,
+            },
+        },
+    }
+
+    local registeredWidget = nil
+    local baganatorRefreshes = 0
+    _G.Baganator = {
+        Constants = { RefreshReason = { ItemWidgets = "ItemWidgets" } },
+        API = {
+            RegisterCornerWidget = function(label, id, onUpdate, onInit, defaultPos, isFast)
+                registeredWidget = { label = label, id = id, onUpdate = onUpdate, onInit = onInit, defaultPos = defaultPos, isFast = isFast }
+            end,
+            RequestItemButtonsRefresh = function()
+                baganatorRefreshes = baganatorRefreshes + 1
+            end,
+        },
+    }
+
+    local function MakeMockFrame(kind, name, parent)
+        local obj = { _kind = kind, _name = name, _parent = parent, _shown = true, _alpha = 1, _alphaCalls = 0, _points = {} }
+        function obj:SetSize(w, h) self._w, self._h = w, h end
+        function obj:EnableMouse(v) self._mouse = v end
+        function obj:SetFrameLevel(l) self._level = l end
+        function obj:GetFrameLevel() return self._level or 1 end
+        function obj:SetAllPoints(p) self._allPoints = p end
+        function obj:SetPoint(...) self._points[#self._points + 1] = { ... } end
+        function obj:ClearAllPoints() self._points = {} end
+        function obj:SetColorTexture(r, g, b, a) self._color = { r, g, b, a } end
+        function obj:SetVertexColor(r, g, b, a) self._color = { r, g, b, a } end
+        function obj:Show() self._shown = true end
+        function obj:Hide() self._shown = false end
+        function obj:IsShown() return self._shown == true end
+        function obj:SetAlpha(a) self._alpha = a; self._alphaCalls = self._alphaCalls + 1 end
+        function obj:GetAlpha() return self._alpha end
+        function obj:SetText(t) self._text = t end
+        function obj:SetTextColor(r, g, b, a) self._tc = { r, g, b, a } end
+        function obj:GetFont() return "Fonts\\FRIZQT__.TTF", 10, "" end
+        function obj:SetFont(p, sz, fl) self._font = { p, sz, fl } end
+        function obj:SetJustifyH() end
+        function obj:SetJustifyV() end
+        function obj:CreateTexture() return MakeMockFrame("Texture", nil, self) end
+        function obj:CreateFontString() return MakeMockFrame("FontString", nil, self) end
+        return obj
+    end
+    _G.CreateFrame = function(kind, name, parent)
+        return MakeMockFrame(kind, name, parent)
+    end
+
+    -- Mock Blizzard combined bag buttons (bag 0 slot 1 & slot 2)
+    local blizzBtn1 = MakeMockFrame("Button")
+    blizzBtn1.GetBagID = function() return 0 end
+    blizzBtn1.GetID = function() return 1 end
+    local blizzBtn2 = MakeMockFrame("Button")
+    blizzBtn2.GetBagID = function() return 0 end
+    blizzBtn2.GetID = function() return 2 end
+    _G.ContainerFrameCombinedBags = {
+        IsShown = function() return true end,
+        EnumerateValidItems = function()
+            return ipairs({ blizzBtn1, blizzBtn2 })
+        end,
+    }
+    _G.ContainerFrame1 = nil
+
+    vr:RefreshBagMarkers(true)
+    assertTrue(registeredWidget ~= nil and registeredWidget.id == "chronoroute_ah", "Must register Baganator corner widget 'chronoroute_ah'")
+    assertEq(baganatorRefreshes, 1, "RefreshBagMarkers must request Baganator item buttons refresh")
+    local wFrame = registeredWidget.onInit(blizzBtn1)
+    assertTrue(wFrame ~= nil and wFrame.text._text == "AH", "Baganator widget init must create compact 'AH' badge")
+    assertEq(registeredWidget.onUpdate(wFrame, {
+        itemID = 77001, itemLink = bagItems[0][1].itemLink, stackCount = 1, quality = 2, isBound = false,
+        itemLocation = { GetBagAndSlot = function() return 0, 1 end },
+    }), true, "Baganator onUpdate must return true for AH-worthy bag slot 0:1")
+    assertEq(registeredWidget.onUpdate(wFrame, {
+        itemID = 77002, itemLink = bagItems[0][2].itemLink, stackCount = 1, quality = 0, isBound = false,
+        itemLocation = { GetBagAndSlot = function() return 0, 2 end },
+    }), false, "Baganator onUpdate must return false for cheap vendor trash slot 0:2")
+
+    local badge1 = vr:GetBlizzBadgeForTest(blizzBtn1)
+    local badge2 = vr:GetBlizzBadgeForTest(blizzBtn2)
+    assertTrue(badge1 ~= nil and badge1._alpha == 1, "Blizzard slot 0:1 AH item must show alpha=1 badge")
+    assertEq(badge2, nil, "Blizzard slot 0:2 non-AH item must not allocate unnecessary badge")
+    assertEq(blizzBtn1.crBadge, nil, "Blizzard bag button must never be mutated (taint-free)")
+    local prevAlphaCalls = badge1._alphaCalls
+    vr:RefreshBlizzardBagMarkers()
+    assertEq(badge1._alphaCalls, prevAlphaCalls, "Repeat Blizzard bag refresh with unchanged state must not churn SetAlpha")
+    -- Moving AH item out fades existing badge cleanly with SetAlpha(0)
+    bagItems[0][1] = bagItems[0][2]
+    vr:RefreshBagMarkers(true)
+    assertEq(badge1._alpha, 0, "Cleared AH slot must fade Blizzard badge via SetAlpha(0)")
+    -- Restore slot 1 for tooltip & merchant tests
+    bagItems[0][1] = { itemID = 77001, itemLink = "|cff1eff00|Hitem:77001::::::::60:::::::|h[Rich BoE]|h|r", stackCount = 1, quality = 2, isBound = false }
+    vr:RefreshBagMarkers(true)
+
+    -- Tooltip AH warning & Merchant-open chat reminder
+    local ttLines = {}
+    _G.TooltipDataProcessor = nil
+    _G.GameTooltip = {
+        HookScript = function(selfGT, ev, fn)
+            if ev == "OnTooltipSetItem" then selfGT._onItem = fn end
+        end,
+        GetItem = function() return "Rich BoE", bagItems[0][1].itemLink end,
+        AddLine = function(_, line) ttLines[#ttLines + 1] = line end,
+    }
+    vr._tooltipHooked = false
+    vr:InstallTooltipHook()
+    assertTrue(_G.GameTooltip._onItem ~= nil, "InstallTooltipHook must attach to GameTooltip OnTooltipSetItem")
+    _G.GameTooltip:_onItem()
+    assertTrue(#ttLines >= 1 and ttLines[1]:find("Save for AH", 1, true) ~= nil, "Tooltip must warn 'ChronoRoute: Save for AH' for profitable items")
+
+    local prints = {}
+    CR.Print = function(_, msg) prints[#prints + 1] = msg end
+    _G.C_MerchantFrame = nil
+    vr:OnMerchantShow()
+    local sawReminder = false
+    for _, p in ipairs(prints) do
+        if p:find("AH Reminder:", 1, true) and p:find("marked [AH]", 1, true) then
+            sawReminder = true
+        end
+    end
+    assertTrue(sawReminder, "OnMerchantShow must remind user about [AH] marked items")
+
+    -- 2) Zero-stutter detour click fast-path (0 MarkDirty solves & 0 Blizzard watch syncs)
+    local dirtyCount, watchSyncCount, dispatchedSkipFlag = 0, 0, nil
+    eb.MarkDirty = function() dirtyCount = dirtyCount + 1 end
+    rqt.OnPlanUpdated = function() watchSyncCount = watchSyncCount + 1 end
+    eb.DispatchPlan = function(_, p, s, opts)
+        CR.currentPlan = p
+        dispatchedSkipFlag = opts and opts.skipWatchSync or false
+    end
+    vr._serviceOverride = {
+        { faction = "A", mapID = 1453, mapName = "Stormwind City", name = "Aldric Moore", npcID = 1285, service = "repair", x = 56.6, y = 61.5 },
+    }
+    CR.lastSnapshot = {
+        flavor = "forever", faction = "Alliance",
+        position = { uiMapID = 1453, instanceID = 0, x = 57.0, y = 62.0, mapX = 57.0, mapY = 62.0, coordSpace = "map" },
+        freeBagSlots = 8, trashCount = 2, hasTrash = true, lowestDurability = 75, damagedSlots = 2, hasDamagedGear = true,
+        ahSummary = vr._lastAHSummary,
+    }
+    CR.currentPlan = {
+        orderedNodes = { { id = "obj:101:1", kind = "objective", questID = 101, locations = { CR.lastSnapshot.position } } },
+        graph = { quests = {} },
+    }
+    vr:RequestVendorDetour()
+    assertEq(dirtyCount, 0, "Clicking Repair & Sell must NOT trigger full MarkDirty route re-solve")
+    assertEq(dispatchedSkipFlag, true, "Detour fast-path must pass skipWatchSync=true to avoid Blizzard watch thrash")
+    assertEq(watchSyncCount, 0, "Detour fast-path DispatchPlan must skip RouteQuestTracker watch sync")
+    assertEq(CR.currentPlan.orderedNodes[1].kind, "vendor", "Detour fast-path must immediately inject vendor Step #1")
+    vr:CancelVendorDetour()
+    assertEq(dirtyCount, 0, "Canceling vendor detour must NOT trigger full route re-solve")
+    assertEq(CR.currentPlan.orderedNodes[1].id, "obj:101:1", "Canceling detour must immediately restore Step #1 quest")
+
+    -- 3) VendorAlertBar & DungeonRecommendBar render-signature caching + MapLines PrewarmPools & _crHidden
+    local function CountedMockText()
+        local t = { _calls = 0 }
+        function t:SetText(v) self._text = v; self._calls = self._calls + 1 end
+        return t
+    end
+    local function CountedMockRow()
+        local r = { titleTxt = CountedMockText(), infoTxt = CountedMockText(), _shown = false, _ptCalls = 0 }
+        function r:Show() self._shown = true end
+        function r:Hide() self._shown = false end
+        function r:IsShown() return self._shown end
+        function r:ClearAllPoints() self._ptCalls = self._ptCalls + 1 end
+        function r:SetPoint() self._ptCalls = self._ptCalls + 1 end
+        return r
+    end
+    local vRowC, aRowC = CountedMockRow(), CountedMockRow()
+    local vbCacheMock = {
+        _w = 240, _h = 56, _shown = false, _ptCalls = 0, _hideCalls = 0, _showCalls = 0,
+        SetWidth = function(s, w) s._w = w end, GetWidth = function(s) return s._w end,
+        SetHeight = function(s, h) s._h = h end, GetHeight = function(s) return s._h end,
+        ClearAllPoints = function(s) s._ptCalls = s._ptCalls + 1 end,
+        SetPoint = function(s) s._ptCalls = s._ptCalls + 1 end,
+        Show = function(s) s._shown = true; s._showCalls = s._showCalls + 1 end,
+        Hide = function(s) s._shown = false; s._hideCalls = s._hideCalls + 1 end,
+        IsShown = function(s) return s._shown end,
+        header = { SetWidth = function() end, Text = CountedMockText() },
+        body = {}, vendorBtn = vRowC, button = vRowC, ahBtn = aRowC,
+    }
+    local anchorC = { GetWidth = function() return 264 end }
+    vb.frame = vbCacheMock
+    vb._lastFrame = nil
+    vb:Refresh(anchorC, CR.lastSnapshot, CR.currentPlan, 264)
+    local pt1, txt1 = vbCacheMock._ptCalls, vRowC.titleTxt._calls
+    vb:Refresh(anchorC, CR.lastSnapshot, CR.currentPlan, 264)
+    assertEq(vbCacheMock._ptCalls, pt1, "Identical VendorAlertBar refresh must skip ClearAllPoints/SetPoint")
+    assertEq(vRowC.titleTxt._calls, txt1, "Identical VendorAlertBar refresh must skip redundant SetText")
+
+    local drRow = CountedMockRow()
+    local drCacheMock = {
+        _w = 240, _h = 62, _shown = false, _ptCalls = 0,
+        SetWidth = function(s, w) s._w = w end, GetWidth = function(s) return s._w end,
+        SetHeight = function(s, h) s._h = h end, GetHeight = function(s) return s._h end,
+        ClearAllPoints = function(s) s._ptCalls = s._ptCalls + 1 end,
+        SetPoint = function(s) s._ptCalls = s._ptCalls + 1 end,
+        Show = function(s) s._shown = true end,
+        Hide = function(s) s._shown = false end,
+        IsShown = function(s) return s._shown end,
+        header = { SetWidth = function() end },
+        button = drRow,
+    }
+    dr.frame = drCacheMock
+    dr._lastFrame = nil
+    local savedGetRec = dr.GetRecommendedDungeon
+    dr.GetRecommendedDungeon = function()
+        return { name = "The Deadmines", minLevel = 17, maxLevel = 24, activeCount = 3, missingCount = 2 }
+    end
+    dr:Refresh(anchorC, CR.lastSnapshot, CR.currentPlan.graph, 264)
+    local dPt1, dTxt1 = drCacheMock._ptCalls, drRow.titleTxt._calls
+    dr:Refresh(anchorC, CR.lastSnapshot, CR.currentPlan.graph, 264)
+    assertEq(drCacheMock._ptCalls, dPt1, "Identical DungeonRecommendBar refresh must skip ClearAllPoints/SetPoint")
+    assertEq(drRow.titleTxt._calls, dTxt1, "Identical DungeonRecommendBar refresh must skip SetText")
+    dr.GetRecommendedDungeon = savedGetRec
+
+    -- MapLines PrewarmPools & _crHidden HidePool short-circuit
+    local savedWP, savedWAP, savedWFP = ml.worldPool, ml.worldAreaPool, ml.worldFillPool
+    local savedMP, savedMAP, savedMFP = ml.minimapPool, ml.minimapAreaPool, ml.minimapFillPool
+    local savedPrewarmed = ml._poolsPrewarmed
+    ml.worldPool, ml.worldAreaPool, ml.worldFillPool = {}, {}, {}
+    ml.minimapPool, ml.minimapAreaPool, ml.minimapFillPool = {}, {}, {}
+    ml._poolsPrewarmed = false
+    local mockCanvas = MakeMockFrame("Frame", "MockWMCanvas")
+    mockCanvas.CreateLine = function() return MakeMockFrame("Line", nil, mockCanvas) end
+    local mockMM = MakeMockFrame("Frame", "MockMM")
+    mockMM.CreateLine = function() return MakeMockFrame("Line", nil, mockMM) end
+    _G.WorldMapFrame = { ScrollContainer = mockCanvas, GetCanvas = function() return mockCanvas end }
+    _G.Minimap = mockMM
+    ml:PrewarmPools({ worldLines = 4, worldAreas = 3, worldFills = 5, minimapLines = 4, minimapAreas = 2, minimapFills = 3 })
+    assertEq(#ml.worldPool, 4, "PrewarmPools must pre-allocate world line pool")
+    assertEq(#ml.worldFillPool, 5, "PrewarmPools must pre-allocate world fill pool")
+    assertEq(#ml.minimapFillPool, 3, "PrewarmPools must pre-allocate minimap fill pool")
+    assertEq(ml.worldFillPool[1]._crHidden, true, "Prewarmed pool textures must start marked hidden")
+    local hideSpyCount = 0
+    ml.worldFillPool[1].Hide = function(s) hideSpyCount = hideSpyCount + 1; s._shown = false end
+    ml:HidePool(ml.worldFillPool)
+    assertEq(hideSpyCount, 0, "HidePool must short-circuit already-hidden textures via _crHidden")
+
+    ml.worldPool, ml.worldAreaPool, ml.worldFillPool = savedWP, savedWAP, savedWFP
+    ml.minimapPool, ml.minimapAreaPool, ml.minimapFillPool = savedMP, savedMAP, savedMFP
+    ml._poolsPrewarmed = savedPrewarmed
+
+    -- 4) RouteQuestTracker bold text styling on highlighted active quests & clean restore
+    local function MakeFontStringMock(path, size, flags, r, g, b)
+        local fs = { _path = path, _size = size, _flags = flags, _r = r, _g = g, _b = b, _a = 1, _sx = 1, _sy = -1 }
+        function fs:GetFont() return self._path, self._size, self._flags end
+        function fs:SetFont(p, sz, fl) self._path, self._size, self._flags = p, sz, fl end
+        function fs:GetTextColor() return self._r, self._g, self._b, self._a end
+        function fs:SetTextColor(cr, cg, cb, ca) self._r, self._g, self._b, self._a = cr, cg, cb, ca end
+        function fs:GetShadowOffset() return self._sx, self._sy end
+        function fs:SetShadowOffset(x, y) self._sx, self._sy = x, y end
+        function fs:GetShadowColor() return 0, 0, 0, 0.7 end
+        function fs:SetShadowColor() end
+        return fs
+    end
+    local hdrFS = MakeFontStringMock("Fonts\\FRIZQT__.TTF", 12, "", 0.85, 0.70, 0.0)
+    local lineFS = MakeFontStringMock("Fonts\\FRIZQT__.TTF", 11, "", 0.80, 0.80, 0.80)
+    local boldBlock = {
+        _shown = true,
+        HeaderText = hdrFS,
+        lines = { { Text = lineFS } },
+        IsShown = function(s) return s._shown end,
+        CreateTexture = function() return MakeMockFrame("Texture") end,
+    }
+    local p61 = { orderedNodes = { { id = "obj:61001:1", kind = "objective", questID = 61001 } } }
+    local s61 = { activeQuests = { [61001] = { questID = 61001, objectives = {} } } }
+    local savedLastArea = CR.lastAreaRes
+    CR.lastAreaRes = nil
+    rqt:UpdateActiveHighlights(p61, s61, {
+        GetExistingBlock = function(_, qID) return qID == 61001 and boldBlock or nil end,
+    })
+    assertEq(hdrFS._size, 13, "Highlighted quest header text must scale up (12 -> 13)")
+    assertTrue(hdrFS._flags:find("OUTLINE", 1, true) ~= nil, "Highlighted quest header text must add OUTLINE bold weight")
+    assertTrue(hdrFS._r >= 0.99 and hdrFS._g >= 0.88, "Highlighted quest header text must shift to bright gold")
+    assertTrue(lineFS._flags:find("OUTLINE", 1, true) ~= nil, "Highlighted quest objective line text must add OUTLINE bold weight")
+    assertEq(hdrFS.crFont, nil, "Blizzard FontString must remain completely unmodified (taint-free)")
+
+    rqt:UpdateActiveHighlights({ orderedNodes = {} }, s61, {
+        GetExistingBlock = function() return boldBlock end,
+    })
+    assertEq(hdrFS._size, 12, "Unhighlighting must restore exact original quest header font size")
+    assertEq(hdrFS._flags, "", "Unhighlighting must restore exact original quest header font flags")
+    assertEq(hdrFS._r, 0.85, "Unhighlighting must restore exact original header text color")
+    assertEq(lineFS._flags, "", "Unhighlighting must restore exact original objective font flags")
+
+    -- Restore all saved state
+    CR.lastAreaRes = savedLastArea
+    _G.Auctionator = savedAuc
+    _G.Baganator = savedBag
+    _G.C_Container = savedContainer
+    _G.C_Item = savedItem
+    _G.GetItemInfo = savedGetInfo
+    _G.GetContainerNumSlots = savedNumSlots
+    _G.CreateFrame = savedCF
+    _G.ContainerFrameCombinedBags = savedCombined
+    _G.ContainerFrame1 = savedCF1
+    _G.ContainerFrame1Item1 = savedCF1Item1
+    _G.ContainerFrame1Item2 = savedCF1Item2
+    _G.GameTooltip = savedGT
+    _G.TooltipDataProcessor = savedTDP
+    _G.Enum = savedEnum
+    _G.WorldMapFrame = savedWM
+    _G.Minimap = savedMM
+    CR.Print = savedPrint
+    eb.MarkDirty = savedMarkDirty
+    eb.DispatchPlan = savedDispatch
+    rqt.OnPlanUpdated = savedRqtUpdate
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    vb.frame, vb._lastFrame = savedVBFrame, nil
+    dr.frame, dr._lastFrame = savedDRFrame, nil
+    CR.Config:Set("showAHBagMarkers", savedShowBagMarkers)
+    vr._baganatorRegistered = savedBaganatorReg
+    vr._baganatorCallbacks = savedBaganatorCB
+    vr._tooltipHooked = savedTooltipHooked
+    vr._lastAHSummary = savedLastAHSum
+    vr._userRequestedDetour, vr._userRequestedAHDetour = savedDetour, savedAHDetour
+    vr._serviceOverride = savedOVR
+end
+
+print("[Test 62] Live dynamic multi-spawn & co-progress overlapping-area grouping (Silithus Deadly Desert Venom + Stepping Up Security)")
+do
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local guidance = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local qapi = assert(CR.Compat.QuestAPI, "QuestAPI required")
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+    local rqt = assert(CR.Automation.RouteQuestTracker, "RouteQuestTracker required")
+    local arr = assert(CR.Navigation.Arrow, "Arrow required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+
+    local savedPlan, savedSnap = CR.currentPlan, CR.lastSnapshot
+    local savedAreaRes = CR.lastAreaRes
+    local savedSpawnOvr = guidance._spawnQueryOverride
+    local savedQMapOvr = guidance._questieMapOverride
+    local savedInTravel = ml.isTravelPhase
+    local savedOverlapPlan, savedOverlapSig = eb._lastOverlapPlan, eb._lastOverlapGroupSig
+    local savedRecentProg = eb._recentActiveProgress
+    local savedTDRefresh = td.Refresh
+    local savedRqtUpdate = rqt.UpdateActiveHighlights
+    local savedArrUpdate = arr.UpdateLabels
+    local savedGetPos = cap.GetPosition
+    local savedGetActive = qapi.GetActiveQuests
+
+    ml.isTravelPhase = false
+    eb._recentActiveProgress = {}
+
+    local eastPos = { uiMapID = 1451, instanceID = 1, x = 56.0, y = 28.5, mapX = 56.0, mapY = 28.5, coordSpace = "map" }
+    local westPos = { uiMapID = 1451, instanceID = 1, x = 31.7, y = 34.8, mapX = 31.7, mapY = 34.8, coordSpace = "map" }
+
+    -- Quests 8277 (Deadly Desert Venom) and 8281 (Stepping Up Security): far centroids (~1100y apart)
+    -- but western spawns overlap at (31.7, 34.8) / (31.5, 35.0)
+    local g62 = qg:New():BuildFromRecords({
+        [8277] = {
+            questID = 8277, name = "Deadly Desert Venom", questLevel = 55, minLevel = 54,
+            objectives = {
+                { index = 1, kind = "loot", text = "2/8 Stonelash Scorpid Stinger", itemID = 20373, itemCount = 8,
+                  locations = { { uiMapID = 1451, instanceID = 1, x = 55.97, y = 28.67, mapX = 55.97, mapY = 28.67, coordSpace = "map", npcID = 11735 } } },
+                { index = 2, kind = "loot", text = "5/8 Sand Skitterer Fang", itemID = 20376, itemCount = 8,
+                  locations = { { uiMapID = 1451, instanceID = 1, x = 55.50, y = 28.07, mapX = 55.50, mapY = 28.07, coordSpace = "map", npcID = 11738 } } },
+            },
+        },
+        [8281] = {
+            questID = 8281, name = "Stepping Up Security", questLevel = 57, minLevel = 54,
+            objectives = {
+                { index = 1, kind = "kill", text = "1/20 Dredge Crusher slain",
+                  locations = { { uiMapID = 1451, instanceID = 1, x = 39.14, y = 51.33, mapX = 39.14, mapY = 51.33, coordSpace = "map", npcID = 11741 } } },
+            },
+        },
+    })
+    local node8277 = {
+        id = "obj:8277:1", kind = "objective", questID = 8277, objectiveIndices = { 1, 2 },
+        locations = g62.quests[8277].objectives[1].locations,
+    }
+    local node8281 = g62.nodes["obj:8281:1"]
+    local plan62 = { mode = "auto", preset = "leveling", graph = g62, orderedNodes = { node8277, node8281 } }
+    local active62 = {
+        [8277] = { questID = 8277, isComplete = false, objectives = {
+            { text = "2/8 Stonelash Scorpid Stinger", numFulfilled = 2, numRequired = 8, finished = false },
+            { text = "5/8 Sand Skitterer Fang", numFulfilled = 5, numRequired = 8, finished = false },
+        } },
+        [8281] = { questID = 8281, isComplete = false, objectives = {
+            { text = "1/20 Dredge Crusher slain", numFulfilled = 1, numRequired = 20, finished = false },
+        } },
+    }
+    local snap62 = { position = eastPos, activeQuests = active62 }
+
+    guidance._questieMapOverride = function() return {} end
+    guidance._spawnQueryOverride = function(entityID)
+        if entityID == 11735 or entityID == 11738 then
+            return { [1451] = { { 55.8, 28.4 }, { 31.7, 34.8 } } }
+        elseif entityID == 11741 then
+            return { [1451] = { { 39.1, 51.3 }, { 31.5, 35.0 } } }
+        end
+        return {}
+    end
+
+    -- 1) Standing at east Silithus (56.0, 28.5): only 8277 is local -> NOT grouped
+    assertEq(td:CollectOverlappingAreaQuests(plan62, snap62, nil), nil, "East spawns alone must NOT group distant Stepping Up Security")
+
+    -- Spy UI sync calls
+    local tdRefreshCalls, rqtCalls, arrowTitle, hlSets = 0, 0, nil, nil
+    td.Refresh = function() tdRefreshCalls = tdRefreshCalls + 1 end
+    rqt.UpdateActiveHighlights = function(selfRqt, p, s)
+        rqtCalls = rqtCalls + 1
+        hlSets = selfRqt:ComputeActiveHighlightSet(p, s)
+    end
+    local savedArrTarget = arr.target
+    arr.target = { pos = eastPos }
+    arr.UpdateLabels = function(_, t) arrowTitle = t end
+
+    -- Seed initial overlap state at east
+    CR.currentPlan, CR.lastSnapshot = plan62, snap62
+    eb._lastOverlapPlan = plan62
+    eb._lastOverlapGroupSig = "8277"
+
+    -- 2) Player rides west to (31.7, 34.8): live spawn overlap dynamically groups 8277 + 8281!
+    local changedWest = eb:SyncLiveAreaOverlap(westPos)
+    assertEq(changedWest, true, "Moving into western overlapping spawns must trigger live overlap group transition")
+    assertEq(tdRefreshCalls, 1, "Dynamic group transition must refresh TrackerDock")
+    assertEq(rqtCalls, 1, "Dynamic group transition must update Tracker highlight + bold")
+    assertTrue(hlSets and hlSets[8277] and hlSets[8281], "Both 8277 and 8281 must highlight together in western overlap")
+    assertEq(arrowTitle, "Area Objectives (2 quests)", "Arrow title must dynamically collapse into 2-quest Area Objectives")
+
+    -- Repeat at west without changing set -> zero redundant refreshes
+    assertEq(eb:SyncLiveAreaOverlap(westPos), false, "Steady overlap at west must not re-fire TrackerDock refresh")
+    assertEq(tdRefreshCalls, 1, "Steady overlap must keep TrackerDock refresh count at 1")
+
+    -- 3) Moving back east (56.0, 28.5) dynamically ungroups back to 8277 only
+    local changedEast = eb:SyncLiveAreaOverlap(eastPos)
+    assertEq(changedEast, true, "Moving away from overlap back east must ungroup dynamically")
+    assertTrue(hlSets and hlSets[8277] and not hlSets[8281], "Returning east must unhighlight 8281")
+
+    -- 4) Live co-progress proof: even if QuestieDB has ZERO spawns for 8281, killing a Dredge Crusher at (31.7, 34.8) groups 8281!
+    guidance._spawnQueryOverride = function(entityID)
+        if entityID == 11735 or entityID == 11738 then
+            return { [1451] = { { 55.8, 28.4 }, { 31.7, 34.8 } } }
+        end
+        return {}
+    end
+    guidance:InvalidateCache()
+    snap62.position = westPos
+    eb._recentActiveProgress = {}
+    eb._lastOverlapPlan = plan62
+    eb._lastOverlapGroupSig = "8277"
+    cap.GetPosition = function() return westPos end
+    qapi.GetActiveQuests = function()
+        return {
+            [8277] = { questID = 8277, isComplete = false, objectives = {
+                { text = "2/8 Stonelash Scorpid Stinger", numFulfilled = 2, numRequired = 8, finished = false },
+                { text = "5/8 Sand Skitterer Fang", numFulfilled = 5, numRequired = 8, finished = false },
+            } },
+            [8281] = { questID = 8281, isComplete = false, objectives = {
+                { text = "2/20 Dredge Crusher slain", numFulfilled = 2, numRequired = 20, finished = false },
+            } },
+        }
+    end
+    local prevRqtCalls = rqtCalls
+    local resProg = eb:HandleQuestProgressUpdate("QUEST_WATCH_UPDATE")
+    assertEq(resProg, "objective_progress", "Killing secondary Dredge Crusher must stay on zero-solve objective_progress path")
+    assertTrue(rqtCalls > prevRqtCalls, "Progressing 8281 nearby must dynamically promote 8281 into active highlight group")
+    assertTrue(hlSets and hlSets[8277] and hlSets[8281], "Co-progress fallback must group & highlight 8281 alongside 8277")
+
+    -- Restore
+    arr.target = savedArrTarget
+    CR.currentPlan, CR.lastSnapshot = savedPlan, savedSnap
+    CR.lastAreaRes = savedAreaRes
+    guidance._spawnQueryOverride = savedSpawnOvr
+    guidance._questieMapOverride = savedQMapOvr
+    guidance:InvalidateCache()
+    ml.isTravelPhase = savedInTravel
+    eb._lastOverlapPlan, eb._lastOverlapGroupSig = savedOverlapPlan, savedOverlapSig
+    eb._recentActiveProgress = savedRecentProg
+    td.Refresh = savedTDRefresh
+    rqt.UpdateActiveHighlights = savedRqtUpdate
+    arr.UpdateLabels = savedArrUpdate
+    cap.GetPosition = savedGetPos
+    qapi.GetActiveQuests = savedGetActive
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

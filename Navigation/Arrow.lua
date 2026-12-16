@@ -853,6 +853,12 @@ if _G.CreateFrame then
                         or (scaleSq >= 144)
                     if moved then
                         local now = _G.GetTime and _G.GetTime() or 0
+                        if (now - (Arrow._lastOverlapCheckAt or 0)) >= 1.5
+                            and CR.EventBus and CR.EventBus.SyncLiveAreaOverlap
+                        then
+                            Arrow._lastOverlapCheckAt = now
+                            CR.EventBus:SyncLiveAreaOverlap(pos)
+                        end
                         if (now - (Arrow._lastProxTrigger or 0)) >= 3.0 then
                             Arrow._lastProxX = px
                             Arrow._lastProxY = py

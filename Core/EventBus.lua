@@ -73,16 +73,130 @@ local function PrimaryLoc(node, plan)
     return nil
 end
 
-function EventBus:DispatchPlan(plan, snapshot)
+EventBus.RECENT_PROGRESS_WINDOW_SEC = 90
+EventBus.RECENT_PROGRESS_RADIUS_YARDS = 300
+EventBus._recentActiveProgress = {}
+
+local function ComputeOverlapGroupSignature(plan, snapshot, areaRes)
+    local first = plan and plan.orderedNodes and plan.orderedNodes[1]
+    if not first or first.kind ~= "objective" or not first.questID then
+        return ""
+    end
+    local td = CR.UI and CR.UI.TrackerDock
+    if td and td.CollectOverlappingAreaQuests then
+        local grouped = td:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
+        if grouped and type(grouped.quests) == "table" and #grouped.quests >= 2 then
+            local ids = {}
+            for _, g in ipairs(grouped.quests) do
+                if g and g.questID then
+                    ids[#ids + 1] = g.questID
+                end
+            end
+            table.sort(ids)
+            return table.concat(ids, ",")
+        end
+    end
+    return tostring(first.questID)
+end
+
+function EventBus:RecordRecentQuestProgress(questID, pos)
+    if type(questID) ~= "number" or questID <= 0 then return end
+    self._recentActiveProgress = self._recentActiveProgress or {}
+    local now = (_G.GetTime and _G.GetTime()) or 0
+    local posCopy = nil
+    if type(pos) == "table" then
+        posCopy = {
+            uiMapID = pos.uiMapID,
+            instanceID = pos.instanceID or 1,
+            x = pos.x,
+            y = pos.y,
+            mapX = pos.mapX,
+            mapY = pos.mapY,
+            coordSpace = pos.coordSpace,
+        }
+    end
+    self._recentActiveProgress[questID] = { at = now, pos = posCopy }
+end
+
+function EventBus:IsQuestRecentlyProgressedNear(questID, pos)
+    local rec = self._recentActiveProgress and self._recentActiveProgress[questID]
+    if not rec then return false end
+    local now = (_G.GetTime and _G.GetTime()) or 0
+    if now > 0 and (rec.at or 0) > 0 and (now - rec.at) > (self.RECENT_PROGRESS_WINDOW_SEC or 90) then
+        return false
+    end
+    if not pos or not rec.pos then
+        return true
+    end
+    local maxDist = self.RECENT_PROGRESS_RADIUS_YARDS or 300
+    if rec.pos.uiMapID and pos.uiMapID and rec.pos.uiMapID == pos.uiMapID then
+        local ax = rec.pos.mapX or (rec.pos.coordSpace == "map" and rec.pos.x)
+        local ay = rec.pos.mapY or (rec.pos.coordSpace == "map" and rec.pos.y)
+        local bx = pos.mapX or (pos.coordSpace == "map" and pos.x)
+        local by = pos.mapY or (pos.coordSpace == "map" and pos.y)
+        if ax and ay and bx and by then
+            return math.sqrt((ax - bx) ^ 2 + (ay - by) ^ 2) * 40 <= maxDist
+        end
+    end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if net and net.PlanarDistance then
+        return net:PlanarDistance(rec.pos, pos) <= maxDist
+    end
+    return true
+end
+
+function EventBus:SyncLiveAreaOverlap(pos, opts)
+    local plan = CR.currentPlan
+    local snap = CR.lastSnapshot
+    local first = plan and plan.orderedNodes and plan.orderedNodes[1]
+    local inTravel = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.isTravelPhase
+    if not first or first.kind ~= "objective" or inTravel or not snap then
+        return false
+    end
+    if pos then
+        snap.position = pos
+    end
+    local areaRes = CR.lastAreaRes
+    if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.Evaluate and snap.position then
+        areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, snap.position, plan.graph)
+        CR.lastAreaRes = areaRes
+    end
+    local newSig = ComputeOverlapGroupSignature(plan, snap, areaRes)
+    if self._lastOverlapPlan ~= plan then
+        local hadPrev = (self._lastOverlapGroupSig ~= nil)
+        self._lastOverlapPlan = plan
+        self._lastOverlapGroupSig = newSig
+        if not (opts and opts.allowInitialTransition) and not hadPrev then
+            return false
+        end
+    end
+    if newSig ~= self._lastOverlapGroupSig then
+        self._lastOverlapGroupSig = newSig
+        self:RefreshArrowProgressOnly(plan, snap)
+        if CR.Automation and CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.UpdateActiveHighlights then
+            CR.Automation.RouteQuestTracker:UpdateActiveHighlights(plan, snap)
+        end
+        if CR.UI and CR.UI.TrackerDock and CR.UI.TrackerDock.Refresh then
+            CR.UI.TrackerDock:Refresh(plan, CR.activeJourney, CR.activeLegIdx)
+        end
+        return true
+    end
+    return false
+end
+
+function EventBus:DispatchPlan(plan, snapshot, opts)
     local prof = CR.Profiler
     local dt0, dm0 = prof and prof:Begin("EventBus:DispatchPlan")
     CR.currentPlan = plan
     CR.lastSnapshot = snapshot
 
-    if CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.OnPlanUpdated then
+    local skipWatchSync = type(opts) == "table" and opts.skipWatchSync == true
+    if not skipWatchSync and CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.OnPlanUpdated then
         local rt0, rm0 = prof and prof:Begin("RouteQuestTracker:OnPlanUpdated")
         CR.Automation.RouteQuestTracker:OnPlanUpdated(plan, snapshot)
         if prof and rt0 then prof:End("RouteQuestTracker:OnPlanUpdated", rt0, rm0) end
+    elseif skipWatchSync and CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.UpdateActiveHighlights then
+        CR.Automation.RouteQuestTracker:UpdateActiveHighlights(plan, snapshot)
     end
 
     local first = plan and plan.orderedNodes and plan.orderedNodes[1]
@@ -334,6 +448,8 @@ function EventBus:DispatchPlan(plan, snapshot)
     if CR.UI.TrackerDock and CR.UI.TrackerDock.Refresh then
         CR.UI.TrackerDock:Refresh(plan, journey, activeLegIdx)
     end
+    self._lastOverlapPlan = plan
+    self._lastOverlapGroupSig = ComputeOverlapGroupSignature(plan, snapshot, areaRes)
     if prof and dt0 then
         prof:End("EventBus:DispatchPlan", dt0, dm0, self.lastReason)
     end
@@ -629,6 +745,9 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
             if not inCombat and (now == 0 or (now - (self._lastAHBagScanAt or 0)) >= 2.0) then
                 evalSnap.ahSummary = CR.Automation.VendorRouting:ScanBagsForAuctionItems()
                 self._lastAHBagScanAt = now
+                if CR.Automation.VendorRouting.RefreshBagMarkers then
+                    CR.Automation.VendorRouting:RefreshBagMarkers(false)
+                end
             elseif prevSnap and prevSnap.ahSummary then
                 evalSnap.ahSummary = prevSnap.ahSummary
             end
@@ -754,6 +873,7 @@ function EventBus:HandleQuestProgressUpdate(event)
     local structuralChange = false
     local questSetChanged = false
     local progressChange = false
+    local progressedQuestIDs = {}
 
     for qID in pairs(prevActive) do
         if not liveActive[qID] then
@@ -789,6 +909,9 @@ function EventBus:HandleQuestProgressUpdate(event)
                             structuralChange = true
                             break
                         end
+                        if (lo and lo.numFulfilled or 0) > (po and po.numFulfilled or 0) then
+                            progressedQuestIDs[qID] = true
+                        end
                         if (lo and lo.numFulfilled) ~= (po and po.numFulfilled) or (lo and lo.text) ~= (po and po.text) then
                             progressChange = true
                         end
@@ -816,13 +939,34 @@ function EventBus:HandleQuestProgressUpdate(event)
     end
 
     if progressChange then
+        local prevOverlapSig = ComputeOverlapGroupSignature(plan, prevSnap, CR.lastAreaRes)
         prevSnap.activeQuests = liveActive
+        local cap = CR.Compat and CR.Compat.CharacterAPI
+        local livePos = (cap and cap.GetPosition and cap:GetPosition()) or prevSnap.position
+        if livePos then
+            prevSnap.position = livePos
+        end
+        for qID in pairs(progressedQuestIDs) do
+            self:RecordRecentQuestProgress(qID, livePos)
+        end
+        local newOverlapSig = ComputeOverlapGroupSignature(plan, prevSnap, CR.lastAreaRes)
+        self._lastOverlapPlan = plan
+        self._lastOverlapGroupSig = newOverlapSig
+
         local bagSig, objSig, finSig = ComputeQuestBagSignature(plan, prevSnap)
         self._lastQuestSigPlan = plan
         self._lastQuestBagSig = bagSig
         self._lastQuestObjSig = objSig
         self._lastQuestObjFinSig = finSig
         self:RefreshArrowProgressOnly(plan, prevSnap)
+        if newOverlapSig ~= prevOverlapSig then
+            if CR.Automation and CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.UpdateActiveHighlights then
+                CR.Automation.RouteQuestTracker:UpdateActiveHighlights(plan, prevSnap)
+            end
+            if CR.UI and CR.UI.TrackerDock and CR.UI.TrackerDock.Refresh then
+                CR.UI.TrackerDock:Refresh(plan, CR.activeJourney, CR.activeLegIdx)
+            end
+        end
         if prof and t0 then
             local ms, kb = prof:End("HandleQuestProgressUpdate", t0, m0, "progress")
             prof:RecordEvent(event or "QUEST_LOG_UPDATE", "objective_progress", ms, kb)
@@ -1074,6 +1218,34 @@ function EventBus:MarkDirty(reason, immediate, customDelay)
     end
 end
 
+function EventBus:PrewarmUI()
+    if self._uiPrewarmed then return false end
+    if _G.InCombatLockdown and _G.InCombatLockdown() == true then return false end
+    self._uiPrewarmed = true
+    if CR.UI then
+        if CR.UI.VendorAlertBar and CR.UI.VendorAlertBar.EnsureFrame then
+            local vf = CR.UI.VendorAlertBar:EnsureFrame()
+            if vf and vf.Hide and not (vf.IsShown and vf:IsShown() == true) then vf:Hide() end
+        end
+        if CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.EnsureFrame then
+            local df = CR.UI.DungeonRecommendBar:EnsureFrame()
+            if df and df.Hide and not (df.IsShown and df:IsShown() == true) then df:Hide() end
+        end
+        if CR.UI.TrackerDock and CR.UI.TrackerDock.EnsureFrame then
+            CR.UI.TrackerDock:EnsureFrame()
+        end
+    end
+    if CR.Navigation then
+        if CR.Navigation.Arrow and CR.Navigation.Arrow.EnsureFrame then
+            CR.Navigation.Arrow:EnsureFrame()
+        end
+        if CR.Navigation.MapLines and CR.Navigation.MapLines.PrewarmPools then
+            CR.Navigation.MapLines:PrewarmPools()
+        end
+    end
+    return true
+end
+
 if _G.CreateFrame then
     local frame = _G.CreateFrame("Frame")
     for _, ev in ipairs(EventBus.EVENTS) do
@@ -1096,6 +1268,14 @@ if _G.CreateFrame then
             end
             if CR.Automation.RouteQuestTracker then CR.Automation.RouteQuestTracker:InstallHooks() end
             if CR.UI.TrackerDock then CR.UI.TrackerDock:InstallTrackerHooks() end
+            if CR.Automation.VendorRouting and CR.Automation.VendorRouting.InitBagMarkers then
+                CR.Automation.VendorRouting:InitBagMarkers()
+            end
+            if _G.C_Timer and _G.C_Timer.After then
+                _G.C_Timer.After(1.0, function()
+                    EventBus:PrewarmUI()
+                end)
+            end
             -- Give Edit Mode a moment after login/reload to finish placing ObjectiveTrackerFrame
             EventBus:MarkDirty(event, false, 0.65)
             return
@@ -1113,6 +1293,9 @@ if _G.CreateFrame then
             EventBus:InvalidateGraphCache()
             if CR.Automation.RouteQuestTracker then CR.Automation.RouteQuestTracker:InstallHooks() end
             if CR.UI.TrackerDock then CR.UI.TrackerDock:InstallTrackerHooks() end
+            if CR.Automation.VendorRouting and CR.Automation.VendorRouting.InitBagMarkers then
+                CR.Automation.VendorRouting:InitBagMarkers()
+            end
             return
         elseif event == "TAXIMAP_OPENED" then
             if CR.Navigation.TravelNetwork then

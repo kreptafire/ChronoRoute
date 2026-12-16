@@ -5,6 +5,8 @@ CR = CR or _G.ChronoRoute
 local VendorRouting = {}
 CR.Automation.VendorRouting = VendorRouting
 
+local blizzBagBadges = setmetatable({}, { __mode = "k" })
+
 VendorRouting.VICINITY_ENTER_YARDS = 180
 VendorRouting.VICINITY_EXIT_YARDS = 240
 VendorRouting.CRITICAL_DURABILITY_PCT = 25
@@ -186,6 +188,8 @@ end
 function VendorRouting:ScanBagsForAuctionItems(ahCutPct)
     local summary = {
         items = {},
+        slotMap = {},
+        itemIDMap = {},
         itemCount = 0,
         totalVendorCopper = 0,
         totalNetAHCopper = 0,
@@ -193,10 +197,12 @@ function VendorRouting:ScanBagsForAuctionItems(ahCutPct)
         heldGreyCount = 0,
     }
     if not self:IsAuctionatorAvailable() then
+        self._lastAHSummary = summary
         return summary
     end
     local getNumSlots = (_G.C_Container and _G.C_Container.GetContainerNumSlots) or _G.GetContainerNumSlots
     if type(getNumSlots) ~= "function" then
+        self._lastAHSummary = summary
         return summary
     end
     local getInfo = (_G.C_Item and _G.C_Item.GetItemInfo) or _G.GetItemInfo
@@ -227,7 +233,7 @@ function VendorRouting:ScanBagsForAuctionItems(ahCutPct)
                             if quality == 0 then
                                 summary.heldGreyCount = summary.heldGreyCount + 1
                             end
-                            summary.items[#summary.items + 1] = {
+                            local entry = {
                                 bag = bag,
                                 slot = slot,
                                 itemID = itemID,
@@ -238,7 +244,14 @@ function VendorRouting:ScanBagsForAuctionItems(ahCutPct)
                                 vendorTotal = res.vendorTotal,
                                 netAH = res.netAH,
                                 netGain = res.netGain,
+                                isWorthAH = true,
                             }
+                            summary.items[#summary.items + 1] = entry
+                            summary.slotMap[bag .. ":" .. slot] = entry
+                            local prevByID = summary.itemIDMap[itemID]
+                            if not prevByID or (entry.netGain or 0) > (prevByID.netGain or 0) then
+                                summary.itemIDMap[itemID] = entry
+                            end
                         end
                     end
                 end
@@ -249,7 +262,332 @@ function VendorRouting:ScanBagsForAuctionItems(ahCutPct)
         if a.netGain ~= b.netGain then return a.netGain > b.netGain end
         return (a.itemID or 0) < (b.itemID or 0)
     end)
+    self._lastAHSummary = summary
     return summary
+end
+
+function VendorRouting:GetCachedAHSummary()
+    if not self:IsAuctionatorAvailable() then
+        return nil
+    end
+    if not self._lastAHSummary then
+        return self:ScanBagsForAuctionItems()
+    end
+    return self._lastAHSummary
+end
+
+function VendorRouting:IsItemRecommendedForAH(bag, slot, itemID, itemLink, stackCount, quality, isBound)
+    if CR.Config and CR.Config.Get and CR.Config:Get("showAHBagMarkers") == false then
+        return nil
+    end
+    if not self:IsAuctionatorAvailable() then
+        return nil
+    end
+    local summary = self:GetCachedAHSummary()
+    if type(bag) == "number" and type(slot) == "number" then
+        return summary and summary.slotMap and summary.slotMap[bag .. ":" .. slot] or nil
+    end
+    if summary and summary.itemIDMap and type(itemID) == "number" and summary.itemIDMap[itemID] then
+        return summary.itemIDMap[itemID]
+    end
+    if (type(itemID) == "number" and itemID > 0) or (type(itemLink) == "string" and itemLink ~= "") then
+        if isBound == true then
+            return nil
+        end
+        local classID, subClassID, bindType
+        local getInfo = (_G.C_Item and _G.C_Item.GetItemInfo) or _G.GetItemInfo
+        if type(getInfo) == "function" then
+            local okG, _, _, q2, _, _, _, _, _, _, _, _, cid, scid, bt = pcall(getInfo, itemLink or itemID)
+            if okG then
+                if quality == nil then quality = q2 end
+                classID, subClassID, bindType = cid, scid, bt
+            end
+        end
+        if bindType == 1 then
+            return nil
+        end
+        local res = self:EvaluateItemAuctionProfit(itemID, itemLink, stackCount or 1, quality, false, classID, subClassID)
+        if res and res.isWorthAH then
+            return res
+        end
+    end
+    return nil
+end
+
+local function CreateAHBadgeFrame(parent)
+    if not _G.CreateFrame or not parent then return nil end
+    local badge = _G.CreateFrame("Frame", nil, parent)
+    if not badge then return nil end
+    if badge.SetSize then badge:SetSize(22, 12) end
+    if badge.EnableMouse then badge:EnableMouse(false) end
+    if badge.SetFrameLevel and parent.GetFrameLevel then
+        badge:SetFrameLevel((parent:GetFrameLevel() or 1) + 4)
+    end
+    local bg = badge.CreateTexture and badge:CreateTexture(nil, "BACKGROUND") or nil
+    if bg then
+        if bg.SetAllPoints then bg:SetAllPoints(badge) end
+        if bg.SetColorTexture then
+            bg:SetColorTexture(0.10, 0.08, 0.02, 0.88)
+        elseif bg.SetVertexColor then
+            bg:SetVertexColor(0.10, 0.08, 0.02, 0.88)
+        end
+        badge.bg = bg
+    end
+    local txt = badge.CreateFontString and badge:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall") or nil
+    if txt then
+        if txt.SetAllPoints then txt:SetAllPoints(badge) end
+        if txt.SetJustifyH then txt:SetJustifyH("CENTER") end
+        if txt.SetJustifyV then txt:SetJustifyV("MIDDLE") end
+        if txt.GetFont and txt.SetFont then
+            local path = txt:GetFont()
+            if path then txt:SetFont(path, 9, "OUTLINE") end
+        end
+        if txt.SetTextColor then txt:SetTextColor(1.0, 0.84, 0.18, 1.0) end
+        if txt.SetText then txt:SetText("AH") end
+        badge.text = txt
+    end
+    badge.padding = 0
+    return badge
+end
+
+local function SetBlizzBadgeVisible(btn, visible)
+    if not btn then return end
+    local badge = blizzBagBadges[btn]
+    local target = visible and 1 or 0
+    if not badge then
+        if not visible then return end
+        badge = CreateAHBadgeFrame(btn)
+        if not badge then return end
+        if badge.SetPoint then badge:SetPoint("TOPRIGHT", btn, "TOPRIGHT", -1, -1) end
+        if badge.Show then badge:Show() end
+        if badge.SetAlpha then badge:SetAlpha(1) end
+        badge._crAlpha = 1
+        blizzBagBadges[btn] = badge
+        return
+    end
+    if badge._crAlpha ~= target then
+        if badge.SetAlpha then badge:SetAlpha(target) end
+        badge._crAlpha = target
+    end
+end
+
+function VendorRouting:GetBlizzBadgeForTest(btn)
+    return btn and blizzBagBadges[btn] or nil
+end
+
+function VendorRouting:RegisterBaganatorWidget()
+    if self._baganatorRegistered then return true end
+    local bagApi = _G.Baganator and _G.Baganator.API
+    if not bagApi or type(bagApi.RegisterCornerWidget) ~= "function" then
+        return false
+    end
+    local function onInit(itemButton)
+        local badge = CreateAHBadgeFrame(itemButton)
+        if badge and badge.Hide then badge:Hide() end
+        return badge
+    end
+    local function onUpdate(_, itemDetails)
+        if not itemDetails or (CR.Config and CR.Config.Get and CR.Config:Get("showAHBagMarkers") == false) then
+            return false
+        end
+        local bag, slot = nil, nil
+        local loc = itemDetails.itemLocation
+        if loc and type(loc.GetBagAndSlot) == "function" then
+            local okLoc, b, s = pcall(loc.GetBagAndSlot, loc)
+            if okLoc and type(b) == "number" and type(s) == "number" then
+                bag, slot = b, s
+            end
+        end
+        local match = VendorRouting:IsItemRecommendedForAH(
+            bag, slot, itemDetails.itemID, itemDetails.itemLink,
+            itemDetails.stackCount, itemDetails.quality, itemDetails.isBound
+        )
+        return match ~= nil
+    end
+    local ok = pcall(bagApi.RegisterCornerWidget,
+        "ChronoRoute AH",
+        "chronoroute_ah",
+        onUpdate,
+        onInit,
+        { corner = "top_right", priority = 1 },
+        true
+    )
+    if ok then
+        self._baganatorRegistered = true
+        self._baganatorCallbacks = { onInit = onInit, onUpdate = onUpdate }
+    end
+    return ok
+end
+
+function VendorRouting:RefreshBlizzardBagMarkers()
+    local showMarkers = not (CR.Config and CR.Config.Get and CR.Config:Get("showAHBagMarkers") == false)
+        and self:IsAuctionatorAvailable()
+    local summary = showMarkers and self:GetCachedAHSummary() or nil
+    local slotMap = (summary and summary.slotMap) or {}
+
+    local combined = _G.ContainerFrameCombinedBags
+    if combined and (not combined.IsShown or combined:IsShown() == true) and type(combined.EnumerateValidItems) == "function" then
+        for _, btn in combined:EnumerateValidItems() do
+            if btn then
+                local bag = btn.GetBagID and btn:GetBagID()
+                local slot = btn.GetID and btn:GetID()
+                if type(bag) == "number" and type(slot) == "number" then
+                    SetBlizzBadgeVisible(btn, showMarkers and slotMap[bag .. ":" .. slot] ~= nil)
+                end
+            end
+        end
+    end
+
+    local numBagFrames = _G.NUM_CONTAINER_FRAMES or 13
+    for i = 1, numBagFrames do
+        local cf = _G["ContainerFrame" .. i]
+        if cf and (not cf.IsShown or cf:IsShown() == true) then
+            local bag = cf.GetID and cf:GetID()
+            if type(bag) == "number" then
+                local cfName = (cf.GetName and cf:GetName()) or ("ContainerFrame" .. i)
+                local size = cf.size or (_G.MAX_CONTAINER_ITEMS or 36)
+                for j = 1, size do
+                    local btn = _G[cfName .. "Item" .. j]
+                    if not btn then break end
+                    local slot = btn.GetID and btn:GetID()
+                    if type(slot) == "number" and (not btn.IsShown or btn:IsShown() == true) then
+                        SetBlizzBadgeVisible(btn, showMarkers and slotMap[bag .. ":" .. slot] ~= nil)
+                    end
+                end
+            end
+        end
+    end
+
+    -- Ensure any previously created badge whose button closed is faded out cleanly
+    if not showMarkers then
+        for _, badge in pairs(blizzBagBadges) do
+            if badge and badge._crAlpha ~= 0 then
+                if badge.SetAlpha then badge:SetAlpha(0) end
+                badge._crAlpha = 0
+            end
+        end
+    end
+end
+
+function VendorRouting:InstallBlizzardBagHooks()
+    if self._blizzBagHooked or not _G.hooksecurefunc then return false end
+    local hooked = false
+    if type(_G.ContainerFrame_Update) == "function" then
+        _G.hooksecurefunc("ContainerFrame_Update", function()
+            VendorRouting:RefreshBlizzardBagMarkers()
+        end)
+        hooked = true
+    end
+    local combined = _G.ContainerFrameCombinedBags
+    if combined and type(combined.UpdateItems) == "function" then
+        _G.hooksecurefunc(combined, "UpdateItems", function()
+            VendorRouting:RefreshBlizzardBagMarkers()
+        end)
+        hooked = true
+    end
+    if hooked then
+        self._blizzBagHooked = true
+    end
+    return hooked
+end
+
+local function AddTooltipAHWarning(tooltip, itemLink, itemID)
+    if not tooltip or type(tooltip.AddLine) ~= "function" then return end
+    if CR.Config and CR.Config.Get and CR.Config:Get("showAHBagMarkers") == false then return end
+    local entry = VendorRouting:IsItemRecommendedForAH(nil, nil, itemID, itemLink)
+    if not entry or not entry.netGain then return end
+    tooltip:AddLine(
+        string.format("|cffffd42eChronoRoute: Save for AH|r (+%s over vendor)", VendorRouting:FormatCopper(entry.netGain)),
+        1, 0.9, 0.5, true
+    )
+end
+
+function VendorRouting:InstallTooltipHook()
+    if self._tooltipHooked then return true end
+    local tdp = _G.TooltipDataProcessor
+    local itemType = _G.Enum and _G.Enum.TooltipDataType and _G.Enum.TooltipDataType.Item
+    if tdp and type(tdp.AddTooltipPostCall) == "function" and itemType ~= nil then
+        local ok = pcall(tdp.AddTooltipPostCall, itemType, function(tooltip, data)
+            if tooltip ~= _G.GameTooltip then return end
+            local link = nil
+            if type(tooltip.GetItem) == "function" then
+                local _, l = tooltip:GetItem()
+                link = l
+            end
+            local itemID = (data and data.id) or (type(link) == "string" and tonumber(link:match("item:(%d+)")))
+            AddTooltipAHWarning(tooltip, link, itemID)
+        end)
+        if ok then
+            self._tooltipHooked = true
+            return true
+        end
+    end
+    local gt = _G.GameTooltip
+    if gt and type(gt.HookScript) == "function" then
+        local ok = pcall(gt.HookScript, gt, "OnTooltipSetItem", function(tooltip)
+            local link = nil
+            if type(tooltip.GetItem) == "function" then
+                local _, l = tooltip:GetItem()
+                link = l
+            end
+            local itemID = type(link) == "string" and tonumber(link:match("item:(%d+)")) or nil
+            AddTooltipAHWarning(tooltip, link, itemID)
+        end)
+        if ok then
+            self._tooltipHooked = true
+            return true
+        end
+    end
+    return false
+end
+
+function VendorRouting:InitBagMarkers()
+    self:RegisterBaganatorWidget()
+    self:InstallBlizzardBagHooks()
+    self:InstallTooltipHook()
+end
+
+function VendorRouting:RefreshBagMarkers(rescan)
+    self:InitBagMarkers()
+    if rescan == true or (rescan ~= false and self._lastAHSummary == nil) then
+        self:ScanBagsForAuctionItems()
+    end
+    if self._baganatorRegistered and _G.Baganator and _G.Baganator.API
+        and type(_G.Baganator.API.RequestItemButtonsRefresh) == "function"
+    then
+        local reason = nil
+        local widgetConst = _G.Baganator.Constants and _G.Baganator.Constants.RefreshReason and _G.Baganator.Constants.RefreshReason.ItemWidgets
+        if widgetConst ~= nil then
+            reason = { [widgetConst] = true }
+        else
+            reason = {}
+        end
+        pcall(_G.Baganator.API.RequestItemButtonsRefresh, reason)
+    end
+    self:RefreshBlizzardBagMarkers()
+end
+
+function VendorRouting:ApplyDetourFastPath(reason)
+    if type(CR.currentPlan) == "table"
+        and type(CR.currentPlan.orderedNodes) == "table"
+        and type(CR.lastSnapshot) == "table"
+        and CR.lastSnapshot.position ~= nil
+        and CR.EventBus
+        and type(CR.EventBus.DispatchPlan) == "function"
+    then
+        local skippedNodes = nil
+        if CR.Config and CR.Config.GetSkippedLookup then
+            local _, sn = CR.Config:GetSkippedLookup(CR.lastSnapshot.activeQuests)
+            skippedNodes = sn
+        end
+        local updated = self:InjectVendorStep(CR.currentPlan, CR.lastSnapshot, skippedNodes)
+        CR.EventBus:DispatchPlan(updated, CR.lastSnapshot, { skipWatchSync = true })
+        return true
+    end
+    if CR.EventBus and CR.EventBus.MarkDirty then
+        CR.EventBus:MarkDirty(reason or "vendor_detour", true)
+    end
+    return false
 end
 
 function VendorRouting:IsAHDetourActive()
@@ -261,17 +599,13 @@ function VendorRouting:RequestAHDetour()
     self._userRequestedDetour = false
     self._dismissedAHSig = nil
     self._recentAHVisitUntil = 0
-    if CR.EventBus and CR.EventBus.MarkDirty then
-        CR.EventBus:MarkDirty("ah_banner_click", true)
-    end
+    self:ApplyDetourFastPath("ah_banner_click")
     return true
 end
 
 function VendorRouting:CancelAHDetour()
     self._userRequestedAHDetour = false
-    if CR.EventBus and CR.EventBus.MarkDirty then
-        CR.EventBus:MarkDirty("ah_banner_cancel", true)
-    end
+    self:ApplyDetourFastPath("ah_banner_cancel")
     return true
 end
 
@@ -287,17 +621,13 @@ function VendorRouting:RequestVendorDetour()
     self._userRequestedDetour = true
     self._dismissedSig = nil
     self._recentMerchantVisitUntil = 0
-    if CR.EventBus and CR.EventBus.MarkDirty then
-        CR.EventBus:MarkDirty("vendor_banner_click", true)
-    end
+    self:ApplyDetourFastPath("vendor_banner_click")
     return true
 end
 
 function VendorRouting:CancelVendorDetour()
     self._userRequestedDetour = false
-    if CR.EventBus and CR.EventBus.MarkDirty then
-        CR.EventBus:MarkDirty("vendor_banner_cancel", true)
-    end
+    self:ApplyDetourFastPath("vendor_banner_cancel")
     return true
 end
 
@@ -1100,6 +1430,15 @@ function VendorRouting:OnMerchantShow()
 
     local now = _G.GetTime and _G.GetTime() or 0
     self._recentMerchantVisitUntil = now + self.MERCHANT_COOLDOWN_SEC
+
+    if (not CR.Config or not CR.Config.Get or CR.Config:Get("showAHBagMarkers") ~= false) and self:IsAuctionatorAvailable() then
+        local ahSum = self:ScanBagsForAuctionItems()
+        if ahSum and (ahSum.itemCount or 0) > 0 and CR.Print then
+            CR:Print(string.format("AH Reminder: %d bag item(s) marked [AH] (+%s over vendor) — do not vendor!",
+                ahSum.itemCount, self:FormatCopper(ahSum.totalGainCopper)))
+        end
+        self:RefreshBagMarkers(false)
+    end
 end
 
 function VendorRouting:OnMerchantClosed()
@@ -1108,8 +1447,11 @@ function VendorRouting:OnMerchantClosed()
     self._dismissedSig = nil
     local now = _G.GetTime and _G.GetTime() or 0
     self._recentMerchantVisitUntil = now + self.MERCHANT_COOLDOWN_SEC
-    if CR.EventBus and CR.EventBus.MarkDirty then
-        CR.EventBus:MarkDirty(wasDetour and "merchant_detour_resumed" or "merchant_closed", true)
+    self:RefreshBagMarkers(false)
+    if wasDetour then
+        self:ApplyDetourFastPath("merchant_detour_resumed")
+    elseif CR.EventBus and CR.EventBus.MarkDirty then
+        CR.EventBus:MarkDirty("merchant_closed", true)
     end
 end
 
@@ -1119,7 +1461,10 @@ function VendorRouting:OnAuctionHouseClosed()
     self._dismissedAHSig = nil
     local now = _G.GetTime and _G.GetTime() or 0
     self._recentAHVisitUntil = now + self.MERCHANT_COOLDOWN_SEC
-    if CR.EventBus and CR.EventBus.MarkDirty then
-        CR.EventBus:MarkDirty(wasDetour and "ah_detour_resumed" or "ah_closed", true)
+    self:RefreshBagMarkers(false)
+    if wasDetour then
+        self:ApplyDetourFastPath("ah_detour_resumed")
+    elseif CR.EventBus and CR.EventBus.MarkDirty then
+        CR.EventBus:MarkDirty("ah_closed", true)
     end
 end

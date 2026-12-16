@@ -235,10 +235,11 @@ end
 
 function MapLines:HidePool(pool)
     for _, entry in ipairs(pool or {}) do
-        if entry then
+        if entry and entry._crHidden ~= true then
             if entry.line and entry.line.Hide then entry.line:Hide() end
             if entry.cap and entry.cap.Hide then entry.cap:Hide() end
             if entry.Hide then entry:Hide() end
+            entry._crHidden = true
         end
     end
 end
@@ -398,10 +399,11 @@ local function ApplySegmentColor(obj, c)
 end
 
 local function HideSegment(seg)
-    if not seg then return end
+    if not seg or seg._crHidden == true then return end
     if seg.line and seg.line.Hide then seg.line:Hide() end
     if seg.cap and seg.cap.Hide then seg.cap:Hide() end
     if seg.Hide then seg:Hide() end
+    seg._crHidden = true
 end
 
 local function AcquireWorldSegment(pool, parent, idx, thickness, color)
@@ -425,6 +427,7 @@ local function AcquireWorldSegment(pool, parent, idx, thickness, color)
         pool[idx] = seg
     end
     if seg then
+        seg._crHidden = false
         if seg.line then
             ApplySegmentColor(seg.line, c)
             if seg.line.SetThickness then seg.line:SetThickness(thickness) end
@@ -458,6 +461,7 @@ local function AcquireMinimapLine(pool, parent, idx, thickness, color)
         pool[idx] = seg
     end
     if seg then
+        seg._crHidden = false
         if seg.line then
             ApplySegmentColor(seg.line, c)
             if seg.line.SetThickness then seg.line:SetThickness(thickness) end
@@ -485,6 +489,7 @@ local function AcquireFillTexture(pool, parent, idx, color)
         pool[idx] = tex
     end
     if tex then
+        tex._crHidden = false
         ApplySegmentColor(tex, c)
     end
     return tex
@@ -1765,6 +1770,71 @@ function MapLines:EnsureMapHooks()
         if HookSingleMapFrame(_G.BattlefieldMapFrame) then
             self._bfmHooked = true
         end
+    end
+end
+
+function MapLines:PrewarmPools(counts)
+    if not counts and self._poolsPrewarmed then return end
+    local c = counts or {}
+    local didAny = false
+
+    local wm = _G.WorldMapFrame
+    local canvas = wm and ((wm.GetCanvas and wm:GetCanvas()) or wm.ScrollContainer) or nil
+    if canvas then
+        local wc = self:EnsureWorldLineFrame(canvas)
+        if wc then
+            for i = 1, (c.worldLines or 24) do
+                if not self.worldPool[i] then
+                    local seg = AcquireWorldSegment(self.worldPool, wc, i, self.WORLD_THICKNESS, self.LINE_COLOR)
+                    HideSegment(seg)
+                end
+            end
+            for i = 1, (c.worldAreas or 24) do
+                if not self.worldAreaPool[i] then
+                    local seg = AcquireWorldSegment(self.worldAreaPool, wc, i, self.WORLD_THICKNESS, self.AREA_PRIMARY_COLOR)
+                    HideSegment(seg)
+                end
+            end
+            for i = 1, (c.worldFills or 32) do
+                if not self.worldFillPool[i] then
+                    local tex = AcquireFillTexture(self.worldFillPool, wc, i, self.AREA_FILL_PRIMARY_COLOR)
+                    if tex and tex.Hide then tex:Hide() end
+                    if tex then tex._crHidden = true end
+                end
+            end
+            didAny = true
+        end
+    end
+
+    local mm = _G.Minimap
+    if mm then
+        local mc = self:EnsureMinimapLineFrame(mm)
+        if mc then
+            for i = 1, (c.minimapLines or 24) do
+                if not self.minimapPool[i] then
+                    local seg = AcquireMinimapLine(self.minimapPool, mc, i, self.MINIMAP_THICKNESS, self.LINE_COLOR)
+                    HideSegment(seg)
+                end
+            end
+            for i = 1, (c.minimapAreas or 16) do
+                if not self.minimapAreaPool[i] then
+                    local seg = AcquireMinimapLine(self.minimapAreaPool, mc, i, self.MINIMAP_THICKNESS, self.AREA_PRIMARY_COLOR)
+                    HideSegment(seg)
+                end
+            end
+            for i = 1, (c.minimapFills or 18) do
+                if not self.minimapFillPool[i] then
+                    local tex = AcquireFillTexture(self.minimapFillPool, mc, i, self.AREA_FILL_PRIMARY_COLOR)
+                    if tex and tex.Hide then tex:Hide() end
+                    if tex then tex._crHidden = true end
+                end
+            end
+            didAny = true
+        end
+    end
+
+    if didAny or counts then
+        self._poolsPrewarmed = true
     end
 end
 
