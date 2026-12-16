@@ -27,6 +27,8 @@ end
 EventBus.EVENTS = {
     "PLAYER_ENTERING_WORLD",
     "QUEST_LOG_UPDATE",
+    "QUEST_WATCH_UPDATE",
+    "UNIT_QUEST_LOG_CHANGED",
     "QUEST_ACCEPTED",
     "QUEST_TURNED_IN",
     "QUEST_REMOVED",
@@ -446,6 +448,8 @@ if _G.CreateFrame then
                 CR.Navigation.TerrainPathfinder:OnCombatEnd(pos, CR.lastSnapshot)
             end
             if CR.UI.TrackerDock then CR.UI.TrackerDock:Relayout() end
+            return
+        elseif event == "UNIT_QUEST_LOG_CHANGED" and arg1 ~= "player" then
             return
         elseif event == "UNIT_AURA" and arg1 ~= "player" then
             return

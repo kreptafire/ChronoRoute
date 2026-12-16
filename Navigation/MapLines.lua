@@ -914,8 +914,8 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, markerFi
                     end
                 end
 
-                -- Player-to-secondary-area curved dashed path branch
-                if not area.isPrimary and playerPos and area.center then
+                -- Player-to-secondary-area curved dashed path branch (hidden once player is fighting inside area)
+                if not suppressed and not area.isPrimary and playerPos and area.center then
                     local dist = net and net.PlanarDistance and net:PlanarDistance(playerPos, area.center) or math.huge
                     if dist > ((area.radiusYards or 80) * 0.90) then
                         local edgePt = self:FindClosestOutlinePoint(area, playerPos)
@@ -1189,7 +1189,7 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
                     end
                 end
 
-                if not area.isPrimary and area.center then
+                if not suppressed and not area.isPrimary and area.center then
                     local dist = net and net.PlanarDistance and net:PlanarDistance(playerPos, area.center) or math.huge
                     if dist > ((area.radiusYards or 80) * 0.90) then
                         local edgePt = self:FindClosestOutlinePoint(area, playerPos)
@@ -1335,7 +1335,7 @@ function MapLines:RefreshNow()
     if not self.isTravelPhase then
         local first = CR.currentPlan and CR.currentPlan.orderedNodes and CR.currentPlan.orderedNodes[1]
         if first and pos and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.Evaluate then
-            local areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, pos, CR.currentPlan.graph)
+            local areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, pos, CR.currentPlan.graph, self.objectiveAreas)
             if areaRes and areaRes.suppress ~= nil then
                 suppressed = areaRes.suppress == true
             end

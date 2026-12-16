@@ -49,7 +49,91 @@ function Guidance:InvalidateCache()
     self._lastQuestID = nil
 end
 
-function Guidance:Evaluate(activeNode, playerPos, graph)
+local function ResolvePos2DForArea(pt, net)
+    if not pt then return nil end
+    local w = net and net.ToWorldPos and net:ToWorldPos(pt) or pt
+    if w and type(w.x) == "number" and type(w.y) == "number" then
+        return w
+    end
+    if type(pt.x) == "number" and type(pt.y) == "number" then
+        return pt
+    end
+    return nil
+end
+
+local function IsPointInPoly2D(px, py, verts)
+    local inside = false
+    local n = #verts
+    local j = n
+    for i = 1, n do
+        local xi, yi = verts[i].x, verts[i].y
+        local xj, yj = verts[j].x, verts[j].y
+        if ((yi > py) ~= (yj > py)) and (px < (xj - xi) * (py - yi) / ((yj - yi) ~= 0 and (yj - yi) or 1e-9) + xi) then
+            inside = not inside
+        end
+        j = i
+    end
+    return inside
+end
+
+function Guidance:IsPointInArea(pos, area)
+    if not pos or not area then return false end
+    if area.center then
+        local cDist = PlanarDist(pos, area.center)
+        local rThresh = math.max(area.radiusYards or self.AREA_SPAWN_RADIUS, self.AREA_SPAWN_RADIUS)
+        if cDist <= rThresh then
+            return true
+        end
+    end
+    if type(area.outline) ~= "table" or #area.outline < 3 then
+        return false
+    end
+
+    local net = CR.Navigation.TravelNetwork
+    local wp = ResolvePos2DForArea(pos, net)
+    if not wp then return false end
+
+    local verts = {}
+    for i, v in ipairs(area.outline) do
+        local wv = ResolvePos2DForArea(v, net)
+        if not wv then return false end
+        verts[i] = wv
+    end
+
+    -- Align to map-percent coordinates if outline vertices are in map space while pos wasn't
+    local outlineMap = (area.outline[1].coordSpace == "map") and (math.abs(verts[1].x) <= 100 and math.abs(verts[1].y) <= 100)
+    local px, py = wp.x, wp.y
+    if outlineMap and (math.abs(px) > 100 or math.abs(py) > 100) and type(pos.mapX) == "number" and type(pos.mapY) == "number" then
+        px, py = pos.mapX, pos.mapY
+    elseif not outlineMap and (math.abs(px) <= 100 and math.abs(py) <= 100) and type(pos.x) == "number" and math.abs(pos.x) > 100 then
+        px, py = pos.x, pos.y
+    end
+
+    if IsPointInPoly2D(px, py, verts) then
+        return true
+    end
+
+    local grace = outlineMap and (25 / MAP_PCT_TO_YARDS) or 25
+    local graceSq = grace * grace
+    local n = #verts
+    for i = 1, n do
+        local va = verts[i]
+        local vb = verts[(i % n) + 1]
+        local dx, dy = vb.x - va.x, vb.y - va.y
+        local len2 = dx * dx + dy * dy
+        local t = len2 > 1e-9 and (((px - va.x) * dx + (py - va.y) * dy) / len2) or 0
+        if t < 0 then t = 0 elseif t > 1 then t = 1 end
+        local cx = va.x + t * dx
+        local cy = va.y + t * dy
+        local ox, oy = px - cx, py - cy
+        if (ox * ox + oy * oy) <= graceSq then
+            return true
+        end
+    end
+    return false
+end
+
+function Guidance:Evaluate(activeNode, playerPos, graph, objectiveAreas)
     if not activeNode or activeNode.kind ~= "objective" or not playerPos then
         self._lastTargetKey = nil
         return { mode = "normal", suppress = false }
@@ -58,13 +142,35 @@ function Guidance:Evaluate(activeNode, playerPos, graph)
     local qID = activeNode.questID
     local rec = graph and graph.quests and qID and graph.quests[qID] or nil
     local qName = (rec and rec.name) or ("Quest " .. tostring(qID or ""))
+
+    if objectiveAreas == nil and qID and CR.Navigation.MapLines and type(CR.Navigation.MapLines.objectiveAreas) == "table" then
+        local liveAreas = CR.Navigation.MapLines.objectiveAreas
+        if liveAreas[1] and liveAreas[1].questID == qID then
+            objectiveAreas = liveAreas
+        end
+    end
+
+    local isInteract = (activeNode.objectiveKind == "interact" or activeNode.objectiveKind == "object")
+    if type(objectiveAreas) == "table" and #objectiveAreas > 0 then
+        for _, area in ipairs(objectiveAreas) do
+            if self:IsPointInArea(playerPos, area) then
+                return {
+                    mode = "in_area",
+                    suppress = true,
+                    target = area.center or (activeNode.locations and activeNode.locations[1]),
+                    questName = qName,
+                    label = "In quest area: " .. qName,
+                }
+            end
+        end
+    end
+
     local locs = activeNode.locations or {}
 
     if #locs == 0 then
         return { mode = "normal", suppress = false }
     end
 
-    local isInteract = (activeNode.objectiveKind == "interact" or activeNode.objectiveKind == "object")
     local nearestDist = math.huge
     local nearestLoc = nil
     local stickyLoc = nil
@@ -381,23 +487,35 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
     end
 
     local qID = activeNode.questID
+    local lc = CR.Graph and CR.Graph.LiveCollapse
+    local qState = qID and snapshot and snapshot.activeQuests and snapshot.activeQuests[qID]
     if qID and plan and plan.orderedNodes then
         for _, node in ipairs(plan.orderedNodes) do
             if node ~= activeNode and node.kind == "objective" and node.questID == qID then
-                for _, loc in ipairs(node.locations or {}) do
-                    addLoc(loc, node.objectiveKind)
+                local done = qState and lc and lc.IsQuestObjectiveFinished and lc:IsQuestObjectiveFinished(node, nil, qState)
+                if not done then
+                    for _, loc in ipairs(node.locations or {}) do
+                        addLoc(loc, node.objectiveKind)
+                    end
                 end
             end
         end
     end
 
     local rec = qID and plan and plan.graph and plan.graph.quests and plan.graph.quests[qID]
-    local qState = qID and snapshot and snapshot.activeQuests and snapshot.activeQuests[qID]
     if rec and type(rec.objectives) == "table" then
         local obStates = qState and qState.objectives
         for idx, ob in ipairs(rec.objectives) do
             local st = obStates and obStates[idx]
-            if not (st and st.finished) then
+            local done = (st and st.finished)
+                or (qState and lc and lc.IsQuestObjectiveFinished and lc:IsQuestObjectiveFinished({
+                    objectiveIndex = idx,
+                    itemID = ob.itemID,
+                    locations = ob.locations,
+                    objectiveKind = ob.kind,
+                    text = ob.text,
+                }, ob, qState))
+            if not done then
                 for _, loc in ipairs(ob.locations or {}) do
                     addLoc(loc, ob.kind)
                 end

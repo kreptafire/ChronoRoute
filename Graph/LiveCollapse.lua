@@ -68,6 +68,116 @@ local function HasItemInBags(itemID, snapshot)
     return LiveCollapse:GetBagItemCount(itemID, snapshot) > 0
 end
 
+LiveCollapse._entityNameCache = {}
+
+local function IsBlizzardObjDone(o)
+    if type(o) ~= "table" then return false end
+    if o.finished == true then return true end
+    if type(o.numRequired) == "number" and o.numRequired > 0 and type(o.numFulfilled) == "number" and o.numFulfilled >= o.numRequired then
+        return true
+    end
+    return false
+end
+
+local function ReadEntityNameFromDB(tbl, entityID)
+    if type(tbl) ~= "table" or type(entityID) ~= "number" or entityID <= 0 then return nil end
+    if type(tbl.Get) == "function" then
+        local ok, n = pcall(tbl.Get, entityID, "name")
+        if ok and type(n) == "string" and n ~= "" then return n end
+    end
+    if type(tbl.GetName) == "function" then
+        local ok, n = pcall(tbl.GetName, entityID)
+        if ok and type(n) == "string" and n ~= "" then return n end
+    end
+    return nil
+end
+
+function LiveCollapse:ResolveExpectedObjectiveLabel(src)
+    if type(src) ~= "table" then return nil end
+    if type(src.text) == "string" and #src.text >= 3 then
+        return src.text
+    end
+    if type(src.itemID) == "number" and src.itemID > 0 then
+        local itemName = nil
+        if _G.C_Item and type(_G.C_Item.GetItemNameByID) == "function" then
+            local ok, n = pcall(_G.C_Item.GetItemNameByID, src.itemID)
+            if ok and type(n) == "string" and n ~= "" then itemName = n end
+        elseif type(_G.GetItemInfo) == "function" then
+            local ok, n = pcall(_G.GetItemInfo, src.itemID)
+            if ok and type(n) == "string" and n ~= "" then itemName = n end
+        end
+        if itemName and #itemName >= 3 then return itemName end
+    end
+    local locs = src.locations
+    local loc1 = type(locs) == "table" and locs[1] or nil
+    local eid = loc1 and (loc1.objID or loc1.npcID)
+    if type(eid) == "number" and eid > 0 then
+        local kind = (src.objectiveKind or src.kind)
+        local isObj = (kind == "interact" or kind == "object" or loc1.objID ~= nil)
+        local cacheKey = (isObj and "obj:" or "npc:") .. tostring(eid)
+        local cached = self._entityNameCache[cacheKey]
+        if cached ~= nil then
+            return cached ~= false and cached or nil
+        end
+        local name = nil
+        if type(self._entityNameOverride) == "function" then
+            name = self._entityNameOverride(eid, isObj and "object" or "npc")
+        else
+            local qdbProvider = CR.Providers and CR.Providers.QuestieDB
+            local lib = (qdbProvider and qdbProvider.AcquireLibrary and qdbProvider:AcquireLibrary()) or _G.LibQuestieDB
+            local npcTbl = (lib and (lib.Npc or lib.NPC)) or _G.NpcDB
+            local objTbl = (lib and lib.Object) or _G.ObjectDB
+            if isObj then
+                name = ReadEntityNameFromDB(objTbl, eid) or ReadEntityNameFromDB(npcTbl, eid)
+            else
+                name = ReadEntityNameFromDB(npcTbl, eid) or ReadEntityNameFromDB(objTbl, eid)
+            end
+        end
+        self._entityNameCache[cacheKey] = (type(name) == "string" and #name >= 3) and name or false
+        if type(name) == "string" and #name >= 3 then return name end
+    end
+    return nil
+end
+
+function LiveCollapse:IsQuestObjectiveFinished(nodeOrIdx, objDef, activeInfo)
+    if not activeInfo then return false end
+    if activeInfo.isComplete == true then return true end
+    local objs = activeInfo.objectives or {}
+    if #objs > 0 then
+        local allDone = true
+        for _, o in ipairs(objs) do
+            if not IsBlizzardObjDone(o) then
+                allDone = false
+                break
+            end
+        end
+        if allDone then return true end
+    end
+
+    local src = type(nodeOrIdx) == "table" and nodeOrIdx or objDef
+    local objIdx = type(nodeOrIdx) == "number" and nodeOrIdx or (type(src) == "table" and (src.objectiveIndex or src.index))
+    if #objs >= 2 and type(src) == "table" then
+        local label = self:ResolveExpectedObjectiveLabel(src) or (objDef and self:ResolveExpectedObjectiveLabel(objDef))
+        if type(label) == "string" and #label >= 3 then
+            local lowerLabel = label:lower()
+            local matchObj = nil
+            local matchCount = 0
+            for _, o in ipairs(objs) do
+                if type(o.text) == "string" and o.text:lower():find(lowerLabel, 1, true) then
+                    matchObj = o
+                    matchCount = matchCount + 1
+                end
+            end
+            if matchCount == 1 and matchObj then
+                return IsBlizzardObjDone(matchObj)
+            end
+        end
+    end
+
+    local objInfo = objIdx and objs[objIdx]
+    return (objInfo ~= nil) and IsBlizzardObjDone(objInfo)
+end
+
 local function CheckQuestEligibility(rec, snapshot)
     if IsCompleted(rec.questID, snapshot) then
         return false, "completed"
@@ -247,9 +357,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                 if node.kind == "pickup" then
                     state.status = "done"
                 elseif node.kind == "objective" then
-                    local objs = activeInfo.objectives or {}
-                    local objInfo = objs[node.objectiveIndex]
-                    if activeInfo.isComplete or (objInfo and objInfo.finished) then
+                    if self:IsQuestObjectiveFinished(node, nil, activeInfo) then
                         state.status = "done"
                     else
                         state.status = "ready"
@@ -263,7 +371,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                     if not allDone and activeInfo.objectives and #activeInfo.objectives > 0 then
                         allDone = true
                         for _, o in ipairs(activeInfo.objectives) do
-                            if not o.finished then
+                            if not IsBlizzardObjDone(o) then
                                 allDone = false
                                 break
                             end

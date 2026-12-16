@@ -7,6 +7,9 @@ CR.Solver.RouteSolver = RouteSolver
 
 RouteSolver.SAME_AREA_RADIUS_YARDS = 220
 RouteSolver.INTERACT_AREA_RADIUS_YARDS = 45
+RouteSolver.PROXIMITY_HEAD_FAR_YARDS = 200
+RouteSolver.PROXIMITY_ON_TOP_NPC_YARDS = 45
+RouteSolver.PROXIMITY_ON_TOP_AREA_YARDS = 105
 
 local function LocationPairDistance(la, lb)
     if not la or not lb then return math.huge end
@@ -318,6 +321,132 @@ function RouteSolver:ComputeModeSignature(config)
     }, "|")
 end
 
+--- Computes minimum planar distance (yards) from pos to any location on node.
+local function MinNodeDistanceYards(node, pos)
+    if not node or not pos then return math.huge end
+    local locs = node.locations
+    if type(locs) ~= "table" or #locs == 0 then
+        local single = NodeLocation(node)
+        locs = single and { single } or {}
+    end
+    local best = math.huge
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    for _, loc in ipairs(locs) do
+        local d = math.huge
+        if net and net.PlanarDistance then
+            d = net:PlanarDistance(pos, loc)
+        else
+            d = LocationPairDistance(pos, loc)
+        end
+        if d == math.huge and pos.uiMapID and loc.uiMapID and pos.uiMapID == loc.uiMapID then
+            local ax = pos.mapX or ((pos.coordSpace == "map") and pos.x)
+            local ay = pos.mapY or ((pos.coordSpace == "map") and pos.y)
+            local bx = loc.mapX or ((loc.coordSpace == "map") and loc.x)
+            local by = loc.mapY or ((loc.coordSpace == "map") and loc.y)
+            if ax and ay and bx and by then
+                d = math.sqrt((ax - bx) ^ 2 + (ay - by) ^ 2) * 40
+            end
+        end
+        if d < best then best = d end
+    end
+    return best
+end
+
+local function IsCandidateNodeReady(node, collapsed, snapshot)
+    if not node or not node.id then return false end
+    if node.kind == "dungeon" then return false end
+    if collapsed and type(collapsed.nodeStates) == "table" then
+        if node.kind == "objective" and type(node.objectiveIndices) == "table" and #node.objectiveIndices > 1 then
+            for _, idx in ipairs(node.objectiveIndices) do
+                local st = collapsed.nodeStates["obj:" .. tostring(node.questID) .. ":" .. tostring(idx)]
+                if st and st.status == "ready" then return true end
+            end
+            return false
+        end
+        local st = collapsed.nodeStates[node.id]
+        return st ~= nil and st.status == "ready"
+    end
+    local active = snapshot and snapshot.activeQuests
+    if not active then return true end
+    local qInfo = node.questID and active[node.questID]
+    if node.kind == "pickup" then
+        return qInfo == nil
+    elseif node.kind == "objective" then
+        if not qInfo or qInfo.isComplete then return false end
+        local lc = CR.Graph and CR.Graph.LiveCollapse
+        if lc and lc.IsQuestObjectiveFinished then
+            return not lc:IsQuestObjectiveFinished(node, nil, qInfo)
+        end
+        return true
+    elseif node.kind == "turnin" then
+        if not qInfo then return false end
+        if qInfo.isComplete then return true end
+        local objs = qInfo.objectives or {}
+        if #objs == 0 then return true end
+        for _, o in ipairs(objs) do
+            if not (o.finished or (type(o.numRequired) == "number" and o.numRequired > 0 and (o.numFulfilled or 0) >= o.numRequired)) then
+                return false
+            end
+        end
+        return true
+    end
+    return false
+end
+
+--- Finds an executable Step #2/#3 right under the player when Step #1 is far away.
+function RouteSolver:FindProximityPromotedIndex(orderedNodes, collapsed, snapshot)
+    if type(orderedNodes) ~= "table" or #orderedNodes < 2 or not snapshot or not snapshot.position or snapshot.onTaxi then
+        return nil
+    end
+    local pos = snapshot.position
+    local head = orderedNodes[1]
+    local headDist = MinNodeDistanceYards(head, pos)
+    if headDist <= self.PROXIMITY_HEAD_FAR_YARDS then
+        return nil
+    end
+
+    local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    local maxScan = math.min(3, #orderedNodes)
+    local bestIdx = nil
+    local bestDist = math.huge
+
+    for i = 2, maxScan do
+        local cand = orderedNodes[i]
+        if cand and IsCandidateNodeReady(cand, collapsed, snapshot) then
+            local blockedByPin = pinnedID and head and head.questID == pinnedID and cand.questID ~= pinnedID
+            if not blockedByPin then
+                local limit = nil
+                if cand.kind == "objective" then
+                    limit = self.PROXIMITY_ON_TOP_AREA_YARDS
+                elseif i == 2 and cand.kind == "turnin" then
+                    limit = self.PROXIMITY_ON_TOP_NPC_YARDS
+                end
+                if limit then
+                    local d = MinNodeDistanceYards(cand, pos)
+                    if d <= limit and d < bestDist then
+                        bestDist = d
+                        bestIdx = i
+                    end
+                end
+            end
+        end
+    end
+
+    return bestIdx
+end
+
+function RouteSolver:ShouldTriggerProximityPromotion(plan, pos, snapshot)
+    if type(plan) ~= "table" or type(plan.orderedNodes) ~= "table" or #plan.orderedNodes < 2 or not pos then
+        return false
+    end
+    local evalSnap = {
+        position = pos,
+        onTaxi = snapshot and snapshot.onTaxi or false,
+        activeQuests = snapshot and snapshot.activeQuests or nil,
+    }
+    return self:FindProximityPromotedIndex(plan.orderedNodes, nil, evalSnap) ~= nil
+end
+
 --- Preserves the committed step sequence across passive updates & inter-step travel so next steps do not reshuffle mid-route.
 function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opts)
     if type(freshPlan) ~= "table" then return freshPlan end
@@ -472,6 +601,14 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
                 end
             end
         end
+    end
+
+    -- Promote immediate underfoot Step #2 (or #3 objective) when player is already standing on top of it and Step #1 is far away
+    local promIdx = self:FindProximityPromotedIndex(kept, collapsed, snapshot)
+    if promIdx and promIdx >= 2 then
+        local promoted = table.remove(kept, promIdx)
+        table.insert(kept, 1, promoted)
+        freshPlan.proximityPromoted = true
     end
 
     freshPlan.orderedNodes = kept

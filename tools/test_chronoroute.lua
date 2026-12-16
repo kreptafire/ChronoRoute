@@ -2761,4 +2761,277 @@ do
     guid:InvalidateCache()
 end
 
+print("[Test 30] Proximity Step 2 promotion, finished-objective name matching, and polygon in_area suppression")
+do
+    local CR = _G.ChronoRoute
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local guid = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local arrow = assert(CR.Navigation.Arrow, "Arrow required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+
+    -- 1) Standing on top of Step #2 objective promotes Step #2 -> #1 when Step #1 is far (> 200y)
+    local graph = CR.Graph.QuestGraph:New()
+    graph:AddQuestRecord({
+        questID = 99601,
+        name = "Far Step One",
+        minLevel = 50,
+        questLevel = 54,
+        starters = { { uiMapID = 1448, instanceID = 1, x = 80.0, y = 80.0, coordSpace = "map" } },
+        finishers = { { uiMapID = 1448, instanceID = 1, x = 80.0, y = 80.0, coordSpace = "map" } },
+        objectives = {
+            { kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 80.0, y = 80.0, coordSpace = "map" } } },
+        },
+    })
+    graph:AddQuestRecord({
+        questID = 99602,
+        name = "Underfoot Step Two",
+        minLevel = 50,
+        questLevel = 54,
+        starters = { { uiMapID = 1448, instanceID = 1, x = 35.0, y = 35.0, coordSpace = "map" } },
+        finishers = { { uiMapID = 1448, instanceID = 1, x = 35.0, y = 35.0, coordSpace = "map" } },
+        objectives = {
+            { kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 35.5, y = 35.0, coordSpace = "map" } } },
+        },
+    })
+    graph:AddQuestRecord({
+        questID = 99603,
+        name = "Midway Step Three",
+        minLevel = 50,
+        questLevel = 54,
+        starters = { { uiMapID = 1448, instanceID = 1, x = 60.0, y = 60.0, coordSpace = "map" } },
+        objectives = {
+            { kind = "kill", locations = { { uiMapID = 1448, instanceID = 1, x = 60.0, y = 60.0, coordSpace = "map" } } },
+        },
+    })
+
+    local cfg = { mode = "auto", autoPreset = "leveling", targetSubMode = "recommended" }
+    local sig = rs:ComputeModeSignature(cfg)
+    local snapUnderfoot = {
+        level = 54,
+        faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 35.2, y = 35.0, mapX = 35.2, mapY = 35.0, coordSpace = "map" },
+        activeQuests = {
+            [99601] = { questID = 99601, title = "Far Step One", isComplete = false, objectives = { { text = "0/5 Far", finished = false } } },
+            [99602] = { questID = 99602, title = "Underfoot Step Two", isComplete = false, objectives = { { text = "0/5 Here", finished = false } } },
+            [99603] = { questID = 99603, title = "Midway Step Three", isComplete = false, objectives = { { text = "0/5 Mid", finished = false } } },
+        },
+        completedQuests = {},
+        reputations = {},
+    }
+    local prevPlan = {
+        mode = "auto",
+        preset = "leveling",
+        modeSignature = sig,
+        originInstanceID = 1,
+        graph = graph,
+        orderedNodes = {
+            graph.nodes["obj:99601:1"],
+            graph.nodes["obj:99602:1"],
+            graph.nodes["obj:99603:1"],
+        },
+    }
+    local collapsedProm = lc:Collapse(graph, snapUnderfoot, {})
+    local clustersProm = CR.Graph.SpatialCluster:Build(collapsedProm, false)
+    local scratchProm = rs:CreateSolveJob(collapsedProm, clustersProm, snapUnderfoot, cfg, CR.Navigation.TravelOracle):RunToCompletion()
+
+    assertEq(rs:ShouldTriggerProximityPromotion(prevPlan, snapUnderfoot.position, snapUnderfoot), true, "ShouldTriggerProximityPromotion must fire when standing on Step #2 while Step #1 is far")
+    local snapNearHead = {
+        level = 54,
+        faction = "Alliance",
+        position = { uiMapID = 1448, instanceID = 1, x = 79.0, y = 80.0, mapX = 79.0, mapY = 80.0, coordSpace = "map" },
+        activeQuests = snapUnderfoot.activeQuests,
+    }
+    assertEq(rs:ShouldTriggerProximityPromotion(prevPlan, snapNearHead.position, snapNearHead), false, "ShouldTriggerProximityPromotion must not fire when already near Step #1")
+
+    local promotedPlan = rs:StabilizePlan(prevPlan, scratchProm, collapsedProm, snapUnderfoot, {
+        forceReplan = false,
+        modeSignature = sig,
+    })
+    assertEq(promotedPlan.proximityPromoted, true, "StabilizePlan must set proximityPromoted=true")
+    assertEq(promotedPlan.orderedNodes[1].id, "obj:99602:1", "Underfoot Step #2 must promote to #1")
+    assertEq(promotedPlan.orderedNodes[2].id, "obj:99601:1", "Original Step #1 moves cleanly to #2")
+    assertEq(promotedPlan.orderedNodes[3].id, "obj:99603:1", "Original Step #3 remains cleanly at #3")
+
+    -- 2) Finished objective detection: Blizzard objective order mismatch + numFulfilled>=numRequired
+    local savedEntityNameOverride = lc._entityNameOverride
+    lc._entityNameCache = {}
+    lc._entityNameOverride = function(eid)
+        if eid == 7442 then return "Winterfall Pathfinder" end
+        if eid == 7440 then return "Winterfall Den Watcher" end
+        return nil
+    end
+    local gMismatch = CR.Graph.QuestGraph:New()
+    gMismatch:AddQuestRecord({
+        questID = 5082,
+        name = "Threat of the Winterfall",
+        minLevel = 52,
+        questLevel = 56,
+        objectives = {
+            { kind = "kill", locations = { { uiMapID = 1452, instanceID = 1, x = 36.5, y = 39.6, npcID = 7442, coordSpace = "map" } } },
+            { kind = "kill", locations = { { uiMapID = 1452, instanceID = 1, x = 58.0, y = 35.8, npcID = 7440, coordSpace = "map" } } },
+        },
+    })
+    gMismatch:AddQuestRecord({
+        questID = 99604,
+        name = "Count Done Lag",
+        minLevel = 50,
+        questLevel = 54,
+        finishers = { { uiMapID = 1452, instanceID = 1, x = 31.2, y = 45.1, coordSpace = "map" } },
+        objectives = {
+            { kind = "kill", locations = { { uiMapID = 1452, instanceID = 1, x = 40.0, y = 40.0, npcID = 7442, coordSpace = "map" } } },
+        },
+    })
+    local snapMismatch = {
+        level = 54,
+        faction = "Alliance",
+        position = { uiMapID = 1452, instanceID = 1, x = 36.5, y = 39.6, coordSpace = "map" },
+        activeQuests = {
+            [5082] = {
+                questID = 5082,
+                title = "Threat of the Winterfall",
+                isComplete = false,
+                -- Reversed order vs graph objectives: Blizzard index 1 = Den Watcher (finished), index 2 = Pathfinder (unfinished)
+                objectives = {
+                    { text = "Winterfall Den Watcher slain: 8/8", finished = true, numFulfilled = 8, numRequired = 8 },
+                    { text = "Winterfall Pathfinder slain: 2/8", finished = false, numFulfilled = 2, numRequired = 8 },
+                },
+            },
+            [99604] = {
+                questID = 99604,
+                title = "Count Done Lag",
+                isComplete = false,
+                objectives = {
+                    { text = "8/8 Mobs slain", finished = false, numFulfilled = 8, numRequired = 8 },
+                },
+            },
+        },
+        completedQuests = {},
+        reputations = {},
+    }
+    local cMismatch = lc:Collapse(gMismatch, snapMismatch, {})
+    assertEq(cMismatch.nodeStates["obj:5082:2"].status, "done", "Name-matched finished objective (Den Watcher) must mark obj:5082:2 done")
+    assertEq(cMismatch.nodeStates["obj:5082:1"].status, "ready", "Name-matched unfinished objective (Pathfinder) must keep obj:5082:1 ready")
+    assertEq(cMismatch.nodeStates["obj:99604:1"].status, "done", "numFulfilled>=numRequired must mark objective done even when finished=false")
+    assertEq(cMismatch.nodeStates["turnin:99604"].status, "ready", "All objectives numFulfilled>=numRequired must unlock turnin:99604")
+    lc._entityNameOverride = savedEntityNameOverride
+    lc._entityNameCache = {}
+
+    -- 3) Polygon-aware in_area evaluation, dynamic Arrow suppression & quiet secondary branches
+    local wideArea = {
+        questID = 5082,
+        isPrimary = true,
+        uiMapID = 1452,
+        instanceID = 1,
+        radiusYards = 95,
+        center = { uiMapID = 1452, instanceID = 1, x = 50.0, y = 50.0, mapX = 50.0, mapY = 50.0, coordSpace = "map" },
+        outline = {
+            { uiMapID = 1452, instanceID = 1, x = 46.0, y = 48.0, mapX = 46.0, mapY = 48.0, coordSpace = "map" },
+            { uiMapID = 1452, instanceID = 1, x = 54.0, y = 48.0, mapX = 54.0, mapY = 48.0, coordSpace = "map" },
+            { uiMapID = 1452, instanceID = 1, x = 54.0, y = 52.0, mapX = 54.0, mapY = 52.0, coordSpace = "map" },
+            { uiMapID = 1452, instanceID = 1, x = 46.0, y = 52.0, mapX = 46.0, mapY = 52.0, coordSpace = "map" },
+        },
+    }
+    local secArea = {
+        questID = 5082,
+        isPrimary = false,
+        uiMapID = 1452,
+        instanceID = 1,
+        radiusYards = 95,
+        center = { uiMapID = 1452, instanceID = 1, x = 75.0, y = 50.0, mapX = 75.0, mapY = 50.0, coordSpace = "map" },
+        outline = {
+            { uiMapID = 1452, instanceID = 1, x = 73.0, y = 48.0, mapX = 73.0, mapY = 48.0, coordSpace = "map" },
+            { uiMapID = 1452, instanceID = 1, x = 77.0, y = 48.0, mapX = 77.0, mapY = 48.0, coordSpace = "map" },
+            { uiMapID = 1452, instanceID = 1, x = 77.0, y = 52.0, mapX = 77.0, mapY = 52.0, coordSpace = "map" },
+            { uiMapID = 1452, instanceID = 1, x = 73.0, y = 52.0, mapX = 73.0, mapY = 52.0, coordSpace = "map" },
+        },
+    }
+    -- 130y from center (50.0 - 46.75 = 3.25 map% * 40 = 130y) yet still strictly inside polygon!
+    local edgeInsidePos = { uiMapID = 1452, instanceID = 1, x = 46.75, y = 50.0, mapX = 46.75, mapY = 50.0, coordSpace = "map" }
+    local evalRes = guid:Evaluate(gMismatch.nodes["obj:5082:1"], edgeInsidePos, gMismatch, { wideArea, secArea })
+    assertEq(evalRes.mode, "in_area", "Polygon proximity must recognize point 130y from centroid inside hull")
+    assertEq(evalRes.suppress, true, "Inside polygon area must suppress travel line and arrow")
+
+    -- Dynamic Arrow suppression when player walks inside polygon while target.suppressed started false
+    local savedCF = _G.CreateFrame
+    local savedUI = _G.UIParent
+    local savedWM = _G.WorldMapFrame
+    local savedAPI = CR.Compat.CharacterAPI
+    local savedPlan = CR.currentPlan
+    local savedArrowFrame = arrow.frame
+
+    local function MakeUIObj()
+        local o = { _shown = false }
+        function o:Show() self._shown = true end
+        function o:Hide() self._shown = false end
+        function o:IsShown() return self._shown == true end
+        function o:SetSize() end
+        function o:SetClampedToScreen() end
+        function o:SetMovable() end
+        function o:EnableMouse() end
+        function o:RegisterForDrag() end
+        function o:SetScript() end
+        function o:SetPoint() end
+        function o:ClearAllPoints() end
+        function o:SetAllPoints() end
+        function o:SetParent() end
+        function o:SetFrameLevel(l) self._level = l end
+        function o:GetFrameLevel() return self._level or 2020 end
+        function o:SetTexture() end
+        function o:SetTexCoord() end
+        function o:SetColorTexture() end
+        function o:SetVertexColor() end
+        function o:SetThickness() end
+        function o:SetSnapToPixelGrid() end
+        function o:SetTexelSnappingBias() end
+        function o:SetStartPoint() end
+        function o:SetEndPoint() end
+        function o:SetWidth() end
+        function o:SetJustifyH() end
+        function o:SetText(t) self._text = t end
+        function o:SetTextColor() end
+        function o:CreateTexture() return MakeUIObj() end
+        function o:CreateFontString() return MakeUIObj() end
+        function o:CreateLine() return MakeUIObj() end
+        return o
+    end
+
+    _G.CreateFrame = function() return MakeUIObj() end
+    _G.UIParent = MakeUIObj()
+    arrow.frame = nil
+    local mockCanvas = MakeUIObj()
+    mockCanvas.GetWidth = function() return 1000 end
+    mockCanvas.GetHeight = function() return 660 end
+    _G.WorldMapFrame = {
+        IsShown = function() return true end,
+        GetMapID = function() return 1452 end,
+        GetCanvas = function() return mockCanvas end,
+        GetCanvasScale = function() return 1 end,
+    }
+    CR.Compat.CharacterAPI = { GetPosition = function() return edgeInsidePos end }
+    CR.currentPlan = { graph = gMismatch, orderedNodes = { gMismatch.nodes["obj:5082:1"] } }
+
+    ml:Clear()
+    ml:SetObjectiveAreas({ wideArea, secArea }, true)
+    ml:SetRoute({ edgeInsidePos, wideArea.center }, false, false, "walk")
+    arrow:SetTarget({ pos = wideArea.center, polyline = { edgeInsidePos, wideArea.center }, title = "Winterfall", suppressed = false })
+    assertEq(arrow.frame.arrow:IsShown(), false, "Arrow texture must dynamically hide when standing inside objective polygon")
+
+    -- When suppressed (in_area), green outline segments (8 glow + 8 core = 16 for 2 quads) stay visible while dashed secondary branch lines do NOT render
+    local areaSegsInArea = 0
+    for _, seg in ipairs(ml.worldAreaPool) do
+        if seg.line and seg.line:IsShown() then areaSegsInArea = areaSegsInArea + 1 end
+    end
+    assertEq(areaSegsInArea, 16, "In-area MapLines must draw 16 outline segments (glow+core) without outbound branch dashes")
+
+    ml:Clear()
+    arrow:Clear()
+    arrow.frame = savedArrowFrame
+    CR.currentPlan = savedPlan
+    CR.Compat.CharacterAPI = savedAPI
+    _G.WorldMapFrame = savedWM
+    _G.UIParent = savedUI
+    _G.CreateFrame = savedCF
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

@@ -228,7 +228,23 @@ function Arrow:RefreshNow()
         f:Hide()
         return
     end
-    if self.target.suppressed then
+    local playerPos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
+    local suppressed = self.target.suppressed == true
+    local inTravelPhase = CR.Navigation.MapLines and CR.Navigation.MapLines.isTravelPhase
+    if not inTravelPhase then
+        local first = CR.currentPlan and CR.currentPlan.orderedNodes and CR.currentPlan.orderedNodes[1]
+        if first and first.kind == "objective" and playerPos
+            and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.Evaluate
+        then
+            local liveAreas = CR.Navigation.MapLines and CR.Navigation.MapLines.objectiveAreas
+            local areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, playerPos, CR.currentPlan.graph, liveAreas)
+            if areaRes and areaRes.suppress ~= nil then
+                suppressed = (areaRes.suppress == true)
+            end
+        end
+    end
+
+    if suppressed then
         f.arrow:Hide()
         f.distText:SetText("")
         f.descText:SetText(self.target.title or "In Quest Area")
@@ -237,7 +253,6 @@ function Arrow:RefreshNow()
     end
 
     f.arrow:Show()
-    local playerPos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
     local net = CR.Navigation.TravelNetwork
     local wp = net and net:ToWorldPos(playerPos) or playerPos
     local wt = net and net:ToWorldPos(self.target.pos) or self.target.pos
@@ -298,9 +313,12 @@ if _G.CreateFrame then
     if ticker.SetScript then
         local accum = 0
         local offPathAccum = 0
+        local proxAccum = 0
         ticker:SetScript("OnUpdate", function(_, elapsed)
-            accum = accum + (elapsed or 0)
-            offPathAccum = offPathAccum + (elapsed or 0)
+            local dt = elapsed or 0
+            accum = accum + dt
+            offPathAccum = offPathAccum + dt
+            proxAccum = proxAccum + dt
             if accum < Arrow.UPDATE_INTERVAL then return end
             accum = 0
             local pos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
@@ -320,6 +338,21 @@ if _G.CreateFrame then
                     local snap = CR.lastSnapshot
                     if snap then snap.onTaxi = onTaxi end
                     CR.Navigation.TerrainPathfinder:CheckOffPath(pos, snap)
+                end
+            end
+            if proxAccum >= 1.0 then
+                proxAccum = 0
+                if not onTaxi and pos and CR.currentPlan and CR.currentPlan.orderedNodes and #CR.currentPlan.orderedNodes >= 2
+                    and CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.ShouldTriggerProximityPromotion
+                    and CR.EventBus and CR.EventBus.MarkDirty
+                then
+                    local now = _G.GetTime and _G.GetTime() or 0
+                    if (now - (Arrow._lastProxTrigger or 0)) >= 3.0
+                        and CR.Solver.RouteSolver:ShouldTriggerProximityPromotion(CR.currentPlan, pos, CR.lastSnapshot)
+                    then
+                        Arrow._lastProxTrigger = now
+                        CR.EventBus:MarkDirty("proximity_step", true)
+                    end
                 end
             end
             if Arrow.target then
