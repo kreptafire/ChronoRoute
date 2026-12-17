@@ -1728,7 +1728,11 @@ function EventBus:OnTransitEnded(pos)
         end
     end
     if CR.Navigation and CR.Navigation.TravelOracle then
-        CR.Navigation.TravelOracle._lockedItinerary = nil
+        if CR.Navigation.TravelOracle.OnTransitEnded then
+            CR.Navigation.TravelOracle:OnTransitEnded(pos)
+        else
+            CR.Navigation.TravelOracle._lockedItinerary = nil
+        end
     end
     if CR.lastSnapshot then
         CR.lastSnapshot.onTaxi = false

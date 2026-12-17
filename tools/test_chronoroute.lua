@@ -5616,7 +5616,7 @@ do
             [92094] = { questID = 92094, isComplete = true, objectives = {} },
             [5158] = { questID = 5158, isComplete = true, objectives = {} },
         },
-        completedQuests = {}, reputations = {}, knownFlightNodes = {},
+        completedQuests = {}, reputations = {}, knownFlightNodes = { [3242] = true },
     }
     local hyjalCfg = { mode = "auto", autoPreset = "leveling" }
     local hyjalSig = rs:ComputeModeSignature(hyjalCfg)
@@ -13786,6 +13786,97 @@ do
     CR.Config.charDb.knownFlightNodes = savedKnown
     CR.Config.charDb.observedFlightContinents = savedObs
     oracle:ClearCache()
+end
+
+print("[Test 90] Anti-oscillation (Chillwind <-> Aerie Peak for Sister Pamela), exit-walk triangle inequality & completed-leg hysteresis")
+do
+    local CR = _G.ChronoRoute
+    local net = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local eb = assert(CR.EventBus, "EventBus required")
+
+    local savedCommitted = oracle._committedJourney
+    local savedLocked = oracle._lockedItinerary
+    oracle:ClearCache()
+
+    local pCW = net.FLIGHT_NODES[66] -- Chillwind Camp, WPL
+    local pAP = net.FLIGHT_NODES[43] -- Aerie Peak, Hinterlands
+    local pIF = net.FLIGHT_NODES[6]  -- Ironforge, Dun Morogh
+    local pam = { uiMapID = 1423, instanceID = 0, x = 36.5, y = 90.9, mapX = 36.5, mapY = 90.9, coordSpace = "map" }
+    local snapEK = {
+        faction = "Alliance",
+        level = 56,
+        knownFlightNodes = { [2] = true, [6] = true, [7] = true, [8] = true, [14] = true, [16] = true, [43] = true, [66] = true },
+    }
+
+    -- 1) Sister Pamela from Chillwind Camp must walk directly (never fly back to Aerie Peak)
+    local jFromCW = oracle:PlanJourney(pCW, pam, snapEK)
+    assertEq(jFromCW.mode, "walk", "From Chillwind Camp to Sister Pamela must walk directly, got: " .. tostring(jFromCW.mode))
+
+    -- From Aerie Peak to Sister Pamela: must never create a 2-cycle back to Aerie Peak
+    local jFromAP = oracle:PlanJourney(pAP, pam, snapEK)
+    if jFromAP.mode == "taxi" and jFromAP.legs and jFromAP.legs[1] and jFromAP.legs[1].destNode then
+        local firstDest = jFromAP.legs[1].destNode
+        oracle:ClearCache()
+        local jNext = oracle:PlanJourney(firstDest, pam, snapEK)
+        assertTrue(jNext.mode == "walk" or (jNext.legs[1] and jNext.legs[1].destNode and jNext.legs[1].destNode.nodeID ~= 43),
+            "After landing from Aerie Peak at node " .. tostring(firstDest.nodeID) .. ", router must NEVER fly back to Aerie Peak")
+    end
+
+    -- From Ironforge to Sister Pamela: Hinterlands mountain wall ensures Chillwind Camp (66) beats Aerie Peak (43)
+    oracle:ClearCache()
+    local jFromIF = oracle:PlanJourney(pIF, pam, snapEK)
+    assertEq(jFromIF.mode, "taxi", "From Ironforge to Sister Pamela must fly north")
+    local ifDestID = nil
+    for _, lg in ipairs(jFromIF.legs or {}) do
+        if lg.kind == "taxi" and lg.destNode then
+            ifDestID = lg.destNode.nodeID
+        end
+    end
+    assertEq(ifDestID, 66, "Ironforge -> Sister Pamela must land at Chillwind Camp (66), not Aerie Peak (43)")
+
+    -- 2) Completed-leg hysteresis must never force backtracking to re-take a finished flight
+    oracle:ClearCache()
+    local _ = oracle:PlanJourney(pIF, pam, snapEK) -- commits taxi:6->66
+    assertTrue(oracle._committedJourney ~= nil and #oracle._committedJourney.tokens >= 1,
+        "PlanJourney from Ironforge must commit taxi:6->66")
+    -- Landing at Chillwind Camp with stale commitment still present: PlanJourney must immediately choose walk and clear commitment
+    local jLanded = oracle:PlanJourney(pCW, pam, snapEK)
+    assertEq(jLanded.mode, "walk", "Landing at Chillwind Camp with stale Ironforge commitment must walk to Sister Pamela, not backtrack")
+    assertEq(oracle._committedJourney, nil, "Reaching final walk leg must clear completed _committedJourney")
+
+    -- OnTransitEnded pops completed taxi token cleanly
+    local _ = oracle:PlanJourney(pIF, pam, snapEK)
+    assertTrue(oracle._committedJourney ~= nil, "Flight commitment present before OnTransitEnded")
+    oracle:OnTransitEnded(pCW)
+    assertEq(oracle._committedJourney, nil, "OnTransitEnded must pop single-leg completed taxi token cleanly")
+
+    -- 3) Global no-2-cycle check across nearby Eastern Kingdoms hub pairs to third-zone destinations
+    local pairsToCheck = {
+        { 66, 43, pam },
+        { 14, 16, pam },
+        { 12, 5,  { uiMapID = 1433, instanceID = 0, x = 80.0, y = 40.0, mapX = 80.0, mapY = 40.0, coordSpace = "map" } },
+    }
+    local snapAll = {
+        faction = "Alliance", level = 56,
+        knownFlightNodes = { [2]=true, [4]=true, [5]=true, [6]=true, [7]=true, [8]=true, [12]=true, [14]=true, [16]=true, [43]=true, [66]=true },
+    }
+    for _, spec in ipairs(pairsToCheck) do
+        local aID, bID, dest = spec[1], spec[2], spec[3]
+        local nA, nB = net.FLIGHT_NODES[aID], net.FLIGHT_NODES[bID]
+        oracle:ClearCache()
+        local jAB = oracle:PlanJourney(nA, dest, snapAll)
+        oracle:ClearCache()
+        local jBA = oracle:PlanJourney(nB, dest, snapAll)
+        local abFirstDest = jAB.legs and jAB.legs[1] and jAB.legs[1].kind == "taxi" and jAB.legs[1].destNode and jAB.legs[1].destNode.nodeID or nil
+        local baFirstDest = jBA.legs and jBA.legs[1] and jBA.legs[1].kind == "taxi" and jBA.legs[1].destNode and jBA.legs[1].destNode.nodeID or nil
+        assertTrue(not (abFirstDest == bID and baFirstDest == aID),
+            string.format("No-2-cycle violated between hubs %d and %d", aID, bID))
+    end
+
+    oracle:ClearCache()
+    oracle._committedJourney = savedCommitted
+    oracle._lockedItinerary = savedLocked
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

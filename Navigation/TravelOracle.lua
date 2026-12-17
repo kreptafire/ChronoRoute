@@ -175,14 +175,42 @@ local function IsOnFeathermoonIsle(p)
     return false
 end
 
+local CITY_ADJACENT_ZONES = {
+    [1453] = 1429, [1429] = 1453, -- Stormwind <-> Elwynn Forest
+    [1455] = 1426, [1426] = 1455, -- Ironforge <-> Dun Morogh
+    [1457] = 1438, [1438] = 1457, -- Darnassus <-> Teldrassil
+    [1454] = 1411, [1411] = 1454, -- Orgrimmar <-> Durotar
+    [1458] = 1420, [1420] = 1458, -- Undercity <-> Tirisfal Glades
+    [1456] = 1412, [1412] = 1456, -- Thunder Bluff <-> Mulgore
+}
+
+local function IsCrossZoneWalk(a, b)
+    local ma, mb = a and a.uiMapID, b and b.uiMapID
+    if not ma or not mb or ma == mb then
+        return false
+    end
+    return CITY_ADJACENT_ZONES[ma] ~= mb
+end
+
+local function IsBlockedByHinterlandsWall(a, b)
+    if not a or not b or (a.instanceID or 1) ~= 0 or (b.instanceID or 1) ~= 0 then
+        return false
+    end
+    return ((a.uiMapID == 1425 or a.uiMapID == 1417) and b.uiMapID == 1423)
+        or (a.uiMapID == 1423 and (b.uiMapID == 1425 or b.uiMapID == 1417))
+end
+
 local function DirectWalkSeconds(wFrom, wTo, speed, snapshot)
     if IsBlockedByTimbermaw(wFrom, wTo, snapshot) or IsBlockedByTeldrassilCliff(wFrom, wTo) then
         return nil
     end
     local dist = DistYards(wFrom, wTo)
     if dist == math.huge then return nil end
-    local crossZone = wFrom.uiMapID and wTo.uiMapID and wFrom.uiMapID ~= wTo.uiMapID
+    local crossZone = IsCrossZoneWalk(wFrom, wTo)
     local factor = crossZone and TravelOracle.CROSS_ZONE_WALK_FACTOR or 1.0
+    if IsBlockedByHinterlandsWall(wFrom, wTo) then
+        factor = math.max(factor, 2.3)
+    end
     if IsOnFeathermoonIsle(wFrom) ~= IsOnFeathermoonIsle(wTo) then
         factor = math.max(factor, 2.4) -- Swimming across the Feathermoon strait is ~2.4x slower than mounted travel
     end
@@ -981,7 +1009,7 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
             local vIdx = destIdxs[i]
             local v = nodes[vIdx]
             if v and not v.druidOnly and not IsBlockedByTeldrassilCliff(v.pos, wTo) then
-                local eSec = (v.kind == "fp") and HubWalkSeconds(v.pos, wTo, speed, snapshot) or DirectWalkSeconds(v.pos, wTo, speed, snapshot)
+                local eSec = DirectWalkSeconds(v.pos, wTo, speed, snapshot)
                 if eSec then
                     exits[#exits + 1] = {
                         vIdx = vIdx,
@@ -1137,6 +1165,13 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                                 local pathHops = (uIdx ~= vIdx and hopsM and hopsM[uRow + vIdx] or 0) + ((ent.entryKind ~= "walk") and 1 or 0)
                                 local firstEdge = (uIdx ~= vIdx) and firstEdgeM[uRow + vIdx] or nil
                                 local tokMatch = committedWinners and MatchCommittedEdgeToken(graph, ent, firstEdge, committedTokenSet) or nil
+                                if tokMatch and nodes[uIdx] and nodes[vIdx] and nodes[uIdx].pos and nodes[vIdx].pos
+                                    and (wFrom.instanceID or 1) == (nodes[vIdx].pos.instanceID or 1)
+                                    and DistYards(wFrom, nodes[vIdx].pos) <= 220
+                                    and DistYards(wFrom, nodes[uIdx].pos) > 250
+                                then
+                                    tokMatch = nil
+                                end
                                 if (not bestScalarEff) or effSec < (bestScalarEff - 1e-6)
                                     or (math.abs(effSec - bestScalarEff) <= 1e-6 and pathHops < bestScalarHops)
                                 then
@@ -1378,6 +1413,60 @@ function TravelOracle:GetGeodesicHubs(fromPos, toPos, snapshot)
     return hubs
 end
 
+local function IsCommittedLegCompleted(committedCand, wFrom, bestPlan)
+    if not committedCand or type(committedCand.legs) ~= "table" or not wFrom then
+        return false
+    end
+    local leg = nil
+    for _, lg in ipairs(committedCand.legs) do
+        if lg and lg.kind and lg.kind ~= "walk" and lg.kind ~= "discover_fp" then
+            leg = lg
+            break
+        end
+    end
+    if not leg then
+        return false
+    end
+    local orig = leg.originNode or leg.from
+    local dest = leg.destNode or leg.to
+    if dest and (dest.instanceID or 1) == (wFrom.instanceID or 1) then
+        local dDest = DistYards(wFrom, dest)
+        if dDest <= 220 then
+            return true
+        end
+        if orig and (orig.instanceID or 1) == (wFrom.instanceID or 1)
+            and bestPlan and bestPlan.mode == "walk"
+            and (bestPlan.seconds or math.huge) < (committedCand.seconds or 0)
+        then
+            if dDest + 50 < DistYards(wFrom, orig) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+function TravelOracle:OnTransitEnded(playerPos)
+    self._lockedItinerary = nil
+    local cj = self._committedJourney
+    if not cj or type(cj.tokens) ~= "table" or #cj.tokens == 0 then
+        self._committedJourney = nil
+        return
+    end
+    local tok = cj.tokens[1]
+    if type(tok) == "string" and (
+        tok:sub(1, 5) == "taxi:"
+        or tok:sub(1, 5) == "boat:"
+        or tok:sub(1, 9) == "zeppelin:"
+        or tok:sub(1, 5) == "tram:"
+    ) then
+        table.remove(cj.tokens, 1)
+        if #cj.tokens == 0 then
+            self._committedJourney = nil
+        end
+    end
+end
+
 function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
     if not fromPos or not toPos then
         return { seconds = 300, mode = "unknown", legs = {} }
@@ -1514,7 +1603,7 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
                 end
             end
         end
-        if committedCand and bestPlan ~= committedCand then
+        if committedCand and bestPlan ~= committedCand and not IsCommittedLegCompleted(committedCand, wFrom, bestPlan) then
             local switchForNewHearth = (bestPlan.mode == "hearth" and committedCand.mode ~= "hearth")
             local nearAltFlightMaster = false
             local bLeg1 = bestPlan.legs and bestPlan.legs[1]
@@ -1574,7 +1663,7 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
                     tokens = bestTokens,
                     initialHubDist = initDist,
                 }
-            elseif self._committedJourney and self._committedJourney.targetKey ~= targetKey then
+            else
                 self._committedJourney = nil
             end
         end

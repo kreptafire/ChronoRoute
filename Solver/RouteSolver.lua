@@ -709,6 +709,23 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
     local minSave = (opts and opts.minSavingsSec) or self.TWO_OPT_MIN_SAVINGS_SEC or 15
     local bestCost = evaluatePrefixCost(orderedNodes)
     local maxBlock = math.min(3, limit - 1)
+    local allowHeadDisp = opts and opts.allowHeadDisplacement == true
+
+    local function preservesLocalHead(cand, candCost)
+        if allowHeadDisp or not startPos or cand[1] == orderedNodes[1] then
+            return true
+        end
+        local origLoc = NodeLocation(orderedNodes[1])
+        local newLoc = NodeLocation(cand[1])
+        if origLoc and startPos.uiMapID ~= nil and origLoc.uiMapID == startPos.uiMapID then
+            local origHeadSec = oracle:EstimateTravelSeconds(startPos, origLoc, snapshot)
+            local newHeadSec = newLoc and oracle:EstimateTravelSeconds(startPos, newLoc, snapshot) or math.huge
+            if origHeadSec <= 40 and newHeadSec >= 75 and newHeadSec >= (origHeadSec + 45) and candCost >= (bestCost - 120) then
+                return false
+            end
+        end
+        return true
+    end
 
     for _ = 1, 2 do
         local improved = false
@@ -741,7 +758,7 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
                         end
                         if #cand == limit and isPrefixPrecedenceValid(cand) then
                             local candCost = evaluatePrefixCost(cand)
-                            if candCost < (bestCost - minSave) then
+                            if candCost < (bestCost - minSave) and preservesLocalHead(cand, candCost) then
                                 for k = 1, limit do
                                     orderedNodes[k] = cand[k]
                                 end
@@ -772,7 +789,7 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
                     end
                     if isPrefixPrecedenceValid(cand) then
                         local candCost = evaluatePrefixCost(cand)
-                        if candCost < (bestCost - minSave) then
+                        if candCost < (bestCost - minSave) and preservesLocalHead(cand, candCost) then
                             for k = 1, limit do
                                 orderedNodes[k] = cand[k]
                             end
@@ -1504,22 +1521,24 @@ function RouteSolver:WeaveNearbyFlightDiscoveries(orderedNodes, startPos, snapsh
                         local dA = LocationPairDistance(prevLoc, fpPos)
                         if nextLoc then
                             local sameContNext = (nextLoc.instanceID or 1) == (fpPos.instanceID or 1)
-                            if sameContNext or (sameZonePrev and dA <= 450) then
+                            local sameZoneNext = nextLoc.uiMapID ~= nil and fpPos.uiMapID ~= nil and nextLoc.uiMapID == fpPos.uiMapID
+                            local dB = sameContNext and LocationPairDistance(fpPos, nextLoc) or math.huge
+                            local localToEndpoints = sameZonePrev or sameZoneNext or (dA <= 450) or (dB <= 450)
+                            if localToEndpoints and (sameContNext or (sameZonePrev and dA <= 450)) then
                                 local passDist = true
                                 if sameContNext then
                                     local dDirect = LocationPairDistance(prevLoc, nextLoc)
-                                    local dB = LocationPairDistance(fpPos, nextLoc)
                                     if dA > 450 and dDirect ~= math.huge and (dA + dB - dDirect) > 950 then
                                         passDist = false
                                     end
                                 end
                                 if passDist then
-                                    local directSec = oracle:EstimateTravelSeconds(prevLoc, nextLoc, snapshot)
+                                    local directSec, directMode = oracle:EstimateTravelSeconds(prevLoc, nextLoc, snapshot)
                                     local legA = oracle:EstimateTravelSeconds(prevLoc, fpPos, snapshot)
                                     local legB = oracle:EstimateTravelSeconds(fpPos, nextLoc, snapshot)
                                     local detour = (legA + legB) - directSec
                                     if maybeYield then maybeYield() end
-                                    local onTheWayOK = (detour <= maxDetourSec and legA <= (directSec + 20))
+                                    local onTheWayOK = (directMode == "walk" and detour <= maxDetourSec and legA <= (directSec + 20))
                                     local nearbyOK = (sameZonePrev and legA <= nearbyWalkSec and detour <= 60)
                                     if onTheWayOK or nearbyOK then
                                         local rankScore = detour + (pos - 1) * 0.5
@@ -2607,6 +2626,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             orderedNodes = self:PolishOrderWithSOP(orderedNodes, initialPos, collapsed, snapshot, oracle, maybeYield, {
                 minSavingsSec = 2,
                 windowLimit = 18,
+                allowHeadDisplacement = true,
             })
         elseif prefZoneStatus == "active" then
             local prefZone = config and config.preferredStartZoneID
