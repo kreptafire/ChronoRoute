@@ -12,6 +12,8 @@ TravelOracle.DISCOVER_FP_PREFERENCE_BONUS = 15 -- Slight bonus to incentivize di
 TravelOracle.HEARTH_MIN_SAVINGS_SEC = 90
 TravelOracle.HEARTH_MIN_SAVINGS_RETAIL_SEC = 60
 TravelOracle.HEARTH_MIN_DIST_YARDS = 500
+TravelOracle.JOURNEY_SWITCH_HYSTERESIS_SEC = 90
+TravelOracle.JOURNEY_SWITCH_MIN_GAIN_RATIO = 0.25
 
 local MAP_PCT_TO_YARDS = 40
 
@@ -49,9 +51,12 @@ function TravelOracle:RegisterFlightNetwork(network)
     self._flightNetwork = network
 end
 
-function TravelOracle:ClearCache()
+function TravelOracle:ClearCache(keepCommitted)
     self._estimateCache = {}
     self._flightCtxCache = {}
+    if keepCommitted ~= true then
+        self._committedJourney = nil
+    end
 end
 
 local function PosKey(p)
@@ -575,6 +580,42 @@ local function CollectAvailableTeleports(net, snapshot)
     return out
 end
 
+local function JourneyTransportTokens(plan)
+    local tokens = {}
+    for _, leg in ipairs((plan and plan.legs) or {}) do
+        if leg then
+            local k = leg.kind
+            if k == "taxi" then
+                local oID = (leg.originNode and leg.originNode.nodeID) or GridPosKey(leg.from)
+                local dID = (leg.destNode and leg.destNode.nodeID) or GridPosKey(leg.to)
+                tokens[#tokens + 1] = "taxi:" .. tostring(oID) .. "->" .. tostring(dID)
+            elseif k == "boat" or k == "zeppelin" or k == "tram" or k == "portal" then
+                tokens[#tokens + 1] = k .. ":" .. tostring(leg.transportId or leg.label or "") .. ":" .. tostring(leg.direction or "")
+            elseif k == "spell" or k == "item_teleport" then
+                tokens[#tokens + 1] = k .. ":" .. tostring(leg.spellID or leg.itemID or leg.label or "")
+            elseif k == "hearth" then
+                tokens[#tokens + 1] = "hearth:" .. tostring((leg.to and leg.to.uiMapID) or GridPosKey(leg.to))
+            end
+        end
+    end
+    return tokens
+end
+
+local function IsTokenSuffix(candidateTokens, committedTokens)
+    local nc = type(candidateTokens) == "table" and #candidateTokens or 0
+    local nm = type(committedTokens) == "table" and #committedTokens or 0
+    if nc == 0 or nm == 0 or nc > nm then
+        return false
+    end
+    local offset = nm - nc
+    for i = 1, nc do
+        if candidateTokens[i] ~= committedTokens[offset + i] then
+            return false
+        end
+    end
+    return true
+end
+
 function TravelOracle:PlanJourney(fromPos, toPos, snapshot)
     if not fromPos or not toPos then
         return { seconds = 300, mode = "unknown", legs = {} }
@@ -640,7 +681,9 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot)
                                     AppendLegs(legs, pre.legs)
                                     legs[#legs + 1] = {
                                         kind = tr.kind,
-                                        label = tr.label,
+                                        label = (fw and tr.forwardLabel or tr.backwardLabel) or tr.label,
+                                        transportId = tr.id,
+                                        direction = fw and "fw" or "bw",
                                         from = wA,
                                         to = wB,
                                         seconds = tr.seconds,
@@ -667,9 +710,10 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot)
             if tr.kind ~= "portal" and net:IsFactionMatch(tr.faction, faction) then
                 local pairsToTry = {}
                 if tr.from.instanceID == wFrom.instanceID and tr.to.instanceID == wTo.instanceID then
-                    pairsToTry[#pairsToTry + 1] = { tr.from, tr.to }
-                elseif tr.bidirectional and tr.to.instanceID == wFrom.instanceID and tr.from.instanceID == wTo.instanceID then
-                    pairsToTry[#pairsToTry + 1] = { tr.to, tr.from }
+                    pairsToTry[#pairsToTry + 1] = { tr.from, tr.to, true }
+                end
+                if tr.bidirectional and tr.to.instanceID == wFrom.instanceID and tr.from.instanceID == wTo.instanceID then
+                    pairsToTry[#pairsToTry + 1] = { tr.to, tr.from, false }
                 end
                 for _, ends in ipairs(pairsToTry) do
                     local wA = net:ToWorldPos(ends[1])
@@ -681,7 +725,9 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot)
                         AppendLegs(legs, pre.legs)
                         legs[#legs + 1] = {
                             kind = tr.kind,
-                            label = tr.label,
+                            label = (ends[3] and tr.forwardLabel or tr.backwardLabel) or tr.label,
+                            transportId = tr.id,
+                            direction = ends[3] and "fw" or "bw",
                             from = wA,
                             to = wB,
                             seconds = tr.seconds,
@@ -766,6 +812,32 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot)
         end
     end
 
+    if bestPlan and not (snapshot and snapshot.onTaxi)
+        and self._committedJourney
+        and self._committedJourney.targetKey == targetKey
+        and self._committedJourney.instanceID == wFrom.instanceID
+        and type(self._committedJourney.tokens) == "table"
+        and #self._committedJourney.tokens > 0
+    then
+        local committedCand = nil
+        for _, cand in ipairs(candidates) do
+            local candTokens = JourneyTransportTokens(cand)
+            if IsTokenSuffix(candTokens, self._committedJourney.tokens) then
+                if not committedCand or cand.seconds < committedCand.seconds then
+                    committedCand = cand
+                end
+            end
+        end
+        if committedCand and bestPlan ~= committedCand then
+            local switchForNewHearth = (bestPlan.mode == "hearth" and committedCand.mode ~= "hearth")
+            local gainSec = committedCand.seconds - bestPlan.seconds
+            local minGain = math.max(self.JOURNEY_SWITCH_HYSTERESIS_SEC or 90, committedCand.seconds * (self.JOURNEY_SWITCH_MIN_GAIN_RATIO or 0.25))
+            if not switchForNewHearth and gainSec < minGain then
+                bestPlan = committedCand
+            end
+        end
+    end
+
     if not bestPlan then
         bestPlan = {
             seconds = 1200,
@@ -780,6 +852,16 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot)
         self._lockedItinerary = { targetKey = targetKey, plan = bestPlan }
     else
         self._lockedItinerary = nil
+        local bestTokens = JourneyTransportTokens(bestPlan)
+        if #bestTokens > 0 then
+            self._committedJourney = {
+                targetKey = targetKey,
+                instanceID = wFrom.instanceID,
+                tokens = bestTokens,
+            }
+        elseif self._committedJourney and self._committedJourney.targetKey ~= targetKey then
+            self._committedJourney = nil
+        end
     end
 
     return bestPlan

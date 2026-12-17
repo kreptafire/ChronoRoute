@@ -150,6 +150,8 @@ TravelNetwork.TRANSPORTS = {
         id = "boat_stormwind_auberdine",
         kind = "boat",
         label = "Boat: Stormwind Harbor <-> Auberdine",
+        forwardLabel = "Boat: Stormwind Harbor -> Auberdine",
+        backwardLabel = "Boat: Auberdine -> Stormwind Harbor",
         faction = "Alliance",
         bidirectional = true,
         from = { uiMapID = 1453, instanceID = 0, x = -8300, y = 1400, mapX = 22.55, mapY = 56.13 },
@@ -160,6 +162,8 @@ TravelNetwork.TRANSPORTS = {
         id = "boat_menethil_auberdine",
         kind = "boat",
         label = "Boat: Menethil Harbor -> Auberdine",
+        forwardLabel = "Boat: Menethil Harbor -> Auberdine",
+        backwardLabel = "Boat: Auberdine -> Menethil Harbor",
         faction = "Alliance",
         bidirectional = false,
         from = { uiMapID = 1437, instanceID = 0, x = -3720, y = -640, mapX = 4.64,  mapY = 57.16 },
@@ -170,6 +174,8 @@ TravelNetwork.TRANSPORTS = {
         id = "boat_menethil_theramore",
         kind = "boat",
         label = "Boat: Menethil Harbor <-> Theramore",
+        forwardLabel = "Boat: Menethil Harbor -> Theramore",
+        backwardLabel = "Boat: Theramore -> Menethil Harbor",
         faction = "Alliance",
         bidirectional = true,
         from = { uiMapID = 1437, instanceID = 0, x = -3895, y = -610, mapX = 5.09,  mapY = 63.51 },
@@ -180,6 +186,8 @@ TravelNetwork.TRANSPORTS = {
         id = "boat_auberdine_ruttheran",
         kind = "boat",
         label = "Boat: Auberdine <-> Rut'theran Village",
+        forwardLabel = "Boat: Auberdine -> Rut'theran Village",
+        backwardLabel = "Boat: Rut'theran Village -> Auberdine",
         faction = "Alliance",
         bidirectional = true,
         from = { uiMapID = 1439, instanceID = 1, x = 6560,  y = 580,  mapX = 33.18, mapY = 40.13 },
@@ -206,6 +214,8 @@ TravelNetwork.TRANSPORTS = {
         id = "boat_bootybay_ratchet",
         kind = "boat",
         label = "Boat: Booty Bay <-> Ratchet",
+        forwardLabel = "Boat: Booty Bay -> Ratchet",
+        backwardLabel = "Boat: Ratchet -> Booty Bay",
         faction = nil,
         bidirectional = true,
         from = { uiMapID = 1434, instanceID = 0, x = -14280, y = 550,  mapX = 25.95, mapY = 73.16 },
@@ -217,6 +227,8 @@ TravelNetwork.TRANSPORTS = {
         id = "zep_undercity_orgrimmar",
         kind = "zeppelin",
         label = "Zeppelin: Undercity <-> Orgrimmar",
+        forwardLabel = "Zeppelin: Undercity -> Orgrimmar",
+        backwardLabel = "Zeppelin: Orgrimmar -> Undercity",
         faction = "Horde",
         bidirectional = true,
         from = { uiMapID = 1420, instanceID = 0, x = 2089, y = 281,   mapX = 60.6, mapY = 58.7 },
@@ -227,6 +239,8 @@ TravelNetwork.TRANSPORTS = {
         id = "zep_orgrimmar_gromgol",
         kind = "zeppelin",
         label = "Zeppelin: Orgrimmar <-> Grom'gol",
+        forwardLabel = "Zeppelin: Orgrimmar -> Grom'gol",
+        backwardLabel = "Zeppelin: Grom'gol -> Orgrimmar",
         faction = "Horde",
         bidirectional = true,
         from = { uiMapID = 1411, instanceID = 1, x = 1350,   y = -4640, mapX = 50.7, mapY = 12.8 },
@@ -237,6 +251,8 @@ TravelNetwork.TRANSPORTS = {
         id = "zep_undercity_gromgol",
         kind = "zeppelin",
         label = "Zeppelin: Undercity <-> Grom'gol",
+        forwardLabel = "Zeppelin: Undercity -> Grom'gol",
+        backwardLabel = "Zeppelin: Grom'gol -> Undercity",
         faction = "Horde",
         bidirectional = true,
         from = { uiMapID = 1420, instanceID = 0, x = 2060,   y = 240, mapX = 61.9, mapY = 59.1 },
@@ -248,6 +264,8 @@ TravelNetwork.TRANSPORTS = {
         id = "tram_stormwind_ironforge",
         kind = "tram",
         label = "Deeprun Tram: Stormwind <-> Ironforge",
+        forwardLabel = "Deeprun Tram: Stormwind -> Ironforge",
+        backwardLabel = "Deeprun Tram: Ironforge -> Stormwind",
         faction = "Alliance",
         bidirectional = true,
         from = { uiMapID = 1453, instanceID = 0, x = -8360.0, y = 520.0,  mapX = 66.0, mapY = 34.0 },
@@ -430,25 +448,33 @@ function TravelNetwork:EstimateFlightDuration(fromNode, toNode)
 end
 
 function TravelNetwork:ObserveTaxiMap()
-    if type(_G.NumTaxiNodes) ~= "function" or type(_G.TaxiNodeName) ~= "function" then return 0 end
+    if type(_G.NumTaxiNodes) ~= "function" or type(_G.TaxiNodeName) ~= "function" then return 0, 0 end
     CR.Config:Init()
     local db = CR.Config.charDb.knownFlightNodes
     local count = _G.NumTaxiNodes() or 0
     local updated = 0
+    local newlyLearned = 0
     for i = 1, count do
         local tType = _G.TaxiNodeGetType and _G.TaxiNodeGetType(i)
         local name = _G.TaxiNodeName(i)
         if name and (tType == "CURRENT" or tType == "REACHABLE") and not IsNighthavenDruidNode(nil, name) then
+            local nodeNew = (db[name] ~= true)
             db[name] = true
             updated = updated + 1
             for nodeID, node in pairs(self.FLIGHT_NODES) do
                 if type(nodeID) == "number" and node.name == name then
+                    if db[nodeID] ~= true then
+                        nodeNew = true
+                    end
                     db[nodeID] = true
                 end
             end
+            if nodeNew then
+                newlyLearned = newlyLearned + 1
+            end
         end
     end
-    return updated
+    return updated, newlyLearned
 end
 
 function TravelNetwork:HydrateFromClient(uiMapID)

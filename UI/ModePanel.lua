@@ -218,6 +218,11 @@ function ModePanel:RefreshDungeonList()
         local prefix = (selectedID == d.id) and "|cffffd200> |r" or ""
         row:SetText(string.format("%s[%d-%d] %s (%d missing / %d)", prefix, d.minLevel, d.maxLevel, d.name, d.missingCount, d.totalEligible))
         row:SetScript("OnClick", function()
+            if CR.SelectDungeonPrep then
+                CR:SelectDungeonPrep(d.id, d.name, "ui_select_dungeon")
+                ModePanel:Refresh()
+                return
+            end
             CR.Config:Set("selectedDungeonID", d.id)
             CR.Config:Set("mode", "dungeon_prep")
             ModePanel:Refresh()

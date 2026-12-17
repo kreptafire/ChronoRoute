@@ -1600,6 +1600,9 @@ if _G.CreateFrame then
     frame:SetScript("OnEvent", function(_, event, arg1, arg2)
         if event == "PLAYER_ENTERING_WORLD" then
             CR.Config:Init()
+            if CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.OnEnteringWorld then
+                CR.Automation.RouteQuestTracker:OnEnteringWorld()
+            end
             EventBus:InvalidateGraphCache()
             if CR.Compat.QuestAPI and CR.Compat.QuestAPI.ClearRecentlyCompleted then
                 CR.Compat.QuestAPI:ClearRecentlyCompleted()
@@ -1644,9 +1647,21 @@ if _G.CreateFrame then
             end
             return
         elseif event == "TAXIMAP_OPENED" then
-            if CR.Navigation.TravelNetwork then
-                CR.Navigation.TravelNetwork:ObserveTaxiMap()
+            local newlyLearned = 0
+            if CR.Navigation.TravelNetwork and CR.Navigation.TravelNetwork.ObserveTaxiMap then
+                local _, learned = CR.Navigation.TravelNetwork:ObserveTaxiMap()
+                newlyLearned = learned or 0
             end
+            if newlyLearned > 0 then
+                if CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.ClearCache then
+                    CR.Navigation.TravelOracle:ClearCache(true)
+                end
+                local activeLeg = CR.activeJourney and CR.activeJourney.legs and CR.activeJourney.legs[CR.activeLegIdx or 1]
+                if activeLeg and activeLeg.kind == "discover_fp" and CR.currentPlan and CR.lastSnapshot then
+                    EventBus:DispatchPlan(CR.currentPlan, CR.lastSnapshot)
+                end
+            end
+            return
         elseif event == "MERCHANT_SHOW" then
             if CR.Automation.VendorRouting and CR.Automation.VendorRouting.OnMerchantShow then
                 CR.Automation.VendorRouting:OnMerchantShow()

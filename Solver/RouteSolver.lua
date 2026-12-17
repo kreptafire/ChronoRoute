@@ -180,8 +180,7 @@ local function BuildClusterOrder(clusters, fromPos, snapshot, config, oracle, co
     if mode == "dungeon_prep" and CR.Solver.DungeonPrep then
         local dungeonID = config.selectedDungeonID or (CR.Config and CR.Config:Get("selectedDungeonID"))
         local spec = CR.Solver.DungeonPrep:BuildPlanSpec(collapsed.graph, collapsed, dungeonID, snapshot)
-        local subMode = config.targetSubMode or "recommended"
-        -- Restrict clusters in Focused mode, or weave low-detour active log turn-ins in Recommended mode
+        -- Stay strictly focused on dungeon pickups and outside prerequisites (ready on-route turn-ins weave in Pass A)
         local allowed = {}
         for _, c in ipairs(clusters) do
             local keep = false
@@ -189,17 +188,11 @@ local function BuildClusterOrder(clusters, fromPos, snapshot, config, oracle, co
                 if spec.outsidePrereqSet[qID] or spec.dungeonPickupOnlySet[qID] then
                     keep = true
                     break
-                elseif subMode == "recommended" and snapshot.activeQuests and snapshot.activeQuests[qID] then
-                    local qRec = c.quests and c.quests[qID]
-                    if not (qRec and qRec.isDungeon) then
-                        keep = true
-                        break
-                    end
                 end
             end
             if keep then allowed[#allowed + 1] = c end
         end
-        local selected = CR.Solver.TargetSlicer:SelectClusters(allowed, spec.closure, subMode, fromPos, snapshot, config, oracle)
+        local selected = CR.Solver.TargetSlicer:SelectClusters(allowed, spec.closure, "focused", fromPos, snapshot, config, oracle)
         return selected, spec.closure, spec
     end
 
@@ -1072,7 +1065,7 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
     end
     local canAcceptMore = (freeSlots == nil) or (freeSlots > 0)
 
-    if canAcceptMore and #orderedNodes >= 1 then
+    if canAcceptMore and #orderedNodes >= 1 and mode ~= "dungeon_prep" then
         local betterMargin = self.EN_ROUTE_PICKUP_BETTER_MARGIN_SEC or 4
         local horizonLimit = math.min(#orderedNodes, (self.EN_ROUTE_PICKUP_HORIZON_STEPS or 5) + 1)
         for _, pNode in ipairs(readyNodes) do
@@ -1478,6 +1471,24 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
             if node.kind == "dungeon" and freshPlan.dungeonID and node.dungeonID ~= freshPlan.dungeonID then
                 return false
             end
+            if node.kind ~= "dungeon" then
+                local qID = node.questID
+                local inPrepClosure = qID and (
+                    (freshPlan.dungeonPickupOnlySet and freshPlan.dungeonPickupOnlySet[qID])
+                    or (freshPlan.outsidePrereqSet and freshPlan.outsidePrereqSet[qID])
+                    or (freshPlan.closureSet and freshPlan.closureSet[qID])
+                )
+                if not inPrepClosure then
+                    local isCompletedTurnin = (node.kind == "turnin")
+                        and not node.isInteriorFinisher and not node.isMissingFinisher
+                        and not (qRec and (qRec.hasInteriorFinisher or qRec.hasMissingFinisher))
+                        and snapshot and snapshot.activeQuests and qID and snapshot.activeQuests[qID]
+                        and snapshot.activeQuests[qID].isComplete == true
+                    if not isCompletedTurnin then
+                        return false
+                    end
+                end
+            end
         end
         return true
     end
@@ -1846,7 +1857,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             return false
         end
         local strictOutdoor = (curMode == "auto" and curPreset == "leveling")
-        local focusedClosureOnly = (curMode == "target" and config and config.targetSubMode == "focused" and closureSet ~= nil)
+        local focusedClosureOnly = ((curMode == "target" and config and config.targetSubMode == "focused") or curMode == "dungeon_prep") and closureSet ~= nil
         if isTurninAll then
             local activeQuests = snapshot and snapshot.activeQuests
             for _, n in ipairs(collapsed.readyNodes or {}) do

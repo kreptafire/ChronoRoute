@@ -121,6 +121,35 @@ function CR:SelectStartZone(uiMapID, zoneName)
     return true
 end
 
+function CR:SelectDungeonPrep(dungeonID, dungeonName, reason)
+    if type(dungeonID) ~= "number" or dungeonID <= 0 then return false end
+    self.Config:Init()
+    self.Config:ClearTargets()
+    if self.Config.ClearPreferredStartZone then
+        self.Config:ClearPreferredStartZone()
+    end
+    if self.Config.ClearCommittedPlan then
+        self.Config:ClearCommittedPlan()
+    end
+    self.Config:Set("selectedDungeonID", dungeonID)
+    self.Config:Set("mode", "dungeon_prep")
+    if CR.UI and CR.UI.DungeonRecommendBar then
+        CR.UI.DungeonRecommendBar._dismissed = false
+    end
+    if self.EventBus then
+        self.EventBus.activeJob = nil
+        self.EventBus._lastSteerKey = nil
+    end
+    if self.Navigation and self.Navigation.TravelOracle and self.Navigation.TravelOracle.ClearCache then
+        self.Navigation.TravelOracle:ClearCache()
+    end
+    self:Debug("Activated Dungeon Prep for:", tostring(dungeonName or dungeonID))
+    if self.EventBus and self.EventBus.MarkDirty then
+        self.EventBus:MarkDirty(reason or "route_picker_dungeon", true)
+    end
+    return true
+end
+
 function CR:ReturnToAutoMode()
     self.Config:Init()
     local curMode = self.Config:Get("mode")

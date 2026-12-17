@@ -17,6 +17,7 @@ RouteQuestTracker._ignoreWatchUpdateUntil = 0
 RouteQuestTracker._adaptiveMaxWatches = nil
 RouteQuestTracker._lastTrackerHeight = nil
 RouteQuestTracker._clipTrimAttempts = 0
+RouteQuestTracker._hasCompletedInitialPlan = false
 
 RouteQuestTracker.HIGHLIGHT_BG_COLOR = { 0.96, 0.72, 0.06, 0.18 }
 RouteQuestTracker.HIGHLIGHT_BAR_COLOR = { 1.00, 0.84, 0.18, 0.95 }
@@ -548,6 +549,7 @@ function RouteQuestTracker:SyncWatches(plan, snapshot)
     if prof and p0 then
         prof:End("RouteQuestTracker:SyncWatches", p0, pm0, string.format("u=%d,t=%d,st=%d", untracked, tracked, superChanged and 1 or 0))
     end
+    self._hasCompletedInitialPlan = true
     return order, firstActive
 end
 
@@ -1096,12 +1098,31 @@ function RouteQuestTracker:OnUserQuestClicked(questID)
     return false
 end
 
+function RouteQuestTracker:OnEnteringWorld()
+    local now = (_G.GetTime and _G.GetTime()) or 0
+    self._internalSuperTrackUntil = now + 3.0
+    local curSuper = (_G.C_SuperTrack and type(_G.C_SuperTrack.GetSuperTrackedQuestID) == "function")
+        and _G.C_SuperTrack.GetSuperTrackedQuestID() or nil
+    if type(curSuper) == "number" and curSuper > 0 then
+        self._lastAutoSuperTrackID = curSuper
+    elseif CR.Config and CR.Config.GetCommittedPlan then
+        local committed = CR.Config:GetCommittedPlan()
+        local firstNode = committed and committed.orderedNodes and committed.orderedNodes[1]
+        if firstNode and type(firstNode.questID) == "number" and firstNode.questID > 0 then
+            self._lastAutoSuperTrackID = firstNode.questID
+        end
+    end
+end
+
 function RouteQuestTracker:OnSuperTrackingChanged()
+    if not self._hasCompletedInitialPlan and CR.currentPlan == nil then
+        return false
+    end
     if not _G.C_SuperTrack or type(_G.C_SuperTrack.GetSuperTrackedQuestID) ~= "function" then return false end
     local qID = _G.C_SuperTrack.GetSuperTrackedQuestID()
     if type(qID) ~= "number" or qID <= 0 then return false end
     local now = (_G.GetTime and _G.GetTime()) or 0
-    if (now > 0 and now <= (self._internalSuperTrackUntil or 0)) or qID == self._lastAutoSuperTrackID then
+    if (now > 0 and now <= (self._internalSuperTrackUntil or 0)) or qID == self._lastAutoSuperTrackID or qID == self.firstActiveQuestID then
         return false
     end
     local active = CR.Compat.QuestAPI and CR.Compat.QuestAPI:GetActiveQuests() or {}

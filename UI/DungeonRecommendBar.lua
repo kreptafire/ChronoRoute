@@ -9,9 +9,8 @@ DungeonRecommendBar._dismissed = false
 
 function DungeonRecommendBar:GetRecommendedDungeon(snapshot, graph)
     if self._dismissed then return nil end
-    if CR.Config and CR.Config.Get then
-        if CR.Config:Get("showDungeonBanner") == false then return nil end
-        if (CR.Config:Get("mode") or "auto") ~= "auto" then return nil end
+    if CR.Config and CR.Config.Get and CR.Config:Get("showDungeonBanner") == false then
+        return nil
     end
     local dp = CR.Solver and CR.Solver.DungeonPrep
     if not dp or type(dp.ListDungeons) ~= "function" then return nil end
@@ -21,16 +20,32 @@ function DungeonRecommendBar:GetRecommendedDungeon(snapshot, graph)
         or {}
     graph = graph or (CR.currentPlan and CR.currentPlan.graph)
 
-    local list = dp:ListDungeons(snapshot, graph, { includeAll = false })
+    local curMode = (CR.Config and CR.Config.Get and CR.Config:Get("mode")) or "auto"
+    local selectedID = CR.Config and CR.Config.Get and CR.Config:Get("selectedDungeonID")
+    local list = dp:ListDungeons(snapshot, graph, { includeAll = (curMode == "dungeon_prep") })
+
+    if selectedID and (curMode == "dungeon_prep" or curMode == "target") then
+        for _, d in ipairs(list) do
+            if d.id == selectedID then
+                local copy = {}
+                for k, v in pairs(d) do copy[k] = v end
+                copy.isActiveFocus = (curMode == "dungeon_prep")
+                return copy
+            end
+        end
+    end
+
     local bestActive = nil
     local bestMissing = nil
     for _, d in ipairs(list) do
-        if (d.activeCount or 0) > 0 then
-            if not bestActive or d.activeCount > bestActive.activeCount then
-                bestActive = d
+        if d.relevant ~= false then
+            if (d.activeCount or 0) > 0 then
+                if not bestActive or d.activeCount > bestActive.activeCount then
+                    bestActive = d
+                end
+            elseif (d.missingCount or 0) >= 2 and not bestMissing then
+                bestMissing = d
             end
-        elseif (d.missingCount or 0) >= 2 and not bestMissing then
-            bestMissing = d
         end
     end
     return bestActive or bestMissing
@@ -38,6 +53,9 @@ end
 
 function DungeonRecommendBar:ActivateRecommended(rec)
     if not rec or not rec.id then return false end
+    if CR.SelectDungeonPrep then
+        return CR:SelectDungeonPrep(rec.id, rec.name, "dungeon_banner_click")
+    end
     if CR.Config then
         CR.Config:Set("selectedDungeonID", rec.id)
         CR.Config:Set("mode", "dungeon_prep")
@@ -144,8 +162,13 @@ function DungeonRecommendBar:EnsureFrame()
     btn.infoTxt = infoTxt
 
     btn:SetScript("OnClick", function()
-        if DungeonRecommendBar._currentRec then
-            DungeonRecommendBar:ActivateRecommended(DungeonRecommendBar._currentRec)
+        local rec = DungeonRecommendBar._currentRec
+        if rec then
+            if rec.isActiveFocus == true and CR.ReturnToAutoMode then
+                CR:ReturnToAutoMode()
+            else
+                DungeonRecommendBar:ActivateRecommended(rec)
+            end
         end
     end)
     btn:SetScript("OnEnter", function(selfBtn)
@@ -212,16 +235,29 @@ function DungeonRecommendBar:Refresh(anchorFrame, snapshot, graph, explicitWidth
         return 0
     end
 
+    local isActive = (rec.isActiveFocus == true)
+    local headerText = isActive and "Dungeon Prep" or "Recommended Dungeon"
+    if f.header and f.header.Text and f.header.Text.SetText then
+        f.header.Text:SetText(headerText)
+    end
     local title = string.format("%s (%d-%d)", rec.name, rec.minLevel, rec.maxLevel)
     local info
-    if (rec.missingCount or 0) > 0 then
-        info = string.format("%d active, %d missing — Click to prep", rec.activeCount or 0, rec.missingCount or 0)
+    if isActive then
+        if (rec.missingCount or 0) > 0 then
+            info = string.format("%d active, %d missing, %d done — Active", rec.activeCount or 0, rec.missingCount or 0, rec.completedCount or 0)
+        else
+            info = string.format("%d active, ready to enter! — Active", rec.activeCount or 0)
+        end
     else
-        info = string.format("%d active, ready! — Click to enter", rec.activeCount or 0)
+        if (rec.missingCount or 0) > 0 then
+            info = string.format("%d active, %d missing — Click to prep", rec.activeCount or 0, rec.missingCount or 0)
+        else
+            info = string.format("%d active, ready! — Click to enter", rec.activeCount or 0)
+        end
     end
     local totalH = 62
     local w = explicitWidth or (anchorFrame and anchorFrame.GetWidth and anchorFrame:GetWidth()) or 0
-    local renderSig = table.concat({ title, info, tostring(anchorFrame), tostring(w) }, "\31")
+    local renderSig = table.concat({ headerText, title, info, tostring(anchorFrame), tostring(w) }, "\31")
     if self._lastFrame == f and self._lastVisible == true and self._lastRenderSig == renderSig then
         return self._lastHeight or (totalH + 3)
     end

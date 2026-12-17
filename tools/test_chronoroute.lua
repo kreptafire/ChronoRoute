@@ -10875,4 +10875,411 @@ do
     assertEq(safeLeg.to, fpEverlook, "GetActiveLeg safety net must target taxi origin node")
 end
 
+print("[Test 71] Preserve dungeon_prep across reload & manual Dungeons tab in RoutePickerPanel")
+do
+    local savedDB, savedCharDB = _G.ChronoRouteDB, _G.ChronoRouteCharDB
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedGetTime = _G.GetTime
+    local savedCST = _G.C_SuperTrack
+    local savedCQL = _G.C_QuestLog
+    local savedCF, savedUI = _G.CreateFrame, _G.UIParent
+
+    local rqt = CR.Automation.RouteQuestTracker
+    local rp = CR.UI.RoutePickerPanel
+    local savedRPFrame = rp.frame
+    local savedRPView = rp._view
+    local savedRPShowAll = rp._showAllDungeons
+    local savedRPPage = rp._dungeonPage
+    local savedHasInit = rqt._hasCompletedInitialPlan
+    local savedLastAuto = rqt._lastAutoSuperTrackID
+    local savedIntUntil = rqt._internalSuperTrackUntil
+    local savedFirstActive = rqt.firstActiveQuestID
+    local savedGetActive = CR.Compat.QuestAPI.GetActiveQuests
+
+    _G.ChronoRouteDB, _G.ChronoRouteCharDB = nil, nil
+    CR.Config.db, CR.Config.charDb = nil, nil
+    CR.Config:Init()
+
+    CR.Config:Set("selectedDungeonID", 1477)
+    CR.Config:Set("mode", "dungeon_prep")
+    CR.Config:SaveCommittedPlan({
+        mode = "dungeon_prep",
+        dungeonID = 1477,
+        modeSignature = "dungeon_prep|leveling|recommended|1477||||",
+        orderedNodes = {
+            { id = "obj:4787:1", kind = "objective", questID = 4787 },
+        },
+        activeQuestIDs = { 4787 },
+    })
+
+    local active71 = { [4787] = { questID = 4787, title = "The Ancient Egg", isComplete = false } }
+    CR.Compat.QuestAPI.GetActiveQuests = function() return active71 end
+    local now71 = 5000
+    _G.GetTime = function() return now71 end
+    _G.C_SuperTrack = {
+        GetSuperTrackedQuestID = function() return 4787 end,
+        SetSuperTrackedQuestID = function() end,
+    }
+    _G.C_QuestLog = {
+        GetNumQuestWatches = function() return 1 end,
+        GetQuestIDForQuestWatchIndex = function() return 4787 end,
+        AddQuestWatch = function() end,
+        RemoveQuestWatch = function() end,
+    }
+
+    -- Fresh reload: currentPlan == nil, _hasCompletedInitialPlan == false
+    CR.currentPlan = nil
+    rqt._hasCompletedInitialPlan = false
+    rqt._lastAutoSuperTrackID = nil
+    rqt._internalSuperTrackUntil = 0
+    rqt:OnEnteringWorld()
+
+    local swPre = rqt:OnSuperTrackingChanged()
+    assertEq(swPre, false, "Reload OnSuperTrackingChanged before initial solve must not hijack mode")
+    assertEq(CR.Config:Get("mode"), "dungeon_prep", "Reload must preserve dungeon_prep mode")
+    assertEq(CR.Config:Get("selectedDungeonID"), 1477, "Reload must preserve selectedDungeonID 1477")
+
+    -- Even after SyncWatches finishes and >3s elapses, passive event for firstActiveQuestID (4787) must not hijack
+    rqt:SyncWatches({ orderedNodes = { { id = "obj:4787:1", kind = "objective", questID = 4787 } } }, { activeQuests = active71 })
+    assertEq(rqt._hasCompletedInitialPlan, true, "SyncWatches marks initial plan synced")
+    now71 = 5010
+    rqt._lastAutoSuperTrackID = nil -- simulate stale/expired internal ID while firstActiveQuestID == 4787
+    local swSame = rqt:OnSuperTrackingChanged()
+    assertEq(swSame, false, "Passive SUPER_TRACKING_CHANGED for ChronoRoute active step 4787 must not switch to target mode")
+    assertEq(CR.Config:Get("mode"), "dungeon_prep", "Mode must stay dungeon_prep when active step matches super-tracked quest")
+
+    -- Part 2: RoutePickerPanel [Dungeons] tab, Show All toggle, pagination, and SelectDungeonPrep click
+    local function MakeMockUI71(kind, name, parent)
+        local o = { _kind = kind, _name = name, _parent = parent, _shown = false, _scripts = {}, _pts = {}, _enabled = true }
+        function o:SetSize(w, h) self._w, self._h = w, h end
+        function o:SetWidth(w) self._w = w end
+        function o:SetHeight(h) self._h = h end
+        function o:GetWidth() return self._w or 240 end
+        function o:GetHeight() return self._h or 42 end
+        function o:SetPoint(...) self._pts[#self._pts + 1] = { ... } end
+        function o:ClearAllPoints() self._pts = {} end
+        function o:SetAllPoints() end
+        function o:SetFrameStrata() end
+        function o:SetClampedToScreen() end
+        function o:SetMovable() end
+        function o:EnableMouse() end
+        function o:RegisterForDrag() end
+        function o:RegisterForClicks() end
+        function o:SetBackdrop() end
+        function o:SetBackdropColor() end
+        function o:SetColorTexture() end
+        function o:SetHighlightTexture() end
+        function o:SetText(t) self._text = t end
+        function o:SetTextColor() end
+        function o:SetJustifyH() end
+        function o:SetWordWrap() end
+        function o:SetEnabled(v) self._enabled = (v == true) end
+        function o:Show() self._shown = true end
+        function o:Hide() self._shown = false end
+        function o:IsShown() return self._shown == true end
+        function o:SetShown(v) self._shown = (v == true) end
+        function o:SetScript(ev, fn) self._scripts[ev] = fn end
+        function o:CreateTexture() return MakeMockUI71("Texture", nil, self) end
+        function o:CreateFontString() return MakeMockUI71("FontString", nil, self) end
+        return o
+    end
+    _G.UIParent = MakeMockUI71("Frame", "UIParent")
+    _G.CreateFrame = function(kind, name, parent, tmpl)
+        local o = MakeMockUI71(kind, name, parent)
+        if tmpl == "ObjectiveTrackerContainerHeaderTemplate" then
+            o.MinimizeButton = MakeMockUI71("Button", nil, o)
+            o.Text = MakeMockUI71("FontString", nil, o)
+        end
+        return o
+    end
+
+    rp.frame = nil
+    rp._view = "zones"
+    rp._showAllDungeons = false
+    rp._dungeonPage = 1
+    CR.Config:SetPreferredStartZone(1449, "Un'Goro Crater")
+    CR.Config.charDb.targetQuests = { 999 }
+    local snap71 = { flavor = "forever", level = 56, faction = "Alliance", activeQuests = {}, completedQuests = {} }
+    CR.lastSnapshot = snap71
+
+    local rFrame71 = rp:EnsureFrame()
+    rFrame71:Show()
+    rFrame71.dungeonsTabBtn._scripts.OnClick(rFrame71.dungeonsTabBtn)
+    assertEq(rp._view, "dungeons", "Clicking Dungeons tab switches RoutePickerPanel._view to 'dungeons'")
+    local relCount = rp._lastDungeons and #rp._lastDungeons or 0
+    assertTrue(relCount >= 1, "Dungeons tab must list relevant dungeons at level 56")
+    local hasST = false
+    for _, d in ipairs(rp._lastDungeons or {}) do
+        if d.id == 1477 then hasST = true break end
+    end
+    assertTrue(hasST, "Relevant dungeon list at level 56 must include Temple of Atal'Hakkar (1477)")
+
+    -- Show All enables paging across all dungeons
+    rFrame71.allDungeonsBtn._scripts.OnClick(rFrame71.allDungeonsBtn)
+    assertEq(rp._showAllDungeons, true, "Show All button toggles _showAllDungeons")
+    local allCount = rp._lastDungeons and #rp._lastDungeons or 0
+    assertTrue(allCount > rp.MAX_ROWS and allCount >= relCount, "Show All must return >8 Classic dungeons across multiple pages")
+    rFrame71.nextPageBtn._scripts.OnClick(rFrame71.nextPageBtn)
+    assertEq(rp._dungeonPage, 2, "Next page button must advance to page 2")
+
+    -- Click a dungeon row on page 2 -> switches into dungeon_prep for that dungeon, clears targets/start zone, hides panel
+    local pickedDng = rFrame71.rows[1]._dungeon
+    assertTrue(pickedDng ~= nil and type(pickedDng.id) == "number", "Row 1 on page 2 must hold a dungeon entry")
+    rFrame71.rows[1]._scripts.OnClick(rFrame71.rows[1])
+    assertEq(CR.Config:Get("mode"), "dungeon_prep", "Clicking dungeon row must set mode to dungeon_prep")
+    assertEq(CR.Config:Get("selectedDungeonID"), pickedDng.id, "Clicking dungeon row must set selectedDungeonID")
+    assertEq(#CR.Config:GetTargetQuests(), 0, "SelectDungeonPrep must clear targetQuests")
+    assertEq(CR.Config:GetPreferredStartZone(), nil, "SelectDungeonPrep must clear preferredStartZoneID")
+    assertEq(rFrame71:IsShown(), false, "Clicking dungeon row must close RoutePickerPanel")
+
+    -- DungeonRecommendBar stays visible with live status while in dungeon_prep AND when clicking away to target mode
+    local drb = CR.UI.DungeonRecommendBar
+    local savedDRBDismissed = drb._dismissed
+    drb._dismissed = false
+    local recActive = drb:GetRecommendedDungeon(snap71, nil)
+    assertTrue(recActive ~= nil and recActive.id == pickedDng.id and recActive.isActiveFocus == true,
+        "DungeonRecommendBar must stay visible with isActiveFocus=true during dungeon_prep")
+    CR.Config:Set("mode", "target")
+    local recInTarget = drb:GetRecommendedDungeon(snap71, nil)
+    assertTrue(recInTarget ~= nil and recInTarget.id == pickedDng.id and recInTarget.isActiveFocus == false,
+        "DungeonRecommendBar must remain visible in target mode with 1-click return to focused dungeon")
+    drb:ActivateRecommended(recInTarget)
+    assertEq(CR.Config:Get("mode"), "dungeon_prep", "Clicking DungeonRecommendBar in target mode returns immediately to dungeon_prep")
+    drb._dismissed = savedDRBDismissed
+
+    rp.frame = savedRPFrame
+    rp._view = savedRPView
+    rp._showAllDungeons = savedRPShowAll
+    rp._dungeonPage = savedRPPage
+    rqt._hasCompletedInitialPlan = savedHasInit
+    rqt._lastAutoSuperTrackID = savedLastAuto
+    rqt._internalSuperTrackUntil = savedIntUntil
+    rqt.firstActiveQuestID = savedFirstActive
+    CR.Compat.QuestAPI.GetActiveQuests = savedGetActive
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    _G.ChronoRouteDB, _G.ChronoRouteCharDB = savedDB, savedCharDB
+    CR.Config.db, CR.Config.charDb = nil, nil
+    CR.Config:Init()
+    _G.GetTime = savedGetTime
+    _G.C_SuperTrack = savedCST
+    _G.C_QuestLog = savedCQL
+    _G.CreateFrame, _G.UIParent = savedCF, savedUI
+end
+
+print("[Test 72] Directional Point A -> Point B boat/tram labels & multi-leg itinerary stability")
+do
+    local oracle = CR.Navigation.TravelOracle
+    local net = CR.Navigation.TravelNetwork
+    local eb = CR.EventBus
+    local savedDB, savedCharDB = _G.ChronoRouteDB, _G.ChronoRouteCharDB
+    local savedNumTaxi = _G.NumTaxiNodes
+    local savedTaxiName = _G.TaxiNodeName
+    local savedTaxiType = _G.TaxiNodeGetType
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedJourney = CR.activeJourney
+    local savedLegIdx = CR.activeLegIdx
+
+    _G.ChronoRouteDB, _G.ChronoRouteCharDB = nil, nil
+    CR.Config.db, CR.Config.charDb = nil, nil
+    CR.Config:Init()
+    oracle:ClearCache()
+
+    local barrensRatchet = { uiMapID = 1413, instanceID = 1, x = -980, y = -3780, mapX = 63.3, mapY = 38.0 }
+    local stvBootyBay = { uiMapID = 1434, instanceID = 0, x = -14250, y = 520, mapX = 26.5, mapY = 73.0 }
+    local dustwallowTheramore = { uiMapID = 1445, instanceID = 1, x = -3960, y = -4650, mapX = 71.0, mapY = 55.5 }
+    local wetlandsMenethil = { uiMapID = 1437, instanceID = 0, x = -3740, y = -630, mapX = 5.0, mapY = 57.5 }
+    local darkshoreAuberdine = { uiMapID = 1439, instanceID = 1, x = 6445, y = 655, mapX = 30.8, mapY = 41.1 }
+    local stormwindPos = { uiMapID = 1453, instanceID = 0, x = -8340, y = 1360, mapX = 23.0, mapY = 56.5 }
+    local ironforgePos = { uiMapID = 1455, instanceID = 0, x = -4835, y = -1320, mapX = 76.0, mapY = 51.0 }
+    local stormwindCity = { uiMapID = 1453, instanceID = 0, x = -8360, y = 520, mapX = 66.0, mapY = 34.0 }
+
+    local snap72 = { flavor = "forever", faction = "Alliance", knownFlightNodes = {}, knownSpells = {}, hearthReady = false }
+    local function FindTransportLabel(journey, kind)
+        for _, l in ipairs((journey and journey.legs) or {}) do
+            if l.kind == kind then return l.label end
+        end
+        return nil
+    end
+
+    local jRatBB = oracle:PlanJourney(barrensRatchet, stvBootyBay, snap72)
+    assertEq(FindTransportLabel(jRatBB, "boat"), "Boat: Ratchet -> Booty Bay", "Ratchet -> Booty Bay must show Ratchet -> Booty Bay")
+    oracle:ClearCache()
+    local jBBRat = oracle:PlanJourney(stvBootyBay, barrensRatchet, snap72)
+    assertEq(FindTransportLabel(jBBRat, "boat"), "Boat: Booty Bay -> Ratchet", "Booty Bay -> Ratchet must show Booty Bay -> Ratchet")
+    oracle:ClearCache()
+    local jThMen = oracle:PlanJourney(dustwallowTheramore, wetlandsMenethil, snap72)
+    assertEq(FindTransportLabel(jThMen, "boat"), "Boat: Theramore -> Menethil Harbor", "Theramore -> Menethil must show Theramore -> Menethil Harbor")
+    oracle:ClearCache()
+    local jAubSW = oracle:PlanJourney(darkshoreAuberdine, stormwindPos, snap72)
+    assertEq(FindTransportLabel(jAubSW, "boat"), "Boat: Auberdine -> Stormwind Harbor", "Auberdine -> Stormwind must show Auberdine -> Stormwind Harbor")
+    oracle:ClearCache()
+    local jIFSW = oracle:PlanJourney(ironforgePos, stormwindCity, snap72)
+    assertEq(FindTransportLabel(jIFSW, "tram"), "Deeprun Tram: Ironforge -> Stormwind", "Ironforge -> Stormwind must show Ironforge -> Stormwind")
+
+    -- Committed multi-leg itinerary stability: Ratchet -> Swamp of Sorrows [Swamp target] vs Theramore -> Menethil
+    -- Start slightly closer to Ratchet boat so Ratchet->Booty Bay commits, then move slightly closer to Theramore (< 90s gain)
+    oracle:ClearCache()
+    local targetSTV = { uiMapID = 1434, instanceID = 0, x = -11500, y = -2200 } -- Swamp/Blasted/STV border (~equal from BB or Stormwind)
+    local nearRatchet = { uiMapID = 1413, instanceID = 1, x = -1400, y = -3500 }
+    local slightTheramoreShift = { uiMapID = 1413, instanceID = 1, x = -2700, y = -3800 } -- midway, rival route only ~30-50s faster
+    local firstCommit = oracle:PlanJourney(nearRatchet, targetSTV, snap72)
+    local firstBoat = FindTransportLabel(firstCommit, "boat")
+    assertTrue(firstBoat ~= nil, "First multi-leg trip must select a boat route")
+    local followUp = oracle:PlanJourney(slightTheramoreShift, targetSTV, snap72)
+    assertEq(FindTransportLabel(followUp, "boat"), firstBoat,
+        "Small travel-time shift (< 90s / < 25%) along active trip must keep committed boat route instead of flipping")
+
+    -- TAXIMAP_OPENED on a non-discover_fp leg records new nodes and keeps EventBus clean (no MarkDirty)
+    _G.NumTaxiNodes = function() return 1 end
+    _G.TaxiNodeName = function() return "Gadgetzan, Tanaris" end
+    _G.TaxiNodeGetType = function() return "REACHABLE" end
+    CR.Config.charDb.knownFlightNodes = {}
+    CR.activeJourney = firstCommit
+    CR.activeLegIdx = 1
+    eb.dirty = nil
+    local onEventFn = eb.frame and eb.frame.GetScript and eb.frame:GetScript("OnEvent")
+    if onEventFn then
+        onEventFn(eb.frame, "TAXIMAP_OPENED")
+        assertEq(CR.Config.charDb.knownFlightNodes[39], true, "TAXIMAP_OPENED must record Gadgetzan [39]")
+        assertEq(eb.dirty, nil, "TAXIMAP_OPENED must not mark EventBus dirty for full replan while picking flight")
+    end
+
+    oracle:ClearCache()
+    _G.NumTaxiNodes = savedNumTaxi
+    _G.TaxiNodeName = savedTaxiName
+    _G.TaxiNodeGetType = savedTaxiType
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    CR.activeJourney = savedJourney
+    CR.activeLegIdx = savedLegIdx
+    _G.ChronoRouteDB, _G.ChronoRouteCharDB = savedDB, savedCharDB
+    CR.Config.db, CR.Config.charDb = nil, nil
+    CR.Config:Init()
+end
+
+print("[Test 73] Focused Dungeon Prep (prereqs + pickups + on-route completed turn-ins only)")
+do
+    local rs = CR.Solver.RouteSolver
+    local lc = CR.Graph.LiveCollapse
+    local sc = CR.Graph.SpatialCluster
+    local oracle = CR.Navigation.TravelOracle
+
+    local locBase = { uiMapID = 1446, instanceID = 1, x = -7150, y = -3750, npcID = 7771 }
+    local locObj = { uiMapID = 1446, instanceID = 1, x = -7300, y = -3900 }
+    local locFarSide = { uiMapID = 1446, instanceID = 1, x = -8400, y = -4500, npcID = 7774 }
+
+    local qg73 = CR.Graph.QuestGraph:New():BuildFromRecords({
+        [99731] = {
+            questID = 99731,
+            name = "Temple Tablet Prereq",
+            minLevel = 50,
+            questLevel = 52,
+            reqFaction = "Alliance",
+            starters = { locBase },
+            finishers = { locBase },
+            objectives = { { index = 1, text = "Tablet Rubric", itemCount = 3, locations = { locObj } } },
+        },
+        [99732] = {
+            questID = 99732,
+            name = "Into Sunken Vault",
+            minLevel = 50,
+            questLevel = 53,
+            reqFaction = "Alliance",
+            isDungeon = true,
+            dungeonID = 1477,
+            prereqAll = { 99731 },
+            starters = { locBase },
+            finishers = { locBase },
+            objectives = {},
+        },
+        [99733] = {
+            questID = 99733,
+            name = "Completed En-Route Dropoff",
+            minLevel = 48,
+            questLevel = 51,
+            reqFaction = "Alliance",
+            starters = { locBase },
+            finishers = { locBase },
+            objectives = {},
+        },
+        [99734] = {
+            questID = 99734,
+            name = "Unrelated Pickup Quest",
+            minLevel = 49,
+            questLevel = 52,
+            reqFaction = "Alliance",
+            starters = { locBase },
+            finishers = { locBase },
+            objectives = { { index = 1, text = "Unrelated Glands", itemCount = 6, locations = { locObj } } },
+        },
+        [99735] = {
+            questID = 99735,
+            name = "Unrelated Active Grind",
+            minLevel = 50,
+            questLevel = 52,
+            reqFaction = "Alliance",
+            starters = { locFarSide },
+            finishers = { locFarSide },
+            objectives = { { index = 1, text = "Far Beetles", itemCount = 10, locations = { locFarSide } } },
+        },
+    })
+
+    local snap73 = {
+        level = 54,
+        faction = "Alliance",
+        position = locBase,
+        activeQuests = {
+            [99733] = { questID = 99733, title = "Completed En-Route Dropoff", isComplete = true, objectives = {} },
+            [99735] = { questID = 99735, title = "Unrelated Active Grind", isComplete = false, objectives = { { text = "0/10 Far Beetles", numFulfilled = 0, numRequired = 10, finished = false } } },
+        },
+        completedQuests = {},
+        knownSpells = {},
+        knownFlightNodes = {},
+    }
+
+    local col73 = lc:Collapse(qg73, snap73, { targetSet = {} })
+    local clu73 = sc:Build(col73, true)
+    local plan73 = rs:CreateSolveJob(col73, clu73, snap73, {
+        mode = "dungeon_prep",
+        selectedDungeonID = 1477,
+        targetSubMode = "recommended",
+    }, oracle):RunToCompletion()
+
+    local seen73 = {}
+    for _, n in ipairs(plan73.orderedNodes or {}) do
+        seen73[n.id] = true
+    end
+    assertTrue(seen73["obj:99731:1"] == true, "Dungeon Prep must include outside prereq objective 99731")
+    assertTrue(seen73["pickup:99732"] == true, "Dungeon Prep must include dungeon quest pickup 99732")
+    assertTrue(seen73["turnin:99733"] == true, "Dungeon Prep must weave on-route completed quest turn-in 99733")
+    assertEq(seen73["pickup:99734"], nil, "Dungeon Prep must NOT weave unrelated new pickup 99734")
+    assertEq(seen73["obj:99735:1"], nil, "Dungeon Prep must NOT include unrelated incomplete active quest 99735")
+
+    -- StabilizePlan must also purge stale unrelated pickup/objective nodes from an older committed plan
+    local staleCommitted = {
+        mode = "dungeon_prep",
+        dungeonID = 1477,
+        modeSignature = plan73.modeSignature,
+        orderedNodes = {
+            qg73.nodes["obj:99735:1"],
+            qg73.nodes["pickup:99734"],
+            qg73.nodes["pickup:99731"],
+            qg73.nodes["obj:99731:1"],
+        },
+    }
+    local stabilized73 = rs:StabilizePlan(staleCommitted, plan73, col73, snap73, {
+        modeSignature = plan73.modeSignature,
+        oracle = oracle,
+    })
+    local stabSeen = {}
+    for _, n in ipairs(stabilized73.orderedNodes or {}) do
+        stabSeen[n.id] = true
+    end
+    assertEq(stabSeen["obj:99735:1"], nil, "StabilizePlan in dungeon_prep must prune stale unrelated active objectives")
+    assertEq(stabSeen["pickup:99734"], nil, "StabilizePlan in dungeon_prep must prune stale unrelated pickups")
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
