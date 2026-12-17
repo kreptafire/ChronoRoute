@@ -97,6 +97,26 @@ function TerrainPathfinder:DistanceToPolyline(pos, polyline)
     return math.sqrt(bestSq)
 end
 
+function TerrainPathfinder:ComputePolylineLength(polyline)
+    if type(polyline) ~= "table" or #polyline < 2 then
+        return 0
+    end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local total = 0
+    local prevW = nil
+    for i = 1, #polyline do
+        local pt = polyline[i]
+        local w = (pt and pt._isWorld == true and pt) or (net and net.ToWorldPos and net:ToWorldPos(pt)) or pt
+        if w and type(w.x) == "number" and type(w.y) == "number" then
+            if prevW and (w.instanceID or 1) == (prevW.instanceID or 1) then
+                total = total + math.sqrt((w.x - prevW.x) ^ 2 + (w.y - prevW.y) ^ 2)
+            end
+            prevW = w
+        end
+    end
+    return total
+end
+
 local function Dist2D(a, b)
     if not a or not b then return math.huge end
     return math.sqrt(((a.x or 0) - (b.x or 0)) ^ 2 + ((a.y or 0) - (b.y or 0)) ^ 2)

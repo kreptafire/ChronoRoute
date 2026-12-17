@@ -415,6 +415,21 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                     if EventBus._lastSteerKey ~= steerKey or type(smartPoints) ~= "table" or #smartPoints < 2 then
                         return
                     end
+                    if CR.activeJourney and CR.activeJourney.legs then
+                        local curLeg = CR.activeJourney.legs[CR.activeLegIdx or 1]
+                        if curLeg and (curLeg.kind == "walk" or curLeg.kind == "discover_fp")
+                            and CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.ComputePolylineLength
+                        then
+                            local pathLen = CR.Navigation.TerrainPathfinder:ComputePolylineLength(smartPoints)
+                            if pathLen and pathLen > 0 then
+                                local sp = (snapshot and snapshot.travelSpeedYPS)
+                                    or (CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.GROUND_SPEED_YPS)
+                                    or 11.2
+                                curLeg.pathLengthYards = pathLen
+                                curLeg.seconds = pathLen / math.max(1, sp)
+                            end
+                        end
+                    end
                     if CR.Navigation.MapLines and CR.Navigation.MapLines.SetRoute then
                         CR.Navigation.MapLines:SetRoute(smartPoints, suppress, isTravelPhase, legKind)
                     end

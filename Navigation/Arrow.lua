@@ -149,6 +149,69 @@ local function ProjectToWorldPolyline(self, polyline, playerW)
     return wPts, bestSeg, bestT, bestDistSq, bestProjX, bestProjY
 end
 
+local function BuildPolylineCumRem(wPts)
+    if type(wPts) ~= "table" or #wPts < 2 then
+        return nil
+    end
+    local n = #wPts
+    local cum = {}
+    cum[n] = 0
+    for i = n - 1, 1, -1 do
+        local a, b = wPts[i], wPts[i + 1]
+        local segLen = 0
+        if a and b and IsSafeNumber(a.x) and IsSafeNumber(a.y) and IsSafeNumber(b.x) and IsSafeNumber(b.y)
+            and (a.instanceID or 1) == (b.instanceID or 1)
+        then
+            segLen = math.sqrt((b.x - a.x) ^ 2 + (b.y - a.y) ^ 2)
+        end
+        cum[i] = (cum[i + 1] or 0) + segLen
+    end
+    return cum
+end
+
+local function ComputeRemainingFromProjection(wPts, bestSeg, bestProjX, bestProjY, crossTrack, cumRem)
+    if not wPts or not bestSeg then return nil end
+    local n = #wPts
+    local b = wPts[bestSeg + 1]
+    local segRem = 0
+    if b and IsSafeNumber(b.x) and IsSafeNumber(b.y) then
+        segRem = math.sqrt((b.x - bestProjX) ^ 2 + (b.y - bestProjY) ^ 2)
+    end
+    local tailRem = 0
+    if cumRem and cumRem[bestSeg + 1] ~= nil then
+        tailRem = cumRem[bestSeg + 1]
+    else
+        for i = bestSeg + 1, n - 1 do
+            local p1, p2 = wPts[i], wPts[i + 1]
+            if p1 and p2 and IsSafeNumber(p1.x) and IsSafeNumber(p1.y) and IsSafeNumber(p2.x) and IsSafeNumber(p2.y)
+                and (p1.instanceID or 1) == (p2.instanceID or 1)
+            then
+                tailRem = tailRem + math.sqrt((p2.x - p1.x) ^ 2 + (p2.y - p1.y) ^ 2)
+            end
+        end
+    end
+    return (crossTrack or 0) + segRem + tailRem
+end
+
+function Arrow:ComputeRemainingPathDistance(polyline, playerW, fallbackDestW, cumRem)
+    if type(polyline) == "table" and #polyline >= 3 and playerW and IsSafeNumber(playerW.x) and IsSafeNumber(playerW.y) then
+        local wPts, bestSeg, _, bestDistSq, bestProjX, bestProjY = ProjectToWorldPolyline(self, polyline, playerW)
+        if wPts and bestSeg then
+            local rem = ComputeRemainingFromProjection(wPts, bestSeg, bestProjX, bestProjY, math.sqrt(bestDistSq), cumRem)
+            if IsSafeNumber(rem) then
+                return rem
+            end
+        end
+    end
+    if playerW and fallbackDestW and IsSafeNumber(playerW.x) and IsSafeNumber(playerW.y)
+        and IsSafeNumber(fallbackDestW.x) and IsSafeNumber(fallbackDestW.y)
+        and (playerW.instanceID or 1) == (fallbackDestW.instanceID or 1)
+    then
+        return math.sqrt((fallbackDestW.x - playerW.x) ^ 2 + (fallbackDestW.y - playerW.y) ^ 2)
+    end
+    return nil
+end
+
 local function AdvanceAlongPolyline(wPts, startSeg, startT, distanceYards)
     local remaining = distanceYards
     for i = startSeg, #wPts - 1 do
@@ -186,11 +249,15 @@ function Arrow:ResolveLookaheadTarget(polyline, playerW, lookAhead)
 end
 
 --- Speed-, heading-, and cross-track-aware smooth merge steering target along the route polyline.
-function Arrow:ComputeSteeringTarget(polyline, playerW, speedYPS, facing, travelMode)
+function Arrow:ComputeSteeringTarget(polyline, playerW, speedYPS, facing, travelMode, cumRem)
     local wPts, bestSeg, bestT, bestDistSq, bestProjX, bestProjY = ProjectToWorldPolyline(self, polyline, playerW)
     if not wPts then return nil end
 
     local crossTrack = math.sqrt(bestDistSq)
+    local pathRemainingDist = nil
+    if #wPts >= 3 then
+        pathRemainingDist = ComputeRemainingFromProjection(wPts, bestSeg, bestProjX, bestProjY, crossTrack, cumRem)
+    end
     local tanX, tanY = AdvanceAlongPolyline(wPts, bestSeg, bestT, self.TANGENT_SPAN_YARDS)
     local tx = (tanX or bestProjX) - bestProjX
     local ty = (tanY or bestProjY) - bestProjY
@@ -228,6 +295,7 @@ function Arrow:ComputeSteeringTarget(polyline, playerW, speedYPS, facing, travel
         crossTrack = crossTrack,
         lookAhead = lookAhead,
         alignCos = alignCos,
+        pathRemainingDist = pathRemainingDist,
     }
 end
 
@@ -637,6 +705,7 @@ function Arrow:SetTarget(target)
             self.target.worldPos = net:ToWorldPos(self.target.pos) or self.target.pos
         end
         self.target.worldPolyline = ResolveWorldList(self.target.polyline)
+        self.target.polylineCumRem = BuildPolylineCumRem(self.target.worldPolyline)
     end
     self._lastAreaEvalRev = nil
     self._lastAreaSuppressed = nil
@@ -653,7 +722,9 @@ function Arrow:UpdatePolyline(polyline)
     if not self.target then return end
     self.target.polyline = polyline
     self.target.worldPolyline = ResolveWorldList(polyline)
+    self.target.polylineCumRem = BuildPolylineCumRem(self.target.worldPolyline)
     self._lastAreaEvalRev = nil
+    self._lastDistText = nil
     self:RefreshNow()
 end
 
@@ -827,7 +898,7 @@ function Arrow:RefreshNow(elapsed, opts)
         end
     end
     local speed = self:GetEffectiveSpeedYPS(self.target.travelMode)
-    local aim = self:ComputeSteeringTarget(self.target.worldPolyline or self.target.polyline, wp, speed, facing, self.target.travelMode) or wt
+    local aim = self:ComputeSteeringTarget(self.target.worldPolyline or self.target.polyline, wp, speed, facing, self.target.travelMode, self.target.polylineCumRem) or wt
 
     -- Bearing in WoW UnitPosition axes: x=North, y=West
     local westDelta = aim.y - wp.y
@@ -868,8 +939,15 @@ function Arrow:RefreshNow(elapsed, opts)
     end
 
     if doDistUpdate then
-        local finalDist = math.sqrt((wt.x - wp.x) ^ 2 + (wt.y - wp.y) ^ 2)
-        local nextDist = self:FormatDistanceAndETA(finalDist, self.target.travelMode)
+        local tm = self.target.travelMode
+        local isTransportArc = (tm == "taxi" or tm == "boat" or tm == "zeppelin" or tm == "tram" or tm == "portal" or tm == "spell" or tm == "item_teleport" or tm == "hearth")
+        local finalDist
+        if not isTransportArc and aim and IsSafeNumber(aim.pathRemainingDist) then
+            finalDist = aim.pathRemainingDist
+        else
+            finalDist = math.sqrt((wt.x - wp.x) ^ 2 + (wt.y - wp.y) ^ 2)
+        end
+        local nextDist = self:FormatDistanceAndETA(finalDist, tm)
         if self._lastDistText ~= nextDist then
             self._lastDistText = nextDist
             f.distText:SetText(nextDist)
@@ -989,6 +1067,15 @@ if _G.CreateFrame then
                             then
                                 Arrow._lastProxTrigger = now
                                 CR.EventBus:MarkDirty("proximity_step", true)
+                            elseif CR.activeJourney and CR.Navigation and CR.Navigation.TravelOracle
+                                and CR.Navigation.TravelOracle.ShouldReplanJourney
+                                and CR.lastSnapshot and CR.EventBus and CR.EventBus.DispatchPlan
+                                and CR.Navigation.TravelOracle:ShouldReplanJourney(CR.activeJourney, CR.activeLegIdx, pos, CR.lastSnapshot)
+                            then
+                                Arrow._lastProxTrigger = now
+                                CR.lastSnapshot.position = pos
+                                CR.lastSnapshot.onTaxi = onTaxi
+                                CR.EventBus:DispatchPlan(CR.currentPlan, CR.lastSnapshot)
                             end
                         end
                     end

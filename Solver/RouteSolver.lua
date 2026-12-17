@@ -1244,6 +1244,16 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
     return orderedNodes
 end
 
+local function IsHardLockedPickupState(st)
+    if not st or st.status ~= "locked" then return false end
+    local r = tostring(st.reason or "")
+    if r == "" then return false end
+    if r:sub(1, 11) == "prereq_all:" or r == "prereq_any" or r == "parent_quest" or r:sub(1, 8) == "min_rep:" then
+        return false
+    end
+    return true
+end
+
 --- Preserves the committed step sequence across passive updates & inter-step travel so next steps do not reshuffle mid-route.
 function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opts)
     if type(freshPlan) ~= "table" then return freshPlan end
@@ -1439,6 +1449,9 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
     local cqpEnabledStab = cqpStab and cqpStab:IsEnabled(cqpCfg)
     local function isAllowedInPlan(node, qRec)
         if not node then return false end
+        if node.kind == "pickup" and IsHardLockedPickupState(nodeStates[node.id]) then
+            return false
+        end
         if strictOutdoor then
             if node.kind == "dungeon" then return false end
             if qRec and qRec.isDungeon then
@@ -1900,7 +1913,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                 local node = collapsed.graph.nodes[nid]
                 local st = collapsed.nodeStates[nid]
                 local userSkipped = collapsed.prunedReasons and collapsed.prunedReasons[qID] == "user_skipped"
-                if node and not userSkipped and (not st or (st.status ~= "done" and st.status ~= "skipped")) and not seenNode[nid] then
+                if node and not userSkipped and (not st or (st.status ~= "done" and st.status ~= "skipped" and not IsHardLockedPickupState(st))) and not seenNode[nid] then
                     seenNode[nid] = true
                     candidateNodes[#candidateNodes + 1] = node
                 end
@@ -1912,7 +1925,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                     for _, nid in ipairs({ "pickup:" .. qID, "turnin:" .. qID }) do
                         local node = collapsed.graph.nodes[nid]
                         local st = collapsed.nodeStates[nid]
-                        if node and (not st or (st.status ~= "done" and st.status ~= "skipped")) and not seenNode[nid] then
+                        if node and (not st or (st.status ~= "done" and st.status ~= "skipped" and not IsHardLockedPickupState(st))) and not seenNode[nid] then
                             seenNode[nid] = true
                             candidateNodes[#candidateNodes + 1] = node
                         end

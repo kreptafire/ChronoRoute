@@ -631,12 +631,15 @@ do
     local stMeta = ds.dungeons[1477]
     assertTrue(stMeta ~= nil and #stMeta.q >= 4, "Graph_Forever must index Sunken Temple quests")
 
-    -- Collect quests and pick 1 active + 1 completed Sunken Temple quest to verify filtering
+    -- Collect quests and pick 1 active + 1 completed outdoor-preppable Sunken Temple quest to verify filtering
     local records = CR.Providers.Registry:CollectQuests(snapshot, { dungeonID = 1477 })
     local eligibleIDs = {}
     for _, qID in ipairs(stMeta.q) do
         local rec = records[qID]
-        if rec and (not rec.reqFaction or rec.reqFaction == "Alliance") then
+        if rec and (not rec.reqFaction or rec.reqFaction == "Alliance")
+            and not rec.starterItemID and #(rec.starters or {}) > 0
+            and not rec.isHidden and not rec.isRepeatable and not rec.isSeasonalEvent
+        then
             local qdb = CR.Providers.QuestieDB
             local playerRace = qdb:GetRaceMask(snapshot.raceID, snapshot.raceFile, snapshot.faction)
             if not rec.reqRaceMask or qdb.MasksOverlap(rec.reqRaceMask, playerRace) then
@@ -11545,6 +11548,273 @@ do
     _G.ChronoRouteDB, _G.ChronoRouteCharDB = savedDB, savedCharDB
     CR.Config.db, CR.Config.charDb = nil, nil
     CR.Config:Init()
+end
+
+print("[Test 76] Dungeon Prep Excludes Missing-Item Drops & Interior-Only Pickups")
+do
+    local dp = CR.Solver.DungeonPrep
+    local rs = CR.Solver.RouteSolver
+    local snapshot = {
+        flavor = "forever",
+        level = 55,
+        faction = "Alliance",
+        raceID = 4,
+        raceFile = "NightElf",
+        classFile = "DRUID",
+        position = { uiMapID = 1435, instanceID = 0, x = -10450, y = -3820, mapX = 69.9, mapY = 53.5 },
+        activeQuests = {},
+        completedQuests = {},
+        reputations = {},
+        bagItems = {},
+        questLogCap = 25,
+        questLogCount = 0,
+        freeLogSlots = 25,
+    }
+
+    -- Case A: Sunken Temple (1477) without Essence of Eranikus starter item (10454) in bags
+    local records = CR.Providers.Registry:CollectQuests(snapshot, { dungeonID = 1477 })
+    local graph = CR.Graph.QuestGraph:New():BuildFromRecords(records)
+    local collapsedNoItem = CR.Graph.LiveCollapse:Collapse(graph, snapshot, {})
+    assertEq(collapsedNoItem.nodeStates["pickup:3373"].status, "locked",
+        "pickup:3373 must be locked when starter item 10454 is not in bags")
+    assertEq(collapsedNoItem.nodeStates["pickup:3373"].reason, "missing_starter_item:10454",
+        "pickup:3373 lock reason must be missing_starter_item:10454")
+
+    local specNoItem = dp:BuildPlanSpec(graph, collapsedNoItem, 1477, snapshot)
+    assertEq(specNoItem.dungeonPickupOnlySet[3373], nil,
+        "DungeonPrep:BuildPlanSpec must exclude Q[3373] when item 10454 is missing from bags")
+    for _, qID in ipairs(specNoItem.missingDungeonQuests) do
+        assertTrue(qID ~= 3373, "missingDungeonQuests must not contain Q[3373] without item 10454")
+    end
+
+    local clustersNoItem = CR.Graph.SpatialCluster:Build(collapsedNoItem, true)
+    local planNoItem = rs:CreateSolveJob(collapsedNoItem, clustersNoItem, snapshot, {
+        mode = "dungeon_prep",
+        targetSubMode = "focused",
+        selectedDungeonID = 1477,
+    }):RunToCompletion()
+    assertTrue(planNoItem and #planNoItem.orderedNodes >= 2, "Sunken Temple prep plan must still include outdoor pickups + entrance")
+    assertNotContainsNode(planNoItem.orderedNodes, "pickup:3373",
+        "Dungeon Prep route must NOT include pickup:3373 when Essence of Eranikus (10454) is not in bags")
+    assertEq(planNoItem.orderedNodes[#planNoItem.orderedNodes].id, "dungeon:1477",
+        "Sunken Temple prep plan must still end at dungeon:1477")
+
+    -- StabilizePlan must purge stale pickup:3373 if it existed in a previously committed plan
+    local stalePrev = {
+        mode = "dungeon_prep",
+        dungeonID = 1477,
+        modeSignature = rs:ComputeModeSignature(planNoItem),
+        originInstanceID = 0,
+        orderedNodes = { graph.nodes["pickup:3373"], graph.nodes["pickup:1475"], specNoItem.entranceNode },
+    }
+    local stabilizedNoItem = rs:StabilizePlan(stalePrev, planNoItem, collapsedNoItem, snapshot, {
+        modeSignature = stalePrev.modeSignature,
+    })
+    assertNotContainsNode(stabilizedNoItem.orderedNodes, "pickup:3373",
+        "StabilizePlan must purge stale pickup:3373 when item 10454 is not in bags")
+
+    -- ListDungeons missingCount without item 10454 vs with item 10454
+    local listNoItem = dp:ListDungeons(snapshot, graph, { includeAll = true, collapsed = collapsedNoItem })
+    local stEntryNoItem = nil
+    for _, d in ipairs(listNoItem) do if d.id == 1477 then stEntryNoItem = d; break end end
+    assertTrue(stEntryNoItem ~= nil, "Sunken Temple must appear in ListDungeons")
+
+    -- Case B: Sunken Temple (1477) WITH Essence of Eranikus starter item (10454) in bags
+    snapshot.bagItems = { [10454] = 1 }
+    local collapsedWithItem = CR.Graph.LiveCollapse:Collapse(graph, snapshot, {})
+    assertEq(collapsedWithItem.nodeStates["pickup:3373"].status, "ready",
+        "pickup:3373 must be ready when starter item 10454 is in bags")
+
+    local specWithItem = dp:BuildPlanSpec(graph, collapsedWithItem, 1477, snapshot)
+    assertEq(specWithItem.dungeonPickupOnlySet[3373], true,
+        "DungeonPrep:BuildPlanSpec must include Q[3373] when item 10454 is in bags")
+
+    local clustersWithItem = CR.Graph.SpatialCluster:Build(collapsedWithItem, true)
+    local planWithItem = rs:CreateSolveJob(collapsedWithItem, clustersWithItem, snapshot, {
+        mode = "dungeon_prep",
+        targetSubMode = "focused",
+        selectedDungeonID = 1477,
+    }):RunToCompletion()
+    assertContainsNode(planWithItem.orderedNodes, "pickup:3373",
+        "Dungeon Prep route MUST include pickup:3373 when Essence of Eranikus (10454) is actually in bags")
+
+    local listWithItem = dp:ListDungeons(snapshot, graph, { includeAll = true, collapsed = collapsedWithItem })
+    local stEntryWithItem = nil
+    for _, d in ipairs(listWithItem) do if d.id == 1477 then stEntryWithItem = d; break end end
+    assertTrue(stEntryWithItem ~= nil, "Sunken Temple must appear in ListDungeons with item")
+    assertEq(stEntryWithItem.missingCount, stEntryNoItem.missingCount + 1,
+        "Sunken Temple missingCount must increase by 1 only once item 10454 is in bags")
+
+    -- Case C: Interior-only dungeon quest without starter location or starter item (e.g. Gnomeregan Q[2904] A Fine Mess)
+    local gnoSnap = {
+        flavor = "forever",
+        level = 30,
+        faction = "Alliance",
+        raceID = 4,
+        raceFile = "NightElf",
+        classFile = "DRUID",
+        position = { uiMapID = 1426, instanceID = 0, x = -5160, y = 920, mapX = 24.9, mapY = 35.0 },
+        activeQuests = {},
+        completedQuests = {},
+        reputations = {},
+        bagItems = {},
+        questLogCap = 25,
+        questLogCount = 0,
+        freeLogSlots = 25,
+    }
+    local gnoRecords = CR.Providers.Registry:CollectQuests(gnoSnap, { dungeonID = 721 })
+    local gnoGraph = CR.Graph.QuestGraph:New():BuildFromRecords(gnoRecords)
+    local gnoCol = CR.Graph.LiveCollapse:Collapse(gnoGraph, gnoSnap, {})
+    assertEq(gnoCol.nodeStates["pickup:2904"].status, "locked", "Interior-only pickup:2904 must be locked")
+    assertEq(gnoCol.nodeStates["pickup:2904"].reason, "no_starter_location", "pickup:2904 reason must be no_starter_location")
+
+    local gnoSpec = dp:BuildPlanSpec(gnoGraph, gnoCol, 721, gnoSnap)
+    assertEq(gnoSpec.dungeonPickupOnlySet[2904], nil,
+        "DungeonPrep:BuildPlanSpec must exclude interior-only Q[2904] with no starter location")
+    local gnoClusters = CR.Graph.SpatialCluster:Build(gnoCol, true)
+    local gnoPlan = rs:CreateSolveJob(gnoCol, gnoClusters, gnoSnap, {
+        mode = "dungeon_prep",
+        targetSubMode = "focused",
+        selectedDungeonID = 721,
+    }):RunToCompletion()
+    assertNotContainsNode(gnoPlan.orderedNodes, "pickup:2904",
+        "Gnomeregan Dungeon Prep must NOT include interior-only pickup:2904")
+end
+
+print("[Test 77] Same-Continent Flight Hub Stability, Proximity Switch-Back & Curved Path-Length ETA")
+do
+    local net = CR.Navigation.TravelNetwork
+    local oracle = CR.Navigation.TravelOracle
+    local tp = CR.Navigation.TerrainPathfinder
+    local arr = CR.Navigation.Arrow
+    oracle:ClearCache()
+
+    -- 1) Nethergarde Keep [45] vs Lakeshire [5] -> Stormwind [2] stability & proximity override
+    local snap = {
+        faction = "Alliance",
+        level = 56,
+        knownFlightNodes = { [2] = true, [5] = true, [45] = true, [4] = true },
+        hearthReady = false,
+    }
+    local n2 = net.FLIGHT_NODES[2]
+    local posST = { uiMapID = 1435, instanceID = 0, x = -10450, y = -3820, mapX = 69.9, mapY = 53.5 }
+    local posSoSWest = { uiMapID = 1435, instanceID = 0, x = -10450, y = -2900, mapX = 35.0, mapY = 53.5 }
+    local posNearNK = { uiMapID = 1419, instanceID = 0, x = -11080, y = -3400, mapX = 64.0, mapY = 23.0 }
+
+    local j1 = oracle:PlanJourney(posST, n2, snap)
+    local leg1Taxi = nil
+    for _, lg in ipairs(j1.legs or {}) do
+        if lg.kind == "taxi" then leg1Taxi = lg; break end
+    end
+    assertTrue(leg1Taxi ~= nil and leg1Taxi.originNode and leg1Taxi.originNode.nodeID == 45,
+        "From Sunken Temple, must commit to Nethergarde Keep [45] -> Stormwind [2]")
+
+    -- Moving onto SoS West road (where Lakeshire [5] is only ~15s faster) must preserve Nethergarde [45]
+    local j2 = oracle:PlanJourney(posSoSWest, n2, snap)
+    local leg2Taxi = nil
+    for _, lg in ipairs(j2.legs or {}) do
+        if lg.kind == "taxi" then leg2Taxi = lg; break end
+    end
+    assertTrue(leg2Taxi ~= nil and leg2Taxi.originNode and leg2Taxi.originNode.nodeID == 45,
+        "Small (~15s) savings on SoS road must NOT flip committed Nethergarde Keep [45] route to Lakeshire [5]")
+
+    -- Conversely, if committed to Lakeshire [5], walking right next to Nethergarde Keep [45] must trigger proximity replan & switch back
+    oracle:ClearCache()
+    local jLakeshire = oracle:PlanJourney(posSoSWest, n2, snap)
+    local lkTaxi = nil
+    for _, lg in ipairs(jLakeshire.legs or {}) do
+        if lg.kind == "taxi" then lkTaxi = lg; break end
+    end
+    assertTrue(lkTaxi ~= nil and lkTaxi.originNode and lkTaxi.originNode.nodeID == 5,
+        "Fresh plan from SoS West must choose Lakeshire [5] -> Stormwind [2]")
+    assertEq(oracle:ShouldReplanJourney(jLakeshire, 1, posSoSWest, snap), false,
+        "ShouldReplanJourney must stay false when Lakeshire [5] is still optimal")
+    assertEq(oracle:ShouldReplanJourney(jLakeshire, 1, posNearNK, snap), true,
+        "ShouldReplanJourney must return true when player moves next to Nethergarde Keep [45]")
+    local jBackToNK = oracle:PlanJourney(posNearNK, n2, snap)
+    local backTaxi = nil
+    for _, lg in ipairs(jBackToNK.legs or {}) do
+        if lg.kind == "taxi" then backTaxi = lg; break end
+    end
+    assertTrue(backTaxi ~= nil and backTaxi.originNode and backTaxi.originNode.nodeID == 45,
+        "Standing next to Nethergarde Keep [45] must override hysteresis and switch back to Nethergarde Keep [45]")
+
+    -- 2) Curved path-length distance & ETA in TerrainPathfinder + Arrow
+    local curved = {
+        { x = 0,   y = 0,   instanceID = 0, _isWorld = true },
+        { x = 0,   y = 360, instanceID = 0, _isWorld = true },
+        { x = 400, y = 360, instanceID = 0, _isWorld = true },
+        { x = 400, y = 0,   instanceID = 0, _isWorld = true },
+    }
+    local straight = {
+        { x = 0,   y = 0, instanceID = 0, _isWorld = true },
+        { x = 400, y = 0, instanceID = 0, _isWorld = true },
+    }
+    assertTrue(math.abs(tp:ComputePolylineLength(curved) - 1120) < 0.1,
+        "ComputePolylineLength must sum curved segments (1120y vs 400y straight-line)")
+    local remStart = arr:ComputeRemainingPathDistance(curved, { x = 0, y = 0, instanceID = 0 }, curved[4])
+    assertTrue(math.abs((remStart or 0) - 1120) < 0.1,
+        "ComputeRemainingPathDistance from start must be 1120y")
+    local remMid = arr:ComputeRemainingPathDistance(curved, { x = 200, y = 360, instanceID = 0 }, curved[4])
+    assertTrue(math.abs((remMid or 0) - 560) < 0.1,
+        "ComputeRemainingPathDistance from midpoint must be 560y")
+
+    -- Arrow frame distText updates from straight 400y (0:36) to curved 1.1 km (1:40) on UpdatePolyline
+    local savedFrame = arr.frame
+    local savedTarget = arr.target
+    local savedUnitPos = _G.UnitPosition
+    local savedFacing = _G.GetPlayerFacing
+    local savedUnitSpeed = _G.GetUnitSpeed
+    local capturedDistText = nil
+    local mockArrowTex = {
+        _shown = true,
+        Show = function(s) s._shown = true end,
+        Hide = function(s) s._shown = false end,
+        IsShown = function(s) return s._shown end,
+        SetVertexColor = function() end,
+        SetTexCoord = function() end,
+    }
+    arr.frame = {
+        _shown = true,
+        Show = function(s) s._shown = true end,
+        Hide = function(s) s._shown = false end,
+        IsShown = function(s) return s._shown end,
+        arrow = mockArrowTex,
+        distText = { SetText = function(_, txt) capturedDistText = txt end },
+        descText = { SetText = function() end },
+    }
+    _G.UnitPosition = function() return 0, 0, 0, 0 end
+    _G.GetPlayerFacing = function() return 0 end
+    _G.GetUnitSpeed = function() return 11.2, 11.2, 11.2, 11.2 end
+
+    arr:SetTarget({
+        pos = { x = 400, y = 0, instanceID = 0 },
+        polyline = straight,
+        title = "Curved Test",
+        travelMode = "walk",
+    })
+    assertEq(capturedDistText, "400 yds (0:36)", "2-point fallback polyline must show direct 400 yds (0:36)")
+
+    arr:UpdatePolyline(curved)
+    assertEq(capturedDistText, "1.1 km (1:40)",
+        "UpdatePolyline with curved smart path must immediately show remaining path length 1.1 km (1:40)")
+
+    -- Decorative taxi Bezier arc must continue using direct flight distance rather than inflated arc length
+    arr:SetTarget({
+        pos = { x = 400, y = 0, instanceID = 0 },
+        polyline = curved,
+        title = "Taxi Arc Test",
+        travelMode = "taxi",
+    })
+    assertEq(capturedDistText, "400 yds (0:13)",
+        "Transport arc must still report direct distance rather than decorative Bezier arc length")
+
+    arr.frame = savedFrame
+    arr.target = savedTarget
+    _G.UnitPosition = savedUnitPos
+    _G.GetPlayerFacing = savedFacing
+    _G.GetUnitSpeed = savedUnitSpeed
+    oracle:ClearCache()
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

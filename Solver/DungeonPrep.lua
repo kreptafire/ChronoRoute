@@ -49,6 +49,65 @@ local function IsQuestEligibleBasic(rawOrRec, snapshot)
     return true
 end
 
+local function IsHardLockedPickupReason(reason)
+    if type(reason) ~= "string" or reason == "" then return false end
+    if reason:sub(1, 11) == "prereq_all:" or reason == "prereq_any" or reason == "parent_quest" or reason:sub(1, 8) == "min_rep:" then
+        return false
+    end
+    return true
+end
+
+local function IsUnpickableForPrep(qID, rawOrRec, snapshot, collapsed, options)
+    if not rawOrRec then return true, "missing_record" end
+
+    if collapsed and collapsed.nodeStates then
+        local st = collapsed.nodeStates["pickup:" .. tostring(qID)]
+        if st and st.status == "locked" and IsHardLockedPickupReason(st.reason) then
+            return true, st.reason
+        end
+    end
+
+    local si = rawOrRec.starterItemID or rawOrRec.si
+    if type(si) == "number" and si > 0 then
+        local lc = CR.Graph and CR.Graph.LiveCollapse
+        local have = (lc and lc.GetBagItemCount and lc:GetBagItemCount(si, snapshot)) or 0
+        if have < 1 then
+            return true, "missing_starter_item:" .. tostring(si)
+        end
+    end
+
+    local starters = rawOrRec.starters or rawOrRec.st
+    if (not si or si <= 0) and (type(starters) ~= "table" or #starters == 0) then
+        return true, "no_starter_location"
+    end
+
+    if (rawOrRec.isSeasonalEvent or rawOrRec.ev) and not (options and options.allowSeasonalEvents) then
+        return true, "seasonal_event"
+    end
+
+    if not (options and options.allowHiddenQuests) then
+        local qdb = CR.Providers and CR.Providers.QuestieDB
+        if qdb and qdb.IsQuestHiddenByQuestie then
+            local hasLive, isHidden, reason = qdb:IsQuestHiddenByQuestie(qID, rawOrRec)
+            if hasLive then
+                if isHidden then
+                    return true, reason or "hidden_quest"
+                end
+            elseif rawOrRec.isHidden or rawOrRec.hd then
+                return true, "hidden_quest"
+            end
+        elseif rawOrRec.isHidden or rawOrRec.hd then
+            return true, "hidden_quest"
+        end
+    end
+
+    if (rawOrRec.isRepeatable or rawOrRec.rp) and not (options and options.allowRepeatable) then
+        return true, "repeatable_skipped"
+    end
+
+    return false, nil
+end
+
 function DungeonPrep:GetCatalog(snapshot)
     local pg = CR.Providers and CR.Providers.PrebuiltGraph
     local flavor = (snapshot and snapshot.flavor) or (CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever"
@@ -164,15 +223,19 @@ function DungeonPrep:ListDungeons(snapshot, graph, options)
             for _, qID in ipairs(meta.q or {}) do
                 local qObj = (graph and graph.quests and graph.quests[qID]) or rawQuests[qID]
                 if qObj and IsQuestEligibleBasic(qObj, snapshot) then
-                    totalEligible = totalEligible + 1
                     if IsCompleted(qID, snapshot) then
+                        totalEligible = totalEligible + 1
                         completedCount = completedCount + 1
                     elseif activeQuests[qID] then
+                        totalEligible = totalEligible + 1
                         activeCount = activeCount + 1
-                    elseif skippedQuests[qID] or skippedNodes["pickup:" .. tostring(qID)] then
-                        skippedCount = skippedCount + 1
-                    else
-                        missingCount = missingCount + 1
+                    elseif not IsUnpickableForPrep(qID, qObj, snapshot, options.collapsed, options) then
+                        totalEligible = totalEligible + 1
+                        if skippedQuests[qID] or skippedNodes["pickup:" .. tostring(qID)] then
+                            skippedCount = skippedCount + 1
+                        else
+                            missingCount = missingCount + 1
+                        end
                     end
                 end
             end
@@ -231,6 +294,9 @@ function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot, option
         if not qID or seenCandidate[qID] or not rec then return end
         seenCandidate[qID] = true
         if not IsCompleted(qID, snapshot) and not activeQuests[qID] then
+            if IsUnpickableForPrep(qID, rec, snapshot, collapsed, options) then
+                return
+            end
             if IsQuestOrPrereqSkipped(qID, graph, snapshot, skippedQuests, skippedNodes) then
                 skippedDungeonCount = skippedDungeonCount + 1
             else

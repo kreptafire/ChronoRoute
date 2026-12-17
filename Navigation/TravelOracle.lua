@@ -338,9 +338,12 @@ local function EstimateSameContinentSeconds(wFrom, wTo, snapshot, speed, noPorta
     return bestSec, bestMode
 end
 
-local function PlanSameContinent(wFrom, wTo, snapshot, speed, noPortal)
+local function PlanSameContinent(wFrom, wTo, snapshot, speed, noPortal, outCandidates, committedTokenSet)
     local net = Net()
     local best = BuildDirectWalk(wFrom, wTo, speed, snapshot)
+    if outCandidates and best then
+        outCandidates[#outCandidates + 1] = best
+    end
     if not net then return best end
     if wFrom.instanceID ~= wTo.instanceID then return nil end
 
@@ -385,26 +388,98 @@ local function PlanSameContinent(wFrom, wTo, snapshot, speed, noPortal)
         and TravelOracle._flightNetwork and type(TravelOracle._flightNetwork.EstimateFlightSeconds) == "function"
     then
         local ok, flightSec = pcall(TravelOracle._flightNetwork.EstimateFlightSeconds, TravelOracle._flightNetwork, wFrom, wTo, snapshot)
-        if ok and type(flightSec) == "number" and (not best or flightSec < best.seconds) then
-            best = {
+        if ok and type(flightSec) == "number" then
+            local customCand = {
                 seconds = flightSec,
+                effectiveSeconds = flightSec,
                 mode = "taxi",
                 legs = {
                     { kind = "taxi", label = "Fly to destination", from = wFrom, to = wTo, seconds = flightSec },
                 },
             }
+            if outCandidates then
+                outCandidates[#outCandidates + 1] = customCand
+            end
+            if not best or flightSec < (best.effectiveSeconds or best.seconds) then
+                best = customCand
+            end
         end
+    end
+
+    local function buildTaxiCandidate(orig, onode, dnode, flySec, totalSec, effectiveSec, walkFromDest, dest, viaHub)
+        local legs = {}
+        if orig.discover or (orig.distYards or (orig.walkSec * speed)) > 15 then
+            legs[#legs + 1] = {
+                kind = orig.discover and "discover_fp" or "walk",
+                label = (orig.discover and "Discover Flight Point: " or "Go to Flight Master: ") .. onode.name,
+                from = wFrom,
+                to = onode,
+                flightNode = onode,
+                seconds = orig.walkSec,
+            }
+        end
+        if viaHub and viaHub.nodeID ~= dnode.nodeID then
+            local hop1 = onode.directTargets[viaHub.nodeID] or 140
+            legs[#legs + 1] = {
+                kind = "taxi",
+                label = "Druid Flight to " .. viaHub.name,
+                from = onode,
+                to = viaHub,
+                originNode = onode,
+                destNode = viaHub,
+                seconds = hop1,
+            }
+            legs[#legs + 1] = {
+                kind = "taxi",
+                label = "Fly to " .. dnode.name,
+                from = viaHub,
+                to = dnode,
+                originNode = viaHub,
+                destNode = dnode,
+                seconds = flySec - hop1,
+            }
+        else
+            legs[#legs + 1] = {
+                kind = "taxi",
+                label = "Fly from " .. onode.name .. " to " .. dnode.name,
+                from = onode,
+                to = dnode,
+                originNode = onode,
+                destNode = dnode,
+                seconds = flySec,
+            }
+        end
+        if (dest.distYards or (walkFromDest * speed)) > 15 then
+            legs[#legs + 1] = {
+                kind = "walk",
+                label = "Travel to destination",
+                from = dnode,
+                to = wTo,
+                seconds = walkFromDest,
+            }
+        end
+        return {
+            seconds = totalSec,
+            effectiveSeconds = effectiveSec,
+            mode = orig.discover and "discover_fp" or "taxi",
+            legs = legs,
+        }
     end
 
     for _, orig in ipairs(origins) do
         local onode = orig.node
         local effectiveBonus = orig.discover and TravelOracle.DISCOVER_FP_PREFERENCE_BONUS or 0
-        if not best or (orig.walkSec - effectiveBonus) < best.seconds then
+        if outCandidates or not best or (orig.walkSec - effectiveBonus) < (best.effectiveSeconds or best.seconds) then
+            local bestForOrig = nil
+            local bestForOrigDestID = nil
+            local committedCandsForOrig = nil
             for _, dest in ipairs(destinations) do
                 local dnode = dest.node
                 if onode.nodeID ~= dnode.nodeID then
                     local walkFromDest = dest.walkSec
-                    if not best or (orig.walkSec + walkFromDest - effectiveBonus) < best.seconds then
+                    local taxiTok = committedTokenSet and ("taxi:" .. tostring(onode.nodeID) .. "->" .. tostring(dnode.nodeID))
+                    local isCommittedPair = taxiTok and committedTokenSet[taxiTok] == true
+                    if outCandidates or not best or (orig.walkSec + walkFromDest - effectiveBonus) < (best.effectiveSeconds or best.seconds) then
                         local flySec = net:EstimateFlightDuration(onode, dnode)
                         local viaHub = nil
                         if not flySec and onode.druidOnly and onode.directTargets then
@@ -424,64 +499,35 @@ local function PlanSameContinent(wFrom, wTo, snapshot, speed, noPortal)
 
                         if flySec then
                             local totalSec = orig.walkSec + flySec + walkFromDest
-                            if not best or (totalSec - effectiveBonus) < best.seconds then
-                                local legs = {}
-                        if orig.discover or (orig.distYards or (orig.walkSec * speed)) > 15 then
-                            legs[#legs + 1] = {
-                                kind = orig.discover and "discover_fp" or "walk",
-                                label = (orig.discover and "Discover Flight Point: " or "Go to Flight Master: ") .. onode.name,
-                                from = wFrom,
-                                to = onode,
-                                flightNode = onode,
-                                seconds = orig.walkSec,
-                            }
-                        end
-                        if viaHub and viaHub.nodeID ~= dnode.nodeID then
-                            local hop1 = onode.directTargets[viaHub.nodeID] or 140
-                            legs[#legs + 1] = {
-                                kind = "taxi",
-                                label = "Druid Flight to " .. viaHub.name,
-                                from = onode,
-                                to = viaHub,
-                                originNode = onode,
-                                destNode = viaHub,
-                                seconds = hop1,
-                            }
-                            legs[#legs + 1] = {
-                                kind = "taxi",
-                                label = "Fly to " .. dnode.name,
-                                from = viaHub,
-                                to = dnode,
-                                originNode = viaHub,
-                                destNode = dnode,
-                                seconds = flySec - hop1,
-                            }
-                        else
-                            legs[#legs + 1] = {
-                                kind = "taxi",
-                                label = "Fly from " .. onode.name .. " to " .. dnode.name,
-                                from = onode,
-                                to = dnode,
-                                originNode = onode,
-                                destNode = dnode,
-                                seconds = flySec,
-                            }
-                        end
-                        if (dest.distYards or (walkFromDest * speed)) > 15 then
-                            legs[#legs + 1] = {
-                                kind = "walk",
-                                label = "Travel to destination",
-                                from = dnode,
-                                to = wTo,
-                                seconds = walkFromDest,
-                            }
-                        end
-                        best = {
-                            seconds = totalSec,
-                            mode = orig.discover and "discover_fp" or "taxi",
-                            legs = legs,
-                        }
+                            local effectiveSec = totalSec - effectiveBonus
+                            local improvesBest = (not best or effectiveSec < (best.effectiveSeconds or best.seconds))
+                            local improvesOrig = outCandidates and (not bestForOrig or effectiveSec < (bestForOrig.effectiveSeconds or bestForOrig.seconds))
+                            if improvesBest or improvesOrig or isCommittedPair then
+                                local cand = buildTaxiCandidate(orig, onode, dnode, flySec, totalSec, effectiveSec, walkFromDest, dest, viaHub)
+                                if improvesOrig then
+                                    bestForOrig = cand
+                                    bestForOrigDestID = dnode.nodeID
+                                end
+                                if isCommittedPair and dnode.nodeID ~= bestForOrigDestID then
+                                    committedCandsForOrig = committedCandsForOrig or {}
+                                    committedCandsForOrig[#committedCandsForOrig + 1] = { cand = cand, destID = dnode.nodeID }
+                                end
+                                if improvesBest then
+                                    best = cand
+                                end
                             end
+                        end
+                    end
+                end
+            end
+            if outCandidates then
+                if bestForOrig then
+                    outCandidates[#outCandidates + 1] = bestForOrig
+                end
+                if committedCandsForOrig then
+                    for _, entry in ipairs(committedCandsForOrig) do
+                        if entry.destID ~= bestForOrigDestID then
+                            outCandidates[#outCandidates + 1] = entry.cand
                         end
                     end
                 end
@@ -509,7 +555,7 @@ local function PlanSameContinent(wFrom, wTo, snapshot, speed, noPortal)
                         if pre and post then
                             local trSec = tr.seconds or 6
                             local totalSec = pre.seconds + trSec + post.seconds
-                            if not best or totalSec < best.seconds then
+                            if outCandidates or not best or totalSec < (best.effectiveSeconds or best.seconds) then
                                 local legs = {}
                                 local approachLabel = fw and tr.forwardApproachLabel or tr.backwardApproachLabel
                                 local preLegs = pre.legs or {}
@@ -537,11 +583,18 @@ local function PlanSameContinent(wFrom, wTo, snapshot, speed, noPortal)
                                 for _, leg in ipairs(post.legs or {}) do
                                     legs[#legs + 1] = leg
                                 end
-                                best = {
+                                local portalCand = {
                                     seconds = totalSec,
+                                    effectiveSeconds = totalSec,
                                     mode = "portal",
                                     legs = legs,
                                 }
+                                if outCandidates then
+                                    outCandidates[#outCandidates + 1] = portalCand
+                                end
+                                if not best or totalSec < (best.effectiveSeconds or best.seconds) then
+                                    best = portalCand
+                                end
                             end
                         end
                     end
@@ -634,10 +687,11 @@ local function IsTokenSuffix(candidateTokens, committedTokens)
     return true
 end
 
-function TravelOracle:PlanJourney(fromPos, toPos, snapshot)
+function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
     if not fromPos or not toPos then
         return { seconds = 300, mode = "unknown", legs = {} }
     end
+    local dryRun = type(opts) == "table" and opts.dryRun == true
     local net = Net()
     local speed = SpeedFor(snapshot)
     local wFrom = net and net:ToWorldPos(fromPos) or fromPos
@@ -649,12 +703,26 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot)
         return self._lockedItinerary.plan
     end
 
+    local committedTokenSet = nil
+    if not (snapshot and snapshot.onTaxi)
+        and self._committedJourney
+        and self._committedJourney.targetKey == targetKey
+        and self._committedJourney.instanceID == wFrom.instanceID
+        and type(self._committedJourney.tokens) == "table"
+        and #self._committedJourney.tokens > 0
+    then
+        committedTokenSet = {}
+        for _, tok in ipairs(self._committedJourney.tokens) do
+            committedTokenSet[tok] = true
+        end
+    end
+
     local candidates = {}
 
     -- 1. Same-continent (walk / discover_fp / taxi)
     if wFrom.instanceID == wTo.instanceID then
-        local same = PlanSameContinent(wFrom, wTo, snapshot, speed)
-        if same then candidates[#candidates + 1] = same end
+        local same = PlanSameContinent(wFrom, wTo, snapshot, speed, false, candidates, committedTokenSet)
+        if same and #candidates == 0 then candidates[#candidates + 1] = same end
     end
 
     -- 2. Class Spell & Item Teleports (direct same-continent OR multi-hop Teleport -> Boat/Zeppelin/Tram)
@@ -765,7 +833,7 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot)
     -- 4. Strategic Hearthstone / Astral Recall (only burn cooldown when saving meaningful travel time vs non-hearth)
     local bestNonHearth = candidates[1]
     for i = 2, #candidates do
-        if candidates[i].seconds < bestNonHearth.seconds then
+        if (candidates[i].effectiveSeconds or candidates[i].seconds) < (bestNonHearth.effectiveSeconds or bestNonHearth.seconds) then
             bestNonHearth = candidates[i]
         end
     end
@@ -825,7 +893,7 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot)
 
     local bestPlan = candidates[1]
     for i = 2, #candidates do
-        if candidates[i].seconds < bestPlan.seconds then
+        if (candidates[i].effectiveSeconds or candidates[i].seconds) < (bestPlan.effectiveSeconds or bestPlan.seconds) then
             bestPlan = candidates[i]
         end
     end
@@ -848,9 +916,21 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot)
         end
         if committedCand and bestPlan ~= committedCand then
             local switchForNewHearth = (bestPlan.mode == "hearth" and committedCand.mode ~= "hearth")
+            local nearAltFlightMaster = false
+            local bLeg1 = bestPlan.legs and bestPlan.legs[1]
+            local cLeg1 = committedCand.legs and committedCand.legs[1]
+            local bOrigin = bLeg1 and ((bLeg1.kind == "taxi" and bLeg1.originNode) or bLeg1.flightNode)
+            local cOrigin = cLeg1 and ((cLeg1.kind == "taxi" and cLeg1.originNode) or cLeg1.flightNode)
+            if bOrigin and cOrigin and bOrigin.nodeID ~= cOrigin.nodeID then
+                local dBestOrig = DistYards(wFrom, bOrigin)
+                local dCommOrig = DistYards(wFrom, cOrigin)
+                if dBestOrig <= 180 and dCommOrig >= 450 and bestPlan.seconds < committedCand.seconds then
+                    nearAltFlightMaster = true
+                end
+            end
             local gainSec = committedCand.seconds - bestPlan.seconds
             local minGain = math.max(self.JOURNEY_SWITCH_HYSTERESIS_SEC or 90, committedCand.seconds * (self.JOURNEY_SWITCH_MIN_GAIN_RATIO or 0.25))
-            if not switchForNewHearth and gainSec < minGain then
+            if not switchForNewHearth and not nearAltFlightMaster and gainSec < minGain then
                 bestPlan = committedCand
             end
         end
@@ -866,19 +946,21 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot)
         }
     end
 
-    if snapshot and snapshot.onTaxi then
-        self._lockedItinerary = { targetKey = targetKey, plan = bestPlan }
-    else
-        self._lockedItinerary = nil
-        local bestTokens = JourneyTransportTokens(bestPlan)
-        if #bestTokens > 0 then
-            self._committedJourney = {
-                targetKey = targetKey,
-                instanceID = wFrom.instanceID,
-                tokens = bestTokens,
-            }
-        elseif self._committedJourney and self._committedJourney.targetKey ~= targetKey then
-            self._committedJourney = nil
+    if not dryRun then
+        if snapshot and snapshot.onTaxi then
+            self._lockedItinerary = { targetKey = targetKey, plan = bestPlan }
+        else
+            self._lockedItinerary = nil
+            local bestTokens = JourneyTransportTokens(bestPlan)
+            if #bestTokens > 0 then
+                self._committedJourney = {
+                    targetKey = targetKey,
+                    instanceID = wFrom.instanceID,
+                    tokens = bestTokens,
+                }
+            elseif self._committedJourney and self._committedJourney.targetKey ~= targetKey then
+                self._committedJourney = nil
+            end
         end
     end
 
@@ -1096,6 +1178,70 @@ function TravelOracle:GetActiveLeg(journey, playerPos, snapshot)
         end
     end
     return leg, idx
+end
+
+--- Checks whether the player has moved next to (or much closer to) a different Flight Master than the committed walk leg targets.
+function TravelOracle:ShouldReplanJourney(journey, activeLegIdx, playerPos, snapshot)
+    if not journey or not journey.legs or #journey.legs < 2 or not playerPos or (snapshot and snapshot.onTaxi) then
+        return false
+    end
+    local idx = activeLegIdx or 1
+    local leg = journey.legs[idx]
+    local nextLeg = journey.legs[idx + 1]
+    if not leg or (leg.kind ~= "walk" and leg.kind ~= "discover_fp") or not leg.to then
+        return false
+    end
+    if not (leg.flightNode ~= nil or (nextLeg and nextLeg.kind == "taxi")) then
+        return false
+    end
+
+    local net = Net()
+    if not net then return false end
+    local wFrom = net:ToWorldPos(playerPos) or playerPos
+    if not wFrom or not wFrom.x or not wFrom.y then return false end
+
+    local dCur = DistYards(wFrom, leg.to)
+    if dCur <= 80 then
+        return false
+    end
+
+    local faction = (snapshot and snapshot.faction) or "Alliance"
+    local speed = SpeedFor(snapshot)
+    local curNodeID = leg.flightNode and leg.flightNode.nodeID or (nextLeg and nextLeg.originNode and nextLeg.originNode.nodeID)
+    local nodes = GetFlightNodesForContinent(net, wFrom.instanceID, faction) or {}
+    local foundCloser = false
+    for i = 1, #nodes do
+        local alt = nodes[i]
+        if alt and alt.nodeID ~= curNodeID and not alt.druidOnly then
+            local known = net:IsFlightNodeKnown(alt, snapshot)
+            local dAlt = DistYards(wFrom, alt)
+            local discoverable = (not known) and ((dAlt / speed) <= self.MAX_DISCOVER_FP_WALK_SECONDS)
+            if (known or discoverable) and (dAlt <= 250 or (dAlt + 350 < dCur)) then
+                foundCloser = true
+                break
+            end
+        end
+    end
+    if not foundCloser then
+        return false
+    end
+
+    local destPos = journey.legs[#journey.legs] and journey.legs[#journey.legs].to
+    if not destPos then return false end
+    local probe = self:PlanJourney(playerPos, destPos, snapshot, { dryRun = true })
+    if not probe then return false end
+
+    local curToks = JourneyTransportTokens(journey)
+    local probeToks = JourneyTransportTokens(probe)
+    if #curToks ~= #probeToks then
+        return true
+    end
+    for i = 1, #curToks do
+        if curToks[i] ~= probeToks[i] then
+            return true
+        end
+    end
+    return false
 end
 
 --- Returns a curved aerial/sea transit arc between origin and destination for flight, boat, zeppelin, or teleport legs.
