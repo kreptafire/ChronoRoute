@@ -19,10 +19,24 @@ local FORCE_REPLAN_REASONS = {
     dungeon_banner = true,
 }
 
+local USER_INITIATED_REASONS = {
+    skip_step = true,
+    route_picker_dungeon = true,
+    dungeon_banner_click = true,
+    manual_dungeon_target = true,
+    vendor_banner_click = true,
+    ah_banner_click = true,
+    class_trainer_detour = true,
+}
+
 local function IsForceReplanReason(reason)
     if type(reason) ~= "string" then return false end
     if FORCE_REPLAN_REASONS[reason] then return true end
     return reason:sub(1, 3) == "ui_"
+end
+
+local function IsUserInitiatedReason(reason)
+    return IsForceReplanReason(reason) or (type(reason) == "string" and USER_INITIATED_REASONS[reason] == true)
 end
 
 EventBus.EVENTS = {
@@ -1425,7 +1439,70 @@ function EventBus:PumpJob()
     end
 end
 
+function EventBus:IsInTransit(pos, snapshot)
+    if (_G.UnitOnTaxi and _G.UnitOnTaxi("player") == true) or (snapshot and snapshot.onTaxi == true) then
+        return true, "taxi"
+    end
+    local journey = CR.activeJourney
+    local leg = journey and journey.legs and journey.legs[CR.activeLegIdx or 1]
+    if CR.currentPlan ~= nil and leg and (leg.kind == "boat" or leg.kind == "zeppelin" or leg.kind == "tram") then
+        pos = pos or (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition())
+            or (CR.lastSnapshot and CR.lastSnapshot.position)
+        if not pos or not leg.to then
+            return true, leg.kind
+        end
+        local net = CR.Navigation and CR.Navigation.TravelNetwork
+        local wPos = (net and net.ToWorldPos and net:ToWorldPos(pos)) or pos
+        local wFrom = (leg.from and net and net.ToWorldPos and net:ToWorldPos(leg.from)) or leg.from
+        local wTo = (net and net.ToWorldPos and net:ToWorldPos(leg.to)) or leg.to
+        if wFrom and wTo and wPos then
+            if wFrom.instanceID ~= wTo.instanceID then
+                if wPos.instanceID ~= wTo.instanceID then
+                    return true, leg.kind
+                end
+                return false, nil
+            else
+                local dTo = (net and net.PlanarDistance and net:PlanarDistance(wPos, wTo)) or math.huge
+                local dFrom = (net and net.PlanarDistance and net:PlanarDistance(wPos, wFrom)) or 0
+                local dTotal = (net and net.PlanarDistance and net:PlanarDistance(wFrom, wTo)) or 0
+                if dTo > 60 and not (dFrom > 400 and dTo > (dTotal + 100)) then
+                    return true, leg.kind
+                end
+            end
+        end
+    end
+    return false, nil
+end
+
+function EventBus:OnTransitEnded(pos)
+    self._wasInTransit = nil
+    if CR.Navigation and CR.Navigation.TravelOracle then
+        CR.Navigation.TravelOracle._lockedItinerary = nil
+    end
+    if CR.lastSnapshot then
+        CR.lastSnapshot.onTaxi = false
+        if pos then
+            CR.lastSnapshot.position = pos
+        end
+    end
+    if self._deferredTransitReason then
+        local reason = self._deferredTransitReason
+        self._deferredTransitReason = nil
+        self:MarkDirty(reason, true)
+        return true
+    elseif CR.currentPlan and CR.lastSnapshot then
+        self:DispatchPlan(CR.currentPlan, CR.lastSnapshot)
+        return true
+    end
+    return false
+end
+
 function EventBus:MarkDirty(reason, immediate, customDelay)
+    if CR.currentPlan ~= nil and not IsUserInitiatedReason(reason) and self:IsInTransit() then
+        self._wasInTransit = true
+        self._deferredTransitReason = reason or self._deferredTransitReason or "transit_deferred"
+        return
+    end
     self.dirty = true
     self.lastReason = reason
     if IsForceReplanReason(reason) then
@@ -1600,6 +1677,8 @@ if _G.CreateFrame then
     frame:SetScript("OnEvent", function(_, event, arg1, arg2)
         if event == "PLAYER_ENTERING_WORLD" then
             CR.Config:Init()
+            EventBus._wasInTransit = nil
+            EventBus._deferredTransitReason = nil
             if CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.OnEnteringWorld then
                 CR.Automation.RouteQuestTracker:OnEnteringWorld()
             end
@@ -1873,6 +1952,25 @@ if _G.CreateFrame then
         elseif event == "SKILL_LINES_CHANGED" then
             if CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.InvalidateSkills then
                 CR.Compat.CharacterAPI:InvalidateSkills()
+            end
+        elseif event == "PLAYER_CONTROL_LOST" then
+            if EventBus:IsInTransit() then
+                EventBus._wasInTransit = true
+                if CR.lastSnapshot then
+                    CR.lastSnapshot.onTaxi = (_G.UnitOnTaxi and _G.UnitOnTaxi("player") == true) or false
+                end
+            end
+            return
+        elseif event == "PLAYER_CONTROL_GAINED" then
+            if EventBus._wasInTransit and not EventBus:IsInTransit() then
+                EventBus:OnTransitEnded()
+            end
+            return
+        elseif event == "ZONE_CHANGED_NEW_AREA" then
+            if CR.currentPlan ~= nil and EventBus:IsInTransit() then
+                EventBus._wasInTransit = true
+                EventBus._deferredTransitReason = "ZONE_CHANGED_NEW_AREA"
+                return
             end
         elseif event == "QUEST_LOG_UPDATE" or event == "UNIT_QUEST_LOG_CHANGED" then
             if not EventBus._questProgPending and _G.C_Timer and _G.C_Timer.After then

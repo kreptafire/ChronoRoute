@@ -11282,4 +11282,148 @@ do
     assertEq(stabSeen["pickup:99734"], nil, "StabilizePlan in dungeon_prep must prune stale unrelated pickups")
 end
 
+print("[Test 74] Lock automatic routing changes during taxi/boat/tram transit and resume on arrival")
+do
+    local eb = CR.EventBus
+    local cap = CR.Compat.CharacterAPI
+    local oracle = CR.Navigation.TravelOracle
+
+    local savedUnitOnTaxi = _G.UnitOnTaxi
+    local savedTimer = _G.C_Timer
+    local savedGetPos = cap.GetPosition
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedJourney = CR.activeJourney
+    local savedLegIdx = CR.activeLegIdx
+    local savedDirty = eb.dirty
+    local savedWasTransit = eb._wasInTransit
+    local savedDeferred = eb._deferredTransitReason
+    local savedForce = eb._pendingForceReplan
+    local savedTimerPending = eb.timerPending
+    local savedLockedItin = oracle._lockedItinerary
+    local savedDispatch = eb.DispatchPlan
+
+    local dispatchCalls = 0
+    eb.DispatchPlan = function() dispatchCalls = dispatchCalls + 1 end
+    _G.C_Timer = nil
+
+    local posKal = { uiMapID = 1413, instanceID = 1, x = -990, y = -3820, mapX = 63.6, mapY = 38.6 }
+    local posEK = { uiMapID = 1434, instanceID = 0, x = -14280, y = 550, mapX = 25.9, mapY = 73.1 }
+    local curPos = posKal
+    local onTaxiFlag = false
+    cap.GetPosition = function() return curPos end
+    _G.UnitOnTaxi = function() return onTaxiFlag end
+
+    CR.currentPlan = { orderedNodes = { { id = "pickup:9999", kind = "pickup", questID = 9999 } } }
+    CR.lastSnapshot = { position = posKal, onTaxi = false, activeQuests = {} }
+    CR.activeJourney = { mode = "walk", legs = { { kind = "walk", from = posKal, to = posKal } } }
+    CR.activeLegIdx = 1
+    eb.dirty = nil
+    eb._wasInTransit = nil
+    eb._deferredTransitReason = nil
+    eb._pendingForceReplan = nil
+    eb.timerPending = nil
+
+    local onEventFn = eb.frame and eb.frame.GetScript and eb.frame:GetScript("OnEvent")
+
+    -- 1. On Flight Path: automatic MarkDirty, ZONE_CHANGED_NEW_AREA, PLAYER_CONTROL_LOST are suppressed
+    onTaxiFlag = true
+    local inTr, trKind = eb:IsInTransit()
+    assertEq(inTr, true, "IsInTransit must return true while on taxi")
+    assertEq(trKind, "taxi", "IsInTransit kind must be 'taxi' while on taxi")
+
+    eb:MarkDirty("proximity_step", true)
+    assertEq(eb.dirty, nil, "Automatic MarkDirty during taxi flight must NOT set dirty")
+    assertEq(eb._wasInTransit, true, "Suppressed automatic update must flag _wasInTransit = true")
+    assertEq(eb._deferredTransitReason, "proximity_step", "Deferred reason must record proximity_step")
+
+    if onEventFn then
+        onEventFn(eb.frame, "PLAYER_CONTROL_LOST")
+        assertEq(eb.dirty, nil, "PLAYER_CONTROL_LOST must not dirty route")
+        onEventFn(eb.frame, "ZONE_CHANGED_NEW_AREA")
+        assertEq(eb.dirty, nil, "ZONE_CHANGED_NEW_AREA mid-flight must defer rather than dirty route")
+        assertEq(eb._deferredTransitReason, "ZONE_CHANGED_NEW_AREA", "Zone crossing mid-flight updates deferred reason")
+    end
+
+    -- 2. Deliberate user-initiated actions still bypass transit lock
+    eb:MarkDirty("skip_step", true)
+    assertEq(eb.dirty, true, "Explicit skip_step must still be allowed during flight")
+    eb.dirty = nil
+    eb:MarkDirty("return_to_auto", true)
+    assertEq(eb.dirty, true, "Explicit return_to_auto must still be allowed during flight")
+    eb.dirty = nil
+    eb._pendingForceReplan = nil
+
+    -- 3. Landing from Flight Path (PLAYER_CONTROL_GAINED) unlocks & flushes deferred route change
+    onTaxiFlag = false
+    oracle._lockedItinerary = { targetKey = "dummy", plan = CR.activeJourney }
+    if onEventFn then
+        onEventFn(eb.frame, "PLAYER_CONTROL_GAINED")
+    else
+        eb:OnTransitEnded(curPos)
+    end
+    assertEq(eb._wasInTransit, nil, "Landing must clear _wasInTransit")
+    assertEq(eb._deferredTransitReason, nil, "Landing must clear _deferredTransitReason")
+    assertEq(oracle._lockedItinerary, nil, "Landing must release TravelOracle._lockedItinerary")
+    assertEq(eb.dirty, true, "Landing after deferred events must flush MarkDirty cleanly")
+
+    -- 4. Cross-continent boat (Ratchet -> Booty Bay): locked until player arrives on Eastern Kingdoms (instanceID == 0)
+    eb.dirty = nil
+    CR.activeJourney = {
+        mode = "boat",
+        legs = {
+            { kind = "boat", label = "Boat: Ratchet -> Booty Bay", from = posKal, to = posEK, seconds = 250 },
+        },
+    }
+    CR.activeLegIdx = 1
+    curPos = posKal
+    local boatIn, boatKind = eb:IsInTransit(curPos)
+    assertEq(boatIn, true, "Cross-continent boat leg on origin continent (instanceID=1) must be in transit")
+    assertEq(boatKind, "boat", "Boat leg transit kind must be 'boat'")
+    eb:MarkDirty("ZONE_CHANGED_NEW_AREA", false)
+    assertEq(eb.dirty, nil, "Boat ride before continent arrival must suppress automatic MarkDirty")
+
+    curPos = posEK
+    local boatArrived, _ = eb:IsInTransit(curPos)
+    assertEq(boatArrived, false, "Reaching destination continent (instanceID=0) must unlock boat transit")
+    eb:OnTransitEnded(curPos)
+    assertEq(eb.dirty, true, "Arriving on destination continent must flush deferred route change")
+
+    -- 5. Same-continent tram (Ironforge -> Stormwind): locked mid-ride (> 60y), unlocks at <= 60y from Stormwind end
+    eb.dirty = nil
+    eb._wasInTransit = nil
+    eb._deferredTransitReason = nil
+    local tramIF = { uiMapID = 1455, instanceID = 0, x = -4835, y = -1320 }
+    local tramSW = { uiMapID = 1453, instanceID = 0, x = -8360, y = 520 }
+    local tramMid = { uiMapID = 1455, instanceID = 0, x = -6500, y = -400 }
+    CR.activeJourney = {
+        mode = "tram",
+        legs = {
+            { kind = "tram", label = "Deeprun Tram: Ironforge -> Stormwind", from = tramIF, to = tramSW, seconds = 95 },
+        },
+    }
+    CR.activeLegIdx = 1
+    local tramIn, tramKind = eb:IsInTransit(tramMid)
+    assertEq(tramIn, true, "Same-continent tram mid-ride (>60y from end) must be in transit")
+    assertEq(tramKind, "tram", "Tram transit kind must be 'tram'")
+    local tramDone = eb:IsInTransit({ uiMapID = 1453, instanceID = 0, x = -8340, y = 515 })
+    assertEq(tramDone, false, "Arriving within 60y of tram destination must unlock transit")
+
+    -- Restore globals & state
+    _G.UnitOnTaxi = savedUnitOnTaxi
+    _G.C_Timer = savedTimer
+    cap.GetPosition = savedGetPos
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    CR.activeJourney = savedJourney
+    CR.activeLegIdx = savedLegIdx
+    eb.dirty = savedDirty
+    eb._wasInTransit = savedWasTransit
+    eb._deferredTransitReason = savedDeferred
+    eb._pendingForceReplan = savedForce
+    eb.timerPending = savedTimerPending
+    oracle._lockedItinerary = savedLockedItin
+    eb.DispatchPlan = savedDispatch
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

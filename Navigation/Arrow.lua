@@ -913,6 +913,16 @@ if _G.CreateFrame then
                 onTaxi = _G.UnitOnTaxi and _G.UnitOnTaxi("player") == true or false
             end
 
+            local inTransit = (onTaxi == true) or ((needsLeg or needsOffPath or needsProx) and CR.EventBus and CR.EventBus.IsInTransit and CR.EventBus:IsInTransit(pos, { onTaxi = onTaxi }) == true)
+            if inTransit then
+                if CR.EventBus then
+                    CR.EventBus._wasInTransit = true
+                end
+            elseif (needsLeg or needsOffPath or needsProx) and CR.EventBus and CR.EventBus._wasInTransit and CR.EventBus.OnTransitEnded then
+                CR.EventBus:OnTransitEnded(pos)
+                return
+            end
+
             if needsLeg then
                 legAccum = 0
                 if CR.Navigation.TravelOracle and pos then
@@ -930,7 +940,7 @@ if _G.CreateFrame then
 
             if needsOffPath then
                 offPathAccum = 0
-                if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.CheckOffPath and pos and Arrow.target then
+                if not inTransit and CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.CheckOffPath and pos and Arrow.target then
                     local snap = CR.lastSnapshot
                     if snap then snap.onTaxi = onTaxi end
                     CR.Navigation.TerrainPathfinder:CheckOffPath(pos, snap)
@@ -939,7 +949,7 @@ if _G.CreateFrame then
 
             if needsProx then
                 proxAccum = 0
-                if not onTaxi and pos and CR.currentPlan and CR.currentPlan.orderedNodes
+                if not inTransit and not onTaxi and pos and CR.currentPlan and CR.currentPlan.orderedNodes
                     and CR.EventBus and CR.EventBus.MarkDirty
                 then
                     local net = CR.Navigation and CR.Navigation.TravelNetwork
