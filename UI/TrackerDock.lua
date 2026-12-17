@@ -156,6 +156,16 @@ local function FormatModeLabel()
         return "Target (" .. (sub == "focused" and "Focused" or "Recommended") .. ")"
     end
     local preset = CR.Config and CR.Config:Get("autoPreset") or "leveling"
+    if preset ~= "turnins" and CR.Config and CR.Config.GetPreferredStartZone then
+        local prefZoneID, prefZoneName = CR.Config:GetPreferredStartZone()
+        if prefZoneID then
+            local zName = prefZoneName
+            if not zName and CR.Solver and CR.Solver.RouteOptions and CR.Solver.RouteOptions.ResolveZoneName then
+                zName = CR.Solver.RouteOptions:ResolveZoneName(prefZoneID, CR.lastSnapshot)
+            end
+            return "Route: " .. tostring(zName or ("Zone " .. tostring(prefZoneID)))
+        end
+    end
     local labels = {
         leveling = "Auto: Leveling",
         dungeons = "Auto: Lvling+Dungeons",
@@ -617,10 +627,31 @@ local function CreateTrackerHeader(parent, name, titleText, showOptions)
         end)
         header.PrevButton = prevBtn
 
+        local routesBtn = _G.CreateFrame("Button", name .. "RoutesButton", header, "UIPanelButtonTemplate")
+        routesBtn:SetSize(44, 16)
+        routesBtn:SetPoint("RIGHT", prevBtn, "LEFT", -3, 0)
+        routesBtn:SetText("Routes")
+        routesBtn:SetScript("OnClick", function()
+            if CR.UI.RoutePickerPanel and CR.UI.RoutePickerPanel.Toggle then
+                CR.UI.RoutePickerPanel:Toggle()
+            end
+        end)
+        routesBtn:SetScript("OnEnter", function(btn)
+            if not _G.GameTooltip then return end
+            _G.GameTooltip:SetOwner(btn, "ANCHOR_RIGHT")
+            _G.GameTooltip:SetText("Choose Starting Route")
+            _G.GameTooltip:AddLine("Compare quest zones by XP/hr, Gold/hr, and travel time (/cr routes).", 1, 0.92, 0.72, true)
+            _G.GameTooltip:Show()
+        end)
+        routesBtn:SetScript("OnLeave", function()
+            if _G.GameTooltip then _G.GameTooltip:Hide() end
+        end)
+        header.RoutesButton = routesBtn
+
         if header.Text then
             header.Text:ClearAllPoints()
             header.Text:SetPoint("LEFT", header, "LEFT", 10, 0)
-            header.Text:SetPoint("RIGHT", prevBtn, "LEFT", -4, 0)
+            header.Text:SetPoint("RIGHT", routesBtn, "LEFT", -4, 0)
         end
     end
 
@@ -646,6 +677,7 @@ function TrackerDock:EnsureFrame()
     end
     f.prevBtn = header.PrevButton
     f.nextBtn = header.NextButton
+    f.routesBtn = header.RoutesButton
 
     -- Borderless translucent backdrop matching Blizzard's ObjectiveTracker block style
     local body = _G.CreateFrame("Frame", "ChronoRouteTrackerBody", f, "BackdropTemplate")
@@ -1644,7 +1676,8 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
     end
     f.modeText:SetText(modeStr)
     if f.returnBtn then
-        local showReturn = (not collapsed) and (mode == "target" or mode == "dungeon_prep" or (mode == "auto" and preset == "turnins"))
+        local prefZoneID = (CR.Config and CR.Config.GetPreferredStartZone and CR.Config:GetPreferredStartZone()) or nil
+        local showReturn = (not collapsed) and (mode == "target" or mode == "dungeon_prep" or (mode == "auto" and (preset == "turnins" or prefZoneID ~= nil)))
         if f.returnBtn.SetText then
             f.returnBtn:SetText("Auto")
         end

@@ -37,6 +37,7 @@ Solver\Scoring.lua
 Solver\TargetSlicer.lua
 Solver\DungeonPrep.lua
 Solver\RouteSolver.lua
+Solver\RouteOptions.lua
 Automation\RouteQuestTracker.lua
 Automation\VendorRouting.lua
 Automation\HearthstoneRouting.lua
@@ -45,5 +46,6 @@ UI\XPBuffBar.lua
 UI\DungeonRecommendBar.lua
 UI\VendorAlertBar.lua
 UI\ModePanel.lua
+UI\RoutePickerPanel.lua
 UI\TrackerDock.lua
 Core\EventBus.lua

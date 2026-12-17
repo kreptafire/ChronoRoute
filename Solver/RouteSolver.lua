@@ -234,6 +234,40 @@ local function BuildClusterOrder(clusters, fromPos, snapshot, config, oracle, co
     local maxMacro = scored[1] and scored[1].score or 0
     local minMacro = scored[#scored] and scored[#scored].score or maxMacro
     local macroSpan = maxMacro - minMacro
+    local prefZone = config and config.preferredStartZoneID
+    local prefStatus = nil
+
+    if type(prefZone) == "number" and prefZone > 0 then
+        local prefScored = {}
+        local otherScored = {}
+        for _, entry in ipairs(scored) do
+            if entry.cluster and entry.cluster.uiMapID == prefZone then
+                prefScored[#prefScored + 1] = entry
+            else
+                otherScored[#otherScored + 1] = entry
+            end
+        end
+        if #prefScored > 0 then
+            prefStatus = "active"
+            for _, entry in ipairs(prefScored) do
+                if #ordered >= 25 then break end
+                local c = entry.cluster
+                ordered[#ordered + 1] = c
+                local norm = (macroSpan > 1e-6) and ((entry.score - minMacro) / macroSpan) or 0
+                macroBonus[c] = -25000 - 12 * norm
+            end
+            for _, entry in ipairs(otherScored) do
+                if #ordered >= 25 then break end
+                local c = entry.cluster
+                ordered[#ordered + 1] = c
+                macroBonus[c] = (macroSpan > 1e-6) and (-12 * ((entry.score - minMacro) / macroSpan)) or 0
+            end
+            return ordered, nil, nil, macroBonus, prefStatus
+        else
+            prefStatus = "exhausted"
+        end
+    end
+
     for i = 1, math.min(#scored, 25) do
         local c = scored[i].cluster
         ordered[#ordered + 1] = c
@@ -243,7 +277,7 @@ local function BuildClusterOrder(clusters, fromPos, snapshot, config, oracle, co
             macroBonus[c] = 0
         end
     end
-    return ordered, nil, nil, macroBonus
+    return ordered, nil, nil, macroBonus, prefStatus
 end
 
 local function AreQuestPrereqsSatisfied(rec, doneNodes, snapshot, collapsed)
@@ -424,6 +458,7 @@ function RouteSolver:ComputeModeSignature(config)
         tostring(config.targetSubMode or "recommended"),
         tostring(config.selectedDungeonID or ""),
         tostring(config.reputationFactionID or ""),
+        tostring(config.preferredStartZoneID or ""),
         table.concat(tq, ","),
         pinned,
     }, "|")
@@ -1731,9 +1766,16 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
     -- Promote immediate underfoot Step #2 (or #3 objective) when player is already standing on top of it and Step #1 is far away
     local promIdx = self:FindProximityPromotedIndex(kept, collapsed, snapshot)
     if promIdx and promIdx >= 2 then
-        local promoted = table.remove(kept, promIdx)
-        table.insert(kept, 1, promoted)
-        freshPlan.proximityPromoted = true
+        local allowPromo = true
+        if freshPlan.preferredStartZoneID then
+            local pLoc = NodeLocation(kept[promIdx])
+            allowPromo = (pLoc and pLoc.uiMapID == freshPlan.preferredStartZoneID) == true
+        end
+        if allowPromo then
+            local promoted = table.remove(kept, promIdx)
+            table.insert(kept, 1, promoted)
+            freshPlan.proximityPromoted = true
+        end
     end
 
     freshPlan.orderedNodes = kept
@@ -1771,10 +1813,10 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
 
         job.progress = 0.05
         job.stage = "macro"
-        local orderedClusters, closureSet, dungeonSpec, macroClusterBonus
+        local orderedClusters, closureSet, dungeonSpec, macroClusterBonus, prefZoneStatus
         if not isTurninAll then
             local pM0, pM1 = prof and prof:Begin("SolveMacro")
-            orderedClusters, closureSet, dungeonSpec, macroClusterBonus = BuildClusterOrder(clusters, curPos, snapshot, config, oracle, collapsed)
+            orderedClusters, closureSet, dungeonSpec, macroClusterBonus, prefZoneStatus = BuildClusterOrder(clusters, curPos, snapshot, config, oracle, collapsed)
             if prof then prof:End("SolveMacro", pM0, pM1) end
             maybeYield()
         else
@@ -2103,6 +2145,29 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                 minSavingsSec = 2,
                 windowLimit = 18,
             })
+        elseif prefZoneStatus == "active" then
+            local prefZone = config and config.preferredStartZoneID
+            local prefNodes, otherNodes = {}, {}
+            for _, node in ipairs(orderedNodes) do
+                local loc = NodeLocation(node)
+                local inPref = (loc and loc.uiMapID == prefZone) or ((nodeMacroBonus[node.id] or 0) < -10000)
+                if inPref then
+                    prefNodes[#prefNodes + 1] = node
+                else
+                    otherNodes[#otherNodes + 1] = node
+                end
+            end
+            if #prefNodes > 1 then
+                prefNodes = self:PolishOrderWith2Opt(prefNodes, initialPos, collapsed, snapshot, oracle, maybeYield)
+            end
+            local afterPrefPos = (#prefNodes > 0 and NodeLocation(prefNodes[#prefNodes])) or initialPos
+            if #otherNodes > 1 then
+                otherNodes = self:PolishOrderWith2Opt(otherNodes, afterPrefPos, collapsed, snapshot, oracle, maybeYield)
+            end
+            local combined = {}
+            for _, n in ipairs(prefNodes) do combined[#combined + 1] = n end
+            for _, n in ipairs(otherNodes) do combined[#combined + 1] = n end
+            orderedNodes = combined
         else
             orderedNodes = self:PolishOrderWith2Opt(orderedNodes, initialPos, collapsed, snapshot, oracle, maybeYield)
             orderedNodes = self:WeaveEnRouteTurninsAndPickups(orderedNodes, initialPos, collapsed, snapshot, config, oracle, {
@@ -2152,6 +2217,8 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             preset = (config and config.autoPreset) or "leveling",
             subMode = (config and config.targetSubMode) or "recommended",
             closureSet = closureSet,
+            preferredStartZoneID = (prefZoneStatus == "active") and (config and config.preferredStartZoneID) or nil,
+            preferredStartZoneExhausted = (prefZoneStatus == "exhausted"),
             dungeonID = dungeonSpec and dungeonSpec.dungeonID or nil,
             dungeonName = dungeonSpec and dungeonSpec.dungeonName or nil,
             logWarning = dungeonSpec and dungeonSpec.logWarning or nil,

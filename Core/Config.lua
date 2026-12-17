@@ -52,12 +52,22 @@ Config.DEFAULTS = {
 Config.CHAR_DEFAULTS = {
     targetQuests = {},
     manualPinnedQuestID = nil,
+    preferredStartZoneID = nil,
+    preferredStartZoneName = nil,
     knownFlightNodes = {},
     hearthBindPos = nil,
     hearthBindLocation = nil,
     skippedSteps = {},
     boughtRecipes = {},
     committedPlan = nil,
+}
+
+Config.CHAR_SCOPED_KEYS = {
+    mode = true,
+    autoPreset = true,
+    targetSubMode = true,
+    selectedDungeonID = true,
+    reputationFactionID = true,
 }
 
 local function ApplyDefaults(dst, defaults)
@@ -90,16 +100,53 @@ function Config:Init()
     end
     self.db = _G.ChronoRouteDB
     self.charDb = _G.ChronoRouteCharDB
+    for key in pairs(self.CHAR_SCOPED_KEYS) do
+        if self.charDb[key] == nil then
+            if self.db[key] ~= nil then
+                self.charDb[key] = self.db[key]
+            elseif self.DEFAULTS[key] ~= nil then
+                self.charDb[key] = self.DEFAULTS[key]
+            end
+        end
+    end
 end
 
 function Config:Get(key)
     if not self.db then self:Init() end
+    if self.CHAR_SCOPED_KEYS[key] and self.charDb and self.charDb[key] ~= nil then
+        return self.charDb[key]
+    end
     return self.db[key]
 end
 
 function Config:Set(key, value)
     if not self.db then self:Init() end
     self.db[key] = value
+    if self.CHAR_SCOPED_KEYS[key] and self.charDb then
+        self.charDb[key] = value
+    end
+end
+
+function Config:GetPreferredStartZone()
+    if not self.charDb then self:Init() end
+    return self.charDb.preferredStartZoneID, self.charDb.preferredStartZoneName
+end
+
+function Config:SetPreferredStartZone(uiMapID, zoneName)
+    if not self.charDb then self:Init() end
+    if type(uiMapID) == "number" and uiMapID > 0 then
+        self.charDb.preferredStartZoneID = uiMapID
+        self.charDb.preferredStartZoneName = (type(zoneName) == "string" and zoneName ~= "") and zoneName or nil
+    else
+        self.charDb.preferredStartZoneID = nil
+        self.charDb.preferredStartZoneName = nil
+    end
+end
+
+function Config:ClearPreferredStartZone()
+    if not self.charDb then self:Init() end
+    self.charDb.preferredStartZoneID = nil
+    self.charDb.preferredStartZoneName = nil
 end
 
 function Config:GetTargetQuests()

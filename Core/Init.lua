@@ -98,11 +98,40 @@ function CR:SelectManualTargetQuest(questID)
     return true
 end
 
+function CR:SelectStartZone(uiMapID, zoneName)
+    if type(uiMapID) ~= "number" or uiMapID <= 0 then return false end
+    self.Config:Init()
+    self.Config:ClearTargets()
+    self.Config:Set("mode", "auto")
+    if self.Config:Get("autoPreset") == "turnins" then
+        self.Config:Set("autoPreset", "leveling")
+    end
+    self.Config:SetPreferredStartZone(uiMapID, zoneName)
+    if self.Config.ClearCommittedPlan then
+        self.Config:ClearCommittedPlan()
+    end
+    if self.EventBus then
+        self.EventBus.activeJob = nil
+        self.EventBus._lastSteerKey = nil
+    end
+    self:Debug("Selected starting zone route:", tostring(zoneName or uiMapID))
+    if self.EventBus and self.EventBus.MarkDirty then
+        self.EventBus:MarkDirty("route_picker_select", true)
+    end
+    return true
+end
+
 function CR:ReturnToAutoMode()
     self.Config:Init()
     local curMode = self.Config:Get("mode")
     local curPreset = self.Config:Get("autoPreset")
     self.Config:ClearTargets()
+    if self.Config.ClearPreferredStartZone then
+        self.Config:ClearPreferredStartZone()
+    end
+    if self.Config.ClearCommittedPlan then
+        self.Config:ClearCommittedPlan()
+    end
     self.Config:Set("mode", "auto")
     if curMode == "auto" and curPreset == "turnins" then
         self.Config:Set("autoPreset", "leveling")
@@ -316,6 +345,12 @@ function CR:HandleSlashCommand(raw)
         else
             self:Print("ModePanel UI not loaded.")
         end
+    elseif cmd == "routes" or cmd == "route" then
+        if self.UI and self.UI.RoutePickerPanel and self.UI.RoutePickerPanel.Toggle then
+            self.UI.RoutePickerPanel:Toggle()
+        else
+            self:Print("RoutePickerPanel UI not loaded.")
+        end
     elseif cmd == "target" then
         local qID = tonumber(arg)
         if qID then
@@ -458,7 +493,7 @@ function CR:HandleSlashCommand(raw)
             "v%s | flavor=%s | mode=%s (%s / %s) | logCap=%s | planSteps=%d",
             self.version, flavor, mode, preset, subMode, tostring(logCap), planCount
         ))
-        self:Print("Commands: /cr mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation|turnins> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | prof | vendor | ah [go] | cost | debug | perf [reset|on|off]")
+        self:Print("Commands: /cr routes | mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation|turnins> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | prof | vendor | ah [go] | cost | debug | perf [reset|on|off]")
     end
 end
 

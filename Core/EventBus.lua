@@ -13,6 +13,7 @@ local FORCE_REPLAN_REASONS = {
     slash_clear = true,
     manual_target = true,
     return_to_auto = true,
+    route_picker_select = true,
     unskip_step = true,
     clear_skips = true,
     dungeon_banner = true,
@@ -1024,6 +1025,7 @@ function CR:RunSolveNow(options)
         targetSubMode = subMode,
         selectedDungeonID = self.Config:Get("selectedDungeonID"),
         reputationFactionID = self.Config:Get("reputationFactionID"),
+        preferredStartZoneID = (self.Config.GetPreferredStartZone and self.Config:GetPreferredStartZone()) or nil,
         targetQuests = targets,
         detourRatio = self.Config:Get("detourRatio"),
         solverBudgetMs = self.Config:Get("solverBudgetMs"),
@@ -1052,6 +1054,19 @@ function CR:RunSolveNow(options)
             oracle = self.Navigation and self.Navigation.TravelOracle,
         })
         if prof and sz0 then prof:End("RouteSolver:StabilizePlan", sz0, szm0) end
+    end
+    if plan and plan.preferredStartZoneExhausted == true and self.Config and self.Config.GetPreferredStartZone then
+        local oldID, oldName = self.Config:GetPreferredStartZone()
+        if oldID then
+            self.Config:ClearPreferredStartZone()
+            if self.Solver.RouteSolver and self.Solver.RouteSolver.ComputeModeSignature then
+                local autoCfg = {}
+                for k, v in pairs(config) do autoCfg[k] = v end
+                autoCfg.preferredStartZoneID = nil
+                plan.modeSignature = self.Solver.RouteSolver:ComputeModeSignature(autoCfg)
+            end
+            self:Print("Finished quests in " .. tostring(oldName or ("zone " .. tostring(oldID))) .. " — resuming full Auto routing.")
+        end
     end
     if self.Automation and self.Automation.VendorRouting and self.Automation.VendorRouting.InjectVendorStep then
         plan = self.Automation.VendorRouting:InjectVendorStep(plan, snapshot, skippedNodes)
@@ -1128,6 +1143,25 @@ function EventBus:PumpJob()
         self._lastQuestBagSig = bagSig
         self._lastQuestObjSig = objSig
         self._lastQuestObjFinSig = finSig
+        if plan and plan.preferredStartZoneExhausted == true and CR.Config and CR.Config.GetPreferredStartZone then
+            local oldID, oldName = CR.Config:GetPreferredStartZone()
+            if oldID then
+                CR.Config:ClearPreferredStartZone()
+                if CR.Solver.RouteSolver and CR.Solver.RouteSolver.ComputeModeSignature then
+                    local autoCfg = {
+                        mode = plan.mode or CR.Config:Get("mode"),
+                        autoPreset = plan.preset or CR.Config:Get("autoPreset"),
+                        targetSubMode = plan.subMode or CR.Config:Get("targetSubMode"),
+                        selectedDungeonID = CR.Config:Get("selectedDungeonID"),
+                        reputationFactionID = CR.Config:Get("reputationFactionID"),
+                        targetQuests = CR.Config:GetTargetQuests(),
+                        preferredStartZoneID = nil,
+                    }
+                    plan.modeSignature = CR.Solver.RouteSolver:ComputeModeSignature(autoCfg)
+                end
+                CR:Print("Finished quests in " .. tostring(oldName or ("zone " .. tostring(oldID))) .. " — resuming full Auto routing.")
+            end
+        end
         self._pendingSkippedNodes = nil
         self._pendingCollapsed = nil
         self._pendingForceReplanRun = nil
@@ -1230,6 +1264,7 @@ function EventBus:MarkDirty(reason, immediate, customDelay)
                     targetSubMode = subMode,
                     selectedDungeonID = CR.Config:Get("selectedDungeonID"),
                     reputationFactionID = CR.Config:Get("reputationFactionID"),
+                    preferredStartZoneID = (CR.Config.GetPreferredStartZone and CR.Config:GetPreferredStartZone()) or nil,
                     targetQuests = targets,
                     detourRatio = CR.Config:Get("detourRatio"),
                     solverBudgetMs = CR.Config:Get("solverBudgetMs"),

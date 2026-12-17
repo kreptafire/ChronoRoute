@@ -9354,6 +9354,7 @@ do
         function o:SetTextColor() end
         function o:SetJustifyH() end
         function o:SetWordWrap() end
+        function o:GetStringHeight() return 14 end
         function o:SetRotation(r) self._rot = r end
         function o:SetHideCountdownNumbers() end
         function o:SetDrawBling() end
@@ -9447,6 +9448,280 @@ do
     eb.dirty = nil
     eb.timerPending = nil
     eb.activeJob = nil
+end
+
+print("[Test 65] GPS-style Routes picker (by-zone XP/hr & Gold/hr), auto-resume full Auto & per-character login/reload persistence")
+do
+    local ro = assert(CR.Solver.RouteOptions, "RouteOptions required")
+    local rp = assert(CR.UI.RoutePickerPanel, "RoutePickerPanel required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+    local qapi = assert(CR.Compat.QuestAPI, "QuestAPI required")
+
+    local savedDB, savedCharDB = _G.ChronoRouteDB, _G.ChronoRouteCharDB
+    local savedPlan, savedSnap = CR.currentPlan, CR.lastSnapshot
+    local savedTDFrame, savedRPFrame = td.frame, rp.frame
+    local savedXPFrame = CR.UI.XPBuffBar and CR.UI.XPBuffBar.frame
+    local savedDRFrame = CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.frame
+    local savedVBFrame = CR.UI.VendorAlertBar and CR.UI.VendorAlertBar.frame
+    local savedCF, savedUI = _G.CreateFrame, _G.UIParent
+    local savedGetMapInfo = _G.C_Map and _G.C_Map.GetMapInfo
+    local savedRewardMoney = _G.GetQuestLogRewardMoney
+    local savedMarkDirty = eb.MarkDirty
+    local savedGetGraph = eb.GetOrBuildGraph
+    local savedGetSnap = cap.GetCharacterSnapshot
+    local savedPrint = CR.Print
+
+    _G.ChronoRouteDB = {}
+    _G.ChronoRouteCharDB = {}
+    CR.Config:Init()
+
+    -- Mock C_Map zone names + live quest money reward
+    if not _G.C_Map then _G.C_Map = {} end
+    _G.C_Map.GetMapInfo = function(id)
+        if id == 1449 then return { name = "Un'Goro Crater" } end
+        if id == 1465 then return { name = "Mount Hyjal" } end
+        return nil
+    end
+    _G.GetQuestLogRewardMoney = function(qID)
+        if qID == 99651 then return 450000 end -- 45g live active quest reward in Un'Goro
+        return 0
+    end
+
+    -- Player is currently standing in Mount Hyjal (1465), with closer Hyjal quests AND rich Un'Goro Crater (1449) cluster
+    local hyjalPos = { uiMapID = 1465, instanceID = 1, x = 50.0, y = 50.0, mapX = 50.0, mapY = 50.0, coordSpace = "map" }
+    local ungoroPos1 = { uiMapID = 1449, instanceID = 1, x = 44.0, y = 8.0, mapX = 44.0, mapY = 8.0, coordSpace = "map" }
+    local ungoroPos2 = { uiMapID = 1449, instanceID = 1, x = 45.0, y = 11.0, mapX = 45.0, mapY = 11.0, coordSpace = "map" }
+
+    local includeUngoro = true
+    local function MakeTestGraph()
+        local recs = {
+            [99653] = {
+                questID = 99653, name = "Hyjal Perimeter", minLevel = 54, questLevel = 56, rewardXP = 5600,
+                starters = { { uiMapID = 1465, instanceID = 1, x = 50.5, y = 50.2, mapX = 50.5, mapY = 50.2, coordSpace = "map" } },
+                finishers = { { uiMapID = 1465, instanceID = 1, x = 50.5, y = 50.2, mapX = 50.5, mapY = 50.2, coordSpace = "map" } },
+                objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1465, instanceID = 1, x = 51.0, y = 51.0, mapX = 51.0, mapY = 51.0, coordSpace = "map" } } } },
+            },
+        }
+        if includeUngoro then
+            recs[99651] = {
+                questID = 99651, name = "Un'Goro Dinosaur Hunt", minLevel = 50, questLevel = 54, rewardXP = 7500,
+                starters = { ungoroPos1 }, finishers = { ungoroPos1 },
+                objectives = { { index = 1, kind = "kill", locations = { ungoroPos2 } } },
+            }
+            recs[99652] = {
+                questID = 99652, name = "Marshal's Refuse", minLevel = 50, questLevel = 54, rewardXP = 6800,
+                starters = { ungoroPos1 }, finishers = { ungoroPos1 },
+                objectives = { { index = 1, kind = "loot", itemID = 89652, itemCount = 5, locations = { ungoroPos2 } } },
+            }
+        end
+        return qg:New():BuildFromRecords(recs)
+    end
+
+    local g65 = MakeTestGraph()
+    local snap65 = {
+        flavor = "forever", faction = "Alliance", level = 55, position = hyjalPos,
+        activeQuests = {
+            [99651] = { questID = 99651, isComplete = false, objectives = { { text = "0/10 Devilsaur slain", numFulfilled = 0, numRequired = 10, finished = false } } },
+            [99653] = { questID = 99653, isComplete = false, objectives = { { text = "0/8 Cultist slain", numFulfilled = 0, numRequired = 8, finished = false } } },
+        },
+        completedQuests = {},
+    }
+    local col65 = lc:Collapse(g65, snap65, { targetSet = {} })
+    local clu65 = sc:Build(col65, false)
+
+    -- 1) RouteOptions builds by-zone choices with XP/hr, Gold/hr, travel, quest breakdown & GPS tags
+    local options, meta = ro:BuildZoneOptions(snap65, g65, col65, clu65, oracle, { sortBy = "gold" })
+    assertEq(#options, 2, "BuildZoneOptions must produce 1 option per questing zone (Un'Goro & Hyjal)")
+    assertEq(options[1].uiMapID, 1449, "Sorting by gold must rank 45g Un'Goro Crater first")
+    assertEq(options[1].zoneName, "Un'Goro Crater", "Must resolve zone name 'Un'Goro Crater'")
+    assertEq(options[1].questCount, 2, "Un'Goro option must aggregate 2 zone quests")
+    assertEq(options[1].activeCount, 1, "Un'Goro option must count 1 active quest")
+    assertEq(options[1].pickupCount, 1, "Un'Goro option must count 1 pickup quest")
+    assertTrue(options[1].xpPerHour > 0 and options[1].copperPerHour > options[2].copperPerHour,
+        "Must compute positive XP/hr and higher Gold/hr for Un'Goro Crater")
+    assertEq(options[1].isBestGold, true, "Un'Goro Crater must earn Best Gold/hr GPS flag")
+    assertEq(options[2].uiMapID, 1465, "Second option must be Mount Hyjal")
+    assertEq(options[2].isCurrentZone, true, "Mount Hyjal must be tagged as Current Zone")
+
+    -- 2) SelectStartZone pins Un'Goro Crater (1449) first in RouteSolver even while player is in Hyjal (1465)
+    local dirtyReasons = {}
+    eb.MarkDirty = function(_, reason) dirtyReasons[#dirtyReasons + 1] = reason end
+    CR:SelectStartZone(1449, "Un'Goro Crater")
+    assertEq(dirtyReasons[#dirtyReasons], "route_picker_select", "SelectStartZone must trigger forced route_picker_select solve")
+    local pzID, pzName = CR.Config:GetPreferredStartZone()
+    assertEq(pzID, 1449, "preferredStartZoneID must persist as 1449")
+    assertEq(pzName, "Un'Goro Crater", "preferredStartZoneName must persist as 'Un'Goro Crater'")
+
+    eb.GetOrBuildGraph = function() return MakeTestGraph() end
+    cap.GetCharacterSnapshot = function() return snap65 end
+    CR.Print = function() end
+    local pinnedPlan = CR:RunSolveNow({ preservePlan = false })
+    assertTrue(pinnedPlan and pinnedPlan.orderedNodes and #pinnedPlan.orderedNodes > 0, "Solve with starting zone must produce plan")
+    assertTrue(pinnedPlan.orderedNodes[1].questID == 99651 or pinnedPlan.orderedNodes[1].questID == 99652,
+        "Starting route in Un'Goro must put an Un'Goro quest first despite standing in Hyjal")
+    assertEq(pinnedPlan.preferredStartZoneID, 1449, "Plan must record active preferredStartZoneID")
+    assertEq(pinnedPlan.preferredStartZoneExhausted, false, "Un'Goro must not be exhausted while quests remain")
+
+    -- 3) Reload simulation preserves committedPlan, preferredStartZoneID, mode & autoPreset for this character
+    local savedPersistedDB = _G.ChronoRouteDB
+    local savedPersistedChar = _G.ChronoRouteCharDB
+    CR.Config.db, CR.Config.charDb = nil, nil
+    CR.currentPlan = nil
+    _G.ChronoRouteDB = savedPersistedDB
+    _G.ChronoRouteCharDB = savedPersistedChar
+    CR.Config:Init()
+    local reloadZoneID, reloadZoneName = CR.Config:GetPreferredStartZone()
+    assertEq(reloadZoneID, 1449, "Reloading UI must remember preferredStartZoneID in ChronoRouteCharDB")
+    assertEq(reloadZoneName, "Un'Goro Crater", "Reloading UI must remember preferredStartZoneName in ChronoRouteCharDB")
+    local restoredCommitted = CR.Config:GetCommittedPlan()
+    assertTrue(restoredCommitted ~= nil and restoredCommitted.orderedNodes[1].questID == pinnedPlan.orderedNodes[1].questID,
+        "Reloading UI must retain committed Un'Goro quest step across login/reload")
+    local reloadPlan = CR:RunSolveNow({ preservePlan = true })
+    assertEq(reloadPlan.orderedNodes[1].questID, pinnedPlan.orderedNodes[1].questID,
+        "Reload solve with preservePlan=true must stay on exact committed Un'Goro step #1")
+
+    -- 4) Per-character login isolation: Char B's login state stays completely separate from Char A
+    local charADB = _G.ChronoRouteCharDB
+    _G.ChronoRouteCharDB = {}
+    CR.Config.charDb = nil
+    CR.Config:Init()
+    CR.Config:Set("mode", "dungeon_prep")
+    CR.Config:Set("selectedDungeonID", 2557)
+    assertEq(CR.Config:GetPreferredStartZone(), nil, "Fresh Character B must have independent empty preferredStartZoneID")
+    -- Switch back to Char A
+    _G.ChronoRouteCharDB = charADB
+    CR.Config.charDb = nil
+    CR.Config:Init()
+    assertEq(CR.Config:Get("mode"), "auto", "Returning to Character A must remember 'auto' mode despite Char B using dungeon_prep")
+    assertEq(CR.Config:GetPreferredStartZone(), 1449, "Returning to Character A must remember Un'Goro Crater route")
+
+    -- 5) Exhausting all Un'Goro quests automatically resumes full Auto cleanly
+    includeUngoro = false
+    snap65.activeQuests[99651] = nil
+    snap65.completedQuests[99651] = true
+    snap65.completedQuests[99652] = true
+    local exhaustedPlan = CR:RunSolveNow({ preservePlan = false })
+    assertEq(exhaustedPlan.preferredStartZoneExhausted, true, "RouteSolver must flag preferredStartZoneExhausted when zone is done")
+    assertEq(CR.Config:GetPreferredStartZone(), nil, "Exhausting chosen zone must auto-clear preferredStartZoneID & resume full Auto")
+    assertEq(exhaustedPlan.orderedNodes[1].questID, 99653, "Full Auto resume must seamlessly advance to Mount Hyjal")
+
+    -- 6) RoutePickerPanel & TrackerDock UI ('Routes' button, 'Route: <zone>' label, clickable cards)
+    includeUngoro = true
+    snap65.completedQuests[99651] = nil
+    snap65.completedQuests[99652] = nil
+    snap65.activeQuests[99651] = { questID = 99651, isComplete = false, objectives = { { text = "0/10 Devilsaur slain", numFulfilled = 0, numRequired = 10, finished = false } } }
+    local function MakeMockUI(kind, name, parent)
+        local o = { _kind = kind, _name = name, _parent = parent, _shown = false, _scripts = {}, _pts = {} }
+        function o:SetSize(w, h) self._w, self._h = w, h end
+        function o:SetHeight(h) self._h = h end
+        function o:SetWidth(w) self._w = w end
+        function o:SetPoint(...) self._pts[#self._pts + 1] = { ... } end
+        function o:ClearAllPoints() self._pts = {} end
+        function o:SetAllPoints() end
+        function o:SetFrameStrata() end
+        function o:SetClampedToScreen() end
+        function o:SetMovable() end
+        function o:EnableMouse() end
+        function o:RegisterForDrag() end
+        function o:RegisterForClicks() end
+        function o:SetBackdrop() end
+        function o:SetBackdropColor() end
+        function o:SetColorTexture(r, g, b, a) self._color = { r, g, b, a } end
+        function o:SetTexture(t) self._tex = t end
+        function o:SetTexCoord() end
+        function o:SetVertexColor() end
+        function o:SetBlendMode() end
+        function o:SetFrameLevel(l) self._level = l end
+        function o:GetFrameLevel() return self._level or 1 end
+        function o:GetWidth() return self._w or 240 end
+        function o:GetHeight() return self._h or 92 end
+        function o:SetHighlightTexture() end
+        function o:SetNormalTexture() end
+        function o:SetPushedTexture() end
+        function o:SetDisabledTexture() end
+        function o:SetAlpha(a) self._alpha = a end
+        function o:SetHideCountdownNumbers() end
+        function o:SetDrawBling() end
+        function o:SetDrawEdge() end
+        function o:SetDrawSwipe() end
+        function o:SetReverse() end
+        function o:SetSwipeTexture() end
+        function o:SetSwipeColor() end
+        function o:SetText(t) self._text = t end
+        function o:SetTextColor() end
+        function o:SetJustifyH() end
+        function o:SetWordWrap() end
+        function o:GetStringHeight() return 14 end
+        function o:SetEnabled(v) self._enabled = v end
+        function o:Show() self._shown = true end
+        function o:Hide() self._shown = false end
+        function o:IsShown() return self._shown end
+        function o:SetShown(v) self._shown = (v == true) end
+        function o:SetScript(ev, fn) self._scripts[ev] = fn end
+        function o:CreateTexture() return MakeMockUI("Texture", nil, self) end
+        function o:CreateFontString() return MakeMockUI("FontString", nil, self) end
+        function o:GetNormalTexture() return MakeMockUI("Texture", nil, self) end
+        return o
+    end
+    _G.UIParent = MakeMockUI("Frame", "UIParent")
+    _G.CreateFrame = function(kind, name, parent, tmpl)
+        local o = MakeMockUI(kind, name, parent)
+        if tmpl == "ObjectiveTrackerContainerHeaderTemplate" then
+            o.MinimizeButton = MakeMockUI("Button", nil, o)
+            o.Text = MakeMockUI("FontString", nil, o)
+        end
+        return o
+    end
+    rp.frame = nil
+    td.frame = nil
+
+    local rFrame = rp:EnsureFrame()
+    assertEq(#rFrame.rows, rp.MAX_ROWS, "RoutePickerPanel must pre-allocate reusable row pool")
+    local gUI = MakeTestGraph()
+    local colUI = lc:Collapse(gUI, snap65, { targetSet = {} })
+    local cluUI = sc:Build(colUI, false)
+    local uiOpts = rp:Refresh(snap65, gUI, colUI, cluUI)
+    assertEq(#uiOpts, 2, "RoutePickerPanel:Refresh must display 2 zone options")
+    assertEq(rFrame.rows[1]._shown, true, "Visible option row 1 must be shown")
+    assertEq(rFrame.rows[3]._shown, false, "Unused option rows must stay hidden")
+
+    -- Click the Un'Goro row in RoutePickerPanel -> sets starting zone & hides popup
+    local clickIdx = (uiOpts[1].uiMapID == 1449) and 1 or 2
+    rFrame:Show()
+    rFrame.rows[clickIdx]._scripts.OnClick(rFrame.rows[clickIdx])
+    assertEq(CR.Config:GetPreferredStartZone(), 1449, "Clicking RoutePicker row must select Un'Goro Crater (1449)")
+    assertEq(rFrame:IsShown(), false, "Clicking RoutePicker row must close RoutePickerPanel")
+
+    -- TrackerDock shows 'Routes' header button, 'Route: Un'Goro Crater' mode text & 'Auto' clear button
+    local tdF = td:EnsureFrame()
+    assertTrue(tdF.routesBtn ~= nil and tdF.routesBtn._text == "Routes", "TrackerDock header must expose 'Routes' button")
+    td:Refresh({ mode = "auto", preset = "leveling", graph = gUI, orderedNodes = { gUI.nodes["obj:99651:1"] } })
+    assertEq(tdF.modeText._text, "Route: Un'Goro Crater", "TrackerDock mode label must display chosen starting zone route")
+    assertEq(tdF.returnBtn:IsShown(), true, "TrackerDock 'Auto' return button must show while a starting zone route is pinned")
+
+    -- Restore globals & saved state
+    _G.C_Map.GetMapInfo = savedGetMapInfo
+    _G.GetQuestLogRewardMoney = savedRewardMoney
+    _G.CreateFrame, _G.UIParent = savedCF, savedUI
+    td.frame, rp.frame = savedTDFrame, savedRPFrame
+    if CR.UI.XPBuffBar then CR.UI.XPBuffBar.frame = savedXPFrame end
+    if CR.UI.DungeonRecommendBar then CR.UI.DungeonRecommendBar.frame = savedDRFrame end
+    if CR.UI.VendorAlertBar then CR.UI.VendorAlertBar.frame = savedVBFrame end
+    eb.MarkDirty = savedMarkDirty
+    eb.GetOrBuildGraph = savedGetGraph
+    cap.GetCharacterSnapshot = savedGetSnap
+    CR.Print = savedPrint
+    CR.currentPlan, CR.lastSnapshot = savedPlan, savedSnap
+    _G.ChronoRouteDB, _G.ChronoRouteCharDB = savedDB, savedCharDB
+    CR.Config.db, CR.Config.charDb = nil, nil
+    CR.Config:Init()
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

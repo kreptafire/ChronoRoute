@@ -1,0 +1,433 @@
+-- GPS-style starting zone option evaluator with XP/hr, Gold/hr, travel time & quest counts.
+local _, CR = ...
+CR = CR or _G.ChronoRoute
+
+local RouteOptions = {}
+CR.Solver.RouteOptions = RouteOptions
+
+local QUEST_COPPER_CURVE = {
+    { lvl = 1,  c = 50 },
+    { lvl = 10, c = 350 },
+    { lvl = 20, c = 1100 },
+    { lvl = 30, c = 2400 },
+    { lvl = 40, c = 4200 },
+    { lvl = 50, c = 6800 },
+    { lvl = 60, c = 10500 },
+    { lvl = 70, c = 28000 },
+    { lvl = 80, c = 74000 },
+    { lvl = 90, c = 114000 },
+}
+
+local function InterpolateQuestCopper(qLevel)
+    local lv = tonumber(qLevel) or 1
+    if lv <= QUEST_COPPER_CURVE[1].lvl then
+        return QUEST_COPPER_CURVE[1].c
+    end
+    for i = 2, #QUEST_COPPER_CURVE do
+        local prev = QUEST_COPPER_CURVE[i - 1]
+        local curr = QUEST_COPPER_CURVE[i]
+        if lv <= curr.lvl then
+            local t = (lv - prev.lvl) / math.max(1, curr.lvl - prev.lvl)
+            return math.floor(prev.c + (curr.c - prev.c) * t + 0.5)
+        end
+    end
+    local top = QUEST_COPPER_CURVE[#QUEST_COPPER_CURVE]
+    return math.floor(top.c * (1 + math.max(0, lv - top.lvl) * 0.08) + 0.5)
+end
+
+local function IsPlayerAtMaxLevel(snapshot)
+    local pLevel = (snapshot and snapshot.level) or 1
+    local flavor = (snapshot and snapshot.flavor)
+        or (CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor:GetProfile())
+        or "forever"
+    local cap = 60
+    if flavor == "retail" then
+        cap = (_G.GetMaxPlayerLevel and _G.GetMaxPlayerLevel()) or 80
+    elseif _G.GetMaxPlayerLevel then
+        local ok, m = pcall(_G.GetMaxPlayerLevel)
+        if ok and type(m) == "number" and m > 0 then cap = m end
+    end
+    return pLevel >= cap
+end
+
+function RouteOptions:EstimateQuestCopper(questLevel, isMaxLevel, effectiveXP)
+    local base = InterpolateQuestCopper(questLevel)
+    if isMaxLevel and type(effectiveXP) == "number" and effectiveXP > 0 then
+        -- At level cap, Classic converts quest XP into bonus coin (~6c/XP)
+        base = base + math.floor(effectiveXP * 6 + 0.5)
+    end
+    return base
+end
+
+function RouteOptions:EstimateLootCopperPerSec(questLevel)
+    local lv = math.max(1, tonumber(questLevel) or 1)
+    return math.floor(0.40 * (lv ^ 1.45) + 0.5)
+end
+
+function RouteOptions:FormatXPPerHour(xph)
+    local v = math.floor(math.max(0, tonumber(xph) or 0) + 0.5)
+    if v >= 1000000 then
+        return string.format("%.1fM XP/hr", v / 1000000)
+    elseif v >= 10000 then
+        return string.format("%.1fk XP/hr", v / 1000)
+    elseif v >= 1000 then
+        return string.format("%.2fk XP/hr", v / 1000)
+    end
+    return string.format("%d XP/hr", v)
+end
+
+function RouteOptions:FormatGoldPerHour(cph)
+    local v = math.floor(math.max(0, tonumber(cph) or 0) + 0.5)
+    local g = v / 10000
+    if g >= 100 then
+        return string.format("%dg/hr", math.floor(g + 0.5))
+    elseif g >= 1 then
+        return string.format("%.1fg/hr", g)
+    elseif v >= 100 then
+        return string.format("%ds/hr", math.floor(v / 100 + 0.5))
+    end
+    return string.format("%dc/hr", v)
+end
+
+function RouteOptions:FormatDuration(sec)
+    local s = math.floor(math.max(0, tonumber(sec) or 0) + 0.5)
+    if s < 60 then
+        return string.format("%ds", s)
+    end
+    local m = math.floor(s / 60)
+    local remS = s % 60
+    if m >= 60 then
+        local h = math.floor(m / 60)
+        local remM = m % 60
+        return remM > 0 and string.format("%dh %dm", h, remM) or string.format("%dh", h)
+    elseif m < 10 and remS > 0 then
+        return string.format("%dm %ds", m, remS)
+    end
+    return string.format("~%dm", m)
+end
+
+function RouteOptions:ResolveZoneName(uiMapID, snapshot)
+    if type(uiMapID) ~= "number" or uiMapID <= 0 then
+        return "Unknown Zone"
+    end
+    if _G.C_Map and type(_G.C_Map.GetMapInfo) == "function" then
+        local ok, info = pcall(_G.C_Map.GetMapInfo, uiMapID)
+        if ok and info and type(info.name) == "string" and info.name ~= "" then
+            return info.name
+        end
+    end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if net and type(net.ZONE_NAMES) == "table" and net.ZONE_NAMES[uiMapID] then
+        return net.ZONE_NAMES[uiMapID]
+    end
+    local prebuilt = CR.Providers and CR.Providers.PrebuiltGraph
+    if prebuilt and type(prebuilt.GetDataset) == "function" then
+        local flavor = (snapshot and snapshot.flavor)
+            or (CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor:GetProfile())
+            or "forever"
+        local ds = prebuilt:GetDataset(flavor)
+        if ds and type(ds.zones) == "table" and ds.zones[uiMapID] then
+            local z = ds.zones[uiMapID]
+            if type(z) == "string" and z ~= "" then return z end
+            if type(z) == "table" and type(z.n) == "string" and z.n ~= "" then return z.n end
+        end
+    end
+    return "Zone " .. tostring(uiMapID)
+end
+
+local function QueryLiveQuestRewardCopper(questID)
+    if type(questID) ~= "number" or questID <= 0 then return nil end
+    if _G.C_QuestLog and type(_G.C_QuestLog.GetQuestLogRewardMoney) == "function" then
+        local ok, m = pcall(_G.C_QuestLog.GetQuestLogRewardMoney, questID)
+        if ok and type(m) == "number" and m > 0 then return m end
+    end
+    if type(_G.GetQuestLogRewardMoney) == "function" then
+        local ok, m = pcall(_G.GetQuestLogRewardMoney, questID)
+        if ok and type(m) == "number" and m > 0 then return m end
+    end
+    return nil
+end
+
+function RouteOptions:BuildZoneOptions(snapshot, graph, collapsed, clusters, oracle, opts)
+    opts = opts or {}
+    if not snapshot and CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.GetCharacterSnapshot then
+        snapshot = CR.Compat.CharacterAPI:GetCharacterSnapshot()
+    end
+    snapshot = snapshot or {}
+    oracle = oracle or (CR.Navigation and CR.Navigation.TravelOracle)
+
+    local skippedQuests, skippedNodes = {}, {}
+    if CR.Config and CR.Config.GetSkippedLookup then
+        skippedQuests, skippedNodes = CR.Config:GetSkippedLookup(snapshot.activeQuests)
+    end
+    if not graph and CR.EventBus and CR.EventBus.GetOrBuildGraph then
+        graph = CR.EventBus:GetOrBuildGraph(snapshot, { fullGraph = true })
+    end
+    if not collapsed and graph and CR.Graph and CR.Graph.LiveCollapse then
+        collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapshot, {
+            targetSet = {},
+            allowRepeatable = false,
+            skippedQuests = skippedQuests,
+            skippedNodes = skippedNodes,
+        })
+    end
+    if not clusters and collapsed and CR.Graph and CR.Graph.SpatialCluster then
+        clusters = CR.Graph.SpatialCluster:Build(collapsed, false)
+    end
+    if type(clusters) ~= "table" then
+        return {}, { readyTurninCount = 0 }
+    end
+
+    local cm = CR.Solver and CR.Solver.CostModel
+    local scoring = CR.Solver and CR.Solver.Scoring
+    local pLevel = snapshot.level or 1
+    local isMaxLevel = IsPlayerAtMaxLevel(snapshot)
+    local profile = cm and cm.GetPresetProfile and cm:GetPresetProfile(CR.Config and CR.Config:Get("autoPreset") or "leveling") or nil
+    local activeQuests = snapshot.activeQuests or {}
+    local playerPos = snapshot.position
+    local playerMapID = playerPos and playerPos.uiMapID or nil
+    local prefZoneID = CR.Config and CR.Config.GetPreferredStartZone and CR.Config:GetPreferredStartZone() or nil
+
+    local byZone = {}
+    local readyTurninQuests = {}
+
+    for _, c in ipairs(clusters) do
+        if c and c.kind ~= "dungeon" then
+            local zID = c.uiMapID
+            if (not zID or zID <= 0) and c.nodes and c.nodes[1] and c.nodes[1].locations and c.nodes[1].locations[1] then
+                zID = c.nodes[1].locations[1].uiMapID
+            end
+            if type(zID) == "number" and zID > 0 then
+                local bucket = byZone[zID]
+                if not bucket then
+                    bucket = {
+                        uiMapID = zID,
+                        zoneName = self:ResolveZoneName(zID, snapshot),
+                        clusters = {},
+                        clusterSet = {},
+                        questSeen = {},
+                        quests = {},
+                        activeCount = 0,
+                        turninCount = 0,
+                        pickupCount = 0,
+                        totalXP = 0,
+                        questCopper = 0,
+                        workSec = 0,
+                        levelSum = 0,
+                        levelCount = 0,
+                        sampleList = {},
+                    }
+                    byZone[zID] = bucket
+                end
+
+                local addedClusterWork = false
+                for _, node in ipairs(c.nodes or {}) do
+                    local qID = node and node.questID
+                    local qRec = qID and ((c.quests and c.quests[qID]) or (graph and graph.quests and graph.quests[qID])) or nil
+                    if qID and qRec and not qRec.isDungeon and not qRec.isRepeatable and not qRec.isSeasonalEvent then
+                        local aq = activeQuests[qID]
+                        local isActive = (aq ~= nil)
+                        local isReady = (isActive and aq.isComplete == true) or (node.kind == "turnin" and not isActive and qRec.isDirectTurnin == true)
+                        if isReady then
+                            readyTurninQuests[qID] = true
+                        end
+                        local effXP, xpMeta
+                        if cm and cm.ComputeEffectiveQuestXP then
+                            effXP, xpMeta = cm:ComputeEffectiveQuestXP(qRec, pLevel, snapshot, profile, isActive or node.kind == "turnin")
+                        elseif scoring and scoring.EstimateQuestXP then
+                            effXP = scoring:EstimateQuestXP(qRec, pLevel)
+                            xpMeta = { isGrey = (effXP or 0) <= 0 }
+                        else
+                            effXP = qRec.rewardXP or 0
+                            xpMeta = { isGrey = false }
+                        end
+
+                        local allowGrey = isActive
+                        if not allowGrey and xpMeta and xpMeta.isGrey and cm and cm.IsWorthwhileGreyBridge then
+                            local _, downNG = cm:ComputeEffectiveDownstreamXP(qRec, pLevel, snapshot, profile, graph)
+                            allowGrey = cm:IsWorthwhileGreyBridge(qRec, pLevel, snapshot, profile, graph, (c.estimatedWorkSeconds or 40) + 45, downNG, 1.0)
+                        end
+
+                        if allowGrey or not (xpMeta and xpMeta.isGrey) then
+                            if not addedClusterWork then
+                                addedClusterWork = true
+                                if not bucket.clusterSet[c] then
+                                    bucket.clusterSet[c] = true
+                                    bucket.clusters[#bucket.clusters + 1] = c
+                                end
+                                bucket.workSec = bucket.workSec + (c.estimatedWorkSeconds or 25)
+                            end
+                            if not bucket.questSeen[qID] then
+                                bucket.questSeen[qID] = true
+                                bucket.quests[#bucket.quests + 1] = qID
+                                if isActive then
+                                    bucket.activeCount = bucket.activeCount + 1
+                                elseif node.kind == "pickup" then
+                                    bucket.pickupCount = bucket.pickupCount + 1
+                                end
+                                if isReady then
+                                    bucket.turninCount = bucket.turninCount + 1
+                                end
+                                local qXP = math.max(0, tonumber(effXP) or 0)
+                                local downXP = 0
+                                if cm and cm.ComputeEffectiveDownstreamXP then
+                                    local _, ng = cm:ComputeEffectiveDownstreamXP(qRec, pLevel, snapshot, profile, graph)
+                                    downXP = math.min(qXP * 1.5, 0.35 * (ng or 0))
+                                end
+                                bucket.totalXP = bucket.totalXP + qXP + downXP
+
+                                local qLvl = qRec.questLevel or qRec.minLevel or pLevel
+                                bucket.levelSum = bucket.levelSum + qLvl
+                                bucket.levelCount = bucket.levelCount + 1
+
+                                local liveCopper = isActive and QueryLiveQuestRewardCopper(qID) or nil
+                                local estCopper = liveCopper or self:EstimateQuestCopper(qLvl, isMaxLevel, qXP)
+                                bucket.questCopper = bucket.questCopper + estCopper
+
+                                bucket.sampleList[#bucket.sampleList + 1] = {
+                                    questID = qID,
+                                    name = qRec.name or ("Quest " .. tostring(qID)),
+                                    isActive = isActive,
+                                    isReady = isReady,
+                                    xp = math.floor(qXP + 0.5),
+                                }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local options = {}
+    for zID, bucket in pairs(byZone) do
+        if #bucket.quests > 0 and (bucket.totalXP > 0 or bucket.questCopper > 0) then
+            local bestTravel = math.huge
+            local bestMode = "walk"
+            local bestCluster = bucket.clusters[1]
+            for _, c in ipairs(bucket.clusters) do
+                if playerPos and oracle and oracle.EstimateTravelSeconds then
+                    local t, m = oracle:EstimateTravelSeconds(playerPos, c, snapshot)
+                    if type(t) == "number" and t < bestTravel then
+                        bestTravel = t
+                        bestMode = m or "walk"
+                        bestCluster = c
+                    end
+                elseif bestTravel == math.huge then
+                    bestTravel = 0
+                    bestCluster = c
+                end
+            end
+            if bestTravel == math.huge then bestTravel = 0 end
+
+            local intraSec = math.max(0, (#bucket.clusters - 1) * 32)
+            local workSec = math.max(60, bucket.workSec)
+            local totalSec = bestTravel + intraSec + workSec
+            local avgLevel = (bucket.levelCount > 0) and (bucket.levelSum / bucket.levelCount) or pLevel
+            local lootCopper = self:EstimateLootCopperPerSec(avgLevel) * workSec
+            local totalCopper = math.floor(bucket.questCopper + lootCopper + 0.5)
+            local hours = math.max(1 / 60, totalSec / 3600)
+            local xpPerHour = math.floor((bucket.totalXP / hours) + 0.5)
+            local copperPerHour = math.floor((totalCopper / hours) + 0.5)
+
+            table.sort(bucket.sampleList, function(a, b)
+                if a.isReady ~= b.isReady then return a.isReady end
+                if a.isActive ~= b.isActive then return a.isActive end
+                if a.xp ~= b.xp then return a.xp > b.xp end
+                return a.questID < b.questID
+            end)
+            local samples = {}
+            for i = 1, math.min(5, #bucket.sampleList) do
+                samples[i] = bucket.sampleList[i]
+            end
+
+            local recScore = (xpPerHour + (isMaxLevel and (copperPerHour / 10) or (copperPerHour * 0.05)))
+                / (1 + bestTravel / 600)
+            if bucket.activeCount > 0 then
+                recScore = recScore * (1.12 + math.min(0.35, bucket.activeCount * 0.06))
+            end
+
+            options[#options + 1] = {
+                uiMapID = zID,
+                zoneName = bucket.zoneName,
+                entryCluster = bestCluster,
+                questCount = #bucket.quests,
+                activeCount = bucket.activeCount,
+                turninCount = bucket.turninCount,
+                pickupCount = bucket.pickupCount,
+                clusterCount = #bucket.clusters,
+                travelToStartSec = math.floor(bestTravel + 0.5),
+                travelMode = bestMode,
+                durationSec = math.floor(totalSec + 0.5),
+                totalXP = math.floor(bucket.totalXP + 0.5),
+                totalCopper = totalCopper,
+                xpPerHour = xpPerHour,
+                copperPerHour = copperPerHour,
+                isCurrentZone = (playerMapID == zID),
+                isSelected = (prefZoneID == zID),
+                sampleQuests = samples,
+                recScore = recScore,
+            }
+        end
+    end
+
+    -- Identify standout metrics for GPS tags
+    local bestXPIdx, bestXPH = nil, -1
+    local bestGoldIdx, bestCPH = nil, -1
+    local closestIdx, closestSec = nil, math.huge
+    for idx, opt in ipairs(options) do
+        if opt.xpPerHour > bestXPH then bestXPH = opt.xpPerHour; bestXPIdx = idx end
+        if opt.copperPerHour > bestCPH then bestCPH = opt.copperPerHour; bestGoldIdx = idx end
+        if opt.travelToStartSec < closestSec then closestSec = opt.travelToStartSec; closestIdx = idx end
+    end
+    for idx, opt in ipairs(options) do
+        opt.isBestXP = (idx == bestXPIdx)
+        opt.isBestGold = (idx == bestGoldIdx)
+        opt.isClosest = (idx == closestIdx)
+        if opt.isSelected then
+            opt.tag = "Active Route"
+        elseif opt.isCurrentZone then
+            opt.tag = "Current Zone"
+        elseif opt.isBestXP then
+            opt.tag = "Best XP/hr"
+        elseif opt.isBestGold then
+            opt.tag = "Best Gold/hr"
+        elseif opt.isClosest and opt.travelToStartSec <= 60 then
+            opt.tag = "Closest"
+        elseif opt.activeCount > 0 then
+            opt.tag = "In Log"
+        else
+            opt.tag = nil
+        end
+    end
+
+    local sortBy = opts.sortBy or "recommended"
+    table.sort(options, function(a, b)
+        if a.isSelected ~= b.isSelected then return a.isSelected end
+        if sortBy == "xp" then
+            if a.xpPerHour ~= b.xpPerHour then return a.xpPerHour > b.xpPerHour end
+        elseif sortBy == "gold" then
+            if a.copperPerHour ~= b.copperPerHour then return a.copperPerHour > b.copperPerHour end
+        elseif sortBy == "closest" then
+            if a.travelToStartSec ~= b.travelToStartSec then return a.travelToStartSec < b.travelToStartSec end
+        else
+            if math.abs(a.recScore - b.recScore) > 1e-3 then return a.recScore > b.recScore end
+        end
+        return a.uiMapID < b.uiMapID
+    end)
+
+    local maxOpts = opts.maxOptions or 8
+    if #options > maxOpts then
+        for i = #options, maxOpts + 1, -1 do
+            options[i] = nil
+        end
+    end
+
+    local readyCount = 0
+    for _ in pairs(readyTurninQuests) do readyCount = readyCount + 1 end
+    return options, {
+        readyTurninCount = readyCount,
+        preferredStartZoneID = prefZoneID,
+        isMaxLevel = isMaxLevel,
+    }
+end
