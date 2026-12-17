@@ -557,5 +557,6 @@ function CharacterAPI:GetCharacterSnapshot()
         knownSpells = knownSpells,
         readyTeleportItems = readyTeleportItems,
         knownFlightNodes = knownFlightNodes,
+        allowCapitalFlightFallback = (type(level) == "number" and level >= 15),
     }
 end

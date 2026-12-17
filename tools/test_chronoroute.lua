@@ -11426,4 +11426,125 @@ do
     eb.DispatchPlan = savedDispatch
 end
 
+print("[Test 75] One-way Auberdine->Menethil->Southshore loop, Steamwheedle/Feathermoon/Skyships & char flight persistence")
+do
+    local oracle = CR.Navigation.TravelOracle
+    local net = CR.Navigation.TravelNetwork
+    local savedDB, savedCharDB = _G.ChronoRouteDB, _G.ChronoRouteCharDB
+    local savedCustomNode = net.FLIGHT_NODES[9876]
+
+    _G.ChronoRouteDB, _G.ChronoRouteCharDB = nil, nil
+    CR.Config.db, CR.Config.charDb = nil, nil
+    CR.Config:Init()
+    oracle:ClearCache()
+
+    local function FindTransportLabel75(journey, kind)
+        for _, l in ipairs((journey and journey.legs) or {}) do
+            if l.kind == kind then return l.label end
+        end
+        return nil
+    end
+
+    local posAub = { uiMapID = 1439, instanceID = 1, x = 6400, y = 610, mapX = 32.4, mapY = 43.8 }
+    local posMen = { uiMapID = 1437, instanceID = 0, x = -3720, y = -640, mapX = 4.6, mapY = 57.2 }
+    local posSS  = { uiMapID = 1424, instanceID = 0, x = -1010, y = -615, mapX = 52.5, mapY = 64.0 }
+    local posStm = { uiMapID = 1446, instanceID = 1, x = -6920, y = -4780, mapX = 68.5, mapY = 23.5 }
+    local posPwf = { uiMapID = 2548, instanceID = 0, x = -8175, y = -5342, mapX = 77.1, mapY = 52.9 }
+    local posFeaI = { uiMapID = 1444, instanceID = 1, x = -4390, y = 3290, mapX = 31.0, mapY = 43.5 }
+    local posFeaM = { uiMapID = 1444, instanceID = 1, x = -4345, y = 2420, mapX = 43.3, mapY = 42.8 }
+    local posVal = { uiMapID = 2521, instanceID = 2521, x = 66.63, y = 79.94, mapX = 66.63, mapY = 79.94, coordSpace = "map" }
+    local posDal = { uiMapID = 1416, instanceID = 0, x = 510, y = 210, mapX = 12.3, mapY = 56.3 }
+    local posSky = { uiMapID = 1412, instanceID = 1, x = -650, y = 680, mapX = 31.5, mapY = 32.5 }
+
+    local snap75 = { flavor = "forever", faction = "Alliance", knownFlightNodes = {}, knownSpells = {}, hearthReady = false }
+    local snap75H = { flavor = "forever", faction = "Horde", knownFlightNodes = {}, knownSpells = {}, hearthReady = false }
+
+    -- 1) One-way 3-stop Alliance loop: Auberdine -> Menethil -> Southshore -> Auberdine
+    assertEq(FindTransportLabel75(oracle:PlanJourney(posAub, posMen, snap75), "boat"),
+        "Boat: Auberdine -> Menethil Harbor", "Auberdine -> Menethil must use forward loop boat")
+    oracle:ClearCache()
+    assertEq(FindTransportLabel75(oracle:PlanJourney(posMen, posSS, snap75), "boat"),
+        "Boat: Menethil Harbor -> Southshore", "Menethil -> Southshore must use forward loop boat")
+    oracle:ClearCache()
+    local jSSMen = oracle:PlanJourney(posSS, posMen, snap75)
+    assertEq(FindTransportLabel75(jSSMen, "boat"), nil,
+        "Southshore -> Menethil must NOT ride loop boat backwards")
+    oracle:ClearCache()
+    assertEq(FindTransportLabel75(oracle:PlanJourney(posSS, posAub, snap75), "boat"),
+        "Boat: Southshore -> Auberdine", "Southshore -> Auberdine must use return loop leg")
+    oracle:ClearCache()
+    assertEq(FindTransportLabel75(oracle:PlanJourney(posAub, posSS, snap75), "boat"),
+        "Boat: Auberdine -> Southshore (via Menethil)", "Auberdine -> Southshore must stay aboard through Menethil")
+    oracle:ClearCache()
+    assertEq(FindTransportLabel75(oracle:PlanJourney(posMen, posAub, snap75), "boat"),
+        "Boat: Menethil Harbor -> Auberdine (via Southshore)", "Menethil -> Auberdine must ride via Southshore (not backwards)")
+
+    -- 2) Steamwheedle <-> Powderfuse Port, Feathermoon Ferry, Valanaar Skyships
+    oracle:ClearCache()
+    assertEq(FindTransportLabel75(oracle:PlanJourney(posStm, posPwf, snap75), "boat"),
+        "Boat: Steamwheedle Port -> Powderfuse Port", "Steamwheedle -> Powderfuse must use boat")
+    oracle:ClearCache()
+    assertEq(FindTransportLabel75(oracle:PlanJourney(posPwf, posStm, snap75), "boat"),
+        "Boat: Powderfuse Port -> Steamwheedle Port", "Powderfuse -> Steamwheedle must use boat")
+    oracle:ClearCache()
+    assertEq(FindTransportLabel75(oracle:PlanJourney(posFeaI, posFeaM, snap75), "boat"),
+        "Ferry: Feathermoon Isle -> Feralas Mainland", "Feathermoon Isle -> Mainland must use ferry")
+    oracle:ClearCache()
+    assertEq(FindTransportLabel75(oracle:PlanJourney(posFeaM, posFeaI, snap75), "boat"),
+        "Ferry: Feralas Mainland -> Feathermoon Isle", "Feathermoon Mainland -> Isle must use ferry")
+    oracle:ClearCache()
+    assertEq(FindTransportLabel75(oracle:PlanJourney(posVal, posDal, snap75), "zeppelin"),
+        "Skyship: Valanaar Skydocks -> Dalaran", "Alliance Valanaar -> Dalaran must use skyship")
+    oracle:ClearCache()
+    assertEq(FindTransportLabel75(oracle:PlanJourney(posVal, posSky, snap75H), "zeppelin"),
+        "Skyship: Valanaar Skydocks -> Skywatcher Plateau", "Horde Valanaar -> Skywatcher Plateau must use skyship")
+
+    -- 3) Capital FP fallback on unobserved continent fixes Booty Bay -> Stormwind vs Moonglade Druid port
+    oracle:ClearCache()
+    local posBB = { uiMapID = 1434, instanceID = 0, x = -14474, y = 466, mapX = 27.5, mapY = 77.7 }
+    local posSW = { uiMapID = 1453, instanceID = 0, x = -8840, y = 620, mapX = 63.0, mapY = 73.0 }
+    local snapBB = {
+        flavor = "forever",
+        level = 56,
+        faction = "Alliance",
+        classFile = "DRUID",
+        allowCapitalFlightFallback = true,
+        knownSpells = { [18960] = true },
+        knownFlightNodes = { [26] = true, [27] = true, [49] = true }, -- only Kalimdor observed so far
+        hearthReady = false,
+    }
+    local jBBtoSW = oracle:PlanJourney(posBB, posSW, snapBB)
+    assertTrue(jBBtoSW.mode == "taxi" or jBBtoSW.mode == "discover_fp",
+        "Booty Bay -> Stormwind must fly direct via Stormwind capital fallback instead of Teleport: Moonglade (got mode=" .. tostring(jBBtoSW.mode) .. ")")
+    assertTrue(FindTransportLabel75(jBBtoSW, "taxi") ~= nil and FindTransportLabel75(jBBtoSW, "taxi"):find("Stormwind", 1, true) ~= nil,
+        "Booty Bay -> Stormwind flight leg must target Stormwind")
+
+    -- Once EK is explicitly observed without Stormwind [2], capital fallback stops assuming [2]
+    CR.Config.charDb.observedFlightContinents = { [0] = true }
+    assertEq(net:IsFlightNodeKnown(net.FLIGHT_NODES[2], snapBB), false,
+        "Observed EK without Stormwind must not fall back to Stormwind capital FP")
+
+    -- 4) Observed flight duration & persisted custom Forever nodes
+    assertEq(net:RecordObservedFlightDuration(19, 2, 168), true, "RecordObservedFlightDuration must accept valid duration")
+    assertEq(net:EstimateFlightDuration(net.FLIGHT_NODES[19], net.FLIGHT_NODES[2]), 168,
+        "EstimateFlightDuration must prefer persisted observed duration (168s)")
+
+    CR.Config.charDb.discoveredFlightNodes = {
+        [9876] = {
+            nodeID = 9876, name = "Zephras Harbor", faction = "Neutral",
+            uiMapID = 2521, instanceID = 2521, x = 200, y = 300, mapX = 45.0, mapY = 55.0,
+        },
+    }
+    net.FLIGHT_NODES[9876] = nil
+    local restoredCount = net:RestorePersistedNodes()
+    assertTrue(restoredCount >= 1 and net.FLIGHT_NODES[9876] ~= nil and net.FLIGHT_NODES[9876].name == "Zephras Harbor",
+        "RestorePersistedNodes must reload persisted Forever flight masters into TravelNetwork.FLIGHT_NODES")
+
+    net.FLIGHT_NODES[9876] = savedCustomNode
+    oracle:ClearCache()
+    _G.ChronoRouteDB, _G.ChronoRouteCharDB = savedDB, savedCharDB
+    CR.Config.db, CR.Config.charDb = nil, nil
+    CR.Config:Init()
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

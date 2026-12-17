@@ -1476,6 +1476,24 @@ end
 
 function EventBus:OnTransitEnded(pos)
     self._wasInTransit = nil
+    local flightStart = self._activeFlightStart
+    self._activeFlightStart = nil
+    if flightStart and flightStart.originNodeID and CR.Navigation and CR.Navigation.TravelNetwork then
+        local now = (_G.GetTime and _G.GetTime()) or 0
+        if now > (flightStart.at or 0) then
+            local net = CR.Navigation.TravelNetwork
+            local landPos = pos or (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition())
+                or (CR.lastSnapshot and CR.lastSnapshot.position)
+            local faction = (CR.lastSnapshot and CR.lastSnapshot.faction)
+                or (_G.UnitFactionGroup and _G.UnitFactionGroup("player")) or nil
+            local landNode = landPos and net.FindNearestFlightNode and net:FindNearestFlightNode(landPos, faction, 120) or nil
+            if landNode and landNode.nodeID ~= nil and landNode.nodeID ~= flightStart.originNodeID
+                and net.RecordObservedFlightDuration
+            then
+                net:RecordObservedFlightDuration(flightStart.originNodeID, landNode.nodeID, now - flightStart.at)
+            end
+        end
+    end
     if CR.Navigation and CR.Navigation.TravelOracle then
         CR.Navigation.TravelOracle._lockedItinerary = nil
     end
@@ -1679,6 +1697,10 @@ if _G.CreateFrame then
             CR.Config:Init()
             EventBus._wasInTransit = nil
             EventBus._deferredTransitReason = nil
+            EventBus._activeFlightStart = nil
+            if CR.Navigation.TravelNetwork and CR.Navigation.TravelNetwork.RestorePersistedNodes then
+                CR.Navigation.TravelNetwork:RestorePersistedNodes()
+            end
             if CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.OnEnteringWorld then
                 CR.Automation.RouteQuestTracker:OnEnteringWorld()
             end
@@ -1954,10 +1976,28 @@ if _G.CreateFrame then
                 CR.Compat.CharacterAPI:InvalidateSkills()
             end
         elseif event == "PLAYER_CONTROL_LOST" then
-            if EventBus:IsInTransit() then
+            local onTaxiNow = (_G.UnitOnTaxi and _G.UnitOnTaxi("player") == true) or false
+            if onTaxiNow or EventBus:IsInTransit() then
                 EventBus._wasInTransit = true
+                if onTaxiNow then
+                    local net = CR.Navigation and CR.Navigation.TravelNetwork
+                    local activeLeg = CR.activeJourney and CR.activeJourney.legs and CR.activeJourney.legs[CR.activeLegIdx or 1]
+                    local originNodeID = activeLeg and activeLeg.originNode and activeLeg.originNode.nodeID or nil
+                    if not originNodeID and net and net.FindNearestFlightNode then
+                        local pos = (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition())
+                            or (CR.lastSnapshot and CR.lastSnapshot.position)
+                        local faction = (CR.lastSnapshot and CR.lastSnapshot.faction)
+                            or (_G.UnitFactionGroup and _G.UnitFactionGroup("player")) or nil
+                        local near = pos and net:FindNearestFlightNode(pos, faction, 120) or nil
+                        originNodeID = near and near.nodeID or nil
+                    end
+                    EventBus._activeFlightStart = {
+                        at = (_G.GetTime and _G.GetTime()) or 0,
+                        originNodeID = originNodeID,
+                    }
+                end
                 if CR.lastSnapshot then
-                    CR.lastSnapshot.onTaxi = (_G.UnitOnTaxi and _G.UnitOnTaxi("player") == true) or false
+                    CR.lastSnapshot.onTaxi = onTaxiNow
                 end
             end
             return

@@ -141,11 +141,11 @@ TravelNetwork.MAP_INSTANCE = {
     [1411] = 1, [1412] = 1, [1413] = 1, [1414] = 1, [1415] = 0, [1438] = 1, [1439] = 1,
     [1440] = 1, [1441] = 1, [1442] = 1, [1443] = 1, [1444] = 1, [1445] = 1, [1446] = 1,
     [1447] = 1, [1448] = 1, [1449] = 1, [1450] = 1, [1451] = 1, [1452] = 1, [1454] = 1,
-    [1456] = 1, [1457] = 1, [2482] = 1,
+    [1456] = 1, [1457] = 1, [2482] = 1, [2521] = 2521,
 }
 
 TravelNetwork.TRANSPORTS = {
-    -- Alliance Boats
+    -- Alliance Boats (Auberdine <-> Stormwind; One-way 3-stop loop: Auberdine -> Menethil -> Southshore -> Auberdine; Menethil <-> Theramore)
     {
         id = "boat_stormwind_auberdine",
         kind = "boat",
@@ -159,16 +159,59 @@ TravelNetwork.TRANSPORTS = {
         seconds = 180,
     },
     {
-        id = "boat_menethil_auberdine",
+        id = "boat_auberdine_menethil",
         kind = "boat",
-        label = "Boat: Menethil Harbor -> Auberdine",
-        forwardLabel = "Boat: Menethil Harbor -> Auberdine",
-        backwardLabel = "Boat: Auberdine -> Menethil Harbor",
+        label = "Boat: Auberdine -> Menethil Harbor",
+        forwardLabel = "Boat: Auberdine -> Menethil Harbor",
+        faction = "Alliance",
+        bidirectional = false,
+        from = { uiMapID = 1439, instanceID = 1, x = 6400,  y = 610,  mapX = 32.37, mapY = 43.81 },
+        to   = { uiMapID = 1437, instanceID = 0, x = -3720, y = -640, mapX = 4.64,  mapY = 57.16 },
+        seconds = 290,
+    },
+    {
+        id = "boat_menethil_southshore",
+        kind = "boat",
+        label = "Boat: Menethil Harbor -> Southshore",
+        forwardLabel = "Boat: Menethil Harbor -> Southshore",
+        faction = "Alliance",
+        bidirectional = false,
+        from = { uiMapID = 1437, instanceID = 0, x = -3720, y = -640, mapX = 4.64,  mapY = 57.16 },
+        to   = { uiMapID = 1424, instanceID = 0, x = -1010, y = -615, mapX = 52.5,  mapY = 64.0 },
+        seconds = 160,
+    },
+    {
+        id = "boat_southshore_auberdine",
+        kind = "boat",
+        label = "Boat: Southshore -> Auberdine",
+        forwardLabel = "Boat: Southshore -> Auberdine",
+        faction = "Alliance",
+        bidirectional = false,
+        from = { uiMapID = 1424, instanceID = 0, x = -1010, y = -615, mapX = 52.5,  mapY = 64.0 },
+        to   = { uiMapID = 1439, instanceID = 1, x = 6400,  y = 610,  mapX = 32.37, mapY = 43.81 },
+        seconds = 300,
+    },
+    {
+        id = "boat_auberdine_southshore",
+        kind = "boat",
+        label = "Boat: Auberdine -> Southshore (via Menethil)",
+        forwardLabel = "Boat: Auberdine -> Southshore (via Menethil)",
+        faction = "Alliance",
+        bidirectional = false,
+        from = { uiMapID = 1439, instanceID = 1, x = 6400,  y = 610,  mapX = 32.37, mapY = 43.81 },
+        to   = { uiMapID = 1424, instanceID = 0, x = -1010, y = -615, mapX = 52.5,  mapY = 64.0 },
+        seconds = 450,
+    },
+    {
+        id = "boat_menethil_auberdine_via_ss",
+        kind = "boat",
+        label = "Boat: Menethil Harbor -> Auberdine (via Southshore)",
+        forwardLabel = "Boat: Menethil Harbor -> Auberdine (via Southshore)",
         faction = "Alliance",
         bidirectional = false,
         from = { uiMapID = 1437, instanceID = 0, x = -3720, y = -640, mapX = 4.64,  mapY = 57.16 },
         to   = { uiMapID = 1439, instanceID = 1, x = 6400,  y = 610,  mapX = 32.37, mapY = 43.81 },
-        seconds = 290,
+        seconds = 460,
     },
     {
         id = "boat_menethil_theramore",
@@ -209,7 +252,7 @@ TravelNetwork.TRANSPORTS = {
         to   = { uiMapID = 1457, instanceID = 1, x = 9946.0, y = 2613.0, mapX = 30.5, mapY = 41.4 },
         seconds = 6,
     },
-    -- Neutral Boat
+    -- Neutral Boats & Forever Ferries / Skyships
     {
         id = "boat_bootybay_ratchet",
         kind = "boat",
@@ -221,6 +264,54 @@ TravelNetwork.TRANSPORTS = {
         from = { uiMapID = 1434, instanceID = 0, x = -14280, y = 550,  mapX = 25.95, mapY = 73.16 },
         to   = { uiMapID = 1413, instanceID = 1, x = -990,   y = -3820, mapX = 63.62, mapY = 38.63 },
         seconds = 250,
+    },
+    {
+        id = "boat_steamwheedle_powderfuse",
+        kind = "boat",
+        label = "Boat: Steamwheedle Port <-> Powderfuse Port",
+        forwardLabel = "Boat: Steamwheedle Port -> Powderfuse Port",
+        backwardLabel = "Boat: Powderfuse Port -> Steamwheedle Port",
+        faction = nil,
+        bidirectional = true,
+        from = { uiMapID = 1446, instanceID = 1, x = -6920, y = -4780, mapX = 68.5, mapY = 23.5 },
+        to   = { uiMapID = 2548, instanceID = 0, x = -8175, y = -5342, mapX = 77.1, mapY = 52.9 },
+        seconds = 260,
+    },
+    {
+        id = "ferry_feathermoon",
+        kind = "boat",
+        label = "Ferry: Feathermoon Isle <-> Feralas Mainland",
+        forwardLabel = "Ferry: Feathermoon Isle -> Feralas Mainland",
+        backwardLabel = "Ferry: Feralas Mainland -> Feathermoon Isle",
+        faction = "Alliance",
+        bidirectional = true,
+        from = { uiMapID = 1444, instanceID = 1, x = -4390, y = 3290, mapX = 31.0, mapY = 43.5 },
+        to   = { uiMapID = 1444, instanceID = 1, x = -4345, y = 2420, mapX = 43.3, mapY = 42.8 },
+        seconds = 75,
+    },
+    {
+        id = "skyship_valanaar_dalaran",
+        kind = "zeppelin",
+        label = "Skyship: Valanaar Skydocks <-> Dalaran",
+        forwardLabel = "Skyship: Valanaar Skydocks -> Dalaran",
+        backwardLabel = "Skyship: Dalaran -> Valanaar Skydocks",
+        faction = "Alliance",
+        bidirectional = true,
+        from = { uiMapID = 2521, instanceID = 2521, x = 66.63, y = 79.94, mapX = 66.63, mapY = 79.94, coordSpace = "map" },
+        to   = { uiMapID = 1416, instanceID = 0, x = 510, y = 210, mapX = 12.3, mapY = 56.3 },
+        seconds = 180,
+    },
+    {
+        id = "skyship_valanaar_skywatcher",
+        kind = "zeppelin",
+        label = "Skyship: Valanaar Skydocks <-> Skywatcher Plateau",
+        forwardLabel = "Skyship: Valanaar Skydocks -> Skywatcher Plateau",
+        backwardLabel = "Skyship: Skywatcher Plateau -> Valanaar Skydocks",
+        faction = "Horde",
+        bidirectional = true,
+        from = { uiMapID = 2521, instanceID = 2521, x = 66.63, y = 79.94, mapX = 66.63, mapY = 79.94, coordSpace = "map" },
+        to   = { uiMapID = 1412, instanceID = 1, x = -650, y = 680, mapX = 31.5, mapY = 32.5 },
+        seconds = 180,
     },
     -- Horde Zeppelins
     {
@@ -319,6 +410,15 @@ ZONE_ANCHORS[1457] = ZONE_ANCHORS[1457] or {
     mapY = 41.4,
     pctScale = 10,
 }
+ZONE_ANCHORS[2521] = ZONE_ANCHORS[2521] or {
+    uiMapID = 2521,
+    instanceID = 2521,
+    x = 0,
+    y = 0,
+    mapX = 50,
+    mapY = 50,
+    pctScale = 30,
+}
 
 function TravelNetwork:GetInstanceForMap(uiMapID)
     if not IsSafeNumber(uiMapID) then return nil end
@@ -414,6 +514,29 @@ function TravelNetwork:IsFactionMatch(nodeFaction, playerFaction)
     return nodeFaction == playerFaction
 end
 
+TravelNetwork.CAPITAL_FLIGHT_NODES = {
+    Alliance = { [2] = true, [6] = true, [27] = true },   -- Stormwind, Ironforge, Rut'theran Village
+    Horde    = { [11] = true, [22] = true, [23] = true }, -- Undercity, Thunder Bluff, Orgrimmar
+}
+
+local function HasAnyKnownNodeOnContinent(self, instanceID, known, charDb)
+    for nodeID, node in pairs(self.FLIGHT_NODES) do
+        if node and not node.druidOnly and node.instanceID == instanceID then
+            if known then
+                if known[nodeID] == true or (node.name and known[node.name] == true) then
+                    return true
+                end
+            end
+            if charDb then
+                if charDb[nodeID] == true or (node.name and charDb[node.name] == true) then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
 function TravelNetwork:IsFlightNodeKnown(node, snapshot)
     if not node then return false end
     if node.druidOnly then
@@ -430,10 +553,67 @@ function TravelNetwork:IsFlightNodeKnown(node, snapshot)
         if charDb[node.nodeID] ~= nil then return charDb[node.nodeID] == true end
         if node.name and charDb[node.name] ~= nil then return charDb[node.name] == true end
     end
+    -- Baseline capital FPs on continents not yet observed via a Flight Master (for level 15+ live snapshots)
+    if snapshot and snapshot.allowCapitalFlightFallback == true then
+        local caps = self.CAPITAL_FLIGHT_NODES[snapshot.faction or "Alliance"]
+        if caps and caps[node.nodeID] == true then
+            local obsCont = CR.Config and CR.Config.charDb and CR.Config.charDb.observedFlightContinents
+            if not (obsCont and obsCont[node.instanceID] == true)
+                and not HasAnyKnownNodeOnContinent(self, node.instanceID, known, charDb)
+            then
+                return true
+            end
+        end
+    end
     return false
 end
 
+function TravelNetwork:FindNearestFlightNode(pos, faction, maxYards)
+    if not pos then return nil end
+    local wPos = self:ToWorldPos(pos)
+    if not wPos then return nil end
+    local limit = maxYards or 90
+    local bestNode, bestDist = nil, limit
+    for _, node in pairs(self.FLIGHT_NODES) do
+        if node and node.instanceID == wPos.instanceID and self:IsFactionMatch(node.faction, faction) then
+            local dx = (node.x or 0) - (wPos.x or 0)
+            local dy = (node.y or 0) - (wPos.y or 0)
+            local d = math.sqrt(dx * dx + dy * dy)
+            if d <= bestDist then
+                bestDist = d
+                bestNode = node
+            end
+        end
+    end
+    return bestNode, bestDist
+end
+
+function TravelNetwork:RecordObservedFlightDuration(fromNodeID, toNodeID, seconds)
+    if (type(fromNodeID) ~= "number" and type(fromNodeID) ~= "string")
+        or (type(toNodeID) ~= "number" and type(toNodeID) ~= "string")
+        or type(seconds) ~= "number" or seconds < 10 or seconds > 900
+    then
+        return false
+    end
+    CR.Config:Init()
+    local durations = CR.Config.charDb and CR.Config.charDb.observedFlightDurations
+    if not durations then
+        durations = {}
+        if CR.Config.charDb then CR.Config.charDb.observedFlightDurations = durations end
+    end
+    local key = tostring(fromNodeID) .. "->" .. tostring(toNodeID)
+    durations[key] = math.floor(seconds + 0.5)
+    return true
+end
+
 function TravelNetwork:EstimateFlightDuration(fromNode, toNode)
+    local durations = CR.Config and CR.Config.charDb and CR.Config.charDb.observedFlightDurations
+    if durations and fromNode.nodeID ~= nil and toNode.nodeID ~= nil then
+        local obs = durations[tostring(fromNode.nodeID) .. "->" .. tostring(toNode.nodeID)]
+        if type(obs) == "number" and obs >= 10 and obs <= 900 then
+            return obs
+        end
+    end
     if fromNode.directTargets then
         local direct = fromNode.directTargets[toNode.nodeID]
         if direct then return direct end
@@ -451,9 +631,15 @@ function TravelNetwork:ObserveTaxiMap()
     if type(_G.NumTaxiNodes) ~= "function" or type(_G.TaxiNodeName) ~= "function" then return 0, 0 end
     CR.Config:Init()
     local db = CR.Config.charDb.knownFlightNodes
+    local obsCont = CR.Config.charDb.observedFlightContinents
+    if not obsCont then
+        obsCont = {}
+        CR.Config.charDb.observedFlightContinents = obsCont
+    end
     local count = _G.NumTaxiNodes() or 0
     local updated = 0
     local newlyLearned = 0
+    local observedInstID = nil
     for i = 1, count do
         local tType = _G.TaxiNodeGetType and _G.TaxiNodeGetType(i)
         local name = _G.TaxiNodeName(i)
@@ -467,11 +653,21 @@ function TravelNetwork:ObserveTaxiMap()
                         nodeNew = true
                     end
                     db[nodeID] = true
+                    if node.instanceID ~= nil then
+                        obsCont[node.instanceID] = true
+                        observedInstID = observedInstID or node.instanceID
+                    end
                 end
             end
             if nodeNew then
                 newlyLearned = newlyLearned + 1
             end
+        end
+    end
+    if updated > 0 and observedInstID == nil and CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.GetPosition then
+        local pos = CR.Compat.CharacterAPI:GetPosition()
+        if pos and pos.instanceID ~= nil then
+            obsCont[pos.instanceID] = true
         end
     end
     return updated, newlyLearned
@@ -499,17 +695,38 @@ function TravelNetwork:HydrateFromClient(uiMapID)
             local isDuplicateGeneralMoonglade = (info.name == "Moonglade" and nid ~= 49 and nid ~= 69)
             if type(mx) == "number" and type(my) == "number" and not self.FLIGHT_NODES[nid] and not isDuplicateGeneralMoonglade then
                 local wpos = self:ToWorldPos({ uiMapID = uiMapID, x = mx * 100, y = my * 100, coordSpace = "map" })
+                local nInst = (wpos and wpos.instanceID) or instID
+                local nWx = (wpos and wpos.x) or 0
+                local nWy = (wpos and wpos.y) or 0
+                local nName = info.name or ("Flight Master " .. nid)
                 self.FLIGHT_NODES[nid] = Node(
                     nid,
-                    info.name or ("Flight Master " .. nid),
+                    nName,
                     faction,
                     uiMapID,
-                    (wpos and wpos.instanceID) or instID,
-                    (wpos and wpos.x) or 0,
-                    (wpos and wpos.y) or 0,
+                    nInst,
+                    nWx,
+                    nWy,
                     mx * 100,
                     my * 100
                 )
+                CR.Config:Init()
+                local disc = CR.Config.charDb.discoveredFlightNodes
+                if not disc then
+                    disc = {}
+                    CR.Config.charDb.discoveredFlightNodes = disc
+                end
+                disc[nid] = {
+                    nodeID = nid,
+                    name = nName,
+                    faction = faction,
+                    uiMapID = uiMapID,
+                    instanceID = nInst,
+                    x = nWx,
+                    y = nWy,
+                    mapX = mx * 100,
+                    mapY = my * 100,
+                }
                 added = added + 1
             end
             if info.state == 0 or info.state == 1 then -- Current or Reachable in modern TaxiMap API
@@ -517,10 +734,45 @@ function TravelNetwork:HydrateFromClient(uiMapID)
                 local targetID = isDuplicateGeneralMoonglade and (faction == "Horde" and 69 or 49) or nid
                 CR.Config.charDb.knownFlightNodes[targetID] = true
                 if info.name then CR.Config.charDb.knownFlightNodes[info.name] = true end
+                local obsCont = CR.Config.charDb.observedFlightContinents
+                if not obsCont then
+                    obsCont = {}
+                    CR.Config.charDb.observedFlightContinents = obsCont
+                end
+                local matched = self.FLIGHT_NODES[targetID]
+                obsCont[(matched and matched.instanceID) or instID] = true
             end
         end
     end
     return added
+end
+
+function TravelNetwork:RestorePersistedNodes()
+    CR.Config:Init()
+    local disc = CR.Config.charDb and CR.Config.charDb.discoveredFlightNodes
+    if type(disc) ~= "table" then return 0 end
+    local restored = 0
+    for nid, rec in pairs(disc) do
+        local nodeID = (rec and rec.nodeID) or nid
+        if type(nodeID) == "number" and type(rec) == "table"
+            and not self.FLIGHT_NODES[nodeID]
+            and not IsNighthavenDruidNode(nodeID, rec.name)
+        then
+            self.FLIGHT_NODES[nodeID] = Node(
+                nodeID,
+                rec.name or ("Flight Master " .. nodeID),
+                rec.faction or "Neutral",
+                rec.uiMapID,
+                rec.instanceID or 1,
+                rec.x or 0,
+                rec.y or 0,
+                rec.mapX,
+                rec.mapY
+            )
+            restored = restored + 1
+        end
+    end
+    return restored
 end
 
 TravelNetwork.CONTINENT_MAPS = { 1414, 1415, 2482, 2548, 2521 }

@@ -133,6 +133,21 @@ local function IsBlockedByTeldrassilCliff(wFrom, wTo)
     return IsOnUpperTeldrassil(wFrom) ~= IsOnUpperTeldrassil(wTo)
 end
 
+local function IsOnFeathermoonIsle(p)
+    if not p or (p.instanceID or 1) ~= 1 then return false end
+    if p.uiMapID == 1444 then
+        local mx = p.mapX or (p.coordSpace == "map" and p.x)
+        if type(mx) == "number" then
+            return mx <= 36.0
+        end
+        return type(p.y) == "number" and p.y >= 2950
+    elseif p.uiMapID == nil then
+        return type(p.x) == "number" and type(p.y) == "number"
+            and p.x <= -4100 and p.x >= -4900 and p.y >= 2950 and p.y <= 3900
+    end
+    return false
+end
+
 local function DirectWalkSeconds(wFrom, wTo, speed, snapshot)
     if IsBlockedByTimbermaw(wFrom, wTo, snapshot) or IsBlockedByTeldrassilCliff(wFrom, wTo) then
         return nil
@@ -141,6 +156,9 @@ local function DirectWalkSeconds(wFrom, wTo, speed, snapshot)
     if dist == math.huge then return nil end
     local crossZone = wFrom.uiMapID and wTo.uiMapID and wFrom.uiMapID ~= wTo.uiMapID
     local factor = crossZone and TravelOracle.CROSS_ZONE_WALK_FACTOR or 1.0
+    if IsOnFeathermoonIsle(wFrom) ~= IsOnFeathermoonIsle(wTo) then
+        factor = math.max(factor, 2.4) -- Swimming across the Feathermoon strait is ~2.4x slower than mounted travel
+    end
     return (dist * factor) / speed
 end
 
@@ -940,21 +958,32 @@ function TravelOracle:EstimateJourneySeconds(fromPos, toPos, snapshot)
         local faction = snapshot and snapshot.faction or "Alliance"
         for _, tr in ipairs(net.TRANSPORTS) do
             if tr.kind ~= "portal" and (not bestSec or tr.seconds < bestSec) and net:IsFactionMatch(tr.faction, faction) then
-                local fw = (tr.from.instanceID == wFrom.instanceID and tr.to.instanceID == wTo.instanceID)
-                local bw = (not fw) and tr.bidirectional and (tr.to.instanceID == wFrom.instanceID and tr.from.instanceID == wTo.instanceID)
-                if fw or bw then
-                    local aPos = fw and tr.from or tr.to
-                    local bPos = fw and tr.to or tr.from
-                    local wA = net:ToWorldPos(aPos)
-                    local preSec = EstimateSameContinentSeconds(wFrom, wA, snapshot, speed)
-                    if preSec and (not bestSec or (preSec + tr.seconds) < bestSec) then
-                        local wB = net:ToWorldPos(bPos)
-                        local postSec = EstimateSameContinentSeconds(wB, wTo, snapshot, speed)
-                        if postSec then
-                            local totalSec = preSec + tr.seconds + postSec
-                            if not bestSec or totalSec < bestSec then
-                                bestSec = totalSec
-                                bestMode = tr.kind
+                local dirIdx = 0
+                local pairA, pairB
+                if tr.from.instanceID == wFrom.instanceID and tr.to.instanceID == wTo.instanceID then
+                    dirIdx = 1
+                    pairA = tr.from
+                    pairB = tr.to
+                end
+                for pass = 1, 2 do
+                    local aPos, bPos = nil, nil
+                    if pass == 1 and dirIdx == 1 then
+                        aPos, bPos = pairA, pairB
+                    elseif pass == 2 and tr.bidirectional and tr.to.instanceID == wFrom.instanceID and tr.from.instanceID == wTo.instanceID then
+                        aPos, bPos = tr.to, tr.from
+                    end
+                    if aPos and bPos then
+                        local wA = net:ToWorldPos(aPos)
+                        local preSec = EstimateSameContinentSeconds(wFrom, wA, snapshot, speed)
+                        if preSec and (not bestSec or (preSec + tr.seconds) < bestSec) then
+                            local wB = net:ToWorldPos(bPos)
+                            local postSec = EstimateSameContinentSeconds(wB, wTo, snapshot, speed)
+                            if postSec then
+                                local totalSec = preSec + tr.seconds + postSec
+                                if not bestSec or totalSec < bestSec then
+                                    bestSec = totalSec
+                                    bestMode = tr.kind
+                                end
                             end
                         end
                     end
