@@ -9945,6 +9945,11 @@ do
     local h1 = bar:Refresh(anchor66, snap66, testPlan, 240)
     assertTrue(h1 > 0 and bar.frame:IsShown() == true, "ClassTrainerAlertBar must show when Lv 56 training is due")
     assertTrue(bar.frame.trainerBtn.titleTxt._text:find("Train Skills %(Lv 56%)"), "Banner title must show Lv 56 training prompt")
+    local info1 = bar.frame.trainerBtn.infoTxt._text or ""
+    assertTrue(info1:find("Moonglade", 1, true) ~= nil and info1:find("Teleport", 1, true) ~= nil and info1:find("Click to route", 1, true) ~= nil,
+        "Banner subtitle must concisely include zone, Teleport, and Click to route")
+    assertEq(info1:find("Cast Teleport: Moonglade", 1, true), nil,
+        "Banner subtitle must not repeat 'Cast Teleport: Moonglade'")
     local textCallsBefore = bar.frame.trainerBtn.titleTxt._textCalls
     local h2 = bar:Refresh(anchor66, snap66, testPlan, 240)
     assertEq(h2, h1, "Repeated unchanged Refresh must return cached height")

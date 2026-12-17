@@ -36,18 +36,23 @@ local function FormatTrainerRowText(node, detourActive)
         parts[#parts + 1] = math.floor(node.distanceYards + 0.5) .. "y"
     else
         local eta = FormatEta(node.travelSeconds)
-        if node.travelLabel and node.travelLabel ~= "" then
-            parts[#parts + 1] = eta and (node.travelLabel .. " (" .. eta .. ")") or node.travelLabel
-        elseif node.travelMode == "teleport_moonglade" then
+        local lbl = type(node.travelLabel) == "string" and node.travelLabel or ""
+        local isTeleport = (node.travelMode == "teleport_moonglade" or node.travelMode == "teleport" or node.travelMode == "item_teleport")
+            or lbl:match("^Cast Teleport:") ~= nil
+            or lbl:match("^Use ") ~= nil
+        local isHearth = (node.travelMode == "hearth")
+            or lbl:match("^Use Hearthstone") ~= nil
+            or lbl:match("^Cast Astral Recall") ~= nil
+        if isTeleport then
             parts[#parts + 1] = eta and ("Teleport (" .. eta .. ")") or "Teleport"
-        elseif node.travelMode == "teleport" then
-            parts[#parts + 1] = eta and ("Teleport (" .. eta .. ")") or "Teleport"
+        elseif isHearth then
+            parts[#parts + 1] = eta and ("Hearth (" .. eta .. ")") or "Hearth"
         elseif eta then
             parts[#parts + 1] = eta
         end
     end
     local summary = table.concat(parts, " · ")
-    local action = detourActive and "Click to resume quest route" or "Click to route"
+    local action = detourActive and "Click to resume" or "Click to route"
     local info = (summary ~= "" and (summary .. " — " .. action)) or action
     return title, info
 end
@@ -133,7 +138,7 @@ function ClassTrainerAlertBar:EnsureFrame()
     divider:SetPoint("BOTTOMLEFT", body, "BOTTOMLEFT", 4, 0)
     divider:SetPoint("BOTTOMRIGHT", body, "BOTTOMRIGHT", -4, 0)
     divider:SetHeight(1)
-    divider:SetColorTexture(0.45, 0.72, 0.95, 0.45)
+    divider:SetColorTexture(0.55, 0.44, 0.20, 0.45)
 
     local btn = _G.CreateFrame("Button", "ChronoRouteClassTrainerAlertBtn", body)
     btn:SetHeight(32)
@@ -262,27 +267,36 @@ function ClassTrainerAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth
 
     local btn = f.trainerBtn or f.button
     local title, info = FormatTrainerRowText(node, active)
-    local totalH = 62
     local w = explicitWidth or (anchorFrame and anchorFrame.GetWidth and anchorFrame:GetWidth()) or 0
     local renderSig = table.concat({
         tostring(sig),
         active and "1" or "0",
         title,
         info,
-        tostring(totalH),
         tostring(anchorFrame),
         tostring(w),
     }, "\31")
     if self._lastFrame == f and self._lastVisible == true and self._lastRenderSig == renderSig then
-        return self._lastHeight or (totalH + 3)
+        return self._lastHeight or 65
     end
 
+    local btnH = 32
     if btn then
         btn.titleTxt:SetText(title)
         btn.infoTxt:SetText(info)
+        local tH = btn.titleTxt.GetStringHeight and btn.titleTxt:GetStringHeight() or 0
+        local iH = btn.infoTxt.GetStringHeight and btn.infoTxt:GetStringHeight() or 0
+        if type(tH) == "number" and type(iH) == "number" and tH > 0 and iH > 0 then
+            local textH = tH + iH
+            if textH > 28 then
+                btnH = math.ceil(textH + 6)
+            end
+        end
+        if btn.SetHeight then btn:SetHeight(btnH) end
         if btn.Show then btn:Show() end
     end
 
+    local totalH = math.max(62, btnH + 30)
     f:SetHeight(totalH)
     f:Show()
     self._lastFrame = f
