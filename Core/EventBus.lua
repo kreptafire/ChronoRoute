@@ -747,7 +747,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 pos = steerPos,
                 polyline = polyline,
                 title = cleanTitle,
-                subtitle = nil,
+                subtitle = (not isTravelPhase and first.kind == "objective") and subtitle or nil,
                 inAreaText = inAreaText,
                 travelMode = legKind,
                 hasRealFlightPath = hasRealFlightPath,
@@ -875,7 +875,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                     local nextMtp = tdOver:FindMediumTermPickup(plan, snapshot, objectiveAreas)
                                     CR.lastMediumTermPickup = nextMtp
                                     if CR.Navigation.Arrow and CR.Navigation.Arrow.SetTarget and tdOver.BuildArrowObjectiveText then
-                                        local aTitle2, _, aInArea2 = tdOver:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nearbyPickups, nextMtp)
+                                        local aTitle2, aSub2, aInArea2 = tdOver:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nearbyPickups, nextMtp)
                                         local cleanTitle2 = tostring(aTitle2 or cleanTitle):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
                                         local curPoly = (CR.Navigation.MapLines and CR.Navigation.MapLines.rawPoints and #CR.Navigation.MapLines.rawPoints >= 3)
                                             and CR.Navigation.MapLines.rawPoints or polyline
@@ -883,7 +883,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                             pos = steerPos,
                                             polyline = curPoly,
                                             title = cleanTitle2,
-                                            subtitle = nil,
+                                            subtitle = aSub2,
                                             inAreaText = aInArea2,
                                             travelMode = legKind,
                                             hasRealFlightPath = hasRealFlightPath,
@@ -983,7 +983,7 @@ function EventBus:RefreshArrowProgressOnly(plan, snapshot)
         td:RefreshObjectiveDetailsOnly(plan, snapshot)
     end
     if arr and arr.target and arr.UpdateLabels and td and td.BuildArrowObjectiveText then
-        local aTitle, aSub, aInArea = td:BuildArrowObjectiveText(first, plan, snapshot, CR.lastAreaRes)
+        local aTitle, aSub, aInArea = td:BuildArrowObjectiveText(first, plan, snapshot, CR.lastAreaRes, CR.lastNearbyPickups, CR.lastMediumTermPickup)
         if aTitle then
             arr:UpdateLabels(aTitle, aSub, aInArea)
         end

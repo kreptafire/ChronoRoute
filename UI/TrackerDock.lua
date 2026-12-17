@@ -1916,22 +1916,32 @@ function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nea
         return nil, nil, nil
     end
     local graph = plan and plan.graph
+    local areas = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.objectiveAreas
+    if nearbyPickups == nil then
+        nearbyPickups = self:CollectNearbyAreaPickups(plan, snapshot, areaRes, areas)
+    end
+    if not nearbyPickups and mediumTermPickup == nil then
+        mediumTermPickup = self:FindMediumTermPickup(plan, snapshot, areas)
+    end
+    local cues = FormatPickupCueLines(nearbyPickups, mediumTermPickup, false)
+    local overlayLine = cues[1] and ("|cff66ddff" .. cues[1] .. "|r") or nil
+
     local grouped = self:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
+    local cleanTitle
     if grouped then
-        local cleanTitle = string.format("Area Objectives (%d quests)", #grouped.quests)
-        return cleanTitle, nil, cleanTitle
+        cleanTitle = string.format("Area Objectives (%d quests)", #grouped.quests)
+    else
+        local rec = graph and graph.quests and first.questID and graph.quests[first.questID]
+        local active = snapshot and snapshot.activeQuests and first.questID and snapshot.activeQuests[first.questID]
+        if rec and rec.isDirectTurnin and not active then
+            cleanTitle = "Collect: " .. ((type(rec.name) == "string" and rec.name ~= "") and rec.name or ("Quest " .. tostring(first.questID)))
+        else
+            local title = self:FormatNodeLine(first, graph, snapshot, plan) or first.id
+            cleanTitle = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+        end
     end
-
-    local rec = graph and graph.quests and first.questID and graph.quests[first.questID]
-    local active = snapshot and snapshot.activeQuests and first.questID and snapshot.activeQuests[first.questID]
-    if rec and rec.isDirectTurnin and not active then
-        local cleanTitle = "Collect: " .. ((type(rec.name) == "string" and rec.name ~= "") and rec.name or ("Quest " .. tostring(first.questID)))
-        return cleanTitle, nil, cleanTitle
-    end
-
-    local title = self:FormatNodeLine(first, graph, snapshot, plan) or first.id
-    local cleanTitle = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
-    return cleanTitle, nil, cleanTitle
+    local inAreaText = overlayLine and (cleanTitle .. "\n" .. overlayLine) or cleanTitle
+    return cleanTitle, overlayLine, inAreaText
 end
 
 function TrackerDock:BuildPreviewLines(plan, journey, activeLegIdx, maxLines, excludeQuestSet)

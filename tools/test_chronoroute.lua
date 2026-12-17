@@ -15179,21 +15179,25 @@ do
         "CollectNearbyAreaPickups must surface nearby related pickup Q[92594] (Kindling, Kinda) while in active zone")
     assertTrue(nearby.questSet[99998] == nil, "Distant unrelated quest must not appear in nearby pickups")
 
-    -- Single-quest & grouped TrackerDock details include pickup line; Crazy Arrow stays minimal
+    -- Single-quest & grouped Crazy Arrow include concise blue-dotted pickup cue without objective counts
     local cTitle, cSub, cInArea = td:BuildArrowObjectiveText(plan98.orderedNodes[1], plan98, snap98, { mode = "in_area", suppress = true }, nearby)
-    assertEq(cSub, nil, "Crazy Arrow subtitle must stay minimal even with nearby pickup")
-    assertEq(cInArea, cTitle, "Crazy Arrow suppressed in-area text must stay minimal")
+    assertTrue(cSub ~= nil and cSub:find("! Pickup: Kindling, Kinda", 1, true) ~= nil and cSub:find("0/5", 1, true) == nil,
+        "Crazy Arrow subtitle must show '! Pickup: Kindling, Kinda' without objective counts")
+    assertTrue(cInArea ~= nil and cInArea:find("! Pickup: Kindling, Kinda", 1, true) ~= nil,
+        "Crazy Arrow suppressed in-area text must keep '! Pickup: Kindling, Kinda'")
     local cDockDetails = td:BuildTrackerObjectiveDetails(plan98.orderedNodes[1], plan98, snap98, { mode = "in_area", suppress = true }, nearby)
     assertTrue(cDockDetails ~= nil and cDockDetails:find("Kindling, Kinda", 1, true) ~= nil and cDockDetails:find("Pickup:", 1, true) ~= nil,
         "TrackerDock objective details must show nearby/related pickup under objective details")
 
-    -- Grouped Area Objectives TrackerDock block must also include pickup line while Arrow stays minimal
+    -- Grouped Area Objectives Arrow & TrackerDock block both include pickup line; counts stay in TrackerDock only
     plan98.orderedNodes[2] = graph98.nodes["obj:91756:1"]
     snap98.activeQuests[91756] = { questID = 91756, title = "Overlapping Herb Quest", objectives = { { text = "Herbs: 0/5", finished = false } } }
     local gTitle, gSub, gInArea = td:BuildArrowObjectiveText(plan98.orderedNodes[1], plan98, snap98, { mode = "in_area", suppress = true }, nearby)
     assertTrue(gTitle and gTitle:find("Area Objectives", 1, true) ~= nil, "Grouped area title preserved")
-    assertEq(gSub, nil, "Grouped Arrow subtitle must stay minimal")
-    assertEq(gInArea, gTitle, "Grouped Arrow inAreaText must stay minimal")
+    assertTrue(gSub ~= nil and gSub:find("! Pickup: Kindling, Kinda", 1, true) ~= nil and gSub:find("0/5", 1, true) == nil,
+        "Grouped Arrow subtitle must show '! Pickup: Kindling, Kinda' without objective counts")
+    assertTrue(gInArea ~= nil and gInArea:find("! Pickup: Kindling, Kinda", 1, true) ~= nil,
+        "Grouped Arrow inAreaText must show '! Pickup: Kindling, Kinda'")
     local grpDisp98 = td:BuildAreaGroupDisplay(plan98, snap98, { mode = "in_area", suppress = true }, nearby)
     assertTrue(grpDisp98 and grpDisp98.details:find("Kindling, Kinda", 1, true) ~= nil and grpDisp98.details:find("Pickup:", 1, true) ~= nil,
         "TrackerDock grouped Area Objectives must append nearby pickup")
@@ -15452,8 +15456,10 @@ do
     assertTrue(mtp ~= nil and mtp.questID == 95318 and mtp.isCorridorGoal == true,
         "FindMediumTermPickup must surface medium-term Taste of Ash pickup for disjoint active step")
     local mtTitle, mtSub, mtInArea = td:BuildArrowObjectiveText(planCorr.orderedNodes[1], planCorr, snapCorr, { mode = "in_area", suppress = true }, false, mtp)
-    assertEq(mtSub, nil, "Crazy Arrow subtitle must stay minimal for medium-term corridor pickup")
-    assertEq(mtInArea, mtTitle, "Crazy Arrow in-area text must stay minimal")
+    assertTrue(mtSub ~= nil and mtSub:find("On way to !: Taste of Ash", 1, true) ~= nil,
+        "Crazy Arrow subtitle must show 'On way to !: Taste of Ash' for medium-term corridor pickup")
+    assertTrue(mtInArea ~= nil and mtInArea:find("On way to !: Taste of Ash", 1, true) ~= nil,
+        "Crazy Arrow in-area text must show 'On way to !: Taste of Ash'")
     local mtDockDetails = td:BuildTrackerObjectiveDetails(planCorr.orderedNodes[1], planCorr, snapCorr, { mode = "in_area", suppress = true }, false, mtp)
     assertTrue(mtDockDetails and mtDockDetails:find("On way to !", 1, true) ~= nil and mtDockDetails:find("Taste of Ash", 1, true) ~= nil,
         "TrackerDock details must show 'On way to !: Taste of Ash' for medium-term corridor pickup")
@@ -16001,8 +16007,8 @@ do
     })
     assertTrue(ml.overlayMarker ~= nil and tostring(ml.overlayMarker.title):find("Next Pickup: Tree Free", 1, true) ~= nil,
         "Live geodesic self-correction must switch overlay marker to Tree Free (got " .. tostring(ml.overlayMarker and ml.overlayMarker.title) .. ")")
-    assertTrue(lastArrowTarget ~= nil and lastArrowTarget.subtitle == nil,
-        "Crazy Arrow must stay minimal (subtitle nil) on live geodesic self-correction")
+    assertTrue(lastArrowTarget ~= nil and tostring(lastArrowTarget.subtitle):find("On way to !: Tree Free", 1, true) ~= nil,
+        "Crazy Arrow must display 'On way to !: Tree Free' on live geodesic self-correction")
     assertTrue(CR.lastMediumTermPickup ~= nil and CR.lastMediumTermPickup.name == "Tree Free",
         "Live geodesic self-correction must update lastMediumTermPickup to Tree Free")
     local liveDock101 = td:BuildTrackerObjectiveDetails(planLive.orderedNodes[1], planLive, snapLive, nil, false, CR.lastMediumTermPickup)
@@ -16323,8 +16329,8 @@ do
     local mtpTurnin = td:FindMediumTermPickup(planCaseA, snapTurnin)
     assertTrue(mtpTurnin ~= nil and mtpTurnin.questID == 92064 and mtpTurnin.kind == "turnin" and mtpTurnin.badge == "?",
         "FindMediumTermPickup must surface ready turn-in as '?' corridor goal")
-    assertTrue(arrowTarget102 ~= nil and arrowTarget102.subtitle == nil,
-        "Crazy Arrow must stay minimal (subtitle nil) on turn-in corridor")
+    assertTrue(arrowTarget102 ~= nil and tostring(arrowTarget102.subtitle):find("On way to ?: Tree Free", 1, true) ~= nil,
+        "Crazy Arrow must display 'On way to ?: Tree Free' for turn-in corridor")
     local det102 = td:BuildTrackerObjectiveDetails(planCaseA.orderedNodes[1], planCaseA, snapTurnin, nil, false, mtpTurnin)
     assertTrue(type(det102) == "string" and det102:find("On way to ?", 1, true) ~= nil and det102:find("Tree Free", 1, true) ~= nil,
         "TrackerDock must display 'On way to ?: Tree Free' for turn-in corridor")
