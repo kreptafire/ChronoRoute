@@ -645,6 +645,45 @@ function CR:HandleSlashCommand(raw)
         else
             self:Print("Profiler module unavailable.")
         end
+    elseif cmd == "ineligible" then
+        self.Config:Init()
+        local charMap = self.Config.GetCharIneligibleQuests and self.Config:GetCharIneligibleQuests() or {}
+        local recMap = self.Config.GetRecordedIneligibleQuests and self.Config:GetRecordedIneligibleQuests() or {}
+        local charIDs, recIDs = {}, {}
+        for qID in pairs(charMap) do charIDs[#charIDs + 1] = qID end
+        for qID in pairs(recMap) do recIDs[#recIDs + 1] = qID end
+        table.sort(charIDs)
+        table.sort(recIDs)
+        self:Print(string.format("Ineligible quests: activeCharSuppressed=%d, totalRecordedTelemetry=%d", #charIDs, #recIDs))
+        for i = 1, math.min(12, #recIDs) do
+            local qID = recIDs[i]
+            local r = recMap[qID]
+            local charMark = charMap[qID] and "[active]" or "[cleared]"
+            local unlockStr = (r.inferredUnlock and r.inferredUnlock.afterQuestID)
+                and (" | unlockedAfter=" .. tostring(r.inferredUnlock.afterQuestID))
+                or ""
+            self:Print(string.format("  %s Q[%d] %s | npc=%s | reason=%s | x%d%s",
+                charMark, qID, tostring(r.name or "?"), tostring(r.npcID or "?"),
+                tostring(r.reason or "?"), r.missingCount or 1, unlockStr))
+        end
+        if #recIDs > 12 then
+            self:Print(string.format("  ... and %d more (use /cr reset_ineligible to clear per-character suppressions)", #recIDs - 12))
+        end
+    elseif cmd == "reset_ineligible" then
+        self.Config:Init()
+        local cleared = self.Config.ResetIneligibleQuests and self.Config:ResetIneligibleQuests() or {}
+        if _G.QuestieLoader and type(_G.QuestieLoader.ImportModule) == "function" then
+            local okC, qc = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieCorrections")
+            if okC and type(qc) == "table" and type(qc.UnsuppressRuntimeQuest) == "function" then
+                for _, qID in ipairs(cleared) do
+                    pcall(qc.UnsuppressRuntimeQuest, qID)
+                end
+            end
+        end
+        if self.EventBus and self.EventBus.MarkDirty then
+            self.EventBus:MarkDirty("reset_ineligible", true)
+        end
+        self:Print(string.format("Cleared %d per-character ineligible quest suppressions.", #cleared))
     else
         local mode = self.Config and self.Config:Get("mode") or "auto"
         local preset = self.Config and self.Config:Get("autoPreset") or "leveling"
@@ -656,7 +695,7 @@ function CR:HandleSlashCommand(raw)
             "v%s | flavor=%s | mode=%s (%s / %s) | logCap=%s | planSteps=%d",
             self.version, flavor, mode, preset, subMode, tostring(logCap), planCount
         ))
-        self:Print("Commands: /cr routes | mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation|turnins> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | prof | train [done|auto|notify] | vendor | ah [go] | cost | debug | perf [reset|on|off]")
+        self:Print("Commands: /cr routes | mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation|turnins> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | prof | train [done|auto|notify] | vendor | ah [go] | ineligible | reset_ineligible | cost | debug | perf [reset|on|off]")
     end
 end
 

@@ -309,9 +309,24 @@ local function CheckQuestEligibility(rec, snapshot)
     return true, nil
 end
 
+local FACTIONS_STARTING_BELOW_NEUTRAL = {
+    [87] = true,   -- Bloodsail Buccaneers
+    [576] = true,  -- Timbermaw Hold
+    [910] = true,  -- Brood of Nozdormu
+    [941] = true,  -- The Mag'har
+    [970] = true,  -- Sporeggar
+    [978] = true,  -- Kurenai
+    [1015] = true, -- Netherwing
+    [1171] = true, -- Therazane
+    [2747] = true, -- Barkskin Burrow
+}
+
 local function IsRepMet(repReq, snapshot)
     if not repReq or not repReq.factionID then return true end
-    local current = (snapshot.reputations and snapshot.reputations[repReq.factionID]) or 0
+    local current = snapshot.reputations and snapshot.reputations[repReq.factionID]
+    if current == nil then
+        current = FACTIONS_STARTING_BELOW_NEUTRAL[repReq.factionID] and -36000 or 0
+    end
     return current >= (repReq.standing or 0)
 end
 
@@ -588,7 +603,13 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                     end
                 elseif node.kind == "pickup" then
                     local hidden, hiddenReason = IsQuestHidden(qID, rec, options)
-                    if rec.starterItemID and self:GetBagItemCount(rec.starterItemID, snapshot) <= 0 then
+                    local inelig = CR.Config and CR.Config.charDb and CR.Config.charDb.ineligibleQuests
+                        and CR.Config.charDb.ineligibleQuests[qID]
+                    if inelig and not isExplicitTarget then
+                        state.status = "locked"
+                        state.reason = "verified_ineligible:" .. tostring(inelig.reason or "npc_not_offered")
+                        lockedNodes[#lockedNodes + 1] = node
+                    elseif rec.starterItemID and self:GetBagItemCount(rec.starterItemID, snapshot) <= 0 then
                         state.status = "locked"
                         state.reason = "missing_starter_item:" .. rec.starterItemID
                         lockedNodes[#lockedNodes + 1] = node

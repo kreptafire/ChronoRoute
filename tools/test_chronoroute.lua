@@ -16460,4 +16460,295 @@ do
         "Barkskin Breakout (91698) must unlock as ready once Balance Through Strength (93952) is completed")
 end
 
+do
+    print("[Test 104] Barkskin Burrow (2747) rep/prereq gates, Questie runtime verifier, pin suppression & active-kill promotion")
+
+    local CR = _G.ChronoRoute
+    local pbg = assert(CR.Providers.PrebuiltGraph, "PrebuiltGraph required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local cfg = assert(CR.Config, "Config required")
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+    local qapi = assert(CR.Compat.QuestAPI, "QuestAPI required")
+
+    -- Part 1: Barkskin Burrow (2747) rep + prereq gates across the 8 village quests (incl. Deeproar Down 95107 & Burrow Beetles 93834)
+    local recDeeproar = pbg:GetQuestRecord(95107, "forever")
+    local recBeetles  = pbg:GetQuestRecord(93834, "forever")
+    assertTrue(recDeeproar ~= nil and recDeeproar.minRep ~= nil, "Deeproar Down (95107) must have minRep gate")
+    assertEq(recDeeproar.minRep.factionID, 2747, "Deeproar Down minRep must gate on Barkskin Burrow (2747)")
+    assertEq(recDeeproar.minRep.standing, 0, "Deeproar Down minRep must require Neutral (0)")
+    assertTrue(recBeetles ~= nil and recBeetles.minRep ~= nil and recBeetles.minRep.factionID == 2747,
+        "Burrow Beetles (93834) must also gate on Barkskin Burrow (2747)")
+
+    local recBal = pbg:GetQuestRecord(93952, "forever")
+    local recOtherHub = pbg:GetQuestRecord(93832, "forever")
+    local gBurrow = qg:New():BuildFromRecords({
+        [93952] = recBal,
+        [95107] = recDeeproar,
+        [93834] = recBeetles,
+        [93832] = recOtherHub,
+    })
+    local posHyjal = { uiMapID = 2482, instanceID = 1, x = 21.77, y = 78.98, mapX = 21.77, mapY = 78.98, coordSpace = "map" }
+
+    -- Undiscovered (reputations={}) -> defaults to -36000 for 2747, AND 93952 incomplete -> locked
+    local colUndisc = lc:Collapse(gBurrow, {
+        flavor = "forever", level = 56, faction = "Alliance", position = posHyjal,
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = { [93952] = { questID = 93952, isComplete = false } },
+        completedQuests = {}, reputations = {},
+    }, {})
+    assertEq(colUndisc.nodeStates["pickup:95107"].status, "locked", "Deeproar Down must be locked with undiscovered Barkskin Burrow rep")
+    assertEq(colUndisc.nodeStates["pickup:93834"].status, "locked", "Burrow Beetles must be locked with undiscovered Barkskin Burrow rep")
+
+    -- 93952 completed, but rep still Unfriendly (-500) -> locked by min_rep:2747
+    local colUnfriendly = lc:Collapse(gBurrow, {
+        flavor = "forever", level = 56, faction = "Alliance", position = posHyjal,
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = {}, completedQuests = { [93952] = true },
+        reputations = { [2747] = -500 },
+    }, {})
+    assertEq(colUnfriendly.nodeStates["pickup:95107"].status, "locked")
+    assertEq(colUnfriendly.nodeStates["pickup:95107"].reason, "min_rep:2747",
+        "Deeproar Down with 93952 done but -500 rep must lock with min_rep:2747")
+
+    -- 93952 completed + Neutral (>= 0) -> unlocked as ready
+    local colNeutral = lc:Collapse(gBurrow, {
+        flavor = "forever", level = 56, faction = "Alliance", position = posHyjal,
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = {}, completedQuests = { [93952] = true },
+        reputations = { [2747] = 0 },
+    }, {})
+    assertEq(colNeutral.nodeStates["pickup:95107"].status, "ready", "Deeproar Down must unlock once 93952 complete & rep >= 0")
+    assertEq(colNeutral.nodeStates["pickup:93834"].status, "ready", "Burrow Beetles must unlock once 93952 complete & rep >= 0")
+
+    -- UPDATE_FACTION with Barkskin Burrow (2747) change triggers MarkDirty, while Stormwind (72) still does not
+    local savedCF104, savedEbFrame104 = _G.CreateFrame, eb.frame
+    _G.CreateFrame = function()
+        local f = { _scripts = {} }
+        function f:RegisterEvent() end
+        function f:SetScript(ev, fn) self._scripts[ev] = fn end
+        function f:GetScript(ev) return self._scripts[ev] end
+        return f
+    end
+    if not eb.frame then eb:EnsureEventFrame() end
+    local onEvent104 = eb.frame and eb.frame.GetScript and eb.frame:GetScript("OnEvent")
+    assertTrue(type(onEvent104) == "function", "EventBus frame OnEvent script required")
+    local savedPlan104, savedSnap104 = CR.currentPlan, CR.lastSnapshot
+    local savedGetReps104, savedMark104 = cap.GetReputations, eb.MarkDirty
+    local savedCachedReps104 = cap._cachedReps
+    local dirtyLog104 = {}
+    CR.currentPlan = { mode = "auto", graph = gBurrow, orderedNodes = { gBurrow.nodes["pickup:95107"] } }
+    eb.MarkDirty = function(_, r) dirtyLog104[#dirtyLog104 + 1] = r end
+    cap._cachedReps = { [576] = 0, [2747] = -500, [72] = 5000 }
+    cap.GetReputations = function(self) self._cachedReps = { [576] = 0, [2747] = 0, [72] = 5000 }; return self._cachedReps end
+    onEvent104(eb.frame, "UPDATE_FACTION")
+    assertTrue(#dirtyLog104 == 1 and dirtyLog104[1] == "UPDATE_FACTION",
+        "UPDATE_FACTION when Barkskin Burrow (2747) changes must trigger MarkDirty")
+    cap._cachedReps = { [576] = 0, [2747] = 0, [72] = 5000 }
+    cap.GetReputations = function(self) self._cachedReps = { [576] = 0, [2747] = 0, [72] = 5250 }; return self._cachedReps end
+    onEvent104(eb.frame, "UPDATE_FACTION")
+    assertEq(#dirtyLog104, 1, "UPDATE_FACTION with unchanged 576/2747 and only Stormwind change must remain ignored")
+    cap.GetReputations, cap._cachedReps = savedGetReps104, savedCachedReps104
+
+    -- Part 2: Empirical NPC verification (GOSSIP_SHOW / QUEST_DETAIL menu safety / 40-log cap safety) + Questie pin suppression + telemetry
+    cfg:Init()
+    cfg:ResetIneligibleQuests()
+    local recMap104 = cfg:GetRecordedIneligibleQuests()
+    local savedNpcRec93832 = recMap104[93832]
+    local savedNpcRec95107 = recMap104[95107]
+    recMap104[93832] = nil
+    recMap104[95107] = nil
+
+    local mockHidden104, mockRuntime104 = {}, {}
+    local unloadedCalls104, unsuppressedCalls104 = {}, {}
+    local mockQuestieMap104 = {
+        questIdFrames = {
+            [93832] = { ["QFrame_93832"] = { data = { Type = "available" } } },
+            [95107] = { ["QFrame_95107"] = { data = { Type = "available" } } },
+        },
+        UnloadQuestFrames = function(self, qid)
+            unloadedCalls104[qid] = true
+            self.questIdFrames[qid] = nil
+        end,
+    }
+    local mockQuestieCorrections104 = {
+        hiddenQuests = mockHidden104,
+        runtimeHiddenQuests = mockRuntime104,
+        SuppressRuntimeQuest = function(qid, reason)
+            if mockHidden104[qid] == true and not mockRuntime104[qid] then return false end
+            mockHidden104[qid] = true
+            mockRuntime104[qid] = reason
+            mockQuestieMap104:UnloadQuestFrames(qid)
+            return true
+        end,
+        UnsuppressRuntimeQuest = function(qid)
+            if mockRuntime104[qid] == nil then return false end
+            mockRuntime104[qid] = nil
+            mockHidden104[qid] = nil
+            unsuppressedCalls104[qid] = true
+            return true
+        end,
+    }
+    local savedQLoader104 = _G.QuestieLoader
+    local savedUG104, savedCGI104, savedGQI104, savedGTT104, savedGT104 =
+        _G.UnitGUID, _G.C_GossipInfo, _G.GetQuestID, _G.GetTitleText, _G.GetTime
+    local savedGetAct104, savedMaxCap104 = qapi.GetActiveQuests, qapi.GetMaxQuestLogCap
+
+    _G.QuestieLoader = {
+        ImportModule = function(_, name)
+            if name == "QuestieCorrections" then return mockQuestieCorrections104 end
+            if name == "QuestieMap" then return mockQuestieMap104 end
+            return {}
+        end,
+    }
+    local curTime104 = 1000
+    _G.GetTime = function() return curTime104 end
+    _G.UnitGUID = function(unit)
+        if unit == "npc" then return "Creature-0-0-0-0-256627-000001" end
+        return nil
+    end
+    _G.C_GossipInfo = {
+        GetAvailableQuests = function()
+            return { { questID = 93832, title = "Shatter the Stonewatchers" } }
+        end,
+    }
+    local testActive104 = {}
+    qapi.GetActiveQuests = function() return testActive104 end
+    qapi.GetMaxQuestLogCap = function() return 40 end
+
+    CR.lastSnapshot = {
+        flavor = "forever", level = 56, raceFile = "NightElf", classFile = "DRUID", faction = "Alliance",
+        position = posHyjal, questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = testActive104, completedQuests = { [93952] = true }, reputations = { [2747] = 0 },
+    }
+    CR.currentPlan = { mode = "auto", graph = gBurrow, orderedNodes = { gBurrow.nodes["pickup:93832"], gBurrow.nodes["pickup:95107"] } }
+    eb._lastCollapsed = colNeutral
+    eb._lastNpcMenuNpcID, eb._lastNpcMenuAt, eb._lastTurnedInQuestID = nil, nil, nil
+
+    -- NPC 256627 offers 93832 but NOT 95107 -> suppress 95107 immediately, record telemetry, keep 93832 untouched
+    local sup1, unsup1 = eb:VerifyNpcQuestEligibility("GOSSIP_SHOW")
+    assertEq(sup1, 1, "GOSSIP_SHOW on NPC 256627 missing 95107 must suppress 1 quest")
+    assertEq(unsup1, 0)
+    assertTrue(cfg:GetCharIneligibleQuests()[95107] ~= nil, "charDb.ineligibleQuests must record 95107")
+    assertEq(cfg:GetCharIneligibleQuests()[93832], nil, "Offered quest 93832 must NOT be suppressed")
+    assertTrue(mockHidden104[95107] == true and unloadedCalls104[95107] == true,
+        "QuestieCorrections.SuppressRuntimeQuest and QuestieMap:UnloadQuestFrames must hide 95107 pin")
+    assertTrue(recMap104[95107] ~= nil and recMap104[95107].npcID == 256627 and recMap104[95107].reps and recMap104[95107].reps[2747] == 0,
+        "ChronoRouteDB.recordedIneligibleQuests must store npcID & tracked reps telemetry")
+
+    -- LiveCollapse must lock 95107 as verified_ineligible while charDb suppression active
+    local colVerified = lc:Collapse(gBurrow, CR.lastSnapshot, {})
+    assertEq(colVerified.nodeStates["pickup:95107"].status, "locked")
+    assertEq(colVerified.nodeStates["pickup:95107"].reason, "verified_ineligible:npc_not_offered")
+
+    -- Menu-drilldown safety: QUEST_DETAIL 2s after GOSSIP_SHOW for same NPC must NOT suppress 93832 when viewing 95107 or vice versa
+    curTime104 = 1002
+    _G.GetQuestID = function() return 95107 end
+    _G.GetTitleText = function() return "Deeproar Down" end
+    onEvent104(eb.frame, "QUEST_DETAIL")
+    assertEq(cfg:GetCharIneligibleQuests()[93832], nil, "QUEST_DETAIL menu drilldown must NOT suppress sibling quest 93832")
+
+    -- Full quest log (40/40) safety: missing quests at an NPC must NEVER be suppressed when log is full
+    cfg:ResetIneligibleQuests()
+    mockHidden104[95107], mockRuntime104[95107], unloadedCalls104[95107] = nil, nil, nil
+    for i = 1, 40 do testActive104[80000 + i] = { questID = 80000 + i, isComplete = false } end
+    local supFull = eb:VerifyNpcQuestEligibility("GOSSIP_SHOW")
+    assertEq(supFull, 0, "Full quest log (40/40) must NEVER suppress missing NPC quests")
+    assertEq(cfg:GetCharIneligibleQuests()[95107], nil)
+    testActive104 = {}
+    qapi.GetActiveQuests = function() return testActive104 end
+    CR.lastSnapshot.activeQuests = testActive104
+
+    -- Part 3: Revalidation on QUEST_TURNED_IN + inferredUnlock recording on QUEST_ACCEPTED
+    curTime104 = 1010
+    recMap104[95107] = nil
+    eb:VerifyNpcQuestEligibility("GOSSIP_SHOW")
+    assertTrue(cfg:GetCharIneligibleQuests()[95107] ~= nil, "95107 re-suppressed cleanly before turn-in test")
+    onEvent104(eb.frame, "QUEST_TURNED_IN", 93952)
+    assertEq(cfg:GetCharIneligibleQuests()[95107], nil, "QUEST_TURNED_IN in zone 2482 must revalidate & clear suppressed 95107")
+    assertEq(unsuppressedCalls104[95107], true, "QUEST_TURNED_IN revalidation must call Questie UnsuppressRuntimeQuest")
+    onEvent104(eb.frame, "QUEST_ACCEPTED", 1, 95107)
+    assertTrue(recMap104[95107] and recMap104[95107].inferredUnlock and recMap104[95107].inferredUnlock.afterQuestID == 93952,
+        "QUEST_ACCEPTED after turn-in must record inferredUnlock.afterQuestID = 93952")
+
+    -- Part 4: Proactive SyncQuestieEligibilitySuppressions suppresses Questie mismatched 'available' pin without locking charDb, then restores when ready
+    cfg:ResetIneligibleQuests()
+    recMap104[95107] = nil
+    mockHidden104[95107], mockRuntime104[95107], unloadedCalls104[95107], unsuppressedCalls104[95107] = nil, nil, nil, nil
+    mockQuestieMap104.questIdFrames[95107] = { ["QFrame_95107"] = { data = { Type = "available" } } }
+    local supSync, _ = eb:SyncQuestieEligibilitySuppressions(colUnfriendly, {
+        level = 56, raceFile = "NightElf", classFile = "DRUID", faction = "Alliance",
+        position = posHyjal, reputations = { [2747] = -500 },
+    })
+    assertTrue(supSync >= 1 and mockHidden104[95107] == true,
+        "SyncQuestieEligibilitySuppressions must hide Questie 'available' pin locked by min_rep:2747")
+    assertEq(cfg:GetCharIneligibleQuests()[95107], nil,
+        "Static/rep Questie mismatch must NOT lock charDb.ineligibleQuests (so rep gain restores it)")
+    assertTrue(recMap104[95107] and recMap104[95107].reason == "questie_mismatch:min_rep:2747",
+        "Proactive mismatch suppression must record questie_mismatch telemetry")
+    local _, unsupSync = eb:SyncQuestieEligibilitySuppressions(colNeutral, CR.lastSnapshot)
+    assertTrue(unsupSync >= 1 and unsuppressedCalls104[95107] == true and mockHidden104[95107] == nil,
+        "SyncQuestieEligibilitySuppressions must auto-unsuppress 95107 once LiveCollapse marks it ready")
+
+    -- Restore globals for Part 5
+    _G.QuestieLoader = savedQLoader104
+    _G.UnitGUID, _G.C_GossipInfo, _G.GetQuestID, _G.GetTitleText, _G.GetTime =
+        savedUG104, savedCGI104, savedGQI104, savedGTT104, savedGT104
+    qapi.GetActiveQuests, qapi.GetMaxQuestLogCap = savedGetAct104, savedMaxCap104
+
+    -- Part 5: Active-kill promotion (Balance Through Strength 6/9 -> 7/9 promotes ahead of distant unrelated Burrow Beetles pickup)
+    local posField = { uiMapID = 2482, instanceID = 1, x = 37.0, y = 71.1, mapX = 37.0, mapY = 71.1, coordSpace = "map" }
+    local locGuardians = { uiMapID = 2482, instanceID = 1, x = 34.0, y = 71.5, mapX = 34.0, mapY = 71.5, coordSpace = "map" }
+    local gKill104 = qg:New():BuildFromRecords({
+        [93952] = {
+            questID = 93952, name = "Balance Through Strength", minLevel = 54, questLevel = 57, zoneMapID = 2482,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 20.56, y = 71.73, coordSpace = "map" } },
+            finishers = { { uiMapID = 2482, instanceID = 1, x = 20.56, y = 71.73, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { locGuardians }, estimatedWorkSeconds = 45 } },
+        },
+        [99888] = {
+            questID = 99888, name = "Unrelated Far Pickup", minLevel = 54, questLevel = 57, zoneMapID = 2482,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 21.08, y = 78.51, mapX = 21.08, mapY = 78.51, coordSpace = "map" } },
+            finishers = { { uiMapID = 2482, instanceID = 1, x = 21.08, y = 78.51, mapX = 21.08, mapY = 78.51, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 2482, instanceID = 1, x = 15.0, y = 15.0, coordSpace = "map" } } } },
+        },
+    })
+    local savedPos104, savedDispatch104, savedGetActKill104 = cap.GetPosition, eb.DispatchPlan, qapi.GetActiveQuests
+    cap.GetPosition = function() return posField end
+    local dispatches104 = 0
+    eb.DispatchPlan = function(_, p) dispatches104 = dispatches104 + 1 end
+    CR.lastSnapshot = {
+        flavor = "forever", level = 56, faction = "Alliance", position = posField,
+        questLogCap = 40, questLogCount = 25, freeLogSlots = 15,
+        activeQuests = {
+            [93952] = { questID = 93952, isComplete = false, objectives = { { numFulfilled = 6, numRequired = 9, finished = false, text = "6/9 Deadwood Den Guardian slain" } } },
+        },
+        completedQuests = {},
+    }
+    CR.currentPlan = {
+        mode = "auto", preset = "leveling", graph = gKill104,
+        orderedNodes = { gKill104.nodes["pickup:99888"], gKill104.nodes["obj:93952:1"] },
+    }
+    qapi.GetActiveQuests = function()
+        return {
+            [93952] = { questID = 93952, isComplete = false, objectives = { { numFulfilled = 7, numRequired = 9, finished = false, text = "7/9 Deadwood Den Guardian slain" } } },
+        }
+    end
+    local resKill104 = eb:HandleQuestProgressUpdate("QUEST_WATCH_UPDATE")
+    assertEq(resKill104, "objective_progress_promoted",
+        "Kill progress (6/9 -> 7/9) while Step #1 is distant unrelated pickup must promote active quest")
+    assertEq(CR.currentPlan.orderedNodes[1].id, "obj:93952:1",
+        "Balance Through Strength objective must become Step #1 after kill progress promotion")
+    assertEq(dispatches104, 1, "Active-kill promotion must immediately DispatchPlan")
+
+    -- Restore remaining test state
+    cap.GetPosition, eb.DispatchPlan, qapi.GetActiveQuests = savedPos104, savedDispatch104, savedGetActKill104
+    eb.MarkDirty, _G.CreateFrame, eb.frame = savedMark104, savedCF104, savedEbFrame104
+    CR.currentPlan, CR.lastSnapshot, eb._lastCollapsed = savedPlan104, savedSnap104, nil
+    cfg:ResetIneligibleQuests()
+    recMap104[93832] = savedNpcRec93832
+    recMap104[95107] = savedNpcRec95107
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

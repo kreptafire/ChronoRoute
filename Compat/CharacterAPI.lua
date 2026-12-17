@@ -16,6 +16,11 @@ function CharacterAPI:InvalidateSkills()
     self._cachedSkillCaps = nil
 end
 
+CharacterAPI.TRACKED_REP_FACTIONS = {
+    576,  -- Timbermaw Hold
+    2747, -- Barkskin Burrow
+}
+
 function CharacterAPI:GetReputations()
     if self._cachedReps then
         return self._cachedReps
@@ -33,10 +38,7 @@ function CharacterAPI:GetReputations()
                 reps[data.factionID] = data.currentStanding or 0
             end
         end
-        self._cachedReps = reps
-        return reps
-    end
-    if type(_G.GetNumFactions) == "function" and type(_G.GetFactionInfo) == "function" then
+    elseif type(_G.GetNumFactions) == "function" and type(_G.GetFactionInfo) == "function" then
         hasAPI = true
         local num = _G.GetNumFactions() or 0
         for i = 1, num do
@@ -47,6 +49,21 @@ function CharacterAPI:GetReputations()
         end
     end
     if hasAPI then
+        for _, fid in ipairs(self.TRACKED_REP_FACTIONS) do
+            if reps[fid] == nil then
+                if _G.C_Reputation and type(_G.C_Reputation.GetFactionDataByID) == "function" then
+                    local okD, data = pcall(_G.C_Reputation.GetFactionDataByID, fid)
+                    if okD and type(data) == "table" and (data.reaction or 0) > 0 and type(data.currentStanding) == "number" then
+                        reps[fid] = data.currentStanding
+                    end
+                elseif type(_G.GetFactionInfoByID) == "function" then
+                    local okD, _, _, standingId, _, _, earnedValue = pcall(_G.GetFactionInfoByID, fid)
+                    if okD and type(standingId) == "number" and standingId > 0 and type(earnedValue) == "number" then
+                        reps[fid] = earnedValue
+                    end
+                end
+            end
+        end
         self._cachedReps = reps
     end
     return reps

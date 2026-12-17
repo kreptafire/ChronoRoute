@@ -38,21 +38,42 @@ end
 
 local FOREVER_PREQUEST_ANY_FIXES = {
     [91698] = { 93952 }, -- Barkskin Breakout requires Balance Through Strength
+    [93828] = { 93952 }, -- Herbs of the Hollow
+    [93830] = { 93952 }, -- Water of Hyjal
+    [93832] = { 93952 }, -- Shatter the Stonewatchers
+    [93833] = { 93952 }, -- Wicked Wisdom
+    [93834] = { 93952 }, -- Burrow Beetles
+    [95107] = { 93952 }, -- Deeproar Down
+    [95108] = { 93952 }, -- Mystic Mix
+    [96666] = { 93952 }, -- Burrow Bonding
+}
+
+local FOREVER_MIN_REP_FIXES = {
+    [93828] = { 2747, 0 }, -- Barkskin Burrow Neutral
+    [93830] = { 2747, 0 },
+    [93832] = { 2747, 0 },
+    [93833] = { 2747, 0 },
+    [93834] = { 2747, 0 },
+    [95107] = { 2747, 0 },
+    [95108] = { 2747, 0 },
+    [96666] = { 2747, 0 },
 }
 
 local function ResolveLiveQuestiePrereqs(qID)
     if not _G.QuestieLoader or type(_G.QuestieLoader.ImportModule) ~= "function" then
-        return nil, nil
+        return nil, nil, nil
     end
     local okQ, qdb = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieDB")
     if not okQ or type(qdb) ~= "table" or type(qdb.QueryQuestSingle) ~= "function" then
-        return nil, nil
+        return nil, nil, nil
     end
     local okG, preGroup = pcall(qdb.QueryQuestSingle, qID, "preQuestGroup")
     local okS, preSingle = pcall(qdb.QueryQuestSingle, qID, "preQuestSingle")
+    local okR, liveMinRep = pcall(qdb.QueryQuestSingle, qID, "requiredMinRep")
     local pa = (okG and type(preGroup) == "table" and #preGroup > 0) and preGroup or nil
     local po = (okS and type(preSingle) == "table" and #preSingle > 0) and preSingle or nil
-    return pa, po
+    local mr = (okR and type(liveMinRep) == "table" and type(liveMinRep[1]) == "number") and liveMinRep or nil
+    return pa, po, mr
 end
 
 local function ExpandQuest(qID, raw, ds, flavor)
@@ -112,15 +133,21 @@ local function ExpandQuest(qID, raw, ds, flavor)
     end
     local prereqAll = raw.pa or {}
     local prereqAny = raw.po or {}
-    if not isRetail and #prereqAll == 0 and #prereqAny == 0 then
-        local liveAll, liveAny = ResolveLiveQuestiePrereqs(qID)
-        if liveAll then
-            prereqAll = liveAll
+    local minRepRaw = raw.mr
+    if not isRetail and ((#prereqAll == 0 and #prereqAny == 0) or minRepRaw == nil) then
+        local liveAll, liveAny, liveMinRep = ResolveLiveQuestiePrereqs(qID)
+        if #prereqAll == 0 and #prereqAny == 0 then
+            if liveAll then
+                prereqAll = liveAll
+            end
+            if liveAny then
+                prereqAny = liveAny
+            elseif not liveAll and FOREVER_PREQUEST_ANY_FIXES[qID] then
+                prereqAny = FOREVER_PREQUEST_ANY_FIXES[qID]
+            end
         end
-        if liveAny then
-            prereqAny = liveAny
-        elseif not liveAll and FOREVER_PREQUEST_ANY_FIXES[qID] then
-            prereqAny = FOREVER_PREQUEST_ANY_FIXES[qID]
+        if minRepRaw == nil then
+            minRepRaw = liveMinRep or FOREVER_MIN_REP_FIXES[qID]
         end
     end
 
@@ -149,7 +176,7 @@ local function ExpandQuest(qID, raw, ds, flavor)
         reqClassMask = raw.cm,
         reqFaction = raw.fc,
         reqSkill = raw.sk and { skillID = raw.sk[1], rank = raw.sk[2] } or nil,
-        minRep = raw.mr and { factionID = raw.mr[1], standing = raw.mr[2] } or nil,
+        minRep = minRepRaw and { factionID = minRepRaw[1], standing = minRepRaw[2] or 0 } or nil,
         maxRep = raw.xr and { factionID = raw.xr[1], standing = raw.xr[2] } or nil,
         rewardRep = rewardRep,
         isRepeatable = raw.rp == true,
@@ -292,10 +319,14 @@ function Provider:CollectQuests(snapshot, options)
         wanted[qID] = true
         for _, p in ipairs(raw.pa or {}) do addQuestWithPrereqs(p, (depth or 0) + 1) end
         for _, p in ipairs(raw.po or {}) do addQuestWithPrereqs(p, (depth or 0) + 1) end
+        if flavor ~= "retail" and FOREVER_PREQUEST_ANY_FIXES[qID] then
+            for _, p in ipairs(FOREVER_PREQUEST_ANY_FIXES[qID]) do addQuestWithPrereqs(p, (depth or 0) + 1) end
+        end
         if raw.pq then addQuestWithPrereqs(raw.pq, (depth or 0) + 1) end
         -- Pull in reputation unlockers if quest is rep-gated
-        if raw.mr and ds.repUnlockers and ds.repUnlockers[raw.mr[1]] then
-            for _, uqID in ipairs(ds.repUnlockers[raw.mr[1]]) do
+        local effMr = raw.mr or (flavor ~= "retail" and FOREVER_MIN_REP_FIXES[qID]) or nil
+        if effMr and ds.repUnlockers and ds.repUnlockers[effMr[1]] then
+            for _, uqID in ipairs(ds.repUnlockers[effMr[1]]) do
                 addQuestWithPrereqs(uqID, (depth or 0) + 1)
             end
         end

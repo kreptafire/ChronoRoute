@@ -375,3 +375,148 @@ function Config:ClearCommittedPlan()
     self.charDb.committedPlan = nil
     self._lastCommittedDigest = nil
 end
+
+function Config:GetCharIneligibleQuests()
+    if not self.charDb then self:Init() end
+    if type(self.charDb.ineligibleQuests) ~= "table" then
+        self.charDb.ineligibleQuests = {}
+    end
+    return self.charDb.ineligibleQuests
+end
+
+function Config:GetRecordedIneligibleQuests()
+    if not self.db then self:Init() end
+    if type(self.db.recordedIneligibleQuests) ~= "table" then
+        self.db.recordedIneligibleQuests = {}
+    end
+    return self.db.recordedIneligibleQuests
+end
+
+local function ShallowCopyReps(reps)
+    if type(reps) ~= "table" then return nil end
+    local out, hasAny = {}, false
+    for k, v in pairs(reps) do
+        if type(k) == "number" and type(v) == "number" then
+            out[k] = v
+            hasAny = true
+        end
+    end
+    return hasAny and out or nil
+end
+
+function Config:RecordIneligibleQuest(questID, info)
+    if type(questID) ~= "number" or questID <= 0 then return nil end
+    info = info or {}
+    local now = (_G.time and _G.time()) or (_G.GetTime and math.floor(_G.GetTime())) or 0
+    local charMap = self:GetCharIneligibleQuests()
+    charMap[questID] = {
+        npcID = info.npcID,
+        zoneMapID = info.zoneMapID,
+        level = info.level,
+        reason = info.reason or "npc_not_offered",
+        observedAt = now,
+    }
+
+    local recMap = self:GetRecordedIneligibleQuests()
+    local prev = recMap[questID]
+    local copyZone = nil
+    if type(info.activeZoneQuests) == "table" then
+        copyZone = {}
+        for i, q in ipairs(info.activeZoneQuests) do
+            if i <= 15 then copyZone[i] = q end
+        end
+    end
+    local copyReps = ShallowCopyReps(info.reps)
+    recMap[questID] = {
+        questID = questID,
+        name = info.name or (prev and prev.name) or nil,
+        npcID = info.npcID or (prev and prev.npcID) or nil,
+        zoneMapID = info.zoneMapID or (prev and prev.zoneMapID) or nil,
+        level = info.level or (prev and prev.level) or nil,
+        race = info.race or (prev and prev.race) or nil,
+        classFile = info.classFile or (prev and prev.classFile) or nil,
+        faction = info.faction or (prev and prev.faction) or nil,
+        reps = copyReps or (prev and prev.reps) or nil,
+        reason = info.reason or (prev and prev.reason) or "npc_not_offered",
+        missingCount = (prev and prev.missingCount or 0) + 1,
+        firstSeen = (prev and prev.firstSeen) or now,
+        lastSeen = now,
+        activeZoneQuests = copyZone or (prev and prev.activeZoneQuests) or nil,
+        inferredUnlock = prev and prev.inferredUnlock or nil,
+    }
+    return recMap[questID]
+end
+
+function Config:RecordQuestieMismatchTelemetry(questID, info)
+    if type(questID) ~= "number" or questID <= 0 then return nil end
+    info = info or {}
+    local now = (_G.time and _G.time()) or (_G.GetTime and math.floor(_G.GetTime())) or 0
+    local recMap = self:GetRecordedIneligibleQuests()
+    local prev = recMap[questID]
+    local copyReps = ShallowCopyReps(info.reps)
+    recMap[questID] = {
+        questID = questID,
+        name = info.name or (prev and prev.name) or nil,
+        npcID = info.npcID or (prev and prev.npcID) or nil,
+        zoneMapID = info.zoneMapID or (prev and prev.zoneMapID) or nil,
+        level = info.level or (prev and prev.level) or nil,
+        race = info.race or (prev and prev.race) or nil,
+        classFile = info.classFile or (prev and prev.classFile) or nil,
+        faction = info.faction or (prev and prev.faction) or nil,
+        reps = copyReps or (prev and prev.reps) or nil,
+        reason = info.reason or (prev and prev.reason) or "questie_mismatch",
+        missingCount = (prev and prev.missingCount or 0) + 1,
+        firstSeen = (prev and prev.firstSeen) or now,
+        lastSeen = now,
+        activeZoneQuests = prev and prev.activeZoneQuests or nil,
+        inferredUnlock = prev and prev.inferredUnlock or nil,
+    }
+    return recMap[questID]
+end
+
+function Config:ClearIneligibleQuestForChar(questID, unlockCtx)
+    if type(questID) ~= "number" or questID <= 0 then return false end
+    local charMap = self:GetCharIneligibleQuests()
+    local hadEntry = (charMap[questID] ~= nil)
+    charMap[questID] = nil
+    if unlockCtx then
+        local recMap = self:GetRecordedIneligibleQuests()
+        local rec = recMap[questID]
+        if rec then
+            local now = (_G.time and _G.time()) or (_G.GetTime and math.floor(_G.GetTime())) or 0
+            rec.inferredUnlock = {
+                afterQuestID = unlockCtx.lastTurnedInQuestID,
+                atLevel = unlockCtx.level,
+                reason = unlockCtx.reason,
+                reps = ShallowCopyReps(unlockCtx.reps),
+                unlockedAt = now,
+            }
+        end
+    end
+    return hadEntry
+end
+
+function Config:RevalidateIneligibleQuestsForZone(zoneMapID, reason)
+    local charMap = self:GetCharIneligibleQuests()
+    local clearAll = (reason == "PLAYER_LEVEL_UP" or reason == "UPDATE_FACTION" or zoneMapID == nil)
+    local cleared = {}
+    for qID, entry in pairs(charMap) do
+        if clearAll or (type(entry) == "table" and entry.zoneMapID == zoneMapID) or (type(entry) == "table" and entry.zoneMapID == nil) then
+            cleared[#cleared + 1] = qID
+        end
+    end
+    for _, qID in ipairs(cleared) do
+        charMap[qID] = nil
+    end
+    return cleared
+end
+
+function Config:ResetIneligibleQuests()
+    local charMap = self:GetCharIneligibleQuests()
+    local cleared = {}
+    for qID in pairs(charMap) do
+        cleared[#cleared + 1] = qID
+        charMap[qID] = nil
+    end
+    return cleared
+end

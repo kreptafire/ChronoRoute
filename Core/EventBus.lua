@@ -167,6 +167,9 @@ EventBus.EVENTS = {
     "ADDON_LOADED",
     "EDIT_MODE_LAYOUTS_UPDATED",
     "SUPER_TRACKING_CHANGED",
+    "GOSSIP_SHOW",
+    "QUEST_GREETING",
+    "QUEST_DETAIL",
 }
 
 local function PrimaryLoc(node, plan)
@@ -1835,6 +1838,88 @@ function EventBus:HandleQuestProgressUpdate(event)
         for qID in pairs(progressedQuestIDs) do
             self:RecordRecentQuestProgress(qID, livePos)
         end
+
+        -- Active-kill promotion: if player is actively progressing an incomplete quest in the field
+        -- while Step #1 is a distant unrelated pickup (> 160y), promote that active quest immediately
+        -- so the golden boundary + cyan dotted corridor activate right away.
+        local first = plan.orderedNodes and plan.orderedNodes[1]
+        local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+        if first and first.kind == "pickup"
+            and plan.preset ~= "turnins" and plan.mode ~= "dungeon_prep"
+            and not (pinnedID and first.questID == pinnedID)
+            and livePos
+            and MinPosToNodeLocations(livePos, first) > 160
+        then
+            local firstRec = first.questID and plan.graph and plan.graph.quests and plan.graph.quests[first.questID]
+            local rs = CR.Solver and CR.Solver.RouteSolver
+            local promoted = false
+            for qID in pairs(progressedQuestIDs) do
+                local lq = liveActive[qID]
+                if lq and lq.isComplete ~= true and qID ~= first.questID then
+                    local objNode, objIdx = nil, nil
+                    for idx = 2, #(plan.orderedNodes or {}) do
+                        local n = plan.orderedNodes[idx]
+                        if n and n.kind == "objective" and n.questID == qID then
+                            objNode = n
+                            objIdx = idx
+                            break
+                        end
+                    end
+                    if not objNode and plan.graph and plan.graph.nodes then
+                        for _, n in pairs(plan.graph.nodes) do
+                            if n and n.kind == "objective" and n.questID == qID then
+                                objNode = n
+                                break
+                            end
+                        end
+                    end
+                    local hasOverlap = firstRec and rs and rs.ComputePickupObjectiveOverlap
+                        and (rs:ComputePickupObjectiveOverlap(firstRec, objNode or { questID = qID, kind = "objective" }, plan.graph) ~= nil)
+                    if not hasOverlap then
+                        if not objNode then
+                            local recQ = plan.graph and plan.graph.quests and plan.graph.quests[qID]
+                            local objRec = recQ and recQ.objectives and recQ.objectives[1]
+                            objNode = {
+                                key = "obj:" .. tostring(qID) .. ":1",
+                                kind = "objective",
+                                questID = qID,
+                                objectiveIndex = 1,
+                                locations = (objRec and objRec.locations) or {},
+                                label = (recQ and recQ.name) or ("Quest " .. tostring(qID)),
+                            }
+                        end
+                        if objIdx and objIdx >= 2 and plan.orderedNodes[objIdx] == objNode then
+                            table.remove(plan.orderedNodes, objIdx)
+                        end
+                        table.insert(plan.orderedNodes, 1, objNode)
+                        promoted = true
+                        break
+                    end
+                end
+            end
+            if promoted then
+                self._lastAreasKey = nil
+                self._lastAreasResult = nil
+                local guid = CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
+                if guid then
+                    if guid.InvalidateCache then guid:InvalidateCache() end
+                    guid._lastTargetKey = nil
+                    guid._lastQuestID = nil
+                end
+                local bagSig, objSig, finSig = ComputeQuestBagSignature(plan, prevSnap)
+                self._lastQuestSigPlan = plan
+                self._lastQuestBagSig = bagSig
+                self._lastQuestObjSig = objSig
+                self._lastQuestObjFinSig = finSig
+                self:DispatchPlan(plan, prevSnap)
+                if prof and t0 then
+                    local ms, kb = prof:End("HandleQuestProgressUpdate", t0, m0, "active_kill_promoted")
+                    prof:RecordEvent(event or "QUEST_LOG_UPDATE", "objective_progress_promoted", ms, kb)
+                end
+                return "objective_progress_promoted"
+            end
+        end
+
         local newOverlapSig = ComputeOverlapGroupSignature(plan, prevSnap, CR.lastAreaRes)
         self._lastOverlapPlan = plan
         self._lastOverlapGroupSig = newOverlapSig
@@ -1916,6 +2001,356 @@ local function HandleZoneExhaustion(self, plan, config)
         plan.modeSignature = CR.Solver.RouteSolver:ComputeModeSignature(autoCfg)
     end
     CR:Print("Finished quests in " .. tostring(oldName or ("zone " .. tostring(oldID))) .. " — resuming full Auto routing.")
+end
+
+local QUESTIE_LOCK_REASON_PREFIXES = {
+    "prereq_all:", "prereq_any", "min_rep:", "faction", "race",
+    "class", "min_level", "max_level", "exclusive", "superseded", "verified_ineligible:",
+}
+
+local function IsQuestieEligibilityLockReason(reason)
+    if type(reason) ~= "string" then return false end
+    for _, pref in ipairs(QUESTIE_LOCK_REASON_PREFIXES) do
+        if reason == pref or reason:sub(1, #pref) == pref then
+            return true
+        end
+    end
+    return false
+end
+
+local function ApplyQuestieRuntimeSuppress(questID, reason)
+    if type(questID) ~= "number" or questID <= 0 then return false end
+    if not _G.QuestieLoader or type(_G.QuestieLoader.ImportModule) ~= "function" then
+        return false
+    end
+    local okC, qc = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieCorrections")
+    if not okC or type(qc) ~= "table" then return false end
+    if type(qc.SuppressRuntimeQuest) == "function" then
+        local okS, res = pcall(qc.SuppressRuntimeQuest, questID, reason)
+        return okS and res == true
+    end
+    if type(qc.hiddenQuests) == "table" then
+        if qc.hiddenQuests[questID] == true and not (qc.runtimeHiddenQuests and qc.runtimeHiddenQuests[questID]) then
+            return false
+        end
+        qc.runtimeHiddenQuests = qc.runtimeHiddenQuests or {}
+        qc.hiddenQuests[questID] = true
+        qc.runtimeHiddenQuests[questID] = tostring(reason or "runtime_suppressed")
+        local okM, qMap = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieMap")
+        if okM and type(qMap) == "table" and type(qMap.UnloadQuestFrames) == "function" then
+            if coroutine and coroutine.running and not coroutine.running() then
+                local co = coroutine.create(function() qMap:UnloadQuestFrames(questID) end)
+                pcall(coroutine.resume, co)
+            else
+                pcall(qMap.UnloadQuestFrames, qMap, questID)
+            end
+        end
+        return true
+    end
+    return false
+end
+
+local function ApplyQuestieRuntimeUnsuppress(questID)
+    if type(questID) ~= "number" or questID <= 0 then return false end
+    if not _G.QuestieLoader or type(_G.QuestieLoader.ImportModule) ~= "function" then
+        return false
+    end
+    local okC, qc = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieCorrections")
+    if not okC or type(qc) ~= "table" then return false end
+    if type(qc.UnsuppressRuntimeQuest) == "function" then
+        local okU, res = pcall(qc.UnsuppressRuntimeQuest, questID)
+        return okU and res == true
+    end
+    if type(qc.runtimeHiddenQuests) == "table" and qc.runtimeHiddenQuests[questID] ~= nil then
+        qc.runtimeHiddenQuests[questID] = nil
+        if type(qc.hiddenQuests) == "table" then
+            qc.hiddenQuests[questID] = nil
+        end
+        return true
+    end
+    return false
+end
+
+local function ExtractNpcIDFromGUID(guid)
+    if type(guid) ~= "string" then return nil end
+    local npcStr = guid:match("^Creature%-[^%-]+%-[^%-]+%-[^%-]+%-[^%-]+%-(%d+)%-")
+    return npcStr and tonumber(npcStr) or nil
+end
+
+local function CollectTrackedReps(snapshot)
+    local cap = CR.Compat and CR.Compat.CharacterAPI
+    local reps = (snapshot and snapshot.reputations) or (cap and cap.GetReputations and cap:GetReputations())
+    if type(reps) ~= "table" then return nil end
+    local trackedList = (cap and cap.TRACKED_REP_FACTIONS) or { 576, 2747 }
+    local out, hasAny = {}, false
+    for _, fid in ipairs(trackedList) do
+        if type(reps[fid]) == "number" then
+            out[fid] = reps[fid]
+            hasAny = true
+        end
+    end
+    return hasAny and out or nil
+end
+
+local function QuestieHasAvailablePin(questID)
+    if not _G.QuestieLoader or type(_G.QuestieLoader.ImportModule) ~= "function" then
+        return false
+    end
+    local okM, qMap = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieMap")
+    if not okM or type(qMap) ~= "table" or type(qMap.questIdFrames) ~= "table" then
+        return false
+    end
+    local frames = qMap.questIdFrames[questID]
+    if type(frames) ~= "table" then return false end
+    for _, val in pairs(frames) do
+        local f = (type(val) == "string" and _G[val]) or val
+        if type(f) == "table" and type(f.data) == "table" and f.data.Type == "available" then
+            return true
+        end
+    end
+    return false
+end
+
+function EventBus:VerifyNpcQuestEligibility(event)
+    local guid = _G.UnitGUID and _G.UnitGUID("npc")
+    local npcID = ExtractNpcIDFromGUID(guid)
+    if not npcID then
+        return 0, 0
+    end
+
+    local now = (_G.GetTime and _G.GetTime()) or 0
+    if event == "GOSSIP_SHOW" or event == "QUEST_GREETING" then
+        self._lastNpcMenuNpcID = npcID
+        self._lastNpcMenuAt = now
+    elseif event == "QUEST_DETAIL" and self._lastNpcMenuNpcID == npcID and (now - (self._lastNpcMenuAt or -999)) <= 15 then
+        local qid = _G.GetQuestID and _G.GetQuestID()
+        if type(qid) == "number" and qid > 0 and CR.Config and CR.Config.ClearIneligibleQuestForChar then
+            local snap = CR.lastSnapshot or {}
+            local had = CR.Config:ClearIneligibleQuestForChar(qid, {
+                lastTurnedInQuestID = self._lastTurnedInQuestID,
+                level = snap.level,
+                reason = "npc_offered_after_change",
+                reps = CollectTrackedReps(snap),
+            })
+            if had then
+                ApplyQuestieRuntimeUnsuppress(qid)
+                self:MarkDirty("verified_ineligible", false, 0.05)
+                return 0, 1
+            end
+        end
+        return 0, 0
+    end
+
+    local qapi = CR.Compat and CR.Compat.QuestAPI
+    local activeQuests = (qapi and qapi.GetActiveQuests and qapi:GetActiveQuests())
+        or (CR.lastSnapshot and CR.lastSnapshot.activeQuests)
+        or {}
+    local activeCount = 0
+    for _ in pairs(activeQuests) do activeCount = activeCount + 1 end
+    local maxCap = (qapi and qapi.GetMaxQuestLogCap and qapi:GetMaxQuestLogCap()) or 40
+    local logFull = activeCount >= maxCap
+
+    local offeredByID, offeredByTitle = {}, {}
+    local function addOffered(qid, title)
+        if type(qid) == "number" and qid > 0 then
+            offeredByID[qid] = true
+        end
+        if type(title) == "string" and title ~= "" then
+            offeredByTitle[title:lower()] = true
+        end
+    end
+
+    if event == "GOSSIP_SHOW" then
+        if _G.C_GossipInfo and type(_G.C_GossipInfo.GetAvailableQuests) == "function" then
+            local okG, list = pcall(_G.C_GossipInfo.GetAvailableQuests)
+            if okG and type(list) == "table" then
+                for _, entry in ipairs(list) do
+                    if type(entry) == "table" then
+                        addOffered(entry.questID or entry.questId, entry.title)
+                    end
+                end
+            end
+        elseif type(_G.GetGossipAvailableQuests) == "function" then
+            local okG, res = pcall(function() return { _G.GetGossipAvailableQuests() } end)
+            if okG and type(res) == "table" then
+                for i = 1, #res do
+                    if type(res[i]) == "string" and i % 7 == 1 then
+                        addOffered(nil, res[i])
+                    end
+                end
+            end
+        end
+    elseif event == "QUEST_GREETING" then
+        local num = (type(_G.GetNumAvailableQuests) == "function" and _G.GetNumAvailableQuests()) or 0
+        for i = 1, num do
+            local title = _G.GetAvailableTitle and _G.GetAvailableTitle(i)
+            local qid = nil
+            if type(_G.GetAvailableQuestInfo) == "function" then
+                local okI, _, _, _, _, r5 = pcall(_G.GetAvailableQuestInfo, i)
+                if okI and type(r5) == "number" and r5 > 0 then qid = r5 end
+            end
+            addOffered(qid, title)
+        end
+    elseif event == "QUEST_DETAIL" then
+        local qid = _G.GetQuestID and _G.GetQuestID()
+        local title = _G.GetTitleText and _G.GetTitleText()
+        addOffered(qid, title)
+    end
+
+    local graph = (CR.currentPlan and CR.currentPlan.graph) or self._cachedGraph
+    if not graph or type(graph.quests) ~= "table" then
+        return 0, 0
+    end
+
+    CR.Config:Init()
+    local charInelig = CR.Config.GetCharIneligibleQuests and CR.Config:GetCharIneligibleQuests() or {}
+    local snap = CR.lastSnapshot or {}
+    local lastCollapsed = self._lastCollapsed
+    local activeZoneQuests = nil
+
+    local suppressedCount, unsuppressedCount = 0, 0
+    for qID, rec in pairs(graph.quests) do
+        local startsAtNpc = false
+        for _, loc in ipairs((type(rec) == "table" and rec.starters) or {}) do
+            if loc and loc.npcID == npcID then
+                startsAtNpc = true
+                break
+            end
+        end
+        if startsAtNpc and not CR.IsQuestCompleted(qID, snap) and not activeQuests[qID] then
+            local isOffered = offeredByID[qID] == true
+                or (type(rec.name) == "string" and offeredByTitle[rec.name:lower()] == true)
+            if isOffered then
+                if charInelig[qID] then
+                    CR.Config:ClearIneligibleQuestForChar(qID, {
+                        lastTurnedInQuestID = self._lastTurnedInQuestID,
+                        level = snap.level,
+                        reason = "npc_offered_after_change",
+                        reps = CollectTrackedReps(snap),
+                    })
+                    ApplyQuestieRuntimeUnsuppress(qID)
+                    unsuppressedCount = unsuppressedCount + 1
+                end
+            elseif not logFull and not charInelig[qID] then
+                local st = lastCollapsed and lastCollapsed.nodeStates and lastCollapsed.nodeStates["pickup:" .. tostring(qID)]
+                local crThoughtEligible = (st ~= nil and st.status == "ready")
+                if crThoughtEligible or QuestieHasAvailablePin(qID) then
+                    if not activeZoneQuests then
+                        activeZoneQuests = {}
+                        local qZone = rec.zoneMapID or (snap.position and snap.position.uiMapID)
+                        for aqID in pairs(activeQuests) do
+                            local aqRec = graph.quests[aqID]
+                            if not qZone or (aqRec and aqRec.zoneMapID == qZone) then
+                                activeZoneQuests[#activeZoneQuests + 1] = aqID
+                            end
+                        end
+                        table.sort(activeZoneQuests)
+                    end
+                    CR.Config:RecordIneligibleQuest(qID, {
+                        name = rec.name,
+                        npcID = npcID,
+                        zoneMapID = rec.zoneMapID or (snap.position and snap.position.uiMapID),
+                        level = snap.level,
+                        race = snap.raceFile,
+                        classFile = snap.classFile,
+                        faction = snap.faction,
+                        reason = "npc_not_offered",
+                        activeZoneQuests = activeZoneQuests,
+                        reps = CollectTrackedReps(snap),
+                    })
+                    ApplyQuestieRuntimeSuppress(qID, "npc_not_offered")
+                    suppressedCount = suppressedCount + 1
+                end
+            end
+        end
+    end
+
+    if suppressedCount > 0 or unsuppressedCount > 0 then
+        self:MarkDirty("verified_ineligible", false, 0.05)
+        CR:Debug("NPC eligibility check on NPC", npcID, "suppressed=", suppressedCount, "unsuppressed=", unsuppressedCount)
+    end
+    return suppressedCount, unsuppressedCount
+end
+
+function EventBus:SyncQuestieEligibilitySuppressions(collapsed, snapshot)
+    self._lastCollapsed = collapsed
+    if not _G.QuestieLoader or type(_G.QuestieLoader.ImportModule) ~= "function" then
+        return 0, 0
+    end
+    CR.Config:Init()
+    local charInelig = CR.Config.GetCharIneligibleQuests and CR.Config:GetCharIneligibleQuests() or {}
+    local suppressedCount, unsuppressedCount = 0, 0
+
+    for qID, entry in pairs(charInelig) do
+        if type(qID) == "number" and ApplyQuestieRuntimeSuppress(qID, type(entry) == "table" and entry.reason or "npc_not_offered") then
+            suppressedCount = suppressedCount + 1
+        end
+    end
+
+    local okM, qMap = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieMap")
+    local nodeStates = collapsed and collapsed.nodeStates
+    local quests = (collapsed and collapsed.graph and collapsed.graph.quests) or {}
+    if okM and type(qMap) == "table" and type(qMap.questIdFrames) == "table" and type(nodeStates) == "table" then
+        local toSuppress = {}
+        for qID, frames in pairs(qMap.questIdFrames) do
+            if type(qID) == "number" and type(frames) == "table" and not charInelig[qID] then
+                local hasAvailablePin = false
+                for _, val in pairs(frames) do
+                    local f = (type(val) == "string" and _G[val]) or val
+                    if type(f) == "table" and type(f.data) == "table" and f.data.Type == "available" then
+                        hasAvailablePin = true
+                        break
+                    end
+                end
+                if hasAvailablePin then
+                    local st = nodeStates["pickup:" .. tostring(qID)]
+                    if st and st.status == "locked" and IsQuestieEligibilityLockReason(st.reason) then
+                        toSuppress[#toSuppress + 1] = { qID = qID, reason = st.reason }
+                    end
+                end
+            end
+        end
+        for _, item in ipairs(toSuppress) do
+            if ApplyQuestieRuntimeSuppress(item.qID, "questie_mismatch:" .. item.reason) then
+                suppressedCount = suppressedCount + 1
+            end
+            if CR.Config.RecordQuestieMismatchTelemetry then
+                local rec = quests[item.qID]
+                local starterLoc = rec and rec.starters and rec.starters[1]
+                CR.Config:RecordQuestieMismatchTelemetry(item.qID, {
+                    name = rec and rec.name,
+                    npcID = starterLoc and starterLoc.npcID,
+                    zoneMapID = rec and rec.zoneMapID or (snapshot and snapshot.position and snapshot.position.uiMapID),
+                    level = snapshot and snapshot.level,
+                    race = snapshot and snapshot.raceFile,
+                    classFile = snapshot and snapshot.classFile,
+                    faction = snapshot and snapshot.faction,
+                    reason = "questie_mismatch:" .. item.reason,
+                    reps = CollectTrackedReps(snapshot),
+                })
+            end
+        end
+    end
+
+    local okC, qc = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieCorrections")
+    if okC and type(qc) == "table" and type(qc.runtimeHiddenQuests) == "table" and type(nodeStates) == "table" then
+        local toUnsuppress = {}
+        for qID in pairs(qc.runtimeHiddenQuests) do
+            if type(qID) == "number" and not charInelig[qID] then
+                local st = nodeStates["pickup:" .. tostring(qID)]
+                if st and st.status == "ready" then
+                    toUnsuppress[#toUnsuppress + 1] = qID
+                end
+            end
+        end
+        for _, qID in ipairs(toUnsuppress) do
+            if ApplyQuestieRuntimeUnsuppress(qID) then
+                unsuppressedCount = unsuppressedCount + 1
+            end
+        end
+    end
+
+    return suppressedCount, unsuppressedCount
 end
 
 local function FinalizeSolvedPlan(self, plan, snapshot, skippedNodes, config)
@@ -2019,6 +2454,7 @@ function CR:RunSolveNow(options)
         if prof and sz0 then prof:End("RouteSolver:StabilizePlan", sz0, szm0) end
     end
     plan = FinalizeSolvedPlan(self, plan, snapshot, skippedNodes, config)
+    EventBus:SyncQuestieEligibilitySuppressions(collapsed, snapshot)
     EventBus:DispatchPlan(plan, snapshot)
     return plan, collapsed, clusters
 end
@@ -2085,6 +2521,7 @@ function EventBus:PumpJob()
             end
         end
         plan = FinalizeSolvedPlan(self, plan, self._pendingSnapshot, finalSkippedNodes, nil)
+        self:SyncQuestieEligibilitySuppressions(self._pendingCollapsed, self._pendingSnapshot)
         local dispatchSnap = self._pendingSnapshot
         local capNow = CR.Compat and CR.Compat.CharacterAPI
         if dispatchSnap and capNow and capNow.GetPosition then
@@ -2722,14 +3159,28 @@ function EventBus:EnsureEventFrame()
                 EventBus:HandleQuestProgressUpdate(event)
             end
             return
+        elseif event == "GOSSIP_SHOW" or event == "QUEST_GREETING" or event == "QUEST_DETAIL" then
+            EventBus:VerifyNpcQuestEligibility(event)
+            return
         elseif event == "QUEST_TURNED_IN" then
             CR.Config:Init()
             if type(arg1) == "number" and arg1 > 0 then
+                EventBus._lastTurnedInQuestID = arg1
                 if CR.Compat.QuestAPI and CR.Compat.QuestAPI.MarkQuestCompleted then
                     CR.Compat.QuestAPI:MarkQuestCompleted(arg1)
                 end
                 EventBus._pendingTurnedInQuests = EventBus._pendingTurnedInQuests or {}
                 EventBus._pendingTurnedInQuests[arg1] = true
+                if CR.Config.RevalidateIneligibleQuestsForZone then
+                    local g = (CR.currentPlan and CR.currentPlan.graph) or EventBus._cachedGraph
+                    local qRec = g and g.quests and g.quests[arg1]
+                    local zID = (qRec and qRec.zoneMapID)
+                        or (CR.lastSnapshot and CR.lastSnapshot.position and CR.lastSnapshot.position.uiMapID)
+                    local cleared = CR.Config:RevalidateIneligibleQuestsForZone(zID, "QUEST_TURNED_IN")
+                    for _, cqID in ipairs(cleared or {}) do
+                        ApplyQuestieRuntimeUnsuppress(cqID)
+                    end
+                end
             end
             EventBus._lastAreasKey = nil
             EventBus._lastAreasResult = nil
@@ -2752,6 +3203,16 @@ function EventBus:EnsureEventFrame()
                 EventBus._pendingAcceptedQuests[acceptedID] = true
                 if CR.Config and CR.Config.RemoveSkippedForQuest then
                     CR.Config:RemoveSkippedForQuest(acceptedID)
+                end
+                if CR.Config and CR.Config.ClearIneligibleQuestForChar then
+                    local snap = CR.lastSnapshot
+                    CR.Config:ClearIneligibleQuestForChar(acceptedID, {
+                        lastTurnedInQuestID = EventBus._lastTurnedInQuestID,
+                        level = snap and snap.level,
+                        reason = "quest_accepted",
+                        reps = CollectTrackedReps(snap),
+                    })
+                    ApplyQuestieRuntimeUnsuppress(acceptedID)
                 end
             end
             if not EventBus._cachedGraph or not EventBus._cachedGraph.quests
@@ -2779,20 +3240,44 @@ function EventBus:EnsureEventFrame()
             if CR.Automation.ClassTrainerRouting and CR.Automation.ClassTrainerRouting.OnLevelUp then
                 CR.Automation.ClassTrainerRouting:OnLevelUp(arg1)
             end
+            if CR.Config and CR.Config.RevalidateIneligibleQuestsForZone then
+                local cleared = CR.Config:RevalidateIneligibleQuestsForZone(nil, "PLAYER_LEVEL_UP")
+                for _, cqID in ipairs(cleared or {}) do
+                    ApplyQuestieRuntimeUnsuppress(cqID)
+                end
+            end
             EventBus:InvalidateGraphCache()
         elseif event == "UPDATE_FACTION" then
             local cap = CR.Compat and CR.Compat.CharacterAPI
-            local prevTimbermaw = cap and cap._cachedReps and cap._cachedReps[576]
+            local prevReps = cap and cap._cachedReps
+            local trackedList = (cap and cap.TRACKED_REP_FACTIONS) or { 576, 2747 }
+            local prevVals = {}
+            for _, fid in ipairs(trackedList) do
+                prevVals[fid] = prevReps and prevReps[fid] or nil
+            end
             if cap and cap.InvalidateReputations then
                 cap:InvalidateReputations()
             end
             if CR.currentPlan ~= nil and cap and cap.GetReputations then
-                local newTimbermaw = cap:GetReputations()[576]
-                if newTimbermaw == prevTimbermaw then
+                local newReps = cap:GetReputations() or {}
+                local anyChanged = false
+                for _, fid in ipairs(trackedList) do
+                    if newReps[fid] ~= prevVals[fid] then
+                        anyChanged = true
+                        break
+                    end
+                end
+                if not anyChanged then
                     return
                 end
             end
-            EventBus:MarkDirty("UPDATE_FACTION", false, 1.0)
+            if CR.Config and CR.Config.RevalidateIneligibleQuestsForZone then
+                local cleared = CR.Config:RevalidateIneligibleQuestsForZone(nil, "UPDATE_FACTION")
+                for _, cqID in ipairs(cleared or {}) do
+                    ApplyQuestieRuntimeUnsuppress(cqID)
+                end
+            end
+            EventBus:MarkDirty("UPDATE_FACTION", false, 0.5)
             return
         elseif event == "SKILL_LINES_CHANGED" then
             local cap = CR.Compat and CR.Compat.CharacterAPI
