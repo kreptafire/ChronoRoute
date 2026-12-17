@@ -267,11 +267,12 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
     return score, travelSec, denom
 end
 
-function Scoring:RankClusters(clusters, fromPos, snapshot, config, oracle, collapsed)
+function Scoring:RankClusters(clusters, fromPos, snapshot, config, oracle, collapsed, maybeYield)
     local entries = {}
     local byCluster = {}
 
     for _, cluster in ipairs(clusters or {}) do
+        if maybeYield then maybeYield() end
         local baseScore, travelSec, denom = self:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collapsed)
         if baseScore >= 0 then
             local entry = {
@@ -301,6 +302,7 @@ function Scoring:RankClusters(clusters, fromPos, snapshot, config, oracle, colla
     local SPEED_YPS = 10.0
 
     for _, entry in ipairs(entries) do
+        if maybeYield then maybeYield() end
         local c = entry.cluster
         local bestCont = 0
         for _, nb1 in ipairs(c.neighbors or {}) do

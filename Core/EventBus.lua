@@ -191,6 +191,7 @@ end
 function EventBus:DispatchPlan(plan, snapshot, opts)
     local prof = CR.Profiler
     local dt0, dm0 = prof and prof:Begin("EventBus:DispatchPlan")
+    self._inFlightStructSig = nil
     CR.currentPlan = plan
     CR.lastSnapshot = snapshot
 
@@ -250,7 +251,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         self._lastSteerNodeID = first.id
 
         local legKind = (activeLeg and activeLeg.kind) or (journey and journey.mode) or "walk"
-        local isTransportLeg = (legKind == "taxi" or legKind == "boat" or legKind == "zeppelin" or legKind == "tram" or legKind == "spell" or legKind == "item_teleport" or legKind == "hearth")
+        local isTransportLeg = (legKind == "taxi" or legKind == "boat" or legKind == "zeppelin" or legKind == "tram" or legKind == "portal" or legKind == "spell" or legKind == "item_teleport" or legKind == "hearth")
         local inQuestArea = (areaRes and areaRes.mode == "in_area") == true
 
         if isTransportLeg then
@@ -540,6 +541,7 @@ function EventBus:InvalidateGraphCache()
     self._cachedGraph = nil
     self._lastAreasKey = nil
     self._lastAreasResult = nil
+    self._inFlightStructSig = nil
 end
 
 local function ComputeProviderKey(snapshot, options)
@@ -850,6 +852,64 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
     return "noop"
 end
 
+local function ComputeStructuralQuestSig(activeQuests)
+    if type(activeQuests) ~= "table" then return "" end
+    local qIDs = {}
+    for qID in pairs(activeQuests) do
+        if type(qID) == "number" and qID > 0 then
+            qIDs[#qIDs + 1] = qID
+        end
+    end
+    table.sort(qIDs)
+    local parts = {}
+    for i = 1, #qIDs do
+        local qID = qIDs[i]
+        local q = activeQuests[qID]
+        local mask = 0
+        local bitVal = 1
+        for _, ob in ipairs((q and q.objectives) or {}) do
+            local done = ob and (ob.finished == true or (type(ob.numRequired) == "number" and ob.numRequired > 0 and (ob.numFulfilled or 0) >= ob.numRequired))
+            if done then mask = mask + bitVal end
+            bitVal = bitVal * 2
+        end
+        parts[i] = string.format("%d:%d:%d", qID, (q and q.isComplete == true) and 1 or 0, mask)
+    end
+    return table.concat(parts, ";")
+end
+
+local function IsObjFinished(ob)
+    return (ob and (ob.finished == true or (type(ob.numRequired) == "number" and ob.numRequired > 0 and (ob.numFulfilled or 0) >= ob.numRequired))) == true
+end
+
+function EventBus:RefreshStepAreaBorders(plan, snapshot)
+    local first = plan and plan.orderedNodes and plan.orderedNodes[1]
+    if not first or first.kind ~= "objective" or not snapshot or not snapshot.position then
+        return
+    end
+    if not (CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.BuildObjectiveAreas) then
+        return
+    end
+    local td = CR.UI and CR.UI.TrackerDock
+    local areaRes = CR.Navigation.ObjectiveAreaGuidance.Evaluate
+        and CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, snapshot.position, plan.graph)
+        or CR.lastAreaRes
+    local steerPos = (areaRes and areaRes.target) or PrimaryLoc(first, plan) or snapshot.position
+    local aTitle, aSub = nil, nil
+    if td and td.BuildArrowObjectiveText then
+        aTitle, aSub = td:BuildArrowObjectiveText(first, plan, snapshot, areaRes)
+    end
+    local cleanTitle = tostring(aTitle or first.id):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+    local areas = CR.Navigation.ObjectiveAreaGuidance:BuildObjectiveAreas(
+        first, plan, snapshot.position, snapshot,
+        { steerPos = steerPos, title = cleanTitle, subtitle = aSub }
+    )
+    self._lastAreasKey = nil
+    self._lastAreasResult = areas or false
+    if CR.Navigation.MapLines and CR.Navigation.MapLines.SetObjectiveAreas then
+        CR.Navigation.MapLines:SetObjectiveAreas(areas, true)
+    end
+end
+
 function EventBus:HandleQuestProgressUpdate(event)
     local prof = CR.Profiler
     local t0, m0 = prof and prof:Begin("HandleQuestProgressUpdate", true)
@@ -876,7 +936,10 @@ function EventBus:HandleQuestProgressUpdate(event)
     local prevActive = prevSnap.activeQuests
     local structuralChange = false
     local questSetChanged = false
+    local questCompletedChanged = false
+    local objDoneChanged = false
     local progressChange = false
+    local objDoneQuests = {}
     local progressedQuestIDs = {}
 
     for qID in pairs(prevActive) do
@@ -896,8 +959,9 @@ function EventBus:HandleQuestProgressUpdate(event)
             questSetChanged = true
             self._pendingAcceptedQuests = self._pendingAcceptedQuests or {}
             self._pendingAcceptedQuests[qID] = true
-        elseif not structuralChange then
+        else
             if (lq.isComplete == true) ~= (pq.isComplete == true) then
+                questCompletedChanged = true
                 structuralChange = true
             else
                 local lobjs = lq.objectives or {}
@@ -907,11 +971,11 @@ function EventBus:HandleQuestProgressUpdate(event)
                 else
                     for oi, lo in ipairs(lobjs) do
                         local po = pobjs[oi]
-                        local lDone = lo and (lo.finished == true or (type(lo.numRequired) == "number" and lo.numRequired > 0 and (lo.numFulfilled or 0) >= lo.numRequired)) == true
-                        local pDone = po and (po.finished == true or (type(po.numRequired) == "number" and po.numRequired > 0 and (po.numFulfilled or 0) >= po.numRequired)) == true
+                        local lDone = IsObjFinished(lo)
+                        local pDone = IsObjFinished(po)
                         if lDone ~= pDone then
-                            structuralChange = true
-                            break
+                            objDoneChanged = true
+                            objDoneQuests[qID] = true
                         end
                         if (lo and lo.numFulfilled or 0) > (po and po.numFulfilled or 0) then
                             progressedQuestIDs[qID] = true
@@ -925,24 +989,81 @@ function EventBus:HandleQuestProgressUpdate(event)
         end
     end
 
+    -- Evaluate whether a sub-objective completion still leaves Step #1 active & valid without re-solving.
+    local step1ObjSubcompleted = false
+    if not structuralChange and objDoneChanged then
+        local first = plan.orderedNodes and plan.orderedNodes[1]
+        if not first then
+            structuralChange = true
+        else
+            for qID in pairs(objDoneQuests) do
+                if first.kind == "objective" and first.questID == qID then
+                    local liveQ = liveActive[qID]
+                    local liveObjs = liveQ and liveQ.objectives or {}
+                    local hasRemainingInStep = false
+                    if type(first.objectiveIndices) == "table" and #first.objectiveIndices > 0 then
+                        for _, idx in ipairs(first.objectiveIndices) do
+                            if liveObjs[idx] and not IsObjFinished(liveObjs[idx]) then
+                                hasRemainingInStep = true
+                                break
+                            end
+                        end
+                    else
+                        local idx = first.objectiveIndex or 1
+                        if liveObjs[idx] and not IsObjFinished(liveObjs[idx]) then
+                            hasRemainingInStep = true
+                        end
+                    end
+                    if not hasRemainingInStep then
+                        structuralChange = true
+                        break
+                    else
+                        step1ObjSubcompleted = true
+                    end
+                end
+            end
+        end
+    end
+
     if structuralChange then
+        local structSig = ComputeStructuralQuestSig(liveActive)
+        local sigEvalSnap = {}
+        for k, v in pairs(prevSnap) do sigEvalSnap[k] = v end
+        sigEvalSnap.activeQuests = liveActive
+        local bagSig, objSig, finSig = ComputeQuestBagSignature(plan, sigEvalSnap)
+        self._lastQuestSigPlan = plan
+        self._lastQuestBagSig = bagSig
+        self._lastQuestObjSig = objSig
+        self._lastQuestObjFinSig = finSig
+
+        if structSig ~= "" and self._inFlightStructSig == structSig and (self.timerPending or self.activeJob) then
+            if prof and t0 then
+                local ms, kb = prof:End("HandleQuestProgressUpdate", t0, m0, "coalesced")
+                prof:RecordEvent(event or "QUEST_LOG_UPDATE", "noop", ms, kb)
+            end
+            return "noop"
+        end
+        self._inFlightStructSig = structSig
+
         if questSetChanged then
             self:InvalidateGraphCache()
+            self._inFlightStructSig = structSig
+        else
+            self._lastAreasKey = nil
+            self._lastAreasResult = nil
+            if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.InvalidateCache then
+                CR.Navigation.ObjectiveAreaGuidance:InvalidateCache()
+            end
         end
-        self._lastAreasKey = nil
-        self._lastAreasResult = nil
-        if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.InvalidateCache then
-            CR.Navigation.ObjectiveAreaGuidance:InvalidateCache()
-        end
-        self:MarkDirty(event or "QUEST_LOG_UPDATE", false, 0.08)
+        self:MarkDirty(event or "QUEST_LOG_UPDATE", false, 0.15)
         if prof and t0 then
-            local ms, kb = prof:End("HandleQuestProgressUpdate", t0, m0, "structural")
+            local ms, kb = prof:End("HandleQuestProgressUpdate", t0, m0, questCompletedChanged and "quest_complete" or "structural")
             prof:RecordEvent(event or "QUEST_LOG_UPDATE", "full_solve", ms, kb)
         end
         return "full_solve"
     end
 
-    if progressChange then
+    if progressChange or objDoneChanged then
         local prevOverlapSig = ComputeOverlapGroupSignature(plan, prevSnap, CR.lastAreaRes)
         prevSnap.activeQuests = liveActive
         local cap = CR.Compat and CR.Compat.CharacterAPI
@@ -963,6 +1084,20 @@ function EventBus:HandleQuestProgressUpdate(event)
         self._lastQuestObjSig = objSig
         self._lastQuestObjFinSig = finSig
         self:RefreshArrowProgressOnly(plan, prevSnap)
+        if step1ObjSubcompleted then
+            self._lastAreasKey = nil
+            self._lastAreasResult = nil
+            if _G.C_Timer and _G.C_Timer.After then
+                local snapRef, planRef = prevSnap, plan
+                _G.C_Timer.After(0, function()
+                    if CR.currentPlan == planRef then
+                        EventBus:RefreshStepAreaBorders(planRef, snapRef)
+                    end
+                end)
+            else
+                self:RefreshStepAreaBorders(plan, prevSnap)
+            end
+        end
         if newOverlapSig ~= prevOverlapSig then
             if CR.Automation and CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.UpdateActiveHighlights then
                 CR.Automation.RouteQuestTracker:UpdateActiveHighlights(plan, prevSnap)
@@ -972,8 +1107,9 @@ function EventBus:HandleQuestProgressUpdate(event)
             end
         end
         if prof and t0 then
-            local ms, kb = prof:End("HandleQuestProgressUpdate", t0, m0, "progress")
-            prof:RecordEvent(event or "QUEST_LOG_UPDATE", "objective_progress", ms, kb)
+            local actDetail = objDoneChanged and "objective_subcomplete" or "progress"
+            local ms, kb = prof:End("HandleQuestProgressUpdate", t0, m0, actDetail)
+            prof:RecordEvent(event or "QUEST_LOG_UPDATE", objDoneChanged and "objective_subcomplete" or "objective_progress", ms, kb)
         end
         return "objective_progress"
     end
@@ -1112,25 +1248,27 @@ function EventBus:PumpJob()
     local prof = CR.Profiler
     local status, plan = job:Step()
     if status == "ready" then
-        NotifyCalculatingProgress(true, 0.94, "Finalizing")
+        NotifyCalculatingProgress(true, 0.96, "Finalizing")
         self.activeJob = nil
         local active = self._pendingSnapshot and self._pendingSnapshot.activeQuests
         local sq, sn = CR.Config and CR.Config.GetSkippedLookup and CR.Config:GetSkippedLookup(active)
         local finalSkippedNodes = sn or self._pendingSkippedNodes
-        FilterSkippedPlanNodes(plan, finalSkippedNodes, sq)
-        if CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.StabilizePlan then
-            local sz0, szm0 = prof and prof:Begin("RouteSolver:StabilizePlan")
-            local prevCommitted = CR.currentPlan or (CR.Config and CR.Config.GetCommittedPlan and CR.Config:GetCommittedPlan())
-            plan = CR.Solver.RouteSolver:StabilizePlan(prevCommitted, plan, self._pendingCollapsed, self._pendingSnapshot, {
-                forceReplan = self._pendingForceReplanRun == true,
-                modeSignature = self._pendingModeSig,
-                skippedNodes = finalSkippedNodes,
-                skippedQuests = sq,
-                acceptedQuests = self._runAcceptedQuests,
-                turnedInQuests = self._runTurnedInQuests,
-                oracle = CR.Navigation and CR.Navigation.TravelOracle,
-            })
-            if prof and sz0 then prof:End("RouteSolver:StabilizePlan", sz0, szm0) end
+        if not (plan and plan._stabilizedByJob == true) then
+            FilterSkippedPlanNodes(plan, finalSkippedNodes, sq)
+            if CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.StabilizePlan then
+                local sz0, szm0 = prof and prof:Begin("RouteSolver:StabilizePlan")
+                local prevCommitted = CR.currentPlan or (CR.Config and CR.Config.GetCommittedPlan and CR.Config:GetCommittedPlan())
+                plan = CR.Solver.RouteSolver:StabilizePlan(prevCommitted, plan, self._pendingCollapsed, self._pendingSnapshot, {
+                    forceReplan = self._pendingForceReplanRun == true,
+                    modeSignature = self._pendingModeSig,
+                    skippedNodes = finalSkippedNodes,
+                    skippedQuests = sq,
+                    acceptedQuests = self._runAcceptedQuests,
+                    turnedInQuests = self._runTurnedInQuests,
+                    oracle = CR.Navigation and CR.Navigation.TravelOracle,
+                })
+                if prof and sz0 then prof:End("RouteSolver:StabilizePlan", sz0, szm0) end
+            end
         end
         if CR.Automation and CR.Automation.VendorRouting and CR.Automation.VendorRouting.InjectVendorStep then
             plan = CR.Automation.VendorRouting:InjectVendorStep(plan, self._pendingSnapshot, finalSkippedNodes)
@@ -1278,10 +1416,24 @@ function EventBus:MarkDirty(reason, immediate, customDelay)
                     detourRatio = CR.Config:Get("detourRatio"),
                     solverBudgetMs = CR.Config:Get("solverBudgetMs"),
                 }
+                local modeSig = CR.Solver.RouteSolver.ComputeModeSignature and CR.Solver.RouteSolver:ComputeModeSignature(cfg) or nil
+                local prevCommitted = CR.currentPlan or (CR.Config and CR.Config.GetCommittedPlan and CR.Config:GetCommittedPlan())
+                cfg.stabilize = {
+                    prevPlan = prevCommitted,
+                    forceReplan = forceThisRun,
+                    modeSignature = modeSig,
+                    skippedNodes = skippedNodes,
+                    skippedQuests = skippedQuests,
+                    acceptedQuests = EventBus._runAcceptedQuests,
+                    turnedInQuests = EventBus._runTurnedInQuests,
+                    filterSkippedFn = function(p)
+                        FilterSkippedPlanNodes(p, skippedNodes, skippedQuests)
+                    end,
+                }
                 EventBus._pendingSnapshot = snapshot
                 EventBus._pendingSkippedNodes = skippedNodes
                 EventBus._pendingCollapsed = collapsed
-                EventBus._pendingModeSig = CR.Solver.RouteSolver.ComputeModeSignature and CR.Solver.RouteSolver:ComputeModeSignature(cfg) or nil
+                EventBus._pendingModeSig = modeSig
                 EventBus._pendingForceReplanRun = forceThisRun
                 local job = CR.Solver.RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, cfg, CR.Navigation.TravelOracle)
                 EventBus.activeJob = job

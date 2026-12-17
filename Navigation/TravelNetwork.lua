@@ -186,6 +186,21 @@ TravelNetwork.TRANSPORTS = {
         to   = { uiMapID = 1438, instanceID = 1, x = 8600,  y = 820,  mapX = 54.88, mapY = 96.71 },
         seconds = 190,
     },
+    -- Teldrassil Portal Tree (Rut'theran Village <-> Darnassus)
+    {
+        id = "portal_ruttheran_darnassus",
+        kind = "portal",
+        label = "Portal: Rut'theran Village <-> Darnassus",
+        forwardLabel = "Take Portal to Darnassus",
+        backwardLabel = "Take Portal to Rut'theran Village",
+        forwardApproachLabel = "Go to Portal Tree (Rut'theran Village)",
+        backwardApproachLabel = "Go to Portal Tree (Darnassus)",
+        faction = nil,
+        bidirectional = true,
+        from = { uiMapID = 1438, instanceID = 1, x = 8785.0, y = 967.0,  mapX = 55.9, mapY = 89.8 },
+        to   = { uiMapID = 1457, instanceID = 1, x = 9946.0, y = 2613.0, mapX = 30.5, mapY = 41.4 },
+        seconds = 6,
+    },
     -- Neutral Boat
     {
         id = "boat_bootybay_ratchet",
@@ -277,6 +292,15 @@ for _, id in ipairs(sortedAnchorIDs) do
         ZONE_ANCHORS[node.uiMapID] = node
     end
 end
+ZONE_ANCHORS[1457] = ZONE_ANCHORS[1457] or {
+    uiMapID = 1457,
+    instanceID = 1,
+    x = 9946.0,
+    y = 2613.0,
+    mapX = 30.5,
+    mapY = 41.4,
+    pctScale = 10,
+}
 
 function TravelNetwork:GetInstanceForMap(uiMapID)
     if not IsSafeNumber(uiMapID) then return nil end
@@ -334,8 +358,9 @@ function TravelNetwork:ToWorldPos(pos)
         local anchor = ZONE_ANCHORS[uiMapID]
         if anchor then
             -- Map X increases West->East (UnitPosition Y decreases), Map Y increases North->South (UnitPosition X decreases)
-            local wx = anchor.x - (my - anchor.mapY) * 40
-            local wy = anchor.y - (mx - anchor.mapX) * 40
+            local scale = anchor.pctScale or 40
+            local wx = anchor.x - (my - anchor.mapY) * scale
+            local wy = anchor.y - (mx - anchor.mapX) * scale
             return { instanceID = anchor.instanceID, uiMapID = uiMapID, x = wx, y = wy, z = pz, mapX = mx, mapY = my, _isWorld = true }
         end
     end

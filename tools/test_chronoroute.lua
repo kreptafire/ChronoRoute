@@ -9990,4 +9990,273 @@ do
     CR.Config:Init()
 end
 
+print("[Test 67] Sub-objective fast path, solve coalescing, coroutine stabilization & Rut'theran-Darnassus portal tree")
+do
+    local savedDB = _G.ChronoRouteDB
+    local savedCharDB = _G.ChronoRouteCharDB
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedQL = _G.C_QuestLog
+    local savedTimer = _G.C_Timer
+    local savedMarkDirty = CR.EventBus.MarkDirty
+    local savedGetPos = CR.Compat.CharacterAPI.GetPosition
+    local savedArrowTarget = CR.Navigation.Arrow.target
+    local savedArrowUpdateLabels = CR.Navigation.Arrow.UpdateLabels
+    local savedSetObjAreas = CR.Navigation.MapLines.SetObjectiveAreas
+    local savedProfBegin = _G.debugprofilestop
+
+    _G.ChronoRouteDB = {}
+    _G.ChronoRouteCharDB = {}
+    CR.Config.db, CR.Config.charDb = nil, nil
+    CR.Config:Init()
+
+    local eb = CR.EventBus
+    local rs = CR.Solver.RouteSolver
+    local oracle = CR.Navigation.TravelOracle
+    local qapi = CR.Compat.QuestAPI
+    local lc = CR.Graph.LiveCollapse
+    local sc = CR.Graph.SpatialCluster
+
+    -- 1) Sub-objective completion at Step #1 stays off full solve + updates arrow & coalesces duplicates
+    local curActive = {
+        [99671] = {
+            questID = 99671,
+            title = "Deadly Desert Venom",
+            isComplete = false,
+            objectives = {
+                { text = "7/8 Stonelash Scorpid Stinger", numFulfilled = 7, numRequired = 8, finished = false },
+                { text = "7/8 Sand Skitterer Fang", numFulfilled = 7, numRequired = 8, finished = false },
+            },
+        },
+    }
+    local savedGetActive = qapi.GetActiveQuests
+    qapi.GetActiveQuests = function()
+        local copy = {}
+        for qID, q in pairs(curActive) do
+            local objs = {}
+            for i, o in ipairs(q.objectives or {}) do
+                objs[i] = { text = o.text, numFulfilled = o.numFulfilled, numRequired = o.numRequired, finished = o.finished }
+            end
+            copy[qID] = { questID = q.questID, title = q.title, isComplete = q.isComplete, objectives = objs }
+        end
+        return copy
+    end
+    _G.C_QuestLog = {
+        GetQuestObjectives = function(qID)
+            local q = curActive[qID]
+            return q and q.objectives or {}
+        end,
+    }
+    CR.Compat.CharacterAPI.GetPosition = function()
+        return { uiMapID = 1451, instanceID = 1, x = 56, y = 28, mapX = 56, mapY = 28, coordSpace = "map" }
+    end
+
+    local objNode = {
+        id = "obj:99671:1",
+        kind = "objective",
+        questID = 99671,
+        objectiveIndex = 1,
+        objectiveIndices = { 1, 2 },
+        locations = { { uiMapID = 1451, instanceID = 1, x = 56, y = 28, mapX = 56, mapY = 28, coordSpace = "map" } },
+    }
+    local graph67 = {
+        quests = {
+            [99671] = {
+                id = 99671,
+                name = "Deadly Desert Venom",
+                objectives = {
+                    { index = 1, text = "Stonelash Scorpid Stinger", itemCount = 8, locations = objNode.locations },
+                    { index = 2, text = "Sand Skitterer Fang", itemCount = 8, locations = objNode.locations },
+                },
+            },
+        },
+        nodes = { ["obj:99671:1"] = objNode },
+    }
+    local plan67 = {
+        orderedNodes = { objNode },
+        graph = graph67,
+        mode = "auto",
+        preset = "leveling",
+    }
+    local snap67 = {
+        level = 56,
+        faction = "Alliance",
+        position = { uiMapID = 1451, instanceID = 1, x = 56, y = 28, mapX = 56, mapY = 28, coordSpace = "map" },
+        activeQuests = qapi:GetActiveQuests(),
+        completedQuests = {},
+        knownSpells = {},
+        knownFlightNodes = {},
+    }
+    CR.currentPlan = plan67
+    CR.lastSnapshot = snap67
+    eb._lastQuestSigPlan = nil
+    eb._lastQuestBagSig = nil
+    eb._lastQuestObjSig = nil
+    eb._lastQuestObjFinSig = nil
+    eb._inFlightStructSig = nil
+    eb.timerPending = nil
+    eb.activeJob = nil
+
+    local dirtyCalls = 0
+    eb.MarkDirty = function(self)
+        dirtyCalls = dirtyCalls + 1
+        self.timerPending = true
+    end
+    local arrowUpdates = {}
+    CR.Navigation.Arrow.target = { pos = objNode.locations[1] }
+    CR.Navigation.Arrow.UpdateLabels = function(_, t, s, ia)
+        arrowUpdates[#arrowUpdates + 1] = { title = t, sub = s, inArea = ia }
+    end
+    CR.Navigation.MapLines.SetObjectiveAreas = function() end
+    _G.C_Timer = nil
+
+    -- Sub-objective 1 finishes (7/8 -> 8/8) while sub-objective 2 remains 7/8 -> zero-solve fast path!
+    curActive[99671].objectives[1] = { text = "8/8 Stonelash Scorpid Stinger", numFulfilled = 8, numRequired = 8, finished = true }
+    local resSub = eb:HandleQuestProgressUpdate("QUEST_WATCH_UPDATE")
+    assertEq(resSub, "objective_progress", "Completing one sub-objective while sibling stays unfinished must avoid full solve")
+    assertEq(dirtyCalls, 0, "Sub-objective completion must trigger 0 MarkDirty full solves")
+    assertEq(#arrowUpdates, 1, "Sub-objective completion must refresh Arrow labels immediately")
+    assertEq(arrowUpdates[1].sub:find("Stinger", 1, true), nil, "Completed sub-objective must vanish from Arrow subtitle")
+    assertTrue(arrowUpdates[1].sub:find("Fang", 1, true) ~= nil, "Remaining sub-objective must stay visible under Arrow")
+
+    -- Immediate BAG_UPDATE_DELAYED after sub-objective completion must be a noop
+    local resBag1 = eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED")
+    assertEq(resBag1, "noop", "Follow-up BAG_UPDATE_DELAYED after sub-objective fast path must be noop")
+    assertEq(dirtyCalls, 0, "BAG_UPDATE_DELAYED must not trigger solve")
+
+    -- Sub-objective 2 finishes -> whole quest complete -> triggers MarkDirty ONCE; duplicate updates coalesce
+    curActive[99671].objectives[2] = { text = "8/8 Sand Skitterer Fang", numFulfilled = 8, numRequired = 8, finished = true }
+    curActive[99671].isComplete = true
+    local resFull = eb:HandleQuestProgressUpdate("QUEST_WATCH_UPDATE")
+    assertEq(resFull, "full_solve", "Completing final objective (quest complete) must schedule solve")
+    assertEq(dirtyCalls, 1, "Quest completion must call MarkDirty exactly once")
+    local resDupLog = eb:HandleQuestProgressUpdate("QUEST_LOG_UPDATE")
+    assertEq(resDupLog, "noop", "Duplicate QUEST_LOG_UPDATE for same completed state must coalesce to noop")
+    local resDupBag = eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED")
+    assertEq(resDupBag, "noop", "Follow-up BAG_UPDATE_DELAYED for same completed state must coalesce to noop")
+    assertEq(dirtyCalls, 1, "Coalesced duplicate events must keep MarkDirty count at 1")
+
+    -- 2) Coroutine stabilization inside CreateSolveJob yields across slices and sets _stabilizedByJob
+    local fakeMs = 0
+    _G.debugprofilestop = function()
+        fakeMs = fakeMs + 0.45
+        return fakeMs
+    end
+    local qg67 = CR.Graph.QuestGraph:New():BuildFromRecords({
+        {
+            id = 99671,
+            name = "Deadly Desert Venom",
+            minLevel = 54,
+            questLevel = 55,
+            reqFaction = "Alliance",
+            starters = objNode.locations,
+            finishers = { { uiMapID = 1451, instanceID = 1, x = 51, y = 38, mapX = 51, mapY = 38, coordSpace = "map" } },
+            objectives = {
+                { index = 1, text = "Stonelash Scorpid Stinger", itemCount = 8, locations = objNode.locations },
+                { index = 2, text = "Sand Skitterer Fang", itemCount = 8, locations = objNode.locations },
+            },
+        },
+        {
+            id = 99672,
+            name = "Follow-up Silithus Work",
+            minLevel = 54,
+            questLevel = 56,
+            reqFaction = "Alliance",
+            starters = { { uiMapID = 1451, instanceID = 1, x = 51, y = 38, mapX = 51, mapY = 38, coordSpace = "map" } },
+            finishers = { { uiMapID = 1451, instanceID = 1, x = 51, y = 38, mapX = 51, mapY = 38, coordSpace = "map" } },
+            objectives = {
+                { index = 1, text = "Crystal Dust", itemCount = 5, locations = objNode.locations },
+            },
+        },
+    })
+    local modeSig67 = rs:ComputeModeSignature({ mode = "auto", autoPreset = "leveling" })
+    plan67.modeSignature = modeSig67
+    plan67.graph = qg67
+    local col67 = lc:Collapse(qg67, snap67, { targetSet = {} })
+    local clu67 = sc:Build(col67, false)
+    local job67 = rs:CreateSolveJob(col67, clu67, snap67, {
+        mode = "auto",
+        autoPreset = "leveling",
+        solverBudgetMs = 0.8,
+        stabilize = {
+            prevPlan = plan67,
+            forceReplan = false,
+            modeSignature = modeSig67,
+            skippedNodes = {},
+            skippedQuests = {},
+        },
+    }, oracle)
+    local stepCount = 0
+    while job67.status == "running" and stepCount < 100 do
+        stepCount = stepCount + 1
+        job67:Step()
+    end
+    assertEq(job67.status, "ready", "Budgeted CreateSolveJob with stabilize must complete")
+    assertTrue(stepCount >= 2, "Budgeted CreateSolveJob with stabilize must yield across multiple frames")
+    assertEq(job67.plan._stabilizedByJob, true, "Job-stabilized plan must set _stabilizedByJob = true")
+
+    -- 3) Rut'theran Village <-> Darnassus Teleporter Tree routing
+    oracle:ClearCache()
+    local rutVillage = { uiMapID = 1438, instanceID = 1, x = 58.4, y = 93.9, mapX = 58.4, mapY = 93.9, coordSpace = "map" }
+    local golothas = { uiMapID = 1457, instanceID = 1, x = 56.6, y = 52.8, mapX = 56.6, mapY = 52.8, coordSpace = "map" }
+    local silithus = { uiMapID = 1451, instanceID = 1, x = 50.7, y = 34.6, mapX = 50.7, mapY = 34.6, coordSpace = "map" }
+    local dolanaar = { uiMapID = 1438, instanceID = 1, x = 56.0, y = 52.0, mapX = 56.0, mapY = 52.0, coordSpace = "map" }
+    local telSnap = {
+        level = 56,
+        faction = "Alliance",
+        classFile = "WARRIOR",
+        knownFlightNodes = { [27] = true, [72] = true },
+        knownSpells = {},
+    }
+
+    local jIn = oracle:PlanJourney(rutVillage, golothas, telSnap)
+    assertEq(jIn.mode, "portal", "Rut'theran -> Darnassus must use portal mode")
+    assertEq(#jIn.legs, 3, "Rut'theran -> Darnassus must produce approach + portal + inside walk legs")
+    assertEq(jIn.legs[1].kind, "walk", "Leg 1 must walk to Rut'theran Portal Tree")
+    assertEq(jIn.legs[1].label, "Go to Portal Tree (Rut'theran Village)", "Leg 1 label must name Rut'theran Portal Tree")
+    assertEq(jIn.legs[2].kind, "portal", "Leg 2 must use portal leg kind")
+    assertEq(jIn.legs[2].label, "Take Portal to Darnassus", "Leg 2 must instruct taking portal to Darnassus")
+    assertEq(jIn.legs[3].kind, "walk", "Leg 3 must walk inside Darnassus to destination")
+    local estInSec, estInMode = oracle:EstimateTravelSeconds(rutVillage, golothas, telSnap)
+    assertEq(estInMode, "portal", "EstimateTravelSeconds must agree on portal mode")
+    assertTrue(math.abs(estInSec - jIn.seconds) < 0.01, "EstimateTravelSeconds and PlanJourney must agree on seconds")
+
+    local jOut = oracle:PlanJourney(golothas, silithus, telSnap)
+    assertEq(jOut.mode, "portal", "Darnassus -> Silithus must exit via portal tree first")
+    assertEq(jOut.legs[1].label, "Go to Portal Tree (Darnassus)", "Exiting Darnassus must route to Darnassus Portal Tree first")
+    assertEq(jOut.legs[2].kind, "portal", "Exiting Darnassus must take portal leg to Rut'theran Village")
+    assertEq(jOut.legs[2].label, "Take Portal to Rut'theran Village", "Exit portal label must say Rut'theran Village")
+    local hasFlightLeg = false
+    for _, lg in ipairs(jOut.legs) do
+        if lg.kind == "taxi" then hasFlightLeg = true end
+    end
+    assertTrue(hasFlightLeg, "Darnassus -> Silithus after exiting portal must fly from Rut'theran to Silithus")
+
+    local druidSnap = { level = 56, faction = "Alliance", classFile = "DRUID", knownFlightNodes = { [27] = true }, knownSpells = { [18960] = true } }
+    local jDruidOut = oracle:PlanJourney(golothas, rutVillage, druidSnap)
+    assertEq(jDruidOut.mode, "portal", "Druid in Darnassus going to Rut'theran Village must exit via portal tree")
+    assertEq(jDruidOut.legs[2].label, "Take Portal to Rut'theran Village", "Druid exit must use portal tree")
+
+    local jUpper = oracle:PlanJourney(dolanaar, golothas, telSnap)
+    assertEq(jUpper.mode, "walk", "Dolanaar -> Darnassus (both upper Teldrassil) must walk directly without portal")
+
+    -- Restore globals & state
+    _G.debugprofilestop = savedProfBegin
+    _G.C_QuestLog = savedQL
+    _G.C_Timer = savedTimer
+    qapi.GetActiveQuests = savedGetActive
+    eb.MarkDirty = savedMarkDirty
+    eb._inFlightStructSig = nil
+    eb.timerPending = nil
+    eb.activeJob = nil
+    CR.Compat.CharacterAPI.GetPosition = savedGetPos
+    CR.Navigation.Arrow.target = savedArrowTarget
+    CR.Navigation.Arrow.UpdateLabels = savedArrowUpdateLabels
+    CR.Navigation.MapLines.SetObjectiveAreas = savedSetObjAreas
+    CR.currentPlan, CR.lastSnapshot = savedPlan, savedSnap
+    _G.ChronoRouteDB, _G.ChronoRouteCharDB = savedDB, savedCharDB
+    CR.Config.db, CR.Config.charDb = nil, nil
+    CR.Config:Init()
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

@@ -43,6 +43,7 @@ MapLines.ROUTE_STYLES = {
     zeppelin      = { color = { 1.00, 0.68, 0.20, 0.92 }, markerColor = { 1.00, 0.68, 0.20, 1.0 }, dashed = true,  dashPx = 12, badge = "Z" },
     tram          = { color = { 0.35, 0.86, 0.95, 0.92 }, markerColor = { 0.35, 0.86, 0.95, 1.0 }, dashed = true,  dashPx = 12, badge = "T" },
     spell         = { color = { 0.78, 0.48, 1.00, 0.92 }, markerColor = { 0.78, 0.48, 1.00, 1.0 }, dashed = true,  dashPx = 10, badge = "TP" },
+    portal        = { color = { 0.78, 0.48, 1.00, 0.94 }, markerColor = { 0.78, 0.48, 1.00, 1.0 }, dashed = true,  dashPx = 10, badge = "TP" },
     item_teleport = { color = { 0.78, 0.48, 1.00, 0.92 }, markerColor = { 0.78, 0.48, 1.00, 1.0 }, dashed = true,  dashPx = 10, badge = "TP" },
     hearth        = { color = { 0.78, 0.48, 1.00, 0.92 }, markerColor = { 0.78, 0.48, 1.00, 1.0 }, dashed = true,  dashPx = 10, badge = "HS" },
 }

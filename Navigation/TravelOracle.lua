@@ -95,8 +95,41 @@ local function IsBlockedByTimbermaw(wFrom, wTo, snapshot)
     return type(rep) == "number" and rep < 0
 end
 
+local function IsInRuttheranVillage(p)
+    if not p or (p.instanceID or 1) ~= 1 then return false end
+    if p.uiMapID == 1438 then
+        local my = p.mapY or (p.coordSpace == "map" and p.y)
+        if type(my) == "number" then
+            return my >= 85
+        end
+        return type(p.x) == "number" and p.x >= 8000 and p.x <= 9050
+    elseif p.uiMapID == nil then
+        return type(p.x) == "number" and type(p.y) == "number"
+            and p.x >= 8000 and p.x <= 9050 and p.y >= 400 and p.y <= 1500
+    end
+    return false
+end
+
+local function IsOnUpperTeldrassil(p)
+    if not p or (p.instanceID or 1) ~= 1 then return false end
+    if p.uiMapID == 1457 then
+        return true
+    end
+    if p.uiMapID == 1438 then
+        return not IsInRuttheranVillage(p)
+    end
+    return false
+end
+
+local function IsBlockedByTeldrassilCliff(wFrom, wTo)
+    if not wFrom or not wTo or (wFrom.instanceID or 1) ~= 1 or (wTo.instanceID or 1) ~= 1 then
+        return false
+    end
+    return IsOnUpperTeldrassil(wFrom) ~= IsOnUpperTeldrassil(wTo)
+end
+
 local function DirectWalkSeconds(wFrom, wTo, speed, snapshot)
-    if IsBlockedByTimbermaw(wFrom, wTo, snapshot) then
+    if IsBlockedByTimbermaw(wFrom, wTo, snapshot) or IsBlockedByTeldrassilCliff(wFrom, wTo) then
         return nil
     end
     local dist = DistYards(wFrom, wTo)
@@ -151,7 +184,7 @@ local _estOrigDisc = {}
 local _estDestNode = {}
 local _estDestWalk = {}
 
-local function EstimateSameContinentSeconds(wFrom, wTo, snapshot, speed)
+local function EstimateSameContinentSeconds(wFrom, wTo, snapshot, speed, noPortal)
     local net = Net()
     local bestSec = DirectWalkSeconds(wFrom, wTo, speed, snapshot)
     local bestMode = bestSec and "walk" or nil
@@ -159,11 +192,13 @@ local function EstimateSameContinentSeconds(wFrom, wTo, snapshot, speed)
     if wFrom.instanceID ~= wTo.instanceID then return nil, nil end
 
     local directDist = DistYards(wFrom, wTo)
-    if directDist < 450 then
+    if directDist < 450 and bestSec then
         return bestSec, bestMode
     end
 
-    if TravelOracle._flightNetwork and type(TravelOracle._flightNetwork.EstimateFlightSeconds) == "function" then
+    if not IsBlockedByTeldrassilCliff(wFrom, wTo)
+        and TravelOracle._flightNetwork and type(TravelOracle._flightNetwork.EstimateFlightSeconds) == "function"
+    then
         local ok, flightSec = pcall(TravelOracle._flightNetwork.EstimateFlightSeconds, TravelOracle._flightNetwork, wFrom, wTo, snapshot)
         if ok and type(flightSec) == "number" and (not bestSec or flightSec < bestSec) then
             bestSec = flightSec
@@ -181,7 +216,7 @@ local function EstimateSameContinentSeconds(wFrom, wTo, snapshot, speed)
     for i = 1, #nodes do
         local node = nodes[i]
         local known = net:IsFlightNodeKnown(node, snapshot)
-        if known and not node.druidOnly then
+        if known and not node.druidOnly and not IsBlockedByTeldrassilCliff(node, wTo) then
             local walkFromDest = DistYards(node, wTo) / speed
             if (not bestSec) or walkFromDest < bestSec then
                 destCount = destCount + 1
@@ -189,20 +224,22 @@ local function EstimateSameContinentSeconds(wFrom, wTo, snapshot, speed)
                 _estDestWalk[destCount] = walkFromDest
             end
         end
-        local walkToOrigin = DistYards(wFrom, node) / speed
-        if known then
-            if (not bestSec) or walkToOrigin < bestSec then
-                origCount = origCount + 1
-                _estOrigNode[origCount] = node
-                _estOrigWalk[origCount] = walkToOrigin
-                _estOrigDisc[origCount] = false
-            end
-        elseif (not node.druidOnly) and walkToOrigin <= maxWalkOrig then
-            if (not bestSec) or (walkToOrigin - discBonus) < bestSec then
-                origCount = origCount + 1
-                _estOrigNode[origCount] = node
-                _estOrigWalk[origCount] = walkToOrigin
-                _estOrigDisc[origCount] = true
+        if not IsBlockedByTeldrassilCliff(wFrom, node) then
+            local walkToOrigin = DistYards(wFrom, node) / speed
+            if known then
+                if (not bestSec) or walkToOrigin < bestSec then
+                    origCount = origCount + 1
+                    _estOrigNode[origCount] = node
+                    _estOrigWalk[origCount] = walkToOrigin
+                    _estOrigDisc[origCount] = false
+                end
+            elseif (not node.druidOnly) and walkToOrigin <= maxWalkOrig then
+                if (not bestSec) or (walkToOrigin - discBonus) < bestSec then
+                    origCount = origCount + 1
+                    _estOrigNode[origCount] = node
+                    _estOrigWalk[origCount] = walkToOrigin
+                    _estOrigDisc[origCount] = true
+                end
             end
         end
     end
@@ -245,10 +282,40 @@ local function EstimateSameContinentSeconds(wFrom, wTo, snapshot, speed)
         end
     end
 
+    if not noPortal and IsBlockedByTeldrassilCliff(wFrom, wTo) then
+        local fromUpper = IsOnUpperTeldrassil(wFrom)
+        local toUpper = IsOnUpperTeldrassil(wTo)
+        for _, tr in ipairs(net.TRANSPORTS or {}) do
+            if tr.kind == "portal" and net:IsFactionMatch(tr.faction, faction)
+                and tr.from and tr.to
+                and (tr.from.instanceID or 1) == wFrom.instanceID
+                and (tr.to.instanceID or 1) == wTo.instanceID
+            then
+                local fw = (not fromUpper and toUpper)
+                local bw = (fromUpper and not toUpper) and (tr.bidirectional == true)
+                if fw or bw then
+                    local wA = net:ToWorldPos(fw and tr.from or tr.to)
+                    local wB = net:ToWorldPos(fw and tr.to or tr.from)
+                    if wA and wB and not IsBlockedByTeldrassilCliff(wFrom, wA) and not IsBlockedByTeldrassilCliff(wB, wTo) then
+                        local preSec = EstimateSameContinentSeconds(wFrom, wA, snapshot, speed, true)
+                        local postSec = preSec and EstimateSameContinentSeconds(wB, wTo, snapshot, speed, true) or nil
+                        if preSec and postSec then
+                            local totalSec = preSec + (tr.seconds or 6) + postSec
+                            if (not bestSec) or totalSec < bestSec then
+                                bestSec = totalSec
+                                bestMode = "portal"
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
     return bestSec, bestMode
 end
 
-local function PlanSameContinent(wFrom, wTo, snapshot, speed)
+local function PlanSameContinent(wFrom, wTo, snapshot, speed, noPortal)
     local net = Net()
     local best = BuildDirectWalk(wFrom, wTo, speed, snapshot)
     if not net then return best end
@@ -256,7 +323,7 @@ local function PlanSameContinent(wFrom, wTo, snapshot, speed)
 
     local faction = snapshot and snapshot.faction or "Alliance"
     local directDist = DistYards(wFrom, wTo)
-    if directDist < 450 then
+    if directDist < 450 and best then
         -- Walking is already trivial (< 40s) unless an explicit short taxi beats it
         return best
     end
@@ -268,26 +335,30 @@ local function PlanSameContinent(wFrom, wTo, snapshot, speed)
     for i = 1, #nodes do
         local node = nodes[i]
         local known = net:IsFlightNodeKnown(node, snapshot)
-        if known and not node.druidOnly then
+        if known and not node.druidOnly and not IsBlockedByTeldrassilCliff(node, wTo) then
             local walkFromDest = DistYards(node, wTo) / speed
             if not best or walkFromDest < best.seconds then
                 destinations[#destinations + 1] = { node = node, walkSec = walkFromDest }
             end
         end
-        local walkToOrigin = DistYards(wFrom, node) / speed
-        if known then
-            if not best or walkToOrigin < best.seconds then
-                origins[#origins + 1] = { node = node, walkSec = walkToOrigin, discover = false }
-            end
-        elseif not node.druidOnly and walkToOrigin <= TravelOracle.MAX_DISCOVER_FP_WALK_SECONDS then
-            if not best or (walkToOrigin - TravelOracle.DISCOVER_FP_PREFERENCE_BONUS) < best.seconds then
-                origins[#origins + 1] = { node = node, walkSec = walkToOrigin, discover = true }
+        if not IsBlockedByTeldrassilCliff(wFrom, node) then
+            local walkToOrigin = DistYards(wFrom, node) / speed
+            if known then
+                if not best or walkToOrigin < best.seconds then
+                    origins[#origins + 1] = { node = node, walkSec = walkToOrigin, discover = false }
+                end
+            elseif not node.druidOnly and walkToOrigin <= TravelOracle.MAX_DISCOVER_FP_WALK_SECONDS then
+                if not best or (walkToOrigin - TravelOracle.DISCOVER_FP_PREFERENCE_BONUS) < best.seconds then
+                    origins[#origins + 1] = { node = node, walkSec = walkToOrigin, discover = true }
+                end
             end
         end
     end
 
     -- Custom registered flight network test override support
-    if TravelOracle._flightNetwork and type(TravelOracle._flightNetwork.EstimateFlightSeconds) == "function" then
+    if not IsBlockedByTeldrassilCliff(wFrom, wTo)
+        and TravelOracle._flightNetwork and type(TravelOracle._flightNetwork.EstimateFlightSeconds) == "function"
+    then
         local ok, flightSec = pcall(TravelOracle._flightNetwork.EstimateFlightSeconds, TravelOracle._flightNetwork, wFrom, wTo, snapshot)
         if ok and type(flightSec) == "number" and (not best or flightSec < best.seconds) then
             best = {
@@ -385,6 +456,67 @@ local function PlanSameContinent(wFrom, wTo, snapshot, speed)
                             mode = orig.discover and "discover_fp" or "taxi",
                             legs = legs,
                         }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if not noPortal and IsBlockedByTeldrassilCliff(wFrom, wTo) then
+        local fromUpper = IsOnUpperTeldrassil(wFrom)
+        local toUpper = IsOnUpperTeldrassil(wTo)
+        for _, tr in ipairs(net.TRANSPORTS or {}) do
+            if tr.kind == "portal" and net:IsFactionMatch(tr.faction, faction)
+                and tr.from and tr.to
+                and (tr.from.instanceID or 1) == wFrom.instanceID
+                and (tr.to.instanceID or 1) == wTo.instanceID
+            then
+                local fw = (not fromUpper and toUpper)
+                local bw = (fromUpper and not toUpper) and (tr.bidirectional == true)
+                if fw or bw then
+                    local wA = net:ToWorldPos(fw and tr.from or tr.to)
+                    local wB = net:ToWorldPos(fw and tr.to or tr.from)
+                    if wA and wB and not IsBlockedByTeldrassilCliff(wFrom, wA) and not IsBlockedByTeldrassilCliff(wB, wTo) then
+                        local pre = PlanSameContinent(wFrom, wA, snapshot, speed, true)
+                        local post = pre and PlanSameContinent(wB, wTo, snapshot, speed, true) or nil
+                        if pre and post then
+                            local trSec = tr.seconds or 6
+                            local totalSec = pre.seconds + trSec + post.seconds
+                            if not best or totalSec < best.seconds then
+                                local legs = {}
+                                local approachLabel = fw and tr.forwardApproachLabel or tr.backwardApproachLabel
+                                local preLegs = pre.legs or {}
+                                for li = 1, #preLegs do
+                                    local leg = preLegs[li]
+                                    if li == #preLegs and leg and leg.kind == "walk" and approachLabel then
+                                        legs[#legs + 1] = {
+                                            kind = leg.kind,
+                                            label = approachLabel,
+                                            from = leg.from,
+                                            to = leg.to,
+                                            seconds = leg.seconds,
+                                        }
+                                    else
+                                        legs[#legs + 1] = leg
+                                    end
+                                end
+                                legs[#legs + 1] = {
+                                    kind = "portal",
+                                    label = (fw and tr.forwardLabel or tr.backwardLabel) or tr.label,
+                                    from = wA,
+                                    to = wB,
+                                    seconds = trSec,
+                                }
+                                for _, leg in ipairs(post.legs or {}) do
+                                    legs[#legs + 1] = leg
+                                end
+                                best = {
+                                    seconds = totalSec,
+                                    mode = "portal",
+                                    legs = legs,
+                                }
                             end
                         end
                     end
@@ -530,7 +662,7 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot)
     if net and (wFrom.instanceID ~= wTo.instanceID or DistYards(wFrom, wTo) >= 450) then
         local faction = snapshot and snapshot.faction or "Alliance"
         for _, tr in ipairs(net.TRANSPORTS) do
-            if net:IsFactionMatch(tr.faction, faction) then
+            if tr.kind ~= "portal" and net:IsFactionMatch(tr.faction, faction) then
                 local pairsToTry = {}
                 if tr.from.instanceID == wFrom.instanceID and tr.to.instanceID == wTo.instanceID then
                     pairsToTry[#pairsToTry + 1] = { tr.from, tr.to }
@@ -723,7 +855,7 @@ function TravelOracle:EstimateJourneySeconds(fromPos, toPos, snapshot)
     if net and (wFrom.instanceID ~= wTo.instanceID or DistYards(wFrom, wTo) >= 450) then
         local faction = snapshot and snapshot.faction or "Alliance"
         for _, tr in ipairs(net.TRANSPORTS) do
-            if (not bestSec or tr.seconds < bestSec) and net:IsFactionMatch(tr.faction, faction) then
+            if tr.kind ~= "portal" and (not bestSec or tr.seconds < bestSec) and net:IsFactionMatch(tr.faction, faction) then
                 local fw = (tr.from.instanceID == wFrom.instanceID and tr.to.instanceID == wTo.instanceID)
                 local bw = (not fw) and tr.bidirectional and (tr.to.instanceID == wFrom.instanceID and tr.from.instanceID == wTo.instanceID)
                 if fw or bw then

@@ -175,7 +175,7 @@ function RouteSolver:MergeColocatedObjectives(orderedNodes)
     return merged
 end
 
-local function BuildClusterOrder(clusters, fromPos, snapshot, config, oracle, collapsed)
+local function BuildClusterOrder(clusters, fromPos, snapshot, config, oracle, collapsed, maybeYield)
     local mode = (config and config.mode) or "auto"
     if mode == "dungeon_prep" and CR.Solver.DungeonPrep then
         local dungeonID = config.selectedDungeonID or (CR.Config and CR.Config:Get("selectedDungeonID"))
@@ -213,10 +213,11 @@ local function BuildClusterOrder(clusters, fromPos, snapshot, config, oracle, co
     -- Auto Mode: connected-corridor Bellman + Dinkelbach ranking over eligible SpatialClusters
     local scored
     if CR.Solver.Scoring and CR.Solver.Scoring.RankClusters then
-        scored = CR.Solver.Scoring:RankClusters(clusters, fromPos, snapshot, config, oracle, collapsed)
+        scored = CR.Solver.Scoring:RankClusters(clusters, fromPos, snapshot, config, oracle, collapsed, maybeYield)
     else
         scored = {}
         for _, cluster in ipairs(clusters) do
+            if maybeYield then maybeYield() end
             local s, t = CR.Solver.Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collapsed)
             if s >= 0 then
                 scored[#scored + 1] = { cluster = cluster, score = s, travelSec = t }
@@ -943,6 +944,7 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
     end
 
     opts = opts or {}
+    local maybeYield = opts.maybeYield
     local skippedNodes = opts.skippedNodes or {}
     local skippedQuests = opts.skippedQuests or {}
     local mode = (config and config.mode) or "auto"
@@ -997,6 +999,7 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
     local baseExtraYards = ((self.EN_ROUTE_TURNIN_MAX_DETOUR_SEC or 30) + 25) * 16
     local departExtraYards = ((self.PRE_DEPARTURE_TURNIN_MAX_DETOUR_SEC or 90) + 25) * 16
     for _, tNode in ipairs(readyNodes) do
+        if maybeYield then maybeYield() end
         local tRec = tNode.questID and graph.quests and graph.quests[tNode.questID]
         local isSpecialTurnin = tNode.isInteriorFinisher or tNode.isMissingFinisher
             or (tRec and (tRec.hasInteriorFinisher or tRec.hasMissingFinisher))
@@ -1073,6 +1076,7 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
         local betterMargin = self.EN_ROUTE_PICKUP_BETTER_MARGIN_SEC or 4
         local horizonLimit = math.min(#orderedNodes, (self.EN_ROUTE_PICKUP_HORIZON_STEPS or 5) + 1)
         for _, pNode in ipairs(readyNodes) do
+            if maybeYield then maybeYield() end
             if pNode.kind == "pickup" and pNode.questID and not isBlockedNode(pNode) then
                 local st = nodeStates[pNode.id]
                 local rec = graph.quests and graph.quests[pNode.questID]
@@ -1251,6 +1255,7 @@ end
 function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opts)
     if type(freshPlan) ~= "table" then return freshPlan end
     opts = opts or {}
+    local maybeYield = opts.maybeYield
     local modeSig = opts.modeSignature or self:ComputeModeSignature(freshPlan)
     local curInst = (snapshot and snapshot.position and snapshot.position.instanceID) or 1
     local currActiveList, currActiveSet = ExtractActiveQuestIDs(snapshot)
@@ -1359,6 +1364,7 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
         local sortedQIDs = SortedNumericKeys(graph.quests)
         local hop1 = {}
         for _, qID in ipairs(sortedQIDs) do
+            if maybeYield then maybeYield() end
             local rec = graph.quests[qID]
             if rec then
                 local linked = false
@@ -1645,6 +1651,7 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
     local frontInsertedIDs = {}
     local hasFrontInsert = false
     for _, fNode in ipairs(freshNodes) do
+        if maybeYield then maybeYield() end
         if fNode and fNode.id and (not isTurninAll or fNode.kind == "turnin") and not isSkipped(fNode.id, fNode.questID) then
             local alreadyPresent = presentIDs[fNode.id] == true
             if not alreadyPresent and fNode.kind == "objective" and type(fNode.objectiveIndices) == "table" then
@@ -1674,6 +1681,7 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
                         maxPos = math.min(#kept + 1, self.HARD_COMMIT_WINDOW + 12)
                     end
                     for pos = minPos, maxPos do
+                        if maybeYield and ((pos - minPos) % 8 == 0) then maybeYield() end
                         local doneBefore = {}
                         for k = 1, pos - 1 do
                             MarkNodeDone(doneBefore, kept[k])
@@ -1757,6 +1765,7 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
     if not isTurninAll and oracle and snapshot and snapshot.position and #kept >= 1 then
         kept = self:WeaveEnRouteTurninsAndPickups(kept, snapshot.position, collapsed, snapshot, freshPlan, oracle, {
             isStabilize = true,
+            maybeYield = maybeYield,
             skippedNodes = skippedNodes,
             skippedQuests = skippedQuests,
             closureSet = freshPlan.closureSet,
@@ -1804,7 +1813,6 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             end
         end
 
-        local prof = CR.Profiler
         local initialPos = (snapshot and snapshot.position) or { uiMapID = 1448, instanceID = 1, x = 0, y = 0 }
         local curPos = initialPos
         local curMode = (config and config.mode) or "auto"
@@ -1815,9 +1823,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         job.stage = "macro"
         local orderedClusters, closureSet, dungeonSpec, macroClusterBonus, prefZoneStatus
         if not isTurninAll then
-            local pM0, pM1 = prof and prof:Begin("SolveMacro")
-            orderedClusters, closureSet, dungeonSpec, macroClusterBonus, prefZoneStatus = BuildClusterOrder(clusters, curPos, snapshot, config, oracle, collapsed)
-            if prof then prof:End("SolveMacro", pM0, pM1) end
+            orderedClusters, closureSet, dungeonSpec, macroClusterBonus, prefZoneStatus = BuildClusterOrder(clusters, curPos, snapshot, config, oracle, collapsed, maybeYield)
             maybeYield()
         else
             orderedClusters = {}
@@ -1975,7 +1981,6 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         local rolloutHearthUsed = false
         local rolloutReadyAt = rolloutHearthCtx and rolloutHearthCtx.initReadyAt or nil
 
-        local pR0, pR1 = prof and prof:Begin("SolveRollout")
         local totalRollout = math.max(1, #remaining)
         local safety = 0
         job.stage = "rollout"
@@ -2135,9 +2140,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             local chosenLoc = bestLoc or BestNodeLocation(chosen, curPos, nil, oracle, evalSnap)
             if chosenLoc then curPos = chosenLoc end
         end
-        if prof then prof:End("SolveRollout", pR0, pR1) end
 
-        local pS0, pS1 = prof and prof:Begin("SolveSOP")
         job.progress = 0.80
         job.stage = "polish"
         if isTurninAll then
@@ -2172,11 +2175,11 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             orderedNodes = self:PolishOrderWith2Opt(orderedNodes, initialPos, collapsed, snapshot, oracle, maybeYield)
             orderedNodes = self:WeaveEnRouteTurninsAndPickups(orderedNodes, initialPos, collapsed, snapshot, config, oracle, {
                 isStabilize = false,
+                maybeYield = maybeYield,
                 closureSet = closureSet,
             })
         end
-        if prof then prof:End("SolveSOP", pS0, pS1) end
-        job.progress = 0.92
+        job.progress = 0.86
         job.stage = "finalize"
 
         local totalSeconds = 0
@@ -2185,6 +2188,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         local finalHearthUsed = false
         local finalReadyAt = finalHearthCtx and finalHearthCtx.initReadyAt or nil
         for i, node in ipairs(orderedNodes) do
+            if maybeYield then maybeYield() end
             local nextHint = orderedNodes[i + 1] and NodeLocation(orderedNodes[i + 1]) or nil
             local evalSnap = snapshot
             if finalHearthCtx then
@@ -2212,7 +2216,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
 
         local activeQuestIDs = ExtractActiveQuestIDs(snapshot)
 
-        return {
+        local plan = {
             mode = (config and config.mode) or "auto",
             preset = (config and config.autoPreset) or "leveling",
             subMode = (config and config.targetSubMode) or "recommended",
@@ -2229,13 +2233,48 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             hearthReservation = hearthReservation,
             totalSeconds = totalSeconds,
         }
+
+        local stab = config and config.stabilize
+        if type(stab) == "table" then
+            job.progress = 0.88
+            job.stage = "stabilize"
+            maybeYield()
+            if type(stab.filterSkippedFn) == "function" then
+                stab.filterSkippedFn(plan)
+            end
+            plan = self:StabilizePlan(stab.prevPlan, plan, collapsed, snapshot, {
+                forceReplan = stab.forceReplan == true,
+                modeSignature = stab.modeSignature,
+                skippedNodes = stab.skippedNodes,
+                skippedQuests = stab.skippedQuests,
+                acceptedQuests = stab.acceptedQuests,
+                turnedInQuests = stab.turnedInQuests,
+                oracle = oracle,
+                maybeYield = maybeYield,
+                config = config,
+            })
+            if type(plan) == "table" then
+                plan._stabilizedByJob = true
+            end
+            job.progress = 0.96
+            if _G.debugprofilestop then
+                coroutine.yield()
+                sliceStart = _G.debugprofilestop()
+            end
+        end
+
+        return plan
     end)
 
     function job:Step()
         if self.status ~= "running" then
             return self.status, self.plan
         end
+        local prof = CR.Profiler
+        local stageName = self.stage or "step"
+        local st0, sm0 = prof and prof:Begin("RouteSolver:Step", true)
         local ok, res = coroutine.resume(co)
+        if prof and st0 then prof:End("RouteSolver:Step", st0, sm0, stageName) end
         if not ok then
             self.status = "error"
             self.error = res
