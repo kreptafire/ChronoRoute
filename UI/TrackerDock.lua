@@ -398,7 +398,44 @@ local function QueryItemNameCompat(itemID)
     return nil
 end
 
-function TrackerDock:FormatNodeLine(node, graph, snapshot)
+function TrackerDock:GetDungeonPrepRole(node, rec, plan)
+    local activePlan = plan or CR.currentPlan
+    if not activePlan or activePlan.mode ~= "dungeon_prep" or not node then
+        return nil
+    end
+    if node.kind == "dungeon" then
+        return "dungeon"
+    end
+    local qID = node.questID
+    if type(qID) ~= "number" or qID <= 0 then
+        return nil
+    end
+    if (activePlan.dungeonPickupOnlySet and activePlan.dungeonPickupOnlySet[qID])
+        or (rec and rec.isDungeon and (not activePlan.dungeonID or rec.dungeonID == activePlan.dungeonID))
+    then
+        return "dungeon"
+    end
+    if (activePlan.outsidePrereqSet and activePlan.outsidePrereqSet[qID])
+        or (activePlan.closureSet and activePlan.closureSet[qID])
+    then
+        return "prereq"
+    end
+    return "optional"
+end
+
+local function GetDungeonPrepTag(node, rec, plan, plain)
+    local role = TrackerDock:GetDungeonPrepRole(node, rec, plan)
+    if role == "dungeon" then
+        return plain and "[Dungeon] " or "|cffcc88ff[Dungeon]|r "
+    elseif role == "prereq" then
+        return plain and "[Prereq] " or "|cffffaa44[Prereq]|r "
+    elseif role == "optional" then
+        return plain and "[Optional] " or "|cffaaaaaa[Optional]|r "
+    end
+    return ""
+end
+
+function TrackerDock:FormatNodeLine(node, graph, snapshot, plan)
     if not node then return "All route objectives complete" end
     if node.kind == "dungeon" then
         return "|cffffd200Dungeon:|r " .. (node.label or "Enter Dungeon")
@@ -446,6 +483,8 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot)
     end
     local rec = graph and graph.quests and node.questID and graph.quests[node.questID]
     local qName = (rec and rec.name) or ("Quest " .. tostring(node.questID or ""))
+    local activePlan = plan or CR.currentPlan
+    local dTag = GetDungeonPrepTag(node, rec, activePlan, false)
     local tagged = false
     local cqp = CR.Solver and CR.Solver.ClassQuestPlanner
     if rec and cqp and cqp:IsEnabled() then
@@ -461,6 +500,9 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot)
         if pMeta and (pMeta.tier == "major" or pMeta.tier == "recommended") then
             qName = "|cff66ee99[Prof]|r " .. qName
         end
+    end
+    if dTag ~= "" then
+        qName = dTag .. qName
     end
     if node.kind == "pickup" then
         return "|cffffd200Pick up:|r " .. qName
@@ -485,7 +527,7 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot)
             local need = lc and lc.GetRequiredItemCount and lc:GetRequiredItemCount(node, rec) or 1
             local itemName = QueryItemNameCompat(node.itemID)
             if itemName then
-                return string.format("|cffffd200Collect:|r %s (%d/%d)", itemName, have, need)
+                return string.format("|cffffd200Collect:|r %s%s (%d/%d)", dTag, itemName, have, need)
             end
             return string.format("|cffffd200Collect for %s:|r (%d/%d)", qName, have, need)
         end
@@ -1408,8 +1450,11 @@ function TrackerDock:BuildAreaGroupDisplay(plan, snapshot, areaRes)
     for _, grp in ipairs(grouped.quests) do
         local rec = graph and graph.quests and grp.questID and graph.quests[grp.questID]
         local qName = (rec and rec.name) or ("Quest " .. tostring(grp.questID))
-        detailLines[#detailLines + 1] = "|cffffd200•|r " .. qName
-        arrowLines[#arrowLines + 1] = "• " .. qName
+        local refNode = (grp.nodes and grp.nodes[1]) or { questID = grp.questID }
+        local dTagCol = GetDungeonPrepTag(refNode, rec, plan, false)
+        local dTagPlain = GetDungeonPrepTag(refNode, rec, plan, true)
+        detailLines[#detailLines + 1] = "|cffffd200•|r " .. dTagCol .. qName
+        arrowLines[#arrowLines + 1] = "• " .. dTagPlain .. qName
     end
 
     local loc = first and first.locations and first.locations[1]
@@ -1448,6 +1493,8 @@ function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes)
         for _, grp in ipairs(grouped.quests) do
             local rec = graph and graph.quests and grp.questID and graph.quests[grp.questID]
             local qName = (rec and rec.name) or ("Quest " .. tostring(grp.questID))
+            local refNode = (grp.nodes and grp.nodes[1]) or { questID = grp.questID }
+            qName = GetDungeonPrepTag(refNode, rec, plan, true) .. qName
             local objLines = self:ResolveGroupedObjectivesForQuest(grp, graph, snapshot)
             if #objLines > 0 then
                 local arrowObjs = {}
@@ -1467,7 +1514,7 @@ function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes)
         return cleanTitle, subtitle, cleanTitle .. "\n" .. subtitle
     end
 
-    local title = self:FormatNodeLine(first, graph, snapshot) or first.id
+    local title = self:FormatNodeLine(first, graph, snapshot, plan) or first.id
     local cleanTitle = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
     local rec = graph and graph.quests and first.questID and graph.quests[first.questID]
     local active = snapshot and snapshot.activeQuests and first.questID and snapshot.activeQuests[first.questID]
@@ -1539,13 +1586,14 @@ function TrackerDock:BuildPreviewLines(plan, journey, activeLegIdx, maxLines, ex
                 local qName = (rec and rec.name) or ("Quest " .. tostring(n.questID))
                 local cnt = objCountByQuest[n.questID] or 1
                 if cnt > 1 then
-                    preview[#preview + 1] = string.format("|cffffd200Objective:|r %s (%d objectives)", qName, cnt)
+                    local dTag = GetDungeonPrepTag(n, rec, plan, false)
+                    preview[#preview + 1] = string.format("|cffffd200Objective:|r %s%s (%d objectives)", dTag, qName, cnt)
                 else
-                    preview[#preview + 1] = self:FormatNodeLine(n, graph, CR.lastSnapshot)
+                    preview[#preview + 1] = self:FormatNodeLine(n, graph, CR.lastSnapshot, plan)
                 end
             end
         else
-            preview[#preview + 1] = self:FormatNodeLine(n, graph, CR.lastSnapshot)
+            preview[#preview + 1] = self:FormatNodeLine(n, graph, CR.lastSnapshot, plan)
         end
     end
 
@@ -1760,7 +1808,7 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
                 tipStr = first and self:ResolveQuestTip(first) or nil
                 excludePreviewQuests = groupDisplay.questSet
             else
-                primaryLine = self:FormatNodeLine(first, graph, CR.lastSnapshot)
+                primaryLine = self:FormatNodeLine(first, graph, CR.lastSnapshot, plan)
                 dirStr = first and self:ResolveLocationDetails(first, graph, CR.lastSnapshot) or nil
                 tipStr = first and self:ResolveQuestTip(first) or nil
             end

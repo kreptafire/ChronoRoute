@@ -301,7 +301,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 subtitle = aSub
                 inAreaText = aInArea
             else
-                title = (td and td.FormatNodeLine and td:FormatNodeLine(first, plan.graph, snapshot))
+                title = (td and td.FormatNodeLine and td:FormatNodeLine(first, plan.graph, snapshot, plan))
                     or (td and td.FormatNodeLine and td:FormatNodeLine(first, plan.graph))
                     or first.id
                 subtitle = (areaRes and areaRes.label) and (details and (areaRes.label .. "\n" .. details) or areaRes.label) or details

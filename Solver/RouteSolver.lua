@@ -2225,6 +2225,8 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             preferredStartZoneExhausted = (prefZoneStatus == "exhausted"),
             dungeonID = dungeonSpec and dungeonSpec.dungeonID or nil,
             dungeonName = dungeonSpec and dungeonSpec.dungeonName or nil,
+            dungeonPickupOnlySet = dungeonSpec and dungeonSpec.dungeonPickupOnlySet or nil,
+            outsidePrereqSet = dungeonSpec and dungeonSpec.outsidePrereqSet or nil,
             logWarning = dungeonSpec and dungeonSpec.logWarning or nil,
             graph = collapsed.graph,
             clusters = orderedClusters,

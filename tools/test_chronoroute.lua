@@ -10143,8 +10143,8 @@ do
         return fakeMs
     end
     local qg67 = CR.Graph.QuestGraph:New():BuildFromRecords({
-        {
-            id = 99671,
+        [99671] = {
+            questID = 99671,
             name = "Deadly Desert Venom",
             minLevel = 54,
             questLevel = 55,
@@ -10156,8 +10156,8 @@ do
                 { index = 2, text = "Sand Skitterer Fang", itemCount = 8, locations = objNode.locations },
             },
         },
-        {
-            id = 99672,
+        [99672] = {
+            questID = 99672,
             name = "Follow-up Silithus Work",
             minLevel = 54,
             questLevel = 56,
@@ -10254,6 +10254,146 @@ do
     CR.Navigation.Arrow.UpdateLabels = savedArrowUpdateLabels
     CR.Navigation.MapLines.SetObjectiveAreas = savedSetObjAreas
     CR.currentPlan, CR.lastSnapshot = savedPlan, savedSnap
+    _G.ChronoRouteDB, _G.ChronoRouteCharDB = savedDB, savedCharDB
+    CR.Config.db, CR.Config.charDb = nil, nil
+    CR.Config:Init()
+end
+
+print("[Test 68] Dungeon Prep step role tags ([Dungeon], [Prereq], [Optional])")
+do
+    local savedDB = _G.ChronoRouteDB
+    local savedCharDB = _G.ChronoRouteCharDB
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+
+    _G.ChronoRouteDB = {}
+    _G.ChronoRouteCharDB = {}
+    CR.Config.db, CR.Config.charDb = nil, nil
+    CR.Config:Init()
+
+    local rs = CR.Solver.RouteSolver
+    local td = CR.UI.TrackerDock
+    local lc = CR.Graph.LiveCollapse
+    local sc = CR.Graph.SpatialCluster
+    local oracle = CR.Navigation.TravelOracle
+
+    local locTanaris = { uiMapID = 1446, instanceID = 1, x = 51.0, y = 29.0, mapX = 51.0, mapY = 29.0, coordSpace = "map" }
+    local locTanarisObj = { uiMapID = 1446, instanceID = 1, x = 54.0, y = 32.0, mapX = 54.0, mapY = 32.0, coordSpace = "map" }
+
+    local qg68 = CR.Graph.QuestGraph:New():BuildFromRecords({
+        [99681] = {
+            questID = 99681,
+            name = "Tanaris Prereq",
+            minLevel = 50,
+            questLevel = 52,
+            reqFaction = "Alliance",
+            starters = { locTanaris },
+            finishers = { locTanaris },
+            objectives = {
+                { index = 1, text = "Prereq Claw", itemCount = 5, locations = { locTanarisObj } },
+            },
+        },
+        [99682] = {
+            questID = 99682,
+            name = "Temple Expedition",
+            minLevel = 50,
+            questLevel = 53,
+            reqFaction = "Alliance",
+            isDungeon = true,
+            dungeonID = 1477,
+            prereqAll = { 99681 },
+            starters = { locTanaris },
+            finishers = { locTanaris },
+            objectives = {},
+        },
+        [99683] = {
+            questID = 99683,
+            name = "Side Tanaris Errand",
+            minLevel = 50,
+            questLevel = 52,
+            reqFaction = "Alliance",
+            starters = { locTanaris },
+            finishers = { locTanaris },
+            objectives = {
+                { index = 1, text = "Desert Beetle", itemCount = 4, locations = { locTanarisObj } },
+            },
+        },
+    })
+
+    local snap68 = {
+        level = 54,
+        faction = "Alliance",
+        position = locTanaris,
+        activeQuests = {
+            [99683] = {
+                questID = 99683,
+                title = "Side Tanaris Errand",
+                isComplete = false,
+                objectives = {
+                    { text = "1/4 Desert Beetle", numFulfilled = 1, numRequired = 4, finished = false },
+                },
+            },
+        },
+        completedQuests = {},
+        knownSpells = {},
+        knownFlightNodes = {},
+    }
+
+    local col68 = lc:Collapse(qg68, snap68, { targetSet = {} })
+    local clu68 = sc:Build(col68, true)
+    local job68 = rs:CreateSolveJob(col68, clu68, snap68, {
+        mode = "dungeon_prep",
+        selectedDungeonID = 1477,
+        targetSubMode = "recommended",
+    }, oracle)
+    local plan68 = job68:RunToCompletion()
+
+    assertTrue(plan68 and plan68.dungeonPickupOnlySet and plan68.dungeonPickupOnlySet[99682],
+        "Dungeon prep plan must retain dungeonPickupOnlySet with 99682")
+    assertTrue(plan68.outsidePrereqSet and plan68.outsidePrereqSet[99681],
+        "Dungeon prep plan must retain outsidePrereqSet with 99681")
+
+    CR.currentPlan = plan68
+    CR.lastSnapshot = snap68
+
+    local dPickupLine = td:FormatNodeLine(qg68.nodes["pickup:99682"], qg68, snap68, plan68)
+    local pObjLine = td:FormatNodeLine(qg68.nodes["obj:99681:1"], qg68, snap68, plan68)
+    local optObjNode = qg68.nodes["obj:99683:1"]
+    local optObjLine = td:FormatNodeLine(optObjNode, qg68, snap68, plan68)
+
+    assertTrue(dPickupLine:find("[Dungeon]", 1, true) ~= nil, "Direct dungeon quest step must be tagged [Dungeon]")
+    assertTrue(pObjLine:find("[Prereq]", 1, true) ~= nil, "Prerequisite quest step must be tagged [Prereq]")
+    assertTrue(optObjLine:find("[Optional]", 1, true) ~= nil, "Unrelated woven quest step must be tagged [Optional]")
+
+    local previewPlan = {
+        mode = "dungeon_prep",
+        dungeonID = 1477,
+        dungeonPickupOnlySet = plan68.dungeonPickupOnlySet,
+        outsidePrereqSet = plan68.outsidePrereqSet,
+        closureSet = plan68.closureSet,
+        graph = qg68,
+        orderedNodes = {
+            qg68.nodes["pickup:99682"],
+            optObjNode,
+            qg68.nodes["obj:99681:1"],
+        },
+    }
+    local previews = td:BuildPreviewLines(previewPlan, nil, 1, 3, nil)
+    assertEq(#previews, 2, "Preview lines must show steps 2 and 3")
+    assertTrue(previews[1]:find("[Optional]", 1, true) ~= nil, "Preview step 2 must show [Optional] tag")
+    assertTrue(previews[2]:find("[Prereq]", 1, true) ~= nil, "Preview step 3 must show [Prereq] tag")
+
+    local arrowTitle = td:BuildArrowObjectiveText(optObjNode, previewPlan, snap68, nil)
+    assertTrue(arrowTitle and arrowTitle:find("[Optional]", 1, true) ~= nil,
+        "Crazy Arrow objective title must carry [Optional] tag during dungeon_prep")
+
+    local autoPlan = { mode = "auto", preset = "leveling", graph = qg68, orderedNodes = previewPlan.orderedNodes }
+    local autoLine = td:FormatNodeLine(optObjNode, qg68, snap68, autoPlan)
+    assertEq(autoLine:find("[Optional]", 1, true), nil, "Auto mode must not display [Optional] tag")
+    assertEq(autoLine:find("[Dungeon]", 1, true), nil, "Auto mode must not display [Dungeon] tag")
+
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
     _G.ChronoRouteDB, _G.ChronoRouteCharDB = savedDB, savedCharDB
     CR.Config.db, CR.Config.charDb = nil, nil
     CR.Config:Init()
