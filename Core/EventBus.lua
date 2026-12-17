@@ -473,6 +473,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         local title
         local subtitle
         local inAreaText = nil
+        local nearbyPickups = nil
         CR.lastAreaRes = areaRes
         if isTravelPhase and activeLeg then
             title = activeLeg.label or "Follow route"
@@ -486,8 +487,11 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
             end
         else
             local td = CR.UI.TrackerDock
+            if first.kind == "objective" and td and td.CollectNearbyAreaPickups then
+                nearbyPickups = td:CollectNearbyAreaPickups(plan, snapshot, areaRes, objectiveAreas)
+            end
             if first.kind == "objective" and td and td.BuildArrowObjectiveText then
-                local aTitle, aSub, aInArea = td:BuildArrowObjectiveText(first, plan, snapshot, areaRes)
+                local aTitle, aSub, aInArea = td:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nearbyPickups)
                 title = aTitle or first.id
                 subtitle = aSub
                 inAreaText = aInArea
@@ -529,6 +533,25 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 kind = markerKind,
                 badge = badge,
             })
+        end
+        local overlayTarget = (not isTravelPhase) and nearbyPickups and nearbyPickups.primary or nil
+        if CR.Navigation.MapLines then
+            if overlayTarget and overlayTarget.loc then
+                local overlayPts = CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.GetGroundPolyline
+                    and CR.Navigation.TravelOracle:GetGroundPolyline(snapshot.position, overlayTarget.loc, snapshot)
+                    or { snapshot.position, overlayTarget.loc }
+                local overlayMarker = {
+                    pos = overlayTarget.loc,
+                    title = "Pickup: " .. tostring(overlayTarget.name or ("Quest " .. tostring(overlayTarget.questID))),
+                    kind = "pickup_overlay",
+                    badge = "!",
+                }
+                if CR.Navigation.MapLines.SetOverlayRoute then
+                    CR.Navigation.MapLines:SetOverlayRoute(overlayPts, overlayMarker, "pickup_overlay")
+                end
+            elseif CR.Navigation.MapLines.ClearOverlayRoute then
+                CR.Navigation.MapLines:ClearOverlayRoute()
+            end
         end
         if CR.Navigation.Arrow and CR.Navigation.Arrow.SetTarget then
             local canSmartCalc = (not isTransportLeg) and (not suppress) and (not hasSmartPath)
@@ -615,6 +638,28 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                         if CR.Navigation.MapLines then
                             CR.Navigation.MapLines._lastRefreshKey = nil
                             CR.Navigation.MapLines:RefreshNow()
+                        end
+                    end
+                )
+            end
+            if overlayTarget and overlayTarget.loc and CR.Navigation.TerrainPathfinder.RequestOverlayPath then
+                local overlayTitle = "Pickup: " .. tostring(overlayTarget.name or ("Quest " .. tostring(overlayTarget.questID)))
+                local overlayDest = overlayTarget.loc
+                CR.Navigation.TerrainPathfinder:RequestOverlayPath(
+                    snapshot.position,
+                    overlayDest,
+                    snapshot,
+                    function(smartOverlay)
+                        if EventBus._lastSteerKey ~= steerKey or type(smartOverlay) ~= "table" or #smartOverlay < 2 then
+                            return
+                        end
+                        if CR.Navigation.MapLines and CR.Navigation.MapLines.SetOverlayRoute then
+                            CR.Navigation.MapLines:SetOverlayRoute(smartOverlay, {
+                                pos = overlayDest,
+                                title = overlayTitle,
+                                kind = "pickup_overlay",
+                                badge = "!",
+                            }, "pickup_overlay")
                         end
                     end
                 )

@@ -1337,6 +1337,57 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
     return true
 end
 
+function TerrainPathfinder:RequestOverlayPath(fromPos, toPos, snapshot, onReady)
+    if not fromPos or not toPos or type(onReady) ~= "function" then
+        return false
+    end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local wFrom = (net and net.ToWorldPos and net:ToWorldPos(fromPos)) or fromPos
+    local wTo = (net and net.ToWorldPos and net:ToWorldPos(toPos)) or toPos
+    if not wFrom or not wTo or type(wFrom.x) ~= "number" or type(wTo.x) ~= "number" then
+        return false
+    end
+    local inst = wFrom.instanceID or 1
+    if inst ~= (wTo.instanceID or 1) or not self:IsAvailable(inst) then
+        return false
+    end
+
+    local faction = (snapshot and snapshot.faction) or "Alliance"
+    local rawLevel = (snapshot and type(snapshot.level) == "number" and snapshot.level > 0) and snapshot.level or nil
+    local level = rawLevel or 1
+    local bx = math.floor((wFrom.x or 0) / self.START_BUCKET_YARDS)
+    local by = math.floor((wFrom.y or 0) / self.START_BUCKET_YARDS)
+    local engine = GetEngine()
+    local avoid = self:ComputeMobAvoidanceProfile(inst, wFrom, wTo, snapshot, nil, engine)
+    local levelTag = rawLevel and (":L" .. tostring(math.floor(rawLevel))) or ""
+    local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s%s:overlay", inst, bx, by, wTo.x, wTo.y, avoid.style, faction, levelTag)
+    local cached = pathCache[cacheKey]
+    if cached and #cached >= 2 then
+        onReady(cached)
+        return true
+    end
+
+    if #self.branchQueue < 8 then
+        self.branchQueue[#self.branchQueue + 1] = {
+            area = nil,
+            instanceID = inst,
+            fromPos = wFrom,
+            toPos = wTo,
+            cacheKey = cacheKey,
+            faction = faction,
+            level = level,
+            rawLevel = rawLevel,
+            onReady = function(_, pathPts)
+                onReady(pathPts)
+            end,
+        }
+        if not self.activeJob then
+            self:StepBranchJob(self.BRANCH_BUDGET_MS)
+        end
+    end
+    return true
+end
+
 function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
     if not playerPos or (snapshot and snapshot.onTaxi) or self.activeJob then return false end
     local net = CR.Navigation and CR.Navigation.TravelNetwork

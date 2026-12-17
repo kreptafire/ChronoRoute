@@ -21,6 +21,7 @@ MapLines.UPDATE_INTERVAL = 0.066 -- ~15 Hz for smooth, low-overhead real-time gu
 
 MapLines.ROUTE_STYLES = {
     walk          = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "1" },
+    pickup_overlay = { color = { 0.32, 0.92, 1.00, 0.95 }, markerColor = { 1.00, 0.88, 0.20, 1.0 }, dashed = true,  dashPx = 10, badge = "!" },
     discover_fp   = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "1" },
     vendor        = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "$" },
     auction       = { color = { 1.00, 0.78, 0.12, 0.94 }, markerColor = { 1.00, 0.85, 0.15, 1.0 }, dashed = false, badge = "AH" },
@@ -65,17 +66,23 @@ MapLines.worldPool = {}
 MapLines.worldAreaPool = {}
 MapLines.worldFillPool = {}
 MapLines.worldBranchPool = {}
+MapLines.worldOverlayPool = {}
 MapLines.battlefieldPool = {}
 MapLines.battlefieldAreaPool = {}
 MapLines.battlefieldFillPool = {}
 MapLines.battlefieldBranchPool = {}
+MapLines.battlefieldOverlayPool = {}
 MapLines.minimapPool = {}
 MapLines.minimapAreaPool = {}
 MapLines.minimapFillPool = {}
 MapLines.minimapBranchPool = {}
+MapLines.minimapOverlayPool = {}
 MapLines._staticAreaKeys = {}
 MapLines.rawPoints = {}
 MapLines.smoothPoints = {}
+MapLines.overlayPoints = nil
+MapLines.overlayKind = "pickup_overlay"
+MapLines.overlayMarker = nil
 MapLines.suppressed = false
 MapLines.isTravelPhase = false
 MapLines.routeKind = "walk"
@@ -191,10 +198,45 @@ function MapLines:SetTargetMarker(marker)
     self:RefreshNow()
 end
 
+function MapLines:SetOverlayRoute(points, marker, styleKind, skipRefresh)
+    local hasPts = (type(points) == "table" and #points >= 2)
+    self.overlayKind = styleKind or "pickup_overlay"
+    self.overlayPoints = hasPts and PreResolveWorldList(points) or nil
+    self.overlayMarker = marker
+    self._revision = (self._revision or 0) + 1
+    self._lastRefreshKey = nil
+    if not skipRefresh then
+        self:RefreshNow()
+    end
+end
+
+function MapLines:ClearOverlayRoute(skipRefresh)
+    local had = (self.overlayPoints ~= nil or self.overlayMarker ~= nil)
+    self.overlayPoints = nil
+    self.overlayMarker = nil
+    self.overlayKind = "pickup_overlay"
+    self:HidePool(self.worldOverlayPool)
+    self:HidePool(self.battlefieldOverlayPool)
+    self:HidePool(self.minimapOverlayPool)
+    if self.worldOverlayMarker and self.worldOverlayMarker.Hide then self.worldOverlayMarker:Hide() end
+    if self.battlefieldOverlayMarker and self.battlefieldOverlayMarker.Hide then self.battlefieldOverlayMarker:Hide() end
+    if self.minimapOverlayMarker and self.minimapOverlayMarker.Hide then self.minimapOverlayMarker:Hide() end
+    if had then
+        self._revision = (self._revision or 0) + 1
+        self._lastRefreshKey = nil
+        if not skipRefresh then
+            self:RefreshNow()
+        end
+    end
+end
+
 function MapLines:HideMarkers()
     if self.worldMarker and self.worldMarker.Hide then self.worldMarker:Hide() end
     if self.battlefieldMarker and self.battlefieldMarker.Hide then self.battlefieldMarker:Hide() end
     if self.minimapMarker and self.minimapMarker.Hide then self.minimapMarker:Hide() end
+    if self.worldOverlayMarker and self.worldOverlayMarker.Hide then self.worldOverlayMarker:Hide() end
+    if self.battlefieldOverlayMarker and self.battlefieldOverlayMarker.Hide then self.battlefieldOverlayMarker:Hide() end
+    if self.minimapOverlayMarker and self.minimapOverlayMarker.Hide then self.minimapOverlayMarker:Hide() end
 end
 
 function MapLines:Clear()
@@ -225,6 +267,7 @@ function MapLines:Clear()
     self:HidePool(self.minimapAreaPool)
     self:HidePool(self.minimapFillPool)
     self:HidePool(self.minimapBranchPool)
+    self:ClearOverlayRoute(true)
     self:HideMarkers()
 end
 
@@ -1107,8 +1150,7 @@ local function GetEffectiveCanvasScale(mapFrame, canvas)
     return 1
 end
 
-function MapLines:UpdateMapMarker(mapFrame, markerField, container, mapID, width, height, scale, baseSize)
-    local m = self.targetMarker
+local function RenderSingleMapMarker(self, mapFrame, markerField, m, container, mapID, width, height, scale, baseSize, defaultKind)
     local marker = self[markerField]
     if not m or not m.pos or not container or not IsSafeNumber(mapID)
         or not IsSafeNumber(width) or not IsSafeNumber(height) or width <= 10 or height <= 10
@@ -1130,7 +1172,7 @@ function MapLines:UpdateMapMarker(mapFrame, markerField, container, mapID, width
     if superStart and (superStart + 5) > level then
         level = superStart + 5
     end
-    local style = self:GetRouteStyle((m and m.kind) or self.routeKind)
+    local style = self:GetRouteStyle((m and m.kind) or defaultKind or self.routeKind)
     marker = EnsureMarkerFrame(marker, container, mSize, level, m.badge or style.badge or "1", style.markerColor)
     self[markerField] = marker
     if marker then
@@ -1141,31 +1183,97 @@ function MapLines:UpdateMapMarker(mapFrame, markerField, container, mapID, width
     end
 end
 
-local function HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker)
+function MapLines:UpdateMapMarker(mapFrame, markerField, container, mapID, width, height, scale, baseSize)
+    RenderSingleMapMarker(self, mapFrame, markerField, self.targetMarker, container, mapID, width, height, scale, baseSize, self.routeKind)
+end
+
+local function HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker, overlayPool, overlayMarker)
     self:HidePool(pool)
     self:HidePool(areaPool)
     self:HidePool(fillPool)
     self:HidePool(branchPool)
+    self:HidePool(overlayPool)
     self._staticAreaKeys[lineField] = nil
     if marker and marker.Hide then marker:Hide() end
+    if overlayMarker and overlayMarker.Hide then overlayMarker:Hide() end
 end
 
-function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool, branchPool, markerField, baseThickness, baseMarkerSize, pts, suppressed, playerPos)
+local function RenderMapPolylineSegments(self, pool, container, mapID, w, h, scale, pts, thickness, style)
+    local used = 0
+    if not pool or not pts or #pts < 2 then
+        self:HidePool(pool)
+        return
+    end
+    local color = style.color
+    local prevX, prevY = ProjectToWorldMapNormalized(pts[1], mapID)
+    for i = 2, #pts do
+        local nx, ny = ProjectToWorldMapNormalized(pts[i], mapID)
+        if prevX and prevY and nx and ny then
+            local cax, cay, cbx, cby = self:ClipSegmentRect(prevX, prevY, nx, ny)
+            if cax then
+                local axPx, ayPx = cax * w, -cay * h
+                local bxPx, byPx = cbx * w, -cby * h
+                if style.dashed then
+                    local dxPx, dyPx = bxPx - axPx, byPx - ayPx
+                    local segLen = math.sqrt(dxPx * dxPx + dyPx * dyPx)
+                    local dashStep = (style.dashPx or 12) / math.max(0.25, scale)
+                    local count = math.min(24, math.max(1, math.ceil(segLen / math.max(1, dashStep))))
+                    for d = 0, count - 1 do
+                        local t0 = d / count
+                        local t1 = (d + 0.55) / count
+                        used = used + 1
+                        local seg = AcquireWorldSegment(pool, container, used, thickness, color)
+                        if seg and seg.line then
+                            seg.line:SetStartPoint("TOPLEFT", container, axPx + dxPx * t0, ayPx + dyPx * t0)
+                            seg.line:SetEndPoint("TOPLEFT", container, axPx + dxPx * t1, ayPx + dyPx * t1)
+                            seg.line:Show()
+                            if seg.cap and seg.cap.Hide then seg.cap:Hide() end
+                        end
+                    end
+                else
+                    used = used + 1
+                    local seg = AcquireWorldSegment(pool, container, used, thickness, color)
+                    if seg and seg.line then
+                        seg.line:SetStartPoint("TOPLEFT", container, axPx, ayPx)
+                        seg.line:SetEndPoint("TOPLEFT", container, bxPx, byPx)
+                        seg.line:Show()
+                        if seg.cap then
+                            seg.cap:ClearAllPoints()
+                            seg.cap:SetPoint("CENTER", container, "TOPLEFT", bxPx, byPx)
+                            seg.cap:Show()
+                        end
+                    end
+                end
+            end
+        end
+        prevX, prevY = nx, ny
+    end
+    for i = used + 1, #pool do
+        local seg = pool[i]
+        if seg then
+            if seg.line and seg.line.Hide then seg.line:Hide() end
+            if seg.cap and seg.cap.Hide then seg.cap:Hide() end
+        end
+    end
+end
+
+function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool, branchPool, markerField, baseThickness, baseMarkerSize, pts, suppressed, playerPos, overlayPool, overlayMarkerField)
     local marker = self[markerField]
+    local overlayMarker = overlayMarkerField and self[overlayMarkerField] or nil
     if not mapFrame or not mapFrame.IsShown or not mapFrame:IsShown() then
-        HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker)
+        HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker, overlayPool, overlayMarker)
         return
     end
     local canvas = (mapFrame.GetCanvas and mapFrame:GetCanvas()) or (mapFrame.ScrollContainer and mapFrame.ScrollContainer.Child)
     local mapID = mapFrame.GetMapID and mapFrame:GetMapID()
     if not canvas or not IsSafeNumber(mapID) then
-        HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker)
+        HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker, overlayPool, overlayMarker)
         return
     end
     local w = canvas.GetWidth and canvas:GetWidth() or 0
     local h = canvas.GetHeight and canvas:GetHeight() or 0
     if not IsSafeNumber(w) or not IsSafeNumber(h) or w <= 10 or h <= 10 then
-        HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker)
+        HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker, overlayPool, overlayMarker)
         return
     end
     local scale = GetEffectiveCanvasScale(mapFrame, canvas)
@@ -1176,6 +1284,9 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
         if marker and marker.Hide then marker:Hide() end
     else
         self:UpdateMapMarker(mapFrame, markerField, container, mapID, w, h, scale, baseMarkerSize)
+    end
+    if overlayMarkerField then
+        RenderSingleMapMarker(self, mapFrame, overlayMarkerField, self.overlayMarker, container, mapID, w, h, scale, baseMarkerSize, self.overlayKind)
     end
 
     if hasAreas and areaPool then
@@ -1335,6 +1446,22 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
         if branchPool then self:HidePool(branchPool) end
     end
 
+    local thickness = baseThickness / math.max(0.25, scale)
+    if overlayPool then
+        local overlayPts = (self.overlayPoints and #self.overlayPoints >= 2) and self.overlayPoints or nil
+        if overlayPts and playerPos then
+            self._overlayLiveScratch = self._overlayLiveScratch or {}
+            self._overlayOriginScratch = self._overlayOriginScratch or {}
+            overlayPts = self:BuildLivePoints(overlayPts, playerPos, self._overlayLiveScratch, self._overlayOriginScratch)
+        end
+        if overlayPts and #overlayPts >= 2 then
+            local oStyle = self:GetRouteStyle(self.overlayKind)
+            RenderMapPolylineSegments(self, overlayPool, container, mapID, w, h, scale, overlayPts, thickness * 0.88, oStyle)
+        else
+            self:HidePool(overlayPool)
+        end
+    end
+
     if hasAreas and self.objectiveAreas[1] and pts and #pts >= 2 then
         pts = self:TrimPolylineAtArea(pts, self.objectiveAreas[1])
     end
@@ -1345,72 +1472,20 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
     end
 
     local style = self:GetRouteStyle(self.routeKind)
-    local color = style.color
-    local thickness = baseThickness / math.max(0.25, scale)
-    local used = 0
-    local prevX, prevY = ProjectToWorldMapNormalized(pts[1], mapID)
-    for i = 2, #pts do
-        local nx, ny = ProjectToWorldMapNormalized(pts[i], mapID)
-        if prevX and prevY and nx and ny then
-            local cax, cay, cbx, cby = self:ClipSegmentRect(prevX, prevY, nx, ny)
-            if cax then
-                local axPx, ayPx = cax * w, -cay * h
-                local bxPx, byPx = cbx * w, -cby * h
-                if style.dashed then
-                    local dxPx, dyPx = bxPx - axPx, byPx - ayPx
-                    local segLen = math.sqrt(dxPx * dxPx + dyPx * dyPx)
-                    local dashStep = (style.dashPx or 12) / math.max(0.25, scale)
-                    local count = math.min(24, math.max(1, math.ceil(segLen / math.max(1, dashStep))))
-                    for d = 0, count - 1 do
-                        local t0 = d / count
-                        local t1 = (d + 0.55) / count
-                        used = used + 1
-                        local seg = AcquireWorldSegment(pool, container, used, thickness, color)
-                        if seg and seg.line then
-                            seg.line:SetStartPoint("TOPLEFT", container, axPx + dxPx * t0, ayPx + dyPx * t0)
-                            seg.line:SetEndPoint("TOPLEFT", container, axPx + dxPx * t1, ayPx + dyPx * t1)
-                            seg.line:Show()
-                            if seg.cap and seg.cap.Hide then seg.cap:Hide() end
-                        end
-                    end
-                else
-                    used = used + 1
-                    local seg = AcquireWorldSegment(pool, container, used, thickness, color)
-                    if seg and seg.line then
-                        seg.line:SetStartPoint("TOPLEFT", container, axPx, ayPx)
-                        seg.line:SetEndPoint("TOPLEFT", container, bxPx, byPx)
-                        seg.line:Show()
-                        if seg.cap then
-                            seg.cap:ClearAllPoints()
-                            seg.cap:SetPoint("CENTER", container, "TOPLEFT", bxPx, byPx)
-                            seg.cap:Show()
-                        end
-                    end
-                end
-            end
-        end
-        prevX, prevY = nx, ny
-    end
-    for i = used + 1, #pool do
-        local seg = pool[i]
-        if seg then
-            if seg.line and seg.line.Hide then seg.line:Hide() end
-            if seg.cap and seg.cap.Hide then seg.cap:Hide() end
-        end
-    end
+    RenderMapPolylineSegments(self, pool, container, mapID, w, h, scale, pts, thickness, style)
 end
 
 function MapLines:UpdateWorldMap(pts, suppressed, playerPos)
     self:UpdateMapSurface(
         _G.WorldMapFrame, "worldLineFrame", self.worldPool, self.worldAreaPool, self.worldFillPool, self.worldBranchPool, "worldMarker",
-        self.WORLD_THICKNESS, self.WORLD_MARKER_SIZE, pts, suppressed, playerPos
+        self.WORLD_THICKNESS, self.WORLD_MARKER_SIZE, pts, suppressed, playerPos, self.worldOverlayPool, "worldOverlayMarker"
     )
 end
 
 function MapLines:UpdateBattlefieldMap(pts, suppressed, playerPos)
     self:UpdateMapSurface(
         _G.BattlefieldMapFrame, "battlefieldLineFrame", self.battlefieldPool, self.battlefieldAreaPool, self.battlefieldFillPool, self.battlefieldBranchPool, "battlefieldMarker",
-        self.BATTLEFIELD_THICKNESS, self.BATTLEFIELD_MARKER_SIZE, pts, suppressed, playerPos
+        self.BATTLEFIELD_THICKNESS, self.BATTLEFIELD_MARKER_SIZE, pts, suppressed, playerPos, self.battlefieldOverlayPool, "battlefieldOverlayMarker"
     )
 end
 
@@ -1435,6 +1510,156 @@ function MapLines:ComputeEdgeChevronRotation(mx, my)
     return math.atan2(my, mx) - (math.pi * 0.5)
 end
 
+local function UpdateSingleMinimapMarker(self, mm, markerField, m, wp, net, radius, rotate, sinF, cosF, mmW, mmH, defaultKind)
+    local cur = self[markerField]
+    if not m or not m.pos then
+        if cur and cur.Hide then cur:Hide() end
+        return
+    end
+    local baseStyle = self:GetRouteStyle(defaultKind or self.routeKind)
+    local mStyle = m.kind and self:GetRouteStyle(m.kind) or baseStyle
+    local mx, my = ProjectMinimapNormalized(m.pos, wp, net, radius, rotate, sinF, cosF)
+    if not mx or not my then
+        if cur and cur.Hide then cur:Hide() end
+        return
+    end
+    local r = math.sqrt(mx * mx + my * my)
+    local isOutside = r > 0.94
+    if isOutside then
+        mx = (mx / r) * 0.94
+        my = (my / r) * 0.94
+    end
+    local mSize = isOutside and 16 or 14
+    local mLevel = ((mm.GetFrameLevel and mm:GetFrameLevel()) or 5) + 15
+    cur = EnsureMarkerFrame(cur, mm, mSize, mLevel, nil, mStyle.markerColor)
+    self[markerField] = cur
+    if cur then
+        if cur.icon then
+            local targetTex = isOutside and self.MINIMAP_CHEVRON_TEXTURE or self.MARKER_TEXTURE
+            if cur._activeTexture ~= targetTex and cur.icon.SetTexture then
+                cur.icon:SetTexture(targetTex)
+                cur._activeTexture = targetTex
+            end
+            local rot = isOutside and self:ComputeEdgeChevronRotation(mx, my) or 0
+            if cur.icon.SetRotation and cur._edgeRotation ~= rot then
+                cur.icon:SetRotation(rot)
+            end
+            cur._isEdgeChevron = isOutside
+            cur._edgeRotation = rot
+        end
+        ConfigureMarkerButton(cur, m.title, m.subtitle)
+        cur:ClearAllPoints()
+        cur:SetPoint("CENTER", mm, "CENTER", mx * mmW, my * mmH)
+        cur:Show()
+    end
+end
+
+local function RenderMinimapPolyline(self, pool, mmCanvas, wp, net, radius, rotate, sinF, cosF, mmW, mmH, pts, style, thickness)
+    local color = style.color
+    local used = 0
+    if not pool or not pts or #pts < 2 then
+        self:HidePool(pool)
+        return
+    end
+    if style.dashed then
+        local px, py = ProjectMinimapNormalized(pts[1], wp, net, radius, rotate, sinF, cosF)
+        for i = 2, #pts do
+            local nx, ny = ProjectMinimapNormalized(pts[i], wp, net, radius, rotate, sinF, cosF)
+            if px and py and nx and ny then
+                local cax, cay, cbx, cby = self:ClipSegmentCircle(px, py, nx, ny, 0.94)
+                if cax then
+                    local axPx, ayPx = cax * mmW, cay * mmH
+                    local bxPx, byPx = cbx * mmW, cby * mmH
+                    local dxPx, dyPx = bxPx - axPx, byPx - ayPx
+                    local segLen = math.sqrt(dxPx * dxPx + dyPx * dyPx)
+                    local count = math.min(16, math.max(1, math.ceil(segLen / 10)))
+                    for d = 0, count - 1 do
+                        local t0 = d / count
+                        local t1 = (d + 0.55) / count
+                        used = used + 1
+                        local seg = AcquireMinimapLine(pool, mmCanvas, used, thickness, color)
+                        local line = seg and seg.line
+                        if line then
+                            line:SetStartPoint("CENTER", mmCanvas, axPx + dxPx * t0, ayPx + dyPx * t0)
+                            line:SetEndPoint("CENTER", mmCanvas, axPx + dxPx * t1, ayPx + dyPx * t1)
+                            line:Show()
+                            if seg.cap and seg.cap.Hide then seg.cap:Hide() end
+                        end
+                    end
+                end
+            end
+            px, py = nx, ny
+        end
+    else
+        -- Project all valid same-instance points without breaking the chain on isolated nil vertices
+        local pCount = 0
+        for i = 1, #pts do
+            local nx, ny = ProjectMinimapNormalized(pts[i], wp, net, radius, rotate, sinF, cosF)
+            if nx and ny then
+                pCount = pCount + 1
+                _mmPtsX[pCount] = nx
+                _mmPtsY[pCount] = ny
+            end
+        end
+        if pCount >= 2 then
+            -- Coalesce sub-pixel curved micro-segments (< 3px) so WoW Line shaders never drop segments on Minimap
+            local simpCount = 1
+            _mmSimpX[1] = _mmPtsX[1]
+            _mmSimpY[1] = _mmPtsY[1]
+            local lastX, lastY = _mmPtsX[1], _mmPtsY[1]
+            local lastInside = (lastX * lastX + lastY * lastY) <= 0.8836 -- 0.94^2
+            for i = 2, pCount - 1 do
+                local cx, cy = _mmPtsX[i], _mmPtsY[i]
+                local curInside = (cx * cx + cy * cy) <= 0.8836
+                local dxPx = (cx - lastX) * mmW
+                local dyPx = (cy - lastY) * mmH
+                if (dxPx * dxPx + dyPx * dyPx) >= 9.0 or curInside ~= lastInside then
+                    simpCount = simpCount + 1
+                    _mmSimpX[simpCount] = cx
+                    _mmSimpY[simpCount] = cy
+                    lastX, lastY = cx, cy
+                    lastInside = curInside
+                end
+            end
+            local endX, endY = _mmPtsX[pCount], _mmPtsY[pCount]
+            local endDx = (endX - lastX) * mmW
+            local endDy = (endY - lastY) * mmH
+            if simpCount == 1 or (endDx * endDx + endDy * endDy) > 0.25 then
+                simpCount = simpCount + 1
+                _mmSimpX[simpCount] = endX
+                _mmSimpY[simpCount] = endY
+            else
+                _mmSimpX[simpCount] = endX
+                _mmSimpY[simpCount] = endY
+            end
+
+            for i = 1, simpCount - 1 do
+                local cax, cay, cbx, cby = self:ClipSegmentCircle(_mmSimpX[i], _mmSimpY[i], _mmSimpX[i + 1], _mmSimpY[i + 1], 0.94)
+                if cax then
+                    local axPx, ayPx = cax * mmW, cay * mmH
+                    local bxPx, byPx = cbx * mmW, cby * mmH
+                    used = used + 1
+                    local seg = AcquireMinimapLine(pool, mmCanvas, used, thickness, color)
+                    local line = seg and seg.line
+                    if line then
+                        line:SetStartPoint("CENTER", mmCanvas, axPx, ayPx)
+                        line:SetEndPoint("CENTER", mmCanvas, bxPx, byPx)
+                        line:Show()
+                        if seg.cap then
+                            seg.cap:ClearAllPoints()
+                            seg.cap:SetPoint("CENTER", mmCanvas, "CENTER", bxPx, byPx)
+                            seg.cap:Show()
+                        end
+                    end
+                end
+            end
+        end
+    end
+    for i = used + 1, #pool do
+        HideSegment(pool[i])
+    end
+end
+
 function MapLines:UpdateMinimap(pts, playerPos, suppressed)
     local mm = _G.Minimap
     if not mm or not mm.IsShown or not mm:IsShown() or not playerPos then
@@ -1442,7 +1667,9 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
         self:HidePool(self.minimapAreaPool)
         self:HidePool(self.minimapFillPool)
         self:HidePool(self.minimapBranchPool)
+        self:HidePool(self.minimapOverlayPool)
         if self.minimapMarker and self.minimapMarker.Hide then self.minimapMarker:Hide() end
+        if self.minimapOverlayMarker and self.minimapOverlayMarker.Hide then self.minimapOverlayMarker:Hide() end
         return
     end
     local net = CR.Navigation.TravelNetwork
@@ -1452,7 +1679,9 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
         self:HidePool(self.minimapAreaPool)
         self:HidePool(self.minimapFillPool)
         self:HidePool(self.minimapBranchPool)
+        self:HidePool(self.minimapOverlayPool)
         if self.minimapMarker and self.minimapMarker.Hide then self.minimapMarker:Hide() end
+        if self.minimapOverlayMarker and self.minimapOverlayMarker.Hide then self.minimapOverlayMarker:Hide() end
         return
     end
 
@@ -1495,46 +1724,8 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
     end
 
     -- Minimap objective marker (hidden once the primary green area outline is visible inside minimap)
-    local style = self:GetRouteStyle(self.routeKind)
-    local m = self.targetMarker
-    if m and m.pos and not hideMarkerForArea then
-        local mStyle = m.kind and self:GetRouteStyle(m.kind) or style
-        local mx, my = ProjectMinimapNormalized(m.pos, wp, net, radius, rotate, sinF, cosF)
-        if mx and my then
-            local r = math.sqrt(mx * mx + my * my)
-            local isOutside = r > 0.94
-            if isOutside then
-                mx = (mx / r) * 0.94
-                my = (my / r) * 0.94
-            end
-            local mSize = isOutside and 16 or 14
-            local mLevel = ((mm.GetFrameLevel and mm:GetFrameLevel()) or 5) + 15
-            self.minimapMarker = EnsureMarkerFrame(self.minimapMarker, mm, mSize, mLevel, nil, mStyle.markerColor)
-            if self.minimapMarker then
-                if self.minimapMarker.icon then
-                    local targetTex = isOutside and self.MINIMAP_CHEVRON_TEXTURE or self.MARKER_TEXTURE
-                    if self.minimapMarker._activeTexture ~= targetTex and self.minimapMarker.icon.SetTexture then
-                        self.minimapMarker.icon:SetTexture(targetTex)
-                        self.minimapMarker._activeTexture = targetTex
-                    end
-                    local rot = isOutside and self:ComputeEdgeChevronRotation(mx, my) or 0
-                    if self.minimapMarker.icon.SetRotation and self.minimapMarker._edgeRotation ~= rot then
-                        self.minimapMarker.icon:SetRotation(rot)
-                    end
-                    self.minimapMarker._isEdgeChevron = isOutside
-                    self.minimapMarker._edgeRotation = rot
-                end
-                ConfigureMarkerButton(self.minimapMarker, m.title, m.subtitle)
-                self.minimapMarker:ClearAllPoints()
-                self.minimapMarker:SetPoint("CENTER", mm, "CENTER", mx * mmW, my * mmH)
-                self.minimapMarker:Show()
-            end
-        elseif self.minimapMarker and self.minimapMarker.Hide then
-            self.minimapMarker:Hide()
-        end
-    elseif self.minimapMarker and self.minimapMarker.Hide then
-        self.minimapMarker:Hide()
-    end
+    UpdateSingleMinimapMarker(self, mm, "minimapMarker", (not hideMarkerForArea) and self.targetMarker or nil, wp, net, radius, rotate, sinF, cosF, mmW, mmH, self.routeKind)
+    UpdateSingleMinimapMarker(self, mm, "minimapOverlayMarker", self.overlayMarker, wp, net, radius, rotate, sinF, cosF, mmW, mmH, self.overlayKind)
 
     local mmCanvas = self:EnsureMinimapLineFrame(mm) or mm
     local usedArea = 0
@@ -1636,6 +1827,18 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
         self:HidePool(self.minimapBranchPool)
     end
 
+    local overlayPts = (self.overlayPoints and #self.overlayPoints >= 2) and self.overlayPoints or nil
+    if overlayPts and playerPos then
+        self._overlayLiveScratch = self._overlayLiveScratch or {}
+        self._overlayOriginScratch = self._overlayOriginScratch or {}
+        overlayPts = self:BuildLivePoints(overlayPts, playerPos, self._overlayLiveScratch, self._overlayOriginScratch)
+    end
+    if overlayPts and #overlayPts >= 2 then
+        RenderMinimapPolyline(self, self.minimapOverlayPool, mmCanvas, wp, net, radius, rotate, sinF, cosF, mmW, mmH, overlayPts, self:GetRouteStyle(self.overlayKind), self.MINIMAP_THICKNESS * 0.85)
+    else
+        self:HidePool(self.minimapOverlayPool)
+    end
+
     if primaryArea and pts and #pts >= 2 then
         pts = self:TrimPolylineAtArea(pts, primaryArea)
     end
@@ -1645,105 +1848,7 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
         return
     end
 
-    local color = style.color
-    local used = 0
-    if style.dashed then
-        local px, py = ProjectMinimapNormalized(pts[1], wp, net, radius, rotate, sinF, cosF)
-        for i = 2, #pts do
-            local nx, ny = ProjectMinimapNormalized(pts[i], wp, net, radius, rotate, sinF, cosF)
-            if px and py and nx and ny then
-                local cax, cay, cbx, cby = self:ClipSegmentCircle(px, py, nx, ny, 0.94)
-                if cax then
-                    local axPx, ayPx = cax * mmW, cay * mmH
-                    local bxPx, byPx = cbx * mmW, cby * mmH
-                    local dxPx, dyPx = bxPx - axPx, byPx - ayPx
-                    local segLen = math.sqrt(dxPx * dxPx + dyPx * dyPx)
-                    local count = math.min(16, math.max(1, math.ceil(segLen / 10)))
-                    for d = 0, count - 1 do
-                        local t0 = d / count
-                        local t1 = (d + 0.55) / count
-                        used = used + 1
-                        local seg = AcquireMinimapLine(self.minimapPool, mmCanvas, used, self.MINIMAP_THICKNESS, color)
-                        local line = seg and seg.line
-                        if line then
-                            line:SetStartPoint("CENTER", mmCanvas, axPx + dxPx * t0, ayPx + dyPx * t0)
-                            line:SetEndPoint("CENTER", mmCanvas, axPx + dxPx * t1, ayPx + dyPx * t1)
-                            line:Show()
-                            if seg.cap and seg.cap.Hide then seg.cap:Hide() end
-                        end
-                    end
-                end
-            end
-            px, py = nx, ny
-        end
-    else
-        -- Project all valid same-instance points without breaking the chain on isolated nil vertices
-        local pCount = 0
-        for i = 1, #pts do
-            local nx, ny = ProjectMinimapNormalized(pts[i], wp, net, radius, rotate, sinF, cosF)
-            if nx and ny then
-                pCount = pCount + 1
-                _mmPtsX[pCount] = nx
-                _mmPtsY[pCount] = ny
-            end
-        end
-        if pCount >= 2 then
-            -- Coalesce sub-pixel curved micro-segments (< 3px) so WoW Line shaders never drop segments on Minimap
-            local simpCount = 1
-            _mmSimpX[1] = _mmPtsX[1]
-            _mmSimpY[1] = _mmPtsY[1]
-            local lastX, lastY = _mmPtsX[1], _mmPtsY[1]
-            local lastInside = (lastX * lastX + lastY * lastY) <= 0.8836 -- 0.94^2
-            for i = 2, pCount - 1 do
-                local cx, cy = _mmPtsX[i], _mmPtsY[i]
-                local curInside = (cx * cx + cy * cy) <= 0.8836
-                local dxPx = (cx - lastX) * mmW
-                local dyPx = (cy - lastY) * mmH
-                if (dxPx * dxPx + dyPx * dyPx) >= 9.0 or curInside ~= lastInside then
-                    simpCount = simpCount + 1
-                    _mmSimpX[simpCount] = cx
-                    _mmSimpY[simpCount] = cy
-                    lastX, lastY = cx, cy
-                    lastInside = curInside
-                end
-            end
-            local endX, endY = _mmPtsX[pCount], _mmPtsY[pCount]
-            local endDx = (endX - lastX) * mmW
-            local endDy = (endY - lastY) * mmH
-            if simpCount == 1 or (endDx * endDx + endDy * endDy) > 0.25 then
-                simpCount = simpCount + 1
-                _mmSimpX[simpCount] = endX
-                _mmSimpY[simpCount] = endY
-            else
-                _mmSimpX[simpCount] = endX
-                _mmSimpY[simpCount] = endY
-            end
-
-            for i = 1, simpCount - 1 do
-                local cax, cay, cbx, cby = self:ClipSegmentCircle(_mmSimpX[i], _mmSimpY[i], _mmSimpX[i + 1], _mmSimpY[i + 1], 0.94)
-                if cax then
-                    local axPx, ayPx = cax * mmW, cay * mmH
-                    local bxPx, byPx = cbx * mmW, cby * mmH
-                    used = used + 1
-                    local seg = AcquireMinimapLine(self.minimapPool, mmCanvas, used, self.MINIMAP_THICKNESS, color)
-                    local line = seg and seg.line
-                    if line then
-                        line:SetStartPoint("CENTER", mmCanvas, axPx, ayPx)
-                        line:SetEndPoint("CENTER", mmCanvas, bxPx, byPx)
-                        line:Show()
-                        if seg.cap then
-                            seg.cap:ClearAllPoints()
-                            seg.cap:SetPoint("CENTER", mmCanvas, "CENTER", bxPx, byPx)
-                            seg.cap:Show()
-                        end
-                    end
-                end
-            end
-        end
-    end
-    for i = used + 1, #self.minimapPool do
-        HideSegment(self.minimapPool[i])
-    end
+    RenderMinimapPolyline(self, self.minimapPool, mmCanvas, wp, net, radius, rotate, sinF, cosF, mmW, mmH, pts, self:GetRouteStyle(self.routeKind), self.MINIMAP_THICKNESS)
 end
 
 local function HookSingleMapFrame(mapFrame)
@@ -1873,6 +1978,9 @@ function MapLines:RefreshNow()
         self:HidePool(self.minimapAreaPool)
         self:HidePool(self.minimapFillPool)
         self:HidePool(self.minimapBranchPool)
+        self:HidePool(self.worldOverlayPool)
+        self:HidePool(self.battlefieldOverlayPool)
+        self:HidePool(self.minimapOverlayPool)
         self:HideMarkers()
         return
     end

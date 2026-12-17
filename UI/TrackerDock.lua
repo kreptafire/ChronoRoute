@@ -12,6 +12,10 @@ TrackerDock.OVERLAP_AREA_RADIUS_YARDS = 260
 TrackerDock.PLAYER_IN_AREA_RADIUS_YARDS = 320
 TrackerDock.PLAYER_LIVE_SPAWN_RADIUS_YARDS = 240
 TrackerDock.MAX_OVERLAP_GROUP_QUESTS = 4
+TrackerDock.NEARBY_PICKUP_AREA_MARGIN_YARDS = 220
+TrackerDock.NEARBY_PICKUP_OVERLAP_RADIUS_YARDS = 260
+TrackerDock.NEARBY_PICKUP_RELATED_MAX_YARDS = 450
+TrackerDock.MAX_NEARBY_AREA_PICKUPS = 2
 
 local function LocDistYards(a, b)
     if not a or not b then return math.huge end
@@ -1461,6 +1465,191 @@ function TrackerDock:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
     }
 end
 
+local function IsLocInOrNearObjectiveAreas(loc, objectiveAreas, guidance, ml, marginYards)
+    if not loc or type(objectiveAreas) ~= "table" or #objectiveAreas == 0 then
+        return false, math.huge
+    end
+    local bestDist = math.huge
+    for _, area in ipairs(objectiveAreas) do
+        if area then
+            if guidance and guidance.IsPointInArea and guidance:IsPointInArea(loc, area) then
+                return true, 0
+            end
+            local edgePt = (ml and ml.FindClosestOutlinePoint and ml:FindClosestOutlinePoint(area, loc)) or nil
+            if edgePt then
+                local ed = LocDistYards(loc, edgePt)
+                if ed < bestDist then bestDist = ed end
+                if ed <= marginYards then
+                    return true, ed
+                end
+            elseif area.center then
+                local cd = LocDistYards(loc, area.center)
+                local limit = (area.radiusYards or 95) + marginYards
+                local over = math.max(0, cd - (area.radiusYards or 95))
+                if over < bestDist then bestDist = over end
+                if cd <= limit then
+                    return true, over
+                end
+            end
+        end
+    end
+    return false, bestDist
+end
+
+function TrackerDock:CollectNearbyAreaPickups(plan, snapshot, areaRes, objectiveAreas)
+    local nodes = plan and plan.orderedNodes
+    local first = nodes and nodes[1]
+    if not first or first.kind ~= "objective" or not first.questID then
+        return nil
+    end
+    if snapshot and type(snapshot.questLogCount) == "number" and type(snapshot.questLogCap) == "number"
+        and snapshot.questLogCount >= snapshot.questLogCap
+    then
+        return nil
+    end
+
+    local graph = plan and plan.graph
+    local collapsed = plan and plan.collapsed
+    local playerPos = snapshot and snapshot.position
+    local firstLoc = first.locations and first.locations[1]
+    local firstMapID = (firstLoc and firstLoc.uiMapID) or (playerPos and playerPos.uiMapID)
+    local firstInst = (firstLoc and firstLoc.instanceID) or (playerPos and playerPos.instanceID) or 1
+    local guidance = CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
+    local ml = CR.Navigation and CR.Navigation.MapLines
+    local activeQuests = snapshot and snapshot.activeQuests
+    local completedQuests = snapshot and snapshot.completedQuests
+    local skippedQuests = CR.Config and CR.Config.charDb and CR.Config.charDb.skippedQuests
+
+    local allowCollapsedScan = (plan.mode ~= "dungeon_prep")
+        and not (plan.mode == "target" and plan.subMode == "focused")
+        and not (plan.mode == "auto" and plan.preset == "turnins")
+
+    local candNodes = {}
+    local seenCandQID = {}
+    local function pushCand(node)
+        if not node or node.kind ~= "pickup" or type(node.questID) ~= "number" or node.questID <= 0 then
+            return
+        end
+        local qID = node.questID
+        if seenCandQID[qID] then return end
+        if qID == first.questID then return end
+        if activeQuests and activeQuests[qID] ~= nil then return end
+        if completedQuests and completedQuests[qID] == true then return end
+        if skippedQuests and skippedQuests[qID] == true then return end
+        local loc = node.locations and node.locations[1]
+        if not loc then return end
+        local candInst = loc.instanceID or 1
+        if firstInst and candInst ~= firstInst then return end
+        local candMapID = loc.uiMapID
+        if firstMapID and candMapID and firstMapID ~= candMapID then return end
+        seenCandQID[qID] = true
+        candNodes[#candNodes + 1] = node
+    end
+
+    for i = 2, #(nodes or {}) do
+        pushCand(nodes[i])
+    end
+    if allowCollapsedScan and collapsed and type(collapsed.nodeStates) == "table" and graph and type(graph.nodes) == "table" then
+        for nid, st in pairs(collapsed.nodeStates) do
+            if st and st.status == "available" then
+                pushCand(graph.nodes[nid])
+            end
+        end
+    end
+    if #candNodes == 0 then
+        return nil
+    end
+
+    local areaMargin = self.NEARBY_PICKUP_AREA_MARGIN_YARDS or 220
+    local overlapRad = self.NEARBY_PICKUP_OVERLAP_RADIUS_YARDS or 260
+    local relatedMax = self.NEARBY_PICKUP_RELATED_MAX_YARDS or 450
+    local playerInArea = (areaRes and areaRes.mode == "in_area")
+        or (playerPos ~= nil and MinLocToListDist(playerPos, first.locations) <= (self.PLAYER_IN_AREA_RADIUS_YARDS or 320))
+        or (playerPos ~= nil and IsLocInOrNearObjectiveAreas(playerPos, objectiveAreas, guidance, ml, 60))
+
+    local matches = {}
+    for _, cand in ipairs(candNodes) do
+        local loc = cand.locations[1]
+        local qID = cand.questID
+        local rec = graph and graph.quests and graph.quests[qID]
+        local inArea = IsLocInOrNearObjectiveAreas(loc, objectiveAreas, guidance, ml, areaMargin)
+        if not inArea then
+            if MinLocToListDist(loc, first.locations) <= overlapRad then
+                inArea = true
+            elseif playerInArea and playerPos ~= nil and LocDistYards(playerPos, loc) <= overlapRad then
+                inArea = true
+            end
+        end
+
+        local isRelated = false
+        if rec and type(rec.objectives) == "table" then
+            local objOverlaps = false
+            for _, ob in ipairs(rec.objectives) do
+                if type(ob) == "table" and type(ob.locations) == "table" and #ob.locations > 0 then
+                    if ListsOverlapDist(ob.locations, first.locations) <= overlapRad then
+                        objOverlaps = true
+                        break
+                    end
+                    for _, ol in ipairs(ob.locations) do
+                        if IsLocInOrNearObjectiveAreas(ol, objectiveAreas, guidance, ml, areaMargin) then
+                            objOverlaps = true
+                            break
+                        end
+                    end
+                    if objOverlaps then break end
+                end
+            end
+            if objOverlaps then
+                local _, areaEdgeDist = IsLocInOrNearObjectiveAreas(loc, objectiveAreas, guidance, ml, relatedMax)
+                local dToFirst = MinLocToListDist(loc, first.locations)
+                local dToPlayer = playerPos and LocDistYards(playerPos, loc) or math.huge
+                if math.min(areaEdgeDist or math.huge, dToFirst, dToPlayer) <= relatedMax then
+                    isRelated = true
+                end
+            end
+        end
+
+        if inArea or isRelated then
+            local sortDist = (playerPos and LocDistYards(playerPos, loc)) or MinLocToListDist(loc, first.locations)
+            matches[#matches + 1] = {
+                questID = qID,
+                node = cand,
+                name = (rec and rec.name) or ("Quest " .. tostring(qID)),
+                loc = loc,
+                dist = sortDist or math.huge,
+                isRelated = isRelated,
+            }
+        end
+    end
+
+    if #matches == 0 then
+        return nil
+    end
+
+    table.sort(matches, function(a, b)
+        if math.abs((a.dist or 0) - (b.dist or 0)) > 1e-3 then
+            return a.dist < b.dist
+        end
+        if (a.isRelated == true) ~= (b.isRelated == true) then
+            return a.isRelated == true
+        end
+        return a.questID < b.questID
+    end)
+
+    local maxPickups = self.MAX_NEARBY_AREA_PICKUPS or 2
+    local out = {}
+    local outSet = {}
+    for i = 1, math.min(#matches, maxPickups) do
+        out[i] = matches[i]
+        outSet[matches[i].questID] = true
+    end
+    return {
+        pickups = out,
+        primary = out[1],
+        questSet = outSet,
+    }
+end
+
 function TrackerDock:ResolveGroupedObjectivesForQuest(groupEntry, graph, snapshot)
     local lines = {}
     local seen = {}
@@ -1551,11 +1740,24 @@ function TrackerDock:BuildAreaGroupDisplay(plan, snapshot, areaRes)
     }
 end
 
-function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes)
+function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nearbyPickups)
     if not first or first.kind ~= "objective" then
         return nil, nil, nil
     end
     local graph = plan and plan.graph
+    if nearbyPickups == nil then
+        local areas = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.objectiveAreas
+        nearbyPickups = self:CollectNearbyAreaPickups(plan, snapshot, areaRes, areas)
+    end
+    local pickupBlock = nil
+    if nearbyPickups and type(nearbyPickups.pickups) == "table" and #nearbyPickups.pickups > 0 then
+        local pLines = {}
+        for _, p in ipairs(nearbyPickups.pickups) do
+            pLines[#pLines + 1] = "! Pickup: " .. tostring(p.name)
+        end
+        pickupBlock = table.concat(pLines, "\n")
+    end
+
     local grouped = self:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
     if grouped then
         local arrowLines = {}
@@ -1580,6 +1782,9 @@ function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes)
         end
         local cleanTitle = string.format("Area Objectives (%d quests)", #grouped.quests)
         local subtitle = table.concat(arrowLines, "\n")
+        if pickupBlock then
+            subtitle = subtitle .. "\n" .. pickupBlock
+        end
         return cleanTitle, subtitle, cleanTitle .. "\n" .. subtitle
     end
 
@@ -1606,11 +1811,17 @@ function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes)
     if objBlock then
         subParts[#subParts + 1] = objBlock
     end
+    if pickupBlock then
+        subParts[#subParts + 1] = pickupBlock
+    end
     if placeDetails and placeDetails ~= "" then
         subParts[#subParts + 1] = placeDetails
     end
     local subtitle = #subParts > 0 and table.concat(subParts, "\n") or nil
-    local inAreaText = objBlock and (cleanTitle .. "\n" .. objBlock) or cleanTitle
+    local inAreaParts = { cleanTitle }
+    if objBlock then inAreaParts[#inAreaParts + 1] = objBlock end
+    if pickupBlock then inAreaParts[#inAreaParts + 1] = pickupBlock end
+    local inAreaText = table.concat(inAreaParts, "\n")
     return cleanTitle, subtitle, inAreaText
 end
 

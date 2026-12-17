@@ -2809,6 +2809,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             outsidePrereqSet = dungeonSpec and dungeonSpec.outsidePrereqSet or nil,
             logWarning = dungeonSpec and dungeonSpec.logWarning or nil,
             graph = collapsed.graph,
+            collapsed = collapsed,
             clusters = orderedClusters,
             orderedNodes = orderedNodes,
             activeQuestIDs = activeQuestIDs,

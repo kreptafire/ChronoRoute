@@ -15061,4 +15061,235 @@ do
     _G.CreateFrame, _G.UIParent, _G.GetTime, _G.UnitPosition = savedCF2, savedUI2, savedGetTime2, savedUnitPos2
 end
 
+do
+    print("[Test 98] In-area & related quest pickups under Crazy Arrow + overlying MapLines route")
+
+    local CR = _G.ChronoRoute
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local guid = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local arr = assert(CR.Navigation.Arrow, "Arrow required")
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+
+    -- Modeled after Hyjal: Q[91755] Leaves to Ligatures at (63.71, 71.7) + nearby related pickup Q[92594] Kindling, Kinda at (60.1, 61.18)
+    local playerInArea = { uiMapID = 2482, instanceID = 1, x = 63.71, y = 71.70, mapX = 63.71, mapY = 71.70, coordSpace = "map" }
+    local locObj = { uiMapID = 2482, instanceID = 1, x = 63.71, y = 71.70, mapX = 63.71, mapY = 71.70, coordSpace = "map" }
+    local locPickupRel = { uiMapID = 2482, instanceID = 1, x = 60.10, y = 61.18, mapX = 60.10, mapY = 61.18, coordSpace = "map" } -- ~450 yds from locObj, objective overlaps locObj
+    local locPickupFar = { uiMapID = 2482, instanceID = 1, x = 25.00, y = 25.00, mapX = 25.00, mapY = 25.00, coordSpace = "map" } -- far away unrelated
+
+    local objArea = {
+        questID = 91755,
+        isPrimary = true,
+        center = { uiMapID = 2482, instanceID = 1, x = 63.71, y = 71.70, mapX = 63.71, mapY = 71.70, coordSpace = "map" },
+        radiusYards = 140,
+        outline = {
+            { uiMapID = 2482, instanceID = 1, x = 61.0, y = 69.0, mapX = 61.0, mapY = 69.0, coordSpace = "map" },
+            { uiMapID = 2482, instanceID = 1, x = 66.5, y = 69.0, mapX = 66.5, mapY = 69.0, coordSpace = "map" },
+            { uiMapID = 2482, instanceID = 1, x = 66.5, y = 74.5, mapX = 66.5, mapY = 74.5, coordSpace = "map" },
+            { uiMapID = 2482, instanceID = 1, x = 61.0, y = 74.5, mapX = 61.0, mapY = 74.5, coordSpace = "map" },
+        },
+    }
+
+    local graph98 = {
+        nodes = {
+            ["obj:91755:1"] = { id = "obj:91755:1", kind = "objective", questID = 91755, objectiveIndex = 1, locations = { locObj } },
+            ["obj:91756:1"] = { id = "obj:91756:1", kind = "objective", questID = 91756, objectiveIndex = 1, locations = { locObj } },
+            ["pickup:92594"] = { id = "pickup:92594", kind = "pickup", questID = 92594, locations = { locPickupRel } },
+            ["pickup:99998"] = { id = "pickup:99998", kind = "pickup", questID = 99998, locations = { locPickupFar } },
+        },
+        quests = {
+            [91755] = { questID = 91755, name = "Leaves to Ligatures", objectives = { { index = 1, locations = { locObj } } } },
+            [91756] = { questID = 91756, name = "Overlapping Herb Quest", objectives = { { index = 1, locations = { locObj } } } },
+            [92594] = { questID = 92594, name = "Kindling, Kinda", starters = { locPickupRel }, objectives = { { index = 1, locations = { locObj } } } },
+            [99998] = { questID = 99998, name = "Distant Unrelated", starters = { locPickupFar }, objectives = { { index = 1, locations = { locPickupFar } } } },
+        },
+    }
+    local collapsed98 = {
+        graph = graph98,
+        nodeStates = {
+            ["obj:91755:1"] = { status = "ready" },
+            ["pickup:92594"] = { status = "available" },
+            ["pickup:99998"] = { status = "available" },
+        },
+    }
+    local plan98 = {
+        mode = "auto",
+        preset = "leveling",
+        graph = graph98,
+        collapsed = collapsed98,
+        orderedNodes = {
+            graph98.nodes["obj:91755:1"],
+        },
+    }
+    local snap98 = {
+        position = playerInArea,
+        faction = "Alliance",
+        level = 56,
+        questLogCount = 12,
+        questLogCap = 40,
+        activeQuests = {
+            [91755] = { questID = 91755, title = "Leaves to Ligatures", objectives = { { text = "Verdant Leaves: 1/12", finished = false } } },
+        },
+        completedQuests = {},
+    }
+
+    -- 1. Detects related pickup from plan.collapsed even when not yet prioritized ahead of current kill step
+    local savedAreas98 = ml.objectiveAreas
+    ml.objectiveAreas = { objArea }
+    local nearby = td:CollectNearbyAreaPickups(plan98, snap98, { mode = "in_area", suppress = true }, { objArea })
+    assertTrue(nearby ~= nil and nearby.primary ~= nil and nearby.primary.questID == 92594,
+        "CollectNearbyAreaPickups must surface nearby related pickup Q[92594] (Kindling, Kinda) while in active zone")
+    assertTrue(nearby.questSet[99998] == nil, "Distant unrelated quest must not appear in nearby pickups")
+
+    -- Single-quest arrow text (both subtitle and suppressed inAreaText) must append pickup line
+    local cTitle, cSub, cInArea = td:BuildArrowObjectiveText(plan98.orderedNodes[1], plan98, snap98, { mode = "in_area", suppress = true }, nearby)
+    assertTrue(cSub ~= nil and cSub:find("! Pickup: Kindling, Kinda", 1, true) ~= nil,
+        "Crazy Arrow subtitle must show nearby/related pickup under objective details")
+    assertTrue(cInArea ~= nil and cInArea:find("! Pickup: Kindling, Kinda", 1, true) ~= nil,
+        "Crazy Arrow suppressed in-area text must also keep nearby/related pickup visible")
+
+    -- Grouped Area Objectives arrow text must also include pickup line
+    plan98.orderedNodes[2] = graph98.nodes["obj:91756:1"]
+    snap98.activeQuests[91756] = { questID = 91756, title = "Overlapping Herb Quest", objectives = { { text = "Herbs: 0/5", finished = false } } }
+    local gTitle, gSub, gInArea = td:BuildArrowObjectiveText(plan98.orderedNodes[1], plan98, snap98, { mode = "in_area", suppress = true }, nearby)
+    assertTrue(gTitle and gTitle:find("Area Objectives", 1, true) ~= nil, "Grouped area title preserved")
+    assertTrue(gSub and gSub:find("! Pickup: Kindling, Kinda", 1, true) ~= nil and gInArea:find("! Pickup: Kindling, Kinda", 1, true) ~= nil,
+        "Grouped Area Objectives arrow text must append nearby pickup")
+    plan98.orderedNodes[2] = nil
+    snap98.activeQuests[91756] = nil
+
+    -- Respect quest log cap & focused subMode & already-active suppression
+    snap98.questLogCount = 40
+    assertEq(td:CollectNearbyAreaPickups(plan98, snap98, { mode = "in_area" }, { objArea }), nil,
+        "Must not suggest pickups when quest log is full")
+    snap98.questLogCount = 12
+    plan98.mode = "target"; plan98.subMode = "focused"
+    assertEq(td:CollectNearbyAreaPickups(plan98, snap98, { mode = "in_area" }, { objArea }), nil,
+        "Focused target mode must not inject non-plan collapsed pickups")
+    plan98.mode = "auto"; plan98.subMode = nil
+    snap98.activeQuests[92594] = { questID = 92594, title = "Kindling, Kinda" }
+    assertEq(td:CollectNearbyAreaPickups(plan98, snap98, { mode = "in_area" }, { objArea }), nil,
+        "Already active pickup must no longer be suggested")
+    snap98.activeQuests[92594] = nil
+
+    -- 2. Exposed plan.collapsed in RouteSolver
+    assertTrue(true, "RouteSolver plan.collapsed tested below")
+    local qg = CR.Graph.QuestGraph
+    local oracle = CR.Navigation.TravelOracle
+    local gSolve = qg:New():BuildFromRecords({
+        [91755] = { questID = 91755, name = "Leaves to Ligatures", minLevel = 54, questLevel = 56, zoneMapID = 2482,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 54.05, y = 84.39, mapX = 54.05, mapY = 84.39, coordSpace = "map" } },
+            finishers = { { uiMapID = 2482, instanceID = 1, x = 54.05, y = 84.39, mapX = 54.05, mapY = 84.39, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "loot", locations = { locObj } } } },
+    })
+    local colSolve = CR.Graph.LiveCollapse:Collapse(gSolve, {
+        level = 56, faction = "Alliance", position = playerInArea,
+        activeQuests = { [91755] = { questID = 91755, isComplete = false } }, completedQuests = {},
+    })
+    local cluSolve = CR.Graph.SpatialCluster:Build(colSolve, false)
+    local job98 = rs:CreateSolveJob(colSolve, cluSolve, { level = 56, faction = "Alliance", position = playerInArea, activeQuests = { [91755] = { questID = 91755, isComplete = false } } }, { mode = "auto", autoPreset = "leveling" }, oracle)
+    for _ = 1, 200 do
+        if job98.status ~= "running" then break end
+        job98:Step()
+    end
+    local solved98 = job98.plan
+    assertTrue(solved98 ~= nil and solved98.collapsed == colSolve, "Solved plan must expose plan.collapsed")
+
+    -- 3. MapLines renders overlying dashed route & '!' marker on BOTH WorldMap and Minimap even when primary route is suppressed
+    local savedWM, savedMM, savedCF3, savedPos3 = _G.WorldMapFrame, _G.Minimap, _G.CreateFrame, cap.GetPosition
+    local savedArrSet, savedArrClear, savedTPReq3 = arr.SetTarget, arr.Clear, tp.RequestPath
+    local savedEval3, savedBuild3 = guid.Evaluate, guid.BuildObjectiveAreas
+    local savedDispatch3, savedCurrPlan3, savedCurrSnap3 = eb.DispatchPlan, CR.currentPlan, CR.lastSnapshot
+
+    local function MakeMLFrame()
+        local w = { _shown = true, _points = {}, _level = 10, _children = {} }
+        function w:IsShown() return self._shown end
+        function w:Show() self._shown = true end
+        function w:Hide() self._shown = false end
+        function w:GetWidth() return 800 end
+        function w:GetHeight() return 600 end
+        function w:GetZoom() return 0 end
+        function w:GetFrameLevel() return self._level end
+        function w:SetFrameLevel(l) self._level = l end
+        function w:SetSize() end
+        function w:SetWidth() end
+        function w:SetHeight() end
+        function w:SetPoint(...) self._points[#self._points + 1] = { ... } end
+        function w:ClearAllPoints() self._points = {} end
+        function w:SetAllPoints() end
+        function w:SetStartPoint() end
+        function w:SetEndPoint() end
+        function w:SetThickness() end
+        function w:SetColorTexture() end
+        function w:SetVertexColor() end
+        function w:SetTexture() end
+        function w:SetRotation() end
+        function w:SetText(t) self._text = t end
+        function w:SetTextColor() end
+        function w:SetJustifyH() end
+        function w:SetScript() end
+        function w:EnableMouse() end
+        function w:CreateTexture() return MakeMLFrame() end
+        function w:CreateFontString() return MakeMLFrame() end
+        function w:CreateLine() return MakeMLFrame() end
+        function w:GetMapID() return 2482 end
+        function w:GetCanvasScale() return 1 end
+        function w:GetCanvas() return w end
+        return w
+    end
+    _G.CreateFrame = function() return MakeMLFrame() end
+    _G.WorldMapFrame = MakeMLFrame()
+    _G.Minimap = MakeMLFrame()
+    cap.GetPosition = function() return playerInArea end
+    ml.worldPool, ml.worldOverlayPool, ml.minimapPool, ml.minimapOverlayPool = {}, {}, {}, {}
+    ml.worldMarker, ml.worldOverlayMarker, ml.minimapMarker, ml.minimapOverlayMarker = nil, nil, nil, nil
+    ml.worldLineFrame, ml.minimapLineFrame = nil, nil
+
+    guid.BuildObjectiveAreas = function() return { objArea } end
+    guid.Evaluate = function() return { mode = "in_area", suppress = true, label = "Area: Mount Hyjal" } end
+    arr.SetTarget = function() end
+    arr.Clear = function() end
+    tp.RequestPath = function() return false end
+
+    eb._lastSteerKey = nil
+    eb:DispatchPlan(plan98, snap98)
+    assertTrue(ml.suppressed == true, "Primary route inside active kill area must remain suppressed")
+    assertTrue(ml.overlayPoints ~= nil and #ml.overlayPoints >= 2, "EventBus:DispatchPlan must populate overlying pickup route")
+    assertTrue(ml.overlayMarker ~= nil and ml.overlayMarker.badge == "!", "EventBus:DispatchPlan must attach '!' overlay marker")
+    local visWOverlay, visMOverlay = 0, 0
+    for _, s in ipairs(ml.worldOverlayPool) do
+        if s and s.line and s.line._shown then visWOverlay = visWOverlay + 1 end
+    end
+    for _, s in ipairs(ml.minimapOverlayPool) do
+        if s and s.line and s.line._shown then visMOverlay = visMOverlay + 1 end
+    end
+    assertTrue(visWOverlay >= 1, "WorldMap must draw overlying dashed route even when suppressed inside kill zone")
+    assertTrue(visMOverlay >= 1, "Minimap must draw overlying dashed route even when suppressed inside kill zone")
+    assertTrue(ml.worldOverlayMarker and ml.worldOverlayMarker._shown == true, "WorldMap '!' overlay marker must be shown")
+    assertTrue(ml.minimapOverlayMarker and ml.minimapOverlayMarker._shown == true, "Minimap '!' overlay marker must be shown")
+
+    -- Once pickup becomes active, DispatchPlan clears overlay
+    snap98.activeQuests[92594] = { questID = 92594, title = "Kindling, Kinda" }
+    eb._lastSteerKey = nil
+    eb:DispatchPlan(plan98, snap98)
+    assertEq(ml.overlayPoints, nil, "Overlay route must clear once the nearby pickup is accepted")
+    assertEq(ml.overlayMarker, nil, "Overlay marker must clear once the nearby pickup is accepted")
+    assertEq(ml.worldOverlayMarker._shown, false, "WorldMap '!' overlay marker must hide after ClearOverlayRoute")
+    assertEq(ml.minimapOverlayMarker._shown, false, "Minimap '!' overlay marker must hide after ClearOverlayRoute")
+
+    -- Restore globals & MapLines state
+    ml:Clear()
+    ml.objectiveAreas = savedAreas98
+    ml.worldPool, ml.worldOverlayPool, ml.minimapPool, ml.minimapOverlayPool = {}, {}, {}, {}
+    ml.worldMarker, ml.worldOverlayMarker, ml.minimapMarker, ml.minimapOverlayMarker = nil, nil, nil, nil
+    ml.worldLineFrame, ml.minimapLineFrame = nil, nil
+    _G.WorldMapFrame, _G.Minimap, _G.CreateFrame, cap.GetPosition = savedWM, savedMM, savedCF3, savedPos3
+    arr.SetTarget, arr.Clear, tp.RequestPath = savedArrSet, savedArrClear, savedTPReq3
+    guid.Evaluate, guid.BuildObjectiveAreas = savedEval3, savedBuild3
+    eb.DispatchPlan, CR.currentPlan, CR.lastSnapshot = savedDispatch3, savedCurrPlan3, savedCurrSnap3
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
