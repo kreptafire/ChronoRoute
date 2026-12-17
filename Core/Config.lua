@@ -11,7 +11,7 @@ Config.DEFAULTS = {
     selectedDungeonID = nil,
     reputationFactionID = nil,
     detourRatio = 0.25,
-    solverBudgetMs = 1.5,
+    solverBudgetMs = 2.0,
     autoVendorRouting = true,
     vendorRoutingMode = "notify",   -- "notify" | "auto"
     autoVendorFreeSlots = 4,
@@ -105,9 +105,15 @@ function Config:Init()
     end
     if not _G.ChronoRouteDB._migratedSmoothSolverBudget then
         if _G.ChronoRouteDB.solverBudgetMs == 5 then
-            _G.ChronoRouteDB.solverBudgetMs = 1.5
+            _G.ChronoRouteDB.solverBudgetMs = 2.0
         end
         _G.ChronoRouteDB._migratedSmoothSolverBudget = true
+    end
+    if not _G.ChronoRouteDB._migratedSmartRouterBudgetV2 then
+        if _G.ChronoRouteDB.solverBudgetMs == 1.5 then
+            _G.ChronoRouteDB.solverBudgetMs = 2.0
+        end
+        _G.ChronoRouteDB._migratedSmartRouterBudgetV2 = true
     end
     self.db = _G.ChronoRouteDB
     self.charDb = _G.ChronoRouteCharDB

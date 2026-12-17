@@ -9277,15 +9277,19 @@ do
     local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
     local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
 
-    -- 1) Gentle frame budgets & migration of legacy solverBudgetMs=5 -> 1.5
-    assertEq(CR.Config.DEFAULTS.solverBudgetMs, 1.5, "Default solverBudgetMs must be 1.5ms for smooth FPS")
-    assertEq(tp.BUDGET_MS, 1.0, "TerrainPathfinder BUDGET_MS must be 1.0ms")
-    assertEq(tp.BRANCH_BUDGET_MS, 0.6, "TerrainPathfinder BRANCH_BUDGET_MS must be 0.6ms")
+    -- 1) Gentle frame budgets & migration of legacy solverBudgetMs 5/1.5 -> 2.0
+    assertEq(CR.Config.DEFAULTS.solverBudgetMs, 2.0, "Default solverBudgetMs must be 2.0ms for responsive smart routing")
+    assertEq(tp.BUDGET_MS, 1.8, "TerrainPathfinder BUDGET_MS must be 1.8ms")
+    assertEq(tp.BRANCH_BUDGET_MS, 1.0, "TerrainPathfinder BRANCH_BUDGET_MS must be 1.0ms")
     local savedLegacyDB = _G.ChronoRouteDB
     _G.ChronoRouteDB = { solverBudgetMs = 5 }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 1.5, "Config:Init must migrate legacy solverBudgetMs=5 to 1.5ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 2.0, "Config:Init must migrate legacy solverBudgetMs=5 to 2.0ms")
     assertEq(_G.ChronoRouteDB._migratedSmoothSolverBudget, true, "Migration flag must be recorded")
+    _G.ChronoRouteDB = { solverBudgetMs = 1.5, _migratedSmoothSolverBudget = true }
+    CR.Config:Init()
+    assertEq(CR.Config:Get("solverBudgetMs"), 2.0, "Config:Init must migrate solverBudgetMs=1.5 to 2.0ms")
+    assertEq(_G.ChronoRouteDB._migratedSmartRouterBudgetV2, true, "V2 smart router budget migration flag must be recorded")
     _G.ChronoRouteDB = savedLegacyDB
     CR.Config:Init()
 
@@ -13610,24 +13614,24 @@ do
     arrow.SetTarget = savedArrSet
     CR.currentPlan, CR.lastSnapshot = savedPlan88, savedSnap88
 
-    -- 3) Tuned BackgroundScheduler priority (1.50ms OOC solver cap, 16ms interval, same-frame lock & combat cap intact)
+    -- 3) Tuned BackgroundScheduler priority (2.00ms OOC solver cap, 8ms interval, same-frame lock & combat cap intact)
     local savedInCombat88 = _G.InCombatLockdown
     _G.InCombatLockdown = function() return false end
     sched:Reset()
     sched:OnFrame(0.016)
-    local ok88a, b88a = sched:AcquireSlice("solver", 1.5, 200.0)
+    local ok88a, b88a = sched:AcquireSlice("solver", 2.0, 200.0)
     assertEq(ok88a, true, "First tuned solver slice must succeed")
-    assertEq(b88a, 1.50, "Tuned out-of-combat solver cap must grant 1.50ms")
-    local ok88same = sched:AcquireSlice("terrain", 1.0, 200.0)
+    assertEq(b88a, 2.00, "Tuned out-of-combat solver cap must grant 2.00ms")
+    local ok88same = sched:AcquireSlice("terrain", 1.8, 200.0)
     assertEq(ok88same, false, "Same-frame mutex must remain enforced")
     sched:OnFrame(0.016)
-    local ok88b, b88b = sched:AcquireSlice("solver", 1.5, 200.017)
-    assertEq(ok88b, true, "Next frame after 16ms interval must grant solver slice")
-    assertEq(b88b, 1.50, "Follow-up tuned solver slice must grant 1.50ms")
+    local ok88b, b88b = sched:AcquireSlice("solver", 2.0, 200.009)
+    assertEq(ok88b, true, "Next frame after 8ms interval must grant solver slice")
+    assertEq(b88b, 2.00, "Follow-up tuned solver slice must grant 2.00ms")
 
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)
-    local ok88c, b88c = sched:AcquireSlice("solver", 1.5, 201.0)
+    local ok88c, b88c = sched:AcquireSlice("solver", 2.0, 201.0)
     assertEq(ok88c, true, "Combat slice must still run after interval")
     assertTrue(b88c <= 0.35 + 1e-6, "Combat solver cap must stay strict <= 0.35ms")
     sched:Reset()
@@ -13873,6 +13877,103 @@ do
         assertTrue(not (abFirstDest == bID and baFirstDest == aID),
             string.format("No-2-cycle violated between hubs %d and %d", aID, bID))
     end
+
+    oracle:ClearCache()
+    oracle._committedJourney = savedCommitted
+    oracle._lockedItinerary = savedLocked
+end
+
+print("[Test 91] Prompt taxi->walk override on Pamela approach, symmetric FP entry penalty & smart router resource bump")
+do
+    local CR = _G.ChronoRoute
+    local net = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local sched = assert(CR.BackgroundScheduler, "BackgroundScheduler required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+
+    local savedCommitted = oracle._committedJourney
+    local savedLocked = oracle._lockedItinerary
+    oracle:ClearCache()
+
+    local pCW = assert(net.FLIGHT_NODES[66], "Chillwind Camp node 66 required")
+    local pLH = assert(net.FLIGHT_NODES[67], "Light's Hope Chapel node 67 required")
+    local pam = { uiMapID = 1423, instanceID = 0, x = 36.5, y = 90.9, mapX = 36.5, mapY = 90.9, coordSpace = "map" }
+    local wPam = assert(net:ToWorldPos(pam), "ToWorldPos for Pamela required")
+    local snapPL = {
+        faction = "Alliance",
+        level = 56,
+        knownFlightNodes = { [2] = true, [6] = true, [14] = true, [16] = true, [43] = true, [66] = true, [67] = true },
+    }
+
+    -- 1) Riding east from Chillwind Camp toward Darrowshire switches promptly (~250y) instead of ~1,260y
+    local jStart = oracle:PlanJourney(pCW, pam, snapPL)
+    assertEq(jStart.mode, "taxi", "At Chillwind Camp FP, flying 66->67 starts faster than cross-zone walk")
+    local posInsideLock = { instanceID = 0, uiMapID = 1422, x = pCW.x + (wPam.x - pCW.x) * 0.03, y = pCW.y + (wPam.y - pCW.y) * 0.03 }
+    local jLock = oracle:PlanJourney(posInsideLock, pam, snapPL)
+    assertEq(jLock.mode, "taxi", "Inside 150y hub approach lock, committed taxi stays locked against flicker")
+
+    local posPrompt = { instanceID = 0, uiMapID = 1422, x = pCW.x + (wPam.x - pCW.x) * 0.10, y = pCW.y + (wPam.y - pCW.y) * 0.10 }
+    local jPrompt = oracle:PlanJourney(posPrompt, pam, snapPL)
+    assertEq(jPrompt.mode, "walk", "At ~250y east of Chillwind Camp, router must switch promptly to direct walk")
+
+    -- 2) Walk-override switching cost = 25s Tier 1 while transit<->transit stays Tier 3 (>= 210s)
+    local candWalk = { seconds = 300, mode = "walk", legs = { { kind = "walk", from = posPrompt, to = wPam, seconds = 300 } } }
+    local candTaxi67 = {
+        seconds = 340,
+        mode = "taxi",
+        legs = { { kind = "taxi", originNode = pCW, destNode = pLH, from = pCW, to = pLH, seconds = 340 } },
+    }
+    local candTram = {
+        seconds = 180,
+        mode = "tram",
+        legs = { { kind = "tram", transportId = "tram_stormwind_ironforge", direction = "fw", from = { instanceID = 0, uiMapID = 1453, x = -8360, y = 520 }, to = net.FLIGHT_NODES[6], seconds = 180 } },
+    }
+    local eWalk, tWalk = oracle:ComputeJourneySwitchingCost(candTaxi67, candWalk, posPrompt, { initialHubDist = 0 })
+    assertEq(tWalk, 1, "Transit -> direct walk switch must use lightweight Tier 1 margin")
+    assertEq(eWalk, oracle.SWITCH_COST_TO_WALK_SEC, "Transit -> walk activation energy outside approach lock must equal 25s")
+    local eCross, tCross = oracle:ComputeJourneySwitchingCost(candTram, candTaxi67, posPrompt, { initialHubDist = 1000 })
+    assertEq(tCross, 3, "Transit <-> transit switch must remain Tier 3")
+    assertTrue(eCross >= 210, "Transit <-> transit Tier 3 activation energy must stay >= 210s")
+
+    -- 3) Cross-zone walking penalty (1.55x) vs CITY_ADJACENT_ZONES (1.0x)
+    oracle:ClearCache()
+    local posInEPL = { instanceID = 0, uiMapID = 1423, x = wPam.x, y = wPam.y }
+    local secEplToCW = oracle:EstimateJourneySeconds(posInEPL, pCW, { faction = "Alliance", level = 56, knownFlightNodes = {} })
+    local expEplToCW = (net:PlanarDistance(posInEPL, pCW) * oracle.CROSS_ZONE_WALK_FACTOR) / oracle.GROUND_SPEED_YPS
+    assertTrue(math.abs(secEplToCW - expEplToCW) < 1.0, "Cross-zone walk into WPL from EPL must keep 1.55x factor")
+
+    local posSW = { instanceID = 0, uiMapID = 1453, x = -8833, y = 626 }
+    local posGS = { instanceID = 0, uiMapID = 1429, x = -9449, y = 64 }
+    local secCityAdj = oracle:EstimateJourneySeconds(posSW, posGS, { faction = "Alliance", level = 56, knownFlightNodes = {} })
+    local expCityAdj = net:PlanarDistance(posSW, posGS) / oracle.GROUND_SPEED_YPS
+    assertTrue(math.abs(secCityAdj - expCityAdj) < 1.0, "CITY_ADJACENT_ZONES walk (Stormwind <-> Elwynn) must keep 1.0x factor")
+
+    -- 4) Smart router OOC budget bump while preserving same-frame mutex and combat caps
+    assertEq(tp.BUDGET_MS, 1.8, "TerrainPathfinder BUDGET_MS bumped to 1.8ms")
+    assertEq(tp.BRANCH_BUDGET_MS, 1.0, "TerrainPathfinder BRANCH_BUDGET_MS bumped to 1.0ms")
+    assertEq(sched.NORMAL_MIN_INTERVAL, 0.008, "BackgroundScheduler NORMAL_MIN_INTERVAL bumped to 0.008s")
+    assertEq(sched.BUDGET_CAPS.terrain, 1.80, "BackgroundScheduler OOC terrain cap bumped to 1.80ms")
+    assertEq(sched.BUDGET_CAPS.terrain_branch, 1.00, "BackgroundScheduler OOC branch cap bumped to 1.00ms")
+    assertEq(sched.BUDGET_CAPS.solver, 2.00, "BackgroundScheduler OOC solver cap bumped to 2.00ms")
+
+    local savedCombat91 = _G.InCombatLockdown
+    sched:Reset()
+    _G.InCombatLockdown = function() return false end
+    sched:OnFrame(0.016)
+    local okT91, bT91 = sched:AcquireSlice("terrain", tp.BUDGET_MS, 300.0)
+    assertTrue(okT91 and math.abs(bT91 - 1.80) < 1e-6, "OOC terrain slice must grant 1.80ms")
+    local okS91, _ = sched:AcquireSlice("solver", 2.0, 300.0)
+    assertEq(okS91, false, "Same-frame mutex must still block second slice on same frame")
+    sched:OnFrame(0.016)
+    local okBr91, bBr91 = sched:AcquireSlice("terrain_branch", tp.BRANCH_BUDGET_MS, 300.010)
+    assertTrue(okBr91 and math.abs(bBr91 - 1.00) < 1e-6, "OOC terrain_branch slice must grant 1.00ms after 8ms")
+
+    _G.InCombatLockdown = function() return true end
+    sched:OnFrame(0.016)
+    local okCT91, bCT91 = sched:AcquireSlice("terrain", tp.BUDGET_MS, 301.0)
+    assertTrue(okCT91 and bCT91 <= 0.30 + 1e-6, "Combat terrain budget must stay capped <= 0.30ms")
+    sched:Reset()
+    _G.InCombatLockdown = savedCombat91
 
     oracle:ClearCache()
     oracle._committedJourney = savedCommitted

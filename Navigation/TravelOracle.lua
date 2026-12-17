@@ -19,6 +19,7 @@ TravelOracle.SWITCH_COST_TIER2_SEC = 90
 TravelOracle.SWITCH_COST_TIER2_RATIO = 0.25
 TravelOracle.SWITCH_COST_TIER3_SEC = 210
 TravelOracle.SWITCH_COST_TIER3_RATIO = 0.35
+TravelOracle.SWITCH_COST_TO_WALK_SEC = 25
 TravelOracle.SWITCH_INERTIA_MAX_SEC = 60
 TravelOracle.APPROACH_LOCK_RADIUS_YARDS = 150
 TravelOracle.APPROACH_LOCK_BONUS_SEC = 180
@@ -224,6 +225,9 @@ local function HubWalkSeconds(a, b, speed, snapshot)
     local dist = DistYards(a, b)
     if dist == math.huge then return nil end
     local factor = (IsOnFeathermoonIsle(a) ~= IsOnFeathermoonIsle(b)) and 2.4 or 1.0
+    if IsBlockedByHinterlandsWall(a, b) then
+        factor = math.max(factor, 2.3)
+    end
     return (dist * factor) / speed
 end
 
@@ -1314,6 +1318,11 @@ function TravelOracle:ComputeJourneySwitchingCost(committedCand, newCand, wFrom,
     elseif cMod == nMod then
         tier = 2
         baseEnergy = math.max(self.SWITCH_COST_TIER2_SEC or 90, (committedCand.seconds or 0) * (self.SWITCH_COST_TIER2_RATIO or 0.25))
+    elseif nMod == "walk" then
+        -- Walking directly to the destination does not pivot to another distant hub;
+        -- only require a small stability margin once outside the committed hub's approach lock.
+        tier = 1
+        baseEnergy = self.SWITCH_COST_TO_WALK_SEC or 25
     else
         tier = 3
         baseEnergy = math.max(self.SWITCH_COST_TIER3_SEC or 210, (committedCand.seconds or 0) * (self.SWITCH_COST_TIER3_RATIO or 0.35))
