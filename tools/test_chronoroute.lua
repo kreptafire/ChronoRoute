@@ -17577,4 +17577,145 @@ do
     eb._lastAreasKey, eb._lastAreasResult = nil, nil
 end
 
+do
+    print("[Test 110] Stationary cave anti-oscillation, live-pin area protection & geodesic Kits and Cats filtering")
+
+    local CR = _G.ChronoRoute
+    local eb = assert(CR.EventBus, "EventBus required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local guid = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local arr = assert(CR.Navigation.Arrow, "Arrow required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+    local rqt = assert(CR.Automation.RouteQuestTracker, "RouteQuestTracker required")
+    local pbg = assert(CR.Providers.PrebuiltGraph, "PrebuiltGraph required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local net = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+
+    oracle:ClearGeodesicCache()
+
+    local posDeepCave = { uiMapID = 2482, instanceID = 1, x = 27.5, y = 59.8, mapX = 27.5, mapY = 59.8, coordSpace = "map" }
+    local kitsLoc = { uiMapID = 2482, instanceID = 1, x = 31.3, y = 50.3, mapX = 31.3, mapY = 50.3, coordSpace = "map" }
+    local openTurninLoc = { uiMapID = 2482, instanceID = 1, x = 20.56, y = 71.73, mapX = 20.56, mapY = 71.73, coordSpace = "map" }
+
+    local rec95027 = pbg:GetQuestRecord(95027, "forever") -- Feathers in Flight
+    local rec93615 = pbg:GetQuestRecord(93615, "forever") -- Kits and Cats
+    local rec91696 = pbg:GetQuestRecord(91696, "forever") -- Open Season
+    local g110 = qg:New():BuildFromRecords({
+        [95027] = rec95027,
+        [93615] = rec93615,
+        [91696] = rec91696,
+    })
+
+    -- A. Stationary cave anti-oscillation: walkDetour must never re-fire for the same (48y cell, steerKey), nor inQuestArea=true
+    local savedReqPath110, savedCompLen110, savedMark110, savedGT110 =
+        tp.RequestPath, tp.ComputePolylineLength, eb.MarkDirty, _G.GetTime
+    local savedArrSet110, savedMLSetT110, savedMLAreas110, savedMLLines110 =
+        arr.SetTarget, ml.SetTargetMarker, ml.SetObjectiveAreas, ml.SetRoute
+    local savedMLOv110, savedMLClr110, savedTDRef110, savedRqtOn110 =
+        ml.SetOverlayRoute, ml.ClearOverlayRoute, td.Refresh, rqt.OnPlanUpdated
+    local savedEval110, savedBuild110, savedMinSpawn110 =
+        guid.Evaluate, guid.BuildObjectiveAreas, guid.MinDistanceToQuestSpawns
+    local savedPlan110, savedSnap110, savedLastArea110 =
+        CR.currentPlan, CR.lastSnapshot, CR.lastAreaRes
+
+    local now110 = 1000
+    _G.GetTime = function() return now110 end
+    local geoReplanCount = 0
+    eb.MarkDirty = function(_, r)
+        if r == "geodesic_walk_replan" then geoReplanCount = geoReplanCount + 1 end
+    end
+    local capturedCB110 = nil
+    tp.RequestPath = function(_, _, _, _, _, cb) capturedCB110 = cb; return true end
+    tp.ComputePolylineLength = function() return 2200 end
+    arr.SetTarget = function() end
+    ml.SetTargetMarker = function() end
+    ml.SetObjectiveAreas = function() end
+    ml.SetRoute = function() end
+    ml.SetOverlayRoute = function() end
+    ml.ClearOverlayRoute = function() end
+    td.Refresh = function() end
+    rqt.OnPlanUpdated = function() end
+
+    local snap110 = {
+        flavor = "forever", level = 56, faction = "Alliance", position = posDeepCave,
+        hearthReady = false, knownFlightNodes = {},
+        activeQuests = {
+            [95027] = { questID = 95027, isComplete = false, objectives = { { text = "4/9 Hyjal Owl Feather", numFulfilled = 4, numRequired = 9, finished = false } } },
+            [91696] = { questID = 91696, isComplete = true, objectives = {} },
+        },
+    }
+    local planKits = { mode = "auto", preset = "leveling", graph = g110, orderedNodes = { g110.nodes["pickup:93615"], g110.nodes["obj:95027:1"] } }
+    local planOpen = { mode = "auto", preset = "leveling", graph = g110, orderedNodes = { g110.nodes["turnin:91696"], g110.nodes["obj:95027:1"] } }
+    local wA = net:ToWorldPos(kitsLoc)
+    local wB = net:ToWorldPos(openTurninLoc)
+    local ptsA = { net:ToWorldPos(posDeepCave), wA }
+    local ptsB = { net:ToWorldPos(posDeepCave), wB }
+
+    eb._geodesicReplanKey = nil
+    eb:DispatchPlan(planKits, snap110)
+    assertTrue(type(capturedCB110) == "function", "Pickup A must register RequestPath callback")
+    capturedCB110(ptsA, true)
+    assertEq(geoReplanCount, 1, "First geodesic walk detour at cave position must trigger geodesic_walk_replan once")
+
+    -- Switch to B, advance clock > 15s, then bounce back to A at the SAME cave cell -> must NOT re-trigger!
+    eb:DispatchPlan(planOpen, snap110)
+    now110 = now110 + 20
+    eb:DispatchPlan(planKits, snap110)
+    capturedCB110(ptsA, true)
+    assertEq(geoReplanCount, 1, "Stationary ping-pong back to pickup A in same cave cell must NEVER re-trigger geodesic_walk_replan")
+
+    -- When inside live quest area (inQuestArea=true), walkDetour must stay suppressed
+    eb._geodesicReplanKey = nil
+    local planFeathers = { mode = "auto", preset = "leveling", graph = g110, orderedNodes = { g110.nodes["obj:95027:1"], g110.nodes["turnin:91696"] } }
+    guid.BuildObjectiveAreas = function()
+        return { { questID = 95027, instanceID = 1, center = posDeepCave, steerTarget = posDeepCave } }
+    end
+    guid.Evaluate = function()
+        return { mode = "in_area", suppress = true, target = posDeepCave, label = "In Owl Area" }
+    end
+    eb:DispatchPlan(planFeathers, snap110)
+    assertEq(geoReplanCount, 1, "Inside quest area must never fire geodesic_walk_replan")
+
+    -- B. Live-pin area protection in ShouldTriggerProximityPromotion
+    guid.MinDistanceToQuestSpawns = function(_, _, qid)
+        return (qid == 95027) and 20 or math.huge
+    end
+    CR.currentPlan = planFeathers
+    CR.lastAreaRes = nil
+    assertEq(rs:ShouldTriggerProximityPromotion(planFeathers, posDeepCave, snap110), false,
+        "Must NOT demote Feathers in Flight while player is inside its live Questie pin area (despite distant static DB coord)")
+
+    -- C. Geodesic rejection of mountain-blocked Kits and Cats (93615) in favor of closer turn-in Open Season (91696)
+    guid.BuildObjectiveAreas = savedBuild110
+    guid.Evaluate = savedEval110
+    oracle:RecordGeodesicWalkYards(posDeepCave, kitsLoc, 1800) -- 1800 / 11.2 = 160.7s > 120s
+    local planMixed = {
+        mode = "auto", preset = "leveling", graph = g110,
+        orderedNodes = { g110.nodes["obj:95027:1"], g110.nodes["pickup:93615"], g110.nodes["turnin:91696"] },
+    }
+    local nearPickups110 = td:CollectNearbyAreaPickups(planMixed, snap110, { mode = "in_area" }, { { questID = 95027, center = posDeepCave, radiusYards = 120 } })
+    assertEq(nearPickups110, nil, "Mountain-blocked Kits and Cats (>120s geodesic walk) must be rejected by CollectNearbyAreaPickups")
+    local mtp110 = td:FindMediumTermPickup(planMixed, snap110)
+    assertTrue(mtp110 ~= nil and mtp110.questID == 91696 and mtp110.kind == "turnin" and mtp110.badge == "?",
+        "With mountain-blocked Kits and Cats rejected, FindMediumTermPickup must surface ready Open Season turn-in")
+
+    -- Restore globals & caches
+    oracle:ClearGeodesicCache()
+    tp.RequestPath, tp.ComputePolylineLength, eb.MarkDirty, _G.GetTime =
+        savedReqPath110, savedCompLen110, savedMark110, savedGT110
+    arr.SetTarget, ml.SetTargetMarker, ml.SetObjectiveAreas, ml.SetRoute =
+        savedArrSet110, savedMLSetT110, savedMLAreas110, savedMLLines110
+    ml.SetOverlayRoute, ml.ClearOverlayRoute, td.Refresh, rqt.OnPlanUpdated =
+        savedMLOv110, savedMLClr110, savedTDRef110, savedRqtOn110
+    guid.Evaluate, guid.BuildObjectiveAreas, guid.MinDistanceToQuestSpawns =
+        savedEval110, savedBuild110, savedMinSpawn110
+    CR.currentPlan, CR.lastSnapshot, CR.lastAreaRes =
+        savedPlan110, savedSnap110, savedLastArea110
+    eb._geodesicReplanKey, eb._geodesicReplanSeen, eb._geodesicReplanOrder, eb._lastGeodesicReplanAt = nil, nil, nil, nil
+    eb._lastAreasKey, eb._lastAreasResult = nil, nil
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

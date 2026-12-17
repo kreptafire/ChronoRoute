@@ -400,6 +400,7 @@ function EventBus:TrySwitchToEnteredQuestArea(plan, snap, areaRes)
         table.insert(plan.orderedNodes, 1, entered.node)
     end
 
+    plan.proximityPromoted = true
     self._lastAreasKey = nil
     self._lastAreasResult = nil
     guid._lastTargetKey = nil
@@ -845,11 +846,36 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                 local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
                                 local isPinnedStep = (pinnedID ~= nil) and (first ~= nil) and (first.questID == pinnedID)
                                 local fpDetour = (curLeg.flightNode ~= nil) and newSec >= 300 and type(prevSec) == "number" and (newSec - prevSec) >= 180
-                                local walkDetour = (not isPinnedStep) and type(prevSec) == "number" and newSec >= 120 and (newSec - prevSec) >= 60 and newSec >= (prevSec * 1.8)
+                                local walkDetour = (not inQuestArea) and (not isPinnedStep) and type(prevSec) == "number" and newSec >= 120 and (newSec - prevSec) >= 60 and newSec >= (prevSec * 1.8)
+                                if EventBus._geodesicReplanKey == nil then
+                                    EventBus._geodesicReplanSeen = {}
+                                    EventBus._lastGeodesicReplanAt = nil
+                                end
+                                local now = (_G.GetTime and _G.GetTime()) or 0
+                                local wPos = (net and net.ToWorldPos and net:ToWorldPos(snapshot.position)) or snapshot.position
+                                local replanCellKey = string.format("%d:%d:%d|%s",
+                                    curInst,
+                                    math.floor(((wPos and wPos.x) or 0) / 48 + 0.5),
+                                    math.floor(((wPos and wPos.y) or 0) / 48 + 0.5),
+                                    steerKey
+                                )
+                                local seenTbl = EventBus._geodesicReplanSeen
                                 if isFinal ~= false and (fpDetour or walkDetour)
                                     and EventBus._geodesicReplanKey ~= steerKey
+                                    and not (seenTbl and seenTbl[replanCellKey])
+                                    and (now <= 0 or (now - (EventBus._lastGeodesicReplanAt or -999)) >= 15.0)
                                 then
                                     EventBus._geodesicReplanKey = steerKey
+                                    EventBus._lastGeodesicReplanAt = now
+                                    seenTbl = seenTbl or {}
+                                    EventBus._geodesicReplanSeen = seenTbl
+                                    EventBus._geodesicReplanOrder = EventBus._geodesicReplanOrder or {}
+                                    seenTbl[replanCellKey] = true
+                                    EventBus._geodesicReplanOrder[#EventBus._geodesicReplanOrder + 1] = replanCellKey
+                                    if #EventBus._geodesicReplanOrder > 64 then
+                                        local oldest = table.remove(EventBus._geodesicReplanOrder, 1)
+                                        if oldest then seenTbl[oldest] = nil end
+                                    end
                                     if CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.ClearCache then
                                         CR.Navigation.TravelOracle:ClearCache(false, true)
                                     elseif CR.Navigation.TravelOracle then
@@ -922,13 +948,24 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                 local sp = (snapshot and snapshot.travelSpeedYPS) or oraOver.GROUND_SPEED_YPS or 11.2
                                 local overlaySec = overlayLen / math.max(1, sp)
                                 local tdOver = CR.UI and CR.UI.TrackerDock
-                                if target.isCorridorGoal and overlaySec > 240 and depth < 2 and tdOver and tdOver.FindMediumTermPickup then
+                                local exceedLimit = (target.isCorridorGoal and overlaySec > 240)
+                                    or (not target.isCorridorGoal and overlaySec > 120)
+                                if exceedLimit and depth < 2 and tdOver and tdOver.FindMediumTermPickup then
                                     EventBus._overlayRecheckCount = (EventBus._overlayRecheckCount or 0) + 1
                                     if oraOver.ClearCache then
                                         oraOver:ClearCache(true, true)
                                     end
-                                    local nextMtp = tdOver:FindMediumTermPickup(plan, snapshot, objectiveAreas)
+                                    if not target.isCorridorGoal then
+                                        nearbyPickups = tdOver.CollectNearbyAreaPickups
+                                            and tdOver:CollectNearbyAreaPickups(plan, snapshot, areaRes, objectiveAreas)
+                                            or nil
+                                        CR.lastNearbyPickups = nearbyPickups
+                                    end
+                                    local nextMtp = (not (nearbyPickups and nearbyPickups.primary))
+                                        and tdOver:FindMediumTermPickup(plan, snapshot, objectiveAreas)
+                                        or nil
                                     CR.lastMediumTermPickup = nextMtp
+                                    local nextTarget = (nearbyPickups and nearbyPickups.primary) or nextMtp
                                     if CR.Navigation.Arrow and CR.Navigation.Arrow.SetTarget and tdOver.BuildArrowObjectiveText then
                                         local aTitle2, aSub2, aInArea2 = tdOver:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nearbyPickups, nextMtp)
                                         local cleanTitle2 = tostring(aTitle2 or cleanTitle):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
@@ -950,26 +987,26 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                     if tdOver.RefreshObjectiveDetailsOnly then
                                         tdOver:RefreshObjectiveDetailsOnly(plan, snapshot)
                                     end
-                                    if nextMtp and nextMtp.loc and nextMtp.questID ~= target.questID then
-                                        local nextPrefix = nextMtp.isCorridorGoal
-                                            and ((nextMtp.kind == "turnin") and "Next Turn-in: " or "Next Pickup: ")
+                                    if nextTarget and nextTarget.loc and nextTarget.questID ~= target.questID then
+                                        local nextPrefix = nextTarget.isCorridorGoal
+                                            and ((nextTarget.kind == "turnin") and "Next Turn-in: " or "Next Pickup: ")
                                             or "Pickup: "
-                                        local nextBadge = nextMtp.badge or ((nextMtp.kind == "turnin") and "?" or "!")
-                                        local nextTitle = nextPrefix .. tostring(nextMtp.name or ("Quest " .. tostring(nextMtp.questID)))
-                                        local nextPts = (oraOver.GetGroundPolyline and oraOver:GetGroundPolyline(snapshot.position, nextMtp.loc, snapshot))
-                                            or { snapshot.position, nextMtp.loc }
+                                        local nextBadge = nextTarget.badge or ((nextTarget.kind == "turnin") and "?" or "!")
+                                        local nextTitle = nextPrefix .. tostring(nextTarget.name or ("Quest " .. tostring(nextTarget.questID)))
+                                        local nextPts = (oraOver.GetGroundPolyline and oraOver:GetGroundPolyline(snapshot.position, nextTarget.loc, snapshot))
+                                            or { snapshot.position, nextTarget.loc }
                                         if CR.Navigation.MapLines and CR.Navigation.MapLines.SetOverlayRoute then
                                             CR.Navigation.MapLines:SetOverlayRoute(nextPts, {
-                                                pos = nextMtp.loc,
+                                                pos = nextTarget.loc,
                                                 title = nextTitle,
                                                 kind = "pickup_overlay",
                                                 badge = nextBadge,
                                                 ringOnly = true,
                                             }, "pickup_overlay")
                                         end
-                                        requestOverlay(nextMtp, depth + 1)
+                                        requestOverlay(nextTarget, depth + 1)
                                         return
-                                    elseif not nextMtp then
+                                    elseif not nextTarget then
                                         if CR.Navigation.MapLines and CR.Navigation.MapLines.ClearOverlayRoute then
                                             CR.Navigation.MapLines:ClearOverlayRoute()
                                         end

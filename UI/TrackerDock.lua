@@ -1569,6 +1569,7 @@ function TrackerDock:CollectNearbyAreaPickups(plan, snapshot, areaRes, objective
         or (playerPos ~= nil and MinLocToListDist(playerPos, first.locations) <= (self.PLAYER_IN_AREA_RADIUS_YARDS or 320))
         or (playerPos ~= nil and IsLocInOrNearObjectiveAreas(playerPos, objectiveAreas, guidance, ml, 60))
 
+    local oracle = CR.Navigation and CR.Navigation.TravelOracle
     local matches = {}
     for _, cand in ipairs(candNodes) do
         local loc = cand.locations[1]
@@ -1612,15 +1613,20 @@ function TrackerDock:CollectNearbyAreaPickups(plan, snapshot, areaRes, objective
         end
 
         if inArea or isRelated then
-            local sortDist = (playerPos and LocDistYards(playerPos, loc)) or MinLocToListDist(loc, first.locations)
-            matches[#matches + 1] = {
-                questID = qID,
-                node = cand,
-                name = (rec and rec.name) or ("Quest " .. tostring(qID)),
-                loc = loc,
-                dist = sortDist or math.huge,
-                isRelated = isRelated,
-            }
+            local estSec = (playerPos and oracle and oracle.EstimateTravelSeconds)
+                and oracle:EstimateTravelSeconds(playerPos, loc, snapshot)
+                or nil
+            if type(estSec) ~= "number" or estSec <= 120 then
+                local sortDist = (playerPos and LocDistYards(playerPos, loc)) or MinLocToListDist(loc, first.locations)
+                matches[#matches + 1] = {
+                    questID = qID,
+                    node = cand,
+                    name = (rec and rec.name) or ("Quest " .. tostring(qID)),
+                    loc = loc,
+                    dist = sortDist or math.huge,
+                    isRelated = isRelated,
+                }
+            end
         end
     end
 

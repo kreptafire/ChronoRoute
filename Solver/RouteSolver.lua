@@ -569,6 +569,22 @@ function RouteSolver:FindProximityPromotedIndex(orderedNodes, collapsed, snapsho
     local oracle = CR.Navigation and CR.Navigation.TravelOracle
     local head = orderedNodes[1]
     local headDist = MinNodeDistanceYards(head, pos)
+    if head and head.kind == "objective" and head.questID then
+        if CR.lastAreaRes and CR.lastAreaRes.mode == "in_area"
+            and CR.currentPlan and CR.currentPlan.orderedNodes and CR.currentPlan.orderedNodes[1] == head
+        then
+            headDist = 0
+        else
+            local guid = CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
+            local useGraph = graph or (CR.currentPlan and CR.currentPlan.graph)
+            if guid and guid.MinDistanceToQuestSpawns then
+                local liveDist = guid:MinDistanceToQuestSpawns(pos, head.questID, { head }, useGraph, pos.uiMapID, snapshot)
+                if type(liveDist) == "number" and liveDist <= (guid.ENTERED_AREA_RADIUS or 115) then
+                    headDist = 0
+                end
+            end
+        end
+    end
     local headIsPickup = head and head.kind == "pickup"
     local headFarEnough = headDist > self.PROXIMITY_HEAD_FAR_YARDS
     if not headFarEnough and headIsPickup then
