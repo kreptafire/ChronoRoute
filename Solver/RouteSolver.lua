@@ -2346,47 +2346,65 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
     -- Local-opportunity escape hatches: never keep a stale far-away head locked when much closer
     -- newly accepted / follow-up quests or local work exists in the current area.
     if not inTransitSub and not (snapshot and snapshot.onTaxi) and oracle and snapshot and snapshot.position and head.questID ~= pinnedID then
-        local headLoc = NodeLocation(head)
+        local headLoc = BestNodeLocation(head, snapshot.position, nil, oracle, snapshot, graph) or NodeLocation(head)
         local freshHead = freshNodes[1]
-        local freshLoc = freshHead and NodeLocation(freshHead)
+        local freshLoc = freshHead and (BestNodeLocation(freshHead, snapshot.position, nil, oracle, snapshot, graph) or NodeLocation(freshHead))
         if headLoc and freshLoc and freshHead.id ~= head.id then
-            local headTravel = oracle:EstimateTravelSeconds(snapshot.position, headLoc, snapshot)
-            local freshTravel = oracle:EstimateTravelSeconds(snapshot.position, freshLoc, snapshot)
+            local headTravel, headMode = oracle:EstimateTravelSeconds(snapshot.position, headLoc, snapshot)
+            local freshTravel, freshMode = oracle:EstimateTravelSeconds(snapshot.position, freshLoc, snapshot)
             if headTravel and freshTravel then
-                if (next(newlyAcceptedQuests) ~= nil or next(followUpQuests) ~= nil)
-                    and freshTravel <= 40 and headTravel >= 50 and freshTravel <= (headTravel - 25)
+                if headMode == "hearth" and freshMode ~= "hearth"
+                    and headLoc.uiMapID ~= nil and snapshot.position.uiMapID == headLoc.uiMapID
+                    and freshLoc.uiMapID == snapshot.position.uiMapID
                 then
                     return freshPlan
                 end
-                if head.kind == "pickup" and headTravel >= 55
+                local effHeadTravel = headTravel
+                if headMode == "hearth" then
+                    local noHsSnap = {}
+                    for k, v in pairs(snapshot) do
+                        noHsSnap[k] = v
+                    end
+                    noHsSnap.hearthReady = false
+                    local headWalkTravel = oracle:EstimateTravelSeconds(snapshot.position, headLoc, noHsSnap)
+                    if type(headWalkTravel) == "number" and headWalkTravel > effHeadTravel then
+                        effHeadTravel = headWalkTravel
+                    end
+                end
+                if (next(newlyAcceptedQuests) ~= nil or next(followUpQuests) ~= nil)
+                    and freshTravel <= 40 and effHeadTravel >= 50 and freshTravel <= (effHeadTravel - 25)
+                then
+                    return freshPlan
+                end
+                if head.kind == "pickup" and effHeadTravel >= 55
                     and freshLoc.uiMapID and snapshot.position.uiMapID and freshLoc.uiMapID == snapshot.position.uiMapID
-                    and freshTravel <= 35 and freshTravel <= (headTravel - 35)
+                    and freshTravel <= 35 and freshTravel <= (effHeadTravel - 35)
                 then
                     return freshPlan
                 end
                 if head.kind == "pickup" and freshHead.kind == "objective"
                     and freshLoc.uiMapID and snapshot.position.uiMapID and freshLoc.uiMapID == snapshot.position.uiMapID
-                    and freshTravel <= 30 and headTravel >= (freshTravel + 20)
+                    and freshTravel <= 30 and effHeadTravel >= (freshTravel + 20)
                 then
                     local hRec = head.questID and graph.quests and graph.quests[head.questID]
                     local hasOverlap = (hRec ~= nil) and (self:ComputePickupObjectiveOverlap(hRec, freshHead, graph) ~= nil)
-                    if not hasOverlap or headTravel > (self.SYNERGY_MAX_PICKUP_TRAVEL_SEC or 120) then
+                    if not hasOverlap or effHeadTravel > (self.SYNERGY_MAX_PICKUP_TRAVEL_SEC or 120) then
                         return freshPlan
                     end
                 end
                 if freshHead.kind == "turnin" and freshTravel <= 45 then
-                    if head.kind ~= "turnin" and headTravel >= 60 and freshTravel <= (headTravel - 30) then
+                    if head.kind ~= "turnin" and effHeadTravel >= 60 and freshTravel <= (effHeadTravel - 30) then
                         return freshPlan
                     end
                     if head.kind == "turnin"
                         and freshLoc.uiMapID and snapshot.position.uiMapID and freshLoc.uiMapID == snapshot.position.uiMapID
-                        and (not headLoc.uiMapID or headLoc.uiMapID ~= snapshot.position.uiMapID or headTravel >= 90)
-                        and freshTravel <= (headTravel - 35)
+                        and (not headLoc.uiMapID or headLoc.uiMapID ~= snapshot.position.uiMapID or effHeadTravel >= 90)
+                        and freshTravel <= (effHeadTravel - 35)
                     then
                         return freshPlan
                     end
                 end
-                if freshTravel <= (headTravel - 45) then
+                if freshTravel <= (effHeadTravel - 45) then
                     local evalSwitch = self:EvaluatePlanSwitch(kept, freshNodes, snapshot, oracle)
                     if evalSwitch and evalSwitch.tier >= 2 and evalSwitch.shouldSwitch then
                         return freshPlan

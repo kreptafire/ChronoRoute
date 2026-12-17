@@ -17967,6 +17967,22 @@ do
     assertEq(polished[1].id, "turnin:96131",
         "PolishOrderWith2Opt must move Oldstone turn-in ahead of Hearthstone Elderwild cluster (got " .. tostring(polished[1] and polished[1].id) .. ")")
 
+    -- 5) StabilizePlan must break a stale committed Elderwild Hearthstone head (pickup:92433) in favor of the fresh local sweep
+    local sig112 = "auto|leveling|recommended||"
+    local prevCommitted112 = {
+        mode = "auto", preset = "leveling", modeSignature = sig112, originInstanceID = 1,
+        activeQuestIDs = { 95027, 95318, 95317, 92594, 96131 },
+        orderedNodes = {
+            { id = "pickup:92433", kind = "pickup", questID = 92433 },
+            { id = "pickup:92591", kind = "pickup", questID = 92591 },
+            { id = "obj:95027:1", kind = "objective", questID = 95027 },
+        },
+    }
+    plan1.modeSignature = sig112
+    local stab112 = rs:StabilizePlan(prevCommitted112, plan1, col1, snap1, { oracle = oracle, modeSignature = sig112 })
+    assertEq(stab112.orderedNodes[1].id, "obj:95027:1",
+        "StabilizePlan must drop stale committed intra-zone Hearthstone head (pickup:92433) for fresh local sweep (got " .. tostring(stab112.orderedNodes[1] and stab112.orderedNodes[1].id) .. ")")
+
     guid._questieMapOverride = savedQuestieMapOvr
     guid._questSpawnCache = {}
     oracle:ClearCache()
