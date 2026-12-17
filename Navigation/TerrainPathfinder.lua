@@ -263,12 +263,13 @@ local function IsUsableRouteResult(res)
         and #res.path >= 2
 end
 
-local function CopyRouteOpts(routeOpts, goalPos)
+local function CopyRouteOpts(routeOpts, goalPos, originPos)
     local copy = {}
     for k, v in pairs(routeOpts) do
         copy[k] = v
     end
-    copy.walkingGoal = goalPos
+    if goalPos then copy.walkingGoal = goalPos end
+    if originPos then copy.walkingOrigin = originPos end
     return copy
 end
 
@@ -485,7 +486,13 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
                 end
             end
 
-            -- Probe nearby walkable approach spots around indoor/behind-counter NPCs
+            local function hasSurface(pt)
+                if type(engine.Height) ~= "function" then return true end
+                local okH, h = pcall(engine.Height, inst, pt, nil, work)
+                return okH and h ~= nil
+            end
+
+            -- Probe nearby walkable approach spots around indoor/behind-counter NPCs (Ring 1)
             local dx = (fromArg.x or 0) - (toArg.x or 0)
             local dy = (fromArg.y or 0) - (toArg.y or 0)
             local len = math.sqrt(dx * dx + dy * dy)
@@ -506,6 +513,50 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
                 if IsUsableRouteResult(probeRes) then
                     probeRes._usedApproach = true
                     return probeRes
+                end
+            end
+
+            -- Ring 2: wider cave/temple entrance approach probes (e.g. Ancient Egg inside Jintha'Alor cave)
+            local ring2Offsets = {
+                { ux * 24, uy * 24 },
+                { ux * 42, uy * 42 },
+                { ux * 65, uy * 65 },
+                { -uy * 28, ux * 28 },
+                { uy * 28, -ux * 28 },
+                { (ux - uy) * 35, (uy + ux) * 35 },
+                { (ux + uy) * 35, (uy - ux) * 35 },
+                { -ux * 30, -uy * 30 },
+            }
+            for _, off in ipairs(ring2Offsets) do
+                work()
+                local probeTo = { instanceID = inst, x = toArg.x + off[1], y = toArg.y + off[2] }
+                if hasSurface(probeTo) then
+                    local probeRes = engine.Route(inst, fromArg, probeTo, CopyRouteOpts(routeOpts, probeTo), work)
+                    if IsUsableRouteResult(probeRes) then
+                        probeRes._usedApproach = true
+                        return probeRes
+                    end
+                end
+            end
+
+            -- Origin-ledge recovery if player spawned/stepped onto an off-mesh archway/ledge/stair
+            if type(res) == "table" and res.state == "unavailable" and res.reason == "surface" then
+                local originOffsets = {
+                    { -ux * 6, -uy * 6 },
+                    { -ux * 14, -uy * 14 },
+                    { -uy * 8, ux * 8 },
+                    { uy * 8, -ux * 8 },
+                }
+                for _, off in ipairs(originOffsets) do
+                    work()
+                    local probeFrom = { instanceID = inst, x = fromArg.x + off[1], y = fromArg.y + off[2] }
+                    if hasSurface(probeFrom) then
+                        local probeRes = engine.Route(inst, probeFrom, toArg, CopyRouteOpts(routeOpts, toArg, probeFrom), work)
+                        if IsUsableRouteResult(probeRes) then
+                            probeRes._usedApproach = true
+                            return probeRes
+                        end
+                    end
                 end
             end
             return res

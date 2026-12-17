@@ -12050,4 +12050,106 @@ do
     oracle:ClearCache()
 end
 
+print("[Test 79] TerrainPathfinder Cave Approach (Ring 2, Ancient Egg Style) & Origin-Ledge Recovery")
+do
+    local tp = CR.Navigation.TerrainPathfinder
+    local savedLibStub = _G.LibStub
+    tp:ClearCache()
+
+    -- Case 1: Deep cave goal (off-mesh within 20y of goal, walkable >= 22y toward player)
+    local goalX, goalY = -300, -4000
+    local playerX, playerY = -120, -4000
+    local caveResult = nil
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then
+            return {
+                ForeverNavigation = {
+                    HasMap = function(inst) return inst == 0 end,
+                    Height = function(inst, pt)
+                        local dToGoal = math.sqrt((pt.x - goalX) ^ 2 + (pt.y - goalY) ^ 2)
+                        if dToGoal <= 20 then return nil end
+                        return 350
+                    end,
+                    Route = function(inst, from, to)
+                        local dFrom = math.sqrt((from.x - goalX) ^ 2 + (from.y - goalY) ^ 2)
+                        local dTo = math.sqrt((to.x - goalX) ^ 2 + (to.y - goalY) ^ 2)
+                        if dFrom <= 20 or dTo <= 20 then
+                            return { state = "no_path" }
+                        end
+                        return {
+                            state = "ready",
+                            path = {
+                                { x = from.x, y = from.y, z = 350 },
+                                { x = (from.x + to.x) * 0.5, y = from.y - 30, z = 350 },
+                                { x = to.x, y = to.y, z = 350 },
+                            },
+                        }
+                    end,
+                },
+            }
+        end
+    end
+
+    local okCave = tp:RequestPath(
+        { instanceID = 0, x = playerX, y = playerY },
+        { instanceID = 0, x = goalX, y = goalY },
+        { faction = "Alliance", level = 56 },
+        {},
+        function(norm) caveResult = norm end
+    )
+    assertEq(okCave, true, "Cave approach request must succeed")
+    assertTrue(caveResult ~= nil and #caveResult >= 4, "Ring 2 cave approach must produce curved path + final cave goal vertex")
+    assertEq(tp.lastUsedApproach, true, "Ring 2 cave approach must flag lastUsedApproach = true")
+    assertTrue(math.abs(caveResult[#caveResult].x - goalX) < 0.1 and math.abs(caveResult[#caveResult].y - goalY) < 0.1,
+        "Final normalized path vertex must reach the Ancient Egg cave objective position")
+
+    -- Case 2: Player spawned/stepped onto off-mesh temple archway / ledge (off-mesh within 4y of origin)
+    tp:ClearCache()
+    local origX, origY = -120, -4000
+    local destX, destY = -280, -4000
+    local ledgeResult = nil
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then
+            return {
+                ForeverNavigation = {
+                    HasMap = function(inst) return inst == 0 end,
+                    Height = function(inst, pt)
+                        local dToOrig = math.sqrt((pt.x - origX) ^ 2 + (pt.y - origY) ^ 2)
+                        if dToOrig <= 4 then return nil end
+                        return 345
+                    end,
+                    Route = function(inst, from, to)
+                        local dFromOrig = math.sqrt((from.x - origX) ^ 2 + (from.y - origY) ^ 2)
+                        if dFromOrig <= 4 then
+                            return { state = "unavailable", reason = "surface" }
+                        end
+                        return {
+                            state = "ready",
+                            path = {
+                                { x = from.x, y = from.y, z = 345 },
+                                { x = (from.x + to.x) * 0.5, y = from.y + 25, z = 345 },
+                                { x = to.x, y = to.y, z = 345 },
+                            },
+                        }
+                    end,
+                },
+            }
+        end
+    end
+
+    local okLedge = tp:RequestPath(
+        { instanceID = 0, x = origX, y = origY },
+        { instanceID = 0, x = destX, y = destY },
+        { faction = "Alliance", level = 56 },
+        {},
+        function(norm) ledgeResult = norm end
+    )
+    assertEq(okLedge, true, "Origin-ledge recovery request must succeed")
+    assertTrue(ledgeResult ~= nil and #ledgeResult >= 4, "Origin-ledge recovery must snap off-mesh origin to walkable path")
+    assertEq(tp.lastUsedApproach, true, "Origin-ledge recovery must flag lastUsedApproach = true")
+
+    tp:ClearCache()
+    _G.LibStub = savedLibStub
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
