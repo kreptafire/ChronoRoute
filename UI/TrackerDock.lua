@@ -1699,36 +1699,6 @@ local function IsTurninReadyForCorridor(cand, qID, rec, activeQuests, collapsed,
     return false
 end
 
-local function IsPickupAtActiveQuestTurninHub(cand, loc, first, graph)
-    if not loc or not first or not first.questID or not graph or type(graph.quests) ~= "table" then
-        return false
-    end
-    local firstRec = graph.quests[first.questID]
-    local finishers = firstRec and firstRec.finishers
-    if type(finishers) ~= "table" or #finishers == 0 then
-        return false
-    end
-    local locInst = loc.instanceID or 1
-    local atHub = false
-    for _, fin in ipairs(finishers) do
-        if fin and (fin.instanceID or 1) == locInst and LocDistYards(loc, fin) <= 160 then
-            atHub = true
-            break
-        end
-    end
-    if not atHub then
-        return false
-    end
-    local candRec = cand and cand.questID and graph.quests[cand.questID]
-    local rs = CR.Solver and CR.Solver.RouteSolver
-    if candRec and rs and rs.ComputePickupObjectiveOverlap then
-        if rs:ComputePickupObjectiveOverlap(candRec, first, graph) ~= nil then
-            return false
-        end
-    end
-    return true
-end
-
 function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
     local nodes = plan and plan.orderedNodes
     local first = nodes and nodes[1]
@@ -1777,9 +1747,6 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
         end
         local loc = eligible and cand.locations and cand.locations[1]
         if not loc then return end
-        if cand.kind == "pickup" and IsPickupAtActiveQuestTurninHub(cand, loc, first, graph) then
-            return
-        end
 
         local candInst = loc.instanceID or 1
         local candMapID = loc.uiMapID
@@ -1796,7 +1763,7 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
             or nil
         if estSec and estSec > 240 then return end
 
-        local baseSec = estSec or (dMin / 11.2)
+        local baseSec = estSec or (((playerPos and dPlayer < math.huge) and dPlayer or dMin) / 11.2)
         local score
         if cand.kind == "turnin" then
             score = baseSec + math.min(math.max(0, orderIdx - 2), 4) * 2 - 8

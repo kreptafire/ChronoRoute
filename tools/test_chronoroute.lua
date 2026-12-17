@@ -17719,7 +17719,7 @@ do
 end
 
 do
-    print("[Test 111] Suppress active quest turn-in hub pickups (Now We're Cooking) & surface distant-index/direct turn-ins")
+    print("[Test 111] Distance-prioritized medium-term corridor: same-hub pickup allowed, closer turn-ins (including distant-index/direct) win")
 
     local CR = _G.ChronoRoute
     local pbg = assert(CR.Providers.PrebuiltGraph, "PrebuiltGraph required")
@@ -17761,15 +17761,16 @@ do
         },
     }
 
-    -- 1) Now We're Cooking (co-located with Feathers in Flight turn-in hub at Elderwild) must be suppressed while Feathers is unfinished
+    -- 1) Now We're Cooking (same quest giver as Feathers in Flight at Elderwild) IS allowed when no closer turn-in exists
     local planOnlyCooking = {
         mode = "auto", preset = "leveling", graph = g111,
         orderedNodes = { g111.nodes["obj:95027:1"], g111.nodes["turnin:95027"], g111.nodes["pickup:92433"] },
     }
-    assertEq(td:FindMediumTermPickup(planOnlyCooking, snapCooking), nil,
-        "Must NOT direct player to Now We're Cooking at Feathers in Flight's own turn-in hub while Feathers is 6/9")
+    local mtpOnly = td:FindMediumTermPickup(planOnlyCooking, snapCooking)
+    assertTrue(mtpOnly ~= nil and mtpOnly.questID == 92433 and mtpOnly.kind == "pickup" and mtpOnly.badge == "!",
+        "Same-hub pickup Now We're Cooking must be allowed when no closer turn-in exists (got " .. tostring(mtpOnly and mtpOnly.questID) .. ")")
 
-    -- 2) Ready Barkskin Burrow turn-ins beyond orderedNodes[10] must be discovered and beat Elderwild pickup
+    -- 2) Ready Barkskin Burrow turn-ins beyond orderedNodes[10] must be discovered and beat farther Elderwild pickup
     local snapTurninsReady = {
         flavor = "forever", level = 56, faction = "Alliance", position = posMalorne,
         questLogCap = 40, questLogCount = 20, freeLogSlots = 20,
@@ -17790,6 +17791,18 @@ do
     local mtpTurn = td:FindMediumTermPickup(planLong, snapTurninsReady)
     assertTrue(mtpTurn ~= nil and (mtpTurn.questID == 93826 or mtpTurn.questID == 93825) and mtpTurn.kind == "turnin" and mtpTurn.badge == "?",
         "Must surface nearby ready Barkskin Burrow turn-in even beyond orderedNodes[10] (got " .. tostring(mtpTurn and mtpTurn.questID) .. ")")
+
+    -- 2b) Distance-prioritized: when player is near Elderwild instead of Barkskin Burrow, closer same-hub pickup (92433) wins
+    local posNearElderwild = { uiMapID = 2482, instanceID = 1, x = 19.0, y = 56.0, mapX = 19.0, mapY = 56.0, coordSpace = "map" }
+    local snapNearElderwild = {
+        flavor = "forever", level = 56, faction = "Alliance", position = posNearElderwild,
+        questLogCap = 40, questLogCount = 20, freeLogSlots = 20,
+        completedQuests = {}, reputations = {}, bagItems = {},
+        activeQuests = snapTurninsReady.activeQuests,
+    }
+    local mtpCloserPickup = td:FindMediumTermPickup(planLong, snapNearElderwild)
+    assertTrue(mtpCloserPickup ~= nil and mtpCloserPickup.questID == 92433 and mtpCloserPickup.kind == "pickup" and mtpCloserPickup.badge == "!",
+        "When near Elderwild, closer pickup Now We're Cooking must beat farther Barkskin Burrow turn-ins (got " .. tostring(mtpCloserPickup and mtpCloserPickup.questID) .. ")")
 
     -- 3) Direct-turnin quest Beads for Brerufa (93925) ready at 8/8 beads (not in activeQuests) also surfaces as '?'
     local snapBeadsReady = {
