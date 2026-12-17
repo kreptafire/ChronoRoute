@@ -739,18 +739,25 @@ local function BuildTransitGraph(net, snapshot, speed)
                 local dik = dist[iRow + k]
                 if dik < INF then
                     for j = 1, N do
-                        local dkj = dist[kRow + j]
-                        if dkj < INF then
-                            local alt = dik + dkj
-                            local altHops = (hops[iRow + k] or 1) + (hops[kRow + j] or 1)
-                            local curDist = dist[iRow + j]
-                            local curHops = hops[iRow + j] or 999
-                            if alt < (curDist - 1e-6) or (math.abs(alt - curDist) <= 1e-6 and altHops < curHops) then
-                                dist[iRow + j] = alt
-                                hops[iRow + j] = altHops
-                                firstEdge[iRow + j] = firstEdge[iRow + k]
-                                pathHasTaxi[iRow + j] = pathHasTaxi[iRow + k] or pathHasTaxi[kRow + j]
-                                pathTransportKind[iRow + j] = pathTransportKind[iRow + k] or pathTransportKind[kRow + j]
+                        local sameContinentTaxiChain = nodes[i].kind == "fp" and nodes[k].kind == "fp" and nodes[j].kind == "fp"
+                            and nodes[i].instanceID == nodes[k].instanceID and nodes[k].instanceID == nodes[j].instanceID
+                            and not nodes[i].druidOnly
+                            and pathHasTaxi[iRow + k] and pathHasTaxi[kRow + j]
+                            and not pathTransportKind[iRow + k] and not pathTransportKind[kRow + j]
+                        if not sameContinentTaxiChain then
+                            local dkj = dist[kRow + j]
+                            if dkj < INF then
+                                local alt = dik + dkj
+                                local altHops = (hops[iRow + k] or 1) + (hops[kRow + j] or 1)
+                                local curDist = dist[iRow + j]
+                                local curHops = hops[iRow + j] or 999
+                                if alt < (curDist - 1e-6) or (math.abs(alt - curDist) <= 1e-6 and altHops < curHops) then
+                                    dist[iRow + j] = alt
+                                    hops[iRow + j] = altHops
+                                    firstEdge[iRow + j] = firstEdge[iRow + k]
+                                    pathHasTaxi[iRow + j] = pathHasTaxi[iRow + k] or pathHasTaxi[kRow + j]
+                                    pathTransportKind[iRow + j] = pathTransportKind[iRow + k] or pathTransportKind[kRow + j]
+                                end
                             end
                         end
                     end
@@ -1254,7 +1261,9 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                     for xIdx = 1, #exits do
                         local ex = exits[xIdx]
                         local vIdx = ex.vIdx
-                        if not (uIdx == vIdx and ent.entryKind == "walk") then
+                        if not (uIdx == vIdx and ent.entryKind == "walk")
+                            and not (ent.entryKind == "discover_fp" and uIdx ~= vIdx and pathHasTaxiM[uRow + vIdx] and not pathTransportKindM[uRow + vIdx])
+                        then
                             local midSec = distM[uRow + vIdx]
                             if midSec < INF then
                                 local totalSec = ent.entrySec + midSec + ex.exitSec

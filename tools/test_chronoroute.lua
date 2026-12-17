@@ -14277,4 +14277,149 @@ do
     _G.LibStub = savedLibStub
 end
 
+print("[Test 94] Custom Forever Hyjal bridges, anti same-continent taxi chaining & live taxi topology recording")
+do
+    local CR = _G.ChronoRoute
+    local net = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+
+    CR.Config:Init()
+    local savedCommitted = oracle._committedJourney
+    local savedLocked = oracle._lockedItinerary
+    local savedObsDur = CR.Config.charDb and CR.Config.charDb.observedFlightDurations
+    local savedObsTopo = CR.Config.db and CR.Config.db.observedFlightTopology
+    local savedKnown = CR.Config.charDb and CR.Config.charDb.knownFlightNodes
+    local savedObsCont = CR.Config.charDb and CR.Config.charDb.observedFlightContinents
+    oracle:ClearCache()
+
+    local n28 = assert(net.FLIGHT_NODES[28], "Astranaar node 28 required")
+    local n3242 = assert(net.FLIGHT_NODES[3242], "Tainted Foothills node 3242 required")
+    local n79 = assert(net.FLIGHT_NODES[79], "Marshal's Refuge node 79 required")
+
+    local snapKal = {
+        faction = "Alliance",
+        level = 56,
+        knownFlightNodes = {
+            [26]=true, [27]=true, [28]=true, [33]=true, [37]=true, [39]=true, [41]=true,
+            [49]=true, [52]=true, [64]=true, [65]=true, [72]=true, [79]=true, [559]=true, [3242]=true,
+        },
+    }
+
+    -- 1) Custom Forever Hyjal hub routes through Everlook (52) & Summit of Eternity (559), never rocket shortcut
+    local r28_3242 = assert(net:ComputeFlightRoute(n28, n3242, snapKal), "Route 28->3242 must succeed via custom bridges")
+    assertTrue(r28_3242.seconds > 250, "Astranaar -> Tainted Foothills must include intermediate bridge hops (>250s), got " .. tostring(r28_3242.seconds))
+    local saw559a = false
+    for _, hid in ipairs(r28_3242.hops or {}) do
+        if hid == 559 then saw559a = true end
+    end
+    assertTrue(saw559a, "Astranaar -> Tainted Foothills route must traverse Summit of Eternity (559)")
+
+    local r3242_79 = assert(net:ComputeFlightRoute(n3242, n79, snapKal), "Route 3242->79 must succeed via 559 -> 52 + DB2")
+    assertTrue(r3242_79.seconds > 700, "Tainted Foothills -> Marshal's Refuge must exceed 700s (no 336s teleport), got " .. tostring(r3242_79.seconds))
+
+    local durDirect = net:EstimateFlightDuration(n28, n79, snapKal)
+    assertTrue(durDirect < (r28_3242.seconds + r3242_79.seconds),
+        "Flight duration must satisfy triangle inequality: direct 28->79 < 28->3242 + 3242->79")
+
+    -- 2) PlanJourney from Astranaar to Un'Goro Crater picks a single direct flight leg (never via Mount Hyjal)
+    local pUngoro = { uiMapID = 1449, instanceID = 1, x = 45.3, y = 8.0, mapX = 45.3, mapY = 8.0, coordSpace = "map" }
+    oracle:ClearCache()
+    local jUngoro = oracle:PlanJourney(n28, pUngoro, snapKal)
+    assertEq(jUngoro.mode, "taxi", "Astranaar -> Un'Goro must choose taxi")
+    local taxiLegs = {}
+    for _, lg in ipairs(jUngoro.legs or {}) do
+        if lg.kind == "taxi" then
+            taxiLegs[#taxiLegs + 1] = lg
+        end
+    end
+    assertEq(#taxiLegs, 1, "Astranaar -> Un'Goro must emit exactly 1 direct taxi leg (never 2-hop via Hyjal)")
+    assertEq(taxiLegs[1].originNode.nodeID, 28, "Taxi origin must be Astranaar (28)")
+    assertEq(taxiLegs[1].destNode.nodeID, 79, "Taxi destination must be Marshal's Refuge (79)")
+
+    -- 3) Same-continent taxi->taxi anti-chaining holds even under noisy/low observed durations while multi-modal chains stay intact
+    if CR.Config.charDb then
+        CR.Config.charDb.observedFlightDurations = { ["28->3242"] = 20, ["3242->79"] = 20 }
+    end
+    net:BumpGraphRevision()
+    oracle:ClearCache()
+    local jAnti = oracle:PlanJourney(n28, pUngoro, snapKal)
+    local antiTaxiCount = 0
+    for _, lg in ipairs(jAnti.legs or {}) do
+        if lg.kind == "taxi" then antiTaxiCount = antiTaxiCount + 1 end
+    end
+    assertEq(antiTaxiCount, 1, "Same-continent taxi->taxi chaining must remain forbidden even if A->B + B->C < A->C")
+    if CR.Config.charDb then CR.Config.charDb.observedFlightDurations = savedObsDur end
+    net:BumpGraphRevision()
+
+    -- Multi-modal taxi + tram/boat must still chain cleanly across continents
+    oracle:ClearCache()
+    local pOrg = { uiMapID = 1454, instanceID = 1, x = 45.3, y = 63.7, mapX = 45.3, mapY = 63.7, coordSpace = "map" }
+    local pBooty = net.FLIGHT_NODES[19]
+    local jMulti = oracle:PlanJourney(pOrg, pBooty, snapKal)
+    assertTrue(jMulti and jMulti.mode ~= "walk", "Cross-continent taxi/boat chaining must stay functional")
+
+    -- 4) Live ObserveTaxiMap() topology capture persists custom hop edges into ChronoRouteDB.observedFlightTopology
+    local savedNumTaxi = _G.NumTaxiNodes
+    local savedTaxiName = _G.TaxiNodeName
+    local savedTaxiType = _G.TaxiNodeGetType
+    local savedGetNumRoutes = _G.GetNumRoutes
+    local savedTaxiSlot = _G.TaxiGetNodeSlot
+    local savedUnitFaction = _G.UnitFactionGroup
+
+    local customID = 99941
+    net.FLIGHT_NODES[customID] = {
+        nodeID = customID, name = "Nordanaar Outpost, Hyjal", faction = "Neutral",
+        uiMapID = 2482, instanceID = 1, x = 5100, y = -3050, mapX = 61.0, mapY = 55.0,
+    }
+    if CR.Config.charDb then
+        CR.Config.charDb.knownFlightNodes = {}
+        CR.Config.charDb.observedFlightContinents = {}
+    end
+    if CR.Config.db then CR.Config.db.observedFlightTopology = {} end
+    net:BumpGraphRevision()
+
+    local mockSlots = {
+        { name = "Summit of Eternity, Mount Hyjal", kind = "CURRENT", routes = {} },
+        { name = "Nordanaar Outpost, Hyjal", kind = "REACHABLE", routes = { { 1, 2 } } },
+    }
+    _G.UnitFactionGroup = function() return "Alliance" end
+    _G.NumTaxiNodes = function() return #mockSlots end
+    _G.TaxiNodeName = function(i) return mockSlots[i] and mockSlots[i].name end
+    _G.TaxiNodeGetType = function(i) return mockSlots[i] and mockSlots[i].kind end
+    _G.GetNumRoutes = function(i) return mockSlots[i] and #mockSlots[i].routes or 0 end
+    _G.TaxiGetNodeSlot = function(i, h, isSrc)
+        local r = mockSlots[i] and mockSlots[i].routes and mockSlots[i].routes[h]
+        return r and (isSrc and r[1] or r[2]) or nil
+    end
+
+    local upd, learned = net:ObserveTaxiMap()
+    assertTrue(upd >= 2 and learned >= 2, "ObserveTaxiMap must learn nodes from mocked taxi map")
+    local topoRec = CR.Config.db and CR.Config.db.observedFlightTopology and CR.Config.db.observedFlightTopology["559->" .. tostring(customID)]
+    assertTrue(topoRec ~= nil and topoRec.isTopology == true and topoRec.s >= 25,
+        "ObserveTaxiMap must persist newly observed custom taxi hop into ChronoRouteDB.observedFlightTopology")
+    local customRoute = net:ComputeFlightRoute(net.FLIGHT_NODES[559], net.FLIGHT_NODES[customID], {
+        faction = "Alliance", knownFlightNodes = { [559] = true, [customID] = true },
+    })
+    assertTrue(customRoute ~= nil and customRoute.hops[#customRoute.hops] == customID,
+        "ComputeFlightRoute must use recorded observedFlightTopology edge for custom node")
+
+    net.FLIGHT_NODES[customID] = nil
+    _G.NumTaxiNodes = savedNumTaxi
+    _G.TaxiNodeName = savedTaxiName
+    _G.TaxiNodeGetType = savedTaxiType
+    _G.GetNumRoutes = savedGetNumRoutes
+    _G.TaxiGetNodeSlot = savedTaxiSlot
+    _G.UnitFactionGroup = savedUnitFaction
+    if CR.Config.charDb then
+        CR.Config.charDb.observedFlightDurations = savedObsDur
+        CR.Config.charDb.knownFlightNodes = savedKnown
+        CR.Config.charDb.observedFlightContinents = savedObsCont
+    end
+    if CR.Config.db then CR.Config.db.observedFlightTopology = savedObsTopo end
+    net:BumpGraphRevision()
+    oracle:ClearCache()
+    oracle._committedJourney = savedCommitted
+    oracle._lockedItinerary = savedLocked
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

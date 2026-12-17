@@ -1059,29 +1059,126 @@ local function AppendFlatPolyline(out, flat, instID)
     end
 end
 
+local CUSTOM_FLIGHT_BRIDGE_SPECS = {
+    -- Mount Hyjal (instanceID = 1)
+    { a = 3242, b = 559,  s = 52, i = 1 }, -- Tainted Foothills <-> Summit of Eternity
+    { a = 559,  b = 52,   s = 98, i = 1 }, -- Summit of Eternity <-> Everlook (Alliance)
+    { a = 559,  b = 53,   s = 98, i = 1 }, -- Summit of Eternity <-> Everlook (Horde)
+    -- Riverglades (instanceID = 0)
+    { a = 3276, b = 5,    i = 0 }, -- Farholde Keep <-> Lakeshire
+    { a = 3276, b = 45,   i = 0 }, -- Farholde Keep <-> Nethergarde Keep
+    { a = 3276, b = 71,   i = 0 }, -- Farholde Keep <-> Morgan's Vigil
+    { a = 3203, b = 56,   i = 0 }, -- Rog'mar <-> Stonard
+    { a = 3203, b = 21,   i = 0 }, -- Rog'mar <-> Kargath
+    { a = 3203, b = 70,   i = 0 }, -- Rog'mar <-> Flame Crest
+}
+
+TravelNetwork.CUSTOM_FLIGHT_BRIDGES = {}
+do
+    local bridges = TravelNetwork.CUSTOM_FLIGHT_BRIDGES
+    for _, sp in ipairs(CUSTOM_FLIGHT_BRIDGE_SPECS) do
+        local na = TravelNetwork.FLIGHT_NODES[sp.a]
+        local nb = TravelNetwork.FLIGHT_NODES[sp.b]
+        if na and nb then
+            local dx = (na.x or 0) - (nb.x or 0)
+            local dy = (na.y or 0) - (nb.y or 0)
+            local dist = math.sqrt(dx * dx + dy * dy)
+            local sec = sp.s or math.max(25, math.floor(dist / 24 + 0.5))
+            local len = math.floor(dist + 0.5)
+            local inst = sp.i or na.instanceID or 1
+            bridges[sp.a] = bridges[sp.a] or {}
+            bridges[sp.b] = bridges[sp.b] or {}
+            bridges[sp.a][sp.b] = { s = sec, l = len, i = inst, isSynthetic = true }
+            bridges[sp.b][sp.a] = { s = sec, l = len, i = inst, isSynthetic = true }
+        end
+    end
+end
+
 local function GatherObservedOutgoing(fromID, instID, outAdj)
     local seenTargets = {}
-    local function scan(tbl)
+    local function scan(tbl, skipStaticDup)
         if type(tbl) ~= "table" then return end
+        local static = skipStaticDup and CR.Data and CR.Data.FlightPaths and CR.Data.FlightPaths[fromID]
         local prefix = tostring(fromID) .. "->"
         local plen = #prefix
         for k, edge in pairs(tbl) do
             if type(k) == "string" and k:sub(1, plen) == prefix and type(edge) == "table" and (edge.i == nil or edge.i == instID) then
                 local rest = k:sub(plen + 1)
                 local toID = tonumber(rest) or rest
-                if toID ~= fromID and not seenTargets[toID] then
+                if toID ~= fromID and not seenTargets[toID] and not (static and static[toID]) then
                     seenTargets[toID] = true
                     outAdj[#outAdj + 1] = { toID = toID, edge = edge }
                 end
             end
         end
     end
-    scan(CR.Config and CR.Config.charDb and CR.Config.charDb.observedFlightPaths)
-    scan(CR.Config and CR.Config.db and CR.Config.db.observedFlightPaths)
+    scan(CR.Config and CR.Config.charDb and CR.Config.charDb.observedFlightPaths, false)
+    scan(CR.Config and CR.Config.db and CR.Config.db.observedFlightPaths, false)
+    scan(CR.Config and CR.Config.db and CR.Config.db.observedFlightTopology, true)
     return seenTargets
 end
 
-local function RunFlightDijkstra(self, fromID, toID, instID, effFaction, restrictKnown, knownLookup)
+local function HasAnyFlightEdges(self, nodeID)
+    local static = CR.Data and CR.Data.FlightPaths
+    if static and type(static[nodeID]) == "table" and next(static[nodeID]) ~= nil then
+        return true
+    end
+    if self.CUSTOM_FLIGHT_BRIDGES and type(self.CUSTOM_FLIGHT_BRIDGES[nodeID]) == "table" and next(self.CUSTOM_FLIGHT_BRIDGES[nodeID]) ~= nil then
+        return true
+    end
+    local prefix = tostring(nodeID) .. "->"
+    local plen = #prefix
+    local function hasPrefix(tbl)
+        if type(tbl) ~= "table" then return false end
+        for k in pairs(tbl) do
+            if type(k) == "string" and k:sub(1, plen) == prefix then
+                return true
+            end
+        end
+        return false
+    end
+    if hasPrefix(CR.Config and CR.Config.charDb and CR.Config.charDb.observedFlightPaths) then return true end
+    if hasPrefix(CR.Config and CR.Config.db and CR.Config.db.observedFlightPaths) then return true end
+    if hasPrefix(CR.Config and CR.Config.db and CR.Config.db.observedFlightTopology) then return true end
+    return false
+end
+
+local function BuildDynamicCustomBridges(self, endpointIDs, instID, effFaction)
+    local static = CR.Data and CR.Data.FlightPaths
+    if not static then return nil end
+    local dyn = nil
+    for _, nid in ipairs(endpointIDs) do
+        local src = self.FLIGHT_NODES[nid]
+        if src and not src.druidOnly and (src.instanceID or 1) == instID and not HasAnyFlightEdges(self, nid) then
+            local cands = {}
+            for candID, cand in pairs(self.FLIGHT_NODES) do
+                if candID ~= nid and cand and not cand.druidOnly
+                    and (cand.instanceID or 1) == instID
+                    and type(static[candID]) == "table" and next(static[candID]) ~= nil
+                    and self:IsFactionMatch(cand.faction, effFaction)
+                then
+                    local dx = (src.x or 0) - (cand.x or 0)
+                    local dy = (src.y or 0) - (cand.y or 0)
+                    cands[#cands + 1] = { id = candID, dist = math.sqrt(dx * dx + dy * dy) }
+                end
+            end
+            table.sort(cands, function(a, b) return a.dist < b.dist end)
+            for ci = 1, math.min(2, #cands) do
+                local tgt = cands[ci]
+                local sec = math.max(25, math.floor(tgt.dist / 24 + 12.5))
+                local len = math.floor(tgt.dist + 0.5)
+                dyn = dyn or {}
+                dyn[nid] = dyn[nid] or {}
+                dyn[tgt.id] = dyn[tgt.id] or {}
+                dyn[nid][tgt.id] = { s = sec, l = len, i = instID, isSynthetic = true }
+                dyn[tgt.id][nid] = { s = sec, l = len, i = instID, isSynthetic = true }
+            end
+        end
+    end
+    return dyn
+end
+
+local function RunFlightDijkstra(self, fromID, toID, instID, effFaction, restrictKnown, knownLookup, dynBridges)
     local static = CR.Data and CR.Data.FlightPaths
     local dist = { [fromID] = 0 }
     local prev = {}
@@ -1126,10 +1223,31 @@ local function RunFlightDijkstra(self, fromID, toID, instID, effFaction, restric
 
         local adj = {}
         local seenObs = GatherObservedOutgoing(bestNode, instID, adj)
+        local seenAdded = {}
+        for tid in pairs(seenObs) do seenAdded[tid] = true end
         local staticOut = static and static[bestNode]
         if type(staticOut) == "table" then
             for nxtID, edge in pairs(staticOut) do
-                if nxtID ~= bestNode and not seenObs[nxtID] and type(edge) == "table" and (edge.i == nil or edge.i == instID) then
+                if nxtID ~= bestNode and not seenAdded[nxtID] and type(edge) == "table" and (edge.i == nil or edge.i == instID) then
+                    seenAdded[nxtID] = true
+                    adj[#adj + 1] = { toID = nxtID, edge = edge }
+                end
+            end
+        end
+        local bridgeOut = self.CUSTOM_FLIGHT_BRIDGES and self.CUSTOM_FLIGHT_BRIDGES[bestNode]
+        if type(bridgeOut) == "table" then
+            for nxtID, edge in pairs(bridgeOut) do
+                if nxtID ~= bestNode and not seenAdded[nxtID] and type(edge) == "table" and (edge.i == nil or edge.i == instID) then
+                    seenAdded[nxtID] = true
+                    adj[#adj + 1] = { toID = nxtID, edge = edge }
+                end
+            end
+        end
+        local dynOut = dynBridges and dynBridges[bestNode]
+        if type(dynOut) == "table" then
+            for nxtID, edge in pairs(dynOut) do
+                if nxtID ~= bestNode and not seenAdded[nxtID] and type(edge) == "table" and (edge.i == nil or edge.i == instID) then
+                    seenAdded[nxtID] = true
                     adj[#adj + 1] = { toID = nxtID, edge = edge }
                 end
             end
@@ -1167,7 +1285,7 @@ local function RunFlightDijkstra(self, fromID, toID, instID, effFaction, restric
         cur = p
     end
 
-    local hops, pts, totalLen, totalSec, hasSpline = {}, {}, 0, 0, false
+    local hops, pts, totalLen, totalSec, hasSpline, allReal = {}, {}, 0, 0, false, true
     for i = #revHops, 1, -1 do
         hops[#hops + 1] = revHops[i]
     end
@@ -1175,10 +1293,11 @@ local function RunFlightDijkstra(self, fromID, toID, instID, effFaction, restric
         local edge = revEdges[i]
         totalSec = totalSec + (edge.s or 0)
         totalLen = totalLen + (edge.l or 0)
-        if type(edge.p) == "table" and #edge.p >= 4 then
+        if not edge.isSynthetic and not edge.isTopology and type(edge.p) == "table" and #edge.p >= 4 then
             AppendFlatPolyline(pts, edge.p, instID)
             hasSpline = true
         else
+            allReal = false
             local uN = self.FLIGHT_NODES[hops[#revEdges - i + 1]]
             local vN = self.FLIGHT_NODES[hops[#revEdges - i + 2]]
             if uN and vN then
@@ -1187,12 +1306,13 @@ local function RunFlightDijkstra(self, fromID, toID, instID, effFaction, restric
         end
     end
 
+    local isReal = (allReal and hasSpline and #pts >= 2)
     return {
         seconds = totalSec,
         lengthYards = totalLen,
         hops = hops,
-        points = (hasSpline and #pts >= 2) and pts or nil,
-        isRealPath = (hasSpline and #pts >= 2),
+        points = isReal and pts or nil,
+        isRealPath = isReal,
     }
 end
 
@@ -1269,25 +1389,26 @@ function TravelNetwork:ComputeFlightRoute(fromNode, toNode, snapshot)
         end
     end
 
-    -- Step 2: Multi-hop Dijkstra across DB2 + observed flight edges
+    -- Step 2: Multi-hop Dijkstra across DB2 + observed + custom bridge flight edges
+    local dynBridges = BuildDynamicCustomBridges(self, { fromID, toID }, instID, effFaction)
     local route = nil
     if knownCount > 0 then
-        route = RunFlightDijkstra(self, fromID, toID, instID, effFaction, true, knownLookup)
+        route = RunFlightDijkstra(self, fromID, toID, instID, effFaction, true, knownLookup, dynBridges)
     end
     if not route then
-        route = RunFlightDijkstra(self, fromID, toID, instID, effFaction, false, knownLookup)
+        route = RunFlightDijkstra(self, fromID, toID, instID, effFaction, false, knownLookup, dynBridges)
     end
     if route then
         self._flightRouteCache[cacheKey] = route
         return route
     end
 
-    -- Step 3: Straight-line fallback for custom Forever hubs lacking DB2/observed edges
+    -- Step 3: Realistic arc fallback for isolated custom continents lacking DB2 hubs
     local dx = (fromNode.x or 0) - (toNode.x or 0)
     local dy = (fromNode.y or 0) - (toNode.y or 0)
     local dist = math.sqrt(dx * dx + dy * dy)
     local fb = {
-        seconds = math.max(15, math.floor(dist / 32 + 0.5)),
+        seconds = math.max(20, math.floor(dist / 22 + 15.5)),
         lengthYards = dist,
         hops = { fromID, toID },
         points = nil,
@@ -1341,37 +1462,94 @@ function TravelNetwork:ObserveTaxiMap()
     local updated = 0
     local newlyLearned = 0
     local observedInstID = nil
+    local slotNodeID = {}
+    local slotTypes = {}
+    local effFaction = (_G.UnitFactionGroup and _G.UnitFactionGroup("player")) or nil
     for i = 1, count do
         local tType = _G.TaxiNodeGetType and _G.TaxiNodeGetType(i)
         local name = _G.TaxiNodeName(i)
-        if name and (tType == "CURRENT" or tType == "REACHABLE") and not IsNighthavenDruidNode(nil, name) then
-            local nodeNew = (db[name] ~= true)
-            db[name] = true
-            updated = updated + 1
+        slotTypes[i] = tType
+        if name and not IsNighthavenDruidNode(nil, name) then
+            local matchedSlotID = nil
+            local isReachable = (tType == "CURRENT" or tType == "REACHABLE")
+            local nodeNew = isReachable and (db[name] ~= true) or false
+            if isReachable then
+                db[name] = true
+                updated = updated + 1
+            end
             for nodeID, node in pairs(self.FLIGHT_NODES) do
                 if type(nodeID) == "number" and node.name == name then
-                    if db[nodeID] ~= true then
-                        nodeNew = true
+                    if not matchedSlotID or (effFaction and self:IsFactionMatch(node.faction, effFaction)) then
+                        matchedSlotID = nodeID
                     end
-                    db[nodeID] = true
-                    if node.instanceID ~= nil then
-                        obsCont[node.instanceID] = true
-                        observedInstID = observedInstID or node.instanceID
+                    if isReachable then
+                        if db[nodeID] ~= true then
+                            nodeNew = true
+                        end
+                        db[nodeID] = true
+                        if node.instanceID ~= nil then
+                            obsCont[node.instanceID] = true
+                            observedInstID = observedInstID or node.instanceID
+                        end
                     end
                 end
             end
+            slotNodeID[i] = matchedSlotID
             if nodeNew then
                 newlyLearned = newlyLearned + 1
             end
         end
     end
+
+    local topoAdded = false
+    if type(_G.GetNumRoutes) == "function" and type(_G.TaxiGetNodeSlot) == "function" then
+        local topoTbl = CR.Config.db.observedFlightTopology
+        if not topoTbl then
+            topoTbl = {}
+            CR.Config.db.observedFlightTopology = topoTbl
+        end
+        local static = CR.Data and CR.Data.FlightPaths
+        for i = 1, count do
+            if slotTypes[i] == "REACHABLE" then
+                local numRoutes = tonumber(_G.GetNumRoutes(i)) or 0
+                for h = 1, numRoutes do
+                    local srcSlot = _G.TaxiGetNodeSlot(i, h, true)
+                    local dstSlot = _G.TaxiGetNodeSlot(i, h, false)
+                    local srcID = srcSlot and slotNodeID[srcSlot]
+                    local dstID = dstSlot and slotNodeID[dstSlot]
+                    if srcID and dstID and srcID ~= dstID
+                        and not (static and static[srcID] and static[srcID][dstID])
+                    then
+                        local srcN = self.FLIGHT_NODES[srcID]
+                        local dstN = self.FLIGHT_NODES[dstID]
+                        if srcN and dstN and (srcN.instanceID or 1) == (dstN.instanceID or 1) then
+                            local key = tostring(srcID) .. "->" .. tostring(dstID)
+                            if not topoTbl[key] then
+                                local dx = (srcN.x or 0) - (dstN.x or 0)
+                                local dy = (srcN.y or 0) - (dstN.y or 0)
+                                local dist = math.sqrt(dx * dx + dy * dy)
+                                topoTbl[key] = {
+                                    i = srcN.instanceID or 1,
+                                    s = math.max(25, math.floor(dist / 24 + 0.5)),
+                                    l = math.floor(dist + 0.5),
+                                    isTopology = true,
+                                }
+                                topoAdded = true
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
     if updated > 0 and observedInstID == nil and CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.GetPosition then
         local pos = CR.Compat.CharacterAPI:GetPosition()
         if pos and pos.instanceID ~= nil then
             obsCont[pos.instanceID] = true
         end
     end
-    if newlyLearned > 0 then
+    if newlyLearned > 0 or topoAdded then
         self:BumpGraphRevision()
     end
     return updated, newlyLearned
