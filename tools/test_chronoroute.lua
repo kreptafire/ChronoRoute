@@ -15292,4 +15292,210 @@ do
     eb.DispatchPlan, CR.currentPlan, CR.lastSnapshot = savedDispatch3, savedCurrPlan3, savedCurrSnap3
 end
 
+do
+    print("[Test 99] Multi-quest graph synthesis: shared-mob pickup first vs disjoint en-route corridor to medium-term pickup")
+
+    local CR = _G.ChronoRoute
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local guid = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local arr = assert(CR.Navigation.Arrow, "Arrow required")
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+
+    -- Case 1A: Player near active quest objective Leaves to Ligatures (91755, npcID=248395 at 63.71,71.7);
+    --          unpicked-up Kindling, Kinda (92594) starter is ~420 yds (~38s detour > old 18s cap) at 60.1,61.18,
+    --          but shares exact npcID=248395 at 63.71,71.7 -> solver & weaving MUST direct to pickup:92594 FIRST!
+    local playerPos = { uiMapID = 2482, instanceID = 1, x = 63.0, y = 70.0, mapX = 63.0, mapY = 70.0, coordSpace = "map" }
+    local locKillShared = { uiMapID = 2482, instanceID = 1, x = 63.71, y = 71.70, mapX = 63.71, mapY = 71.70, npcID = 248395, coordSpace = "map" }
+    local locPickupShared = { uiMapID = 2482, instanceID = 1, x = 60.10, y = 61.18, mapX = 60.10, mapY = 61.18, npcID = 249235, coordSpace = "map" }
+    local locFinBase = { uiMapID = 2482, instanceID = 1, x = 54.05, y = 84.39, mapX = 54.05, mapY = 84.39, coordSpace = "map" }
+
+    local gSyn = qg:New():BuildFromRecords({
+        [91755] = {
+            questID = 91755, name = "Leaves to Ligatures", minLevel = 54, questLevel = 56, zoneMapID = 2482, rewardXP = 6000,
+            starters = { locFinBase }, finishers = { locFinBase },
+            objectives = { { index = 1, kind = "loot", itemID = 247892, locations = { locKillShared }, estimatedWorkSeconds = 60 } },
+        },
+        [92594] = {
+            questID = 92594, name = "Kindling, Kinda", minLevel = 54, questLevel = 56, zoneMapID = 2482, rewardXP = 6000,
+            starters = { locPickupShared }, finishers = { locPickupShared },
+            objectives = { { index = 1, kind = "kill", locations = { locKillShared }, estimatedWorkSeconds = 60 } },
+        },
+    })
+    local ovKind, ovSave = rs:ComputePickupObjectiveOverlap(gSyn.quests[92594], gSyn.nodes["obj:91755:1"], gSyn)
+    assertEq(ovKind, "same_mob", "Same npcID=248395 between pickup 92594 and active objective 91755 must classify as same_mob")
+    assertTrue(ovSave >= 30, "Same-mob work savings must be >= 30s (got " .. tostring(ovSave) .. ")")
+
+    local snapSyn = {
+        flavor = "forever", level = 56, faction = "Alliance",
+        position = playerPos,
+        questLogCap = 40, questLogCount = 12, freeLogSlots = 28,
+        activeQuests = { [91755] = { questID = 91755, isComplete = false, objectives = { { text = "3/12 Verdant Leaves", finished = false } } } },
+        completedQuests = {}, reputations = {},
+    }
+    local colSyn = lc:Collapse(gSyn, snapSyn, {})
+    local wovenSyn = rs:WeaveEnRouteTurninsAndPickups({ gSyn.nodes["obj:91755:1"] }, playerPos, colSyn, snapSyn, { mode = "auto", autoPreset = "leveling" }, oracle, {})
+    assertEq(wovenSyn[1].id, "pickup:92594", "WeaveEnRouteTurninsAndPickups must pull overlapping same-mob pickup:92594 ahead of obj:91755:1")
+    assertEq(wovenSyn[2].id, "obj:91755:1", "Shared objective follows immediately after pickup:92594")
+
+    local cluSyn = sc:Build(colSyn, false)
+    local jobSyn = rs:CreateSolveJob(colSyn, cluSyn, snapSyn, { mode = "auto", autoPreset = "leveling" }, oracle)
+    for _ = 1, 200 do
+        if jobSyn.status ~= "running" then break end
+        jobSyn:Step()
+    end
+    local solvedSyn = jobSyn.plan
+    assertTrue(solvedSyn and solvedSyn.orderedNodes and #solvedSyn.orderedNodes >= 2, "Full RouteSolver must solve shared-mob graph")
+    assertEq(solvedSyn.orderedNodes[1].id, "pickup:92594", "Full RouteSolver rollout must pick up overlapping quest 92594 before farming 91755")
+
+    -- Case 1B: SOP PolishOrderWithSOP flips [obj_shared, pickup_shared] -> [pickup_shared, obj_shared] even when obj is slightly closer,
+    --          but preserves [obj_disjoint, pickup_disjoint] when objectives do NOT overlap!
+    local flipped = rs:PolishOrderWithSOP(
+        { gSyn.nodes["obj:91755:1"], gSyn.nodes["pickup:92594"], gSyn.nodes["obj:92594:1"] },
+        playerPos, colSyn, snapSyn, oracle
+    )
+    assertEq(flipped[1].id, "pickup:92594", "SOP polish must displace obj:91755:1 and move overlapping pickup:92594 to position 1")
+
+    local locMidDisjoint = { uiMapID = 2482, instanceID = 1, x = 58.0, y = 71.0, mapX = 58.0, mapY = 71.0, npcID = 111111, coordSpace = "map" }
+    local locPickDisjoint = { uiMapID = 2482, instanceID = 1, x = 48.58, y = 73.54, mapX = 48.58, mapY = 73.54, npcID = 263757, coordSpace = "map" }
+    local locObjDisjoint = { uiMapID = 2482, instanceID = 1, x = 46.51, y = 73.08, mapX = 46.51, mapY = 73.08, npcID = 260422, coordSpace = "map" }
+    local gCorridor = qg:New():BuildFromRecords({
+        [91755] = {
+            questID = 91755, name = "Leaves to Ligatures", minLevel = 54, questLevel = 56, zoneMapID = 2482,
+            starters = { locFinBase }, finishers = { locFinBase },
+            objectives = { { index = 1, kind = "loot", itemID = 247892, locations = { locMidDisjoint }, estimatedWorkSeconds = 50 } },
+        },
+        [95318] = {
+            questID = 95318, name = "Taste of Ash", minLevel = 54, questLevel = 57, zoneMapID = 2482,
+            starters = { locPickDisjoint }, finishers = { locPickDisjoint },
+            objectives = { { index = 1, kind = "kill", locations = { locObjDisjoint }, estimatedWorkSeconds = 50 } },
+        },
+    })
+    local ovDis, ovDisSave = rs:ComputePickupObjectiveOverlap(gCorridor.quests[95318], gCorridor.nodes["obj:91755:1"], gCorridor)
+    assertEq(ovDis, nil, "Disjoint objectives (58,71 vs 46.5,73) must return nil overlap")
+    assertEq(ovDisSave, 0, "Disjoint objectives must return 0 work savings")
+
+    local snapCorr = {
+        flavor = "forever", level = 56, faction = "Alliance",
+        position = playerPos,
+        questLogCap = 40, questLogCount = 12, freeLogSlots = 28,
+        activeQuests = { [91755] = { questID = 91755, isComplete = false, objectives = { { text = "3/12 Verdant Leaves", finished = false } } } },
+        completedQuests = {}, reputations = {},
+    }
+    local colCorr = lc:Collapse(gCorridor, snapCorr, {})
+    local keptOrder = rs:PolishOrderWithSOP(
+        { gCorridor.nodes["obj:91755:1"], gCorridor.nodes["pickup:95318"], gCorridor.nodes["obj:95318:1"] },
+        playerPos, colCorr, snapCorr, oracle
+    )
+    assertEq(keptOrder[1].id, "obj:91755:1", "Disjoint en-route objective must remain first on the way to medium-term pickup:95318")
+    assertEq(keptOrder[2].id, "pickup:95318", "Medium-term pickup:95318 follows disjoint en-route objective")
+
+    -- Case 2: Corridor guidance shows "On way to !: Taste of Ash" under Crazy Arrow & draws overlying route + '!' marker
+    local planCorr = {
+        mode = "auto",
+        preset = "leveling",
+        graph = gCorridor,
+        collapsed = colCorr,
+        orderedNodes = {
+            gCorridor.nodes["obj:91755:1"],
+            gCorridor.nodes["pickup:95318"],
+            gCorridor.nodes["obj:95318:1"],
+        },
+    }
+    local mtp = td:FindMediumTermPickup(planCorr, snapCorr)
+    assertTrue(mtp ~= nil and mtp.questID == 95318 and mtp.isCorridorGoal == true,
+        "FindMediumTermPickup must surface medium-term Taste of Ash pickup for disjoint active step")
+    local mtTitle, mtSub, mtInArea = td:BuildArrowObjectiveText(planCorr.orderedNodes[1], planCorr, snapCorr, { mode = "in_area", suppress = true }, false, mtp)
+    assertTrue(mtSub and mtSub:find("On way to !: Taste of Ash", 1, true) ~= nil,
+        "Crazy Arrow subtitle must show 'On way to !: Taste of Ash' for medium-term corridor pickup")
+    assertTrue(mtInArea and mtInArea:find("On way to !: Taste of Ash", 1, true) ~= nil,
+        "Crazy Arrow suppressed in-area text must show 'On way to !: Taste of Ash'")
+
+    local savedWM99, savedMM99, savedCF99, savedPos99 = _G.WorldMapFrame, _G.Minimap, _G.CreateFrame, cap.GetPosition
+    local savedArrSet99, savedArrClear99, savedTPReq99 = arr.SetTarget, arr.Clear, tp.RequestPath
+    local savedEval99, savedBuild99 = guid.Evaluate, guid.BuildObjectiveAreas
+    local savedDispatch99, savedCurrPlan99, savedCurrSnap99 = eb.DispatchPlan, CR.currentPlan, CR.lastSnapshot
+
+    local function MakeMLFrame99()
+        local w = { _shown = true, _points = {}, _level = 10 }
+        function w:IsShown() return self._shown end
+        function w:Show() self._shown = true end
+        function w:Hide() self._shown = false end
+        function w:GetWidth() return 800 end
+        function w:GetHeight() return 600 end
+        function w:GetZoom() return 0 end
+        function w:GetFrameLevel() return self._level end
+        function w:SetFrameLevel(l) self._level = l end
+        function w:SetSize() end
+        function w:SetWidth() end
+        function w:SetHeight() end
+        function w:SetPoint(...) self._points[#self._points + 1] = { ... } end
+        function w:ClearAllPoints() self._points = {} end
+        function w:SetAllPoints() end
+        function w:SetStartPoint() end
+        function w:SetEndPoint() end
+        function w:SetThickness() end
+        function w:SetColorTexture() end
+        function w:SetVertexColor() end
+        function w:SetTexture() end
+        function w:SetRotation() end
+        function w:SetText(t) self._text = t end
+        function w:SetTextColor() end
+        function w:SetJustifyH() end
+        function w:SetScript() end
+        function w:EnableMouse() end
+        function w:CreateTexture() return MakeMLFrame99() end
+        function w:CreateFontString() return MakeMLFrame99() end
+        function w:CreateLine() return MakeMLFrame99() end
+        function w:GetMapID() return 2482 end
+        function w:GetCanvasScale() return 1 end
+        function w:GetCanvas() return w end
+        return w
+    end
+    _G.CreateFrame = function() return MakeMLFrame99() end
+    _G.WorldMapFrame = MakeMLFrame99()
+    _G.Minimap = MakeMLFrame99()
+    cap.GetPosition = function() return playerPos end
+    ml.worldPool, ml.worldOverlayPool, ml.minimapPool, ml.minimapOverlayPool = {}, {}, {}, {}
+    ml.worldMarker, ml.worldOverlayMarker, ml.minimapMarker, ml.minimapOverlayMarker = nil, nil, nil, nil
+    ml.worldLineFrame, ml.minimapLineFrame = nil, nil
+    local objArea99 = {
+        questID = 91755, isPrimary = true, center = locMidDisjoint, radiusYards = 120,
+        outline = {
+            { uiMapID = 2482, instanceID = 1, x = 56, y = 69, mapX = 56, mapY = 69, coordSpace = "map" },
+            { uiMapID = 2482, instanceID = 1, x = 60, y = 69, mapX = 60, mapY = 69, coordSpace = "map" },
+            { uiMapID = 2482, instanceID = 1, x = 60, y = 73, mapX = 60, mapY = 73, coordSpace = "map" },
+            { uiMapID = 2482, instanceID = 1, x = 56, y = 73, mapX = 56, mapY = 73, coordSpace = "map" },
+        },
+    }
+    guid.BuildObjectiveAreas = function() return { objArea99 } end
+    guid.Evaluate = function() return { mode = "in_area", suppress = true, label = "Area: Mount Hyjal" } end
+    arr.SetTarget = function() end
+    arr.Clear = function() end
+    tp.RequestPath = function() return false end
+
+    eb._lastSteerKey = nil
+    eb:DispatchPlan(planCorr, snapCorr)
+    assertTrue(ml.overlayMarker ~= nil and ml.overlayMarker.badge == "!" and tostring(ml.overlayMarker.title):find("Next Pickup: Taste of Ash", 1, true) ~= nil,
+        "EventBus:DispatchPlan must render medium-term 'Next Pickup: Taste of Ash' overlay marker")
+    assertTrue(ml.overlayPoints ~= nil and #ml.overlayPoints >= 2,
+        "EventBus:DispatchPlan must draw overlying route toward medium-term '!' pickup")
+
+    ml:Clear()
+    ml.worldPool, ml.worldOverlayPool, ml.minimapPool, ml.minimapOverlayPool = {}, {}, {}, {}
+    ml.worldMarker, ml.worldOverlayMarker, ml.minimapMarker, ml.minimapOverlayMarker = nil, nil, nil, nil
+    ml.worldLineFrame, ml.minimapLineFrame = nil, nil
+    _G.WorldMapFrame, _G.Minimap, _G.CreateFrame, cap.GetPosition = savedWM99, savedMM99, savedCF99, savedPos99
+    arr.SetTarget, arr.Clear, tp.RequestPath = savedArrSet99, savedArrClear99, savedTPReq99
+    guid.Evaluate, guid.BuildObjectiveAreas = savedEval99, savedBuild99
+    eb.DispatchPlan, CR.currentPlan, CR.lastSnapshot = savedDispatch99, savedCurrPlan99, savedCurrSnap99
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

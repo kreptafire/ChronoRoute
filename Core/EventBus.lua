@@ -474,6 +474,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         local subtitle
         local inAreaText = nil
         local nearbyPickups = nil
+        local mediumTermPickup = nil
         CR.lastAreaRes = areaRes
         if isTravelPhase and activeLeg then
             title = activeLeg.label or "Follow route"
@@ -490,8 +491,11 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
             if first.kind == "objective" and td and td.CollectNearbyAreaPickups then
                 nearbyPickups = td:CollectNearbyAreaPickups(plan, snapshot, areaRes, objectiveAreas)
             end
+            if first.kind == "objective" and not nearbyPickups and td and td.FindMediumTermPickup then
+                mediumTermPickup = td:FindMediumTermPickup(plan, snapshot, objectiveAreas)
+            end
             if first.kind == "objective" and td and td.BuildArrowObjectiveText then
-                local aTitle, aSub, aInArea = td:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nearbyPickups)
+                local aTitle, aSub, aInArea = td:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nearbyPickups, mediumTermPickup)
                 title = aTitle or first.id
                 subtitle = aSub
                 inAreaText = aInArea
@@ -534,15 +538,16 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 badge = badge,
             })
         end
-        local overlayTarget = (not isTravelPhase) and nearbyPickups and nearbyPickups.primary or nil
+        local overlayTarget = (not isTravelPhase) and ((nearbyPickups and nearbyPickups.primary) or mediumTermPickup) or nil
         if CR.Navigation.MapLines then
             if overlayTarget and overlayTarget.loc then
                 local overlayPts = CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.GetGroundPolyline
                     and CR.Navigation.TravelOracle:GetGroundPolyline(snapshot.position, overlayTarget.loc, snapshot)
                     or { snapshot.position, overlayTarget.loc }
+                local prefix = overlayTarget.isCorridorGoal and "Next Pickup: " or "Pickup: "
                 local overlayMarker = {
                     pos = overlayTarget.loc,
-                    title = "Pickup: " .. tostring(overlayTarget.name or ("Quest " .. tostring(overlayTarget.questID))),
+                    title = prefix .. tostring(overlayTarget.name or ("Quest " .. tostring(overlayTarget.questID))),
                     kind = "pickup_overlay",
                     badge = "!",
                 }
@@ -643,7 +648,8 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 )
             end
             if overlayTarget and overlayTarget.loc and CR.Navigation.TerrainPathfinder.RequestOverlayPath then
-                local overlayTitle = "Pickup: " .. tostring(overlayTarget.name or ("Quest " .. tostring(overlayTarget.questID)))
+                local prefix = overlayTarget.isCorridorGoal and "Next Pickup: " or "Pickup: "
+                local overlayTitle = prefix .. tostring(overlayTarget.name or ("Quest " .. tostring(overlayTarget.questID)))
                 local overlayDest = overlayTarget.loc
                 CR.Navigation.TerrainPathfinder:RequestOverlayPath(
                     snapshot.position,

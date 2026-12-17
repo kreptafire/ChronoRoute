@@ -16,6 +16,8 @@ TrackerDock.NEARBY_PICKUP_AREA_MARGIN_YARDS = 220
 TrackerDock.NEARBY_PICKUP_OVERLAP_RADIUS_YARDS = 260
 TrackerDock.NEARBY_PICKUP_RELATED_MAX_YARDS = 450
 TrackerDock.MAX_NEARBY_AREA_PICKUPS = 2
+TrackerDock.MEDIUM_TERM_PICKUP_MAX_YARDS = 2200
+TrackerDock.MEDIUM_TERM_PICKUP_MAX_SCAN = 10
 
 local function LocDistYards(a, b)
     if not a or not b then return math.huge end
@@ -1650,6 +1652,62 @@ function TrackerDock:CollectNearbyAreaPickups(plan, snapshot, areaRes, objective
     }
 end
 
+function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
+    local nodes = plan and plan.orderedNodes
+    local first = nodes and nodes[1]
+    if not first or first.kind ~= "objective" or not first.questID then
+        return nil
+    end
+    if snapshot and type(snapshot.questLogCount) == "number" and type(snapshot.questLogCap) == "number"
+        and snapshot.questLogCount >= snapshot.questLogCap
+    then
+        return nil
+    end
+
+    local graph = plan and plan.graph
+    local playerPos = snapshot and snapshot.position
+    local firstLoc = first.locations and first.locations[1]
+    local firstMapID = (firstLoc and firstLoc.uiMapID) or (playerPos and playerPos.uiMapID)
+    local firstInst = (firstLoc and firstLoc.instanceID) or (playerPos and playerPos.instanceID) or 1
+    local activeQuests = snapshot and snapshot.activeQuests
+    local completedQuests = snapshot and snapshot.completedQuests
+    local skippedQuests = CR.Config and CR.Config.charDb and CR.Config.charDb.skippedQuests
+    local maxScan = math.min(#nodes, self.MEDIUM_TERM_PICKUP_MAX_SCAN or 10)
+    local maxDist = self.MEDIUM_TERM_PICKUP_MAX_YARDS or 2200
+
+    for i = 2, maxScan do
+        local cand = nodes[i]
+        if cand and cand.kind == "pickup" and type(cand.questID) == "number" and cand.questID > 0 and cand.questID ~= first.questID then
+            local qID = cand.questID
+            local notDone = (not activeQuests or activeQuests[qID] == nil)
+                and (not completedQuests or completedQuests[qID] ~= true)
+                and (not skippedQuests or skippedQuests[qID] ~= true)
+            local loc = notDone and cand.locations and cand.locations[1]
+            if loc then
+                local candInst = loc.instanceID or 1
+                local candMapID = loc.uiMapID
+                if (not firstInst or candInst == firstInst) and (not firstMapID or not candMapID or firstMapID == candMapID) then
+                    local dPlayer = playerPos and LocDistYards(playerPos, loc) or math.huge
+                    local dFirst = MinLocToListDist(loc, first.locations)
+                    local dMin = math.min(dPlayer, dFirst)
+                    if dMin <= maxDist then
+                        local rec = graph and graph.quests and graph.quests[qID]
+                        return {
+                            questID = qID,
+                            node = cand,
+                            name = (rec and rec.name) or ("Quest " .. tostring(qID)),
+                            loc = loc,
+                            dist = (playerPos and dPlayer < math.huge) and dPlayer or dFirst,
+                            isCorridorGoal = true,
+                        }
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
 function TrackerDock:ResolveGroupedObjectivesForQuest(groupEntry, graph, snapshot)
     local lines = {}
     local seen = {}
@@ -1740,14 +1798,17 @@ function TrackerDock:BuildAreaGroupDisplay(plan, snapshot, areaRes)
     }
 end
 
-function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nearbyPickups)
+function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nearbyPickups, mediumTermPickup)
     if not first or first.kind ~= "objective" then
         return nil, nil, nil
     end
     local graph = plan and plan.graph
+    local areas = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.objectiveAreas
     if nearbyPickups == nil then
-        local areas = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.objectiveAreas
         nearbyPickups = self:CollectNearbyAreaPickups(plan, snapshot, areaRes, areas)
+    end
+    if not nearbyPickups and mediumTermPickup == nil then
+        mediumTermPickup = self:FindMediumTermPickup(plan, snapshot, areas)
     end
     local pickupBlock = nil
     if nearbyPickups and type(nearbyPickups.pickups) == "table" and #nearbyPickups.pickups > 0 then
@@ -1756,6 +1817,8 @@ function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nea
             pLines[#pLines + 1] = "! Pickup: " .. tostring(p.name)
         end
         pickupBlock = table.concat(pLines, "\n")
+    elseif mediumTermPickup and mediumTermPickup.name then
+        pickupBlock = "On way to !: " .. tostring(mediumTermPickup.name)
     end
 
     local grouped = self:CollectOverlappingAreaQuests(plan, snapshot, areaRes)

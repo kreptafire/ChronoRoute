@@ -29,6 +29,10 @@ RouteSolver.EN_ROUTE_PICKUP_HORIZON_STEPS = 5
 RouteSolver.EN_ROUTE_PICKUP_BETTER_MARGIN_SEC = 4
 RouteSolver.EN_ROUTE_DUNGEON_PICKUP_MAX_DETOUR_SEC = 15
 RouteSolver.EN_ROUTE_DUNGEON_PICKUP_MIN_FREE_SLOTS = 4
+RouteSolver.SYNERGY_OVERLAP_YARDS = 260
+RouteSolver.SYNERGY_SAME_MOB_MAX_DETOUR_SEC = 95
+RouteSolver.SYNERGY_SAME_AREA_MAX_DETOUR_SEC = 70
+RouteSolver.SYNERGY_MAX_PICKUP_TRAVEL_SEC = 120
 RouteSolver.FIBER_HUB_RADIUS_SEC = 55
 RouteSolver.GEODESIC_STOPOVER_MIN_LEG_SEC = 90
 RouteSolver.GEODESIC_STOPOVER_MAX_DETOUR_SEC = 45
@@ -649,6 +653,127 @@ local function BuildHearthSimContext(snapshot)
     }
 end
 
+local function ExtractLocTargetID(loc)
+    if type(loc) ~= "table" then return nil end
+    local id = loc.npcID or loc.objectID or loc.id
+    if type(id) == "number" and id > 0 then
+        return id
+    end
+    return nil
+end
+
+function RouteSolver:ComputePickupObjectiveOverlap(pickupQuestRec, objNode, graph)
+    if not pickupQuestRec or not objNode or objNode.kind ~= "objective" or not pickupQuestRec.questID or pickupQuestRec.questID == objNode.questID then
+        return nil, 0
+    end
+    local pObjs = pickupQuestRec.objectives
+    if type(pObjs) ~= "table" or #pObjs == 0 then
+        return nil, 0
+    end
+
+    local oRec = graph and graph.quests and objNode.questID and graph.quests[objNode.questID]
+    local oLocs = {}
+    local oIDs = {}
+    local oItemIDs = {}
+    if objNode.itemID then oItemIDs[objNode.itemID] = true end
+    local oWork = objNode.estimatedWorkSeconds or 55
+
+    local function addObjLocsAndIDs(locs, destLocs, destIDs)
+        for _, l in ipairs(locs or {}) do
+            if type(l) == "table" then
+                destLocs[#destLocs + 1] = l
+                local tid = ExtractLocTargetID(l)
+                if tid then destIDs[tid] = true end
+            end
+        end
+    end
+
+    addObjLocsAndIDs(objNode.locations, oLocs, oIDs)
+    if oRec and type(oRec.objectives) == "table" then
+        local idxSet = nil
+        if type(objNode.objectiveIndices) == "table" and #objNode.objectiveIndices > 0 then
+            idxSet = {}
+            for _, oi in ipairs(objNode.objectiveIndices) do idxSet[oi] = true end
+        elseif objNode.objectiveIndex then
+            idxSet = { [objNode.objectiveIndex] = true }
+        end
+        for i, ob in ipairs(oRec.objectives) do
+            local oi = ob and (ob.index or i)
+            if ob and (not idxSet or idxSet[oi]) then
+                if ob.itemID then oItemIDs[ob.itemID] = true end
+                addObjLocsAndIDs(ob.locations, oLocs, oIDs)
+            end
+        end
+    end
+
+    if #oLocs == 0 and next(oIDs) == nil then
+        return nil, 0
+    end
+
+    local overlapRad = self.SYNERGY_OVERLAP_YARDS or 260
+    local bestKind = nil
+    local bestWorkSave = 0
+    for _, pOb in ipairs(pObjs) do
+        if type(pOb) == "table" then
+            local pLocs = {}
+            local pIDs = {}
+            addObjLocsAndIDs(pOb.locations, pLocs, pIDs)
+            local pWork = pOb.estimatedWorkSeconds or 55
+            local sameMob = false
+            local sameArea = false
+
+            if next(pIDs) ~= nil and next(oIDs) ~= nil then
+                for pid in pairs(pIDs) do
+                    if oIDs[pid] then
+                        sameMob = true
+                        break
+                    end
+                end
+            end
+
+            if not sameMob and pOb.itemID and oItemIDs[pOb.itemID] then
+                for _, pl in ipairs(pLocs) do
+                    for _, ol in ipairs(oLocs) do
+                        if LocationPairDistance(pl, ol) <= 450 then
+                            sameMob = true
+                            break
+                        end
+                    end
+                    if sameMob then break end
+                end
+            end
+
+            if not sameMob and #pLocs > 0 and #oLocs > 0 then
+                for _, pl in ipairs(pLocs) do
+                    for _, ol in ipairs(oLocs) do
+                        if LocationPairDistance(pl, ol) <= overlapRad then
+                            sameArea = true
+                            break
+                        end
+                    end
+                    if sameArea then break end
+                end
+            end
+
+            if sameMob then
+                local save = math.max(30, math.min(90, math.min(oWork, pWork) * 0.85))
+                if bestKind ~= "same_mob" or save > bestWorkSave then
+                    bestKind = "same_mob"
+                    bestWorkSave = save
+                end
+            elseif sameArea and bestKind ~= "same_mob" then
+                local save = math.max(22, math.min(70, math.min(oWork, pWork) * 0.60))
+                if save > bestWorkSave then
+                    bestKind = "same_area"
+                    bestWorkSave = save
+                end
+            end
+        end
+    end
+
+    return bestKind, bestWorkSave
+end
+
 function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snapshot, oracle, maybeYield, opts)
     local limit = math.min(#orderedNodes, (opts and opts.windowLimit) or self.SOP_WINDOW_LIMIT or 14)
     if limit < 3 or not oracle then
@@ -691,7 +816,17 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
     local hsCtx = BuildHearthSimContext(snapshot)
     local boundaryNext = orderedNodes[limit + 1]
     local function evaluatePrefixCost(seq)
+        local pickupPosByQID = {}
+        for idx = 1, limit do
+            local n = seq[idx]
+            if n and n.kind == "pickup" and n.questID then
+                pickupPosByQID[n.questID] = idx
+            end
+        end
+        local hasSeqPickups = next(pickupPosByQID) ~= nil
+
         local total = 0
+        local doubleFarmPenalty = 0
         local cPos = startPos
         local simElapsed = 0
         local simHearthUsed = false
@@ -712,6 +847,18 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
                 simReadyAt = simElapsed + hsCtx.cooldownDuration
             end
             local workSec = n.estimatedWorkSeconds or 6
+            if hasSeqPickups and n.kind == "objective" and graph and graph.quests then
+                local bestOv = 0
+                for pQID, pIdx in pairs(pickupPosByQID) do
+                    if pIdx > idx then
+                        local ovKind, wSave = self:ComputePickupObjectiveOverlap(graph.quests[pQID], n, graph)
+                        if ovKind and wSave > bestOv then
+                            bestOv = wSave
+                        end
+                    end
+                end
+                doubleFarmPenalty = doubleFarmPenalty + bestOv
+            end
             local tie = (n.kind == "turnin") and (-0.02 * (limit - idx)) or 0
             total = total + t + workSec + tie
             simElapsed = simElapsed + t + workSec
@@ -729,16 +876,19 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
                 total = total + oracle:EstimateTravelSeconds(cPos, bLoc, evalSnap)
             end
         end
-        return total
+        return total + doubleFarmPenalty, doubleFarmPenalty
     end
 
     local minSave = (opts and opts.minSavingsSec) or self.TWO_OPT_MIN_SAVINGS_SEC or 15
-    local bestCost = evaluatePrefixCost(orderedNodes)
+    local bestCost, bestDoubleFarm = evaluatePrefixCost(orderedNodes)
     local maxBlock = math.min(3, limit - 1)
     local allowHeadDisp = opts and opts.allowHeadDisplacement == true
 
-    local function preservesLocalHead(cand, candCost)
+    local function preservesLocalHead(cand, candCost, candDoubleFarm)
         if allowHeadDisp or not startPos or cand[1] == orderedNodes[1] then
+            return true
+        end
+        if (candDoubleFarm or 0) < (bestDoubleFarm or 0) then
             return true
         end
         local origLoc = NodeLocation(orderedNodes[1])
@@ -783,12 +933,13 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
                             end
                         end
                         if #cand == limit and isPrefixPrecedenceValid(cand) then
-                            local candCost = evaluatePrefixCost(cand)
-                            if candCost < (bestCost - minSave) and preservesLocalHead(cand, candCost) then
+                            local candCost, candDF = evaluatePrefixCost(cand)
+                            if candCost < (bestCost - minSave) and preservesLocalHead(cand, candCost, candDF) then
                                 for k = 1, limit do
                                     orderedNodes[k] = cand[k]
                                 end
                                 bestCost = candCost
+                                bestDoubleFarm = candDF
                                 improved = true
                                 restartBlock = true
                                 break
@@ -814,12 +965,13 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
                         end
                     end
                     if isPrefixPrecedenceValid(cand) then
-                        local candCost = evaluatePrefixCost(cand)
-                        if candCost < (bestCost - minSave) and preservesLocalHead(cand, candCost) then
+                        local candCost, candDF = evaluatePrefixCost(cand)
+                        if candCost < (bestCost - minSave) and preservesLocalHead(cand, candCost, candDF) then
                             for k = 1, limit do
                                 orderedNodes[k] = cand[k]
                             end
                             bestCost = candCost
+                            bestDoubleFarm = candDF
                             improved = true
                         end
                     end
@@ -1312,22 +1464,28 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
 
                     if #workLocs > 0 then
                         local firstMatchIdx = nil
+                        local matchedOverlapKind, matchedWorkSave = nil, 0
                         horizonLimit = math.min(#orderedNodes, (self.EN_ROUTE_PICKUP_HORIZON_STEPS or 5) + 1)
                         for k = 1, horizonLimit do
                             local kn = orderedNodes[k]
                             if kn and kn.locations and kn.questID ~= pNode.questID then
-                                local matched = false
-                                for _, kl in ipairs(kn.locations) do
-                                    for _, wl in ipairs(workLocs) do
-                                        if LocationPairDistance(kl, wl) <= self.EN_ROUTE_PICKUP_MATCH_YARDS then
-                                            matched = true
-                                            break
+                                local ovKind, ovSave = self:ComputePickupObjectiveOverlap(rec, kn, graph)
+                                local matched = (ovKind ~= nil)
+                                if not matched then
+                                    for _, kl in ipairs(kn.locations) do
+                                        for _, wl in ipairs(workLocs) do
+                                            if LocationPairDistance(kl, wl) <= self.EN_ROUTE_PICKUP_MATCH_YARDS then
+                                                matched = true
+                                                break
+                                            end
                                         end
+                                        if matched then break end
                                     end
-                                    if matched then break end
                                 end
                                 if matched then
                                     firstMatchIdx = k
+                                    matchedOverlapKind = ovKind
+                                    matchedWorkSave = ovSave or 0
                                     break
                                 end
                             end
@@ -1336,7 +1494,15 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                         if firstMatchIdx then
                             local existingIdx = findIndexByID(pNode.id)
                             if not existingIdx or existingIdx > firstMatchIdx then
-                                local pickupMaxExtraYards = (self.EN_ROUTE_PICKUP_MAX_DETOUR_SEC + 15) * 16
+                                local baseDetour = self.EN_ROUTE_PICKUP_MAX_DETOUR_SEC or 18
+                                local maxDetourSec = baseDetour
+                                if matchedOverlapKind == "same_mob" then
+                                    maxDetourSec = math.min(self.SYNERGY_SAME_MOB_MAX_DETOUR_SEC or 95, math.max(baseDetour, matchedWorkSave + 25))
+                                elseif matchedOverlapKind == "same_area" then
+                                    maxDetourSec = math.min(self.SYNERGY_SAME_AREA_MAX_DETOUR_SEC or 70, math.max(baseDetour, matchedWorkSave + 18))
+                                end
+                                local maxLegSec = self.SYNERGY_MAX_PICKUP_TRAVEL_SEC or 120
+                                local pickupMaxExtraYards = (maxDetourSec + 15) * 16
                                 local bestPos, bestDetour = nil, math.huge
                                 for pos = minFloor, firstMatchIdx do
                                     local prevLoc = (pos == 1) and startPos or NodeLocation(orderedNodes[pos - 1])
@@ -1357,7 +1523,7 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                                                 local legA = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot)
                                                 local legB = oracle:EstimateTravelSeconds(insLoc, nextLoc, snapshot)
                                                 local detour = (legA + legB) - directSec
-                                                if detour <= self.EN_ROUTE_PICKUP_MAX_DETOUR_SEC then
+                                                if detour <= maxDetourSec and (detour <= baseDetour or legA <= maxLegSec) then
                                                     if not bestPos or detour < (bestDetour - betterMargin) then
                                                         bestDetour = detour
                                                         bestPos = pos
@@ -2604,8 +2770,79 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                             end
                         end
 
+                        local allowSynergy = (not isTurninAll)
+                            and (not (config and config.mode == "dungeon_prep"))
+                            and (not (hasExplicitCap and simLogCount >= logCap))
+                        if allowSynergy and node.kind == "objective" and node.questID ~= pinnedID and loc then
+                            local bestPickPen = 0
+                            for _, p in ipairs(remaining) do
+                                if p ~= node and p.kind == "pickup" and p.questID and p.questID ~= node.questID
+                                    and IsNodeSatisfied(p, doneNodes, collapsed.graph, snapshot, collapsed)
+                                then
+                                    local pDelta = QuestLogDelta(p, collapsed.graph, snapshot)
+                                    if not (hasExplicitCap and pDelta > 0 and (simLogCount + pDelta) > logCap) then
+                                        local pRec = collapsed.graph.quests and collapsed.graph.quests[p.questID]
+                                        local ovKind, workSave = self:ComputePickupObjectiveOverlap(pRec, node, collapsed.graph)
+                                        if ovKind then
+                                            local pLoc = BestNodeLocation(p, curPos, loc, oracle, evalSnap)
+                                            if pLoc and (pLoc.instanceID or 1) == (loc.instanceID or 1) then
+                                                local tCurP = oracle:EstimateTravelSeconds(curPos, pLoc, evalSnap)
+                                                local tPO = oracle:EstimateTravelSeconds(pLoc, loc, evalSnap)
+                                                local detour = (tCurP + tPO) - t
+                                                local maxDetour = (ovKind == "same_mob")
+                                                    and (self.SYNERGY_SAME_MOB_MAX_DETOUR_SEC or 95)
+                                                    or (self.SYNERGY_SAME_AREA_MAX_DETOUR_SEC or 70)
+                                                if tCurP <= (self.SYNERGY_MAX_PICKUP_TRAVEL_SEC or 120)
+                                                    and detour <= maxDetour and (workSave + 25) > detour
+                                                then
+                                                    local pen = math.min(110, (workSave + 25) - detour)
+                                                    if pen > bestPickPen then
+                                                        bestPickPen = pen
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                            holdbackPenalty = holdbackPenalty + bestPickPen
+                        end
+
                         -- 1-step continuation lookahead: reward chaining immediate co-located unlock/work
                         local contBonus = 0
+                        if allowSynergy and node.kind == "pickup" and node.questID and loc
+                            and t <= (self.SYNERGY_MAX_PICKUP_TRAVEL_SEC or 120)
+                        then
+                            local pRec = collapsed.graph.quests and collapsed.graph.quests[node.questID]
+                            if pRec then
+                                local bestPickBonus = 0
+                                for _, o in ipairs(remaining) do
+                                    if o ~= node and o.kind == "objective" and o.questID and o.questID ~= node.questID then
+                                        local ovKind, workSave = self:ComputePickupObjectiveOverlap(pRec, o, collapsed.graph)
+                                        if ovKind then
+                                            local oLoc = BestNodeLocation(o, loc, nil, oracle, evalSnap)
+                                            if oLoc and (oLoc.instanceID or 1) == (loc.instanceID or 1) then
+                                                local tPO = oracle:EstimateTravelSeconds(loc, oLoc, evalSnap)
+                                                local tCurO = oracle:EstimateTravelSeconds(curPos, oLoc, evalSnap)
+                                                local detour = (t + tPO) - tCurO
+                                                local maxDetour = (ovKind == "same_mob")
+                                                    and (self.SYNERGY_SAME_MOB_MAX_DETOUR_SEC or 95)
+                                                    or (self.SYNERGY_SAME_AREA_MAX_DETOUR_SEC or 70)
+                                                if detour <= maxDetour and (workSave + 25) > detour then
+                                                    local b = -math.min(60, workSave)
+                                                    if b < bestPickBonus then
+                                                        bestPickBonus = b
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                                if bestPickBonus < contBonus then
+                                    contBonus = bestPickBonus
+                                end
+                            end
+                        end
                         if loc then
                             for _, other in ipairs(remaining) do
                                 if other ~= node and other.questID then
