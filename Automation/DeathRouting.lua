@@ -341,7 +341,7 @@ function DeathRouting:InjectDeathStep(plan, snapshot, oracle)
         local k = existing and existing.kind
         local isDeathKind = (k == "dead_release" or k == "corpse_run" or k == "spirit_healer")
         local suppressLiveAutomation = suppressAutomation
-            and (k == "vendor" or k == "auction" or k == "bind_hearth" or k == "prof_trainer" or k == "prof_recipe")
+            and (k == "vendor" or k == "auction" or k == "bind_hearth" or k == "prof_trainer" or k == "prof_recipe" or k == "class_trainer")
         local isSameGhost = ghostNode and existing.id and existing.id == ghostNode.id
         if existing and not isDeathKind and not suppressLiveAutomation and not isSameGhost then
             cleaned[#cleaned + 1] = existing

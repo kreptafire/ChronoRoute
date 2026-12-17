@@ -433,6 +433,9 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot)
     elseif node.kind == "prof_trainer" then
         return string.format("|cff66ee99Train %s:|r %s (%d -> %d)",
             tostring(node.profName or "Profession"), tostring(node.trainerName or "Trainer"), node.rank or 0, node.nextCap or 150)
+    elseif node.kind == "class_trainer" then
+        return string.format("|cff66ccffTrain Class Skills (Lv %d):|r %s (%s)",
+            node.dueLevel or 0, tostring(node.trainerName or "Class Trainer"), tostring(node.zoneName or "City"))
     elseif node.kind == "prof_recipe" then
         return "|cff66ee99Buy Recipe:|r " .. tostring(node.recipeName or "Pattern")
     elseif node.kind == "auction" then
@@ -1107,8 +1110,13 @@ function TrackerDock:Relayout()
         local vendorAnchor = (dungeonShown and CR.UI.DungeonRecommendBar.frame) or dungeonAnchor
         local vendorH = (CR.UI.VendorAlertBar and CR.UI.VendorAlertBar.Refresh
             and CR.UI.VendorAlertBar:Refresh(vendorAnchor, CR.lastSnapshot, CR.currentPlan, visualWidth)) or 0
+        local vendorShown = (vendorH > 0 and CR.UI.VendorAlertBar and CR.UI.VendorAlertBar.frame
+            and CR.UI.VendorAlertBar.frame.IsShown and CR.UI.VendorAlertBar.frame:IsShown() == true)
+        local trainerAnchor = (vendorShown and CR.UI.VendorAlertBar.frame) or vendorAnchor
+        local trainerH = (CR.UI.ClassTrainerAlertBar and CR.UI.ClassTrainerAlertBar.Refresh
+            and CR.UI.ClassTrainerAlertBar:Refresh(trainerAnchor, CR.lastSnapshot, CR.currentPlan, visualWidth)) or 0
         local dockH = f:GetHeight() or 88
-        local reserved = dockH + xpH + dungeonH + vendorH + self.GAP
+        local reserved = dockH + xpH + dungeonH + vendorH + trainerH + self.GAP
 
         local minVisible = math.min(st.rootHeight, self.MIN_TRACKER_HEIGHT)
         local minTop = self.SCREEN_MARGIN + minVisible * st.scale
@@ -1173,8 +1181,13 @@ function TrackerDock:Relayout()
     local dungeonShown = (dungeonH > 0 and CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.frame
         and CR.UI.DungeonRecommendBar.frame.IsShown and CR.UI.DungeonRecommendBar.frame:IsShown() == true)
     local vendorAnchor = (dungeonShown and CR.UI.DungeonRecommendBar.frame) or dungeonAnchor
-    if CR.UI.VendorAlertBar and CR.UI.VendorAlertBar.Refresh then
-        CR.UI.VendorAlertBar:Refresh(vendorAnchor, CR.lastSnapshot, CR.currentPlan, 240)
+    local vendorH = (CR.UI.VendorAlertBar and CR.UI.VendorAlertBar.Refresh
+        and CR.UI.VendorAlertBar:Refresh(vendorAnchor, CR.lastSnapshot, CR.currentPlan, 240)) or 0
+    local vendorShown = (vendorH > 0 and CR.UI.VendorAlertBar and CR.UI.VendorAlertBar.frame
+        and CR.UI.VendorAlertBar.frame.IsShown and CR.UI.VendorAlertBar.frame:IsShown() == true)
+    local trainerAnchor = (vendorShown and CR.UI.VendorAlertBar.frame) or vendorAnchor
+    if CR.UI.ClassTrainerAlertBar and CR.UI.ClassTrainerAlertBar.Refresh then
+        CR.UI.ClassTrainerAlertBar:Refresh(trainerAnchor, CR.lastSnapshot, CR.currentPlan, 240)
     end
     if prof and t0 then prof:End("TrackerDock:Relayout", t0, m0, "standalone") end
 end

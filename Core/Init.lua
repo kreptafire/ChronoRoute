@@ -152,6 +152,13 @@ function CR:SkipCurrentStep()
     local first = plan and plan.orderedNodes and plan.orderedNodes[1]
     if not first then return false end
 
+    if first.kind == "class_trainer" and self.Automation and self.Automation.ClassTrainerRouting then
+        local ctr = self.Automation.ClassTrainerRouting
+        if ctr.DismissLevel then ctr:DismissLevel(first.dueLevel) end
+        if ctr.CancelTrainerDetour then ctr:CancelTrainerDetour() end
+        return true, { kind = "node", nodeId = first.id, label = "Class Trainer" }
+    end
+
     local rawLabel = (self.UI and self.UI.TrackerDock and self.UI.TrackerDock.FormatNodeLine
         and self.UI.TrackerDock:FormatNodeLine(first, plan.graph, self.lastSnapshot))
         or first.id
@@ -417,6 +424,35 @@ function CR:HandleSlashCommand(raw)
         else
             self:Print("ProfessionPlanner module unavailable.")
         end
+    elseif cmd == "train" or cmd == "trainer" then
+        local ctr = self.Automation and self.Automation.ClassTrainerRouting
+        local sub = arg and arg:lower() or ""
+        if not ctr then
+            self:Print("ClassTrainerRouting module unavailable.")
+        elseif sub == "done" then
+            local marked = ctr:MarkTrained()
+            self:Print("Marked class skills trained through level " .. tostring(marked) .. ".")
+        elseif sub == "auto" then
+            self.Config:Set("classTrainerRoutingMode", "auto")
+            self:Print("Class trainer routing mode set to auto (when near trainer).")
+            ctr:ApplyDetourFastPath("class_trainer_mode_auto")
+        elseif sub == "notify" then
+            self.Config:Set("classTrainerRoutingMode", "notify")
+            self:Print("Class trainer routing mode set to notify (banner).")
+            ctr:ApplyDetourFastPath("class_trainer_mode_notify")
+        elseif ctr:IsDetourActive() then
+            ctr:CancelTrainerDetour()
+            self:Print("Cancelled class trainer detour; resuming quest route.")
+        else
+            local node = ctr:EvaluateNeed(self.lastSnapshot, self.currentPlan, nil, self.Navigation and self.Navigation.TravelOracle, { forceRoute = true })
+            ctr:RequestTrainerDetour()
+            if node then
+                self:Print(string.format("Routing to %s (%s) for Lv %d skills; will auto-resume after closing trainer.",
+                    tostring(node.trainerName), tostring(node.zoneName), node.dueLevel or 0))
+            else
+                self:Print("Requested class trainer route (if eligible for training).")
+            end
+        end
     elseif cmd == "vendor" then
         local vr = self.Automation and self.Automation.VendorRouting
         if vr and vr.IsDetourActive and vr:IsDetourActive() then
@@ -493,7 +529,7 @@ function CR:HandleSlashCommand(raw)
             "v%s | flavor=%s | mode=%s (%s / %s) | logCap=%s | planSteps=%d",
             self.version, flavor, mode, preset, subMode, tostring(logCap), planCount
         ))
-        self:Print("Commands: /cr routes | mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation|turnins> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | prof | vendor | ah [go] | cost | debug | perf [reset|on|off]")
+        self:Print("Commands: /cr routes | mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation|turnins> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | prof | train [done|auto|notify] | vendor | ah [go] | cost | debug | perf [reset|on|off]")
     end
 end
 

@@ -27,6 +27,9 @@ Config.DEFAULTS = {
     ahVicinityYards = 450,
     autoHearthRouting = true,
     autoTrainSkills = true,
+    classTrainerRoutingMode = "notify", -- "notify" | "auto"
+    showClassTrainerBanner = true,
+    classTrainerVicinityYards = 350,
     showArrow = true,
     showArrowETA = true,
     showMapLines = true,
@@ -59,6 +62,8 @@ Config.CHAR_DEFAULTS = {
     hearthBindLocation = nil,
     skippedSteps = {},
     boughtRecipes = {},
+    lastTrainedLevel = nil,
+    dismissedTrainLevel = nil,
     committedPlan = nil,
 }
 
@@ -305,7 +310,7 @@ function Config:SaveCommittedPlan(plan)
     for _, node in ipairs(plan.orderedNodes) do
         if #nodes >= 30 then break end
         local k = node and node.kind
-        local isEphemeral = (k == "vendor" or k == "auction" or k == "bind_hearth" or k == "dead_release" or k == "corpse_run" or k == "spirit_healer" or k == "prof_trainer" or k == "prof_recipe")
+        local isEphemeral = (k == "vendor" or k == "auction" or k == "bind_hearth" or k == "dead_release" or k == "corpse_run" or k == "spirit_healer" or k == "prof_trainer" or k == "prof_recipe" or k == "class_trainer")
         if node and node.id and not isEphemeral then
             local objCopy = nil
             if type(node.objectiveIndices) == "table" and #node.objectiveIndices > 0 then

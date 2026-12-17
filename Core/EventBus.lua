@@ -41,6 +41,9 @@ EventBus.EVENTS = {
     "MERCHANT_CLOSED",
     "AUCTION_HOUSE_SHOW",
     "AUCTION_HOUSE_CLOSED",
+    "TRAINER_SHOW",
+    "TRAINER_UPDATE",
+    "TRAINER_CLOSED",
     "ZONE_CHANGED_NEW_AREA",
     "HEARTHSTONE_BOUND",
     "SKILL_LINES_CHANGED",
@@ -310,7 +313,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         if not isTravelPhase then
             if first.kind == "bind_hearth" or first.kind == "corpse_run" or first.kind == "spirit_healer"
                 or first.kind == "dead_release" or first.kind == "vendor" or first.kind == "auction"
-                or first.kind == "prof_trainer" or first.kind == "prof_recipe"
+                or first.kind == "prof_trainer" or first.kind == "prof_recipe" or first.kind == "class_trainer"
             then
                 markerKind = first.kind
             end
@@ -1071,6 +1074,9 @@ function CR:RunSolveNow(options)
     if self.Automation and self.Automation.VendorRouting and self.Automation.VendorRouting.InjectVendorStep then
         plan = self.Automation.VendorRouting:InjectVendorStep(plan, snapshot, skippedNodes)
     end
+    if self.Automation and self.Automation.ClassTrainerRouting and self.Automation.ClassTrainerRouting.InjectTrainerStep then
+        plan = self.Automation.ClassTrainerRouting:InjectTrainerStep(plan, snapshot, skippedNodes, self.Navigation and self.Navigation.TravelOracle)
+    end
     if self.Automation and self.Automation.HearthstoneRouting and self.Automation.HearthstoneRouting.InjectBindStep then
         plan = self.Automation.HearthstoneRouting:InjectBindStep(plan, snapshot, skippedNodes, self.Navigation and self.Navigation.TravelOracle)
     end
@@ -1128,6 +1134,9 @@ function EventBus:PumpJob()
         end
         if CR.Automation and CR.Automation.VendorRouting and CR.Automation.VendorRouting.InjectVendorStep then
             plan = CR.Automation.VendorRouting:InjectVendorStep(plan, self._pendingSnapshot, finalSkippedNodes)
+        end
+        if CR.Automation and CR.Automation.ClassTrainerRouting and CR.Automation.ClassTrainerRouting.InjectTrainerStep then
+            plan = CR.Automation.ClassTrainerRouting:InjectTrainerStep(plan, self._pendingSnapshot, finalSkippedNodes, CR.Navigation and CR.Navigation.TravelOracle)
         end
         if CR.Automation and CR.Automation.HearthstoneRouting and CR.Automation.HearthstoneRouting.InjectBindStep then
             plan = CR.Automation.HearthstoneRouting:InjectBindStep(plan, self._pendingSnapshot, finalSkippedNodes, CR.Navigation and CR.Navigation.TravelOracle)
@@ -1314,6 +1323,10 @@ function EventBus:PrewarmUI()
             local vf = CR.UI.VendorAlertBar:EnsureFrame()
             if vf and vf.Hide and not (vf.IsShown and vf:IsShown() == true) then vf:Hide() end
         end
+        if CR.UI.ClassTrainerAlertBar and CR.UI.ClassTrainerAlertBar.EnsureFrame then
+            local tf = CR.UI.ClassTrainerAlertBar:EnsureFrame()
+            if tf and tf.Hide and not (tf.IsShown and tf:IsShown() == true) then tf:Hide() end
+        end
         if CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.EnsureFrame then
             local df = CR.UI.DungeonRecommendBar:EnsureFrame()
             if df and df.Hide and not (df.IsShown and df:IsShown() == true) then df:Hide() end
@@ -1401,6 +1414,21 @@ if _G.CreateFrame then
         elseif event == "AUCTION_HOUSE_CLOSED" then
             if CR.Automation.VendorRouting and CR.Automation.VendorRouting.OnAuctionHouseClosed then
                 CR.Automation.VendorRouting:OnAuctionHouseClosed()
+            end
+            return
+        elseif event == "TRAINER_SHOW" then
+            if CR.Automation.ClassTrainerRouting and CR.Automation.ClassTrainerRouting.OnTrainerShow then
+                CR.Automation.ClassTrainerRouting:OnTrainerShow()
+            end
+            return
+        elseif event == "TRAINER_UPDATE" then
+            if CR.Automation.ClassTrainerRouting and CR.Automation.ClassTrainerRouting.OnTrainerUpdate then
+                CR.Automation.ClassTrainerRouting:OnTrainerUpdate()
+            end
+            return
+        elseif event == "TRAINER_CLOSED" then
+            if CR.Automation.ClassTrainerRouting and CR.Automation.ClassTrainerRouting.OnTrainerClosed then
+                CR.Automation.ClassTrainerRouting:OnTrainerClosed()
             end
             return
         elseif event == "BAG_UPDATE_DELAYED" or event == "UPDATE_INVENTORY_DURABILITY" then
@@ -1567,7 +1595,12 @@ if _G.CreateFrame then
             EventBus:InvalidateGraphCache()
             EventBus:MarkDirty(event, false, 0.05)
             return
-        elseif event == "QUEST_REMOVED" or event == "PLAYER_LEVEL_UP" then
+        elseif event == "QUEST_REMOVED" then
+            EventBus:InvalidateGraphCache()
+        elseif event == "PLAYER_LEVEL_UP" then
+            if CR.Automation.ClassTrainerRouting and CR.Automation.ClassTrainerRouting.OnLevelUp then
+                CR.Automation.ClassTrainerRouting:OnLevelUp(arg1)
+            end
             EventBus:InvalidateGraphCache()
         elseif event == "UPDATE_FACTION" then
             if CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.InvalidateReputations then

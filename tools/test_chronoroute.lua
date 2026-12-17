@@ -9724,4 +9724,265 @@ do
     CR.Config:Init()
 end
 
+print("[Test 66] Class skill trainer routing, Moonglade teleport selection, trainer events & alert bar")
+do
+    local savedDB = _G.ChronoRouteDB
+    local savedCharDB = _G.ChronoRouteCharDB
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedPrint = CR.Print
+    local savedCF, savedUI = _G.CreateFrame, _G.UIParent
+    local savedIsTradeskill = _G.IsTradeskillTrainer
+    local savedGetNumServices = _G.GetNumTrainerServices
+    local savedGetServiceInfo = _G.GetTrainerServiceInfo
+    local savedUnitDead = _G.UnitIsDeadOrGhost
+    local savedDispatch = CR.EventBus.DispatchPlan
+
+    _G.ChronoRouteDB = {}
+    _G.ChronoRouteCharDB = {}
+    CR.Config.db, CR.Config.charDb = nil, nil
+    CR.Config:Init()
+    CR.Print = function() end
+    _G.UnitIsDeadOrGhost = function() return false end
+
+    local ctr = assert(CR.Automation and CR.Automation.ClassTrainerRouting, "ClassTrainerRouting must load")
+    local bar = assert(CR.UI and CR.UI.ClassTrainerAlertBar, "ClassTrainerAlertBar must load")
+    local dr = assert(CR.Automation and CR.Automation.DeathRouting, "DeathRouting must load")
+    local oracle = CR.Navigation and CR.Navigation.TravelOracle
+
+    ctr._userRequestedDetour = false
+    ctr._visitedClassTrainer = false
+    ctr._knownMaxLevel = 0
+
+    local questStep = {
+        id = "obj:99661:1",
+        kind = "objective",
+        questID = 99661,
+        locations = { { uiMapID = 1451, instanceID = 1, x = 42, y = 42, mapX = 42, mapY = 42, coordSpace = "map" } },
+    }
+    local snap66 = {
+        flavor = "forever",
+        level = 56,
+        faction = "Alliance",
+        classFile = "DRUID",
+        position = { uiMapID = 1451, instanceID = 1, x = 49.0, y = 37.0, mapX = 49.0, mapY = 37.0, coordSpace = "map" },
+        knownSpells = { [18960] = true }, -- Teleport: Moonglade
+        knownFlightNodes = {},
+        activeQuests = {},
+        completedQuests = {},
+        skills = {},
+        isDeadOrGhost = false,
+        isDead = false,
+        isGhost = false,
+    }
+    local testPlan = {
+        orderedNodes = { questStep },
+        graph = { quests = { [99661] = { id = 99661, name = "Silithus Beetles" } } },
+    }
+
+    CR.lastSnapshot = snap66
+    CR.currentPlan = testPlan
+
+    -- 1) Lv 56 Alliance Druid in Silithus selects Loganaar in Moonglade via Teleport: Moonglade
+    local node56 = ctr:EvaluateNeed(snap66, testPlan, nil, oracle)
+    assertTrue(node56 ~= nil, "Lv 56 even level with nil lastTrainedLevel must recommend class trainer")
+    assertEq(node56.dueLevel, 56, "Due training level must be 56")
+    assertEq(node56.npcID, 12042, "Druid with Teleport: Moonglade must select Loganaar in Moonglade")
+    assertEq(node56.zoneName, "Moonglade", "Trainer zone must be Moonglade")
+    assertEq(node56.travelMode, "teleport_moonglade", "TravelOracle must route via Teleport: Moonglade")
+
+    -- 2) Default 'notify' mode keeps questStep at index 1 while attaching recommendation
+    ctr:InjectTrainerStep(testPlan, snap66, nil, oracle)
+    assertEq(testPlan.orderedNodes[1].id, questStep.id, "Notify mode must not hijack orderedNodes[1]")
+    assertTrue(testPlan.classTrainerRecommendation ~= nil and testPlan.classTrainerRecommendation.npcID == 12042,
+        "Notify mode must expose classTrainerRecommendation on plan")
+    assertEq(testPlan.classTrainerStepActive, nil, "Notify mode must not mark classTrainerStepActive")
+
+    -- 3) RequestTrainerDetour uses fast-path DispatchPlan(skipWatchSync=true) and promotes trainer to index 1
+    local dispatchCalls = {}
+    CR.EventBus.DispatchPlan = function(_, p, s, opts)
+        dispatchCalls[#dispatchCalls + 1] = { head = p.orderedNodes[1], skipWatchSync = opts and opts.skipWatchSync }
+    end
+    ctr:RequestTrainerDetour()
+    assertEq(#dispatchCalls, 1, "RequestTrainerDetour must invoke DispatchPlan fast-path")
+    assertEq(dispatchCalls[1].skipWatchSync, true, "Trainer detour fast-path must pass skipWatchSync = true")
+    assertEq(testPlan.orderedNodes[1].kind, "class_trainer", "Detour must put class_trainer at orderedNodes[1]")
+    assertEq(testPlan.orderedNodes[1].npcID, 12042, "Detour head must be Loganaar")
+    assertEq(testPlan.classTrainerStepActive, true, "Plan must flag classTrainerStepActive")
+
+    -- 4) Opening & closing a tradeskill trainer does NOT clear class training or detour
+    _G.IsTradeskillTrainer = function() return true end
+    ctr:OnTrainerShow()
+    assertEq(ctr._visitedClassTrainer, false, "Tradeskill trainer must not set _visitedClassTrainer")
+    ctr:OnTrainerClosed()
+    assertEq(ctr:IsDetourActive(), true, "Closing tradeskill trainer must keep class trainer detour active")
+    assertEq(_G.ChronoRouteCharDB.lastTrainedLevel, nil, "Tradeskill trainer must not update lastTrainedLevel")
+
+    -- 5) Opening & closing a class trainer marks Lv 56 trained, clears detour, and restores questStep
+    _G.IsTradeskillTrainer = function() return false end
+    _G.GetNumTrainerServices = function() return 2 end
+    _G.GetTrainerServiceInfo = function(i) return "Spell " .. i, "Rank 5", "available" end
+    ctr:OnTrainerShow()
+    assertEq(ctr._visitedClassTrainer, true, "Class trainer show must set _visitedClassTrainer")
+    ctr:OnTrainerClosed()
+    assertEq(_G.ChronoRouteCharDB.lastTrainedLevel, 56, "Closing class trainer must record lastTrainedLevel = 56")
+    assertEq(ctr:IsDetourActive(), false, "Closing class trainer must clear detour flag")
+    assertEq(testPlan.orderedNodes[1].id, questStep.id, "Closing class trainer must auto-resume questStep at index 1")
+    assertEq(testPlan.classTrainerRecommendation, nil, "Closing class trainer must clear recommendation")
+
+    -- 6) Odd level-up to 57 does NOT trigger; even level-up to 58 DOES trigger; DismissLevel(58) suppresses until Lv 60
+    snap66.level = 57
+    ctr:OnLevelUp(57)
+    assertEq(ctr:EvaluateNeed(snap66, testPlan, nil, oracle), nil, "Level 57 (odd) after training Lv 56 must not trigger")
+    snap66.level = 58
+    ctr:OnLevelUp(58)
+    local node58 = ctr:EvaluateNeed(snap66, testPlan, nil, oracle)
+    assertTrue(node58 ~= nil and node58.dueLevel == 58, "Level 58 (even) must trigger dueLevel = 58")
+    ctr:DismissLevel(58)
+    assertEq(_G.ChronoRouteCharDB.dismissedTrainLevel, 58, "DismissLevel must record dismissedTrainLevel = 58")
+    assertEq(ctr:EvaluateNeed(snap66, testPlan, nil, oracle), nil, "Dismissed Lv 58 must stay suppressed")
+    snap66.level = 60
+    ctr:OnLevelUp(60)
+    local node60 = ctr:EvaluateNeed(snap66, testPlan, nil, oracle)
+    assertTrue(node60 ~= nil and node60.dueLevel == 60, "Level 60 must override dismissed Lv 58")
+
+    -- 7) Auto mode in vicinity (<=350y) auto-inserts; DeathRouting strips class_trainer while dead
+    CR.Config:Set("classTrainerRoutingMode", "auto")
+    snap66.position = { uiMapID = 1450, instanceID = 1, x = 52.0, y = 40.5, mapX = 52.0, mapY = 40.5, coordSpace = "map" }
+    ctr:InjectTrainerStep(testPlan, snap66, nil, oracle)
+    assertEq(testPlan.orderedNodes[1].kind, "class_trainer", "Auto mode within 350y in Moonglade must auto-insert class_trainer")
+    assertEq(testPlan.orderedNodes[1].inVicinity, true, "Trainer must report inVicinity = true")
+    snap66.isDeadOrGhost = true
+    snap66.isDead = true
+    dr:InjectDeathStep(testPlan, snap66, oracle)
+    assertEq(testPlan.orderedNodes[1].kind, "dead_release", "DeathRouting must prioritize dead_release over class_trainer")
+    assertNotContainsNode(testPlan.orderedNodes, node60.id, "DeathRouting must strip class_trainer while dead")
+    snap66.isDeadOrGhost = false
+    snap66.isDead = false
+
+    -- 8) Retail flavor disables Classic class trainer routing
+    snap66.flavor = "retail"
+    assertEq(ctr:EvaluateNeed(snap66, testPlan, nil, oracle), nil, "Retail flavor must disable Classic class trainer routing")
+    snap66.flavor = "forever"
+
+    -- 9) ClassTrainerAlertBar renders, toggles detour on click, dismisses on X, and caches renderSig
+    CR.Config:Set("classTrainerRoutingMode", "notify")
+    _G.ChronoRouteCharDB.lastTrainedLevel = 54
+    _G.ChronoRouteCharDB.dismissedTrainLevel = nil
+    ctr._knownMaxLevel = 0
+    snap66.level = 56
+    snap66.position = { uiMapID = 1451, instanceID = 1, x = 49.0, y = 37.0, mapX = 49.0, mapY = 37.0, coordSpace = "map" }
+    ctr:InjectTrainerStep(testPlan, snap66, nil, oracle)
+
+    local function MakeBarMockUI(kind, name, parent)
+        local o = { _kind = kind, _name = name, _parent = parent, _shown = false, _scripts = {}, _pts = {}, _textCalls = 0 }
+        function o:SetSize(w, h) self._w, self._h = w, h end
+        function o:SetHeight(h) self._h = h end
+        function o:SetWidth(w) self._w = w end
+        function o:SetPoint(...) self._pts[#self._pts + 1] = { ... } end
+        function o:ClearAllPoints() self._pts = {} end
+        function o:SetAllPoints() end
+        function o:SetFrameStrata() end
+        function o:SetClampedToScreen() end
+        function o:SetMovable() end
+        function o:EnableMouse() end
+        function o:RegisterForDrag() end
+        function o:RegisterForClicks() end
+        function o:SetFrameLevel(l) self._level = l end
+        function o:GetFrameLevel() return self._level or 1 end
+        function o:GetWidth() return self._w or 240 end
+        function o:GetHeight() return self._h or 62 end
+        function o:SetBackdrop() end
+        function o:SetBackdropColor() end
+        function o:SetColorTexture() end
+        function o:SetTexture() end
+        function o:SetTexCoord() end
+        function o:SetVertexColor() end
+        function o:SetBlendMode() end
+        function o:SetHighlightTexture() end
+        function o:SetNormalTexture() end
+        function o:SetPushedTexture() end
+        function o:SetDisabledTexture() end
+        function o:SetAlpha(a) self._alpha = a end
+        function o:SetHideCountdownNumbers() end
+        function o:SetDrawBling() end
+        function o:SetDrawEdge() end
+        function o:SetDrawSwipe() end
+        function o:SetReverse() end
+        function o:SetSwipeTexture() end
+        function o:SetSwipeColor() end
+        function o:SetText(t) self._text = t; self._textCalls = self._textCalls + 1 end
+        function o:SetTextColor() end
+        function o:SetJustifyH() end
+        function o:SetWordWrap() end
+        function o:GetStringHeight() return 14 end
+        function o:SetEnabled(v) self._enabled = v end
+        function o:Show() self._shown = true end
+        function o:Hide() self._shown = false end
+        function o:IsShown() return self._shown end
+        function o:SetShown(v) self._shown = (v == true) end
+        function o:SetScript(ev, fn) self._scripts[ev] = fn end
+        function o:CreateTexture() return MakeBarMockUI("Texture", nil, self) end
+        function o:CreateFontString() return MakeBarMockUI("FontString", nil, self) end
+        function o:GetNormalTexture() return MakeBarMockUI("Texture", nil, self) end
+        return o
+    end
+    local savedBarFrame = bar.frame
+    local savedTDFrame = CR.UI.TrackerDock and CR.UI.TrackerDock.frame
+    bar.frame = nil
+    if CR.UI.TrackerDock then CR.UI.TrackerDock.frame = nil end
+    bar._lastFrame, bar._lastAnchor, bar._lastAnchorWidth, bar._lastVisible, bar._lastRenderSig = nil, nil, nil, nil, nil
+    _G.UIParent = MakeBarMockUI("Frame", "UIParent")
+    _G.CreateFrame = function(kind, name, parent, tmpl)
+        local o = MakeBarMockUI(kind, name, parent)
+        if tmpl == "ObjectiveTrackerContainerHeaderTemplate" then
+            o.MinimizeButton = MakeBarMockUI("Button", nil, o)
+            o.Text = MakeBarMockUI("FontString", nil, o)
+        end
+        return o
+    end
+    local anchor66 = MakeBarMockUI("Frame", "Anchor66", _G.UIParent)
+    local h1 = bar:Refresh(anchor66, snap66, testPlan, 240)
+    assertTrue(h1 > 0 and bar.frame:IsShown() == true, "ClassTrainerAlertBar must show when Lv 56 training is due")
+    assertTrue(bar.frame.trainerBtn.titleTxt._text:find("Train Skills %(Lv 56%)"), "Banner title must show Lv 56 training prompt")
+    local textCallsBefore = bar.frame.trainerBtn.titleTxt._textCalls
+    local h2 = bar:Refresh(anchor66, snap66, testPlan, 240)
+    assertEq(h2, h1, "Repeated unchanged Refresh must return cached height")
+    assertEq(bar.frame.trainerBtn.titleTxt._textCalls, textCallsBefore, "Cached renderSig must avoid redundant SetText")
+
+    -- Click banner row -> activates detour & updates title to Routing: Loganaar
+    bar.frame.trainerBtn._scripts.OnClick(bar.frame.trainerBtn)
+    assertEq(ctr:IsDetourActive(), true, "Clicking ClassTrainerAlertBar must request trainer detour")
+    bar:Refresh(anchor66, snap66, testPlan, 240)
+    assertTrue(bar.frame.trainerBtn.titleTxt._text:find("Routing: Loganaar"), "Banner must update to Routing: Loganaar while detour active")
+
+    -- Click close while detour active -> cancels detour
+    bar.frame.closeBtn._scripts.OnClick(bar.frame.closeBtn)
+    assertEq(ctr:IsDetourActive(), false, "Closing banner during detour must cancel detour")
+    -- Refresh again and click close to dismiss Lv 56
+    bar:Refresh(anchor66, snap66, testPlan, 240)
+    bar.frame.closeBtn._scripts.OnClick(bar.frame.closeBtn)
+    assertEq(_G.ChronoRouteCharDB.dismissedTrainLevel, 56, "Closing banner outside detour must dismiss Lv 56")
+    assertEq(bar.frame:IsShown(), false, "Closing banner must hide frame")
+
+    -- Restore globals & state
+    bar.frame = savedBarFrame
+    if CR.UI.TrackerDock then CR.UI.TrackerDock.frame = savedTDFrame end
+    bar._lastFrame, bar._lastAnchor, bar._lastAnchorWidth, bar._lastVisible, bar._lastRenderSig = nil, nil, nil, nil, nil
+    _G.CreateFrame, _G.UIParent = savedCF, savedUI
+    _G.IsTradeskillTrainer = savedIsTradeskill
+    _G.GetNumTrainerServices = savedGetNumServices
+    _G.GetTrainerServiceInfo = savedGetServiceInfo
+    _G.UnitIsDeadOrGhost = savedUnitDead
+    CR.EventBus.DispatchPlan = savedDispatch
+    CR.Print = savedPrint
+    CR.currentPlan, CR.lastSnapshot = savedPlan, savedSnap
+    ctr._userRequestedDetour = false
+    ctr._visitedClassTrainer = false
+    ctr._knownMaxLevel = 0
+    _G.ChronoRouteDB, _G.ChronoRouteCharDB = savedDB, savedCharDB
+    CR.Config.db, CR.Config.charDb = nil, nil
+    CR.Config:Init()
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

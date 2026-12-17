@@ -39,11 +39,13 @@ Solver\RouteSolver.lua
 Solver\RouteOptions.lua
 Automation\RouteQuestTracker.lua
 Automation\VendorRouting.lua
+Automation\ClassTrainerRouting.lua
 Automation\HearthstoneRouting.lua
 Automation\DeathRouting.lua
 UI\XPBuffBar.lua
 UI\DungeonRecommendBar.lua
 UI\VendorAlertBar.lua
+UI\ClassTrainerAlertBar.lua
 UI\ModePanel.lua
 UI\RoutePickerPanel.lua
 UI\TrackerDock.lua
