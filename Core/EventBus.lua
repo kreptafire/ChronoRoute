@@ -1458,15 +1458,21 @@ function EventBus:IsInTransit(pos, snapshot)
     if (_G.UnitOnTaxi and _G.UnitOnTaxi("player") == true) or (snapshot and snapshot.onTaxi == true) then
         return true, "taxi"
     end
+    pos = pos or (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition())
+        or (CR.lastSnapshot and CR.lastSnapshot.position)
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if CR.currentPlan ~= nil and pos and net and net.IsTransitSubInstance then
+        local wCheck = (net.ToWorldPos and net:ToWorldPos(pos)) or pos
+        if net:IsTransitSubInstance(pos.instanceID or (wCheck and wCheck.instanceID), pos.uiMapID or (wCheck and wCheck.uiMapID)) then
+            return true, "tram"
+        end
+    end
     local journey = CR.activeJourney
     local leg = journey and journey.legs and journey.legs[CR.activeLegIdx or 1]
     if CR.currentPlan ~= nil and leg and (leg.kind == "boat" or leg.kind == "zeppelin" or leg.kind == "tram") then
-        pos = pos or (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition())
-            or (CR.lastSnapshot and CR.lastSnapshot.position)
         if not pos or not leg.to then
             return true, leg.kind
         end
-        local net = CR.Navigation and CR.Navigation.TravelNetwork
         local wPos = (net and net.ToWorldPos and net:ToWorldPos(pos)) or pos
         local wFrom = (leg.from and net and net.ToWorldPos and net:ToWorldPos(leg.from)) or leg.from
         local wTo = (net and net.ToWorldPos and net:ToWorldPos(leg.to)) or leg.to
@@ -1477,6 +1483,9 @@ function EventBus:IsInTransit(pos, snapshot)
                 end
                 return false, nil
             else
+                if wPos.instanceID ~= wTo.instanceID then
+                    return true, leg.kind
+                end
                 local dTo = (net and net.PlanarDistance and net:PlanarDistance(wPos, wTo)) or math.huge
                 local dFrom = (net and net.PlanarDistance and net:PlanarDistance(wPos, wFrom)) or 0
                 local dTotal = (net and net.PlanarDistance and net:PlanarDistance(wFrom, wTo)) or 0

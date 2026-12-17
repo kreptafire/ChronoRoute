@@ -25,6 +25,14 @@ RouteSolver.EN_ROUTE_PICKUP_HORIZON_STEPS = 5
 RouteSolver.EN_ROUTE_PICKUP_BETTER_MARGIN_SEC = 4
 RouteSolver.EN_ROUTE_DUNGEON_PICKUP_MAX_DETOUR_SEC = 15
 RouteSolver.EN_ROUTE_DUNGEON_PICKUP_MIN_FREE_SLOTS = 4
+RouteSolver.FIBER_HUB_RADIUS_SEC = 55
+RouteSolver.GEODESIC_STOPOVER_MIN_LEG_SEC = 90
+RouteSolver.GEODESIC_STOPOVER_MAX_DETOUR_SEC = 45
+RouteSolver.SWITCH_COST_SAME_ZONE_SEC = 60
+RouteSolver.SWITCH_COST_CROSS_ZONE_SEC = 150
+RouteSolver.SWITCH_COST_CROSS_CONTINENT_SEC = 270
+RouteSolver.SWITCH_COST_EDIT_WEIGHT_SEC = 90
+RouteSolver.SWITCH_COST_PREFIX_HORIZON = 5
 
 local function SortedNumericKeys(tbl)
     local keys = {}
@@ -926,6 +934,91 @@ local function PolishInsertedFrontBlocks(kept, frontInsertedIDs, startPos, colla
     return kept
 end
 
+function RouteSolver:BuildHubFiberIndex(nodes, snapshot, oracle)
+    local fibersByHub = {}
+    if type(nodes) ~= "table" or not oracle or not oracle.GetTransitGraph then
+        return fibersByHub
+    end
+    local graph = oracle:GetTransitGraph(snapshot)
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if not graph or not graph.nodesByInst or not net or not net.ToWorldPos then
+        return fibersByHub
+    end
+    local radiusSec = self.FIBER_HUB_RADIUS_SEC or 55
+    local maxHubYards = (radiusSec + 10) * 16
+    local speed = (snapshot and snapshot.travelSpeedYPS and snapshot.travelSpeedYPS > 1) and snapshot.travelSpeedYPS or 11.2
+
+    for _, node in ipairs(nodes) do
+        local loc = node and NodeLocation(node)
+        if loc then
+            local wLoc = net:ToWorldPos(loc) or loc
+            local idxs = wLoc and graph.nodesByInst[wLoc.instanceID or 1]
+            if idxs then
+                for i = 1, #idxs do
+                    local hub = graph.nodes[idxs[i]]
+                    if hub and not hub.druidOnly and hub.pos then
+                        local d = LocationPairDistance(wLoc, hub.pos)
+                        if d <= maxHubYards then
+                            local wSec = d / speed
+                            if wLoc.uiMapID and hub.pos.uiMapID and wLoc.uiMapID ~= hub.pos.uiMapID then
+                                wSec = wSec * 1.55
+                            end
+                            if wSec <= radiusSec then
+                                local list = fibersByHub[hub.id]
+                                if not list then
+                                    list = {}
+                                    fibersByHub[hub.id] = list
+                                end
+                                list[#list + 1] = { node = node, loc = loc, walkSec = wSec }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return fibersByHub
+end
+
+function RouteSolver:FindGeodesicCorridorStopovers(fromPos, toPos, fibersByHub, snapshot, oracle, doneBefore, graph, collapsed, excludeIDs)
+    local out = {}
+    if not fromPos or not toPos or type(fibersByHub) ~= "table" or not oracle or not oracle.GetGeodesicHubs then
+        return out
+    end
+    local hubs = oracle:GetGeodesicHubs(fromPos, toPos, snapshot)
+    if type(hubs) ~= "table" or #hubs == 0 then
+        return out
+    end
+    local directSec = oracle:EstimateTravelSeconds(fromPos, toPos, snapshot)
+    if not directSec then return out end
+    local maxDetour = self.GEODESIC_STOPOVER_MAX_DETOUR_SEC or 45
+    local picked = {}
+
+    for _, hub in ipairs(hubs) do
+        local fiber = fibersByHub[hub.hubId]
+        if fiber then
+            for _, entry in ipairs(fiber) do
+                local tNode = entry.node
+                if tNode and tNode.id and not picked[tNode.id] and not (excludeIDs and excludeIDs[tNode.id]) then
+                    if IsNodeSatisfied(tNode, doneBefore or {}, graph, snapshot, collapsed) then
+                        local insLoc = BestNodeLocation(tNode, fromPos, toPos, oracle, snapshot) or entry.loc
+                        local legA = oracle:EstimateTravelSeconds(fromPos, insLoc, snapshot)
+                        local legB = oracle:EstimateTravelSeconds(insLoc, toPos, snapshot)
+                        if legA and legB then
+                            local detour = (legA + legB) - directSec
+                            if detour <= maxDetour then
+                                picked[tNode.id] = true
+                                out[#out + 1] = { node = tNode, hubId = hub.hubId, detourSec = detour }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return out
+end
+
 function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, collapsed, snapshot, config, oracle, opts)
     if type(orderedNodes) ~= "table" or #orderedNodes == 0 or not startPos or not oracle then
         return orderedNodes
@@ -1241,6 +1334,65 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
         end
     end
 
+    -- Pass C: Geodesic hub-fiber stopover weaving (weaves ready turn-ins located in transfer hub fibers along multi-hop geodesics)
+    if oracle and oracle.GetGeodesicHubs and oracle.GetTransitGraph then
+        local readyTurnins = {}
+        local readyByID = {}
+        for _, tNode in ipairs(readyNodes) do
+            local tRec = tNode.questID and graph.quests and graph.quests[tNode.questID]
+            local isSpecialTurnin = tNode.isInteriorFinisher or tNode.isMissingFinisher
+                or (tRec and (tRec.hasInteriorFinisher or tRec.hasMissingFinisher))
+            if tNode.kind == "turnin" and not isSpecialTurnin and not isBlockedNode(tNode) and NodeLocation(tNode) then
+                local existingIdx = findIndexByID(tNode.id)
+                if not existingIdx or existingIdx > (minFloor + 1) then
+                    readyTurnins[#readyTurnins + 1] = tNode
+                    readyByID[tNode.id] = true
+                end
+            end
+        end
+        if #readyTurnins > 0 then
+            local fibersByHub = self:BuildHubFiberIndex(readyTurnins, snapshot, oracle)
+            if next(fibersByHub) ~= nil then
+                local minLegSec = self.GEODESIC_STOPOVER_MIN_LEG_SEC or 90
+                local pos = minFloor
+                local legChecks = 0
+                while pos <= #orderedNodes and legChecks < 4 do
+                    legChecks = legChecks + 1
+                    local nextNode = orderedNodes[pos]
+                    local prevLoc = (pos == 1) and startPos or NodeLocation(orderedNodes[pos - 1])
+                    local nextLoc = nextNode and NodeLocation(nextNode)
+                    if prevLoc and nextLoc then
+                        local directSec = oracle:EstimateTravelSeconds(prevLoc, nextLoc, snapshot)
+                        if directSec and directSec >= minLegSec then
+                            local doneBefore = buildDoneBefore(pos)
+                            local exclude = {}
+                            for k = 1, pos - 1 do
+                                if orderedNodes[k] and orderedNodes[k].id then exclude[orderedNodes[k].id] = true end
+                            end
+                            local stopovers = self:FindGeodesicCorridorStopovers(prevLoc, nextLoc, fibersByHub, snapshot, oracle, doneBefore, graph, collapsed, exclude)
+                            local inserted = 0
+                            for _, stop in ipairs(stopovers) do
+                                local sNode = stop.node
+                                local curIdx = findIndexByID(sNode.id)
+                                if not curIdx or curIdx > (pos + inserted) then
+                                    if not (nextNode and nextNode.questID == sNode.questID and (nextNode.kind == "pickup" or nextNode.kind == "objective")) then
+                                        if curIdx then
+                                            table.remove(orderedNodes, curIdx)
+                                        end
+                                        table.insert(orderedNodes, pos + inserted, sNode)
+                                        inserted = inserted + 1
+                                    end
+                                end
+                            end
+                            pos = pos + inserted
+                        end
+                    end
+                    pos = pos + 1
+                end
+            end
+        end
+    end
+
     return orderedNodes
 end
 
@@ -1252,6 +1404,88 @@ local function IsHardLockedPickupState(st)
         return false
     end
     return true
+end
+
+function RouteSolver:ComputePrefixEditDistance(oldNodes, newNodes, horizon)
+    local h = horizon or self.SWITCH_COST_PREFIX_HORIZON or 5
+    local a, b = {}, {}
+    for i = 1, math.min(h, #(oldNodes or {})) do
+        local n = oldNodes[i]
+        a[#a + 1] = (n and n.id) or ""
+    end
+    for i = 1, math.min(h, #(newNodes or {})) do
+        local n = newNodes[i]
+        b[#b + 1] = (n and n.id) or ""
+    end
+    local na, nb = #a, #b
+    if na == 0 and nb == 0 then return 0, 0 end
+    local dp = {}
+    for i = 0, na do dp[i] = { [0] = i } end
+    for j = 1, nb do dp[0][j] = j end
+    for i = 1, na do
+        for j = 1, nb do
+            local cost = (a[i] == b[j]) and 0 or 1
+            dp[i][j] = math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost)
+        end
+    end
+    local raw = dp[na][nb]
+    local maxLen = math.max(1, math.max(na, nb))
+    return raw, raw / maxLen
+end
+
+function RouteSolver:EvaluatePlanSwitch(keptNodes, freshNodes, snapshot, oracle)
+    local oldHead = keptNodes and keptNodes[1]
+    local newHead = freshNodes and freshNodes[1]
+    if not oldHead or not newHead or not oracle or not snapshot or not snapshot.position then
+        return { shouldSwitch = false, gainSec = 0, activationEnergy = math.huge, tier = 3, editDist = 0, editRatio = 0 }
+    end
+
+    local hCount = math.min(4, math.max(#keptNodes, #freshNodes))
+    local function prefixTravel(seq)
+        local total = 0
+        local cur = snapshot.position
+        for i = 1, math.min(hCount, #seq) do
+            local loc = NodeLocation(seq[i])
+            if loc then
+                total = total + (oracle:EstimateTravelSeconds(cur, loc, snapshot) or 0)
+                cur = loc
+            end
+        end
+        return total
+    end
+
+    local oldSec = prefixTravel(keptNodes)
+    local newSec = prefixTravel(freshNodes)
+    local gainSec = oldSec - newSec
+
+    local oldLoc = NodeLocation(oldHead)
+    local newLoc = NodeLocation(newHead)
+    local tier, baseEnergy = 3, self.SWITCH_COST_CROSS_CONTINENT_SEC or 270
+    if oldLoc and newLoc then
+        local oInst = oldLoc.instanceID or 1
+        local nInst = newLoc.instanceID or 1
+        if oInst == nInst and oldLoc.uiMapID ~= nil and newLoc.uiMapID ~= nil and oldLoc.uiMapID == newLoc.uiMapID then
+            tier = 1
+            baseEnergy = self.SWITCH_COST_SAME_ZONE_SEC or 60
+        elseif oInst == nInst then
+            tier = 2
+            baseEnergy = self.SWITCH_COST_CROSS_ZONE_SEC or 150
+        else
+            tier = 3
+            baseEnergy = self.SWITCH_COST_CROSS_CONTINENT_SEC or 270
+        end
+    end
+
+    local rawEdit, editRatio = self:ComputePrefixEditDistance(keptNodes, freshNodes, self.SWITCH_COST_PREFIX_HORIZON)
+    local activationEnergy = baseEnergy + (self.SWITCH_COST_EDIT_WEIGHT_SEC or 90) * editRatio
+    return {
+        shouldSwitch = (gainSec > activationEnergy),
+        gainSec = gainSec,
+        activationEnergy = activationEnergy,
+        tier = tier,
+        editDist = rawEdit,
+        editRatio = editRatio,
+    }
 end
 
 --- Preserves the committed step sequence across passive updates & inter-step travel so next steps do not reshuffle mid-route.
@@ -1606,8 +1840,15 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
         end
     end
 
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local curMapID = snapshot and snapshot.position and snapshot.position.uiMapID
+    local inTransitSub = net and net.IsTransitSubInstance and net:IsTransitSubInstance(curInst, curMapID) or false
+    if inTransitSub and prevPlan and prevPlan.originInstanceID then
+        freshPlan.originInstanceID = prevPlan.originInstanceID
+    end
+
     -- Continent-abandonment escape hatch: if player manually hearthed/teleported away from prev continent
-    if not (snapshot and snapshot.onTaxi) and prevPlan.originInstanceID then
+    if not inTransitSub and not (snapshot and snapshot.onTaxi) and prevPlan.originInstanceID then
         local headLoc = NodeLocation(head)
         local headInst = headLoc and headLoc.instanceID
         local freshHead = freshNodes[1]
@@ -1620,7 +1861,7 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
 
     -- Local-opportunity escape hatches: never keep a stale far-away head locked when much closer
     -- newly accepted / follow-up quests or local work exists in the current area.
-    if not (snapshot and snapshot.onTaxi) and oracle and snapshot and snapshot.position and head.questID ~= pinnedID then
+    if not inTransitSub and not (snapshot and snapshot.onTaxi) and oracle and snapshot and snapshot.position and head.questID ~= pinnedID then
         local headLoc = NodeLocation(head)
         local freshHead = freshNodes[1]
         local freshLoc = freshHead and NodeLocation(freshHead)
@@ -1648,6 +1889,12 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
                         and (not headLoc.uiMapID or headLoc.uiMapID ~= snapshot.position.uiMapID or headTravel >= 90)
                         and freshTravel <= (headTravel - 35)
                     then
+                        return freshPlan
+                    end
+                end
+                if freshTravel <= (headTravel - 45) then
+                    local evalSwitch = self:EvaluatePlanSwitch(kept, freshNodes, snapshot, oracle)
+                    if evalSwitch and evalSwitch.tier >= 2 and evalSwitch.shouldSwitch then
                         return freshPlan
                     end
                 end
@@ -1699,6 +1946,9 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
                     local minPos, maxPos
                     if isFrontEligible then
                         minPos = (pinnedID and kept[1] and kept[1].questID == pinnedID and fNode.questID ~= pinnedID) and 2 or 1
+                        if inTransitSub or (snapshot and snapshot.onTaxi) then
+                            minPos = math.max(minPos, math.min(#kept + 1, 2))
+                        end
                         maxPos = #kept + 1
                     else
                         minPos = self.HARD_COMMIT_WINDOW + 1

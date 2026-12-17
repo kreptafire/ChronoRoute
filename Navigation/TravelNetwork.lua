@@ -141,8 +141,28 @@ TravelNetwork.MAP_INSTANCE = {
     [1411] = 1, [1412] = 1, [1413] = 1, [1414] = 1, [1415] = 0, [1438] = 1, [1439] = 1,
     [1440] = 1, [1441] = 1, [1442] = 1, [1443] = 1, [1444] = 1, [1445] = 1, [1446] = 1,
     [1447] = 1, [1448] = 1, [1449] = 1, [1450] = 1, [1451] = 1, [1452] = 1, [1454] = 1,
-    [1456] = 1, [1457] = 1, [2482] = 1, [2521] = 2521,
+    [1456] = 1, [1457] = 1, [2482] = 1, [2521] = 2521, [2257] = 369,
 }
+
+TravelNetwork._graphRevision = 0
+
+function TravelNetwork:BumpGraphRevision()
+    self._graphRevision = (self._graphRevision or 0) + 1
+end
+
+function TravelNetwork:IsTransitSubInstance(instanceID, uiMapID)
+    if instanceID == 369 or uiMapID == 2257 then
+        return true
+    end
+    for _, tr in ipairs(self.TRANSPORTS or {}) do
+        if (instanceID ~= nil and tr.transitInstanceIDs and tr.transitInstanceIDs[instanceID])
+            or (uiMapID ~= nil and tr.transitMapIDs and tr.transitMapIDs[uiMapID])
+        then
+            return true
+        end
+    end
+    return false
+end
 
 TravelNetwork.TRANSPORTS = {
     -- Alliance Boats (Auberdine <-> Stormwind; One-way 3-stop loop: Auberdine -> Menethil -> Southshore -> Auberdine; Menethil <-> Theramore)
@@ -359,6 +379,8 @@ TravelNetwork.TRANSPORTS = {
         backwardLabel = "Deeprun Tram: Ironforge -> Stormwind",
         faction = "Alliance",
         bidirectional = true,
+        transitInstanceIDs = { [369] = true },
+        transitMapIDs = { [2257] = true },
         from = { uiMapID = 1453, instanceID = 0, x = -8360.0, y = 520.0,  mapX = 66.0, mapY = 34.0 },
         to   = { uiMapID = 1455, instanceID = 0, x = -4835.0, y = -1320.0, mapX = 76.0, mapY = 51.0 },
         seconds = 95,
@@ -603,6 +625,7 @@ function TravelNetwork:RecordObservedFlightDuration(fromNodeID, toNodeID, second
     end
     local key = tostring(fromNodeID) .. "->" .. tostring(toNodeID)
     durations[key] = math.floor(seconds + 0.5)
+    self:BumpGraphRevision()
     return true
 end
 
@@ -669,6 +692,9 @@ function TravelNetwork:ObserveTaxiMap()
         if pos and pos.instanceID ~= nil then
             obsCont[pos.instanceID] = true
         end
+    end
+    if newlyLearned > 0 then
+        self:BumpGraphRevision()
     end
     return updated, newlyLearned
 end
@@ -744,6 +770,9 @@ function TravelNetwork:HydrateFromClient(uiMapID)
             end
         end
     end
+    if added > 0 then
+        self:BumpGraphRevision()
+    end
     return added
 end
 
@@ -771,6 +800,9 @@ function TravelNetwork:RestorePersistedNodes()
             )
             restored = restored + 1
         end
+    end
+    if restored > 0 then
+        self:BumpGraphRevision()
     end
     return restored
 end

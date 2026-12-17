@@ -11817,4 +11817,237 @@ do
     oracle:ClearCache()
 end
 
+print("[Test 78] Connected Multi-Modal APSP Graph, Fiber Bundle Weaving, Deeprun Tram Lock & Tiered Switching Cost")
+do
+    local net = CR.Navigation.TravelNetwork
+    local oracle = CR.Navigation.TravelOracle
+    local eb = CR.EventBus
+    local rs = CR.Solver.RouteSolver
+    local qg = CR.Graph.QuestGraph
+    local cap = CR.Compat.CharacterAPI
+    local savedDB, savedCharDB = _G.ChronoRouteDB, _G.ChronoRouteCharDB
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedJourney = CR.activeJourney
+    local savedLegIdx = CR.activeLegIdx
+    local savedDirty = eb.dirty
+    local savedWasTransit = eb._wasInTransit
+    local savedDeferred = eb._deferredTransitReason
+    local savedGetPos = cap.GetPosition
+
+    _G.ChronoRouteDB, _G.ChronoRouteCharDB = nil, nil
+    CR.Config.db, CR.Config.charDb = nil, nil
+    CR.Config:Init()
+    oracle:ClearCache()
+
+    -- 1) Connected Multi-Modal Transit Graph (APSP) & multi-hop geodesics
+    local snapAll = {
+        flavor = "forever",
+        faction = "Alliance",
+        level = 56,
+        knownFlightNodes = { [2] = true, [6] = true, [7] = true, [14] = true, [19] = true, [26] = true, [27] = true, [45] = true, [66] = true },
+        knownSpells = {},
+        hearthReady = false,
+    }
+    local tg = oracle:GetTransitGraph(snapAll)
+    assertTrue(tg ~= nil and tg.n >= 20 and #tg.edges >= 40,
+        "GetTransitGraph must build connected vertex/edge graph over FPs and transports")
+    assertTrue(tg.fpIndexByNodeID[2] ~= nil and tg.transportEndsById["tram_stormwind_ironforge"] ~= nil and tg.transportEndsById["portal_ruttheran_darnassus"] ~= nil,
+        "Transit graph must index flight points, trams, boats, skyships, and portals")
+
+    -- Multi-hop: Ironforge [6] -> Darnassus (Golothas) must chain across continents and exit through Rut'theran Portal Tree
+    local posIF = { uiMapID = 1455, instanceID = 0, x = -4821.13, y = -1152.40, mapX = 55.9, mapY = 47.9 }
+    local posDarn = { uiMapID = 1457, instanceID = 1, x = 9940.0, y = 2200.0, mapX = 56.6, mapY = 52.8 }
+    local jIFDarn = oracle:PlanJourney(posIF, posDarn, snapAll)
+    local hasPortalToDarn = false
+    local hasEKtoKalBoat = false
+    for _, lg in ipairs(jIFDarn.legs or {}) do
+        if lg.kind == "portal" and lg.transportId == "portal_ruttheran_darnassus" then hasPortalToDarn = true end
+        if lg.kind == "boat" then hasEKtoKalBoat = true end
+    end
+    assertTrue(hasEKtoKalBoat and hasPortalToDarn,
+        "Ironforge -> Darnassus multi-hop APSP geodesic must chain EK->Kalimdor boat + Rut'theran Portal Tree")
+    local estIFDarn, estIFDarnMode = oracle:EstimateTravelSeconds(posIF, posDarn, snapAll)
+    assertTrue(math.abs(estIFDarn - jIFDarn.seconds) < 0.01 and estIFDarnMode == jIFDarn.mode,
+        "EstimateTravelSeconds must match APSP PlanJourney seconds & mode on 3+ hop routes")
+
+    -- Skyship multi-hop: Valanaar Skydocks (2521) -> Ironforge (1455) must chain Skyship -> Dalaran + EK travel
+    oracle:ClearCache()
+    local posValanaar = { uiMapID = 2521, instanceID = 2521, x = 58.0, y = 75.0, mapX = 58.0, mapY = 75.0, coordSpace = "map" }
+    local jValIF = oracle:PlanJourney(posValanaar, posIF, snapAll)
+    local hasSkyship = false
+    for _, lg in ipairs(jValIF.legs or {}) do
+        if lg.kind == "zeppelin" and lg.transportId == "skyship_valanaar_dalaran" then hasSkyship = true end
+    end
+    assertTrue(hasSkyship, "Valanaar Skydocks -> Ironforge must chain Skyship -> Dalaran into EK flight network")
+
+    -- 2) Fiber Bundle projection (pi: Q -> M_travel) & Geodesic hub-fiber turn-in weaving
+    local posSoS = { uiMapID = 1435, instanceID = 0, x = -10450, y = -3820, mapX = 69.9, mapY = 53.5 }
+    local posIFCity = { uiMapID = 1455, instanceID = 0, x = -4835.0, y = -1320.0, mapX = 76.0, mapY = 51.0 }
+    local posSWTurnin = { uiMapID = 1453, instanceID = 0, x = -8520.0, y = 620.0, mapX = 69.4, mapY = 40.4 }
+    local snapTramCorridor = {
+        flavor = "forever",
+        faction = "Alliance",
+        level = 56,
+        position = posSoS,
+        knownFlightNodes = { [2] = true, [45] = true }, -- Fly Nethergarde->Stormwind, then Deeprun Tram -> Ironforge
+        knownSpells = {},
+        hearthReady = false,
+        activeQuests = {
+            [997801] = { questID = 997801, title = "Stormwind Report", isComplete = true, objectives = {} },
+            [997802] = { questID = 997802, title = "Ironforge Delivery", isComplete = true, objectives = {} },
+        },
+        completedQuests = {},
+        reputations = {},
+    }
+    oracle:ClearCache()
+    local swHubProj = oracle:ProjectPointToHub(posSWTurnin, snapTramCorridor)
+    assertTrue(swHubProj ~= nil and (swHubProj.hubId == "fp:2" or swHubProj.hubId == "tr:tram_stormwind_ironforge:from")
+        and swHubProj.walkSec <= rs.FIBER_HUB_RADIUS_SEC,
+        "Stormwind turn-in must project onto Stormwind transit hub fiber")
+
+    local geoHubs = oracle:GetGeodesicHubs(posSoS, posIFCity, snapTramCorridor)
+    local foundSWHalinGeo = false
+    for _, h in ipairs(geoHubs) do
+        if h.hubId == "fp:2" or h.hubId == "tr:tram_stormwind_ironforge:from" then foundSWHalinGeo = true end
+    end
+    assertTrue(foundSWHalinGeo, "SoS -> Ironforge geodesic (via Fly SW + Tram) must pass through Stormwind hub")
+
+    local g78 = qg:New()
+    g78:AddQuestRecord({
+        questID = 997801,
+        name = "Stormwind Report",
+        minLevel = 50, questLevel = 55, zoneMapID = 1453,
+        rewardXP = 3000, prereqAll = {}, prereqAny = {}, exclusiveWith = {}, blockedAfter = {}, rewardRep = {},
+        starters = { { uiMapID = 1435, instanceID = 0, x = -10450, y = -3820, coordSpace = "world", npcID = 1 } },
+        finishers = { { uiMapID = 1453, instanceID = 0, x = posSWTurnin.x, y = posSWTurnin.y, mapX = posSWTurnin.mapX, mapY = posSWTurnin.mapY, coordSpace = "world", npcID = 2 } },
+        objectives = {},
+    })
+    g78:AddQuestRecord({
+        questID = 997802,
+        name = "Ironforge Delivery",
+        minLevel = 50, questLevel = 55, zoneMapID = 1455,
+        rewardXP = 6000, prereqAll = {}, prereqAny = {}, exclusiveWith = {}, blockedAfter = {}, rewardRep = {},
+        starters = { { uiMapID = 1435, instanceID = 0, x = -10450, y = -3820, coordSpace = "world", npcID = 1 } },
+        finishers = { { uiMapID = 1455, instanceID = 0, x = posIFCity.x, y = posIFCity.y, mapX = posIFCity.mapX, mapY = posIFCity.mapY, coordSpace = "world", npcID = 3 } },
+        objectives = {},
+    })
+    local col78 = CR.Graph.LiveCollapse:Collapse(g78, snapTramCorridor, {})
+    local initialSeq = { g78.nodes["turnin:997802"] }
+    local woven78 = rs:WeaveEnRouteTurninsAndPickups(initialSeq, posSoS, col78, snapTramCorridor, { mode = "auto", autoPreset = "leveling" }, oracle, {})
+    assertEq(woven78[1].id, "turnin:997801",
+        "Fiber bundle geodesic stopover must weave Stormwind turn-in onto SoS -> Stormwind -> Tram -> Ironforge route")
+    assertEq(woven78[2].id, "turnin:997802",
+        "Ironforge turn-in must remain Step 2 right after Stormwind hub stopover")
+
+    -- 3) Deeprun Tram sub-instance (instanceID = 369, uiMapID = 2257) transit lock & plan stability
+    assertEq(net:IsTransitSubInstance(369, 2257), true, "TravelNetwork must recognize Deeprun Tram sub-instance 369/2257")
+    assertEq(net:IsTransitSubInstance(0, 1453), false, "Stormwind world map must not be flagged as transit sub-instance")
+
+    local posInsideTram = { uiMapID = 2257, instanceID = 369, x = 50, y = 50, mapX = 50, mapY = 50 }
+    CR.currentPlan = { orderedNodes = { g78.nodes["turnin:997802"] } }
+    CR.lastSnapshot = snapTramCorridor
+    -- Even on Leg 1 (walk to tram) entering instanceID 369 keeps transit locked
+    CR.activeJourney = {
+        mode = "tram",
+        legs = {
+            { kind = "walk", label = "Go to Deeprun Tram", from = posSWTurnin, to = posIFCity, seconds = 15 },
+            { kind = "tram", transportId = "tram_stormwind_ironforge", label = "Deeprun Tram: Stormwind -> Ironforge", from = posSWTurnin, to = posIFCity, seconds = 95 },
+        },
+    }
+    CR.activeLegIdx = 1
+    eb.dirty = nil
+    eb._wasInTransit = nil
+    eb._deferredTransitReason = nil
+    local tramLocked, tramKind = eb:IsInTransit(posInsideTram)
+    assertEq(tramLocked, true, "Entering Deeprun Tram sub-instance (369) must lock IsInTransit")
+    assertEq(tramKind, "tram", "Deeprun Tram sub-instance transit kind must be 'tram'")
+    cap.GetPosition = function() return posInsideTram end
+    eb:MarkDirty("ZONE_CHANGED_NEW_AREA", false)
+    assertEq(eb.dirty, nil, "ZONE_CHANGED_NEW_AREA inside Deeprun Tram (369) must defer instead of replanning")
+
+    -- StabilizePlan must NOT abandon EK committed plan while inside instanceID 369
+    local prevEKPlan = {
+        mode = "auto",
+        preset = "leveling",
+        modeSignature = rs:ComputeModeSignature({ mode = "auto", autoPreset = "leveling" }),
+        originInstanceID = 0,
+        orderedNodes = { g78.nodes["turnin:997802"] },
+    }
+    local wrongFreshTramPlan = {
+        mode = "auto",
+        preset = "leveling",
+        modeSignature = prevEKPlan.modeSignature,
+        originInstanceID = 369,
+        orderedNodes = { g78.nodes["turnin:997801"] },
+    }
+    local tramSnap = {
+        flavor = "forever",
+        faction = "Alliance",
+        level = 56,
+        position = posInsideTram,
+        knownFlightNodes = snapTramCorridor.knownFlightNodes,
+        activeQuests = snapTramCorridor.activeQuests,
+        completedQuests = {},
+    }
+    local stabTram = rs:StabilizePlan(prevEKPlan, wrongFreshTramPlan, col78, tramSnap, { modeSignature = prevEKPlan.modeSignature, oracle = oracle })
+    assertEq(stabTram.orderedNodes[1].id, "turnin:997802",
+        "StabilizePlan inside Deeprun Tram (369) must preserve committed EK destination plan")
+    assertEq(eb:IsInTransit(posIFCity), false, "Exiting Deeprun Tram at Ironforge must release transit lock")
+
+    -- 4) Principled Tiered Switching Cost ("Activation Energy") & Prefix Edit Distance
+    local candTram = {
+        seconds = 180,
+        mode = "tram",
+        legs = {
+            { kind = "walk", from = posSWTurnin, to = { instanceID = 0, uiMapID = 1453, x = -8360, y = 520 }, seconds = 12 },
+            { kind = "tram", transportId = "tram_stormwind_ironforge", direction = "fw", from = { instanceID = 0, uiMapID = 1453, x = -8360, y = 520 }, to = posIFCity, seconds = 95 },
+        },
+    }
+    local candAltFP = {
+        seconds = 140,
+        mode = "taxi",
+        legs = {
+            { kind = "taxi", originNode = net.FLIGHT_NODES[2], destNode = net.FLIGHT_NODES[6], from = net.FLIGHT_NODES[2], to = net.FLIGHT_NODES[6], seconds = 140 },
+        },
+    }
+    local posFarTram = { uiMapID = 1453, instanceID = 0, x = -8900, y = 520 } -- ~540y from SW Tram entrance
+    local posNearTram = { uiMapID = 1453, instanceID = 0, x = -8400, y = 520 } -- ~40y (inside 150y final-approach lock!)
+    local energyCrossFar, tierCrossFar = oracle:ComputeJourneySwitchingCost(candTram, candAltFP, posFarTram, { initialHubDist = 1000 })
+    local energyCrossNear, _ = oracle:ComputeJourneySwitchingCost(candTram, candAltFP, posNearTram, { initialHubDist = 1000 })
+    local energySameMode = oracle:ComputeJourneySwitchingCost(candAltFP, {
+        seconds = 120,
+        mode = "taxi",
+        legs = { { kind = "taxi", originNode = net.FLIGHT_NODES[5], destNode = net.FLIGHT_NODES[6], from = net.FLIGHT_NODES[5], to = net.FLIGHT_NODES[6], seconds = 120 } },
+    }, { uiMapID = 1433, instanceID = 0, x = -9800, y = -2235 }, { initialHubDist = 1000 })
+    assertEq(tierCrossFar, 3, "Switching tram <-> taxi must be classified as Tier 3 cross-modality switch")
+    assertTrue(energyCrossFar >= 210 and energyCrossFar > energySameMode,
+        "Tier 3 cross-modality activation energy must exceed Tier 2 same-modality FP activation energy")
+    assertTrue(energyCrossNear >= energyCrossFar + 150,
+        "Final approach (<150y from committed tram/hub) must trigger strong commitment-horizon lock")
+
+    local editSame, ratioSame = rs:ComputePrefixEditDistance({ g78.nodes["turnin:997801"], g78.nodes["turnin:997802"] }, { g78.nodes["turnin:997801"], g78.nodes["turnin:997802"] })
+    local editDiff, ratioDiff = rs:ComputePrefixEditDistance({ g78.nodes["turnin:997801"], g78.nodes["turnin:997802"] }, { g78.nodes["turnin:997802"], g78.nodes["turnin:997801"] })
+    assertEq(editSame, 0, "Identical route prefixes must have edit distance 0")
+    assertTrue(editDiff == 2 and ratioDiff == 1.0, "Swapped 2-step prefix must report edit distance 2 (ratio 1.0)")
+
+    -- EvaluatePlanSwitch rejects modest ~50s cross-zone switch (below Tier 2 + edit distance activation energy)
+    local swLowGain = rs:EvaluatePlanSwitch({ g78.nodes["turnin:997802"] }, { g78.nodes["turnin:997801"] }, snapTramCorridor, oracle)
+    assertEq(swLowGain.tier, 2, "Stormwind -> Ironforge switch must be classified as Tier 2 cross-zone")
+    assertEq(swLowGain.shouldSwitch, false, "Modest cross-zone travel delta must not overcome Tier 2 + edit-distance activation energy")
+
+    _G.ChronoRouteDB, _G.ChronoRouteCharDB = savedDB, savedCharDB
+    CR.Config.db, CR.Config.charDb = nil, nil
+    CR.Config:Init()
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    CR.activeJourney = savedJourney
+    CR.activeLegIdx = savedLegIdx
+    eb.dirty = savedDirty
+    eb._wasInTransit = savedWasTransit
+    eb._deferredTransitReason = savedDeferred
+    cap.GetPosition = savedGetPos
+    oracle:ClearCache()
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
