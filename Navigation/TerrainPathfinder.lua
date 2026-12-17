@@ -207,26 +207,162 @@ local function IsGhostSnapshot(snapshot)
     return type(snapshot) == "table" and (snapshot.isGhost == true or snapshot.isDeadOrGhost == true)
 end
 
-function TerrainPathfinder:ComputeDestKey(toPos, opts, snapshot)
-    if not toPos then return nil, nil, nil end
+local function ResolveZoneID(pos, inst, engine)
+    if not pos then return nil end
+    if type(pos.uiMapID) == "number" then
+        return pos.uiMapID
+    end
+    if engine and engine.Data and type(engine.Data.State) == "function" and type(engine.Data.ZoneAt) == "function" then
+        local okSt, st = pcall(engine.Data.State, inst)
+        if okSt and st then
+            local okZ, zid = pcall(engine.Data.ZoneAt, st, pos)
+            if okZ and type(zid) == "number" then
+                return zid
+            end
+        end
+    end
+    return nil
+end
+
+--- Computes dynamic mob-avoidance routing style and per-zone dangerOverrides from player level vs zone/elite levels.
+function TerrainPathfinder:ComputeMobAvoidanceProfile(inst, fromPos, toPos, snapshot, opts, engine)
+    if IsGhostSnapshot(snapshot) then
+        return {
+            style = "fastest",
+            dangerOverrides = nil,
+            threatTier = "ghost",
+            fromZone = nil,
+            toZone = nil,
+        }
+    end
+    local inQuestArea = (opts and opts.inQuestArea == true) or false
+    local level = (snapshot and type(snapshot.level) == "number" and snapshot.level > 0) and snapshot.level or nil
+    local fromZone = ResolveZoneID(fromPos, inst, engine)
+    local toZone = ResolveZoneID(toPos, inst, engine)
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+
+    local overrides = nil
+    if level and net and net.ZONE_MOB_LEVELS then
+        local buf = {}
+        for zoneID, info in pairs(net.ZONE_MOB_LEVELS) do
+            if info and info.instanceID == inst and not info.safe and zoneID ~= fromZone and zoneID ~= toZone then
+                local typical = ((info.min or 1) + (info.max or 1)) * 0.5
+                local eliteBump = (info.eliteLevel and info.eliteLevel >= level - 2) and 2.5 or 0
+                local effDiff = (typical - level) + eliteBump
+                local factor = nil
+                if effDiff >= 10 or (info.min and info.min >= level + 8) then
+                    factor = 25
+                elseif effDiff >= 6 or (info.min and info.min >= level + 4) then
+                    factor = 10
+                elseif effDiff >= 3 or (info.eliteLevel and info.eliteLevel >= level + 2) then
+                    factor = 4.5
+                elseif effDiff >= 1 or ((info.max or 0) >= level + 4 and info.eliteLevel and info.eliteLevel >= level - 1) then
+                    factor = 2.2
+                end
+                if factor then
+                    buf[zoneID] = factor
+                end
+            end
+        end
+        if next(buf) then
+            overrides = buf
+        end
+    end
+
+    local resolvedAny = false
+    local unsafeCount = 0
+    local maxMobDiff = -999
+    local typicalDiff = -999
+    local hasRelevantElites = false
+    local maxEliteDiff = -999
+    if level and net and type(net.GetZoneMobInfo) == "function" then
+        for _, zid in ipairs({ fromZone, toZone }) do
+            if zid then
+                local info = net:GetZoneMobInfo(zid)
+                if info then
+                    resolvedAny = true
+                    if not info.safe then
+                        unsafeCount = unsafeCount + 1
+                        local md = (info.max or 1) - level
+                        local td = (((info.min or 1) + (info.max or 1)) * 0.5) - level
+                        if md > maxMobDiff then maxMobDiff = md end
+                        if td > typicalDiff then typicalDiff = td end
+                        if info.eliteLevel and info.eliteLevel >= level - 4 then
+                            hasRelevantElites = true
+                            local ed = info.eliteLevel - level
+                            if ed > maxEliteDiff then maxEliteDiff = ed end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local style, threatTier
+    if not level or not resolvedAny then
+        style = inQuestArea and "fastest" or "balanced"
+        threatTier = "default"
+    elseif unsafeCount == 0 then
+        style = inQuestArea and "fastest" or "balanced"
+        threatTier = "safe"
+    elseif inQuestArea then
+        if typicalDiff >= 5 or (hasRelevantElites and maxEliteDiff >= 4) then
+            style = "roads"
+            threatTier = "extreme"
+        elseif typicalDiff >= 2 or (hasRelevantElites and maxEliteDiff >= 1) then
+            style = "balanced"
+            threatTier = "elevated"
+        else
+            style = "fastest"
+            threatTier = "quest_area"
+        end
+    else
+        if maxMobDiff >= 0 or hasRelevantElites then
+            style = "roads"
+            threatTier = (typicalDiff >= 3 or maxEliteDiff >= 3) and "high" or "moderate_elite"
+        elseif maxMobDiff >= -6 then
+            style = "balanced"
+            threatTier = "normal"
+        else
+            style = "fastest"
+            threatTier = "trivial"
+        end
+    end
+
+    return {
+        style = style,
+        dangerOverrides = overrides,
+        threatTier = threatTier,
+        fromZone = fromZone,
+        toZone = toZone,
+    }
+end
+
+function TerrainPathfinder:ComputeDestKey(toPos, opts, snapshot, fromPos)
+    if not toPos then return nil, nil, nil, nil end
     local net = CR.Navigation and CR.Navigation.TravelNetwork
     local wTo = (net and net.ToWorldPos and net:ToWorldPos(toPos)) or toPos
     if not wTo or type(wTo.x) ~= "number" or type(wTo.y) ~= "number" then
-        return nil, nil, nil
+        return nil, nil, nil, nil
     end
+    local wFrom = fromPos and ((net and net.ToWorldPos and net:ToWorldPos(fromPos)) or fromPos) or nil
     local inst = wTo.instanceID or 1
-    local style = (opts and opts.inQuestArea) and "fastest" or "balanced"
+    local avoidProfile = self:ComputeMobAvoidanceProfile(inst, wFrom, wTo, snapshot, opts, GetEngine())
+    local style = avoidProfile.style
     local faction = (snapshot and snapshot.faction) or "Alliance"
-    local ghostTag = IsGhostSnapshot(snapshot) and ":ghost" or ""
-    local destKey = string.format("%d:%.1f:%.1f:%s:%s%s", inst, wTo.x, wTo.y, style, faction, ghostTag)
-    return destKey, wTo, style
+    local isGhost = IsGhostSnapshot(snapshot)
+    local ghostTag = isGhost and ":ghost" or ""
+    local levelTag = (not isGhost and snapshot and type(snapshot.level) == "number" and snapshot.level > 0)
+        and (":L" .. tostring(math.floor(snapshot.level))) or ""
+    local destKey = string.format("%d:%.1f:%.1f:%s:%s%s%s", inst, wTo.x, wTo.y, style, faction, ghostTag, levelTag)
+    return destKey, wTo, style, avoidProfile
 end
 
 function TerrainPathfinder:GetReusablePath(fromPos, toPos, snapshot, opts)
     if not fromPos or not toPos then return nil end
     local net = CR.Navigation and CR.Navigation.TravelNetwork
     local wFrom = (net and net.ToWorldPos and net:ToWorldPos(fromPos)) or fromPos
-    local destKey, wTo, style = self:ComputeDestKey(toPos, opts, snapshot)
+    local destKey, wTo, style = self:ComputeDestKey(toPos, opts, snapshot, wFrom)
     if not wFrom or not wTo or not destKey or type(wFrom.x) ~= "number" then
         return nil
     end
@@ -241,9 +377,11 @@ function TerrainPathfinder:GetReusablePath(fromPos, toPos, snapshot, opts)
     end
     local faction = (snapshot and snapshot.faction) or "Alliance"
     local isGhost = IsGhostSnapshot(snapshot)
+    local levelTag = (not isGhost and snapshot and type(snapshot.level) == "number" and snapshot.level > 0)
+        and (":L" .. tostring(math.floor(snapshot.level))) or ""
     local bx = math.floor((wFrom.x or 0) / self.START_BUCKET_YARDS)
     local by = math.floor((wFrom.y or 0) / self.START_BUCKET_YARDS)
-    local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s%s", inst, bx, by, wTo.x, wTo.y, style, faction, isGhost and ":ghost" or "")
+    local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s%s%s", inst, bx, by, wTo.x, wTo.y, style, faction, isGhost and ":ghost" or "", levelTag)
     local cached = pathCache[cacheKey]
     if cached and #cached >= 2 then
         self.activeDestKey = destKey
@@ -390,19 +528,27 @@ local function FindFirstHostileHubOnPath(path, hubs, fromPos, toPos)
     return nil, nil, nil
 end
 
-function TerrainPathfinder:AvoidHostileHubs(rawPath, fromPos, toPos, inst, faction, isGhost, engine, routeOpts, work)
+function TerrainPathfinder:AvoidHostileHubs(rawPath, fromPos, toPos, inst, faction, isGhost, engine, routeOpts, work, playerLevel)
     if isGhost == true or type(rawPath) ~= "table" or #rawPath < 2 then
         return rawPath
     end
-    if faction ~= "Alliance" and faction ~= "Horde" then
-        return rawPath
-    end
     local net = CR.Navigation and CR.Navigation.TravelNetwork
-    if not net or type(net.GetHostileHubs) ~= "function" then
+    if not net then
         return rawPath
     end
-    local hubs = net:GetHostileHubs(faction, inst)
-    if type(hubs) ~= "table" or #hubs == 0 then
+    local hubs = {}
+    if (faction == "Alliance" or faction == "Horde") and type(net.GetHostileHubs) == "function" then
+        for _, h in ipairs(net:GetHostileHubs(faction, inst) or {}) do
+            hubs[#hubs + 1] = h
+        end
+    end
+    local effLevel = playerLevel or (routeOpts and routeOpts.level)
+    if type(effLevel) == "number" and effLevel > 0 and type(net.GetEliteHazards) == "function" then
+        for _, h in ipairs(net:GetEliteHazards(inst, effLevel) or {}) do
+            hubs[#hubs + 1] = h
+        end
+    end
+    if #hubs == 0 then
         return rawPath
     end
 
@@ -596,7 +742,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
     end
     local net = CR.Navigation and CR.Navigation.TravelNetwork
     local wFrom = (net and net.ToWorldPos and net:ToWorldPos(fromPos)) or fromPos
-    local destKey, wTo, style = self:ComputeDestKey(toPos, opts, snapshot)
+    local destKey, wTo, style, avoidProfile = self:ComputeDestKey(toPos, opts, snapshot, wFrom)
     if not wFrom or not wTo or not destKey or type(wFrom.x) ~= "number" or type(wTo.x) ~= "number" then
         self:Cancel()
         return false
@@ -637,11 +783,13 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
     end
 
     local faction = (snapshot and snapshot.faction) or "Alliance"
-    local level = (snapshot and snapshot.level) or 1
+    local rawLevel = (snapshot and type(snapshot.level) == "number" and snapshot.level > 0) and snapshot.level or nil
+    local level = rawLevel or 1
     local isGhost = IsGhostSnapshot(snapshot)
     local bx = math.floor((wFrom.x or 0) / self.START_BUCKET_YARDS)
     local by = math.floor((wFrom.y or 0) / self.START_BUCKET_YARDS)
-    local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s%s", inst, bx, by, wTo.x, wTo.y, style, faction, isGhost and ":ghost" or "")
+    local levelTag = (not isGhost and rawLevel) and (":L" .. tostring(math.floor(rawLevel))) or ""
+    local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s%s%s", inst, bx, by, wTo.x, wTo.y, style, faction, isGhost and ":ghost" or "", levelTag)
 
     local engine = GetEngine()
     if not engine then return false end
@@ -694,6 +842,9 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
     else
         routeOpts.profile = faction
         routeOpts.level = level
+        if avoidProfile and avoidProfile.dangerOverrides then
+            routeOpts.dangerOverrides = avoidProfile.dangerOverrides
+        end
     end
 
     local function resolveRawRoute()
@@ -864,8 +1015,8 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
         deadline = 0,
         co = coroutine.create(function()
             local res = resolveRawRoute()
-            if IsUsableRouteResult(res) and not isGhost and (faction == "Alliance" or faction == "Horde") then
-                local avoided = TerrainPathfinder:AvoidHostileHubs(res.path, wFrom, wTo, inst, faction, isGhost, engine, routeOpts, work)
+            if IsUsableRouteResult(res) and not isGhost then
+                local avoided = TerrainPathfinder:AvoidHostileHubs(res.path, wFrom, wTo, inst, faction, isGhost, engine, routeOpts, work, rawLevel)
                 if type(avoided) == "table" and #avoided >= 2 then
                     res.path = avoided
                 end
@@ -906,10 +1057,12 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
                 coroutine.yield()
             end
         end
+        local branchAvoid = TerrainPathfinder:ComputeMobAvoidanceProfile(inst, wFrom, wTo, { faction = item.faction, level = item.rawLevel }, nil, engine)
         local bOpts = {
-            style = "balanced",
+            style = branchAvoid.style,
             profile = item.faction,
             level = item.level,
+            dangerOverrides = branchAvoid.dangerOverrides,
             waterWalking = false,
             walkingOrigin = fromArg,
             walkingGoal = toArg,
@@ -939,8 +1092,8 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
                         res = probeRes
                     end
                 end
-                if IsUsableRouteResult(res) and (item.faction == "Alliance" or item.faction == "Horde") then
-                    local avoided = TerrainPathfinder:AvoidHostileHubs(res.path, wFrom, wTo, inst, item.faction, false, engine, bOpts, work)
+                if IsUsableRouteResult(res) then
+                    local avoided = TerrainPathfinder:AvoidHostileHubs(res.path, wFrom, wTo, inst, item.faction, false, engine, bOpts, work, item.rawLevel)
                     if type(avoided) == "table" and #avoided >= 2 then
                         res.path = avoided
                     end
@@ -996,9 +1149,11 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
     end
 
     local faction = (snapshot and snapshot.faction) or "Alliance"
-    local level = (snapshot and snapshot.level) or 1
+    local rawLevel = (snapshot and type(snapshot.level) == "number" and snapshot.level > 0) and snapshot.level or nil
+    local level = rawLevel or 1
     local bx = math.floor((wFrom.x or 0) / self.START_BUCKET_YARDS)
     local by = math.floor((wFrom.y or 0) / self.START_BUCKET_YARDS)
+    local engine = GetEngine()
 
     local maxAreas = (CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.MAX_OBJECTIVE_AREAS) or 6
     for idx = 2, math.min(#areas, maxAreas) do
@@ -1008,7 +1163,9 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
                 and CR.Navigation.MapLines:FindClosestOutlinePoint(area, fromPos)) or area.center
             local wTo = edgePt and ((net and net.ToWorldPos and net:ToWorldPos(edgePt)) or edgePt) or nil
             if wTo and type(wTo.x) == "number" and type(wTo.y) == "number" and (wTo.instanceID or inst) == inst then
-                local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s", inst, bx, by, wTo.x, wTo.y, "balanced", faction)
+                local branchAvoid = self:ComputeMobAvoidanceProfile(inst, wFrom, wTo, snapshot, nil, engine)
+                local levelTag = rawLevel and (":L" .. tostring(math.floor(rawLevel))) or ""
+                local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s%s", inst, bx, by, wTo.x, wTo.y, branchAvoid.style, faction, levelTag)
                 local cached = pathCache[cacheKey]
                 if cached and #cached >= 2 then
                     if type(onBranchReady) == "function" then
@@ -1023,6 +1180,7 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
                         cacheKey = cacheKey,
                         faction = faction,
                         level = level,
+                        rawLevel = rawLevel,
                         onReady = onBranchReady,
                     }
                 end
@@ -1060,7 +1218,7 @@ function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
     then
         local inst = wPlayer.instanceID or 1
         if inst == (self.lastRequestedTo.instanceID or 1) and self:IsAvailable(inst) then
-            local curDestKey = self:ComputeDestKey(self.lastRequestedTo, self.lastRequestedOpts, snapshot)
+            local curDestKey = self:ComputeDestKey(self.lastRequestedTo, self.lastRequestedOpts, snapshot, wPlayer)
             if self._failedDestKey and self._failedDestKey == curDestKey and (self._failedCount or 0) >= 2 then
                 local now = (_G.GetTime and _G.GetTime()) or 0
                 local elapsed = now - (self._failedAt or 0)

@@ -13980,4 +13980,130 @@ do
     oracle._lockedItinerary = savedLocked
 end
 
+print("[Test 92] Level-aware mob avoidance, zone dangerOverrides & elite stronghold detouring")
+do
+    local CR = _G.ChronoRoute
+    local net = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+
+    -- 1) ComputeMobAvoidanceProfile style escalation & ghost bypass
+    local pElwynnA = { uiMapID = 1429, instanceID = 0, x = -9449, y = 64 }
+    local pElwynnB = { uiMapID = 1429, instanceID = 0, x = -9600, y = 200 }
+    local pWestfallA = { uiMapID = 1436, instanceID = 0, x = -10500, y = 1000 }
+    local pWestfallB = { uiMapID = 1436, instanceID = 0, x = -10800, y = 1200 }
+    local pEplA = { uiMapID = 1423, instanceID = 0, x = 1800, y = -4000 }
+    local pEplB = { uiMapID = 1423, instanceID = 0, x = 2200, y = -4200 }
+
+    local profTrivial = tp:ComputeMobAvoidanceProfile(0, pElwynnA, pElwynnB, { faction = "Alliance", level = 56 }, { inQuestArea = false }, nil)
+    assertEq(profTrivial.style, "fastest", "Lv 56 in Elwynn (1-12) must use 'fastest' style")
+
+    local profNormal = tp:ComputeMobAvoidanceProfile(0, pWestfallA, pWestfallB, { faction = "Alliance", level = 24 }, { inQuestArea = false }, nil)
+    assertEq(profNormal.style, "balanced", "Lv 24 in Westfall (10-20, no elites) must use 'balanced' style")
+
+    local profHigh = tp:ComputeMobAvoidanceProfile(0, pEplA, pEplB, { faction = "Alliance", level = 54 }, { inQuestArea = false }, nil)
+    assertEq(profHigh.style, "roads", "Lv 54 in EPL (53-60, 60E) must escalate to 'roads' style")
+
+    local profQuestExtreme = tp:ComputeMobAvoidanceProfile(0, pEplA, pEplB, { faction = "Alliance", level = 45 }, { inQuestArea = true }, nil)
+    assertEq(profQuestExtreme.style, "roads", "Lv 45 in EPL even with inQuestArea=true must force 'roads' style")
+
+    local profGhost = tp:ComputeMobAvoidanceProfile(0, pEplA, pEplB, { faction = "Alliance", level = 54, isGhost = true }, { inQuestArea = false }, nil)
+    assertEq(profGhost.style, "fastest", "Ghost player must always use 'fastest' style")
+    assertEq(profGhost.dangerOverrides, nil, "Ghost player must have nil dangerOverrides")
+
+    -- 2) Zone dangerOverrides scaling by player level vs neighboring zones
+    local ov30 = tp:ComputeMobAvoidanceProfile(0, pElwynnA, pElwynnB, { faction = "Alliance", level = 30 }, nil, nil)
+    assertTrue(ov30.dangerOverrides ~= nil, "Lv 30 in EK must populate dangerOverrides")
+    assertEq(ov30.dangerOverrides[1430], 25, "Lv 30 must apply 25x danger factor to Deadwind Pass (55-60)")
+    assertEq(ov30.dangerOverrides[1423], 25, "Lv 30 must apply 25x danger factor to EPL (53-60)")
+    assertTrue((ov30.dangerOverrides[1417] or 0) >= 4.5, "Lv 30 must apply >= 4.5x danger factor to Arathi Highlands (30-40, 40E)")
+    assertEq(ov30.dangerOverrides[1429], nil, "dangerOverrides must exclude origin/destination Elwynn (1429)")
+
+    local pWplA = { uiMapID = 1422, instanceID = 0, x = 2893.7, y = -1150.0 }
+    local pWplB = { uiMapID = 1422, instanceID = 0, x = 2893.7, y = -1950.0 }
+    local ov56 = tp:ComputeMobAvoidanceProfile(0, pWplA, pWplB, { faction = "Alliance", level = 56 }, nil, nil)
+    assertTrue(ov56.dangerOverrides ~= nil, "Lv 56 in WPL still sees neighboring high/elite zones")
+    assertEq(ov56.dangerOverrides[1429], nil, "Lv 56 must NOT penalize low-level Elwynn (1429)")
+    assertEq(ov56.dangerOverrides[1431], nil, "Lv 56 must NOT penalize outleveled Duskwood (1431)")
+
+    -- 3) GetEliteHazards level-discrepancy radius scaling & outleveling cutoff
+    local haz45 = net:GetEliteHazards(0, 45)
+    local haz49 = net:GetEliteHazards(0, 49)
+    local haz60 = net:GetEliteHazards(0, 60)
+    local function findHazard(list, id)
+        for _, h in ipairs(list or {}) do
+            if h.id == id then return h end
+        end
+        return nil
+    end
+    local j45 = assert(findHazard(haz45, "jintha_alor"), "Lv 45 must include Jintha-Alor elite hazard")
+    local j49 = assert(findHazard(haz49, "jintha_alor"), "Lv 49 must include Jintha-Alor elite hazard")
+    assertEq(j45.radius, 297, "Lv 45 (diff +4) Jintha-Alor radius must scale 1.35x -> 297y")
+    assertEq(j49.radius, 253, "Lv 49 (diff 0) Jintha-Alor radius must scale 1.15x -> 253y")
+    assertEq(findHazard(haz60, "jintha_alor"), nil, "Lv 60 outlevels Jintha-Alor (49+10) and must omit it")
+
+    -- 4) End-to-end RequestPath elite stronghold detouring + native routeOpts wiring
+    local savedLibStub = _G.LibStub
+    local capturedOpts92 = nil
+    local mockEngine = {
+        HasMap = function(inst) return inst == 0 end,
+        Route = function(inst, a, b, ro)
+            capturedOpts92 = ro
+            return {
+                state = "ready",
+                path = {
+                    { instanceID = inst, x = a.x, y = a.y, z = 0 },
+                    { instanceID = inst, x = (a.x + b.x) * 0.5, y = (a.y + b.y) * 0.5, z = 0 },
+                    { instanceID = inst, x = b.x, y = b.y, z = 0 },
+                },
+            }
+        end,
+    }
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then
+            return { ForeverNavigation = mockEngine }
+        end
+        return savedLibStub and savedLibStub(name)
+    end
+
+    tp:Cancel()
+    tp:ClearCache()
+    local haz55 = net:GetEliteHazards(0, 55)
+    local hg55 = assert(findHazard(haz55, "hearthglen"), "Lv 55 must include Hearthglen hazard")
+    local hgList = { hg55 }
+    local pathLiving = nil
+    tp:RequestPath(pWplA, pWplB, { faction = "Alliance", level = 55 }, {}, function(p, final)
+        if final then pathLiving = p end
+    end)
+    assertTrue(pathLiving ~= nil and #pathLiving >= 3, "Lv 55 RequestPath across Hearthglen must return detour path")
+    assertEq(capturedOpts92.style, "roads", "RequestPath in WPL at Lv 55 must pass style='roads' to engine")
+    assertTrue(capturedOpts92.dangerOverrides ~= nil and (capturedOpts92.dangerOverrides[1423] or 0) >= 4.5,
+        "RequestPath at Lv 55 must pass dangerOverrides into engine.Route")
+    assertEq(tp:CountHostileIntersections(pathLiving, hgList, pWplA, pWplB), 0,
+        "Living Lv 55 path must detour around Hearthglen elite stronghold (0 intersections)")
+
+    -- Objective inside Hearthglen routes straight into the stronghold
+    tp:ClearCache()
+    local pInsideHG = { uiMapID = 1422, instanceID = 0, x = 2893.7, y = -1539.8 }
+    local pathInside = nil
+    tp:RequestPath(pWplA, pInsideHG, { faction = "Alliance", level = 55 }, {}, function(p, final)
+        if final then pathInside = p end
+    end)
+    assertTrue(pathInside ~= nil and #pathInside >= 2, "Objective inside Hearthglen must still route directly into stronghold")
+
+    -- Ghost bypasses elite hazards cleanly
+    tp:ClearCache()
+    local pathGhost = nil
+    tp:RequestPath(pWplA, pWplB, { faction = "Alliance", level = 55, isGhost = true }, {}, function(p, final)
+        if final then pathGhost = p end
+    end)
+    assertEq(capturedOpts92.style, "fastest", "Ghost RequestPath must pass style='fastest'")
+    assertEq(capturedOpts92.dangerOverrides, nil, "Ghost RequestPath must not set dangerOverrides")
+    assertTrue(tp:CountHostileIntersections(pathGhost, hgList, pWplA, pWplB) >= 1,
+        "Ghost player must ignore Hearthglen elite hazard and take direct path")
+
+    tp:Cancel()
+    tp:ClearCache()
+    _G.LibStub = savedLibStub
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

@@ -166,11 +166,13 @@ TravelNetwork.ZONE_NAMES = {
 TravelNetwork._graphRevision = 0
 TravelNetwork._flightRouteCache = {}
 TravelNetwork._hostileHubsCache = {}
+TravelNetwork._eliteHazardsCache = {}
 
 function TravelNetwork:BumpGraphRevision()
     self._graphRevision = (self._graphRevision or 0) + 1
     self._flightRouteCache = {}
     self._hostileHubsCache = {}
+    self._eliteHazardsCache = {}
 end
 
 TravelNetwork.EXTRA_FACTION_HUBS = {
@@ -198,6 +200,126 @@ TravelNetwork.EXTRA_FACTION_HUBS = {
     { id = "orgrimmar_zep",     name = "Orgrimmar Zeppelin",   faction = "Horde",    instanceID = 1, x =  1330.0,  y = -4650.0, radius = 120 },
     { id = "undercity_zep",     name = "Undercity Zeppelin",   faction = "Horde",    instanceID = 0, x =  2066.0,  y =   285.0, radius = 120 },
 }
+
+TravelNetwork.ZONE_MOB_LEVELS = {
+    -- Eastern Kingdoms (instanceID = 0)
+    [1429] = { min = 1,  max = 12, instanceID = 0 }, -- Elwynn Forest
+    [1426] = { min = 1,  max = 12, instanceID = 0 }, -- Dun Morogh
+    [1420] = { min = 1,  max = 12, instanceID = 0 }, -- Tirisfal Glades
+    [1436] = { min = 10, max = 20, instanceID = 0 }, -- Westfall
+    [1432] = { min = 10, max = 20, eliteLevel = 19, instanceID = 0 }, -- Loch Modan
+    [1421] = { min = 10, max = 20, eliteLevel = 22, instanceID = 0 }, -- Silverpine Forest
+    [1433] = { min = 15, max = 25, eliteLevel = 26, instanceID = 0 }, -- Redridge Mountains
+    [1431] = { min = 18, max = 30, eliteLevel = 35, instanceID = 0 }, -- Duskwood
+    [1424] = { min = 20, max = 30, eliteLevel = 32, instanceID = 0 }, -- Hillsbrad Foothills
+    [1437] = { min = 20, max = 30, eliteLevel = 31, instanceID = 0 }, -- Wetlands
+    [1416] = { min = 30, max = 40, eliteLevel = 39, instanceID = 0 }, -- Alterac Mountains
+    [1417] = { min = 30, max = 40, eliteLevel = 40, instanceID = 0 }, -- Arathi Highlands
+    [1434] = { min = 30, max = 45, eliteLevel = 45, instanceID = 0 }, -- Stranglethorn Vale
+    [1418] = { min = 35, max = 45, eliteLevel = 45, instanceID = 0 }, -- Badlands
+    [1435] = { min = 35, max = 45, eliteLevel = 51, instanceID = 0 }, -- Swamp of Sorrows
+    [2548] = { min = 37, max = 45, instanceID = 0 }, -- Riverglades
+    [1425] = { min = 40, max = 50, eliteLevel = 51, instanceID = 0 }, -- The Hinterlands
+    [1427] = { min = 43, max = 50, eliteLevel = 50, instanceID = 0 }, -- Searing Gorge
+    [1419] = { min = 45, max = 55, eliteLevel = 60, instanceID = 0 }, -- Blasted Lands
+    [1428] = { min = 50, max = 59, eliteLevel = 59, instanceID = 0 }, -- Burning Steppes
+    [1422] = { min = 51, max = 58, eliteLevel = 58, instanceID = 0 }, -- Western Plaguelands
+    [1423] = { min = 53, max = 60, eliteLevel = 60, instanceID = 0 }, -- Eastern Plaguelands
+    [1430] = { min = 55, max = 60, eliteLevel = 60, instanceID = 0 }, -- Deadwind Pass
+    [1453] = { min = 1,  max = 1,  safe = true, instanceID = 0 }, -- Stormwind City
+    [1455] = { min = 1,  max = 1,  safe = true, instanceID = 0 }, -- Ironforge
+    [1458] = { min = 1,  max = 1,  safe = true, instanceID = 0 }, -- Undercity
+    -- Kalimdor (instanceID = 1)
+    [1411] = { min = 1,  max = 12, instanceID = 1 }, -- Durotar
+    [1412] = { min = 1,  max = 12, instanceID = 1 }, -- Mulgore
+    [1438] = { min = 1,  max = 12, instanceID = 1 }, -- Teldrassil
+    [1439] = { min = 10, max = 20, instanceID = 1 }, -- Darkshore
+    [1413] = { min = 10, max = 25, eliteLevel = 25, instanceID = 1 }, -- The Barrens
+    [1442] = { min = 15, max = 27, instanceID = 1 }, -- Stonetalon Mountains
+    [1440] = { min = 18, max = 30, eliteLevel = 30, instanceID = 1 }, -- Ashenvale
+    [1441] = { min = 25, max = 35, eliteLevel = 35, instanceID = 1 }, -- Thousand Needles
+    [1443] = { min = 30, max = 40, eliteLevel = 40, instanceID = 1 }, -- Desolace
+    [1445] = { min = 35, max = 45, eliteLevel = 44, instanceID = 1 }, -- Dustwallow Marsh
+    [1444] = { min = 40, max = 50, eliteLevel = 50, instanceID = 1 }, -- Feralas
+    [1446] = { min = 40, max = 50, eliteLevel = 50, instanceID = 1 }, -- Tanaris
+    [1447] = { min = 45, max = 55, eliteLevel = 56, instanceID = 1 }, -- Azshara
+    [1448] = { min = 48, max = 55, eliteLevel = 55, instanceID = 1 }, -- Felwood
+    [1449] = { min = 48, max = 55, eliteLevel = 55, instanceID = 1 }, -- Un'Goro Crater
+    [1450] = { min = 1,  max = 1,  safe = true, instanceID = 1 }, -- Moonglade
+    [1452] = { min = 53, max = 60, eliteLevel = 61, instanceID = 1 }, -- Winterspring
+    [1451] = { min = 55, max = 60, eliteLevel = 60, instanceID = 1 }, -- Silithus
+    [2482] = { min = 55, max = 60, eliteLevel = 60, instanceID = 1 }, -- Mount Hyjal
+    [1454] = { min = 1,  max = 1,  safe = true, instanceID = 1 }, -- Orgrimmar
+    [1456] = { min = 1,  max = 1,  safe = true, instanceID = 1 }, -- Thunder Bluff
+    [1457] = { min = 1,  max = 1,  safe = true, instanceID = 1 }, -- Darnassus
+    -- Zephras Isle (instanceID = 2991)
+    [2521] = { min = 1,  max = 60, instanceID = 2991 },
+}
+
+TravelNetwork.ELITE_HAZARDS = {
+    { id = "hearthglen",        name = "Hearthglen",        uiMapID = 1422, instanceID = 0, x =   2893.7, y = -1539.8, radius = 200, level = 56, elite = true },
+    { id = "andorhal",          name = "Andorhal",          uiMapID = 1422, instanceID = 0, x =   1388.7, y = -1432.3, radius = 175, level = 54, elite = true },
+    { id = "tyrs_hand",         name = "Tyrs Hand",         uiMapID = 1423, instanceID = 0, x =   1398.3, y = -5827.0, radius = 240, level = 58, elite = true },
+    { id = "stratholme_gate",   name = "Stratholme Gate",   uiMapID = 1423, instanceID = 0, x =   3247.3, y = -3589.9, radius = 170, level = 58, elite = true },
+    { id = "jintha_alor",       name = "Jintha-Alor",       uiMapID = 1425, instanceID = 0, x =   -407.0, y = -4000.5, radius = 220, level = 49, elite = true },
+    { id = "stromgarde",        name = "Stromgarde Keep",   uiMapID = 1417, instanceID = 0, x =  -1645.3, y = -1838.7, radius = 210, level = 38, elite = true },
+    { id = "alterac_ruins",     name = "Ruins of Alterac",  uiMapID = 1416, instanceID = 0, x =    548.0, y =  -392.7, radius = 180, level = 37, elite = true },
+    { id = "stonewatch",        name = "Stonewatch Keep",   uiMapID = 1433, instanceID = 0, x =  -9371.4, y = -3114.0, radius = 170, level = 24, elite = true },
+    { id = "grim_batol",        name = "Grim Batol",        uiMapID = 1437, instanceID = 0, x =  -4022.2, y = -3491.1, radius = 180, level = 30, elite = true },
+    { id = "sunken_temple_ext", name = "Pool of Tears",     uiMapID = 1435, instanceID = 0, x = -10446.6, y = -3828.5, radius = 190, level = 50, elite = true },
+    { id = "tainted_scar",      name = "The Tainted Scar",  uiMapID = 1419, instanceID = 0, x = -11571.7, y = -2347.2, radius = 210, level = 59, elite = true },
+    { id = "pillar_of_ash",     name = "Pillar of Ash",     uiMapID = 1428, instanceID = 0, x =  -8065.9, y = -1702.0, radius = 180, level = 55, elite = true },
+    { id = "dreadmaul_rock",    name = "Dreadmaul Rock",    uiMapID = 1428, instanceID = 0, x =  -7851.1, y = -2580.7, radius = 180, level = 56, elite = true },
+    { id = "jaedenar",          name = "Jaedenar",          uiMapID = 1448, instanceID = 1, x =   4871.7, y =  -485.8, radius = 190, level = 53, elite = true },
+    { id = "darkwhisper_gorge", name = "Darkwhisper Gorge", uiMapID = 1452, instanceID = 1, x =   4936.0, y = -4434.7, radius = 210, level = 60, elite = true },
+    { id = "mazthoril",         name = "Mazthoril",         uiMapID = 1452, instanceID = 1, x =   6119.3, y = -4363.7, radius = 170, level = 58, elite = true },
+    { id = "hive_regal",        name = "Hive Regal",        uiMapID = 1451, instanceID = 1, x =  -7654.1, y =   552.0, radius = 190, level = 59, elite = true },
+    { id = "hive_zora",         name = "Hive Zora",         uiMapID = 1451, instanceID = 1, x =  -7235.9, y =  1422.8, radius = 180, level = 58, elite = true },
+    { id = "hive_ashi",         name = "Hive Ashi",         uiMapID = 1451, instanceID = 1, x =  -6469.4, y =   865.5, radius = 180, level = 58, elite = true },
+    { id = "wyrmbog",           name = "Wyrmbog",           uiMapID = 1445, instanceID = 1, x =  -4623.3, y = -3705.0, radius = 200, level = 43, elite = true },
+}
+
+--- Returns level-range and elite metadata for a zone uiMapID.
+function TravelNetwork:GetZoneMobInfo(uiMapID)
+    return uiMapID and self.ZONE_MOB_LEVELS[uiMapID] or nil
+end
+
+--- Returns outdoor elite strongholds on an instance scaled by discrepancy against playerLevel.
+function TravelNetwork:GetEliteHazards(instanceID, playerLevel)
+    if type(playerLevel) ~= "number" or playerLevel <= 0 then
+        return {}
+    end
+    local lvBucket = math.floor(playerLevel)
+    self._eliteHazardsCache = self._eliteHazardsCache or {}
+    local cacheKey = tostring(instanceID or "all") .. ":" .. tostring(lvBucket)
+    if self._eliteHazardsCache[cacheKey] then
+        return self._eliteHazardsCache[cacheKey]
+    end
+    local out = {}
+    for _, h in ipairs(self.ELITE_HAZARDS or {}) do
+        if instanceID == nil or h.instanceID == instanceID then
+            local isElite = (h.elite ~= false)
+            local outlevelCutoff = isElite and 10 or 6
+            if lvBucket < (h.level + outlevelCutoff) then
+                local diff = h.level - lvBucket
+                local scale = (diff >= 4 and 1.35) or (diff >= 0 and 1.15) or 0.95
+                out[#out + 1] = {
+                    id = h.id,
+                    name = h.name,
+                    uiMapID = h.uiMapID,
+                    instanceID = h.instanceID,
+                    x = h.x,
+                    y = h.y,
+                    radius = math.floor((h.radius or 180) * scale + 0.5),
+                    level = h.level,
+                    elite = isElite,
+                }
+            end
+        end
+    end
+    self._eliteHazardsCache[cacheKey] = out
+    return out
+end
 
 --- Returns hostile major cities and settlements to route around on an instance for a player faction.
 function TravelNetwork:GetHostileHubs(playerFaction, instanceID)
