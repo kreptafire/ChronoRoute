@@ -180,6 +180,20 @@ function EventBus:SyncLiveAreaOverlap(pos, opts)
         CR.lastAreaRes = areaRes
     end
     local newSig = ComputeOverlapGroupSignature(plan, snap, areaRes)
+    local liveAreas = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.objectiveAreas
+    if not (areaRes and areaRes.suppress)
+        and type(liveAreas) == "table" and #liveAreas >= 2
+        and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.ReRankAreasForPlayer
+    then
+        if CR.Navigation.ObjectiveAreaGuidance:ReRankAreasForPlayer(liveAreas, snap.position) then
+            CR.Navigation.MapLines._lastRefreshKey = nil
+            CR.Navigation.MapLines._staticAreaKeys = {}
+            self._lastOverlapPlan = plan
+            self._lastOverlapGroupSig = newSig
+            self:DispatchPlan(plan, snap, { skipWatchSync = true })
+            return true
+        end
+    end
     if self._lastOverlapPlan ~= plan then
         local hadPrev = (self._lastOverlapGroupSig ~= nil)
         self._lastOverlapPlan = plan
@@ -245,6 +259,68 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         activeLeg, activeLegIdx = CR.Navigation.TravelOracle:GetActiveLeg(journey, snapshot.position, journeySnap)
         local isTravelPhase = journey and ((journey.legs and #journey.legs > 1) or (activeLeg and activeLeg.kind ~= "walk"))
         local steerPos = (isTravelPhase and activeLeg and activeLeg.to) or targetLoc
+
+        local objectiveAreas = nil
+        if not isTravelPhase and first.kind == "objective"
+            and CR.Navigation.ObjectiveAreaGuidance
+            and CR.Navigation.ObjectiveAreaGuidance.BuildObjectiveAreas
+        then
+            local qState = first.questID and snapshot and snapshot.activeQuests and snapshot.activeQuests[first.questID]
+            local finParts = {}
+            if qState and type(qState.objectives) == "table" then
+                for oi, ob in ipairs(qState.objectives) do
+                    local isDone = ob and (ob.finished == true or (type(ob.numRequired) == "number" and ob.numRequired > 0 and (ob.numFulfilled or 0) >= ob.numRequired))
+                    finParts[oi] = isDone and "1" or "0"
+                end
+            end
+            local areasKey = string.format("%s:%s:%s:%s",
+                tostring(first.id),
+                tostring(first.questID or 0),
+                tostring((targetLoc and targetLoc.uiMapID) or (snapshot.position and snapshot.position.uiMapID) or 0),
+                table.concat(finParts, ",")
+            )
+            if self._lastAreasKey == areasKey and self._lastAreasResult ~= nil then
+                objectiveAreas = self._lastAreasResult
+                if type(objectiveAreas) == "table" and CR.Navigation.ObjectiveAreaGuidance.ReRankAreasForPlayer then
+                    if CR.Navigation.ObjectiveAreaGuidance:ReRankAreasForPlayer(objectiveAreas, snapshot.position) and CR.Navigation.MapLines then
+                        CR.Navigation.MapLines._lastRefreshKey = nil
+                        CR.Navigation.MapLines._staticAreaKeys = {}
+                        CR.Navigation.MapLines._revision = (CR.Navigation.MapLines._revision or 0) + 1
+                    end
+                end
+            else
+                local prevPrimaryCenter = (type(self._lastAreasResult) == "table" and self._lastAreasResult[1]
+                    and self._lastAreasResult[1].questID == first.questID)
+                    and self._lastAreasResult[1].center or nil
+                local bt0, bm0 = prof and prof:Begin("ObjectiveAreaGuidance:BuildObjectiveAreas")
+                objectiveAreas = CR.Navigation.ObjectiveAreaGuidance:BuildObjectiveAreas(
+                    first, plan, snapshot.position, snapshot,
+                    { steerPos = targetLoc, prevPrimaryCenter = prevPrimaryCenter }
+                )
+                if prof and bt0 then prof:End("ObjectiveAreaGuidance:BuildObjectiveAreas", bt0, bm0) end
+                self._lastAreasKey = areasKey
+                self._lastAreasResult = objectiveAreas or false
+                if self._lastAreasResult == false then
+                    objectiveAreas = nil
+                end
+            end
+            if objectiveAreas == false then
+                objectiveAreas = nil
+            end
+            if type(objectiveAreas) == "table" and objectiveAreas[1]
+                and ((objectiveAreas[1].instanceID or 1) == (snapshot.position.instanceID or 1))
+            then
+                if CR.Navigation.ObjectiveAreaGuidance.Evaluate then
+                    areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, snapshot.position, plan and plan.graph, objectiveAreas)
+                end
+                if not (areaRes and areaRes.suppress) and (objectiveAreas[1].steerTarget or objectiveAreas[1].center) then
+                    steerPos = objectiveAreas[1].steerTarget or objectiveAreas[1].center
+                end
+            end
+        else
+            self._lastAreasKey = nil
+            self._lastAreasResult = nil
+        end
 
         local net = CR.Navigation.TravelNetwork
         local wSteer = (net and net.ToWorldPos and net:ToWorldPos(steerPos)) or steerPos
@@ -326,6 +402,9 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         end
 
         local cleanTitle = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+        if CR.UI.TrackerDock and CR.UI.TrackerDock.FilterRedundantDetail then
+            subtitle = CR.UI.TrackerDock:FilterRedundantDetail(cleanTitle, subtitle)
+        end
         local suppress = (not isTravelPhase) and (areaRes and areaRes.suppress == true)
         local markerKind = legKind
         if not isTravelPhase then
@@ -337,47 +416,6 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
             end
         end
         local badge = (CR.Navigation.MapLines and CR.Navigation.MapLines.GetRouteStyle and CR.Navigation.MapLines:GetRouteStyle(markerKind).badge) or "1"
-        local objectiveAreas = nil
-        if not isTravelPhase and first.kind == "objective"
-            and CR.Navigation.ObjectiveAreaGuidance
-            and CR.Navigation.ObjectiveAreaGuidance.BuildObjectiveAreas
-        then
-            local qState = first.questID and snapshot and snapshot.activeQuests and snapshot.activeQuests[first.questID]
-            local finParts = {}
-            if qState and type(qState.objectives) == "table" then
-                for oi, ob in ipairs(qState.objectives) do
-                    local isDone = ob and (ob.finished == true or (type(ob.numRequired) == "number" and ob.numRequired > 0 and (ob.numFulfilled or 0) >= ob.numRequired))
-                    finParts[oi] = isDone and "1" or "0"
-                end
-            end
-            local areasKey = string.format("%s:%s:%s:%s",
-                tostring(first.id),
-                tostring(first.questID or 0),
-                tostring((steerPos and steerPos.uiMapID) or (snapshot.position and snapshot.position.uiMapID) or 0),
-                table.concat(finParts, ",")
-            )
-            if self._lastAreasKey == areasKey and self._lastAreasResult ~= nil then
-                objectiveAreas = self._lastAreasResult
-            else
-                local bt0, bm0 = prof and prof:Begin("ObjectiveAreaGuidance:BuildObjectiveAreas")
-                objectiveAreas = CR.Navigation.ObjectiveAreaGuidance:BuildObjectiveAreas(
-                    first, plan, snapshot.position, snapshot,
-                    { steerPos = steerPos, title = cleanTitle, subtitle = subtitle }
-                )
-                if prof and bt0 then prof:End("ObjectiveAreaGuidance:BuildObjectiveAreas", bt0, bm0) end
-                self._lastAreasKey = areasKey
-                self._lastAreasResult = objectiveAreas or false
-                if self._lastAreasResult == false then
-                    objectiveAreas = nil
-                end
-            end
-            if objectiveAreas == false then
-                objectiveAreas = nil
-            end
-        else
-            self._lastAreasKey = nil
-            self._lastAreasResult = nil
-        end
         if CR.Navigation.MapLines and CR.Navigation.MapLines.SetObjectiveAreas then
             CR.Navigation.MapLines:SetObjectiveAreas(objectiveAreas, true)
         end
@@ -535,9 +573,15 @@ function EventBus:RefreshObjectiveProgressUI(plan, snapshot)
             local title = (td and td.FormatNodeLine and td:FormatNodeLine(first, plan.graph, snapshot)) or first.id
             local details = (td and td.ResolveLocationDetails and td:ResolveLocationDetails(first, plan.graph, snapshot)) or nil
             local cleanTitle = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+        if CR.UI.TrackerDock and CR.UI.TrackerDock.FilterRedundantDetail then
+            subtitle = CR.UI.TrackerDock:FilterRedundantDetail(cleanTitle, subtitle)
+        end
             local subtitle = (areaRes and areaRes.label)
                 and (details and (areaRes.label .. "\n" .. details) or areaRes.label)
                 or details
+            if td and td.FilterRedundantDetail then
+                subtitle = td:FilterRedundantDetail(cleanTitle, subtitle)
+            end
             CR.Navigation.Arrow:UpdateLabels(cleanTitle, subtitle, nil)
         end
         if td and td.Refresh then

@@ -146,7 +146,7 @@ end
 local function ReadSlotDetails(bag, slot)
     local cInfo = _G.C_Container and _G.C_Container.GetContainerItemInfo
     local legInfo = _G.GetContainerItemInfo
-    local itemID, itemLink, stackCount, quality, isBound, noValue
+    local itemID, itemLink, stackCount, quality, isBound, noValue, iconTex
     if type(cInfo) == "function" then
         local ok, info = pcall(cInfo, bag, slot)
         if ok and type(info) == "table" then
@@ -156,17 +156,18 @@ local function ReadSlotDetails(bag, slot)
             quality = info.quality
             isBound = info.isBound
             noValue = info.hasNoValue
+            iconTex = info.iconFileID
         end
     elseif type(legInfo) == "function" then
-        local ok, _, cnt, _, q, _, _, link, _, nv, id, bound = pcall(legInfo, bag, slot)
+        local ok, tex, cnt, _, q, _, _, link, _, nv, id, bound = pcall(legInfo, bag, slot)
         if ok then
-            stackCount, quality, itemLink, noValue, itemID, isBound = cnt, q, link, nv, id, bound
+            iconTex, stackCount, quality, itemLink, noValue, itemID, isBound = tex, cnt, q, link, nv, id, bound
         end
     end
     if not itemID and type(itemLink) == "string" then
         itemID = tonumber(itemLink:match("item:(%d+)"))
     end
-    return itemID, itemLink, stackCount or 1, quality, isBound == true, noValue == true
+    return itemID, itemLink, stackCount or 1, quality, isBound == true, noValue == true, iconTex
 end
 
 local function IsSlotQuestItem(bag, slot)
@@ -211,14 +212,15 @@ function VendorRouting:ScanBagsForAuctionItems(ahCutPct)
         local okN, numSlots = pcall(getNumSlots, bag)
         if okN and type(numSlots) == "number" and numSlots > 0 then
             for slot = 1, numSlots do
-                local itemID, itemLink, stackCount, quality, isBound = ReadSlotDetails(bag, slot)
+                local itemID, itemLink, stackCount, quality, isBound, _, slotIcon = ReadSlotDetails(bag, slot)
                 if itemID and not IsSlotQuestItem(bag, slot) then
-                    local itemName, classID, subClassID, bindType
+                    local itemName, classID, subClassID, bindType, infoIcon
                     if type(getInfo) == "function" then
-                        local okG, n, _, q2, _, _, _, _, _, _, _, _, cid, scid, bt = pcall(getInfo, itemLink or itemID)
+                        local okG, n, _, q2, _, _, _, _, _, _, tex, _, cid, scid, bt = pcall(getInfo, itemLink or itemID)
                         if okG then
                             itemName = n
                             if quality == nil then quality = q2 end
+                            infoIcon = tex
                             classID, subClassID, bindType = cid, scid, bt
                         end
                     end
@@ -233,11 +235,13 @@ function VendorRouting:ScanBagsForAuctionItems(ahCutPct)
                             if quality == 0 then
                                 summary.heldGreyCount = summary.heldGreyCount + 1
                             end
+                            local iconID = slotIcon or infoIcon or (_G.GetItemIcon and _G.GetItemIcon(itemID))
                             local entry = {
                                 bag = bag,
                                 slot = slot,
                                 itemID = itemID,
                                 itemLink = itemLink,
+                                icon = iconID,
                                 name = itemName or ("Item #" .. tostring(itemID)),
                                 quality = quality,
                                 qty = res.qty,
@@ -265,6 +269,109 @@ function VendorRouting:ScanBagsForAuctionItems(ahCutPct)
     self._lastAHSummary = summary
     self._ahScanDirty = nil
     return summary
+end
+
+local DURABILITY_SLOT_NAMES = {
+    [1] = "Head",
+    [3] = "Shoulder",
+    [5] = "Chest",
+    [6] = "Waist",
+    [7] = "Legs",
+    [8] = "Feet",
+    [9] = "Wrist",
+    [10] = "Hands",
+    [16] = "Main Hand",
+    [17] = "Off Hand",
+    [18] = "Ranged",
+}
+
+function VendorRouting:GetTrashAndDurabilityBreakdown()
+    local trashItems = {}
+    local totalTrashCopper = 0
+    local getNumSlots = (_G.C_Container and _G.C_Container.GetContainerNumSlots) or _G.GetContainerNumSlots
+    local getInfo = (_G.C_Item and _G.C_Item.GetItemInfo) or _G.GetItemInfo
+    if type(getNumSlots) == "function" then
+        local maxBag = _G.NUM_BAG_SLOTS or 4
+        for bag = 0, maxBag do
+            local okN, numSlots = pcall(getNumSlots, bag)
+            if okN and type(numSlots) == "number" and numSlots > 0 then
+                for slot = 1, numSlots do
+                    local itemID, itemLink, stackCount, quality, _, noValue, slotIcon = ReadSlotDetails(bag, slot)
+                    if itemID and quality == 0 and not noValue and not IsSlotQuestItem(bag, slot) then
+                        local itemName, unitPrice, infoIcon
+                        if type(getInfo) == "function" then
+                            local okG, n, _, _, _, _, _, _, _, _, tex, sellPrice = pcall(getInfo, itemLink or itemID)
+                            if okG then
+                                itemName = n
+                                infoIcon = tex
+                                unitPrice = type(sellPrice) == "number" and sellPrice or 0
+                            end
+                        end
+                        unitPrice = unitPrice or 0
+                        local totalPrice = unitPrice * (stackCount or 1)
+                        totalTrashCopper = totalTrashCopper + totalPrice
+                        trashItems[#trashItems + 1] = {
+                            bag = bag,
+                            slot = slot,
+                            itemID = itemID,
+                            itemLink = itemLink,
+                            name = itemName or ("Trash #" .. tostring(itemID)),
+                            icon = slotIcon or infoIcon or (_G.GetItemIcon and _G.GetItemIcon(itemID)),
+                            count = stackCount or 1,
+                            unitPrice = unitPrice,
+                            totalPrice = totalPrice,
+                        }
+                    end
+                end
+            end
+        end
+    end
+    table.sort(trashItems, function(a, b)
+        if a.totalPrice ~= b.totalPrice then return a.totalPrice > b.totalPrice end
+        return (a.itemID or 0) < (b.itemID or 0)
+    end)
+
+    local durItems = {}
+    local lowestPct = 100
+    local damagedSlots = 0
+    if type(_G.GetInventoryItemDurability) == "function" then
+        for slot = 1, 18 do
+            local okD, cur, maxD = pcall(_G.GetInventoryItemDurability, slot)
+            if okD and type(cur) == "number" and type(maxD) == "number" and maxD > 0 then
+                if cur < maxD then
+                    damagedSlots = damagedSlots + 1
+                    local pct = math.floor((cur / maxD) * 100 + 0.5)
+                    if pct < lowestPct then lowestPct = pct end
+                    durItems[#durItems + 1] = {
+                        slot = slot,
+                        slotName = DURABILITY_SLOT_NAMES[slot] or ("Slot " .. tostring(slot)),
+                        cur = cur,
+                        max = maxD,
+                        pct = pct,
+                    }
+                end
+            end
+        end
+    end
+    table.sort(durItems, function(a, b)
+        if a.pct ~= b.pct then return a.pct < b.pct end
+        return a.slot < b.slot
+    end)
+
+    local cap = CR.Compat and CR.Compat.CharacterAPI
+    local freeBags = cap and cap.GetFreeBagSlots and cap:GetFreeBagSlots() or nil
+
+    return {
+        trashItems = trashItems,
+        trashStacks = #trashItems,
+        totalTrashCopper = totalTrashCopper,
+        freeBagSlots = freeBags,
+        durability = {
+            lowestPct = lowestPct,
+            damagedSlots = damagedSlots,
+            items = durItems,
+        },
+    }
 end
 
 function VendorRouting:GetCachedAHSummary()

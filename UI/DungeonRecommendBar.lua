@@ -134,7 +134,7 @@ function DungeonRecommendBar:EnsureFrame()
 
     local btn = _G.CreateFrame("Button", "ChronoRouteDungeonBannerBtn", body)
     btn:SetPoint("TOPLEFT", body, "TOPLEFT", 4, -3)
-    btn:SetPoint("BOTTOMRIGHT", body, "BOTTOMRIGHT", -4, 3)
+    btn:SetPoint("BOTTOMRIGHT", body, "BOTTOMRIGHT", -30, 3)
     if btn.EnableMouse then btn:EnableMouse(true) end
     if btn.RegisterForClicks then btn:RegisterForClicks("LeftButtonUp") end
     if btn.SetFrameLevel then btn:SetFrameLevel((body:GetFrameLevel() or 1) + 5) end
@@ -163,6 +163,50 @@ function DungeonRecommendBar:EnsureFrame()
 
     btn:SetScript("OnClick", function()
         local rec = DungeonRecommendBar._currentRec
+        if rec and CR.UI.InfoPopups and CR.UI.InfoPopups.ToggleDungeonPopup then
+            CR.UI.InfoPopups:ToggleDungeonPopup(rec)
+        end
+    end)
+    btn:SetScript("OnEnter", function(selfBtn)
+        if _G.GameTooltip and DungeonRecommendBar._currentRec then
+            local rec = DungeonRecommendBar._currentRec
+            _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
+            _G.GameTooltip:SetText(string.format("%s (%d-%d)", rec.name, rec.minLevel, rec.maxLevel))
+            _G.GameTooltip:AddLine("Click to inspect Dungeon Prep quest status. Use the Route icon on the right to start/stop Dungeon Prep.", 1, 1, 1, true)
+            _G.GameTooltip:Show()
+        end
+    end)
+    btn:SetScript("OnLeave", function()
+        if _G.GameTooltip then _G.GameTooltip:Hide() end
+    end)
+
+    local routeBtn = _G.CreateFrame("Button", "ChronoRouteDungeonRouteBtn", body)
+    routeBtn:SetSize(22, 22)
+    routeBtn:SetPoint("RIGHT", body, "RIGHT", -5, 0)
+    if routeBtn.EnableMouse then routeBtn:EnableMouse(true) end
+    if routeBtn.RegisterForClicks then routeBtn:RegisterForClicks("LeftButtonUp") end
+    if routeBtn.SetFrameLevel then routeBtn:SetFrameLevel((body:GetFrameLevel() or 1) + 6) end
+    routeBtn:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD")
+
+    local rBg = routeBtn:CreateTexture(nil, "BACKGROUND")
+    rBg:SetAllPoints(routeBtn)
+    if rBg.SetColorTexture then rBg:SetColorTexture(0.08, 0.06, 0.02, 0.82) end
+    routeBtn.bg = rBg
+
+    local rIcon = routeBtn:CreateTexture(nil, "ARTWORK")
+    rIcon:SetPoint("TOPLEFT", routeBtn, "TOPLEFT", 2, -2)
+    rIcon:SetPoint("BOTTOMRIGHT", routeBtn, "BOTTOMRIGHT", -2, 2)
+    rIcon:SetTexture("Interface\\AddOns\\ChronoRoute\\Assets\\Icon.tga")
+    routeBtn.icon = rIcon
+
+    local rGlow = routeBtn:CreateTexture(nil, "OVERLAY")
+    rGlow:SetAllPoints(routeBtn)
+    if rGlow.SetColorTexture then rGlow:SetColorTexture(1.00, 0.84, 0.18, 0.40) end
+    rGlow:Hide()
+    routeBtn.glow = rGlow
+
+    routeBtn:SetScript("OnClick", function()
+        local rec = DungeonRecommendBar._currentRec
         if rec then
             if rec.isActiveFocus == true and CR.ReturnToAutoMode then
                 CR:ReturnToAutoMode()
@@ -171,20 +215,23 @@ function DungeonRecommendBar:EnsureFrame()
             end
         end
     end)
-    btn:SetScript("OnEnter", function(selfBtn)
+    routeBtn:SetScript("OnEnter", function(selfBtn)
         if _G.GameTooltip and DungeonRecommendBar._currentRec then
             local rec = DungeonRecommendBar._currentRec
             _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
-            _G.GameTooltip:SetText(string.format("%s (%d-%d)", rec.name, rec.minLevel, rec.maxLevel))
-            _G.GameTooltip:AddLine("Click to activate Dungeon Prep (use Skip '>' on any prep quest you don't want).", 1, 1, 1, true)
+            _G.GameTooltip:SetText(rec.isActiveFocus and "Dungeon Prep Active — Return to Auto" or "Start Dungeon Prep Route", 1.0, 0.85, 0.25)
+            _G.GameTooltip:AddLine(rec.isActiveFocus
+                and "Click to cancel Dungeon Prep and return to Auto Leveling."
+                or string.format("Click to route Dungeon Prep quests for %s.", rec.name), 1, 1, 1, true)
             _G.GameTooltip:Show()
         end
     end)
-    btn:SetScript("OnLeave", function()
+    routeBtn:SetScript("OnLeave", function()
         if _G.GameTooltip then _G.GameTooltip:Hide() end
     end)
 
     f.button = btn
+    f.routeBtn = routeBtn
     f:Hide()
     self.frame = f
     return f
@@ -250,9 +297,9 @@ function DungeonRecommendBar:Refresh(anchorFrame, snapshot, graph, explicitWidth
         end
     else
         if (rec.missingCount or 0) > 0 then
-            info = string.format("%d active, %d missing — Click to prep", rec.activeCount or 0, rec.missingCount or 0)
+            info = string.format("%d active, %d missing — Click for details", rec.activeCount or 0, rec.missingCount or 0)
         else
-            info = string.format("%d active, ready! — Click to enter", rec.activeCount or 0)
+            info = string.format("%d active, ready! — Click for details", rec.activeCount or 0)
         end
     end
     local totalH = 62
@@ -264,6 +311,13 @@ function DungeonRecommendBar:Refresh(anchorFrame, snapshot, graph, explicitWidth
 
     f.button.titleTxt:SetText(title)
     f.button.infoTxt:SetText(info)
+    if f.routeBtn then
+        if f.routeBtn.SetAlpha then f.routeBtn:SetAlpha(isActive and 1.0 or 0.78) end
+        if f.routeBtn.glow then
+            if isActive and f.routeBtn.glow.Show then f.routeBtn.glow:Show()
+            elseif not isActive and f.routeBtn.glow.Hide then f.routeBtn.glow:Hide() end
+        end
+    end
     f:SetHeight(totalH)
     f:Show()
     self._lastFrame = f

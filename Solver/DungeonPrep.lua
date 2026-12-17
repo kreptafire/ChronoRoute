@@ -275,6 +275,142 @@ function DungeonPrep:ListDungeons(snapshot, graph, options)
     return out
 end
 
+local function ResolveQuestZoneName(recOrLoc, snapshot)
+    local mID = nil
+    if type(recOrLoc) == "table" then
+        mID = recOrLoc.m or recOrLoc.uiMapID or recOrLoc.z or recOrLoc.zoneMapID
+        if not mID then
+            local sts = recOrLoc.starters or recOrLoc.st
+            if type(sts) == "table" and sts[1] then
+                mID = sts[1].m or sts[1].uiMapID
+            end
+        end
+    elseif type(recOrLoc) == "number" then
+        mID = recOrLoc
+    end
+    if type(mID) ~= "number" or mID <= 0 then return nil end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if net and type(net.ZONE_NAMES) == "table" and net.ZONE_NAMES[mID] then
+        return net.ZONE_NAMES[mID]
+    end
+    if _G.C_Map and type(_G.C_Map.GetMapInfo) == "function" then
+        local ok, info = pcall(_G.C_Map.GetMapInfo, mID)
+        if ok and info and type(info.name) == "string" and info.name ~= "" then
+            return info.name
+        end
+    end
+    return nil
+end
+
+function DungeonPrep:GetDungeonBreakdown(dungeonID, snapshot, graph, options)
+    if not dungeonID then return nil end
+    snapshot = snapshot or CR.lastSnapshot or {}
+    options = options or {}
+    local activeQuests = snapshot.activeQuests or {}
+    local skippedQuests, skippedNodes = GetSkippedSets(snapshot, options.collapsed, options)
+    local pbg = CR.Providers and CR.Providers.PrebuiltGraph
+    local ds = pbg and pbg:GetDataset(snapshot.flavor or (CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever")
+    local dMeta = ds and ds.dungeons and ds.dungeons[dungeonID]
+    if not dMeta then return nil end
+    local rawQuests = (ds and ds.quests) or {}
+
+    local items = {}
+    local activeCount, missingCount, completedCount, skippedCount = 0, 0, 0, 0
+    for _, qID in ipairs(dMeta.q or {}) do
+        local qObj = (graph and graph.quests and graph.quests[qID]) or rawQuests[qID]
+        if qObj and IsQuestEligibleBasic(qObj, snapshot) then
+            local qName = qObj.name or qObj.n or ("Quest " .. tostring(qID))
+            local qLvl = qObj.questLevel or qObj.ql or qObj.minLevel or qObj.ml or (dMeta.ml or 1)
+            local zName = ResolveQuestZoneName(qObj, snapshot)
+            if IsCompleted(qID, snapshot) then
+                completedCount = completedCount + 1
+                items[#items + 1] = {
+                    questID = qID,
+                    name = qName,
+                    level = qLvl,
+                    status = "completed",
+                    statusText = "Completed",
+                    zoneName = zName,
+                    isComplete = true,
+                }
+            elseif activeQuests[qID] then
+                activeCount = activeCount + 1
+                local aq = activeQuests[qID]
+                local stText = "In quest log"
+                if aq.isComplete then
+                    stText = "Ready to turn in"
+                elseif type(aq.objectives) == "table" and #aq.objectives > 0 then
+                    local doneCnt = 0
+                    for _, ob in ipairs(aq.objectives) do
+                        if ob and ob.finished then doneCnt = doneCnt + 1 end
+                    end
+                    stText = string.format("%d/%d objectives", doneCnt, #aq.objectives)
+                end
+                items[#items + 1] = {
+                    questID = qID,
+                    name = qName,
+                    level = qLvl,
+                    status = "active",
+                    statusText = stText,
+                    zoneName = zName,
+                    isComplete = aq.isComplete == true,
+                }
+            elseif not IsUnpickableForPrep(qID, qObj, snapshot, options.collapsed, options) then
+                if IsQuestOrPrereqSkipped(qID, graph, snapshot, skippedQuests, skippedNodes) then
+                    skippedCount = skippedCount + 1
+                    items[#items + 1] = {
+                        questID = qID,
+                        name = qName,
+                        level = qLvl,
+                        status = "skipped",
+                        statusText = zName and ("Skipped (" .. zName .. ")") or "Skipped",
+                        zoneName = zName,
+                    }
+                else
+                    missingCount = missingCount + 1
+                    local stText = zName and ("Pick up in " .. zName) or "Available to pick up"
+                    local hasPrereq = (type(qObj.prereqAll or qObj.pr) == "table" and #(qObj.prereqAll or qObj.pr) > 0)
+                        or (qObj.parentQuestID or qObj.pq) ~= nil
+                    if hasPrereq then
+                        stText = stText .. " (chain)"
+                    end
+                    items[#items + 1] = {
+                        questID = qID,
+                        name = qName,
+                        level = qLvl,
+                        status = "missing",
+                        statusText = stText,
+                        zoneName = zName,
+                    }
+                end
+            end
+        end
+    end
+
+    local statusRank = { active = 1, missing = 2, skipped = 3, completed = 4 }
+    table.sort(items, function(a, b)
+        local ra, rb = statusRank[a.status] or 9, statusRank[b.status] or 9
+        if ra ~= rb then return ra < rb end
+        if a.level ~= b.level then return a.level < b.level end
+        return a.questID < b.questID
+    end)
+
+    return {
+        id = dungeonID,
+        name = dMeta.n or ("Dungeon " .. tostring(dungeonID)),
+        minLevel = dMeta.ml or 1,
+        maxLevel = dMeta.xl or 60,
+        zoneMapID = dMeta.z,
+        zoneName = ResolveQuestZoneName(dMeta, snapshot),
+        activeCount = activeCount,
+        missingCount = missingCount,
+        completedCount = completedCount,
+        skippedCount = skippedCount,
+        totalEligible = activeCount + missingCount + completedCount + skippedCount,
+        items = items,
+    }
+end
+
 --- Builds pickup-only nodes for missing dungeon quests plus full pickup->obj->turnin chains for outside prereqs,
 --- ending with a synthetic "Enter <Dungeon>" entrance node.
 function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot, options)

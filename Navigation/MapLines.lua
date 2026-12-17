@@ -1272,10 +1272,11 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
         local usedBranch = 0
         if branchPool and not suppressed and playerPos then
             local branchThick = baseThickness * 0.72 * invScale
+            local guid = CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
             for _, area in ipairs(self.objectiveAreas) do
                 if not area.isPrimary and area.center and type(area.outline) == "table" and #area.outline >= 3 then
-                    local dist = net and net.PlanarDistance and net:PlanarDistance(playerPos, area.center) or math.huge
-                    if dist > ((area.radiusYards or 80) * 0.90) then
+                    local insideArea = guid and guid.IsPointInArea and guid:IsPointInArea(playerPos, area)
+                    if not insideArea then
                         local branchPts = self:GetSecondaryBranchPoints(area, playerPos)
                         if branchPts and #branchPts >= 2 then
                             local prevBX, prevBY = ProjectToWorldMapNormalized(branchPts[1], mapID)
@@ -1575,7 +1576,9 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
                 end
 
                 if not suppressed and not area.isPrimary and area.center then
-                    if cDist > ((area.radiusYards or 80) * 0.90) then
+                    local guid = CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
+                    local insideArea = guid and guid.IsPointInArea and guid:IsPointInArea(playerPos, area)
+                    if not insideArea then
                         local branchPts = self:GetSecondaryBranchPoints(area, playerPos)
                         if branchPts and #branchPts >= 2 then
                             local bpx, bpy = ProjectMinimapNormalized(branchPts[1], wp, net, radius, rotate, sinF, cosF)

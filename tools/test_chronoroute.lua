@@ -6298,7 +6298,7 @@ do
     assertTrue(vbH > 0 and vbMock:IsShown(), "VendorAlertBar must appear when trash/low gear/bags-full detected")
     assertEq(vbMock:GetWidth(), 264, "VendorAlertBar must sync width with TrackerDock")
     assertTrue(vbMock.button.titleTxt._text:find("Trull", 1, true) ~= nil, "VendorAlertBar title must show repair vendor name")
-    assertTrue(vbMock.button.infoTxt._text:find("Click to route", 1, true) ~= nil, "VendorAlertBar subtitle must prompt click-to-route")
+    assertTrue(vbMock.button.infoTxt._text:find("Click for details", 1, true) ~= nil, "VendorAlertBar subtitle must prompt click for details")
 
     -- 2) Clicking banner requests detour -> Step #1 becomes Trull; OnMerchantClosed resets & resumes quest route
     CR.EventBus.MarkDirty = function() end
@@ -6307,7 +6307,7 @@ do
     assertEq(pDetour.orderedNodes[1].kind, "vendor", "RequestVendorDetour must route Step #1 to vendor")
     assertEq(pDetour.orderedNodes[1].npcID, 11104, "User-requested detour must target Trull")
     vb:Refresh(anchorMock, fullSnap, pDetour, 264)
-    assertTrue(vbMock.button.infoTxt._text:find("Click to resume", 1, true) ~= nil, "Active vendor detour must allow click-to-resume")
+    assertTrue(vbMock.button.infoTxt._text:find("Routing", 1, true) ~= nil, "Active vendor detour must show Routing status")
     vr:OnMerchantClosed()
     assertEq(vr:IsDetourActive(), false, "Closing merchant must clear user vendor detour and resume questing")
 
@@ -12442,6 +12442,712 @@ do
     CR.Config.db.observedFlightPaths = savedDbPaths
     net:BumpGraphRevision()
     oracle:ClearCache()
+end
+
+print("[Test 82] Explicit quest/bar Route buttons & InfoPopups (Dungeon Prep, Repair/AH, Route Overview)")
+do
+    local CR = _G.ChronoRoute
+    local rqt = assert(CR.Automation.RouteQuestTracker, "RouteQuestTracker required")
+    local dp = assert(CR.Solver.DungeonPrep, "DungeonPrep required")
+    local vr = assert(CR.Automation.VendorRouting, "VendorRouting required")
+    local ip = assert(CR.UI.InfoPopups, "InfoPopups required")
+    local dbBar = assert(CR.UI.DungeonRecommendBar, "DungeonRecommendBar required")
+    local vaBar = assert(CR.UI.VendorAlertBar, "VendorAlertBar required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+
+    local savedCF = _G.CreateFrame
+    local savedUIParent = _G.UIParent
+    local savedSpecial = _G.UISpecialFrames
+    local savedCQL = _G.C_QuestLog
+    local savedCCont = _G.C_Container
+    local savedGetItemInfo = _G.GetItemInfo
+    local savedCItem = _G.C_Item
+    local savedDur = _G.GetInventoryItemDurability
+    local savedTooltip = _G.GameTooltip
+    local savedHook = _G.hooksecurefunc
+    local savedTracker = _G.QuestObjectiveTracker
+    local savedCampTracker = _G.CampaignQuestObjectiveTracker
+    local savedScroll = _G.QuestScrollFrame
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedMode = CR.Config:Get("mode")
+    local savedPinned = CR.Config.charDb.manualPinnedQuestID
+    local savedSelectManual = CR.SelectManualTargetQuest
+    local savedReturnAuto = CR.ReturnToAutoMode
+    local savedReqVendor = vr.RequestVendorDetour
+    local savedCanVendor = vr.CancelVendorDetour
+    local savedReqAH = vr.RequestAHDetour
+    local savedCanAH = vr.CancelAHDetour
+    local savedDungeonFrame = ip.dungeonFrame
+    local savedVendorFrame = ip.vendorFrame
+    local savedRouteFrame = ip.routeFrame
+    local savedDbBarFrame = dbBar.frame
+    local savedDbBarRec = dbBar._currentRec
+    local savedVaBarFrame = vaBar.frame
+    local savedTdFrame = td.frame
+    local savedMarkDirty = CR.EventBus.MarkDirty
+
+    local function MakeWidget()
+        local w = { _shown = true, _scripts = {}, _text = "", _alpha = 1, _level = 1, _enabled = true }
+        function w:SetSize(x, y) self._w, self._h = x, y end
+        function w:SetWidth(x) self._w = x end
+        function w:SetHeight(y) self._h = y end
+        function w:GetWidth() return self._w or 264 end
+        function w:GetHeight() return self._h or 200 end
+        function w:SetPoint() end
+        function w:ClearAllPoints() end
+        function w:SetAllPoints() end
+        function w:EnableMouse() end
+        function w:RegisterForClicks() end
+        function w:RegisterForDrag() end
+        function w:SetFrameStrata() end
+        function w:SetFrameLevel(l) self._level = l end
+        function w:GetFrameLevel() return self._level or 1 end
+        function w:SetClampedToScreen() end
+        function w:SetMovable() end
+        function w:StartMoving() end
+        function w:StopMovingOrSizing() end
+        function w:Show() self._shown = true end
+        function w:Hide() self._shown = false end
+        function w:IsShown() return self._shown == true end
+        function w:SetBackdrop() end
+        function w:SetBackdropColor() end
+        function w:SetBackdropBorderColor() end
+        function w:SetTexture(t) self._tex = t end
+        function w:SetColorTexture(r, g, b, a) self._color = { r, g, b, a } end
+        function w:SetTexCoord() end
+        function w:SetVertexColor(r, g, b, a) self._vcolor = { r, g, b, a } end
+        function w:SetBlendMode() end
+        function w:SetAlpha(a) self._alpha = a end
+        function w:SetRotation() end
+        function w:SetText(t) self._text = t end
+        function w:GetText() return self._text end
+        function w:SetTextColor() end
+        function w:SetJustifyH() end
+        function w:SetWordWrap() end
+        function w:SetHideCountdownNumbers() end
+        function w:SetDrawBling() end
+        function w:SetDrawEdge() end
+        function w:SetDrawSwipe() end
+        function w:SetReverse() end
+        function w:SetSwipeTexture() end
+        function w:SetSwipeColor() end
+        function w:SetEnabled(v) self._enabled = (v ~= false) end
+        function w:Enable() self._enabled = true end
+        function w:Disable() self._enabled = false end
+        function w:IsEnabled() return self._enabled ~= false end
+        function w:SetHighlightTexture() local tex = MakeWidget(); return tex end
+        function w:CreateTexture() return MakeWidget() end
+        function w:CreateFontString() return MakeWidget() end
+        function w:SetScript(ev, fn) self._scripts[ev] = fn end
+        function w:GetScript(ev) return self._scripts[ev] end
+        function w:Click()
+            if self._scripts.OnClick then self._scripts.OnClick(self) end
+        end
+        return w
+    end
+
+    _G.UIParent = MakeWidget()
+    _G.UISpecialFrames = {}
+    _G.GameTooltip = MakeWidget()
+    function _G.GameTooltip:SetOwner() end
+    function _G.GameTooltip:AddLine() end
+    _G.CreateFrame = function(ftype, name, parent, template)
+        local f = MakeWidget()
+        if template == "BasicFrameTemplateWithInset" then
+            f.TitleText = MakeWidget()
+            f.CloseButton = MakeWidget()
+        end
+        return f
+    end
+
+    -- 1) RouteQuestTracker: no click/supertrack hijacking; explicit Route buttons attached & toggle pin
+    local hookedNames = {}
+    _G.hooksecurefunc = function(a, b)
+        hookedNames[tostring(b or a)] = true
+    end
+    local dummyBlock = MakeWidget()
+    dummyBlock.questID = 7001
+    _G.QuestObjectiveTracker = {
+        LayoutContents = function() end,
+        OnBlockHeaderClick = function() end,
+        GetExistingBlock = function(_, qID) return (qID == 7001) and dummyBlock or nil end,
+    }
+    _G.CampaignQuestObjectiveTracker = nil
+    rqt._hooksInstalled = false
+    rqt:InstallHooks()
+    assertEq(hookedNames["OnBlockHeaderClick"], nil, "InstallHooks must NOT hook OnBlockHeaderClick")
+    assertEq(hookedNames["ObjectiveTracker_OnBlockHeaderClick"], nil, "InstallHooks must NOT hook ObjectiveTracker_OnBlockHeaderClick")
+    assertEq(rqt:OnSuperTrackingChanged(), false, "OnSuperTrackingChanged must return false (never hijack clicks)")
+
+    _G.C_QuestLog = {
+        GetNumQuestWatches = function() return 1 end,
+        GetQuestIDForQuestWatchIndex = function() return 7001 end,
+    }
+    local qlRow = MakeWidget()
+    qlRow.questID = 7001
+    local mockScroll = {
+        Contents = { GetChildren = function() return qlRow end },
+    }
+    rqt:UpdateTrackerRouteButtons({ orderedNodes = { { id = "obj:7001:1", kind = "objective", questID = 7001 } } }, {}, _G.QuestObjectiveTracker)
+    rqt:UpdateQuestLogRouteButtons(mockScroll)
+    local bBtn = rqt:GetBlockRouteButton(dummyBlock)
+    local qBtn = rqt:GetQuestLogRouteButton(qlRow)
+    assertTrue(bBtn ~= nil and bBtn:IsShown() and bBtn._crQuestID == 7001, "Objectives tracker block must get a visible Route button")
+    assertTrue(qBtn ~= nil and qBtn:IsShown() and qBtn._crQuestID == 7001, "Quest log row must get a visible Route button")
+
+    CR.SelectManualTargetQuest = function(_, qID)
+        CR.Config:Set("mode", "target")
+        CR.Config.charDb.manualPinnedQuestID = qID
+        return true
+    end
+    CR.ReturnToAutoMode = function()
+        CR.Config:Set("mode", "auto")
+        CR.Config.charDb.manualPinnedQuestID = nil
+    end
+    assertEq(rqt:OnRouteButtonClicked(7001), "pinned", "Route button must pin target quest")
+    assertEq(CR.Config.charDb.manualPinnedQuestID, 7001, "manualPinnedQuestID must be set to 7001")
+    assertEq(rqt:OnRouteButtonClicked(7001), "unpinned", "Clicking same Route button again must unpin back to Auto")
+
+    -- 2) DungeonPrep:GetDungeonBreakdown & InfoPopups + DungeonRecommendBar split
+    local snapT82 = {
+        faction = "Alliance",
+        level = 55,
+        position = { instanceID = 0, uiMapID = 1435, x = 50, y = 50, coordSpace = "map" },
+        completedQuests = { [1475] = true },
+        activeQuests = {
+            [3446] = {
+                questID = 3446,
+                title = "Into the Depths",
+                isComplete = false,
+                objectives = { { finished = false } },
+            },
+        },
+    }
+    local bd = dp:GetDungeonBreakdown(1477, snapT82, { quests = {} })
+    assertTrue(bd ~= nil and bd.totalEligible >= 2, "GetDungeonBreakdown(1477) must return eligible Sunken Temple quests")
+    assertTrue(bd.activeCount >= 1 and bd.completedCount >= 1, "GetDungeonBreakdown must count active and completed quests")
+
+    dbBar.frame = nil
+    CR.EventBus.MarkDirty = function() end
+    CR.lastSnapshot = snapT82
+    ip.dungeonFrame = nil
+    ip.vendorFrame = nil
+    ip.routeFrame = nil
+
+    dbBar:Refresh(MakeWidget(), snapT82, { orderedNodes = {}, graph = { quests = {} } }, 264)
+    assertTrue(dbBar.frame ~= nil and dbBar.frame.button ~= nil and dbBar.frame.routeBtn ~= nil, "DungeonRecommendBar must build body button + routeBtn")
+    CR.Config:Set("mode", "auto")
+    dbBar.frame.button:Click()
+    assertTrue(ip.dungeonFrame ~= nil and ip.dungeonFrame:IsShown(), "Clicking Dungeon bar body must open Dungeon Prep Status popup")
+    assertEq(CR.Config:Get("mode"), "auto", "Clicking Dungeon bar body must NOT start dungeon prep routing")
+    dbBar.frame.routeBtn:Click()
+    assertEq(CR.Config:Get("mode"), "dungeon_prep", "Clicking Dungeon bar routeBtn must start dungeon prep mode")
+
+    -- 3) VendorRouting:GetTrashAndDurabilityBreakdown & InfoPopups tabs + VendorAlertBar split
+    _G.NUM_BAG_SLOTS = 0
+    _G.C_Container = {
+        GetContainerNumSlots = function(b) return b == 0 and 2 or 0 end,
+        GetContainerItemInfo = function(_, s)
+            if s == 1 then
+                return { itemID = 49999, hyperlink = "|cff9d9d9d|Hitem:49999|h[Broken Fang]|h|r", stackCount = 3, quality = 0, hasNoValue = false, iconFileID = 134000 }
+            elseif s == 2 then
+                return { itemID = 50001, hyperlink = "|cff1eff00|Hitem:50001|h[Dreamscale]|h|r", stackCount = 2, quality = 2, hasNoValue = false, iconFileID = 134001 }
+            end
+            return nil
+        end,
+    }
+    _G.C_Item = {
+        GetItemInfo = function(id)
+            if tostring(id):find("49999") then return "Broken Fang", nil, 0, nil, nil, nil, nil, nil, nil, 134000, 125 end
+            if tostring(id):find("50001") then return "Dreamscale", nil, 2, nil, nil, nil, nil, nil, nil, 134001, 500 end
+            return nil
+        end,
+    }
+    _G.GetItemInfo = _G.C_Item.GetItemInfo
+    _G.GetInventoryItemDurability = function(slot)
+        if slot == 16 then return 25, 100 end
+        return 100, 100
+    end
+    local vbd = vr:GetTrashAndDurabilityBreakdown()
+    assertEq(#vbd.trashItems, 1, "GetTrashAndDurabilityBreakdown must detect grey trash item")
+    assertEq(vbd.totalTrashCopper, 375, "Grey trash stack total must sum correctly")
+    assertEq(vbd.durability.lowestPct, 25, "Damaged slot durability percentage must be captured")
+
+    ip:ToggleVendorPopup("ah")
+    assertTrue(ip.vendorFrame ~= nil and ip.vendorFrame:IsShown() and ip._vendorTab == "ah", "ToggleVendorPopup('ah') must open Auction House tab")
+    ip.vendorFrame.vendorTabBtn:Click()
+    assertEq(ip._vendorTab, "vendor", "Clicking Repair & Trash tab must switch _vendorTab to vendor")
+
+    local vendorDetourCalls, ahDetourCalls = 0, 0
+    vr.RequestVendorDetour = function() vendorDetourCalls = vendorDetourCalls + 1 end
+    vr.CancelVendorDetour = function() end
+    vr.RequestAHDetour = function() ahDetourCalls = ahDetourCalls + 1 end
+    vr.CancelAHDetour = function() end
+    vaBar.frame = nil
+    local fVa = vaBar:EnsureFrame(MakeWidget())
+    vaBar._currentNode = { kind = "vendor", vendorName = "Trull" }
+    vaBar._currentAH = { vendorName = "Auctioneer" }
+    ip:HideAll()
+    fVa.vendorBtn:Click()
+    assertTrue(ip.vendorFrame:IsShown() and ip._vendorTab == "vendor", "Clicking Vendor row must open Vendor breakdown tab")
+    assertEq(vendorDetourCalls, 0, "Clicking Vendor row must NOT start vendor detour")
+    fVa.vendorBtn.routeBtn:Click()
+    assertEq(vendorDetourCalls, 1, "Clicking Vendor routeBtn must trigger vendor detour")
+    fVa.ahBtn:Click()
+    assertEq(ip._vendorTab, "ah", "Clicking AH row must switch to AH tab")
+    assertEq(ahDetourCalls, 0, "Clicking AH row must NOT start AH detour")
+    fVa.ahBtn.routeBtn:Click()
+    assertEq(ahDetourCalls, 1, "Clicking AH routeBtn must trigger AH detour")
+
+    -- 4) TrackerDock bodyClickBtn opens Full Route Overview
+    CR.currentPlan = {
+        orderedNodes = {
+            { id = "pickup:7001", kind = "pickup", questID = 7001 },
+            { id = "obj:7001:1", kind = "objective", questID = 7001 },
+            { id = "turnin:7001", kind = "turnin", questID = 7001 },
+        },
+        graph = {
+            quests = { [7001] = { questID = 7001, name = "Road Test Quest", questLevel = 55 } },
+        },
+    }
+    td.frame = nil
+    local fTd = td:EnsureFrame()
+    assertTrue(fTd ~= nil and fTd.bodyClickBtn ~= nil, "TrackerDock must create bodyClickBtn")
+    fTd.bodyClickBtn:Click()
+    assertTrue(ip.routeFrame ~= nil and ip.routeFrame:IsShown(), "Clicking TrackerDock body must open Full Route Overview")
+    assertTrue(ip.routeFrame.rows[1]:IsShown(), "Full Route Overview must render ordered step rows")
+
+    -- Restore globals and state
+    ip:HideAll()
+    _G.CreateFrame = savedCF
+    _G.UIParent = savedUIParent
+    _G.UISpecialFrames = savedSpecial
+    _G.C_QuestLog = savedCQL
+    _G.C_Container = savedCCont
+    _G.GetItemInfo = savedGetItemInfo
+    _G.C_Item = savedCItem
+    _G.GetInventoryItemDurability = savedDur
+    _G.GameTooltip = savedTooltip
+    _G.hooksecurefunc = savedHook
+    _G.QuestObjectiveTracker = savedTracker
+    _G.CampaignQuestObjectiveTracker = savedCampTracker
+    _G.QuestScrollFrame = savedScroll
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    CR.Config:Set("mode", savedMode)
+    CR.Config.charDb.manualPinnedQuestID = savedPinned
+    CR.SelectManualTargetQuest = savedSelectManual
+    CR.ReturnToAutoMode = savedReturnAuto
+    vr.RequestVendorDetour = savedReqVendor
+    vr.CancelVendorDetour = savedCanVendor
+    vr.RequestAHDetour = savedReqAH
+    vr.CancelAHDetour = savedCanAH
+    CR.EventBus.MarkDirty = savedMarkDirty
+    ip.dungeonFrame = savedDungeonFrame
+    ip.vendorFrame = savedVendorFrame
+    ip.routeFrame = savedRouteFrame
+    dbBar.frame = savedDbBarFrame
+    dbBar._currentRec = savedDbBarRec
+    vaBar.frame = savedVaBarFrame
+    td.frame = savedTdFrame
+end
+
+print("[Test 83] Opposite-faction city & establishment avoidance in TerrainPathfinder and TravelOracle")
+do
+    local CR = _G.ChronoRoute
+    local net = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+
+    -- 1) GetHostileHubs classification
+    local aKal = net:GetHostileHubs("Alliance", 1)
+    local hEK = net:GetHostileHubs("Horde", 0)
+    local function hasHub(list, pat)
+        for _, h in ipairs(list) do
+            if h.name and h.name:find(pat, 1, true) then return true end
+        end
+        return false
+    end
+    assertTrue(hasHub(aKal, "Orgrimmar"), "Alliance Kalimdor hostile hubs must include Orgrimmar")
+    assertTrue(hasHub(aKal, "Camp Mojache"), "Alliance Kalimdor hostile hubs must include Camp Mojache")
+    assertTrue(not hasHub(aKal, "Stormwind"), "Alliance hostile hubs must not include Stormwind")
+    assertTrue(not hasHub(aKal, "Gadgetzan"), "Alliance hostile hubs must exclude neutral Gadgetzan")
+    assertTrue(not hasHub(aKal, "Everlook"), "Alliance hostile hubs must exclude neutral Everlook")
+    assertTrue(not hasHub(aKal, "Ratchet"), "Alliance hostile hubs must exclude neutral Ratchet")
+    assertTrue(not hasHub(aKal, "Cenarion Hold"), "Alliance hostile hubs must exclude neutral Cenarion Hold")
+    assertTrue(not hasHub(aKal, "Moonglade"), "Alliance hostile hubs must exclude neutral Moonglade")
+
+    assertTrue(hasHub(hEK, "Stormwind"), "Horde EK hostile hubs must include Stormwind")
+    assertTrue(hasHub(hEK, "Lakeshire"), "Horde EK hostile hubs must include Lakeshire")
+    assertTrue(not hasHub(hEK, "Undercity"), "Horde hostile hubs must exclude Undercity")
+    assertTrue(not hasHub(hEK, "Grom'gol"), "Horde hostile hubs must exclude Grom'gol")
+    assertTrue(not hasHub(hEK, "Booty Bay"), "Horde hostile hubs must exclude neutral Booty Bay")
+    assertTrue(not hasHub(hEK, "Light's Hope"), "Horde hostile hubs must exclude neutral Light's Hope Chapel")
+    assertTrue(not hasHub(hEK, "Thorium Point"), "Horde hostile hubs must exclude neutral Thorium Point")
+
+    -- 2) TerrainPathfinder avoids Camp Mojache (-4422, 198) for living Alliance, not Horde / Ghost / inside-hub
+    local savedLibStub = _G.LibStub
+    local mojache = { x = -4422.0, y = 198.0 }
+    local westPt = { instanceID = 1, x = -4422.0, y = 520.0 }
+    local eastPt = { instanceID = 1, x = -4422.0, y = -120.0 }
+    local mockEngine = {
+        HasMap = function(inst) return inst == 1 end,
+        Route = function(inst, a, b)
+            return {
+                state = "ready",
+                path = {
+                    { instanceID = inst, x = a.x, y = a.y, z = 0 },
+                    { instanceID = inst, x = (a.x + b.x) * 0.5, y = (a.y + b.y) * 0.5, z = 0 },
+                    { instanceID = inst, x = b.x, y = b.y, z = 0 },
+                },
+            }
+        end,
+    }
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then
+            return { ForeverNavigation = mockEngine }
+        end
+        return savedLibStub and savedLibStub(name)
+    end
+    tp:Cancel()
+    tp:ClearCache()
+
+    local gotAlliance = nil
+    tp:RequestPath(westPt, eastPt, { faction = "Alliance", level = 50 }, {}, function(p, final)
+        if final then gotAlliance = p end
+    end)
+    assertTrue(gotAlliance ~= nil and #gotAlliance >= 3, "Alliance RequestPath must compute detour path")
+    local hitsA = tp:CountHostileIntersections(gotAlliance, aKal, westPt, eastPt)
+    assertEq(hitsA, 0, "Living Alliance path must detour around Camp Mojache (0 hostile intersections)")
+
+    tp:ClearCache()
+    local gotHorde = nil
+    tp:RequestPath(westPt, eastPt, { faction = "Horde", level = 50 }, {}, function(p, final)
+        if final then gotHorde = p end
+    end)
+    assertTrue(gotHorde ~= nil, "Horde RequestPath must succeed through Camp Mojache")
+    assertTrue(tp:CountHostileIntersections(gotHorde, aKal, westPt, eastPt) >= 1, "Horde path should go directly through Horde Camp Mojache")
+
+    tp:ClearCache()
+    local gotGhost = nil
+    tp:RequestPath(westPt, eastPt, { faction = "Alliance", level = 50, isGhost = true }, {}, function(p, final)
+        if final then gotGhost = p end
+    end)
+    assertTrue(gotGhost ~= nil and tp:CountHostileIntersections(gotGhost, aKal, westPt, eastPt) >= 1, "Ghost player ignores hostile hub guards and takes shortest path")
+
+    local insideTo = { instanceID = 1, x = mojache.x + 20, y = mojache.y }
+    assertEq(tp:CountHostileIntersections({ westPt, insideTo }, aKal, westPt, insideTo), 0, "Targeting inside a hub must not trigger avoidance block")
+
+    -- 3) TravelOracle fallback polyline bends around Camp Mojache for Alliance living players
+    local bendA = oracle:GetGroundPolyline(westPt, eastPt, { faction = "Alliance" })
+    assertEq(tp:CountHostileIntersections(bendA, aKal, westPt, eastPt), 0, "TravelOracle fallback polyline must bend around Camp Mojache for Alliance")
+    local bendH = oracle:GetGroundPolyline(westPt, eastPt, { faction = "Horde" })
+    assertTrue(tp:CountHostileIntersections(bendH, aKal, westPt, eastPt) >= 1, "TravelOracle fallback polyline stays direct for Horde")
+
+    tp:Cancel()
+    tp:ClearCache()
+    _G.LibStub = savedLibStub
+end
+
+print("[Test 84] Fragmented quest mob clusters: closest cluster primary route + dotted lines to the rest")
+do
+    local CR = _G.ChronoRoute
+    local guid = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+
+    local savedSpawnOverride = guid._spawnQueryOverride
+    local savedQMOverride = guid._questieMapOverride
+    local savedReqPath = tp.RequestPath
+    local savedReqBranch = tp.RequestSecondaryBranchPaths
+    local savedReusable = tp.GetReusablePath
+    local savedIsAvail = tp.IsAvailable
+    local savedSetRoute = ml.SetRoute
+    local savedSetAreas = ml.SetObjectiveAreas
+    local savedSetMarker = ml.SetTargetMarker
+    local savedArrowSet = CR.Navigation.Arrow and CR.Navigation.Arrow.SetTarget
+    local savedOnPlanUpdated = CR.Automation.RouteQuestTracker.OnPlanUpdated
+    local savedLastPlan = CR.currentPlan
+    local savedLastSnap = CR.lastSnapshot
+
+    guid:InvalidateCache()
+    eb._lastSteerKey = nil
+    eb._lastAreasKey = nil
+    eb._lastAreasResult = nil
+
+    -- Feralas (1444) fragmented spawns across 4 clusters:
+    -- Player is at (69.0, 48.8). Closest cluster is SE (~74, 52), while node.locations[1] points to far SW (~52, 65).
+    guid._questieMapOverride = function(qID)
+        if qID == 8801 then
+            return {
+                -- Far SW cluster (contains node.locations[1])
+                { uiMapID = 1444, x = 51.0, y = 64.0 },
+                { uiMapID = 1444, x = 52.5, y = 66.0 },
+                { uiMapID = 1444, x = 53.5, y = 63.5 },
+                -- Closest SE cluster (nearest to player at 69, 48.8)
+                { uiMapID = 1444, x = 74.0, y = 51.5 },
+                -- Distant ESE cluster
+                { uiMapID = 1444, x = 86.0, y = 56.0 },
+                -- Distant NW cluster
+                { uiMapID = 1444, x = 54.0, y = 34.0 },
+            }
+        end
+        return {}
+    end
+
+    local playerPos = { uiMapID = 1444, instanceID = 1, x = 69.0, y = 48.8, mapX = 69.0, mapY = 48.8, coordSpace = "map" }
+    local farSwLoc = { uiMapID = 1444, instanceID = 1, x = 52.0, y = 65.0, mapX = 52.0, mapY = 65.0, npcID = 5357, coordSpace = "map" }
+    local fragNode = {
+        id = "obj:8801:1",
+        kind = "objective",
+        questID = 8801,
+        objectiveKind = "kill",
+        locations = { farSwLoc },
+    }
+    local fakePlan = {
+        orderedNodes = { fragNode },
+        graph = { quests = { [8801] = { questID = 8801, name = "Fragmented Hive Test", objectives = {} } } },
+    }
+    local fakeSnap = {
+        faction = "Alliance",
+        level = 48,
+        position = playerPos,
+        activeQuests = { [8801] = { questID = 8801, objectives = { { finished = false } } } },
+    }
+
+    local areas = guid:BuildObjectiveAreas(fragNode, fakePlan, playerPos, fakeSnap, { steerPos = farSwLoc })
+    assertTrue(type(areas) == "table" and #areas == 4, "4 fragmented spawn clusters must produce 4 objective areas")
+    assertEq(areas[1].isPrimary, true, "Closest fragmented cluster to player must be primary (isPrimary=true)")
+    assertTrue((areas[1].center.mapX or 0) > 70 and (areas[1].center.mapY or 0) < 55,
+        "Primary area must be the closest SE cluster (~74, 51.5) rather than far SW steerPos")
+    assertEq(areas[2].isPrimary, false, "Secondary clusters must have isPrimary=false")
+    assertEq(areas[3].isPrimary, false, "Third cluster must have isPrimary=false")
+    assertEq(areas[4].isPrimary, false, "Fourth cluster must have isPrimary=false")
+
+    -- Moving slightly closer does not immediately flip inside 35y hysteresis; moving across triggers ReRank
+    assertEq(guid:ReRankAreasForPlayer(areas, playerPos), false, "Already-closest cluster must return false on ReRank")
+    local movedNearSW = { uiMapID = 1444, instanceID = 1, x = 54.0, y = 62.0, mapX = 54.0, mapY = 62.0, coordSpace = "map" }
+    assertEq(guid:ReRankAreasForPlayer(areas, movedNearSW), true, "Moving close to SW cluster must re-rank SW to primary")
+    assertTrue((areas[1].center.mapX or 0) < 56 and (areas[1].center.mapY or 0) > 60, "SW cluster must become areas[1] after move")
+
+    -- EventBus:DispatchPlan steers solid smartroute to closest cluster and requests dotted secondary branches
+    eb._lastAreasKey = nil
+    eb._lastAreasResult = nil
+    local requestedTo, requestedBranches = nil, nil
+    tp.RequestPath = function(_, _, toPos)
+        requestedTo = toPos
+        return true
+    end
+    tp.RequestSecondaryBranchPaths = function(_, _, passedAreas)
+        requestedBranches = passedAreas
+        return true
+    end
+    tp.GetReusablePath = function() return nil end
+    tp.IsAvailable = function() return false end
+    CR.Automation.RouteQuestTracker.OnPlanUpdated = function() end
+    local setAreasArg = nil
+    ml.SetObjectiveAreas = function(_, a) setAreasArg = a end
+    ml.SetRoute = function() end
+    ml.SetTargetMarker = function() end
+    if CR.Navigation.Arrow then CR.Navigation.Arrow.SetTarget = function() end end
+
+    eb:DispatchPlan(fakePlan, fakeSnap, { skipWatchSync = true })
+    assertTrue(requestedTo ~= nil and (requestedTo.mapX or 0) > 70,
+        "EventBus:DispatchPlan must aim smartroute RequestPath to closest SE cluster, not far SW loc")
+    assertTrue(type(requestedBranches) == "table" and #requestedBranches == 4,
+        "EventBus:DispatchPlan must request dotted secondary branches for remaining clusters")
+    assertTrue(type(setAreasArg) == "table" and #setAreasArg == 4, "SetObjectiveAreas must receive all 4 fragmented areas")
+
+    -- MapLines renders dotted branch segments to every secondary cluster outside IsPointInArea
+    guid._spawnQueryOverride = savedSpawnOverride
+    guid._questieMapOverride = savedQMOverride
+    tp.RequestPath = savedReqPath
+    tp.RequestSecondaryBranchPaths = savedReqBranch
+    tp.GetReusablePath = savedReusable
+    tp.IsAvailable = savedIsAvail
+    ml.SetRoute = savedSetRoute
+    ml.SetObjectiveAreas = savedSetAreas
+    ml.SetTargetMarker = savedSetMarker
+    if CR.Navigation.Arrow and savedArrowSet then CR.Navigation.Arrow.SetTarget = savedArrowSet end
+    CR.Automation.RouteQuestTracker.OnPlanUpdated = savedOnPlanUpdated
+    CR.currentPlan = savedLastPlan
+    CR.lastSnapshot = savedLastSnap
+    eb._lastAreasKey = nil
+    eb._lastAreasResult = nil
+    eb._lastSteerKey = nil
+    guid:InvalidateCache()
+
+    -- Verify MapLines:UpdateWorldMap renders branch segments even when secondary area has large radiusYards
+    local savedCF = _G.CreateFrame
+    local savedWM = _G.WorldMapFrame
+    local savedWBP = ml.worldBranchPool
+    local savedWAP = ml.worldAreaPool
+    local savedWFP = ml.worldFillPool
+    local savedWP = ml.worldPool
+    local savedLF = ml.worldLineFrame
+    local savedObjAreas = ml.objectiveAreas
+    local function MakeMapWidget()
+        local w = { _shown = false }
+        function w:SetSize() end
+        function w:SetWidth() end
+        function w:SetHeight() end
+        function w:GetWidth() return 800 end
+        function w:GetHeight() return 533 end
+        function w:GetScale() return 1 end
+        function w:GetFrameLevel() return 10 end
+        function w:SetFrameLevel() end
+        function w:SetPoint() end
+        function w:ClearAllPoints() end
+        function w:SetAllPoints() end
+        function w:EnableMouse() end
+        function w:Show() self._shown = true end
+        function w:Hide() self._shown = false end
+        function w:IsShown() return self._shown end
+        function w:CreateTexture() return MakeMapWidget() end
+        function w:CreateLine()
+            local ln = MakeMapWidget()
+            function ln:SetThickness() end
+            function ln:SetColorTexture() end
+            function ln:SetVertexColor() end
+            function ln:SetStartPoint() end
+            function ln:SetEndPoint() end
+            return ln
+        end
+        function w:SetTexture() end
+        function w:SetColorTexture() end
+        function w:SetVertexColor() end
+        return w
+    end
+    _G.CreateFrame = function() return MakeMapWidget() end
+    local canvas = MakeMapWidget()
+    canvas._shown = true
+    local scrollContainer = MakeMapWidget()
+    scrollContainer.Child = canvas
+    _G.WorldMapFrame = {
+        IsShown = function() return true end,
+        GetMapID = function() return 1444 end,
+        GetCanvas = function() return canvas end,
+        ScrollContainer = scrollContainer,
+    }
+    ml.worldPool, ml.worldAreaPool, ml.worldFillPool, ml.worldBranchPool = {}, {}, {}, {}
+    ml.worldLineFrame = nil
+    ml._lastRefreshKey = nil
+    ml._staticAreaKeys = {}
+    areas[2].radiusYards = 600 -- artificially large radius so old 0.90*r check would skip
+    ml:SetObjectiveAreas(areas, true)
+    ml:SetRoute({ playerPos, areas[1].center }, false, false, "walk")
+    ml:UpdateWorldMap({ playerPos, areas[1].center }, false, playerPos)
+    local shownBranchSegs = 0
+    for _, seg in ipairs(ml.worldBranchPool) do
+        if seg and seg.line and seg.line:IsShown() then
+            shownBranchSegs = shownBranchSegs + 1
+        end
+    end
+    assertTrue(shownBranchSegs > 0, "MapLines must draw dotted branch segments to fragmented secondary areas even with large radius")
+
+    ml:HidePool(ml.worldPool)
+    ml:HidePool(ml.worldAreaPool)
+    ml:HidePool(ml.worldFillPool)
+    ml:HidePool(ml.worldBranchPool)
+    ml.worldPool, ml.worldAreaPool, ml.worldFillPool, ml.worldBranchPool = savedWP, savedWAP, savedWFP, savedWBP
+    ml.worldLineFrame = savedLF
+    ml.objectiveAreas = savedObjAreas
+    ml._lastRefreshKey = nil
+    ml._staticAreaKeys = {}
+    _G.WorldMapFrame = savedWM
+    _G.CreateFrame = savedCF
+end
+
+print("[Test 85] Suppress redundant At:/To: destination labels on Crazy Arrow and TrackerDock")
+do
+    local CR = _G.ChronoRoute
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local arrow = assert(CR.Navigation.Arrow, "Arrow required")
+
+    -- 1) Suppress redundant standalone At:/To: lines
+    assertEq(td:FilterRedundantDetail("Fly from Aerie Peak, The Hinterlands to Ironforge, Dun Morogh", "At: Ironforge"), nil,
+        "Redundant 'At: Ironforge' must be suppressed")
+    assertEq(td:FilterRedundantDetail("|cffffd200Travel:|r Fly from Aerie Peak, The Hinterlands to Ironforge, Dun Morogh", "To: Ironforge"), nil,
+        "Redundant 'To: Ironforge' must be suppressed")
+    assertEq(td:FilterRedundantDetail("|cffffd200Travel:|r Deeprun Tram: Ironforge -> Stormwind", "To: Stormwind City"), nil,
+        "Redundant 'To: Stormwind City' must be suppressed")
+    assertEq(td:FilterRedundantDetail("Repair at Ironforge", "3 trash · Gear 40%\nAt: Ironforge"), "3 trash · Gear 40%",
+        "Multi-line detail must drop only the redundant At: line")
+
+    -- 2) Preserve non-redundant destinations and NPC-specific lines
+    assertEq(td:FilterRedundantDetail("|cffffd200Travel:|r Walk to flight master", "To: Everlook"), "To: Everlook",
+        "Non-redundant 'To: Everlook' must be preserved")
+    assertEq(td:FilterRedundantDetail("Turn in: Rhapsody's Tale", "To: Brohann Caskbelly — Stormwind City"),
+        "To: Brohann Caskbelly — Stormwind City", "NPC Turn-in line must be preserved")
+    assertEq(td:FilterRedundantDetail("Turn in: Ironforge Report", "To: King Magni — Ironforge"),
+        "To: King Magni — Ironforge", "NPC Turn-in line sharing zone word must be preserved")
+
+    -- 3) EventBus:DispatchPlan suppresses redundant Arrow subtitle on active taxi leg
+    local savedPlanJourney = oracle.PlanJourney
+    local savedGetActiveLeg = oracle.GetActiveLeg
+    local savedArrowSetTarget = arrow.SetTarget
+    local savedOnPlanUpdated = CR.Automation.RouteQuestTracker.OnPlanUpdated
+    local savedSetRoute = CR.Navigation.MapLines.SetRoute
+    local savedSetAreas = CR.Navigation.MapLines.SetObjectiveAreas
+    local savedSetMarker = CR.Navigation.MapLines.SetTargetMarker
+    local savedLastPlan = CR.currentPlan
+    local savedLastSnap = CR.lastSnapshot
+
+    local arrowArg = nil
+    oracle.PlanJourney = function()
+        return {
+            seconds = 70,
+            mode = "taxi",
+            legs = {
+                {
+                    kind = "taxi",
+                    label = "Fly from Aerie Peak, The Hinterlands to Ironforge, Dun Morogh",
+                    from = { instanceID = 0, uiMapID = 1425, x = 282.07, y = -2001.23 },
+                    to = { instanceID = 0, uiMapID = 1455, x = -4821.13, y = -1152.40 },
+                    seconds = 70,
+                },
+            },
+        }
+    end
+    oracle.GetActiveLeg = function(_, j) return j.legs[1], 1 end
+    arrow.SetTarget = function(_, opts) arrowArg = opts end
+    CR.Automation.RouteQuestTracker.OnPlanUpdated = function() end
+    CR.Navigation.MapLines.SetRoute = function() end
+    CR.Navigation.MapLines.SetObjectiveAreas = function() end
+    CR.Navigation.MapLines.SetTargetMarker = function() end
+
+    eb:DispatchPlan({
+        orderedNodes = {
+            {
+                id = "turnin:9999",
+                kind = "turnin",
+                questID = 9999,
+                locations = { { instanceID = 0, uiMapID = 1453, x = -8832, y = 484 } },
+            },
+        },
+        graph = { quests = { [9999] = { questID = 9999, name = "Stormwind Arrival" } } },
+    }, {
+        faction = "Alliance",
+        level = 55,
+        position = { instanceID = 0, uiMapID = 1425, x = 282.07, y = -2001.23 },
+    }, { skipWatchSync = true })
+
+    assertTrue(arrowArg ~= nil, "Arrow:SetTarget must be called on DispatchPlan")
+    assertEq(arrowArg.subtitle, nil, "Arrow subtitle 'At: Ironforge' must be suppressed when flight label already names Ironforge")
+
+    oracle.PlanJourney = savedPlanJourney
+    oracle.GetActiveLeg = savedGetActiveLeg
+    arrow.SetTarget = savedArrowSetTarget
+    CR.Automation.RouteQuestTracker.OnPlanUpdated = savedOnPlanUpdated
+    CR.Navigation.MapLines.SetRoute = savedSetRoute
+    CR.Navigation.MapLines.SetObjectiveAreas = savedSetAreas
+    CR.Navigation.MapLines.SetTargetMarker = savedSetMarker
+    CR.currentPlan = savedLastPlan
+    CR.lastSnapshot = savedLastSnap
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

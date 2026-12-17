@@ -49,5 +49,6 @@ UI\VendorAlertBar.lua
 UI\ClassTrainerAlertBar.lua
 UI\ModePanel.lua
 UI\RoutePickerPanel.lua
+UI\InfoPopups.lua
 UI\TrackerDock.lua
 Core\EventBus.lua

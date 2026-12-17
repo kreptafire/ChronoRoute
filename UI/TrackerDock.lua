@@ -395,6 +395,35 @@ function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
     return placePart
 end
 
+--- Strips redundant "At: <zone>" or "To: <zone>" detail lines when primaryText already names that destination.
+function TrackerDock:FilterRedundantDetail(primaryText, detailText)
+    if type(detailText) ~= "string" or detailText == "" then
+        return nil
+    end
+    if type(primaryText) ~= "string" or primaryText == "" then
+        return detailText
+    end
+    local cleanPrimary = primaryText:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):lower()
+    local kept = {}
+    for line in detailText:gmatch("([^\n]+)") do
+        local drop = false
+        local payload = line:match("^%s*At:%s*(.+)$") or line:match("^%s*To:%s*(.+)$")
+        if payload and not payload:find(" — ", 1, true) then
+            local pLow = payload:match("^%s*(.-)%s*$"):lower()
+            local core = pLow:gsub("^the%s+", ""):gsub("%s+city$", "")
+            if (pLow ~= "" and cleanPrimary:find(pLow, 1, true) ~= nil)
+                or (#core >= 4 and cleanPrimary:find(core, 1, true) ~= nil)
+            then
+                drop = true
+            end
+        end
+        if not drop then
+            kept[#kept + 1] = line
+        end
+    end
+    return #kept > 0 and table.concat(kept, "\n") or nil
+end
+
 local function QueryItemNameCompat(itemID)
     if type(itemID) ~= "number" or itemID <= 0 then return nil end
     if _G.C_Item and type(_G.C_Item.GetItemNameByID) == "function" then
@@ -760,6 +789,7 @@ function TrackerDock:EnsureFrame()
     local returnBtn = _G.CreateFrame("Button", "ChronoRouteReturnAutoBtn", body, "UIPanelButtonTemplate")
     returnBtn:SetSize(48, 18)
     returnBtn:SetPoint("TOPRIGHT", body, "TOPRIGHT", -6, -3)
+    if returnBtn.SetFrameLevel then returnBtn:SetFrameLevel((body:GetFrameLevel() or 1) + 5) end
     returnBtn:SetText("Auto")
     returnBtn:SetScript("OnClick", function()
         if CR.ReturnToAutoMode then
@@ -768,6 +798,34 @@ function TrackerDock:EnsureFrame()
     end)
     returnBtn:Hide()
     f.returnBtn = returnBtn
+
+    local bodyClickBtn = _G.CreateFrame("Button", "ChronoRouteTrackerBodyClickBtn", body)
+    bodyClickBtn:SetPoint("TOPLEFT", body, "TOPLEFT", 2, -2)
+    bodyClickBtn:SetPoint("BOTTOMRIGHT", body, "BOTTOMRIGHT", -2, 2)
+    if bodyClickBtn.EnableMouse then bodyClickBtn:EnableMouse(true) end
+    if bodyClickBtn.RegisterForClicks then bodyClickBtn:RegisterForClicks("LeftButtonUp") end
+    if bodyClickBtn.SetFrameLevel then bodyClickBtn:SetFrameLevel((body:GetFrameLevel() or 1) + 1) end
+    if bodyClickBtn.SetHighlightTexture then
+        local hl = bodyClickBtn:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD")
+        if hl and hl.SetAlpha then hl:SetAlpha(0.22) end
+    end
+    bodyClickBtn:SetScript("OnClick", function()
+        if CR.UI.InfoPopups and CR.UI.InfoPopups.ToggleRouteOverview then
+            CR.UI.InfoPopups:ToggleRouteOverview()
+        end
+    end)
+    bodyClickBtn:SetScript("OnEnter", function(selfBtn)
+        if _G.GameTooltip then
+            _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
+            _G.GameTooltip:SetText("ChronoRoute — Full Route Overview", 1.0, 0.85, 0.25)
+            _G.GameTooltip:AddLine("Click anywhere on this window to view the full route overview.", 1, 1, 1, true)
+            _G.GameTooltip:Show()
+        end
+    end)
+    bodyClickBtn:SetScript("OnLeave", function()
+        if _G.GameTooltip then _G.GameTooltip:Hide() end
+    end)
+    f.bodyClickBtn = bodyClickBtn
 
     local stepText = body:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
     stepText:SetPoint("TOPLEFT", body, "TOPLEFT", 10, -24)
@@ -1811,6 +1869,7 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
         end
     end
     f.stepText:SetText(primaryLine)
+    dirStr = self:FilterRedundantDetail(primaryLine, dirStr)
 
     if f.dirText then
         if dirStr and dirStr ~= "" then

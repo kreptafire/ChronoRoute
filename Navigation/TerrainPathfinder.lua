@@ -212,8 +212,9 @@ function TerrainPathfinder:ComputeDestKey(toPos, opts, snapshot)
     end
     local inst = wTo.instanceID or 1
     local style = (opts and opts.inQuestArea) and "fastest" or "balanced"
+    local faction = (snapshot and snapshot.faction) or "Alliance"
     local ghostTag = IsGhostSnapshot(snapshot) and ":ghost" or ""
-    local destKey = string.format("%d:%.1f:%.1f:%s%s", inst, wTo.x, wTo.y, style, ghostTag)
+    local destKey = string.format("%d:%.1f:%.1f:%s:%s%s", inst, wTo.x, wTo.y, style, faction, ghostTag)
     return destKey, wTo, style
 end
 
@@ -277,6 +278,239 @@ local function CopyRouteOpts(routeOpts, goalPos, originPos)
     if goalPos then copy.walkingGoal = goalPos end
     if originPos then copy.walkingOrigin = originPos end
     return copy
+end
+
+local function PointInHub(pt, hub, pad)
+    if not pt or not hub or type(pt.x) ~= "number" or type(pt.y) ~= "number" then
+        return false
+    end
+    local r = (hub.radius or 145) + (pad or 0)
+    local dx = pt.x - (hub.x or 0)
+    local dy = pt.y - (hub.y or 0)
+    return (dx * dx + dy * dy) <= (r * r)
+end
+
+local function SegmentHitsCircle(ax, ay, bx, by, cx, cy, r)
+    local dx, dy = bx - ax, by - ay
+    local lenSq = dx * dx + dy * dy
+    local t = 0
+    if lenSq > 1e-9 then
+        t = ((cx - ax) * dx + (cy - ay) * dy) / lenSq
+        if t < 0 then t = 0 elseif t > 1 then t = 1 end
+    end
+    local px = ax + t * dx
+    local py = ay + t * dy
+    local ox, oy = cx - px, cy - py
+    local dist = math.sqrt(ox * ox + oy * oy)
+    return dist < r, dist, t
+end
+
+local function StitchPaths(parts)
+    local out = {}
+    for _, segPath in ipairs(parts or {}) do
+        for _, pt in ipairs(segPath or {}) do
+            local prev = out[#out]
+            if not prev or (((prev.x or 0) - (pt.x or 0)) ^ 2 + ((prev.y or 0) - (pt.y or 0)) ^ 2) > 1.0 then
+                out[#out + 1] = {
+                    instanceID = pt.instanceID,
+                    x = pt.x,
+                    y = pt.y,
+                    z = pt.z,
+                }
+            end
+        end
+    end
+    return out
+end
+
+function TerrainPathfinder:CountHostileIntersections(path, hubs, fromPos, toPos)
+    if type(path) ~= "table" or #path < 2 or type(hubs) ~= "table" or #hubs == 0 then
+        return 0, 0
+    end
+    local hitCount = 0
+    local totalPen = 0
+    for _, hub in ipairs(hubs) do
+        local r = hub.radius or 145
+        if not PointInHub(fromPos, hub, 15) and not PointInHub(toPos, hub, 15) then
+            local minDist = math.huge
+            local hit = false
+            for i = 1, #path - 1 do
+                local a, b = path[i], path[i + 1]
+                if a and b and type(a.x) == "number" and type(b.x) == "number" then
+                    local isHit, d = SegmentHitsCircle(a.x, a.y, b.x, b.y, hub.x, hub.y, r)
+                    if d < minDist then minDist = d end
+                    if isHit then hit = true end
+                end
+            end
+            if hit then
+                hitCount = hitCount + 1
+                totalPen = totalPen + math.max(0, r - minDist)
+            end
+        end
+    end
+    return hitCount, totalPen
+end
+
+local function FindFirstHostileHubOnPath(path, hubs, fromPos, toPos)
+    if type(path) ~= "table" or #path < 2 or type(hubs) ~= "table" or #hubs == 0 then
+        return nil, nil, nil
+    end
+    local activeHubs = {}
+    for _, hub in ipairs(hubs) do
+        if not PointInHub(fromPos, hub, 15) and not PointInHub(toPos, hub, 15) then
+            activeHubs[#activeHubs + 1] = hub
+        end
+    end
+    if #activeHubs == 0 then return nil, nil, nil end
+
+    for i = 1, #path - 1 do
+        local a, b = path[i], path[i + 1]
+        if a and b and type(a.x) == "number" and type(b.x) == "number" then
+            for _, hub in ipairs(activeHubs) do
+                local r = hub.radius or 145
+                if SegmentHitsCircle(a.x, a.y, b.x, b.y, hub.x, hub.y, r) then
+                    local lastIdx = i
+                    for j = i + 1, #path - 1 do
+                        local aj, bj = path[j], path[j + 1]
+                        if aj and bj and type(aj.x) == "number" and type(bj.x) == "number" then
+                            if SegmentHitsCircle(aj.x, aj.y, bj.x, bj.y, hub.x, hub.y, r) then
+                                lastIdx = j
+                            end
+                        end
+                    end
+                    return hub, i, lastIdx
+                end
+            end
+        end
+    end
+    return nil, nil, nil
+end
+
+function TerrainPathfinder:AvoidHostileHubs(rawPath, fromPos, toPos, inst, faction, isGhost, engine, routeOpts, work)
+    if isGhost == true or type(rawPath) ~= "table" or #rawPath < 2 then
+        return rawPath
+    end
+    if faction ~= "Alliance" and faction ~= "Horde" then
+        return rawPath
+    end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if not net or type(net.GetHostileHubs) ~= "function" then
+        return rawPath
+    end
+    local hubs = net:GetHostileHubs(faction, inst)
+    if type(hubs) ~= "table" or #hubs == 0 then
+        return rawPath
+    end
+
+    local fromArg = { instanceID = inst, x = fromPos.x, y = fromPos.y, z = fromPos.z }
+    local toArg = { instanceID = inst, x = toPos.x, y = toPos.y, z = toPos.z }
+    local subOpts = CopyRouteOpts(routeOpts or {})
+    subOpts.preview = nil
+
+    local hasHeight = type(engine.Height) == "function"
+    local function snapPoint(wx, wy, ox, oy)
+        local offsets = { 0, 25, 50 }
+        for _, d in ipairs(offsets) do
+            local px = wx + (ox or 0) * d
+            local py = wy + (oy or 0) * d
+            local probe = { instanceID = inst, x = px, y = py }
+            if hasHeight then
+                local okH, h = pcall(engine.Height, inst, probe, nil, work)
+                if okH and h ~= nil then
+                    return { instanceID = inst, x = px, y = py, z = h }
+                end
+            else
+                return probe
+            end
+        end
+        return nil
+    end
+
+    local curPath = rawPath
+    local MAX_AVOID_HOPS = 2
+    for _ = 1, MAX_AVOID_HOPS do
+        local hitHub, firstIdx, lastIdx = FindFirstHostileHubOnPath(curPath, hubs, fromPos, toPos)
+        if not hitHub then
+            break
+        end
+        local curHits, curPen = self:CountHostileIntersections(curPath, hubs, fromPos, toPos)
+        local bestHits, bestPen, bestLen = curHits, curPen, math.huge
+        local bestPath = nil
+
+        local pIn = curPath[math.max(1, firstIdx)] or fromPos
+        local pOut = curPath[math.min(#curPath, (lastIdx or firstIdx) + 1)] or toPos
+        local dx, dy = (pOut.x or toPos.x) - (pIn.x or fromPos.x), (pOut.y or toPos.y) - (pIn.y or fromPos.y)
+        local len = math.sqrt(dx * dx + dy * dy)
+        if len <= 1e-3 then
+            dx, dy = (toPos.x or 0) - (fromPos.x or 0), (toPos.y or 0) - (fromPos.y or 0)
+            len = math.sqrt(dx * dx + dy * dy)
+        end
+        local ux = (len > 1e-3) and (dx / len) or 1
+        local uy = (len > 1e-3) and (dy / len) or 0
+        local radius = hitHub.radius or 145
+
+        local function evalCandidate(candPath)
+            local hits, pen = self:CountHostileIntersections(candPath, hubs, fromPos, toPos)
+            local candLen = self:ComputePolylineLength(candPath)
+            local isBetter = (hits < bestHits)
+                or (hits == bestHits and hits > 0 and pen < bestPen - 1e-3)
+                or (hits == 0 and bestHits == 0 and candLen < bestLen - 1e-3)
+            if isBetter then
+                bestHits, bestPen, bestLen = hits, pen, candLen
+                bestPath = candPath
+            end
+            return hits
+        end
+
+        for _, sign in ipairs({ 1, -1 }) do
+            local px, py = -uy * sign, ux * sign
+            local sideClear = false
+            for _, clearance in ipairs({ radius + 55, radius + 115 }) do
+                if work then work() end
+                local wp = snapPoint(hitHub.x + px * clearance, hitHub.y + py * clearance, px, py)
+                if wp then
+                    local leg1 = engine.Route(inst, fromArg, wp, CopyRouteOpts(subOpts, wp, fromArg), work)
+                    if work then work() end
+                    local leg2 = IsUsableRouteResult(leg1) and engine.Route(inst, wp, toArg, CopyRouteOpts(subOpts, toArg, wp), work) or nil
+                    if IsUsableRouteResult(leg1) and IsUsableRouteResult(leg2) then
+                        local stitched = StitchPaths({ leg1.path, leg2.path })
+                        if #stitched >= 2 and evalCandidate(stitched) == 0 then
+                            sideClear = true
+                            break
+                        end
+                    end
+                end
+            end
+            if not sideClear then
+                local arcDist = radius + 60
+                local span = radius * 0.65
+                if work then work() end
+                local wpA = snapPoint(hitHub.x - ux * span + px * arcDist, hitHub.y - uy * span + py * arcDist, px, py)
+                local wpB = wpA and snapPoint(hitHub.x + ux * span + px * arcDist, hitHub.y + uy * span + py * arcDist, px, py) or nil
+                if wpA and wpB then
+                    local leg1 = engine.Route(inst, fromArg, wpA, CopyRouteOpts(subOpts, wpA, fromArg), work)
+                    if work then work() end
+                    local leg2 = IsUsableRouteResult(leg1) and engine.Route(inst, wpA, wpB, CopyRouteOpts(subOpts, wpB, wpA), work) or nil
+                    if work then work() end
+                    local leg3 = IsUsableRouteResult(leg2) and engine.Route(inst, wpB, toArg, CopyRouteOpts(subOpts, toArg, wpB), work) or nil
+                    if IsUsableRouteResult(leg1) and IsUsableRouteResult(leg2) and IsUsableRouteResult(leg3) then
+                        local stitched = StitchPaths({ leg1.path, leg2.path, leg3.path })
+                        if #stitched >= 2 then
+                            evalCandidate(stitched)
+                        end
+                    end
+                end
+            end
+        end
+
+        if bestPath then
+            curPath = bestPath
+        else
+            break
+        end
+    end
+
+    return curPath
 end
 
 function TerrainPathfinder:StepActiveJob(budgetMs)
@@ -439,17 +673,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
         routeOpts.level = level
     end
 
-    job = {
-        instanceID = inst,
-        destKey = destKey,
-        cacheKey = cacheKey,
-        style = style,
-        opts = opts,
-        fromPos = wFrom,
-        toPos = wTo,
-        onReady = onReady,
-        deadline = 0,
-        co = coroutine.create(function()
+    local function resolveRawRoute()
             local res = engine.Route(inst, fromArg, toArg, routeOpts, work)
             if IsUsableRouteResult(res) then
                 return res
@@ -603,6 +827,27 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
                 end
             end
             return res
+    end
+
+    job = {
+        instanceID = inst,
+        destKey = destKey,
+        cacheKey = cacheKey,
+        style = style,
+        opts = opts,
+        fromPos = wFrom,
+        toPos = wTo,
+        onReady = onReady,
+        deadline = 0,
+        co = coroutine.create(function()
+            local res = resolveRawRoute()
+            if IsUsableRouteResult(res) and not isGhost and (faction == "Alliance" or faction == "Horde") then
+                local avoided = TerrainPathfinder:AvoidHostileHubs(res.path, wFrom, wTo, inst, faction, isGhost, engine, routeOpts, work)
+                if type(avoided) == "table" and #avoided >= 2 then
+                    res.path = avoided
+                end
+            end
+            return res
         end),
     }
 
@@ -656,22 +901,26 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
             deadline = 0,
             co = coroutine.create(function()
                 local res = engine.Route(inst, fromArg, toArg, bOpts, work)
-                if IsUsableRouteResult(res) then
-                    return res
+                if not IsUsableRouteResult(res)
+                    and not (type(res) == "table" and res.state == "unavailable" and res.reason == "data")
+                then
+                    local dx = (fromArg.x or 0) - (toArg.x or 0)
+                    local dy = (fromArg.y or 0) - (toArg.y or 0)
+                    local len = math.sqrt(dx * dx + dy * dy)
+                    local ux = (len > 0.001) and (dx / len) or 1
+                    local uy = (len > 0.001) and (dy / len) or 0
+                    work()
+                    local probeTo = { instanceID = inst, x = toArg.x + ux * 8, y = toArg.y + uy * 8 }
+                    local probeRes = engine.Route(inst, fromArg, probeTo, CopyRouteOpts(bOpts, probeTo), work)
+                    if IsUsableRouteResult(probeRes) then
+                        res = probeRes
+                    end
                 end
-                if type(res) == "table" and res.state == "unavailable" and res.reason == "data" then
-                    return res
-                end
-                local dx = (fromArg.x or 0) - (toArg.x or 0)
-                local dy = (fromArg.y or 0) - (toArg.y or 0)
-                local len = math.sqrt(dx * dx + dy * dy)
-                local ux = (len > 0.001) and (dx / len) or 1
-                local uy = (len > 0.001) and (dy / len) or 0
-                work()
-                local probeTo = { instanceID = inst, x = toArg.x + ux * 8, y = toArg.y + uy * 8 }
-                local probeRes = engine.Route(inst, fromArg, probeTo, CopyRouteOpts(bOpts, probeTo), work)
-                if IsUsableRouteResult(probeRes) then
-                    return probeRes
+                if IsUsableRouteResult(res) and (item.faction == "Alliance" or item.faction == "Horde") then
+                    local avoided = TerrainPathfinder:AvoidHostileHubs(res.path, wFrom, wTo, inst, item.faction, false, engine, bOpts, work)
+                    if type(avoided) == "table" and #avoided >= 2 then
+                        res.path = avoided
+                    end
                 end
                 return res
             end),
@@ -728,7 +977,8 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
     local bx = math.floor((wFrom.x or 0) / self.START_BUCKET_YARDS)
     local by = math.floor((wFrom.y or 0) / self.START_BUCKET_YARDS)
 
-    for idx = 2, math.min(#areas, 4) do
+    local maxAreas = (CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.MAX_OBJECTIVE_AREAS) or 6
+    for idx = 2, math.min(#areas, maxAreas) do
         local area = areas[idx]
         if area then
             local edgePt = (CR.Navigation.MapLines and CR.Navigation.MapLines.FindClosestOutlinePoint

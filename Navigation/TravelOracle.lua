@@ -1837,12 +1837,93 @@ function TravelOracle:GetFlightPathPolyline(fromPos, toPos, activeLeg, snapshot)
     return self:GetTransportArcPolyline(fromPos, toPos, "taxi"), false
 end
 
+--- Bends a straight polyline around the nearer tangent side of any intersected hostile hub.
+function TravelOracle:BendPolylineAroundHostileHubs(wFrom, wTo, faction, isGhost)
+    if isGhost == true or not wFrom or not wTo then return nil end
+    if faction ~= "Alliance" and faction ~= "Horde" then return nil end
+    local net = Net()
+    if not net or type(net.GetHostileHubs) ~= "function" then return nil end
+    local inst = wFrom.instanceID or 1
+    if (wTo.instanceID or inst) ~= inst then return nil end
+    local hubs = net:GetHostileHubs(faction, inst)
+    if type(hubs) ~= "table" or #hubs == 0 then return nil end
+
+    local ax, ay = wFrom.x or 0, wFrom.y or 0
+    local bx, by = wTo.x or 0, wTo.y or 0
+    local dx, dy = bx - ax, by - ay
+    local len = math.sqrt(dx * dx + dy * dy)
+    if len <= 1e-3 then return nil end
+    local lenSq = dx * dx + dy * dy
+
+    local hitHub = nil
+    local hitT = math.huge
+    for _, hub in ipairs(hubs) do
+        local r = hub.radius or 145
+        local rInsideSq = (r + 15) * (r + 15)
+        local dFromSq = (ax - hub.x) ^ 2 + (ay - hub.y) ^ 2
+        local dToSq = (bx - hub.x) ^ 2 + (by - hub.y) ^ 2
+        if dFromSq > rInsideSq and dToSq > rInsideSq then
+            local t = ((hub.x - ax) * dx + (hub.y - ay) * dy) / lenSq
+            if t < 0 then t = 0 elseif t > 1 then t = 1 end
+            local cx, cy = ax + t * dx, ay + t * dy
+            local distSq = (hub.x - cx) ^ 2 + (hub.y - cy) ^ 2
+            if distSq < (r * r) and t < hitT then
+                hitT = t
+                hitHub = hub
+            end
+        end
+    end
+    if not hitHub then return nil end
+
+    local ux, uy = dx / len, dy / len
+    local perpX, perpY = -uy, ux
+    local sideDot = (hitHub.x - ax) * perpX + (hitHub.y - ay) * perpY
+    local sign = (sideDot > 0) and -1 or 1
+    local ox, oy = perpX * sign, perpY * sign
+    local r = hitHub.radius or 145
+    local clearance = r + 50
+    local span = r * 0.65
+
+    local waypoints = {
+        { x = ax, y = ay, uiMapID = wFrom.uiMapID, mapX = wFrom.mapX, mapY = wFrom.mapY, instanceID = inst },
+        { x = hitHub.x - ux * span + ox * clearance, y = hitHub.y - uy * span + oy * clearance, uiMapID = wFrom.uiMapID or wTo.uiMapID, instanceID = inst },
+        { x = hitHub.x + ux * span + ox * clearance, y = hitHub.y + uy * span + oy * clearance, uiMapID = wTo.uiMapID or wFrom.uiMapID, instanceID = inst },
+        { x = bx, y = by, uiMapID = wTo.uiMapID, mapX = wTo.mapX, mapY = wTo.mapY, instanceID = inst },
+    }
+
+    local out = {}
+    for seg = 1, #waypoints - 1 do
+        local p1, p2 = waypoints[seg], waypoints[seg + 1]
+        local steps = 3
+        local startStep = (seg == 1) and 0 or 1
+        for i = startStep, steps do
+            local t = i / steps
+            out[#out + 1] = {
+                x = p1.x + (p2.x - p1.x) * t,
+                y = p1.y + (p2.y - p1.y) * t,
+                mapX = (i == 0 and seg == 1) and p1.mapX or ((i == steps and seg == #waypoints - 1) and p2.mapX or nil),
+                mapY = (i == 0 and seg == 1) and p1.mapY or ((i == steps and seg == #waypoints - 1) and p2.mapY or nil),
+                uiMapID = t < 0.5 and p1.uiMapID or p2.uiMapID,
+                instanceID = inst,
+            }
+        end
+    end
+    return out
+end
+
 --- Returns a smooth polyline of points { x, y, instanceID, uiMapID, mapX, mapY } for MapLines & Arrow lookahead.
 function TravelOracle:GetGroundPolyline(fromPos, toPos, snapshot)
     local net = Net()
     local wFrom = net and net:ToWorldPos(fromPos) or fromPos
     local wTo = net and net:ToWorldPos(toPos) or toPos
     if not wFrom or not wTo then return {} end
+
+    local isGhost = snapshot and (snapshot.isGhost == true or snapshot.isDeadOrGhost == true)
+    local faction = snapshot and snapshot.faction
+    local bent = self:BendPolylineAroundHostileHubs(wFrom, wTo, faction, isGhost)
+    if type(bent) == "table" and #bent >= 2 then
+        return bent
+    end
 
     -- Smooth fallback curve; live smart road/terrain paths arrive via TerrainPathfinder when available.
     local ax, ay = wFrom.x or 0, wFrom.y or 0

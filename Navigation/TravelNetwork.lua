@@ -165,10 +165,129 @@ TravelNetwork.ZONE_NAMES = {
 
 TravelNetwork._graphRevision = 0
 TravelNetwork._flightRouteCache = {}
+TravelNetwork._hostileHubsCache = {}
 
 function TravelNetwork:BumpGraphRevision()
     self._graphRevision = (self._graphRevision or 0) + 1
     self._flightRouteCache = {}
+    self._hostileHubsCache = {}
+end
+
+TravelNetwork.EXTRA_FACTION_HUBS = {
+    -- Capitals (larger perimeters so perimeter roads don't clip outer guards)
+    { id = "stormwind",         name = "Stormwind City",       faction = "Alliance", instanceID = 0, x = -8860.0,  y =   620.0, radius = 340 },
+    { id = "ironforge",         name = "Ironforge",            faction = "Alliance", instanceID = 0, x = -4920.0,  y =  -945.0, radius = 260 },
+    { id = "darnassus",         name = "Darnassus",            faction = "Alliance", instanceID = 1, x =  9950.0,  y =  2280.0, radius = 300 },
+    { id = "orgrimmar",         name = "Orgrimmar",            faction = "Horde",    instanceID = 1, x =  1600.0,  y = -4380.0, radius = 340 },
+    { id = "undercity",         name = "Undercity",            faction = "Horde",    instanceID = 0, x =  1680.0,  y =   240.0, radius = 280 },
+    { id = "thunder_bluff",     name = "Thunder Bluff",        faction = "Horde",    instanceID = 1, x = -1280.0,  y =   130.0, radius = 260 },
+    -- Notable faction settlements without flight masters or with extended guard perimeters
+    { id = "goldshire",         name = "Goldshire",            faction = "Alliance", instanceID = 0, x = -9464.0,  y =    62.0, radius = 140 },
+    { id = "kharanos",          name = "Kharanos",             faction = "Alliance", instanceID = 0, x = -5605.0,  y =  -530.0, radius = 140 },
+    { id = "dolanaar",          name = "Dolanaar",             faction = "Alliance", instanceID = 1, x =  9802.0,  y =   956.0, radius = 140 },
+    { id = "rebel_camp",        name = "Rebel Camp",           faction = "Alliance", instanceID = 0, x = -11330.0, y =  -210.0, radius = 130 },
+    { id = "forest_song",       name = "Forest Song",          faction = "Alliance", instanceID = 1, x =  2840.0,  y = -3040.0, radius = 130 },
+    { id = "theramore",         name = "Theramore Isle",       faction = "Alliance", instanceID = 1, x = -3780.0,  y = -4520.0, radius = 200 },
+    { id = "feathermoon",       name = "Feathermoon",          faction = "Alliance", instanceID = 1, x = -4373.0,  y =  3336.0, radius = 180 },
+    { id = "brill",             name = "Brill",                faction = "Horde",    instanceID = 0, x =  2240.0,  y =   280.0, radius = 150 },
+    { id = "razor_hill",        name = "Razor Hill",           faction = "Horde",    instanceID = 1, x =   315.0,  y = -4740.0, radius = 150 },
+    { id = "senjin_village",    name = "Sen'jin Village",      faction = "Horde",    instanceID = 1, x =  -820.0,  y = -4920.0, radius = 120 },
+    { id = "bloodhoof_village", name = "Bloodhoof Village",    faction = "Horde",    instanceID = 1, x = -2330.0,  y =  -350.0, radius = 140 },
+    { id = "silverwind_refuge", name = "Silverwind Refuge",    faction = "Horde",    instanceID = 1, x =  2460.0,  y = -1100.0, radius = 130 },
+    { id = "camp_mojache",      name = "Camp Mojache",         faction = "Horde",    instanceID = 1, x = -4422.0,  y =   198.0, radius = 160 },
+    { id = "orgrimmar_zep",     name = "Orgrimmar Zeppelin",   faction = "Horde",    instanceID = 1, x =  1330.0,  y = -4650.0, radius = 120 },
+    { id = "undercity_zep",     name = "Undercity Zeppelin",   faction = "Horde",    instanceID = 0, x =  2066.0,  y =   285.0, radius = 120 },
+}
+
+--- Returns hostile major cities and settlements to route around on an instance for a player faction.
+function TravelNetwork:GetHostileHubs(playerFaction, instanceID)
+    if playerFaction ~= "Alliance" and playerFaction ~= "Horde" then
+        return {}
+    end
+    self._hostileHubsCache = self._hostileHubsCache or {}
+    local cacheKey = playerFaction .. ":" .. tostring(instanceID or "all")
+    if self._hostileHubsCache[cacheKey] then
+        return self._hostileHubsCache[cacheKey]
+    end
+
+    local enemyFaction = (playerFaction == "Alliance") and "Horde" or "Alliance"
+    local hubs = {}
+    local sharedLimitSq = 320 * 320
+    local dupLimitSq = 220 * 220
+
+    for _, h in ipairs(self.EXTRA_FACTION_HUBS or {}) do
+        if h.faction == enemyFaction and (instanceID == nil or h.instanceID == instanceID) then
+            hubs[#hubs + 1] = {
+                id = h.id,
+                name = h.name,
+                faction = h.faction,
+                instanceID = h.instanceID,
+                x = h.x,
+                y = h.y,
+                radius = h.radius or 145,
+            }
+        end
+    end
+
+    local fpIDs = {}
+    for nodeID in pairs(self.FLIGHT_NODES or {}) do
+        fpIDs[#fpIDs + 1] = nodeID
+    end
+    table.sort(fpIDs, function(a, b) return tostring(a) < tostring(b) end)
+
+    for _, nodeID in ipairs(fpIDs) do
+        local node = self.FLIGHT_NODES[nodeID]
+        if node and not node.druidOnly and node.faction == enemyFaction
+            and (instanceID == nil or node.instanceID == instanceID)
+            and type(node.x) == "number" and type(node.y) == "number"
+        then
+            local isSharedOrNeutral = false
+            for _, other in pairs(self.FLIGHT_NODES or {}) do
+                if other and other ~= node and not other.druidOnly
+                    and other.instanceID == node.instanceID
+                    and type(other.x) == "number" and type(other.y) == "number"
+                    and (other.faction == "Neutral" or other.faction ~= enemyFaction)
+                then
+                    local dx = node.x - other.x
+                    local dy = node.y - other.y
+                    if (dx * dx + dy * dy) <= sharedLimitSq
+                        or (other.uiMapID == node.uiMapID and other.name == node.name)
+                    then
+                        isSharedOrNeutral = true
+                        break
+                    end
+                end
+            end
+
+            if not isSharedOrNeutral then
+                local alreadyCovered = false
+                for _, existing in ipairs(hubs) do
+                    if existing.instanceID == node.instanceID then
+                        local dx = node.x - existing.x
+                        local dy = node.y - existing.y
+                        if (dx * dx + dy * dy) <= dupLimitSq then
+                            alreadyCovered = true
+                            break
+                        end
+                    end
+                end
+                if not alreadyCovered then
+                    hubs[#hubs + 1] = {
+                        id = "fp_" .. tostring(nodeID),
+                        name = node.name,
+                        faction = node.faction,
+                        instanceID = node.instanceID,
+                        x = node.x,
+                        y = node.y,
+                        radius = 145,
+                    }
+                end
+            end
+        end
+    end
+
+    self._hostileHubsCache[cacheKey] = hubs
+    return hubs
 end
 
 function TravelNetwork:IsTransitSubInstance(instanceID, uiMapID)

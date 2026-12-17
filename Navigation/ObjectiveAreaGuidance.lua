@@ -14,7 +14,7 @@ Guidance.AREA_CLUSTER_LINK_YARDS = 230
 Guidance.CONTOUR_RADIUS_YARDS = 85
 Guidance.SINGLE_POINT_RADIUS_YARDS = 95
 Guidance.MIN_AREA_RADIUS_YARDS = 70
-Guidance.MAX_OBJECTIVE_AREAS = 4
+Guidance.MAX_OBJECTIVE_AREAS = 6
 
 local MAP_PCT_TO_YARDS = 40
 
@@ -878,6 +878,79 @@ local function DeriveMapPctFromWorld(wx, wy, targetUiMapID, anchors)
     return nil, nil
 end
 
+function Guidance:DistanceToArea(pos, area)
+    if not pos or not area then
+        return math.huge, area and area.center or nil
+    end
+    local pts = (type(area.spawns) == "table" and #area.spawns > 0 and area.spawns)
+        or (type(area.outline) == "table" and #area.outline > 0 and area.outline)
+        or nil
+    if pts then
+        local bestD = math.huge
+        local bestPt = area.center
+        for _, pt in ipairs(pts) do
+            local d = PlanarDist(pos, pt)
+            if d < bestD then
+                bestD = d
+                bestPt = pt
+            end
+        end
+        return bestD, bestPt
+    end
+    if area.center then
+        local d = PlanarDist(pos, area.center)
+        if d == math.huge then return math.huge, area.center end
+        return math.max(0, d - (area.radiusYards or 0)), area.center
+    end
+    return math.huge, nil
+end
+
+function Guidance:ReRankAreasForPlayer(areas, playerPos)
+    if type(areas) ~= "table" or #areas < 2 or not playerPos then
+        return false
+    end
+    local dists = {}
+    local closests = {}
+    local bestIdx = 1
+    local bestDist = math.huge
+    for i, area in ipairs(areas) do
+        local d, pt = self:DistanceToArea(playerPos, area)
+        dists[i] = d
+        closests[i] = pt
+        if d < bestDist then
+            bestDist = d
+            bestIdx = i
+        end
+    end
+    local curDist = dists[1] or math.huge
+    if bestIdx ~= 1 and (bestDist + self.RETARGET_HYSTERESIS) < curDist then
+        local newPrimary = areas[bestIdx]
+        newPrimary.isPrimary = true
+        newPrimary.steerTarget = closests[bestIdx] or newPrimary.center
+        local rest = {}
+        for i, area in ipairs(areas) do
+            if i ~= bestIdx then
+                area.isPrimary = false
+                area.steerTarget = nil
+                area._rankDist = dists[i] or math.huge
+                rest[#rest + 1] = area
+            end
+        end
+        table.sort(rest, function(a, b) return (a._rankDist or 0) < (b._rankDist or 0) end)
+        areas[1] = newPrimary
+        for i, area in ipairs(rest) do
+            area._rankDist = nil
+            areas[i + 1] = area
+        end
+        return true
+    end
+    for i, area in ipairs(areas) do
+        area.isPrimary = (i == 1)
+        area.steerTarget = (i == 1) and (closests[1] or area.center) or nil
+    end
+    return false
+end
+
 function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opts)
     if not activeNode or activeNode.kind ~= "objective" then
         return nil
@@ -1166,6 +1239,7 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
         areas[#areas + 1] = {
             center = centerPt,
             outline = outline,
+            spawns = cluster,
             radiusYards = radiusYards,
             spawnCount = #cluster,
             fromQuestiePins = fromQuestiePins,
@@ -1180,25 +1254,49 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
         return nil
     end
 
-    local refTarget = steerPos or playerPos
+    local usePlayerPos = playerPos
+        and ((playerPos.instanceID or targetInstID) == targetInstID)
+        and opts.forceSteerPos ~= true
+    local refTarget = usePlayerPos and playerPos or (steerPos or playerPos)
     local primaryIdx = 1
+    local bestClosestPt = areas[1].center
     if refTarget then
         local bestD = math.huge
+        local dists = {}
+        local closests = {}
         for i, a in ipairs(areas) do
-            local d = PlanarDist(refTarget, a.center)
+            local d, cpt = self:DistanceToArea(refTarget, a)
+            dists[i] = d
+            closests[i] = cpt
             if d < bestD then
                 bestD = d
                 primaryIdx = i
+                bestClosestPt = cpt or a.center
+            end
+        end
+        if opts.prevPrimaryCenter and primaryIdx >= 1 then
+            for i, a in ipairs(areas) do
+                if a.center and PlanarDist(a.center, opts.prevPrimaryCenter) <= 25 then
+                    if (dists[i] or math.huge) <= (bestD + self.RETARGET_HYSTERESIS) then
+                        primaryIdx = i
+                        bestClosestPt = closests[i] or a.center
+                    end
+                    break
+                end
             end
         end
     end
 
     local ordered = { areas[primaryIdx] }
     ordered[1].isPrimary = true
+    ordered[1].steerTarget = bestClosestPt or ordered[1].center
     local rest = {}
+    local rankTarget = usePlayerPos and playerPos or (playerPos or steerPos)
     for i, a in ipairs(areas) do
         if i ~= primaryIdx then
-            a._distPlayer = playerPos and PlanarDist(playerPos, a.center) or 0
+            a.isPrimary = false
+            a.steerTarget = nil
+            a._distPlayer = rankTarget and (self:DistanceToArea(rankTarget, a)) or 0
             rest[#rest + 1] = a
         end
     end

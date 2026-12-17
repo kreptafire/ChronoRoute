@@ -27,6 +27,106 @@ RouteQuestTracker.HIGHLIGHT_HEADER_TEXT_COLOR = { 1.00, 0.90, 0.35, 1.00 }
 local blockHighlights = setmetatable({}, { __mode = "k" })
 local highlightedBlocks = setmetatable({}, { __mode = "k" })
 local blockFontState = setmetatable({}, { __mode = "k" })
+local blockRouteButtons = setmetatable({}, { __mode = "k" })
+local questLogRouteButtons = setmetatable({}, { __mode = "k" })
+
+local function ApplyTexColor(tex, c)
+    if not tex or not c then return end
+    if type(tex.SetColorTexture) == "function" then
+        tex:SetColorTexture(c[1], c[2], c[3], c[4])
+    elseif type(tex.SetVertexColor) == "function" then
+        tex:SetVertexColor(c[1], c[2], c[3], c[4])
+    end
+end
+
+local function EnsureQuestRouteButton(parent, cacheTable)
+    if not parent or type(_G.CreateFrame) ~= "function" then
+        return nil
+    end
+    local existing = cacheTable[parent]
+    if existing then
+        return existing
+    end
+    if _G.InCombatLockdown and _G.InCombatLockdown() == true then
+        RouteQuestTracker._routeButtonsPending = true
+        return nil
+    end
+
+    local btn = _G.CreateFrame("Button", nil, parent)
+    if not btn then return nil end
+    if btn.SetSize then btn:SetSize(16, 16) end
+    if btn.EnableMouse then btn:EnableMouse(true) end
+    if btn.RegisterForClicks then btn:RegisterForClicks("LeftButtonUp") end
+    if btn.SetHighlightTexture then
+        btn:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD")
+    end
+
+    local bg = btn.CreateTexture and btn:CreateTexture(nil, "BACKGROUND") or nil
+    if bg then
+        if bg.SetAllPoints then bg:SetAllPoints(btn) end
+        ApplyTexColor(bg, { 0.08, 0.06, 0.02, 0.78 })
+        btn.bg = bg
+    end
+
+    local icon = btn.CreateTexture and btn:CreateTexture(nil, "ARTWORK") or nil
+    if icon then
+        if icon.SetPoint then
+            icon:SetPoint("TOPLEFT", btn, "TOPLEFT", 2, -2)
+            icon:SetPoint("BOTTOMRIGHT", btn, "BOTTOMRIGHT", -2, 2)
+        end
+        if icon.SetTexture then
+            icon:SetTexture("Interface\\AddOns\\ChronoRoute\\Assets\\Icon.tga")
+        end
+        btn.icon = icon
+    end
+
+    local glow = btn.CreateTexture and btn:CreateTexture(nil, "OVERLAY") or nil
+    if glow then
+        if glow.SetAllPoints then glow:SetAllPoints(btn) end
+        ApplyTexColor(glow, { 1.00, 0.84, 0.18, 0.40 })
+        if glow.Hide then glow:Hide() end
+        btn.glow = glow
+    end
+
+    if btn.SetScript then
+        btn:SetScript("OnClick", function(selfBtn)
+            local qID = selfBtn._crQuestID
+            if qID then
+                RouteQuestTracker:OnRouteButtonClicked(qID)
+            end
+        end)
+        btn:SetScript("OnEnter", function(selfBtn)
+            if not _G.GameTooltip or type(_G.GameTooltip.SetOwner) ~= "function" then return end
+            _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
+            _G.GameTooltip:SetText("ChronoRoute — Set Quest Route", 1.0, 0.85, 0.25)
+            local curMode = CR.Config and CR.Config.Get and CR.Config:Get("mode")
+            local pinned = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+            if curMode == "target" and pinned and pinned == selfBtn._crQuestID then
+                _G.GameTooltip:AddLine("Currently routing to this quest. Click to return to Auto.", 0.55, 0.95, 0.65, true)
+            else
+                _G.GameTooltip:AddLine("Click to route directly to this quest without changing Quest Log details.", 1, 1, 1, true)
+            end
+            _G.GameTooltip:Show()
+        end)
+        btn:SetScript("OnLeave", function()
+            if _G.GameTooltip and _G.GameTooltip.Hide then _G.GameTooltip:Hide() end
+        end)
+    end
+
+    cacheTable[parent] = btn
+    return btn
+end
+
+local function SyncRouteButtonState(btn, questID, isActive)
+    if not btn then return end
+    btn._crQuestID = questID
+    if btn.SetAlpha then btn:SetAlpha(isActive and 1.0 or 0.72) end
+    if btn.glow then
+        if isActive and btn.glow.Show then btn.glow:Show()
+        elseif not isActive and btn.glow.Hide then btn.glow:Hide() end
+    end
+    if btn.Show then btn:Show() end
+end
 
 local function AddOutlineFlag(flags)
     local f = (type(flags) == "string") and flags or ""
@@ -134,15 +234,6 @@ local function ApplyBlockBoldStyle(block, hl)
         end
     end
     hl.boldApplied = true
-end
-
-local function ApplyTexColor(tex, c)
-    if not tex or not c then return end
-    if type(tex.SetColorTexture) == "function" then
-        tex:SetColorTexture(c[1], c[2], c[3], c[4])
-    elseif type(tex.SetVertexColor) == "function" then
-        tex:SetVertexColor(c[1], c[2], c[3], c[4])
-    end
 end
 
 local function EnsureBlockHighlight(block)
@@ -275,6 +366,78 @@ function RouteQuestTracker:UpdateActiveHighlights(plan, snapshot, trackerOverrid
     end
     for blk in pairs(desiredBlocks) do
         SetBlockHighlightShown(blk, true)
+    end
+    self:UpdateTrackerRouteButtons(plan, snapshot, trackerOverride)
+end
+
+function RouteQuestTracker:GetBlockRouteButton(block)
+    return block and blockRouteButtons[block] or nil
+end
+
+function RouteQuestTracker:GetQuestLogRouteButton(rowBtn)
+    return rowBtn and questLogRouteButtons[rowBtn] or nil
+end
+
+function RouteQuestTracker:UpdateTrackerRouteButtons(plan, snapshot, trackerOverride)
+    if not _G.CreateFrame then return end
+    local curMode = CR.Config and CR.Config.Get and CR.Config:Get("mode")
+    local pinnedID = (curMode == "target" and CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID) or nil
+
+    local qidSet = {}
+    if _G.C_QuestLog and type(_G.C_QuestLog.GetNumQuestWatches) == "function"
+        and type(_G.C_QuestLog.GetQuestIDForQuestWatchIndex) == "function"
+    then
+        local numW = _G.C_QuestLog.GetNumQuestWatches() or 0
+        for i = 1, numW do
+            local qID = _G.C_QuestLog.GetQuestIDForQuestWatchIndex(i)
+            if type(qID) == "number" and qID > 0 then
+                qidSet[qID] = true
+            end
+        end
+    end
+    for qID in pairs(self.activeHighlightSet or {}) do
+        if type(qID) == "number" and qID > 0 then qidSet[qID] = true end
+    end
+    local pUse = plan or CR.currentPlan
+    if pUse and type(pUse.orderedNodes) == "table" then
+        for _, n in ipairs(pUse.orderedNodes) do
+            if n and type(n.questID) == "number" and n.questID > 0 then
+                qidSet[n.questID] = true
+            end
+        end
+    end
+
+    local desired = {}
+    local trackers = trackerOverride and { trackerOverride } or { _G.QuestObjectiveTracker, _G.CampaignQuestObjectiveTracker }
+    for _, trk in ipairs(trackers) do
+        if trk and type(trk.GetExistingBlock) == "function" then
+            for qID in pairs(qidSet) do
+                local blk = trk:GetExistingBlock(qID)
+                if blk and (not blk.IsShown or blk:IsShown() == true) then
+                    desired[blk] = qID
+                end
+            end
+        end
+    end
+
+    for blk, btn in pairs(blockRouteButtons) do
+        if not desired[blk] and btn and btn.Hide then
+            btn:Hide()
+        end
+    end
+
+    for blk, qID in pairs(desired) do
+        local btn = EnsureQuestRouteButton(blk, blockRouteButtons)
+        if btn then
+            if btn.ClearAllPoints then btn:ClearAllPoints() end
+            local hasItemBtn = blk.itemButton and (not blk.itemButton.IsShown or blk.itemButton:IsShown() == true)
+            local xOff = hasItemBtn and -28 or -2
+            if btn.SetPoint then btn:SetPoint("TOPRIGHT", blk, "TOPRIGHT", xOff, -1) end
+            if btn.SetFrameLevel and blk.GetFrameLevel then
+                btn:SetFrameLevel((blk:GetFrameLevel() or 1) + 8)
+            end
+            SyncRouteButtonState(btn, qID, pinnedID ~= nil and pinnedID == qID)
+        end
     end
 end
 
@@ -787,6 +950,7 @@ function RouteQuestTracker:ScheduleSort()
         end
     end
     self:ScheduleQuestLogSort()
+    self:ScheduleQuestLogRouteButtons()
 end
 
 function RouteQuestTracker:EnsureQuestLogSectionHeader(parent, fieldName, titleText)
@@ -1063,6 +1227,76 @@ function RouteQuestTracker:SortQuestLog(scrollFrameOverride)
     return routedEntries, otherEntries
 end
 
+function RouteQuestTracker:UpdateQuestLogRouteButtons(scrollFrameOverride)
+    if not _G.CreateFrame then return end
+    local curMode = CR.Config and CR.Config.Get and CR.Config:Get("mode")
+    local pinnedID = (curMode == "target" and CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID) or nil
+
+    local desired = {}
+    local rowOffsets = {}
+    local sf = scrollFrameOverride or _G.QuestScrollFrame
+    if sf then
+        for _, entry in ipairs(CollectQuestLogButtons(sf)) do
+            desired[entry.button] = entry.questID
+            rowOffsets[entry.button] = -22
+        end
+    elseif _G.QuestLogFrame and (not _G.QuestLogFrame.IsShown or _G.QuestLogFrame:IsShown() == true) then
+        local offset = (_G.FauxScrollFrame_GetOffset and _G.QuestLogListScrollFrame)
+            and (_G.FauxScrollFrame_GetOffset(_G.QuestLogListScrollFrame) or 0)
+            or 0
+        local maxRows = _G.QUESTS_DISPLAYED or 6
+        for i = 1, maxRows do
+            local rowBtn = _G["QuestLogTitle" .. i]
+            if rowBtn and (not rowBtn.IsShown or rowBtn:IsShown() == true) then
+                local logIdx = i + offset
+                local qID = ResolveQuestLogButtonQuestID({ questLogIndex = logIdx })
+                if not qID and type(_G.GetQuestLogTitle) == "function" then
+                    local okT, _, _, _, isHeader, _, _, _, idVal = pcall(_G.GetQuestLogTitle, logIdx)
+                    if okT and not isHeader and type(idVal) == "number" and idVal > 0 then
+                        qID = idVal
+                    end
+                end
+                if type(qID) == "number" and qID > 0 and not rowBtn.isHeader then
+                    desired[rowBtn] = qID
+                    rowOffsets[rowBtn] = -4
+                end
+            end
+        end
+    end
+
+    for rowBtn, btn in pairs(questLogRouteButtons) do
+        if not desired[rowBtn] and btn and btn.Hide then
+            btn:Hide()
+        end
+    end
+
+    for rowBtn, qID in pairs(desired) do
+        local btn = EnsureQuestRouteButton(rowBtn, questLogRouteButtons)
+        if btn then
+            if btn.ClearAllPoints then btn:ClearAllPoints() end
+            if btn.SetPoint then btn:SetPoint("RIGHT", rowBtn, "RIGHT", rowOffsets[rowBtn] or -22, 0) end
+            if btn.SetFrameLevel and rowBtn.GetFrameLevel then
+                btn:SetFrameLevel((rowBtn:GetFrameLevel() or 1) + 8)
+            end
+            SyncRouteButtonState(btn, qID, pinnedID ~= nil and pinnedID == qID)
+        end
+    end
+end
+
+function RouteQuestTracker:ScheduleQuestLogRouteButtons()
+    if self._questLogBtnPending then return end
+    self._questLogBtnPending = true
+    local function run()
+        self._questLogBtnPending = false
+        self:UpdateQuestLogRouteButtons()
+    end
+    if _G.C_Timer and type(_G.C_Timer.After) == "function" then
+        _G.C_Timer.After(0, run)
+    else
+        run()
+    end
+end
+
 function RouteQuestTracker:ScheduleQuestLogSort()
     if not (CR.Config and CR.Config.Get and CR.Config:Get("routeSortQuestLog") == true) then
         return
@@ -1098,6 +1332,22 @@ function RouteQuestTracker:OnUserQuestClicked(questID)
     return false
 end
 
+function RouteQuestTracker:OnRouteButtonClicked(questID)
+    if type(questID) ~= "number" or questID <= 0 then return false end
+    local curMode = CR.Config and CR.Config.Get and CR.Config:Get("mode")
+    local pinned = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    if curMode == "target" and pinned == questID and CR.ReturnToAutoMode then
+        CR:ReturnToAutoMode()
+        self:UpdateTrackerRouteButtons()
+        self:UpdateQuestLogRouteButtons()
+        return "unpinned"
+    end
+    local res = self:OnUserQuestClicked(questID)
+    self:UpdateTrackerRouteButtons()
+    self:UpdateQuestLogRouteButtons()
+    return res and "pinned" or false
+end
+
 function RouteQuestTracker:OnEnteringWorld()
     local now = (_G.GetTime and _G.GetTime()) or 0
     self._internalSuperTrackUntil = now + 3.0
@@ -1115,28 +1365,7 @@ function RouteQuestTracker:OnEnteringWorld()
 end
 
 function RouteQuestTracker:OnSuperTrackingChanged()
-    if not self._hasCompletedInitialPlan and CR.currentPlan == nil then
-        return false
-    end
-    if not _G.C_SuperTrack or type(_G.C_SuperTrack.GetSuperTrackedQuestID) ~= "function" then return false end
-    local qID = _G.C_SuperTrack.GetSuperTrackedQuestID()
-    if type(qID) ~= "number" or qID <= 0 then return false end
-    local now = (_G.GetTime and _G.GetTime()) or 0
-    if (now > 0 and now <= (self._internalSuperTrackUntil or 0)) or qID == self._lastAutoSuperTrackID or qID == self.firstActiveQuestID then
-        return false
-    end
-    local active = CR.Compat.QuestAPI and CR.Compat.QuestAPI:GetActiveQuests() or {}
-    if CR.Config and CR.Config.Get and CR.Config:Get("mode") == "target" then
-        local pinned = CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
-        if pinned and active[pinned] and qID ~= pinned then
-            -- Never let passive SUPER_TRACKING_CHANGED events hijack a manually pinned quest
-            return false
-        end
-    end
-    -- Only auto-switch on quests present in the player's active quest log
-    if active[qID] then
-        return self:OnUserQuestClicked(qID)
-    end
+    -- Routing is controlled explicitly by ChronoRoute Route buttons, never by normal quest clicks or Blizzard super-tracking
     return false
 end
 
@@ -1147,23 +1376,6 @@ function RouteQuestTracker:InstallHooks()
             if type(tracker.LayoutContents) == "function" then
                 _G.hooksecurefunc(tracker, "LayoutContents", function()
                     RouteQuestTracker:ScheduleSort()
-                end)
-            end
-            if type(tracker.OnBlockHeaderClick) == "function" then
-                _G.hooksecurefunc(tracker, "OnBlockHeaderClick", function(_, block, mouseButton)
-                    if mouseButton == "LeftButton" and not (_G.IsShiftKeyDown and _G.IsShiftKeyDown()) then
-                        local qID = block and (block.id or block.questID)
-                        RouteQuestTracker:OnUserQuestClicked(qID)
-                    end
-                end)
-            end
-            if type(_G.ObjectiveTracker_OnBlockHeaderClick) == "function" and not self._hookedGlobalClick then
-                self._hookedGlobalClick = true
-                _G.hooksecurefunc("ObjectiveTracker_OnBlockHeaderClick", function(block, mouseButton)
-                    if mouseButton == "LeftButton" and not (_G.IsShiftKeyDown and _G.IsShiftKeyDown()) then
-                        local qID = block and (block.id or block.questID)
-                        RouteQuestTracker:OnUserQuestClicked(qID)
-                    end
                 end)
             end
             self._hooksInstalled = true
@@ -1179,29 +1391,37 @@ function RouteQuestTracker:InstallHooks()
         end
     end
 
-    if not self._questLogHooksInstalled and _G.hooksecurefunc and CR.Config and CR.Config.Get and CR.Config:Get("routeSortQuestLog") == true then
+    if not self._questLogHooksInstalled and _G.hooksecurefunc then
         local attached = false
+        local function onQuestLogUpdated()
+            RouteQuestTracker:ScheduleQuestLogRouteButtons()
+            RouteQuestTracker:ScheduleQuestLogSort()
+        end
         if type(_G.QuestLogQuests_Update) == "function" then
-            _G.hooksecurefunc("QuestLogQuests_Update", function()
-                RouteQuestTracker:ScheduleQuestLogSort()
-            end)
+            _G.hooksecurefunc("QuestLogQuests_Update", onQuestLogUpdated)
             attached = true
         end
         if type(_G.QuestMapFrame_UpdateAll) == "function" then
-            _G.hooksecurefunc("QuestMapFrame_UpdateAll", function()
-                RouteQuestTracker:ScheduleQuestLogSort()
+            _G.hooksecurefunc("QuestMapFrame_UpdateAll", onQuestLogUpdated)
+            attached = true
+        end
+        if type(_G.QuestLog_Update) == "function" then
+            _G.hooksecurefunc("QuestLog_Update", function()
+                RouteQuestTracker:ScheduleQuestLogRouteButtons()
             end)
             attached = true
         end
         if _G.QuestScrollFrame and type(_G.QuestScrollFrame.HookScript) == "function" then
-            pcall(_G.QuestScrollFrame.HookScript, _G.QuestScrollFrame, "OnShow", function()
-                RouteQuestTracker:ScheduleQuestLogSort()
-            end)
+            pcall(_G.QuestScrollFrame.HookScript, _G.QuestScrollFrame, "OnShow", onQuestLogUpdated)
             attached = true
         end
         if _G.QuestMapFrame and type(_G.QuestMapFrame.HookScript) == "function" then
-            pcall(_G.QuestMapFrame.HookScript, _G.QuestMapFrame, "OnShow", function()
-                RouteQuestTracker:ScheduleQuestLogSort()
+            pcall(_G.QuestMapFrame.HookScript, _G.QuestMapFrame, "OnShow", onQuestLogUpdated)
+            attached = true
+        end
+        if _G.QuestLogFrame and type(_G.QuestLogFrame.HookScript) == "function" then
+            pcall(_G.QuestLogFrame.HookScript, _G.QuestLogFrame, "OnShow", function()
+                RouteQuestTracker:ScheduleQuestLogRouteButtons()
             end)
             attached = true
         end
@@ -1218,6 +1438,7 @@ function RouteQuestTracker:OnPlanUpdated(plan, snapshot)
     self:UpdateActiveHighlights(plan, snapshot)
     self:InstallHooks()
     self:ScheduleSort()
+    self:UpdateQuestLogRouteButtons()
 end
 
 function RouteQuestTracker:OnCombatEnd()
@@ -1234,6 +1455,11 @@ function RouteQuestTracker:OnCombatEnd()
     if self._sortQuestLogAfterCombat then
         self._sortQuestLogAfterCombat = nil
         self:ScheduleQuestLogSort()
+    end
+    if self._routeButtonsPending then
+        self._routeButtonsPending = nil
+        self:UpdateTrackerRouteButtons()
+        self:UpdateQuestLogRouteButtons()
     end
 end
 
