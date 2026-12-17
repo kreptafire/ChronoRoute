@@ -404,16 +404,34 @@ local function ShallowCopyReps(reps)
     return hasAny and out or nil
 end
 
+local function CopyStarterPos(pos)
+    if type(pos) ~= "table" or type(pos.x) ~= "number" or type(pos.y) ~= "number" then
+        return nil
+    end
+    return {
+        uiMapID = pos.uiMapID,
+        instanceID = pos.instanceID,
+        x = pos.x,
+        y = pos.y,
+        coordSpace = pos.coordSpace,
+    }
+end
+
 function Config:RecordIneligibleQuest(questID, info)
     if type(questID) ~= "number" or questID <= 0 then return nil end
     info = info or {}
     local now = (_G.time and _G.time()) or (_G.GetTime and math.floor(_G.GetTime())) or 0
     local charMap = self:GetCharIneligibleQuests()
+    local prevChar = charMap[questID]
+    local missCount = (type(prevChar) == "table" and prevChar.missCount or 0) + 1
     charMap[questID] = {
         npcID = info.npcID,
         zoneMapID = info.zoneMapID,
+        starterPos = CopyStarterPos(info.starterPos) or (type(prevChar) == "table" and prevChar.starterPos) or nil,
         level = info.level,
         reason = info.reason or "npc_not_offered",
+        missCount = missCount,
+        pendingRecheck = nil,
         observedAt = now,
     }
 
@@ -496,13 +514,47 @@ function Config:ClearIneligibleQuestForChar(questID, unlockCtx)
     return hadEntry
 end
 
-function Config:RevalidateIneligibleQuestsForZone(zoneMapID, reason)
+function Config:RevalidateIneligibleQuestsForZone(zoneMapID, reason, turninPos)
     local charMap = self:GetCharIneligibleQuests()
-    local clearAll = (reason == "PLAYER_LEVEL_UP" or reason == "UPDATE_FACTION" or zoneMapID == nil)
+    local clearAll = (reason == "PLAYER_LEVEL_UP" or reason == "UPDATE_FACTION" or reason == "SKILL_LINES_CHANGED" or zoneMapID == nil)
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
     local cleared = {}
     for qID, entry in pairs(charMap) do
-        if clearAll or (type(entry) == "table" and entry.zoneMapID == zoneMapID) or (type(entry) == "table" and entry.zoneMapID == nil) then
+        if clearAll then
             cleared[#cleared + 1] = qID
+        elseif type(entry) == "table" and (entry.zoneMapID == zoneMapID or entry.zoneMapID == nil) then
+            local dist = nil
+            if turninPos and entry.starterPos and net and net.PlanarDistance then
+                dist = net:PlanarDistance(turninPos, entry.starterPos)
+            end
+            local maxRadius = ((entry.missCount or 1) >= 2) and 200 or 450
+            if type(dist) ~= "number" or dist <= maxRadius then
+                cleared[#cleared + 1] = qID
+            else
+                entry.pendingRecheck = true
+            end
+        end
+    end
+    for _, qID in ipairs(cleared) do
+        charMap[qID] = nil
+    end
+    return cleared
+end
+
+function Config:RevalidatePendingNearPosition(pos, radiusYards)
+    if type(pos) ~= "table" then return {} end
+    local charMap = self:GetCharIneligibleQuests()
+    if next(charMap) == nil then return {} end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if not net or not net.PlanarDistance then return {} end
+    local maxR = radiusYards or 160
+    local cleared = {}
+    for qID, entry in pairs(charMap) do
+        if type(entry) == "table" and entry.pendingRecheck == true and entry.starterPos then
+            local d = net:PlanarDistance(pos, entry.starterPos)
+            if type(d) == "number" and d <= maxR then
+                cleared[#cleared + 1] = qID
+            end
         end
     end
     for _, qID in ipairs(cleared) do

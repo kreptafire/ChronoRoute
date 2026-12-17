@@ -174,7 +174,10 @@ EventBus.EVENTS = {
     "QUEST_DETAIL",
     "QUEST_PROGRESS",
     "BANKFRAME_OPENED",
+    "UI_ERROR_MESSAGE",
 }
+
+local ApplyQuestieRuntimeUnsuppress
 
 local function PrimaryLoc(node, plan)
     if node and node.locations and node.locations[1] then
@@ -411,8 +414,17 @@ end
 function EventBus:SyncLiveAreaOverlap(pos, opts)
     local plan = CR.currentPlan
     local snap = CR.lastSnapshot
-    local first = plan and plan.orderedNodes and plan.orderedNodes[1]
     local inTravel = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.isTravelPhase
+    if pos and not inTravel and CR.Config and CR.Config.RevalidatePendingNearPosition and not self:IsInTransit(pos, snap) then
+        local cleared = CR.Config:RevalidatePendingNearPosition(pos, 160)
+        if #cleared > 0 then
+            for _, cqID in ipairs(cleared) do
+                ApplyQuestieRuntimeUnsuppress(cqID)
+            end
+            self:MarkDirty("recheck_nearby_npc", false, 0.25)
+        end
+    end
+    local first = plan and plan.orderedNodes and plan.orderedNodes[1]
     if not first or (first.kind ~= "objective" and first.kind ~= "pickup" and first.kind ~= "turnin") or inTravel or not snap then
         return false
     end
@@ -2059,7 +2071,7 @@ local function ApplyQuestieRuntimeSuppress(questID, reason)
     return false
 end
 
-local function ApplyQuestieRuntimeUnsuppress(questID)
+ApplyQuestieRuntimeUnsuppress = function(questID)
     if type(questID) ~= "number" or questID <= 0 then return false end
     if not _G.QuestieLoader or type(_G.QuestieLoader.ImportModule) ~= "function" then
         return false
@@ -2182,6 +2194,7 @@ function EventBus:SuppressUnavailableQuest(questID, reason, npcID)
             name = rec and rec.name,
             npcID = effNpcID,
             zoneMapID = qZone,
+            starterPos = starterLoc,
             level = snap.level,
             race = snap.raceFile,
             classFile = snap.classFile,
@@ -2199,7 +2212,232 @@ function EventBus:SuppressUnavailableQuest(questID, reason, npcID)
     return true
 end
 
+function EventBus:CancelPendingSilentNpcCheck()
+    self._silentNpcSeq = (self._silentNpcSeq or 0) + 1
+    self._pendingSilentNpc = nil
+end
+
+function EventBus:NpcHasExpectedAvailableQuest(npcID)
+    if type(npcID) ~= "number" or npcID <= 0 then return false end
+    local graph = (CR.currentPlan and CR.currentPlan.graph) or self._cachedGraph
+    if not graph or type(graph.quests) ~= "table" then return false end
+    local snap = CR.lastSnapshot or {}
+    local activeQuests = snap.activeQuests or {}
+    local charInelig = CR.Config and CR.Config.GetCharIneligibleQuests and CR.Config:GetCharIneligibleQuests() or {}
+    local lastCollapsed = self._lastCollapsed
+    local planPickups = {}
+    if CR.currentPlan and type(CR.currentPlan.orderedNodes) == "table" then
+        for _, n in ipairs(CR.currentPlan.orderedNodes) do
+            if n and n.kind == "pickup" and n.questID then
+                planPickups[n.questID] = true
+            end
+        end
+    end
+    for qID, rec in pairs(graph.quests) do
+        local startsAtNpc = false
+        for _, loc in ipairs((type(rec) == "table" and rec.starters) or {}) do
+            if loc and loc.npcID == npcID then
+                startsAtNpc = true
+                break
+            end
+        end
+        if startsAtNpc and not CR.IsQuestCompleted(qID, snap) and not activeQuests[qID] and not charInelig[qID] then
+            local st = lastCollapsed and lastCollapsed.nodeStates and lastCollapsed.nodeStates["pickup:" .. tostring(qID)]
+            if (st ~= nil and st.status == "ready") or planPickups[qID] == true or QuestieHasAvailablePin(qID) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function IsAnyNpcDialogShown()
+    if _G.GossipFrame and _G.GossipFrame.IsShown and _G.GossipFrame:IsShown() == true then return true end
+    if _G.QuestFrame and _G.QuestFrame.IsShown and _G.QuestFrame:IsShown() == true then return true end
+    if _G.MerchantFrame and _G.MerchantFrame.IsShown and _G.MerchantFrame:IsShown() == true then return true end
+    if _G.ClassTrainerFrame and _G.ClassTrainerFrame.IsShown and _G.ClassTrainerFrame:IsShown() == true then return true end
+    if _G.TaxiFrame and _G.TaxiFrame.IsShown and _G.TaxiFrame:IsShown() == true then return true end
+    if _G.BankFrame and _G.BankFrame.IsShown and _G.BankFrame:IsShown() == true then return true end
+    return false
+end
+
+function EventBus:OnSilentNpcRightClick(clickedGuid, npcID, opts)
+    if type(npcID) ~= "number" or npcID <= 0 or type(clickedGuid) ~= "string" then
+        return false
+    end
+    local qapi = CR.Compat and CR.Compat.QuestAPI
+    local activeQuests = (qapi and qapi.GetActiveQuests and qapi:GetActiveQuests())
+        or (CR.lastSnapshot and CR.lastSnapshot.activeQuests)
+        or {}
+    local activeCount = 0
+    for _ in pairs(activeQuests) do activeCount = activeCount + 1 end
+    local maxCap = (qapi and qapi.GetMaxQuestLogCap and qapi:GetMaxQuestLogCap()) or 40
+    if activeCount >= maxCap then
+        return false
+    end
+
+    self._silentNpcSeq = (self._silentNpcSeq or 0) + 1
+    local seq = self._silentNpcSeq
+    self._pendingSilentNpc = { seq = seq, guid = clickedGuid, npcID = npcID }
+
+    local function evaluateSilentClick()
+        if not self._pendingSilentNpc or self._pendingSilentNpc.seq ~= seq then
+            return 0
+        end
+        self._pendingSilentNpc = nil
+        if _G.InCombatLockdown and _G.InCombatLockdown() == true then
+            return 0
+        end
+        local curTargetGuid = _G.UnitGUID and _G.UnitGUID("target")
+        if curTargetGuid ~= clickedGuid then
+            return 0
+        end
+        if IsAnyNpcDialogShown() then
+            return 0
+        end
+
+        local graph = (CR.currentPlan and CR.currentPlan.graph) or self._cachedGraph
+        if not graph or type(graph.quests) ~= "table" then return 0 end
+        CR.Config:Init()
+        local charInelig = CR.Config.GetCharIneligibleQuests and CR.Config:GetCharIneligibleQuests() or {}
+        local snap = CR.lastSnapshot or {}
+        local lastCollapsed = self._lastCollapsed
+        local planPickups = {}
+        if CR.currentPlan and type(CR.currentPlan.orderedNodes) == "table" then
+            for _, n in ipairs(CR.currentPlan.orderedNodes) do
+                if n and n.kind == "pickup" and n.questID then
+                    planPickups[n.questID] = true
+                end
+            end
+        end
+        local liveAct = (qapi and qapi.GetActiveQuests and qapi:GetActiveQuests()) or snap.activeQuests or {}
+        local suppressedSet, suppressedCount, activeZoneQuests = {}, 0, nil
+        for qID, rec in pairs(graph.quests) do
+            local starterLoc = nil
+            for _, loc in ipairs((type(rec) == "table" and rec.starters) or {}) do
+                if loc and loc.npcID == npcID then
+                    starterLoc = loc
+                    break
+                end
+            end
+            if starterLoc and not CR.IsQuestCompleted(qID, snap) and not liveAct[qID] and not charInelig[qID] then
+                local st = lastCollapsed and lastCollapsed.nodeStates and lastCollapsed.nodeStates["pickup:" .. tostring(qID)]
+                if (st ~= nil and st.status == "ready") or planPickups[qID] == true or QuestieHasAvailablePin(qID) then
+                    if not activeZoneQuests then
+                        activeZoneQuests = {}
+                        local qZone = rec.zoneMapID or (snap.position and snap.position.uiMapID)
+                        for aqID in pairs(liveAct) do
+                            local aqRec = graph.quests[aqID]
+                            if not qZone or (aqRec and aqRec.zoneMapID == qZone) then
+                                activeZoneQuests[#activeZoneQuests + 1] = aqID
+                            end
+                        end
+                        table.sort(activeZoneQuests)
+                    end
+                    CR.Config:RecordIneligibleQuest(qID, {
+                        name = rec.name,
+                        npcID = npcID,
+                        zoneMapID = rec.zoneMapID or (snap.position and snap.position.uiMapID),
+                        starterPos = starterLoc,
+                        level = snap.level,
+                        race = snap.raceFile,
+                        classFile = snap.classFile,
+                        faction = snap.faction,
+                        reason = "npc_silent_no_quests",
+                        activeZoneQuests = activeZoneQuests,
+                        reps = CollectTrackedReps(snap),
+                    })
+                    ApplyQuestieRuntimeSuppress(qID, "npc_silent_no_quests")
+                    suppressedSet[qID] = true
+                    suppressedCount = suppressedCount + 1
+                    CR:Print("Suppressed unavailable quest: " .. tostring(rec.name or ("Quest " .. qID)) .. " (NPC had no quests)")
+                end
+            end
+        end
+        if suppressedCount > 0 then
+            PruneSuppressedPickupsFromPlan(self, suppressedSet)
+            self:MarkDirty("verified_ineligible", true)
+        end
+        return suppressedCount
+    end
+
+    if opts and opts.immediate == true then
+        return evaluateSilentClick()
+    elseif _G.C_Timer and _G.C_Timer.After then
+        _G.C_Timer.After(0.65, evaluateSilentClick)
+        return true
+    end
+    return false
+end
+
+function EventBus:InstallWorldInteractHook()
+    if self._worldInteractHooked then return false end
+    local wf = _G.WorldFrame
+    if not wf or type(wf.HookScript) ~= "function" then
+        return false
+    end
+    self._worldInteractHooked = true
+    wf:HookScript("OnMouseDown", function(_, button)
+        if button ~= "RightButton" then return end
+        if _G.InCombatLockdown and _G.InCombatLockdown() == true then return end
+        if not (_G.UnitExists and _G.UnitExists("mouseover") == true) then
+            EventBus._rClickGuid = nil
+            return
+        end
+        if _G.UnitIsDead and _G.UnitIsDead("mouseover") == true then
+            EventBus._rClickGuid = nil
+            return
+        end
+        if _G.UnitIsFriend and _G.UnitIsFriend("player", "mouseover") ~= true then
+            EventBus._rClickGuid = nil
+            return
+        end
+        if _G.CheckInteractDistance and _G.CheckInteractDistance("mouseover", 3) ~= true then
+            EventBus._rClickGuid = nil
+            return
+        end
+        local guid = _G.UnitGUID and _G.UnitGUID("mouseover")
+        local npcID = ExtractNpcIDFromGUID(guid)
+        if not npcID then
+            EventBus._rClickGuid = nil
+            return
+        end
+        EventBus._rClickGuid = guid
+        EventBus._rClickNpcID = npcID
+        EventBus._rClickAt = (_G.GetTime and _G.GetTime()) or 0
+        if _G.GetCursorPosition then
+            EventBus._rClickX, EventBus._rClickY = _G.GetCursorPosition()
+        else
+            EventBus._rClickX, EventBus._rClickY = 0, 0
+        end
+    end)
+    wf:HookScript("OnMouseUp", function(_, button)
+        if button ~= "RightButton" then return end
+        local guid = EventBus._rClickGuid
+        local npcID = EventBus._rClickNpcID
+        local startAt = EventBus._rClickAt
+        local startX, startY = EventBus._rClickX or 0, EventBus._rClickY or 0
+        EventBus._rClickGuid = nil
+        EventBus._rClickNpcID = nil
+        if not guid or not npcID or not startAt then return end
+        if _G.IsMouselooking and _G.IsMouselooking() == true then return end
+        local now = (_G.GetTime and _G.GetTime()) or 0
+        if (now - startAt) > 0.45 then return end
+        if _G.GetCursorPosition then
+            local cx, cy = _G.GetCursorPosition()
+            if math.abs((cx or 0) - startX) > 6 or math.abs((cy or 0) - startY) > 6 then
+                return
+            end
+        end
+        if EventBus:NpcHasExpectedAvailableQuest(npcID) then
+            EventBus:OnSilentNpcRightClick(guid, npcID)
+        end
+    end)
+    return true
+end
+
 function EventBus:VerifyNpcQuestEligibility(event)
+    self:CancelPendingSilentNpcCheck()
     local guid
     if event == "QUEST_DETAIL" or event == "QUEST_GREETING" or event == "QUEST_PROGRESS" then
         guid = (_G.UnitGUID and (_G.UnitGUID("questnpc") or _G.UnitGUID("npc") or _G.UnitGUID("target"))) or nil
@@ -2355,10 +2593,18 @@ function EventBus:VerifyNpcQuestEligibility(event)
                         end
                         table.sort(activeZoneQuests)
                     end
+                    local matchedLoc = nil
+                    for _, loc in ipairs((type(rec) == "table" and rec.starters) or {}) do
+                        if loc and loc.npcID == npcID then
+                            matchedLoc = loc
+                            break
+                        end
+                    end
                     CR.Config:RecordIneligibleQuest(qID, {
                         name = rec.name,
                         npcID = npcID,
                         zoneMapID = rec.zoneMapID or (snap.position and snap.position.uiMapID),
+                        starterPos = matchedLoc or (rec.starters and rec.starters[1]),
                         level = snap.level,
                         race = snap.raceFile,
                         classFile = snap.classFile,
@@ -3053,6 +3299,7 @@ function EventBus:EnsureEventFrame()
             if CR.Automation.VendorRouting and CR.Automation.VendorRouting.InitBagMarkers then
                 CR.Automation.VendorRouting:InitBagMarkers()
             end
+            EventBus:InstallWorldInteractHook()
             if _G.C_Timer and _G.C_Timer.After then
                 _G.C_Timer.After(1.0, function()
                     EventBus:PrewarmUI()
@@ -3078,6 +3325,7 @@ function EventBus:EnsureEventFrame()
             if CR.Automation.VendorRouting and CR.Automation.VendorRouting.InitBagMarkers then
                 CR.Automation.VendorRouting:InitBagMarkers()
             end
+            EventBus:InstallWorldInteractHook()
             return
         elseif event == "TAXIMAP_OPENED" then
             local newlyLearned = 0
@@ -3276,12 +3524,16 @@ function EventBus:EnsureEventFrame()
                 EventBus:HandleQuestProgressUpdate(event)
             end
             return
+        elseif event == "UI_ERROR_MESSAGE" then
+            EventBus:CancelPendingSilentNpcCheck()
+            return
         elseif event == "GOSSIP_SHOW" or event == "QUEST_GREETING" or event == "QUEST_DETAIL"
             or event == "QUEST_PROGRESS" or event == "BANKFRAME_OPENED"
         then
             EventBus:VerifyNpcQuestEligibility(event)
             return
         elseif event == "QUEST_TURNED_IN" then
+            EventBus:CancelPendingSilentNpcCheck()
             CR.Config:Init()
             if type(arg1) == "number" and arg1 > 0 then
                 EventBus._lastTurnedInQuestID = arg1
@@ -3295,7 +3547,11 @@ function EventBus:EnsureEventFrame()
                     local qRec = g and g.quests and g.quests[arg1]
                     local zID = (qRec and qRec.zoneMapID)
                         or (CR.lastSnapshot and CR.lastSnapshot.position and CR.lastSnapshot.position.uiMapID)
-                    local cleared = CR.Config:RevalidateIneligibleQuestsForZone(zID, "QUEST_TURNED_IN")
+                    local capPos = CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.GetPosition and CR.Compat.CharacterAPI:GetPosition()
+                    local turninPos = (qRec and qRec.finishers and qRec.finishers[1])
+                        or capPos
+                        or (CR.lastSnapshot and CR.lastSnapshot.position)
+                    local cleared = CR.Config:RevalidateIneligibleQuestsForZone(zID, "QUEST_TURNED_IN", turninPos)
                     for _, cqID in ipairs(cleared or {}) do
                         ApplyQuestieRuntimeUnsuppress(cqID)
                     end
@@ -3313,6 +3569,7 @@ function EventBus:EnsureEventFrame()
             end
             return
         elseif event == "QUEST_ACCEPTED" then
+            EventBus:CancelPendingSilentNpcCheck()
             CR.Config:Init()
             local acceptedID = (type(arg2) == "number" and arg2 > 0 and arg2)
                 or (type(arg1) == "number" and arg1 > 0 and arg1)
@@ -3422,6 +3679,12 @@ function EventBus:EnsureEventFrame()
                 local newSkills = cap:GetSkills()
                 if buildProfSig(newSkills) == prevSig then
                     return
+                end
+            end
+            if CR.Config and CR.Config.RevalidateIneligibleQuestsForZone then
+                local cleared = CR.Config:RevalidateIneligibleQuestsForZone(nil, "SKILL_LINES_CHANGED")
+                for _, cqID in ipairs(cleared or {}) do
+                    ApplyQuestieRuntimeUnsuppress(cqID)
                 end
             end
             EventBus:MarkDirty("SKILL_LINES_CHANGED", false, 1.0)

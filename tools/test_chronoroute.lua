@@ -17063,4 +17063,185 @@ do
     eb._lastNpcMenuNpcID, eb._lastNpcMenuAt = nil, nil
 end
 
+do
+    print("[Test 107] Silent-NPC right-click detection (Mirt 248419) & hub-scoped + proximity revalidation")
+
+    local CR = _G.ChronoRoute
+    local pbg = assert(CR.Providers.PrebuiltGraph, "PrebuiltGraph required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local cfg = assert(CR.Config, "Config required")
+    local qapi = assert(CR.Compat.QuestAPI, "QuestAPI required")
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+
+    cfg:Init()
+    cfg:ResetIneligibleQuests()
+    local recMap107 = cfg:GetRecordedIneligibleQuests()
+    local savedRec96674 = recMap107[96674]
+    recMap107[96674] = nil
+
+    local recEwe = pbg:GetQuestRecord(96674, "forever")
+    local recElderTurn = pbg:GetQuestRecord(92449, "forever") -- same hub (~15.67, 54.66)
+    local recFarTurn = pbg:GetQuestRecord(93952, "forever")   -- distant hub (~20.56, 71.73)
+    local g107 = qg:New():BuildFromRecords({ [96674] = recEwe, [92449] = recElderTurn, [93952] = recFarTurn })
+
+    local savedWF107, savedGCP107, savedGT107, savedUE107, savedUG107, savedUIF107, savedUID107, savedCID107, savedCT107 =
+        _G.WorldFrame, _G.GetCursorPosition, _G.GetTime, _G.UnitExists, _G.UnitGUID, _G.UnitIsFriend, _G.UnitIsDead, _G.CheckInteractDistance, _G.C_Timer
+    local savedCF107, savedEbF107, savedPlan107, savedSnap107, savedHook107 =
+        _G.CreateFrame, eb.frame, CR.currentPlan, CR.lastSnapshot, eb._worldInteractHooked
+    local savedQL107, savedMark107, savedDisp107, savedGetAct107, savedGetPos107 =
+        _G.QuestieLoader, eb.MarkDirty, eb.DispatchPlan, qapi.GetActiveQuests, cap.GetPosition
+
+    local wfScripts107 = {}
+    _G.WorldFrame = {
+        HookScript = function(_, ev, fn)
+            wfScripts107[ev] = wfScripts107[ev] or {}
+            wfScripts107[ev][#wfScripts107[ev] + 1] = fn
+        end,
+    }
+    local function fireWF(ev, btn)
+        for _, fn in ipairs(wfScripts107[ev] or {}) do fn(_G.WorldFrame, btn) end
+    end
+    _G.CreateFrame = function()
+        local f = { _scripts = {} }
+        function f:RegisterEvent() end
+        function f:SetScript(ev, fn) self._scripts[ev] = fn end
+        function f:GetScript(ev) return self._scripts[ev] end
+        return f
+    end
+    if not eb.frame then eb:EnsureEventFrame() end
+    local onEvent107 = eb.frame:GetScript("OnEvent")
+
+    local timers107 = {}
+    _G.C_Timer = { After = function(_, fn) timers107[#timers107 + 1] = fn end }
+
+    local mockHidden107, mockRuntime107, unsupCalls107 = {}, {}, {}
+    _G.QuestieLoader = {
+        ImportModule = function(_, name)
+            if name == "QuestieCorrections" then
+                return {
+                    hiddenQuests = mockHidden107,
+                    runtimeHiddenQuests = mockRuntime107,
+                    SuppressRuntimeQuest = function(qid, r)
+                        mockHidden107[qid] = true; mockRuntime107[qid] = r; return true
+                    end,
+                    UnsuppressRuntimeQuest = function(qid)
+                        if mockRuntime107[qid] == nil then return false end
+                        mockRuntime107[qid] = nil; mockHidden107[qid] = nil
+                        unsupCalls107[qid] = (unsupCalls107[qid] or 0) + 1
+                        return true
+                    end,
+                }
+            elseif name == "AvailableQuests" then
+                return { RemoveQuest = function() end }
+            end
+            return {}
+        end,
+    }
+
+    local mirtGuid = "Creature-0-0-0-0-248419-000010"
+    local curX107, curY107, curT107 = 500, 500, 3000
+    local targetGuid107 = mirtGuid
+    _G.GetCursorPosition = function() return curX107, curY107 end
+    _G.GetTime = function() return curT107 end
+    _G.UnitExists = function(u) return u == "mouseover" end
+    _G.UnitIsFriend = function() return true end
+    _G.UnitIsDead = function() return false end
+    _G.CheckInteractDistance = function() return true end
+    _G.UnitGUID = function(u)
+        if u == "mouseover" then return mirtGuid end
+        if u == "target" then return targetGuid107 end
+        return nil
+    end
+
+    local mirtPos = { uiMapID = 2482, instanceID = 1, x = 15.93, y = 52.72, mapX = 15.93, mapY = 52.72, coordSpace = "map" }
+    cap.GetPosition = function() return mirtPos end
+    qapi.GetActiveQuests = function() return {} end
+    eb.MarkDirty = function() end
+    eb.DispatchPlan = function() end
+    CR.lastSnapshot = {
+        flavor = "forever", level = 56, raceFile = "NightElf", classFile = "DRUID", faction = "Alliance",
+        position = mirtPos, questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = {}, completedQuests = {}, reputations = {},
+    }
+    CR.currentPlan = { mode = "auto", preset = "leveling", graph = g107, orderedNodes = { g107.nodes["pickup:96674"], g107.nodes["pickup:93952"] } }
+    eb._worldInteractHooked = nil
+    assertTrue(eb:InstallWorldInteractHook(), "InstallWorldInteractHook must hook WorldFrame")
+
+    -- A) Camera drag (> 6px) must NOT trigger silent-NPC check
+    timers107 = {}
+    curX107, curY107, curT107 = 500, 500, 3000
+    fireWF("OnMouseDown", "RightButton")
+    curX107, curY107, curT107 = 540, 500, 3000.1
+    fireWF("OnMouseUp", "RightButton")
+    assertEq(#timers107, 0, "Right-click camera drag must not schedule silent-NPC check")
+
+    -- B) UI_ERROR_MESSAGE ("too far away") cancels pending check
+    timers107 = {}
+    curX107, curY107, curT107 = 500, 500, 3001
+    fireWF("OnMouseDown", "RightButton")
+    curX107, curY107, curT107 = 502, 501, 3001.1
+    fireWF("OnMouseUp", "RightButton")
+    assertEq(#timers107, 1, "Stationary right-click on Mirt must schedule silent-NPC check")
+    onEvent107(eb.frame, "UI_ERROR_MESSAGE")
+    timers107[1]()
+    assertEq(cfg:GetCharIneligibleQuests()[96674], nil, "UI_ERROR_MESSAGE must cancel silent-NPC suppression")
+
+    -- C) Valid GOSSIP_SHOW arrival cancels pending check
+    timers107 = {}
+    curX107, curY107, curT107 = 500, 500, 3002
+    fireWF("OnMouseDown", "RightButton")
+    fireWF("OnMouseUp", "RightButton")
+    assertEq(#timers107, 1)
+    eb:CancelPendingSilentNpcCheck()
+    timers107[1]()
+    assertEq(cfg:GetCharIneligibleQuests()[96674], nil, "Normal dialog arrival must cancel silent-NPC suppression")
+
+    -- D) Truly silent NPC click (no dialog, no error, target == clicked NPC) -> suppresses 96674 & saves starterPos
+    timers107 = {}
+    curX107, curY107, curT107 = 500, 500, 3003
+    fireWF("OnMouseDown", "RightButton")
+    fireWF("OnMouseUp", "RightButton")
+    assertEq(#timers107, 1)
+    timers107[1]()
+    local ch96674 = cfg:GetCharIneligibleQuests()[96674]
+    assertTrue(ch96674 ~= nil and ch96674.reason == "npc_silent_no_quests",
+        "Silent right-click on Mirt must suppress Ewe Wandered Off (96674)")
+    assertTrue(ch96674.starterPos ~= nil and math.abs(ch96674.starterPos.x - 15.93) < 0.1,
+        "Suppression entry must store starterPos for hub-scoped revalidation")
+    assertEq(mockHidden107[96674], true, "Silent right-click must hide Questie pin for 96674")
+    assertEq(#CR.currentPlan.orderedNodes, 1, "pickup:96674 must be pruned from plan immediately")
+
+    -- E) Hub-scoped + proximity-deferred revalidation:
+    --    Distant Hyjal turn-in (93952 at 20.56, 71.73, >450y) must keep 96674 suppressed with pendingRecheck=true
+    onEvent107(eb.frame, "QUEST_TURNED_IN", 93952)
+    assertTrue(cfg:GetCharIneligibleQuests()[96674] ~= nil and cfg:GetCharIneligibleQuests()[96674].pendingRecheck == true,
+        "Distant zone turn-in (>450y) must keep 96674 suppressed and set pendingRecheck=true")
+    -- Walking back near Mirt (<=160y) triggers proximity revalidation & restores Questie pin
+    eb:SyncLiveAreaOverlap(mirtPos)
+    assertEq(cfg:GetCharIneligibleQuests()[96674], nil, "Returning near Mirt must revalidate pendingRecheck quest")
+    assertTrue((unsupCalls107[96674] or 0) >= 1, "Proximity revalidation must restore Questie pin")
+
+    -- Same-hub Elderwild turn-in (92449 at 15.67, 54.66, <=450y) immediately clears & unsuppresses 96674
+    timers107 = {}
+    CR.currentPlan.orderedNodes = { g107.nodes["pickup:96674"], g107.nodes["pickup:93952"] }
+    fireWF("OnMouseDown", "RightButton")
+    fireWF("OnMouseUp", "RightButton")
+    timers107[1]()
+    assertTrue(cfg:GetCharIneligibleQuests()[96674] ~= nil)
+    onEvent107(eb.frame, "QUEST_TURNED_IN", 92449)
+    assertEq(cfg:GetCharIneligibleQuests()[96674], nil, "Same-hub turn-in (<=450y) must immediately clear 96674 for re-check")
+
+    -- Restore globals & test state
+    cfg:ResetIneligibleQuests()
+    recMap107[96674] = savedRec96674
+    _G.WorldFrame, _G.GetCursorPosition, _G.GetTime, _G.UnitExists, _G.UnitGUID, _G.UnitIsFriend, _G.UnitIsDead, _G.CheckInteractDistance, _G.C_Timer =
+        savedWF107, savedGCP107, savedGT107, savedUE107, savedUG107, savedUIF107, savedUID107, savedCID107, savedCT107
+    _G.CreateFrame, eb.frame, CR.currentPlan, CR.lastSnapshot, eb._worldInteractHooked =
+        savedCF107, savedEbF107, savedPlan107, savedSnap107, savedHook107
+    _G.QuestieLoader, eb.MarkDirty, eb.DispatchPlan, qapi.GetActiveQuests, cap.GetPosition =
+        savedQL107, savedMark107, savedDisp107, savedGetAct107, savedGetPos107
+    eb:CancelPendingSilentNpcCheck()
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
