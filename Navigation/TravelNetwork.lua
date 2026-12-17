@@ -167,12 +167,14 @@ TravelNetwork._graphRevision = 0
 TravelNetwork._flightRouteCache = {}
 TravelNetwork._hostileHubsCache = {}
 TravelNetwork._eliteHazardsCache = {}
+TravelNetwork._crossingGraphCache = {}
 
 function TravelNetwork:BumpGraphRevision()
     self._graphRevision = (self._graphRevision or 0) + 1
     self._flightRouteCache = {}
     self._hostileHubsCache = {}
     self._eliteHazardsCache = {}
+    self._crossingGraphCache = {}
 end
 
 TravelNetwork.EXTRA_FACTION_HUBS = {
@@ -1484,6 +1486,250 @@ function TravelNetwork:RestorePersistedNodes()
 end
 
 TravelNetwork.CONTINENT_MAPS = { 1414, 1415, 2482, 2548, 2521 }
+
+TravelNetwork.ISOLATED_ZONES = {
+    [1438] = true, [1457] = true, -- Teldrassil / Darnassus
+    [1441] = true,                -- Thousand Needles
+    [1450] = true,                -- Moonglade
+    [1452] = true,                -- Winterspring
+    [1425] = true,                -- The Hinterlands
+    [2482] = true,                -- Mount Hyjal
+    [2548] = true,                -- Riverglades
+}
+
+TravelNetwork.OPEN_BORDER_PAIRS = {
+    ["1429:1431"] = true, ["1431:1429"] = true, -- Elwynn <-> Duskwood
+    ["1431:1436"] = true, ["1436:1431"] = true, -- Duskwood <-> Westfall
+    ["1429:1436"] = true, ["1436:1429"] = true, -- Elwynn <-> Westfall
+    ["1411:1413"] = true, ["1413:1411"] = true, -- Durotar <-> Barrens
+    ["1416:1424"] = true, ["1424:1416"] = true, -- Alterac <-> Hillsbrad
+}
+
+TravelNetwork.ZONE_CROSSINGS = {
+    -- Eastern Kingdoms (c = 0)
+    { c = 0, a = { map = 1417, x = -846.9,   y = -1598.9 }, b = { map = 1424, x = -814.1,   y = -1556.1 } }, -- Arathi <-> Hillsbrad
+    { c = 0, a = { map = 1417, x = -2270.8,  y = -2502.9 }, b = { map = 1437, x = -2477.3,  y = -2501.1 } }, -- Arathi <-> Wetlands
+    { c = 0, a = { map = 1434, x = -11347.0, y = -383.4 },  b = { map = 1431, x = -11291.8, y = -368.2 } },  -- STV <-> Duskwood
+    { c = 0, a = { map = 1434, x = -11206.2, y = 256.0 },   b = { map = 1431, x = -11193.9, y = 269.0 } },   -- STV <-> Duskwood west
+    { c = 0, a = { map = 1436, x = -11199.0, y = 462.0 },   b = { map = 1434, x = -11204.9, y = 430.3 } },   -- Westfall <-> STV river
+    { c = 0, a = { map = 1431, x = -10865.1, y = 547.1 },   b = { map = 1436, x = -10870.0, y = 605.2 } },   -- Duskwood <-> Westfall
+    { c = 0, a = { map = 1436, x = -9843.3,  y = 885.2 },   b = { map = 1429, x = -9749.6,  y = 761.4 } },   -- Westfall <-> Elwynn
+    { c = 0, a = { map = 1429, x = -9093.6,  y = 413.3 },   b = { map = 1453, x = -9092.1,  y = 395.1 } },   -- Elwynn <-> Stormwind
+    { c = 0, a = { map = 1429, x = -9612.3,  y = -1699.7 }, b = { map = 1433, x = -9616.1,  y = -1765.1 } }, -- Elwynn <-> Redridge
+    { c = 0, a = { map = 1431, x = -9922.4,  y = -1697.9 }, b = { map = 1433, x = -9867.4,  y = -1725.0 } }, -- Duskwood <-> Redridge
+    { c = 0, a = { map = 1431, x = -10459.2, y = -1593.4 }, b = { map = 1430, x = -10466.0, y = -1659.6 } }, -- Duskwood <-> Deadwind
+    { c = 0, a = { map = 1430, x = -10557.3, y = -2290.6 }, b = { map = 1435, x = -10550.3, y = -2356.9 } }, -- Deadwind <-> SoS
+    { c = 0, a = { map = 1419, x = -10691.7, y = -2984.7 }, b = { map = 1435, x = -10631.2, y = -2998.9 } }, -- Blasted Lands <-> SoS
+    { c = 0, a = { map = 1433, x = -8698.9,  y = -2580.7 }, b = { map = 1428, x = -8641.7,  y = -2576.3 } }, -- Redridge <-> Burning Steppes
+    { c = 0, a = { map = 1427, x = -7345.6,  y = -1099.6 }, b = { map = 1428, x = -8015.9,  y = -1199.0 } }, -- Searing Gorge <-> Burning Steppes via Blackrock
+    { c = 0, a = { map = 1427, x = -6943.0,  y = -2032.7 }, b = { map = 1418, x = -6933.0,  y = -2106.3 } }, -- Searing Gorge <-> Badlands
+    { c = 0, a = { map = 1432, x = -5974.3,  y = -3295.4 }, b = { map = 1418, x = -6021.8,  y = -3307.0 } }, -- Loch Modan <-> Badlands
+    { c = 0, a = { map = 1432, x = -5642.9,  y = -2534.7 }, b = { map = 1426, x = -5556.8,  y = -2439.8 } }, -- Loch Modan <-> Dun Morogh south
+    { c = 0, a = { map = 1432, x = -4804.1,  y = -2524.2 }, b = { map = 1426, x = -4897.9,  y = -2353.1 } }, -- Loch Modan <-> Dun Morogh north
+    { c = 0, a = { map = 1455, x = -4979.7,  y = -884.5 },  b = { map = 1426, x = -5026.6,  y = -827.9 } },  -- Ironforge <-> Dun Morogh
+    { c = 0, a = { map = 1432, x = -4680.1,  y = -2699.1 }, b = { map = 1437, x = -4086.4,  y = -2621.5 } }, -- Loch Modan <-> Wetlands
+    { c = 0, a = { map = 1416, x = 275.5,    y = -650.3 },  b = { map = 1424, x = 45.9,     y = -709.3 } },  -- Alterac <-> Hillsbrad
+    { c = 0, a = { map = 1416, x = 699.0,    y = -0.9 },    b = { map = 1421, x = 648.9,    y = 53.0 } },    -- Alterac <-> Silverpine
+    { c = 0, a = { map = 1425, x = 35.2,     y = -1946.9 }, b = { map = 1424, x = -267.1,   y = -1655.3 } }, -- Hinterlands <-> Hillsbrad
+    { c = 0, a = { map = 1425, x = 293.4,    y = -2535.2 }, b = { map = 1422, x = 825.7,    y = -2399.0 } }, -- Hinterlands <-> WPL
+    { c = 0, a = { map = 1416, x = 820.2,    y = -1475.1 }, b = { map = 1422, x = 895.9,    y = -1477.5 } }, -- Alterac <-> WPL
+    { c = 0, a = { map = 1420, x = 1714.0,   y = -766.5 },  b = { map = 1422, x = 1719.5,   y = -814.0 } },  -- Tirisfal <-> WPL
+    { c = 0, a = { map = 1420, x = 1880.9,   y = 238.0 },   b = { map = 1458, x = 1849.1,   y = 236.6 } },   -- Tirisfal <-> Undercity
+    { c = 0, a = { map = 1423, x = 2090.7,   y = -2526.8 }, b = { map = 1422, x = 1926.5,   y = -2579.1 } }, -- EPL <-> WPL south
+    { c = 0, a = { map = 1422, x = 2879.9,   y = -2592.9 }, b = { map = 1423, x = 2906.9,   y = -2624.0 } }, -- WPL <-> EPL north
+    { c = 0, a = { map = 1421, x = -567.7,   y = 662.9 },   b = { map = 1424, x = -585.6,   y = 607.5 } },   -- Silverpine <-> Hillsbrad
+    { c = 0, a = { map = 1421, x = 1514.1,   y = 612.5 },   b = { map = 1420, x = 1554.9,   y = 586.9 } },   -- Silverpine <-> Tirisfal
+    { c = 0, a = { map = 1433, x = -8789.6,  y = -2585.5 }, b = { map = 2548, x = -8722.9,  y = -2652.1 } }, -- Redridge <-> Riverglades
+    { c = 0, a = { map = 2548, x = -7614.5,  y = -3369.0 }, b = { map = 1418, x = -7573.0,  y = -3364.7 } }, -- Riverglades <-> Badlands
+    { c = 0, a = { map = 2548, x = -9385.4,  y = -4518.9 }, b = { map = 1435, x = -9435.3,  y = -4468.7 } }, -- Riverglades <-> SoS
+    -- Kalimdor (c = 1)
+    { c = 1, a = { map = 1439, x = 4198.1,   y = 80.0 },    b = { map = 1440, x = 4096.7,   y = 18.4 } },    -- Darkshore <-> Ashenvale
+    { c = 1, a = { map = 1440, x = 1945.4,   y = -741.6 },  b = { map = 1442, x = 1518.4,   y = -573.4 } },  -- Ashenvale <-> Stonetalon
+    { c = 1, a = { map = 1440, x = 3454.4,   y = -1520.7 }, b = { map = 1448, x = 3579.4,   y = -1515.7 } }, -- Ashenvale <-> Felwood
+    { c = 1, a = { map = 1440, x = 2843.3,   y = -3753.0 }, b = { map = 1447, x = 2796.6,   y = -3820.7 } }, -- Ashenvale <-> Azshara
+    { c = 1, a = { map = 1440, x = 1357.7,   y = -2257.7 }, b = { map = 1413, x = 847.0,    y = -2285.7 } }, -- Ashenvale <-> Barrens
+    { c = 1, a = { map = 1454, x = 1998.0,   y = -3610.0 }, b = { map = 1440, x = 2126.8,   y = -3581.1 } }, -- Orgrimmar <-> Ashenvale west
+    { c = 1, a = { map = 1448, x = 7091.2,   y = -2118.8 }, b = { map = 1450, x = 7380.1,   y = -2206.9 }, requiresTimbermaw = true }, -- Felwood <-> Moonglade
+    { c = 1, a = { map = 1448, x = 6953.2,   y = -2264.3 }, b = { map = 1452, x = 6897.5,   y = -2301.8 }, requiresTimbermaw = true }, -- Felwood <-> Winterspring
+    { c = 1, a = { map = 1450, x = 7380.1,   y = -2206.9 }, b = { map = 1452, x = 6897.5,   y = -2301.8 }, requiresTimbermaw = true }, -- Moonglade <-> Winterspring
+    { c = 1, a = { map = 1452, x = 4802.1,   y = -3967.8 }, b = { map = 2482, x = 4802.1,   y = -3965.5 } }, -- Winterspring <-> Mount Hyjal via Darkwhisper Gorge
+    { c = 1, a = { map = 1411, x = 1375.5,   y = -4370.4 }, b = { map = 1454, x = 1484.4,   y = -4416.8 } }, -- Durotar <-> Orgrimmar
+    { c = 1, a = { map = 1411, x = 292.6,    y = -3929.4 }, b = { map = 1413, x = 274.8,    y = -3538.2 } }, -- Durotar <-> Barrens
+    { c = 1, a = { map = 1454, x = 1708.6,   y = -3933.1 }, b = { map = 1413, x = 1612.5,   y = -3850.3 } }, -- Orgrimmar <-> Barrens
+    { c = 1, a = { map = 1413, x = -392.8,   y = -1371.6 }, b = { map = 1442, x = -239.9,   y = -796.6 } },  -- Barrens <-> Stonetalon
+    { c = 1, a = { map = 1443, x = 286.6,    y = 1832.6 },  b = { map = 1442, x = 454.6,    y = 1770.6 } },  -- Desolace <-> Stonetalon
+    { c = 1, a = { map = 1443, x = -2267.6,  y = 2394.1 },  b = { map = 1444, x = -2497.3,  y = 2282.9 } },  -- Desolace <-> Feralas
+    { c = 1, a = { map = 1444, x = -4272.8,  y = -750.8 },  b = { map = 1441, x = -4287.3,  y = -784.5 } },  -- Feralas <-> Thousand Needles
+    { c = 1, a = { map = 1413, x = -4551.2,  y = -1850.9 }, b = { map = 1441, x = -4677.1,  y = -1837.8 } }, -- Barrens <-> Thousand Needles
+    { c = 1, a = { map = 1446, x = -6992.3,  y = -3715.7 }, b = { map = 1441, x = -6712.9,  y = -3699.9 } }, -- Tanaris <-> Thousand Needles
+    { c = 1, a = { map = 1446, x = -8506.2,  y = -2087.3 }, b = { map = 1449, x = -7871.7,  y = -2109.9 } }, -- Tanaris <-> Un'Goro
+    { c = 1, a = { map = 1449, x = -6519.7,  y = -555.6 },  b = { map = 1451, x = -6289.6,  y = -377.4 } },  -- Un'Goro <-> Silithus
+    { c = 1, a = { map = 1445, x = -3682.2,  y = -2551.0 }, b = { map = 1413, x = -3685.1,  y = -2396.1 } }, -- Dustwallow <-> Barrens south
+    { c = 1, a = { map = 1445, x = -2205.9,  y = -3885.1 }, b = { map = 1413, x = -2398.7,  y = -3786.4 } }, -- Dustwallow <-> Barrens north
+    { c = 1, a = { map = 1413, x = -2348.0,  y = -1619.9 }, b = { map = 1412, x = -2348.1,  y = -1475.9 } }, -- Barrens <-> Mulgore
+    { c = 1, a = { map = 1412, x = -403.1,   y = -88.8 },   b = { map = 1442, x = -357.2,   y = -134.9 } },  -- Mulgore <-> Stonetalon north
+    { c = 1, a = { map = 1438, x = 9985.7,   y = 1965.3 },  b = { map = 1457, x = 9984.7,   y = 2031.1 } },  -- Teldrassil <-> Darnassus
+    { c = 1, a = { map = 1412, x = -1404.2,  y = 116.7 },   b = { map = 1456, x = -1288.9,  y = 144.2 } },   -- Mulgore <-> Thunder Bluff west
+    { c = 1, a = { map = 1412, x = -926.7,   y = 45.8 },    b = { map = 1456, x = -1069.5,  y = -17.4 } },   -- Mulgore <-> Thunder Bluff east
+}
+
+local function CrossingEuclidean(ax, ay, bx, by)
+    local dx = (ax or 0) - (bx or 0)
+    local dy = (ay or 0) - (by or 0)
+    return math.sqrt(dx * dx + dy * dy)
+end
+
+--- Builds (and caches) a Floyd-Warshall APSP graph over walkable zone-border crossings on an instance.
+function TravelNetwork:BuildCrossingGraph(instanceID, timbermawBlocked)
+    local inst = tonumber(instanceID) or 1
+    local tKey = (timbermawBlocked == true) and "1" or "0"
+    local cKey = tostring(inst) .. ":" .. tKey
+    self._crossingGraphCache = self._crossingGraphCache or {}
+    if self._crossingGraphCache[cKey] then
+        return self._crossingGraphCache[cKey]
+    end
+
+    local verts = {}
+    local byZone = {}
+    local pairEdges = {}
+
+    local function addVert(pt)
+        local idx = #verts + 1
+        verts[idx] = { map = pt.map, x = pt.x, y = pt.y }
+        byZone[pt.map] = byZone[pt.map] or {}
+        byZone[pt.map][#byZone[pt.map] + 1] = idx
+        return idx
+    end
+
+    for _, cr in ipairs(self.ZONE_CROSSINGS or {}) do
+        if cr and cr.c == inst and not (timbermawBlocked and cr.requiresTimbermaw) then
+            local ia = addVert(cr.a)
+            local ib = addVert(cr.b)
+            local w = CrossingEuclidean(cr.a.x, cr.a.y, cr.b.x, cr.b.y)
+            pairEdges[#pairEdges + 1] = { ia, ib, w }
+        end
+    end
+
+    local N = #verts
+    local INF = math.huge
+    local dist = {}
+    for i = 1, N do
+        local row = {}
+        for j = 1, N do
+            row[j] = (i == j) and 0 or INF
+        end
+        dist[i] = row
+    end
+
+    for _, pe in ipairs(pairEdges) do
+        local ia, ib, w = pe[1], pe[2], pe[3]
+        if w < dist[ia][ib] then
+            dist[ia][ib] = w
+            dist[ib][ia] = w
+        end
+    end
+
+    for _, idxs in pairs(byZone) do
+        for i = 1, #idxs - 1 do
+            local vi = idxs[i]
+            local va = verts[vi]
+            for j = i + 1, #idxs do
+                local vj = idxs[j]
+                local vb = verts[vj]
+                local w = CrossingEuclidean(va.x, va.y, vb.x, vb.y) * 1.08
+                if w < dist[vi][vj] then
+                    dist[vi][vj] = w
+                    dist[vj][vi] = w
+                end
+            end
+        end
+    end
+
+    for k = 1, N do
+        local dk = dist[k]
+        for i = 1, N do
+            local di = dist[i]
+            local dik = di[k]
+            if dik < INF then
+                for j = 1, N do
+                    local dkj = dk[j]
+                    if dkj < INF then
+                        local cand = dik + dkj
+                        if cand < di[j] then
+                            di[j] = cand
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local built = { n = N, verts = verts, byZone = byZone, dist = dist }
+    self._crossingGraphCache[cKey] = built
+    return built
+end
+
+--- Estimates cross-zone walking distance (yards) through valid zone-border crossings.
+-- Returns yards (number), false (disconnected on foot / blocked by rep/cliff), or nil (fall back to Euclidean).
+function TravelNetwork:EstimateGeodesicWalkYards(fromPos, toPos, snapshot)
+    if not fromPos or not toPos then return nil end
+    local wFrom = (fromPos._isWorld and fromPos) or self:ToWorldPos(fromPos)
+    local wTo = (toPos._isWorld and toPos) or self:ToWorldPos(toPos)
+    if not wFrom or not wTo or type(wFrom.x) ~= "number" or type(wTo.x) ~= "number" then
+        return nil
+    end
+    local instA = wFrom.instanceID or 1
+    local instB = wTo.instanceID or 1
+    if instA ~= instB then return nil end
+    local fromZone = wFrom.uiMapID or fromPos.uiMapID
+    local toZone = wTo.uiMapID or toPos.uiMapID
+    if not fromZone or not toZone or fromZone == toZone then
+        return nil
+    end
+
+    local rep = snapshot and snapshot.reputations and snapshot.reputations[576]
+    local timbermawBlocked = (type(rep) == "number" and rep < 0) or false
+    local graph = self:BuildCrossingGraph(instA, timbermawBlocked)
+    local fromIdxs = graph and graph.byZone and graph.byZone[fromZone]
+    local toIdxs = graph and graph.byZone and graph.byZone[toZone]
+    if not fromIdxs or #fromIdxs == 0 or not toIdxs or #toIdxs == 0 then
+        return nil
+    end
+
+    local verts = graph.verts
+    local distM = graph.dist
+    local best = math.huge
+    for i = 1, #fromIdxs do
+        local si = fromIdxs[i]
+        local vs = verts[si]
+        local dStart = CrossingEuclidean(wFrom.x, wFrom.y, vs.x, vs.y) * 1.08
+        if dStart < best then
+            local row = distM[si]
+            for j = 1, #toIdxs do
+                local ei = toIdxs[j]
+                local mid = row[ei]
+                if mid < math.huge then
+                    local ve = verts[ei]
+                    local cand = dStart + mid + CrossingEuclidean(ve.x, ve.y, wTo.x, wTo.y) * 1.08
+                    if cand < best then
+                        best = cand
+                    end
+                end
+            end
+        end
+    end
+
+    if best == math.huge then
+        return false
+    end
+
+    local pairKey = tostring(fromZone) .. ":" .. tostring(toZone)
+    if self.OPEN_BORDER_PAIRS and self.OPEN_BORDER_PAIRS[pairKey] then
+        local directDist = CrossingEuclidean(wFrom.x, wFrom.y, wTo.x, wTo.y)
+        best = math.min(best, directDist * 1.25)
+    end
+    return best
+end
 
 function TravelNetwork:HydrateContinents(currentMapID)
     if not self._continentsHydrated then

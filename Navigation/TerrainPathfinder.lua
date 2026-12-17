@@ -694,6 +694,13 @@ function TerrainPathfinder:StepActiveJob(budgetMs)
             local norm = self:NormalizePath(res.path, job.instanceID, job.fromPos, job.toPos)
             if #norm >= 2 then
                 CachePut(job.cacheKey, norm)
+                local ora = CR.Navigation and CR.Navigation.TravelOracle
+                if ora and ora.RecordGeodesicWalkYards then
+                    local polyLen = self:ComputePolylineLength(norm)
+                    if polyLen and polyLen > 0 then
+                        ora:RecordGeodesicWalkYards(job.fromPos, job.toPos, polyLen)
+                    end
+                end
                 self._pendingCombatRetry = nil
                 self._failedDestKey = nil
                 self._failedAt = nil
@@ -1032,6 +1039,91 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
     return true
 end
 
+--- Measures true geodesic walking distance via LibAPRNavigation-1.0 quick A* and caches it in TravelOracle.
+-- Returns yards (number) or false (no_path), followed by whether a fresh probe ran.
+function TerrainPathfinder:MeasureGeodesicWalkYards(fromPos, toPos, snapshot, yieldFn, batchCache)
+    if not fromPos or not toPos then return nil, false end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local wFrom = (net and net.ToWorldPos and net:ToWorldPos(fromPos)) or fromPos
+    local wTo = (net and net.ToWorldPos and net:ToWorldPos(toPos)) or toPos
+    if not wFrom or not wTo or type(wFrom.x) ~= "number" or type(wTo.x) ~= "number" then
+        return nil, false
+    end
+    local inst = wFrom.instanceID or 1
+    if inst ~= (wTo.instanceID or 1) then
+        return nil, false
+    end
+    local ora = CR.Navigation and CR.Navigation.TravelOracle
+    if ora and ora.LookupGeodesicWalkYards then
+        local cached = ora:LookupGeodesicWalkYards(wFrom, wTo)
+        if cached ~= nil then
+            return cached, false
+        end
+    end
+    if not self:IsAvailable(inst) then
+        return nil, false
+    end
+    local engine = GetEngine()
+    if not engine then
+        return nil, false
+    end
+
+    local isGhost = IsGhostSnapshot(snapshot)
+    local rawLevel = (snapshot and type(snapshot.level) == "number" and snapshot.level > 0) and snapshot.level or nil
+    local faction = (snapshot and snapshot.faction) or "Alliance"
+    local avoidProfile = self:ComputeMobAvoidanceProfile(inst, wFrom, wTo, snapshot, nil, engine)
+    local fromArg = {
+        instanceID = inst,
+        x = wFrom.x,
+        y = wFrom.y,
+        z = fromPos.z or wFrom.z,
+    }
+    local toArg = {
+        instanceID = inst,
+        x = wTo.x,
+        y = wTo.y,
+        z = toPos.z or wTo.z,
+    }
+    local probeOpts = {
+        style = avoidProfile.style,
+        waterWalking = (isGhost == true),
+        walkingOrigin = fromArg,
+        walkingGoal = toArg,
+        quick = true,
+        batch = batchCache,
+    }
+    if isGhost then
+        probeOpts.danger = false
+    else
+        probeOpts.profile = faction
+        probeOpts.level = rawLevel or 1
+        if avoidProfile.dangerOverrides then
+            probeOpts.dangerOverrides = avoidProfile.dangerOverrides
+        end
+    end
+    local work = (type(yieldFn) == "function") and yieldFn or nil
+    local okR, res = pcall(engine.Route, inst, fromArg, toArg, probeOpts, work)
+    if not okR or type(res) ~= "table" then
+        return nil, false
+    end
+    if IsUsableRouteResult(res) then
+        local yards = (type(res.yards) == "number" and res.yards > 0) and res.yards
+            or self:ComputePolylineLength(res.path)
+        if yards and yards > 0 then
+            if ora and ora.RecordGeodesicWalkYards then
+                ora:RecordGeodesicWalkYards(wFrom, wTo, yards)
+            end
+            return yards, true
+        end
+    elseif res.state == "no_path" then
+        if ora and ora.RecordGeodesicWalkYards then
+            ora:RecordGeodesicWalkYards(wFrom, wTo, false)
+        end
+        return false, true
+    end
+    return nil, false
+end
+
 function TerrainPathfinder:StepBranchJob(budgetMs)
     if self.activeJob then return false end
     local job = self.activeBranchJob
@@ -1122,6 +1214,13 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
             local norm = self:NormalizePath(res.path, job.instanceID, job.fromPos, job.toPos)
             if #norm >= 2 then
                 CachePut(job.cacheKey, norm)
+                local ora = CR.Navigation and CR.Navigation.TravelOracle
+                if ora and ora.RecordGeodesicWalkYards then
+                    local polyLen = self:ComputePolylineLength(norm)
+                    if polyLen and polyLen > 0 then
+                        ora:RecordGeodesicWalkYards(job.fromPos, job.toPos, polyLen)
+                    end
+                end
                 if type(job.onReady) == "function" then
                     job.onReady(job.area, norm)
                 end

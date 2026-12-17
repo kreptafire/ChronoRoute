@@ -76,11 +76,67 @@ function TravelOracle:RegisterFlightNetwork(network)
     self._flightNetwork = network
 end
 
+TravelOracle._geodesicWalkCache = {}
+TravelOracle._geodesicWalkOrder = {}
+local GEODESIC_WALK_CACHE_MAX = 256
+
+function TravelOracle:ClearGeodesicCache()
+    self._geodesicWalkCache = {}
+    self._geodesicWalkOrder = {}
+end
+
+local function GeodesicEndpointBucket(p)
+    if not p then return nil end
+    local net = Net()
+    local w = (net and net.ToWorldPos and net:ToWorldPos(p)) or p
+    if not w or type(w.x) ~= "number" or type(w.y) ~= "number" then return nil end
+    local inst = tonumber(w.instanceID) or 1
+    local bx = math.floor(w.x / 48 + 0.5)
+    local by = math.floor(w.y / 48 + 0.5)
+    return inst, string.format("%d:%d:%d", inst, bx, by)
+end
+
+local function CanonicalGeodesicKey(a, b)
+    local instA, ka = GeodesicEndpointBucket(a)
+    local instB, kb = GeodesicEndpointBucket(b)
+    if not ka or not kb or instA ~= instB then return nil end
+    if ka <= kb then
+        return ka .. "|" .. kb
+    end
+    return kb .. "|" .. ka
+end
+
+function TravelOracle:RecordGeodesicWalkYards(fromPos, toPos, yards)
+    if yards ~= false and (type(yards) ~= "number" or yards <= 0) then return false end
+    local key = CanonicalGeodesicKey(fromPos, toPos)
+    if not key then return false end
+    self._geodesicWalkCache = self._geodesicWalkCache or {}
+    self._geodesicWalkOrder = self._geodesicWalkOrder or {}
+    if self._geodesicWalkCache[key] == nil then
+        self._geodesicWalkOrder[#self._geodesicWalkOrder + 1] = key
+        while #self._geodesicWalkOrder > GEODESIC_WALK_CACHE_MAX do
+            local oldKey = table.remove(self._geodesicWalkOrder, 1)
+            self._geodesicWalkCache[oldKey] = nil
+        end
+    end
+    self._geodesicWalkCache[key] = yards
+    return true
+end
+
+function TravelOracle:LookupGeodesicWalkYards(fromPos, toPos)
+    if not self._geodesicWalkCache or not next(self._geodesicWalkCache) then
+        return nil
+    end
+    local key = CanonicalGeodesicKey(fromPos, toPos)
+    return key and self._geodesicWalkCache[key] or nil
+end
+
 function TravelOracle:ClearCache(keepCommitted, keepAPSP)
     self._estimateCache = {}
     self._flightCtxCache = {}
     if keepAPSP ~= true then
         self._apspCache = {}
+        self:ClearGeodesicCache()
     end
     if keepCommitted ~= true then
         self._committedJourney = nil
@@ -202,12 +258,28 @@ local function IsBlockedByHinterlandsWall(a, b)
 end
 
 local function DirectWalkSeconds(wFrom, wTo, speed, snapshot)
+    local cachedGeo = TravelOracle:LookupGeodesicWalkYards(wFrom, wTo)
+    if cachedGeo == false then
+        return nil
+    elseif type(cachedGeo) == "number" and cachedGeo > 0 then
+        return cachedGeo / speed
+    end
     if IsBlockedByTimbermaw(wFrom, wTo, snapshot) or IsBlockedByTeldrassilCliff(wFrom, wTo) then
         return nil
     end
+    local net = Net()
+    local crossZone = IsCrossZoneWalk(wFrom, wTo)
+    if crossZone and net and type(net.EstimateGeodesicWalkYards) == "function" then
+        local geoYards = net:EstimateGeodesicWalkYards(wFrom, wTo, snapshot)
+        if geoYards == false then
+            return nil
+        elseif type(geoYards) == "number" and geoYards > 0 then
+            local swimMul = (IsOnFeathermoonIsle(wFrom) ~= IsOnFeathermoonIsle(wTo)) and 2.4 or 1.0
+            return (geoYards * swimMul) / speed
+        end
+    end
     local dist = DistYards(wFrom, wTo)
     if dist == math.huge then return nil end
-    local crossZone = IsCrossZoneWalk(wFrom, wTo)
     local factor = crossZone and TravelOracle.CROSS_ZONE_WALK_FACTOR or 1.0
     if IsBlockedByHinterlandsWall(wFrom, wTo) then
         factor = math.max(factor, 2.3)
@@ -219,11 +291,32 @@ local function DirectWalkSeconds(wFrom, wTo, speed, snapshot)
 end
 
 local function HubWalkSeconds(a, b, speed, snapshot)
+    local cachedGeo = TravelOracle:LookupGeodesicWalkYards(a, b)
+    if cachedGeo == false then
+        return nil
+    elseif type(cachedGeo) == "number" and cachedGeo > 0 then
+        return cachedGeo / speed
+    end
     if IsBlockedByTimbermaw(a, b, snapshot) or IsBlockedByTeldrassilCliff(a, b) then
         return nil
     end
     local dist = DistYards(a, b)
     if dist == math.huge then return nil end
+    local net = Net()
+    if a and b and a.uiMapID and b.uiMapID and a.uiMapID ~= b.uiMapID
+        and net and type(net.EstimateGeodesicWalkYards) == "function"
+    then
+        local geoYards = net:EstimateGeodesicWalkYards(a, b, snapshot)
+        if geoYards == false then
+            return nil
+        elseif type(geoYards) == "number" and geoYards > 0 then
+            if (net.ISOLATED_ZONES and (net.ISOLATED_ZONES[a.uiMapID] or net.ISOLATED_ZONES[b.uiMapID]))
+                or (dist > 0 and geoYards > dist * 2.5)
+            then
+                return geoYards / speed
+            end
+        end
+    end
     local factor = (IsOnFeathermoonIsle(a) ~= IsOnFeathermoonIsle(b)) and 2.4 or 1.0
     if IsBlockedByHinterlandsWall(a, b) then
         factor = math.max(factor, 2.3)
@@ -935,7 +1028,7 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
         return { seconds = ghostSec, effectiveSeconds = ghostSec, mode = "walk" }, nil
     end
 
-    if sameInst and directDist < 450 and walkSecDirect then
+    if sameInst and walkSecDirect and (walkSecDirect * speed) < 450 then
         if collectCandidates then
             local dw = {
                 seconds = walkSecDirect,
@@ -1054,8 +1147,8 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                     and not net:IsFlightNodeKnown(fpNode, snapshot)
                     and not IsBlockedByTeldrassilCliff(wFrom, fpNode)
                 then
-                    local walkToOrig = DistYards(wFrom, fpNode) / speed
-                    if walkToOrig <= TravelOracle.MAX_DISCOVER_FP_WALK_SECONDS then
+                    local walkToOrig = HubWalkSeconds(wFrom, fpNode, speed, snapshot)
+                    if walkToOrig and walkToOrig <= TravelOracle.MAX_DISCOVER_FP_WALK_SECONDS then
                         for j = 1, #fromIdxs do
                             local destIdx = fromIdxs[j]
                             local destV = nodes[destIdx]

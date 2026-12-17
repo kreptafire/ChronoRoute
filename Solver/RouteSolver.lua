@@ -37,6 +37,8 @@ RouteSolver.SWITCH_COST_CROSS_ZONE_SEC = 150
 RouteSolver.SWITCH_COST_CROSS_CONTINENT_SEC = 270
 RouteSolver.SWITCH_COST_EDIT_WEIGHT_SEC = 90
 RouteSolver.SWITCH_COST_PREFIX_HORIZON = 5
+RouteSolver.MAX_GEODESIC_HEAD_PROBES = 6
+RouteSolver.GEODESIC_PROBE_MAX_YARDS = 3500
 
 local function SortedNumericKeys(tbl)
     local keys = {}
@@ -573,8 +575,21 @@ function RouteSolver:FindProximityPromotedIndex(orderedNodes, collapsed, snapsho
                 if limit then
                     local d = MinNodeDistanceYards(cand, pos)
                     if d <= limit and d < bestDist then
-                        bestDist = d
-                        bestIdx = i
+                        local crossZoneBlocked = false
+                        local candLoc = NodeLocation(cand)
+                        local net = CR.Navigation and CR.Navigation.TravelNetwork
+                        if candLoc and pos.uiMapID and candLoc.uiMapID and pos.uiMapID ~= candLoc.uiMapID
+                            and net and type(net.EstimateGeodesicWalkYards) == "function"
+                        then
+                            local geoYards = net:EstimateGeodesicWalkYards(pos, candLoc, snapshot)
+                            if geoYards == false or (type(geoYards) == "number" and geoYards > limit * 2.5) then
+                                crossZoneBlocked = true
+                            end
+                        end
+                        if not crossZoneBlocked then
+                            bestDist = d
+                            bestIdx = i
+                        end
                     end
                 end
             end
@@ -2459,6 +2474,58 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         local rolloutElapsed = 0
         local rolloutHearthUsed = false
         local rolloutReadyAt = rolloutHearthCtx and rolloutHearthCtx.initReadyAt or nil
+
+        -- Layer 2 geodesic probe: before selecting the very first destination, measure true navmesh
+        -- walk distances for top nearby same-continent candidates so intra-zone cliffs/switchbacks rank accurately.
+        local tp = CR.Navigation and CR.Navigation.TerrainPathfinder
+        local net = CR.Navigation and CR.Navigation.TravelNetwork
+        local wHeadPos = (net and net.ToWorldPos and net:ToWorldPos(curPos)) or curPos
+        local curInst = (wHeadPos and wHeadPos.instanceID) or 1
+        if not (snapshot and snapshot.onTaxi)
+            and tp and tp.MeasureGeodesicWalkYards and tp.IsAvailable and tp:IsAvailable(curInst)
+            and oracle and oracle.RecordGeodesicWalkYards
+        then
+            local probeCands = {}
+            local initSnap = rolloutHearthCtx and rolloutHearthCtx.stepSnap or snapshot
+            for _, node in ipairs(remaining) do
+                if IsNodeSatisfied(node, doneNodes, collapsed.graph, snapshot, collapsed) then
+                    local loc = BestNodeLocation(node, curPos, nil, oracle, initSnap)
+                    if loc then
+                        local wLoc = (net and net.ToWorldPos and net:ToWorldPos(loc)) or loc
+                        local locInst = (wLoc and wLoc.instanceID) or curInst
+                        local dYards = LocationPairDistance(curPos, loc)
+                        if locInst == curInst and dYards <= self.GEODESIC_PROBE_MAX_YARDS
+                            and oracle:LookupGeodesicWalkYards(wHeadPos, wLoc) == nil
+                        then
+                            local estSec = oracle:EstimateTravelSeconds(curPos, loc, initSnap)
+                            probeCands[#probeCands + 1] = {
+                                loc = loc,
+                                wLoc = wLoc,
+                                estSec = estSec or math.huge,
+                            }
+                        end
+                    end
+                end
+            end
+            if #probeCands > 1 then
+                table.sort(probeCands, function(a, b)
+                    return a.estSec < b.estSec
+                end)
+            end
+            local batchCache = {}
+            local anyFreshProbe = false
+            local limit = math.min(#probeCands, self.MAX_GEODESIC_HEAD_PROBES or 6)
+            for pi = 1, limit do
+                local _, fresh = tp:MeasureGeodesicWalkYards(wHeadPos, probeCands[pi].wLoc, initSnap, maybeYield, batchCache)
+                if fresh then
+                    anyFreshProbe = true
+                end
+                maybeYield()
+            end
+            if anyFreshProbe and oracle.ClearCache then
+                oracle:ClearCache(true, true)
+            end
+        end
 
         local totalRollout = math.max(1, #remaining)
         local safety = 0

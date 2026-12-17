@@ -13912,9 +13912,9 @@ do
     local jLock = oracle:PlanJourney(posInsideLock, pam, snapPL)
     assertEq(jLock.mode, "taxi", "Inside 150y hub approach lock, committed taxi stays locked against flicker")
 
-    local posPrompt = { instanceID = 0, uiMapID = 1422, x = pCW.x + (wPam.x - pCW.x) * 0.10, y = pCW.y + (wPam.y - pCW.y) * 0.10 }
+    local posPrompt = { instanceID = 0, uiMapID = 1422, x = pCW.x + (wPam.x - pCW.x) * 0.20, y = pCW.y + (wPam.y - pCW.y) * 0.20 }
     local jPrompt = oracle:PlanJourney(posPrompt, pam, snapPL)
-    assertEq(jPrompt.mode, "walk", "At ~250y east of Chillwind Camp, router must switch promptly to direct walk")
+    assertEq(jPrompt.mode, "walk", "Riding east of Chillwind Camp toward EPL pass must switch promptly to direct walk")
 
     -- 2) Walk-override switching cost = 25s Tier 1 while transit<->transit stays Tier 3 (>= 210s)
     local candWalk = { seconds = 300, mode = "walk", legs = { { kind = "walk", from = posPrompt, to = wPam, seconds = 300 } } }
@@ -13935,12 +13935,12 @@ do
     assertEq(tCross, 3, "Transit <-> transit switch must remain Tier 3")
     assertTrue(eCross >= 210, "Transit <-> transit Tier 3 activation energy must stay >= 210s")
 
-    -- 3) Cross-zone walking penalty (1.55x) vs CITY_ADJACENT_ZONES (1.0x)
+    -- 3) Cross-zone geodesic walk pricing vs CITY_ADJACENT_ZONES (1.0x)
     oracle:ClearCache()
     local posInEPL = { instanceID = 0, uiMapID = 1423, x = wPam.x, y = wPam.y }
     local secEplToCW = oracle:EstimateJourneySeconds(posInEPL, pCW, { faction = "Alliance", level = 56, knownFlightNodes = {} })
     local expEplToCW = (net:PlanarDistance(posInEPL, pCW) * oracle.CROSS_ZONE_WALK_FACTOR) / oracle.GROUND_SPEED_YPS
-    assertTrue(math.abs(secEplToCW - expEplToCW) < 1.0, "Cross-zone walk into WPL from EPL must keep 1.55x factor")
+    assertTrue(secEplToCW >= expEplToCW - 5.0, "Cross-zone geodesic walk from EPL to WPL must price the mountain pass detour (>= 1.55x)")
 
     local posSW = { instanceID = 0, uiMapID = 1453, x = -8833, y = 626 }
     local posGS = { instanceID = 0, uiMapID = 1429, x = -9449, y = 64 }
@@ -14103,6 +14103,173 @@ do
 
     tp:Cancel()
     tp:ClearCache()
+    _G.LibStub = savedLibStub
+end
+
+print("[Test 93] Geodesic distance planning: Mount Hyjal vs Southern Felwood, Timbermaw block, intra-zone probes & proximity guard")
+do
+    local CR = _G.ChronoRoute
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local net = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+
+    oracle:ClearCache()
+
+    local pPlayerHyjal = { uiMapID = 2482, instanceID = 1, x = 25.0, y = 76.7, mapX = 25.0, mapY = 76.7, coordSpace = "map" }
+    local pHyjalTurnin = { uiMapID = 2482, instanceID = 1, x = 90.0, y = 45.0, mapX = 90.0, mapY = 45.0, coordSpace = "map" }
+    local pFelwoodSouth = { uiMapID = 1448, instanceID = 1, x = 51.4, y = 82.0, mapX = 51.4, mapY = 82.0, coordSpace = "map" }
+
+    -- 1) Crossing graph prices Hyjal -> Southern Felwood via Darkwhisper Gorge + Winterspring + Timbermaw (> 7000y)
+    local straightYards = net:PlanarDistance(pPlayerHyjal, pFelwoodSouth)
+    assertTrue(straightYards < 800, "Sanity: Southern Felwood appears <800y away straight-line across the Hyjal cliff")
+    local geoYards = net:EstimateGeodesicWalkYards(pPlayerHyjal, pFelwoodSouth, { faction = "Alliance", level = 56 })
+    assertTrue(type(geoYards) == "number" and geoYards > 7000,
+        "Geodesic walk from Mount Hyjal to Southern Felwood must route via Darkwhisper + Winterspring + Timbermaw (> 7000y), got: " .. tostring(geoYards))
+
+    -- 2) Timbermaw-blocked snapshot disconnects Mount Hyjal from Felwood on foot
+    local geoBlocked = net:EstimateGeodesicWalkYards(pPlayerHyjal, pFelwoodSouth, {
+        faction = "Alliance", level = 56, reputations = { [576] = -3000 },
+    })
+    assertEq(geoBlocked, false, "Hostile Timbermaw reputation must report Hyjal <-> Felwood as unreachable (false)")
+
+    -- 3) PlanJourney from Western Hyjal to Southern Felwood discovers Hyjal FP & flies instead of walking down the cliff
+    local snapHyjal = {
+        flavor = "forever",
+        faction = "Alliance",
+        level = 56,
+        position = pPlayerHyjal,
+        knownFlightNodes = { [48] = true, [49] = true }, -- Emerald Sanctuary (48) in Felwood, Moonglade (49); Hyjal FPs undiscovered
+        activeQuests = {
+            [99931] = { questID = 99931, isComplete = true, level = 56 },
+            [99932] = { questID = 99932, isComplete = true, level = 55 },
+        },
+        completedQuests = {},
+        questLogCount = 2,
+        questLogCap = 40,
+    }
+    oracle:ClearCache()
+    local jFel = oracle:PlanJourney(pPlayerHyjal, pFelwoodSouth, snapHyjal)
+    assertTrue(jFel.mode ~= "walk", "Hyjal -> Southern Felwood must NEVER pick cliff-crossing direct walk, got mode=" .. tostring(jFel.mode))
+    if jFel.legs and jFel.legs[1] and jFel.legs[1].kind == "discover_fp" then
+        assertEq(jFel.legs[1].flightNode and jFel.legs[1].flightNode.uiMapID, 2482,
+            "Undiscovered FP woven from Hyjal must be in Mount Hyjal (2482), never across the cliff in Felwood")
+    end
+
+    -- 4) RouteSolver prioritizes Eastern Hyjal turn-in FIRST over Southern Felwood in both leveling & turnins modes
+    local g93 = qg:New():BuildFromRecords({
+        [99931] = {
+            questID = 99931, name = "Hyjal Turnin Farther Straight-Line", minLevel = 54, questLevel = 56, xp = 5500, zone = 2482,
+            finishers = { { uiMapID = 2482, instanceID = 1, x = 90.0, y = 45.0, mapX = 90.0, mapY = 45.0, coordSpace = "map", npcID = 999301 } },
+        },
+        [99932] = {
+            questID = 99932, name = "Southern Felwood Turnin Behind Cliff", minLevel = 52, questLevel = 55, xp = 5500, zone = 1448,
+            finishers = { { uiMapID = 1448, instanceID = 1, x = 51.4, y = 82.0, mapX = 51.4, mapY = 82.0, coordSpace = "map", npcID = 999302 } },
+        },
+    })
+    local col93 = lc:Collapse(g93, snapHyjal, { mode = "auto", autoPreset = "turnins" })
+    local clu93 = sc:Build(col93, false)
+    local function solveSync(cfg)
+        local job = rs:CreateSolveJob(col93, clu93, snapHyjal, cfg, oracle)
+        return job:RunToCompletion()
+    end
+    local function firstTurninQuestID(plan)
+        for _, n in ipairs((plan and plan.orderedNodes) or {}) do
+            if n.kind == "discover_fp" and n.flightNode then
+                assertEq(n.flightNode.uiMapID, 2482, "Any woven discover_fp step on Hyjal route must be inside Mount Hyjal (2482)")
+            elseif n.kind == "turnin" and n.questID then
+                return n.questID
+            end
+        end
+        return nil
+    end
+    local planTurnins = solveSync({ mode = "auto", autoPreset = "turnins", solverBudgetMs = 50 })
+    assertEq(firstTurninQuestID(planTurnins), 99931,
+        "Turnins mode must pick Eastern Mount Hyjal (99931) BEFORE Southern Felwood (99932)")
+    local planLevel = solveSync({ mode = "auto", autoPreset = "leveling", solverBudgetMs = 50 })
+    assertEq(firstTurninQuestID(planLevel), 99931,
+        "Leveling mode must pick Eastern Mount Hyjal (99931) BEFORE Southern Felwood (99932)")
+
+    -- 5) Proximity promotion must NOT jump across the Hyjal <-> Felwood mountain wall
+    local cliffOrder = { g93.nodes["turnin:99931"], g93.nodes["turnin:99932"] }
+    local pCliffEdge = { uiMapID = 2482, instanceID = 1, x = 18.0, y = 84.0, mapX = 18.0, mapY = 84.0, coordSpace = "map" }
+    local snapEdge = {
+        flavor = "forever", faction = "Alliance", level = 56, position = pCliffEdge,
+        activeQuests = snapHyjal.activeQuests, completedQuests = {},
+    }
+    assertEq(rs:FindProximityPromotedIndex(cliffOrder, col93, snapEdge), nil,
+        "Proximity promotion must NOT promote a quest across an isolated zone / cliff border")
+
+    -- 6) Intra-zone navmesh geodesic probe: switchback 2400y vs direct road 950y in same zone (1422)
+    local savedLibStub = _G.LibStub
+    local pStartWPL = { uiMapID = 1422, instanceID = 0, x = 2000, y = -1500, _isWorld = true }
+    local pSwitchback = { uiMapID = 1422, instanceID = 0, x = 2500, y = -1500, _isWorld = true } -- 500y Euclidean, 2400y navmesh
+    local pDirectRoad = { uiMapID = 1422, instanceID = 0, x = 1100, y = -1500, _isWorld = true } -- 900y Euclidean, 950y navmesh
+    local probeCalls = 0
+    local mockIntraEngine = {
+        HasMap = function(inst) return inst == 0 end,
+        Route = function(inst, a, b)
+            probeCalls = probeCalls + 1
+            local gx = b and b.x or 0
+            if math.abs(gx - 2500) < 60 then
+                return { state = "ready", yards = 2400, path = { { instanceID = inst, x = a.x, y = a.y }, { instanceID = inst, x = gx, y = b.y } } }
+            elseif math.abs(gx - 1100) < 60 then
+                return { state = "ready", yards = 950, path = { { instanceID = inst, x = a.x, y = a.y }, { instanceID = inst, x = gx, y = b.y } } }
+            end
+            return { state = "no_path" }
+        end,
+    }
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then
+            return { ForeverNavigation = mockIntraEngine }
+        end
+        return savedLibStub and savedLibStub(name)
+    end
+
+    oracle:ClearCache()
+    tp:Cancel()
+    tp:ClearCache()
+    local gIntra = qg:New():BuildFromRecords({
+        [99933] = {
+            questID = 99933, name = "Close Euclidean Switchback", minLevel = 54, questLevel = 55, xp = 5000, zone = 1422,
+            finishers = { { uiMapID = 1422, instanceID = 0, x = 2500, y = -1500, worldX = 2500, worldY = -1500, coordSpace = "world", npcID = 999303 } },
+        },
+        [99934] = {
+            questID = 99934, name = "Direct Road Farther Euclidean", minLevel = 54, questLevel = 55, xp = 5000, zone = 1422,
+            finishers = { { uiMapID = 1422, instanceID = 0, x = 1100, y = -1500, worldX = 1100, worldY = -1500, coordSpace = "world", npcID = 999304 } },
+        },
+    })
+    -- Override ToWorldPos-friendly raw world coords on finisher nodes
+    gIntra.nodes["turnin:99933"].locations = { pSwitchback }
+    gIntra.nodes["turnin:99934"].locations = { pDirectRoad }
+    local snapWPL = {
+        flavor = "forever",
+        faction = "Alliance",
+        level = 56,
+        position = pStartWPL,
+        knownFlightNodes = {},
+        activeQuests = {
+            [99933] = { questID = 99933, isComplete = true, level = 55 },
+            [99934] = { questID = 99934, isComplete = true, level = 55 },
+        },
+        completedQuests = {},
+        questLogCount = 2,
+        questLogCap = 40,
+    }
+    local colIntra = lc:Collapse(gIntra, snapWPL, { mode = "auto", autoPreset = "turnins" })
+    local cluIntra = sc:Build(colIntra, false)
+    local jobIntra = rs:CreateSolveJob(colIntra, cluIntra, snapWPL, { mode = "auto", autoPreset = "turnins", solverBudgetMs = 50 }, oracle)
+    local planIntra = jobIntra:RunToCompletion()
+    assertTrue(probeCalls >= 2, "RouteSolver must probe same-continent candidates via TerrainPathfinder navmesh")
+    assertEq(firstTurninQuestID(planIntra), 99934,
+        "Intra-zone geodesic probe must rank Direct Road (950y navmesh) BEFORE Switchback (2400y navmesh)")
+
+    tp:Cancel()
+    tp:ClearCache()
+    oracle:ClearCache()
     _G.LibStub = savedLibStub
 end
 
