@@ -60,12 +60,16 @@ local FOREVER_MIN_REP_FIXES = {
 }
 
 local FOREVER_DIRECT_TURNIN_FIXES = {
-    -- Beads for Brerufa (QuestieDB missing turn-in item 263439 Deadwood Tribal Beads x5)
+    -- Beads for Brerufa (QuestieDB missing turn-in item 263439 Deadwood Tribal Beads x8)
     [93925] = {
         itemID = 263439,
-        itemCount = 5,
+        itemCount = 8,
         locations = {
             { m = 2482, x = 30.69, y = 68.74, id = 252063 }, -- Deadwood Den Guardian
+            { m = 2482, x = 30.71, y = 68.40, id = 252096 }, -- Deadwood mob
+            { m = 2482, x = 30.55, y = 68.68, id = 252116 }, -- Deadwood mob
+            { m = 2482, x = 30.16, y = 57.97, id = 259874 }, -- Deadwood mob
+            { m = 2482, x = 27.59, y = 60.00, id = 259875 }, -- Deadwood mob
         },
     },
 }

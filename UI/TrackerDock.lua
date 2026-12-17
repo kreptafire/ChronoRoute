@@ -1878,7 +1878,11 @@ function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nea
     local rec = graph and graph.quests and first.questID and graph.quests[first.questID]
     local active = snapshot and snapshot.activeQuests and first.questID and snapshot.activeQuests[first.questID]
     local objBlock = nil
-    if not (rec and rec.isDirectTurnin and not active) then
+    if rec and rec.isDirectTurnin and not active then
+        if type(rec.name) == "string" and rec.name ~= "" and not cleanTitle:find(rec.name, 1, true) then
+            objBlock = "For: " .. rec.name
+        end
+    else
         local objLines = self:ResolveGroupedObjectivesForQuest({ questID = first.questID, nodes = { first } }, graph, snapshot)
         if #objLines > 0 then
             local shown = {}

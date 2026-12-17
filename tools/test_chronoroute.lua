@@ -16825,39 +16825,60 @@ do
     _G.Minimap, _G.CreateFrame, ml.minimapLineFrame = savedMM105, savedCF105, savedMMLF105
     ml.minimapPool, ml.minimapAreaPool, ml.minimapFillPool = savedMP105, savedMAP105, savedMFP105
 
-    -- Part 2: Beads for Brerufa (93925) -> Deadwood Tribal Beads (263439 x5) direct turn-in
+    -- Part 2: Beads for Brerufa (93925) -> Deadwood Tribal Beads (263439 x8), 5 mob locations, golden area & (7/8) -> (8/8) transition
+    local guid105 = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local td105 = assert(CR.UI.TrackerDock, "TrackerDock required")
     local recBeads = pbg:GetQuestRecord(93925, "forever")
     assertTrue(recBeads ~= nil, "Beads for Brerufa (93925) must exist in Forever dataset")
     assertEq(recBeads.isDirectTurnin, true, "Beads for Brerufa (93925) must be marked isDirectTurnin")
     assertTrue(recBeads.objectives and recBeads.objectives[1] and recBeads.objectives[1].itemID == 263439,
         "Beads for Brerufa (93925) objective must require item 263439 (Deadwood Tribal Beads)")
-    assertEq(recBeads.objectives[1].itemCount, 5, "Beads for Brerufa must require 5 beads")
+    assertEq(recBeads.objectives[1].itemCount, 8, "Beads for Brerufa must require 8 beads")
+    assertEq(#(recBeads.objectives[1].locations or {}), 5, "Beads for Brerufa must include all 5 Hyjal Deadwood dropper NPCs")
 
     local recBal105 = pbg:GetQuestRecord(93952, "forever")
     local recHub105 = pbg:GetQuestRecord(95107, "forever") -- rep-gated by Barkskin Burrow 2747
     local gBeads = qg:New():BuildFromRecords({ [93952] = recBal105, [93925] = recBeads, [95107] = recHub105 })
     local pos105 = { uiMapID = 2482, instanceID = 1, x = 20.56, y = 71.73, coordSpace = "map" }
 
-    -- Unfriendly (2747 = -500) + 0 beads: pickup skipped, obj:93925:1 ready (farm), turnin pending (NOT ready to talk to Brerufa empty-handed!)
-    local colNoBeads = lc:Collapse(gBeads, {
+    -- Unfriendly (2747 = -500) + 7/8 beads: pickup skipped, obj:93925:1 ready (farm 1 more), turnin pending
+    local snapSeven = {
         flavor = "forever", level = 56, faction = "Alliance", position = pos105,
         questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
         activeQuests = {}, completedQuests = { [93952] = true },
-        reputations = { [2747] = -500 }, bagItems = { [263439] = 0 },
-    }, {})
-    assertEq(colNoBeads.nodeStates["pickup:93925"].status, "done", "Direct turn-in pickup:93925 must be skipped")
-    assertEq(colNoBeads.nodeStates["obj:93925:1"].status, "ready", "With 0/5 beads and gated Barkskin Burrow, farming beads must be ready")
-    assertEq(colNoBeads.nodeStates["turnin:93925"].status, "pending", "With 0/5 beads, turnin:93925 must be pending (never route empty-handed)")
+        reputations = { [2747] = -500 }, bagItems = { [263439] = 7 },
+    }
+    local colSevenBeads = lc:Collapse(gBeads, snapSeven, {})
+    assertEq(colSevenBeads.nodeStates["pickup:93925"].status, "done", "Direct turn-in pickup:93925 must be skipped")
+    assertEq(colSevenBeads.nodeStates["obj:93925:1"].status, "ready", "At 7/8 beads and gated Barkskin Burrow, farming beads must remain ready")
+    assertTrue(math.abs((colSevenBeads.nodeStates["obj:93925:1"].progress or 0) - (7 / 8)) < 1e-4,
+        "At 7/8 beads, obj:93925:1 progress must be 7/8")
+    assertEq(colSevenBeads.nodeStates["turnin:93925"].status, "pending", "At 7/8 beads, turnin:93925 must stay pending (not turn-in)")
 
-    -- With 5 beads in bags: obj done, turnin ready!
+    -- Golden mob area polygon & Crazy Arrow (7/8) + "For: Beads for Brerufa" indicator
+    local objNodeBeads = gBeads.nodes["obj:93925:1"]
+    local planSeven = { mode = "auto", preset = "leveling", graph = gBeads, collapsed = colSevenBeads, orderedNodes = { objNodeBeads, gBeads.nodes["turnin:93925"] } }
+    local areasSeven = guid105:BuildObjectiveAreas(objNodeBeads, planSeven, pos105, snapSeven)
+    assertTrue(type(areasSeven) == "table" and #areasSeven >= 1 and type(areasSeven[1].outline) == "table" and #areasSeven[1].outline >= 3,
+        "Direct-turnin bead objective must produce golden area polygon around Deadwood mobs")
+    local savedCItem105 = _G.C_Item
+    _G.C_Item = { GetItemNameByID = function(id) if id == 263439 then return "Deadwood Tribal Beads" end end }
+    local aTitle, aSub = td105:BuildArrowObjectiveText(objNodeBeads, planSeven, snapSeven)
+    _G.C_Item = savedCItem105
+    assertTrue(type(aTitle) == "string" and aTitle:find("(7/8)", 1, true) ~= nil,
+        "Crazy Arrow title at 7/8 must show live bag count '(7/8)' (got: " .. tostring(aTitle) .. ")")
+    assertTrue(type(aSub) == "string" and aSub:find("For: Beads for Brerufa", 1, true) ~= nil,
+        "Crazy Arrow subtitle must indicate 'For: Beads for Brerufa' (got: " .. tostring(aSub) .. ")")
+
+    -- With 8/8 beads in bags: obj done, turnin ready!
     local colHasBeads = lc:Collapse(gBeads, {
         flavor = "forever", level = 56, faction = "Alliance", position = pos105,
         questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
         activeQuests = {}, completedQuests = { [93952] = true },
-        reputations = { [2747] = -500 }, bagItems = { [263439] = 5 },
+        reputations = { [2747] = -500 }, bagItems = { [263439] = 8 },
     }, {})
-    assertEq(colHasBeads.nodeStates["obj:93925:1"].status, "done", "5/5 beads in bags must complete obj:93925:1")
-    assertEq(colHasBeads.nodeStates["turnin:93925"].status, "ready", "5/5 beads in bags must make turnin:93925 ready")
+    assertEq(colHasBeads.nodeStates["obj:93925:1"].status, "done", "8/8 beads in bags must complete obj:93925:1")
+    assertEq(colHasBeads.nodeStates["turnin:93925"].status, "ready", "8/8 beads in bags must make turnin:93925 ready")
 
     -- Already Neutral (2747 = 0) in leveling mode: repeatable quest stays locked as repeatable_skipped
     local colRepDone = lc:Collapse(gBeads, {
