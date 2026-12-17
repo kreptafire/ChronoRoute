@@ -12285,4 +12285,152 @@ do
     _G.LibStub = savedLibStub
 end
 
+-- Test 81: Official WoW flight path splines, multi-hop durations, live flight path recording & Steamwheedle <-> Powderfuse boat
+do
+    print("[Test 81] Official flight splines, multi-hop flight durations, live recording & Steamwheedle-Powderfuse boat...")
+    local net = CR.Navigation.TravelNetwork
+    local oracle = CR.Navigation.TravelOracle
+    local arr = CR.Navigation.Arrow
+    local eb = CR.EventBus
+
+    CR.Config:Init()
+    local savedCharDur = CR.Config.charDb.observedFlightDurations
+    local savedCharPaths = CR.Config.charDb.observedFlightPaths
+    local savedDbDur = CR.Config.db.observedFlightDurations
+    local savedDbPaths = CR.Config.db.observedFlightPaths
+    CR.Config.charDb.observedFlightDurations = {}
+    CR.Config.charDb.observedFlightPaths = {}
+    CR.Config.db.observedFlightDurations = {}
+    CR.Config.db.observedFlightPaths = {}
+    net:BumpGraphRevision()
+    oracle:ClearCache()
+
+    -- 1. CR.Data.FlightPaths loaded with EK (0) & Kalimdor (1) splines
+    assertTrue(type(CR.Data and CR.Data.FlightPaths) == "table", "CR.Data.FlightPaths must be loaded")
+    local swToIf = net:GetDirectFlightEdge(2, 6)
+    assertTrue(swToIf ~= nil and type(swToIf.p) == "table" and #swToIf.p >= 8, "Stormwind -> Ironforge DB2 spline must exist with >= 4 vertices")
+    assertTrue(net:GetDirectFlightEdge(19, 2) ~= nil, "Booty Bay -> Stormwind DB2 spline must exist")
+    assertTrue(net:GetDirectFlightEdge(26, 27) ~= nil, "Auberdine -> Rut'theran DB2 spline must exist")
+
+    -- 2. Stormwind [2] -> Ironforge [6] curved spline is longer than chord (~4352y -> 136s) and uses realistic spline time (~242s)
+    local swNode = net.FLIGHT_NODES[2]
+    local ifNode = net.FLIGHT_NODES[6]
+    local swIfRoute = net:ComputeFlightRoute(swNode, ifNode, { faction = "Alliance" })
+    assertTrue(swIfRoute ~= nil and swIfRoute.isRealPath == true, "Stormwind -> Ironforge must resolve as real spline route")
+    assertTrue(type(swIfRoute.points) == "table" and #swIfRoute.points >= 4, "Stormwind -> Ironforge must have >= 4 spline vertices")
+    assertTrue(swIfRoute.seconds >= 150 and swIfRoute.seconds <= 260,
+        "Stormwind -> Ironforge flight duration must reflect real curved spline (got " .. tostring(swIfRoute.seconds) .. "s)")
+    local chordDist = math.sqrt((swNode.x - ifNode.x) ^ 2 + (swNode.y - ifNode.y) ^ 2)
+    assertTrue((swIfRoute.lengthYards or 0) > chordDist, "Real flight spline length must exceed straight-line chord")
+
+    -- 3. Multi-hop flight (Booty Bay [19] -> Aerie Peak [43]) chains spline legs & sums real hop durations
+    local bbNode = net.FLIGHT_NODES[19]
+    local apNode = net.FLIGHT_NODES[43]
+    local multiSnap = {
+        faction = "Alliance",
+        knownFlightNodes = { [19] = true, [2] = true, [6] = true, [7] = true, [14] = true, [16] = true, [43] = true },
+    }
+    local multiRoute = net:ComputeFlightRoute(bbNode, apNode, multiSnap)
+    assertTrue(multiRoute ~= nil and multiRoute.isRealPath == true, "Booty Bay -> Aerie Peak must resolve multi-hop spline")
+    assertTrue(type(multiRoute.hops) == "table" and #multiRoute.hops >= 3, "Booty Bay -> Aerie Peak must chain >= 3 nodes across hops")
+    assertTrue(type(multiRoute.points) == "table" and #multiRoute.points >= 10, "Booty Bay -> Aerie Peak must concatenate >= 10 vertices")
+    local rawEst = net:EstimateFlightDuration(bbNode, apNode, multiSnap)
+    assertEq(rawEst, multiRoute.seconds, "EstimateFlightDuration must return multi-hop summed spline duration")
+
+    -- 4. TravelOracle:GetFlightPathPolyline returns real spline + Arrow measures distance/ETA along spline
+    local leg = { kind = "taxi", originNode = swNode, destNode = ifNode, from = swNode, to = ifNode, seconds = swIfRoute.seconds }
+    local fPts, isReal = oracle:GetFlightPathPolyline(swNode, ifNode, leg, { faction = "Alliance" })
+    assertEq(isReal, true, "GetFlightPathPolyline must return isReal=true for DB2 route")
+    assertTrue(#fPts >= 4, "GetFlightPathPolyline must return real DB2 vertices")
+
+    arr:SetTarget({
+        pos = ifNode,
+        polyline = fPts,
+        title = "Fly from Stormwind to Ironforge",
+        travelMode = "taxi",
+        hasRealFlightPath = isReal,
+    })
+    local midIdx = math.max(2, math.floor(#fPts / 2))
+    local midPt = fPts[midIdx]
+    local aim = arr:ComputeSteeringTarget(arr.target.worldPolyline, midPt, 32, 0, "taxi", arr.target.polylineCumRem)
+    assertTrue(aim ~= nil and type(aim.pathRemainingDist) == "number", "Arrow steering must compute remaining distance along flight spline")
+    local chordRem = math.sqrt((ifNode.x - midPt.x) ^ 2 + (ifNode.y - midPt.y) ^ 2)
+    assertTrue(aim.pathRemainingDist >= chordRem - 5, "Remaining flight spline distance must be >= chord distance to Ironforge")
+
+    -- 5. Live flight path recording for custom Forever nodes (Summit of Eternity [559] -> Talonbranch Glade [65])
+    local hyjalNode = net.FLIGHT_NODES[559]
+    local talonNode = net.FLIGHT_NODES[65]
+    local fbPts, fbReal = net:GetFlightPolyline(hyjalNode, talonNode, { faction = "Alliance" })
+    assertEq(fbReal, false, "Custom Forever route 559->65 starts with isReal=false before flight observation")
+    assertEq(fbPts, nil, "Unobserved custom route must return nil spline so GetFlightPathPolyline falls back to arc")
+
+    local savedTime = _G.GetTime
+    local nowT = 1000
+    _G.GetTime = function() return nowT end
+    local recSamples = {
+        { instanceID = 1, x = 5620, y = -3250 },
+        { instanceID = 1, x = 5780, y = -2800 },
+        { instanceID = 1, x = 6020, y = -2380 },
+        { instanceID = 1, x = 6204, y = -1951 },
+    }
+    eb._activeFlightStart = {
+        at = 1000,
+        lastSampleAt = 1000,
+        originNodeID = 559,
+        samples = { { instanceID = 1, x = 5620, y = -3250 } },
+    }
+    for si = 2, #recSamples do
+        nowT = nowT + 10
+        assertEq(eb:SampleActiveFlightPosition(recSamples[si]), true, "SampleActiveFlightPosition must capture airborne samples >= 60y")
+    end
+    nowT = 1094
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    CR.currentPlan = nil
+    CR.lastSnapshot = { faction = "Alliance" }
+    eb:OnTransitEnded({ uiMapID = 1448, instanceID = 1, x = 6204, y = -1951 })
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    _G.GetTime = savedTime
+
+    local recPts, recReal, recSec = net:GetFlightPolyline(hyjalNode, talonNode, { faction = "Alliance" })
+    assertEq(recReal, true, "Observed custom Forever flight must promote to real recorded spline")
+    assertTrue(type(recPts) == "table" and #recPts >= 3, "Recorded flight spline must persist simplified waypoints")
+    assertEq(recSec, 94, "Recorded flight spline must retain observed duration (94s)")
+    assertEq(net:EstimateFlightDuration(hyjalNode, talonNode, { faction = "Alliance" }), 94,
+        "EstimateFlightDuration must return observed duration for recorded custom route")
+
+    -- 6. Steamwheedle Port <-> Powderfuse Port has NO flight points and uses 90s Forever boat coords
+    local steamDock = { uiMapID = 1446, instanceID = 1, x = 68.58, y = 22.99, mapX = 68.58, mapY = 22.99, coordSpace = "map" }
+    local powderDock = { uiMapID = 2548, instanceID = 0, x = 80.60, y = 54.61, mapX = 80.60, mapY = 54.61, coordSpace = "map" }
+    assertEq(net:FindNearestFlightNode(steamDock, "Alliance", 250), nil, "Steamwheedle Port must have NO Alliance Flight Point")
+    assertEq(net:FindNearestFlightNode(steamDock, "Horde", 250), nil, "Steamwheedle Port must have NO Horde Flight Point")
+    assertEq(net:FindNearestFlightNode(powderDock, "Alliance", 250), nil, "Powderfuse Port must have NO Alliance Flight Point")
+    assertEq(net:FindNearestFlightNode(powderDock, "Horde", 250), nil, "Powderfuse Port must have NO Horde Flight Point")
+
+    local boatRec = nil
+    for _, tr in ipairs(net.TRANSPORTS) do
+        if tr.id == "boat_steamwheedle_powderfuse" then boatRec = tr break end
+    end
+    assertTrue(boatRec ~= nil and boatRec.seconds == 90, "boat_steamwheedle_powderfuse must exist with 90s crossing duration")
+    local snapBoat = { flavor = "forever", faction = "Alliance", level = 55, knownFlightNodes = {} }
+    local jSteamToPowder = oracle:PlanJourney(steamDock, powderDock, snapBoat)
+    assertEq(jSteamToPowder.mode, "boat", "Steamwheedle -> Powderfuse must travel by boat")
+    local foundBoatLeg = false
+    for _, lg in ipairs(jSteamToPowder.legs or {}) do
+        if lg.kind == "boat" and lg.label == "Boat: Steamwheedle Port -> Powderfuse Port" then
+            foundBoatLeg = true
+        end
+        assertTrue(lg.kind ~= "taxi", "Steamwheedle -> Powderfuse right between docks must not invent non-existent flight point")
+    end
+    assertTrue(foundBoatLeg, "Steamwheedle -> Powderfuse journey must include Boat: Steamwheedle Port -> Powderfuse Port")
+
+    CR.Config.charDb.observedFlightDurations = savedCharDur
+    CR.Config.charDb.observedFlightPaths = savedCharPaths
+    CR.Config.db.observedFlightDurations = savedDbDur
+    CR.Config.db.observedFlightPaths = savedDbPaths
+    net:BumpGraphRevision()
+    oracle:ClearCache()
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

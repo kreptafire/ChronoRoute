@@ -940,7 +940,8 @@ function Arrow:RefreshNow(elapsed, opts)
 
     if doDistUpdate then
         local tm = self.target.travelMode
-        local isTransportArc = (tm == "taxi" or tm == "boat" or tm == "zeppelin" or tm == "tram" or tm == "portal" or tm == "spell" or tm == "item_teleport" or tm == "hearth")
+        local isTransportArc = (tm == "boat" or tm == "zeppelin" or tm == "tram" or tm == "portal" or tm == "spell" or tm == "item_teleport" or tm == "hearth")
+            or (tm == "taxi" and not self.target.hasRealFlightPath)
         local finalDist
         if not isTransportArc and aim and IsSafeNumber(aim.pathRemainingDist) then
             finalDist = aim.pathRemainingDist
@@ -995,6 +996,9 @@ if _G.CreateFrame then
             if inTransit then
                 if CR.EventBus then
                     CR.EventBus._wasInTransit = true
+                    if onTaxi and needsProx and pos and CR.EventBus.SampleActiveFlightPosition then
+                        CR.EventBus:SampleActiveFlightPosition(pos)
+                    end
                 end
             elseif (needsLeg or needsOffPath or needsProx) and CR.EventBus and CR.EventBus._wasInTransit and CR.EventBus.OnTransitEnded then
                 CR.EventBus:OnTransitEnded(pos)

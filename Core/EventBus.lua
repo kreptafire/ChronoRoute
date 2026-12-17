@@ -267,12 +267,15 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         local legKind = (activeLeg and activeLeg.kind) or (journey and journey.mode) or "walk"
         local isTransportLeg = (legKind == "taxi" or legKind == "boat" or legKind == "zeppelin" or legKind == "tram" or legKind == "portal" or legKind == "spell" or legKind == "item_teleport" or legKind == "hearth")
         local inQuestArea = (areaRes and areaRes.mode == "in_area") == true
+        local hasRealFlightPath = false
 
         if isTransportLeg then
             if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.Cancel then
                 CR.Navigation.TerrainPathfinder:Cancel()
             end
-            if CR.Navigation.TravelOracle.GetTransportArcPolyline then
+            if legKind == "taxi" and CR.Navigation.TravelOracle.GetFlightPathPolyline then
+                polyline, hasRealFlightPath = CR.Navigation.TravelOracle:GetFlightPathPolyline(snapshot.position, steerPos, activeLeg, snapshot)
+            elseif CR.Navigation.TravelOracle.GetTransportArcPolyline then
                 polyline = CR.Navigation.TravelOracle:GetTransportArcPolyline(snapshot.position, steerPos, legKind)
             else
                 polyline = CR.Navigation.TravelOracle:GetGroundPolyline(snapshot.position, steerPos, snapshot)
@@ -398,6 +401,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 subtitle = subtitle,
                 inAreaText = inAreaText,
                 travelMode = legKind,
+                hasRealFlightPath = hasRealFlightPath,
                 suppressed = suppress,
             })
         end
@@ -1498,6 +1502,43 @@ function EventBus:IsInTransit(pos, snapshot)
     return false, nil
 end
 
+function EventBus:SampleActiveFlightPosition(pos)
+    local flightStart = self._activeFlightStart
+    if not flightStart or not flightStart.originNodeID or not pos then
+        return false
+    end
+    local samples = flightStart.samples
+    if type(samples) ~= "table" then
+        samples = {}
+        flightStart.samples = samples
+    end
+    if #samples >= 400 then
+        return false
+    end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local wp = (net and net.ToWorldPos and net:ToWorldPos(pos)) or pos
+    if not wp or type(wp.x) ~= "number" or type(wp.y) ~= "number" then
+        return false
+    end
+    local last = samples[#samples]
+    if last then
+        if (last.instanceID or 1) ~= (wp.instanceID or 1) then
+            return false
+        end
+        local dSq = (wp.x - last.x) ^ 2 + (wp.y - last.y) ^ 2
+        if dSq < 3600 then -- minimum 60y spacing while airborne
+            return false
+        end
+    end
+    samples[#samples + 1] = {
+        x = wp.x,
+        y = wp.y,
+        instanceID = wp.instanceID or 1,
+    }
+    flightStart.lastSampleAt = (_G.GetTime and _G.GetTime()) or flightStart.lastSampleAt or 0
+    return true
+end
+
 function EventBus:OnTransitEnded(pos)
     self._wasInTransit = nil
     local flightStart = self._activeFlightStart
@@ -1511,10 +1552,24 @@ function EventBus:OnTransitEnded(pos)
             local faction = (CR.lastSnapshot and CR.lastSnapshot.faction)
                 or (_G.UnitFactionGroup and _G.UnitFactionGroup("player")) or nil
             local landNode = landPos and net.FindNearestFlightNode and net:FindNearestFlightNode(landPos, faction, 120) or nil
-            if landNode and landNode.nodeID ~= nil and landNode.nodeID ~= flightStart.originNodeID
-                and net.RecordObservedFlightDuration
-            then
-                net:RecordObservedFlightDuration(flightStart.originNodeID, landNode.nodeID, now - flightStart.at)
+            if landNode and landNode.nodeID ~= nil and landNode.nodeID ~= flightStart.originNodeID then
+                local elapsedSec = now - flightStart.at
+                if net.RecordObservedFlightDuration then
+                    net:RecordObservedFlightDuration(flightStart.originNodeID, landNode.nodeID, elapsedSec)
+                end
+                local samples = flightStart.samples
+                if type(samples) == "table" and net.RecordObservedFlightPath then
+                    local wLand = (net.ToWorldPos and net:ToWorldPos(landPos)) or landPos
+                    if wLand and type(wLand.x) == "number" and type(wLand.y) == "number" then
+                        local prev = samples[#samples]
+                        if not prev or ((wLand.x - prev.x) ^ 2 + (wLand.y - prev.y) ^ 2) >= 25 then
+                            samples[#samples + 1] = { x = wLand.x, y = wLand.y, instanceID = wLand.instanceID or 1 }
+                        end
+                    end
+                    if #samples >= 2 then
+                        net:RecordObservedFlightPath(flightStart.originNodeID, landNode.nodeID, samples, elapsedSec)
+                    end
+                end
             end
         end
     end
@@ -2020,17 +2075,23 @@ if _G.CreateFrame then
                     local net = CR.Navigation and CR.Navigation.TravelNetwork
                     local activeLeg = CR.activeJourney and CR.activeJourney.legs and CR.activeJourney.legs[CR.activeLegIdx or 1]
                     local originNodeID = activeLeg and activeLeg.originNode and activeLeg.originNode.nodeID or nil
+                    local pos = (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition())
+                        or (CR.lastSnapshot and CR.lastSnapshot.position)
                     if not originNodeID and net and net.FindNearestFlightNode then
-                        local pos = (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition())
-                            or (CR.lastSnapshot and CR.lastSnapshot.position)
                         local faction = (CR.lastSnapshot and CR.lastSnapshot.faction)
                             or (_G.UnitFactionGroup and _G.UnitFactionGroup("player")) or nil
                         local near = pos and net:FindNearestFlightNode(pos, faction, 120) or nil
                         originNodeID = near and near.nodeID or nil
                     end
+                    local wStart = pos and ((net and net.ToWorldPos and net:ToWorldPos(pos)) or pos) or nil
+                    local now = (_G.GetTime and _G.GetTime()) or 0
                     EventBus._activeFlightStart = {
-                        at = (_G.GetTime and _G.GetTime()) or 0,
+                        at = now,
+                        lastSampleAt = now,
                         originNodeID = originNodeID,
+                        samples = (wStart and type(wStart.x) == "number" and type(wStart.y) == "number")
+                            and { { x = wStart.x, y = wStart.y, instanceID = wStart.instanceID or 1 } }
+                            or {},
                     }
                 end
                 if CR.lastSnapshot then

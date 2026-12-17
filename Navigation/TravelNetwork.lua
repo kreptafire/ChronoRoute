@@ -145,9 +145,11 @@ TravelNetwork.MAP_INSTANCE = {
 }
 
 TravelNetwork._graphRevision = 0
+TravelNetwork._flightRouteCache = {}
 
 function TravelNetwork:BumpGraphRevision()
     self._graphRevision = (self._graphRevision or 0) + 1
+    self._flightRouteCache = {}
 end
 
 function TravelNetwork:IsTransitSubInstance(instanceID, uiMapID)
@@ -293,9 +295,9 @@ TravelNetwork.TRANSPORTS = {
         backwardLabel = "Boat: Powderfuse Port -> Steamwheedle Port",
         faction = nil,
         bidirectional = true,
-        from = { uiMapID = 1446, instanceID = 1, x = -6920, y = -4780, mapX = 68.5, mapY = 23.5 },
-        to   = { uiMapID = 2548, instanceID = 0, x = -8175, y = -5342, mapX = 77.1, mapY = 52.9 },
-        seconds = 260,
+        from = { uiMapID = 1446, instanceID = 1, x = -6912, y = -4788, mapX = 68.58, mapY = 22.99 },
+        to   = { uiMapID = 2548, instanceID = 0, x = -8225, y = -5445, mapX = 80.60, mapY = 54.61 },
+        seconds = 90,
     },
     {
         id = "ferry_feathermoon",
@@ -625,6 +627,49 @@ function TravelNetwork:FindNearestFlightNode(pos, faction, maxYards)
     return bestNode, bestDist
 end
 
+local function PerpendicularDist2D(px, py, ax, ay, bx, by)
+    local dx, dy = bx - ax, by - ay
+    local len2 = dx * dx + dy * dy
+    if len2 <= 1e-6 then
+        return math.sqrt((px - ax) ^ 2 + (py - ay) ^ 2)
+    end
+    return math.abs(dy * px - dx * py + bx * ay - by * ax) / math.sqrt(len2)
+end
+
+local function SimplifyWorldPoints(points, tolYards)
+    local n = type(points) == "table" and #points or 0
+    if n <= 2 then return points or {} end
+    local tol = tolYards or 30
+    local keep = { [1] = true, [n] = true }
+    local stack = { { 1, n } }
+    while #stack > 0 do
+        local seg = table.remove(stack)
+        local sIdx, eIdx = seg[1], seg[2]
+        if eIdx - sIdx > 1 then
+            local a, b = points[sIdx], points[eIdx]
+            local maxD, maxI = -1, nil
+            for i = sIdx + 1, eIdx - 1 do
+                local pt = points[i]
+                local d = PerpendicularDist2D(pt.x, pt.y, a.x, a.y, b.x, b.y)
+                if d > maxD then
+                    maxD = d
+                    maxI = i
+                end
+            end
+            if maxI and maxD > tol then
+                keep[maxI] = true
+                stack[#stack + 1] = { sIdx, maxI }
+                stack[#stack + 1] = { maxI, eIdx }
+            end
+        end
+    end
+    local out = {}
+    for i = 1, n do
+        if keep[i] then out[#out + 1] = points[i] end
+    end
+    return out
+end
+
 function TravelNetwork:RecordObservedFlightDuration(fromNodeID, toNodeID, seconds)
     if (type(fromNodeID) ~= "number" and type(fromNodeID) ~= "string")
         or (type(toNodeID) ~= "number" and type(toNodeID) ~= "string")
@@ -633,21 +678,356 @@ function TravelNetwork:RecordObservedFlightDuration(fromNodeID, toNodeID, second
         return false
     end
     CR.Config:Init()
-    local durations = CR.Config.charDb and CR.Config.charDb.observedFlightDurations
-    if not durations then
-        durations = {}
-        if CR.Config.charDb then CR.Config.charDb.observedFlightDurations = durations end
-    end
+    local rounded = math.floor(seconds + 0.5)
     local key = tostring(fromNodeID) .. "->" .. tostring(toNodeID)
-    durations[key] = math.floor(seconds + 0.5)
+    if CR.Config.charDb then
+        CR.Config.charDb.observedFlightDurations = CR.Config.charDb.observedFlightDurations or {}
+        CR.Config.charDb.observedFlightDurations[key] = rounded
+    end
+    if CR.Config.db then
+        CR.Config.db.observedFlightDurations = CR.Config.db.observedFlightDurations or {}
+        CR.Config.db.observedFlightDurations[key] = rounded
+    end
     self:BumpGraphRevision()
     return true
 end
 
-function TravelNetwork:EstimateFlightDuration(fromNode, toNode)
-    local durations = CR.Config and CR.Config.charDb and CR.Config.charDb.observedFlightDurations
-    if durations and fromNode.nodeID ~= nil and toNode.nodeID ~= nil then
-        local obs = durations[tostring(fromNode.nodeID) .. "->" .. tostring(toNode.nodeID)]
+function TravelNetwork:RecordObservedFlightPath(fromNodeID, toNodeID, points, seconds)
+    if (type(fromNodeID) ~= "number" and type(fromNodeID) ~= "string")
+        or (type(toNodeID) ~= "number" and type(toNodeID) ~= "string")
+        or type(points) ~= "table" or #points < 2
+    then
+        return false
+    end
+    local wPts = {}
+    local instID = nil
+    for _, pt in ipairs(points) do
+        local wp = self:ToWorldPos(pt) or pt
+        if wp and type(wp.x) == "number" and type(wp.y) == "number" then
+            instID = instID or wp.instanceID or 1
+            wPts[#wPts + 1] = { x = wp.x, y = wp.y, z = wp.z, instanceID = wp.instanceID or instID }
+        end
+    end
+    if #wPts < 2 then return false end
+
+    local totalLen = 0
+    for i = 2, #wPts do
+        local a, b = wPts[i - 1], wPts[i]
+        local dz = (type(a.z) == "number" and type(b.z) == "number") and (b.z - a.z) or 0
+        totalLen = totalLen + math.sqrt((b.x - a.x) ^ 2 + (b.y - a.y) ^ 2 + dz * dz)
+    end
+    local simp = SimplifyWorldPoints(wPts, 30)
+    local flat = {}
+    for _, pt in ipairs(simp) do
+        flat[#flat + 1] = math.floor(pt.x + 0.5)
+        flat[#flat + 1] = math.floor(pt.y + 0.5)
+    end
+    local dur = (type(seconds) == "number" and seconds >= 10 and seconds <= 900)
+        and math.floor(seconds + 0.5)
+        or math.max(15, math.floor(totalLen / 32 + 0.5))
+
+    CR.Config:Init()
+    local key = tostring(fromNodeID) .. "->" .. tostring(toNodeID)
+    local rec = { s = dur, l = math.floor(totalLen + 0.5), i = instID or 1, p = flat }
+    if CR.Config.charDb then
+        CR.Config.charDb.observedFlightPaths = CR.Config.charDb.observedFlightPaths or {}
+        CR.Config.charDb.observedFlightPaths[key] = rec
+    end
+    if CR.Config.db then
+        CR.Config.db.observedFlightPaths = CR.Config.db.observedFlightPaths or {}
+        CR.Config.db.observedFlightPaths[key] = rec
+    end
+    self:BumpGraphRevision()
+    return true
+end
+
+function TravelNetwork:GetDirectFlightEdge(fromNodeID, toNodeID)
+    if fromNodeID == nil or toNodeID == nil then return nil end
+    local key = tostring(fromNodeID) .. "->" .. tostring(toNodeID)
+    local charPaths = CR.Config and CR.Config.charDb and CR.Config.charDb.observedFlightPaths
+    if charPaths and charPaths[key] then
+        return charPaths[key]
+    end
+    local acctPaths = CR.Config and CR.Config.db and CR.Config.db.observedFlightPaths
+    if acctPaths and acctPaths[key] then
+        return acctPaths[key]
+    end
+    local static = CR.Data and CR.Data.FlightPaths
+    return static and static[fromNodeID] and static[fromNodeID][toNodeID] or nil
+end
+
+local function AppendFlatPolyline(out, flat, instID)
+    if type(flat) ~= "table" or #flat < 2 then return end
+    for i = 1, #flat, 2 do
+        local px, py = flat[i], flat[i + 1]
+        if type(px) == "number" and type(py) == "number" then
+            local prev = out[#out]
+            if not prev or ((px - prev.x) ^ 2 + (py - prev.y) ^ 2) >= 4 then
+                out[#out + 1] = {
+                    x = px,
+                    y = py,
+                    instanceID = instID or 1,
+                    _isWorld = true,
+                }
+            end
+        end
+    end
+end
+
+local function GatherObservedOutgoing(fromID, instID, outAdj)
+    local seenTargets = {}
+    local function scan(tbl)
+        if type(tbl) ~= "table" then return end
+        local prefix = tostring(fromID) .. "->"
+        local plen = #prefix
+        for k, edge in pairs(tbl) do
+            if type(k) == "string" and k:sub(1, plen) == prefix and type(edge) == "table" and (edge.i == nil or edge.i == instID) then
+                local rest = k:sub(plen + 1)
+                local toID = tonumber(rest) or rest
+                if toID ~= fromID and not seenTargets[toID] then
+                    seenTargets[toID] = true
+                    outAdj[#outAdj + 1] = { toID = toID, edge = edge }
+                end
+            end
+        end
+    end
+    scan(CR.Config and CR.Config.charDb and CR.Config.charDb.observedFlightPaths)
+    scan(CR.Config and CR.Config.db and CR.Config.db.observedFlightPaths)
+    return seenTargets
+end
+
+local function RunFlightDijkstra(self, fromID, toID, instID, effFaction, restrictKnown, knownLookup)
+    local static = CR.Data and CR.Data.FlightPaths
+    local dist = { [fromID] = 0 }
+    local prev = {}
+    local prevEdge = {}
+    local visited = {}
+    local queue = { fromID }
+
+    local function isEligibleIntermediate(nid)
+        if nid == toID then return true end
+        local fNode = self.FLIGHT_NODES[nid]
+        if fNode then
+            if fNode.druidOnly then return false end
+            if fNode.instanceID ~= instID then return false end
+            if not self:IsFactionMatch(fNode.faction, effFaction) then return false end
+        else
+            if not (knownLookup and knownLookup[nid] == true) then
+                return false
+            end
+        end
+        if restrictKnown and knownLookup then
+            return knownLookup[nid] == true
+        end
+        return true
+    end
+
+    while #queue > 0 do
+        local bestIdx, bestNode, bestSec = nil, nil, math.huge
+        for qi = 1, #queue do
+            local candidate = queue[qi]
+            if not visited[candidate] and dist[candidate] < bestSec then
+                bestIdx = qi
+                bestNode = candidate
+                bestSec = dist[candidate]
+            end
+        end
+        if not bestNode then break end
+        table.remove(queue, bestIdx)
+        if bestNode == toID then
+            break
+        end
+        visited[bestNode] = true
+
+        local adj = {}
+        local seenObs = GatherObservedOutgoing(bestNode, instID, adj)
+        local staticOut = static and static[bestNode]
+        if type(staticOut) == "table" then
+            for nxtID, edge in pairs(staticOut) do
+                if nxtID ~= bestNode and not seenObs[nxtID] and type(edge) == "table" and (edge.i == nil or edge.i == instID) then
+                    adj[#adj + 1] = { toID = nxtID, edge = edge }
+                end
+            end
+        end
+
+        for _, item in ipairs(adj) do
+            local nxt = item.toID
+            local edge = item.edge
+            if not visited[nxt] and edge.s and isEligibleIntermediate(nxt) then
+                local candSec = bestSec + edge.s
+                if candSec < (dist[nxt] or math.huge) then
+                    local seenInQ = dist[nxt] ~= nil
+                    dist[nxt] = candSec
+                    prev[nxt] = bestNode
+                    prevEdge[nxt] = edge
+                    if not seenInQ then
+                        queue[#queue + 1] = nxt
+                    end
+                end
+            end
+        end
+    end
+
+    if not dist[toID] then return nil end
+
+    local revHops = { toID }
+    local revEdges = {}
+    local cur = toID
+    while cur ~= fromID do
+        local p = prev[cur]
+        local pe = prevEdge[cur]
+        if not p or not pe then return nil end
+        revHops[#revHops + 1] = p
+        revEdges[#revEdges + 1] = pe
+        cur = p
+    end
+
+    local hops, pts, totalLen, totalSec, hasSpline = {}, {}, 0, 0, false
+    for i = #revHops, 1, -1 do
+        hops[#hops + 1] = revHops[i]
+    end
+    for i = #revEdges, 1, -1 do
+        local edge = revEdges[i]
+        totalSec = totalSec + (edge.s or 0)
+        totalLen = totalLen + (edge.l or 0)
+        if type(edge.p) == "table" and #edge.p >= 4 then
+            AppendFlatPolyline(pts, edge.p, instID)
+            hasSpline = true
+        else
+            local uN = self.FLIGHT_NODES[hops[#revEdges - i + 1]]
+            local vN = self.FLIGHT_NODES[hops[#revEdges - i + 2]]
+            if uN and vN then
+                AppendFlatPolyline(pts, { uN.x, uN.y, vN.x, vN.y }, instID)
+            end
+        end
+    end
+
+    return {
+        seconds = totalSec,
+        lengthYards = totalLen,
+        hops = hops,
+        points = (hasSpline and #pts >= 2) and pts or nil,
+        isRealPath = (hasSpline and #pts >= 2),
+    }
+end
+
+function TravelNetwork:ComputeFlightRoute(fromNode, toNode, snapshot)
+    if not fromNode or not toNode then return nil end
+    if toNode.druidOnly then return nil end
+    if fromNode.instanceID ~= toNode.instanceID then return nil end
+
+    local fromID = fromNode.nodeID
+    local toID = toNode.nodeID
+    local instID = fromNode.instanceID or 1
+    if fromNode.directTargets then
+        local directSec = fromNode.directTargets[toID]
+        if not directSec then return nil end
+        local dEdge = self:GetDirectFlightEdge(fromID, toID)
+        local pts = {}
+        local isReal = false
+        if dEdge and type(dEdge.p) == "table" and #dEdge.p >= 4 then
+            AppendFlatPolyline(pts, dEdge.p, instID)
+            isReal = (#pts >= 2)
+        end
+        return {
+            seconds = directSec,
+            lengthYards = (dEdge and dEdge.l) or math.floor(directSec * 32 + 0.5),
+            hops = { fromID, toID },
+            points = isReal and pts or nil,
+            isRealPath = isReal,
+        }
+    end
+
+    local effFaction = (fromNode.faction and fromNode.faction ~= "Neutral" and fromNode.faction)
+        or (toNode.faction and toNode.faction ~= "Neutral" and toNode.faction)
+        or (snapshot and snapshot.faction)
+        or "Alliance"
+
+    -- Collect known nodes on this continent for Pass 1 intermediate hub filtering
+    local knownLookup = {}
+    local knownCount = 0
+    local knownSigParts = {}
+    for _, node in pairs(self.FLIGHT_NODES) do
+        if node and not node.druidOnly and node.instanceID == instID
+            and self:IsFactionMatch(node.faction, effFaction)
+            and self:IsFlightNodeKnown(node, snapshot)
+        then
+            knownLookup[node.nodeID] = true
+            knownCount = knownCount + 1
+            knownSigParts[#knownSigParts + 1] = tostring(node.nodeID)
+        end
+    end
+    table.sort(knownSigParts)
+
+    self._flightRouteCache = self._flightRouteCache or {}
+    local cacheKey = string.format("%s->%s|%s|%s", tostring(fromID), tostring(toID), tostring(effFaction), table.concat(knownSigParts, ","))
+    local cached = self._flightRouteCache[cacheKey]
+    if cached ~= nil then
+        return cached ~= false and cached or nil
+    end
+
+    -- Step 1: Direct observed/DB2 edge
+    local directEdge = self:GetDirectFlightEdge(fromID, toID)
+    if directEdge and type(directEdge.p) == "table" and #directEdge.p >= 4 then
+        local pts = {}
+        AppendFlatPolyline(pts, directEdge.p, instID)
+        if #pts >= 2 then
+            local route = {
+                seconds = directEdge.s,
+                lengthYards = directEdge.l,
+                hops = { fromID, toID },
+                points = pts,
+                isRealPath = true,
+            }
+            self._flightRouteCache[cacheKey] = route
+            return route
+        end
+    end
+
+    -- Step 2: Multi-hop Dijkstra across DB2 + observed flight edges
+    local route = nil
+    if knownCount > 0 then
+        route = RunFlightDijkstra(self, fromID, toID, instID, effFaction, true, knownLookup)
+    end
+    if not route then
+        route = RunFlightDijkstra(self, fromID, toID, instID, effFaction, false, knownLookup)
+    end
+    if route then
+        self._flightRouteCache[cacheKey] = route
+        return route
+    end
+
+    -- Step 3: Straight-line fallback for custom Forever hubs lacking DB2/observed edges
+    local dx = (fromNode.x or 0) - (toNode.x or 0)
+    local dy = (fromNode.y or 0) - (toNode.y or 0)
+    local dist = math.sqrt(dx * dx + dy * dy)
+    local fb = {
+        seconds = math.max(15, math.floor(dist / 32 + 0.5)),
+        lengthYards = dist,
+        hops = { fromID, toID },
+        points = nil,
+        isRealPath = false,
+    }
+    self._flightRouteCache[cacheKey] = fb
+    return fb
+end
+
+function TravelNetwork:GetFlightPolyline(fromNode, toNode, snapshot)
+    local route = self:ComputeFlightRoute(fromNode, toNode, snapshot)
+    if not route then return nil, false, nil, nil end
+    return route.points, route.isRealPath == true, route.seconds, route.hops
+end
+
+function TravelNetwork:EstimateFlightDuration(fromNode, toNode, snapshot)
+    if not fromNode or not toNode then return nil end
+    if fromNode.nodeID ~= nil and toNode.nodeID ~= nil then
+        local key = tostring(fromNode.nodeID) .. "->" .. tostring(toNode.nodeID)
+        local cDur = CR.Config and CR.Config.charDb and CR.Config.charDb.observedFlightDurations
+        local obs = cDur and cDur[key]
+        if type(obs) ~= "number" then
+            local aDur = CR.Config and CR.Config.db and CR.Config.db.observedFlightDurations
+            obs = aDur and aDur[key]
+        end
         if type(obs) == "number" and obs >= 10 and obs <= 900 then
             return obs
         end
@@ -659,10 +1039,8 @@ function TravelNetwork:EstimateFlightDuration(fromNode, toNode)
     end
     if toNode.druidOnly then return nil end
     if fromNode.instanceID ~= toNode.instanceID then return nil end
-    local dx = (fromNode.x or 0) - (toNode.x or 0)
-    local dy = (fromNode.y or 0) - (toNode.y or 0)
-    local dist = math.sqrt(dx * dx + dy * dy)
-    return math.max(15, math.floor(dist / 32 + 0.5))
+    local route = self:ComputeFlightRoute(fromNode, toNode, snapshot)
+    return route and route.seconds or nil
 end
 
 function TravelNetwork:ObserveTaxiMap()

@@ -48,6 +48,8 @@ Config.DEFAULTS = {
     arrowPos = nil,
     arrowLocked = true,
     trackerDockCollapsed = false,
+    observedFlightDurations = {},
+    observedFlightPaths = {},
     debug = false,
     perfMonitor = true,
 }
@@ -60,6 +62,7 @@ Config.CHAR_DEFAULTS = {
     knownFlightNodes = {},
     observedFlightContinents = {},
     observedFlightDurations = {},
+    observedFlightPaths = {},
     discoveredFlightNodes = {},
     hearthBindPos = nil,
     hearthBindLocation = nil,

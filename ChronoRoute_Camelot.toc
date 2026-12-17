@@ -24,6 +24,7 @@ Providers\BtWQuestsProvider.lua
 Providers\NativeAPIProvider.lua
 Graph\LiveCollapse.lua
 Graph\SpatialCluster.lua
+Data\FlightPaths_Forever.lua
 Navigation\TravelNetwork.lua
 Navigation\TravelOracle.lua
 Navigation\TerrainPathfinder.lua

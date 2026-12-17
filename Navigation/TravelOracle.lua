@@ -538,7 +538,7 @@ local function BuildTransitGraph(net, snapshot, speed)
                                 for hubID, hop1Sec in pairs(uNode.directTargets) do
                                     local hubNode = net.FLIGHT_NODES[hubID]
                                     if hubNode then
-                                        local hop2Sec = (hubID == vNode.nodeID) and 0 or net:EstimateFlightDuration(hubNode, vNode)
+                                        local hop2Sec = (hubID == vNode.nodeID) and 0 or net:EstimateFlightDuration(hubNode, vNode, snapshot)
                                         if hop2Sec then
                                             local totalFly = hop1Sec + hop2Sec + 8
                                             addDirectEdge(uIdx, vIdx, totalFly, {
@@ -555,7 +555,7 @@ local function BuildTransitGraph(net, snapshot, speed)
                                 end
                             end
                         else
-                            local flySec = net:EstimateFlightDuration(uNode, vNode)
+                            local flySec = net:EstimateFlightDuration(uNode, vNode, snapshot)
                             if flySec then
                                 addDirectEdge(uIdx, vIdx, flySec, {
                                     kind = "taxi",
@@ -1023,7 +1023,7 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                             local destIdx = fromIdxs[j]
                             local destV = nodes[destIdx]
                             if destV and destV.kind == "fp" and not destV.druidOnly and destV.node.nodeID ~= fpNode.nodeID then
-                                local flySec = net:EstimateFlightDuration(fpNode, destV.node)
+                                local flySec = net:EstimateFlightDuration(fpNode, destV.node, snapshot)
                                 if flySec then
                                     entries[#entries + 1] = {
                                         uIdx = destIdx,
@@ -1812,6 +1812,29 @@ function TravelOracle:GetTransportArcPolyline(fromPos, toPos, kind)
         }
     end
     return points
+end
+
+--- Returns real flight spline points + true when available, otherwise falls back to a smooth transport arc + false.
+function TravelOracle:GetFlightPathPolyline(fromPos, toPos, activeLeg, snapshot)
+    local net = Net()
+    local faction = (snapshot and snapshot.faction) or "Alliance"
+    local originNode = activeLeg and activeLeg.originNode or nil
+    local destNode = activeLeg and activeLeg.destNode or nil
+    if net and net.FindNearestFlightNode then
+        if not originNode and fromPos then
+            originNode = net:FindNearestFlightNode(fromPos, faction, 160)
+        end
+        if not destNode and toPos then
+            destNode = net:FindNearestFlightNode(toPos, faction, 160)
+        end
+    end
+    if net and net.GetFlightPolyline and originNode and destNode then
+        local pts, isReal = net:GetFlightPolyline(originNode, destNode, snapshot)
+        if isReal and type(pts) == "table" and #pts >= 2 then
+            return pts, true
+        end
+    end
+    return self:GetTransportArcPolyline(fromPos, toPos, "taxi"), false
 end
 
 --- Returns a smooth polyline of points { x, y, instanceID, uiMapID, mapX, mapY } for MapLines & Arrow lookahead.
