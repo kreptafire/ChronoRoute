@@ -263,6 +263,7 @@ function VendorRouting:ScanBagsForAuctionItems(ahCutPct)
         return (a.itemID or 0) < (b.itemID or 0)
     end)
     self._lastAHSummary = summary
+    self._ahScanDirty = nil
     return summary
 end
 
@@ -270,7 +271,9 @@ function VendorRouting:GetCachedAHSummary()
     if not self:IsAuctionatorAvailable() then
         return nil
     end
-    if not self._lastAHSummary then
+    local inCombat = _G.InCombatLockdown and _G.InCombatLockdown() == true
+    if not self._lastAHSummary or (self._ahScanDirty and not inCombat) then
+        self._ahScanDirty = nil
         return self:ScanBagsForAuctionItems()
     end
     return self._lastAHSummary
@@ -1107,7 +1110,12 @@ function VendorRouting:EvaluateAuctionNeed(snapshot, currentPlan, skippedNodes, 
     local minTotalGain = (CR.Config and CR.Config.Get and CR.Config:Get("ahNotifyMinTotalGainCopper")) or 50000
     local ahVicinity = (CR.Config and CR.Config.Get and CR.Config:Get("ahVicinityYards")) or 450
     local nearAH = (dist <= ahVicinity) and (totalGain >= 10000)
-    local lowSlotsAH = (type(snapshot.freeBagSlots) == "number" and snapshot.freeBagSlots <= 4 and ahSummary.itemCount >= 2 and totalGain >= 10000)
+    local autoFree = (CR.Config and CR.Config.Get and CR.Config:Get("autoVendorFreeSlots")) or 4
+    local lowBagThreshold = math.max(6, autoFree + 2)
+    local bagsFilling = (type(snapshot.freeBagSlots) == "number" and snapshot.freeBagSlots <= lowBagThreshold)
+    local bagsCritical = (type(snapshot.freeBagSlots) == "number" and snapshot.freeBagSlots <= autoFree)
+    local minItemProfit = (CR.Config and CR.Config.Get and CR.Config:Get("ahMinItemProfitCopper")) or 2500
+    local lowSlotsAH = bagsFilling and (ahSummary.itemCount or 0) >= 1 and totalGain >= math.min(10000, minItemProfit)
     if not forceRoute and totalGain < minTotalGain and not nearAH and not lowSlotsAH then
         return nil
     end
@@ -1121,6 +1129,9 @@ function VendorRouting:EvaluateAuctionNeed(snapshot, currentPlan, skippedNodes, 
         auctioneerName = auc.name,
         npcID = auc.npcID,
         isNeutralAH = auc.neutral == true,
+        urgent = bagsCritical,
+        reason = lowSlotsAH and "bags_full" or (nearAH and "near_ah" or nil),
+        freeBagSlots = snapshot.freeBagSlots,
         itemCount = ahSummary.itemCount,
         totalVendorCopper = ahSummary.totalVendorCopper,
         totalNetAHCopper = ahSummary.totalNetAHCopper,
@@ -1147,6 +1158,10 @@ end
 
 local function BuildBannerSig(node)
     if not node then return nil end
+    if node.kind == "auction" then
+        local gainSilver = math.floor(((node.totalGainCopper or 0) + 50) / 100)
+        return string.format("%s:%s:%s:%s:%d", tostring(node.id), node.urgent and "1" or "0", tostring(node.reason or ""), tostring(node.itemCount or ""), gainSilver)
+    end
     return string.format("%s:%s:%s:%s", tostring(node.id), node.urgent and "1" or "0", tostring(node.reason or ""), tostring(node.itemCount or ""))
 end
 
@@ -1255,7 +1270,8 @@ function VendorRouting:ShouldRefreshBanner(currentPlan, pos, snapshot)
 
     local oldA = currentPlan and currentPlan.ahRecommendation
     local newA = self:EvaluateAuctionNeed(evalSnap, currentPlan, nil)
-    if BuildBannerSig(oldA) ~= BuildBannerSig(newA) then
+    local freeChanged = (newA ~= nil and oldA ~= nil and newA.reason == "bags_full" and oldA.freeBagSlots ~= newA.freeBagSlots)
+    if BuildBannerSig(oldA) ~= BuildBannerSig(newA) or freeChanged then
         if currentPlan then currentPlan.ahRecommendation = newA end
         changed = true
     end

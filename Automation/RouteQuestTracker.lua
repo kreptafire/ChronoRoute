@@ -74,7 +74,11 @@ local function ApplyFontBold(fs, isHeader, styledList)
     end
     local targetSize = st.isHeader and ((st.size or 12) + 1) or (st.size or 12)
     local targetFlags = AddOutlineFlag(st.flags)
-    if size ~= targetSize or (flags or "") ~= targetFlags then
+    local fontChanged = (size ~= targetSize or (flags or "") ~= targetFlags)
+    if styledList and styledList[fs] == true and not fontChanged then
+        return
+    end
+    if fontChanged then
         pcall(fs.SetFont, fs, st.path, targetSize, targetFlags)
     end
     if type(fs.SetShadowOffset) == "function" then
@@ -449,17 +453,12 @@ function RouteQuestTracker:SyncWatches(plan, snapshot)
     local qapi = CR.Compat.QuestAPI
     if qapi then
         if #desiredList > 0 then
+            local desiredSet = {}
+            for i = 1, #desiredList do
+                desiredSet[desiredList[i]] = true
+            end
             local canReorder = (_G.C_QuestLog and type(_G.C_QuestLog.RemoveQuestWatch) == "function") == true
             if canReorder then
-                local sameOrder = (#currentWatches == #desiredList)
-                if sameOrder then
-                    for i = 1, #desiredList do
-                        if currentWatches[i] ~= desiredList[i] then
-                            sameOrder = false
-                            break
-                        end
-                    end
-                end
                 local sameSet = (#currentWatches == #desiredList)
                 if sameSet then
                     for i = 1, #desiredList do
@@ -475,28 +474,46 @@ function RouteQuestTracker:SyncWatches(plan, snapshot)
                 end
                 local desiredSig = table.concat(sigParts, ",")
 
-                if sameOrder or (sameSet and self._lastSyncedWatchSig == desiredSig) then
+                if sameSet then
                     self._lastSyncedWatchSig = desiredSig
                 else
-                    self._syncingWatches = true
-                    local now = (_G.GetTime and _G.GetTime()) or 0
-                    self._ignoreWatchUpdateUntil = now + 0.5
+                    local toRemove = {}
                     for i = #currentWatches, 1, -1 do
-                        qapi:UntrackQuest(currentWatches[i])
-                        untracked = untracked + 1
+                        local qID = currentWatches[i]
+                        if not desiredSet[qID] then
+                            toRemove[#toRemove + 1] = qID
+                        end
                     end
-                    for _, qID in ipairs(desiredList) do
-                        qapi:TrackQuest(qID)
-                        tracked = tracked + 1
+                    local toAdd = {}
+                    for i = 1, #desiredList do
+                        local qID = desiredList[i]
+                        if not currentSet[qID] then
+                            toAdd[#toAdd + 1] = qID
+                        end
                     end
-                    self._syncingWatches = false
+                    if #toRemove > 0 or #toAdd > 0 then
+                        self._syncingWatches = true
+                        local now = (_G.GetTime and _G.GetTime()) or 0
+                        self._ignoreWatchUpdateUntil = now + 0.5
+                        for _, qID in ipairs(toRemove) do
+                            qapi:UntrackQuest(qID)
+                            untracked = untracked + 1
+                        end
+                        for _, qID in ipairs(toAdd) do
+                            qapi:TrackQuest(qID)
+                            tracked = tracked + 1
+                        end
+                        self._syncingWatches = false
+                        if untracked > 0 or tracked > 0 then
+                            if _G.QuestObjectiveTracker and type(_G.QuestObjectiveTracker.MarkDirty) == "function" then
+                                pcall(_G.QuestObjectiveTracker.MarkDirty, _G.QuestObjectiveTracker)
+                            end
+                            if _G.CampaignQuestObjectiveTracker and type(_G.CampaignQuestObjectiveTracker.MarkDirty) == "function" then
+                                pcall(_G.CampaignQuestObjectiveTracker.MarkDirty, _G.CampaignQuestObjectiveTracker)
+                            end
+                        end
+                    end
                     self._lastSyncedWatchSig = desiredSig
-                    if _G.QuestObjectiveTracker and type(_G.QuestObjectiveTracker.MarkDirty) == "function" then
-                        pcall(_G.QuestObjectiveTracker.MarkDirty, _G.QuestObjectiveTracker)
-                    end
-                    if _G.CampaignQuestObjectiveTracker and type(_G.CampaignQuestObjectiveTracker.MarkDirty) == "function" then
-                        pcall(_G.CampaignQuestObjectiveTracker.MarkDirty, _G.CampaignQuestObjectiveTracker)
-                    end
                 end
             else
                 for _, qID in ipairs(desiredList) do
@@ -547,6 +564,44 @@ local function GetQuestLevelCompat(qID)
     return 0
 end
 
+local function ApproxEqual(a, b)
+    return type(a) == "number" and type(b) == "number" and math.abs(a - b) <= 0.1
+end
+
+local function IsBlockChainAlreadySorted(entries, parent)
+    local prevBlock = nil
+    for _, entry in ipairs(entries) do
+        local blk = entry.block
+        if type(blk.GetNumPoints) ~= "function" or type(blk.GetPoint) ~= "function" then
+            return false
+        end
+        local n = blk:GetNumPoints()
+        if n ~= 3 then
+            return false
+        end
+        local matchedLeft, matchedRight, matchedTop = false, false, false
+        local expectedRel = prevBlock or parent
+        local expectedRelPt = prevBlock and "BOTTOM" or "TOP"
+        for i = 1, n do
+            local pt, rel, relPt, ox, oy = blk:GetPoint(i)
+            if pt == "LEFT" and rel == parent and relPt == "LEFT" and ApproxEqual(ox, 20) and ApproxEqual(oy, 0) then
+                matchedLeft = true
+            elseif pt == "RIGHT" and rel == parent and relPt == "RIGHT" and ApproxEqual(ox, 0) and ApproxEqual(oy, 0) then
+                matchedRight = true
+            elseif pt == "TOP" and rel == expectedRel and relPt == expectedRelPt and ApproxEqual(ox, 0) and ApproxEqual(oy, -10) then
+                matchedTop = true
+            else
+                return false
+            end
+        end
+        if not (matchedLeft and matchedRight and matchedTop) then
+            return false
+        end
+        prevBlock = blk
+    end
+    return true
+end
+
 local function SortSingleTracker(self, tracker, routeOrder, manualPrio)
     if not tracker or type(tracker.GetExistingBlock) ~= "function" then return end
     local numWatches = _G.C_QuestLog.GetNumQuestWatches() or 0
@@ -581,6 +636,10 @@ local function SortSingleTracker(self, tracker, routeOrder, manualPrio)
 
     local parent = entries[1].block.GetParent and entries[1].block:GetParent()
     if not parent then return end
+
+    if IsBlockChainAlreadySorted(entries, parent) then
+        return
+    end
 
     -- Clear all points first to avoid cyclic anchors when reordering blocks
     for _, entry in ipairs(entries) do

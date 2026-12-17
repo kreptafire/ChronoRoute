@@ -336,20 +336,22 @@ local function PlanSameContinent(wFrom, wTo, snapshot, speed, noPortal)
         local node = nodes[i]
         local known = net:IsFlightNodeKnown(node, snapshot)
         if known and not node.druidOnly and not IsBlockedByTeldrassilCliff(node, wTo) then
-            local walkFromDest = DistYards(node, wTo) / speed
+            local distFromDest = DistYards(node, wTo)
+            local walkFromDest = distFromDest / speed
             if not best or walkFromDest < best.seconds then
-                destinations[#destinations + 1] = { node = node, walkSec = walkFromDest }
+                destinations[#destinations + 1] = { node = node, walkSec = walkFromDest, distYards = distFromDest }
             end
         end
         if not IsBlockedByTeldrassilCliff(wFrom, node) then
-            local walkToOrigin = DistYards(wFrom, node) / speed
+            local distToOrigin = DistYards(wFrom, node)
+            local walkToOrigin = distToOrigin / speed
             if known then
                 if not best or walkToOrigin < best.seconds then
-                    origins[#origins + 1] = { node = node, walkSec = walkToOrigin, discover = false }
+                    origins[#origins + 1] = { node = node, walkSec = walkToOrigin, distYards = distToOrigin, discover = false }
                 end
             elseif not node.druidOnly and walkToOrigin <= TravelOracle.MAX_DISCOVER_FP_WALK_SECONDS then
                 if not best or (walkToOrigin - TravelOracle.DISCOVER_FP_PREFERENCE_BONUS) < best.seconds then
-                    origins[#origins + 1] = { node = node, walkSec = walkToOrigin, discover = true }
+                    origins[#origins + 1] = { node = node, walkSec = walkToOrigin, distYards = distToOrigin, discover = true }
                 end
             end
         end
@@ -401,7 +403,7 @@ local function PlanSameContinent(wFrom, wTo, snapshot, speed, noPortal)
                             local totalSec = orig.walkSec + flySec + walkFromDest
                             if not best or (totalSec - effectiveBonus) < best.seconds then
                                 local legs = {}
-                        if orig.walkSec > 10 then
+                        if orig.discover or (orig.distYards or (orig.walkSec * speed)) > 15 then
                             legs[#legs + 1] = {
                                 kind = orig.discover and "discover_fp" or "walk",
                                 label = (orig.discover and "Discover Flight Point: " or "Go to Flight Master: ") .. onode.name,
@@ -442,7 +444,7 @@ local function PlanSameContinent(wFrom, wTo, snapshot, speed, noPortal)
                                 seconds = flySec,
                             }
                         end
-                        if walkFromDest > 8 then
+                        if (dest.distYards or (walkFromDest * speed)) > 15 then
                             legs[#legs + 1] = {
                                 kind = "walk",
                                 label = "Travel to destination",
@@ -968,6 +970,18 @@ function TravelOracle:GetActiveLeg(journey, playerPos, snapshot)
         if d <= 15 and legs[2] then
             idx = 2
             leg = legs[2]
+        end
+    end
+    if not (snapshot and snapshot.onTaxi) and leg.kind == "taxi" and leg.from and playerPos then
+        local dOrig = DistYards(playerPos, leg.from)
+        if dOrig > 25 then
+            return {
+                kind = "walk",
+                label = "Go to Flight Master: " .. tostring((leg.originNode and leg.originNode.name) or "Flight Master"),
+                from = playerPos,
+                to = leg.from,
+                flightNode = leg.originNode,
+            }, 0
         end
     end
     return leg, idx

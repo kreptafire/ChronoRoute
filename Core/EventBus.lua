@@ -712,6 +712,60 @@ function EventBus:GetOrBuildGraph(snapshot, options)
     return CR.Graph.QuestGraph:New():BuildFromRecords(records)
 end
 
+function EventBus:FlushDeferredAHBagScan()
+    if _G.InCombatLockdown and _G.InCombatLockdown() == true then
+        self._ahBagScanDeferred = true
+        return false
+    end
+    self._ahBagScanDeferred = nil
+    self._ahDeferredTimerPending = nil
+    local vr = CR.Automation and CR.Automation.VendorRouting
+    if not vr or not vr.ScanBagsForAuctionItems then
+        return false
+    end
+
+    local cap = CR.Compat and CR.Compat.CharacterAPI
+    local hasLiveBags = (_G.C_Container and type(_G.C_Container.GetContainerNumSlots) == "function")
+        or type(_G.GetContainerNumSlots) == "function"
+    local snap = CR.lastSnapshot
+    if snap and hasLiveBags and cap then
+        if cap.GetFreeBagSlots then
+            snap.freeBagSlots = cap:GetFreeBagSlots()
+        end
+        if cap.GetTrashInfo then
+            local tc = cap:GetTrashInfo()
+            snap.trashCount = tc
+            snap.hasTrash = tc > 0
+        end
+    end
+
+    local summary = vr:ScanBagsForAuctionItems()
+    self._lastAHBagScanAt = (_G.GetTime and _G.GetTime()) or 0
+    if snap then
+        snap.ahSummary = summary
+    end
+    if vr.RefreshBagMarkers then
+        vr:RefreshBagMarkers(false)
+    end
+
+    local plan = CR.currentPlan
+    if plan and snap then
+        local isDeadNow = snap.isDeadOrGhost or snap.isDead or snap.isGhost
+            or (_G.UnitIsDeadOrGhost and _G.UnitIsDeadOrGhost("player") == true)
+        local pos = (cap and cap.GetPosition and cap:GetPosition()) or snap.position
+        if not isDeadNow and vr.ShouldRefreshBanner and vr:ShouldRefreshBanner(plan, pos, snap) then
+            if CR.UI and CR.UI.TrackerDock then
+                if CR.UI.TrackerDock.ScheduleRelayout then
+                    CR.UI.TrackerDock:ScheduleRelayout(0.05)
+                elseif CR.UI.TrackerDock.Relayout then
+                    CR.UI.TrackerDock:Relayout()
+                end
+            end
+        end
+    end
+    return true
+end
+
 function EventBus:HandleBagOrDurabilityUpdate(event)
     local prof = CR.Profiler
     local t0, m0 = prof and prof:Begin("HandleBagOrDurabilityUpdate", true)
@@ -746,16 +800,37 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
             evalSnap.freeBagSlots = cap:GetFreeBagSlots()
         end
         if CR.Automation and CR.Automation.VendorRouting and CR.Automation.VendorRouting.ScanBagsForAuctionItems then
+            local vrBag = CR.Automation.VendorRouting
             local inCombat = _G.InCombatLockdown and _G.InCombatLockdown() == true
             local now = (_G.GetTime and _G.GetTime()) or 0
-            if not inCombat and (now == 0 or (now - (self._lastAHBagScanAt or 0)) >= 2.0) then
-                evalSnap.ahSummary = CR.Automation.VendorRouting:ScanBagsForAuctionItems()
+            local autoFree = (CR.Config and CR.Config.Get and CR.Config:Get("autoVendorFreeSlots")) or 4
+            local lowBagThreshold = math.max(6, autoFree + 2)
+            local bagsFillingChanged = type(evalSnap.freeBagSlots) == "number"
+                and evalSnap.freeBagSlots <= lowBagThreshold
+                and evalSnap.freeBagSlots ~= (prevSnap and prevSnap.freeBagSlots)
+            if not inCombat and (now == 0 or (now - (self._lastAHBagScanAt or 0)) >= 2.0 or bagsFillingChanged) then
+                evalSnap.ahSummary = vrBag:ScanBagsForAuctionItems()
                 self._lastAHBagScanAt = now
-                if CR.Automation.VendorRouting.RefreshBagMarkers then
-                    CR.Automation.VendorRouting:RefreshBagMarkers(false)
+                self._ahBagScanDeferred = nil
+                if vrBag.RefreshBagMarkers then
+                    vrBag:RefreshBagMarkers(false)
                 end
-            elseif prevSnap and prevSnap.ahSummary then
-                evalSnap.ahSummary = prevSnap.ahSummary
+            else
+                self._ahBagScanDeferred = true
+                vrBag._ahScanDirty = true
+                if prevSnap and prevSnap.ahSummary then
+                    evalSnap.ahSummary = prevSnap.ahSummary
+                end
+                if not inCombat and not self._ahDeferredTimerPending and _G.C_Timer and _G.C_Timer.After then
+                    self._ahDeferredTimerPending = true
+                    local delay = math.max(0.2, 2.0 - (now - (self._lastAHBagScanAt or 0)))
+                    _G.C_Timer.After(delay, function()
+                        EventBus._ahDeferredTimerPending = nil
+                        if EventBus._ahBagScanDeferred then
+                            EventBus:FlushDeferredAHBagScan()
+                        end
+                    end)
+                end
             end
         end
     end
@@ -789,6 +864,25 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
                 if prevSnap.activeQuests[qID] and eq and eq.objectives then
                     prevSnap.activeQuests[qID].objectives = eq.objectives
                 end
+            end
+        end
+        if prevSnap then
+            prevSnap.trashCount = evalSnap.trashCount
+            prevSnap.hasTrash = evalSnap.hasTrash
+            prevSnap.freeBagSlots = evalSnap.freeBagSlots
+            prevSnap.ahSummary = evalSnap.ahSummary
+            prevSnap.lowestDurability = evalSnap.lowestDurability
+            prevSnap.damagedSlots = evalSnap.damagedSlots
+            prevSnap.hasDamagedGear = evalSnap.hasDamagedGear
+        end
+        local vrProg = CR.Automation and CR.Automation.VendorRouting
+        local isDeadProg = evalSnap.isDeadOrGhost or evalSnap.isDead or evalSnap.isGhost
+            or (_G.UnitIsDeadOrGhost and _G.UnitIsDeadOrGhost("player") == true)
+        if not isDeadProg and vrProg and vrProg.ShouldRefreshBanner and vrProg:ShouldRefreshBanner(plan, evalSnap.position, evalSnap) then
+            if CR.UI and CR.UI.TrackerDock and CR.UI.TrackerDock.ScheduleRelayout then
+                CR.UI.TrackerDock:ScheduleRelayout(0.05)
+            elseif CR.UI and CR.UI.TrackerDock and CR.UI.TrackerDock.Relayout then
+                CR.UI.TrackerDock:Relayout()
             end
         end
         self._lastQuestSigPlan = plan
@@ -1652,6 +1746,9 @@ if _G.CreateFrame then
             if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.OnCombatEnd then
                 local pos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
                 CR.Navigation.TerrainPathfinder:OnCombatEnd(pos, CR.lastSnapshot)
+            end
+            if EventBus._ahBagScanDeferred or (CR.Automation.VendorRouting and CR.Automation.VendorRouting._ahScanDirty) then
+                EventBus:FlushDeferredAHBagScan()
             end
             local xpChanged = CR.UI.XPBuffBar and CR.UI.XPBuffBar.RefreshIfChanged
                 and CR.UI.XPBuffBar:RefreshIfChanged(CR.UI.TrackerDock and CR.UI.TrackerDock.frame)

@@ -238,8 +238,20 @@ end
 local function FormatAHRowText(node, ahActive, vr)
     local aucName = node.auctioneerName or "Auctioneer"
     local gainStr = (vr and vr.FormatCopper and vr:FormatCopper(node.totalGainCopper)) or "profit"
-    local title = ahActive and ("Routing AH: " .. aucName) or ("Auction House — " .. aucName)
+    local title
+    if ahActive then
+        title = "Routing AH: " .. aucName
+    elseif node.urgent and node.reason == "bags_full" then
+        title = "Bags Full — " .. aucName
+    elseif node.reason == "bags_full" then
+        title = "Bags Filling — " .. aucName
+    else
+        title = "Auction House — " .. aucName
+    end
     local summary = string.format("%d item%s · +%s", node.itemCount or 0, (node.itemCount or 0) == 1 and "" or "s", gainStr)
+    if type(node.freeBagSlots) == "number" and (node.reason == "bags_full" or node.freeBagSlots <= 6) then
+        summary = summary .. " · " .. node.freeBagSlots .. " free"
+    end
     if type(node.distanceYards) == "number" and node.distanceYards < math.huge then
         summary = summary .. " · " .. math.floor(node.distanceYards + 0.5) .. "y"
     end

@@ -871,9 +871,11 @@ do
 
     rqt:SyncWatches(overflowPlan, overflowSnap)
     assertTrue(#watched >= 3 and #watched < 12, "SyncWatches must cap watched quests to ObjectiveTracker height budget (" .. tostring(#watched) .. ")")
-    assertEq(watched[1], 950, "Current turn-in quest 950 must be promoted to watch index 1")
-    assertEq(watched[2], 951, "Next quest 951 must be at watch index 2")
-    assertEq(markDirtyCalls, 1, "Reordering watches must MarkDirty QuestObjectiveTracker once")
+    assertTrue(findWatchIdx(950) ~= nil, "Current turn-in quest 950 must remain watched after overflow trim")
+    assertTrue(findWatchIdx(951) ~= nil, "Next quest 951 must remain watched after overflow trim")
+    assertEq(addCalls, 0, "Minimal-diff SyncWatches must not needlessly re-add kept quests")
+    assertEq(removeCalls, 12 - #watched, "Minimal-diff SyncWatches must remove only trimmed overflow quests")
+    assertEq(markDirtyCalls, 1, "Removing trimmed watches must MarkDirty QuestObjectiveTracker once")
     assertEq(rqt:IsSyncingWatches(), true, "SyncWatches reorder must guard QUEST_WATCH_UPDATE echo")
 
     local prevAdds, prevRemoves, prevDirty = addCalls, removeCalls, markDirtyCalls
@@ -10397,6 +10399,480 @@ do
     _G.ChronoRouteDB, _G.ChronoRouteCharDB = savedDB, savedCharDB
     CR.Config.db, CR.Config.charDb = nil, nil
     CR.Config:Init()
+end
+
+print("[Test 69] Minimal-diff Objective Tracker sync/sort guards & AH bag-fill marker/banner refresh")
+do
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedDB, savedCharDB = _G.ChronoRouteDB, _G.ChronoRouteCharDB
+    local savedGetTime = _G.GetTime
+    local savedInCombat = _G.InCombatLockdown
+    local savedCQL = _G.C_QuestLog
+    local savedQOT = _G.QuestObjectiveTracker
+    local savedCampQOT = _G.CampaignQuestObjectiveTracker
+    local savedOTF = _G.ObjectiveTrackerFrame
+    local savedCST = _G.C_SuperTrack
+    local savedContainer = _G.C_Container
+    local savedCItem = _G.C_Item
+    local savedGetItemInfo = _G.GetItemInfo
+    local savedAuc = _G.Auctionator
+    local savedBag = _G.Baganator
+    local savedCreateFrame = _G.CreateFrame
+    local savedUIParent = _G.UIParent
+    local savedTimer = _G.C_Timer
+
+    _G.ChronoRouteDB, _G.ChronoRouteCharDB = nil, nil
+    CR.Config.db, CR.Config.charDb = nil, nil
+    CR.Config:Init()
+
+    local now69 = 9000
+    local combat69 = false
+    _G.GetTime = function() return now69 end
+    _G.InCombatLockdown = function() return combat69 end
+    _G.C_Timer = nil
+
+    -- Part 1: Minimal-diff SyncWatches + SortSingleTracker no-op + ApplyFontBold cache
+    local rqt = CR.Automation.RouteQuestTracker
+    local savedSync = rqt._syncingWatches
+    local savedIgnore = rqt._ignoreWatchUpdateUntil
+    local savedLastSig = rqt._lastSyncedWatchSig
+    local savedAdapt = rqt._adaptiveMaxWatches
+    local savedLastH = rqt._lastTrackerHeight
+    local savedRouteOrder = rqt.routeOrder
+    local savedFirstActive = rqt.firstActiveQuestID
+    local savedHighlightSet = rqt.activeHighlightSet
+
+    local watched69 = { 801, 802, 803, 804, 805, 806, 807, 808 }
+    local add69, rem69, dirty69 = 0, 0, 0
+    local function findW69(qID)
+        for idx, id in ipairs(watched69) do
+            if id == qID then return idx end
+        end
+        return nil
+    end
+    _G.ObjectiveTrackerFrame = { GetHeight = function() return 900 end }
+    _G.CampaignQuestObjectiveTracker = nil
+    _G.C_SuperTrack = {
+        GetSuperTrackedQuestID = function() return 808 end,
+        SetSuperTrackedQuestID = function() end,
+    }
+    _G.C_QuestLog = {
+        GetNumQuestWatches = function() return #watched69 end,
+        GetQuestIDForQuestWatchIndex = function(i) return watched69[i] end,
+        AddQuestWatch = function(qID)
+            add69 = add69 + 1
+            if not findW69(qID) then watched69[#watched69 + 1] = qID end
+        end,
+        RemoveQuestWatch = function(qID)
+            rem69 = rem69 + 1
+            local idx = findW69(qID)
+            if idx then table.remove(watched69, idx) end
+        end,
+        GetLogIndexForQuestID = function() return 1 end,
+        GetInfo = function() return { level = 55 } end,
+    }
+
+    local active69 = {}
+    for q = 801, 809 do
+        active69[q] = { questID = q, isComplete = false }
+    end
+    local blocks69 = {}
+    local parentFrame69 = { _name = "TrackerContent" }
+    local function MakeTrackedBlock(qID)
+        local blk = {
+            _points = {},
+            _textures = {},
+            _clearCalls = 0,
+            _shadowCalls = 0,
+            _textColorCalls = 0,
+            IsShown = function() return true end,
+            GetParent = function() return parentFrame69 end,
+            GetHeight = function() return 30 end,
+            ClearAllPoints = function(self)
+                self._clearCalls = self._clearCalls + 1
+                self._points = {}
+            end,
+            SetPoint = function(self, pt, rel, relPt, ox, oy)
+                self._points[#self._points + 1] = { pt, rel, relPt, ox or 0, oy or 0 }
+            end,
+            GetNumPoints = function(self) return #self._points end,
+            GetPoint = function(self, idx)
+                local p = self._points[idx]
+                if not p then return nil end
+                return p[1], p[2], p[3], p[4], p[5]
+            end,
+            CreateTexture = function(self)
+                local t = { _shown = false }
+                function t:SetColorTexture(r, g, b, a) self._color = { r, g, b, a } end
+                function t:SetVertexColor(r, g, b, a) self._color = { r, g, b, a } end
+                function t:SetPoint() end
+                function t:SetWidth() end
+                function t:SetHeight() end
+                function t:Show() self._shown = true end
+                function t:Hide() self._shown = false end
+                function t:IsShown() return self._shown == true end
+                self._textures[#self._textures + 1] = t
+                return t
+            end,
+        }
+        blk.HeaderText = {
+            _font = { "Fonts\\FRIZQT__.TTF", 12, "" },
+            GetFont = function(self) return self._font[1], self._font[2], self._font[3] end,
+            SetFont = function(self, p, sz, fl) self._font = { p, sz, fl } end,
+            GetTextColor = function() return 1, 0.82, 0, 1 end,
+            GetShadowOffset = function() return 1, -1 end,
+            GetShadowColor = function() return 0, 0, 0, 1 end,
+            SetShadowOffset = function() blk._shadowCalls = blk._shadowCalls + 1 end,
+            SetShadowColor = function() end,
+            SetTextColor = function() blk._textColorCalls = blk._textColorCalls + 1 end,
+        }
+        return blk
+    end
+    for q = 801, 809 do
+        blocks69[q] = MakeTrackedBlock(q)
+    end
+    _G.QuestObjectiveTracker = {
+        MarkDirty = function() dirty69 = dirty69 + 1 end,
+        GetExistingBlock = function(_, qID) return blocks69[qID] end,
+    }
+
+    rqt._adaptiveMaxWatches = nil
+    rqt._lastTrackerHeight = nil
+    rqt._lastSyncedWatchSig = nil
+
+    -- Reordering the SAME 8 watched quests (808 first instead of 801) must do 0 Removes, 0 Adds, 0 MarkDirty
+    local reorderPlan69 = {
+        orderedNodes = {
+            { id = "obj:808:1", kind = "objective", questID = 808 },
+            { id = "obj:807:1", kind = "objective", questID = 807 },
+        },
+    }
+    rqt:SyncWatches(reorderPlan69, { activeQuests = active69 })
+    assertEq(rem69, 0, "Minimal-diff SyncWatches must do 0 RemoveQuestWatch calls on same-set reorder")
+    assertEq(add69, 0, "Minimal-diff SyncWatches must do 0 AddQuestWatch calls on same-set reorder")
+    assertEq(dirty69, 0, "Minimal-diff SyncWatches must do 0 MarkDirty calls on same-set reorder")
+
+    -- Swapping 1 quest (drop 807 when 809 takes precedence, capped to 8) does exactly 1 remove, 1 add, 1 MarkDirty
+    rqt._adaptiveMaxWatches = 8
+    watched69 = { 801, 802, 803, 804, 805, 806, 807, 808 }
+    local swapPlan69 = {
+        orderedNodes = {
+            { id = "obj:808:1", kind = "objective", questID = 808 },
+            { id = "obj:809:1", kind = "objective", questID = 809 },
+            { id = "obj:801:1", kind = "objective", questID = 801 },
+            { id = "obj:802:1", kind = "objective", questID = 802 },
+            { id = "obj:803:1", kind = "objective", questID = 803 },
+            { id = "obj:804:1", kind = "objective", questID = 804 },
+            { id = "obj:805:1", kind = "objective", questID = 805 },
+            { id = "obj:806:1", kind = "objective", questID = 806 },
+        },
+    }
+    rqt:SyncWatches(swapPlan69, { activeQuests = active69 })
+    assertEq(rem69, 1, "Swapping 1 quest in 8-quest set must call RemoveQuestWatch once")
+    assertEq(add69, 1, "Swapping 1 quest in 8-quest set must call AddQuestWatch once")
+    assertEq(dirty69, 1, "Swapping 1 quest in 8-quest set must call MarkDirty once")
+
+    -- SortQuestBlocks + UpdateActiveHighlights no-op caching
+    rqt:UpdateActiveHighlights(swapPlan69, { activeQuests = active69 })
+    rqt:SortQuestBlocks()
+    assertEq(blocks69[808]._clearCalls, 1, "First SortQuestBlocks arranges blocks once")
+    assertEq(blocks69[808]._shadowCalls, 1, "First UpdateActiveHighlights styles header font once")
+    assertEq(blocks69[808]._textColorCalls, 1, "First UpdateActiveHighlights sets header text color once")
+    rqt:SortQuestBlocks()
+    assertEq(blocks69[808]._clearCalls, 1, "Second SortQuestBlocks with identical anchors skips ClearAllPoints")
+    assertEq(blocks69[808]._shadowCalls, 1, "Second UpdateActiveHighlights skips redundant SetShadowOffset")
+    assertEq(blocks69[808]._textColorCalls, 1, "Second UpdateActiveHighlights skips redundant SetTextColor")
+
+    -- Part 2: AH bag flags & low-bag banner refresh (combat deferral + filling bags)
+    local vr = CR.Automation.VendorRouting
+    local eb = CR.EventBus
+    local vbar = CR.UI.VendorAlertBar
+    local dock = CR.UI.TrackerDock
+
+    local savedVRScan = vr.ScanBagsForAuctionItems
+    local savedVROnLast = vr._lastAHSummary
+    local savedVRDirty = vr._ahScanDirty
+    local savedVRReg = vr._baganatorRegistered
+    local savedVRDismissed = vr._dismissedAHSig
+    local savedVRRecent = vr._recentAHVisitUntil
+    local savedVRReqAH = vr._userRequestedAHDetour
+    local savedEBDeferred = eb._ahBagScanDeferred
+    local savedEBScanAt = eb._lastAHBagScanAt
+    local savedEBPlanSig = eb._lastQuestSigPlan
+    local savedEBBagSig = eb._lastQuestBagSig
+    local savedEBObjSig = eb._lastQuestObjSig
+    local savedEBObjFinSig = eb._lastQuestObjFinSig
+    local savedDockSched = dock.ScheduleRelayout
+
+    local freeSlots69 = 10
+    local bagItems69 = {
+        [0] = {
+            [1] = { itemID = 77001, itemLink = "item:77001", stackCount = 1, quality = 2, isBound = false },
+        },
+    }
+    local itemDB69 = {
+        [77001] = { name = "Runecloth Bolt Crate", q = 2, sell = 1000, ah = 65000, cid = 7, scid = 0, bt = 0 },
+    }
+    _G.C_Container = {
+        GetContainerNumSlots = function(b) return b == 0 and 16 or 0 end,
+        GetContainerNumFreeSlots = function(b) return b == 0 and freeSlots69 or 0, 0 end,
+        GetContainerItemInfo = function(b, s) return bagItems69[b] and bagItems69[b][s] or nil end,
+        GetContainerItemQuestInfo = function() return { isQuestItem = false } end,
+    }
+    _G.C_Item = {
+        GetItemInfo = function(arg)
+            local id = type(arg) == "number" and arg or tonumber(tostring(arg):match("item:(%d+)"))
+            local row = itemDB69[id]
+            if not row then return nil end
+            return row.name, nil, row.q, 60, 50, nil, nil, 1, nil, nil, row.sell, row.cid, row.scid, row.bt
+        end,
+    }
+    _G.GetItemInfo = _G.C_Item.GetItemInfo
+    _G.Auctionator = {
+        API = {
+            v1 = {
+                GetAuctionPriceByItemID = function(_, id) return itemDB69[id] and itemDB69[id].ah or nil end,
+                GetVendorPriceByItemID = function(_, id) return itemDB69[id] and itemDB69[id].sell or nil end,
+            },
+        },
+    }
+    local baganatorRefreshes69 = 0
+    _G.Baganator = {
+        Constants = { RefreshReason = { ItemWidgets = "ItemWidgets" } },
+        API = {
+            RegisterCornerWidget = function() end,
+            RequestItemButtonsRefresh = function() baganatorRefreshes69 = baganatorRefreshes69 + 1 end,
+        },
+    }
+
+    local relayoutCalls69 = 0
+    dock.ScheduleRelayout = function() relayoutCalls69 = relayoutCalls69 + 1 end
+
+    vr._lastAHSummary = nil
+    vr._ahScanDirty = nil
+    vr._baganatorRegistered = true
+    vr._dismissedAHSig = nil
+    vr._recentAHVisitUntil = 0
+    vr._userRequestedAHDetour = false
+    eb._ahBagScanDeferred = nil
+    eb._lastAHBagScanAt = 0
+
+    local snap69 = {
+        flavor = "forever",
+        faction = "Alliance",
+        position = { uiMapID = 1436, instanceID = 0, x = 0.50, y = 0.50, mapX = 0.50, mapY = 0.50, coordSpace = "map" },
+        freeBagSlots = 10,
+        trashCount = 0,
+        hasTrash = false,
+        lowestDurability = 100,
+        damagedSlots = 0,
+        hasDamagedGear = false,
+        activeQuests = {},
+        completedQuests = {},
+    }
+    local plan69 = {
+        orderedNodes = {
+            { id = "obj:801:1", kind = "objective", questID = 801 },
+        },
+    }
+    CR.lastSnapshot = snap69
+    CR.currentPlan = plan69
+
+    -- Initial non-combat bag update at 10 free slots -> scans 77001, near AH not urgent
+    now69 = 9010
+    eb._lastQuestSigPlan = plan69
+    eb._lastQuestBagSig = ""
+    eb._lastQuestObjSig = ""
+    eb._lastQuestObjFinSig = ""
+    eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED")
+    assertTrue(snap69.ahSummary and snap69.ahSummary.itemCount == 1, "Initial AH scan must find 1 AH item")
+
+    -- User dismisses the non-urgent AH banner when bags had plenty of space
+    local ahNode10, ahSig10 = vr:GetAHBannerRecommendation(snap69, plan69, nil)
+    assertTrue(ahNode10 ~= nil and ahNode10.reason == nil and not ahNode10.urgent,
+        "At 10 free slots near SW, AH banner starts non-urgent")
+    vr:DismissCurrentAHBanner(ahSig10)
+    local afterDismiss = vr:GetAHBannerRecommendation(snap69, plan69, nil)
+    assertEq(afterDismiss, nil, "Dismissing AH banner at 10 free slots hides it while unchanged")
+
+    -- In combat, player loots items and drops to 6 free slots (bags starting to fill)
+    combat69 = true
+    now69 = 9011
+    freeSlots69 = 6
+    eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED")
+    assertEq(eb._ahBagScanDeferred, true, "Combat bag update must mark _ahBagScanDeferred = true")
+    assertEq(vr._ahScanDirty, true, "Combat bag update must mark VendorRouting._ahScanDirty = true")
+
+    -- Leaving combat -> PLAYER_REGEN_ENABLED / FlushDeferredAHBagScan rescans bags, refreshes Baganator & banner!
+    combat69 = false
+    now69 = 9012
+    local flushed = eb:FlushDeferredAHBagScan()
+    assertEq(flushed, true, "Leaving combat must flush deferred AH bag scan")
+    assertEq(eb._ahBagScanDeferred, nil, "FlushDeferredAHBagScan clears _ahBagScanDeferred")
+    assertEq(vr._ahScanDirty, nil, "FlushDeferredAHBagScan clears _ahScanDirty")
+    assertTrue(baganatorRefreshes69 >= 1, "FlushDeferredAHBagScan must refresh Baganator item badges")
+    assertTrue(relayoutCalls69 >= 1, "Crossing into low bag slots (<= 6) must schedule TrackerDock relayout")
+
+    -- Previously dismissed AH banner MUST re-surface now that bags are starting to fill (6 free)
+    local ahNode6, ahSig6 = vr:GetAHBannerRecommendation(snap69, plan69, nil)
+    assertTrue(ahNode6 ~= nil and ahNode6.reason == "bags_full" and ahNode6.urgent ~= true,
+        "Dismissed AH banner must re-surface with reason='bags_full' when bags hit <= 6 free slots")
+
+    -- Even within the 2s throttle window, dropping from 6 -> 4 free slots bypasses throttle and marks urgent
+    local prevBagRef = baganatorRefreshes69
+    local prevRelayout = relayoutCalls69
+    now69 = 9012.5
+    freeSlots69 = 4
+    eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED")
+    assertTrue(baganatorRefreshes69 > prevBagRef,
+        "Bag fill change (6 -> 4 free) inside 2s cooldown must bypass throttle to refresh AH bag markers")
+    assertTrue(relayoutCalls69 > prevRelayout,
+        "Crossing to critical free slots (<= 4) must trigger AH banner relayout")
+    local ahNode4 = vr:GetAHBannerRecommendation(snap69, plan69, nil)
+    assertTrue(ahNode4 ~= nil and ahNode4.urgent == true and ahNode4.reason == "bags_full" and ahNode4.freeBagSlots == 4,
+        "At 4 free slots, AH recommendation must escalate to urgent=true, reason='bags_full'")
+
+    -- If _ahScanDirty is set directly (e.g. skipped scan) and player hovers/opens bags outside combat, GetCachedAHSummary rescans
+    bagItems69[0][2] = { itemID = 77002, itemLink = "item:77002", stackCount = 1, quality = 2, isBound = false }
+    itemDB69[77002] = { name = "Thorium Ore", q = 2, sell = 500, ah = 30000, cid = 7, scid = 0, bt = 0 }
+    vr._ahScanDirty = true
+    local autoRescan = vr:GetCachedAHSummary()
+    assertTrue(autoRescan and autoRescan.itemCount == 2 and autoRescan.itemIDMap[77002] ~= nil,
+        "GetCachedAHSummary must automatically rescan when _ahScanDirty is true outside combat")
+
+    -- Restore globals & state
+    vr.ScanBagsForAuctionItems = savedVRScan
+    vr._lastAHSummary = savedVROnLast
+    vr._ahScanDirty = savedVRDirty
+    vr._baganatorRegistered = savedVRReg
+    vr._dismissedAHSig = savedVRDismissed
+    vr._recentAHVisitUntil = savedVRRecent
+    vr._userRequestedAHDetour = savedVRReqAH
+    eb._ahBagScanDeferred = savedEBDeferred
+    eb._lastAHBagScanAt = savedEBScanAt
+    eb._lastQuestSigPlan = savedEBPlanSig
+    eb._lastQuestBagSig = savedEBBagSig
+    eb._lastQuestObjSig = savedEBObjSig
+    eb._lastQuestObjFinSig = savedEBObjFinSig
+    dock.ScheduleRelayout = savedDockSched
+
+    rqt._syncingWatches = savedSync
+    rqt._ignoreWatchUpdateUntil = savedIgnore
+    rqt._lastSyncedWatchSig = savedLastSig
+    rqt._adaptiveMaxWatches = savedAdapt
+    rqt._lastTrackerHeight = savedLastH
+    rqt.routeOrder = savedRouteOrder
+    rqt.firstActiveQuestID = savedFirstActive
+    rqt.activeHighlightSet = savedHighlightSet
+
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    _G.ChronoRouteDB, _G.ChronoRouteCharDB = savedDB, savedCharDB
+    CR.Config.db, CR.Config.charDb = nil, nil
+    CR.Config:Init()
+    _G.GetTime = savedGetTime
+    _G.InCombatLockdown = savedInCombat
+    _G.C_QuestLog = savedCQL
+    _G.QuestObjectiveTracker = savedQOT
+    _G.CampaignQuestObjectiveTracker = savedCampQOT
+    _G.ObjectiveTrackerFrame = savedOTF
+    _G.C_SuperTrack = savedCST
+    _G.C_Container = savedContainer
+    _G.C_Item = savedCItem
+    _G.GetItemInfo = savedGetItemInfo
+    _G.Auctionator = savedAuc
+    _G.Baganator = savedBag
+    _G.CreateFrame = savedCreateFrame
+    _G.UIParent = savedUIParent
+    _G.C_Timer = savedTimer
+end
+
+print("[Test 70] Nearby town Flight Master walk leg (Everlook town -> FP [52] before flying)")
+do
+    local oracle = CR.Navigation.TravelOracle
+    local net = CR.Navigation.TravelNetwork
+    oracle:ClearCache()
+
+    local fpEverlook = net.FLIGHT_NODES[52]
+    local fpGadgetzan = net.FLIGHT_NODES[39]
+    assertTrue(fpEverlook ~= nil and fpGadgetzan ~= nil, "Everlook [52] and Gadgetzan [39] flight nodes must exist")
+
+    -- Player inside Everlook inn/town (~90 yards from Alliance FP [52], walkSec < 10s on mount)
+    local everlookInnPos = {
+        uiMapID = 1452,
+        instanceID = 1,
+        x = 6735,
+        y = -4675,
+        mapX = 61.3,
+        mapY = 38.5,
+    }
+    local tanarisDest = {
+        uiMapID = 1446,
+        instanceID = 1,
+        x = -7150,
+        y = -3750,
+        mapX = 52.0,
+        mapY = 28.0,
+    }
+    local snap70 = {
+        flavor = "forever",
+        faction = "Alliance",
+        position = everlookInnPos,
+        travelSpeedYPS = 11.2,
+        knownFlightNodes = {
+            [52] = true,
+            [39] = true,
+        },
+        knownSpells = {},
+        hearthReady = false,
+    }
+
+    local j70 = oracle:PlanJourney(everlookInnPos, tanarisDest, snap70)
+    assertTrue(j70 and j70.legs and #j70.legs >= 2, "Everlook -> Tanaris must produce multi-leg journey")
+    assertEq(j70.legs[1].kind, "walk", "Leg 1 must walk to Everlook Flight Master even when < 10s away")
+    assertTrue(type(j70.legs[1].label) == "string" and j70.legs[1].label:find("Go to Flight Master: Everlook", 1, true) ~= nil,
+        "Leg 1 label must instruct Go to Flight Master: Everlook (got: " .. tostring(j70.legs[1].label) .. ")")
+    assertTrue(j70.legs[1].to and j70.legs[1].to.nodeID == 52, "Leg 1 target must be Everlook Flight Master [52]")
+    assertEq(j70.legs[2].kind, "taxi", "Leg 2 must be the flight leg from Everlook")
+    assertTrue(type(j70.legs[2].label) == "string" and j70.legs[2].label:find("Fly from Everlook", 1, true) ~= nil,
+        "Leg 2 label must say Fly from Everlook (got: " .. tostring(j70.legs[2].label) .. ")")
+
+    local legAtInn, idxAtInn = oracle:GetActiveLeg(j70, everlookInnPos, snap70)
+    assertEq(idxAtInn, 1, "At Everlook inn (~90y away), active leg must be Leg 1 (Go to Flight Master)")
+    assertEq(legAtInn.kind, "walk", "Active leg at Everlook inn must be walk")
+
+    local atFPPos = {
+        uiMapID = 1452,
+        instanceID = 1,
+        x = fpEverlook.x,
+        y = fpEverlook.y,
+        mapX = fpEverlook.mapX,
+        mapY = fpEverlook.mapY,
+    }
+    local legAtFP, idxAtFP = oracle:GetActiveLeg(j70, atFPPos, snap70)
+    assertEq(idxAtFP, 2, "Once within 15y of Everlook FP [52], active leg must advance to Leg 2 (Fly)")
+    assertEq(legAtFP.kind, "taxi", "Active leg at Everlook FP must be taxi")
+
+    -- Safety net: even a taxi-first journey with no walk leg redirects to Flight Master when > 25y away & not on taxi
+    local taxiOnlyJourney = {
+        mode = "taxi",
+        legs = {
+            {
+                kind = "taxi",
+                label = "Fly from Everlook, Winterspring to Gadgetzan, Tanaris",
+                from = fpEverlook,
+                to = fpGadgetzan,
+                originNode = fpEverlook,
+                destNode = fpGadgetzan,
+                seconds = 240,
+            },
+        },
+    }
+    local safeLeg, safeIdx = oracle:GetActiveLeg(taxiOnlyJourney, everlookInnPos, snap70)
+    assertEq(safeIdx, 0, "GetActiveLeg must synthesize approach leg index 0 when > 25y from taxi origin")
+    assertEq(safeLeg.kind, "walk", "GetActiveLeg safety net must emit walk leg to Flight Master")
+    assertEq(safeLeg.to, fpEverlook, "GetActiveLeg safety net must target taxi origin node")
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")
