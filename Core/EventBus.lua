@@ -2217,7 +2217,7 @@ function EventBus:CancelPendingSilentNpcCheck()
     self._pendingSilentNpc = nil
 end
 
-function EventBus:NpcHasExpectedAvailableQuest(npcID)
+function EventBus:NpcHasExpectedAvailableQuest(npcID, maxDistYards)
     if type(npcID) ~= "number" or npcID <= 0 then return false end
     local graph = (CR.currentPlan and CR.currentPlan.graph) or self._cachedGraph
     if not graph or type(graph.quests) ~= "table" then return false end
@@ -2233,12 +2233,29 @@ function EventBus:NpcHasExpectedAvailableQuest(npcID)
             end
         end
     end
+    local useDist = type(maxDistYards) == "number" and maxDistYards > 0
+    local playerPos = useDist and (
+        (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.GetPosition and CR.Compat.CharacterAPI:GetPosition())
+        or snap.position
+    ) or nil
+    local net = useDist and CR.Navigation and CR.Navigation.TravelNetwork or nil
     for qID, rec in pairs(graph.quests) do
         local startsAtNpc = false
         for _, loc in ipairs((type(rec) == "table" and rec.starters) or {}) do
             if loc and loc.npcID == npcID then
-                startsAtNpc = true
-                break
+                local inRange = true
+                if useDist and playerPos then
+                    local dist = (net and net.PlanarDistance) and net:PlanarDistance(playerPos, loc) or nil
+                    if type(dist) == "number" then
+                        inRange = dist <= maxDistYards
+                    elseif loc.uiMapID and playerPos.uiMapID and loc.uiMapID ~= playerPos.uiMapID then
+                        inRange = false
+                    end
+                end
+                if inRange then
+                    startsAtNpc = true
+                    break
+                end
             end
         end
         if startsAtNpc and not CR.IsQuestCompleted(qID, snap) and not activeQuests[qID] and not charInelig[qID] then
@@ -2370,35 +2387,55 @@ function EventBus:OnSilentNpcRightClick(clickedGuid, npcID, opts)
     return false
 end
 
+local function ResolveInteractNpcUnit(unit)
+    if _G.InCombatLockdown and _G.InCombatLockdown() then
+        return nil, nil
+    end
+    if not (_G.UnitExists and _G.UnitExists(unit)) then
+        return nil, nil
+    end
+    if _G.UnitIsDead and _G.UnitIsDead(unit) then
+        return nil, nil
+    end
+    if (_G.UnitIsEnemy and _G.UnitIsEnemy("player", unit))
+        or (_G.UnitCanAttack and _G.UnitCanAttack("player", unit))
+    then
+        return nil, nil
+    end
+    local guid = _G.UnitGUID and _G.UnitGUID(unit)
+    local npcID = ExtractNpcIDFromGUID(guid)
+    if not npcID then
+        return nil, nil
+    end
+    return guid, npcID
+end
+
 function EventBus:InstallWorldInteractHook()
-    if self._worldInteractHooked then return false end
+    local hookedAny = false
+    if not self._interactUnitHooked
+        and type(_G.hooksecurefunc) == "function"
+        and type(_G.InteractUnit) == "function"
+    then
+        self._interactUnitHooked = true
+        hookedAny = true
+        _G.hooksecurefunc("InteractUnit", function(unit)
+            local u = (type(unit) == "string" and unit ~= "") and unit or "target"
+            local guid, npcID = ResolveInteractNpcUnit(u)
+            if npcID and EventBus:NpcHasExpectedAvailableQuest(npcID, 35) then
+                EventBus:OnSilentNpcRightClick(guid, npcID)
+            end
+        end)
+    end
+    if self._worldInteractHooked then return hookedAny end
     local wf = _G.WorldFrame
     if not wf or type(wf.HookScript) ~= "function" then
-        return false
+        return hookedAny
     end
     self._worldInteractHooked = true
     wf:HookScript("OnMouseDown", function(_, button)
         if button ~= "RightButton" then return end
-        if _G.InCombatLockdown and _G.InCombatLockdown() == true then return end
-        if not (_G.UnitExists and _G.UnitExists("mouseover") == true) then
-            EventBus._rClickGuid = nil
-            return
-        end
-        if _G.UnitIsDead and _G.UnitIsDead("mouseover") == true then
-            EventBus._rClickGuid = nil
-            return
-        end
-        if _G.UnitIsFriend and _G.UnitIsFriend("player", "mouseover") ~= true then
-            EventBus._rClickGuid = nil
-            return
-        end
-        if _G.CheckInteractDistance and _G.CheckInteractDistance("mouseover", 3) ~= true then
-            EventBus._rClickGuid = nil
-            return
-        end
-        local guid = _G.UnitGUID and _G.UnitGUID("mouseover")
-        local npcID = ExtractNpcIDFromGUID(guid)
-        if not npcID then
+        local guid, npcID = ResolveInteractNpcUnit("mouseover")
+        if not guid then
             EventBus._rClickGuid = nil
             return
         end
@@ -2420,7 +2457,6 @@ function EventBus:InstallWorldInteractHook()
         EventBus._rClickGuid = nil
         EventBus._rClickNpcID = nil
         if not guid or not npcID or not startAt then return end
-        if _G.IsMouselooking and _G.IsMouselooking() == true then return end
         local now = (_G.GetTime and _G.GetTime()) or 0
         if (now - startAt) > 0.45 then return end
         if _G.GetCursorPosition then
@@ -2429,7 +2465,7 @@ function EventBus:InstallWorldInteractHook()
                 return
             end
         end
-        if EventBus:NpcHasExpectedAvailableQuest(npcID) then
+        if EventBus:NpcHasExpectedAvailableQuest(npcID, 35) then
             EventBus:OnSilentNpcRightClick(guid, npcID)
         end
     end)
@@ -3765,6 +3801,7 @@ function EventBus:EnsureEventFrame()
         end)
     end
     EventBus.frame = frame
+    EventBus:InstallWorldInteractHook()
     return frame
 end
 EventBus:EnsureEventFrame()

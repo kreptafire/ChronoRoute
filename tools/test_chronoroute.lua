@@ -17087,6 +17087,8 @@ do
 
     local savedWF107, savedGCP107, savedGT107, savedUE107, savedUG107, savedUIF107, savedUID107, savedCID107, savedCT107 =
         _G.WorldFrame, _G.GetCursorPosition, _G.GetTime, _G.UnitExists, _G.UnitGUID, _G.UnitIsFriend, _G.UnitIsDead, _G.CheckInteractDistance, _G.C_Timer
+    local savedIML107, savedUIE107, savedUCA107, savedIU107, savedHSF107, savedIuHook107 =
+        _G.IsMouselooking, _G.UnitIsEnemy, _G.UnitCanAttack, _G.InteractUnit, _G.hooksecurefunc, eb._interactUnitHooked
     local savedCF107, savedEbF107, savedPlan107, savedSnap107, savedHook107 =
         _G.CreateFrame, eb.frame, CR.currentPlan, CR.lastSnapshot, eb._worldInteractHooked
     local savedQL107, savedMark107, savedDisp107, savedGetAct107, savedGetPos107 =
@@ -17145,9 +17147,12 @@ do
     _G.GetCursorPosition = function() return curX107, curY107 end
     _G.GetTime = function() return curT107 end
     _G.UnitExists = function(u) return u == "mouseover" end
-    _G.UnitIsFriend = function() return true end
+    _G.UnitIsFriend = function() return false end
+    _G.UnitIsEnemy = function() return false end
+    _G.UnitCanAttack = function() return false end
     _G.UnitIsDead = function() return false end
-    _G.CheckInteractDistance = function() return true end
+    _G.CheckInteractDistance = function() return false end
+    _G.IsMouselooking = function() return true end
     _G.UnitGUID = function(u)
         if u == "mouseover" then return mirtGuid end
         if u == "target" then return targetGuid107 end
@@ -17155,7 +17160,9 @@ do
     end
 
     local mirtPos = { uiMapID = 2482, instanceID = 1, x = 15.93, y = 52.72, mapX = 15.93, mapY = 52.72, coordSpace = "map" }
-    cap.GetPosition = function() return mirtPos end
+    local farFromMirtPos = { uiMapID = 2482, instanceID = 1, x = 25.0, y = 70.0, mapX = 25.0, mapY = 70.0, coordSpace = "map" }
+    local livePos107 = mirtPos
+    cap.GetPosition = function() return livePos107 end
     qapi.GetActiveQuests = function() return {} end
     eb.MarkDirty = function() end
     eb.DispatchPlan = function() end
@@ -17166,6 +17173,7 @@ do
     }
     CR.currentPlan = { mode = "auto", preset = "leveling", graph = g107, orderedNodes = { g107.nodes["pickup:96674"], g107.nodes["pickup:93952"] } }
     eb._worldInteractHooked = nil
+    eb._interactUnitHooked = nil
     assertTrue(eb:InstallWorldInteractHook(), "InstallWorldInteractHook must hook WorldFrame")
 
     -- A) Camera drag (> 6px) must NOT trigger silent-NPC check
@@ -17175,6 +17183,15 @@ do
     curX107, curY107, curT107 = 540, 500, 3000.1
     fireWF("OnMouseUp", "RightButton")
     assertEq(#timers107, 0, "Right-click camera drag must not schedule silent-NPC check")
+
+    -- A2) Clicking Mirt from >35y away must NOT schedule silent-NPC check
+    timers107 = {}
+    livePos107 = farFromMirtPos
+    curX107, curY107, curT107 = 500, 500, 3000.5
+    fireWF("OnMouseDown", "RightButton")
+    fireWF("OnMouseUp", "RightButton")
+    assertEq(#timers107, 0, "Right-clicking Mirt from >35y away must not schedule silent-NPC check")
+    livePos107 = mirtPos
 
     -- B) UI_ERROR_MESSAGE ("too far away") cancels pending check
     timers107 = {}
@@ -17237,6 +17254,8 @@ do
     recMap107[96674] = savedRec96674
     _G.WorldFrame, _G.GetCursorPosition, _G.GetTime, _G.UnitExists, _G.UnitGUID, _G.UnitIsFriend, _G.UnitIsDead, _G.CheckInteractDistance, _G.C_Timer =
         savedWF107, savedGCP107, savedGT107, savedUE107, savedUG107, savedUIF107, savedUID107, savedCID107, savedCT107
+    _G.IsMouselooking, _G.UnitIsEnemy, _G.UnitCanAttack, _G.InteractUnit, _G.hooksecurefunc, eb._interactUnitHooked =
+        savedIML107, savedUIE107, savedUCA107, savedIU107, savedHSF107, savedIuHook107
     _G.CreateFrame, eb.frame, CR.currentPlan, CR.lastSnapshot, eb._worldInteractHooked =
         savedCF107, savedEbF107, savedPlan107, savedSnap107, savedHook107
     _G.QuestieLoader, eb.MarkDirty, eb.DispatchPlan, qapi.GetActiveQuests, cap.GetPosition =
