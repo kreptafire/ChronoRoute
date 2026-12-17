@@ -44,72 +44,107 @@ local function FormatCopper(copper)
     return string.format("%dc", rem)
 end
 
-local function RegisterSpecialFrame(name)
-    if type(_G.UISpecialFrames) ~= "table" or type(name) ~= "string" then return end
-    for _, existing in ipairs(_G.UISpecialFrames) do
-        if existing == name then return end
-    end
-    table.insert(_G.UISpecialFrames, name)
-end
+local EDGE_HIGHLIGHT = { 1.0, 0.84, 0.22, 0.90 }
+local EDGE_NORMAL    = { 0.38, 0.34, 0.20, 0.45 }
 
 local function CreateShellFrame(frameName, titleText, width, height)
-    if not _G.CreateFrame or not _G.UIParent then return nil end
-    local ok, f = pcall(_G.CreateFrame, "Frame", frameName, _G.UIParent, "BasicFrameTemplateWithInset")
-    if ok and f then
-        if f.SetSize then f:SetSize(width, height) end
-        if f.TitleText and f.TitleText.SetText then
-            f.TitleText:SetText(titleText)
-        end
-    else
-        f = _G.CreateFrame("Frame", frameName, _G.UIParent, "BackdropTemplate")
-        if not f then return nil end
-        if f.SetSize then f:SetSize(width, height) end
-        if f.SetBackdrop then
-            f:SetBackdrop({
-                bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
-                edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
-                tile = true, tileSize = 16, edgeSize = 24,
-                insets = { left = 6, right = 6, top = 6, bottom = 6 },
-            })
-            f:SetBackdropColor(0.05, 0.05, 0.07, 0.95)
-        end
-        local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-        title:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -10)
-        title:SetText(titleText)
-        f.TitleText = title
-        local closeBtn = _G.CreateFrame("Button", nil, f, "UIPanelCloseButton")
-        closeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -4, -4)
-        f.CloseButton = closeBtn
-    end
-    if f.SetPoint then f:SetPoint("CENTER", _G.UIParent, "CENTER", 0, 20) end
-    if f.SetFrameStrata then f:SetFrameStrata("DIALOG") end
-    if f.SetClampedToScreen then f:SetClampedToScreen(true) end
-    if f.SetMovable then f:SetMovable(true) end
-    if f.EnableMouse then f:EnableMouse(true) end
-    if f.RegisterForDrag then f:RegisterForDrag("LeftButton") end
-    if f.SetScript then
-        f:SetScript("OnDragStart", function(selfFrame) selfFrame:StartMoving() end)
-        f:SetScript("OnDragStop", function(selfFrame) selfFrame:StopMovingOrSizing() end)
-    end
-    RegisterSpecialFrame(frameName)
-    return f
+    return CR.UI.Shared.CreateStandardWindow(frameName, titleText, width, height, {
+        bgAlpha = 0.95,
+        titleX = 14,
+        titleY = -10,
+        centerY = 20,
+        registerSpecial = true,
+    })
 end
 
 local function ApplyRowVisual(row, highlighted)
     if not row then return end
-    if row.bg then
+    if row.bg and row.bg.SetColorTexture then
         if highlighted then
-            if row.bg.SetColorTexture then row.bg:SetColorTexture(0.24, 0.19, 0.04, 0.90) end
+            row.bg:SetColorTexture(0.24, 0.19, 0.04, 0.90)
         else
-            if row.bg.SetColorTexture then row.bg:SetColorTexture(0.08, 0.08, 0.10, 0.82) end
+            row.bg:SetColorTexture(0.08, 0.08, 0.10, 0.82)
         end
     end
-    local edgeC = highlighted and { 1.0, 0.84, 0.22, 0.90 } or { 0.38, 0.34, 0.20, 0.45 }
+    local edgeC = highlighted and EDGE_HIGHLIGHT or EDGE_NORMAL
     if row.borderTop and row.borderTop.SetColorTexture then
         row.borderTop:SetColorTexture(edgeC[1], edgeC[2], edgeC[3], edgeC[4])
     end
     if row.borderBot and row.borderBot.SetColorTexture then
         row.borderBot:SetColorTexture(edgeC[1], edgeC[2], edgeC[3], edgeC[4])
+    end
+end
+
+local function OnVendorRowEnter(selfBtn)
+    local link = selfBtn._itemLink
+    if link and _G.GameTooltip and _G.GameTooltip.SetOwner and _G.GameTooltip.SetHyperlink then
+        _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
+        pcall(_G.GameTooltip.SetHyperlink, _G.GameTooltip, link)
+        _G.GameTooltip:Show()
+    end
+end
+
+local function OnVendorRowLeave()
+    if _G.GameTooltip and _G.GameTooltip.Hide then _G.GameTooltip:Hide() end
+end
+
+local function OnPopupActClick(btn)
+    local mode = btn._popupMode
+    if mode == "dungeon" then
+        local item = btn._item
+        if not item then return end
+        if item.status == "skipped" then
+            if CR.Config and CR.Config.RemoveSkippedForQuest then
+                CR.Config:RemoveSkippedForQuest(item.questID)
+            end
+            if CR.EventBus and CR.EventBus.MarkDirty then
+                CR.EventBus:MarkDirty("ui_dungeon_restore", true)
+            end
+        else
+            if CR.Config and CR.Config:Get("mode") == "target" and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID == item.questID then
+                if CR.ReturnToAutoMode then CR:ReturnToAutoMode() end
+            elseif CR.SelectManualTargetQuest then
+                CR:SelectManualTargetQuest(item.questID)
+            end
+        end
+        InfoPopups:RefreshDungeonPopup()
+    elseif mode == "route" then
+        local qID = btn._questID
+        if CR.Config and CR.Config:Get("mode") == "target" and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID == qID then
+            if CR.ReturnToAutoMode then CR:ReturnToAutoMode() end
+        elseif CR.SelectManualTargetQuest then
+            CR:SelectManualTargetQuest(qID)
+        end
+        InfoPopups:RefreshRouteOverview()
+    end
+end
+
+local function OnPopupSkipClick(btn)
+    local mode = btn._popupMode
+    if mode == "dungeon" then
+        local item = btn._item
+        if not item then return end
+        if CR.Config and CR.Config.AddSkippedStep then
+            local nid = (item.status == "missing") and ("pickup:" .. tostring(item.questID)) or ("turnin:" .. tostring(item.questID))
+            CR.Config:AddSkippedStep(nid, item.questID, item.name)
+        end
+        if CR.EventBus and CR.EventBus.MarkDirty then
+            CR.EventBus:MarkDirty("ui_dungeon_skip", true)
+        end
+        InfoPopups:RefreshDungeonPopup()
+    elseif mode == "route" then
+        local idx, node, line = btn._idx, btn._node, btn._line
+        if idx == 1 and CR.SkipCurrentStep then
+            CR:SkipCurrentStep()
+        else
+            if CR.Config and CR.Config.AddSkippedStep then
+                CR.Config:AddSkippedStep(node.id, node.questID, line)
+            end
+            if CR.EventBus and CR.EventBus.MarkDirty then
+                CR.EventBus:MarkDirty("ui_overview_skip", true)
+            end
+        end
+        InfoPopups:RefreshRouteOverview()
     end
 end
 
@@ -172,13 +207,18 @@ local function CreatePooledRows(parent, count, topY, rowH, stepY, withActionBtns
             skipBtn:SetSize(22, 18)
             skipBtn:SetPoint("RIGHT", row, "RIGHT", -6, 0)
             skipBtn:SetText("×")
+            skipBtn:SetScript("OnClick", OnPopupSkipClick)
             row.skipBtn = skipBtn
 
             local actBtn = _G.CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
             actBtn:SetSize(56, 18)
             actBtn:SetPoint("RIGHT", skipBtn, "LEFT", -4, 0)
             actBtn:SetText("Route")
+            actBtn:SetScript("OnClick", OnPopupActClick)
             row.actBtn = actBtn
+        else
+            row:SetScript("OnEnter", OnVendorRowEnter)
+            row:SetScript("OnLeave", OnVendorRowLeave)
         end
 
         ApplyRowVisual(row, false)
@@ -353,17 +393,7 @@ function InfoPopups:RefreshDungeonPopup()
     self._dungeonPage = math.min(totalPages, math.max(1, self._dungeonPage or 1))
     local startIdx = (self._dungeonPage - 1) * self.MAX_ROWS + 1
 
-    if f.pageTxt and f.pageTxt.SetText then
-        f.pageTxt:SetText(string.format("%d/%d", self._dungeonPage, totalPages))
-    end
-    if f.prevPageBtn then
-        if self._dungeonPage > 1 and f.prevPageBtn.Enable then f.prevPageBtn:Enable()
-        elseif f.prevPageBtn.Disable then f.prevPageBtn:Disable() end
-    end
-    if f.nextPageBtn then
-        if self._dungeonPage < totalPages and f.nextPageBtn.Enable then f.nextPageBtn:Enable()
-        elseif f.nextPageBtn.Disable then f.nextPageBtn:Disable() end
-    end
+    CR.UI.Shared.UpdatePagerButtons(f.pageTxt, f.prevPageBtn, f.nextPageBtn, self._dungeonPage, totalPages)
 
     local pinnedID = (curMode == "target" and CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID) or nil
     for i = 1, self.MAX_ROWS do
@@ -378,40 +408,16 @@ function InfoPopups:RefreshDungeonPopup()
             ApplyRowVisual(row, pinnedID == item.questID)
 
             if row.actBtn and row.skipBtn then
+                row.actBtn._popupMode = "dungeon"
+                row.actBtn._item = item
+                row.skipBtn._popupMode = "dungeon"
+                row.skipBtn._item = item
                 if item.status == "active" or item.status == "missing" then
                     row.actBtn:SetText((pinnedID == item.questID) and "Auto" or "Route")
-                    row.actBtn:SetScript("OnClick", function()
-                        if CR.Config and CR.Config:Get("mode") == "target" and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID == item.questID then
-                            if CR.ReturnToAutoMode then CR:ReturnToAutoMode() end
-                        elseif CR.SelectManualTargetQuest then
-                            CR:SelectManualTargetQuest(item.questID)
-                        end
-                        InfoPopups:RefreshDungeonPopup()
-                    end)
                     row.actBtn:Show()
-
-                    row.skipBtn:SetScript("OnClick", function()
-                        if CR.Config and CR.Config.AddSkippedStep then
-                            local nid = (item.status == "missing") and ("pickup:" .. tostring(item.questID)) or ("turnin:" .. tostring(item.questID))
-                            CR.Config:AddSkippedStep(nid, item.questID, item.name)
-                        end
-                        if CR.EventBus and CR.EventBus.MarkDirty then
-                            CR.EventBus:MarkDirty("ui_dungeon_skip", true)
-                        end
-                        InfoPopups:RefreshDungeonPopup()
-                    end)
                     row.skipBtn:Show()
                 elseif item.status == "skipped" then
                     row.actBtn:SetText("Restore")
-                    row.actBtn:SetScript("OnClick", function()
-                        if CR.Config and CR.Config.RemoveSkippedForQuest then
-                            CR.Config:RemoveSkippedForQuest(item.questID)
-                        end
-                        if CR.EventBus and CR.EventBus.MarkDirty then
-                            CR.EventBus:MarkDirty("ui_dungeon_restore", true)
-                        end
-                        InfoPopups:RefreshDungeonPopup()
-                    end)
                     row.actBtn:Show()
                     row.skipBtn:Hide()
                 else
@@ -623,15 +629,7 @@ function InfoPopups:RefreshVendorPopup()
     local totalPages = math.max(1, math.ceil(#displayRows / maxPerPage))
     self._vendorPage = math.min(totalPages, math.max(1, self._vendorPage or 1))
     local startIdx = (self._vendorPage - 1) * maxPerPage + 1
-    if f.pageTxt then f.pageTxt:SetText(string.format("%d/%d", self._vendorPage, totalPages)) end
-    if f.prevPageBtn then
-        if self._vendorPage > 1 and f.prevPageBtn.Enable then f.prevPageBtn:Enable()
-        elseif f.prevPageBtn.Disable then f.prevPageBtn:Disable() end
-    end
-    if f.nextPageBtn then
-        if self._vendorPage < totalPages and f.nextPageBtn.Enable then f.nextPageBtn:Enable()
-        elseif f.nextPageBtn.Disable then f.nextPageBtn:Disable() end
-    end
+    CR.UI.Shared.UpdatePagerButtons(f.pageTxt, f.prevPageBtn, f.nextPageBtn, self._vendorPage, totalPages)
 
     for i = 1, maxPerPage do
         local row = f.rows[i]
@@ -645,18 +643,10 @@ function InfoPopups:RefreshVendorPopup()
             row.titleTxt:SetText(d.title or "")
             row.subTxt:SetText(d.sub or "")
             row.rightTxt:SetText(d.right or "")
-            row:SetScript("OnEnter", function(selfBtn)
-                if d.itemLink and _G.GameTooltip and _G.GameTooltip.SetOwner and _G.GameTooltip.SetHyperlink then
-                    _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
-                    pcall(_G.GameTooltip.SetHyperlink, _G.GameTooltip, d.itemLink)
-                    _G.GameTooltip:Show()
-                end
-            end)
-            row:SetScript("OnLeave", function()
-                if _G.GameTooltip and _G.GameTooltip.Hide then _G.GameTooltip:Hide() end
-            end)
+            row._itemLink = d.itemLink
             row:Show()
         elseif row then
+            row._itemLink = nil
             row:Hide()
         end
     end
@@ -764,15 +754,7 @@ function InfoPopups:RefreshRouteOverview()
     local totalPages = math.max(1, math.ceil(#nodes / self.MAX_ROWS))
     self._routePage = math.min(totalPages, math.max(1, self._routePage or 1))
     local startIdx = (self._routePage - 1) * self.MAX_ROWS + 1
-    if f.pageTxt then f.pageTxt:SetText(string.format("%d/%d", self._routePage, totalPages)) end
-    if f.prevPageBtn then
-        if self._routePage > 1 and f.prevPageBtn.Enable then f.prevPageBtn:Enable()
-        elseif f.prevPageBtn.Disable then f.prevPageBtn:Disable() end
-    end
-    if f.nextPageBtn then
-        if self._routePage < totalPages and f.nextPageBtn.Enable then f.nextPageBtn:Enable()
-        elseif f.nextPageBtn.Disable then f.nextPageBtn:Disable() end
-    end
+    CR.UI.Shared.UpdatePagerButtons(f.pageTxt, f.prevPageBtn, f.nextPageBtn, self._routePage, totalPages)
 
     local curMode = CR.Config and CR.Config.Get and CR.Config:Get("mode")
     local pinnedID = (curMode == "target" and CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID) or nil
@@ -794,35 +776,20 @@ function InfoPopups:RefreshRouteOverview()
             if row.actBtn and row.skipBtn then
                 local qID = node.questID
                 local isQuestStep = type(qID) == "number" and qID > 0 and (node.kind == "pickup" or node.kind == "objective" or node.kind == "turnin")
+                row.actBtn._popupMode = "route"
+                row.actBtn._questID = qID
                 if isQuestStep then
                     row.actBtn:SetText((pinnedID == qID) and "Auto" or "Route")
-                    row.actBtn:SetScript("OnClick", function()
-                        if CR.Config and CR.Config:Get("mode") == "target" and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID == qID then
-                            if CR.ReturnToAutoMode then CR:ReturnToAutoMode() end
-                        elseif CR.SelectManualTargetQuest then
-                            CR:SelectManualTargetQuest(qID)
-                        end
-                        InfoPopups:RefreshRouteOverview()
-                    end)
                     row.actBtn:Show()
                 else
                     row.actBtn:Hide()
                 end
                 local isSkippable = node.id and node.kind ~= "dead_release" and node.kind ~= "corpse_run" and node.kind ~= "spirit_healer"
+                row.skipBtn._popupMode = "route"
+                row.skipBtn._idx = idx
+                row.skipBtn._node = node
+                row.skipBtn._line = line
                 if isSkippable then
-                    row.skipBtn:SetScript("OnClick", function()
-                        if idx == 1 and CR.SkipCurrentStep then
-                            CR:SkipCurrentStep()
-                        else
-                            if CR.Config and CR.Config.AddSkippedStep then
-                                CR.Config:AddSkippedStep(node.id, node.questID, line)
-                            end
-                            if CR.EventBus and CR.EventBus.MarkDirty then
-                                CR.EventBus:MarkDirty("ui_overview_skip", true)
-                            end
-                        end
-                        InfoPopups:RefreshRouteOverview()
-                    end)
                     row.skipBtn:Show()
                 else
                     row.skipBtn:Hide()

@@ -9,12 +9,7 @@ Profiler.SPIKE_THRESHOLD_MS = 2.5
 Profiler.MAX_SPIKES = 40
 Profiler.MAX_EVENTS = 40
 
-local function ClockMs()
-    if _G.debugprofilestop then
-        return _G.debugprofilestop()
-    end
-    return os and os.clock and (os.clock() * 1000) or 0
-end
+local ClockMs = CR.ClockMs
 
 local function MemKB()
     if _G.collectgarbage then

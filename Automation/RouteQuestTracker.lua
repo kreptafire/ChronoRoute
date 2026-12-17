@@ -395,14 +395,21 @@ function RouteQuestTracker:ComputeActiveHighlightSet(plan, snapshot)
     return out
 end
 
+local _hlDesiredScratch, _hlHideScratch, _hlQidScratch, _hlBtnDesiredScratch = {}, {}, {}, {}
+
+local function WipeTable(t)
+    for k in pairs(t) do t[k] = nil end
+    return t
+end
+
 function RouteQuestTracker:UpdateActiveHighlights(plan, snapshot, trackerOverride)
     if plan ~= nil then
         self.activeHighlightSet = self:ComputeActiveHighlightSet(plan, snapshot or CR.lastSnapshot)
     end
     local activeSet = self.activeHighlightSet or {}
-    local desiredBlocks = {}
-    local trackers = trackerOverride and { trackerOverride } or { _G.QuestObjectiveTracker, _G.CampaignQuestObjectiveTracker }
-    for _, trk in ipairs(trackers) do
+    local desiredBlocks = WipeTable(_hlDesiredScratch)
+    for pass = 1, (trackerOverride and 1 or 2) do
+        local trk = trackerOverride or ((pass == 1) and _G.QuestObjectiveTracker or _G.CampaignQuestObjectiveTracker)
         if trk and type(trk.GetExistingBlock) == "function" then
             for qID in pairs(activeSet) do
                 local blk = trk:GetExistingBlock(qID)
@@ -412,14 +419,17 @@ function RouteQuestTracker:UpdateActiveHighlights(plan, snapshot, trackerOverrid
             end
         end
     end
-    local toHide = {}
+    local toHide = _hlHideScratch
+    local nHide = 0
     for blk in pairs(highlightedBlocks) do
         if not desiredBlocks[blk] then
-            toHide[#toHide + 1] = blk
+            nHide = nHide + 1
+            toHide[nHide] = blk
         end
     end
-    for _, blk in ipairs(toHide) do
-        SetBlockHighlightShown(blk, false)
+    for i = 1, nHide do
+        SetBlockHighlightShown(toHide[i], false)
+        toHide[i] = nil
     end
     for blk in pairs(desiredBlocks) do
         SetBlockHighlightShown(blk, true)
@@ -446,60 +456,12 @@ local function FindBlockPOIButton(blk)
     return nil
 end
 
-local function FindBlockRightEdgeItemButton(blk, routeBtn)
-    if type(blk) ~= "table" then return nil end
-    for _, key in ipairs({ "ItemButton", "itemButton", "rightEdgeFrame", "RightEdgeFrame" }) do
-        local f = blk[key]
-        if f and f ~= routeBtn and (not f.IsShown or f:IsShown() == true) then
-            return f
-        end
-    end
-    if type(blk.GetChildren) == "function" then
-        local okC, children = pcall(function() return { blk:GetChildren() } end)
-        if okC and type(children) == "table" then
-            for _, child in ipairs(children) do
-                if child and child ~= routeBtn
-                    and child ~= blk.HeaderButton
-                    and child ~= blk.poiButton and child ~= blk.POIButton
-                    and (not child.IsShown or child:IsShown() == true)
-                then
-                    if child.charges ~= nil or child.Cooldown ~= nil or child.cooldown ~= nil or child.rangeTimer ~= nil then
-                        return child
-                    end
-                    local okT, objType = child.GetObjectType and pcall(child.GetObjectType, child)
-                    local okW, w = child.GetWidth and pcall(child.GetWidth, child)
-                    if okT and objType == "Button" and child.icon and okW and type(w) == "number" and w >= 20 then
-                        return child
-                    end
-                end
-            end
-        end
-    end
-    return nil
-end
-
-local function QuestHasUsableItem(questID)
-    if type(questID) ~= "number" or questID <= 0 then return false end
-    if _G.C_QuestLog and type(_G.C_QuestLog.GetLogIndexForQuestID) == "function"
-        and type(_G.GetQuestLogSpecialItemInfo) == "function"
-    then
-        local okIdx, logIdx = pcall(_G.C_QuestLog.GetLogIndexForQuestID, questID)
-        if okIdx and type(logIdx) == "number" and logIdx > 0 then
-            local okItem, link, icon = pcall(_G.GetQuestLogSpecialItemInfo, logIdx)
-            if okItem and (link ~= nil or icon ~= nil) then
-                return true
-            end
-        end
-    end
-    return false
-end
-
 function RouteQuestTracker:UpdateTrackerRouteButtons(plan, snapshot, trackerOverride)
     if not _G.CreateFrame then return end
     local curMode = CR.Config and CR.Config.Get and CR.Config:Get("mode")
     local pinnedID = (curMode == "target" and CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID) or nil
 
-    local qidSet = {}
+    local qidSet = WipeTable(_hlQidScratch)
     if _G.C_QuestLog and type(_G.C_QuestLog.GetNumQuestWatches) == "function"
         and type(_G.C_QuestLog.GetQuestIDForQuestWatchIndex) == "function"
     then
@@ -523,9 +485,9 @@ function RouteQuestTracker:UpdateTrackerRouteButtons(plan, snapshot, trackerOver
         end
     end
 
-    local desired = {}
-    local trackers = trackerOverride and { trackerOverride } or { _G.QuestObjectiveTracker, _G.CampaignQuestObjectiveTracker }
-    for _, trk in ipairs(trackers) do
+    local desired = WipeTable(_hlBtnDesiredScratch)
+    for pass = 1, (trackerOverride and 1 or 2) do
+        local trk = trackerOverride or ((pass == 1) and _G.QuestObjectiveTracker or _G.CampaignQuestObjectiveTracker)
         if trk and type(trk.GetExistingBlock) == "function" then
             for qID in pairs(qidSet) do
                 local blk = trk:GetExistingBlock(qID)
@@ -1058,15 +1020,10 @@ end
 function RouteQuestTracker:ScheduleSort()
     if not self._sortPending then
         self._sortPending = true
-        local function run()
+        CR.ScheduleDeferred(0, function()
             self._sortPending = false
             self:SortQuestBlocks()
-        end
-        if _G.C_Timer and type(_G.C_Timer.After) == "function" then
-            _G.C_Timer.After(0, run)
-        else
-            run()
-        end
+        end)
     end
     self:ScheduleQuestLogSort()
     self:ScheduleQuestLogRouteButtons()
@@ -1405,15 +1362,10 @@ end
 function RouteQuestTracker:ScheduleQuestLogRouteButtons()
     if self._questLogBtnPending then return end
     self._questLogBtnPending = true
-    local function run()
+    CR.ScheduleDeferred(0, function()
         self._questLogBtnPending = false
         self:UpdateQuestLogRouteButtons()
-    end
-    if _G.C_Timer and type(_G.C_Timer.After) == "function" then
-        _G.C_Timer.After(0, run)
-    else
-        run()
-    end
+    end)
 end
 
 function RouteQuestTracker:ScheduleQuestLogSort()
@@ -1422,15 +1374,10 @@ function RouteQuestTracker:ScheduleQuestLogSort()
     end
     if self._questLogSortPending then return end
     self._questLogSortPending = true
-    local function run()
+    CR.ScheduleDeferred(0, function()
         self._questLogSortPending = false
         self:SortQuestLog()
-    end
-    if _G.C_Timer and type(_G.C_Timer.After) == "function" then
-        _G.C_Timer.After(0, run)
-    else
-        run()
-    end
+    end)
 end
 
 function RouteQuestTracker:OnUserQuestClicked(questID)

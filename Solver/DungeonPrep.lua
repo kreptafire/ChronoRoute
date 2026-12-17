@@ -13,15 +13,7 @@ local NON_DUNGEON_IDS = {
     [3358] = true, -- Arathi Basin
 }
 
-local function IsCompleted(qID, snapshot)
-    if snapshot and snapshot.completedQuests and snapshot.completedQuests[qID] ~= nil then
-        return snapshot.completedQuests[qID] == true
-    end
-    if CR.Compat.QuestAPI and CR.Compat.QuestAPI.IsQuestCompleted then
-        return CR.Compat.QuestAPI:IsQuestCompleted(qID)
-    end
-    return false
-end
+local IsCompleted = CR.IsQuestCompleted
 
 local function IsQuestEligibleBasic(rawOrRec, snapshot)
     if not rawOrRec or not snapshot then return true end

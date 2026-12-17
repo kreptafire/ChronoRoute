@@ -57,51 +57,14 @@ local function FormatTrainerRowText(node, detourActive)
     return title, info
 end
 
-local function HideAlertFrame(self, f)
-    if self._lastFrame ~= f or self._lastVisible ~= false then
-        f:Hide()
-        self._lastFrame = f
-        self._lastVisible = false
-        self._lastRenderSig = "hidden"
-        self._lastHeight = 0
-    end
-end
-
 function ClassTrainerAlertBar:EnsureFrame()
     if self.frame or not _G.CreateFrame or not _G.UIParent then return self.frame end
 
+    local S = CR.UI.Shared
     local f = _G.CreateFrame("Frame", "ChronoRouteClassTrainerAlertBar", _G.UIParent)
     f:SetSize(240, 62)
 
-    local ok, header = pcall(_G.CreateFrame, "Frame", "ChronoRouteClassTrainerAlertHeader", f, "ObjectiveTrackerContainerHeaderTemplate")
-    if not ok or not header then
-        header = _G.CreateFrame("Frame", "ChronoRouteClassTrainerAlertHeader", f)
-        local bgLine = header:CreateTexture(nil, "ARTWORK")
-        bgLine:SetPoint("BOTTOMLEFT", header, "BOTTOMLEFT", 0, 1)
-        bgLine:SetPoint("BOTTOMRIGHT", header, "BOTTOMRIGHT", 0, 1)
-        bgLine:SetHeight(1)
-        bgLine:SetColorTexture(0.78, 0.62, 0.24, 0.7)
-        local text = header:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-        text:SetPoint("LEFT", header, "LEFT", 8, 0)
-        text:SetTextColor(1, 0.82, 0)
-        header.Text = text
-    end
-    header:ClearAllPoints()
-    header:SetPoint("TOPLEFT", f, "TOPLEFT", 0, 0)
-    header:SetPoint("TOPRIGHT", f, "TOPRIGHT", 0, 0)
-    header:SetHeight(24)
-    if header.Text then
-        header.Text:SetText("Class Trainer")
-        header.Text:SetJustifyH("LEFT")
-    end
-    if header.MinimizeButton then
-        header.MinimizeButton:Hide()
-    end
-
-    local closeBtn = _G.CreateFrame("Button", nil, header, "UIPanelCloseButton")
-    closeBtn:SetSize(18, 18)
-    closeBtn:SetPoint("RIGHT", header, "RIGHT", -2, 0)
-    closeBtn:SetScript("OnClick", function()
+    local header, closeBtn = S.CreateAlertHeader(f, "ChronoRouteClassTrainerAlertHeader", "Class Trainer", function()
         local ctr = CR.Automation and CR.Automation.ClassTrainerRouting
         if ctr then
             if ctr.IsDetourActive and ctr:IsDetourActive() and ctr.CancelTrainerDetour then
@@ -111,11 +74,8 @@ function ClassTrainerAlertBar:EnsureFrame()
                 ctr:DismissLevel(node and node.dueLevel)
             end
         end
-        if ClassTrainerAlertBar.frame and ClassTrainerAlertBar.frame.Hide then
-            ClassTrainerAlertBar.frame:Hide()
-            ClassTrainerAlertBar._lastVisible = false
-            ClassTrainerAlertBar._lastRenderSig = "hidden"
-            ClassTrainerAlertBar._lastHeight = 0
+        if ClassTrainerAlertBar.frame then
+            S.HideAlertFrame(ClassTrainerAlertBar, ClassTrainerAlertBar.frame)
         end
         if CR.UI.TrackerDock and CR.UI.TrackerDock.Relayout then
             CR.UI.TrackerDock:Relayout()
@@ -124,51 +84,18 @@ function ClassTrainerAlertBar:EnsureFrame()
     f.header = header
     f.closeBtn = closeBtn
 
-    local body = _G.CreateFrame("Frame", "ChronoRouteClassTrainerAlertBody", f, "BackdropTemplate")
-    body:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, -2)
-    body:SetPoint("TOPRIGHT", header, "BOTTOMRIGHT", 0, -2)
-    body:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 0, 0)
-    body:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", 0, 0)
-    body:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8" })
-    body:SetBackdropColor(0, 0, 0, 0.42)
-    if body.EnableMouse then body:EnableMouse(false) end
+    local body = S.CreateAlertBody(f, header, "ChronoRouteClassTrainerAlertBody")
     f.body = body
 
-    local divider = body:CreateTexture(nil, "ARTWORK")
-    divider:SetPoint("BOTTOMLEFT", body, "BOTTOMLEFT", 4, 0)
-    divider:SetPoint("BOTTOMRIGHT", body, "BOTTOMRIGHT", -4, 0)
-    divider:SetHeight(1)
-    divider:SetColorTexture(0.55, 0.44, 0.20, 0.45)
-
-    local btn = _G.CreateFrame("Button", "ChronoRouteClassTrainerAlertBtn", body)
-    btn:SetHeight(32)
+    local btn = S.CreateAlertRowButton(body, {
+        name = "ChronoRouteClassTrainerAlertBtn",
+        iconTexture = "Interface\\Icons\\INV_Misc_Book_09",
+        infoColor = { 0.55, 0.85, 1.00 },
+        height = 32,
+        textRightPad = -4,
+    })
     btn:SetPoint("TOPLEFT", body, "TOPLEFT", 4, -3)
     btn:SetPoint("TOPRIGHT", body, "TOPRIGHT", -4, -3)
-    if btn.EnableMouse then btn:EnableMouse(true) end
-    if btn.RegisterForClicks then btn:RegisterForClicks("LeftButtonUp") end
-    if btn.SetFrameLevel then btn:SetFrameLevel((body:GetFrameLevel() or 1) + 5) end
-    btn:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD")
-
-    local icon = btn:CreateTexture(nil, "ARTWORK")
-    icon:SetSize(20, 20)
-    icon:SetPoint("LEFT", btn, "LEFT", 4, 0)
-    icon:SetTexture("Interface\\Icons\\INV_Misc_Book_09")
-    icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-    btn.icon = icon
-
-    local titleTxt = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    titleTxt:SetPoint("TOPLEFT", icon, "TOPRIGHT", 6, 2)
-    titleTxt:SetPoint("RIGHT", btn, "RIGHT", -4, 0)
-    titleTxt:SetJustifyH("LEFT")
-    titleTxt:SetTextColor(1, 0.85, 0.25)
-    btn.titleTxt = titleTxt
-
-    local infoTxt = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    infoTxt:SetPoint("TOPLEFT", titleTxt, "BOTTOMLEFT", 0, -2)
-    infoTxt:SetPoint("RIGHT", btn, "RIGHT", -4, 0)
-    infoTxt:SetJustifyH("LEFT")
-    infoTxt:SetTextColor(0.55, 0.85, 1.00)
-    btn.infoTxt = infoTxt
 
     btn:SetScript("OnClick", function()
         local ctr = CR.Automation and CR.Automation.ClassTrainerRouting
@@ -202,33 +129,11 @@ function ClassTrainerAlertBar:EnsureFrame()
 end
 
 function ClassTrainerAlertBar:AnchorBelow(anchorFrame, explicitWidth)
-    if not anchorFrame then return end
-    if _G.InCombatLockdown and _G.InCombatLockdown() then
-        self._pendingAnchor = anchorFrame
-        self._pendingWidth = explicitWidth
-        return
-    end
-    local f = self:EnsureFrame()
-    if not f then return end
-    local w = explicitWidth or (anchorFrame.GetWidth and anchorFrame:GetWidth()) or 0
-    if self._lastFrame == f and self._lastAnchor == anchorFrame and self._lastAnchorWidth == w then
-        return
-    end
-    self._lastFrame = f
-    self._lastAnchor = anchorFrame
-    self._lastAnchorWidth = w
-    f:ClearAllPoints()
-    f:SetPoint("TOPLEFT", anchorFrame, "BOTTOMLEFT", 0, -3)
-    f:SetPoint("TOPRIGHT", anchorFrame, "BOTTOMRIGHT", 0, -3)
-    if type(w) == "number" and w > 0 then
-        if f.SetWidth then f:SetWidth(w) end
-        if f.header and f.header.SetWidth then
-            f.header:SetWidth(w)
-        end
-    end
+    return CR.UI.Shared.AnchorAlertBarBelow(self, anchorFrame, explicitWidth)
 end
 
 function ClassTrainerAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
+    local S = CR.UI.Shared
     local f = self:EnsureFrame()
     if not f then return 0 end
     if anchorFrame then self:AnchorBelow(anchorFrame, explicitWidth) end
@@ -237,14 +142,14 @@ function ClassTrainerAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth
         and (CR.Config:Get("showClassTrainerBanner") == false or CR.Config:Get("autoTrainSkills") == false)
     then
         self._currentNode, self._currentSig = nil, nil
-        HideAlertFrame(self, f)
+        S.HideAlertFrame(self, f)
         return 0
     end
 
     local ctr = CR.Automation and CR.Automation.ClassTrainerRouting
     if not ctr or type(ctr.GetBannerRecommendation) ~= "function" then
         self._currentNode, self._currentSig = nil, nil
-        HideAlertFrame(self, f)
+        S.HideAlertFrame(self, f)
         return 0
     end
 
@@ -261,7 +166,7 @@ function ClassTrainerAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth
     self._currentNode, self._currentSig = node, sig
 
     if not node then
-        HideAlertFrame(self, f)
+        S.HideAlertFrame(self, f)
         return 0
     end
 

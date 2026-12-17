@@ -16,16 +16,15 @@ TerrainPathfinder.activeBranchJob = nil
 
 local pathCache = {}
 local cacheOrder = {}
+local mobOverrideCache = {}
+local mobOverrideOrder = {}
+local MOB_OVERRIDE_CACHE_MAX = 64
 
-local function ClockMs()
-    if _G.debugprofilestop then
-        return _G.debugprofilestop()
-    end
-    if _G.GetTime then
-        return _G.GetTime() * 1000
-    end
-    return 0
+local function BuildPathCacheKey(bx, by, destKey)
+    return string.format("%d:%d:%s", bx, by, destKey)
 end
+
+local ClockMs = CR.ClockMs
 
 local function GetEngine()
     if not _G.LibStub then return nil end
@@ -180,6 +179,8 @@ end
 function TerrainPathfinder:ClearCache()
     pathCache = {}
     cacheOrder = {}
+    mobOverrideCache = {}
+    mobOverrideOrder = {}
 end
 
 function TerrainPathfinder:Cancel()
@@ -243,29 +244,39 @@ function TerrainPathfinder:ComputeMobAvoidanceProfile(inst, fromPos, toPos, snap
 
     local overrides = nil
     if level and net and net.ZONE_MOB_LEVELS then
-        local buf = {}
-        for zoneID, info in pairs(net.ZONE_MOB_LEVELS) do
-            if info and info.instanceID == inst and not info.safe and zoneID ~= fromZone and zoneID ~= toZone then
-                local typical = ((info.min or 1) + (info.max or 1)) * 0.5
-                local eliteBump = (info.eliteLevel and info.eliteLevel >= level - 2) and 2.5 or 0
-                local effDiff = (typical - level) + eliteBump
-                local factor = nil
-                if effDiff >= 10 or (info.min and info.min >= level + 8) then
-                    factor = 25
-                elseif effDiff >= 6 or (info.min and info.min >= level + 4) then
-                    factor = 10
-                elseif effDiff >= 3 or (info.eliteLevel and info.eliteLevel >= level + 2) then
-                    factor = 4.5
-                elseif effDiff >= 1 or ((info.max or 0) >= level + 4 and info.eliteLevel and info.eliteLevel >= level - 1) then
-                    factor = 2.2
-                end
-                if factor then
-                    buf[zoneID] = factor
+        local oKey = string.format("%d:%d:%d:%d", inst or 0, math.floor(level), fromZone or 0, toZone or 0)
+        local cachedOv = mobOverrideCache[oKey]
+        if cachedOv ~= nil then
+            overrides = (cachedOv ~= false) and cachedOv or nil
+        else
+            local buf = {}
+            for zoneID, info in pairs(net.ZONE_MOB_LEVELS) do
+                if info and info.instanceID == inst and not info.safe and zoneID ~= fromZone and zoneID ~= toZone then
+                    local typical = ((info.min or 1) + (info.max or 1)) * 0.5
+                    local eliteBump = (info.eliteLevel and info.eliteLevel >= level - 2) and 2.5 or 0
+                    local effDiff = (typical - level) + eliteBump
+                    local factor = nil
+                    if effDiff >= 10 or (info.min and info.min >= level + 8) then
+                        factor = 25
+                    elseif effDiff >= 6 or (info.min and info.min >= level + 4) then
+                        factor = 10
+                    elseif effDiff >= 3 or (info.eliteLevel and info.eliteLevel >= level + 2) then
+                        factor = 4.5
+                    elseif effDiff >= 1 or ((info.max or 0) >= level + 4 and info.eliteLevel and info.eliteLevel >= level - 1) then
+                        factor = 2.2
+                    end
+                    if factor then
+                        buf[zoneID] = factor
+                    end
                 end
             end
-        end
-        if next(buf) then
-            overrides = buf
+            overrides = next(buf) and buf or nil
+            mobOverrideCache[oKey] = overrides or false
+            mobOverrideOrder[#mobOverrideOrder + 1] = oKey
+            if #mobOverrideOrder > MOB_OVERRIDE_CACHE_MAX then
+                local oldKey = table.remove(mobOverrideOrder, 1)
+                mobOverrideCache[oldKey] = nil
+            end
         end
     end
 
@@ -276,7 +287,8 @@ function TerrainPathfinder:ComputeMobAvoidanceProfile(inst, fromPos, toPos, snap
     local hasRelevantElites = false
     local maxEliteDiff = -999
     if level and net and type(net.GetZoneMobInfo) == "function" then
-        for _, zid in ipairs({ fromZone, toZone }) do
+        for pass = 1, 2 do
+            local zid = (pass == 1) and fromZone or toZone
             if zid then
                 local info = net:GetZoneMobInfo(zid)
                 if info then
@@ -375,13 +387,9 @@ function TerrainPathfinder:GetReusablePath(fromPos, toPos, snapshot, opts)
             return self.activePath
         end
     end
-    local faction = (snapshot and snapshot.faction) or "Alliance"
-    local isGhost = IsGhostSnapshot(snapshot)
-    local levelTag = (not isGhost and snapshot and type(snapshot.level) == "number" and snapshot.level > 0)
-        and (":L" .. tostring(math.floor(snapshot.level))) or ""
     local bx = math.floor((wFrom.x or 0) / self.START_BUCKET_YARDS)
     local by = math.floor((wFrom.y or 0) / self.START_BUCKET_YARDS)
-    local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s%s%s", inst, bx, by, wTo.x, wTo.y, style, faction, isGhost and ":ghost" or "", levelTag)
+    local cacheKey = BuildPathCacheKey(bx, by, destKey)
     local cached = pathCache[cacheKey]
     if cached and #cached >= 2 then
         self.activeDestKey = destKey
@@ -795,8 +803,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
     local isGhost = IsGhostSnapshot(snapshot)
     local bx = math.floor((wFrom.x or 0) / self.START_BUCKET_YARDS)
     local by = math.floor((wFrom.y or 0) / self.START_BUCKET_YARDS)
-    local levelTag = (not isGhost and rawLevel) and (":L" .. tostring(math.floor(rawLevel))) or ""
-    local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s%s%s", inst, bx, by, wTo.x, wTo.y, style, faction, isGhost and ":ghost" or "", levelTag)
+    local cacheKey = BuildPathCacheKey(bx, by, destKey)
 
     local engine = GetEngine()
     if not engine then return false end

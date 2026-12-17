@@ -51,50 +51,14 @@ end
 function RoutePickerPanel:EnsureFrame()
     if self.frame or not _G.CreateFrame or not _G.UIParent then return self.frame end
 
-    local ok, f = pcall(_G.CreateFrame, "Frame", "ChronoRoutePickerPanel", _G.UIParent, "BasicFrameTemplateWithInset")
-    if ok and f then
-        f:SetSize(424, 478)
-        if f.TitleText then
-            f.TitleText:SetText("ChronoRoute — Routes & Dungeons")
-        end
-    else
-        f = _G.CreateFrame("Frame", "ChronoRoutePickerPanel", _G.UIParent, "BackdropTemplate")
-        f:SetSize(424, 478)
-        if f.SetBackdrop then
-            f:SetBackdrop({
-                bgFile = "Interface\\Tooltips\\UI-Tooltip-Background",
-                edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
-                tile = true, tileSize = 16, edgeSize = 24,
-                insets = { left = 6, right = 6, top = 6, bottom = 6 },
-            })
-            f:SetBackdropColor(0.05, 0.05, 0.07, 0.95)
-        end
-        local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-        title:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -10)
-        title:SetText("ChronoRoute — Routes & Dungeons")
-        f.TitleText = title
-        local closeBtn = _G.CreateFrame("Button", nil, f, "UIPanelCloseButton")
-        closeBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -4, -4)
-    end
-
-    f:SetPoint("CENTER", _G.UIParent, "CENTER", 0, 30)
-    f:SetFrameStrata("DIALOG")
-    f:SetClampedToScreen(true)
-    f:SetMovable(true)
-    f:EnableMouse(true)
-    f:RegisterForDrag("LeftButton")
-    f:SetScript("OnDragStart", function(selfFrame) selfFrame:StartMoving() end)
-    f:SetScript("OnDragStop", function(selfFrame) selfFrame:StopMovingOrSizing() end)
-
-    if type(_G.UISpecialFrames) == "table" then
-        local seen = false
-        for _, name in ipairs(_G.UISpecialFrames) do
-            if name == "ChronoRoutePickerPanel" then seen = true; break end
-        end
-        if not seen then
-            table.insert(_G.UISpecialFrames, "ChronoRoutePickerPanel")
-        end
-    end
+    local f = CR.UI.Shared.CreateStandardWindow("ChronoRoutePickerPanel", "ChronoRoute — Routes & Dungeons", 424, 478, {
+        bgAlpha = 0.95,
+        titleX = 14,
+        titleY = -10,
+        centerY = 30,
+        registerSpecial = true,
+    })
+    if not f then return nil end
 
     -- Top GPS control bar: Best Overall (Auto) | Turn In All | Refresh
     local autoBtn = _G.CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
@@ -413,11 +377,9 @@ function RoutePickerPanel:Refresh(snapshot, graph, collapsed, clusters)
         local totalPages = math.max(1, math.ceil(#list / perPage))
         local page = math.max(1, math.min(totalPages, self._dungeonPage or 1))
         self._dungeonPage = page
-        if f.pageTxt and f.pageTxt.SetText then
-            f.pageTxt:SetText(string.format("%d/%d", page, totalPages))
+        if CR.UI.Shared and CR.UI.Shared.UpdatePagerButtons then
+            CR.UI.Shared.UpdatePagerButtons(f.pageTxt, f.prevPageBtn, f.nextPageBtn, page, totalPages)
         end
-        if f.prevPageBtn and f.prevPageBtn.SetEnabled then f.prevPageBtn:SetEnabled(page > 1) end
-        if f.nextPageBtn and f.nextPageBtn.SetEnabled then f.nextPageBtn:SetEnabled(page < totalPages) end
 
         local startIdx = (page - 1) * perPage
         for i = 1, self.MAX_ROWS do

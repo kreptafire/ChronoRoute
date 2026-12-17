@@ -93,18 +93,7 @@ local function EnsureCharDB()
     return CR.Config and CR.Config.charDb or _G.ChronoRouteCharDB
 end
 
-local function IsFactionCompatible(recFaction, playerFaction)
-    if not recFaction or recFaction == "B" or recFaction == "Neutral" or not playerFaction then
-        return true
-    end
-    if recFaction == "A" or recFaction == "Alliance" then
-        return playerFaction == "Alliance"
-    end
-    if recFaction == "H" or recFaction == "Horde" then
-        return playerFaction == "Horde"
-    end
-    return true
-end
+local IsFactionCompatible = CR.IsFactionCompatible
 
 local function PlanarDistYards(fromPos, toPos, net)
     if not fromPos or not toPos then return math.huge end
@@ -223,32 +212,33 @@ function ClassTrainerRouting:FindBestTrainer(snapshot, oracle)
     local vicinityYards = (CR.Config and CR.Config.Get and CR.Config:Get("classTrainerVicinityYards")) or 350
 
     local bestTrainer, bestTPos, bestEstimate, bestDist, bestSeconds = nil, nil, nil, math.huge, math.huge
+    local probePos = self._trainerProbeScratch
+    if not probePos then
+        probePos = { coordSpace = "map" }
+        self._trainerProbeScratch = probePos
+    end
     for _, tr in ipairs(list) do
         if IsFactionCompatible(tr.faction, faction) then
             local instID = (net and net.GetInstanceForMap and net:GetInstanceForMap(tr.mapID))
                 or snapshot.position.instanceID
                 or 1
-            local tPos = {
-                uiMapID = tr.mapID,
-                instanceID = instID,
-                x = tr.x,
-                y = tr.y,
-                mapX = tr.x,
-                mapY = tr.y,
-                coordSpace = "map",
-                npcID = tr.npcID,
-            }
-            local sameMap = (snapshot.position.uiMapID == tr.mapID)
-            local distYards = PlanarDistYards(snapshot.position, tPos, net)
+            probePos.uiMapID = tr.mapID
+            probePos.instanceID = instID
+            probePos.x = tr.x
+            probePos.y = tr.y
+            probePos.mapX = tr.x
+            probePos.mapY = tr.y
+            probePos.npcID = tr.npcID
+            local distYards = PlanarDistYards(snapshot.position, probePos, net)
             local seconds, mode
             if travelOracle and travelOracle.EstimateTravelSeconds then
-                seconds, mode = travelOracle:EstimateTravelSeconds(snapshot.position, tPos, snapshot)
+                seconds, mode = travelOracle:EstimateTravelSeconds(snapshot.position, probePos, snapshot)
             elseif travelOracle and travelOracle.PlanJourney then
-                local j = travelOracle:PlanJourney(snapshot.position, tPos, snapshot)
+                local j = travelOracle:PlanJourney(snapshot.position, probePos, snapshot)
                 seconds = j and j.seconds
                 mode = j and j.mode
             elseif travelOracle and travelOracle.Estimate then
-                local est = travelOracle:Estimate(snapshot.position, tPos, snapshot)
+                local est = travelOracle:Estimate(snapshot.position, probePos, snapshot)
                 seconds = est and est.seconds
                 mode = est and est.mode
             end
@@ -258,8 +248,19 @@ function ClassTrainerRouting:FindBestTrainer(snapshot, oracle)
             end
             if seconds < bestSeconds or (math.abs(seconds - bestSeconds) < 0.01 and distYards < bestDist) then
                 bestTrainer = tr
-                bestTPos = tPos
-                bestEstimate = { seconds = seconds, mode = mode }
+                bestTPos = {
+                    uiMapID = tr.mapID,
+                    instanceID = instID,
+                    x = tr.x,
+                    y = tr.y,
+                    mapX = tr.x,
+                    mapY = tr.y,
+                    coordSpace = "map",
+                    npcID = tr.npcID,
+                }
+                bestEstimate = bestEstimate or {}
+                bestEstimate.seconds = seconds
+                bestEstimate.mode = mode
                 bestDist = distYards
                 bestSeconds = seconds
             end
@@ -468,13 +469,6 @@ function ClassTrainerRouting:InjectTrainerStep(plan, snapshot, skippedNodes, ora
     end
 
     local node = self:EvaluateNeed(snapshot, plan, skippedNodes, oracle)
-    local cleaned = {}
-    for _, existing in ipairs(plan.orderedNodes) do
-        if existing and existing.kind ~= "class_trainer" then
-            cleaned[#cleaned + 1] = existing
-        end
-    end
-
     plan.classTrainerRecommendation = node
     plan.classTrainerStepActive = nil
 
@@ -486,16 +480,19 @@ function ClassTrainerRouting:InjectTrainerStep(plan, snapshot, skippedNodes, ora
         and not plan.ahStepActive
 
     if node and (self._userRequestedDetour == true or canAutoInsert) then
-        -- Place after any urgent vendor/AH detour if user did not explicitly request trainer, otherwise at index 1.
-        local insertIdx = 1
-        if self._userRequestedDetour ~= true and cleaned[1] and (cleaned[1].kind == "vendor" or cleaned[1].kind == "auction") then
-            insertIdx = 2
-        end
-        table.insert(cleaned, insertIdx, node)
+        local insertStep = node
+        local userDetour = (self._userRequestedDetour == true)
+        CR.InjectPlanStep(plan, "class_trainer", insertStep, function(cleaned)
+            if not userDetour and cleaned[1] and (cleaned[1].kind == "vendor" or cleaned[1].kind == "auction") then
+                return 2
+            end
+            return 1
+        end)
         plan.classTrainerStepActive = true
+    else
+        CR.InjectPlanStep(plan, "class_trainer", nil)
     end
 
-    plan.orderedNodes = cleaned
     return plan
 end
 
@@ -551,7 +548,6 @@ function ClassTrainerRouting:OnTrainerShow()
         return false
     end
     self._visitedClassTrainer = true
-    self._lastAvailableServiceCount = self:CountAvailableClassServices()
     return true
 end
 
@@ -561,7 +557,6 @@ function ClassTrainerRouting:OnTrainerUpdate()
         return false
     end
     self._visitedClassTrainer = true
-    self._lastAvailableServiceCount = self:CountAvailableClassServices()
     return true
 end
 

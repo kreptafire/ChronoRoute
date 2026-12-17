@@ -5,15 +5,7 @@ CR = CR or _G.ChronoRoute
 local TargetSlicer = {}
 CR.Solver.TargetSlicer = TargetSlicer
 
-local function IsCompleted(qID, snapshot)
-    if snapshot and snapshot.completedQuests and snapshot.completedQuests[qID] ~= nil then
-        return snapshot.completedQuests[qID] == true
-    end
-    if CR.Compat.QuestAPI and CR.Compat.QuestAPI.IsQuestCompleted then
-        return CR.Compat.QuestAPI:IsQuestCompleted(qID)
-    end
-    return false
-end
+local IsCompleted = CR.IsQuestCompleted
 
 function TargetSlicer:ComputePrerequisiteClosure(graph, collapsed, targetQuestIDs, snapshot)
     local closure = {}

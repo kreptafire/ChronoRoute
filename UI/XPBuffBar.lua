@@ -176,53 +176,38 @@ function XPBuffBar:ScheduleWakeup(waitSec)
     end)
 end
 
+local function OnXPRowEnter(btn)
+    local b = btn._buffEntry
+    if _G.GameTooltip and b and b.itemID then
+        _G.GameTooltip:SetOwner(btn, "ANCHOR_RIGHT")
+        _G.GameTooltip:SetItemByID(b.itemID)
+        _G.GameTooltip:Show()
+    end
+end
+
+local function OnXPRowLeave()
+    if _G.GameTooltip then _G.GameTooltip:Hide() end
+end
+
+local function OnXPRowPostClick(btn)
+    local b = btn._buffEntry
+    if b and b.kind == "hint" and _G.C_PvP and type(_G.C_PvP.ToggleWarMode) == "function" then
+        pcall(_G.C_PvP.ToggleWarMode)
+    end
+end
+
 function XPBuffBar:EnsureFrame()
     if self.frame or not _G.CreateFrame or not _G.UIParent then return self.frame end
 
+    local S = CR.UI.Shared
     local f = _G.CreateFrame("Frame", "ChronoRouteXPBuffBar", _G.UIParent)
     f:SetSize(240, 30)
 
-    local ok, header = pcall(_G.CreateFrame, "Frame", "ChronoRouteXPBuffHeader", f, "ObjectiveTrackerContainerHeaderTemplate")
-    if not ok or not header then
-        header = _G.CreateFrame("Frame", "ChronoRouteXPBuffHeader", f)
-        local bgLine = header:CreateTexture(nil, "ARTWORK")
-        bgLine:SetPoint("BOTTOMLEFT", header, "BOTTOMLEFT", 0, 1)
-        bgLine:SetPoint("BOTTOMRIGHT", header, "BOTTOMRIGHT", 0, 1)
-        bgLine:SetHeight(1)
-        bgLine:SetColorTexture(0.78, 0.62, 0.24, 0.7)
-        local text = header:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-        text:SetPoint("LEFT", header, "LEFT", 8, 0)
-        text:SetTextColor(1, 0.82, 0)
-        header.Text = text
-    end
-    header:ClearAllPoints()
-    header:SetPoint("TOPLEFT", f, "TOPLEFT", 0, 0)
-    header:SetPoint("TOPRIGHT", f, "TOPRIGHT", 0, 0)
-    header:SetHeight(24)
-    if header.Text then
-        header.Text:SetText("XP Bonuses")
-        header.Text:SetJustifyH("LEFT")
-    end
-    if header.MinimizeButton then
-        header.MinimizeButton:Hide()
-    end
+    local header = S.CreateAlertHeader(f, "ChronoRouteXPBuffHeader", "XP Bonuses", nil)
     f.header = header
 
-    local body = _G.CreateFrame("Frame", "ChronoRouteXPBuffBody", f, "BackdropTemplate")
-    body:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, -2)
-    body:SetPoint("TOPRIGHT", header, "BOTTOMRIGHT", 0, -2)
-    body:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 0, 0)
-    body:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", 0, 0)
-    body:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8" })
-    body:SetBackdropColor(0, 0, 0, 0.42)
-    if body.EnableMouse then body:EnableMouse(false) end
+    local body = S.CreateAlertBody(f, header, "ChronoRouteXPBuffBody")
     f.body = body
-
-    local divider = body:CreateTexture(nil, "ARTWORK")
-    divider:SetPoint("BOTTOMLEFT", body, "BOTTOMLEFT", 4, 0)
-    divider:SetPoint("BOTTOMRIGHT", body, "BOTTOMRIGHT", -4, 0)
-    divider:SetHeight(1)
-    divider:SetColorTexture(0.55, 0.44, 0.20, 0.45)
 
     f.rows = {}
     f:Hide()
@@ -231,24 +216,7 @@ function XPBuffBar:EnsureFrame()
 end
 
 function XPBuffBar:AnchorBelow(anchorFrame, explicitWidth)
-    if not anchorFrame then return end
-    if _G.InCombatLockdown and _G.InCombatLockdown() then
-        self._pendingCombatRefresh = anchorFrame
-        self._pendingWidth = explicitWidth
-        return
-    end
-    local f = self:EnsureFrame()
-    if not f then return end
-    f:ClearAllPoints()
-    f:SetPoint("TOPLEFT", anchorFrame, "BOTTOMLEFT", 0, -3)
-    f:SetPoint("TOPRIGHT", anchorFrame, "BOTTOMRIGHT", 0, -3)
-    local w = explicitWidth or (anchorFrame.GetWidth and anchorFrame:GetWidth())
-    if type(w) == "number" and w > 0 then
-        if f.SetWidth then f:SetWidth(w) end
-        if f.header and f.header.SetWidth then
-            f.header:SetWidth(w)
-        end
-    end
+    return CR.UI.Shared.AnchorAlertBarBelow(self, anchorFrame, explicitWidth, "_pendingCombatRefresh")
 end
 
 function XPBuffBar:GetActiveHeight()
@@ -318,6 +286,11 @@ function XPBuffBar:Refresh(anchorFrame, precomputedBonuses, precomputedMinCD, ex
             if row.RegisterForClicks then row:RegisterForClicks("AnyUp", "AnyDown") end
             if row.SetFrameLevel then row:SetFrameLevel(baseLevel + 5) end
             if row.SetHighlightTexture then row:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD") end
+            if row.ClearAllPoints and row.SetPoint then
+                row:ClearAllPoints()
+                row:SetPoint("TOPLEFT", parentBody, "TOPLEFT", 6, yOffset)
+                row:SetPoint("TOPRIGHT", parentBody, "TOPRIGHT", -6, yOffset)
+            end
             local icon = row.CreateTexture and row:CreateTexture(nil, "ARTWORK")
             if icon then
                 icon:SetSize(18, 18)
@@ -332,40 +305,37 @@ function XPBuffBar:Refresh(anchorFrame, precomputedBonuses, precomputedMinCD, ex
                 txt:SetJustifyH("LEFT")
                 row.text = txt
             end
+            if row.SetScript then
+                row:SetScript("OnEnter", OnXPRowEnter)
+                row:SetScript("OnLeave", OnXPRowLeave)
+                -- Use PostClick so SecureActionButton_OnClick for item actions is never overwritten
+                row:SetScript("PostClick", OnXPRowPostClick)
+            end
+            row._yOffset = yOffset
             f.rows[idx] = row
+        elseif row._yOffset ~= yOffset and row.ClearAllPoints and row.SetPoint then
+            row:ClearAllPoints()
+            row:SetPoint("TOPLEFT", parentBody, "TOPLEFT", 6, yOffset)
+            row:SetPoint("TOPRIGHT", parentBody, "TOPRIGHT", -6, yOffset)
+            row._yOffset = yOffset
         end
-        row:ClearAllPoints()
-        row:SetPoint("TOPLEFT", parentBody, "TOPLEFT", 6, yOffset)
-        row:SetPoint("TOPRIGHT", parentBody, "TOPRIGHT", -6, yOffset)
-        if row.SetFrameLevel then row:SetFrameLevel(baseLevel + 5) end
-        if row.RegisterForClicks then row:RegisterForClicks("AnyUp", "AnyDown") end
-        if row.icon and row.icon.SetTexture then row.icon:SetTexture(b.icon) end
-        if row.text and row.text.SetText then row.text:SetText(b.label) end
-        if row.SetScript then
-            row:SetScript("OnEnter", function(btn)
-                if _G.GameTooltip and b.itemID then
-                    _G.GameTooltip:SetOwner(btn, "ANCHOR_RIGHT")
-                    _G.GameTooltip:SetItemByID(b.itemID)
-                    _G.GameTooltip:Show()
-                end
-            end)
-            row:SetScript("OnLeave", function()
-                if _G.GameTooltip then _G.GameTooltip:Hide() end
-            end)
-            -- Use PostClick so SecureActionButton_OnClick for item actions is never overwritten
-            row:SetScript("PostClick", function()
-                if b.kind == "hint" and _G.C_PvP and type(_G.C_PvP.ToggleWarMode) == "function" then
-                    pcall(_G.C_PvP.ToggleWarMode)
-                end
-            end)
+        row._buffEntry = b
+        if row.icon and row.icon.SetTexture and row._lastIcon ~= b.icon then
+            row._lastIcon = b.icon
+            row.icon:SetTexture(b.icon)
+        end
+        if row.text and row.text.SetText and row._lastLabel ~= b.label then
+            row._lastLabel = b.label
+            row.text:SetText(b.label)
         end
         if not inCombat and row.SetAttribute then
-            if b.kind == "item" and b.itemID then
-                row:SetAttribute("type", "item")
-                row:SetAttribute("item", "item:" .. b.itemID)
-            else
-                row:SetAttribute("type", nil)
-                row:SetAttribute("item", nil)
+            local wantType = (b.kind == "item" and b.itemID) and "item" or nil
+            local wantItem = wantType and ("item:" .. b.itemID) or nil
+            if row._attrType ~= wantType or row._attrItem ~= wantItem then
+                row._attrType = wantType
+                row._attrItem = wantItem
+                row:SetAttribute("type", wantType)
+                row:SetAttribute("item", wantItem)
             end
         end
         if row.Show then row:Show() end

@@ -5,14 +5,7 @@ CR = CR or _G.ChronoRoute
 local MapLines = {}
 CR.Navigation.MapLines = MapLines
 
-local function IsSafeNumber(v)
-    if CR and CR.IsSafeNumber then
-        return CR.IsSafeNumber(v)
-    end
-    if type(v) ~= "number" then return false end
-    if _G.issecretvalue and _G.issecretvalue(v) then return false end
-    return v == v
-end
+local IsSafeNumber = CR.IsSafeNumber
 
 MapLines.LINE_COLOR = { 1.00, 0.82, 0.16, 0.94 }
 MapLines.MARKER_COLOR = { 1.00, 0.84, 0.18, 1.00 }
@@ -739,32 +732,35 @@ local function ProjectToWorldMapNormalized(pt, mapID)
     return nil, nil
 end
 
+local EMPTY_PTS = {}
+
+local function ClipEdge(p, q, t0, t1)
+    if p == 0 then
+        if q < 0 then return false, t0, t1 end
+        return true, t0, t1
+    end
+    local r = q / p
+    if p < 0 then
+        if r > t1 then return false, t0, t1 end
+        if r > t0 then t0 = r end
+    else
+        if r < t0 then return false, t0, t1 end
+        if r < t1 then t1 = r end
+    end
+    return true, t0, t1
+end
+
 --- Liang-Barsky segment clipping against [0, 1] x [0, 1] map viewport.
 function MapLines:ClipSegmentRect(ax, ay, bx, by)
     local dx, dy = bx - ax, by - ay
-    local t0, t1 = 0, 1
-    local checks = {
-        { -dx, ax },
-        { dx, 1 - ax },
-        { -dy, ay },
-        { dy, 1 - ay },
-    }
-    for i = 1, 4 do
-        local p, q = checks[i][1], checks[i][2]
-        if p == 0 then
-            if q < 0 then return nil end
-        else
-            local r = q / p
-            if p < 0 then
-                if r > t1 then return nil end
-                if r > t0 then t0 = r end
-            else
-                if r < t0 then return nil end
-                if r < t1 then t1 = r end
-            end
-        end
-    end
-    if t0 > t1 then return nil end
+    local ok, t0, t1 = ClipEdge(-dx, ax, 0, 1)
+    if not ok then return nil end
+    ok, t0, t1 = ClipEdge(dx, 1 - ax, t0, t1)
+    if not ok then return nil end
+    ok, t0, t1 = ClipEdge(-dy, ay, t0, t1)
+    if not ok then return nil end
+    ok, t0, t1 = ClipEdge(dy, 1 - ay, t0, t1)
+    if not ok or t0 > t1 then return nil end
     return ax + t0 * dx, ay + t0 * dy, ax + t1 * dx, ay + t1 * dy
 end
 
@@ -1139,41 +1135,31 @@ function MapLines:UpdateMapMarker(mapFrame, markerField, container, mapID, width
     end
 end
 
-function MapLines:UpdateWorldMarker(container, mapID, width, height, scale)
-    self:UpdateMapMarker(_G.WorldMapFrame, "worldMarker", container, mapID, width, height, scale, self.WORLD_MARKER_SIZE)
+local function HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker)
+    self:HidePool(pool)
+    self:HidePool(areaPool)
+    self:HidePool(fillPool)
+    self:HidePool(branchPool)
+    self._staticAreaKeys[lineField] = nil
+    if marker and marker.Hide then marker:Hide() end
 end
 
 function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool, branchPool, markerField, baseThickness, baseMarkerSize, pts, suppressed, playerPos)
     local marker = self[markerField]
     if not mapFrame or not mapFrame.IsShown or not mapFrame:IsShown() then
-        self:HidePool(pool)
-        self:HidePool(areaPool)
-        self:HidePool(fillPool)
-        self:HidePool(branchPool)
-        self._staticAreaKeys[lineField] = nil
-        if marker and marker.Hide then marker:Hide() end
+        HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker)
         return
     end
     local canvas = (mapFrame.GetCanvas and mapFrame:GetCanvas()) or (mapFrame.ScrollContainer and mapFrame.ScrollContainer.Child)
     local mapID = mapFrame.GetMapID and mapFrame:GetMapID()
     if not canvas or not IsSafeNumber(mapID) then
-        self:HidePool(pool)
-        self:HidePool(areaPool)
-        self:HidePool(fillPool)
-        self:HidePool(branchPool)
-        self._staticAreaKeys[lineField] = nil
-        if marker and marker.Hide then marker:Hide() end
+        HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker)
         return
     end
     local w = canvas.GetWidth and canvas:GetWidth() or 0
     local h = canvas.GetHeight and canvas:GetHeight() or 0
     if not IsSafeNumber(w) or not IsSafeNumber(h) or w <= 10 or h <= 10 then
-        self:HidePool(pool)
-        self:HidePool(areaPool)
-        self:HidePool(fillPool)
-        self:HidePool(branchPool)
-        self._staticAreaKeys[lineField] = nil
-        if marker and marker.Hide then marker:Hide() end
+        HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker)
         return
     end
     local scale = GetEffectiveCanvasScale(mapFrame, canvas)
@@ -1188,10 +1174,25 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
 
     if hasAreas and areaPool then
         local invScale = 1 / math.max(0.25, scale)
-        local net = CR.Navigation.TravelNetwork
-        local staticKey = string.format("%d:%d:%.1f:%.1f:%.2f", self._revision or 0, mapID, w, h, scale)
-        if self._staticAreaKeys[lineField] ~= staticKey then
-            self._staticAreaKeys[lineField] = staticKey
+        local rev = self._revision or 0
+        local wQ = math.floor(w * 10 + 0.5)
+        local hQ = math.floor(h * 10 + 0.5)
+        local sQ = math.floor(scale * 100 + 0.5)
+        local areaStates = self._staticAreaStates
+        if not areaStates then
+            areaStates = {}
+            self._staticAreaStates = areaStates
+        end
+        local st = areaStates[lineField]
+        local areaCached = (self._staticAreaKeys[lineField] ~= nil) and st
+            and st.rev == rev and st.mapID == mapID and st.wQ == wQ and st.hQ == hQ and st.sQ == sQ
+        if not areaCached then
+            self._staticAreaKeys[lineField] = true
+            if not st then
+                st = {}
+                areaStates[lineField] = st
+            end
+            st.rev, st.mapID, st.wQ, st.hQ, st.sQ = rev, mapID, wQ, hQ, sQ
             self._lastStaticAreaRedraw = true
             local usedArea = 0
             local usedFill = 0
@@ -1849,7 +1850,11 @@ function MapLines:RefreshNow()
     if not showLines then
         if self._lastRefreshKey == "hidden" then return end
         self._lastRefreshKey = "hidden"
-        self._staticAreaKeys = {}
+        if self._staticAreaKeys then
+            for k in pairs(self._staticAreaKeys) do self._staticAreaKeys[k] = nil end
+        else
+            self._staticAreaKeys = {}
+        end
         self:HidePool(self.worldPool)
         self:HidePool(self.worldAreaPool)
         self:HidePool(self.worldFillPool)
@@ -1867,14 +1872,14 @@ function MapLines:RefreshNow()
     end
     local pos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
     local wm = _G.WorldMapFrame
-    local wmShown = wm and wm.IsShown and wm:IsShown() == true
+    local wmShown = wm and wm.IsShown and wm:IsShown() == true or false
     local wmMap = (wmShown and wm.GetMapID and wm:GetMapID()) or 0
-    local wmScale = (wmShown and wm.GetCanvasScale and wm:GetCanvasScale()) or 0
+    local wmScaleQ = math.floor(((wmShown and wm.GetCanvasScale and tonumber(wm:GetCanvasScale())) or 0) * 100 + 0.5)
     local bfm = _G.BattlefieldMapFrame
-    local bfmShown = bfm and bfm.IsShown and bfm:IsShown() == true
+    local bfmShown = bfm and bfm.IsShown and bfm:IsShown() == true or false
     local bfmMap = (bfmShown and bfm.GetMapID and bfm:GetMapID()) or 0
     local mm = _G.Minimap
-    local mmShown = mm and mm.IsShown and mm:IsShown() == true
+    local mmShown = mm and mm.IsShown and mm:IsShown() == true or false
     local mmZoom = (mmShown and mm.GetZoom and mm:GetZoom()) or -1
     local rotate = mmShown and _G.GetCVar and _G.GetCVar("rotateMinimap") == "1"
     local facing = 0
@@ -1882,18 +1887,23 @@ function MapLines:RefreshNow()
         local okF, rf = pcall(_G.GetPlayerFacing)
         if okF and IsSafeNumber(rf) then facing = math.floor(rf * 50 + 0.5) end
     end
+    local rev = self._revision or 0
     local pxKey = pos and IsSafeNumber(pos.x) and math.floor(pos.x / 1.5 + 0.5) or 0
     local pyKey = pos and IsSafeNumber(pos.y) and math.floor(pos.y / 1.5 + 0.5) or 0
-    local rKey = string.format("%d:%d:%d:%d:%s:%s:%.2f:%s:%s:%s:%s",
-        self._revision or 0, pxKey, pyKey, facing,
-        tostring(wmShown == true), tostring(wmMap), tonumber(wmScale) or 0,
-        tostring(bfmShown == true), tostring(bfmMap), tostring(mmShown == true), tostring(mmZoom)
-    )
-    if self._lastRefreshKey == rKey then
+    if self._lastRefreshKey == true
+        and self._lkRev == rev and self._lkPx == pxKey and self._lkPy == pyKey and self._lkFacing == facing
+        and self._lkWmShown == wmShown and self._lkWmMap == wmMap and self._lkWmScaleQ == wmScaleQ
+        and self._lkBfmShown == bfmShown and self._lkBfmMap == bfmMap
+        and self._lkMmShown == mmShown and self._lkMmZoom == mmZoom
+    then
         self._lastRefreshSkipped = true
         return
     end
-    self._lastRefreshKey = rKey
+    self._lastRefreshKey = true
+    self._lkRev, self._lkPx, self._lkPy, self._lkFacing = rev, pxKey, pyKey, facing
+    self._lkWmShown, self._lkWmMap, self._lkWmScaleQ = wmShown, wmMap, wmScaleQ
+    self._lkBfmShown, self._lkBfmMap = bfmShown, bfmMap
+    self._lkMmShown, self._lkMmZoom = mmShown, mmZoom
     self._lastRefreshSkipped = false
     local prof = CR.Profiler
     local t0, m0 = prof and prof:Begin("MapLines:RefreshNow")
@@ -1902,7 +1912,6 @@ function MapLines:RefreshNow()
     if not self.isTravelPhase then
         local first = CR.currentPlan and CR.currentPlan.orderedNodes and CR.currentPlan.orderedNodes[1]
         if first and pos and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.Evaluate then
-            local rev = self._revision or 0
             local evalDx = self._lastAreaEvalX and IsSafeNumber(pos.x) and (pos.x - self._lastAreaEvalX) or 999
             local evalDy = self._lastAreaEvalY and IsSafeNumber(pos.y) and (pos.y - self._lastAreaEvalY) or 999
             if self._lastAreaEvalRev ~= rev or self._lastAreaSuppressed == nil or (evalDx * evalDx + evalDy * evalDy) >= 4 then
@@ -1922,7 +1931,7 @@ function MapLines:RefreshNow()
         end
     end
     local pts = self.smoothPoints
-    local livePts = (pts and #pts >= 2) and self:BuildLivePoints(pts, pos) or {}
+    local livePts = (pts and #pts >= 2) and self:BuildLivePoints(pts, pos) or EMPTY_PTS
     self:UpdateWorldMap(livePts, suppressed, pos)
     self:UpdateBattlefieldMap(livePts, suppressed, pos)
     self:UpdateMinimap(livePts, pos, suppressed)

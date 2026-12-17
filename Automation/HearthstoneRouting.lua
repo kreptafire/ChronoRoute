@@ -41,23 +41,8 @@ HearthstoneRouting.FALLBACK_INNS = {
 
 HearthstoneRouting._indexByFlavor = {}
 
-local function IsFactionCompatible(recFaction, playerFaction)
-    if not recFaction or recFaction == "B" or recFaction == "Neutral" or not playerFaction then
-        return true
-    end
-    if recFaction == "A" or recFaction == "Alliance" then
-        return playerFaction == "Alliance"
-    end
-    if recFaction == "H" or recFaction == "Horde" then
-        return playerFaction == "Horde"
-    end
-    return true
-end
-
-local function NormalizeFlavorKey(flavor)
-    if flavor == "retail" then return "retail" end
-    return "forever"
-end
+local IsFactionCompatible = CR.IsFactionCompatible
+local NormalizeFlavorKey = CR.NormalizeFlavorKey
 
 local function NormalizeName(str)
     if type(str) ~= "string" then return nil end
@@ -108,11 +93,7 @@ local function MakeInnPos(rec)
     }
 end
 
-local function NormalizeFactionTag(f)
-    if f == "A" or f == "Alliance" then return "A" end
-    if f == "H" or f == "Horde" then return "H" end
-    return "B"
-end
+local NormalizeFactionTag = CR.NormalizeFactionTag
 
 local function BuildMergedInnRecords(listA, listB)
     local npcHasA, npcHasH = {}, {}
@@ -183,29 +164,37 @@ local function BuildMergedInnRecords(listA, listB)
     return all
 end
 
+local function BuildInnIndexTables(all)
+    local byMap, byInst, byName = {}, {}, {}
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    for _, rec in ipairs(all) do
+        local mb = byMap[rec.mapID]
+        if not mb then mb = {}; byMap[rec.mapID] = mb end
+        mb[#mb + 1] = rec
+
+        local instID = rec._instID or rec.instanceID or (net and net.GetInstanceForMap and net:GetInstanceForMap(rec.mapID)) or 1
+        rec._instID = instID
+        local ib = byInst[instID]
+        if not ib then ib = {}; byInst[instID] = ib end
+        ib[#ib + 1] = rec
+
+        for pass = 1, 3 do
+            local candName = (pass == 1 and rec.hubName) or (pass == 2 and rec.mapName) or (pass == 3 and rec.name)
+            local nk = NormalizeName(candName)
+            if nk then
+                local nb = byName[nk]
+                if not nb then nb = {}; byName[nk] = nb end
+                nb[#nb + 1] = rec
+            end
+        end
+    end
+    return byMap, byInst, byName
+end
+
 function HearthstoneRouting:GetInnIndexForFlavor(flavor)
     if type(self._serviceOverride) == "table" then
         local all = BuildMergedInnRecords(self._serviceOverride, nil)
-        local byMap, byInst, byName = {}, {}, {}
-        local net = CR.Navigation and CR.Navigation.TravelNetwork
-        for _, rec in ipairs(all) do
-            local mb = byMap[rec.mapID]
-            if not mb then mb = {}; byMap[rec.mapID] = mb end
-            mb[#mb + 1] = rec
-            local instID = rec._instID or rec.instanceID or (net and net.GetInstanceForMap and net:GetInstanceForMap(rec.mapID)) or 1
-            rec._instID = instID
-            local ib = byInst[instID]
-            if not ib then ib = {}; byInst[instID] = ib end
-            ib[#ib + 1] = rec
-            for _, candName in ipairs({ rec.hubName, rec.mapName, rec.name }) do
-                local nk = NormalizeName(candName)
-                if nk then
-                    local nb = byName[nk]
-                    if not nb then nb = {}; byName[nk] = nb end
-                    nb[#nb + 1] = rec
-                end
-            end
-        end
+        local byMap, byInst, byName = BuildInnIndexTables(all)
         return { rawLen = #all, all = all, byMap = byMap, byInst = byInst, byName = byName }
     end
 
@@ -224,30 +213,7 @@ function HearthstoneRouting:GetInnIndexForFlavor(flavor)
     end
 
     local all = BuildMergedInnRecords(rawList, self.FALLBACK_INNS)
-
-    local byMap, byInst, byName = {}, {}, {}
-    local net = CR.Navigation and CR.Navigation.TravelNetwork
-    for _, rec in ipairs(all) do
-        local mb = byMap[rec.mapID]
-        if not mb then mb = {}; byMap[rec.mapID] = mb end
-        mb[#mb + 1] = rec
-
-        local instID = rec._instID or rec.instanceID or (net and net.GetInstanceForMap and net:GetInstanceForMap(rec.mapID)) or 1
-        rec._instID = instID
-        local ib = byInst[instID]
-        if not ib then ib = {}; byInst[instID] = ib end
-        ib[#ib + 1] = rec
-
-        for _, candName in ipairs({ rec.hubName, rec.mapName, rec.name }) do
-            local nk = NormalizeName(candName)
-            if nk then
-                local nb = byName[nk]
-                if not nb then nb = {}; byName[nk] = nb end
-                nb[#nb + 1] = rec
-            end
-        end
-    end
-
+    local byMap, byInst, byName = BuildInnIndexTables(all)
     local built = { rawLen = rawLen, all = all, byMap = byMap, byInst = byInst, byName = byName }
     self._indexByFlavor[key] = built
     return built
@@ -586,22 +552,16 @@ function HearthstoneRouting:InjectBindStep(plan, snapshot, skippedNodes, oracle)
         return plan
     end
 
-    local cleaned = {}
-    for _, existing in ipairs(plan.orderedNodes) do
-        if existing and existing.kind ~= "bind_hearth" then
-            cleaned[#cleaned + 1] = existing
-        end
-    end
-    plan.orderedNodes = cleaned
+    plan.orderedNodes = CR.StripPlanSteps(plan.orderedNodes, "bind_hearth")
 
     local node = self:EvaluateBindNeed(snapshot, plan, skippedNodes, oracle)
     if node then
-        local insertIdx = (cleaned[1] and cleaned[1].kind == "vendor") and 2 or 1
-        table.insert(cleaned, insertIdx, node)
+        CR.InjectPlanStep(plan, "bind_hearth", node, function(cleaned)
+            return (cleaned[1] and cleaned[1].kind == "vendor") and 2 or 1
+        end)
         plan.hearthBindRecommended = true
     else
         plan.hearthBindRecommended = nil
     end
-    plan.orderedNodes = cleaned
     return plan
 end

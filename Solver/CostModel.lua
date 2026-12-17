@@ -387,28 +387,27 @@ function CostModel:EstimateClusterWorkSeconds(cluster, snapshot, profile)
     local inGroup = (snapshot and snapshot.inGroup == true) == true
     local sumDelta, countDelta, distinctObjQuests = 0, 0, 0
     local hasElite = false
+    local allCount, allSum, allElite = 0, 0, false
 
     for qID, q in pairs((cluster and cluster.quests) or {}) do
+        local qLvl = ResolveQuestLevel(q, pLevel)
+        local delta = qLvl - pLevel
+        local el = IsEliteQuest(q)
+        allCount = allCount + 1
+        allSum = allSum + delta
+        if el then allElite = true end
         if objQuestIDs[qID] then
             distinctObjQuests = distinctObjQuests + 1
-            local qLvl = ResolveQuestLevel(q, pLevel)
-            sumDelta = sumDelta + (qLvl - pLevel)
+            sumDelta = sumDelta + delta
             countDelta = countDelta + 1
-            if IsEliteQuest(q) then
-                hasElite = true
-            end
+            if el then hasElite = true end
         end
     end
-    if countDelta == 0 then
-        for _, q in pairs((cluster and cluster.quests) or {}) do
-            distinctObjQuests = distinctObjQuests + 1
-            local qLvl = ResolveQuestLevel(q, pLevel)
-            sumDelta = sumDelta + (qLvl - pLevel)
-            countDelta = countDelta + 1
-            if IsEliteQuest(q) then
-                hasElite = true
-            end
-        end
+    if countDelta == 0 and allCount > 0 then
+        distinctObjQuests = allCount
+        sumDelta = allSum
+        countDelta = allCount
+        hasElite = allElite
     end
 
     local avgDelta = (countDelta > 0) and (sumDelta / countDelta) or 0

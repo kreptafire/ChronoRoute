@@ -5,14 +5,7 @@ CR = CR or _G.ChronoRoute
 local CharacterAPI = {}
 CR.Compat.CharacterAPI = CharacterAPI
 
-local function IsSafeNumber(v)
-    if CR and CR.IsSafeNumber then
-        return CR.IsSafeNumber(v)
-    end
-    if type(v) ~= "number" then return false end
-    if _G.issecretvalue and _G.issecretvalue(v) then return false end
-    return v == v
-end
+local IsSafeNumber = CR.IsSafeNumber
 
 function CharacterAPI:InvalidateReputations()
     self._cachedReps = nil

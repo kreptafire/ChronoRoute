@@ -312,14 +312,7 @@ ProfessionPlanner.COACHING_MILESTONES = {
     },
 }
 
-local function IsFactionCompatible(recFaction, playerFaction)
-    if not recFaction or recFaction == "B" or recFaction == "Neutral" or not playerFaction then
-        return true
-    end
-    if recFaction == "A" or recFaction == "Alliance" then return playerFaction == "Alliance" end
-    if recFaction == "H" or recFaction == "Horde" then return playerFaction == "Horde" end
-    return true
-end
+local IsFactionCompatible = CR.IsFactionCompatible
 
 local function PlanarDistYards(a, b)
     if not a or not b then return math.huge end
@@ -375,18 +368,7 @@ local function InferCapFromRank(rank)
     return 300
 end
 
-local function IsQuestDone(qID, snapshot)
-    if type(qID) ~= "number" or qID <= 0 then return false end
-    local completed = snapshot and snapshot.completedQuests
-    if completed and completed[qID] ~= nil then
-        return completed[qID] == true
-    end
-    local qapi = CR.Compat and CR.Compat.QuestAPI
-    if qapi and qapi.IsQuestCompleted then
-        return qapi:IsQuestCompleted(qID) == true
-    end
-    return false
-end
+local IsQuestDone = CR.IsQuestCompleted
 
 function ProfessionPlanner:IsEnabled(config)
     if type(config) == "table" and config.includeProfessions ~= nil then
@@ -580,15 +562,6 @@ function ProfessionPlanner:EvaluateTrainerStep(snapshot, skippedNodes)
         end
     end
     return bestNode
-end
-
-function ProfessionPlanner:MarkRecipeHandled(itemID)
-    if type(itemID) ~= "number" or itemID <= 0 then return end
-    if CR.Config and CR.Config.Init then
-        CR.Config:Init()
-        CR.Config.charDb.boughtRecipes = CR.Config.charDb.boughtRecipes or {}
-        CR.Config.charDb.boughtRecipes[itemID] = true
-    end
 end
 
 function ProfessionPlanner:EvaluateRecipeStep(snapshot, skippedNodes)

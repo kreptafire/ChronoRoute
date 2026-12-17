@@ -390,10 +390,10 @@ function VendorRouting:IsItemRecommendedForAH(bag, slot, itemID, itemLink, stack
     if CR.Config and CR.Config.Get and CR.Config:Get("showAHBagMarkers") == false then
         return nil
     end
-    if not self:IsAuctionatorAvailable() then
+    local summary = self:GetCachedAHSummary()
+    if not summary then
         return nil
     end
-    local summary = self:GetCachedAHSummary()
     if type(bag) == "number" and type(slot) == "number" then
         return summary and summary.slotMap and summary.slotMap[bag .. ":" .. slot] or nil
     end
@@ -745,23 +745,8 @@ function VendorRouting:DismissCurrentBanner(sig)
     self._dismissedSig = sig
 end
 
-local function IsFactionCompatible(recFaction, playerFaction)
-    if not recFaction or recFaction == "B" or recFaction == "Neutral" or not playerFaction then
-        return true
-    end
-    if recFaction == "A" or recFaction == "Alliance" then
-        return playerFaction == "Alliance"
-    end
-    if recFaction == "H" or recFaction == "Horde" then
-        return playerFaction == "Horde"
-    end
-    return true
-end
-
-local function NormalizeFlavorKey(flavor)
-    if flavor == "retail" then return "retail" end
-    return "forever"
-end
+local IsFactionCompatible = CR.IsFactionCompatible
+local NormalizeFlavorKey = CR.NormalizeFlavorKey
 
 local function ResolveVendorWorld(rec, net)
     if rec._wx and rec._wy then
@@ -787,11 +772,7 @@ local function ResolveVendorWorld(rec, net)
     return nil, nil, rec._instID or rec.instanceID
 end
 
-local function NormalizeFactionTag(f)
-    if f == "A" or f == "Alliance" then return "A" end
-    if f == "H" or f == "Horde" then return "H" end
-    return "B"
-end
+local NormalizeFactionTag = CR.NormalizeFactionTag
 
 local function BuildMergedVendorRecords(listA, listB)
     local npcHasA, npcHasH = {}, {}
@@ -905,6 +886,27 @@ function VendorRouting:GetVendorsForFlavor(flavor)
     return self:GetVendorIndexForFlavor(flavor).all
 end
 
+local function ComputeServiceDistSq(rec, pos, wPos, hasWorldPos, posInst, posMapX, posMapY, net)
+    local recInst = rec._instID or rec.instanceID
+        or (rec.mapID and net and net.GetInstanceForMap and net:GetInstanceForMap(rec.mapID))
+    if posInst and recInst and posInst ~= recInst then
+        return math.huge
+    end
+    if hasWorldPos then
+        local wx, wy = ResolveVendorWorld(rec, net)
+        if wx and wy then
+            local dx, dy = wPos.x - wx, wPos.y - wy
+            return dx * dx + dy * dy
+        end
+    end
+    if pos.uiMapID and rec.mapID and pos.uiMapID == rec.mapID and posMapX and posMapY then
+        local dx = (posMapX - rec.x) * 40
+        local dy = (posMapY - rec.y) * 40
+        return dx * dx + dy * dy
+    end
+    return math.huge
+end
+
 function VendorRouting:FindNearestVendor(pos, faction, flavor, requireRepair, maxYards)
     if not pos then return nil, math.huge end
     local prof = CR.Profiler
@@ -933,31 +935,15 @@ function VendorRouting:FindNearestVendor(pos, faction, flavor, requireRepair, ma
             if (rec.service == "repair" or rec.service == "vendor")
                 and IsFactionCompatible(rec.faction, faction)
             then
-                local recInst = rec._instID or rec.instanceID
-                    or (rec.mapID and net and net.GetInstanceForMap and net:GetInstanceForMap(rec.mapID))
-                if not posInst or not recInst or posInst == recInst then
-                    local dSq = math.huge
-                    if hasWorldPos then
-                        local wx, wy = ResolveVendorWorld(rec, net)
-                        if wx and wy then
-                            local dx, dy = wPos.x - wx, wPos.y - wy
-                            dSq = dx * dx + dy * dy
-                        end
+                local dSq = ComputeServiceDistSq(rec, pos, wPos, hasWorldPos, posInst, posMapX, posMapY, net)
+                if dSq < math.huge and (not maxSq or dSq <= maxSq) then
+                    if dSq < bestAnyDistSq then
+                        bestAnyDistSq = dSq
+                        bestAny = rec
                     end
-                    if dSq == math.huge and pos.uiMapID and rec.mapID and pos.uiMapID == rec.mapID and posMapX and posMapY then
-                        local dx = (posMapX - rec.x) * 40
-                        local dy = (posMapY - rec.y) * 40
-                        dSq = dx * dx + dy * dy
-                    end
-                    if dSq < math.huge and (not maxSq or dSq <= maxSq) then
-                        if dSq < bestAnyDistSq then
-                            bestAnyDistSq = dSq
-                            bestAny = rec
-                        end
-                        if rec.service == "repair" and dSq < bestRepairDistSq then
-                            bestRepairDistSq = dSq
-                            bestRepair = rec
-                        end
+                    if rec.service == "repair" and dSq < bestRepairDistSq then
+                        bestRepairDistSq = dSq
+                        bestRepair = rec
                     end
                 end
             end
@@ -1146,28 +1132,13 @@ function VendorRouting:FindNearestAuctioneer(pos, faction)
     local best, bestDistSq = nil, math.huge
     for _, rec in ipairs(self.AUCTIONEERS) do
         if IsFactionCompatible(rec.faction, faction) then
-            local recInst = rec._instID or (rec.mapID and net and net.GetInstanceForMap and net:GetInstanceForMap(rec.mapID))
-            if not posInst or not recInst or posInst == recInst then
-                -- Neutral Goblin AHs charge 15% cut: only pick them if inside or right next to that neutral hub
-                local neutralAllowed = (not rec.neutral) or (pos.uiMapID == rec.mapID)
-                if neutralAllowed then
-                    local dSq = math.huge
-                    if hasWorldPos then
-                        local wx, wy = ResolveVendorWorld(rec, net)
-                        if wx and wy then
-                            local dx, dy = wPos.x - wx, wPos.y - wy
-                            dSq = dx * dx + dy * dy
-                        end
-                    end
-                    if dSq == math.huge and pos.uiMapID and rec.mapID and pos.uiMapID == rec.mapID and posMapX and posMapY then
-                        local dx = (posMapX - rec.x) * 40
-                        local dy = (posMapY - rec.y) * 40
-                        dSq = dx * dx + dy * dy
-                    end
-                    if dSq < bestDistSq then
-                        bestDistSq = dSq
-                        best = rec
-                    end
+            -- Neutral Goblin AHs charge 15% cut: only pick them if inside or right next to that neutral hub
+            local neutralAllowed = (not rec.neutral) or (pos.uiMapID == rec.mapID)
+            if neutralAllowed then
+                local dSq = ComputeServiceDistSq(rec, pos, wPos, hasWorldPos, posInst, posMapX, posMapY, net)
+                if dSq < bestDistSq then
+                    bestDistSq = dSq
+                    best = rec
                 end
             end
         end
@@ -1329,12 +1300,7 @@ function VendorRouting:InjectVendorStep(plan, snapshot, skippedNodes)
 
     local vendorNode = self:EvaluateNeed(snapshot, plan, skippedNodes)
     local ahNode = self:EvaluateAuctionNeed(snapshot, plan, skippedNodes)
-    local cleaned = {}
-    for _, existing in ipairs(plan.orderedNodes) do
-        if existing and existing.kind ~= "vendor" and existing.kind ~= "auction" then
-            cleaned[#cleaned + 1] = existing
-        end
-    end
+    local cleaned = CR.StripPlanSteps(plan.orderedNodes, "vendor", "auction")
 
     plan.vendorRecommendation = vendorNode
     plan.ahRecommendation = ahNode
@@ -1342,12 +1308,21 @@ function VendorRouting:InjectVendorStep(plan, snapshot, skippedNodes)
     plan.ahStepActive = nil
 
     local vendorMode = (CR.Config and CR.Config.Get and CR.Config:Get("vendorRoutingMode")) or "notify"
+    local stepToInsert = nil
     if self._userRequestedAHDetour == true and ahNode then
-        table.insert(cleaned, 1, ahNode)
+        stepToInsert = ahNode
         plan.ahStepActive = true
     elseif vendorNode and (vendorMode == "auto" or self._userRequestedDetour == true) then
-        table.insert(cleaned, 1, vendorNode)
+        stepToInsert = vendorNode
         plan.vendorStepActive = true
+    end
+    if stepToInsert then
+        if cleaned == plan.orderedNodes then
+            local copy = {}
+            for i = 1, #cleaned do copy[i] = cleaned[i] end
+            cleaned = copy
+        end
+        table.insert(cleaned, 1, stepToInsert)
     end
     plan.orderedNodes = cleaned
     return plan

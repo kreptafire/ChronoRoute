@@ -5,14 +5,7 @@ CR = CR or _G.ChronoRoute
 local Arrow = {}
 CR.Navigation.Arrow = Arrow
 
-local function IsSafeNumber(v)
-    if CR and CR.IsSafeNumber then
-        return CR.IsSafeNumber(v)
-    end
-    if type(v) ~= "number" then return false end
-    if _G.issecretvalue and _G.issecretvalue(v) then return false end
-    return v == v
-end
+local IsSafeNumber = CR.IsSafeNumber
 
 Arrow.TEXTURE_PATH = "Interface\\AddOns\\ChronoRoute\\Assets\\Arrow.blp"
 Arrow.TEXTURE_COLUMNS = 9
@@ -249,7 +242,7 @@ function Arrow:ResolveLookaheadTarget(polyline, playerW, lookAhead)
 end
 
 --- Speed-, heading-, and cross-track-aware smooth merge steering target along the route polyline.
-function Arrow:ComputeSteeringTarget(polyline, playerW, speedYPS, facing, travelMode, cumRem)
+function Arrow:ComputeSteeringTarget(polyline, playerW, speedYPS, facing, travelMode, cumRem, out)
     local wPts, bestSeg, bestT, bestDistSq, bestProjX, bestProjY = ProjectToWorldPolyline(self, polyline, playerW)
     if not wPts then return nil end
 
@@ -288,47 +281,41 @@ function Arrow:ComputeSteeringTarget(polyline, playerW, speedYPS, facing, travel
 
     local aimX, aimY = AdvanceAlongPolyline(wPts, bestSeg, bestT, lookAhead)
     if not aimX or not aimY then return nil end
-    return {
-        x = aimX,
-        y = aimY,
-        instanceID = playerW.instanceID or 1,
-        crossTrack = crossTrack,
-        lookAhead = lookAhead,
-        alignCos = alignCos,
-        pathRemainingDist = pathRemainingDist,
-    }
+    local res = out or {}
+    res.x = aimX
+    res.y = aimY
+    res.instanceID = playerW.instanceID or 1
+    res.crossTrack = crossTrack
+    res.lookAhead = lookAhead
+    res.alignCos = alignCos
+    res.pathRemainingDist = pathRemainingDist
+    return res
+end
+
+local function SmoothAngleField(self, field, rawAngle, dt)
+    local target = NormalizeAngle(rawAngle)
+    local prev = self[field]
+    if prev == nil then
+        self[field] = target
+        return target
+    end
+    local diff = NormalizeAngle(target - prev)
+    local tBlend = math.min(1, math.abs(diff) / (math.pi * 0.5))
+    local tau = self.SMOOTH_TAU_SMALL + (self.SMOOTH_TAU_LARGE - self.SMOOTH_TAU_SMALL) * (tBlend * tBlend)
+    local fallbackDt = (self.UPDATE_INTERVAL and self.UPDATE_INTERVAL > 0) and self.UPDATE_INTERVAL or 0.016
+    local clampedDt = math.min(0.25, math.max(0.001, IsSafeNumber(dt) and dt or fallbackDt))
+    local alpha = 1 - math.exp(-clampedDt / math.max(0.02, tau))
+    local nextVal = NormalizeAngle(prev + diff * alpha)
+    self[field] = nextVal
+    return nextVal
 end
 
 function Arrow:SmoothRelativeAngle(rawRelAngle, dt)
-    local target = NormalizeAngle(rawRelAngle)
-    if self._smoothedRelAngle == nil then
-        self._smoothedRelAngle = target
-        return target
-    end
-    local diff = NormalizeAngle(target - self._smoothedRelAngle)
-    local tBlend = math.min(1, math.abs(diff) / (math.pi * 0.5))
-    local tau = self.SMOOTH_TAU_SMALL + (self.SMOOTH_TAU_LARGE - self.SMOOTH_TAU_SMALL) * (tBlend * tBlend)
-    local fallbackDt = (self.UPDATE_INTERVAL and self.UPDATE_INTERVAL > 0) and self.UPDATE_INTERVAL or 0.016
-    local clampedDt = math.min(0.25, math.max(0.001, IsSafeNumber(dt) and dt or fallbackDt))
-    local alpha = 1 - math.exp(-clampedDt / math.max(0.02, tau))
-    self._smoothedRelAngle = NormalizeAngle(self._smoothedRelAngle + diff * alpha)
-    return self._smoothedRelAngle
+    return SmoothAngleField(self, "_smoothedRelAngle", rawRelAngle, dt)
 end
 
 function Arrow:SmoothWorldBearing(rawBearing, dt)
-    local target = NormalizeAngle(rawBearing)
-    if self._smoothedBearing == nil then
-        self._smoothedBearing = target
-        return target
-    end
-    local diff = NormalizeAngle(target - self._smoothedBearing)
-    local tBlend = math.min(1, math.abs(diff) / (math.pi * 0.5))
-    local tau = self.SMOOTH_TAU_SMALL + (self.SMOOTH_TAU_LARGE - self.SMOOTH_TAU_SMALL) * (tBlend * tBlend)
-    local fallbackDt = (self.UPDATE_INTERVAL and self.UPDATE_INTERVAL > 0) and self.UPDATE_INTERVAL or 0.016
-    local clampedDt = math.min(0.25, math.max(0.001, IsSafeNumber(dt) and dt or fallbackDt))
-    local alpha = 1 - math.exp(-clampedDt / math.max(0.02, tau))
-    self._smoothedBearing = NormalizeAngle(self._smoothedBearing + diff * alpha)
-    return self._smoothedBearing
+    return SmoothAngleField(self, "_smoothedBearing", rawBearing, dt)
 end
 
 function Arrow:SelectSpriteCell(angle)
@@ -863,6 +850,7 @@ function Arrow:RefreshNow(elapsed, opts)
             f.distText:SetText("")
         end
         SetDescText(self, f, self.target.inAreaText or self.target.title or "In Quest Area")
+        self._lastCombinedTitle = nil
         if not f.IsShown or not f:IsShown() then f:Show() end
         return
     end
@@ -877,6 +865,7 @@ function Arrow:RefreshNow(elapsed, opts)
             f.distText:SetText("Location Unavailable")
         end
         SetDescText(self, f, self.target.title or "Follow Route")
+        self._lastCombinedTitle = nil
         if not f.IsShown or not f:IsShown() then f:Show() end
         return
     end
@@ -898,7 +887,8 @@ function Arrow:RefreshNow(elapsed, opts)
         end
     end
     local speed = self:GetEffectiveSpeedYPS(self.target.travelMode)
-    local aim = self:ComputeSteeringTarget(self.target.worldPolyline or self.target.polyline, wp, speed, facing, self.target.travelMode, self.target.polylineCumRem) or wt
+    self._steerScratch = self._steerScratch or {}
+    local aim = self:ComputeSteeringTarget(self.target.worldPolyline or self.target.polyline, wp, speed, facing, self.target.travelMode, self.target.polylineCumRem, self._steerScratch) or wt
 
     -- Bearing in WoW UnitPosition axes: x=North, y=West
     local westDelta = aim.y - wp.y
@@ -948,15 +938,28 @@ function Arrow:RefreshNow(elapsed, opts)
         else
             finalDist = math.sqrt((wt.x - wp.x) ^ 2 + (wt.y - wp.y) ^ 2)
         end
-        local nextDist = self:FormatDistanceAndETA(finalDist, tm)
-        if self._lastDistText ~= nextDist then
-            self._lastDistText = nextDist
-            f.distText:SetText(nextDist)
+        local dInt = (finalDist == math.huge) and -1 or math.floor(finalDist + 0.5)
+        local etaOn = not (CR.Config and CR.Config.Get and CR.Config:Get("showArrowETA") == false)
+        local spdQ = math.floor(speed * 10 + 0.5)
+        if not self._lastDistText or self._lastDistQ ~= dInt or self._lastDistTm ~= tm or self._lastDistSpd ~= spdQ or self._lastDistEta ~= etaOn then
+            self._lastDistQ = dInt
+            self._lastDistTm = tm
+            self._lastDistSpd = spdQ
+            self._lastDistEta = etaOn
+            local nextDist = self:FormatDistanceAndETA(finalDist, tm)
+            if self._lastDistText ~= nextDist then
+                self._lastDistText = nextDist
+                f.distText:SetText(nextDist)
+            end
         end
     end
     local title = self.target.title or ""
     local sub = self.target.subtitle
-    SetDescText(self, f, sub and (title .. "\n" .. sub) or title)
+    if self._lastCombinedTitle ~= title or self._lastCombinedSub ~= sub or self._lastDescText == nil then
+        self._lastCombinedTitle = title
+        self._lastCombinedSub = sub
+        SetDescText(self, f, sub and (title .. "\n" .. sub) or title)
+    end
     if not f.IsShown or not f:IsShown() then f:Show() end
 end
 

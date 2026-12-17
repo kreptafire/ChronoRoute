@@ -271,18 +271,7 @@ local function IsSingleClassMask(m)
     return bits == 1
 end
 
-local function IsQuestDone(qID, snapshot)
-    if type(qID) ~= "number" or qID <= 0 then return false end
-    local completed = snapshot and snapshot.completedQuests
-    if completed and completed[qID] ~= nil then
-        return completed[qID] == true
-    end
-    local qapi = CR.Compat and CR.Compat.QuestAPI
-    if qapi and qapi.IsQuestCompleted then
-        return qapi:IsQuestCompleted(qID) == true
-    end
-    return false
-end
+local IsQuestDone = CR.IsQuestCompleted
 
 function ClassQuestPlanner:IsEnabled(config)
     if type(config) == "table" and config.includeClassQuests ~= nil then

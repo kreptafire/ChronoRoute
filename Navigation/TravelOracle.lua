@@ -72,10 +72,6 @@ local function DistYards(a, b)
     return 1800
 end
 
-function TravelOracle:RegisterFlightNetwork(network)
-    self._flightNetwork = network
-end
-
 TravelOracle._geodesicWalkCache = {}
 TravelOracle._geodesicWalkOrder = {}
 local GEODESIC_WALK_CACHE_MAX = 256
@@ -257,40 +253,7 @@ local function IsBlockedByHinterlandsWall(a, b)
         or (a.uiMapID == 1423 and (b.uiMapID == 1425 or b.uiMapID == 1417))
 end
 
-local function DirectWalkSeconds(wFrom, wTo, speed, snapshot)
-    local cachedGeo = TravelOracle:LookupGeodesicWalkYards(wFrom, wTo)
-    if cachedGeo == false then
-        return nil
-    elseif type(cachedGeo) == "number" and cachedGeo > 0 then
-        return cachedGeo / speed
-    end
-    if IsBlockedByTimbermaw(wFrom, wTo, snapshot) or IsBlockedByTeldrassilCliff(wFrom, wTo) then
-        return nil
-    end
-    local net = Net()
-    local crossZone = IsCrossZoneWalk(wFrom, wTo)
-    if crossZone and net and type(net.EstimateGeodesicWalkYards) == "function" then
-        local geoYards = net:EstimateGeodesicWalkYards(wFrom, wTo, snapshot)
-        if geoYards == false then
-            return nil
-        elseif type(geoYards) == "number" and geoYards > 0 then
-            local swimMul = (IsOnFeathermoonIsle(wFrom) ~= IsOnFeathermoonIsle(wTo)) and 2.4 or 1.0
-            return (geoYards * swimMul) / speed
-        end
-    end
-    local dist = DistYards(wFrom, wTo)
-    if dist == math.huge then return nil end
-    local factor = crossZone and TravelOracle.CROSS_ZONE_WALK_FACTOR or 1.0
-    if IsBlockedByHinterlandsWall(wFrom, wTo) then
-        factor = math.max(factor, 2.3)
-    end
-    if IsOnFeathermoonIsle(wFrom) ~= IsOnFeathermoonIsle(wTo) then
-        factor = math.max(factor, 2.4) -- Swimming across the Feathermoon strait is ~2.4x slower than mounted travel
-    end
-    return (dist * factor) / speed
-end
-
-local function HubWalkSeconds(a, b, speed, snapshot)
+local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor)
     local cachedGeo = TravelOracle:LookupGeodesicWalkYards(a, b)
     if cachedGeo == false then
         return nil
@@ -300,16 +263,18 @@ local function HubWalkSeconds(a, b, speed, snapshot)
     if IsBlockedByTimbermaw(a, b, snapshot) or IsBlockedByTeldrassilCliff(a, b) then
         return nil
     end
-    local dist = DistYards(a, b)
-    if dist == math.huge then return nil end
     local net = Net()
-    if a and b and a.uiMapID and b.uiMapID and a.uiMapID ~= b.uiMapID
-        and net and type(net.EstimateGeodesicWalkYards) == "function"
-    then
+    local crossZone = IsCrossZoneWalk(a, b)
+    if crossZone and net and type(net.EstimateGeodesicWalkYards) == "function" then
         local geoYards = net:EstimateGeodesicWalkYards(a, b, snapshot)
         if geoYards == false then
             return nil
         elseif type(geoYards) == "number" and geoYards > 0 then
+            if crossZoneFactor then
+                local swimMul = (IsOnFeathermoonIsle(a) ~= IsOnFeathermoonIsle(b)) and 2.4 or 1.0
+                return (geoYards * swimMul) / speed
+            end
+            local dist = DistYards(a, b)
             if (net.ISOLATED_ZONES and (net.ISOLATED_ZONES[a.uiMapID] or net.ISOLATED_ZONES[b.uiMapID]))
                 or (dist > 0 and geoYards > dist * 2.5)
             then
@@ -317,29 +282,24 @@ local function HubWalkSeconds(a, b, speed, snapshot)
             end
         end
     end
-    local factor = (IsOnFeathermoonIsle(a) ~= IsOnFeathermoonIsle(b)) and 2.4 or 1.0
+    local dist = DistYards(a, b)
+    if dist == math.huge then return nil end
+    local factor = (crossZone and crossZoneFactor) or 1.0
     if IsBlockedByHinterlandsWall(a, b) then
         factor = math.max(factor, 2.3)
+    end
+    if IsOnFeathermoonIsle(a) ~= IsOnFeathermoonIsle(b) then
+        factor = math.max(factor, 2.4) -- Swimming across the Feathermoon strait is ~2.4x slower than mounted travel
     end
     return (dist * factor) / speed
 end
 
-local function BuildDirectWalk(wFrom, wTo, speed, snapshot)
-    local sec = DirectWalkSeconds(wFrom, wTo, speed, snapshot)
-    if not sec then return nil end
-    return {
-        seconds = sec,
-        mode = "walk",
-        legs = {
-            {
-                kind = "walk",
-                label = "Travel to waypoint",
-                from = wFrom,
-                to = wTo,
-                seconds = sec,
-            },
-        },
-    }
+local function DirectWalkSeconds(wFrom, wTo, speed, snapshot)
+    return BaseWalkSeconds(wFrom, wTo, speed, snapshot, TravelOracle.CROSS_ZONE_WALK_FACTOR)
+end
+
+local function HubWalkSeconds(a, b, speed, snapshot)
+    return BaseWalkSeconds(a, b, speed, snapshot, nil)
 end
 
 local _knownIDBuf = {}
@@ -1278,54 +1238,52 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                                 then
                                     tokMatch = nil
                                 end
-                                if (not bestScalarEff) or effSec < (bestScalarEff - 1e-6)
+                                local needScalar = (not bestScalarEff) or effSec < (bestScalarEff - 1e-6)
                                     or (math.abs(effSec - bestScalarEff) <= 1e-6 and pathHops < bestScalarHops)
-                                then
+                                local bKey, prev, needBucket
+                                if collectCandidates then
+                                    bKey = ent.bucketKey
+                                    prev = bucketWinners[bKey]
+                                    needBucket = (not prev) or effSec < (prev.effSec - 1e-6)
+                                        or (math.abs(effSec - prev.effSec) <= 1e-6 and pathHops < prev.hops)
+                                end
+                                local cPrev, needCommitted
+                                if collectCandidates and tokMatch then
+                                    cPrev = committedWinners[tokMatch]
+                                    needCommitted = (not cPrev) or effSec < (cPrev.effSec - 1e-6)
+                                        or (math.abs(effSec - cPrev.effSec) <= 1e-6 and pathHops < cPrev.hops)
+                                end
+                                if needScalar or needBucket or needCommitted then
                                     local hasTaxi = (uIdx ~= vIdx) and (pathHasTaxiM[uRow + vIdx] == true)
                                     local tKind = (uIdx ~= vIdx) and pathTransportKindM[uRow + vIdx] or nil
                                     local tpMode = ent.teleport and ent.teleport.mode or nil
                                     local m = ClassifyGraphPathMode(ent.entryKind, tpMode, hasTaxi, tKind)
-                                    bestScalarEff = effSec
-                                    bestScalarSec = totalSec
-                                    bestScalarMode = m
-                                    bestScalarHops = pathHops
-                                end
-                                if collectCandidates then
-                                    local bKey = ent.bucketKey
-                                    local prev = bucketWinners[bKey]
-                                    if (not prev) or effSec < (prev.effSec - 1e-6)
-                                        or (math.abs(effSec - prev.effSec) <= 1e-6 and pathHops < prev.hops)
-                                    then
+                                    if needScalar then
+                                        bestScalarEff = effSec
+                                        bestScalarSec = totalSec
+                                        bestScalarMode = m
+                                        bestScalarHops = pathHops
+                                    end
+                                    if needBucket then
                                         if not prev then bucketOrder[#bucketOrder + 1] = bKey end
-                                        local hasTaxi = (uIdx ~= vIdx) and (pathHasTaxiM[uRow + vIdx] == true)
-                                        local tKind = (uIdx ~= vIdx) and pathTransportKindM[uRow + vIdx] or nil
-                                        local tpMode = ent.teleport and ent.teleport.mode or nil
                                         bucketWinners[bKey] = {
                                             entry = ent,
                                             exit = ex,
                                             totalSec = totalSec,
                                             effSec = effSec,
                                             hops = pathHops,
-                                            mode = ClassifyGraphPathMode(ent.entryKind, tpMode, hasTaxi, tKind),
+                                            mode = m,
                                         }
                                     end
-                                    if tokMatch then
-                                        local cPrev = committedWinners[tokMatch]
-                                        if (not cPrev) or effSec < (cPrev.effSec - 1e-6)
-                                            or (math.abs(effSec - cPrev.effSec) <= 1e-6 and pathHops < cPrev.hops)
-                                        then
-                                            local hasTaxi = (uIdx ~= vIdx) and (pathHasTaxiM[uRow + vIdx] == true)
-                                            local tKind = (uIdx ~= vIdx) and pathTransportKindM[uRow + vIdx] or nil
-                                            local tpMode = ent.teleport and ent.teleport.mode or nil
-                                            committedWinners[tokMatch] = {
-                                                entry = ent,
-                                                exit = ex,
-                                                totalSec = totalSec,
-                                                effSec = effSec,
-                                                hops = pathHops,
-                                                mode = ClassifyGraphPathMode(ent.entryKind, tpMode, hasTaxi, tKind),
-                                            }
-                                        end
+                                    if needCommitted then
+                                        committedWinners[tokMatch] = {
+                                            entry = ent,
+                                            exit = ex,
+                                            totalSec = totalSec,
+                                            effSec = effSec,
+                                            hops = pathHops,
+                                            mode = m,
+                                        }
                                     end
                                 end
                             end
@@ -1376,6 +1334,30 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
     return { seconds = bestScalarSec, effectiveSeconds = bestScalarEff, mode = bestScalarMode }, nil
 end
 
+local function PrimaryJourneyModality(cand)
+    for _, lg in ipairs((cand and cand.legs) or {}) do
+        if lg and lg.kind and lg.kind ~= "walk" and lg.kind ~= "discover_fp" then
+            return lg.kind
+        end
+    end
+    return (cand and cand.mode) or "walk"
+end
+
+local function FirstJourneyHubPos(cand)
+    for _, lg in ipairs((cand and cand.legs) or {}) do
+        if lg then
+            if lg.kind == "taxi" and lg.originNode then
+                return lg.originNode
+            elseif lg.flightNode then
+                return lg.flightNode
+            elseif lg.kind ~= "walk" and lg.from then
+                return lg.from
+            end
+        end
+    end
+    return nil
+end
+
 function TravelOracle:ComputeJourneySwitchingCost(committedCand, newCand, wFrom, committedMeta)
     if not committedCand or not newCand then
         return self.SWITCH_COST_TIER2_SEC or 90, 2
@@ -1386,33 +1368,9 @@ function TravelOracle:ComputeJourneySwitchingCost(committedCand, newCand, wFrom,
         return 0, 0
     end
 
-    local function primaryModality(cand)
-        for _, lg in ipairs((cand and cand.legs) or {}) do
-            if lg and lg.kind and lg.kind ~= "walk" and lg.kind ~= "discover_fp" then
-                return lg.kind
-            end
-        end
-        return (cand and cand.mode) or "walk"
-    end
-
-    local function firstHubPos(cand)
-        for _, lg in ipairs((cand and cand.legs) or {}) do
-            if lg then
-                if lg.kind == "taxi" and lg.originNode then
-                    return lg.originNode
-                elseif lg.flightNode then
-                    return lg.flightNode
-                elseif lg.kind ~= "walk" and lg.from then
-                    return lg.from
-                end
-            end
-        end
-        return nil
-    end
-
-    local cMod = primaryModality(committedCand)
-    local nMod = primaryModality(newCand)
-    local cOrigin = firstHubPos(committedCand)
+    local cMod = PrimaryJourneyModality(committedCand)
+    local nMod = PrimaryJourneyModality(newCand)
+    local cOrigin = FirstJourneyHubPos(committedCand)
     local tier, baseEnergy
     if cMod == nMod and commTokens[1] ~= nil and commTokens[1] == newTokens[1] then
         tier = 1

@@ -642,47 +642,6 @@ function EventBus:RefreshArrowProgressOnly(plan, snapshot)
     end
 end
 
-function EventBus:RefreshObjectiveProgressUI(plan, snapshot)
-    CR.lastSnapshot = snapshot
-    local first = plan and plan.orderedNodes and plan.orderedNodes[1]
-    local inTravel = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.isTravelPhase
-    if CR.Navigation and CR.Navigation.Arrow and CR.Navigation.Arrow.target
-        and CR.Navigation.Arrow.UpdateLabels and first and not inTravel
-    then
-        local td = CR.UI and CR.UI.TrackerDock
-        local areaRes = CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.Evaluate
-            and CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, snapshot and snapshot.position, plan.graph)
-            or nil
-        CR.lastAreaRes = areaRes
-        local groupDisplay = (first.kind == "objective" and td and td.BuildAreaGroupDisplay)
-            and td:BuildAreaGroupDisplay(plan, snapshot, areaRes)
-            or nil
-        if groupDisplay then
-            CR.Navigation.Arrow:UpdateLabels(
-                groupDisplay.cleanTitle,
-                groupDisplay.arrowSummary,
-                groupDisplay.cleanTitle .. "\n" .. groupDisplay.arrowSummary
-            )
-        else
-            local title = (td and td.FormatNodeLine and td:FormatNodeLine(first, plan.graph, snapshot)) or first.id
-            local details = (td and td.ResolveLocationDetails and td:ResolveLocationDetails(first, plan.graph, snapshot)) or nil
-            local cleanTitle = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
-            local subtitle = (areaRes and areaRes.label)
-                and (details and (areaRes.label .. "\n" .. details) or areaRes.label)
-                or details
-            if td and td.FilterRedundantDetail then
-                subtitle = td:FilterRedundantDetail(cleanTitle, subtitle)
-            end
-            CR.Navigation.Arrow:UpdateLabels(cleanTitle, subtitle, nil)
-        end
-        if td and td.Refresh then
-            td:Refresh(plan, CR.activeJourney, CR.activeLegIdx)
-        end
-    else
-        self:DispatchPlan(plan, snapshot)
-    end
-end
-
 local function FilterSkippedPlanNodes(plan, skippedNodes, skippedQuests)
     if not plan or type(plan.orderedNodes) ~= "table" then
         return plan
@@ -880,6 +839,16 @@ function EventBus:GetOrBuildGraph(snapshot, options)
     return CR.Graph.QuestGraph:New():BuildFromRecords(records)
 end
 
+local function ScheduleDockRelayout(delay)
+    local td = CR.UI and CR.UI.TrackerDock
+    if not td then return end
+    if td.ScheduleRelayout then
+        td:ScheduleRelayout(delay or 0.05)
+    elseif td.Relayout then
+        td:Relayout()
+    end
+end
+
 function EventBus:FlushDeferredAHBagScan()
     if _G.InCombatLockdown and _G.InCombatLockdown() == true then
         self._ahBagScanDeferred = true
@@ -922,13 +891,7 @@ function EventBus:FlushDeferredAHBagScan()
             or (_G.UnitIsDeadOrGhost and _G.UnitIsDeadOrGhost("player") == true)
         local pos = (cap and cap.GetPosition and cap:GetPosition()) or snap.position
         if not isDeadNow and vr.ShouldRefreshBanner and vr:ShouldRefreshBanner(plan, pos, snap) then
-            if CR.UI and CR.UI.TrackerDock then
-                if CR.UI.TrackerDock.ScheduleRelayout then
-                    CR.UI.TrackerDock:ScheduleRelayout(0.05)
-                elseif CR.UI.TrackerDock.Relayout then
-                    CR.UI.TrackerDock:Relayout()
-                end
-            end
+            ScheduleDockRelayout(0.05)
         end
     end
     return true
@@ -1047,11 +1010,7 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
         local isDeadProg = evalSnap.isDeadOrGhost or evalSnap.isDead or evalSnap.isGhost
             or (_G.UnitIsDeadOrGhost and _G.UnitIsDeadOrGhost("player") == true)
         if not isDeadProg and vrProg and vrProg.ShouldRefreshBanner and vrProg:ShouldRefreshBanner(plan, evalSnap.position, evalSnap) then
-            if CR.UI and CR.UI.TrackerDock and CR.UI.TrackerDock.ScheduleRelayout then
-                CR.UI.TrackerDock:ScheduleRelayout(0.05)
-            elseif CR.UI and CR.UI.TrackerDock and CR.UI.TrackerDock.Relayout then
-                CR.UI.TrackerDock:Relayout()
-            end
+            ScheduleDockRelayout(0.05)
         end
         self._lastQuestSigPlan = plan
         self._lastQuestBagSig = newBagSig
@@ -1095,11 +1054,7 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
         end
         return "vendor_fast"
     elseif not isDeadNow and vr and vr.ShouldRefreshBanner and vr:ShouldRefreshBanner(plan, evalSnap.position, evalSnap) then
-        if CR.UI and CR.UI.TrackerDock and CR.UI.TrackerDock.ScheduleRelayout then
-            CR.UI.TrackerDock:ScheduleRelayout(0.05)
-        elseif CR.UI and CR.UI.TrackerDock and CR.UI.TrackerDock.Relayout then
-            CR.UI.TrackerDock:Relayout()
-        end
+        ScheduleDockRelayout(0.05)
         if prof and t0 then
             local ms, kb = prof:End("HandleBagOrDurabilityUpdate", t0, m0, "vendor_banner")
             prof:RecordEvent(event or "BAG_UPDATE_DELAYED", "vendor_banner", ms, kb)
@@ -1326,7 +1281,7 @@ function EventBus:HandleQuestProgressUpdate(event)
     end
 
     if progressChange or objDoneChanged then
-        local prevOverlapSig = ComputeOverlapGroupSignature(plan, prevSnap, CR.lastAreaRes)
+        local prevOverlapSig = (self._lastOverlapPlan == plan and self._lastOverlapGroupSig) or ComputeOverlapGroupSignature(plan, prevSnap, CR.lastAreaRes)
         prevSnap.activeQuests = liveActive
         local cap = CR.Compat and CR.Compat.CharacterAPI
         local livePos = (cap and cap.GetPosition and cap:GetPosition()) or prevSnap.position
@@ -1381,6 +1336,62 @@ function EventBus:HandleQuestProgressUpdate(event)
         prof:RecordEvent(event or "QUEST_LOG_UPDATE", "noop", ms, kb)
     end
     return "noop"
+end
+
+local function HandleZoneExhaustion(self, plan, config)
+    if not (plan and plan.preferredStartZoneExhausted == true and CR.Config and CR.Config.GetPreferredStartZone) then
+        return
+    end
+    local oldID, oldName = CR.Config:GetPreferredStartZone()
+    if not oldID then return end
+    CR.Config:ClearPreferredStartZone()
+    if CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.ComputeModeSignature then
+        local autoCfg
+        if type(config) == "table" then
+            autoCfg = {}
+            for k, v in pairs(config) do autoCfg[k] = v end
+            autoCfg.preferredStartZoneID = nil
+        else
+            autoCfg = {
+                mode = plan.mode or CR.Config:Get("mode"),
+                autoPreset = plan.preset or CR.Config:Get("autoPreset"),
+                targetSubMode = plan.subMode or CR.Config:Get("targetSubMode"),
+                selectedDungeonID = CR.Config:Get("selectedDungeonID"),
+                reputationFactionID = CR.Config:Get("reputationFactionID"),
+                targetQuests = CR.Config:GetTargetQuests(),
+                preferredStartZoneID = nil,
+            }
+        end
+        plan.modeSignature = CR.Solver.RouteSolver:ComputeModeSignature(autoCfg)
+    end
+    CR:Print("Finished quests in " .. tostring(oldName or ("zone " .. tostring(oldID))) .. " — resuming full Auto routing.")
+end
+
+local function FinalizeSolvedPlan(self, plan, snapshot, skippedNodes, config)
+    HandleZoneExhaustion(self, plan, config)
+    local auto = CR.Automation
+    local oracle = CR.Navigation and CR.Navigation.TravelOracle
+    if auto and auto.VendorRouting and auto.VendorRouting.InjectVendorStep then
+        plan = auto.VendorRouting:InjectVendorStep(plan, snapshot, skippedNodes)
+    end
+    if auto and auto.ClassTrainerRouting and auto.ClassTrainerRouting.InjectTrainerStep then
+        plan = auto.ClassTrainerRouting:InjectTrainerStep(plan, snapshot, skippedNodes, oracle)
+    end
+    if auto and auto.HearthstoneRouting and auto.HearthstoneRouting.InjectBindStep then
+        plan = auto.HearthstoneRouting:InjectBindStep(plan, snapshot, skippedNodes, oracle)
+    end
+    if CR.Solver and CR.Solver.ProfessionPlanner and CR.Solver.ProfessionPlanner.InjectOpportunisticStep then
+        plan = CR.Solver.ProfessionPlanner:InjectOpportunisticStep(plan, snapshot, skippedNodes)
+    end
+    if auto and auto.DeathRouting and auto.DeathRouting.InjectDeathStep then
+        plan = auto.DeathRouting:InjectDeathStep(plan, snapshot, oracle)
+    end
+    local bagSig, objSig, finSig = ComputeQuestBagSignature(plan, snapshot)
+    EventBus._lastQuestSigPlan = plan
+    EventBus._lastQuestBagSig = bagSig
+    EventBus._lastQuestObjSig = objSig
+    EventBus._lastQuestObjFinSig = finSig
+    return plan
 end
 
 function CR:RunSolveNow(options)
@@ -1456,39 +1467,7 @@ function CR:RunSolveNow(options)
         })
         if prof and sz0 then prof:End("RouteSolver:StabilizePlan", sz0, szm0) end
     end
-    if plan and plan.preferredStartZoneExhausted == true and self.Config and self.Config.GetPreferredStartZone then
-        local oldID, oldName = self.Config:GetPreferredStartZone()
-        if oldID then
-            self.Config:ClearPreferredStartZone()
-            if self.Solver.RouteSolver and self.Solver.RouteSolver.ComputeModeSignature then
-                local autoCfg = {}
-                for k, v in pairs(config) do autoCfg[k] = v end
-                autoCfg.preferredStartZoneID = nil
-                plan.modeSignature = self.Solver.RouteSolver:ComputeModeSignature(autoCfg)
-            end
-            self:Print("Finished quests in " .. tostring(oldName or ("zone " .. tostring(oldID))) .. " — resuming full Auto routing.")
-        end
-    end
-    if self.Automation and self.Automation.VendorRouting and self.Automation.VendorRouting.InjectVendorStep then
-        plan = self.Automation.VendorRouting:InjectVendorStep(plan, snapshot, skippedNodes)
-    end
-    if self.Automation and self.Automation.ClassTrainerRouting and self.Automation.ClassTrainerRouting.InjectTrainerStep then
-        plan = self.Automation.ClassTrainerRouting:InjectTrainerStep(plan, snapshot, skippedNodes, self.Navigation and self.Navigation.TravelOracle)
-    end
-    if self.Automation and self.Automation.HearthstoneRouting and self.Automation.HearthstoneRouting.InjectBindStep then
-        plan = self.Automation.HearthstoneRouting:InjectBindStep(plan, snapshot, skippedNodes, self.Navigation and self.Navigation.TravelOracle)
-    end
-    if self.Solver and self.Solver.ProfessionPlanner and self.Solver.ProfessionPlanner.InjectOpportunisticStep then
-        plan = self.Solver.ProfessionPlanner:InjectOpportunisticStep(plan, snapshot, skippedNodes)
-    end
-    if self.Automation and self.Automation.DeathRouting and self.Automation.DeathRouting.InjectDeathStep then
-        plan = self.Automation.DeathRouting:InjectDeathStep(plan, snapshot, self.Navigation and self.Navigation.TravelOracle)
-    end
-    local bagSig, objSig, finSig = ComputeQuestBagSignature(plan, snapshot)
-    EventBus._lastQuestSigPlan = plan
-    EventBus._lastQuestBagSig = bagSig
-    EventBus._lastQuestObjSig = objSig
-    EventBus._lastQuestObjFinSig = finSig
+    plan = FinalizeSolvedPlan(self, plan, snapshot, skippedNodes, config)
     EventBus:DispatchPlan(plan, snapshot)
     return plan, collapsed, clusters
 end
@@ -1500,10 +1479,17 @@ local function NotifyCalculatingProgress(active, progress, stageLabel)
     end
 end
 
+local function OnPumpTimer()
+    if EventBus.activeJob == EventBus._pumpJobRef then
+        EventBus:PumpJob()
+    end
+end
+
 function EventBus:PumpJob()
     local job = self.activeJob
     if not job or job.status ~= "running" then
         self.activeJob = nil
+        self._pumpJobRef = nil
         NotifyCalculatingProgress(false, 0)
         return
     end
@@ -1515,12 +1501,9 @@ function EventBus:PumpJob()
     end
     if not canRun then
         if _G.C_Timer and _G.C_Timer.After then
+            self._pumpJobRef = job
             local nextDelay = (sched and sched.GetNextDelay and sched:GetNextDelay()) or 0.032
-            _G.C_Timer.After(nextDelay, function()
-                if EventBus.activeJob == job then
-                    EventBus:PumpJob()
-                end
-            end)
+            _G.C_Timer.After(nextDelay, OnPumpTimer)
         end
         return
     end
@@ -1529,6 +1512,7 @@ function EventBus:PumpJob()
     if status == "ready" then
         NotifyCalculatingProgress(true, 0.96, "Finalizing")
         self.activeJob = nil
+        self._pumpJobRef = nil
         local active = self._pendingSnapshot and self._pendingSnapshot.activeQuests
         local sq, sn = CR.Config and CR.Config.GetSkippedLookup and CR.Config:GetSkippedLookup(active)
         local finalSkippedNodes = sn or self._pendingSkippedNodes
@@ -1549,45 +1533,7 @@ function EventBus:PumpJob()
                 if prof and sz0 then prof:End("RouteSolver:StabilizePlan", sz0, szm0) end
             end
         end
-        if CR.Automation and CR.Automation.VendorRouting and CR.Automation.VendorRouting.InjectVendorStep then
-            plan = CR.Automation.VendorRouting:InjectVendorStep(plan, self._pendingSnapshot, finalSkippedNodes)
-        end
-        if CR.Automation and CR.Automation.ClassTrainerRouting and CR.Automation.ClassTrainerRouting.InjectTrainerStep then
-            plan = CR.Automation.ClassTrainerRouting:InjectTrainerStep(plan, self._pendingSnapshot, finalSkippedNodes, CR.Navigation and CR.Navigation.TravelOracle)
-        end
-        if CR.Automation and CR.Automation.HearthstoneRouting and CR.Automation.HearthstoneRouting.InjectBindStep then
-            plan = CR.Automation.HearthstoneRouting:InjectBindStep(plan, self._pendingSnapshot, finalSkippedNodes, CR.Navigation and CR.Navigation.TravelOracle)
-        end
-        if CR.Solver and CR.Solver.ProfessionPlanner and CR.Solver.ProfessionPlanner.InjectOpportunisticStep then
-            plan = CR.Solver.ProfessionPlanner:InjectOpportunisticStep(plan, self._pendingSnapshot, finalSkippedNodes)
-        end
-        if CR.Automation and CR.Automation.DeathRouting and CR.Automation.DeathRouting.InjectDeathStep then
-            plan = CR.Automation.DeathRouting:InjectDeathStep(plan, self._pendingSnapshot, CR.Navigation and CR.Navigation.TravelOracle)
-        end
-        local bagSig, objSig, finSig = ComputeQuestBagSignature(plan, self._pendingSnapshot)
-        self._lastQuestSigPlan = plan
-        self._lastQuestBagSig = bagSig
-        self._lastQuestObjSig = objSig
-        self._lastQuestObjFinSig = finSig
-        if plan and plan.preferredStartZoneExhausted == true and CR.Config and CR.Config.GetPreferredStartZone then
-            local oldID, oldName = CR.Config:GetPreferredStartZone()
-            if oldID then
-                CR.Config:ClearPreferredStartZone()
-                if CR.Solver.RouteSolver and CR.Solver.RouteSolver.ComputeModeSignature then
-                    local autoCfg = {
-                        mode = plan.mode or CR.Config:Get("mode"),
-                        autoPreset = plan.preset or CR.Config:Get("autoPreset"),
-                        targetSubMode = plan.subMode or CR.Config:Get("targetSubMode"),
-                        selectedDungeonID = CR.Config:Get("selectedDungeonID"),
-                        reputationFactionID = CR.Config:Get("reputationFactionID"),
-                        targetQuests = CR.Config:GetTargetQuests(),
-                        preferredStartZoneID = nil,
-                    }
-                    plan.modeSignature = CR.Solver.RouteSolver:ComputeModeSignature(autoCfg)
-                end
-                CR:Print("Finished quests in " .. tostring(oldName or ("zone " .. tostring(oldID))) .. " — resuming full Auto routing.")
-            end
-        end
+        plan = FinalizeSolvedPlan(self, plan, self._pendingSnapshot, finalSkippedNodes, nil)
         self._pendingSkippedNodes = nil
         self._pendingCollapsed = nil
         self._pendingForceReplanRun = nil
@@ -1599,15 +1545,12 @@ function EventBus:PumpJob()
     elseif status == "running" and _G.C_Timer and _G.C_Timer.After then
         local pct = 0.35 + 0.55 * math.max(0, math.min(1, tonumber(job.progress) or 0))
         NotifyCalculatingProgress(true, pct, "Calculating")
-        local sched = CR.BackgroundScheduler
+        self._pumpJobRef = job
         local nextDelay = (sched and sched._onUpdateActive and sched.GetNextDelay and sched:GetNextDelay()) or 0
-        _G.C_Timer.After(nextDelay, function()
-            if EventBus.activeJob == job then
-                EventBus:PumpJob()
-            end
-        end)
+        _G.C_Timer.After(nextDelay, OnPumpTimer)
     else
         self.activeJob = nil
+        self._pumpJobRef = nil
         NotifyCalculatingProgress(false, 0)
     end
 end
@@ -1930,6 +1873,36 @@ function EventBus:PrewarmUI()
     return true
 end
 
+local function OnBagDebounceTimer()
+    EventBus._bagCheckPending = nil
+    EventBus:HandleBagOrDurabilityUpdate(EventBus._bagCheckEvent)
+end
+
+local function OnQuestDebounceTimer()
+    EventBus._questProgPending = nil
+    EventBus:HandleQuestProgressUpdate(EventBus._questProgEvent)
+end
+
+local function OnBuffCooldownTimer()
+    EventBus._buffCheckPending = nil
+    local xpChanged = CR.UI.XPBuffBar and CR.UI.XPBuffBar.RefreshIfChanged
+        and CR.UI.XPBuffBar:RefreshIfChanged(CR.UI.TrackerDock and CR.UI.TrackerDock.frame)
+    if xpChanged then
+        ScheduleDockRelayout(0.05)
+    end
+    if CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.GetHearthstoneReady
+        and CR.lastSnapshot and CR.lastSnapshot.hearthReady ~= nil
+    then
+        local nowReady = CR.Compat.CharacterAPI:GetHearthstoneReady()
+        if nowReady ~= CR.lastSnapshot.hearthReady then
+            if CR.Navigation and CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.ClearCache then
+                CR.Navigation.TravelOracle:ClearCache()
+            end
+            EventBus:MarkDirty("hearth_cooldown_changed", false)
+        end
+    end
+end
+
 function EventBus:EnsureEventFrame()
     if self.frame or not _G.CreateFrame then
         return self.frame
@@ -2066,12 +2039,10 @@ function EventBus:EnsureEventFrame()
             end
             return
         elseif event == "BAG_UPDATE_DELAYED" or event == "UPDATE_INVENTORY_DURABILITY" then
+            EventBus._bagCheckEvent = event
             if not EventBus._bagCheckPending and _G.C_Timer and _G.C_Timer.After then
                 EventBus._bagCheckPending = true
-                _G.C_Timer.After(0.35, function()
-                    EventBus._bagCheckPending = nil
-                    EventBus:HandleBagOrDurabilityUpdate(event)
-                end)
+                _G.C_Timer.After(0.35, OnBagDebounceTimer)
             elseif not (_G.C_Timer and _G.C_Timer.After) then
                 EventBus:HandleBagOrDurabilityUpdate(event)
             end
@@ -2168,29 +2139,7 @@ function EventBus:EnsureEventFrame()
         elseif event == "UNIT_AURA" or event == "BAG_UPDATE_COOLDOWN" or event == "SPELL_UPDATE_COOLDOWN" then
             if not EventBus._buffCheckPending and _G.C_Timer and _G.C_Timer.After then
                 EventBus._buffCheckPending = true
-                _G.C_Timer.After(0.25, function()
-                    EventBus._buffCheckPending = nil
-                    local xpChanged = CR.UI.XPBuffBar and CR.UI.XPBuffBar.RefreshIfChanged
-                        and CR.UI.XPBuffBar:RefreshIfChanged(CR.UI.TrackerDock and CR.UI.TrackerDock.frame)
-                    if xpChanged and CR.UI.TrackerDock then
-                        if CR.UI.TrackerDock.ScheduleRelayout then
-                            CR.UI.TrackerDock:ScheduleRelayout(0.05)
-                        else
-                            CR.UI.TrackerDock:Relayout()
-                        end
-                    end
-                    if CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.GetHearthstoneReady
-                        and CR.lastSnapshot and CR.lastSnapshot.hearthReady ~= nil
-                    then
-                        local nowReady = CR.Compat.CharacterAPI:GetHearthstoneReady()
-                        if nowReady ~= CR.lastSnapshot.hearthReady then
-                            if CR.Navigation and CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.ClearCache then
-                                CR.Navigation.TravelOracle:ClearCache()
-                            end
-                            EventBus:MarkDirty("hearth_cooldown_changed", false)
-                        end
-                    end
-                end)
+                _G.C_Timer.After(0.25, OnBuffCooldownTimer)
             end
             return
         elseif event == "SUPER_TRACKING_CHANGED" then
@@ -2204,12 +2153,10 @@ function EventBus:EnsureEventFrame()
             then
                 return
             end
+            EventBus._questProgEvent = event
             if not EventBus._questProgPending and _G.C_Timer and _G.C_Timer.After then
                 EventBus._questProgPending = true
-                _G.C_Timer.After(0.15, function()
-                    EventBus._questProgPending = nil
-                    EventBus:HandleQuestProgressUpdate(event)
-                end)
+                _G.C_Timer.After(0.15, OnQuestDebounceTimer)
             elseif not (_G.C_Timer and _G.C_Timer.After) then
                 EventBus:HandleQuestProgressUpdate(event)
             end
@@ -2351,12 +2298,10 @@ function EventBus:EnsureEventFrame()
             EventBus:MarkDirty("ZONE_CHANGED_NEW_AREA", false, 1.0)
             return
         elseif event == "QUEST_LOG_UPDATE" or event == "UNIT_QUEST_LOG_CHANGED" then
+            EventBus._questProgEvent = event
             if not EventBus._questProgPending and _G.C_Timer and _G.C_Timer.After then
                 EventBus._questProgPending = true
-                _G.C_Timer.After(0.15, function()
-                    EventBus._questProgPending = nil
-                    EventBus:HandleQuestProgressUpdate(event)
-                end)
+                _G.C_Timer.After(0.15, OnQuestDebounceTimer)
             elseif not (_G.C_Timer and _G.C_Timer.After) then
                 EventBus:HandleQuestProgressUpdate(event)
             end

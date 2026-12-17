@@ -14422,4 +14422,83 @@ do
     oracle._lockedItinerary = savedLocked
 end
 
+print("[Test 95] Codebase consolidation, SharedUI exports, and zero-alloc hot-path regressions")
+do
+    -- 1. Shared Core Utilities
+    assertTrue(CR.IsSafeNumber(42) and not CR.IsSafeNumber(0/0) and not CR.IsSafeNumber("1"), "IsSafeNumber sanity")
+    assertTrue(CR.IsFactionCompatible("A", "Alliance") and not CR.IsFactionCompatible("H", "Alliance") and CR.IsFactionCompatible("B", "Horde"), "IsFactionCompatible parity")
+    assertTrue(CR.IsQuestCompleted(100, { completedQuests = { [100] = true } }) == true, "IsQuestCompleted true")
+    assertTrue(CR.IsQuestCompleted(101, { completedQuests = { [101] = false } }) == false, "IsQuestCompleted false")
+    assertTrue(type(CR.ClockMs()) == "number", "ClockMs returns number")
+    local deferredRan = false
+    local savedTimer = _G.C_Timer
+    _G.C_Timer = nil
+    CR.ScheduleDeferred(0, function() deferredRan = true end)
+    _G.C_Timer = savedTimer
+    assertTrue(deferredRan, "ScheduleDeferred falls back synchronously when C_Timer unavailable")
+    assertEq(CR.NormalizeFactionTag("Alliance"), "A", "NormalizeFactionTag A")
+    assertEq(CR.NormalizeFactionTag("Horde"), "H", "NormalizeFactionTag H")
+    assertEq(CR.NormalizeFactionTag(nil), "B", "NormalizeFactionTag B")
+    assertEq(CR.NormalizeFlavorKey("retail"), "retail", "NormalizeFlavorKey retail")
+    assertEq(CR.NormalizeFlavorKey("classic"), "forever", "NormalizeFlavorKey forever")
+
+    local baseOrder = { { kind = "pickup", id = "p1" }, { kind = "turnin", id = "t1" } }
+    assertEq(CR.StripPlanSteps(baseOrder, "vendor"), baseOrder, "StripPlanSteps avoids copy when absent")
+    local testPlan = { orderedNodes = { { kind = "vendor", id = "vOld" }, { kind = "pickup", id = "p1" } } }
+    CR.InjectPlanStep(testPlan, "vendor", { kind = "vendor", id = "vNew" }, 1)
+    assertEq(#testPlan.orderedNodes, 2, "InjectPlanStep strips old and inserts new")
+    assertEq(testPlan.orderedNodes[1].id, "vNew", "InjectPlanStep places new node at index 1")
+
+    -- 2. SharedUI exports
+    local S = CR.UI and CR.UI.Shared
+    assertTrue(type(S) == "table" and type(S.CreateAlertHeader) == "function"
+        and type(S.CreateAlertBody) == "function" and type(S.CreateAlertRowButton) == "function"
+        and type(S.AnchorAlertBarBelow) == "function" and type(S.HideAlertFrame) == "function"
+        and type(S.CreateStandardWindow) == "function" and type(S.UpdatePagerButtons) == "function",
+        "SharedUI must export all widget builders")
+
+    -- 3. MapLines:ClipSegmentRect correctness + near-zero GC churn
+    local ml = CR.Navigation.MapLines
+    local c1x, c1y, c2x, c2y = ml:ClipSegmentRect(0.2, 0.2, 0.8, 0.8)
+    assertTrue(math.abs(c1x - 0.2) < 1e-6 and math.abs(c2y - 0.8) < 1e-6, "ClipSegmentRect preserves interior segment")
+    local d1x, d1y, d2x, d2y = ml:ClipSegmentRect(-0.5, 0.5, 1.5, 0.5)
+    assertTrue(math.abs(d1x - 0) < 1e-6 and math.abs(d2x - 1) < 1e-6 and math.abs(d1y - 0.5) < 1e-6, "ClipSegmentRect clips horizontal crossing")
+    assertEq(ml:ClipSegmentRect(-1, -1, -0.5, 2.0), nil, "ClipSegmentRect rejects exterior segment")
+    collectgarbage("collect")
+    collectgarbage("collect")
+    local memBefore = collectgarbage("count")
+    for i = 1, 10000 do
+        ml:ClipSegmentRect(-0.25, 0.25, 1.25, 0.75)
+        ml:ClipSegmentRect(-1.0, -1.0, -0.2, 0.5)
+    end
+    local memDelta = collectgarbage("count") - memBefore
+    assertTrue(memDelta < 8.0, string.format("ClipSegmentRect 20k calls must stay near-zero GC (got %.2f KB)", memDelta))
+
+    -- 4. Arrow:ComputeSteeringTarget scratch reuse vs fresh table when out == nil
+    local arr = CR.Navigation.Arrow
+    local poly = {
+        { x = 1000, y = 1000, instanceID = 1, _isWorld = true },
+        { x = 1050, y = 1000, instanceID = 1, _isWorld = true },
+        { x = 1100, y = 1000, instanceID = 1, _isWorld = true },
+    }
+    local pW = { x = 1005, y = 1002, instanceID = 1 }
+    local scratch = {}
+    local resReuse = arr:ComputeSteeringTarget(poly, pW, 11.2, 0, "walk", nil, scratch)
+    assertEq(resReuse, scratch, "ComputeSteeringTarget must reuse supplied out table")
+    local resFresh = arr:ComputeSteeringTarget(poly, pW, 11.2, 0, "walk", nil, nil)
+    assertTrue(resFresh ~= nil and resFresh ~= scratch, "ComputeSteeringTarget must return fresh table when out is nil")
+
+    -- 5. TerrainPathfinder:ComputeMobAvoidanceProfile memoization & ClearCache invalidation
+    local tp = CR.Navigation.TerrainPathfinder
+    tp:ClearCache()
+    local prof1 = tp:ComputeMobAvoidanceProfile(1, { uiMapID = 1440 }, { uiMapID = 1440 }, { level = 35, faction = "Alliance" }, nil, nil)
+    local prof2 = tp:ComputeMobAvoidanceProfile(1, { uiMapID = 1440 }, { uiMapID = 1440 }, { level = 35, faction = "Alliance" }, nil, nil)
+    assertTrue(prof1.dangerOverrides ~= nil and prof1.dangerOverrides == prof2.dangerOverrides,
+        "ComputeMobAvoidanceProfile must memoize dangerOverrides for identical (inst, level, fromZone, toZone)")
+    tp:ClearCache()
+    local prof3 = tp:ComputeMobAvoidanceProfile(1, { uiMapID = 1440 }, { uiMapID = 1440 }, { level = 35, faction = "Alliance" }, nil, nil)
+    assertTrue(prof3.dangerOverrides ~= nil and prof3.dangerOverrides ~= prof1.dangerOverrides,
+        "ClearCache must invalidate memoized dangerOverrides")
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

@@ -12,15 +12,7 @@ local PVP_OR_TRANSIT_INSTANCES = {
     [3358] = true, -- Arathi Basin
 }
 
-local function IsCompleted(qID, snapshot)
-    if snapshot and snapshot.completedQuests and snapshot.completedQuests[qID] ~= nil then
-        return snapshot.completedQuests[qID] == true
-    end
-    if CR.Compat.QuestAPI and CR.Compat.QuestAPI.IsQuestCompleted then
-        return CR.Compat.QuestAPI:IsQuestCompleted(qID)
-    end
-    return false
-end
+local IsCompleted = CR.IsQuestCompleted
 
 LiveCollapse.DIRECT_TURNIN_COUNTS = {
     [8564]  = 1,  -- Hippogryph Egg (The Super Egg-O-Matic)
@@ -83,10 +75,6 @@ function LiveCollapse:GetRequiredItemCount(objOrNode, rec)
         return 5
     end
     return 1
-end
-
-local function HasItemInBags(itemID, snapshot)
-    return LiveCollapse:GetBagItemCount(itemID, snapshot) > 0
 end
 
 LiveCollapse._entityNameCache = {}
@@ -356,14 +344,34 @@ function LiveCollapse:Collapse(graph, snapshot, options)
         end
     end
 
-    local function UnlocksGatedFaction(rec)
-        if not rec or type(rec.rewardRep) ~= "table" then return false end
-        for _, repEntry in ipairs(rec.rewardRep) do
-            if type(repEntry.factionID) == "number" and (repEntry.amount or 0) > 0 and gatedFactions[repEntry.factionID] then
-                return true
+    local unlocksGatedByQuest = {}
+    local function UnlocksGatedFaction(qID, rec)
+        local cached = unlocksGatedByQuest[qID]
+        if cached ~= nil then return cached end
+        local res = false
+        if rec and type(rec.rewardRep) == "table" then
+            for _, repEntry in ipairs(rec.rewardRep) do
+                if type(repEntry.factionID) == "number" and (repEntry.amount or 0) > 0 and gatedFactions[repEntry.factionID] then
+                    res = true
+                    break
+                end
             end
         end
-        return false
+        unlocksGatedByQuest[qID] = res
+        return res
+    end
+
+    local function checkDirectTurninGate(qID, rec, isExplicitTarget)
+        if rec.isSeasonalEvent and not options.allowSeasonalEvents and not isExplicitTarget then
+            return false, "seasonal_event"
+        end
+        local hidden, hiddenReason = IsQuestHidden(qID, rec, options)
+        if hidden and not isExplicitTarget then
+            return false, hiddenReason
+        elseif rec.isRepeatable and not options.allowRepeatable and not isExplicitTarget and not UnlocksGatedFaction(qID, rec) then
+            return false, "repeatable_skipped"
+        end
+        return ArePrereqsMet(rec, snapshot)
     end
 
     local freeSlots = snapshot.freeLogSlots
@@ -443,20 +451,8 @@ function LiveCollapse:Collapse(graph, snapshot, options)
             else
                 local isExplicitTarget = options.targetSet and options.targetSet[qID]
                 if rec.isDirectTurnin then
-                    local function checkGate()
-                        if rec.isSeasonalEvent and not options.allowSeasonalEvents and not isExplicitTarget then
-                            return false, "seasonal_event"
-                        end
-                        local hidden, hiddenReason = IsQuestHidden(qID, rec, options)
-                        if hidden and not isExplicitTarget then
-                            return false, hiddenReason
-                        elseif rec.isRepeatable and not options.allowRepeatable and not isExplicitTarget and not UnlocksGatedFaction(rec) then
-                            return false, "repeatable_skipped"
-                        end
-                        return ArePrereqsMet(rec, snapshot)
-                    end
                     if node.kind == "pickup" then
-                        local ok, gateReason = checkGate()
+                        local ok, gateReason = checkDirectTurninGate(qID, rec, isExplicitTarget)
                         if not ok then
                             state.status = "locked"
                             state.reason = gateReason
@@ -466,7 +462,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                             state.reason = "direct_turnin_skipped"
                         end
                     elseif node.kind == "objective" then
-                        local ok, gateReason = checkGate()
+                        local ok, gateReason = checkDirectTurninGate(qID, rec, isExplicitTarget)
                         if not ok then
                             state.status = "locked"
                             state.reason = gateReason
@@ -487,7 +483,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                             end
                         end
                     elseif node.kind == "turnin" then
-                        local ok, gateReason = checkGate()
+                        local ok, gateReason = checkDirectTurninGate(qID, rec, isExplicitTarget)
                         if not ok then
                             state.status = "locked"
                             state.reason = gateReason
@@ -517,7 +513,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                     end
                 elseif node.kind == "pickup" then
                     local hidden, hiddenReason = IsQuestHidden(qID, rec, options)
-                    if rec.starterItemID and not HasItemInBags(rec.starterItemID, snapshot) then
+                    if rec.starterItemID and self:GetBagItemCount(rec.starterItemID, snapshot) <= 0 then
                         state.status = "locked"
                         state.reason = "missing_starter_item:" .. rec.starterItemID
                         lockedNodes[#lockedNodes + 1] = node
@@ -533,7 +529,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                         state.status = "locked"
                         state.reason = hiddenReason
                         lockedNodes[#lockedNodes + 1] = node
-                    elseif rec.isRepeatable and not options.allowRepeatable and not isExplicitTarget and not UnlocksGatedFaction(rec) then
+                    elseif rec.isRepeatable and not options.allowRepeatable and not isExplicitTarget and not UnlocksGatedFaction(qID, rec) then
                         state.status = "locked"
                         state.reason = "repeatable_skipped"
                         lockedNodes[#lockedNodes + 1] = node

@@ -7,92 +7,14 @@ local VendorAlertBar = {}
 CR.UI = CR.UI or {}
 CR.UI.VendorAlertBar = VendorAlertBar
 
-local function CreateRowButton(name, body, iconTexture, infoColor)
-    local btn = _G.CreateFrame("Button", name, body)
-    btn:SetHeight(32)
-    if btn.EnableMouse then btn:EnableMouse(true) end
-    if btn.RegisterForClicks then btn:RegisterForClicks("LeftButtonUp") end
-    if btn.SetFrameLevel then btn:SetFrameLevel((body:GetFrameLevel() or 1) + 5) end
-    btn:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD")
-
-    local icon = btn:CreateTexture(nil, "ARTWORK")
-    icon:SetSize(20, 20)
-    icon:SetPoint("LEFT", btn, "LEFT", 4, 0)
-    icon:SetTexture(iconTexture)
-    icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-    btn.icon = icon
-
-    local titleTxt = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    titleTxt:SetPoint("TOPLEFT", icon, "TOPRIGHT", 6, 2)
-    titleTxt:SetPoint("RIGHT", btn, "RIGHT", -28, 0)
-    titleTxt:SetJustifyH("LEFT")
-    titleTxt:SetTextColor(1, 0.85, 0.25)
-    btn.titleTxt = titleTxt
-
-    local infoTxt = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    infoTxt:SetPoint("TOPLEFT", titleTxt, "BOTTOMLEFT", 0, -2)
-    infoTxt:SetPoint("RIGHT", btn, "RIGHT", -28, 0)
-    infoTxt:SetJustifyH("LEFT")
-    infoTxt:SetTextColor(infoColor[1], infoColor[2], infoColor[3])
-    btn.infoTxt = infoTxt
-
-    local routeBtn = _G.CreateFrame("Button", nil, btn)
-    routeBtn:SetSize(22, 22)
-    routeBtn:SetPoint("RIGHT", btn, "RIGHT", -2, 0)
-    if routeBtn.EnableMouse then routeBtn:EnableMouse(true) end
-    if routeBtn.RegisterForClicks then routeBtn:RegisterForClicks("LeftButtonUp") end
-    if routeBtn.SetFrameLevel then routeBtn:SetFrameLevel((btn:GetFrameLevel() or 1) + 2) end
-    if routeBtn.SetHighlightTexture then
-        local rHl = routeBtn:SetHighlightTexture("Interface\\AddOns\\ChronoRoute\\Assets\\Icon.tga", "ADD")
-        if rHl and rHl.SetVertexColor then rHl:SetVertexColor(1.00, 0.90, 0.35, 0.45) end
-    end
-
-    local rIcon = routeBtn:CreateTexture(nil, "ARTWORK")
-    rIcon:SetPoint("TOPLEFT", routeBtn, "TOPLEFT", 1, -1)
-    rIcon:SetPoint("BOTTOMRIGHT", routeBtn, "BOTTOMRIGHT", -1, 1)
-    rIcon:SetTexture("Interface\\AddOns\\ChronoRoute\\Assets\\Icon.tga")
-    if rIcon.SetVertexColor then rIcon:SetVertexColor(0.84, 0.84, 0.88, 0.72) end
-    routeBtn.icon = rIcon
-
-    btn.routeBtn = routeBtn
-    return btn
-end
-
 function VendorAlertBar:EnsureFrame()
     if self.frame or not _G.CreateFrame or not _G.UIParent then return self.frame end
 
+    local S = CR.UI.Shared
     local f = _G.CreateFrame("Frame", "ChronoRouteVendorAlertBar", _G.UIParent)
     f:SetSize(240, 56)
 
-    local ok, header = pcall(_G.CreateFrame, "Frame", "ChronoRouteVendorAlertHeader", f, "ObjectiveTrackerContainerHeaderTemplate")
-    if not ok or not header then
-        header = _G.CreateFrame("Frame", "ChronoRouteVendorAlertHeader", f)
-        local bgLine = header:CreateTexture(nil, "ARTWORK")
-        bgLine:SetPoint("BOTTOMLEFT", header, "BOTTOMLEFT", 0, 1)
-        bgLine:SetPoint("BOTTOMRIGHT", header, "BOTTOMRIGHT", 0, 1)
-        bgLine:SetHeight(1)
-        bgLine:SetColorTexture(0.78, 0.62, 0.24, 0.7)
-        local text = header:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-        text:SetPoint("LEFT", header, "LEFT", 8, 0)
-        text:SetTextColor(1, 0.82, 0)
-        header.Text = text
-    end
-    header:ClearAllPoints()
-    header:SetPoint("TOPLEFT", f, "TOPLEFT", 0, 0)
-    header:SetPoint("TOPRIGHT", f, "TOPRIGHT", 0, 0)
-    header:SetHeight(24)
-    if header.Text then
-        header.Text:SetText("Repair & Sell")
-        header.Text:SetJustifyH("LEFT")
-    end
-    if header.MinimizeButton then
-        header.MinimizeButton:Hide()
-    end
-
-    local closeBtn = _G.CreateFrame("Button", nil, header, "UIPanelCloseButton")
-    closeBtn:SetSize(18, 18)
-    closeBtn:SetPoint("RIGHT", header, "RIGHT", -2, 0)
-    closeBtn:SetScript("OnClick", function()
+    local header, closeBtn = S.CreateAlertHeader(f, "ChronoRouteVendorAlertHeader", "Repair & Sell", function()
         local vr = CR.Automation and CR.Automation.VendorRouting
         if vr then
             if vr.IsDetourActive and vr:IsDetourActive() and vr.CancelVendorDetour then
@@ -116,23 +38,17 @@ function VendorAlertBar:EnsureFrame()
     f.header = header
     f.closeBtn = closeBtn
 
-    local body = _G.CreateFrame("Frame", "ChronoRouteVendorAlertBody", f, "BackdropTemplate")
-    body:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, -2)
-    body:SetPoint("TOPRIGHT", header, "BOTTOMRIGHT", 0, -2)
-    body:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 0, 0)
-    body:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", 0, 0)
-    body:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8" })
-    body:SetBackdropColor(0, 0, 0, 0.42)
-    if body.EnableMouse then body:EnableMouse(false) end
+    local body = S.CreateAlertBody(f, header, "ChronoRouteVendorAlertBody")
     f.body = body
 
-    local divider = body:CreateTexture(nil, "ARTWORK")
-    divider:SetPoint("BOTTOMLEFT", body, "BOTTOMLEFT", 4, 0)
-    divider:SetPoint("BOTTOMRIGHT", body, "BOTTOMRIGHT", -4, 0)
-    divider:SetHeight(1)
-    divider:SetColorTexture(0.55, 0.44, 0.20, 0.45)
-
-    local vBtn = CreateRowButton("ChronoRouteVendorAlertBtn", body, "Interface\\Icons\\INV_Misc_Coin_01", { 0.55, 0.92, 0.65 })
+    local vBtn = S.CreateAlertRowButton(body, {
+        name = "ChronoRouteVendorAlertBtn",
+        iconTexture = "Interface\\Icons\\INV_Misc_Coin_01",
+        infoColor = { 0.55, 0.92, 0.65 },
+        height = 32,
+        textRightPad = -28,
+        includeRouteBtn = true,
+    })
     vBtn:SetPoint("TOPLEFT", body, "TOPLEFT", 4, -3)
     vBtn:SetPoint("TOPRIGHT", body, "TOPRIGHT", -4, -3)
     vBtn:SetScript("OnClick", function()
@@ -175,7 +91,14 @@ function VendorAlertBar:EnsureFrame()
         vBtn.routeBtn:SetScript("OnLeave", function() if _G.GameTooltip then _G.GameTooltip:Hide() end end)
     end
 
-    local ahBtn = CreateRowButton("ChronoRouteAHAlertBtn", body, "Interface\\Icons\\INV_Misc_Coin_02", { 1.00, 0.85, 0.35 })
+    local ahBtn = S.CreateAlertRowButton(body, {
+        name = "ChronoRouteAHAlertBtn",
+        iconTexture = "Interface\\Icons\\INV_Misc_Coin_02",
+        infoColor = { 1.00, 0.85, 0.35 },
+        height = 32,
+        textRightPad = -28,
+        includeRouteBtn = true,
+    })
     ahBtn:SetPoint("TOPLEFT", vBtn, "BOTTOMLEFT", 0, -2)
     ahBtn:SetPoint("TOPRIGHT", vBtn, "BOTTOMRIGHT", 0, -2)
     ahBtn:SetScript("OnClick", function()
@@ -231,30 +154,7 @@ function VendorAlertBar:EnsureFrame()
 end
 
 function VendorAlertBar:AnchorBelow(anchorFrame, explicitWidth)
-    if not anchorFrame then return end
-    if _G.InCombatLockdown and _G.InCombatLockdown() then
-        self._pendingAnchor = anchorFrame
-        self._pendingWidth = explicitWidth
-        return
-    end
-    local f = self:EnsureFrame()
-    if not f then return end
-    local w = explicitWidth or (anchorFrame.GetWidth and anchorFrame:GetWidth()) or 0
-    if self._lastFrame == f and self._lastAnchor == anchorFrame and self._lastAnchorWidth == w then
-        return
-    end
-    self._lastFrame = f
-    self._lastAnchor = anchorFrame
-    self._lastAnchorWidth = w
-    f:ClearAllPoints()
-    f:SetPoint("TOPLEFT", anchorFrame, "BOTTOMLEFT", 0, -3)
-    f:SetPoint("TOPRIGHT", anchorFrame, "BOTTOMRIGHT", 0, -3)
-    if type(w) == "number" and w > 0 then
-        if f.SetWidth then f:SetWidth(w) end
-        if f.header and f.header.SetWidth then
-            f.header:SetWidth(w)
-        end
-    end
+    return CR.UI.Shared.AnchorAlertBarBelow(self, anchorFrame, explicitWidth)
 end
 
 local function FormatVendorRowText(node, detourActive)
@@ -319,16 +219,6 @@ local function FormatAHRowText(node, ahActive, vr)
     return title, summary .. " — " .. action
 end
 
-local function HideAlertFrame(self, f)
-    if self._lastFrame ~= f or self._lastVisible ~= false then
-        f:Hide()
-        self._lastFrame = f
-        self._lastVisible = false
-        self._lastRenderSig = "hidden"
-        self._lastHeight = 0
-    end
-end
-
 function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
     local f = self:EnsureFrame()
     if not f then return 0 end
@@ -337,7 +227,7 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
     if CR.Config and CR.Config.Get and CR.Config:Get("showVendorBanner") == false then
         self._currentNode, self._currentSig = nil, nil
         self._currentAHNode, self._currentAHSig = nil, nil
-        HideAlertFrame(self, f)
+        CR.UI.Shared.HideAlertFrame(self, f)
         return 0
     end
 
@@ -345,7 +235,7 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
     if not vr or type(vr.GetBannerRecommendation) ~= "function" then
         self._currentNode, self._currentSig = nil, nil
         self._currentAHNode, self._currentAHSig = nil, nil
-        HideAlertFrame(self, f)
+        CR.UI.Shared.HideAlertFrame(self, f)
         return 0
     end
 
@@ -367,7 +257,7 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
     self._currentAHNode, self._currentAHSig = aNode, aSig
 
     if not vNode and not aNode then
-        HideAlertFrame(self, f)
+        CR.UI.Shared.HideAlertFrame(self, f)
         return 0
     end
 
@@ -417,16 +307,7 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
             vBtn:SetPoint("TOPRIGHT", f.body, "TOPRIGHT", -4, -3)
             self._vBtnAnchored = true
         end
-        if vBtn.routeBtn then
-            if vBtn.routeBtn.SetAlpha then vBtn.routeBtn:SetAlpha(1.0) end
-            if vBtn.routeBtn.icon and vBtn.routeBtn.icon.SetVertexColor then
-                if vActive then
-                    vBtn.routeBtn.icon:SetVertexColor(1.00, 0.84, 0.16, 1.00)
-                else
-                    vBtn.routeBtn.icon:SetVertexColor(0.84, 0.84, 0.88, 0.72)
-                end
-            end
-        end
+        CR.UI.Shared.UpdateRouteButtonColor(vBtn.routeBtn, vActive)
         if vBtn.Show then vBtn:Show() end
     elseif vBtn and vBtn.Hide then
         vBtn:Hide()
@@ -447,16 +328,7 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
             end
             self._lastAhAnchoredToVendor = anchoredToVendor
         end
-        if ahBtn.routeBtn then
-            if ahBtn.routeBtn.SetAlpha then ahBtn.routeBtn:SetAlpha(1.0) end
-            if ahBtn.routeBtn.icon and ahBtn.routeBtn.icon.SetVertexColor then
-                if aActive then
-                    ahBtn.routeBtn.icon:SetVertexColor(1.00, 0.84, 0.16, 1.00)
-                else
-                    ahBtn.routeBtn.icon:SetVertexColor(0.84, 0.84, 0.88, 0.72)
-                end
-            end
-        end
+        CR.UI.Shared.UpdateRouteButtonColor(ahBtn.routeBtn, aActive)
         if ahBtn.Show then ahBtn:Show() end
     elseif ahBtn and ahBtn.Hide then
         ahBtn:Hide()

@@ -37,7 +37,44 @@ function Scoring:IsLevelRelevantDungeon(quest, playerLevel)
     return playerLevel >= (minL - 2) and playerLevel <= (maxL + 3)
 end
 
-function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collapsed)
+local function CompareClusterRate(a, b)
+    if math.abs(a.corridorRate - b.corridorRate) > 1e-6 then
+        return a.corridorRate > b.corridorRate
+    end
+    local ai, bi = a.cluster.id, b.cluster.id
+    if type(ai) == type(bi) and (type(ai) == "string" or type(ai) == "number") then
+        return ai < bi
+    end
+    return tostring(ai) < tostring(bi)
+end
+
+local function CompareClusterScore(a, b)
+    if math.abs(a.score - b.score) > 1e-6 then return a.score > b.score end
+    if math.abs(a.travelSec - b.travelSec) > 1e-6 then return a.travelSec < b.travelSec end
+    local ai, bi = a.cluster.id, b.cluster.id
+    if type(ai) == type(bi) and (type(ai) == "string" or type(ai) == "number") then
+        return ai < bi
+    end
+    return tostring(ai) < tostring(bi)
+end
+
+local function ShouldExcludeDeferredOrGrey(cm, cqpEnabled, questCount, hasNonDeferredQuest, hasActiveWork, turninCount, hasGreyOnly, allowGreyExtra, unlocksGate, hasCriticalClass, nonGreyDownstreamSum, totalXP, denom)
+    if cqpEnabled and questCount > 0 and not hasNonDeferredQuest and not hasActiveWork and turninCount == 0 then
+        return true
+    end
+    if hasGreyOnly and turninCount == 0 and allowGreyExtra and not unlocksGate and not hasCriticalClass then
+        local isBridge = cm
+            and nonGreyDownstreamSum >= (cm.GREY_BRIDGE_MIN_DOWNSTREAM_XP or 1500)
+            and denom <= (cm.GREY_BRIDGE_MAX_DENOM_SEC or 180)
+            and ((totalXP / denom) >= (cm.GREY_BRIDGE_MIN_XPS or 25))
+        if not isBridge then
+            return true
+        end
+    end
+    return false
+end
+
+function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collapsed, lockedRepReasonSet)
     local mode = (config and config.mode) or "auto"
     local preset = (config and config.autoPreset) or "leveling"
     local playerLevel = (snapshot and snapshot.level) or 1
@@ -151,12 +188,18 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
                 totalRep = totalRep + (rep.amount or 0)
             end
             if collapsed and collapsed.unlockByFaction and collapsed.unlockByFaction[rep.factionID] then
-                -- Boost rep providers when another eligible/locked quest is gated on this faction
-                for _, lockedNode in ipairs(collapsed.lockedNodes or {}) do
-                    local st = collapsed.nodeStates[lockedNode.id]
-                    if st and st.reason == ("min_rep:" .. tostring(rep.factionID)) then
+                if lockedRepReasonSet then
+                    if lockedRepReasonSet[rep.factionID] then
                         unlocksGate = true
-                        break
+                    end
+                else
+                    local reasonKey = "min_rep:" .. tostring(rep.factionID)
+                    for _, lockedNode in ipairs(collapsed.lockedNodes or {}) do
+                        local st = collapsed.nodeStates[lockedNode.id]
+                        if st and st.reason == reasonKey then
+                            unlocksGate = true
+                            break
+                        end
                     end
                 end
             end
@@ -176,17 +219,8 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
             if dungeonNonTurninCount > 0 then return -1, travelSec end
             if allUnlocatable and turninCount == 0 then return -1, travelSec end
             if allRepeatable and not unlocksGate and turninCount == 0 then return -1, travelSec end
-            if cqpEnabled and questCount > 0 and not hasNonDeferredQuest and not hasActiveWork and turninCount == 0 then
+            if ShouldExcludeDeferredOrGrey(cm, cqpEnabled, questCount, hasNonDeferredQuest, hasActiveWork, turninCount, hasGreyOnly, true, unlocksGate, hasCriticalClass, nonGreyDownstreamSum, totalXP, denom) then
                 return -1, travelSec
-            end
-            if hasGreyOnly and turninCount == 0 and not unlocksGate and not hasCriticalClass then
-                local isBridge = cm
-                    and nonGreyDownstreamSum >= (cm.GREY_BRIDGE_MIN_DOWNSTREAM_XP or 1500)
-                    and denom <= (cm.GREY_BRIDGE_MAX_DENOM_SEC or 180)
-                    and ((totalXP / denom) >= (cm.GREY_BRIDGE_MIN_XPS or 25))
-                if not isBridge then
-                    return -1, travelSec
-                end
             end
             score = (totalXP + (unlocksGate and 1500 or 0)) / denom
         elseif preset == "dungeons" then
@@ -195,17 +229,8 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
                 return -1, travelSec
             end
             if allRepeatable and not unlocksGate and turninCount == 0 then return -1, travelSec end
-            if cqpEnabled and questCount > 0 and not hasNonDeferredQuest and not hasActiveWork and turninCount == 0 then
+            if ShouldExcludeDeferredOrGrey(cm, cqpEnabled, questCount, hasNonDeferredQuest, hasActiveWork, turninCount, hasGreyOnly, relevantDungeonCount == 0, unlocksGate, hasCriticalClass, nonGreyDownstreamSum, totalXP, denom) then
                 return -1, travelSec
-            end
-            if hasGreyOnly and turninCount == 0 and relevantDungeonCount == 0 and not unlocksGate and not hasCriticalClass then
-                local isBridge = cm
-                    and nonGreyDownstreamSum >= (cm.GREY_BRIDGE_MIN_DOWNSTREAM_XP or 1500)
-                    and denom <= (cm.GREY_BRIDGE_MAX_DENOM_SEC or 180)
-                    and ((totalXP / denom) >= (cm.GREY_BRIDGE_MIN_XPS or 25))
-                if not isBridge then
-                    return -1, travelSec
-                end
             end
             local dungeonBonus = relevantDungeonCount > 0 and 1.35 or 1.0
             score = ((totalXP + (relevantDungeonCount * 1500)) * dungeonBonus) / denom
@@ -270,10 +295,24 @@ end
 function Scoring:RankClusters(clusters, fromPos, snapshot, config, oracle, collapsed, maybeYield)
     local entries = {}
     local byCluster = {}
+    local lockedRepReasonSet = nil
+    if collapsed and collapsed.lockedNodes and collapsed.nodeStates then
+        for _, lockedNode in ipairs(collapsed.lockedNodes) do
+            local st = collapsed.nodeStates[lockedNode.id]
+            local r = st and st.reason
+            if type(r) == "string" and r:sub(1, 8) == "min_rep:" then
+                local fid = tonumber(r:sub(9))
+                if fid then
+                    lockedRepReasonSet = lockedRepReasonSet or {}
+                    lockedRepReasonSet[fid] = true
+                end
+            end
+        end
+    end
 
     for _, cluster in ipairs(clusters or {}) do
         if maybeYield then maybeYield() end
-        local baseScore, travelSec, denom = self:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collapsed)
+        local baseScore, travelSec, denom = self:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collapsed, lockedRepReasonSet)
         if baseScore >= 0 then
             local entry = {
                 cluster = cluster,
@@ -337,12 +376,7 @@ function Scoring:RankClusters(clusters, fromPos, snapshot, config, oracle, colla
     -- Dinkelbach parametric fractional efficiency lambda* over top K corridor rates
     local byRate = {}
     for i = 1, #entries do byRate[i] = entries[i] end
-    table.sort(byRate, function(a, b)
-        if math.abs(a.corridorRate - b.corridorRate) > 1e-6 then
-            return a.corridorRate > b.corridorRate
-        end
-        return tostring(a.cluster.id) < tostring(b.cluster.id)
-    end)
+    table.sort(byRate, CompareClusterRate)
 
     local kWindow = math.min(5, #byRate)
     local sumTopV, sumTopDenom = 0, 0
@@ -359,11 +393,7 @@ function Scoring:RankClusters(clusters, fromPos, snapshot, config, oracle, colla
         entry.score = entry.corridorRate * dinkelbachFactor
     end
 
-    table.sort(entries, function(a, b)
-        if math.abs(a.score - b.score) > 1e-6 then return a.score > b.score end
-        if math.abs(a.travelSec - b.travelSec) > 1e-6 then return a.travelSec < b.travelSec end
-        return tostring(a.cluster.id) < tostring(b.cluster.id)
-    end)
+    table.sort(entries, CompareClusterScore)
 
     return entries
 end

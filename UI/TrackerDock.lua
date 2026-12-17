@@ -1112,6 +1112,37 @@ function TrackerDock:ScheduleRelayout(delay)
     end
 end
 
+local function IsBarShown(bar)
+    return bar and bar.frame and bar.frame.IsShown and bar.frame:IsShown() == true
+end
+
+local function LayoutAlertBars(anchorFrame, width, anchorXPFirst)
+    local xp = CR.UI.XPBuffBar
+    local xpH = 0
+    if xp then
+        if xp.RefreshIfChanged then
+            if anchorXPFirst and xp.AnchorBelow then
+                xp:AnchorBelow(anchorFrame, width)
+            end
+            xp:RefreshIfChanged(anchorFrame, width)
+            xpH = (xp.GetActiveHeight and xp:GetActiveHeight()) or 0
+        elseif xp.Refresh then
+            if anchorXPFirst and xp.AnchorBelow then xp:AnchorBelow(anchorFrame, width) end
+            xpH = xp:Refresh(anchorFrame, nil, nil, width) or 0
+        end
+    end
+    local dungeonAnchor = (xpH > 0 and IsBarShown(xp)) and xp.frame or anchorFrame
+    local db = CR.UI.DungeonRecommendBar
+    local dungeonH = (db and db.Refresh and db:Refresh(dungeonAnchor, CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph, width)) or 0
+    local vendorAnchor = (dungeonH > 0 and IsBarShown(db)) and db.frame or dungeonAnchor
+    local vb = CR.UI.VendorAlertBar
+    local vendorH = (vb and vb.Refresh and vb:Refresh(vendorAnchor, CR.lastSnapshot, CR.currentPlan, width)) or 0
+    local trainerAnchor = (vendorH > 0 and IsBarShown(vb)) and vb.frame or vendorAnchor
+    local tb = CR.UI.ClassTrainerAlertBar
+    local trainerH = (tb and tb.Refresh and tb:Refresh(trainerAnchor, CR.lastSnapshot, CR.currentPlan, width)) or 0
+    return xpH + dungeonH + vendorH + trainerH
+end
+
 function TrackerDock:Relayout()
     local prof = CR.Profiler
     local t0, m0 = prof and prof:Begin("TrackerDock:Relayout")
@@ -1229,36 +1260,9 @@ function TrackerDock:Relayout()
             st.lastDockY = dockY
         end
 
-        local xpH = 0
-        if CR.UI.XPBuffBar then
-            if CR.UI.XPBuffBar.RefreshIfChanged then
-                if dockMoved and CR.UI.XPBuffBar.AnchorBelow then
-                    CR.UI.XPBuffBar:AnchorBelow(f, visualWidth)
-                end
-                CR.UI.XPBuffBar:RefreshIfChanged(f, visualWidth)
-                xpH = (CR.UI.XPBuffBar.GetActiveHeight and CR.UI.XPBuffBar:GetActiveHeight()) or 0
-            elseif CR.UI.XPBuffBar.Refresh then
-                if CR.UI.XPBuffBar.AnchorBelow then CR.UI.XPBuffBar:AnchorBelow(f, visualWidth) end
-                xpH = CR.UI.XPBuffBar:Refresh(f, nil, nil, visualWidth) or 0
-            end
-        end
-        local xpShown = (xpH > 0 and CR.UI.XPBuffBar and CR.UI.XPBuffBar.frame
-            and CR.UI.XPBuffBar.frame.IsShown and CR.UI.XPBuffBar.frame:IsShown() == true)
-        local dungeonAnchor = (xpShown and CR.UI.XPBuffBar.frame) or f
-        local dungeonH = (CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.Refresh
-            and CR.UI.DungeonRecommendBar:Refresh(dungeonAnchor, CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph, visualWidth)) or 0
-        local dungeonShown = (dungeonH > 0 and CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.frame
-            and CR.UI.DungeonRecommendBar.frame.IsShown and CR.UI.DungeonRecommendBar.frame:IsShown() == true)
-        local vendorAnchor = (dungeonShown and CR.UI.DungeonRecommendBar.frame) or dungeonAnchor
-        local vendorH = (CR.UI.VendorAlertBar and CR.UI.VendorAlertBar.Refresh
-            and CR.UI.VendorAlertBar:Refresh(vendorAnchor, CR.lastSnapshot, CR.currentPlan, visualWidth)) or 0
-        local vendorShown = (vendorH > 0 and CR.UI.VendorAlertBar and CR.UI.VendorAlertBar.frame
-            and CR.UI.VendorAlertBar.frame.IsShown and CR.UI.VendorAlertBar.frame:IsShown() == true)
-        local trainerAnchor = (vendorShown and CR.UI.VendorAlertBar.frame) or vendorAnchor
-        local trainerH = (CR.UI.ClassTrainerAlertBar and CR.UI.ClassTrainerAlertBar.Refresh
-            and CR.UI.ClassTrainerAlertBar:Refresh(trainerAnchor, CR.lastSnapshot, CR.currentPlan, visualWidth)) or 0
+        local barsH = LayoutAlertBars(f, visualWidth, dockMoved)
         local dockH = f:GetHeight() or 88
-        local reserved = dockH + xpH + dungeonH + vendorH + trainerH + self.GAP
+        local reserved = dockH + barsH + self.GAP
 
         local minVisible = math.min(st.rootHeight, self.MIN_TRACKER_HEIGHT)
         local minTop = self.SCREEN_MARGIN + minVisible * st.scale
@@ -1306,31 +1310,7 @@ function TrackerDock:Relayout()
     f:SetWidth(240)
     f:ClearAllPoints()
     f:SetPoint("TOPRIGHT", uiParent, "TOPRIGHT", -28, -220)
-    local xpH = 0
-    if CR.UI.XPBuffBar then
-        if CR.UI.XPBuffBar.RefreshIfChanged then
-            CR.UI.XPBuffBar:RefreshIfChanged(f, 240)
-            xpH = (CR.UI.XPBuffBar.GetActiveHeight and CR.UI.XPBuffBar:GetActiveHeight()) or 0
-        elseif CR.UI.XPBuffBar.Refresh then
-            xpH = CR.UI.XPBuffBar:Refresh(f, nil, nil, 240) or 0
-        end
-    end
-    local xpShown = (xpH > 0 and CR.UI.XPBuffBar and CR.UI.XPBuffBar.frame
-        and CR.UI.XPBuffBar.frame.IsShown and CR.UI.XPBuffBar.frame:IsShown() == true)
-    local dungeonAnchor = (xpShown and CR.UI.XPBuffBar.frame) or f
-    local dungeonH = (CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.Refresh
-        and CR.UI.DungeonRecommendBar:Refresh(dungeonAnchor, CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph, 240)) or 0
-    local dungeonShown = (dungeonH > 0 and CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.frame
-        and CR.UI.DungeonRecommendBar.frame.IsShown and CR.UI.DungeonRecommendBar.frame:IsShown() == true)
-    local vendorAnchor = (dungeonShown and CR.UI.DungeonRecommendBar.frame) or dungeonAnchor
-    local vendorH = (CR.UI.VendorAlertBar and CR.UI.VendorAlertBar.Refresh
-        and CR.UI.VendorAlertBar:Refresh(vendorAnchor, CR.lastSnapshot, CR.currentPlan, 240)) or 0
-    local vendorShown = (vendorH > 0 and CR.UI.VendorAlertBar and CR.UI.VendorAlertBar.frame
-        and CR.UI.VendorAlertBar.frame.IsShown and CR.UI.VendorAlertBar.frame:IsShown() == true)
-    local trainerAnchor = (vendorShown and CR.UI.VendorAlertBar.frame) or vendorAnchor
-    if CR.UI.ClassTrainerAlertBar and CR.UI.ClassTrainerAlertBar.Refresh then
-        CR.UI.ClassTrainerAlertBar:Refresh(trainerAnchor, CR.lastSnapshot, CR.currentPlan, 240)
-    end
+    LayoutAlertBars(f, 240, false)
     if prof and t0 then prof:End("TrackerDock:Relayout", t0, m0, "standalone") end
 end
 
@@ -1863,7 +1843,6 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
 
     if f.body then f.body:Show() end
     f.stepText:Show()
-    if f.dirText then f.dirText:Show() end
     f.subText:Show()
 
     local graph = plan and plan.graph

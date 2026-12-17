@@ -79,87 +79,27 @@ end
 function DungeonRecommendBar:EnsureFrame()
     if self.frame or not _G.CreateFrame or not _G.UIParent then return self.frame end
 
+    local S = CR.UI.Shared
     local f = _G.CreateFrame("Frame", "ChronoRouteDungeonBanner", _G.UIParent)
     f:SetSize(240, 56)
 
-    local ok, header = pcall(_G.CreateFrame, "Frame", "ChronoRouteDungeonHeader", f, "ObjectiveTrackerContainerHeaderTemplate")
-    if not ok or not header then
-        header = _G.CreateFrame("Frame", "ChronoRouteDungeonHeader", f)
-        local bgLine = header:CreateTexture(nil, "ARTWORK")
-        bgLine:SetPoint("BOTTOMLEFT", header, "BOTTOMLEFT", 0, 1)
-        bgLine:SetPoint("BOTTOMRIGHT", header, "BOTTOMRIGHT", 0, 1)
-        bgLine:SetHeight(1)
-        bgLine:SetColorTexture(0.78, 0.62, 0.24, 0.7)
-        local text = header:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-        text:SetPoint("LEFT", header, "LEFT", 8, 0)
-        text:SetTextColor(1, 0.82, 0)
-        header.Text = text
-    end
-    header:ClearAllPoints()
-    header:SetPoint("TOPLEFT", f, "TOPLEFT", 0, 0)
-    header:SetPoint("TOPRIGHT", f, "TOPRIGHT", 0, 0)
-    header:SetHeight(24)
-    if header.Text then
-        header.Text:SetText("Recommended Dungeon")
-        header.Text:SetJustifyH("LEFT")
-    end
-    if header.MinimizeButton then
-        header.MinimizeButton:Hide()
-    end
-
-    local closeBtn = _G.CreateFrame("Button", nil, header, "UIPanelCloseButton")
-    closeBtn:SetSize(18, 18)
-    closeBtn:SetPoint("RIGHT", header, "RIGHT", -2, 0)
-    closeBtn:SetScript("OnClick", function()
+    local header, closeBtn = S.CreateAlertHeader(f, "ChronoRouteDungeonHeader", "Recommended Dungeon", function()
         DungeonRecommendBar:Dismiss()
     end)
     f.header = header
     f.closeBtn = closeBtn
 
-    local body = _G.CreateFrame("Frame", "ChronoRouteDungeonBody", f, "BackdropTemplate")
-    body:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, -2)
-    body:SetPoint("TOPRIGHT", header, "BOTTOMRIGHT", 0, -2)
-    body:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 0, 0)
-    body:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", 0, 0)
-    body:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8" })
-    body:SetBackdropColor(0, 0, 0, 0.42)
-    if body.EnableMouse then body:EnableMouse(false) end
+    local body = S.CreateAlertBody(f, header, "ChronoRouteDungeonBody")
     f.body = body
 
-    local divider = body:CreateTexture(nil, "ARTWORK")
-    divider:SetPoint("BOTTOMLEFT", body, "BOTTOMLEFT", 4, 0)
-    divider:SetPoint("BOTTOMRIGHT", body, "BOTTOMRIGHT", -4, 0)
-    divider:SetHeight(1)
-    divider:SetColorTexture(0.55, 0.44, 0.20, 0.45)
-
-    local btn = _G.CreateFrame("Button", "ChronoRouteDungeonBannerBtn", body)
+    local btn = S.CreateAlertRowButton(body, {
+        name = "ChronoRouteDungeonBannerBtn",
+        iconTexture = "Interface\\Icons\\INV_Misc_Map_01",
+        infoColor = { 0.55, 0.85, 1.0 },
+        textRightPad = -4,
+    })
     btn:SetPoint("TOPLEFT", body, "TOPLEFT", 4, -3)
     btn:SetPoint("BOTTOMRIGHT", body, "BOTTOMRIGHT", -30, 3)
-    if btn.EnableMouse then btn:EnableMouse(true) end
-    if btn.RegisterForClicks then btn:RegisterForClicks("LeftButtonUp") end
-    if btn.SetFrameLevel then btn:SetFrameLevel((body:GetFrameLevel() or 1) + 5) end
-    btn:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD")
-
-    local icon = btn:CreateTexture(nil, "ARTWORK")
-    icon:SetSize(20, 20)
-    icon:SetPoint("LEFT", btn, "LEFT", 4, 0)
-    icon:SetTexture("Interface\\Icons\\INV_Misc_Map_01")
-    icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-    btn.icon = icon
-
-    local titleTxt = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    titleTxt:SetPoint("TOPLEFT", icon, "TOPRIGHT", 6, 2)
-    titleTxt:SetPoint("RIGHT", btn, "RIGHT", -4, 0)
-    titleTxt:SetJustifyH("LEFT")
-    titleTxt:SetTextColor(1, 0.85, 0.25)
-    btn.titleTxt = titleTxt
-
-    local infoTxt = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    infoTxt:SetPoint("TOPLEFT", titleTxt, "BOTTOMLEFT", 0, -2)
-    infoTxt:SetPoint("RIGHT", btn, "RIGHT", -4, 0)
-    infoTxt:SetJustifyH("LEFT")
-    infoTxt:SetTextColor(0.55, 0.85, 1.0)
-    btn.infoTxt = infoTxt
 
     btn:SetScript("OnClick", function()
         local rec = DungeonRecommendBar._currentRec
@@ -180,23 +120,8 @@ function DungeonRecommendBar:EnsureFrame()
         if _G.GameTooltip then _G.GameTooltip:Hide() end
     end)
 
-    local routeBtn = _G.CreateFrame("Button", "ChronoRouteDungeonRouteBtn", body)
-    routeBtn:SetSize(22, 22)
+    local routeBtn = S.CreateCircularRouteButton(body, "ChronoRouteDungeonRouteBtn", 6)
     routeBtn:SetPoint("RIGHT", body, "RIGHT", -5, 0)
-    if routeBtn.EnableMouse then routeBtn:EnableMouse(true) end
-    if routeBtn.RegisterForClicks then routeBtn:RegisterForClicks("LeftButtonUp") end
-    if routeBtn.SetFrameLevel then routeBtn:SetFrameLevel((body:GetFrameLevel() or 1) + 6) end
-    if routeBtn.SetHighlightTexture then
-        local rHl = routeBtn:SetHighlightTexture("Interface\\AddOns\\ChronoRoute\\Assets\\Icon.tga", "ADD")
-        if rHl and rHl.SetVertexColor then rHl:SetVertexColor(1.00, 0.90, 0.35, 0.45) end
-    end
-
-    local rIcon = routeBtn:CreateTexture(nil, "ARTWORK")
-    rIcon:SetPoint("TOPLEFT", routeBtn, "TOPLEFT", 1, -1)
-    rIcon:SetPoint("BOTTOMRIGHT", routeBtn, "BOTTOMRIGHT", -1, 1)
-    rIcon:SetTexture("Interface\\AddOns\\ChronoRoute\\Assets\\Icon.tga")
-    if rIcon.SetVertexColor then rIcon:SetVertexColor(0.84, 0.84, 0.88, 0.72) end
-    routeBtn.icon = rIcon
 
     routeBtn:SetScript("OnClick", function()
         local rec = DungeonRecommendBar._currentRec
@@ -231,33 +156,11 @@ function DungeonRecommendBar:EnsureFrame()
 end
 
 function DungeonRecommendBar:AnchorBelow(anchorFrame, explicitWidth)
-    if not anchorFrame then return end
-    if _G.InCombatLockdown and _G.InCombatLockdown() then
-        self._pendingAnchor = anchorFrame
-        self._pendingWidth = explicitWidth
-        return
-    end
-    local f = self:EnsureFrame()
-    if not f then return end
-    local w = explicitWidth or (anchorFrame.GetWidth and anchorFrame:GetWidth()) or 0
-    if self._lastFrame == f and self._lastAnchor == anchorFrame and self._lastAnchorWidth == w then
-        return
-    end
-    self._lastFrame = f
-    self._lastAnchor = anchorFrame
-    self._lastAnchorWidth = w
-    f:ClearAllPoints()
-    f:SetPoint("TOPLEFT", anchorFrame, "BOTTOMLEFT", 0, -3)
-    f:SetPoint("TOPRIGHT", anchorFrame, "BOTTOMRIGHT", 0, -3)
-    if type(w) == "number" and w > 0 then
-        if f.SetWidth then f:SetWidth(w) end
-        if f.header and f.header.SetWidth then
-            f.header:SetWidth(w)
-        end
-    end
+    return CR.UI.Shared.AnchorAlertBarBelow(self, anchorFrame, explicitWidth)
 end
 
 function DungeonRecommendBar:Refresh(anchorFrame, snapshot, graph, explicitWidth)
+    local S = CR.UI.Shared
     local f = self:EnsureFrame()
     if not f then return 0 end
     if anchorFrame then self:AnchorBelow(anchorFrame, explicitWidth) end
@@ -265,13 +168,7 @@ function DungeonRecommendBar:Refresh(anchorFrame, snapshot, graph, explicitWidth
     local rec = self:GetRecommendedDungeon(snapshot, graph)
     self._currentRec = rec
     if not rec then
-        if self._lastFrame ~= f or self._lastVisible ~= false then
-            f:Hide()
-            self._lastFrame = f
-            self._lastVisible = false
-            self._lastRenderSig = "hidden"
-            self._lastHeight = 0
-        end
+        S.HideAlertFrame(self, f)
         return 0
     end
 
@@ -304,16 +201,7 @@ function DungeonRecommendBar:Refresh(anchorFrame, snapshot, graph, explicitWidth
 
     f.button.titleTxt:SetText(title)
     f.button.infoTxt:SetText(info)
-    if f.routeBtn then
-        if f.routeBtn.SetAlpha then f.routeBtn:SetAlpha(1.0) end
-        if f.routeBtn.icon and f.routeBtn.icon.SetVertexColor then
-            if isActive then
-                f.routeBtn.icon:SetVertexColor(1.00, 0.84, 0.16, 1.00)
-            else
-                f.routeBtn.icon:SetVertexColor(0.84, 0.84, 0.88, 0.72)
-            end
-        end
-    end
+    CR.UI.Shared.UpdateRouteButtonColor(f.routeBtn, isActive)
     f:SetHeight(totalH)
     f:Show()
     self._lastFrame = f

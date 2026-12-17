@@ -40,6 +40,17 @@ RouteSolver.SWITCH_COST_PREFIX_HORIZON = 5
 RouteSolver.MAX_GEODESIC_HEAD_PROBES = 6
 RouteSolver.GEODESIC_PROBE_MAX_YARDS = 3500
 
+local function CompareIDs(a, b)
+    if type(a) == type(b) and (type(a) == "string" or type(a) == "number") then
+        return a < b
+    end
+    return tostring(a) < tostring(b)
+end
+
+local function CompareProbeByEstSec(a, b)
+    return a.estSec < b.estSec
+end
+
 local function SortedNumericKeys(tbl)
     local keys = {}
     for k in pairs(tbl or {}) do
@@ -1614,26 +1625,41 @@ local function IsHardLockedPickupState(st)
     return true
 end
 
+local _editDistA, _editDistB, _editDistDp = {}, {}, {}
+
 function RouteSolver:ComputePrefixEditDistance(oldNodes, newNodes, horizon)
     local h = horizon or self.SWITCH_COST_PREFIX_HORIZON or 5
-    local a, b = {}, {}
-    for i = 1, math.min(h, #(oldNodes or {})) do
-        local n = oldNodes[i]
-        a[#a + 1] = (n and n.id) or ""
-    end
-    for i = 1, math.min(h, #(newNodes or {})) do
-        local n = newNodes[i]
-        b[#b + 1] = (n and n.id) or ""
-    end
-    local na, nb = #a, #b
-    if na == 0 and nb == 0 then return 0, 0 end
-    local dp = {}
-    for i = 0, na do dp[i] = { [0] = i } end
-    for j = 1, nb do dp[0][j] = j end
+    local a, b = _editDistA, _editDistB
+    local na = math.min(h, #(oldNodes or {}))
     for i = 1, na do
+        local n = oldNodes[i]
+        a[i] = (n and n.id) or ""
+    end
+    local nb = math.min(h, #(newNodes or {}))
+    for i = 1, nb do
+        local n = newNodes[i]
+        b[i] = (n and n.id) or ""
+    end
+    if na == 0 and nb == 0 then return 0, 0 end
+    local dp = _editDistDp
+    for i = 0, na do
+        local row = dp[i]
+        if not row then row = {}; dp[i] = row end
+        row[0] = i
+    end
+    local row0 = dp[0]
+    for j = 1, nb do row0[j] = j end
+    for i = 1, na do
+        local rowI = dp[i]
+        local rowPrev = dp[i - 1]
+        local ai = a[i]
         for j = 1, nb do
-            local cost = (a[i] == b[j]) and 0 or 1
-            dp[i][j] = math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost)
+            local cost = (ai == b[j]) and 0 or 1
+            local del = rowPrev[j] + 1
+            local ins = rowI[j - 1] + 1
+            local sub = rowPrev[j - 1] + cost
+            local m = (del < ins) and del or ins
+            rowI[j] = (sub < m) and sub or m
         end
     end
     local raw = dp[na][nb]
@@ -2508,9 +2534,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                 end
             end
             if #probeCands > 1 then
-                table.sort(probeCands, function(a, b)
-                    return a.estSec < b.estSec
-                end)
+                table.sort(probeCands, CompareProbeByEstSec)
             end
             local batchCache = {}
             local anyFreshProbe = false
@@ -2529,56 +2553,46 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
 
         local totalRollout = math.max(1, #remaining)
         local safety = 0
-        job.stage = "rollout"
-        while #remaining > 0 and safety < 256 do
-            safety = safety + 1
-            job.progress = 0.20 + 0.58 * (math.min(safety, totalRollout) / totalRollout)
-            local evalSnap = snapshot
-            if rolloutHearthCtx then
-                rolloutHearthCtx.stepSnap.hearthReady = (not rolloutHearthUsed) and (rolloutElapsed >= rolloutReadyAt)
-                evalSnap = rolloutHearthCtx.stepSnap
-            end
-            local function findBestCandidate(enforceCapGate)
-                local bestIdx, bestCost, bestLoc, bestTravel, bestMode = nil, math.huge, nil, 0, nil
-                local lowSlots = hasExplicitCap and ((logCap - simLogCount) <= 2)
-                for i, node in ipairs(remaining) do
-                    local qDelta = QuestLogDelta(node, collapsed.graph, snapshot)
-                    local capBlocked = enforceCapGate and qDelta > 0 and (simLogCount + qDelta) > logCap
-                    if not capBlocked and IsNodeSatisfied(node, doneNodes, collapsed.graph, snapshot, collapsed) then
-                        local loc = BestNodeLocation(node, curPos, nil, oracle, evalSnap) or curPos
-                        local t, mode = oracle:EstimateTravelSeconds(curPos, loc, evalSnap)
-                        local cost
-                        if isTurninAll then
-                            local hubBonus = (loc and LocationPairDistance(curPos, loc) <= self.HUB_BATCH_RADIUS_YARDS) and -1.5 or 0
-                            cost = t + hubBonus
-                        else
-                            local kindWeight = (node.kind == "turnin" and (lowSlots and -55 or -14))
-                                or (node.kind == "pickup" and -4)
-                                or 0
+        local function findBestCandidate(enforceCapGate, evalSnap)
+            local bestIdx, bestCost, bestLoc, bestTravel, bestMode = nil, math.huge, nil, 0, nil
+            local lowSlots = hasExplicitCap and ((logCap - simLogCount) <= 2)
+            for i, node in ipairs(remaining) do
+                local qDelta = QuestLogDelta(node, collapsed.graph, snapshot)
+                local capBlocked = enforceCapGate and qDelta > 0 and (simLogCount + qDelta) > logCap
+                if not capBlocked and IsNodeSatisfied(node, doneNodes, collapsed.graph, snapshot, collapsed) then
+                    local loc = BestNodeLocation(node, curPos, nil, oracle, evalSnap) or curPos
+                    local t, mode = oracle:EstimateTravelSeconds(curPos, loc, evalSnap)
+                    local cost
+                    if isTurninAll then
+                        local hubBonus = (loc and LocationPairDistance(curPos, loc) <= self.HUB_BATCH_RADIUS_YARDS) and -1.5 or 0
+                        cost = t + hubBonus
+                    else
+                        local kindWeight = (node.kind == "turnin" and (lowSlots and -55 or -14))
+                            or (node.kind == "pickup" and -4)
+                            or 0
 
-                            -- Co-finisher hub batching holdback: avoid premature turn-in trip if another quest's field work turns in at same hub
-                            local holdbackPenalty = 0
-                            if node.kind == "turnin" and t > 8 and not lowSlots and loc then
-                                for _, w in ipairs(remaining) do
-                                    if w ~= node and w.kind ~= "turnin" and w.questID and w.questID ~= node.questID then
-                                        local wTurnin = remainingTurninByQuest[w.questID]
-                                        local wRemSteps = remainingNonTurninCount[w.questID] or 0
-                                        if wTurnin and wRemSteps <= 2 and IsNodeSatisfied(w, doneNodes, collapsed.graph, snapshot, collapsed) then
-                                            local wTurnLoc = BestNodeLocation(wTurnin, loc, nil, oracle, evalSnap)
-                                            if wTurnLoc and LocationPairDistance(loc, wTurnLoc) <= self.HUB_BATCH_RADIUS_YARDS then
-                                                local wLoc = BestNodeLocation(w, curPos, loc, oracle, evalSnap)
-                                                if wLoc then
-                                                    local dCurW = LocationPairDistance(curPos, wLoc)
-                                                    if dCurW == math.huge or dCurW <= (self.HUB_HOLDBACK_MAX_FIELD_SEC * 14) then
-                                                        local tCurW = oracle:EstimateTravelSeconds(curPos, wLoc, evalSnap)
-                                                        if tCurW <= self.HUB_HOLDBACK_MAX_FIELD_SEC then
-                                                            local tWHub = oracle:EstimateTravelSeconds(wLoc, loc, evalSnap)
-                                                            local roundTripSavings = (t + tWHub) - tCurW
-                                                            if roundTripSavings > 18 then
-                                                                local pen = math.min(95, roundTripSavings + (w.estimatedWorkSeconds or 45))
-                                                                if pen > holdbackPenalty then
-                                                                    holdbackPenalty = pen
-                                                                end
+                        -- Co-finisher hub batching holdback: avoid premature turn-in trip if another quest's field work turns in at same hub
+                        local holdbackPenalty = 0
+                        if node.kind == "turnin" and t > 8 and not lowSlots and loc then
+                            for _, w in ipairs(remaining) do
+                                if w ~= node and w.kind ~= "turnin" and w.questID and w.questID ~= node.questID then
+                                    local wTurnin = remainingTurninByQuest[w.questID]
+                                    local wRemSteps = remainingNonTurninCount[w.questID] or 0
+                                    if wTurnin and wRemSteps <= 2 and IsNodeSatisfied(w, doneNodes, collapsed.graph, snapshot, collapsed) then
+                                        local wTurnLoc = BestNodeLocation(wTurnin, loc, nil, oracle, evalSnap)
+                                        if wTurnLoc and LocationPairDistance(loc, wTurnLoc) <= self.HUB_BATCH_RADIUS_YARDS then
+                                            local wLoc = BestNodeLocation(w, curPos, loc, oracle, evalSnap)
+                                            if wLoc then
+                                                local dCurW = LocationPairDistance(curPos, wLoc)
+                                                if dCurW == math.huge or dCurW <= (self.HUB_HOLDBACK_MAX_FIELD_SEC * 14) then
+                                                    local tCurW = oracle:EstimateTravelSeconds(curPos, wLoc, evalSnap)
+                                                    if tCurW <= self.HUB_HOLDBACK_MAX_FIELD_SEC then
+                                                        local tWHub = oracle:EstimateTravelSeconds(wLoc, loc, evalSnap)
+                                                        local roundTripSavings = (t + tWHub) - tCurW
+                                                        if roundTripSavings > 18 then
+                                                            local pen = math.min(95, roundTripSavings + (w.estimatedWorkSeconds or 45))
+                                                            if pen > holdbackPenalty then
+                                                                holdbackPenalty = pen
                                                             end
                                                         end
                                                     end
@@ -2588,82 +2602,95 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                     end
                                 end
                             end
+                        end
 
-                            -- 1-step continuation lookahead: reward chaining immediate co-located unlock/work
-                            local contBonus = 0
-                            if loc then
-                                for _, other in ipairs(remaining) do
-                                    if other ~= node and other.questID then
-                                        if node.kind == "turnin" and other.kind == "pickup" then
-                                            local oRec = collapsed.graph.quests and collapsed.graph.quests[other.questID]
-                                            local unlocked = false
-                                            if oRec then
-                                                for _, pID in ipairs(oRec.prereqAll or {}) do
+                        -- 1-step continuation lookahead: reward chaining immediate co-located unlock/work
+                        local contBonus = 0
+                        if loc then
+                            for _, other in ipairs(remaining) do
+                                if other ~= node and other.questID then
+                                    if node.kind == "turnin" and other.kind == "pickup" then
+                                        local oRec = collapsed.graph.quests and collapsed.graph.quests[other.questID]
+                                        local unlocked = false
+                                        if oRec then
+                                            if oRec.prereqAll then
+                                                for _, pID in ipairs(oRec.prereqAll) do
                                                     if pID == node.questID then unlocked = true; break end
                                                 end
-                                                if not unlocked then
-                                                    for _, pID in ipairs(oRec.prereqAny or {}) do
-                                                        if pID == node.questID then unlocked = true; break end
-                                                    end
+                                            end
+                                            if not unlocked and oRec.prereqAny then
+                                                for _, pID in ipairs(oRec.prereqAny) do
+                                                    if pID == node.questID then unlocked = true; break end
                                                 end
                                             end
-                                            if unlocked then
-                                                local oLoc = BestNodeLocation(other, loc, nil, oracle, evalSnap)
-                                                if oLoc and LocationPairDistance(loc, oLoc) <= 45 then
-                                                    contBonus = -12
-                                                    break
-                                                end
-                                            end
-                                        elseif contBonus == 0 and (other.kind == "pickup" or other.kind == "turnin")
-                                            and IsNodeSatisfied(other, doneNodes, collapsed.graph, snapshot, collapsed)
-                                        then
+                                        end
+                                        if unlocked then
                                             local oLoc = BestNodeLocation(other, loc, nil, oracle, evalSnap)
                                             if oLoc and LocationPairDistance(loc, oLoc) <= 45 then
-                                                contBonus = -6
+                                                contBonus = -12
+                                                break
                                             end
                                         end
-                                    end
-                                end
-                            end
-
-                            local cmRoll = CR.Solver and CR.Solver.CostModel
-                            if cmRoll and cmRoll.EvaluateMicroNode then
-                                local simFreeSlots = hasExplicitCap and math.max(0, logCap - simLogCount) or nil
-                                cost = cmRoll:EvaluateMicroNode(node, t, collapsed, snapshot, config, simFreeSlots, holdbackPenalty, contBonus, nodeMacroBonus[node.id])
-                            else
-                                local classBonus = 0
-                                local cqpRoll = CR.Solver and CR.Solver.ClassQuestPlanner
-                                if cqpRoll and cqpRoll:IsEnabled(config) and node.questID then
-                                    local qRec = collapsed.graph.quests and collapsed.graph.quests[node.questID]
-                                    if qRec then
-                                        local pLvl = (snapshot and snapshot.level) or 1
-                                        local isAct = snapshot and snapshot.activeQuests and snapshot.activeQuests[node.questID] ~= nil
-                                        local cStatus = cqpRoll:EvaluateTiming(qRec, pLvl, isAct, node.questID)
-                                        if cStatus == "active_critical" then
-                                            classBonus = -180
-                                        elseif cStatus == "active_recommended" then
-                                            classBonus = -25
+                                    elseif contBonus == 0 and (other.kind == "pickup" or other.kind == "turnin")
+                                        and IsNodeSatisfied(other, doneNodes, collapsed.graph, snapshot, collapsed)
+                                    then
+                                        local oLoc = BestNodeLocation(other, loc, nil, oracle, evalSnap)
+                                        if oLoc and LocationPairDistance(loc, oLoc) <= 45 then
+                                            contBonus = -6
                                         end
                                     end
                                 end
-
-                                cost = t + kindWeight + holdbackPenalty + contBonus + classBonus + (nodeMacroBonus[node.id] or 0)
                             end
                         end
-                        if cost < bestCost - 1e-6
-                            or (math.abs(cost - bestCost) <= 1e-6 and bestIdx and tostring(node.id) < tostring(remaining[bestIdx].id))
-                        then
-                            bestIdx, bestCost, bestLoc, bestTravel, bestMode = i, cost, loc, t, mode
+
+                        local cmRoll = CR.Solver and CR.Solver.CostModel
+                        if cmRoll and cmRoll.EvaluateMicroNode then
+                            local simFreeSlots = hasExplicitCap and math.max(0, logCap - simLogCount) or nil
+                            cost = cmRoll:EvaluateMicroNode(node, t, collapsed, snapshot, config, simFreeSlots, holdbackPenalty, contBonus, nodeMacroBonus[node.id])
+                        else
+                            local classBonus = 0
+                            local cqpRoll = CR.Solver and CR.Solver.ClassQuestPlanner
+                            if cqpRoll and cqpRoll:IsEnabled(config) and node.questID then
+                                local qRec = collapsed.graph.quests and collapsed.graph.quests[node.questID]
+                                if qRec then
+                                    local pLvl = (snapshot and snapshot.level) or 1
+                                    local isAct = snapshot and snapshot.activeQuests and snapshot.activeQuests[node.questID] ~= nil
+                                    local cStatus = cqpRoll:EvaluateTiming(qRec, pLvl, isAct, node.questID)
+                                    if cStatus == "active_critical" then
+                                        classBonus = -180
+                                    elseif cStatus == "active_recommended" then
+                                        classBonus = -25
+                                    end
+                                end
+                            end
+
+                            cost = t + kindWeight + holdbackPenalty + contBonus + classBonus + (nodeMacroBonus[node.id] or 0)
                         end
                     end
-                    maybeYield()
+                    if cost < bestCost - 1e-6
+                        or (math.abs(cost - bestCost) <= 1e-6 and bestIdx and CompareIDs(node.id, remaining[bestIdx].id))
+                    then
+                        bestIdx, bestCost, bestLoc, bestTravel, bestMode = i, cost, loc, t, mode
+                    end
                 end
-                return bestIdx, bestLoc, bestTravel, bestMode
+                maybeYield()
+            end
+            return bestIdx, bestLoc, bestTravel, bestMode
+        end
+
+        job.stage = "rollout"
+        while #remaining > 0 and safety < 256 do
+            safety = safety + 1
+            job.progress = 0.20 + 0.58 * (math.min(safety, totalRollout) / totalRollout)
+            local evalSnap = snapshot
+            if rolloutHearthCtx then
+                rolloutHearthCtx.stepSnap.hearthReady = (not rolloutHearthUsed) and (rolloutElapsed >= rolloutReadyAt)
+                evalSnap = rolloutHearthCtx.stepSnap
             end
 
-            local bestIdx, bestLoc, bestTravel, bestMode = findBestCandidate(hasExplicitCap)
+            local bestIdx, bestLoc, bestTravel, bestMode = findBestCandidate(hasExplicitCap, evalSnap)
             if not bestIdx and hasExplicitCap then
-                bestIdx, bestLoc, bestTravel, bestMode = findBestCandidate(false)
+                bestIdx, bestLoc, bestTravel, bestMode = findBestCandidate(false, evalSnap)
             end
             if not bestIdx then break end
 

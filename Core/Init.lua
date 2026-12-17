@@ -23,6 +23,104 @@ function CR.IsSafeNumber(v)
     return v == v
 end
 
+function CR.IsFactionCompatible(recFaction, playerFaction)
+    if not recFaction or recFaction == "B" or recFaction == "Neutral" or not playerFaction then
+        return true
+    end
+    if recFaction == "A" or recFaction == "Alliance" then
+        return playerFaction == "Alliance"
+    end
+    if recFaction == "H" or recFaction == "Horde" then
+        return playerFaction == "Horde"
+    end
+    return true
+end
+
+function CR.IsQuestCompleted(qID, snapshot)
+    if type(qID) ~= "number" or qID <= 0 then return false end
+    local completed = snapshot and snapshot.completedQuests
+    if completed and completed[qID] ~= nil then
+        return completed[qID] == true
+    end
+    local qapi = CR.Compat and CR.Compat.QuestAPI
+    if qapi and qapi.IsQuestCompleted then
+        return qapi:IsQuestCompleted(qID) == true
+    end
+    return false
+end
+
+function CR.ClockMs()
+    if _G.debugprofilestop then
+        return _G.debugprofilestop()
+    end
+    if os and os.clock then
+        return os.clock() * 1000
+    end
+    return ((_G.GetTime and _G.GetTime()) or 0) * 1000
+end
+
+function CR.ScheduleDeferred(delay, fn)
+    if type(fn) ~= "function" then return end
+    if _G.C_Timer and type(_G.C_Timer.After) == "function" then
+        _G.C_Timer.After(delay or 0, fn)
+    else
+        fn()
+    end
+end
+
+function CR.NormalizeFactionTag(f)
+    if f == "A" or f == "Alliance" then return "A" end
+    if f == "H" or f == "Horde" then return "H" end
+    return "B"
+end
+
+function CR.NormalizeFlavorKey(flavor)
+    if flavor == "retail" then return "retail" end
+    return "forever"
+end
+
+function CR.StripPlanSteps(orderedNodes, kindA, kindB)
+    if type(orderedNodes) ~= "table" then return orderedNodes end
+    local found = false
+    for i = 1, #orderedNodes do
+        local n = orderedNodes[i]
+        if n and (n.kind == kindA or (kindB and n.kind == kindB)) then
+            found = true
+            break
+        end
+    end
+    if not found then return orderedNodes end
+    local cleaned = {}
+    for i = 1, #orderedNodes do
+        local n = orderedNodes[i]
+        if n and n.kind ~= kindA and not (kindB and n.kind == kindB) then
+            cleaned[#cleaned + 1] = n
+        end
+    end
+    return cleaned
+end
+
+function CR.InjectPlanStep(plan, stripKind, stepNode, insertIndex)
+    if type(plan) ~= "table" or type(plan.orderedNodes) ~= "table" then
+        return plan
+    end
+    local cleaned = CR.StripPlanSteps(plan.orderedNodes, stripKind)
+    if stepNode then
+        if cleaned == plan.orderedNodes then
+            local copy = {}
+            for i = 1, #cleaned do copy[i] = cleaned[i] end
+            cleaned = copy
+        end
+        local idx = insertIndex or 1
+        if type(idx) == "function" then
+            idx = idx(cleaned, stepNode) or 1
+        end
+        table.insert(cleaned, idx, stepNode)
+    end
+    plan.orderedNodes = cleaned
+    return plan
+end
+
 function CR:Print(...)
     local parts = {}
     for i = 1, select("#", ...) do

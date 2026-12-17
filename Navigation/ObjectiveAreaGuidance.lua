@@ -18,6 +18,10 @@ Guidance.MAX_OBJECTIVE_AREAS = 6
 
 local MAP_PCT_TO_YARDS = 40
 
+local function CompareByDistPlayer(a, b)
+    return (a._distPlayer or 0) < (b._distPlayer or 0)
+end
+
 local function PlanarDist(a, b)
     if not a or not b then return math.huge end
     local net = CR.Navigation.TravelNetwork
@@ -348,77 +352,6 @@ function Guidance:QueryLiveEntitySpawns(entityID, preferredKind, filterUiMapID)
     return out
 end
 
-function Guidance:QueryQuestieMapObjectiveDots(questID, filterUiMapID)
-    if type(questID) ~= "number" or questID <= 0 then return {} end
-    if type(self._questieMapOverride) == "function" then
-        local custom = self._questieMapOverride(questID, filterUiMapID)
-        if type(custom) == "table" then
-            local out = {}
-            for _, pt in ipairs(custom) do
-                if type(pt) == "table" and type(pt.x) == "number" and type(pt.y) == "number"
-                    and (not filterUiMapID or not pt.uiMapID or pt.uiMapID == filterUiMapID)
-                then
-                    out[#out + 1] = {
-                        uiMapID = pt.uiMapID or filterUiMapID,
-                        instanceID = pt.instanceID or 1,
-                        x = pt.x,
-                        y = pt.y,
-                        mapX = pt.mapX or pt.x,
-                        mapY = pt.mapY or pt.y,
-                        coordSpace = "map",
-                    }
-                end
-            end
-            return out
-        end
-        return {}
-    end
-
-    if not _G.QuestieLoader or type(_G.QuestieLoader.ImportModule) ~= "function" then
-        return {}
-    end
-    local okM, qMap = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieMap")
-    if not okM or type(qMap) ~= "table" or type(qMap.questIdFrames) ~= "table" then
-        return {}
-    end
-    local frames = qMap.questIdFrames[questID]
-    if type(frames) ~= "table" then
-        return {}
-    end
-
-    local out = {}
-    for _, frameRef in pairs(frames) do
-        local icon = (type(frameRef) == "string" and _G[frameRef]) or frameRef
-        if type(icon) == "table" and not icon.miniMapIcon and not icon.hidden
-            and (not icon.IsShown or icon:IsShown())
-            and type(icon.x) == "number" and type(icon.y) == "number"
-            and type(icon.UiMapID) == "number"
-            and (not filterUiMapID or icon.UiMapID == filterUiMapID)
-        then
-            local d = icon.data
-            local isNonObjective = d and (
-                d.IsObjectiveNote == false
-                or d.Type == "available"
-                or d.Type == "complete"
-                or d.Type == "incomplete"
-                or d.Type == "manual"
-            )
-            if not isNonObjective then
-                out[#out + 1] = {
-                    uiMapID = icon.UiMapID,
-                    instanceID = 1,
-                    x = icon.x,
-                    y = icon.y,
-                    mapX = icon.x,
-                    mapY = icon.y,
-                    coordSpace = "map",
-                }
-            end
-        end
-    end
-    return out
-end
-
 function Guidance:GetQuestSpawnPoints(questID, nodes, graph, uiMapID, snapshot)
     if type(questID) ~= "number" or questID <= 0 then return {} end
     local allowCache = type(self._spawnQueryOverride) ~= "function" and type(self._questieMapOverride) ~= "function"
@@ -507,76 +440,6 @@ function Guidance:GetQuestSpawnPoints(questID, nodes, graph, uiMapID, snapshot)
 
     if allowCache then
         self._questSpawnCache[cacheKey] = out
-    end
-    return out
-end
-
-local function Cross2D(o, a, b)
-    return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
-end
-
-local function ComputeConvexHull(pts)
-    if #pts <= 2 then return pts end
-    local sorted = {}
-    for i = 1, #pts do sorted[i] = pts[i] end
-    table.sort(sorted, function(a, b)
-        if a.x ~= b.x then return a.x < b.x end
-        return a.y < b.y
-    end)
-
-    local lower = {}
-    for _, p in ipairs(sorted) do
-        while #lower >= 2 and Cross2D(lower[#lower - 1], lower[#lower], p) <= 0 do
-            lower[#lower] = nil
-        end
-        lower[#lower + 1] = p
-    end
-
-    local upper = {}
-    for i = #sorted, 1, -1 do
-        local p = sorted[i]
-        while #upper >= 2 and Cross2D(upper[#upper - 1], upper[#upper], p) <= 0 do
-            upper[#upper] = nil
-        end
-        upper[#upper + 1] = p
-    end
-
-    lower[#lower] = nil
-    upper[#upper] = nil
-    local hull = {}
-    for _, p in ipairs(lower) do hull[#hull + 1] = p end
-    for _, p in ipairs(upper) do hull[#hull + 1] = p end
-    return hull
-end
-
-local function ExpandHullOutward(hull, padding)
-    local n = #hull
-    if n < 3 or padding <= 0 then return hull end
-    local out = {}
-    for i = 1, n do
-        local prev = hull[((i - 2) % n) + 1]
-        local curr = hull[i]
-        local nextPt = hull[(i % n) + 1]
-
-        -- Outward unit normals for CCW polygon edges: (dy, -dx) / len
-        local dx1, dy1 = curr.x - prev.x, curr.y - prev.y
-        local l1 = math.sqrt(dx1 * dx1 + dy1 * dy1)
-        local nx1, ny1 = l1 > 1e-6 and (dy1 / l1) or 0, l1 > 1e-6 and (-dx1 / l1) or 0
-
-        local dx2, dy2 = nextPt.x - curr.x, nextPt.y - curr.y
-        local l2 = math.sqrt(dx2 * dx2 + dy2 * dy2)
-        local nx2, ny2 = l2 > 1e-6 and (dy2 / l2) or 0, l2 > 1e-6 and (-dx2 / l2) or 0
-
-        local mx, my = nx1 + nx2, ny1 + ny2
-        local ml = math.sqrt(mx * mx + my * my)
-        if ml > 1e-6 then
-            mx, my = mx / ml, my / ml
-            local dot = math.max(0.45, nx1 * mx + ny1 * my)
-            local offset = math.min(padding * 1.6, padding / dot)
-            out[#out + 1] = { x = curr.x + mx * offset, y = curr.y + my * offset }
-        else
-            out[#out + 1] = { x = curr.x + nx1 * padding, y = curr.y + ny1 * padding }
-        end
     end
     return out
 end
@@ -1300,7 +1163,7 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
             rest[#rest + 1] = a
         end
     end
-    table.sort(rest, function(a, b) return (a._distPlayer or 0) < (b._distPlayer or 0) end)
+    table.sort(rest, CompareByDistPlayer)
     for _, a in ipairs(rest) do
         if #ordered >= self.MAX_OBJECTIVE_AREAS then break end
         a._distPlayer = nil
