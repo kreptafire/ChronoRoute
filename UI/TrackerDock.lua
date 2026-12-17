@@ -1672,9 +1672,11 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
     local activeQuests = snapshot and snapshot.activeQuests
     local completedQuests = snapshot and snapshot.completedQuests
     local skippedQuests = CR.Config and CR.Config.charDb and CR.Config.charDb.skippedQuests
+    local oracle = CR.Navigation and CR.Navigation.TravelOracle
     local maxScan = math.min(#nodes, self.MEDIUM_TERM_PICKUP_MAX_SCAN or 10)
     local maxDist = self.MEDIUM_TERM_PICKUP_MAX_YARDS or 2200
 
+    local bestCandidate, bestScore = nil, math.huge
     for i = 2, maxScan do
         local cand = nodes[i]
         if cand and cand.kind == "pickup" and type(cand.questID) == "number" and cand.questID > 0 and cand.questID ~= first.questID then
@@ -1691,21 +1693,30 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
                     local dFirst = MinLocToListDist(loc, first.locations)
                     local dMin = math.min(dPlayer, dFirst)
                     if dMin <= maxDist then
-                        local rec = graph and graph.quests and graph.quests[qID]
-                        return {
-                            questID = qID,
-                            node = cand,
-                            name = (rec and rec.name) or ("Quest " .. tostring(qID)),
-                            loc = loc,
-                            dist = (playerPos and dPlayer < math.huge) and dPlayer or dFirst,
-                            isCorridorGoal = true,
-                        }
+                        local estSec = (oracle and playerPos and oracle.EstimateTravelSeconds)
+                            and oracle:EstimateTravelSeconds(playerPos, loc, snapshot)
+                            or nil
+                        if not estSec or estSec <= 240 then
+                            local score = (estSec or (dMin / 11.2)) + (i - 2) * 3
+                            if score < bestScore then
+                                local rec = graph and graph.quests and graph.quests[qID]
+                                bestScore = score
+                                bestCandidate = {
+                                    questID = qID,
+                                    node = cand,
+                                    name = (rec and rec.name) or ("Quest " .. tostring(qID)),
+                                    loc = loc,
+                                    dist = (playerPos and dPlayer < math.huge) and dPlayer or dFirst,
+                                    isCorridorGoal = true,
+                                }
+                            end
+                        end
                     end
                 end
             end
         end
     end
-    return nil
+    return bestCandidate
 end
 
 function TrackerDock:ResolveGroupedObjectivesForQuest(groupEntry, graph, snapshot)

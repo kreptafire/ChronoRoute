@@ -1150,7 +1150,7 @@ function TerrainPathfinder:MeasureGeodesicWalkYards(fromPos, toPos, snapshot, yi
     if not okR or type(res) ~= "table" then
         return nil, false
     end
-    if IsUsableRouteResult(res) then
+    if res.state == "ready" and type(res.path) == "table" and #res.path >= 2 then
         local yards = (type(res.yards) == "number" and res.yards > 0) and res.yards
             or self:ComputePolylineLength(res.path)
         if yards and yards > 0 then
@@ -1158,6 +1158,30 @@ function TerrainPathfinder:MeasureGeodesicWalkYards(fromPos, toPos, snapshot, yi
                 ora:RecordGeodesicWalkYards(wFrom, wTo, yards)
             end
             return yards, true
+        end
+    elseif res.state == "partial" and type(res.path) == "table" and #res.path >= 2 then
+        local partialYards = (type(res.yards) == "number" and res.yards > 0) and res.yards
+            or self:ComputePolylineLength(res.path)
+            or 0
+        local sdx, sdy = (wTo.x - wFrom.x), (wTo.y - wFrom.y)
+        local straightYards = math.sqrt(sdx * sdx + sdy * sdy)
+        local endPt = res.path[#res.path]
+        local remYards = straightYards
+        if endPt and type(endPt.x) == "number" and type(endPt.y) == "number" then
+            local rdx, rdy = (wTo.x - endPt.x), (wTo.y - endPt.y)
+            remYards = math.sqrt(rdx * rdx + rdy * rdy)
+        end
+        local estYards
+        if remYards <= 120 then
+            estYards = partialYards + remYards
+        else
+            estYards = math.max(partialYards + remYards * 2.5, straightYards * 2.5)
+        end
+        if estYards > 0 then
+            if ora and ora.RecordGeodesicWalkYards then
+                ora:RecordGeodesicWalkYards(wFrom, wTo, estYards)
+            end
+            return estYards, true
         end
     elseif res.state == "no_path" then
         if ora and ora.RecordGeodesicWalkYards then

@@ -41,7 +41,7 @@ RouteSolver.SWITCH_COST_CROSS_ZONE_SEC = 150
 RouteSolver.SWITCH_COST_CROSS_CONTINENT_SEC = 270
 RouteSolver.SWITCH_COST_EDIT_WEIGHT_SEC = 90
 RouteSolver.SWITCH_COST_PREFIX_HORIZON = 5
-RouteSolver.MAX_GEODESIC_HEAD_PROBES = 6
+RouteSolver.MAX_GEODESIC_HEAD_PROBES = 12
 RouteSolver.GEODESIC_PROBE_MAX_YARDS = 3500
 
 local function CompareIDs(a, b)
@@ -565,9 +565,24 @@ function RouteSolver:FindProximityPromotedIndex(orderedNodes, collapsed, snapsho
         return nil
     end
     local pos = snapshot.position
+    local graph = (collapsed and collapsed.graph) or (CR.currentPlan and CR.currentPlan.graph) or nil
+    local oracle = CR.Navigation and CR.Navigation.TravelOracle
     local head = orderedNodes[1]
     local headDist = MinNodeDistanceYards(head, pos)
-    if headDist <= self.PROXIMITY_HEAD_FAR_YARDS then
+    local headIsPickup = head and head.kind == "pickup"
+    local headFarEnough = headDist > self.PROXIMITY_HEAD_FAR_YARDS
+    if not headFarEnough and headIsPickup then
+        local areaLimit = self.PROXIMITY_ON_TOP_AREA_YARDS or 160
+        if headDist > areaLimit then
+            headFarEnough = true
+        elseif oracle and oracle.EstimateTravelSeconds then
+            local hLoc = NodeLocation(head)
+            if hLoc and oracle:EstimateTravelSeconds(pos, hLoc, snapshot) > 35 then
+                headFarEnough = true
+            end
+        end
+    end
+    if not headFarEnough then
         return nil
     end
 
@@ -580,9 +595,23 @@ function RouteSolver:FindProximityPromotedIndex(orderedNodes, collapsed, snapsho
         local cand = orderedNodes[i]
         if cand and IsCandidateNodeReady(cand, collapsed, snapshot) then
             local blockedByPin = pinnedID and head and head.questID == pinnedID and cand.questID ~= pinnedID
-            if not blockedByPin then
+            local overlapProtected = false
+            if cand.kind == "objective" and headIsPickup and graph and head.questID then
+                local hRec = graph.quests and graph.quests[head.questID]
+                if hRec and self:ComputePickupObjectiveOverlap(hRec, cand, graph) ~= nil then
+                    local hLoc = NodeLocation(head)
+                    local maxPickSec = self.SYNERGY_MAX_PICKUP_TRAVEL_SEC or 120
+                    local pickSec = (hLoc and oracle and oracle.EstimateTravelSeconds)
+                        and oracle:EstimateTravelSeconds(pos, hLoc, snapshot)
+                        or (headDist / 11.2)
+                    if pickSec <= maxPickSec then
+                        overlapProtected = true
+                    end
+                end
+            end
+            if not blockedByPin and not overlapProtected then
                 local limit = nil
-                if cand.kind == "objective" and i <= 3 then
+                if cand.kind == "objective" then
                     limit = self.PROXIMITY_ON_TOP_AREA_YARDS
                 elseif cand.kind == "turnin" and not cand.isInteriorFinisher and not cand.isMissingFinisher then
                     limit = self.PROXIMITY_ON_TOP_TURNIN_YARDS or self.PROXIMITY_ON_TOP_NPC_YARDS or 160
@@ -2283,6 +2312,16 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
                 then
                     return freshPlan
                 end
+                if head.kind == "pickup" and freshHead.kind == "objective"
+                    and freshLoc.uiMapID and snapshot.position.uiMapID and freshLoc.uiMapID == snapshot.position.uiMapID
+                    and freshTravel <= 30 and headTravel >= (freshTravel + 20)
+                then
+                    local hRec = head.questID and graph.quests and graph.quests[head.questID]
+                    local hasOverlap = (hRec ~= nil) and (self:ComputePickupObjectiveOverlap(hRec, freshHead, graph) ~= nil)
+                    if not hasOverlap or headTravel > (self.SYNERGY_MAX_PICKUP_TRAVEL_SEC or 120) then
+                        return freshPlan
+                    end
+                end
                 if freshHead.kind == "turnin" and freshTravel <= 45 then
                     if head.kind ~= "turnin" and headTravel >= 60 and freshTravel <= (headTravel - 30) then
                         return freshPlan
@@ -2678,6 +2717,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             and oracle and oracle.RecordGeodesicWalkYards
         then
             local probeCands = {}
+            local bucketIdx = {}
             local initSnap = rolloutHearthCtx and rolloutHearthCtx.stepSnap or snapshot
             for _, node in ipairs(remaining) do
                 if IsNodeSatisfied(node, doneNodes, collapsed.graph, snapshot, collapsed) then
@@ -2689,12 +2729,24 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                         if locInst == curInst and dYards <= self.GEODESIC_PROBE_MAX_YARDS
                             and oracle:LookupGeodesicWalkYards(wHeadPos, wLoc) == nil
                         then
-                            local estSec = oracle:EstimateTravelSeconds(curPos, loc, initSnap)
-                            probeCands[#probeCands + 1] = {
-                                loc = loc,
-                                wLoc = wLoc,
-                                estSec = estSec or math.huge,
-                            }
+                            local estSec = oracle:EstimateTravelSeconds(curPos, loc, initSnap) or math.huge
+                            local bKey = string.format("%d:%d:%d", locInst, math.floor((wLoc.x or 0) / 40), math.floor((wLoc.y or 0) / 40))
+                            local prevIdx = bucketIdx[bKey]
+                            if not prevIdx then
+                                local idx = #probeCands + 1
+                                bucketIdx[bKey] = idx
+                                probeCands[idx] = {
+                                    loc = loc,
+                                    wLoc = wLoc,
+                                    estSec = estSec,
+                                }
+                            elseif estSec < probeCands[prevIdx].estSec then
+                                probeCands[prevIdx] = {
+                                    loc = loc,
+                                    wLoc = wLoc,
+                                    estSec = estSec,
+                                }
+                            end
                         end
                     end
                 end
@@ -2880,6 +2932,14 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                             end
                         end
 
+                        local areaFocusBonus = 0
+                        if not isTurninAll and node.kind == "objective" and holdbackPenalty == 0 and loc then
+                            local dCurObj = LocationPairDistance(curPos, loc)
+                            if t <= 18 or dCurObj <= (self.PROXIMITY_ON_TOP_AREA_YARDS or 160) then
+                                areaFocusBonus = -18
+                            end
+                        end
+
                         local cmRoll = CR.Solver and CR.Solver.CostModel
                         if cmRoll and cmRoll.EvaluateMicroNode then
                             local simFreeSlots = hasExplicitCap and math.max(0, logCap - simLogCount) or nil
@@ -2902,6 +2962,9 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                             end
 
                             cost = t + kindWeight + holdbackPenalty + contBonus + classBonus + (nodeMacroBonus[node.id] or 0)
+                        end
+                        if areaFocusBonus ~= 0 then
+                            cost = cost + areaFocusBonus
                         end
                     end
                     if cost < bestCost - 1e-6

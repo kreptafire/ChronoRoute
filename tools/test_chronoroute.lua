@@ -15498,4 +15498,306 @@ do
     eb.DispatchPlan, CR.currentPlan, CR.lastSnapshot = savedDispatch99, savedCurrPlan99, savedCurrSnap99
 end
 
+do
+    print("[Test 100] Geodesic partial lower bound, probe deduplication, underfoot active quest promotion, and EventBus walk replan")
+
+    local CR = _G.ChronoRoute
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local net = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+    local arr = assert(CR.Navigation.Arrow, "Arrow required")
+    local guid = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+
+    -- Part 1: MeasureGeodesicWalkYards must NOT record short truncated prefix when quick A* returns state="partial" short of goal
+    oracle:ClearCache(false, false)
+    local savedLibStub100 = _G.LibStub
+    local pFrom100 = { instanceID = 1, x = 0, y = 0, worldX = 0, worldY = 0, coordSpace = "world" }
+    local pTo100 = { instanceID = 1, x = 350, y = 0, worldX = 350, worldY = 0, coordSpace = "world" }
+    local mockNavLib100 = {
+        ForeverNavigation = {
+            HasMap = function() return true end,
+            Route = function()
+                return {
+                    state = "partial",
+                    yards = 120,
+                    path = { { x = 0, y = 0 }, { x = 70, y = 0 } },
+                }
+            end,
+        },
+    }
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then return mockNavLib100 end
+        return savedLibStub100 and savedLibStub100(name) or nil
+    end
+    local pYards100, pFresh100 = tp:MeasureGeodesicWalkYards(pFrom100, pTo100, { level = 56, faction = "Alliance" })
+    _G.LibStub = savedLibStub100
+    assertTrue(pFresh100 == true and type(pYards100) == "number", "Partial cliff probe must produce numeric lower bound")
+    assertTrue(pYards100 >= 875, "Partial cliff probe stopping 280y short of 350y goal must record >= 875y (got " .. tostring(pYards100) .. ")")
+
+    -- Part 2: Layer 2 geodesic probe deduplicates co-located quests so Hub B (cliff-blocked) still gets probed & ranked behind Hub C
+    oracle:ClearCache(false, false)
+    local pPos100 = { uiMapID = 2482, instanceID = 1, x = 60.5, y = 65.0, mapX = 60.5, mapY = 65.0, coordSpace = "map" }
+    local locHubA = { uiMapID = 2482, instanceID = 1, x = 60.10, y = 61.18, mapX = 60.10, mapY = 61.18, coordSpace = "map" }
+    local locHubB = { uiMapID = 2482, instanceID = 1, x = 54.48, y = 63.91, mapX = 54.48, mapY = 63.91, coordSpace = "map" }
+    local locHubC = { uiMapID = 2482, instanceID = 1, x = 63.71, y = 71.70, mapX = 63.71, mapY = 71.70, npcID = 248395, coordSpace = "map" }
+    local locFarA = { uiMapID = 2482, instanceID = 1, x = 40.0, y = 40.0, mapX = 40.0, mapY = 40.0, coordSpace = "map" }
+    local locFarB = { uiMapID = 2482, instanceID = 1, x = 42.0, y = 42.0, mapX = 42.0, mapY = 42.0, coordSpace = "map" }
+    local gProbe = qg:New():BuildFromRecords({
+        [101] = { questID = 101, name = "HubA1", minLevel = 54, questLevel = 56, zoneMapID = 2482, starters = { locHubA }, finishers = { locHubA }, objectives = { { index = 1, kind = "kill", locations = { locFarA } } } },
+        [102] = { questID = 102, name = "HubA2", minLevel = 54, questLevel = 56, zoneMapID = 2482, starters = { locHubA }, finishers = { locHubA }, objectives = { { index = 1, kind = "kill", locations = { locFarA } } } },
+        [103] = { questID = 103, name = "HubA3", minLevel = 54, questLevel = 56, zoneMapID = 2482, starters = { locHubA }, finishers = { locHubA }, objectives = { { index = 1, kind = "kill", locations = { locFarA } } } },
+        [104] = { questID = 104, name = "HubA4", minLevel = 54, questLevel = 56, zoneMapID = 2482, starters = { locHubA }, finishers = { locHubA }, objectives = { { index = 1, kind = "kill", locations = { locFarA } } } },
+        [201] = { questID = 201, name = "CliffPick1", minLevel = 54, questLevel = 57, zoneMapID = 2482, starters = { locHubB }, finishers = { locHubB }, objectives = { { index = 1, kind = "kill", locations = { locFarB } } } },
+        [202] = { questID = 202, name = "CliffPick2", minLevel = 54, questLevel = 57, zoneMapID = 2482, starters = { locHubB }, finishers = { locHubB }, objectives = { { index = 1, kind = "kill", locations = { locFarB } } } },
+        [203] = { questID = 203, name = "CliffPick3", minLevel = 54, questLevel = 57, zoneMapID = 2482, starters = { locHubB }, finishers = { locHubB }, objectives = { { index = 1, kind = "kill", locations = { locFarB } } } },
+        [301] = { questID = 301, name = "ActiveC1", minLevel = 54, questLevel = 56, zoneMapID = 2482, starters = { locFarA }, finishers = { locFarA }, objectives = { { index = 1, kind = "kill", locations = { locHubC }, estimatedWorkSeconds = 40 } } },
+        [302] = { questID = 302, name = "ActiveC2", minLevel = 54, questLevel = 56, zoneMapID = 2482, starters = { locFarA }, finishers = { locFarA }, objectives = { { index = 1, kind = "loot", itemID = 99991, locations = { locHubC }, estimatedWorkSeconds = 40 } } },
+    })
+    local snapProbe = {
+        flavor = "forever", level = 56, faction = "Alliance", position = pPos100,
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = {
+            [301] = { questID = 301, isComplete = false, objectives = { { text = "2/15", finished = false } } },
+            [302] = { questID = 302, isComplete = false, objectives = { { text = "3/12", finished = false } } },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    local savedAvail100, savedMeasure100 = tp.IsAvailable, tp.MeasureGeodesicWalkYards
+    tp.IsAvailable = function() return true end
+    local wHubA = net:ToWorldPos(locHubA)
+    local wHubB = net:ToWorldPos(locHubB)
+    local wHubC = net:ToWorldPos(locHubC)
+    local probeCalls = 0
+    local probedB = false
+    tp.MeasureGeodesicWalkYards = function(_, wFrom, wTo)
+        probeCalls = probeCalls + 1
+        local dxB, dyB = (wTo.x - wHubB.x), (wTo.y - wHubB.y)
+        local dxA, dyA = (wTo.x - wHubA.x), (wTo.y - wHubA.y)
+        local dxC, dyC = (wTo.x - wHubC.x), (wTo.y - wHubC.y)
+        local yds
+        if (dxB * dxB + dyB * dyB) < 2500 then
+            probedB = true
+            yds = 3500
+        elseif (dxA * dxA + dyA * dyA) < 2500 then
+            yds = 1800
+        elseif (dxC * dxC + dyC * dyC) < 2500 then
+            yds = 220
+        else
+            yds = 900
+        end
+        oracle:RecordGeodesicWalkYards(wFrom, wTo, yds)
+        return yds, true
+    end
+    local colProbe = lc:Collapse(gProbe, snapProbe, {})
+    local cluProbe = sc:Build(colProbe, false)
+    local jobProbe = rs:CreateSolveJob(colProbe, cluProbe, snapProbe, { mode = "auto", autoPreset = "leveling" }, oracle)
+    for _ = 1, 200 do
+        if jobProbe.status ~= "running" then break end
+        jobProbe:Step()
+    end
+    tp.IsAvailable, tp.MeasureGeodesicWalkYards = savedAvail100, savedMeasure100
+    assertTrue(probedB == true, "Deduplicated probes must reach Hub B even behind 4 co-located Hub A pickups")
+    assertTrue(probeCalls <= 4, "Co-located Hub A/B/C locations must deduplicate to <= 4 probes (got " .. tostring(probeCalls) .. ")")
+    assertTrue(jobProbe.plan and jobProbe.plan.orderedNodes[1].questID == 301 or jobProbe.plan.orderedNodes[1].questID == 302,
+        "After geodesic cliff probe, closer active Hub C objective must rank ahead of cliff-blocked pickups")
+
+    -- Part 3: Underfoot active objectives at indices 9-10 preempt unrelated pickup:96252,
+    --         while overlapping nearby pickup:92594 stays protected at index 1.
+    oracle:ClearCache(false, false)
+    local ayshanPos = { uiMapID = 2482, instanceID = 1, x = 64.0, y = 70.2, mapX = 64.0, mapY = 70.2, coordSpace = "map" }
+    local locAviana = { uiMapID = 2482, instanceID = 1, x = 54.48, y = 63.91, mapX = 54.48, mapY = 63.91, coordSpace = "map" }
+    local locAvianaObj = { uiMapID = 2482, instanceID = 1, x = 48.81, y = 58.73, mapX = 48.81, mapY = 58.73, coordSpace = "map" }
+    local locKindlingStart = { uiMapID = 2482, instanceID = 1, x = 60.10, y = 61.18, mapX = 60.10, mapY = 61.18, coordSpace = "map" }
+    local locShrubbery = { uiMapID = 2482, instanceID = 1, x = 63.71, y = 71.70, mapX = 63.71, mapY = 71.70, npcID = 248395, coordSpace = "map" }
+    local locTastePick = { uiMapID = 2482, instanceID = 1, x = 48.58, y = 73.54, mapX = 48.58, mapY = 73.54, coordSpace = "map" }
+    local locLeavesBase = { uiMapID = 2482, instanceID = 1, x = 54.05, y = 84.39, mapX = 54.05, mapY = 84.39, coordSpace = "map" }
+    local gHyjal = qg:New():BuildFromRecords({
+        [96252] = { questID = 96252, name = "Tarnished Treasures", minLevel = 55, questLevel = 58, zoneMapID = 2482, starters = { locAviana }, finishers = { locAviana }, objectives = { { index = 1, kind = "loot", itemID = 273164, locations = { locAvianaObj } } } },
+        [92147] = { questID = 92147, name = "Highfeather Helper", minLevel = 55, questLevel = 58, zoneMapID = 2482, starters = { locAviana }, finishers = { locAviana }, objectives = { { index = 1, kind = "loot", itemID = 268997, locations = { locAvianaObj } } } },
+        [91883] = { questID = 91883, name = "Spear of the Skylord", minLevel = 55, questLevel = 59, zoneMapID = 2482, starters = { locAviana }, finishers = { locAviana }, objectives = { { index = 1, kind = "loot", itemID = 268998, locations = { locAvianaObj } } } },
+        [95318] = { questID = 95318, name = "Taste of Ash", minLevel = 54, questLevel = 57, zoneMapID = 2482, starters = { locTastePick }, finishers = { locTastePick }, objectives = { { index = 1, kind = "kill", locations = { locAvianaObj } } } },
+        [95317] = { questID = 95317, name = "Notation, Notation, Notation", minLevel = 54, questLevel = 57, zoneMapID = 2482, starters = { locTastePick }, finishers = { locTastePick }, objectives = { { index = 1, kind = "loot", itemID = 273007, locations = { locAvianaObj } } } },
+        [91923] = { questID = 91923, name = "Celastrus the Bitter", minLevel = 54, questLevel = 57, zoneMapID = 2482, starters = { locLeavesBase }, finishers = { locLeavesBase } },
+        [91754] = { questID = 91754, name = "Rub Some Dirt In It", minLevel = 54, questLevel = 56, zoneMapID = 2482, starters = { locLeavesBase }, finishers = { locLeavesBase } },
+        [96131] = { questID = 96131, name = "An Oldstone But An Old Friend", minLevel = 54, questLevel = 58, zoneMapID = 2482, starters = { locTastePick }, finishers = { locLeavesBase } },
+        [91755] = { questID = 91755, name = "Leaves to Ligatures", minLevel = 54, questLevel = 56, zoneMapID = 2482, starters = { locLeavesBase }, finishers = { locLeavesBase }, objectives = { { index = 1, kind = "loot", itemID = 247892, locations = { locShrubbery }, estimatedWorkSeconds = 50 } } },
+        [92594] = { questID = 92594, name = "Kindling, Kinda", minLevel = 54, questLevel = 56, zoneMapID = 2482, starters = { locKindlingStart }, finishers = { locKindlingStart }, objectives = { { index = 1, kind = "kill", locations = { locShrubbery }, estimatedWorkSeconds = 50 } } },
+    })
+    local snapAyshan = {
+        flavor = "forever", level = 56, faction = "Alliance", position = ayshanPos,
+        questLogCap = 40, questLogCount = 24, freeLogSlots = 16,
+        activeQuests = {
+            [91755] = { questID = 91755, isComplete = false, objectives = { { text = "3/12 Verdant Leaves", finished = false } } },
+            [92594] = { questID = 92594, isComplete = false, objectives = { { text = "2/15 Tainted Shrubbery slain", finished = false } } },
+            [95317] = { questID = 95317, isComplete = false, objectives = { { text = "0/12", finished = false } } },
+            [91923] = { questID = 91923, isComplete = true, objectives = {} },
+            [91754] = { questID = 91754, isComplete = true, objectives = {} },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    local modeSig100 = rs:ComputeModeSignature({ mode = "auto", autoPreset = "leveling" })
+    local colHyjal = lc:Collapse(gHyjal, snapAyshan, {})
+    local staleCommitted = {
+        mode = "auto", preset = "leveling", modeSignature = modeSig100, graph = gHyjal,
+        originInstanceID = 1, activeQuestIDs = { 91755, 92594, 95317, 91923, 91754 },
+        orderedNodes = {
+            gHyjal.nodes["pickup:96252"], gHyjal.nodes["pickup:92147"], gHyjal.nodes["pickup:91883"],
+            gHyjal.nodes["pickup:95318"], gHyjal.nodes["obj:95317:1"], gHyjal.nodes["turnin:91923"],
+            gHyjal.nodes["turnin:91754"], gHyjal.nodes["pickup:96131"],
+            gHyjal.nodes["obj:91755:1"], gHyjal.nodes["obj:92594:1"],
+        },
+    }
+    local promIdx = rs:FindProximityPromotedIndex(staleCommitted.orderedNodes, colHyjal, snapAyshan)
+    assertEq(promIdx, 9, "FindProximityPromotedIndex must promote underfoot obj:91755:1 even at index 9 ahead of unrelated pickup:96252")
+
+    local freshHyjal = {
+        mode = "auto", preset = "leveling", autoPreset = "leveling", modeSignature = modeSig100, graph = gHyjal, collapsed = colHyjal,
+        originInstanceID = 1, activeQuestIDs = staleCommitted.activeQuestIDs,
+        orderedNodes = { gHyjal.nodes["obj:91755:1"], gHyjal.nodes["obj:92594:1"], gHyjal.nodes["pickup:96252"] },
+    }
+    local stabHyjal = rs:StabilizePlan(staleCommitted, freshHyjal, colHyjal, snapAyshan, { oracle = oracle, modeSignature = modeSig100 })
+    assertTrue(stabHyjal.orderedNodes[1].id == "obj:91755:1" or stabHyjal.orderedNodes[1].id == "obj:92594:1",
+        "StabilizePlan must drop unrelated stale pickup:96252 and focus on underfoot area quests (got " .. tostring(stabHyjal.orderedNodes[1].id) .. ")")
+
+    -- Overlapping pickup protection: if head IS pickup:92594 (shares npcID 248395 with obj:91755:1), do NOT promote obj:91755:1 over it!
+    local snapOverlap = {
+        flavor = "forever", level = 56, faction = "Alliance", position = ayshanPos,
+        questLogCap = 40, questLogCount = 24, freeLogSlots = 16,
+        activeQuests = { [91755] = { questID = 91755, isComplete = false, objectives = { { text = "3/12", finished = false } } } },
+        completedQuests = {}, reputations = {},
+    }
+    local colOverlap = lc:Collapse(gHyjal, snapOverlap, {})
+    local overlapPlan = {
+        mode = "auto", preset = "leveling", autoPreset = "leveling", modeSignature = modeSig100, graph = gHyjal, originInstanceID = 1,
+        activeQuestIDs = { 91755 },
+        orderedNodes = { gHyjal.nodes["pickup:92594"], gHyjal.nodes["obj:91755:1"] },
+    }
+    assertEq(rs:FindProximityPromotedIndex(overlapPlan.orderedNodes, colOverlap, snapOverlap), nil,
+        "FindProximityPromotedIndex must protect overlapping same-mob pickup:92594 ahead of obj:91755:1")
+    local freshOverlap = {
+        mode = "auto", preset = "leveling", autoPreset = "leveling", modeSignature = modeSig100, graph = gHyjal, collapsed = colOverlap,
+        originInstanceID = 1, orderedNodes = { gHyjal.nodes["obj:91755:1"], gHyjal.nodes["pickup:92594"] },
+    }
+    local stabOverlap = rs:StabilizePlan(overlapPlan, freshOverlap, colOverlap, snapOverlap, { oracle = oracle, modeSignature = modeSig100 })
+    assertTrue(stabOverlap.committedPreserved == true, "StabilizePlan must preserve committed plan for overlapping pickup:92594")
+    assertEq(stabOverlap.orderedNodes[1].id, "pickup:92594",
+        "StabilizePlan must preserve reachable overlapping same-mob pickup:92594 at Step #1")
+
+    -- Part 4A: TrackerDock:FindMediumTermPickup prefers road-accessible pickup over cliff-blocked pickup
+    oracle:ClearCache(false, false)
+    oracle:RecordGeodesicWalkYards(ayshanPos, locAviana, 4000)
+    oracle:RecordGeodesicWalkYards(ayshanPos, locTastePick, 1200)
+    local planMedium = {
+        mode = "auto", preset = "leveling", graph = gHyjal, collapsed = colHyjal,
+        orderedNodes = {
+            gHyjal.nodes["obj:91755:1"],
+            gHyjal.nodes["pickup:96252"],
+            gHyjal.nodes["pickup:95318"],
+        },
+    }
+    local bestMtp = td:FindMediumTermPickup(planMedium, snapAyshan)
+    assertTrue(bestMtp ~= nil and bestMtp.questID == 95318,
+        "FindMediumTermPickup must skip cliff-blocked 96252 (>240s) and select road-accessible 95318 (got " .. tostring(bestMtp and bestMtp.questID) .. ")")
+
+    -- Part 4B: EventBus generalized geodesic_walk_replan fires on non-flight walk leg detour >= 1.8x
+    oracle:ClearCache(false, false)
+    local savedWM100, savedMM100, savedCF100, savedPos100 = _G.WorldMapFrame, _G.Minimap, _G.CreateFrame, cap.GetPosition
+    local savedArrSet100, savedArrClear100, savedTPReq100 = arr.SetTarget, arr.Clear, tp.RequestPath
+    local savedEval100, savedBuild100, savedMark100 = guid.Evaluate, guid.BuildObjectiveAreas, eb.MarkDirty
+    local function MakeStub100()
+        local w = { _shown = true, _points = {}, _level = 10 }
+        function w:IsShown() return self._shown end
+        function w:Show() self._shown = true end
+        function w:Hide() self._shown = false end
+        function w:GetWidth() return 800 end
+        function w:GetHeight() return 600 end
+        function w:GetZoom() return 0 end
+        function w:GetFrameLevel() return self._level end
+        function w:SetFrameLevel(l) self._level = l end
+        function w:SetSize() end
+        function w:SetWidth() end
+        function w:SetHeight() end
+        function w:SetPoint() end
+        function w:ClearAllPoints() end
+        function w:SetAllPoints() end
+        function w:SetStartPoint() end
+        function w:SetEndPoint() end
+        function w:SetThickness() end
+        function w:SetColorTexture() end
+        function w:SetVertexColor() end
+        function w:SetTexture() end
+        function w:SetRotation() end
+        function w:SetText() end
+        function w:SetTextColor() end
+        function w:SetJustifyH() end
+        function w:SetScript() end
+        function w:EnableMouse() end
+        function w:CreateTexture() return MakeStub100() end
+        function w:CreateFontString() return MakeStub100() end
+        function w:CreateLine() return MakeStub100() end
+        function w:GetMapID() return 2482 end
+        function w:GetCanvasScale() return 1 end
+        function w:GetCanvas() return w end
+        return w
+    end
+    _G.CreateFrame = function() return MakeStub100() end
+    _G.WorldMapFrame = MakeStub100()
+    _G.Minimap = MakeStub100()
+    cap.GetPosition = function() return ayshanPos end
+    guid.BuildObjectiveAreas = function() return nil end
+    guid.Evaluate = function() return nil end
+    arr.SetTarget = function() end
+    arr.Clear = function() end
+
+    local capturedOnReady = nil
+    tp.RequestPath = function(_, _, _, _, _, cb)
+        capturedOnReady = cb
+        return true
+    end
+    local dirtyReasons = {}
+    eb.MarkDirty = function(_, reason)
+        dirtyReasons[#dirtyReasons + 1] = reason
+    end
+
+    local replanPlan = {
+        mode = "auto", preset = "leveling", graph = gHyjal, collapsed = colHyjal,
+        orderedNodes = { gHyjal.nodes["pickup:96252"] },
+    }
+    eb._lastSteerKey = nil
+    eb._geodesicReplanKey = nil
+    eb:DispatchPlan(replanPlan, snapAyshan)
+    assertTrue(type(capturedOnReady) == "function", "DispatchPlan must pass onReady callback to TerrainPathfinder:RequestPath")
+    local wA = net:ToWorldPos(ayshanPos)
+    local wB = net:ToWorldPos(locAviana)
+    capturedOnReady({
+        { x = wA.x, y = wA.y, instanceID = 1, coordSpace = "world" },
+        { x = wA.x - 1750, y = wA.y, instanceID = 1, coordSpace = "world" },
+        { x = wB.x, y = wB.y, instanceID = 1, coordSpace = "world" },
+    }, true)
+    local cachedYds = oracle:LookupGeodesicWalkYards(ayshanPos, locAviana)
+    assertTrue(type(cachedYds) == "number" and cachedYds >= 3000,
+        "Final smart walk path must record geodesic yards in TravelOracle (got " .. tostring(cachedYds) .. ")")
+    local sawReplan = false
+    for _, r in ipairs(dirtyReasons) do
+        if r == "geodesic_walk_replan" then sawReplan = true; break end
+    end
+    assertTrue(sawReplan, "EventBus must trigger geodesic_walk_replan for non-flight walk leg with >= 1.8x terrain detour")
+
+    ml:Clear()
+    ml.worldPool, ml.worldOverlayPool, ml.minimapPool, ml.minimapOverlayPool = {}, {}, {}, {}
+    ml.worldMarker, ml.worldOverlayMarker, ml.minimapMarker, ml.minimapOverlayMarker = nil, nil, nil, nil
+    ml.worldLineFrame, ml.minimapLineFrame = nil, nil
+    _G.WorldMapFrame, _G.Minimap, _G.CreateFrame, cap.GetPosition = savedWM100, savedMM100, savedCF100, savedPos100
+    arr.SetTarget, arr.Clear, tp.RequestPath = savedArrSet100, savedArrClear100, savedTPReq100
+    guid.Evaluate, guid.BuildObjectiveAreas, eb.MarkDirty = savedEval100, savedBuild100, savedMark100
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

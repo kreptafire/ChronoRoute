@@ -595,6 +595,9 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                         then
                             local pathLen = CR.Navigation.TerrainPathfinder:ComputePolylineLength(smartPoints)
                             if pathLen and pathLen > 0 then
+                                if isFinal ~= false and CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.RecordGeodesicWalkYards then
+                                    CR.Navigation.TravelOracle:RecordGeodesicWalkYards(snapshot.position, steerPos, pathLen)
+                                end
                                 local sp = (snapshot and snapshot.travelSpeedYPS)
                                     or (CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.GROUND_SPEED_YPS)
                                     or 11.2
@@ -602,12 +605,17 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                 local newSec = pathLen / math.max(1, sp)
                                 curLeg.pathLengthYards = pathLen
                                 curLeg.seconds = newSec
-                                if isFinal ~= false and curLeg.flightNode ~= nil
-                                    and type(prevSec) == "number" and newSec >= 300 and (newSec - prevSec) >= 180
+                                local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+                                local isPinnedStep = (pinnedID ~= nil) and (first ~= nil) and (first.questID == pinnedID)
+                                local fpDetour = (curLeg.flightNode ~= nil) and newSec >= 300 and type(prevSec) == "number" and (newSec - prevSec) >= 180
+                                local walkDetour = (not isPinnedStep) and type(prevSec) == "number" and newSec >= 120 and (newSec - prevSec) >= 60 and newSec >= (prevSec * 1.8)
+                                if isFinal ~= false and (fpDetour or walkDetour)
                                     and EventBus._geodesicReplanKey ~= steerKey
                                 then
                                     EventBus._geodesicReplanKey = steerKey
-                                    if CR.Navigation.TravelOracle then
+                                    if CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.ClearCache then
+                                        CR.Navigation.TravelOracle:ClearCache(false, true)
+                                    elseif CR.Navigation.TravelOracle then
                                         CR.Navigation.TravelOracle._committedJourney = nil
                                     end
                                     EventBus:MarkDirty("geodesic_walk_replan", false, 0.25)
