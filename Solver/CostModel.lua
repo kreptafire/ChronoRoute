@@ -343,6 +343,78 @@ function CostModel:IsWorthwhileGreyBridge(quest, playerLevel, snapshot, profile,
     return bridgeXps >= (self.GREY_BRIDGE_MIN_XPS or 25)
 end
 
+function CostModel:ComputeNodeProgress(node, collapsed, snapshot)
+    local baseWork = (node and node.estimatedWorkSeconds) or 45
+    if not node or node.kind ~= "objective" then
+        return 0, 0, (node and node.estimatedWorkSeconds) or 6, 0
+    end
+    local qID = node.questID
+    local p = 0
+    local remWork = baseWork
+    local st = collapsed and collapsed.nodeStates and node.id and collapsed.nodeStates[node.id]
+    local qAct = snapshot and snapshot.activeQuests and qID and snapshot.activeQuests[qID]
+
+    local function objFrac(o)
+        if type(o) ~= "table" then return 0 end
+        if o.finished == true then return 1.0 end
+        if type(o.numRequired) == "number" and o.numRequired > 0 and type(o.numFulfilled) == "number" then
+            return math.min(1, math.max(0, o.numFulfilled / o.numRequired))
+        end
+        return 0
+    end
+
+    if st and type(st.progress) == "number" then
+        p = math.min(1, math.max(0, st.progress))
+        remWork = (type(st.remainingWorkSeconds) == "number") and st.remainingWorkSeconds
+            or ((p >= 1) and 0 or math.max(4, baseWork * (1 - p)))
+    elseif qAct and type(qAct) == "table" then
+        if qAct.isComplete == true then
+            p = 1.0
+        elseif type(qAct.objectives) == "table" and #qAct.objectives > 0 then
+            local objs = qAct.objectives
+            if type(node.objectiveIndices) == "table" and #node.objectiveIndices > 0 then
+                local sum, cnt = 0, 0
+                for _, oi in ipairs(node.objectiveIndices) do
+                    if objs[oi] then
+                        sum = sum + objFrac(objs[oi])
+                        cnt = cnt + 1
+                    end
+                end
+                if cnt > 0 then
+                    p = sum / cnt
+                else
+                    for _, ob in ipairs(objs) do sum = sum + objFrac(ob) end
+                    p = sum / #objs
+                end
+            elseif node.objectiveIndex and objs[node.objectiveIndex] then
+                p = objFrac(objs[node.objectiveIndex])
+            else
+                local sum = 0
+                for _, ob in ipairs(objs) do sum = sum + objFrac(ob) end
+                p = sum / #objs
+            end
+        end
+        remWork = (p >= 1.0) and 0 or math.max(4, baseWork * (1 - p))
+    end
+
+    local qProg = p
+    local cp = collapsed and collapsed.questProgress and qID and collapsed.questProgress[qID]
+    if cp and type(cp.fraction) == "number" then
+        qProg = cp.fraction
+    elseif type(qAct) == "table" and type(qAct.objectives) == "table" and #qAct.objectives > 0 then
+        if qAct.isComplete == true then
+            qProg = 1.0
+        else
+            local sum = 0
+            for _, ob in ipairs(qAct.objectives) do sum = sum + objFrac(ob) end
+            qProg = sum / #qAct.objectives
+        end
+    end
+
+    local savedWork = math.max(0, baseWork - remWork)
+    return p, qProg, remWork, savedWork
+end
+
 function CostModel:EstimateClusterWorkSeconds(cluster, snapshot, profile)
     profile = profile or self.PROFILES.leveling
     local baseWork = math.max(5, (cluster and cluster.estimatedWorkSeconds) or 10)
@@ -350,10 +422,17 @@ function CostModel:EstimateClusterWorkSeconds(cluster, snapshot, profile)
     local objQuestIDs = {}
     local seenNpcID = {}
     local sharedMobOverlap = false
+    local maxRem = 0
 
     for _, node in ipairs((cluster and cluster.nodes) or {}) do
         if node.kind == "objective" then
             hasObjWork = true
+            if cluster and cluster.progressApplied ~= true and snapshot and snapshot.activeQuests then
+                local _, _, rem = self:ComputeNodeProgress(node, nil, snapshot)
+                if rem > maxRem then
+                    maxRem = rem
+                end
+            end
             if node.questID then
                 objQuestIDs[node.questID] = true
                 for _, loc in ipairs(node.locations or {}) do
@@ -381,6 +460,9 @@ function CostModel:EstimateClusterWorkSeconds(cluster, snapshot, profile)
             sharedMobOverlap = false,
             hasElite = false,
         }
+    end
+    if cluster and cluster.progressApplied ~= true and maxRem > 0 then
+        baseWork = math.max(4, math.min(baseWork, maxRem))
     end
 
     local pLevel = (snapshot and snapshot.level) or 1
@@ -508,6 +590,7 @@ function CostModel:EvaluateMicroNode(node, travelSec, collapsed, snapshot, confi
     local decayBonus = 0
     local levelBias = 0
     local classBonus = 0
+    local partialBonus = 0
 
     local graph = collapsed and collapsed.graph
     local qRec = node.questID and graph and graph.quests and graph.quests[node.questID]
@@ -523,6 +606,25 @@ function CostModel:EvaluateMicroNode(node, travelSec, collapsed, snapshot, confi
             and (delta == -5 or (delta == -4 and xpPct >= 0.75))
         then
             decayBonus = -18
+        end
+
+        if node.kind == "objective" and isAct then
+            local p, qProg = self:ComputeNodeProgress(node, collapsed, snapshot)
+            local effProg = math.max(p or 0, (qProg or 0) * 0.85)
+            if effProg > 0 then
+                local baseWork = node.estimatedWorkSeconds or 45
+                local savedWork = math.min(45, baseWork * effProg)
+                local mult = 1.0
+                if effProg >= 0.5 then
+                    if slot and (slot.pressure or 0) > 0 then
+                        mult = mult + 0.30
+                    end
+                    if (qRec.downstreamCount or 0) > 0 then
+                        mult = mult + 0.20
+                    end
+                end
+                partialBonus = -math.min(42, savedWork * mult)
+            end
         end
 
         if mode == "auto" and preset == "leveling" and (node.kind == "objective" or node.kind == "pickup") then
@@ -556,7 +658,7 @@ function CostModel:EvaluateMicroNode(node, travelSec, collapsed, snapshot, confi
         end
     end
 
-    return (travelSec or 0) + kindWeight + decayBonus + levelBias + classBonus
+    return (travelSec or 0) + kindWeight + decayBonus + levelBias + classBonus + partialBonus
         + (holdbackPenalty or 0) + (contBonus or 0) + (macroBonus or 0)
 end
 

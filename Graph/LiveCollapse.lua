@@ -88,6 +88,59 @@ local function IsBlizzardObjDone(o)
     return false
 end
 
+local function ExtractBlizzardObjProgress(o)
+    if type(o) ~= "table" then return 0 end
+    if IsBlizzardObjDone(o) then return 1.0 end
+    if type(o.numRequired) == "number" and o.numRequired > 0 and type(o.numFulfilled) == "number" then
+        return math.min(1, math.max(0, o.numFulfilled / o.numRequired))
+    end
+    return 0
+end
+
+function LiveCollapse:ComputeObjectiveProgress(node, activeInfo, rec, snapshot)
+    local baseWork = (node and node.estimatedWorkSeconds) or 45
+    local f = 0
+    local objs = (type(activeInfo) == "table") and activeInfo.objectives or nil
+    if type(objs) == "table" and #objs > 0 then
+        if activeInfo.isComplete == true then
+            f = 1.0
+        elseif type(node and node.objectiveIndices) == "table" and #node.objectiveIndices > 0 then
+            local sum, cnt = 0, 0
+            for _, oi in ipairs(node.objectiveIndices) do
+                if objs[oi] then
+                    sum = sum + ExtractBlizzardObjProgress(objs[oi])
+                    cnt = cnt + 1
+                end
+            end
+            if cnt > 0 then
+                f = sum / cnt
+            else
+                for _, ob in ipairs(objs) do
+                    sum = sum + ExtractBlizzardObjProgress(ob)
+                end
+                f = sum / #objs
+            end
+        else
+            local idx = node and node.objectiveIndex
+            if idx and objs[idx] then
+                f = ExtractBlizzardObjProgress(objs[idx])
+            else
+                local sum = 0
+                for _, ob in ipairs(objs) do
+                    sum = sum + ExtractBlizzardObjProgress(ob)
+                end
+                f = sum / #objs
+            end
+        end
+    elseif rec and rec.isDirectTurnin and node and node.itemID and snapshot then
+        local have = self:GetBagItemCount(node.itemID, snapshot)
+        local need = math.max(1, self:GetRequiredItemCount(node, rec))
+        f = math.min(1, math.max(0, have / need))
+    end
+    local remWork = (f >= 1.0) and 0 or math.max(4, baseWork * (1 - f))
+    return f, remWork
+end
+
 local function ReadEntityNameFromDB(tbl, entityID)
     if type(tbl) ~= "table" or type(entityID) ~= "number" or entityID <= 0 then return nil end
     if type(tbl.Get) == "function" then
@@ -430,6 +483,9 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                         state.status = "done"
                     else
                         state.status = "ready"
+                        local prog, remWork = self:ComputeObjectiveProgress(node, activeInfo, rec, snapshot)
+                        state.progress = prog
+                        state.remainingWorkSeconds = remWork
                         if #(node.locations or {}) == 0 and not (options.targetSet and options.targetSet[qID]) then
                             state.unlocatable = true
                         end
@@ -491,6 +547,9 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                                 state.reason = "bag_items_ready"
                             else
                                 state.status = "ready"
+                                local prog, remWork = self:ComputeObjectiveProgress(node, nil, rec, snapshot)
+                                state.progress = prog
+                                state.remainingWorkSeconds = remWork
                                 if rec.isRepeatable then state.isRepeatable = true end
                                 if #(node.locations or {}) == 0 and not isExplicitTarget then
                                     state.unlocatable = true
@@ -609,10 +668,41 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                 local st = nodeStates[rNode.id]
                 if st then
                     st.status = "ready"
+                    local prog, remWork = self:ComputeObjectiveProgress(rNode, activeQuests[qID], eligibleQuests[qID], snapshot)
+                    st.progress = prog
+                    st.remainingWorkSeconds = remWork
                     st.unlocatable = (#(rNode.locations or {}) == 0 and not (options.targetSet and options.targetSet[qID])) or nil
                     readyNodes[#readyNodes + 1] = rNode
                 end
             end
+        end
+    end
+
+    local questProgress = {}
+    for qID, activeInfo in pairs(activeQuests) do
+        if type(qID) == "number" and qID > 0 and type(activeInfo) == "table" then
+            local qFrac = 0
+            if activeInfo.isComplete == true then
+                qFrac = 1.0
+            elseif type(activeInfo.objectives) == "table" and #activeInfo.objectives > 0 then
+                local sum = 0
+                for _, ob in ipairs(activeInfo.objectives) do
+                    sum = sum + ExtractBlizzardObjProgress(ob)
+                end
+                qFrac = sum / #activeInfo.objectives
+            end
+            questProgress[qID] = {
+                fraction = qFrac,
+                remainingWorkSeconds = 0,
+            }
+        end
+    end
+    for _, node in ipairs(readyNodes) do
+        local qp = node and node.kind == "objective" and node.questID and questProgress[node.questID]
+        if qp then
+            local st = nodeStates[node.id]
+            local rem = (st and type(st.remainingWorkSeconds) == "number") and st.remainingWorkSeconds or (node.estimatedWorkSeconds or 45)
+            qp.remainingWorkSeconds = qp.remainingWorkSeconds + rem
         end
     end
 
@@ -626,6 +716,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
         lockedNodes = lockedNodes,
         unlockByFaction = unlockByFaction,
         questRepGate = questRepGate,
+        questProgress = questProgress,
         freeLogSlots = freeSlots,
         logPressure = logPressure,
     }

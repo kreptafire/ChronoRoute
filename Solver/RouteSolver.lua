@@ -807,6 +807,24 @@ function RouteSolver:ComputePickupObjectiveOverlap(pickupQuestRec, objNode, grap
     return bestKind, bestWorkSave
 end
 
+local function EffectiveNodeWorkSeconds(node, collapsed, snapshot)
+    if not node then return 6 end
+    local st = collapsed and collapsed.nodeStates and node.id and collapsed.nodeStates[node.id]
+    if st and type(st.remainingWorkSeconds) == "number" then
+        return st.remainingWorkSeconds
+    end
+    if node.kind == "objective" then
+        local cm = CR.Solver and CR.Solver.CostModel
+        if cm and cm.ComputeNodeProgress then
+            local _, _, rem = cm:ComputeNodeProgress(node, collapsed, snapshot)
+            if type(rem) == "number" then
+                return rem
+            end
+        end
+    end
+    return node.estimatedWorkSeconds or 6
+end
+
 function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snapshot, oracle, maybeYield, opts)
     local limit = math.min(#orderedNodes, (opts and opts.windowLimit) or self.SOP_WINDOW_LIMIT or 14)
     if limit < 3 or not oracle then
@@ -879,7 +897,7 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
                 simHearthUsed = true
                 simReadyAt = simElapsed + hsCtx.cooldownDuration
             end
-            local workSec = n.estimatedWorkSeconds or 6
+            local workSec = EffectiveNodeWorkSeconds(n, collapsed, snapshot)
             if hasSeqPickups and n.kind == "objective" and graph and graph.quests then
                 local bestOv = 0
                 for pQID, pIdx in pairs(pickupPosByQID) do
@@ -1099,7 +1117,7 @@ local function PolishInsertedFrontBlocks(kept, frontInsertedIDs, startPos, colla
                 batchBonus = -2.0
             end
             local tie = -0.02 * (count - idx)
-            total = total + t + (n.estimatedWorkSeconds or 6) + batchBonus + tie
+            total = total + t + EffectiveNodeWorkSeconds(n, collapsed, snapshot) + batchBonus + tie
             prevNode = n
             if loc then
                 prevLoc = loc
@@ -2812,7 +2830,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                                         local tWHub = oracle:EstimateTravelSeconds(wLoc, loc, evalSnap)
                                                         local roundTripSavings = (t + tWHub) - tCurW
                                                         if roundTripSavings > 18 then
-                                                            local pen = math.min(95, roundTripSavings + (w.estimatedWorkSeconds or 45))
+                                                            local pen = math.min(95, roundTripSavings + EffectiveNodeWorkSeconds(w, collapsed, snapshot))
                                                             if pen > holdbackPenalty then
                                                                 holdbackPenalty = pen
                                                             end
@@ -3005,7 +3023,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                 rolloutHearthUsed = true
                 rolloutReadyAt = rolloutElapsed + rolloutHearthCtx.cooldownDuration
             end
-            rolloutElapsed = rolloutElapsed + (bestTravel or 0) + (chosen.estimatedWorkSeconds or 6)
+            rolloutElapsed = rolloutElapsed + (bestTravel or 0) + EffectiveNodeWorkSeconds(chosen, collapsed, snapshot)
             simLogCount = math.max(0, simLogCount + QuestLogDelta(chosen, collapsed.graph, snapshot))
             if chosen.questID then
                 if chosen.kind == "turnin" then
@@ -3088,7 +3106,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                 finalHearthUsed = true
                 finalReadyAt = totalSeconds + finalHearthCtx.cooldownDuration
             end
-            totalSeconds = totalSeconds + (t or 0) + (node.estimatedWorkSeconds or 6)
+            totalSeconds = totalSeconds + (t or 0) + EffectiveNodeWorkSeconds(node, collapsed, evalSnap)
             if loc then evalPos = loc end
         end
 

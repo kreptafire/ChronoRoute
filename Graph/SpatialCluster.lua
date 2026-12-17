@@ -197,11 +197,15 @@ function SpatialCluster:Build(collapsed, includeAllEligible)
 
         assigned.nodes[#assigned.nodes + 1] = node
         assigned.quests[node.questID] = quest
+        assigned.progressApplied = true
+        local st = collapsed and collapsed.nodeStates and node.id and collapsed.nodeStates[node.id]
+        local nodeWork = (st and type(st.remainingWorkSeconds) == "number") and st.remainingWorkSeconds
+            or (node.estimatedWorkSeconds or (cKind == "area" and 45 or 6))
         -- Overlapping objectives in the same camp amortize kill/loot time (max instead of naive sum for area camps)
         if cKind == "area" then
-            assigned.estimatedWorkSeconds = math.max(assigned.estimatedWorkSeconds, node.estimatedWorkSeconds or 45)
+            assigned.estimatedWorkSeconds = math.max(assigned.estimatedWorkSeconds, nodeWork)
         else
-            assigned.estimatedWorkSeconds = assigned.estimatedWorkSeconds + (node.estimatedWorkSeconds or 6)
+            assigned.estimatedWorkSeconds = assigned.estimatedWorkSeconds + nodeWork
         end
         nodeToCluster[node.id] = assigned
         end

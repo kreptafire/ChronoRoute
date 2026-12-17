@@ -36,6 +36,25 @@ local function ExpandLocations(compactLocs, kind)
     return out
 end
 
+local FOREVER_PREQUEST_ANY_FIXES = {
+    [91698] = { 93952 }, -- Barkskin Breakout requires Balance Through Strength
+}
+
+local function ResolveLiveQuestiePrereqs(qID)
+    if not _G.QuestieLoader or type(_G.QuestieLoader.ImportModule) ~= "function" then
+        return nil, nil
+    end
+    local okQ, qdb = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieDB")
+    if not okQ or type(qdb) ~= "table" or type(qdb.QueryQuestSingle) ~= "function" then
+        return nil, nil
+    end
+    local okG, preGroup = pcall(qdb.QueryQuestSingle, qID, "preQuestGroup")
+    local okS, preSingle = pcall(qdb.QueryQuestSingle, qID, "preQuestSingle")
+    local pa = (okG and type(preGroup) == "table" and #preGroup > 0) and preGroup or nil
+    local po = (okS and type(preSingle) == "table" and #preSingle > 0) and preSingle or nil
+    return pa, po
+end
+
 local function ExpandQuest(qID, raw, ds, flavor)
     local starters = ExpandLocations(raw.st)
     local isRetail = (flavor == "retail")
@@ -91,6 +110,20 @@ local function ExpandQuest(qID, raw, ds, flavor)
             rewardRep[#rewardRep + 1] = { factionID = pair[1], amount = pair[2] }
         end
     end
+    local prereqAll = raw.pa or {}
+    local prereqAny = raw.po or {}
+    if not isRetail and #prereqAll == 0 and #prereqAny == 0 then
+        local liveAll, liveAny = ResolveLiveQuestiePrereqs(qID)
+        if liveAll then
+            prereqAll = liveAll
+        end
+        if liveAny then
+            prereqAny = liveAny
+        elseif not liveAll and FOREVER_PREQUEST_ANY_FIXES[qID] then
+            prereqAny = FOREVER_PREQUEST_ANY_FIXES[qID]
+        end
+    end
+
     return {
         questID = qID,
         name = raw.n or ("Quest " .. qID),
@@ -107,8 +140,8 @@ local function ExpandQuest(qID, raw, ds, flavor)
         hasInteriorFinisher = hasInteriorFinisher,
         hasMissingFinisher = hasMissingFinisher,
         rewardXP = raw.xp or 0,
-        prereqAll = raw.pa or {},
-        prereqAny = raw.po or {},
+        prereqAll = prereqAll,
+        prereqAny = prereqAny,
         parentQuestID = raw.pq,
         exclusiveWith = raw.ex or {},
         blockedAfter = raw.ba or {},
@@ -177,6 +210,13 @@ local function EnsureUnlocksIndex(ds)
             for _, p in ipairs(raw.pa or {}) do link(p, qID) end
             for _, p in ipairs(raw.po or {}) do link(p, qID) end
             if raw.pq then link(raw.pq, qID) end
+        end
+    end
+    for childID, preList in pairs(FOREVER_PREQUEST_ANY_FIXES) do
+        if ds.quests and ds.quests[childID] then
+            for _, p in ipairs(preList) do
+                link(p, childID)
+            end
         end
     end
     for _, bucket in pairs(idx) do

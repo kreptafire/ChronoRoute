@@ -16318,4 +16318,146 @@ do
     CR.currentPlan, CR.lastSnapshot, CR.lastAreaRes = nil, nil, nil
 end
 
+do
+    print("[Test 103] Partial-quest WSPT marginal-ROI pricing and Barkskin Breakout (91698) prerequisite fix")
+
+    local CR = _G.ChronoRoute
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local cm = assert(CR.Solver.CostModel, "CostModel required")
+    local scoring = assert(CR.Solver.Scoring, "Scoring required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local pbg = assert(CR.Providers.PrebuiltGraph, "PrebuiltGraph required")
+
+    -- Part 1: LiveCollapse + SpatialCluster + Macro Scoring + Micro EvaluateMicroNode + Full RouteSolver for partial quests
+    oracle:ClearCache(false, false)
+    local pMid = { uiMapID = 2482, instanceID = 1, x = 50.0, y = 70.0, mapX = 50.0, mapY = 70.0, coordSpace = "map" }
+    -- 18s east (~200 yds => ~5.04 map pct at ~40 yds/pct): (55.0, 70.0)
+    -- 32s west (~360 yds => ~9.00 map pct at ~40 yds/pct): (41.0, 70.0)
+    local locEastFresh = { uiMapID = 2482, instanceID = 1, x = 55.0, y = 70.0, mapX = 55.0, mapY = 70.0, coordSpace = "map" }
+    local locWestPartial = { uiMapID = 2482, instanceID = 1, x = 41.0, y = 70.0, mapX = 41.0, mapY = 70.0, coordSpace = "map" }
+    local locTurn = { uiMapID = 2482, instanceID = 1, x = 50.0, y = 85.0, mapX = 50.0, mapY = 85.0, coordSpace = "map" }
+
+    local gPart = qg:New():BuildFromRecords({
+        [7001] = {
+            questID = 7001, name = "Untouched East", minLevel = 54, questLevel = 56, zoneMapID = 2482, rewardXP = 6000,
+            starters = { locTurn }, finishers = { locTurn },
+            objectives = { { index = 1, kind = "kill", locations = { locEastFresh }, estimatedWorkSeconds = 60 } },
+        },
+        [7002] = {
+            questID = 7002, name = "Nearly Done West", minLevel = 54, questLevel = 56, zoneMapID = 2482, rewardXP = 6000,
+            starters = { locTurn }, finishers = { locTurn },
+            objectives = { { index = 1, kind = "kill", locations = { locWestPartial }, estimatedWorkSeconds = 60 } },
+        },
+    })
+
+    local snapNearly = {
+        flavor = "forever", level = 56, faction = "Alliance", position = pMid,
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = {
+            [7001] = { questID = 7001, isComplete = false, objectives = { { numFulfilled = 0, numRequired = 12, finished = false } } },
+            [7002] = { questID = 7002, isComplete = false, objectives = { { numFulfilled = 11, numRequired = 12, finished = false } } },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    local colNearly = lc:Collapse(gPart, snapNearly, {})
+    local stFresh = colNearly.nodeStates["obj:7001:1"]
+    local stPart  = colNearly.nodeStates["obj:7002:1"]
+    assertEq(stFresh.progress, 0, "Untouched 0/12 objective must have 0 progress")
+    assertEq(stFresh.remainingWorkSeconds, 60, "Untouched 0/12 objective must retain full 60s work")
+    assertTrue(math.abs(stPart.progress - (11 / 12)) < 1e-4, "Partial 11/12 objective must record ~0.9167 progress")
+    assertTrue(stPart.remainingWorkSeconds <= 5.5, "Partial 11/12 remainingWorkSeconds must shrink to ~5s (got " .. tostring(stPart.remainingWorkSeconds) .. ")")
+    assertTrue(colNearly.questProgress and colNearly.questProgress[7002] and math.abs(colNearly.questProgress[7002].fraction - (11 / 12)) < 1e-4,
+        "Collapsed questProgress must track active partial quest fraction")
+
+    -- Macro scoring: equidistant clusters with identical rewardXP -> 11/12 cluster scores higher
+    local cluEqFresh = {
+        id = "cFresh", kind = "area", uiMapID = 2482, instanceID = 1, x = 58, y = 70, coordSpace = "map",
+        estimatedWorkSeconds = 60, progressApplied = true,
+        nodes = { gPart.nodes["obj:7001:1"] }, quests = { [7001] = gPart.quests[7001] },
+    }
+    local cluEqPart = {
+        id = "cPart", kind = "area", uiMapID = 2482, instanceID = 1, x = 58, y = 70, coordSpace = "map",
+        estimatedWorkSeconds = 5, progressApplied = true,
+        nodes = { gPart.nodes["obj:7002:1"] }, quests = { [7002] = gPart.quests[7002] },
+    }
+    local sFresh = scoring:ScoreCluster(cluEqFresh, pMid, snapNearly, { mode = "auto", autoPreset = "leveling" }, oracle, colNearly)
+    local sPart  = scoring:ScoreCluster(cluEqPart,  pMid, snapNearly, { mode = "auto", autoPreset = "leveling" }, oracle, colNearly)
+    assertTrue(sPart > sFresh,
+        "Macro Scoring must rank nearly-completed 11/12 cluster strictly higher than 0/12 cluster (" .. tostring(sPart) .. " vs " .. tostring(sFresh) .. ")")
+
+    -- Micro cost: 0/12 has zero partialBonus; 11/12 receives strong partial credit (<= -35s)
+    local costFresh = cm:EvaluateMicroNode(gPart.nodes["obj:7001:1"], 20, colNearly, snapNearly, { mode = "auto", autoPreset = "leveling" }, 30)
+    local costPart  = cm:EvaluateMicroNode(gPart.nodes["obj:7002:1"], 20, colNearly, snapNearly, { mode = "auto", autoPreset = "leveling" }, 30)
+    assertEq(costFresh, 20, "0/12 untouched quest must receive 0 partialBonus")
+    assertTrue(costPart <= -20, "11/12 partial quest at 20s travel must get strong credit (cost=" .. tostring(costPart) .. ")")
+
+    -- Full RouteSolver: 11/12 quest 32s west beats closer 0/12 quest 18s east
+    local cluNearly = sc:Build(colNearly, false)
+    local jobNearly = rs:CreateSolveJob(colNearly, cluNearly, snapNearly, { mode = "auto", autoPreset = "leveling" }, oracle)
+    for _ = 1, 200 do
+        if jobNearly.status ~= "running" then break end
+        jobNearly:Step()
+    end
+    assertTrue(jobNearly.plan and jobNearly.plan.orderedNodes and jobNearly.plan.orderedNodes[1].id == "obj:7002:1",
+        "RouteSolver must go back and finish 11/12 partial quest 7002 ahead of untouched 0/12 quest 7001")
+
+    -- Anti-sunk-cost check: at 1/12 (32s west), closer 0/12 quest (18s east) STILL stays first
+    local snapSunk = {
+        flavor = "forever", level = 56, faction = "Alliance", position = pMid,
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = {
+            [7001] = { questID = 7001, isComplete = false, objectives = { { numFulfilled = 0, numRequired = 12, finished = false } } },
+            [7002] = { questID = 7002, isComplete = false, objectives = { { numFulfilled = 1, numRequired = 12, finished = false } } },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    local colSunk = lc:Collapse(gPart, snapSunk, {})
+    local cluSunk = sc:Build(colSunk, false)
+    local jobSunk = rs:CreateSolveJob(colSunk, cluSunk, snapSunk, { mode = "auto", autoPreset = "leveling" }, oracle)
+    for _ = 1, 200 do
+        if jobSunk.status ~= "running" then break end
+        jobSunk:Step()
+    end
+    assertEq(jobSunk.plan.orderedNodes[1].id, "obj:7001:1",
+        "No sunk-cost fallacy: 1/12 quest far away must NOT preempt closer 0/12 quest")
+
+    -- Part 2: Barkskin Breakout (91698) prerequisite (Balance Through Strength 93952)
+    local recBark = pbg:GetQuestRecord(91698, "forever")
+    assertTrue(recBark ~= nil, "Barkskin Breakout (91698) must exist in Forever dataset")
+    local hasPre93952 = false
+    for _, pID in ipairs(recBark.prereqAny or {}) do
+        if pID == 93952 then hasPre93952 = true; break end
+    end
+    assertTrue(hasPre93952, "Barkskin Breakout (91698) must require Balance Through Strength (93952)")
+    local unlocks93952 = pbg:GetUnlocksIndex("forever")[93952] or {}
+    local links91698 = false
+    for _, cID in ipairs(unlocks93952) do
+        if cID == 91698 then links91698 = true; break end
+    end
+    assertTrue(links91698, "Balance Through Strength (93952) unlock index must include Barkskin Breakout (91698)")
+
+    local recBal = pbg:GetQuestRecord(93952, "forever")
+    local gBark = qg:New():BuildFromRecords({ [93952] = recBal, [91698] = recBark })
+    local colLocked = lc:Collapse(gBark, {
+        flavor = "forever", level = 56, faction = "Alliance", position = locTurn,
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = { [93952] = { questID = 93952, isComplete = false } },
+        completedQuests = {}, reputations = {},
+    }, {})
+    assertEq(colLocked.nodeStates["pickup:91698"].status, "locked",
+        "Barkskin Breakout (91698) must be locked while Balance Through Strength (93952) is incomplete")
+
+    local colUnlocked = lc:Collapse(gBark, {
+        flavor = "forever", level = 56, faction = "Alliance", position = locTurn,
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = {},
+        completedQuests = { [93952] = true }, reputations = {},
+    }, {})
+    assertEq(colUnlocked.nodeStates["pickup:91698"].status, "ready",
+        "Barkskin Breakout (91698) must unlock as ready once Balance Through Strength (93952) is completed")
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
