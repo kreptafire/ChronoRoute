@@ -1418,6 +1418,45 @@ function Guidance:MinDistanceToQuestSpawns(pos, questID, nodes, graph, uiMapID, 
     return best
 end
 
+function Guidance:FindNearestLiveSpawn(pos, node, graph, snapshot)
+    if not pos or not pos.uiMapID or not node or node.kind ~= "objective"
+        or type(node.questID) ~= "number" or node.questID <= 0
+    then
+        return nil
+    end
+    local pts = self:GetQuestSpawnPoints(node.questID, { node }, graph, pos.uiMapID, snapshot)
+    local bestPt, bestDist = nil, math.huge
+    for _, pt in ipairs(pts or {}) do
+        local d = PlanarDist(pos, pt)
+        if d < bestDist then
+            bestDist = d
+            bestPt = pt
+        end
+    end
+    if not bestPt or bestDist == math.huge then
+        return nil
+    end
+    local mx = bestPt.mapX or bestPt.x
+    local my = bestPt.mapY or bestPt.y
+    if type(mx) ~= "number" or type(my) ~= "number" then
+        return nil
+    end
+    local m = bestPt.uiMapID or pos.uiMapID
+    local isMap = (bestPt.coordSpace == "map") or (math.abs(mx) <= 100 and math.abs(my) <= 100)
+    local loc = {
+        uiMapID = m,
+        instanceID = bestPt.instanceID or InferInstanceID(m),
+        x = mx,
+        y = my,
+        mapX = isMap and mx or bestPt.mapX,
+        mapY = isMap and my or bestPt.mapY,
+        coordSpace = bestPt.coordSpace or (isMap and "map" or "world"),
+        npcID = bestPt.npcID,
+        objectID = bestPt.objectID,
+    }
+    return loc, bestDist
+end
+
 function Guidance:FindActiveQuestAtPosition(pos, plan, snapshot, excludeQuestID)
     if not pos or not pos.uiMapID or not plan or not plan.graph or not snapshot or type(snapshot.activeQuests) ~= "table" then
         return nil

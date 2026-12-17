@@ -554,7 +554,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                                 break
                             end
                         end
-                    elseif not activeInfo.objectives or #activeInfo.objectives == 0 then
+                    elseif not allDone and (not activeInfo.objectives or #activeInfo.objectives == 0) then
                         allDone = #(rec.objectives or {}) == 0
                     end
 

@@ -17820,4 +17820,156 @@ do
         "Direct-turnin Beads for Brerufa at 8/8 beads must surface as '?' corridor turn-in")
 end
 
+do
+    print("[Test 112] Mount Hyjal outward eastward sweep before Elderwild Hearthstone & live-spawn objective pricing")
+
+    local CR = _G.ChronoRoute
+    local pbg = assert(CR.Providers.PrebuiltGraph, "PrebuiltGraph required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local guid = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+
+    local savedQuestieMapOvr = guid._questieMapOverride
+    guid._questSpawnCache = {}
+    guid._questieMapOverride = function(questID, uiMapID)
+        if questID == 95027 and uiMapID == 2482 then
+            return {
+                { uiMapID = 2482, instanceID = 1, x = 28.0, y = 78.0, mapX = 28.0, mapY = 78.0, coordSpace = "map" },
+                { uiMapID = 2482, instanceID = 1, x = 44.94, y = 74.65, mapX = 44.94, mapY = 74.65, coordSpace = "map" },
+            }
+        end
+        return {}
+    end
+
+    local recs112 = {
+        [95027] = pbg:GetQuestRecord(95027, "forever"), -- Feathers in Flight (finishes Elderwild 15.64, 49.99)
+        [92433] = pbg:GetQuestRecord(92433, "forever"), -- Now We're Cooking (Elderwild 15.64, 49.99)
+        [92591] = pbg:GetQuestRecord(92591, "forever"), -- Final Death (Elderwild 15.67, 54.66)
+        [92449] = pbg:GetQuestRecord(92449, "forever"), -- Blight No More (completed prereq so Final Death/Now We're Cooking are open)
+        [95318] = pbg:GetQuestRecord(95318, "forever"), -- Taste of Ash (46.51, 73.08; turns in 48.58, 73.54)
+        [95317] = pbg:GetQuestRecord(95317, "forever"), -- Notation, Notation, Notation (46.51, 73.08; turns in 48.26, 85.72)
+        [92594] = pbg:GetQuestRecord(92594, "forever"), -- Kindling, Kinda (turns in 60.10, 61.18)
+        [96131] = pbg:GetQuestRecord(96131, "forever"), -- An Oldstone But An Old Friend (turns in 73.34, 81.88)
+    }
+    local g112 = qg:New():BuildFromRecords(recs112)
+    local bindElderwild = { uiMapID = 2482, instanceID = 1, x = 15.64, y = 49.99, mapX = 15.64, mapY = 49.99, coordSpace = "map" }
+    local posBurrow = { uiMapID = 2482, instanceID = 1, x = 20.5, y = 79.8, mapX = 20.5, mapY = 79.8, coordSpace = "map" }
+    local posEastOwl = { uiMapID = 2482, instanceID = 1, x = 30.0, y = 78.0, mapX = 30.0, mapY = 78.0, coordSpace = "map" }
+    local posOldstone = { uiMapID = 2482, instanceID = 1, x = 73.34, y = 81.88, mapX = 73.34, mapY = 81.88, coordSpace = "map" }
+
+    local function indexOfNode(plan, id)
+        for i, n in ipairs(plan and plan.orderedNodes or {}) do
+            if n.id == id then return i end
+        end
+        return nil
+    end
+
+    -- 1) At Barkskin Burrow with Feathers 8/9 + partial Taste/Notation + completed Kindling/Oldstone + Hearth at Elderwild:
+    -- must start with Feathers in Flight and finish eastern quests BEFORE returning/hearthing to Elderwild.
+    local snap1 = {
+        flavor = "forever", level = 57, faction = "Alliance", position = posBurrow,
+        questLogCap = 40, questLogCount = 28, freeLogSlots = 12,
+        hearthReady = true, hearthCooldownRemaining = 0, hearthCooldownDuration = 3600,
+        hearthBindLocation = "Elderwild", hearthBindMapID = 2482, hearthBindPos = bindElderwild,
+        completedQuests = { [92449] = true }, reputations = {}, bagItems = {}, knownFlightNodes = {},
+        activeQuests = {
+            [95027] = { questID = 95027, isComplete = false, objectives = { { text = "8/9 Hyjal Owl Feather", numFulfilled = 8, numRequired = 9, finished = false } } },
+            [95318] = { questID = 95318, isComplete = false, objectives = { { text = "11/12 Ashen Acolyte slain", numFulfilled = 11, numRequired = 12, finished = false } } },
+            [95317] = { questID = 95317, isComplete = false, objectives = { { text = "6/12 Fel Ash Notes", numFulfilled = 6, numRequired = 12, finished = false } } },
+            [92594] = { questID = 92594, isComplete = true, objectives = {} },
+            [96131] = { questID = 96131, isComplete = true, objectives = {} },
+        },
+    }
+    oracle:ClearCache()
+    local col1 = lc:Collapse(g112, snap1, {})
+    local clu1 = sc:Build(col1, false)
+    local plan1 = rs:CreateSolveJob(col1, clu1, snap1, { mode = "auto", autoPreset = "leveling" }, oracle):RunToCompletion()
+    local head1 = plan1.orderedNodes and plan1.orderedNodes[1]
+    assertTrue(head1 ~= nil and head1.id == "obj:95027:1",
+        "Must finish 8/9 Feathers in Flight first (got " .. tostring(head1 and head1.id) .. ")")
+    local idxCooking1 = indexOfNode(plan1, "pickup:92433") or 999
+    local idxFinalDeath1 = indexOfNode(plan1, "pickup:92591") or 999
+    local idxTurnFeathers1 = indexOfNode(plan1, "turnin:95027") or 999
+    local firstElderwild1 = math.min(idxCooking1, idxFinalDeath1, idxTurnFeathers1)
+    assertTrue((indexOfNode(plan1, "obj:95318:1") or 999) < firstElderwild1,
+        "Taste of Ash (11/12) must come before Elderwild hearth/turn-in")
+    assertTrue((indexOfNode(plan1, "obj:95317:1") or 999) < firstElderwild1,
+        "Notation (6/12) must come before Elderwild hearth/turn-in")
+    local planOrder1 = {}
+    for _, n in ipairs(plan1.orderedNodes or {}) do planOrder1[#planOrder1 + 1] = n.id end
+    local planOrder1Str = table.concat(planOrder1, ", ")
+    assertTrue((indexOfNode(plan1, "turnin:92594") or 999) < firstElderwild1,
+        "Kindling turn-in must come before Elderwild hearth/turn-in; order=" .. planOrder1Str)
+    assertTrue((indexOfNode(plan1, "turnin:96131") or 999) < firstElderwild1,
+        "Oldstone turn-in must come before Elderwild hearth/turn-in")
+
+    -- 2) After Feathers reaches 9/9 (complete) while eastern partial/turn-ins still remain: STILL sweep east before Elderwild!
+    local snap2 = {
+        flavor = "forever", level = 57, faction = "Alliance", position = posEastOwl,
+        questLogCap = 40, questLogCount = 28, freeLogSlots = 12,
+        hearthReady = true, hearthCooldownRemaining = 0, hearthCooldownDuration = 3600,
+        hearthBindLocation = "Elderwild", hearthBindMapID = 2482, hearthBindPos = bindElderwild,
+        completedQuests = { [92449] = true }, reputations = {}, bagItems = {}, knownFlightNodes = {},
+        activeQuests = {
+            [95027] = { questID = 95027, isComplete = true, objectives = { { text = "9/9 Hyjal Owl Feather", numFulfilled = 9, numRequired = 9, finished = true } } },
+            [95318] = snap1.activeQuests[95318],
+            [95317] = snap1.activeQuests[95317],
+            [92594] = snap1.activeQuests[92594],
+            [96131] = snap1.activeQuests[96131],
+        },
+    }
+    oracle:ClearCache()
+    local col2 = lc:Collapse(g112, snap2, {})
+    local clu2 = sc:Build(col2, false)
+    local plan2 = rs:CreateSolveJob(col2, clu2, snap2, { mode = "auto", autoPreset = "leveling" }, oracle):RunToCompletion()
+    local idxCooking2 = indexOfNode(plan2, "pickup:92433") or 999
+    local idxFinalDeath2 = indexOfNode(plan2, "pickup:92591") or 999
+    local idxTurnFeathers2 = indexOfNode(plan2, "turnin:95027") or 999
+    local firstElderwild2 = math.min(idxCooking2, idxFinalDeath2, idxTurnFeathers2)
+    assertTrue((indexOfNode(plan2, "obj:95318:1") or 999) < firstElderwild2,
+        "Once Feathers hits 9/9, Taste of Ash must STILL come before Elderwild hearth")
+    assertTrue((indexOfNode(plan2, "turnin:96131") or 999) < firstElderwild2,
+        "Once Feathers hits 9/9, Oldstone turn-in must STILL come before Elderwild hearth")
+
+    -- 3) Once eastern quests are done and player is at Oldstone (73.34, 81.88), Hearth back to Elderwild triggers!
+    local snap3 = {
+        flavor = "forever", level = 57, faction = "Alliance", position = posOldstone,
+        questLogCap = 40, questLogCount = 24, freeLogSlots = 16,
+        hearthReady = true, hearthCooldownRemaining = 0, hearthCooldownDuration = 3600,
+        hearthBindLocation = "Elderwild", hearthBindMapID = 2482, hearthBindPos = bindElderwild,
+        completedQuests = { [92449] = true, [95318] = true, [95317] = true, [92594] = true, [96131] = true },
+        reputations = {}, bagItems = {}, knownFlightNodes = {},
+        activeQuests = {
+            [95027] = snap2.activeQuests[95027],
+        },
+    }
+    oracle:ClearCache()
+    local col3 = lc:Collapse(g112, snap3, {})
+    local clu3 = sc:Build(col3, false)
+    local plan3 = rs:CreateSolveJob(col3, clu3, snap3, { mode = "auto", autoPreset = "leveling" }, oracle):RunToCompletion()
+    local head3 = plan3.orderedNodes and plan3.orderedNodes[1]
+    assertTrue(head3 ~= nil and (head3.questID == 95027 or head3.questID == 92433 or head3.questID == 92591),
+        "At Oldstone after finishing east sweep, route must head back to Elderwild (got " .. tostring(head3 and head3.id) .. ")")
+    local jBack = oracle:PlanJourney(posOldstone, head3.locations[1], snap3)
+    assertEq(jBack.mode, "hearth", "Return from Oldstone to Elderwild must use Hearthstone")
+
+    -- 4) PolishOrderWith2Opt must allow displacing a 'hearth' Step 1 (not blocked by preservesLocalHead)
+    local polishInput = {
+        g112.nodes["pickup:92433"],
+        g112.nodes["turnin:95027"],
+        g112.nodes["turnin:96131"],
+    }
+    local colPol = lc:Collapse(g112, snap2, {})
+    local polished = rs:PolishOrderWith2Opt(polishInput, posBurrow, colPol, snap2, oracle)
+    assertEq(polished[1].id, "turnin:96131",
+        "PolishOrderWith2Opt must move Oldstone turn-in ahead of Hearthstone Elderwild cluster (got " .. tostring(polished[1] and polished[1].id) .. ")")
+
+    guid._questieMapOverride = savedQuestieMapOvr
+    guid._questSpawnCache = {}
+    oracle:ClearCache()
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
