@@ -1658,6 +1658,77 @@ function TrackerDock:CollectNearbyAreaPickups(plan, snapshot, areaRes, objective
     }
 end
 
+local function IsTurninReadyForCorridor(cand, qID, rec, activeQuests, collapsed, snapshot)
+    if not cand or cand.isInteriorFinisher or cand.isMissingFinisher then
+        return false
+    end
+    if not activeQuests then
+        return true
+    end
+    local aq = activeQuests[qID]
+    if aq ~= nil then
+        if aq.isComplete == true then
+            return true
+        end
+        if type(aq.objectives) == "table" and #aq.objectives > 0 then
+            for _, o in ipairs(aq.objectives) do
+                local done = o and (o.finished == true or (type(o.numRequired) == "number" and o.numRequired > 0 and (o.numFulfilled or 0) >= o.numRequired))
+                if not done then return false end
+            end
+            return true
+        end
+        return false
+    end
+    if rec and rec.isDirectTurnin == true then
+        local st = collapsed and collapsed.nodeStates and cand.id and collapsed.nodeStates[cand.id]
+        if st and st.status == "ready" then
+            return true
+        end
+        local objs = rec.objectives
+        local lc = CR.Graph and CR.Graph.LiveCollapse
+        if type(objs) == "table" and #objs > 0 and lc and lc.GetBagItemCount then
+            for _, o in ipairs(objs) do
+                local need = (lc.GetRequiredItemCount and lc:GetRequiredItemCount(o, rec)) or tonumber(o and o.itemCount) or 1
+                if not (o and o.itemID and (lc:GetBagItemCount(o.itemID, snapshot) or 0) >= need) then
+                    return false
+                end
+            end
+            return true
+        end
+    end
+    return false
+end
+
+local function IsPickupAtActiveQuestTurninHub(cand, loc, first, graph)
+    if not loc or not first or not first.questID or not graph or type(graph.quests) ~= "table" then
+        return false
+    end
+    local firstRec = graph.quests[first.questID]
+    local finishers = firstRec and firstRec.finishers
+    if type(finishers) ~= "table" or #finishers == 0 then
+        return false
+    end
+    local locInst = loc.instanceID or 1
+    local atHub = false
+    for _, fin in ipairs(finishers) do
+        if fin and (fin.instanceID or 1) == locInst and LocDistYards(loc, fin) <= 160 then
+            atHub = true
+            break
+        end
+    end
+    if not atHub then
+        return false
+    end
+    local candRec = cand and cand.questID and graph.quests[cand.questID]
+    local rs = CR.Solver and CR.Solver.RouteSolver
+    if candRec and rs and rs.ComputePickupObjectiveOverlap then
+        if rs:ComputePickupObjectiveOverlap(candRec, first, graph) ~= nil then
+            return false
+        end
+    end
+    return true
+end
+
 function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
     local nodes = plan and plan.orderedNodes
     local first = nodes and nodes[1]
@@ -1679,57 +1750,78 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
     local maxScan = math.min(#nodes, self.MEDIUM_TERM_PICKUP_MAX_SCAN or 10)
     local maxDist = self.MEDIUM_TERM_PICKUP_MAX_YARDS or 2200
 
+    local seenCand = {}
     local bestCandidate, bestScore = nil, math.huge
-    for i = 2, maxScan do
-        local cand = nodes[i]
-        if cand and (cand.kind == "pickup" or cand.kind == "turnin")
-            and type(cand.questID) == "number" and cand.questID > 0 and cand.questID ~= first.questID
+    local function considerCandidate(cand, orderIdx)
+        if not cand or (cand.kind ~= "pickup" and cand.kind ~= "turnin")
+            or type(cand.questID) ~= "number" or cand.questID <= 0 or cand.questID == first.questID
         then
-            local qID = cand.questID
-            local eligible = false
-            if cand.kind == "pickup" then
-                eligible = (not logFull)
-                    and (not activeQuests or activeQuests[qID] == nil)
-                    and (not completedQuests or completedQuests[qID] ~= true)
-                    and (not skippedQuests or skippedQuests[qID] ~= true)
-            elseif cand.kind == "turnin" then
-                eligible = (not cand.isInteriorFinisher) and (not cand.isMissingFinisher)
-                    and (not skippedQuests or skippedQuests[qID] ~= true)
-                    and (not completedQuests or completedQuests[qID] ~= true)
-                    and (not activeQuests or (activeQuests[qID] ~= nil and activeQuests[qID].isComplete == true))
-            end
-            local loc = eligible and cand.locations and cand.locations[1]
-            if loc then
-                local candInst = loc.instanceID or 1
-                local candMapID = loc.uiMapID
-                if (not firstInst or candInst == firstInst) and (not firstMapID or not candMapID or firstMapID == candMapID) then
-                    local dPlayer = playerPos and LocDistYards(playerPos, loc) or math.huge
-                    local dFirst = MinLocToListDist(loc, first.locations)
-                    local dMin = math.min(dPlayer, dFirst)
-                    if dMin <= maxDist then
-                        local estSec = (oracle and playerPos and oracle.EstimateTravelSeconds)
-                            and oracle:EstimateTravelSeconds(playerPos, loc, snapshot)
-                            or nil
-                        if not estSec or estSec <= 240 then
-                            local score = (estSec or (dMin / 11.2)) + (i - 2) * 3
-                            if score < bestScore then
-                                local rec = graph and graph.quests and graph.quests[qID]
-                                bestScore = score
-                                bestCandidate = {
-                                    questID = qID,
-                                    kind = cand.kind,
-                                    badge = (cand.kind == "turnin") and "?" or "!",
-                                    node = cand,
-                                    name = (rec and rec.name) or ("Quest " .. tostring(qID)),
-                                    loc = loc,
-                                    dist = (playerPos and dPlayer < math.huge) and dPlayer or dFirst,
-                                    isCorridorGoal = true,
-                                }
-                            end
-                        end
-                    end
-                end
-            end
+            return
+        end
+        local qID = cand.questID
+        local seenKey = cand.kind .. ":" .. tostring(qID)
+        if seenCand[seenKey] then return end
+        seenCand[seenKey] = true
+
+        local rec = graph and graph.quests and graph.quests[qID]
+        local eligible = false
+        if cand.kind == "pickup" then
+            eligible = (not logFull)
+                and (not activeQuests or activeQuests[qID] == nil)
+                and (not completedQuests or completedQuests[qID] ~= true)
+                and (not skippedQuests or skippedQuests[qID] ~= true)
+        elseif cand.kind == "turnin" then
+            eligible = (not skippedQuests or skippedQuests[qID] ~= true)
+                and (not completedQuests or completedQuests[qID] ~= true)
+                and IsTurninReadyForCorridor(cand, qID, rec, activeQuests, plan.collapsed, snapshot)
+        end
+        local loc = eligible and cand.locations and cand.locations[1]
+        if not loc then return end
+        if cand.kind == "pickup" and IsPickupAtActiveQuestTurninHub(cand, loc, first, graph) then
+            return
+        end
+
+        local candInst = loc.instanceID or 1
+        local candMapID = loc.uiMapID
+        if (firstInst and candInst ~= firstInst) or (firstMapID and candMapID and firstMapID ~= candMapID) then
+            return
+        end
+        local dPlayer = playerPos and LocDistYards(playerPos, loc) or math.huge
+        local dFirst = MinLocToListDist(loc, first.locations)
+        local dMin = math.min(dPlayer, dFirst)
+        if dMin > maxDist then return end
+
+        local estSec = (oracle and playerPos and oracle.EstimateTravelSeconds)
+            and oracle:EstimateTravelSeconds(playerPos, loc, snapshot)
+            or nil
+        if estSec and estSec > 240 then return end
+
+        local baseSec = estSec or (dMin / 11.2)
+        local score
+        if cand.kind == "turnin" then
+            score = baseSec + math.min(math.max(0, orderIdx - 2), 4) * 2 - 8
+        else
+            score = baseSec + math.max(0, orderIdx - 2) * 3
+        end
+        if score < bestScore then
+            bestScore = score
+            bestCandidate = {
+                questID = qID,
+                kind = cand.kind,
+                badge = (cand.kind == "turnin") and "?" or "!",
+                node = cand,
+                name = (rec and rec.name) or ("Quest " .. tostring(qID)),
+                loc = loc,
+                dist = (playerPos and dPlayer < math.huge) and dPlayer or dFirst,
+                isCorridorGoal = true,
+            }
+        end
+    end
+
+    for i = 2, #nodes do
+        local cand = nodes[i]
+        if cand and (cand.kind == "turnin" or i <= maxScan) then
+            considerCandidate(cand, i)
         end
     end
     return bestCandidate

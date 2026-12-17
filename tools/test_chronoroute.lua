@@ -17718,4 +17718,93 @@ do
     eb._lastAreasKey, eb._lastAreasResult = nil, nil
 end
 
+do
+    print("[Test 111] Suppress active quest turn-in hub pickups (Now We're Cooking) & surface distant-index/direct turn-ins")
+
+    local CR = _G.ChronoRoute
+    local pbg = assert(CR.Providers.PrebuiltGraph, "PrebuiltGraph required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+
+    local rec95027 = pbg:GetQuestRecord(95027, "forever") -- Feathers in Flight (finishes at 15.64, 49.99)
+    local rec92433 = pbg:GetQuestRecord(92433, "forever") -- Now We're Cooking (starts at 15.64, 49.99)
+    local rec93826 = pbg:GetQuestRecord(93826, "forever") -- Deal Dread to Deadwood (finishes at 21.77, 79.37)
+    local rec93825 = pbg:GetQuestRecord(93825, "forever") -- Barkbound Blessings (finishes at 20.82, 79.81)
+    local rec93925 = pbg:GetQuestRecord(93925, "forever") -- Beads for Brerufa (direct turnin at 20.56, 71.73)
+
+    local recs111 = {
+        [95027] = rec95027,
+        [92433] = rec92433,
+        [93826] = rec93826,
+        [93825] = rec93825,
+        [93925] = rec93925,
+    }
+    -- Filler quests beyond reach so Barkskin Burrow turn-ins can be placed at orderedNodes[12+]
+    for fIdx = 1, 8 do
+        local fid = 99810 + fIdx
+        recs111[fid] = {
+            questID = fid, name = "Filler " .. fIdx, minLevel = 55, questLevel = 57, zoneMapID = 2482,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 90.0, y = 90.0, coordSpace = "map" } },
+            finishers = { { uiMapID = 2482, instanceID = 1, x = 90.0, y = 90.0, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 2482, instanceID = 1, x = 90.0, y = 90.0, coordSpace = "map" } } } },
+        }
+    end
+    local g111 = qg:New():BuildFromRecords(recs111)
+
+    local posMalorne = { uiMapID = 2482, instanceID = 1, x = 30.0, y = 79.3, mapX = 30.0, mapY = 79.3, coordSpace = "map" }
+    local snapCooking = {
+        flavor = "forever", level = 56, faction = "Alliance", position = posMalorne,
+        questLogCap = 40, questLogCount = 20, freeLogSlots = 20,
+        completedQuests = {}, reputations = {}, bagItems = {},
+        activeQuests = {
+            [95027] = { questID = 95027, isComplete = false, objectives = { { text = "6/9 Hyjal Owl Feather", numFulfilled = 6, numRequired = 9, finished = false } } },
+        },
+    }
+
+    -- 1) Now We're Cooking (co-located with Feathers in Flight turn-in hub at Elderwild) must be suppressed while Feathers is unfinished
+    local planOnlyCooking = {
+        mode = "auto", preset = "leveling", graph = g111,
+        orderedNodes = { g111.nodes["obj:95027:1"], g111.nodes["turnin:95027"], g111.nodes["pickup:92433"] },
+    }
+    assertEq(td:FindMediumTermPickup(planOnlyCooking, snapCooking), nil,
+        "Must NOT direct player to Now We're Cooking at Feathers in Flight's own turn-in hub while Feathers is 6/9")
+
+    -- 2) Ready Barkskin Burrow turn-ins beyond orderedNodes[10] must be discovered and beat Elderwild pickup
+    local snapTurninsReady = {
+        flavor = "forever", level = 56, faction = "Alliance", position = posMalorne,
+        questLogCap = 40, questLogCount = 20, freeLogSlots = 20,
+        completedQuests = {}, reputations = {}, bagItems = {},
+        activeQuests = {
+            [95027] = snapCooking.activeQuests[95027],
+            [93826] = { questID = 93826, isComplete = true, objectives = {} },
+            [93825] = { questID = 93825, isComplete = true, objectives = {} },
+        },
+    }
+    local longNodes = { g111.nodes["obj:95027:1"], g111.nodes["turnin:95027"], g111.nodes["pickup:92433"] }
+    for fIdx = 1, 8 do
+        longNodes[#longNodes + 1] = g111.nodes["obj:" .. (99810 + fIdx) .. ":1"]
+    end
+    longNodes[#longNodes + 1] = g111.nodes["turnin:93826"] -- index 12 (beyond MAX_SCAN = 10)
+    longNodes[#longNodes + 1] = g111.nodes["turnin:93825"] -- index 13
+    local planLong = { mode = "auto", preset = "leveling", graph = g111, orderedNodes = longNodes }
+    local mtpTurn = td:FindMediumTermPickup(planLong, snapTurninsReady)
+    assertTrue(mtpTurn ~= nil and (mtpTurn.questID == 93826 or mtpTurn.questID == 93825) and mtpTurn.kind == "turnin" and mtpTurn.badge == "?",
+        "Must surface nearby ready Barkskin Burrow turn-in even beyond orderedNodes[10] (got " .. tostring(mtpTurn and mtpTurn.questID) .. ")")
+
+    -- 3) Direct-turnin quest Beads for Brerufa (93925) ready at 8/8 beads (not in activeQuests) also surfaces as '?'
+    local snapBeadsReady = {
+        flavor = "forever", level = 56, faction = "Alliance", position = posMalorne,
+        questLogCap = 40, questLogCount = 20, freeLogSlots = 20,
+        completedQuests = {}, reputations = {}, bagItems = { [263439] = 8 },
+        activeQuests = { [95027] = snapCooking.activeQuests[95027] },
+    }
+    local planBeads = {
+        mode = "auto", preset = "leveling", graph = g111,
+        orderedNodes = { g111.nodes["obj:95027:1"], g111.nodes["pickup:92433"], g111.nodes["turnin:93925"] },
+    }
+    local mtpBeads = td:FindMediumTermPickup(planBeads, snapBeadsReady)
+    assertTrue(mtpBeads ~= nil and mtpBeads.questID == 93925 and mtpBeads.kind == "turnin" and mtpBeads.badge == "?",
+        "Direct-turnin Beads for Brerufa at 8/8 beads must surface as '?' corridor turn-in")
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
