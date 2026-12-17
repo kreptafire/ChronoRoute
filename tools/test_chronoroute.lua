@@ -9277,19 +9277,23 @@ do
     local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
     local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
 
-    -- 1) Gentle frame budgets & migration of legacy solverBudgetMs 5/1.5 -> 2.0
-    assertEq(CR.Config.DEFAULTS.solverBudgetMs, 2.0, "Default solverBudgetMs must be 2.0ms for responsive smart routing")
-    assertEq(tp.BUDGET_MS, 1.8, "TerrainPathfinder BUDGET_MS must be 1.8ms")
-    assertEq(tp.BRANCH_BUDGET_MS, 1.0, "TerrainPathfinder BRANCH_BUDGET_MS must be 1.0ms")
+    -- 1) Gentle frame budgets & migration of legacy solverBudgetMs 5/1.5/2.0 -> 4.0
+    assertEq(CR.Config.DEFAULTS.solverBudgetMs, 4.0, "Default solverBudgetMs must be 4.0ms for fast route calculation")
+    assertEq(tp.BUDGET_MS, 2.5, "TerrainPathfinder BUDGET_MS must be 2.5ms")
+    assertEq(tp.BRANCH_BUDGET_MS, 1.25, "TerrainPathfinder BRANCH_BUDGET_MS must be 1.25ms")
     local savedLegacyDB = _G.ChronoRouteDB
     _G.ChronoRouteDB = { solverBudgetMs = 5 }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 2.0, "Config:Init must migrate legacy solverBudgetMs=5 to 2.0ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 4.0, "Config:Init must migrate legacy solverBudgetMs=5 to 4.0ms")
     assertEq(_G.ChronoRouteDB._migratedSmoothSolverBudget, true, "Migration flag must be recorded")
     _G.ChronoRouteDB = { solverBudgetMs = 1.5, _migratedSmoothSolverBudget = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 2.0, "Config:Init must migrate solverBudgetMs=1.5 to 2.0ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 4.0, "Config:Init must migrate solverBudgetMs=1.5 to 4.0ms")
     assertEq(_G.ChronoRouteDB._migratedSmartRouterBudgetV2, true, "V2 smart router budget migration flag must be recorded")
+    _G.ChronoRouteDB = { solverBudgetMs = 2.0, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true }
+    CR.Config:Init()
+    assertEq(CR.Config:Get("solverBudgetMs"), 4.0, "Config:Init must migrate solverBudgetMs=2.0 to 4.0ms")
+    assertEq(_G.ChronoRouteDB._migratedSolverBudgetV3, true, "V3 solver budget migration flag must be recorded")
     _G.ChronoRouteDB = savedLegacyDB
     CR.Config:Init()
 
@@ -13614,24 +13618,24 @@ do
     arrow.SetTarget = savedArrSet
     CR.currentPlan, CR.lastSnapshot = savedPlan88, savedSnap88
 
-    -- 3) Tuned BackgroundScheduler priority (2.00ms OOC solver cap, 8ms interval, same-frame lock & combat cap intact)
+    -- 3) Tuned BackgroundScheduler priority (4.00ms OOC solver cap, 4ms interval, same-frame lock & combat cap intact)
     local savedInCombat88 = _G.InCombatLockdown
     _G.InCombatLockdown = function() return false end
     sched:Reset()
     sched:OnFrame(0.016)
-    local ok88a, b88a = sched:AcquireSlice("solver", 2.0, 200.0)
+    local ok88a, b88a = sched:AcquireSlice("solver", 4.0, 200.0)
     assertEq(ok88a, true, "First tuned solver slice must succeed")
-    assertEq(b88a, 2.00, "Tuned out-of-combat solver cap must grant 2.00ms")
-    local ok88same = sched:AcquireSlice("terrain", 1.8, 200.0)
+    assertEq(b88a, 4.00, "Tuned out-of-combat solver cap must grant 4.00ms")
+    local ok88same = sched:AcquireSlice("terrain", 2.5, 200.0)
     assertEq(ok88same, false, "Same-frame mutex must remain enforced")
     sched:OnFrame(0.016)
-    local ok88b, b88b = sched:AcquireSlice("solver", 2.0, 200.009)
-    assertEq(ok88b, true, "Next frame after 8ms interval must grant solver slice")
-    assertEq(b88b, 2.00, "Follow-up tuned solver slice must grant 2.00ms")
+    local ok88b, b88b = sched:AcquireSlice("solver", 4.0, 200.005)
+    assertEq(ok88b, true, "Next frame after 4ms interval must grant solver slice")
+    assertEq(b88b, 4.00, "Follow-up tuned solver slice must grant 4.00ms")
 
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)
-    local ok88c, b88c = sched:AcquireSlice("solver", 2.0, 201.0)
+    local ok88c, b88c = sched:AcquireSlice("solver", 4.0, 201.0)
     assertEq(ok88c, true, "Combat slice must still run after interval")
     assertTrue(b88c <= 0.35 + 1e-6, "Combat solver cap must stay strict <= 0.35ms")
     sched:Reset()
@@ -13949,24 +13953,24 @@ do
     assertTrue(math.abs(secCityAdj - expCityAdj) < 1.0, "CITY_ADJACENT_ZONES walk (Stormwind <-> Elwynn) must keep 1.0x factor")
 
     -- 4) Smart router OOC budget bump while preserving same-frame mutex and combat caps
-    assertEq(tp.BUDGET_MS, 1.8, "TerrainPathfinder BUDGET_MS bumped to 1.8ms")
-    assertEq(tp.BRANCH_BUDGET_MS, 1.0, "TerrainPathfinder BRANCH_BUDGET_MS bumped to 1.0ms")
-    assertEq(sched.NORMAL_MIN_INTERVAL, 0.008, "BackgroundScheduler NORMAL_MIN_INTERVAL bumped to 0.008s")
-    assertEq(sched.BUDGET_CAPS.terrain, 1.80, "BackgroundScheduler OOC terrain cap bumped to 1.80ms")
-    assertEq(sched.BUDGET_CAPS.terrain_branch, 1.00, "BackgroundScheduler OOC branch cap bumped to 1.00ms")
-    assertEq(sched.BUDGET_CAPS.solver, 2.00, "BackgroundScheduler OOC solver cap bumped to 2.00ms")
+    assertEq(tp.BUDGET_MS, 2.5, "TerrainPathfinder BUDGET_MS bumped to 2.5ms")
+    assertEq(tp.BRANCH_BUDGET_MS, 1.25, "TerrainPathfinder BRANCH_BUDGET_MS bumped to 1.25ms")
+    assertEq(sched.NORMAL_MIN_INTERVAL, 0.004, "BackgroundScheduler NORMAL_MIN_INTERVAL bumped to 0.004s")
+    assertEq(sched.BUDGET_CAPS.terrain, 2.50, "BackgroundScheduler OOC terrain cap bumped to 2.50ms")
+    assertEq(sched.BUDGET_CAPS.terrain_branch, 1.25, "BackgroundScheduler OOC branch cap bumped to 1.25ms")
+    assertEq(sched.BUDGET_CAPS.solver, 4.00, "BackgroundScheduler OOC solver cap bumped to 4.00ms")
 
     local savedCombat91 = _G.InCombatLockdown
     sched:Reset()
     _G.InCombatLockdown = function() return false end
     sched:OnFrame(0.016)
     local okT91, bT91 = sched:AcquireSlice("terrain", tp.BUDGET_MS, 300.0)
-    assertTrue(okT91 and math.abs(bT91 - 1.80) < 1e-6, "OOC terrain slice must grant 1.80ms")
-    local okS91, _ = sched:AcquireSlice("solver", 2.0, 300.0)
+    assertTrue(okT91 and math.abs(bT91 - 2.50) < 1e-6, "OOC terrain slice must grant 2.50ms")
+    local okS91, _ = sched:AcquireSlice("solver", 4.0, 300.0)
     assertEq(okS91, false, "Same-frame mutex must still block second slice on same frame")
     sched:OnFrame(0.016)
-    local okBr91, bBr91 = sched:AcquireSlice("terrain_branch", tp.BRANCH_BUDGET_MS, 300.010)
-    assertTrue(okBr91 and math.abs(bBr91 - 1.00) < 1e-6, "OOC terrain_branch slice must grant 1.00ms after 8ms")
+    local okBr91, bBr91 = sched:AcquireSlice("terrain_branch", tp.BRANCH_BUDGET_MS, 300.005)
+    assertTrue(okBr91 and math.abs(bBr91 - 1.25) < 1e-6, "OOC terrain_branch slice must grant 1.25ms after 4ms")
 
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)

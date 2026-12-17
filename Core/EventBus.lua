@@ -15,12 +15,12 @@ local BackgroundScheduler = {
     HEAVY_FRAME_MS = 30.0,
     HEAVY_EMA_MS = 28.0,
     MAX_CONSECUTIVE_SKIPS = 3,
-    NORMAL_MIN_INTERVAL = 0.008,
+    NORMAL_MIN_INTERVAL = 0.004,
     COMBAT_MIN_INTERVAL = 0.080,
     BUDGET_CAPS = {
-        solver = 2.00,
-        terrain = 1.80,
-        terrain_branch = 1.00,
+        solver = 4.00,
+        terrain = 2.50,
+        terrain_branch = 1.25,
     },
     COMBAT_BUDGET_CAPS = {
         solver = 0.35,
@@ -1508,7 +1508,7 @@ function EventBus:PumpJob()
         return
     end
     local sched = CR.BackgroundScheduler
-    local reqBudget = CR.Config and CR.Config.Get and CR.Config:Get("solverBudgetMs") or 2.0
+    local reqBudget = CR.Config and CR.Config.Get and CR.Config:Get("solverBudgetMs") or 4.0
     local canRun, effBudget = true, reqBudget
     if sched and sched.AcquireSlice then
         canRun, effBudget = sched:AcquireSlice("solver", reqBudget)
