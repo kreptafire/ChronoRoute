@@ -680,6 +680,8 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 subtitle = (areaRes and areaRes.label) and (details and (areaRes.label .. "\n" .. details) or areaRes.label) or details
             end
         end
+        CR.lastNearbyPickups = nearbyPickups
+        CR.lastMediumTermPickup = mediumTermPickup
 
         local cleanTitle = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
         if CR.UI.TrackerDock and CR.UI.TrackerDock.FilterRedundantDetail then
@@ -745,7 +747,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 pos = steerPos,
                 polyline = polyline,
                 title = cleanTitle,
-                subtitle = subtitle,
+                subtitle = nil,
                 inAreaText = inAreaText,
                 travelMode = legKind,
                 hasRealFlightPath = hasRealFlightPath,
@@ -871,19 +873,17 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                         oraOver:ClearCache(true, true)
                                     end
                                     local nextMtp = tdOver:FindMediumTermPickup(plan, snapshot, objectiveAreas)
+                                    CR.lastMediumTermPickup = nextMtp
                                     if CR.Navigation.Arrow and CR.Navigation.Arrow.SetTarget and tdOver.BuildArrowObjectiveText then
-                                        local aTitle2, aSub2, aInArea2 = tdOver:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nearbyPickups, nextMtp)
+                                        local aTitle2, _, aInArea2 = tdOver:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nearbyPickups, nextMtp)
                                         local cleanTitle2 = tostring(aTitle2 or cleanTitle):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
-                                        if tdOver.FilterRedundantDetail then
-                                            aSub2 = tdOver:FilterRedundantDetail(cleanTitle2, aSub2)
-                                        end
                                         local curPoly = (CR.Navigation.MapLines and CR.Navigation.MapLines.rawPoints and #CR.Navigation.MapLines.rawPoints >= 3)
                                             and CR.Navigation.MapLines.rawPoints or polyline
                                         CR.Navigation.Arrow:SetTarget({
                                             pos = steerPos,
                                             polyline = curPoly,
                                             title = cleanTitle2,
-                                            subtitle = aSub2,
+                                            subtitle = nil,
                                             inAreaText = aInArea2,
                                             travelMode = legKind,
                                             hasRealFlightPath = hasRealFlightPath,
@@ -891,6 +891,9 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                             isSmartPath = (curPoly ~= polyline) or hasSmartPath,
                                             awaitingSmartPath = false,
                                         })
+                                    end
+                                    if tdOver.RefreshObjectiveDetailsOnly then
+                                        tdOver:RefreshObjectiveDetailsOnly(plan, snapshot)
                                     end
                                     if nextMtp and nextMtp.loc and nextMtp.questID ~= target.questID then
                                         local nextPrefix = nextMtp.isCorridorGoal
@@ -935,6 +938,8 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
             end
         end
     else
+        CR.lastNearbyPickups = nil
+        CR.lastMediumTermPickup = nil
         self._lastSteerKey = nil
         self._lastSteerNodeID = nil
         self._lastAreasKey = nil
@@ -971,10 +976,13 @@ function EventBus:RefreshArrowProgressOnly(plan, snapshot)
     local inTravel = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.isTravelPhase
     local arr = CR.Navigation and CR.Navigation.Arrow
     local td = CR.UI and CR.UI.TrackerDock
-    if not first or first.kind ~= "objective" or inTravel or not (arr and arr.target and arr.UpdateLabels) then
+    if not first or first.kind ~= "objective" or inTravel then
         return
     end
-    if td and td.BuildArrowObjectiveText then
+    if td and td.RefreshObjectiveDetailsOnly then
+        td:RefreshObjectiveDetailsOnly(plan, snapshot)
+    end
+    if arr and arr.target and arr.UpdateLabels and td and td.BuildArrowObjectiveText then
         local aTitle, aSub, aInArea = td:BuildArrowObjectiveText(first, plan, snapshot, CR.lastAreaRes)
         if aTitle then
             arr:UpdateLabels(aTitle, aSub, aInArea)
@@ -1034,6 +1042,21 @@ local function ComputeQuestBagSignature(plan, snapshot, collectLiveObjs)
     local questIDs = {}
     local seenQuests = {}
     local activeQuests = snapshot and snapshot.activeQuests
+    local function recordDirectTurninItems(rec)
+        if not (rec and rec.isDirectTurnin and lc and lc.GetBagItemCount) then return end
+        for _, ob in ipairs(rec.objectives or {}) do
+            if type(ob.itemID) == "number" and ob.itemID > 0 then
+                local key = "d:" .. tostring(ob.itemID)
+                if not sigSeen[key] then
+                    sigSeen[key] = true
+                    local have = lc:GetBagItemCount(ob.itemID, snapshot) or 0
+                    local need = (lc.GetRequiredItemCount and lc:GetRequiredItemCount(ob, rec)) or tonumber(ob.itemCount) or 1
+                    sigParts[#sigParts + 1] = key .. ":" .. tostring(math.min(have, need)) .. "/" .. tostring(need)
+                end
+            end
+        end
+    end
+
     for _, node in ipairs(plan.orderedNodes or {}) do
         local qID = node.questID
         if type(qID) == "number" and qID > 0 and not seenQuests[qID] then
@@ -1050,17 +1073,7 @@ local function ComputeQuestBagSignature(plan, snapshot, collectLiveObjs)
                     end
                 end
                 if rec.isDirectTurnin and not (activeQuests and activeQuests[qID]) then
-                    for _, ob in ipairs(rec.objectives or {}) do
-                        if type(ob.itemID) == "number" and ob.itemID > 0 then
-                            local key = "d:" .. tostring(ob.itemID)
-                            if not sigSeen[key] then
-                                sigSeen[key] = true
-                                local have = lc:GetBagItemCount(ob.itemID, snapshot) or 0
-                                local need = (lc.GetRequiredItemCount and lc:GetRequiredItemCount(ob, rec)) or tonumber(ob.itemCount) or 1
-                                sigParts[#sigParts + 1] = key .. ":" .. tostring(math.min(have, need)) .. "/" .. tostring(need)
-                            end
-                        end
-                    end
+                    recordDirectTurninItems(rec)
                 elseif activeQuests and activeQuests[qID] and CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
                     and CR.Navigation.ObjectiveAreaGuidance.GetQuestRequiredSourceItems
                 then
@@ -1077,6 +1090,29 @@ local function ComputeQuestBagSignature(plan, snapshot, collectLiveObjs)
                             end
                         end
                     end
+                end
+            end
+        end
+    end
+
+    local pMap = snapshot and snapshot.position and snapshot.position.uiMapID
+    if pMap and type(plan.graph.quests) == "table" then
+        for qID, rec in pairs(plan.graph.quests) do
+            if not seenQuests[qID] and rec and rec.isDirectTurnin and not (activeQuests and activeQuests[qID]) then
+                local inZone = (rec.zoneMapID == pMap)
+                    or (rec.finishers and rec.finishers[1] and rec.finishers[1].uiMapID == pMap)
+                    or (rec.starters and rec.starters[1] and rec.starters[1].uiMapID == pMap)
+                if not inZone then
+                    for _, ob in ipairs(rec.objectives or {}) do
+                        if ob and ob.locations and ob.locations[1] and ob.locations[1].uiMapID == pMap then
+                            inZone = true
+                            break
+                        end
+                    end
+                end
+                if inZone then
+                    seenQuests[qID] = true
+                    recordDirectTurninItems(rec)
                 end
             end
         end

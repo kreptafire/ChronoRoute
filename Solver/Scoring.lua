@@ -93,6 +93,7 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
     local turninQuests = {}
     local dungeonNonTurninCount = 0
     local allUnlocatable = #(cluster.nodes or {}) > 0
+    local hasDirectBagProgress = false
     for _, node in ipairs(cluster.nodes or {}) do
         local q = node.questID and cluster.quests and cluster.quests[node.questID]
         local isInteriorDungeonTurnin = (node.kind == "turnin") and (node.isInteriorFinisher == true or (q and q.hasInteriorFinisher == true))
@@ -107,12 +108,16 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
         if (node.kind == "turnin" and not isUnlocatableTurnin) or (node.locations and #node.locations > 0) then
             allUnlocatable = false
         end
+        local nst = node.id and collapsed and collapsed.nodeStates and collapsed.nodeStates[node.id]
+        if nst and nst.hasBagProgress == true then
+            hasDirectBagProgress = true
+        end
     end
 
     local hasGreyOnly = true
     local nonGreyDownstreamSum = 0
     local allRepeatable = true
-    local hasActiveWork = false
+    local hasActiveWork = hasDirectBagProgress
     local dungeonCount = 0
     local relevantDungeonCount = 0
     local unlocksGate = false
@@ -218,24 +223,24 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
         if preset == "leveling" then
             if dungeonNonTurninCount > 0 then return -1, travelSec end
             if allUnlocatable and turninCount == 0 then return -1, travelSec end
-            if allRepeatable and not unlocksGate and turninCount == 0 then return -1, travelSec end
+            if allRepeatable and not unlocksGate and not hasDirectBagProgress and turninCount == 0 then return -1, travelSec end
             if ShouldExcludeDeferredOrGrey(cm, cqpEnabled, questCount, hasNonDeferredQuest, hasActiveWork, turninCount, hasGreyOnly, true, unlocksGate, hasCriticalClass, nonGreyDownstreamSum, totalXP, denom) then
                 return -1, travelSec
             end
-            score = (totalXP + (unlocksGate and 1500 or 0)) / denom
+            score = (totalXP + ((unlocksGate or hasDirectBagProgress) and 1500 or 0)) / denom
         elseif preset == "dungeons" then
             if dungeonCount > 0 and relevantDungeonCount == 0 then
                 -- Exclude irrelevant low-level dungeons (e.g. Deadmines at level 55)
                 return -1, travelSec
             end
-            if allRepeatable and not unlocksGate and turninCount == 0 then return -1, travelSec end
+            if allRepeatable and not unlocksGate and not hasDirectBagProgress and turninCount == 0 then return -1, travelSec end
             if ShouldExcludeDeferredOrGrey(cm, cqpEnabled, questCount, hasNonDeferredQuest, hasActiveWork, turninCount, hasGreyOnly, relevantDungeonCount == 0, unlocksGate, hasCriticalClass, nonGreyDownstreamSum, totalXP, denom) then
                 return -1, travelSec
             end
             local dungeonBonus = relevantDungeonCount > 0 and 1.35 or 1.0
             score = ((totalXP + (relevantDungeonCount * 1500)) * dungeonBonus) / denom
         elseif preset == "completionist" then
-            if allRepeatable and turninCount == 0 then return -1, travelSec end
+            if allRepeatable and not hasDirectBagProgress and turninCount == 0 then return -1, travelSec end
             -- Completionist values ALL unfinished quests & lower-level dungeons
             local compWeight = questCount * 1000 + (dungeonCount * 1200)
             score = (compWeight + totalXP * 0.25) / denom

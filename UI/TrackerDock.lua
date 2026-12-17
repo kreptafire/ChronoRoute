@@ -1782,14 +1782,42 @@ function TrackerDock:ResolveGroupedObjectivesForQuest(groupEntry, graph, snapsho
     return lines
 end
 
-function TrackerDock:BuildAreaGroupDisplay(plan, snapshot, areaRes)
+local function FormatPickupCueLines(nearbyPickups, mediumTermPickup, colored)
+    local out = {}
+    if nearbyPickups and type(nearbyPickups.pickups) == "table" and #nearbyPickups.pickups > 0 then
+        for _, p in ipairs(nearbyPickups.pickups) do
+            if p and p.name then
+                out[#out + 1] = colored
+                    and ("|cff66ddff! Pickup:|r " .. tostring(p.name))
+                    or ("! Pickup: " .. tostring(p.name))
+            end
+        end
+    elseif mediumTermPickup and mediumTermPickup.name then
+        local sym = (mediumTermPickup.kind == "turnin") and "?" or "!"
+        out[#out + 1] = colored
+            and ("|cff66ddffOn way to " .. sym .. ":|r " .. tostring(mediumTermPickup.name))
+            or ("On way to " .. sym .. ": " .. tostring(mediumTermPickup.name))
+    end
+    return out
+end
+
+function TrackerDock:BuildAreaGroupDisplay(plan, snapshot, areaRes, nearbyPickups, mediumTermPickup)
     local grouped = self:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
     if not grouped then return nil end
 
     local graph = plan and plan.graph
     local first = plan and plan.orderedNodes and plan.orderedNodes[1]
+    local areas = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.objectiveAreas
+    if nearbyPickups == nil then
+        nearbyPickups = self:CollectNearbyAreaPickups(plan, snapshot, areaRes, areas)
+    end
+    if not nearbyPickups and mediumTermPickup == nil then
+        mediumTermPickup = self:FindMediumTermPickup(plan, snapshot, areas)
+    end
+
     local detailLines = {}
     local arrowLines = {}
+    local anyObjLines = false
 
     for _, grp in ipairs(grouped.quests) do
         local rec = graph and graph.quests and grp.questID and graph.quests[grp.questID]
@@ -1799,12 +1827,27 @@ function TrackerDock:BuildAreaGroupDisplay(plan, snapshot, areaRes)
         local dTagPlain = GetDungeonPrepTag(refNode, rec, plan, true)
         detailLines[#detailLines + 1] = "|cffffd200•|r " .. dTagCol .. qName
         arrowLines[#arrowLines + 1] = "• " .. dTagPlain .. qName
+
+        local objLines = self:ResolveGroupedObjectivesForQuest(grp, graph, snapshot)
+        for k = 1, math.min(#objLines, 3) do
+            anyObjLines = true
+            detailLines[#detailLines + 1] = "|cffdddddd  - " .. objLines[k] .. "|r"
+        end
+        if #objLines > 3 then
+            detailLines[#detailLines + 1] = string.format("|cffaaaaaa  +%d more|r", #objLines - 3)
+        end
     end
 
-    local loc = first and first.locations and first.locations[1]
-    local placePart = loc and QueryZoneName(loc.uiMapID)
-    if placePart then
-        detailLines[#detailLines + 1] = "Area: " .. placePart
+    for _, pLine in ipairs(FormatPickupCueLines(nearbyPickups, mediumTermPickup, true)) do
+        detailLines[#detailLines + 1] = pLine
+    end
+
+    if not anyObjLines then
+        local loc = first and first.locations and first.locations[1]
+        local placePart = loc and QueryZoneName(loc.uiMapID)
+        if placePart then
+            detailLines[#detailLines + 1] = "Area: " .. placePart
+        end
     end
 
     local count = #grouped.quests
@@ -1819,11 +1862,12 @@ function TrackerDock:BuildAreaGroupDisplay(plan, snapshot, areaRes)
     }
 end
 
-function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nearbyPickups, mediumTermPickup)
-    if not first or first.kind ~= "objective" then
-        return nil, nil, nil
-    end
+function TrackerDock:BuildTrackerObjectiveDetails(first, plan, snapshot, areaRes, nearbyPickups, mediumTermPickup)
+    if not first then return nil end
     local graph = plan and plan.graph
+    if first.kind ~= "objective" then
+        return self:ResolveLocationDetails(first, graph, snapshot)
+    end
     local areas = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.objectiveAreas
     if nearbyPickups == nil then
         nearbyPickups = self:CollectNearbyAreaPickups(plan, snapshot, areaRes, areas)
@@ -1831,87 +1875,63 @@ function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nea
     if not nearbyPickups and mediumTermPickup == nil then
         mediumTermPickup = self:FindMediumTermPickup(plan, snapshot, areas)
     end
-    local pickupBlock = nil
-    if nearbyPickups and type(nearbyPickups.pickups) == "table" and #nearbyPickups.pickups > 0 then
-        local pLines = {}
-        for _, p in ipairs(nearbyPickups.pickups) do
-            pLines[#pLines + 1] = "! Pickup: " .. tostring(p.name)
+
+    local lines = {}
+    local rec = graph and graph.quests and first.questID and graph.quests[first.questID]
+    local active = snapshot and snapshot.activeQuests and first.questID and snapshot.activeQuests[first.questID]
+    if rec and rec.isDirectTurnin and not active then
+        if type(rec.name) == "string" and rec.name ~= "" then
+            lines[#lines + 1] = "|cffddddddFor: " .. rec.name .. "|r"
         end
-        pickupBlock = table.concat(pLines, "\n")
-    elseif mediumTermPickup and mediumTermPickup.name then
-        local sym = (mediumTermPickup.kind == "turnin") and "?" or "!"
-        pickupBlock = "On way to " .. sym .. ": " .. tostring(mediumTermPickup.name)
+        if first.itemID then
+            local lc = CR.Graph and CR.Graph.LiveCollapse
+            local have = lc and lc.GetBagItemCount and lc:GetBagItemCount(first.itemID, snapshot) or 0
+            local need = lc and lc.GetRequiredItemCount and lc:GetRequiredItemCount(first, rec) or 1
+            local itemName = QueryItemNameCompat(first.itemID) or ("Item #" .. tostring(first.itemID))
+            lines[#lines + 1] = string.format("|cffdddddd- %s (%d/%d)|r", itemName, have, need)
+        end
+    else
+        local objLines = self:ResolveGroupedObjectivesForQuest({ questID = first.questID, nodes = { first } }, graph, snapshot)
+        for k = 1, math.min(#objLines, 4) do
+            lines[#lines + 1] = "|cffdddddd- " .. objLines[k] .. "|r"
+        end
     end
 
+    if #lines == 0 then
+        local placeDetails = self:ResolveLocationDetails(first, graph, snapshot)
+        if placeDetails and placeDetails ~= "" then
+            lines[#lines + 1] = placeDetails
+        end
+    end
+
+    for _, pLine in ipairs(FormatPickupCueLines(nearbyPickups, mediumTermPickup, true)) do
+        lines[#lines + 1] = pLine
+    end
+
+    return #lines > 0 and table.concat(lines, "\n") or nil
+end
+
+function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nearbyPickups, mediumTermPickup)
+    if not first or first.kind ~= "objective" then
+        return nil, nil, nil
+    end
+    local graph = plan and plan.graph
     local grouped = self:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
     if grouped then
-        local arrowLines = {}
-        for _, grp in ipairs(grouped.quests) do
-            local rec = graph and graph.quests and grp.questID and graph.quests[grp.questID]
-            local qName = (rec and rec.name) or ("Quest " .. tostring(grp.questID))
-            local refNode = (grp.nodes and grp.nodes[1]) or { questID = grp.questID }
-            qName = GetDungeonPrepTag(refNode, rec, plan, true) .. qName
-            local objLines = self:ResolveGroupedObjectivesForQuest(grp, graph, snapshot)
-            if #objLines > 0 then
-                local arrowObjs = {}
-                for k = 1, math.min(#objLines, 2) do
-                    arrowObjs[k] = objLines[k]
-                end
-                if #objLines > 2 then
-                    arrowObjs[#arrowObjs + 1] = string.format("+%d more", #objLines - 2)
-                end
-                arrowLines[#arrowLines + 1] = qName .. ": " .. table.concat(arrowObjs, ", ")
-            else
-                arrowLines[#arrowLines + 1] = qName
-            end
-        end
         local cleanTitle = string.format("Area Objectives (%d quests)", #grouped.quests)
-        local subtitle = table.concat(arrowLines, "\n")
-        if pickupBlock then
-            subtitle = subtitle .. "\n" .. pickupBlock
-        end
-        return cleanTitle, subtitle, cleanTitle .. "\n" .. subtitle
+        return cleanTitle, nil, cleanTitle
+    end
+
+    local rec = graph and graph.quests and first.questID and graph.quests[first.questID]
+    local active = snapshot and snapshot.activeQuests and first.questID and snapshot.activeQuests[first.questID]
+    if rec and rec.isDirectTurnin and not active then
+        local cleanTitle = "Collect: " .. ((type(rec.name) == "string" and rec.name ~= "") and rec.name or ("Quest " .. tostring(first.questID)))
+        return cleanTitle, nil, cleanTitle
     end
 
     local title = self:FormatNodeLine(first, graph, snapshot, plan) or first.id
     local cleanTitle = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
-    local rec = graph and graph.quests and first.questID and graph.quests[first.questID]
-    local active = snapshot and snapshot.activeQuests and first.questID and snapshot.activeQuests[first.questID]
-    local objBlock = nil
-    if rec and rec.isDirectTurnin and not active then
-        if type(rec.name) == "string" and rec.name ~= "" and not cleanTitle:find(rec.name, 1, true) then
-            objBlock = "For: " .. rec.name
-        end
-    else
-        local objLines = self:ResolveGroupedObjectivesForQuest({ questID = first.questID, nodes = { first } }, graph, snapshot)
-        if #objLines > 0 then
-            local shown = {}
-            for k = 1, math.min(#objLines, 4) do
-                shown[k] = "- " .. objLines[k]
-            end
-            objBlock = table.concat(shown, "\n")
-        end
-    end
-    local placeDetails = self:ResolveLocationDetails(first, graph, snapshot)
-    local subParts = {}
-    if areaRes and type(areaRes.label) == "string" and areaRes.label ~= "" then
-        subParts[#subParts + 1] = areaRes.label
-    end
-    if objBlock then
-        subParts[#subParts + 1] = objBlock
-    end
-    if pickupBlock then
-        subParts[#subParts + 1] = pickupBlock
-    end
-    if placeDetails and placeDetails ~= "" then
-        subParts[#subParts + 1] = placeDetails
-    end
-    local subtitle = #subParts > 0 and table.concat(subParts, "\n") or nil
-    local inAreaParts = { cleanTitle }
-    if objBlock then inAreaParts[#inAreaParts + 1] = objBlock end
-    if pickupBlock then inAreaParts[#inAreaParts + 1] = pickupBlock end
-    local inAreaText = table.concat(inAreaParts, "\n")
-    return cleanTitle, subtitle, inAreaText
+    return cleanTitle, nil, cleanTitle
 end
 
 function TrackerDock:BuildPreviewLines(plan, journey, activeLegIdx, maxLines, excludeQuestSet)
@@ -2080,6 +2100,79 @@ function TrackerDock:SetCalculatingState(active, progress, stageLabel)
     end
 end
 
+local function ComputeDockBodyHeight(f, dirStr, tipStr, plan)
+    local h = 36
+        + ((f.modeText and f.modeText.GetStringHeight and f.modeText:GetStringHeight()) or 12) + 4
+        + ((f.stepText and f.stepText.GetStringHeight and f.stepText:GetStringHeight()) or 16) + 4
+        + (dirStr and dirStr ~= "" and (((f.dirText and f.dirText.GetStringHeight and f.dirText:GetStringHeight()) or 12) + 4) or 0)
+        + (tipStr and tipStr ~= "" and (((f.tipText and f.tipText.GetStringHeight and f.tipText:GetStringHeight()) or 12) + 4) or 0)
+        + ((f.subText and f.subText.GetStringHeight and f.subText:GetStringHeight()) or 14) + 8
+        + (plan and plan.logWarning and (((f.warnText and f.warnText.GetStringHeight and f.warnText:GetStringHeight()) or 14) + 6) or 0)
+    return math.max(80, math.ceil(h))
+end
+
+function TrackerDock:RefreshObjectiveDetailsOnly(plan, snapshot)
+    local f = self.frame
+    if not f or (f.IsShown and f:IsShown() ~= true) then
+        return false
+    end
+    local collapsed = CR.Config and CR.Config.Get and CR.Config:Get("trackerDockCollapsed")
+    if collapsed then
+        return false
+    end
+    plan = plan or CR.currentPlan
+    snapshot = snapshot or CR.lastSnapshot
+    local first = plan and plan.orderedNodes and plan.orderedNodes[1]
+    local inTravel = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.isTravelPhase
+    if not first or first.kind ~= "objective" or inTravel then
+        return false
+    end
+
+    local graph = plan and plan.graph
+    local primaryLine, dirStr
+    local groupDisplay = self:BuildAreaGroupDisplay(plan, snapshot, CR.lastAreaRes, CR.lastNearbyPickups, CR.lastMediumTermPickup)
+    if groupDisplay then
+        primaryLine = groupDisplay.title
+        dirStr = groupDisplay.details
+    else
+        primaryLine = self:FormatNodeLine(first, graph, snapshot, plan)
+        dirStr = self:BuildTrackerObjectiveDetails(first, plan, snapshot, CR.lastAreaRes, CR.lastNearbyPickups, CR.lastMediumTermPickup)
+    end
+    dirStr = self:FilterRedundantDetail(primaryLine, dirStr)
+
+    local changed = false
+    if f.stepText and f.stepText.SetText and self._lastObjStepText ~= primaryLine then
+        self._lastObjStepText = primaryLine
+        f.stepText:SetText(primaryLine)
+        changed = true
+    end
+    if f.dirText and f.dirText.SetText then
+        local normDir = (dirStr and dirStr ~= "") and dirStr or ""
+        if self._lastObjDirText ~= normDir then
+            self._lastObjDirText = normDir
+            f.dirText:SetText(normDir)
+            if normDir ~= "" then
+                if f.dirText.Show then f.dirText:Show() end
+            else
+                if f.dirText.Hide then f.dirText:Hide() end
+            end
+            changed = true
+        end
+    end
+    if not changed then
+        return false
+    end
+
+    local tipStr = self:ResolveQuestTip(first)
+    local newH = ComputeDockBodyHeight(f, dirStr, tipStr, plan)
+    if newH ~= self._lastDockHeight then
+        self._lastDockHeight = newH
+        if f.SetHeight then f:SetHeight(newH) end
+        self:Relayout()
+    end
+    return true
+end
+
 function TrackerDock:Refresh(plan, journey, activeLegIdx)
     local prof = CR.Profiler
     local t0, m0 = prof and prof:Begin("TrackerDock:Refresh")
@@ -2172,7 +2265,7 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
             dirStr = nil
         else
             local groupDisplay = first and first.kind == "objective"
-                and self:BuildAreaGroupDisplay(plan, CR.lastSnapshot, CR.lastAreaRes)
+                and self:BuildAreaGroupDisplay(plan, CR.lastSnapshot, CR.lastAreaRes, CR.lastNearbyPickups, CR.lastMediumTermPickup)
                 or nil
             if groupDisplay then
                 primaryLine = groupDisplay.title
@@ -2181,13 +2274,19 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
                 excludePreviewQuests = groupDisplay.questSet
             else
                 primaryLine = self:FormatNodeLine(first, graph, CR.lastSnapshot, plan)
-                dirStr = first and self:ResolveLocationDetails(first, graph, CR.lastSnapshot) or nil
+                if first and first.kind == "objective" then
+                    dirStr = self:BuildTrackerObjectiveDetails(first, plan, CR.lastSnapshot, CR.lastAreaRes, CR.lastNearbyPickups, CR.lastMediumTermPickup)
+                else
+                    dirStr = first and self:ResolveLocationDetails(first, graph, CR.lastSnapshot) or nil
+                end
                 tipStr = first and self:ResolveQuestTip(first) or nil
             end
         end
     end
     f.stepText:SetText(primaryLine)
     dirStr = self:FilterRedundantDetail(primaryLine, dirStr)
+    self._lastObjStepText = primaryLine
+    self._lastObjDirText = (dirStr and dirStr ~= "") and dirStr or ""
 
     if f.dirText then
         if dirStr and dirStr ~= "" then
@@ -2239,14 +2338,10 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
         f.warnText:Hide()
     end
 
-    local h = 36
-        + (f.modeText:GetStringHeight() or 12) + 4
-        + (f.stepText:GetStringHeight() or 16) + 4
-        + (dirStr and dirStr ~= "" and ((f.dirText and f.dirText:GetStringHeight() or 12) + 4) or 0)
-        + (tipStr and tipStr ~= "" and ((f.tipText and f.tipText:GetStringHeight() or 12) + 4) or 0)
-        + (f.subText:GetStringHeight() or 14) + 8
-        + (plan and plan.logWarning and ((f.warnText:GetStringHeight() or 14) + 6) or 0)
-    f:SetHeight(math.max(80, math.ceil(h)))
+    local newH = ComputeDockBodyHeight(f, dirStr, tipStr, plan)
+    self._lastDockHeight = newH
+    self._lastCollapsedState = (collapsed == true)
+    f:SetHeight(newH)
     f:Show()
     self:Relayout()
     if prof and t0 then prof:End("TrackerDock:Refresh", t0, m0) end

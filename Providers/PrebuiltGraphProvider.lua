@@ -62,6 +62,7 @@ local FOREVER_MIN_REP_FIXES = {
 local FOREVER_DIRECT_TURNIN_FIXES = {
     -- Beads for Brerufa (QuestieDB missing turn-in item 263439 Deadwood Tribal Beads x8)
     [93925] = {
+        zoneMapID = 2482,
         itemID = 263439,
         itemCount = 8,
         locations = {
@@ -185,7 +186,7 @@ local function ExpandQuest(qID, raw, ds, flavor)
         minLevel = raw.ml or 1,
         questLevel = raw.ql or raw.ml or 1,
         maxLevel = raw.xl,
-        zoneMapID = raw.z,
+        zoneMapID = (directFix and directFix.zoneMapID) or raw.z,
         isDungeon = raw.d == true,
         dungeonID = raw.di,
         dungeonName = dungeonName,

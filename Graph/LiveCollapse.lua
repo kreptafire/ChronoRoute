@@ -446,17 +446,54 @@ function LiveCollapse:Collapse(graph, snapshot, options)
         return res
     end
 
+    local function hasLocalDirectTurninBagProgress(rec)
+        if not rec or not rec.isDirectTurnin or #(rec.objectives or {}) == 0 then
+            return false
+        end
+        local pMap = snapshot and snapshot.position and snapshot.position.uiMapID
+        if pMap then
+            local inZone = (rec.zoneMapID == pMap)
+                or (rec.finishers and rec.finishers[1] and rec.finishers[1].uiMapID == pMap)
+                or (rec.starters and rec.starters[1] and rec.starters[1].uiMapID == pMap)
+            if not inZone then
+                for _, o in ipairs(rec.objectives or {}) do
+                    if o and o.locations and o.locations[1] and o.locations[1].uiMapID == pMap then
+                        inZone = true
+                        break
+                    end
+                end
+            end
+            if not inZone then return false end
+        end
+        local allReady = true
+        local anyLocatedBagProg = false
+        for _, o in ipairs(rec.objectives or {}) do
+            local have = (o and o.itemID) and self:GetBagItemCount(o.itemID, snapshot) or 0
+            local need = self:GetRequiredItemCount(o, rec)
+            if not (o and o.itemID and have >= need) then
+                allReady = false
+            end
+            if o and o.itemID and have > 0 and #(o.locations or {}) > 0 then
+                anyLocatedBagProg = true
+            end
+        end
+        return allReady or anyLocatedBagProg
+    end
+
     local function checkDirectTurninGate(qID, rec, isExplicitTarget)
         if rec.isSeasonalEvent and not options.allowSeasonalEvents and not isExplicitTarget then
-            return false, "seasonal_event"
+            return false, "seasonal_event", false
         end
         local hidden, hiddenReason = IsQuestHidden(qID, rec, options)
         if hidden and not isExplicitTarget then
-            return false, hiddenReason
-        elseif rec.isRepeatable and not options.allowRepeatable and not isExplicitTarget and not UnlocksGatedFaction(qID, rec) then
-            return false, "repeatable_skipped"
+            return false, hiddenReason, false
         end
-        return ArePrereqsMet(rec, snapshot)
+        local bagProg = hasLocalDirectTurninBagProgress(rec)
+        if rec.isRepeatable and not options.allowRepeatable and not isExplicitTarget and not UnlocksGatedFaction(qID, rec) and not bagProg then
+            return false, "repeatable_skipped", false
+        end
+        local ok, reason = ArePrereqsMet(rec, snapshot)
+        return ok, reason, bagProg
     end
 
     local freeSlots = snapshot.freeLogSlots
@@ -550,7 +587,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                             state.reason = "direct_turnin_skipped"
                         end
                     elseif node.kind == "objective" then
-                        local ok, gateReason = checkDirectTurninGate(qID, rec, isExplicitTarget)
+                        local ok, gateReason, hasBagProg = checkDirectTurninGate(qID, rec, isExplicitTarget)
                         if not ok then
                             state.status = "locked"
                             state.reason = gateReason
@@ -566,6 +603,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                                 local prog, remWork = self:ComputeObjectiveProgress(node, nil, rec, snapshot)
                                 state.progress = prog
                                 state.remainingWorkSeconds = remWork
+                                if hasBagProg == true then state.hasBagProgress = true end
                                 if rec.isRepeatable then state.isRepeatable = true end
                                 if #(node.locations or {}) == 0 and not isExplicitTarget then
                                     state.unlocatable = true
@@ -574,7 +612,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                             end
                         end
                     elseif node.kind == "turnin" then
-                        local ok, gateReason = checkDirectTurninGate(qID, rec, isExplicitTarget)
+                        local ok, gateReason, hasBagProg = checkDirectTurninGate(qID, rec, isExplicitTarget)
                         if not ok then
                             state.status = "locked"
                             state.reason = gateReason
@@ -591,6 +629,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                                     break
                                 end
                             end
+                            if hasBagProg == true then state.hasBagProgress = true end
                             if allBagsReady then
                                 state.status = "ready"
                                 if rec.isRepeatable then state.isRepeatable = true end

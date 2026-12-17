@@ -3899,9 +3899,12 @@ do
     assertEq(progRes, "objective_progress", "Looting item-objective progress must return objective_progress without full solve")
     local dockLine = td:FormatNodeLine(CR.currentPlan.orderedNodes[1], CR.currentPlan.graph, CR.lastSnapshot)
     assertTrue(dockLine:find("Objective:", 1, true) ~= nil and dockLine:find("3/5 Atal'ai Haze", 1, true) == nil,
-        "TrackerDock must keep clean quest title without live 3/5 counter, got: " .. tostring(dockLine))
-    assertTrue(arr.target and arr.target.subtitle and arr.target.subtitle:find("3/5 Atal'ai Haze", 1, true) ~= nil,
-        "Arrow target subtitle must update live 3/5 item progress, got: " .. tostring(arr.target and arr.target.subtitle))
+        "TrackerDock header must keep clean quest title without live 3/5 counter, got: " .. tostring(dockLine))
+    local dockDetails = td:BuildTrackerObjectiveDetails(CR.currentPlan.orderedNodes[1], CR.currentPlan, CR.lastSnapshot)
+    assertTrue(type(dockDetails) == "string" and dockDetails:find("3/5 Atal'ai Haze", 1, true) ~= nil,
+        "TrackerDock details must show live 3/5 item progress, got: " .. tostring(dockDetails))
+    assertEq(arr.target and arr.target.subtitle, nil,
+        "Arrow target subtitle must stay minimal (nil), got: " .. tostring(arr.target and arr.target.subtitle))
 
     -- Complete 5/5 quest items -> marks dirty for full solve to turn-in
     liveObjs = {
@@ -4357,10 +4360,12 @@ do
     assertEq(eb._lastAreasKey, "keep_me", "Unchanged QUEST_LOG_UPDATE must keep area cache key")
 
     mockObjs = { { text = "3/8 Winterfall Shaman slain", numFulfilled = 3, numRequired = 8, finished = false } }
-    assertEq(eb:HandleQuestProgressUpdate("QUEST_LOG_UPDATE"), "objective_progress", "Partial progress 2/8 -> 3/8 must update arrow labels without full solve or TrackerDock relayout")
+    assertEq(eb:HandleQuestProgressUpdate("QUEST_LOG_UPDATE"), "objective_progress", "Partial progress 2/8 -> 3/8 must update details without full solve or TrackerDock relayout")
     assertEq(arr.target.title, "Objective: Winterfall Activity", "Arrow title must stay clean quest header")
-    assertTrue(type(arr.target.subtitle) == "string" and arr.target.subtitle:find("3/8 Winterfall Shaman slain", 1, true) ~= nil,
-        "Arrow subtitle must reflect updated 3/8 progress, got: " .. tostring(arr.target.subtitle))
+    assertEq(arr.target.subtitle, nil, "Arrow subtitle must stay minimal (nil)")
+    local det36 = CR.UI.TrackerDock:BuildTrackerObjectiveDetails(CR.currentPlan.orderedNodes[1], CR.currentPlan, CR.lastSnapshot)
+    assertTrue(type(det36) == "string" and det36:find("3/8 Winterfall Shaman slain", 1, true) ~= nil,
+        "TrackerDock details must reflect updated 3/8 progress, got: " .. tostring(det36))
     assertEq(CR.lastSnapshot.activeQuests[8201].objectives[1].numFulfilled, 3, "Snapshot activeQuests must reflect 3/8 progress")
     assertEq(eb.dirty, nil, "Partial progress must not queue full solve")
     assertEq(eb._lastAreasKey, "keep_me", "Partial progress must preserve green objective area cache")
@@ -8090,9 +8095,9 @@ do
     assertTrue(grpDisp.title:find("Area Objectives (2 quests)", 1, true) ~= nil, "Title must say Area Objectives (2 quests)")
     assertTrue(grpDisp.details:find("Securing the Supply Lines", 1, true) ~= nil and grpDisp.details:find("Deadly Desert Venom", 1, true) ~= nil,
         "TrackerDock details must include both quest names")
-    assertTrue(grpDisp.details:find("0/15", 1, true) == nil
-        and grpDisp.details:find("0/8", 1, true) == nil,
-        "TrackerDock grouped details must omit progress counters (left to Blizzard tracker)")
+    assertTrue(grpDisp.details:find("0/15", 1, true) ~= nil
+        and grpDisp.details:find("0/8", 1, true) ~= nil,
+        "TrackerDock grouped details must include live progress counters")
     assertTrue(grpDisp.arrowSummary:find("Securing the Supply Lines", 1, true) ~= nil
         and grpDisp.arrowSummary:find("Deadly Desert Venom", 1, true) ~= nil
         and grpDisp.arrowSummary:find("0/15", 1, true) == nil,
@@ -8163,8 +8168,8 @@ do
     assertTrue(type(savedTDStep) == "string" and savedTDStep:find("Area Objectives (2 quests)", 1, true) ~= nil,
         "TrackerDock header must display Area Objectives (2 quests)")
     assertTrue(type(savedTDDir) == "string" and savedTDDir:find("Securing the Supply Lines", 1, true) ~= nil
-        and savedTDDir:find("3/15", 1, true) == nil,
-        "TrackerDock details must list grouped quest names cleanly without progress clutter")
+        and savedTDDir:find("3/15", 1, true) ~= nil,
+        "TrackerDock details must show grouped quest names and updated 3/15 counter")
     assertTrue(type(savedTDSub) == "string" and savedTDSub:find("Wasteland", 1, true) ~= nil,
         "TrackerDock preview after grouped block must advance directly to Wasteland")
 
@@ -8449,36 +8454,55 @@ do
 
     local sTitle, sSub, sInArea = td:BuildArrowObjectiveText(singlePlan.orderedNodes[1], singlePlan, snap60, nil)
     assertEq(sTitle, "Objective: Securing the Supply Lines", "Single quest Arrow title must show quest objective header")
-    assertTrue(sSub and sSub:find("3/15 Dredge Striker slain", 1, true) ~= nil, "Single quest Arrow subtitle must include live progress")
-    assertTrue(sInArea and sInArea:find("3/15 Dredge Striker slain", 1, true) ~= nil, "Single quest Arrow in-area text must include live progress")
+    assertEq(sSub, nil, "Single quest Arrow subtitle must stay minimal (nil)")
+    assertEq(sInArea, sTitle, "Single quest Arrow in-area text must stay minimal 1 line")
+    local sDockDetails = td:BuildTrackerObjectiveDetails(singlePlan.orderedNodes[1], singlePlan, snap60, nil)
+    assertTrue(sDockDetails and sDockDetails:find("3/15 Dredge Striker slain", 1, true) ~= nil,
+        "TrackerDock single-quest details must include live progress count")
     assertTrue(td:FormatNodeLine(singlePlan.orderedNodes[1], g60, snap60):find("3/15", 1, true) == nil,
-        "TrackerDock FormatNodeLine must remain free of live progress counters")
+        "TrackerDock FormatNodeLine header stays free of progress counters")
 
     local oTitle, oSub, oInArea = td:BuildArrowObjectiveText(overlapPlan.orderedNodes[1], overlapPlan, snap60, { mode = "in_area", suppress = true })
     assertEq(oTitle, "Area Objectives (2 quests)", "Overlapping quests Arrow title must show Area Objectives (2 quests)")
-    assertTrue(oSub:find("Securing the Supply Lines: 3/15 Dredge Striker slain", 1, true) ~= nil
-        and oSub:find("Deadly Desert Venom: 2/8 Scorpid Stinger", 1, true) ~= nil,
-        "Overlapping quests Arrow subtitle must include live counters for both quests")
-    assertTrue(oInArea:find("2/8 Scorpid Stinger", 1, true) ~= nil, "Overlapping Arrow inAreaText must preserve counters inside area")
+    assertEq(oSub, nil, "Overlapping quests Arrow subtitle must stay minimal (nil)")
+    assertEq(oInArea, "Area Objectives (2 quests)", "Overlapping Arrow inAreaText must stay minimal")
+    local grpDisp60 = td:BuildAreaGroupDisplay(overlapPlan, snap60, { mode = "in_area", suppress = true })
+    assertTrue(grpDisp60 and grpDisp60.details:find("3/15 Dredge Striker slain", 1, true) ~= nil
+        and grpDisp60.details:find("2/8 Scorpid Stinger", 1, true) ~= nil,
+        "TrackerDock grouped details must include live counters for both quests")
 
     -- Distant position (>320y) falls back to single quest mode even with 2 quests in log
     local dTitle = td:BuildArrowObjectiveText(overlapPlan.orderedNodes[1], overlapPlan, { position = posFar, activeQuests = snap60.activeQuests }, nil)
     assertEq(dTitle, "Objective: Securing the Supply Lines", "Remote player must not group distant objective steps")
 
-    -- Partial progress updates Arrow labels ONLY (0 TrackerDock Refresh/Relayout)
+    -- Partial progress updates TrackerDock objective details in-place (0 TrackerDock full Refresh/Relayout when height unchanged)
     local savedPlan, savedSnap, savedTarget = CR.currentPlan, CR.lastSnapshot, arr.target
     local savedLastArea, savedArrFrame, savedDesc = CR.lastAreaRes, arr.frame, arr._lastDescText
+    local savedTDFrame60, savedTDDockH60, savedTDObjStep60, savedTDObjDir60 = td.frame, td._lastDockHeight, td._lastObjStepText, td._lastObjDirText
     local savedGetAct = qapi.GetActiveQuests
     local savedTDRef, savedTDRel = td.Refresh, td.Relayout
     local dockCalls = 0
     td.Refresh = function() dockCalls = dockCalls + 1 end
     td.Relayout = function() dockCalls = dockCalls + 1 end
-    local latestArrowTxt = nil
+    local latestArrowTxt, latestDockDirTxt = nil, nil
     arr.frame = {
         descText = { SetText = function(_, t) latestArrowTxt = t end, GetStringHeight = function() return 24 end },
         distText = { GetStringHeight = function() return 12 end },
         SetSize = function() end,
     }
+    td.frame = {
+        IsShown = function() return true end,
+        modeText = { GetStringHeight = function() return 12 end },
+        stepText = { SetText = function() end, GetStringHeight = function() return 16 end },
+        dirText = { SetText = function(_, t) latestDockDirTxt = t end, Show = function() end, Hide = function() end, GetStringHeight = function() return 40 end },
+        tipText = { GetStringHeight = function() return 12 end },
+        subText = { GetStringHeight = function() return 14 end },
+        warnText = { GetStringHeight = function() return 14 end },
+        SetHeight = function() end,
+    }
+    td._lastDockHeight = 138
+    td._lastObjStepText = nil
+    td._lastObjDirText = nil
     arr.target = { pos = posA, title = oTitle, subtitle = oSub, inAreaText = oInArea, suppressed = false }
     arr._lastAreaSuppressed = false
     arr._lastDescText = nil
@@ -8497,12 +8521,15 @@ do
     liveActive60[99971].objectives = { { text = "4/15 Dredge Striker slain", numFulfilled = 4, numRequired = 15, finished = false } }
     assertEq(eb:HandleQuestProgressUpdate("QUEST_WATCH_UPDATE"), "objective_progress", "Partial progress triggers objective_progress")
     ml60.isTravelPhase = savedTravel60
-    assertEq(dockCalls, 0, "Live Arrow progress update must trigger ZERO TrackerDock Refresh/Relayout calls")
-    assertTrue(latestArrowTxt and latestArrowTxt:find("4/15 Dredge Striker slain", 1, true) ~= nil,
-        "Arrow descText must update immediately to 4/15, got: " .. tostring(latestArrowTxt))
+    assertEq(dockCalls, 0, "Live progress update must trigger ZERO full TrackerDock Refresh/Relayout calls when height unchanged")
+    assertTrue(latestDockDirTxt and latestDockDirTxt:find("4/15 Dredge Striker slain", 1, true) ~= nil,
+        "TrackerDock dirText must update immediately in-place to 4/15, got: " .. tostring(latestDockDirTxt))
+    assertEq(latestArrowTxt, "Area Objectives (2 quests)",
+        "Arrow descText must stay minimal 1-line title, got: " .. tostring(latestArrowTxt))
 
     -- 2. Movable / Lockable Crazy Arrow with right-click context menu & golden drag box
     arr.frame = savedArrFrame
+    td.frame, td._lastDockHeight, td._lastObjStepText, td._lastObjDirText = savedTDFrame60, savedTDDockH60, savedTDObjStep60, savedTDObjDir60
     arr.target = savedTarget
     arr._lastDescText = savedDesc
     arr._lastAreaSuppressed = nil
@@ -10151,8 +10178,10 @@ do
     assertEq(resSub, "objective_progress", "Completing one sub-objective while sibling stays unfinished must avoid full solve")
     assertEq(dirtyCalls, 0, "Sub-objective completion must trigger 0 MarkDirty full solves")
     assertEq(#arrowUpdates, 1, "Sub-objective completion must refresh Arrow labels immediately")
-    assertEq(arrowUpdates[1].sub:find("Stinger", 1, true), nil, "Completed sub-objective must vanish from Arrow subtitle")
-    assertTrue(arrowUpdates[1].sub:find("Fang", 1, true) ~= nil, "Remaining sub-objective must stay visible under Arrow")
+    assertEq(arrowUpdates[1].sub, nil, "Arrow subtitle must stay minimal (nil)")
+    local detSub = CR.UI.TrackerDock:BuildTrackerObjectiveDetails(objNode, CR.currentPlan, CR.lastSnapshot)
+    assertEq(detSub:find("Stinger", 1, true), nil, "Completed sub-objective must vanish from TrackerDock details")
+    assertTrue(detSub:find("Fang", 1, true) ~= nil, "Remaining sub-objective must stay visible in TrackerDock details")
 
     -- Immediate BAG_UPDATE_DELAYED after sub-objective completion must be a noop
     local resBag1 = eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED")
@@ -13619,8 +13648,9 @@ do
 
     legScenario = { kind = "portal", label = "Travel to waypoint", to = { uiMapID = 1453, x = 50, y = 50 } }
     eb:DispatchPlan(plan88, snap88)
-    assertTrue(type(capturedArrow88.subtitle) == "string" and capturedArrow88.subtitle:find("At:", 1, true) ~= nil,
-        "Generic Travel to waypoint travel leg should still display At: destination")
+    assertEq(capturedArrow88.subtitle, nil, "Arrow subtitle must stay minimal even on generic travel legs")
+    assertEq(CR.UI.TrackerDock:ShouldShowTravelPlace(legScenario), true,
+        "TrackerDock must still show destination place for generic Travel to waypoint leg")
 
     oracle.PlanJourney = savedPlanJ
     oracle.GetActiveLeg = savedGetLeg
@@ -15149,20 +15179,24 @@ do
         "CollectNearbyAreaPickups must surface nearby related pickup Q[92594] (Kindling, Kinda) while in active zone")
     assertTrue(nearby.questSet[99998] == nil, "Distant unrelated quest must not appear in nearby pickups")
 
-    -- Single-quest arrow text (both subtitle and suppressed inAreaText) must append pickup line
+    -- Single-quest & grouped TrackerDock details include pickup line; Crazy Arrow stays minimal
     local cTitle, cSub, cInArea = td:BuildArrowObjectiveText(plan98.orderedNodes[1], plan98, snap98, { mode = "in_area", suppress = true }, nearby)
-    assertTrue(cSub ~= nil and cSub:find("! Pickup: Kindling, Kinda", 1, true) ~= nil,
-        "Crazy Arrow subtitle must show nearby/related pickup under objective details")
-    assertTrue(cInArea ~= nil and cInArea:find("! Pickup: Kindling, Kinda", 1, true) ~= nil,
-        "Crazy Arrow suppressed in-area text must also keep nearby/related pickup visible")
+    assertEq(cSub, nil, "Crazy Arrow subtitle must stay minimal even with nearby pickup")
+    assertEq(cInArea, cTitle, "Crazy Arrow suppressed in-area text must stay minimal")
+    local cDockDetails = td:BuildTrackerObjectiveDetails(plan98.orderedNodes[1], plan98, snap98, { mode = "in_area", suppress = true }, nearby)
+    assertTrue(cDockDetails ~= nil and cDockDetails:find("Kindling, Kinda", 1, true) ~= nil and cDockDetails:find("Pickup:", 1, true) ~= nil,
+        "TrackerDock objective details must show nearby/related pickup under objective details")
 
-    -- Grouped Area Objectives arrow text must also include pickup line
+    -- Grouped Area Objectives TrackerDock block must also include pickup line while Arrow stays minimal
     plan98.orderedNodes[2] = graph98.nodes["obj:91756:1"]
     snap98.activeQuests[91756] = { questID = 91756, title = "Overlapping Herb Quest", objectives = { { text = "Herbs: 0/5", finished = false } } }
     local gTitle, gSub, gInArea = td:BuildArrowObjectiveText(plan98.orderedNodes[1], plan98, snap98, { mode = "in_area", suppress = true }, nearby)
     assertTrue(gTitle and gTitle:find("Area Objectives", 1, true) ~= nil, "Grouped area title preserved")
-    assertTrue(gSub and gSub:find("! Pickup: Kindling, Kinda", 1, true) ~= nil and gInArea:find("! Pickup: Kindling, Kinda", 1, true) ~= nil,
-        "Grouped Area Objectives arrow text must append nearby pickup")
+    assertEq(gSub, nil, "Grouped Arrow subtitle must stay minimal")
+    assertEq(gInArea, gTitle, "Grouped Arrow inAreaText must stay minimal")
+    local grpDisp98 = td:BuildAreaGroupDisplay(plan98, snap98, { mode = "in_area", suppress = true }, nearby)
+    assertTrue(grpDisp98 and grpDisp98.details:find("Kindling, Kinda", 1, true) ~= nil and grpDisp98.details:find("Pickup:", 1, true) ~= nil,
+        "TrackerDock grouped Area Objectives must append nearby pickup")
     plan98.orderedNodes[2] = nil
     snap98.activeQuests[91756] = nil
 
@@ -15418,10 +15452,11 @@ do
     assertTrue(mtp ~= nil and mtp.questID == 95318 and mtp.isCorridorGoal == true,
         "FindMediumTermPickup must surface medium-term Taste of Ash pickup for disjoint active step")
     local mtTitle, mtSub, mtInArea = td:BuildArrowObjectiveText(planCorr.orderedNodes[1], planCorr, snapCorr, { mode = "in_area", suppress = true }, false, mtp)
-    assertTrue(mtSub and mtSub:find("On way to !: Taste of Ash", 1, true) ~= nil,
-        "Crazy Arrow subtitle must show 'On way to !: Taste of Ash' for medium-term corridor pickup")
-    assertTrue(mtInArea and mtInArea:find("On way to !: Taste of Ash", 1, true) ~= nil,
-        "Crazy Arrow suppressed in-area text must show 'On way to !: Taste of Ash'")
+    assertEq(mtSub, nil, "Crazy Arrow subtitle must stay minimal for medium-term corridor pickup")
+    assertEq(mtInArea, mtTitle, "Crazy Arrow in-area text must stay minimal")
+    local mtDockDetails = td:BuildTrackerObjectiveDetails(planCorr.orderedNodes[1], planCorr, snapCorr, { mode = "in_area", suppress = true }, false, mtp)
+    assertTrue(mtDockDetails and mtDockDetails:find("On way to !", 1, true) ~= nil and mtDockDetails:find("Taste of Ash", 1, true) ~= nil,
+        "TrackerDock details must show 'On way to !: Taste of Ash' for medium-term corridor pickup")
 
     local savedWM99, savedMM99, savedCF99, savedPos99 = _G.WorldMapFrame, _G.Minimap, _G.CreateFrame, cap.GetPosition
     local savedArrSet99, savedArrClear99, savedTPReq99 = arr.SetTarget, arr.Clear, tp.RequestPath
@@ -15966,8 +16001,13 @@ do
     })
     assertTrue(ml.overlayMarker ~= nil and tostring(ml.overlayMarker.title):find("Next Pickup: Tree Free", 1, true) ~= nil,
         "Live geodesic self-correction must switch overlay marker to Tree Free (got " .. tostring(ml.overlayMarker and ml.overlayMarker.title) .. ")")
-    assertTrue(lastArrowTarget and tostring(lastArrowTarget.subtitle):find("On way to !: Tree Free", 1, true) ~= nil,
-        "Live geodesic self-correction must update Arrow subtitle to 'On way to !: Tree Free'")
+    assertTrue(lastArrowTarget ~= nil and lastArrowTarget.subtitle == nil,
+        "Crazy Arrow must stay minimal (subtitle nil) on live geodesic self-correction")
+    assertTrue(CR.lastMediumTermPickup ~= nil and CR.lastMediumTermPickup.name == "Tree Free",
+        "Live geodesic self-correction must update lastMediumTermPickup to Tree Free")
+    local liveDock101 = td:BuildTrackerObjectiveDetails(planLive.orderedNodes[1], planLive, snapLive, nil, false, CR.lastMediumTermPickup)
+    assertTrue(type(liveDock101) == "string" and liveDock101:find("On way to !", 1, true) ~= nil and liveDock101:find("Tree Free", 1, true) ~= nil,
+        "TrackerDock details must show 'On way to !: Tree Free' after live geodesic self-correction")
 
     -- Part 3: Incremental step advance + smart _cachedGraph retention
     local hubPos = { uiMapID = 2482, instanceID = 1, x = 54.05, y = 84.39, mapX = 54.05, mapY = 84.39, coordSpace = "map" }
@@ -16283,8 +16323,11 @@ do
     local mtpTurnin = td:FindMediumTermPickup(planCaseA, snapTurnin)
     assertTrue(mtpTurnin ~= nil and mtpTurnin.questID == 92064 and mtpTurnin.kind == "turnin" and mtpTurnin.badge == "?",
         "FindMediumTermPickup must surface ready turn-in as '?' corridor goal")
-    assertTrue(arrowTarget102 and tostring(arrowTarget102.subtitle):find("On way to ?: Tree Free", 1, true) ~= nil,
-        "Crazy Arrow must display 'On way to ?: Tree Free' for turn-in corridor")
+    assertTrue(arrowTarget102 ~= nil and arrowTarget102.subtitle == nil,
+        "Crazy Arrow must stay minimal (subtitle nil) on turn-in corridor")
+    local det102 = td:BuildTrackerObjectiveDetails(planCaseA.orderedNodes[1], planCaseA, snapTurnin, nil, false, mtpTurnin)
+    assertTrue(type(det102) == "string" and det102:find("On way to ?", 1, true) ~= nil and det102:find("Tree Free", 1, true) ~= nil,
+        "TrackerDock must display 'On way to ?: Tree Free' for turn-in corridor")
     assertTrue(ml.overlayMarker ~= nil and ml.overlayMarker.badge == "?" and ml.overlayMarker.ringOnly == true
         and tostring(ml.overlayMarker.title):find("Next Turn-in: Tree Free", 1, true) ~= nil,
         "MapLines overlay marker must show '?' hollow ring and 'Next Turn-in: Tree Free'")
@@ -16835,6 +16878,7 @@ do
         "Beads for Brerufa (93925) objective must require item 263439 (Deadwood Tribal Beads)")
     assertEq(recBeads.objectives[1].itemCount, 8, "Beads for Brerufa must require 8 beads")
     assertEq(#(recBeads.objectives[1].locations or {}), 5, "Beads for Brerufa must include all 5 Hyjal Deadwood dropper NPCs")
+    assertEq(recBeads.zoneMapID, 2482, "Beads for Brerufa must resolve zoneMapID=2482 (Mount Hyjal)")
 
     local recBal105 = pbg:GetQuestRecord(93952, "forever")
     local recHub105 = pbg:GetQuestRecord(95107, "forever") -- rep-gated by Barkskin Burrow 2747
@@ -16855,7 +16899,7 @@ do
         "At 7/8 beads, obj:93925:1 progress must be 7/8")
     assertEq(colSevenBeads.nodeStates["turnin:93925"].status, "pending", "At 7/8 beads, turnin:93925 must stay pending (not turn-in)")
 
-    -- Golden mob area polygon & Crazy Arrow (7/8) + "For: Beads for Brerufa" indicator
+    -- Golden mob area polygon, minimal Crazy Arrow, and (7/8) + "For: Beads for Brerufa" in ChronoRoute tab
     local objNodeBeads = gBeads.nodes["obj:93925:1"]
     local planSeven = { mode = "auto", preset = "leveling", graph = gBeads, collapsed = colSevenBeads, orderedNodes = { objNodeBeads, gBeads.nodes["turnin:93925"] } }
     local areasSeven = guid105:BuildObjectiveAreas(objNodeBeads, planSeven, pos105, snapSeven)
@@ -16864,11 +16908,17 @@ do
     local savedCItem105 = _G.C_Item
     _G.C_Item = { GetItemNameByID = function(id) if id == 263439 then return "Deadwood Tribal Beads" end end }
     local aTitle, aSub = td105:BuildArrowObjectiveText(objNodeBeads, planSeven, snapSeven)
+    local dockLineBeads = td105:FormatNodeLine(objNodeBeads, gBeads, snapSeven, planSeven)
+    local dockDetBeads = td105:BuildTrackerObjectiveDetails(objNodeBeads, planSeven, snapSeven)
     _G.C_Item = savedCItem105
-    assertTrue(type(aTitle) == "string" and aTitle:find("(7/8)", 1, true) ~= nil,
-        "Crazy Arrow title at 7/8 must show live bag count '(7/8)' (got: " .. tostring(aTitle) .. ")")
-    assertTrue(type(aSub) == "string" and aSub:find("For: Beads for Brerufa", 1, true) ~= nil,
-        "Crazy Arrow subtitle must indicate 'For: Beads for Brerufa' (got: " .. tostring(aSub) .. ")")
+    assertEq(aTitle, "Collect: Beads for Brerufa",
+        "Crazy Arrow title must stay minimal 'Collect: Beads for Brerufa' (got: " .. tostring(aTitle) .. ")")
+    assertEq(aSub, nil, "Crazy Arrow subtitle must stay minimal (nil)")
+    assertTrue(type(dockLineBeads) == "string" and dockLineBeads:find("(7/8)", 1, true) ~= nil,
+        "TrackerDock header must show live bag count '(7/8)' (got: " .. tostring(dockLineBeads) .. ")")
+    assertTrue(type(dockDetBeads) == "string" and dockDetBeads:find("For: Beads for Brerufa", 1, true) ~= nil
+        and dockDetBeads:find("(7/8)", 1, true) ~= nil,
+        "TrackerDock details must show 'For: Beads for Brerufa' and '(7/8)' (got: " .. tostring(dockDetBeads) .. ")")
 
     -- With 8/8 beads in bags: obj done, turnin ready!
     local colHasBeads = lc:Collapse(gBeads, {
@@ -16880,15 +16930,26 @@ do
     assertEq(colHasBeads.nodeStates["obj:93925:1"].status, "done", "8/8 beads in bags must complete obj:93925:1")
     assertEq(colHasBeads.nodeStates["turnin:93925"].status, "ready", "8/8 beads in bags must make turnin:93925 ready")
 
-    -- Already Neutral (2747 = 0) in leveling mode: repeatable quest stays locked as repeatable_skipped
-    local colRepDone = lc:Collapse(gBeads, {
+    -- Neutral (2747 = 0) in leveling mode: 0 beads locks as repeatable_skipped, 7/8 beads stays ready locally!
+    local colRepZeroBeads = lc:Collapse(gBeads, {
         flavor = "forever", level = 56, faction = "Alliance", position = pos105,
         questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
         activeQuests = {}, completedQuests = { [93952] = true },
         reputations = { [2747] = 0 }, bagItems = { [263439] = 0 },
     }, {})
-    assertEq(colRepDone.nodeStates["obj:93925:1"].status, "locked")
-    assertEq(colRepDone.nodeStates["obj:93925:1"].reason, "repeatable_skipped")
+    assertEq(colRepZeroBeads.nodeStates["obj:93925:1"].status, "locked")
+    assertEq(colRepZeroBeads.nodeStates["obj:93925:1"].reason, "repeatable_skipped")
+
+    local colNeutralSeven = lc:Collapse(gBeads, {
+        flavor = "forever", level = 56, faction = "Alliance", position = pos105,
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = {}, completedQuests = { [93952] = true },
+        reputations = { [2747] = 0 }, bagItems = { [263439] = 7 },
+    }, {})
+    assertEq(colNeutralSeven.nodeStates["obj:93925:1"].status, "ready",
+        "Neutral rep with 7/8 Deadwood beads in Hyjal must keep obj:93925:1 ready")
+    assertEq(colNeutralSeven.nodeStates["obj:93925:1"].hasBagProgress, true,
+        "Neutral rep with 7/8 Deadwood beads must mark hasBagProgress=true")
 end
 
 do
@@ -17261,6 +17322,125 @@ do
     _G.QuestieLoader, eb.MarkDirty, eb.DispatchPlan, qapi.GetActiveQuests, cap.GetPosition =
         savedQL107, savedMark107, savedDisp107, savedGetAct107, savedGetPos107
     eb:CancelPendingSilentNpcCheck()
+end
+
+do
+    print("[Test 108] Neutral 7/8 Deadwood beads in ChronoRoute tab + minimal Crazy Arrow + bag-loot watch")
+
+    local CR = _G.ChronoRoute
+    local pbg = assert(CR.Providers.PrebuiltGraph, "PrebuiltGraph required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local arr = assert(CR.Navigation.Arrow, "Arrow required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+    local qapi = assert(CR.Compat.QuestAPI, "QuestAPI required")
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+    local oracle = CR.Navigation.TravelOracle
+
+    local rec93952 = pbg:GetQuestRecord(93952, "forever")
+    local rec91697 = pbg:GetQuestRecord(91697, "forever")
+    local rec93826 = pbg:GetQuestRecord(93826, "forever") -- Deal Dread to Deadwood
+    local rec93925 = pbg:GetQuestRecord(93925, "forever") -- Beads for Brerufa (7/8 beads)
+    local g108 = qg:New():BuildFromRecords({
+        [93952] = rec93952,
+        [91697] = rec91697,
+        [93826] = rec93826,
+        [93925] = rec93925,
+    })
+
+    local posDeadwood = { uiMapID = 2482, instanceID = 1, x = 30.60, y = 68.55, coordSpace = "map" }
+    local snap108 = {
+        flavor = "forever", level = 56, faction = "Alliance", position = posDeadwood,
+        questLogCap = 40, questLogCount = 12, freeLogSlots = 28,
+        completedQuests = { [93952] = true, [91697] = true },
+        reputations = { [2747] = 0 }, -- Neutral with Barkskin Burrow
+        bagItems = { [263439] = 7 }, -- 7/8 Deadwood Tribal Beads
+        activeQuests = {
+            [93826] = {
+                questID = 93826, isComplete = false,
+                objectives = {
+                    { text = "4/8 Deadwood Den Watcher slain", numFulfilled = 4, numRequired = 8, finished = false },
+                },
+            },
+        },
+    }
+
+    local savedMode108, savedPreset108 = CR.Config:Get("mode"), CR.Config:Get("autoPreset")
+    CR.Config:Set("mode", "auto")
+    CR.Config:Set("autoPreset", "leveling")
+    local col108 = lc:Collapse(g108, snap108, {})
+    local clu108 = sc:Build(col108, false)
+    local plan108 = rs:CreateSolveJob(col108, clu108, snap108, { mode = "auto", autoPreset = "leveling" }, oracle):RunToCompletion()
+    assertContainsNode(plan108.orderedNodes, "obj:93925:1",
+        "RouteSolver must include obj:93925:1 at Neutral rep when player holds 7/8 beads in Hyjal")
+    assertContainsNode(plan108.orderedNodes, "obj:93826:1",
+        "RouteSolver must include overlapping Deal Dread to Deadwood objective")
+
+    local savedCItem108 = _G.C_Item
+    _G.C_Item = { GetItemNameByID = function(id) if id == 263439 then return "Deadwood Tribal Beads" end end }
+    local grp108 = td:BuildAreaGroupDisplay(plan108, snap108, { mode = "in_area", suppress = true })
+    assertTrue(grp108 ~= nil, "BuildAreaGroupDisplay must group Deadwood quest + Beads for Brerufa")
+    assertTrue(grp108.details:find("4/8 Deadwood Den Watcher slain", 1, true) ~= nil,
+        "ChronoRoute tab must show active quest count 4/8")
+    assertTrue(grp108.details:find("Deadwood Tribal Beads (7/8)", 1, true) ~= nil,
+        "ChronoRoute tab must show Deadwood Tribal Beads (7/8), got: " .. tostring(grp108.details))
+
+    -- DispatchPlan sends minimal subtitle=nil to Arrow:SetTarget
+    local savedArrSet108, savedMLSet108, savedMLAreas108, savedMLLines108 = arr.SetTarget, ml.SetTargetMarker, ml.SetObjectiveAreas, ml.SetRoute
+    local savedMLOv108, savedMLClr108, savedTDRef108, savedRqt108 = ml.SetOverlayRoute, ml.ClearOverlayRoute, td.Refresh, CR.Automation.RouteQuestTracker.UpdateActiveHighlights
+    local savedGetPos108, savedGetAct108, savedMark108 = cap.GetPosition, qapi.GetActiveQuests, eb.MarkDirty
+    local savedPlan108, savedSnap108 = CR.currentPlan, CR.lastSnapshot
+
+    local capturedArrowTarget108 = nil
+    arr.SetTarget = function(_, t) capturedArrowTarget108 = t end
+    ml.SetTargetMarker = function() end
+    ml.SetObjectiveAreas = function() end
+    ml.SetRoute = function() end
+    ml.SetOverlayRoute = function() end
+    ml.ClearOverlayRoute = function() end
+    td.Refresh = function() end
+    CR.Automation.RouteQuestTracker.UpdateActiveHighlights = function() end
+    eb:DispatchPlan(plan108, snap108)
+    assertTrue(capturedArrowTarget108 ~= nil and capturedArrowTarget108.subtitle == nil,
+        "DispatchPlan must keep Arrow.SetTarget subtitle nil for minimal Crazy Arrow")
+
+    -- Bag-loot watch: looting 1st bead (0->1) or 8th bead (7->8) must trigger full_solve even before 93925 is in orderedNodes
+    local dirtyReasons108 = {}
+    eb.MarkDirty = function(_, r) dirtyReasons108[#dirtyReasons108 + 1] = r end
+    local planNoBeadsYet = { graph = g108, orderedNodes = { g108.nodes["obj:93826:1"], g108.nodes["turnin:93826"] } }
+    CR.currentPlan = planNoBeadsYet
+    CR.lastSnapshot = {
+        flavor = "forever", level = 56, faction = "Alliance", position = posDeadwood,
+        activeQuests = snap108.activeQuests, bagItems = { [263439] = 0 },
+    }
+    eb._lastQuestSigPlan = nil
+    eb._lastQuestBagSig = nil
+    eb._lastQuestObjSig = nil
+    eb._lastQuestObjFinSig = nil
+    local liveBeads108 = 0
+    _G.C_Item.GetItemCount = function(id) if id == 263439 then return liveBeads108 end return 0 end
+    cap.GetPosition = function() return posDeadwood end
+    qapi.GetActiveQuests = function() return snap108.activeQuests end
+    local resInit = eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED")
+    assertEq(resInit, "noop", "Initial bag snapshot baseline at 0 beads records signature cleanly")
+    liveBeads108 = 1
+    CR.lastSnapshot.bagItems = { [263439] = 1 }
+    local resLoot1 = eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED")
+    assertEq(resLoot1, "full_solve", "Looting 1st Deadwood bead in Hyjal must trigger full_solve even when 93925 wasn't in orderedNodes yet")
+
+    -- Restore globals
+    _G.C_Item = savedCItem108
+    arr.SetTarget, ml.SetTargetMarker, ml.SetObjectiveAreas, ml.SetRoute = savedArrSet108, savedMLSet108, savedMLAreas108, savedMLLines108
+    ml.SetOverlayRoute, ml.ClearOverlayRoute, td.Refresh, CR.Automation.RouteQuestTracker.UpdateActiveHighlights = savedMLOv108, savedMLClr108, savedTDRef108, savedRqt108
+    cap.GetPosition, qapi.GetActiveQuests, eb.MarkDirty = savedGetPos108, savedGetAct108, savedMark108
+    CR.currentPlan, CR.lastSnapshot = savedPlan108, savedSnap108
+    eb._lastQuestSigPlan, eb._lastQuestBagSig, eb._lastQuestObjSig, eb._lastQuestObjFinSig = nil, nil, nil, nil
+    CR.Config:Set("mode", savedMode108)
+    CR.Config:Set("autoPreset", savedPreset108)
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")
