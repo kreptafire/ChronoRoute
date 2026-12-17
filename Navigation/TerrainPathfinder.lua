@@ -5,12 +5,13 @@ CR = CR or _G.ChronoRoute
 local TerrainPathfinder = {}
 CR.Navigation.TerrainPathfinder = TerrainPathfinder
 
-TerrainPathfinder.BUDGET_MS = 4.0
+TerrainPathfinder.BUDGET_MS = 2.75
 TerrainPathfinder.OFF_PATH_YARDS = 45
 TerrainPathfinder.START_BUCKET_YARDS = 16
 TerrainPathfinder.CACHE_MAX = 40
 TerrainPathfinder.CHECK_INTERVAL = 0.5
-TerrainPathfinder.BRANCH_BUDGET_MS = 2.0
+TerrainPathfinder.BRANCH_BUDGET_MS = 1.50
+TerrainPathfinder.SYNC_FIRST_SLICE_MS = 1.25
 TerrainPathfinder.branchQueue = {}
 TerrainPathfinder.activeBranchJob = nil
 
@@ -1078,8 +1079,8 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
 
     self.activeJob = job
     self.activeOnReady = onReady
-    -- Run first budget slice synchronously so fast/adjacent-tile routes finish immediately
-    self:StepActiveJob(self.BUDGET_MS)
+    -- Cap synchronous initial slice so heavy A* yields to background ticker cleanly
+    self:StepActiveJob(math.min(self.BUDGET_MS, self.SYNC_FIRST_SLICE_MS or self.BUDGET_MS))
     return true
 end
 
@@ -1356,7 +1357,7 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
     end
 
     if #self.branchQueue > 0 and not self.activeJob then
-        self:StepBranchJob(self.BRANCH_BUDGET_MS)
+        self:StepBranchJob(math.min(self.BRANCH_BUDGET_MS, self.SYNC_FIRST_SLICE_MS or self.BRANCH_BUDGET_MS))
     end
     return true
 end
@@ -1406,7 +1407,7 @@ function TerrainPathfinder:RequestOverlayPath(fromPos, toPos, snapshot, onReady)
             end,
         }
         if not self.activeJob then
-            self:StepBranchJob(self.BRANCH_BUDGET_MS)
+            self:StepBranchJob(math.min(self.BRANCH_BUDGET_MS, self.SYNC_FIRST_SLICE_MS or self.BRANCH_BUDGET_MS))
         end
     end
     return true

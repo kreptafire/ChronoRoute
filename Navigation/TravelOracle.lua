@@ -1536,6 +1536,36 @@ function TravelOracle:OnTransitEnded(playerPos)
     end
 end
 
+local function IsHearthWalkShortcutValid(oracle, wFrom, wBind, wTo, onward, snapshot)
+    if (wFrom.instanceID or 1) ~= (wTo.instanceID or 1) then
+        return true
+    end
+    if onward and onward.mode ~= "walk" then
+        return true
+    end
+    if IsBlockedByTimbermaw(wFrom, wTo, snapshot)
+        or IsBlockedByTeldrassilCliff(wFrom, wTo)
+        or IsBlockedByHinterlandsWall(wFrom, wTo)
+    then
+        return true
+    end
+    local directDist = DistYards(wFrom, wTo)
+    local sameMap = (wFrom.uiMapID ~= nil and wTo.uiMapID ~= nil and wFrom.uiMapID == wTo.uiMapID)
+    if sameMap and directDist < (oracle.HEARTH_MIN_DIST_YARDS or 500) then
+        return false
+    end
+    if (wBind.instanceID or 1) == (wTo.instanceID or 1) then
+        local bindToDestDist = DistYards(wBind, wTo)
+        if bindToDestDist >= directDist then
+            local bindGeo = oracle:LookupGeodesicWalkYards(wBind, wTo)
+            if type(bindGeo) ~= "number" or bindGeo <= 0 then
+                return false
+            end
+        end
+    end
+    return true
+end
+
 function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
     if not fromPos or not toPos then
         return { seconds = 300, mode = "unknown", legs = {} }
@@ -1611,7 +1641,7 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
                 hearthOffSnap.hearthReady = false
                 local onward = SolveTransitQuery(wBind, wTo, hearthOffSnap, speed, true, nil)
                 local bindToDestDist = (wBind.instanceID == wTo.instanceID) and DistYards(wBind, wTo) or math.huge
-                if onward or bindToDestDist < 120 then
+                if (onward or bindToDestDist < 120) and IsHearthWalkShortcutValid(self, wFrom, wBind, wTo, onward, snapshot) then
                     local hsSec = 10 + (onward and onward.seconds or (bindToDestDist / speed))
                     local minSavings = (snapshot.flavor == "retail")
                         and self.HEARTH_MIN_SAVINGS_RETAIL_SEC
@@ -1793,7 +1823,7 @@ function TravelOracle:EstimateJourneySeconds(fromPos, toPos, snapshot)
                     hearthOffSnap.hearthReady = false
                     local onward = SolveTransitQuery(wBind, wTo, hearthOffSnap, speed, false, nil)
                     local bindToDestDist = (wBind.instanceID == wTo.instanceID) and DistYards(wBind, wTo) or math.huge
-                    if onward or bindToDestDist < 120 then
+                    if (onward or bindToDestDist < 120) and IsHearthWalkShortcutValid(self, wFrom, wBind, wTo, onward, snapshot) then
                         local hsSec = 10 + (onward and onward.seconds or (bindToDestDist / speed))
                         local savedSec = bestNonHearthSec and (bestNonHearthSec - hsSec) or 600
                         if not bestNonHearthSec or savedSec >= minSavings then

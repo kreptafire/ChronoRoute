@@ -12,15 +12,15 @@ local BackgroundScheduler = {
     _onUpdateActive = false,
     _skipStreak = {},
     _lastRunAt = {},
-    HEAVY_FRAME_MS = 30.0,
-    HEAVY_EMA_MS = 28.0,
+    HEAVY_FRAME_MS = 26.0,
+    HEAVY_EMA_MS = 24.0,
     MAX_CONSECUTIVE_SKIPS = 3,
-    NORMAL_MIN_INTERVAL = 0.001,
+    NORMAL_MIN_INTERVAL = 0.004,
     COMBAT_MIN_INTERVAL = 0.080,
     BUDGET_CAPS = {
-        solver = 6.50,
-        terrain = 4.00,
-        terrain_branch = 2.00,
+        solver = 4.50,
+        terrain = 2.75,
+        terrain_branch = 1.50,
     },
     COMBAT_BUDGET_CAPS = {
         solver = 0.35,
@@ -514,22 +514,10 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         and CR.UI.TrackerDock:ResolveLocationDetails(first, plan and plan.graph, snapshot) or nil
 
     if first and targetLoc and snapshot and snapshot.position and CR.Navigation.TravelOracle then
-        local journeySnap = snapshot
-        if plan and plan.hearthReservation and plan.hearthReservation.conserveStep1 == true and snapshot.hearthReady then
-            journeySnap = {}
-            for k, v in pairs(snapshot) do journeySnap[k] = v end
-            journeySnap.hearthReady = false
-        end
-        journey = CR.Navigation.TravelOracle:PlanJourney(snapshot.position, targetLoc, journeySnap)
-        activeLeg, activeLegIdx = CR.Navigation.TravelOracle:GetActiveLeg(journey, snapshot.position, journeySnap)
-        local isTravelPhase = journey and ((journey.legs and #journey.legs > 1) or (activeLeg and activeLeg.kind ~= "walk"))
-        local steerPos = (isTravelPhase and activeLeg and activeLeg.to) or targetLoc
-
-        local objectiveAreas = nil
-        if not isTravelPhase and first.kind == "objective"
-            and CR.Navigation.ObjectiveAreaGuidance
-            and CR.Navigation.ObjectiveAreaGuidance.BuildObjectiveAreas
-        then
+        local function resolveObjectiveAreas(locForKey)
+            if not (CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.BuildObjectiveAreas) then
+                return nil
+            end
             local qState = first.questID and snapshot and snapshot.activeQuests and snapshot.activeQuests[first.questID]
             local finParts = {}
             if qState and type(qState.objectives) == "table" then
@@ -541,14 +529,15 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
             local areasKey = string.format("%s:%s:%s:%s:%s",
                 tostring(first.id),
                 tostring(first.questID or 0),
-                tostring((targetLoc and targetLoc.uiMapID) or (snapshot.position and snapshot.position.uiMapID) or 0),
+                tostring((locForKey and locForKey.uiMapID) or (snapshot.position and snapshot.position.uiMapID) or 0),
                 table.concat(finParts, ","),
                 tostring((areaRes and areaRes.prereqItemID) or 0)
             )
+            local areas
             if self._lastAreasKey == areasKey and self._lastAreasResult ~= nil then
-                objectiveAreas = self._lastAreasResult
-                if type(objectiveAreas) == "table" and CR.Navigation.ObjectiveAreaGuidance.ReRankAreasForPlayer then
-                    if CR.Navigation.ObjectiveAreaGuidance:ReRankAreasForPlayer(objectiveAreas, snapshot.position) and CR.Navigation.MapLines then
+                areas = self._lastAreasResult
+                if type(areas) == "table" and CR.Navigation.ObjectiveAreaGuidance.ReRankAreasForPlayer then
+                    if CR.Navigation.ObjectiveAreaGuidance:ReRankAreasForPlayer(areas, snapshot.position) and CR.Navigation.MapLines then
                         CR.Navigation.MapLines._lastRefreshKey = nil
                         CR.Navigation.MapLines._staticAreaKeys = {}
                         CR.Navigation.MapLines._revision = (CR.Navigation.MapLines._revision or 0) + 1
@@ -559,37 +548,103 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                     and self._lastAreasResult[1].questID == first.questID)
                     and self._lastAreasResult[1].center or nil
                 local bt0, bm0 = prof and prof:Begin("ObjectiveAreaGuidance:BuildObjectiveAreas")
-                objectiveAreas = CR.Navigation.ObjectiveAreaGuidance:BuildObjectiveAreas(
+                areas = CR.Navigation.ObjectiveAreaGuidance:BuildObjectiveAreas(
                     first, plan, snapshot.position, snapshot,
-                    { steerPos = targetLoc, prevPrimaryCenter = prevPrimaryCenter }
+                    { steerPos = locForKey, prevPrimaryCenter = prevPrimaryCenter }
                 )
                 if prof and bt0 then prof:End("ObjectiveAreaGuidance:BuildObjectiveAreas", bt0, bm0) end
                 self._lastAreasKey = areasKey
-                self._lastAreasResult = objectiveAreas or false
-                if self._lastAreasResult == false then
-                    objectiveAreas = nil
-                end
+                self._lastAreasResult = areas or false
             end
-            if objectiveAreas == false then
-                objectiveAreas = nil
+            if areas == false then
+                areas = nil
             end
-            local areaInst = type(objectiveAreas) == "table" and objectiveAreas[1]
-                and (objectiveAreas[1].instanceID ~= nil and objectiveAreas[1].instanceID or 1)
-            local posInst = (snapshot.position.instanceID ~= nil) and snapshot.position.instanceID or 1
-            if type(objectiveAreas) == "table" and objectiveAreas[1] and areaInst == posInst then
-                if CR.Navigation.ObjectiveAreaGuidance.Evaluate then
-                    areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, snapshot.position, plan and plan.graph, objectiveAreas, snapshot)
-                end
-                if not (areaRes and areaRes.suppress) and (objectiveAreas[1].steerTarget or objectiveAreas[1].center) then
-                    steerPos = objectiveAreas[1].steerTarget or objectiveAreas[1].center
-                end
-            end
-        else
-            self._lastAreasKey = nil
-            self._lastAreasResult = nil
+            return areas
         end
 
         local net = CR.Navigation.TravelNetwork
+        local posInst = (snapshot.position.instanceID ~= nil) and snapshot.position.instanceID or 1
+        local objectiveAreas = nil
+        local builtPreAreas = false
+        local isTravelPhase = false
+        local steerPos = targetLoc
+
+        if first.kind == "objective" and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.BuildObjectiveAreas then
+            local targetInst = (targetLoc.instanceID ~= nil) and targetLoc.instanceID or 1
+            local sameInst = (targetInst == posInst)
+            local nearOrSameZone = sameInst and (
+                (targetLoc.uiMapID and snapshot.position.uiMapID and targetLoc.uiMapID == snapshot.position.uiMapID)
+                or ((net and net.PlanarDistance and net:PlanarDistance(snapshot.position, targetLoc) or math.huge) <= 1500)
+            )
+            if nearOrSameZone then
+                builtPreAreas = true
+                objectiveAreas = resolveObjectiveAreas(targetLoc)
+                local areaInst = type(objectiveAreas) == "table" and objectiveAreas[1]
+                    and (objectiveAreas[1].instanceID ~= nil and objectiveAreas[1].instanceID or 1)
+                if type(objectiveAreas) == "table" and objectiveAreas[1] and areaInst == posInst then
+                    if CR.Navigation.ObjectiveAreaGuidance.Evaluate then
+                        areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, snapshot.position, plan and plan.graph, objectiveAreas, snapshot)
+                    end
+                    if areaRes and areaRes.suppress == true then
+                        journey = {
+                            mode = "walk",
+                            seconds = 0,
+                            legs = {
+                                {
+                                    kind = "walk",
+                                    label = "In quest area",
+                                    from = snapshot.position,
+                                    to = targetLoc,
+                                    seconds = 0,
+                                },
+                            },
+                        }
+                        activeLeg = journey.legs[1]
+                        activeLegIdx = 1
+                        isTravelPhase = false
+                        steerPos = targetLoc
+                    elseif objectiveAreas[1].steerTarget or objectiveAreas[1].center then
+                        targetLoc = objectiveAreas[1].steerTarget or objectiveAreas[1].center
+                        steerPos = targetLoc
+                    end
+                end
+            end
+        end
+
+        if not journey then
+            local journeySnap = snapshot
+            if plan and plan.hearthReservation and plan.hearthReservation.conserveStep1 == true and snapshot.hearthReady then
+                journeySnap = {}
+                for k, v in pairs(snapshot) do journeySnap[k] = v end
+                journeySnap.hearthReady = false
+            end
+            journey = CR.Navigation.TravelOracle:PlanJourney(snapshot.position, targetLoc, journeySnap)
+            activeLeg, activeLegIdx = CR.Navigation.TravelOracle:GetActiveLeg(journey, snapshot.position, journeySnap)
+            isTravelPhase = journey and ((journey.legs and #journey.legs > 1) or (activeLeg and activeLeg.kind ~= "walk"))
+            steerPos = (isTravelPhase and activeLeg and activeLeg.to) or targetLoc
+
+            if isTravelPhase then
+                objectiveAreas = nil
+                self._lastAreasKey = nil
+                self._lastAreasResult = nil
+            elseif first.kind == "objective" and not builtPreAreas then
+                objectiveAreas = resolveObjectiveAreas(targetLoc)
+                local areaInst = type(objectiveAreas) == "table" and objectiveAreas[1]
+                    and (objectiveAreas[1].instanceID ~= nil and objectiveAreas[1].instanceID or 1)
+                if type(objectiveAreas) == "table" and objectiveAreas[1] and areaInst == posInst then
+                    if CR.Navigation.ObjectiveAreaGuidance.Evaluate then
+                        areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, snapshot.position, plan and plan.graph, objectiveAreas, snapshot)
+                    end
+                    if not (areaRes and areaRes.suppress) and (objectiveAreas[1].steerTarget or objectiveAreas[1].center) then
+                        steerPos = objectiveAreas[1].steerTarget or objectiveAreas[1].center
+                    end
+                end
+            elseif first.kind ~= "objective" then
+                self._lastAreasKey = nil
+                self._lastAreasResult = nil
+            end
+        end
+
         local wSteer = (net and net.ToWorldPos and net:ToWorldPos(steerPos)) or steerPos
         local steerKey = string.format("%s:%d:%.1f:%.1f",
             tostring(first.id),
@@ -777,7 +832,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                         then
                             local pathLen = CR.Navigation.TerrainPathfinder:ComputePolylineLength(smartPoints)
                             if pathLen and pathLen > 0 then
-                                if isFinal ~= false and CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.RecordGeodesicWalkYards then
+                                if isFinal ~= false and not inQuestArea and CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.RecordGeodesicWalkYards then
                                     CR.Navigation.TravelOracle:RecordGeodesicWalkYards(snapshot.position, steerPos, pathLen)
                                 end
                                 local sp = (snapshot and snapshot.travelSpeedYPS)
@@ -2913,7 +2968,7 @@ function EventBus:PumpJob()
         return
     end
     local sched = CR.BackgroundScheduler
-    local reqBudget = CR.Config and CR.Config.Get and CR.Config:Get("solverBudgetMs") or 6.5
+    local reqBudget = CR.Config and CR.Config.Get and CR.Config:Get("solverBudgetMs") or 4.5
     local canRun, effBudget = true, reqBudget
     if sched and sched.AcquireSlice then
         canRun, effBudget = sched:AcquireSlice("solver", reqBudget)

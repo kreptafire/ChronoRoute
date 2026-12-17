@@ -9308,27 +9308,31 @@ do
     local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
     local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
 
-    -- 1) Gentle frame budgets & migration of legacy solverBudgetMs 5/1.5/2.0/4.0 -> 6.5
-    assertEq(CR.Config.DEFAULTS.solverBudgetMs, 6.5, "Default solverBudgetMs must be 6.5ms for fast route calculation")
-    assertEq(tp.BUDGET_MS, 4.0, "TerrainPathfinder BUDGET_MS must be 4.0ms")
-    assertEq(tp.BRANCH_BUDGET_MS, 2.0, "TerrainPathfinder BRANCH_BUDGET_MS must be 2.0ms")
+    -- 1) Gentle frame budgets & migration of legacy solverBudgetMs 5/1.5/2.0/4.0/6.5 -> 4.5
+    assertEq(CR.Config.DEFAULTS.solverBudgetMs, 4.5, "Default solverBudgetMs must be 4.5ms for hiccup-free route calculation")
+    assertEq(tp.BUDGET_MS, 2.75, "TerrainPathfinder BUDGET_MS must be 2.75ms")
+    assertEq(tp.BRANCH_BUDGET_MS, 1.50, "TerrainPathfinder BRANCH_BUDGET_MS must be 1.50ms")
     local savedLegacyDB = _G.ChronoRouteDB
     _G.ChronoRouteDB = { solverBudgetMs = 5 }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 6.5, "Config:Init must migrate legacy solverBudgetMs=5 to 6.5ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 4.5, "Config:Init must migrate legacy solverBudgetMs=5 to 4.5ms")
     assertEq(_G.ChronoRouteDB._migratedSmoothSolverBudget, true, "Migration flag must be recorded")
     _G.ChronoRouteDB = { solverBudgetMs = 1.5, _migratedSmoothSolverBudget = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 6.5, "Config:Init must migrate solverBudgetMs=1.5 to 6.5ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 4.5, "Config:Init must migrate solverBudgetMs=1.5 to 4.5ms")
     assertEq(_G.ChronoRouteDB._migratedSmartRouterBudgetV2, true, "V2 smart router budget migration flag must be recorded")
     _G.ChronoRouteDB = { solverBudgetMs = 2.0, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 6.5, "Config:Init must migrate solverBudgetMs=2.0 to 6.5ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 4.5, "Config:Init must migrate solverBudgetMs=2.0 to 4.5ms")
     assertEq(_G.ChronoRouteDB._migratedSolverBudgetV3, true, "V3 solver budget migration flag must be recorded")
     _G.ChronoRouteDB = { solverBudgetMs = 4.0, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true, _migratedSolverBudgetV3 = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 6.5, "Config:Init must migrate solverBudgetMs=4.0 to 6.5ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 4.5, "Config:Init must migrate solverBudgetMs=4.0 to 4.5ms")
     assertEq(_G.ChronoRouteDB._migratedSolverBudgetV4, true, "V4 solver budget migration flag must be recorded")
+    assertEq(_G.ChronoRouteDB._migratedSolverBudgetV5, true, "V5 solver budget migration flag must be recorded")
+    _G.ChronoRouteDB = { solverBudgetMs = 6.5, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true, _migratedSolverBudgetV3 = true, _migratedSolverBudgetV4 = true }
+    CR.Config:Init()
+    assertEq(CR.Config:Get("solverBudgetMs"), 4.5, "Config:Init must migrate 6.5ms to 4.5ms under V5")
     _G.ChronoRouteDB = savedLegacyDB
     CR.Config:Init()
 
@@ -13991,25 +13995,25 @@ do
     local expCityAdj = net:PlanarDistance(posSW, posGS) / oracle.GROUND_SPEED_YPS
     assertTrue(math.abs(secCityAdj - expCityAdj) < 1.0, "CITY_ADJACENT_ZONES walk (Stormwind <-> Elwynn) must keep 1.0x factor")
 
-    -- 4) Smart router OOC budget bump while preserving same-frame mutex and combat caps
-    assertEq(tp.BUDGET_MS, 4.0, "TerrainPathfinder BUDGET_MS bumped to 4.0ms")
-    assertEq(tp.BRANCH_BUDGET_MS, 2.0, "TerrainPathfinder BRANCH_BUDGET_MS bumped to 2.0ms")
-    assertEq(sched.NORMAL_MIN_INTERVAL, 0.001, "BackgroundScheduler NORMAL_MIN_INTERVAL set to 0.001s")
-    assertEq(sched.BUDGET_CAPS.terrain, 4.00, "BackgroundScheduler OOC terrain cap bumped to 4.00ms")
-    assertEq(sched.BUDGET_CAPS.terrain_branch, 2.00, "BackgroundScheduler OOC branch cap bumped to 2.00ms")
-    assertEq(sched.BUDGET_CAPS.solver, 6.50, "BackgroundScheduler OOC solver cap bumped to 6.50ms")
+    -- 4) V5 hiccup-free OOC budget caps while preserving same-frame mutex and combat caps
+    assertEq(tp.BUDGET_MS, 2.75, "TerrainPathfinder BUDGET_MS tuned to 2.75ms")
+    assertEq(tp.BRANCH_BUDGET_MS, 1.50, "TerrainPathfinder BRANCH_BUDGET_MS tuned to 1.50ms")
+    assertEq(sched.NORMAL_MIN_INTERVAL, 0.004, "BackgroundScheduler NORMAL_MIN_INTERVAL set to 0.004s")
+    assertEq(sched.BUDGET_CAPS.terrain, 2.75, "BackgroundScheduler OOC terrain cap tuned to 2.75ms")
+    assertEq(sched.BUDGET_CAPS.terrain_branch, 1.50, "BackgroundScheduler OOC branch cap tuned to 1.50ms")
+    assertEq(sched.BUDGET_CAPS.solver, 4.50, "BackgroundScheduler OOC solver cap tuned to 4.50ms")
 
     local savedCombat91 = _G.InCombatLockdown
     sched:Reset()
     _G.InCombatLockdown = function() return false end
     sched:OnFrame(0.016)
     local okT91, bT91 = sched:AcquireSlice("terrain", tp.BUDGET_MS, 300.0)
-    assertTrue(okT91 and math.abs(bT91 - 4.00) < 1e-6, "OOC terrain slice must grant 4.00ms")
-    local okS91, _ = sched:AcquireSlice("solver", 6.5, 300.0)
+    assertTrue(okT91 and math.abs(bT91 - 2.75) < 1e-6, "OOC terrain slice must grant 2.75ms")
+    local okS91, _ = sched:AcquireSlice("solver", 4.5, 300.0)
     assertEq(okS91, false, "Same-frame mutex must still block second slice on same frame")
     sched:OnFrame(0.016)
-    local okBr91, bBr91 = sched:AcquireSlice("terrain_branch", tp.BRANCH_BUDGET_MS, 300.002)
-    assertTrue(okBr91 and math.abs(bBr91 - 2.00) < 1e-6, "OOC terrain_branch slice must grant 2.00ms after 2ms")
+    local okBr91, bBr91 = sched:AcquireSlice("terrain_branch", tp.BRANCH_BUDGET_MS, 300.005)
+    assertTrue(okBr91 and math.abs(bBr91 - 1.50) < 1e-6, "OOC terrain_branch slice must grant 1.50ms after 5ms")
 
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)
@@ -14838,7 +14842,7 @@ end
 do
     print("[Test 97] Tracker button centering, V4 OOC budget bump, Moonglade-Hyjal FP routing & Arrow calculating ring")
 
-    -- 1. V4 OOC budget bump preserves custom non-legacy values and combat caps
+    -- 1. V5 OOC budget cap preserves custom non-legacy values and combat caps
     local cfg = CR.Config
     local sched = CR.BackgroundScheduler
     local tp = CR.Navigation.TerrainPathfinder
@@ -14848,17 +14852,19 @@ do
         _migratedSmoothSolverBudget = true,
         _migratedSmartRouterBudgetV2 = true,
         _migratedSolverBudgetV3 = true,
+        _migratedSolverBudgetV4 = true,
     }
     cfg:Init()
-    assertEq(cfg:Get("solverBudgetMs"), 8.0, "V4 migration must preserve custom user solverBudgetMs")
+    assertEq(cfg:Get("solverBudgetMs"), 8.0, "V5 migration must preserve custom user solverBudgetMs")
     _G.ChronoRouteDB = {
-        solverBudgetMs = 4.0,
+        solverBudgetMs = 6.5,
         _migratedSmoothSolverBudget = true,
         _migratedSmartRouterBudgetV2 = true,
         _migratedSolverBudgetV3 = true,
+        _migratedSolverBudgetV4 = true,
     }
     cfg:Init()
-    assertEq(cfg:Get("solverBudgetMs"), 6.5, "V4 migration must bump legacy 4.0ms to 6.5ms")
+    assertEq(cfg:Get("solverBudgetMs"), 4.5, "V5 migration must lower 6.5ms to 4.5ms")
     _G.ChronoRouteDB = savedDB
     cfg:Init()
 
@@ -14867,7 +14873,7 @@ do
     _G.InCombatLockdown = function() return false end
     sched:OnFrame(0.016)
     local okS97, bS97 = sched:AcquireSlice("solver", 10.0, 500.0)
-    assertTrue(okS97 and math.abs(bS97 - 6.50) < 1e-6, "OOC solver slice must cap at 6.50ms")
+    assertTrue(okS97 and math.abs(bS97 - 4.50) < 1e-6, "OOC solver slice must cap at 4.50ms")
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)
     local okCS97, bCS97 = sched:AcquireSlice("solver", 10.0, 501.0)
@@ -17447,6 +17453,128 @@ do
     eb._lastQuestSigPlan, eb._lastQuestBagSig, eb._lastQuestObjSig, eb._lastQuestObjFinSig = nil, nil, nil, nil
     CR.Config:Set("mode", savedMode108)
     CR.Config:Set("autoPreset", savedPreset108)
+end
+
+do
+    print("[Test 109] Cave hearthstone suppression (asymmetric geodesic + in-area pre-check) & V5 CPU budget caps")
+
+    local CR = _G.ChronoRoute
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local sched = assert(CR.BackgroundScheduler, "BackgroundScheduler required")
+    local guid = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local arr = assert(CR.Navigation.Arrow, "Arrow required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local rqt = assert(CR.Automation.RouteQuestTracker, "RouteQuestTracker required")
+    local pbg = assert(CR.Providers.PrebuiltGraph, "PrebuiltGraph required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+
+    oracle:ClearGeodesicCache()
+
+    local cavePos = { uiMapID = 2482, instanceID = 1, x = 28.4, y = 59.1, mapX = 28.4, mapY = 59.1, coordSpace = "map" }
+    local campPos = { uiMapID = 2482, instanceID = 1, x = 30.55, y = 68.68, mapX = 30.55, mapY = 68.68, coordSpace = "map" }
+    local northPos = { uiMapID = 2482, instanceID = 1, x = 28.4, y = 56.5, mapX = 28.4, mapY = 56.5, coordSpace = "map" } -- ~600y from campPos
+    local elderwildBind = { uiMapID = 2482, instanceID = 1, x = 15.67, y = 54.66, mapX = 15.67, mapY = 54.66, coordSpace = "map" }
+    local farEastPos = { uiMapID = 2482, instanceID = 1, x = 60.0, y = 20.0, mapX = 60.0, mapY = 20.0, coordSpace = "map" }
+
+    local hsSnap = {
+        flavor = "forever", level = 56, faction = "Alliance",
+        position = cavePos, knownFlightNodes = {},
+        hearthReady = true,
+        hearthBindLocation = "Elderwild",
+        hearthBindMapID = 2482,
+        hearthBindPos = elderwildBind,
+    }
+
+    -- Pollute geodesic cache with inflated cave-wall walk detour (1900y) between cavePos and campPos
+    oracle:RecordGeodesicWalkYards(cavePos, campPos, 1900)
+    local j1 = oracle:PlanJourney(cavePos, campPos, hsSnap, { dryRun = true })
+    local s1, m1 = oracle:EstimateJourneySeconds(cavePos, campPos, hsSnap)
+    assertEq(j1 and j1.mode, "walk", "Cave <500y walk must never trigger Hearthstone even with 1900y cached detour")
+    assertEq(m1, "walk", "EstimateJourneySeconds must match PlanJourney parity ('walk') inside cave")
+    assertTrue(type(s1) == "number" and s1 > 0, "EstimateJourneySeconds must return valid seconds")
+
+    -- Asymmetric geodesic guard at 600y: Elderwild is still farther than northPos and Elderwild->camp isn't geodesically cached
+    oracle:RecordGeodesicWalkYards(northPos, campPos, 1900)
+    local j2 = oracle:PlanJourney(northPos, campPos, hsSnap, { dryRun = true })
+    local s2, m2 = oracle:EstimateJourneySeconds(northPos, campPos, hsSnap)
+    assertEq(j2 and j2.mode, "walk", "Must not burn Hearthstone when bind point is farther than player without cached onward geodesic")
+    assertEq(m2, "walk", "EstimateJourneySeconds must keep parity ('walk') for farther bind point")
+    assertTrue(type(s2) == "number" and s2 > 0, "EstimateJourneySeconds must return valid seconds for northPos")
+
+    -- Legitimate Hearthstone from far east Hyjal back to Elderwild still triggers 'hearth'
+    local j3 = oracle:PlanJourney(farEastPos, elderwildBind, hsSnap, { dryRun = true })
+    local _, m3 = oracle:EstimateJourneySeconds(farEastPos, elderwildBind, hsSnap)
+    assertEq(j3 and j3.mode, "hearth", "Legitimate long trip back to Elderwild must still choose Hearthstone")
+    assertEq(m3, "hearth", "EstimateJourneySeconds must match legitimate Hearthstone parity")
+
+    -- DispatchPlan pre-evaluates live objectiveAreas so being inside Questie pins never calls Hearthstone
+    local rec93826 = pbg:GetQuestRecord(93826, "forever")
+    local g109 = qg:New():BuildFromRecords({ [93826] = rec93826 })
+    local plan109 = { mode = "auto", preset = "leveling", graph = g109, orderedNodes = { g109.nodes["obj:93826:1"] } }
+    local snap109 = {
+        flavor = "forever", level = 56, faction = "Alliance", position = cavePos,
+        hearthReady = true, hearthBindLocation = "Elderwild", hearthBindMapID = 2482, hearthBindPos = elderwildBind,
+        activeQuests = { [93826] = { questID = 93826, isComplete = false, objectives = { { text = "5/8 Deadwood Totemic slain", numFulfilled = 5, numRequired = 8, finished = false } } } },
+    }
+
+    local savedBuildOA, savedEvalOA = guid.BuildObjectiveAreas, guid.Evaluate
+    local savedPlanJ, savedArrSet, savedMLSetT, savedMLAreas, savedMLLines =
+        oracle.PlanJourney, arr.SetTarget, ml.SetTargetMarker, ml.SetObjectiveAreas, ml.SetRoute
+    local savedMLOv, savedMLClr, savedTDRef, savedRqtOn =
+        ml.SetOverlayRoute, ml.ClearOverlayRoute, td.Refresh, rqt.OnPlanUpdated
+    local savedReqPath, savedLastPlan, savedLastSnap =
+        tp.RequestPath, CR.currentPlan, CR.lastSnapshot
+
+    local planJCalls = 0
+    oracle.PlanJourney = function()
+        planJCalls = planJCalls + 1
+        return { mode = "hearth", seconds = 20, legs = { { kind = "hearth", label = "Use Hearthstone", from = cavePos, to = elderwildBind, seconds = 10 } } }
+    end
+    guid.BuildObjectiveAreas = function()
+        return { { questID = 93826, instanceID = 1, center = cavePos, outline = {
+            { uiMapID = 2482, instanceID = 1, x = 27, y = 57, coordSpace = "map" },
+            { uiMapID = 2482, instanceID = 1, x = 30, y = 57, coordSpace = "map" },
+            { uiMapID = 2482, instanceID = 1, x = 30, y = 61, coordSpace = "map" },
+        } } }
+    end
+    guid.Evaluate = function()
+        return { mode = "in_area", suppress = true, target = cavePos, label = "In Deadwood Cave" }
+    end
+    arr.SetTarget = function() end
+    ml.SetTargetMarker = function() end
+    ml.SetObjectiveAreas = function() end
+    ml.SetRoute = function() end
+    ml.SetOverlayRoute = function() end
+    ml.ClearOverlayRoute = function() end
+    td.Refresh = function() end
+    rqt.OnPlanUpdated = function() end
+    tp.RequestPath = function() end
+    eb._lastAreasKey = nil
+    eb._lastAreasResult = nil
+
+    eb:DispatchPlan(plan109, snap109)
+    assertEq(planJCalls, 0, "DispatchPlan inside live objective area must skip TravelOracle:PlanJourney")
+    assertEq(CR.activeJourney and CR.activeJourney.mode, "walk", "Inside live objective area must produce walk journey, not hearth")
+    assertEq(ml.isTravelPhase, false, "Inside live objective area must keep isTravelPhase=false")
+
+    -- Verify V5 CPU budget caps & synchronous slice limit
+    assertEq(tp.SYNC_FIRST_SLICE_MS, 1.25, "TerrainPathfinder SYNC_FIRST_SLICE_MS must be 1.25ms")
+    assertEq(sched.BUDGET_CAPS.solver, 4.50, "BackgroundScheduler solver OOC cap must be 4.50ms")
+    assertEq(sched.BUDGET_CAPS.terrain, 2.75, "BackgroundScheduler terrain OOC cap must be 2.75ms")
+    assertEq(sched.BUDGET_CAPS.terrain_branch, 1.50, "BackgroundScheduler terrain_branch OOC cap must be 1.50ms")
+
+    -- Restore globals & caches
+    oracle:ClearGeodesicCache()
+    guid.BuildObjectiveAreas, guid.Evaluate = savedBuildOA, savedEvalOA
+    oracle.PlanJourney, arr.SetTarget, ml.SetTargetMarker, ml.SetObjectiveAreas, ml.SetRoute =
+        savedPlanJ, savedArrSet, savedMLSetT, savedMLAreas, savedMLLines
+    ml.SetOverlayRoute, ml.ClearOverlayRoute, td.Refresh, rqt.OnPlanUpdated =
+        savedMLOv, savedMLClr, savedTDRef, savedRqtOn
+    tp.RequestPath, CR.currentPlan, CR.lastSnapshot = savedReqPath, savedLastPlan, savedLastSnap
+    eb._lastAreasKey, eb._lastAreasResult = nil, nil
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")
