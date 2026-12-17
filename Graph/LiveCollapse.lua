@@ -31,6 +31,7 @@ LiveCollapse.DIRECT_TURNIN_COUNTS = {
     [12359] = 20, -- Thorium Bar (Imperial Plate)
     [21377] = 5,  -- Deadwood Headdress Feather (Feathers for Grazle / Nafien)
     [21383] = 5,  -- Winterfall Spirit Beads (Beads for Salfa)
+    [263439] = 5, -- Deadwood Tribal Beads (Beads for Brerufa)
     [20404] = 10, -- Encrypted Twilight Text
     [12840] = 20, -- Minion's Scourgestone
     [12841] = 10, -- Invader's Scourgestone
@@ -628,6 +629,10 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                     elseif rec.isRepeatable and not options.allowRepeatable and not isExplicitTarget and not UnlocksGatedFaction(qID, rec) then
                         state.status = "locked"
                         state.reason = "repeatable_skipped"
+                        lockedNodes[#lockedNodes + 1] = node
+                    elseif rec.isRepeatable and not rec.isDirectTurnin and #(rec.objectives or {}) == 0 and not rec.starterItemID and not isExplicitTarget and not options.allowRepeatable then
+                        state.status = "locked"
+                        state.reason = "repeatable_missing_item_data"
                         lockedNodes[#lockedNodes + 1] = node
                     else
                         local prereqOk, prereqReason = ArePrereqsMet(rec, snapshot)

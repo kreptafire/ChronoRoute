@@ -59,6 +59,17 @@ local FOREVER_MIN_REP_FIXES = {
     [96666] = { 2747, 0 },
 }
 
+local FOREVER_DIRECT_TURNIN_FIXES = {
+    -- Beads for Brerufa (QuestieDB missing turn-in item 263439 Deadwood Tribal Beads x5)
+    [93925] = {
+        itemID = 263439,
+        itemCount = 5,
+        locations = {
+            { m = 2482, x = 30.69, y = 68.74, id = 252063 }, -- Deadwood Den Guardian
+        },
+    },
+}
+
 local function ResolveLiveQuestiePrereqs(qID)
     if not _G.QuestieLoader or type(_G.QuestieLoader.ImportModule) ~= "function" then
         return nil, nil, nil
@@ -125,6 +136,18 @@ local function ExpandQuest(qID, raw, ds, flavor)
             }
         end
     end
+    local isDirectTurnin = raw.dt == true
+    local directFix = (not isRetail) and FOREVER_DIRECT_TURNIN_FIXES[qID] or nil
+    if directFix and #objectives == 0 then
+        isDirectTurnin = true
+        objectives[1] = {
+            index = 1,
+            kind = "loot",
+            itemID = directFix.itemID,
+            itemCount = directFix.itemCount or 5,
+            locations = ExpandLocations(directFix.locations, "loot"),
+        }
+    end
     local rewardRep = {}
     if type(raw.rr) == "table" then
         for _, pair in ipairs(raw.rr) do
@@ -180,7 +203,7 @@ local function ExpandQuest(qID, raw, ds, flavor)
         maxRep = raw.xr and { factionID = raw.xr[1], standing = raw.xr[2] } or nil,
         rewardRep = rewardRep,
         isRepeatable = raw.rp == true,
-        isDirectTurnin = raw.dt == true,
+        isDirectTurnin = isDirectTurnin,
         isSeasonalEvent = raw.ev == true,
         isHidden = raw.hd == true,
         chainDepth = raw.cd or 0,

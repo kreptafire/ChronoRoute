@@ -62,8 +62,10 @@ MapLines.AREA_OUTLINE_SECONDARY_GLOW = { 0.82, 0.54, 0.05, 0.24 }
 MapLines.AREA_OUTLINE_SECONDARY_COLOR = { 0.96, 0.78, 0.22, 0.78 }
 MapLines.AREA_FILL_PRIMARY_COLOR = { 1.00, 0.74, 0.04, 0.28 }
 MapLines.AREA_FILL_SECONDARY_COLOR = { 0.96, 0.72, 0.06, 0.18 }
+MapLines.AREA_FILL_MINIMAP_PRIMARY_COLOR = { 1.00, 0.74, 0.04, 0.16 }
+MapLines.AREA_FILL_MINIMAP_SECONDARY_COLOR = { 0.96, 0.72, 0.06, 0.10 }
 MapLines.FILL_SCANLINES_WORLD = 32
-MapLines.FILL_SCANLINES_MINIMAP = 18
+MapLines.FILL_SCANLINES_MINIMAP = 28
 MapLines.AREA_BRANCH_COLOR = { 1.00, 0.82, 0.20, 0.65 }
 local _projX, _projY = {}, {}
 local _mmPtsX, _mmPtsY, _mmSimpX, _mmSimpY = {}, {}, {}, {}
@@ -355,9 +357,15 @@ function MapLines:EnsureMinimapLineFrame(mm)
         end
         if frame.EnableMouse then frame:EnableMouse(false) end
     end
+    if frame and frame.SetFrameStrata and mm.GetFrameStrata then
+        local mmStrata = mm:GetFrameStrata()
+        if type(mmStrata) == "string" and mmStrata ~= "" then
+            pcall(frame.SetFrameStrata, frame, mmStrata)
+        end
+    end
     if frame and frame.SetFrameLevel then
         local mmLevel = (mm.GetFrameLevel and mm:GetFrameLevel()) or 1
-        local level = (IsSafeNumber(mmLevel) and mmLevel or 1) + 6
+        local level = math.max(1, (IsSafeNumber(mmLevel) and mmLevel or 1) + 1)
         local curLevel = frame.GetFrameLevel and frame:GetFrameLevel()
         if curLevel ~= level then
             frame:SetFrameLevel(level)
@@ -587,11 +595,11 @@ local function AcquireMinimapLine(pool, parent, idx, thickness, color)
     return seg
 end
 
-local function AcquireFillTexture(pool, parent, idx, color)
+local function AcquireFillTexture(pool, parent, idx, color, layer, subLevel)
     local c = color or MapLines.AREA_FILL_PRIMARY_COLOR
     local tex = pool[idx]
     if not tex and parent and parent.CreateTexture then
-        tex = parent:CreateTexture(nil, "ARTWORK", nil, -2)
+        tex = parent:CreateTexture(nil, layer or "ARTWORK", nil, subLevel or -2)
         if tex then
             if tex.SetSnapToPixelGrid then tex:SetSnapToPixelGrid(false) end
             if tex.SetTexelSnappingBias then tex:SetTexelSnappingBias(0) end
@@ -672,7 +680,7 @@ local function FillPolygonRect(pool, container, usedFill, projX, projY, n, w, h,
     return usedFill
 end
 
-local function FillPolygonCircle(pool, mm, usedFill, projX, projY, n, mmW, mmH, color, maxScanlines, maxR)
+local function FillPolygonCircle(pool, mm, usedFill, projX, projY, n, mmW, mmH, color, maxScanlines, maxR, layer, subLevel)
     if not pool or not mm or n < 3 then return usedFill end
     maxR = maxR or 0.94
     local minY, maxY = math.huge, -math.huge
@@ -689,7 +697,7 @@ local function FillPolygonCircle(pool, mm, usedFill, projX, projY, n, mmW, mmH, 
     local pxHeight = (maxY - minY) * mmH
     local numStrips = math.min(maxScanlines or 24, math.max(4, math.ceil(pxHeight / 2.5)))
     local stepNorm = (maxY - minY) / numStrips
-    local stripPx = (pxHeight / numStrips) + 0.2
+    local stripPx = pxHeight / numStrips
     local maxR2 = maxR * maxR
 
     for s = 0, numStrips - 1 do
@@ -713,7 +721,7 @@ local function FillPolygonCircle(pool, mm, usedFill, projX, projY, n, mmW, mmH, 
                     local x2 = math.min(maxAbsX, scanXs[k + 1])
                     if x2 > x1 + 1e-4 then
                         usedFill = usedFill + 1
-                        local tex = AcquireFillTexture(pool, mm, usedFill, color)
+                        local tex = AcquireFillTexture(pool, mm, usedFill, color, layer, subLevel)
                         if tex then
                             if tex.ClearAllPoints then tex:ClearAllPoints() end
                             if tex.SetPoint then tex:SetPoint("LEFT", mm, "CENTER", x1 * mmW, yMid * mmH) end
@@ -1819,8 +1827,9 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
                         _projX[i], _projY[i] = ProjectMinimapNormalized(outlineSrc[i] or area.outline[i], wp, net, radius, rotate, sinF, cosF)
                     end
 
-                    local fillColor = area.isPrimary and self.AREA_FILL_PRIMARY_COLOR or self.AREA_FILL_SECONDARY_COLOR
-                    usedFill = FillPolygonCircle(self.minimapFillPool, mmCanvas, usedFill, _projX, _projY, n, mmW, mmH, fillColor, self.FILL_SCANLINES_MINIMAP, 0.94)
+                    local fillParent = (mm and mm.CreateTexture) and mm or mmCanvas
+                    local fillColor = area.isPrimary and self.AREA_FILL_MINIMAP_PRIMARY_COLOR or self.AREA_FILL_MINIMAP_SECONDARY_COLOR
+                    usedFill = FillPolygonCircle(self.minimapFillPool, fillParent, usedFill, _projX, _projY, n, mmW, mmH, fillColor, self.FILL_SCANLINES_MINIMAP, 0.90, "BORDER", -8)
 
                     local borderColor = area.isPrimary and self.AREA_OUTLINE_PRIMARY_COLOR or self.AREA_OUTLINE_SECONDARY_COLOR
                     local borderThick = self.MINIMAP_THICKNESS * (area.isPrimary and 1.15 or 0.85)
@@ -2015,9 +2024,10 @@ function MapLines:PrewarmPools(counts)
                     HideSegment(seg)
                 end
             end
-            for i = 1, (c.minimapFills or 18) do
+            local fillParent = (mm and mm.CreateTexture) and mm or mc
+            for i = 1, (c.minimapFills or 28) do
                 if not self.minimapFillPool[i] then
-                    local tex = AcquireFillTexture(self.minimapFillPool, mc, i, self.AREA_FILL_PRIMARY_COLOR)
+                    local tex = AcquireFillTexture(self.minimapFillPool, fillParent, i, self.AREA_FILL_MINIMAP_PRIMARY_COLOR, "BORDER", -8)
                     if tex and tex.Hide then tex:Hide() end
                     if tex then tex._crHidden = true end
                 end

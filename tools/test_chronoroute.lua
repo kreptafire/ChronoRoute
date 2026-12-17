@@ -16751,4 +16751,123 @@ do
     recMap104[95107] = savedNpcRec95107
 end
 
+do
+    print("[Test 105] Minimap golden shading Z-order behind pins/player and Beads for Brerufa (93925) direct-turnin fix")
+
+    local CR = _G.ChronoRoute
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+    local pbg = assert(CR.Providers.PrebuiltGraph, "PrebuiltGraph required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+
+    -- Part 1: Minimap fill textures sit directly on Minimap in BORDER sublevel -8, and minimapLineFrame sits at mmLevel+1
+    local savedMM105, savedCF105, savedMMLF105 = _G.Minimap, _G.CreateFrame, ml.minimapLineFrame
+    local savedMP105, savedMAP105, savedMFP105 = ml.minimapPool, ml.minimapAreaPool, ml.minimapFillPool
+    local mmTexCalls105 = {}
+    local function MakeMMObj105(initLevel, initStrata)
+        local o = { _level = initLevel or 2, _strata = initStrata or "LOW", _shown = true, _alpha = 1 }
+        function o:IsShown() return self._shown end
+        function o:Show() self._shown = true end
+        function o:Hide() self._shown = false end
+        function o:GetWidth() return 140 end
+        function o:GetHeight() return 140 end
+        function o:GetZoom() return 0 end
+        function o:GetFrameLevel() return self._level end
+        function o:SetFrameLevel(l) self._level = l end
+        function o:GetFrameStrata() return self._strata end
+        function o:SetFrameStrata(s) self._strata = s end
+        function o:EnableMouse() end
+        function o:SetAllPoints() end
+        function o:ClearAllPoints() end
+        function o:SetPoint() end
+        function o:SetParent() end
+        function o:GetParent() return nil end
+        function o:SetSize() end
+        function o:SetTexture() end
+        function o:SetThickness() end
+        function o:SetSnapToPixelGrid() end
+        function o:SetTexelSnappingBias() end
+        function o:SetColorTexture(r, g, b, a) self._color = { r, g, b, a } end
+        function o:SetVertexColor(r, g, b, a) self._color = { r, g, b, a } end
+        function o:CreateTexture(name, layer, _, subLevel)
+            local t = MakeMMObj105()
+            t._parent = self
+            t._layer = layer
+            t._subLevel = subLevel
+            if self._isMinimapRoot then
+                mmTexCalls105[#mmTexCalls105 + 1] = t
+            end
+            return t
+        end
+        function o:CreateLine() return MakeMMObj105() end
+        return o
+    end
+    local mockMM105 = MakeMMObj105(2, "LOW")
+    mockMM105._isMinimapRoot = true
+    _G.Minimap = mockMM105
+    _G.CreateFrame = function() return MakeMMObj105(2, "LOW") end
+    ml.minimapLineFrame = nil
+    ml.minimapPool, ml.minimapAreaPool, ml.minimapFillPool = {}, {}, {}
+
+    local mc105 = ml:EnsureMinimapLineFrame(mockMM105)
+    assertEq(mc105:GetFrameLevel(), 3, "minimapLineFrame must sit at mmLevel + 1 (below Questie pins & minimap badges)")
+    assertEq(mc105:GetFrameStrata(), "LOW", "minimapLineFrame must match Minimap strata")
+
+    ml:PrewarmPools({ worldLines = 0, minimapLines = 2, minimapAreas = 2, minimapFills = 4 })
+    assertEq(#ml.minimapFillPool, 4, "PrewarmPools must allocate requested 4 minimap fill textures")
+    assertEq(#mmTexCalls105, 4, "minimapFillPool textures must be created directly on Minimap, not minimapLineFrame")
+    assertEq(mmTexCalls105[1]._parent, mockMM105, "Fill texture parent must be Minimap")
+    assertEq(mmTexCalls105[1]._layer, "BORDER", "Minimap fill texture drawLayer must be BORDER (behind markers/player/borders)")
+    assertEq(mmTexCalls105[1]._subLevel, -8, "Minimap fill texture subLevel must be -8")
+    assertTrue(mmTexCalls105[1]._color and mmTexCalls105[1]._color[4] <= 0.17,
+        "Minimap primary gold fill alpha must be subtle (<= 0.17)")
+
+    _G.Minimap, _G.CreateFrame, ml.minimapLineFrame = savedMM105, savedCF105, savedMMLF105
+    ml.minimapPool, ml.minimapAreaPool, ml.minimapFillPool = savedMP105, savedMAP105, savedMFP105
+
+    -- Part 2: Beads for Brerufa (93925) -> Deadwood Tribal Beads (263439 x5) direct turn-in
+    local recBeads = pbg:GetQuestRecord(93925, "forever")
+    assertTrue(recBeads ~= nil, "Beads for Brerufa (93925) must exist in Forever dataset")
+    assertEq(recBeads.isDirectTurnin, true, "Beads for Brerufa (93925) must be marked isDirectTurnin")
+    assertTrue(recBeads.objectives and recBeads.objectives[1] and recBeads.objectives[1].itemID == 263439,
+        "Beads for Brerufa (93925) objective must require item 263439 (Deadwood Tribal Beads)")
+    assertEq(recBeads.objectives[1].itemCount, 5, "Beads for Brerufa must require 5 beads")
+
+    local recBal105 = pbg:GetQuestRecord(93952, "forever")
+    local recHub105 = pbg:GetQuestRecord(95107, "forever") -- rep-gated by Barkskin Burrow 2747
+    local gBeads = qg:New():BuildFromRecords({ [93952] = recBal105, [93925] = recBeads, [95107] = recHub105 })
+    local pos105 = { uiMapID = 2482, instanceID = 1, x = 20.56, y = 71.73, coordSpace = "map" }
+
+    -- Unfriendly (2747 = -500) + 0 beads: pickup skipped, obj:93925:1 ready (farm), turnin pending (NOT ready to talk to Brerufa empty-handed!)
+    local colNoBeads = lc:Collapse(gBeads, {
+        flavor = "forever", level = 56, faction = "Alliance", position = pos105,
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = {}, completedQuests = { [93952] = true },
+        reputations = { [2747] = -500 }, bagItems = { [263439] = 0 },
+    }, {})
+    assertEq(colNoBeads.nodeStates["pickup:93925"].status, "done", "Direct turn-in pickup:93925 must be skipped")
+    assertEq(colNoBeads.nodeStates["obj:93925:1"].status, "ready", "With 0/5 beads and gated Barkskin Burrow, farming beads must be ready")
+    assertEq(colNoBeads.nodeStates["turnin:93925"].status, "pending", "With 0/5 beads, turnin:93925 must be pending (never route empty-handed)")
+
+    -- With 5 beads in bags: obj done, turnin ready!
+    local colHasBeads = lc:Collapse(gBeads, {
+        flavor = "forever", level = 56, faction = "Alliance", position = pos105,
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = {}, completedQuests = { [93952] = true },
+        reputations = { [2747] = -500 }, bagItems = { [263439] = 5 },
+    }, {})
+    assertEq(colHasBeads.nodeStates["obj:93925:1"].status, "done", "5/5 beads in bags must complete obj:93925:1")
+    assertEq(colHasBeads.nodeStates["turnin:93925"].status, "ready", "5/5 beads in bags must make turnin:93925 ready")
+
+    -- Already Neutral (2747 = 0) in leveling mode: repeatable quest stays locked as repeatable_skipped
+    local colRepDone = lc:Collapse(gBeads, {
+        flavor = "forever", level = 56, faction = "Alliance", position = pos105,
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = {}, completedQuests = { [93952] = true },
+        reputations = { [2747] = 0 }, bagItems = { [263439] = 0 },
+    }, {})
+    assertEq(colRepDone.nodeStates["obj:93925:1"].status, "locked")
+    assertEq(colRepDone.nodeStates["obj:93925:1"].reason, "repeatable_skipped")
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
