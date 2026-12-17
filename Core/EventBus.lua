@@ -12,15 +12,15 @@ local BackgroundScheduler = {
     _onUpdateActive = false,
     _skipStreak = {},
     _lastRunAt = {},
-    HEAVY_FRAME_MS = 24.0,
-    HEAVY_EMA_MS = 22.0,
-    MAX_CONSECUTIVE_SKIPS = 4,
-    NORMAL_MIN_INTERVAL = 0.032,
+    HEAVY_FRAME_MS = 30.0,
+    HEAVY_EMA_MS = 28.0,
+    MAX_CONSECUTIVE_SKIPS = 3,
+    NORMAL_MIN_INTERVAL = 0.016,
     COMBAT_MIN_INTERVAL = 0.080,
     BUDGET_CAPS = {
-        solver = 0.75,
-        terrain = 0.55,
-        terrain_branch = 0.30,
+        solver = 1.50,
+        terrain = 0.90,
+        terrain_branch = 0.45,
     },
     COMBAT_BUDGET_CAPS = {
         solver = 0.35,
@@ -54,7 +54,7 @@ function BackgroundScheduler:GetNextDelay()
         return self.COMBAT_MIN_INTERVAL
     end
     if self._onUpdateActive and (self.lastFrameMs > self.HEAVY_FRAME_MS or self.emaFrameMs > self.HEAVY_EMA_MS) then
-        return 0.066
+        return 0.045
     end
     return self.NORMAL_MIN_INTERVAL
 end
@@ -471,11 +471,13 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         CR.lastAreaRes = areaRes
         if isTravelPhase and activeLeg then
             title = activeLeg.label or "Follow route"
-            if CR.UI.TrackerDock and CR.UI.TrackerDock.FormatPosPlace and activeLeg.to then
-                local legPlace = CR.UI.TrackerDock:FormatPosPlace(activeLeg.to)
-                subtitle = legPlace and ("At: " .. legPlace) or details
+            local td = CR.UI.TrackerDock
+            local wantPlace = not (td and td.ShouldShowTravelPlace) or td:ShouldShowTravelPlace(activeLeg)
+            if wantPlace and td and td.FormatPosPlace and activeLeg.to then
+                local legPlace = td:FormatPosPlace(activeLeg.to)
+                subtitle = legPlace and ("At: " .. legPlace) or nil
             else
-                subtitle = details
+                subtitle = nil
             end
         else
             local td = CR.UI.TrackerDock
@@ -502,6 +504,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
             if first.kind == "bind_hearth" or first.kind == "corpse_run" or first.kind == "spirit_healer"
                 or first.kind == "dead_release" or first.kind == "vendor" or first.kind == "auction"
                 or first.kind == "prof_trainer" or first.kind == "prof_recipe" or first.kind == "class_trainer"
+                or first.kind == "discover_fp"
             then
                 markerKind = first.kind
             end
@@ -664,9 +667,6 @@ function EventBus:RefreshObjectiveProgressUI(plan, snapshot)
             local title = (td and td.FormatNodeLine and td:FormatNodeLine(first, plan.graph, snapshot)) or first.id
             local details = (td and td.ResolveLocationDetails and td:ResolveLocationDetails(first, plan.graph, snapshot)) or nil
             local cleanTitle = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
-        if CR.UI.TrackerDock and CR.UI.TrackerDock.FilterRedundantDetail then
-            subtitle = CR.UI.TrackerDock:FilterRedundantDetail(cleanTitle, subtitle)
-        end
             local subtitle = (areaRes and areaRes.label)
                 and (details and (areaRes.label .. "\n" .. details) or areaRes.label)
                 or details
@@ -1992,17 +1992,42 @@ function EventBus:EnsureEventFrame()
             return
         elseif event == "TAXIMAP_OPENED" then
             local newlyLearned = 0
-            if CR.Navigation.TravelNetwork and CR.Navigation.TravelNetwork.ObserveTaxiMap then
-                local _, learned = CR.Navigation.TravelNetwork:ObserveTaxiMap()
+            local net = CR.Navigation and CR.Navigation.TravelNetwork
+            if net and net.ObserveTaxiMap then
+                local _, learned = net:ObserveTaxiMap()
                 newlyLearned = learned or 0
             end
-            if newlyLearned > 0 then
+            local charKnown = CR.Config and CR.Config.charDb and CR.Config.charDb.knownFlightNodes
+            if CR.lastSnapshot and charKnown then
+                CR.lastSnapshot.knownFlightNodes = CR.lastSnapshot.knownFlightNodes or {}
+                for k, v in pairs(charKnown) do
+                    if v == true then CR.lastSnapshot.knownFlightNodes[k] = true end
+                end
+            end
+            local pruned = 0
+            if net and CR.currentPlan and type(CR.currentPlan.orderedNodes) == "table" then
+                local kept = {}
+                for _, n in ipairs(CR.currentPlan.orderedNodes) do
+                    if n and n.kind == "discover_fp" and n.flightNode and net.IsFlightNodeKnown and net:IsFlightNodeKnown(n.flightNode, CR.lastSnapshot) then
+                        pruned = pruned + 1
+                    else
+                        kept[#kept + 1] = n
+                    end
+                end
+                if pruned > 0 then
+                    CR.currentPlan.orderedNodes = kept
+                end
+            end
+            if newlyLearned > 0 or pruned > 0 then
                 if CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.ClearCache then
                     CR.Navigation.TravelOracle:ClearCache(true)
                 end
                 local activeLeg = CR.activeJourney and CR.activeJourney.legs and CR.activeJourney.legs[CR.activeLegIdx or 1]
-                if activeLeg and activeLeg.kind == "discover_fp" and CR.currentPlan and CR.lastSnapshot then
+                if (pruned > 0 or (activeLeg and activeLeg.kind == "discover_fp")) and CR.currentPlan and CR.lastSnapshot then
                     EventBus:DispatchPlan(CR.currentPlan, CR.lastSnapshot)
+                end
+                if pruned > 0 then
+                    EventBus:MarkDirty("fp_discovered")
                 end
             end
             return

@@ -19,6 +19,10 @@ RouteSolver.SOP_WINDOW_LIMIT = 14
 RouteSolver.EN_ROUTE_TURNIN_MAX_DETOUR_SEC = 30
 RouteSolver.PRE_DEPARTURE_TURNIN_MAX_LEG_SEC = 45
 RouteSolver.PRE_DEPARTURE_TURNIN_MAX_DETOUR_SEC = 90
+RouteSolver.EN_ROUTE_FP_MAX_DETOUR_SEC = 35
+RouteSolver.NEARBY_FP_MAX_WALK_SEC = 30
+RouteSolver.EN_ROUTE_FP_HORIZON_STEPS = 8
+RouteSolver.EN_ROUTE_FP_MAX_INSERT = 2
 RouteSolver.EN_ROUTE_PICKUP_MAX_DETOUR_SEC = 18
 RouteSolver.EN_ROUTE_PICKUP_MATCH_YARDS = 350
 RouteSolver.EN_ROUTE_PICKUP_HORIZON_STEPS = 5
@@ -1032,6 +1036,11 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
         return orderedNodes
     end
 
+    local deadKind = orderedNodes[1] and orderedNodes[1].kind
+    if deadKind == "dead_release" or deadKind == "corpse_run" or deadKind == "spirit_healer" then
+        return orderedNodes
+    end
+
     opts = opts or {}
     local maybeYield = opts.maybeYield
     local skippedNodes = opts.skippedNodes or {}
@@ -1050,11 +1059,11 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
     local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
     local minFloor = (pinnedID and orderedNodes[1] and orderedNodes[1].questID == pinnedID) and 2 or 1
 
-    local function isBlockedNode(node)
+    local function isBlockedNode(node, allowNonClosure)
         if not node or not node.id then return true end
         if skippedNodes[node.id] then return true end
         if node.questID and skippedQuests[node.questID] then return true end
-        if focusedOnly and node.questID and not closureSet[node.questID] then return true end
+        if not allowNonClosure and focusedOnly and node.questID and not closureSet[node.questID] then return true end
         return false
     end
 
@@ -1092,7 +1101,7 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
         local tRec = tNode.questID and graph.quests and graph.quests[tNode.questID]
         local isSpecialTurnin = tNode.isInteriorFinisher or tNode.isMissingFinisher
             or (tRec and (tRec.hasInteriorFinisher or tRec.hasMissingFinisher))
-        if tNode.kind == "turnin" and not isSpecialTurnin and not isBlockedNode(tNode) and NodeLocation(tNode) then
+        if tNode.kind == "turnin" and not isSpecialTurnin and not isBlockedNode(tNode, true) and NodeLocation(tNode) then
             local existingIdx = findIndexByID(tNode.id)
             local scanEnd = existingIdx and math.min(#orderedNodes, existingIdx - 1) or math.min(#orderedNodes, turninMaxScan)
             if scanEnd >= minFloor then
@@ -1166,7 +1175,7 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
         local horizonLimit = math.min(#orderedNodes, (self.EN_ROUTE_PICKUP_HORIZON_STEPS or 5) + 1)
         for _, pNode in ipairs(readyNodes) do
             if maybeYield then maybeYield() end
-            if pNode.kind == "pickup" and pNode.questID and not isBlockedNode(pNode) then
+            if pNode.kind == "pickup" and pNode.questID and not isBlockedNode(pNode, false) then
                 local st = nodeStates[pNode.id]
                 local rec = graph.quests and graph.quests[pNode.questID]
                 local pLoc = NodeLocation(pNode)
@@ -1345,7 +1354,7 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
             local tRec = tNode.questID and graph.quests and graph.quests[tNode.questID]
             local isSpecialTurnin = tNode.isInteriorFinisher or tNode.isMissingFinisher
                 or (tRec and (tRec.hasInteriorFinisher or tRec.hasMissingFinisher))
-            if tNode.kind == "turnin" and not isSpecialTurnin and not isBlockedNode(tNode) and NodeLocation(tNode) then
+            if tNode.kind == "turnin" and not isSpecialTurnin and not isBlockedNode(tNode, true) and NodeLocation(tNode) then
                 local existingIdx = findIndexByID(tNode.id)
                 if not existingIdx or existingIdx > (minFloor + 1) then
                     readyTurnins[#readyTurnins + 1] = tNode
@@ -1394,6 +1403,168 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                 end
             end
         end
+    end
+
+    return orderedNodes
+end
+
+local function BuildFlightNodePos(fpNode)
+    local wx = fpNode.worldX or fpNode.x
+    local wy = fpNode.worldY or fpNode.y
+    local isWorld = (type(wx) == "number" and type(wy) == "number")
+        and (fpNode.coordSpace == "world" or fpNode.mapX ~= nil or math.abs(wx) > 105 or math.abs(wy) > 105 or wx < 0 or wy < 0)
+    return {
+        uiMapID = fpNode.uiMapID,
+        instanceID = fpNode.instanceID,
+        x = fpNode.mapX or fpNode.x,
+        y = fpNode.mapY or fpNode.y,
+        mapX = fpNode.mapX,
+        mapY = fpNode.mapY,
+        worldX = isWorld and wx or nil,
+        worldY = isWorld and wy or nil,
+        coordSpace = isWorld and "world" or (fpNode.coordSpace or "map"),
+    }
+end
+
+function RouteSolver:WeaveNearbyFlightDiscoveries(orderedNodes, startPos, snapshot, oracle, opts)
+    if type(orderedNodes) ~= "table" or #orderedNodes == 0 or not startPos or not oracle or not snapshot then
+        return orderedNodes
+    end
+    local deadKind = orderedNodes[1] and orderedNodes[1].kind
+    if deadKind == "dead_release" or deadKind == "corpse_run" or deadKind == "spirit_healer" then
+        return orderedNodes
+    end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if not net or type(net.FLIGHT_NODES) ~= "table" then
+        return orderedNodes
+    end
+
+    opts = opts or {}
+    local maybeYield = opts.maybeYield
+    local skippedNodes = opts.skippedNodes or {}
+    local faction = snapshot.faction or "Alliance"
+    local maxDetourSec = self.EN_ROUTE_FP_MAX_DETOUR_SEC or 35
+    local nearbyWalkSec = self.NEARBY_FP_MAX_WALK_SEC or 30
+    local horizon = self.EN_ROUTE_FP_HORIZON_STEPS or 8
+    local maxInsert = self.EN_ROUTE_FP_MAX_INSERT or 2
+
+    local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    local minFloor = (pinnedID and orderedNodes[1] and orderedNodes[1].questID == pinnedID) and 2 or 1
+
+    local existing = {}
+    for _, n in ipairs(orderedNodes) do
+        if n and n.id then
+            existing[n.id] = true
+        end
+    end
+
+    local obsByInst = {}
+    local candidates = {}
+    for k in pairs(net.FLIGHT_NODES) do
+        if type(k) == "number" then
+            local fpNode = net.FLIGHT_NODES[k]
+            local fpId = "discover_fp:" .. tostring(k)
+            if fpNode and not existing[fpId] and not skippedNodes[fpId]
+                and not fpNode.druidOnly and not fpNode.alwaysKnown
+                and net:IsFactionMatch(fpNode.faction, faction)
+            then
+                local inst = fpNode.instanceID
+                local obs = obsByInst[inst]
+                if obs == nil then
+                    obs = net:HasObservedFlightNetwork(inst, snapshot) == true
+                    obsByInst[inst] = obs
+                end
+                if obs and not net:IsFlightNodeKnown(fpNode, snapshot) then
+                    candidates[#candidates + 1] = fpNode
+                end
+            end
+        end
+    end
+    if #candidates == 0 then
+        return orderedNodes
+    end
+    table.sort(candidates, function(a, b) return a.nodeID < b.nodeID end)
+
+    for _ = 1, maxInsert do
+        if #orderedNodes < minFloor then break end
+        local lastIsDungeon = orderedNodes[#orderedNodes] and orderedNodes[#orderedNodes].kind == "dungeon"
+        local maxSlot = math.min(lastIsDungeon and #orderedNodes or (#orderedNodes + 1), horizon + 1)
+        local bestFP, bestPos, bestRank = nil, nil, math.huge
+
+        for _, fpNode in ipairs(candidates) do
+            local nodeID = fpNode.nodeID
+            local fpId = "discover_fp:" .. tostring(nodeID)
+            if not existing[fpId] then
+                local fpPos = BuildFlightNodePos(fpNode)
+                for pos = minFloor, maxSlot do
+                    local prevLoc = (pos == 1) and startPos or NodeLocation(orderedNodes[pos - 1])
+                    local nextLoc = (pos <= #orderedNodes) and NodeLocation(orderedNodes[pos]) or nil
+                    if prevLoc and (prevLoc.instanceID or 1) == (fpPos.instanceID or 1) then
+                        local sameZonePrev = prevLoc.uiMapID ~= nil and fpPos.uiMapID ~= nil and prevLoc.uiMapID == fpPos.uiMapID
+                        local dA = LocationPairDistance(prevLoc, fpPos)
+                        if nextLoc then
+                            local sameContNext = (nextLoc.instanceID or 1) == (fpPos.instanceID or 1)
+                            if sameContNext or (sameZonePrev and dA <= 450) then
+                                local passDist = true
+                                if sameContNext then
+                                    local dDirect = LocationPairDistance(prevLoc, nextLoc)
+                                    local dB = LocationPairDistance(fpPos, nextLoc)
+                                    if dA > 450 and dDirect ~= math.huge and (dA + dB - dDirect) > 950 then
+                                        passDist = false
+                                    end
+                                end
+                                if passDist then
+                                    local directSec = oracle:EstimateTravelSeconds(prevLoc, nextLoc, snapshot)
+                                    local legA = oracle:EstimateTravelSeconds(prevLoc, fpPos, snapshot)
+                                    local legB = oracle:EstimateTravelSeconds(fpPos, nextLoc, snapshot)
+                                    local detour = (legA + legB) - directSec
+                                    if maybeYield then maybeYield() end
+                                    local onTheWayOK = (detour <= maxDetourSec and legA <= (directSec + 20))
+                                    local nearbyOK = (sameZonePrev and legA <= nearbyWalkSec and detour <= 60)
+                                    if onTheWayOK or nearbyOK then
+                                        local rankScore = detour + (pos - 1) * 0.5
+                                        if (rankScore < bestRank - 1e-6)
+                                            or (math.abs(rankScore - bestRank) <= 1e-6 and bestFP and fpNode.nodeID < bestFP.nodeID)
+                                        then
+                                            bestRank = rankScore
+                                            bestPos = pos
+                                            bestFP = fpNode
+                                        end
+                                    end
+                                end
+                            end
+                        elseif sameZonePrev and dA <= 400 then
+                            local legA = oracle:EstimateTravelSeconds(prevLoc, fpPos, snapshot)
+                            if legA <= nearbyWalkSec then
+                                local rankScore = legA + (pos - 1) * 0.5
+                                if (rankScore < bestRank - 1e-6)
+                                    or (math.abs(rankScore - bestRank) <= 1e-6 and bestFP and fpNode.nodeID < bestFP.nodeID)
+                                then
+                                    bestRank = rankScore
+                                    bestPos = pos
+                                    bestFP = fpNode
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        if not bestFP or not bestPos then
+            break
+        end
+        local fpPosBest = BuildFlightNodePos(bestFP)
+        local discNode = {
+            id = "discover_fp:" .. tostring(bestFP.nodeID),
+            kind = "discover_fp",
+            flightNode = bestFP,
+            fpName = bestFP.name,
+            uiMapID = bestFP.uiMapID,
+            locations = { fpPosBest },
+        }
+        table.insert(orderedNodes, bestPos, discNode)
+        existing[discNode.id] = true
     end
 
     return orderedNodes
@@ -1686,6 +1857,9 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
     local cqpEnabledStab = cqpStab and cqpStab:IsEnabled(cqpCfg)
     local function isAllowedInPlan(node, qRec)
         if not node then return false end
+        if node.kind == "discover_fp" then
+            return false
+        end
         if node.kind == "pickup" and IsHardLockedPickupState(nodeStates[node.id]) then
             return false
         end
@@ -2046,6 +2220,12 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
             skippedNodes = skippedNodes,
             skippedQuests = skippedQuests,
             closureSet = freshPlan.closureSet,
+        })
+    end
+    if oracle and snapshot and snapshot.position and #kept >= 1 then
+        kept = self:WeaveNearbyFlightDiscoveries(kept, snapshot.position, snapshot, oracle, {
+            maybeYield = maybeYield,
+            skippedNodes = skippedNodes,
         })
     end
 
@@ -2457,6 +2637,12 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                 isStabilize = false,
                 maybeYield = maybeYield,
                 closureSet = closureSet,
+            })
+        end
+        if oracle and initialPos and #orderedNodes >= 1 then
+            orderedNodes = self:WeaveNearbyFlightDiscoveries(orderedNodes, initialPos, snapshot, oracle, {
+                maybeYield = maybeYield,
+                skippedNodes = nil,
             })
         end
         job.progress = 0.86

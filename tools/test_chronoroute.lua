@@ -7091,6 +7091,7 @@ do
         completedQuests = {},
         reputations = {},
         bagItems = {},
+        knownFlightNodes = { [39] = true },
     }
 
     local records = CR.Providers.Registry:CollectQuests(baseSnap, { fullGraph = false, zones = { 1446, 1444 }, questIDs = { 2741 } })
@@ -7121,6 +7122,7 @@ do
         position = baseSnap.position, questLogCap = 40, questLogCount = 5, freeLogSlots = 35,
         activeQuests = {}, completedQuests = {}, reputations = {},
         bagItems = { [8564] = 1 },
+        knownFlightNodes = { [39] = true },
     }
     CR.lastSnapshot = fullSnap
     local colFull = lc:Collapse(graph, fullSnap, { targetSet = { [2741] = true } })
@@ -13469,6 +13471,306 @@ do
     CR.Config.charDb.manualPinnedQuestID = savedPinned
     dbBar.frame = savedDbFrame
     vaBar.frame = savedVaFrame
+end
+
+print("[Test 88] Feathered gradient active highlight, travel At/To suppression & tuned BackgroundScheduler")
+do
+    local CR = _G.ChronoRoute
+    local rqt = assert(CR.Automation.RouteQuestTracker, "RouteQuestTracker required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local sched = assert(CR.BackgroundScheduler, "BackgroundScheduler required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local arrow = assert(CR.Navigation.Arrow, "Arrow required")
+
+    -- 1) Feathered horizontal gradient active quest highlight
+    local savedCreateColor = _G.CreateColor
+    _G.CreateColor = function(r, g, b, a)
+        return { r = r, g = g, b = b, a = a }
+    end
+
+    local createTexCalls = 0
+    local blk88 = { _shown = true }
+    function blk88:IsShown() return self._shown == true end
+    function blk88:CreateTexture()
+        createTexCalls = createTexCalls + 1
+        local t = { _shown = false }
+        function t:SetColorTexture(r, g, b, a) self._color = { r, g, b, a } end
+        function t:SetVertexColor(r, g, b, a) self._vcolor = { r, g, b, a } end
+        function t:SetGradient(orient, leftC, rightC)
+            self._gradient = { orient = orient, left = leftC, right = rightC }
+        end
+        function t:SetBlendMode(m) self._blend = m end
+        function t:SetPoint() end
+        function t:SetWidth(w) self._w = w end
+        function t:SetHeight(h) self._h = h end
+        function t:Show() self._shown = true end
+        function t:Hide() self._shown = false end
+        return t
+    end
+
+    local mockTrk88 = { GetExistingBlock = function(_, qID) return (qID == 98801) and blk88 or nil end }
+    local g88 = CR.Graph.QuestGraph:New():BuildFromRecords({
+        [98801] = {
+            questID = 98801, name = "Gradient Highlight Test", minLevel = 50, questLevel = 52,
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1446, instanceID = 1, x = 50, y = 50, coordSpace = "map" } } } },
+        },
+    })
+    local plan88 = { mode = "auto", preset = "leveling", graph = g88, orderedNodes = { g88.nodes["obj:98801:1"] } }
+    local snap88 = { position = { uiMapID = 1446, instanceID = 1, x = 50, y = 50, coordSpace = "map" }, activeQuests = { [98801] = { questID = 98801, isComplete = false } } }
+    local savedArea88 = CR.lastAreaRes
+    CR.lastAreaRes = nil
+
+    rqt:UpdateActiveHighlights(plan88, snap88, mockTrk88)
+    local hl = rqt:GetBlockHighlightState(blk88)
+    assertTrue(hl ~= nil and hl.visible == true, "Block 98801 must be highlighted")
+    assertTrue(hl.scrim ~= nil and hl.bg ~= nil and hl.barGlow ~= nil and hl.bar ~= nil and hl.top ~= nil and hl.bottom ~= nil,
+        "Highlight must allocate scrim, bg, barGlow, bar, top, and bottom layers")
+    for _, key in ipairs({ "scrim", "bg", "barGlow", "top", "bottom" }) do
+        local tex = hl[key]
+        assertTrue(tex._gradient ~= nil and tex._gradient.orient == "HORIZONTAL", key .. " must use HORIZONTAL SetGradient")
+        assertEq(tex._gradient.right.a, 0, key .. " gradient must fade to alpha=0 on the right")
+        assertEq(tex._color[1], 1, key .. " gradient base texture must be white (1,1,1,1)")
+    end
+    assertEq(hl.bar._w, 2, "Accent bar width must be slim 2px")
+    assertEq(createTexCalls, 6, "Initial highlight must pre-allocate exact 6 textures")
+
+    -- Toggle hide/show reuses existing textures cleanly without allocating new textures
+    rqt:UpdateActiveHighlights({ orderedNodes = {} }, snap88, mockTrk88)
+    assertEq(hl.visible, false, "Clearing highlight must hide state")
+    assertEq(hl.scrim._shown, false, "Clearing highlight must hide scrim")
+    assertEq(hl.barGlow._shown, false, "Clearing highlight must hide barGlow")
+    rqt:UpdateActiveHighlights(plan88, snap88, mockTrk88)
+    assertEq(createTexCalls, 6, "Re-showing highlight must reuse cached textures (zero frame/texture churn)")
+    rqt:UpdateActiveHighlights({ orderedNodes = {} }, snap88, mockTrk88)
+    CR.lastAreaRes = savedArea88
+    _G.CreateColor = savedCreateColor
+
+    -- 2) Travel At:/To: suppression for named travel legs & zone-stem matching
+    assertEq(td:ShouldShowTravelPlace({ label = "Fly from Stormwind, Elwynn to Booty Bay, Stranglethorn" }), false, "Named flight must suppress duplicate At/To")
+    assertEq(td:ShouldShowTravelPlace({ label = "Boat: Steamwheedle Port -> Powderfuse Port" }), false, "Named boat must suppress duplicate At/To")
+    assertEq(td:ShouldShowTravelPlace({ label = "Go to Flight Master: Stormwind, Elwynn" }), false, "Named Flight Master approach must suppress duplicate At/To")
+    assertEq(td:ShouldShowTravelPlace({ label = "Use Hearthstone (Stormwind — saves ~2m)" }), false, "Named hearthstone must suppress duplicate At/To")
+    assertEq(td:ShouldShowTravelPlace({ label = "Travel to waypoint" }), true, "Generic Travel to waypoint may keep destination place")
+    assertEq(td:ShouldShowTravelPlace({ label = "Use Hearthstone" }), true, "Bare Use Hearthstone may keep destination place")
+
+    assertEq(td:FilterRedundantDetail("Fly from Stormwind, Elwynn to Booty Bay, Stranglethorn", "To: Stranglethorn Vale"), nil,
+        "FilterRedundantDetail must drop Stranglethorn Vale when Stranglethorn appears in title")
+    assertEq(td:FilterRedundantDetail("Go to Flight Master: Stormwind, Elwynn", "At: Elwynn Forest"), nil,
+        "FilterRedundantDetail must drop Elwynn Forest when Elwynn appears in title")
+    assertEq(td:FilterRedundantDetail("Fly from Stormwind, Elwynn to Lakeshire, Redridge", "To: Redridge Mountains"), nil,
+        "FilterRedundantDetail must drop Redridge Mountains when Redridge appears in title")
+    assertEq(td:FilterRedundantDetail("Walk to flight master", "To: Everlook"), "To: Everlook",
+        "Non-redundant destination on generic walk must remain visible")
+    assertEq(td:FilterRedundantDetail("Turn in: Ironforge Report", "To: King Magni — Ironforge"), "To: King Magni — Ironforge",
+        "NPC turn-in line must remain visible")
+
+    local savedPlanJ = oracle.PlanJourney
+    local savedGetLeg = oracle.GetActiveLeg
+    local savedArrSet = arrow.SetTarget
+    local savedPlan88, savedSnap88 = CR.currentPlan, CR.lastSnapshot
+    local capturedArrow88 = nil
+    arrow.SetTarget = function(_, arg) capturedArrow88 = arg end
+
+    local legScenario = nil
+    oracle.PlanJourney = function() return { mode = legScenario.kind, seconds = 60, legs = { legScenario } } end
+    oracle.GetActiveLeg = function() return legScenario, 1 end
+
+    legScenario = { kind = "boat", label = "Boat: Steamwheedle Port -> Powderfuse Port", to = { uiMapID = 1447, x = 60, y = 40 } }
+    eb:DispatchPlan(plan88, snap88)
+    assertTrue(capturedArrow88 ~= nil, "DispatchPlan must pass boat leg to Arrow:SetTarget")
+    assertEq(capturedArrow88.subtitle, nil, "Boat leg Arrow subtitle must not show redundant At: place")
+
+    legScenario = { kind = "taxi", label = "Fly from Stormwind, Elwynn to Booty Bay, Stranglethorn", to = { uiMapID = 1434, x = 27, y = 77 } }
+    eb:DispatchPlan(plan88, snap88)
+    assertEq(capturedArrow88.subtitle, nil, "Flight leg Arrow subtitle must not show redundant At: place")
+
+    legScenario = { kind = "portal", label = "Travel to waypoint", to = { uiMapID = 1453, x = 50, y = 50 } }
+    eb:DispatchPlan(plan88, snap88)
+    assertTrue(type(capturedArrow88.subtitle) == "string" and capturedArrow88.subtitle:find("At:", 1, true) ~= nil,
+        "Generic Travel to waypoint travel leg should still display At: destination")
+
+    oracle.PlanJourney = savedPlanJ
+    oracle.GetActiveLeg = savedGetLeg
+    arrow.SetTarget = savedArrSet
+    CR.currentPlan, CR.lastSnapshot = savedPlan88, savedSnap88
+
+    -- 3) Tuned BackgroundScheduler priority (1.50ms OOC solver cap, 16ms interval, same-frame lock & combat cap intact)
+    local savedInCombat88 = _G.InCombatLockdown
+    _G.InCombatLockdown = function() return false end
+    sched:Reset()
+    sched:OnFrame(0.016)
+    local ok88a, b88a = sched:AcquireSlice("solver", 1.5, 200.0)
+    assertEq(ok88a, true, "First tuned solver slice must succeed")
+    assertEq(b88a, 1.50, "Tuned out-of-combat solver cap must grant 1.50ms")
+    local ok88same = sched:AcquireSlice("terrain", 1.0, 200.0)
+    assertEq(ok88same, false, "Same-frame mutex must remain enforced")
+    sched:OnFrame(0.016)
+    local ok88b, b88b = sched:AcquireSlice("solver", 1.5, 200.017)
+    assertEq(ok88b, true, "Next frame after 16ms interval must grant solver slice")
+    assertEq(b88b, 1.50, "Follow-up tuned solver slice must grant 1.50ms")
+
+    _G.InCombatLockdown = function() return true end
+    sched:OnFrame(0.016)
+    local ok88c, b88c = sched:AcquireSlice("solver", 1.5, 201.0)
+    assertEq(ok88c, true, "Combat slice must still run after interval")
+    assertTrue(b88c <= 0.35 + 1e-6, "Combat solver cap must stay strict <= 0.35ms")
+    sched:Reset()
+    _G.InCombatLockdown = savedInCombat88
+end
+
+print("[Test 89] Universal opportunistic turn-ins & nearby undiscovered FP discovery across all modes (including turnins)")
+do
+    local CR = _G.ChronoRoute
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+
+    -- Isolate known flight nodes in charDb so observed EK network controls discovery deterministically
+    CR.Config:Init()
+    local savedKnown = CR.Config.charDb.knownFlightNodes
+    local savedObs = CR.Config.charDb.observedFlightContinents
+    CR.Config.charDb.knownFlightNodes = {}
+    CR.Config.charDb.observedFlightContinents = {}
+    oracle:ClearCache()
+
+    -- Burning Steppes (uiMapID 1428, instanceID 0): Morgan's Vigil (nodeID 71) is at world (-8365.07, -2736.92)
+    local function MkBS(wx, wy, mx, my)
+        return {
+            uiMapID = 1428, instanceID = 0,
+            x = mx or 84.4, y = my or 68.3,
+            mapX = mx or 84.4, mapY = my or 68.3,
+            worldX = wx, worldY = wy,
+            coordSpace = "world",
+        }
+    end
+    local pStart = MkBS(-8465, -2637, 81.5, 65.5)
+    local pSidePickup = MkBS(-8420, -2685, 82.8, 66.8)
+    local pSideTurnin = MkBS(-8400, -2700, 83.4, 67.2)
+    local pTurnin = MkBS(-8240, -2840, 87.5, 71.0)
+    local pTargetObj = MkBS(-8250, -2830, 87.2, 70.7)
+    local pDungeon = MkBS(-8220, -2860, 88.0, 71.5)
+
+    -- 1) Unobserved continent safeguard: empty knownFlightNodes & observedFlightContinents -> no spurious discover_fp
+    local gUnobs = qg:New():BuildFromRecords({
+        [98901] = {
+            questID = 98901, name = "Turnin Only Route", minLevel = 50, questLevel = 54,
+            starters = { { npcID = 99000, uiMapID = 1428, instanceID = 0, x = pStart.x, y = pStart.y, worldX = pStart.worldX, worldY = pStart.worldY, coordSpace = "world" } },
+            finishers = { { npcID = 99001, uiMapID = 1428, instanceID = 0, x = pTurnin.x, y = pTurnin.y, worldX = pTurnin.worldX, worldY = pTurnin.worldY, coordSpace = "world" } },
+        },
+    })
+    local snapUnobs = {
+        position = pStart, level = 55, faction = "Alliance",
+        activeQuests = { [98901] = { questID = 98901, isComplete = true } },
+        completedQuests = {}, knownFlightNodes = {},
+    }
+    local colUnobs = lc:Collapse(gUnobs, snapUnobs, {})
+    local planUnobs = rs:CreateSolveJob(colUnobs, {}, snapUnobs, { mode = "auto", autoPreset = "turnins" }):RunToCompletion()
+    assertContainsNode(planUnobs.orderedNodes, "turnin:98901", "Unobserved turnin route must still include turnin:98901")
+    assertNotContainsNode(planUnobs.orderedNodes, "discover_fp:71",
+        "Unobserved continent must not inject spurious discover_fp nodes")
+
+    -- 2) Observed EK (Stormwind [2] known, Morgan's Vigil [71] unknown) in autoPreset="turnins": weaves discover_fp:71
+    local snapTurnin = {
+        position = pStart, level = 55, faction = "Alliance",
+        activeQuests = { [98901] = { questID = 98901, isComplete = true } },
+        completedQuests = {},
+        knownFlightNodes = { [2] = true, [71] = false },
+    }
+    local colTurnin = lc:Collapse(gUnobs, snapTurnin, {})
+    local planTurnin = rs:CreateSolveJob(colTurnin, {}, snapTurnin, { mode = "auto", autoPreset = "turnins" }):RunToCompletion()
+    assertContainsNode(planTurnin.orderedNodes, "discover_fp:71",
+        "auto:turnins mode must weave nearby undiscovered Morgan's Vigil FP (71)")
+    assertContainsNode(planTurnin.orderedNodes, "turnin:98901",
+        "auto:turnins mode must keep turnin:98901")
+
+    -- UI formatting & redundant detail filter for discover_fp
+    local fpNodeObj = nil
+    for _, n in ipairs(planTurnin.orderedNodes) do
+        if n.id == "discover_fp:71" then fpNodeObj = n; break end
+    end
+    assertTrue(fpNodeObj ~= nil, "discover_fp:71 node object must exist in orderedNodes")
+    local fpTitle = td:FormatNodeLine(fpNodeObj, colTurnin.graph, snapTurnin, planTurnin)
+    local fpPlain = tostring(fpTitle):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+    assertTrue(fpPlain:find("Discover Flight Point: Morgan's Vigil", 1, true) ~= nil,
+        "TrackerDock must format discover_fp title cleanly, got: " .. tostring(fpTitle))
+    local fpDetail = td:ResolveLocationDetails(fpNodeObj, colTurnin.graph, snapTurnin)
+    assertEq(td:FilterRedundantDetail(fpTitle, fpDetail), nil,
+        "Redundant 'At: Burning Steppes' must be stripped when already named in FP title")
+
+    -- Learning FP [71] and running StabilizePlan prunes discover_fp:71 immediately
+    snapTurnin.knownFlightNodes[71] = true
+    oracle:ClearCache(true)
+    local freshAfter = rs:CreateSolveJob(colTurnin, {}, snapTurnin, { mode = "auto", autoPreset = "turnins" }):RunToCompletion()
+    local stabTurnin = rs:StabilizePlan(planTurnin, freshAfter, colTurnin, snapTurnin, { oracle = oracle, config = { mode = "auto", autoPreset = "turnins" } })
+    assertNotContainsNode(stabTurnin.orderedNodes, "discover_fp:71",
+        "StabilizePlan must remove discover_fp:71 once Morgan's Vigil FP is known")
+
+    -- 3) Target Focused AND Dungeon Prep Focused modes weave en-route ready turn-ins AND nearby undiscovered FPs while excluding non-closure pickups
+    local gMix = qg:New():BuildFromRecords({
+        [98902] = {
+            questID = 98902, name = "Focused Main Objective", minLevel = 50, questLevel = 54,
+            objectives = { { index = 1, kind = "kill", locations = { pTargetObj } } },
+            finishers = { { npcID = 99002, uiMapID = 1428, instanceID = 0, x = pTurnin.x, y = pTurnin.y, worldX = pTurnin.worldX, worldY = pTurnin.worldY, coordSpace = "world" } },
+        },
+        [98903] = {
+            questID = 98903, name = "On-Route Completed Side", minLevel = 50, questLevel = 54,
+            starters = { { npcID = 99003, uiMapID = 1428, instanceID = 0, x = pSideTurnin.x, y = pSideTurnin.y, worldX = pSideTurnin.worldX, worldY = pSideTurnin.worldY, coordSpace = "world" } },
+            finishers = { { npcID = 99003, uiMapID = 1428, instanceID = 0, x = pSideTurnin.x, y = pSideTurnin.y, worldX = pSideTurnin.worldX, worldY = pSideTurnin.worldY, coordSpace = "world" } },
+        },
+        [98904] = {
+            questID = 98904, name = "On-Route Side Pickup", minLevel = 50, questLevel = 54,
+            starters = { { npcID = 99004, uiMapID = 1428, instanceID = 0, x = pSidePickup.x, y = pSidePickup.y, worldX = pSidePickup.worldX, worldY = pSidePickup.worldY, coordSpace = "world" } },
+            objectives = { { index = 1, kind = "kill", locations = { pTargetObj } } },
+            finishers = { { npcID = 99004, uiMapID = 1428, instanceID = 0, x = pTurnin.x, y = pTurnin.y, worldX = pTurnin.worldX, worldY = pTurnin.worldY, coordSpace = "world" } },
+        },
+        [98905] = {
+            questID = 98905, name = "Dungeon Prep Objective", minLevel = 50, questLevel = 55,
+            isDungeon = true, dungeonID = 9999,
+            starters = { { npcID = 99005, uiMapID = 1428, instanceID = 0, x = pTargetObj.x, y = pTargetObj.y, worldX = pTargetObj.worldX, worldY = pTargetObj.worldY, coordSpace = "world" } },
+            objectives = { { index = 1, kind = "kill", locations = { pDungeon } } },
+        },
+    })
+    local snapMix = {
+        position = pStart, level = 55, faction = "Alliance",
+        activeQuests = {
+            [98902] = { questID = 98902, isComplete = false, objectives = { { text = "0/5", numFulfilled = 0, numRequired = 5, finished = false } } },
+            [98903] = { questID = 98903, isComplete = true },
+        },
+        completedQuests = {},
+        knownFlightNodes = { [2] = true, [71] = false },
+    }
+    local colMix = lc:Collapse(gMix, snapMix, { targetSet = { [98902] = true } })
+    local clustersMix = sc:Build(colMix, false)
+    local planFocused = rs:CreateSolveJob(colMix, clustersMix, snapMix, {
+        mode = "target",
+        targetSubMode = "focused",
+        targetQuests = { 98902 },
+    }):RunToCompletion()
+    assertContainsNode(planFocused.orderedNodes, "obj:98902:1", "Target focused plan must keep primary objective")
+    assertContainsNode(planFocused.orderedNodes, "turnin:98903", "Target focused plan must weave on-route ready quest turn-in 98903")
+    assertContainsNode(planFocused.orderedNodes, "discover_fp:71", "Target focused plan must weave nearby undiscovered FP 71")
+    assertNotContainsNode(planFocused.orderedNodes, "pickup:98904", "Target focused plan must still exclude unrelated side pickup 98904")
+
+    -- Manually build dungeon_prep orderedNodes ending in dungeon:9999 to verify WeaveEnRoute + WeaveFP preserve dungeon tail
+    local dOrdered = {
+        colMix.graph.nodes["pickup:98905"],
+        { id = "dungeon:9999", kind = "dungeon", dungeonID = 9999, label = "Enter Test Dungeon", locations = { pDungeon } },
+    }
+    local dpCfg = { mode = "dungeon_prep", targetSubMode = "focused", closureSet = { [98905] = true } }
+    dOrdered = rs:WeaveEnRouteTurninsAndPickups(dOrdered, pStart, colMix, snapMix, dpCfg, oracle, {})
+    dOrdered = rs:WeaveNearbyFlightDiscoveries(dOrdered, pStart, snapMix, oracle, {})
+    assertContainsNode(dOrdered, "turnin:98903", "Dungeon Prep focused must weave on-route ready turn-in 98903")
+    assertContainsNode(dOrdered, "discover_fp:71", "Dungeon Prep focused must weave nearby undiscovered FP 71")
+    assertNotContainsNode(dOrdered, "pickup:98904", "Dungeon Prep focused must exclude unrelated side pickup 98904")
+    assertEq(dOrdered[#dOrdered].id, "dungeon:9999", "Dungeon entrance node must remain final step after weaving turn-ins and FPs")
+
+    CR.Config.charDb.knownFlightNodes = savedKnown
+    CR.Config.charDb.observedFlightContinents = savedObs
+    oracle:ClearCache()
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

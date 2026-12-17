@@ -19,10 +19,12 @@ RouteQuestTracker._lastTrackerHeight = nil
 RouteQuestTracker._clipTrimAttempts = 0
 RouteQuestTracker._hasCompletedInitialPlan = false
 
-RouteQuestTracker.HIGHLIGHT_BG_COLOR = { 0.96, 0.72, 0.06, 0.18 }
-RouteQuestTracker.HIGHLIGHT_BAR_COLOR = { 1.00, 0.84, 0.18, 0.95 }
-RouteQuestTracker.HIGHLIGHT_BORDER_COLOR = { 0.96, 0.78, 0.22, 0.50 }
-RouteQuestTracker.HIGHLIGHT_HEADER_TEXT_COLOR = { 1.00, 0.90, 0.35, 1.00 }
+RouteQuestTracker.HIGHLIGHT_SCRIM_COLOR = { 0.06, 0.05, 0.02, 0.36 }
+RouteQuestTracker.HIGHLIGHT_BG_COLOR = { 0.96, 0.76, 0.18, 0.16 }
+RouteQuestTracker.HIGHLIGHT_GLOW_COLOR = { 1.00, 0.84, 0.28, 0.24 }
+RouteQuestTracker.HIGHLIGHT_BAR_COLOR = { 1.00, 0.82, 0.24, 0.92 }
+RouteQuestTracker.HIGHLIGHT_BORDER_COLOR = { 1.00, 0.84, 0.26, 0.50 }
+RouteQuestTracker.HIGHLIGHT_HEADER_TEXT_COLOR = { 1.00, 0.92, 0.42, 1.00 }
 
 local blockHighlights = setmetatable({}, { __mode = "k" })
 local highlightedBlocks = setmetatable({}, { __mode = "k" })
@@ -36,6 +38,33 @@ local function ApplyTexColor(tex, c)
         tex:SetColorTexture(c[1], c[2], c[3], c[4])
     elseif type(tex.SetVertexColor) == "function" then
         tex:SetVertexColor(c[1], c[2], c[3], c[4])
+    end
+end
+
+local function ApplyHorizontalGradient(tex, cLeft, cRight)
+    if not tex or not cLeft then return end
+    local applied = false
+    if cRight and type(tex.SetGradient) == "function" and type(_G.CreateColor) == "function" then
+        if type(tex.SetColorTexture) == "function" then
+            tex:SetColorTexture(1, 1, 1, 1)
+        end
+        local okL, leftCol = pcall(_G.CreateColor, cLeft[1], cLeft[2], cLeft[3], cLeft[4])
+        local okR, rightCol = pcall(_G.CreateColor, cRight[1], cRight[2], cRight[3], cRight[4])
+        if okL and okR and leftCol and rightCol then
+            local okG = pcall(tex.SetGradient, tex, "HORIZONTAL", leftCol, rightCol)
+            if okG then applied = true end
+        end
+    elseif cRight and type(tex.SetGradientAlpha) == "function" then
+        if type(tex.SetColorTexture) == "function" then
+            tex:SetColorTexture(1, 1, 1, 1)
+        end
+        local okG = pcall(tex.SetGradientAlpha, tex, "HORIZONTAL",
+            cLeft[1], cLeft[2], cLeft[3], cLeft[4],
+            cRight[1], cRight[2], cRight[3], cRight[4])
+        if okG then applied = true end
+    end
+    if not applied then
+        ApplyTexColor(tex, cLeft)
     end
 end
 
@@ -230,6 +259,10 @@ local function ApplyBlockBoldStyle(block, hl)
     hl.boldApplied = true
 end
 
+local function FadeZero(c)
+    return { c[1], c[2], c[3], 0 }
+end
+
 local function EnsureBlockHighlight(block)
     if not block or type(block.CreateTexture) ~= "function" then
         return nil
@@ -238,42 +271,62 @@ local function EnsureBlockHighlight(block)
     if hl then
         return hl
     end
-    local bg = block:CreateTexture(nil, "BACKGROUND")
-    if bg then
-        ApplyTexColor(bg, RouteQuestTracker.HIGHLIGHT_BG_COLOR)
-        if bg.SetPoint then
-            bg:SetPoint("TOPLEFT", block, "TOPLEFT", -6, 3)
-            bg:SetPoint("BOTTOMRIGHT", block, "BOTTOMRIGHT", 4, -3)
+    local scrim = block:CreateTexture(nil, "BACKGROUND", nil, -2)
+    if scrim then
+        ApplyHorizontalGradient(scrim, RouteQuestTracker.HIGHLIGHT_SCRIM_COLOR, FadeZero(RouteQuestTracker.HIGHLIGHT_SCRIM_COLOR))
+        if scrim.SetPoint then
+            scrim:SetPoint("TOPLEFT", block, "TOPLEFT", -5, 3)
+            scrim:SetPoint("BOTTOMRIGHT", block, "BOTTOMRIGHT", 2, -3)
         end
     end
-    local bar = block:CreateTexture(nil, "BORDER")
+    local bg = block:CreateTexture(nil, "BACKGROUND", nil, -1)
+    if bg then
+        ApplyHorizontalGradient(bg, RouteQuestTracker.HIGHLIGHT_BG_COLOR, FadeZero(RouteQuestTracker.HIGHLIGHT_BG_COLOR))
+        if bg.SetPoint then
+            bg:SetPoint("TOPLEFT", block, "TOPLEFT", -5, 3)
+            bg:SetPoint("BOTTOMRIGHT", block, "BOTTOMRIGHT", 2, -3)
+        end
+    end
+    local barGlow = block:CreateTexture(nil, "ARTWORK", nil, -2)
+    if barGlow then
+        if barGlow.SetBlendMode then
+            pcall(barGlow.SetBlendMode, barGlow, "ADD")
+        end
+        ApplyHorizontalGradient(barGlow, RouteQuestTracker.HIGHLIGHT_GLOW_COLOR, FadeZero(RouteQuestTracker.HIGHLIGHT_GLOW_COLOR))
+        if barGlow.SetWidth then barGlow:SetWidth(12) end
+        if barGlow.SetPoint then
+            barGlow:SetPoint("TOPLEFT", block, "TOPLEFT", -3, 2)
+            barGlow:SetPoint("BOTTOMLEFT", block, "BOTTOMLEFT", -3, -2)
+        end
+    end
+    local bar = block:CreateTexture(nil, "BORDER", nil, 1)
     if bar then
         ApplyTexColor(bar, RouteQuestTracker.HIGHLIGHT_BAR_COLOR)
-        if bar.SetWidth then bar:SetWidth(3) end
+        if bar.SetWidth then bar:SetWidth(2) end
         if bar.SetPoint then
-            bar:SetPoint("TOPLEFT", block, "TOPLEFT", -6, 3)
-            bar:SetPoint("BOTTOMLEFT", block, "BOTTOMLEFT", -6, -3)
+            bar:SetPoint("TOPLEFT", block, "TOPLEFT", -5, 1)
+            bar:SetPoint("BOTTOMLEFT", block, "BOTTOMLEFT", -5, -1)
         end
     end
-    local top = block:CreateTexture(nil, "BORDER")
+    local top = block:CreateTexture(nil, "BORDER", nil, 0)
     if top then
-        ApplyTexColor(top, RouteQuestTracker.HIGHLIGHT_BORDER_COLOR)
+        ApplyHorizontalGradient(top, RouteQuestTracker.HIGHLIGHT_BORDER_COLOR, FadeZero(RouteQuestTracker.HIGHLIGHT_BORDER_COLOR))
         if top.SetHeight then top:SetHeight(1) end
         if top.SetPoint then
-            top:SetPoint("TOPLEFT", block, "TOPLEFT", -6, 3)
-            top:SetPoint("TOPRIGHT", block, "TOPRIGHT", 4, 3)
+            top:SetPoint("TOPLEFT", block, "TOPLEFT", -5, 3)
+            top:SetPoint("TOPRIGHT", block, "TOPRIGHT", 0, 3)
         end
     end
-    local bottom = block:CreateTexture(nil, "BORDER")
+    local bottom = block:CreateTexture(nil, "BORDER", nil, 0)
     if bottom then
-        ApplyTexColor(bottom, RouteQuestTracker.HIGHLIGHT_BORDER_COLOR)
+        ApplyHorizontalGradient(bottom, RouteQuestTracker.HIGHLIGHT_BORDER_COLOR, FadeZero(RouteQuestTracker.HIGHLIGHT_BORDER_COLOR))
         if bottom.SetHeight then bottom:SetHeight(1) end
         if bottom.SetPoint then
-            bottom:SetPoint("BOTTOMLEFT", block, "BOTTOMLEFT", -6, -3)
-            bottom:SetPoint("BOTTOMRIGHT", block, "BOTTOMRIGHT", 4, -3)
+            bottom:SetPoint("BOTTOMLEFT", block, "BOTTOMLEFT", -5, -3)
+            bottom:SetPoint("BOTTOMRIGHT", block, "BOTTOMRIGHT", 0, -3)
         end
     end
-    hl = { bg = bg, bar = bar, top = top, bottom = bottom, visible = false, boldApplied = false }
+    hl = { scrim = scrim, bg = bg, barGlow = barGlow, bar = bar, top = top, bottom = bottom, visible = false, boldApplied = false }
     blockHighlights[block] = hl
     return hl
 end
@@ -285,7 +338,9 @@ local function SetBlockHighlightShown(block, shown)
         hl = hl or EnsureBlockHighlight(block)
         if not hl then return end
         if not hl.visible then
+            if hl.scrim and hl.scrim.Show then hl.scrim:Show() end
             if hl.bg and hl.bg.Show then hl.bg:Show() end
+            if hl.barGlow and hl.barGlow.Show then hl.barGlow:Show() end
             if hl.bar and hl.bar.Show then hl.bar:Show() end
             if hl.top and hl.top.Show then hl.top:Show() end
             if hl.bottom and hl.bottom.Show then hl.bottom:Show() end
@@ -298,7 +353,9 @@ local function SetBlockHighlightShown(block, shown)
             highlightedBlocks[block] = nil
             return
         end
+        if hl.scrim and hl.scrim.Hide then hl.scrim:Hide() end
         if hl.bg and hl.bg.Hide then hl.bg:Hide() end
+        if hl.barGlow and hl.barGlow.Hide then hl.barGlow:Hide() end
         if hl.bar and hl.bar.Hide then hl.bar:Hide() end
         if hl.top and hl.top.Hide then hl.top:Hide() end
         if hl.bottom and hl.bottom.Hide then hl.bottom:Hide() end

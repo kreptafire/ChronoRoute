@@ -745,6 +745,29 @@ function TravelNetwork:IsFlightNodeKnown(node, snapshot)
     return false
 end
 
+function TravelNetwork:HasObservedFlightNetwork(instanceID, snapshot)
+    if instanceID == nil then return false end
+    local obsCont = CR.Config and CR.Config.charDb and CR.Config.charDb.observedFlightContinents
+    if obsCont and obsCont[instanceID] == true then
+        return true
+    end
+    local known = snapshot and (snapshot.knownFlightNodes or snapshot.knownTaxiNodes)
+    local charDb = CR.Config and CR.Config.charDb and CR.Config.charDb.knownFlightNodes
+    if HasAnyKnownNodeOnContinent(self, instanceID, known, charDb) then
+        return true
+    end
+    if type(known) == "table" then
+        for nodeID, node in pairs(self.FLIGHT_NODES) do
+            if node and not node.druidOnly and node.instanceID == instanceID then
+                if known[nodeID] == false or (node.name and known[node.name] == false) then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
 function TravelNetwork:FindNearestFlightNode(pos, faction, maxYards)
     if not pos then return nil end
     local wPos = self:ToWorldPos(pos)

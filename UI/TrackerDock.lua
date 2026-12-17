@@ -391,8 +391,30 @@ function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
             line1 = line1 .. "\nTop: " .. node.topItemName
         end
         return placePart and (line1 .. "\nAt: " .. placePart) or line1
+    elseif node.kind == "discover_fp" then
+        return placePart and ("At: " .. placePart) or nil
     end
     return placePart
+end
+
+local GENERIC_TRAVEL_LABELS = {
+    ["travel to waypoint"] = true,
+    ["travel to destination"] = true,
+    ["run to destination"] = true,
+    ["fly to destination"] = true,
+    ["follow route"] = true,
+    ["walk to flight master"] = true,
+    ["use hearthstone"] = true,
+    ["cast astral recall"] = true,
+}
+
+--- Returns true only for generic travel labels that do not already name a hub/destination.
+function TrackerDock:ShouldShowTravelPlace(leg)
+    if not leg or type(leg.label) ~= "string" or leg.label == "" then
+        return true
+    end
+    local lbl = leg.label:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):match("^%s*(.-)%s*$"):lower()
+    return GENERIC_TRAVEL_LABELS[lbl] == true
 end
 
 --- Strips redundant "At: <zone>" or "To: <zone>" detail lines when primaryText already names that destination.
@@ -411,8 +433,17 @@ function TrackerDock:FilterRedundantDetail(primaryText, detailText)
         if payload and not payload:find(" — ", 1, true) then
             local pLow = payload:match("^%s*(.-)%s*$"):lower()
             local core = pLow:gsub("^the%s+", ""):gsub("%s+city$", "")
+            local stem = core
+            for _, suf in ipairs({
+                "%s+forest$", "%s+vale$", "%s+mountains$", "%s+highlands$", "%s+foothills$",
+                "%s+marsh$", "%s+harbor$", "%s+isle$", "%s+island$", "%s+plains$",
+                "%s+valley$", "%s+steppes$", "%s+coast$", "%s+basin$", "%s+woods$",
+            }) do
+                stem = stem:gsub(suf, "")
+            end
             if (pLow ~= "" and cleanPrimary:find(pLow, 1, true) ~= nil)
                 or (#core >= 4 and cleanPrimary:find(core, 1, true) ~= nil)
+                or (#stem >= 5 and cleanPrimary:find(stem, 1, true) ~= nil)
             then
                 drop = true
             end
@@ -518,6 +549,8 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot, plan)
         local gainStr = (vr and vr.FormatCopper and vr:FormatCopper(node.totalGainCopper)) or "profit"
         return string.format("|cffffd200Auction House:|r %s (%d items, +%s)",
             tostring(node.auctioneerName or "Auctioneer"), node.itemCount or 0, gainStr)
+    elseif node.kind == "discover_fp" then
+        return "|cffffd200Discover Flight Point:|r " .. tostring(node.fpName or (node.flightNode and node.flightNode.name) or "Flight Master")
     end
     local rec = graph and graph.quests and node.questID and graph.quests[node.questID]
     local qName = (rec and rec.name) or ("Quest " .. tostring(node.questID or ""))
@@ -1846,8 +1879,12 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
     local excludePreviewQuests = nil
     if isTravelPhase then
         primaryLine = "|cffffd200Travel:|r " .. (activeLeg.label or "Follow route")
-        dirStr = self:FormatPosPlace(activeLeg.to)
-        if dirStr then dirStr = "To: " .. dirStr end
+        if self:ShouldShowTravelPlace(activeLeg) then
+            dirStr = self:FormatPosPlace(activeLeg.to)
+            if dirStr then dirStr = "To: " .. dirStr end
+        else
+            dirStr = nil
+        end
     else
         if not first and mode == "auto" and preset == "turnins" then
             primaryLine = "|cffffd200All completed quests turned in!|r"
