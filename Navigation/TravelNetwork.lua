@@ -1054,9 +1054,11 @@ end
 
 local CUSTOM_FLIGHT_BRIDGE_SPECS = {
     -- Mount Hyjal (instanceID = 1)
-    { a = 3242, b = 559,  s = 52, i = 1 }, -- Tainted Foothills <-> Summit of Eternity
-    { a = 559,  b = 52,   s = 98, i = 1 }, -- Summit of Eternity <-> Everlook (Alliance)
-    { a = 559,  b = 53,   s = 98, i = 1 }, -- Summit of Eternity <-> Everlook (Horde)
+    { a = 3242, b = 559,  s = 52, i = 1 },  -- Tainted Foothills <-> Summit of Eternity
+    { a = 3242, b = 52,   s = 125, i = 1 }, -- Tainted Foothills <-> Everlook (Alliance)
+    { a = 3242, b = 53,   s = 125, i = 1 }, -- Tainted Foothills <-> Everlook (Horde)
+    { a = 559,  b = 52,   s = 98, i = 1 },  -- Summit of Eternity <-> Everlook (Alliance)
+    { a = 559,  b = 53,   s = 98, i = 1 },  -- Summit of Eternity <-> Everlook (Horde)
     -- Riverglades (instanceID = 0)
     { a = 3276, b = 5,    i = 0 }, -- Farholde Keep <-> Lakeshire
     { a = 3276, b = 45,   i = 0 }, -- Farholde Keep <-> Nethergarde Keep
@@ -1521,10 +1523,26 @@ function TravelNetwork:ObserveTaxiMap()
                                 local dx = (srcN.x or 0) - (dstN.x or 0)
                                 local dy = (srcN.y or 0) - (dstN.y or 0)
                                 local dist = math.sqrt(dx * dx + dy * dy)
+                                local estSec = math.max(25, math.floor(dist / 24 + 0.5))
+                                local estLen = math.floor(dist + 0.5)
                                 topoTbl[key] = {
                                     i = srcN.instanceID or 1,
-                                    s = math.max(25, math.floor(dist / 24 + 0.5)),
-                                    l = math.floor(dist + 0.5),
+                                    s = estSec,
+                                    l = estLen,
+                                    isTopology = true,
+                                }
+                                topoAdded = true
+                            end
+                            local revKey = tostring(dstID) .. "->" .. tostring(srcID)
+                            if not srcN.druidOnly and not dstN.druidOnly
+                                and not topoTbl[revKey]
+                                and not (static and static[dstID] and static[dstID][srcID])
+                            then
+                                local fwd = topoTbl[key]
+                                topoTbl[revKey] = {
+                                    i = fwd.i,
+                                    s = fwd.s,
+                                    l = fwd.l,
                                     isTopology = true,
                                 }
                                 topoAdded = true
@@ -1722,8 +1740,8 @@ TravelNetwork.ZONE_CROSSINGS = {
     { c = 1, a = { map = 1454, x = 1998.0,   y = -3610.0 }, b = { map = 1440, x = 2126.8,   y = -3581.1 } }, -- Orgrimmar <-> Ashenvale west
     { c = 1, a = { map = 1448, x = 7091.2,   y = -2118.8 }, b = { map = 1450, x = 7380.1,   y = -2206.9 }, requiresTimbermaw = true }, -- Felwood <-> Moonglade
     { c = 1, a = { map = 1448, x = 6953.2,   y = -2264.3 }, b = { map = 1452, x = 6897.5,   y = -2301.8 }, requiresTimbermaw = true }, -- Felwood <-> Winterspring
-    { c = 1, a = { map = 1450, x = 7380.1,   y = -2206.9 }, b = { map = 1452, x = 6897.5,   y = -2301.8 }, requiresTimbermaw = true }, -- Moonglade <-> Winterspring
-    { c = 1, a = { map = 1452, x = 4802.1,   y = -3967.8 }, b = { map = 2482, x = 4802.1,   y = -3965.5 } }, -- Winterspring <-> Mount Hyjal via Darkwhisper Gorge
+    { c = 1, a = { map = 1450, x = 7380.1,   y = -2206.9 }, b = { map = 1452, x = 6897.5,   y = -2301.8 }, requiresTimbermaw = true, extraYards = 2200 }, -- Moonglade <-> Winterspring
+    { c = 1, a = { map = 1452, x = 4802.1,   y = -3967.8 }, b = { map = 2482, x = 4802.1,   y = -3965.5 }, extraYards = 2600 }, -- Winterspring <-> Mount Hyjal via Darkwhisper Gorge
     { c = 1, a = { map = 1411, x = 1375.5,   y = -4370.4 }, b = { map = 1454, x = 1484.4,   y = -4416.8 } }, -- Durotar <-> Orgrimmar
     { c = 1, a = { map = 1411, x = 292.6,    y = -3929.4 }, b = { map = 1413, x = 274.8,    y = -3538.2 } }, -- Durotar <-> Barrens
     { c = 1, a = { map = 1454, x = 1708.6,   y = -3933.1 }, b = { map = 1413, x = 1612.5,   y = -3850.3 } }, -- Orgrimmar <-> Barrens
@@ -1776,7 +1794,7 @@ function TravelNetwork:BuildCrossingGraph(instanceID, timbermawBlocked)
         if cr and cr.c == inst and not (timbermawBlocked and cr.requiresTimbermaw) then
             local ia = addVert(cr.a)
             local ib = addVert(cr.b)
-            local w = CrossingEuclidean(cr.a.x, cr.a.y, cr.b.x, cr.b.y)
+            local w = CrossingEuclidean(cr.a.x, cr.a.y, cr.b.x, cr.b.y) + (cr.extraYards or 0)
             pairEdges[#pairEdges + 1] = { ia, ib, w }
         end
     end

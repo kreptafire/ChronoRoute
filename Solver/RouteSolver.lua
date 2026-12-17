@@ -2313,7 +2313,7 @@ end
 function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracle)
     oracle = oracle or CR.Navigation.TravelOracle
     if oracle and oracle.ClearCache then oracle:ClearCache(true, true) end
-    local budgetMs = (config and config.solverBudgetMs) or 4.0
+    local budgetMs = (config and config.solverBudgetMs) or 6.5
     local activeBudgetMs = budgetMs
     local curYieldFn = nil
     local job = {

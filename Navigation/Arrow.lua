@@ -641,6 +641,60 @@ function Arrow:EnsureFrame()
     end
     f.arrow = tex
 
+    -- Pre-allocated circular progress indicator shown instead of linear arrow while SmartRoute computes
+    local calcFrame = _G.CreateFrame("Frame", nil, f)
+    if calcFrame then
+        if calcFrame.SetSize then calcFrame:SetSize(36, 36) end
+        if calcFrame.SetPoint and tex then calcFrame:SetPoint("CENTER", tex, "CENTER", 0, 0) end
+
+        local cBg = calcFrame.CreateTexture and calcFrame:CreateTexture(nil, "BACKGROUND") or nil
+        if cBg then
+            if cBg.SetSize then cBg:SetSize(34, 34) end
+            if cBg.SetPoint then cBg:SetPoint("CENTER", calcFrame, "CENTER", 0, 0) end
+            if cBg.SetTexture then cBg:SetTexture("Interface\\COMMON\\Indicator-Gray") end
+            if cBg.SetVertexColor then cBg:SetVertexColor(0.08, 0.06, 0.02, 0.78) end
+            calcFrame.bg = cBg
+        end
+
+        local okCd, cd = pcall(_G.CreateFrame, "Cooldown", nil, calcFrame, "CooldownFrameTemplate")
+        if not okCd or not cd then
+            okCd, cd = pcall(_G.CreateFrame, "Cooldown", nil, calcFrame)
+        end
+        if okCd and cd then
+            if cd.SetAllPoints then cd:SetAllPoints(calcFrame) end
+            if cd.SetHideCountdownNumbers then cd:SetHideCountdownNumbers(true) end
+            if cd.SetDrawBling then cd:SetDrawBling(false) end
+            if cd.SetDrawEdge then cd:SetDrawEdge(true) end
+            if cd.SetDrawSwipe then cd:SetDrawSwipe(true) end
+            if cd.SetReverse then cd:SetReverse(true) end
+            if cd.SetSwipeTexture then cd:SetSwipeTexture("Interface\\CHARACTERFRAME\\TempPortraitAlphaMask") end
+            if cd.SetSwipeColor then cd:SetSwipeColor(1.0, 0.84, 0.18, 0.95) end
+            calcFrame.cooldown = cd
+        end
+
+        local cHole = calcFrame.CreateTexture and calcFrame:CreateTexture(nil, "OVERLAY", nil, 2) or nil
+        if cHole then
+            if cHole.SetSize then cHole:SetSize(22, 22) end
+            if cHole.SetPoint then cHole:SetPoint("CENTER", calcFrame, "CENTER", 0, 0) end
+            if cHole.SetTexture then cHole:SetTexture("Interface\\COMMON\\Indicator-Gray") end
+            if cHole.SetVertexColor then cHole:SetVertexColor(0.06, 0.05, 0.02, 0.94) end
+            calcFrame.hole = cHole
+        end
+
+        local cSpin = calcFrame.CreateTexture and calcFrame:CreateTexture(nil, "OVERLAY", nil, 3) or nil
+        if cSpin then
+            if cSpin.SetSize then cSpin:SetSize(34, 34) end
+            if cSpin.SetPoint then cSpin:SetPoint("CENTER", calcFrame, "CENTER", 0, 0) end
+            if cSpin.SetTexture then cSpin:SetTexture("Interface\\COMMON\\Indicator-Yellow") end
+            if cSpin.SetBlendMode then cSpin:SetBlendMode("ADD") end
+            if cSpin.SetAlpha then cSpin:SetAlpha(0.70) end
+            calcFrame.spinner = cSpin
+        end
+
+        if calcFrame.Hide then calcFrame:Hide() end
+        f.calcFrame = calcFrame
+    end
+
     local distText = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     if distText then
         if distText.SetPoint then distText:SetPoint("TOP", tex, "BOTTOM", 0, -2) end
@@ -684,6 +738,13 @@ local function ResolveWorldList(pts)
     return out
 end
 
+local function HideCalcIndicator(self, f)
+    if f and f.calcFrame and f.calcFrame.Hide and (not f.calcFrame.IsShown or f.calcFrame:IsShown()) then
+        f.calcFrame:Hide()
+    end
+    self._lastCalcPctQ = nil
+end
+
 function Arrow:SetTarget(target)
     self.target = target
     if self.target then
@@ -702,14 +763,28 @@ function Arrow:SetTarget(target)
     self._lastCell = nil
     self._lastColorKey = nil
     self._lastDistText = nil
+    self._lastCalcPctQ = nil
     self:RefreshNow()
 end
 
-function Arrow:UpdatePolyline(polyline)
+function Arrow:SetSmartPathState(isSmartPath, awaitingSmartPath)
+    if not self.target then return end
+    self.target.isSmartPath = (isSmartPath == true)
+    self.target.awaitingSmartPath = (awaitingSmartPath == true) and not self.target.isSmartPath
+    self:RefreshNow()
+end
+
+function Arrow:UpdatePolyline(polyline, isSmartPath)
     if not self.target then return end
     self.target.polyline = polyline
     self.target.worldPolyline = ResolveWorldList(polyline)
     self.target.polylineCumRem = BuildPolylineCumRem(self.target.worldPolyline)
+    if isSmartPath ~= nil then
+        self.target.isSmartPath = (isSmartPath == true)
+        if isSmartPath == true then
+            self.target.awaitingSmartPath = false
+        end
+    end
     self._lastAreaEvalRev = nil
     self._lastDistText = nil
     self:RefreshNow()
@@ -745,7 +820,10 @@ function Arrow:Clear()
     self._lastColorKey = nil
     self._lastDistText = nil
     self._lastDescText = nil
+    self._lastCalcPctQ = nil
+    self._calcSpinAngle = nil
     if self.frame then
+        HideCalcIndicator(self, self.frame)
         if not self:IsLocked() then
             if self.frame.arrow and self.frame.arrow.Show then self.frame.arrow:Show() end
             if self.frame.distText and self.frame.distText.SetText then self.frame.distText:SetText("Unlocked") end
@@ -780,10 +858,12 @@ function Arrow:RefreshNow(elapsed, opts)
     local f = self:EnsureFrame()
     if not f then return end
     if CR.Config and CR.Config.Get and CR.Config:Get("showArrow") == false then
+        HideCalcIndicator(self, f)
         if not f.IsShown or f:IsShown() then f:Hide() end
         return
     end
     if not self.target or not self.target.pos then
+        HideCalcIndicator(self, f)
         if not self:IsLocked() then
             if f.arrow and f.arrow.Show and (not f.arrow.IsShown or not f.arrow:IsShown()) then f.arrow:Show() end
             if f.distText and f.distText.SetText and self._lastDistText ~= "Unlocked" then
@@ -844,6 +924,7 @@ function Arrow:RefreshNow(elapsed, opts)
     end
 
     if suppressed then
+        HideCalcIndicator(self, f)
         if not f.arrow.IsShown or f.arrow:IsShown() then f.arrow:Hide() end
         if self._lastDistText ~= "" then
             self._lastDistText = ""
@@ -855,11 +936,12 @@ function Arrow:RefreshNow(elapsed, opts)
         return
     end
 
-    if not f.arrow.IsShown or not f.arrow:IsShown() then f.arrow:Show() end
     local net = CR.Navigation.TravelNetwork
     local wp = (livePos and livePos._isWorld and livePos) or (net and net:ToWorldPos(livePos)) or livePos
     local wt = self.target.worldPos or (net and net:ToWorldPos(self.target.pos)) or self.target.pos
     if not wp or not wt or not IsSafeNumber(wp.x) or not IsSafeNumber(wp.y) or not IsSafeNumber(wt.x) or not IsSafeNumber(wt.y) then
+        HideCalcIndicator(self, f)
+        if not f.arrow.IsShown or not f.arrow:IsShown() then f.arrow:Show() end
         if self._lastDistText ~= "Location Unavailable" then
             self._lastDistText = "Location Unavailable"
             f.distText:SetText("Location Unavailable")
@@ -870,6 +952,8 @@ function Arrow:RefreshNow(elapsed, opts)
         return
     end
     if (wp.instanceID or 1) ~= (wt.instanceID or 1) then
+        HideCalcIndicator(self, f)
+        if not f.arrow.IsShown or not f.arrow:IsShown() then f.arrow:Show() end
         if self._lastDistText ~= "Cross-Continent" then
             self._lastDistText = "Cross-Continent"
             f.distText:SetText("Cross-Continent")
@@ -878,6 +962,56 @@ function Arrow:RefreshNow(elapsed, opts)
         if not f.IsShown or not f:IsShown() then f:Show() end
         return
     end
+
+    local dt = IsSafeNumber(elapsed) and elapsed > 0 and elapsed or nil
+    local now = _G.GetTime and _G.GetTime()
+    if not dt and IsSafeNumber(now) then
+        if IsSafeNumber(self._lastRefreshTime) and now > self._lastRefreshTime then
+            dt = now - self._lastRefreshTime
+        end
+    end
+    if IsSafeNumber(now) then
+        self._lastRefreshTime = now
+    end
+
+    local tp = CR.Navigation and CR.Navigation.TerrainPathfinder
+    local isSmartCalc = (self.target.isSmartPath ~= true)
+        and (self.target.awaitingSmartPath == true)
+        and (tp ~= nil and type(tp.IsCalculating) == "function" and tp:IsCalculating() == true)
+    if isSmartCalc and f.calcFrame then
+        if not f.arrow.IsShown or f.arrow:IsShown() then f.arrow:Hide() end
+        if f.calcFrame.Show and (not f.calcFrame.IsShown or not f.calcFrame:IsShown()) then f.calcFrame:Show() end
+        local progress = (tp.GetCalculatingProgress and tp:GetCalculatingProgress()) or 0.25
+        local pctQ = math.floor(progress * 50 + 0.5)
+        if self._lastCalcPctQ ~= pctQ then
+            self._lastCalcPctQ = pctQ
+            if f.calcFrame.cooldown and type(f.calcFrame.cooldown.SetCooldown) == "function" then
+                local startT = (IsSafeNumber(now) and now or 100) - progress * 10
+                pcall(f.calcFrame.cooldown.SetCooldown, f.calcFrame.cooldown, startT, 10)
+            end
+        end
+        self._calcSpinAngle = ((self._calcSpinAngle or 0) + (dt or 0.016) * 4.5) % FULL_TURN
+        if f.calcFrame.spinner and type(f.calcFrame.spinner.SetRotation) == "function" then
+            f.calcFrame.spinner:SetRotation(self._calcSpinAngle)
+        end
+        local calcMsg = "Calculating smart route..."
+        if self._lastDistText ~= calcMsg then
+            self._lastDistText = calcMsg
+            f.distText:SetText(calcMsg)
+        end
+        local title = self.target.title or ""
+        local sub = self.target.subtitle
+        if self._lastCombinedTitle ~= title or self._lastCombinedSub ~= sub or self._lastDescText == nil then
+            self._lastCombinedTitle = title
+            self._lastCombinedSub = sub
+            SetDescText(self, f, sub and (title .. "\n" .. sub) or title)
+        end
+        if not f.IsShown or not f:IsShown() then f:Show() end
+        return
+    end
+
+    HideCalcIndicator(self, f)
+    if not f.arrow.IsShown or not f.arrow:IsShown() then f.arrow:Show() end
 
     local facing = 0
     if _G.GetPlayerFacing then
@@ -895,16 +1029,6 @@ function Arrow:RefreshNow(elapsed, opts)
     local northDelta = aim.x - wp.x
     local rawBearing = math.atan2(westDelta, northDelta)
 
-    local dt = IsSafeNumber(elapsed) and elapsed > 0 and elapsed or nil
-    local now = _G.GetTime and _G.GetTime()
-    if not dt and IsSafeNumber(now) then
-        if IsSafeNumber(self._lastRefreshTime) and now > self._lastRefreshTime then
-            dt = now - self._lastRefreshTime
-        end
-    end
-    if IsSafeNumber(now) then
-        self._lastRefreshTime = now
-    end
     local smoothBearing = self:SmoothWorldBearing(rawBearing, dt or 0.016)
     local displayAngle = NormalizeAngle(smoothBearing - facing)
 

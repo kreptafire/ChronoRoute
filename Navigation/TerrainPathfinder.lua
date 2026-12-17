@@ -5,12 +5,12 @@ CR = CR or _G.ChronoRoute
 local TerrainPathfinder = {}
 CR.Navigation.TerrainPathfinder = TerrainPathfinder
 
-TerrainPathfinder.BUDGET_MS = 2.5
+TerrainPathfinder.BUDGET_MS = 4.0
 TerrainPathfinder.OFF_PATH_YARDS = 45
 TerrainPathfinder.START_BUCKET_YARDS = 16
 TerrainPathfinder.CACHE_MAX = 40
 TerrainPathfinder.CHECK_INTERVAL = 0.5
-TerrainPathfinder.BRANCH_BUDGET_MS = 1.25
+TerrainPathfinder.BRANCH_BUDGET_MS = 2.0
 TerrainPathfinder.branchQueue = {}
 TerrainPathfinder.activeBranchJob = nil
 
@@ -183,6 +183,30 @@ function TerrainPathfinder:ClearCache()
     mobOverrideOrder = {}
 end
 
+local function ClearArrowAwaitingSmartPath()
+    local arr = CR.Navigation and CR.Navigation.Arrow
+    if arr and arr.target and arr.target.awaitingSmartPath then
+        arr.target.awaitingSmartPath = false
+        if arr.RefreshNow then
+            arr:RefreshNow()
+        end
+    end
+end
+
+function TerrainPathfinder:IsCalculating()
+    return self.activeJob ~= nil
+end
+
+function TerrainPathfinder:GetCalculatingProgress()
+    local job = self.activeJob
+    if not job then return nil end
+    local now = (_G.GetTime and _G.GetTime()) or 0
+    local elapsed = math.max(0, now - (job.startedAt or now))
+    local steps = job.steps or 0
+    local p = 1 - math.exp(-0.18 * steps - 0.55 * elapsed)
+    return math.max(0.08, math.min(0.94, p))
+end
+
 function TerrainPathfinder:Cancel()
     self.activeJob = nil
     self.activeDestKey = nil
@@ -202,6 +226,7 @@ function TerrainPathfinder:Cancel()
     self._failedCount = nil
     self.branchQueue = {}
     self.activeBranchJob = nil
+    ClearArrowAwaitingSmartPath()
 end
 
 local function IsGhostSnapshot(snapshot)
@@ -686,6 +711,7 @@ function TerrainPathfinder:StepActiveJob(budgetMs)
 
     local prof = CR.Profiler
     local t0, m0 = prof and prof:Begin("TerrainPathfinder:StepActiveJob")
+    job.steps = (job.steps or 0) + 1
     job.deadline = ClockMs() + (budgetMs or self.BUDGET_MS)
     local ok, res = coroutine.resume(job.co)
     if not ok then
@@ -695,6 +721,7 @@ function TerrainPathfinder:StepActiveJob(budgetMs)
         if CR and CR.Debug then
             CR:Debug("TerrainPathfinder coroutine error:", tostring(res))
         end
+        ClearArrowAwaitingSmartPath()
         if prof and t0 then prof:End("TerrainPathfinder:StepActiveJob", t0, m0, "err") end
         return false
     end
@@ -732,6 +759,7 @@ function TerrainPathfinder:StepActiveJob(budgetMs)
                 self._failedDestKey = job.destKey
                 self._failedAt = (_G.GetTime and _G.GetTime()) or 0
                 self._failedFrom = job.fromPos
+                ClearArrowAwaitingSmartPath()
             end
         elseif type(res) == "table" and res.state == "unavailable"
             and (res.reason == "data" or (_G.InCombatLockdown and _G.InCombatLockdown()))
@@ -742,11 +770,13 @@ function TerrainPathfinder:StepActiveJob(budgetMs)
                 onReady = job.onReady,
                 destKey = job.destKey,
             }
+            ClearArrowAwaitingSmartPath()
         else
             self._failedCount = (self._failedDestKey == job.destKey and (self._failedCount or 0) or 0) + 1
             self._failedDestKey = job.destKey
             self._failedAt = (_G.GetTime and _G.GetTime()) or 0
             self._failedFrom = job.fromPos
+            ClearArrowAwaitingSmartPath()
         end
         if prof and t0 then prof:End("TerrainPathfinder:StepActiveJob", t0, m0, "done") end
         return false
@@ -1032,6 +1062,8 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
         toPos = wTo,
         onReady = onReady,
         deadline = 0,
+        startedAt = (_G.GetTime and _G.GetTime()) or 0,
+        steps = 0,
         co = coroutine.create(function()
             local res = resolveRawRoute()
             if IsUsableRouteResult(res) and not isGhost then

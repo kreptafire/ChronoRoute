@@ -25,6 +25,9 @@ RouteQuestTracker.HIGHLIGHT_GLOW_COLOR = { 1.00, 0.84, 0.28, 0.24 }
 RouteQuestTracker.HIGHLIGHT_BAR_COLOR = { 1.00, 0.82, 0.24, 0.92 }
 RouteQuestTracker.HIGHLIGHT_BORDER_COLOR = { 1.00, 0.84, 0.26, 0.50 }
 RouteQuestTracker.HIGHLIGHT_HEADER_TEXT_COLOR = { 1.00, 0.92, 0.42, 1.00 }
+RouteQuestTracker.HIGHLIGHT_TOP_PAD = 8
+RouteQuestTracker.HIGHLIGHT_BOTTOM_PAD = 3
+RouteQuestTracker.TRACKER_ROUTE_BTN_SIZE = 12
 
 local blockHighlights = setmetatable({}, { __mode = "k" })
 local highlightedBlocks = setmetatable({}, { __mode = "k" })
@@ -102,8 +105,8 @@ local function EnsureQuestRouteButton(parent, cacheTable, size)
     local icon = btn.CreateTexture and btn:CreateTexture(nil, "ARTWORK") or nil
     if icon then
         if icon.SetPoint then
-            icon:SetPoint("TOPLEFT", btn, "TOPLEFT", 1, -1)
-            icon:SetPoint("BOTTOMRIGHT", btn, "BOTTOMRIGHT", -1, 1)
+            icon:SetPoint("TOPLEFT", btn, "TOPLEFT", 0.5, -0.5)
+            icon:SetPoint("BOTTOMRIGHT", btn, "BOTTOMRIGHT", -0.5, 0.5)
         end
         if icon.SetTexture then
             icon:SetTexture("Interface\\AddOns\\ChronoRoute\\Assets\\Icon.tga")
@@ -456,6 +459,40 @@ local function FindBlockPOIButton(blk)
     return nil
 end
 
+local function ComputeTrackerRouteButtonYOffset(blk, poiBtn, btnSize)
+    local bPad = RouteQuestTracker.HIGHLIGHT_BOTTOM_PAD or 3
+    local innerBottomPad = 2
+    if poiBtn then
+        local pBot = type(poiBtn.GetBottom) == "function" and poiBtn:GetBottom() or nil
+        local bBot = blk and type(blk.GetBottom) == "function" and blk:GetBottom() or nil
+        if type(pBot) == "number" and type(bBot) == "number" and pBot > (bBot - bPad) then
+            local hlBottom = bBot - bPad
+            local avail = pBot - (hlBottom + innerBottomPad)
+            local maxDown = math.max(0, avail - btnSize)
+            local gap = math.min(maxDown, math.min(5, math.floor(maxDown * 0.5 + 0.5)))
+            return -gap
+        end
+        local bH = blk and type(blk.GetHeight) == "function" and blk:GetHeight() or nil
+        if type(bH) == "number" and bH > 0 then
+            local pH = type(poiBtn.GetHeight) == "function" and poiBtn:GetHeight() or nil
+            if type(pH) ~= "number" or pH <= 0 or pH > 32 then
+                pH = 20
+            end
+            local avail = (bH + bPad - innerBottomPad) - pH
+            local maxDown = math.max(0, avail - btnSize)
+            local gap = math.min(maxDown, math.min(5, math.floor(maxDown * 0.5 + 0.5)))
+            return -gap
+        end
+        return -3
+    end
+    local bH = blk and type(blk.GetHeight) == "function" and blk:GetHeight() or nil
+    if type(bH) == "number" and bH > 0 then
+        local maxTopDown = math.max(18, math.floor(bH + bPad - innerBottomPad - btnSize + 0.5))
+        return -math.min(24, maxTopDown)
+    end
+    return -24
+end
+
 function RouteQuestTracker:UpdateTrackerRouteButtons(plan, snapshot, trackerOverride)
     if not _G.CreateFrame then return end
     local curMode = CR.Config and CR.Config.Get and CR.Config:Get("mode")
@@ -505,14 +542,16 @@ function RouteQuestTracker:UpdateTrackerRouteButtons(plan, snapshot, trackerOver
     end
 
     for blk, qID in pairs(desired) do
-        local btn = EnsureQuestRouteButton(blk, blockRouteButtons, 14)
+        local btnSize = self.TRACKER_ROUTE_BTN_SIZE or 12
+        local btn = EnsureQuestRouteButton(blk, blockRouteButtons, btnSize)
         if btn then
             if btn.ClearAllPoints then btn:ClearAllPoints() end
             local poiBtn = FindBlockPOIButton(blk)
+            local yOff = ComputeTrackerRouteButtonYOffset(blk, poiBtn, btnSize)
             if poiBtn and btn.SetPoint then
-                btn:SetPoint("TOP", poiBtn, "BOTTOM", 0, -5)
+                btn:SetPoint("TOP", poiBtn, "BOTTOM", 0, yOff)
             elseif btn.SetPoint then
-                btn:SetPoint("TOP", blk, "TOPLEFT", -16, -27)
+                btn:SetPoint("TOP", blk, "TOPLEFT", -16, yOff)
             end
             if btn.SetFrameLevel and blk.GetFrameLevel then
                 btn:SetFrameLevel((blk:GetFrameLevel() or 1) + 8)

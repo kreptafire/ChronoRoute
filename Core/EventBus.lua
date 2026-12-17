@@ -15,12 +15,12 @@ local BackgroundScheduler = {
     HEAVY_FRAME_MS = 30.0,
     HEAVY_EMA_MS = 28.0,
     MAX_CONSECUTIVE_SKIPS = 3,
-    NORMAL_MIN_INTERVAL = 0.004,
+    NORMAL_MIN_INTERVAL = 0.001,
     COMBAT_MIN_INTERVAL = 0.080,
     BUDGET_CAPS = {
-        solver = 4.00,
-        terrain = 2.50,
-        terrain_branch = 1.25,
+        solver = 6.50,
+        terrain = 4.00,
+        terrain_branch = 2.00,
     },
     COMBAT_BUDGET_CAPS = {
         solver = 0.35,
@@ -437,10 +437,13 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         local isTransportLeg = (legKind == "taxi" or legKind == "boat" or legKind == "zeppelin" or legKind == "tram" or legKind == "portal" or legKind == "spell" or legKind == "item_teleport" or legKind == "hearth")
         local inQuestArea = (areaRes and areaRes.mode == "in_area") == true
         local hasRealFlightPath = false
+        local hasSmartPath = false
+        local tpNav = CR.Navigation.TerrainPathfinder
+        local curInst = (wSteer and wSteer.instanceID) or (snapshot.position and snapshot.position.instanceID) or 1
 
         if isTransportLeg then
-            if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.Cancel then
-                CR.Navigation.TerrainPathfinder:Cancel()
+            if tpNav and tpNav.Cancel then
+                tpNav:Cancel()
             end
             if legKind == "taxi" and CR.Navigation.TravelOracle.GetFlightPathPolyline then
                 polyline, hasRealFlightPath = CR.Navigation.TravelOracle:GetFlightPathPolyline(snapshot.position, steerPos, activeLeg, snapshot)
@@ -450,18 +453,18 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 polyline = CR.Navigation.TravelOracle:GetGroundPolyline(snapshot.position, steerPos, snapshot)
             end
         else
-            local tp = CR.Navigation.TerrainPathfinder
-            local reusable = tp and tp.GetReusablePath
-                and tp:GetReusablePath(snapshot.position, steerPos, snapshot, { inQuestArea = inQuestArea })
+            local reusable = tpNav and tpNav.GetReusablePath
+                and tpNav:GetReusablePath(snapshot.position, steerPos, snapshot, { inQuestArea = inQuestArea })
                 or nil
-            local curInst = (wSteer and wSteer.instanceID) or (snapshot.position and snapshot.position.instanceID) or 1
             if reusable and #reusable >= 2 then
                 polyline = reusable
+                hasSmartPath = true
             elseif (not destChanged or prevSteerNodeID == first.id)
                 and CR.Navigation.MapLines and CR.Navigation.MapLines.rawPoints and #CR.Navigation.MapLines.rawPoints >= 3
-                and tp and tp.IsAvailable and tp:IsAvailable(curInst)
+                and tpNav and tpNav.activePath and tpNav.IsAvailable and tpNav:IsAvailable(curInst)
             then
                 polyline = CR.Navigation.MapLines.rawPoints
+                hasSmartPath = true
             else
                 polyline = CR.Navigation.TravelOracle:GetGroundPolyline(snapshot.position, steerPos, snapshot)
             end
@@ -528,6 +531,8 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
             })
         end
         if CR.Navigation.Arrow and CR.Navigation.Arrow.SetTarget then
+            local canSmartCalc = (not isTransportLeg) and (not suppress) and (not hasSmartPath)
+                and (tpNav ~= nil and tpNav.IsAvailable and tpNav:IsAvailable(curInst) == true)
             CR.Navigation.Arrow:SetTarget({
                 pos = steerPos,
                 polyline = polyline,
@@ -537,6 +542,8 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 travelMode = legKind,
                 hasRealFlightPath = hasRealFlightPath,
                 suppressed = suppress,
+                isSmartPath = hasSmartPath,
+                awaitingSmartPath = canSmartCalc,
             })
         end
         if not isTransportLeg and CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.RequestPath then
@@ -549,7 +556,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 steerPos,
                 snapshot,
                 { inQuestArea = inQuestArea, fallbackGoal = primaryEdge },
-                function(smartPoints)
+                function(smartPoints, isFinal)
                     if EventBus._lastSteerKey ~= steerKey or type(smartPoints) ~= "table" or #smartPoints < 2 then
                         return
                     end
@@ -563,8 +570,20 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                 local sp = (snapshot and snapshot.travelSpeedYPS)
                                     or (CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.GROUND_SPEED_YPS)
                                     or 11.2
+                                local prevSec = curLeg.seconds
+                                local newSec = pathLen / math.max(1, sp)
                                 curLeg.pathLengthYards = pathLen
-                                curLeg.seconds = pathLen / math.max(1, sp)
+                                curLeg.seconds = newSec
+                                if isFinal ~= false and curLeg.flightNode ~= nil
+                                    and type(prevSec) == "number" and newSec >= 300 and (newSec - prevSec) >= 180
+                                    and EventBus._geodesicReplanKey ~= steerKey
+                                then
+                                    EventBus._geodesicReplanKey = steerKey
+                                    if CR.Navigation.TravelOracle then
+                                        CR.Navigation.TravelOracle._committedJourney = nil
+                                    end
+                                    EventBus:MarkDirty("geodesic_walk_replan", false, 0.25)
+                                end
                             end
                         end
                     end
@@ -572,10 +591,15 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                         CR.Navigation.MapLines:SetRoute(smartPoints, suppress, isTravelPhase, legKind)
                     end
                     if CR.Navigation.Arrow and CR.Navigation.Arrow.UpdatePolyline then
-                        CR.Navigation.Arrow:UpdatePolyline(smartPoints)
+                        CR.Navigation.Arrow:UpdatePolyline(smartPoints, true)
                     end
                 end
             )
+            if CR.Navigation.Arrow and CR.Navigation.Arrow.SetSmartPathState then
+                local tpCalc = tpNav and tpNav.IsCalculating and tpNav:IsCalculating() == true or false
+                local tpHasSmart = hasSmartPath or (not tpCalc and tpNav and tpNav.activePath ~= nil)
+                CR.Navigation.Arrow:SetSmartPathState(tpHasSmart, tpCalc)
+            end
             if not suppress and type(objectiveAreas) == "table" and #objectiveAreas >= 2
                 and CR.Navigation.TerrainPathfinder.RequestSecondaryBranchPaths
             then
@@ -1531,7 +1555,7 @@ function EventBus:PumpJob()
         return
     end
     local sched = CR.BackgroundScheduler
-    local reqBudget = CR.Config and CR.Config.Get and CR.Config:Get("solverBudgetMs") or 4.0
+    local reqBudget = CR.Config and CR.Config.Get and CR.Config:Get("solverBudgetMs") or 6.5
     local canRun, effBudget = true, reqBudget
     if sched and sched.AcquireSlice then
         canRun, effBudget = sched:AcquireSlice("solver", reqBudget)

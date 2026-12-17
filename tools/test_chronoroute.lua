@@ -9277,23 +9277,27 @@ do
     local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
     local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
 
-    -- 1) Gentle frame budgets & migration of legacy solverBudgetMs 5/1.5/2.0 -> 4.0
-    assertEq(CR.Config.DEFAULTS.solverBudgetMs, 4.0, "Default solverBudgetMs must be 4.0ms for fast route calculation")
-    assertEq(tp.BUDGET_MS, 2.5, "TerrainPathfinder BUDGET_MS must be 2.5ms")
-    assertEq(tp.BRANCH_BUDGET_MS, 1.25, "TerrainPathfinder BRANCH_BUDGET_MS must be 1.25ms")
+    -- 1) Gentle frame budgets & migration of legacy solverBudgetMs 5/1.5/2.0/4.0 -> 6.5
+    assertEq(CR.Config.DEFAULTS.solverBudgetMs, 6.5, "Default solverBudgetMs must be 6.5ms for fast route calculation")
+    assertEq(tp.BUDGET_MS, 4.0, "TerrainPathfinder BUDGET_MS must be 4.0ms")
+    assertEq(tp.BRANCH_BUDGET_MS, 2.0, "TerrainPathfinder BRANCH_BUDGET_MS must be 2.0ms")
     local savedLegacyDB = _G.ChronoRouteDB
     _G.ChronoRouteDB = { solverBudgetMs = 5 }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 4.0, "Config:Init must migrate legacy solverBudgetMs=5 to 4.0ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 6.5, "Config:Init must migrate legacy solverBudgetMs=5 to 6.5ms")
     assertEq(_G.ChronoRouteDB._migratedSmoothSolverBudget, true, "Migration flag must be recorded")
     _G.ChronoRouteDB = { solverBudgetMs = 1.5, _migratedSmoothSolverBudget = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 4.0, "Config:Init must migrate solverBudgetMs=1.5 to 4.0ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 6.5, "Config:Init must migrate solverBudgetMs=1.5 to 6.5ms")
     assertEq(_G.ChronoRouteDB._migratedSmartRouterBudgetV2, true, "V2 smart router budget migration flag must be recorded")
     _G.ChronoRouteDB = { solverBudgetMs = 2.0, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 4.0, "Config:Init must migrate solverBudgetMs=2.0 to 4.0ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 6.5, "Config:Init must migrate solverBudgetMs=2.0 to 6.5ms")
     assertEq(_G.ChronoRouteDB._migratedSolverBudgetV3, true, "V3 solver budget migration flag must be recorded")
+    _G.ChronoRouteDB = { solverBudgetMs = 4.0, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true, _migratedSolverBudgetV3 = true }
+    CR.Config:Init()
+    assertEq(CR.Config:Get("solverBudgetMs"), 6.5, "Config:Init must migrate solverBudgetMs=4.0 to 6.5ms")
+    assertEq(_G.ChronoRouteDB._migratedSolverBudgetV4, true, "V4 solver budget migration flag must be recorded")
     _G.ChronoRouteDB = savedLegacyDB
     CR.Config:Init()
 
@@ -13437,10 +13441,10 @@ do
     local bPlain = rqt:GetBlockRouteButton(blkPlain)
     local bItem = rqt:GetBlockRouteButton(blkWithItem)
     assertTrue(bPlain ~= nil and bPlain.icon ~= nil, "Plain tracker block must have Route button with icon")
-    assertEq(bPlain._w, 14, "Tracker Route button width must be 14px")
-    assertEq(bPlain._h, 14, "Tracker Route button height must be 14px")
-    assertEq(bItem._w, 14, "POI-anchored Route button width must be 14px")
-    assertEq(bItem._h, 14, "POI-anchored Route button height must be 14px")
+    assertEq(bPlain._w, 12, "Tracker Route button width must be 12px")
+    assertEq(bPlain._h, 12, "Tracker Route button height must be 12px")
+    assertEq(bItem._w, 12, "POI-anchored Route button width must be 12px")
+    assertEq(bItem._h, 12, "POI-anchored Route button height must be 12px")
     assertEq(bPlain.bg, nil, "Route button must NOT have an opaque background rectangle")
     assertEq(bPlain.glow, nil, "Route button must NOT have a square glow overlay")
     assertEq(bPlain.icon._color, nil, "Route icon must NOT replace Icon.tga with SetColorTexture")
@@ -13450,10 +13454,10 @@ do
         "Inactive Route icon must stay muted silver via SetVertexColor")
 
     assertTrue(#bItem._points >= 1 and bItem._points[1][1] == "TOP" and bItem._points[1][2] == fakePoiBtn and bItem._points[1][3] == "BOTTOM"
-        and bItem._points[1][5] <= -4,
-        "Route button must anchor TOP to BOTTOM of poiButton beneath the ? pin (y <= -4), clear of ItemButton")
+        and bItem._points[1][5] <= -2,
+        "Route button must anchor TOP to BOTTOM of poiButton beneath the ? pin (y <= -2), clear of ItemButton")
     assertTrue(#bPlain._points >= 1 and bPlain._points[1][1] == "TOP" and bPlain._points[1][3] == "TOPLEFT"
-        and bPlain._points[1][4] <= -12 and bPlain._points[1][5] <= -25,
+        and bPlain._points[1][4] <= -12 and bPlain._points[1][5] <= -20,
         "Fallback Route button without poiButton must anchor in the left pin gutter beneath the pin")
 
     -- Verify usable item block without poiButton still stays safely in the left pin gutter (away from right edge)
@@ -13953,24 +13957,24 @@ do
     assertTrue(math.abs(secCityAdj - expCityAdj) < 1.0, "CITY_ADJACENT_ZONES walk (Stormwind <-> Elwynn) must keep 1.0x factor")
 
     -- 4) Smart router OOC budget bump while preserving same-frame mutex and combat caps
-    assertEq(tp.BUDGET_MS, 2.5, "TerrainPathfinder BUDGET_MS bumped to 2.5ms")
-    assertEq(tp.BRANCH_BUDGET_MS, 1.25, "TerrainPathfinder BRANCH_BUDGET_MS bumped to 1.25ms")
-    assertEq(sched.NORMAL_MIN_INTERVAL, 0.004, "BackgroundScheduler NORMAL_MIN_INTERVAL bumped to 0.004s")
-    assertEq(sched.BUDGET_CAPS.terrain, 2.50, "BackgroundScheduler OOC terrain cap bumped to 2.50ms")
-    assertEq(sched.BUDGET_CAPS.terrain_branch, 1.25, "BackgroundScheduler OOC branch cap bumped to 1.25ms")
-    assertEq(sched.BUDGET_CAPS.solver, 4.00, "BackgroundScheduler OOC solver cap bumped to 4.00ms")
+    assertEq(tp.BUDGET_MS, 4.0, "TerrainPathfinder BUDGET_MS bumped to 4.0ms")
+    assertEq(tp.BRANCH_BUDGET_MS, 2.0, "TerrainPathfinder BRANCH_BUDGET_MS bumped to 2.0ms")
+    assertEq(sched.NORMAL_MIN_INTERVAL, 0.001, "BackgroundScheduler NORMAL_MIN_INTERVAL set to 0.001s")
+    assertEq(sched.BUDGET_CAPS.terrain, 4.00, "BackgroundScheduler OOC terrain cap bumped to 4.00ms")
+    assertEq(sched.BUDGET_CAPS.terrain_branch, 2.00, "BackgroundScheduler OOC branch cap bumped to 2.00ms")
+    assertEq(sched.BUDGET_CAPS.solver, 6.50, "BackgroundScheduler OOC solver cap bumped to 6.50ms")
 
     local savedCombat91 = _G.InCombatLockdown
     sched:Reset()
     _G.InCombatLockdown = function() return false end
     sched:OnFrame(0.016)
     local okT91, bT91 = sched:AcquireSlice("terrain", tp.BUDGET_MS, 300.0)
-    assertTrue(okT91 and math.abs(bT91 - 2.50) < 1e-6, "OOC terrain slice must grant 2.50ms")
-    local okS91, _ = sched:AcquireSlice("solver", 4.0, 300.0)
+    assertTrue(okT91 and math.abs(bT91 - 4.00) < 1e-6, "OOC terrain slice must grant 4.00ms")
+    local okS91, _ = sched:AcquireSlice("solver", 6.5, 300.0)
     assertEq(okS91, false, "Same-frame mutex must still block second slice on same frame")
     sched:OnFrame(0.016)
-    local okBr91, bBr91 = sched:AcquireSlice("terrain_branch", tp.BRANCH_BUDGET_MS, 300.005)
-    assertTrue(okBr91 and math.abs(bBr91 - 1.25) < 1e-6, "OOC terrain_branch slice must grant 1.25ms after 4ms")
+    local okBr91, bBr91 = sched:AcquireSlice("terrain_branch", tp.BRANCH_BUDGET_MS, 300.002)
+    assertTrue(okBr91 and math.abs(bBr91 - 2.00) < 1e-6, "OOC terrain_branch slice must grant 2.00ms after 2ms")
 
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)
@@ -14305,14 +14309,14 @@ do
         },
     }
 
-    -- 1) Custom Forever Hyjal hub routes through Everlook (52) & Summit of Eternity (559), never rocket shortcut
+    -- 1) Custom Forever Hyjal hub routes through Everlook (52), never rocket shortcut
     local r28_3242 = assert(net:ComputeFlightRoute(n28, n3242, snapKal), "Route 28->3242 must succeed via custom bridges")
     assertTrue(r28_3242.seconds > 250, "Astranaar -> Tainted Foothills must include intermediate bridge hops (>250s), got " .. tostring(r28_3242.seconds))
-    local saw559a = false
+    local saw52a = false
     for _, hid in ipairs(r28_3242.hops or {}) do
-        if hid == 559 then saw559a = true end
+        if hid == 52 then saw52a = true end
     end
-    assertTrue(saw559a, "Astranaar -> Tainted Foothills route must traverse Summit of Eternity (559)")
+    assertTrue(saw52a, "Astranaar -> Tainted Foothills route must traverse Everlook (52)")
 
     local r3242_79 = assert(net:ComputeFlightRoute(n3242, n79, snapKal), "Route 3242->79 must succeed via 559 -> 52 + DB2")
     assertTrue(r3242_79.seconds > 700, "Tainted Foothills -> Marshal's Refuge must exceed 700s (no 336s teleport), got " .. tostring(r3242_79.seconds))
@@ -14794,6 +14798,267 @@ do
     CR.currentPlan = savedPrevPlan
     CR.lastSnapshot = savedPrevSnap
     guid:InvalidateCache()
+end
+
+do
+    print("[Test 97] Tracker button centering, V4 OOC budget bump, Moonglade-Hyjal FP routing & Arrow calculating ring")
+
+    -- 1. V4 OOC budget bump preserves custom non-legacy values and combat caps
+    local cfg = CR.Config
+    local sched = CR.BackgroundScheduler
+    local tp = CR.Navigation.TerrainPathfinder
+    local savedDB = _G.ChronoRouteDB
+    _G.ChronoRouteDB = {
+        solverBudgetMs = 8.0,
+        _migratedSmoothSolverBudget = true,
+        _migratedSmartRouterBudgetV2 = true,
+        _migratedSolverBudgetV3 = true,
+    }
+    cfg:Init()
+    assertEq(cfg:Get("solverBudgetMs"), 8.0, "V4 migration must preserve custom user solverBudgetMs")
+    _G.ChronoRouteDB = {
+        solverBudgetMs = 4.0,
+        _migratedSmoothSolverBudget = true,
+        _migratedSmartRouterBudgetV2 = true,
+        _migratedSolverBudgetV3 = true,
+    }
+    cfg:Init()
+    assertEq(cfg:Get("solverBudgetMs"), 6.5, "V4 migration must bump legacy 4.0ms to 6.5ms")
+    _G.ChronoRouteDB = savedDB
+    cfg:Init()
+
+    local savedCombat97 = _G.InCombatLockdown
+    sched:Reset()
+    _G.InCombatLockdown = function() return false end
+    sched:OnFrame(0.016)
+    local okS97, bS97 = sched:AcquireSlice("solver", 10.0, 500.0)
+    assertTrue(okS97 and math.abs(bS97 - 6.50) < 1e-6, "OOC solver slice must cap at 6.50ms")
+    _G.InCombatLockdown = function() return true end
+    sched:OnFrame(0.016)
+    local okCS97, bCS97 = sched:AcquireSlice("solver", 10.0, 501.0)
+    assertTrue(okCS97 and bCS97 <= 0.35 + 1e-6, "Combat solver slice must stay capped <= 0.35ms")
+    sched:Reset()
+    _G.InCombatLockdown = savedCombat97
+
+    -- 2. Tracker route button geometry: centered strictly inside gold border on minimal and tall quest blocks
+    local rqt = assert(CR.Automation.RouteQuestTracker, "RouteQuestTracker required")
+    local savedCF, savedUI, savedCQL, savedTracker = _G.CreateFrame, _G.UIParent, _G.C_QuestLog, _G.QuestObjectiveTracker
+    local function MakeGeoFrame(bBot, bH)
+        local fr = {
+            _shown = true, _points = {}, _bottom = bBot, _h = bH,
+            Show = function(s) s._shown = true end,
+            Hide = function(s) s._shown = false end,
+            IsShown = function(s) return s._shown end,
+            SetSize = function(s, w, h) s._w = w; s._h = h end,
+            SetPoint = function(s, ...) s._points[#s._points + 1] = { ... } end,
+            ClearAllPoints = function(s) s._points = {} end,
+            EnableMouse = function() end,
+            RegisterForClicks = function() end,
+            SetHighlightTexture = function() return { SetVertexColor = function() end } end,
+            SetScript = function() end,
+            SetFrameLevel = function() end,
+            GetFrameLevel = function() return 5 end,
+            GetBottom = function(s) return s._bottom end,
+            GetHeight = function(s) return s._h end,
+            CreateTexture = function()
+                return {
+                    SetPoint = function() end,
+                    SetTexture = function() end,
+                    SetVertexColor = function() end,
+                }
+            end,
+        }
+        return fr
+    end
+    _G.UIParent = MakeGeoFrame(0, 768)
+    _G.CreateFrame = function() return MakeGeoFrame(nil, nil) end
+    local minBlk = MakeGeoFrame(200, 34) -- gold bottom at 200 - 3 = 197; inner safe bottom = 199
+    minBlk.poiButton = MakeGeoFrame(213, 21) -- 14px gap below poiButton -> centered 12px circle yOff = -1
+    local tallBlk = MakeGeoFrame(140, 60)
+    tallBlk.poiButton = MakeGeoFrame(179, 21)
+    _G.C_QuestLog = {
+        GetNumQuestWatches = function() return 2 end,
+        GetQuestIDForQuestWatchIndex = function(i) return (i == 1) and 9701 or 9702 end,
+    }
+    _G.QuestObjectiveTracker = {
+        GetExistingBlock = function(_, qID)
+            if qID == 9701 then return minBlk end
+            if qID == 9702 then return tallBlk end
+            return nil
+        end,
+    }
+    rqt:UpdateTrackerRouteButtons({ orderedNodes = { { id = "obj:9701:1", kind = "objective", questID = 9701 }, { id = "obj:9702:1", kind = "objective", questID = 9702 } } }, {}, _G.QuestObjectiveTracker)
+    local bMin = rqt:GetBlockRouteButton(minBlk)
+    local bTall = rqt:GetBlockRouteButton(tallBlk)
+    assertTrue(bMin ~= nil and #bMin._points == 1, "Minimal block must have anchored route button")
+    local minYOff = bMin._points[1][5]
+    local minBtnBottom = minBlk.poiButton:GetBottom() + minYOff - bMin._h
+    assertTrue(minBtnBottom >= (minBlk:GetBottom() - rqt.HIGHLIGHT_BOTTOM_PAD + 2),
+        "Minimal block route button bottom (" .. tostring(minBtnBottom) .. ") must stay inside bottom gold border (>= 199)")
+    assertEq(minYOff, -1, "Minimal 1-line block route button must center vertically (yOff = -1) between pin and border")
+    assertTrue(bTall ~= nil and bTall._points[1][5] == -5, "Tall block route button keeps standard -5 gap beneath pin")
+    _G.CreateFrame, _G.UIParent, _G.C_QuestLog, _G.QuestObjectiveTracker = savedCF, savedUI, savedCQL, savedTracker
+
+    -- 3. Moonglade -> Mount Hyjal Flight Connectivity, Bidirectional ObserveTaxiMap, & Cross-Zone Hysteresis Escape
+    local net = CR.Navigation.TravelNetwork
+    local oracle = CR.Navigation.TravelOracle
+    local savedTopo = CR.Config.db.observedFlightTopology
+    local savedKnown = CR.Config.charDb.knownFlightNodes
+    local savedObsCont = CR.Config.charDb.observedFlightContinents
+    local savedCommitted97 = oracle._committedJourney
+    local savedLocked97 = oracle._lockedItinerary
+    CR.Config.db.observedFlightTopology = {}
+    net:BumpGraphRevision()
+    oracle:ClearCache(true)
+    oracle._committedJourney = nil
+    oracle._lockedItinerary = nil
+
+    local snap97 = {
+        faction = "Alliance",
+        classFile = "DRUID",
+        level = 56,
+        knownFlightNodes = { [49] = true, [52] = true, [559] = true, [3242] = true },
+        reputations = {},
+    }
+    local rt3242 = net:ComputeFlightRoute(net.FLIGHT_NODES[49], net.FLIGHT_NODES[3242], snap97)
+    assertTrue(rt3242 ~= nil and rt3242.hops and #rt3242.hops == 3 and rt3242.hops[1] == 49 and rt3242.hops[2] == 52 and rt3242.hops[3] == 3242,
+        "Moonglade [49] -> Tainted Foothills [3242] must route via Everlook [52] using built-in bridge even with empty observedFlightTopology")
+    local fromNighthaven = { uiMapID = 1450, instanceID = 1, x = 7995.56, y = -2679.75, _isWorld = true }
+    local toRubDirt = { uiMapID = 2482, instanceID = 1, x = 4024.8, y = -2946.0, _isWorld = true }
+    local geoMG = net:EstimateGeodesicWalkYards(fromNighthaven, toRubDirt, snap97)
+    assertTrue(type(geoMG) == "number" and geoMG >= 8000,
+        "Moonglade -> Mount Hyjal geodesic walk must include mountain pass detours (>= 8000 yds, got " .. tostring(geoMG) .. ")")
+
+    -- Simulated jump from Eastern Kingdoms -> Teleport: Moonglade with a stale Summit [559] hub commitment
+    oracle._committedJourney = {
+        targetKey = tostring(math.floor(toRubDirt.x + 0.5)) .. ":" .. tostring(math.floor(toRubDirt.y + 0.5)),
+        instanceID = 1,
+        tokens = { "taxi:559->3242" },
+        initialHubDist = 500,
+        lastFromPos = { uiMapID = 2482, instanceID = 1, x = 5500, y = -3200 },
+    }
+    local planHyjal = oracle:PlanJourney(fromNighthaven, toRubDirt, snap97)
+    assertEq(planHyjal.mode, "taxi", "After jumping to Moonglade, PlanJourney must invalidate stale Summit commitment and fly from Moonglade")
+    assertTrue(planHyjal.legs and planHyjal.legs[1] and planHyjal.legs[1].label:find("Moonglade", 1, true) ~= nil,
+        "First leg from Nighthaven must direct to Moonglade Flight Master (got " .. tostring(planHyjal.legs and planHyjal.legs[1] and planHyjal.legs[1].label) .. ")")
+
+    -- Bidirectional ObserveTaxiMap topology recording
+    local savedNumTaxi, savedGetType, savedNodeName, savedGetNumRoutes, savedGetNodeSlot, savedUFG =
+        _G.NumTaxiNodes, _G.TaxiNodeGetType, _G.TaxiNodeName, _G.GetNumRoutes, _G.TaxiGetNodeSlot, _G.UnitFactionGroup
+    _G.UnitFactionGroup = function() return "Alliance" end
+    _G.NumTaxiNodes = function() return 2 end
+    _G.TaxiNodeGetType = function(i) return (i == 1) and "CURRENT" or "REACHABLE" end
+    _G.TaxiNodeName = function(i) return (i == 1) and "Everlook, Winterspring" or "Tainted Foothills, Mount Hyjal" end
+    _G.GetNumRoutes = function(i) return (i == 2) and 1 or 0 end
+    _G.TaxiGetNodeSlot = function(_, _, isSrc) return isSrc and 1 or 2 end
+    CR.Config.charDb.knownFlightNodes = {}
+    CR.Config.charDb.observedFlightContinents = {}
+    CR.Config.db.observedFlightTopology = {}
+    net:ObserveTaxiMap()
+    assertTrue(CR.Config.db.observedFlightTopology["52->3242"] ~= nil and CR.Config.db.observedFlightTopology["3242->52"] ~= nil,
+        "ObserveTaxiMap must record bidirectional topology for non-static custom flight hops")
+    _G.NumTaxiNodes, _G.TaxiNodeGetType, _G.TaxiNodeName, _G.GetNumRoutes, _G.TaxiGetNodeSlot, _G.UnitFactionGroup =
+        savedNumTaxi, savedGetType, savedNodeName, savedGetNumRoutes, savedGetNodeSlot, savedUFG
+
+    CR.Config.db.observedFlightTopology = savedTopo
+    CR.Config.charDb.knownFlightNodes = savedKnown
+    CR.Config.charDb.observedFlightContinents = savedObsCont
+    oracle._committedJourney = savedCommitted97
+    oracle._lockedItinerary = savedLocked97
+    net:BumpGraphRevision()
+    oracle:ClearCache(true)
+
+    -- 4. Arrow replaces linear arrow with circular progress indicator while SmartRoute calculates
+    local arr = CR.Navigation.Arrow
+    local savedArrFrame = arr.frame
+    local savedArrTarget = arr.target
+    local savedCF2, savedUI2, savedGetTime2, savedUnitPos2 = _G.CreateFrame, _G.UIParent, _G.GetTime, _G.UnitPosition
+    local savedActiveJob97 = tp.activeJob
+    local simNow = 1000.0
+    local function MakeArrowMock()
+        local obj = { _shown = true, _rot = 0, _cdArgs = nil }
+        function obj:Show() s_ = self; self._shown = true end
+        function obj:Hide() self._shown = false end
+        function obj:IsShown() return self._shown end
+        function obj:SetSize() end
+        function obj:SetPoint() end
+        function obj:ClearAllPoints() end
+        function obj:SetAllPoints() end
+        function obj:SetClampedToScreen() end
+        function obj:SetMovable() end
+        function obj:EnableMouse() end
+        function obj:RegisterForDrag() end
+        function obj:SetScript() end
+        function obj:SetColorTexture() end
+        function obj:SetTexture() end
+        function obj:SetVertexColor() end
+        function obj:SetTexCoord() end
+        function obj:SetBlendMode() end
+        function obj:SetAlpha() end
+        function obj:SetWidth() end
+        function obj:SetHeight() end
+        function obj:SetJustifyH() end
+        function obj:SetTextColor() end
+        function obj:SetText(t) self._text = t end
+        function obj:GetText() return self._text end
+        function obj:SetHideCountdownNumbers() end
+        function obj:SetDrawBling() end
+        function obj:SetDrawEdge() end
+        function obj:SetDrawSwipe() end
+        function obj:SetReverse() end
+        function obj:SetSwipeTexture() end
+        function obj:SetSwipeColor() end
+        function obj:SetCooldown(s, d) self._cdArgs = { s, d } end
+        function obj:SetRotation(r) self._rot = r end
+        function obj:CreateTexture() return MakeArrowMock() end
+        function obj:CreateFontString() return MakeArrowMock() end
+        return obj
+    end
+    _G.UIParent = MakeArrowMock()
+    _G.CreateFrame = function() return MakeArrowMock() end
+    _G.GetTime = function() return simNow end
+    _G.UnitPosition = function() return 4500, -2800, 0, 1 end
+    arr.frame = nil
+    local af = arr:EnsureFrame()
+    assertTrue(af.calcFrame ~= nil and af.calcFrame.cooldown ~= nil and af.calcFrame.spinner ~= nil,
+        "Arrow must pre-allocate calcFrame with cooldown ring and spinner")
+    assertEq(af.calcFrame._shown, false, "Arrow calcFrame must start hidden")
+
+    tp.activeJob = { startedAt = 999.0, steps = 2, co = coroutine.create(function() end) }
+    arr:SetTarget({
+        pos = { x = 4400, y = -2900, instanceID = 1 },
+        polyline = { { x = 4500, y = -2800, instanceID = 1 }, { x = 4400, y = -2900, instanceID = 1 } },
+        title = "Go to Objective",
+        travelMode = "walk",
+        isSmartPath = false,
+        awaitingSmartPath = true,
+    })
+    assertEq(af.arrow._shown, false, "Linear arrow must hide while SmartRoute is actively calculating")
+    assertEq(af.calcFrame._shown, true, "Circular progress indicator must show in place of arrow while calculating")
+    assertEq(af.distText._text, "Calculating smart route...", "Distance text must indicate calculating smart route")
+    assertTrue(af.calcFrame.cooldown._cdArgs ~= nil, "Calculating cooldown swipe must be updated")
+    local rotBefore = af.calcFrame.spinner._rot or 0
+    simNow = 1000.2
+    arr:RefreshNow(0.2)
+    assertTrue((af.calcFrame.spinner._rot or 0) > rotBefore, "Arrow calcFrame spinner must animate on tick")
+
+    tp.activeJob = nil
+    arr:UpdatePolyline({ { x = 4500, y = -2800, instanceID = 1 }, { x = 4450, y = -2850, instanceID = 1 }, { x = 4400, y = -2900, instanceID = 1 } }, true)
+    assertEq(af.calcFrame._shown, false, "Arrow calcFrame must hide once smart path finishes")
+    assertEq(af.arrow._shown, true, "Smart arrow must reappear immediately after UpdatePolyline(smartPts, true)")
+
+    -- Also verify Cancel() restores linear arrow if SmartRoute could not finish
+    tp.activeJob = { startedAt = 1000.0, steps = 1, co = coroutine.create(function() end) }
+    arr:SetSmartPathState(false, true)
+    assertEq(af.calcFrame._shown, true, "calcFrame active again when awaitingSmartPath restarts")
+    tp:Cancel()
+    assertEq(af.calcFrame._shown, false, "TerrainPathfinder:Cancel() must clear awaitingSmartPath so arrow never sticks on spinner")
+    assertEq(af.arrow._shown, true, "Arrow must return on Cancel() fallback")
+
+    tp.activeJob = savedActiveJob97
+    arr.frame = savedArrFrame
+    arr.target = savedArrTarget
+    _G.CreateFrame, _G.UIParent, _G.GetTime, _G.UnitPosition = savedCF2, savedUI2, savedGetTime2, savedUnitPos2
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

@@ -1572,6 +1572,13 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
         return self._lockedItinerary.plan
     end
 
+    if not (snapshot and snapshot.onTaxi) and self._committedJourney and self._committedJourney.lastFromPos then
+        local lfp = self._committedJourney.lastFromPos
+        if (lfp.instanceID or 1) ~= (wFrom.instanceID or 1) or DistYards(wFrom, lfp) >= 1500 then
+            self._committedJourney = nil
+        end
+    end
+
     local committedTokenSet = nil
     if not (snapshot and snapshot.onTaxi)
         and self._committedJourney
@@ -1682,7 +1689,12 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
             if bOrigin and cOrigin and bOrigin.nodeID ~= cOrigin.nodeID then
                 local dBestOrig = DistYards(wFrom, bOrigin)
                 local dCommOrig = DistYards(wFrom, cOrigin)
-                if dBestOrig <= 180 and dCommOrig >= 450 and bestPlan.seconds < committedCand.seconds then
+                if (dBestOrig <= 180 and dCommOrig >= 450 and bestPlan.seconds < committedCand.seconds)
+                    or (bOrigin.uiMapID and wFrom.uiMapID and bOrigin.uiMapID == wFrom.uiMapID
+                        and cOrigin.uiMapID ~= wFrom.uiMapID
+                        and dBestOrig <= 900 and dCommOrig >= 1500
+                        and (bestPlan.seconds + 30) < committedCand.seconds)
+                then
                     nearAltFlightMaster = true
                 end
             end
@@ -1731,6 +1743,7 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
                     instanceID = wFrom.instanceID,
                     tokens = bestTokens,
                     initialHubDist = initDist,
+                    lastFromPos = { x = wFrom.x, y = wFrom.y, instanceID = wFrom.instanceID, uiMapID = wFrom.uiMapID },
                 }
             else
                 self._committedJourney = nil
