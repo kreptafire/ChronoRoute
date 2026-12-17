@@ -42,24 +42,17 @@ local function CreateRowButton(name, body, iconTexture, infoColor)
     if routeBtn.EnableMouse then routeBtn:EnableMouse(true) end
     if routeBtn.RegisterForClicks then routeBtn:RegisterForClicks("LeftButtonUp") end
     if routeBtn.SetFrameLevel then routeBtn:SetFrameLevel((btn:GetFrameLevel() or 1) + 2) end
-    routeBtn:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD")
-
-    local rBg = routeBtn:CreateTexture(nil, "BACKGROUND")
-    rBg:SetAllPoints(routeBtn)
-    if rBg.SetColorTexture then rBg:SetColorTexture(0.08, 0.06, 0.02, 0.82) end
-    routeBtn.bg = rBg
+    if routeBtn.SetHighlightTexture then
+        local rHl = routeBtn:SetHighlightTexture("Interface\\AddOns\\ChronoRoute\\Assets\\Icon.tga", "ADD")
+        if rHl and rHl.SetVertexColor then rHl:SetVertexColor(1.00, 0.90, 0.35, 0.45) end
+    end
 
     local rIcon = routeBtn:CreateTexture(nil, "ARTWORK")
-    rIcon:SetPoint("TOPLEFT", routeBtn, "TOPLEFT", 2, -2)
-    rIcon:SetPoint("BOTTOMRIGHT", routeBtn, "BOTTOMRIGHT", -2, 2)
+    rIcon:SetPoint("TOPLEFT", routeBtn, "TOPLEFT", 1, -1)
+    rIcon:SetPoint("BOTTOMRIGHT", routeBtn, "BOTTOMRIGHT", -1, 1)
     rIcon:SetTexture("Interface\\AddOns\\ChronoRoute\\Assets\\Icon.tga")
+    if rIcon.SetVertexColor then rIcon:SetVertexColor(0.84, 0.84, 0.88, 0.72) end
     routeBtn.icon = rIcon
-
-    local rGlow = routeBtn:CreateTexture(nil, "OVERLAY")
-    rGlow:SetAllPoints(routeBtn)
-    if rGlow.SetColorTexture then rGlow:SetColorTexture(1.00, 0.84, 0.18, 0.40) end
-    rGlow:Hide()
-    routeBtn.glow = rGlow
 
     btn.routeBtn = routeBtn
     return btn
@@ -425,10 +418,13 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
             self._vBtnAnchored = true
         end
         if vBtn.routeBtn then
-            if vBtn.routeBtn.SetAlpha then vBtn.routeBtn:SetAlpha(vActive and 1.0 or 0.78) end
-            if vBtn.routeBtn.glow then
-                if vActive and vBtn.routeBtn.glow.Show then vBtn.routeBtn.glow:Show()
-                elseif not vActive and vBtn.routeBtn.glow.Hide then vBtn.routeBtn.glow:Hide() end
+            if vBtn.routeBtn.SetAlpha then vBtn.routeBtn:SetAlpha(1.0) end
+            if vBtn.routeBtn.icon and vBtn.routeBtn.icon.SetVertexColor then
+                if vActive then
+                    vBtn.routeBtn.icon:SetVertexColor(1.00, 0.84, 0.16, 1.00)
+                else
+                    vBtn.routeBtn.icon:SetVertexColor(0.84, 0.84, 0.88, 0.72)
+                end
             end
         end
         if vBtn.Show then vBtn:Show() end
@@ -452,10 +448,13 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
             self._lastAhAnchoredToVendor = anchoredToVendor
         end
         if ahBtn.routeBtn then
-            if ahBtn.routeBtn.SetAlpha then ahBtn.routeBtn:SetAlpha(aActive and 1.0 or 0.78) end
-            if ahBtn.routeBtn.glow then
-                if aActive and ahBtn.routeBtn.glow.Show then ahBtn.routeBtn.glow:Show()
-                elseif not aActive and ahBtn.routeBtn.glow.Hide then ahBtn.routeBtn.glow:Hide() end
+            if ahBtn.routeBtn.SetAlpha then ahBtn.routeBtn:SetAlpha(1.0) end
+            if ahBtn.routeBtn.icon and ahBtn.routeBtn.icon.SetVertexColor then
+                if aActive then
+                    ahBtn.routeBtn.icon:SetVertexColor(1.00, 0.84, 0.16, 1.00)
+                else
+                    ahBtn.routeBtn.icon:SetVertexColor(0.84, 0.84, 0.88, 0.72)
+                end
             end
         end
         if ahBtn.Show then ahBtn:Show() end

@@ -195,6 +195,10 @@ function TerrainPathfinder:Cancel()
     self.lastRequestedOpts = nil
     self.lastRequestedOnReady = nil
     self.lastAttemptFrom = nil
+    self._failedDestKey = nil
+    self._failedAt = nil
+    self._failedFrom = nil
+    self._failedCount = nil
     self.branchQueue = {}
     self.activeBranchJob = nil
 end
@@ -462,7 +466,9 @@ function TerrainPathfinder:AvoidHostileHubs(rawPath, fromPos, toPos, inst, facti
             return hits
         end
 
-        for _, sign in ipairs({ 1, -1 }) do
+        local sideDot = (hitHub.x - (pIn.x or fromPos.x)) * (-uy) + (hitHub.y - (pIn.y or fromPos.y)) * ux
+        local firstSign = (sideDot > 0) and -1 or 1
+        for _, sign in ipairs({ firstSign, -firstSign }) do
             local px, py = -uy * sign, ux * sign
             local sideClear = false
             for _, clearance in ipairs({ radius + 55, radius + 115 }) do
@@ -500,6 +506,9 @@ function TerrainPathfinder:AvoidHostileHubs(rawPath, fromPos, toPos, inst, facti
                         end
                     end
                 end
+            end
+            if bestHits == 0 then
+                break
             end
         end
 
@@ -540,6 +549,10 @@ function TerrainPathfinder:StepActiveJob(budgetMs)
             if #norm >= 2 then
                 CachePut(job.cacheKey, norm)
                 self._pendingCombatRetry = nil
+                self._failedDestKey = nil
+                self._failedAt = nil
+                self._failedFrom = nil
+                self._failedCount = nil
                 self.activeDestKey = job.destKey
                 self.activePath = norm
                 self.activeTo = job.toPos
@@ -548,6 +561,11 @@ function TerrainPathfinder:StepActiveJob(budgetMs)
                 if type(job.onReady) == "function" then
                     job.onReady(norm, true)
                 end
+            else
+                self._failedCount = (self._failedDestKey == job.destKey and (self._failedCount or 0) or 0) + 1
+                self._failedDestKey = job.destKey
+                self._failedAt = (_G.GetTime and _G.GetTime()) or 0
+                self._failedFrom = job.fromPos
             end
         elseif type(res) == "table" and res.state == "unavailable"
             and (res.reason == "data" or (_G.InCombatLockdown and _G.InCombatLockdown()))
@@ -558,6 +576,11 @@ function TerrainPathfinder:StepActiveJob(budgetMs)
                 onReady = job.onReady,
                 destKey = job.destKey,
             }
+        else
+            self._failedCount = (self._failedDestKey == job.destKey and (self._failedCount or 0) or 0) + 1
+            self._failedDestKey = job.destKey
+            self._failedAt = (_G.GetTime and _G.GetTime()) or 0
+            self._failedFrom = job.fromPos
         end
         if prof and t0 then prof:End("TerrainPathfinder:StepActiveJob", t0, m0, "done") end
         return false
@@ -1037,6 +1060,15 @@ function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
     then
         local inst = wPlayer.instanceID or 1
         if inst == (self.lastRequestedTo.instanceID or 1) and self:IsAvailable(inst) then
+            local curDestKey = self:ComputeDestKey(self.lastRequestedTo, self.lastRequestedOpts, snapshot)
+            if self._failedDestKey and self._failedDestKey == curDestKey and (self._failedCount or 0) >= 2 then
+                local now = (_G.GetTime and _G.GetTime()) or 0
+                local elapsed = now - (self._failedAt or 0)
+                local farMoved = (not self._failedFrom) or Dist2D(wPlayer, self._failedFrom) >= 60
+                if elapsed < 12.0 or not farMoved then
+                    return false
+                end
+            end
             local moved = (not self.lastAttemptFrom) or Dist2D(wPlayer, self.lastAttemptFrom) >= 12
             if moved then
                 return self:RequestPath(wPlayer, self.lastRequestedTo, snapshot, self.lastRequestedOpts, onReady or self.lastRequestedOnReady)
@@ -1050,10 +1082,23 @@ if _G.CreateFrame then
     local f = _G.CreateFrame("Frame")
     if f.SetScript then
         f:SetScript("OnUpdate", function()
+            local sched = CR.BackgroundScheduler
             if TerrainPathfinder.activeJob then
-                TerrainPathfinder:StepActiveJob(TerrainPathfinder.BUDGET_MS)
+                local canRun, effBudget = true, TerrainPathfinder.BUDGET_MS
+                if sched and sched.AcquireSlice then
+                    canRun, effBudget = sched:AcquireSlice("terrain", TerrainPathfinder.BUDGET_MS)
+                end
+                if canRun then
+                    TerrainPathfinder:StepActiveJob(effBudget)
+                end
             elseif TerrainPathfinder.activeBranchJob or #TerrainPathfinder.branchQueue > 0 then
-                TerrainPathfinder:StepBranchJob(TerrainPathfinder.BRANCH_BUDGET_MS)
+                local canRun, effBudget = true, TerrainPathfinder.BRANCH_BUDGET_MS
+                if sched and sched.AcquireSlice then
+                    canRun, effBudget = sched:AcquireSlice("terrain_branch", TerrainPathfinder.BRANCH_BUDGET_MS)
+                end
+                if canRun then
+                    TerrainPathfinder:StepBranchJob(effBudget)
+                end
             end
         end)
     end

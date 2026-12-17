@@ -58,34 +58,25 @@ local function EnsureQuestRouteButton(parent, cacheTable)
     if btn.EnableMouse then btn:EnableMouse(true) end
     if btn.RegisterForClicks then btn:RegisterForClicks("LeftButtonUp") end
     if btn.SetHighlightTexture then
-        btn:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD")
-    end
-
-    local bg = btn.CreateTexture and btn:CreateTexture(nil, "BACKGROUND") or nil
-    if bg then
-        if bg.SetAllPoints then bg:SetAllPoints(btn) end
-        ApplyTexColor(bg, { 0.08, 0.06, 0.02, 0.78 })
-        btn.bg = bg
+        local hl = btn:SetHighlightTexture("Interface\\AddOns\\ChronoRoute\\Assets\\Icon.tga", "ADD")
+        if hl and type(hl.SetVertexColor) == "function" then
+            hl:SetVertexColor(1.00, 0.90, 0.35, 0.45)
+        end
     end
 
     local icon = btn.CreateTexture and btn:CreateTexture(nil, "ARTWORK") or nil
     if icon then
         if icon.SetPoint then
-            icon:SetPoint("TOPLEFT", btn, "TOPLEFT", 2, -2)
-            icon:SetPoint("BOTTOMRIGHT", btn, "BOTTOMRIGHT", -2, 2)
+            icon:SetPoint("TOPLEFT", btn, "TOPLEFT", 1, -1)
+            icon:SetPoint("BOTTOMRIGHT", btn, "BOTTOMRIGHT", -1, 1)
         end
         if icon.SetTexture then
             icon:SetTexture("Interface\\AddOns\\ChronoRoute\\Assets\\Icon.tga")
         end
+        if type(icon.SetVertexColor) == "function" then
+            icon:SetVertexColor(0.84, 0.84, 0.88, 0.72)
+        end
         btn.icon = icon
-    end
-
-    local glow = btn.CreateTexture and btn:CreateTexture(nil, "OVERLAY") or nil
-    if glow then
-        if glow.SetAllPoints then glow:SetAllPoints(btn) end
-        ApplyTexColor(glow, { 1.00, 0.84, 0.18, 0.40 })
-        if glow.Hide then glow:Hide() end
-        btn.glow = glow
     end
 
     if btn.SetScript then
@@ -120,10 +111,13 @@ end
 local function SyncRouteButtonState(btn, questID, isActive)
     if not btn then return end
     btn._crQuestID = questID
-    if btn.SetAlpha then btn:SetAlpha(isActive and 1.0 or 0.72) end
-    if btn.glow then
-        if isActive and btn.glow.Show then btn.glow:Show()
-        elseif not isActive and btn.glow.Hide then btn.glow:Hide() end
+    if btn.SetAlpha then btn:SetAlpha(1.0) end
+    if btn.icon and type(btn.icon.SetVertexColor) == "function" then
+        if isActive then
+            btn.icon:SetVertexColor(1.00, 0.84, 0.16, 1.00)
+        else
+            btn.icon:SetVertexColor(0.84, 0.84, 0.88, 0.72)
+        end
     end
     if btn.Show then btn:Show() end
 end
@@ -378,6 +372,54 @@ function RouteQuestTracker:GetQuestLogRouteButton(rowBtn)
     return rowBtn and questLogRouteButtons[rowBtn] or nil
 end
 
+local function FindBlockRightEdgeItemButton(blk, routeBtn)
+    if type(blk) ~= "table" then return nil end
+    for _, key in ipairs({ "ItemButton", "itemButton", "rightEdgeFrame", "RightEdgeFrame" }) do
+        local f = blk[key]
+        if f and f ~= routeBtn and (not f.IsShown or f:IsShown() == true) then
+            return f
+        end
+    end
+    if type(blk.GetChildren) == "function" then
+        local okC, children = pcall(function() return { blk:GetChildren() } end)
+        if okC and type(children) == "table" then
+            for _, child in ipairs(children) do
+                if child and child ~= routeBtn
+                    and child ~= blk.HeaderButton
+                    and child ~= blk.poiButton and child ~= blk.POIButton
+                    and (not child.IsShown or child:IsShown() == true)
+                then
+                    if child.charges ~= nil or child.Cooldown ~= nil or child.cooldown ~= nil or child.rangeTimer ~= nil then
+                        return child
+                    end
+                    local okT, objType = child.GetObjectType and pcall(child.GetObjectType, child)
+                    local okW, w = child.GetWidth and pcall(child.GetWidth, child)
+                    if okT and objType == "Button" and child.icon and okW and type(w) == "number" and w >= 20 then
+                        return child
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function QuestHasUsableItem(questID)
+    if type(questID) ~= "number" or questID <= 0 then return false end
+    if _G.C_QuestLog and type(_G.C_QuestLog.GetLogIndexForQuestID) == "function"
+        and type(_G.GetQuestLogSpecialItemInfo) == "function"
+    then
+        local okIdx, logIdx = pcall(_G.C_QuestLog.GetLogIndexForQuestID, questID)
+        if okIdx and type(logIdx) == "number" and logIdx > 0 then
+            local okItem, link, icon = pcall(_G.GetQuestLogSpecialItemInfo, logIdx)
+            if okItem and (link ~= nil or icon ~= nil) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 function RouteQuestTracker:UpdateTrackerRouteButtons(plan, snapshot, trackerOverride)
     if not _G.CreateFrame then return end
     local curMode = CR.Config and CR.Config.Get and CR.Config:Get("mode")
@@ -430,9 +472,14 @@ function RouteQuestTracker:UpdateTrackerRouteButtons(plan, snapshot, trackerOver
         local btn = EnsureQuestRouteButton(blk, blockRouteButtons)
         if btn then
             if btn.ClearAllPoints then btn:ClearAllPoints() end
-            local hasItemBtn = blk.itemButton and (not blk.itemButton.IsShown or blk.itemButton:IsShown() == true)
-            local xOff = hasItemBtn and -28 or -2
-            if btn.SetPoint then btn:SetPoint("TOPRIGHT", blk, "TOPRIGHT", xOff, -1) end
+            local itemBtn = FindBlockRightEdgeItemButton(blk, btn)
+            if itemBtn and btn.SetPoint then
+                btn:SetPoint("RIGHT", itemBtn, "LEFT", -4, 0)
+            elseif QuestHasUsableItem(qID) and btn.SetPoint then
+                btn:SetPoint("TOPRIGHT", blk, "TOPRIGHT", -34, -1)
+            elseif btn.SetPoint then
+                btn:SetPoint("TOPRIGHT", blk, "TOPRIGHT", -2, -1)
+            end
             if btn.SetFrameLevel and blk.GetFrameLevel then
                 btn:SetFrameLevel((blk:GetFrameLevel() or 1) + 8)
             end

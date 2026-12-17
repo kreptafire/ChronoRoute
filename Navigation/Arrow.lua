@@ -1062,15 +1062,23 @@ if _G.CreateFrame then
                             if CR.Automation and CR.Automation.VendorRouting
                                 and CR.Automation.VendorRouting.ShouldTriggerLiveUpdate
                                 and CR.Automation.VendorRouting:ShouldTriggerLiveUpdate(CR.currentPlan, pos, CR.lastSnapshot, true)
+                                and (now - (Arrow._lastVendorProxAt or 0)) >= 20.0
                             then
                                 Arrow._lastProxTrigger = now
-                                CR.EventBus:MarkDirty("vendor_proximity", true)
+                                Arrow._lastVendorProxAt = now
+                                CR.EventBus:MarkDirty("vendor_proximity", false, 0.25)
                             elseif #CR.currentPlan.orderedNodes >= 2
                                 and CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.ShouldTriggerProximityPromotion
                                 and CR.Solver.RouteSolver:ShouldTriggerProximityPromotion(CR.currentPlan, pos, CR.lastSnapshot)
                             then
-                                Arrow._lastProxTrigger = now
-                                CR.EventBus:MarkDirty("proximity_step", true)
+                                local proxSig = tostring(CR.currentPlan.orderedNodes[1] and CR.currentPlan.orderedNodes[1].id)
+                                    .. ">" .. tostring(CR.currentPlan.orderedNodes[2] and CR.currentPlan.orderedNodes[2].id)
+                                if Arrow._lastProxStepSig ~= proxSig or (now - (Arrow._lastProxStepAt or 0)) >= 20.0 then
+                                    Arrow._lastProxTrigger = now
+                                    Arrow._lastProxStepSig = proxSig
+                                    Arrow._lastProxStepAt = now
+                                    CR.EventBus:MarkDirty("proximity_step", false, 0.25)
+                                end
                             elseif CR.activeJourney and CR.Navigation and CR.Navigation.TravelOracle
                                 and CR.Navigation.TravelOracle.ShouldReplanJourney
                                 and CR.lastSnapshot and CR.EventBus and CR.EventBus.DispatchPlan

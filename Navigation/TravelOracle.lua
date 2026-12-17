@@ -75,10 +75,12 @@ function TravelOracle:RegisterFlightNetwork(network)
     self._flightNetwork = network
 end
 
-function TravelOracle:ClearCache(keepCommitted)
+function TravelOracle:ClearCache(keepCommitted, keepAPSP)
     self._estimateCache = {}
     self._flightCtxCache = {}
-    self._apspCache = {}
+    if keepAPSP ~= true then
+        self._apspCache = {}
+    end
     if keepCommitted ~= true then
         self._committedJourney = nil
     end
@@ -602,6 +604,9 @@ local function BuildTransitGraph(net, snapshot, speed)
 
     -- 4. Floyd-Warshall APSP across the full multi-modal graph
     for k = 1, N do
+        if (k % 4 == 0) and TravelOracle._activeYieldFn and coroutine.running() ~= nil then
+            TravelOracle._activeYieldFn()
+        end
         if not nodes[k].druidOnly then
             local kRow = k * N
             for i = 1, N do

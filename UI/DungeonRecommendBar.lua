@@ -186,24 +186,17 @@ function DungeonRecommendBar:EnsureFrame()
     if routeBtn.EnableMouse then routeBtn:EnableMouse(true) end
     if routeBtn.RegisterForClicks then routeBtn:RegisterForClicks("LeftButtonUp") end
     if routeBtn.SetFrameLevel then routeBtn:SetFrameLevel((body:GetFrameLevel() or 1) + 6) end
-    routeBtn:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD")
-
-    local rBg = routeBtn:CreateTexture(nil, "BACKGROUND")
-    rBg:SetAllPoints(routeBtn)
-    if rBg.SetColorTexture then rBg:SetColorTexture(0.08, 0.06, 0.02, 0.82) end
-    routeBtn.bg = rBg
+    if routeBtn.SetHighlightTexture then
+        local rHl = routeBtn:SetHighlightTexture("Interface\\AddOns\\ChronoRoute\\Assets\\Icon.tga", "ADD")
+        if rHl and rHl.SetVertexColor then rHl:SetVertexColor(1.00, 0.90, 0.35, 0.45) end
+    end
 
     local rIcon = routeBtn:CreateTexture(nil, "ARTWORK")
-    rIcon:SetPoint("TOPLEFT", routeBtn, "TOPLEFT", 2, -2)
-    rIcon:SetPoint("BOTTOMRIGHT", routeBtn, "BOTTOMRIGHT", -2, 2)
+    rIcon:SetPoint("TOPLEFT", routeBtn, "TOPLEFT", 1, -1)
+    rIcon:SetPoint("BOTTOMRIGHT", routeBtn, "BOTTOMRIGHT", -1, 1)
     rIcon:SetTexture("Interface\\AddOns\\ChronoRoute\\Assets\\Icon.tga")
+    if rIcon.SetVertexColor then rIcon:SetVertexColor(0.84, 0.84, 0.88, 0.72) end
     routeBtn.icon = rIcon
-
-    local rGlow = routeBtn:CreateTexture(nil, "OVERLAY")
-    rGlow:SetAllPoints(routeBtn)
-    if rGlow.SetColorTexture then rGlow:SetColorTexture(1.00, 0.84, 0.18, 0.40) end
-    rGlow:Hide()
-    routeBtn.glow = rGlow
 
     routeBtn:SetScript("OnClick", function()
         local rec = DungeonRecommendBar._currentRec
@@ -312,10 +305,13 @@ function DungeonRecommendBar:Refresh(anchorFrame, snapshot, graph, explicitWidth
     f.button.titleTxt:SetText(title)
     f.button.infoTxt:SetText(info)
     if f.routeBtn then
-        if f.routeBtn.SetAlpha then f.routeBtn:SetAlpha(isActive and 1.0 or 0.78) end
-        if f.routeBtn.glow then
-            if isActive and f.routeBtn.glow.Show then f.routeBtn.glow:Show()
-            elseif not isActive and f.routeBtn.glow.Hide then f.routeBtn.glow:Hide() end
+        if f.routeBtn.SetAlpha then f.routeBtn:SetAlpha(1.0) end
+        if f.routeBtn.icon and f.routeBtn.icon.SetVertexColor then
+            if isActive then
+                f.routeBtn.icon:SetVertexColor(1.00, 0.84, 0.16, 1.00)
+            else
+                f.routeBtn.icon:SetVertexColor(0.84, 0.84, 0.88, 0.72)
+            end
         end
     end
     f:SetHeight(totalH)

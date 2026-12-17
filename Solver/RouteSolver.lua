@@ -686,6 +686,7 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
             total = total + t + workSec + tie
             simElapsed = simElapsed + t + workSec
             if loc then cPos = loc end
+            if maybeYield and (idx % 3 == 0) then maybeYield() end
         end
         if boundaryNext then
             local bLoc = BestNodeLocation(boundaryNext, cPos, nil, oracle, snapshot)
@@ -814,7 +815,7 @@ local function MarkNodeDone(doneTbl, node)
     end
 end
 
-local function PolishInsertedFrontBlocks(kept, frontInsertedIDs, startPos, collapsed, snapshot, oracle, minFloor)
+local function PolishInsertedFrontBlocks(kept, frontInsertedIDs, startPos, collapsed, snapshot, oracle, minFloor, maybeYield)
     local count = math.min(#kept, 16)
     if count < 2 or not oracle or not startPos then
         return kept
@@ -872,6 +873,7 @@ local function PolishInsertedFrontBlocks(kept, frontInsertedIDs, startPos, colla
                 prevLoc = loc
                 cPos = loc
             end
+            if maybeYield and (idx % 4 == 0) then maybeYield() end
         end
         return total
     end
@@ -922,6 +924,7 @@ local function PolishInsertedFrontBlocks(kept, frontInsertedIDs, startPos, colla
                                 break
                             end
                         end
+                        if maybeYield then maybeYield() end
                     end
                 end
                 if restarted then break end
@@ -2033,7 +2036,7 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
 
     if hasFrontInsert and oracle and snapshot and snapshot.position and #kept >= 2 then
         local minFloor = (pinnedID and kept[1] and kept[1].questID == pinnedID) and 2 or 1
-        kept = PolishInsertedFrontBlocks(kept, frontInsertedIDs, snapshot.position, collapsed, snapshot, oracle, minFloor)
+        kept = PolishInsertedFrontBlocks(kept, frontInsertedIDs, snapshot.position, collapsed, snapshot, oracle, minFloor, maybeYield)
     end
 
     if not isTurninAll and oracle and snapshot and snapshot.position and #kept >= 1 then
@@ -2069,8 +2072,10 @@ end
 
 function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracle)
     oracle = oracle or CR.Navigation.TravelOracle
-    if oracle and oracle.ClearCache then oracle:ClearCache() end
+    if oracle and oracle.ClearCache then oracle:ClearCache(true, true) end
     local budgetMs = (config and config.solverBudgetMs) or 1.5
+    local activeBudgetMs = budgetMs
+    local curYieldFn = nil
     local job = {
         status = "running",
         progress = 0,
@@ -2081,11 +2086,12 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
     local co = coroutine.create(function()
         local sliceStart = (_G.debugprofilestop and _G.debugprofilestop()) or 0
         local function maybeYield()
-            if _G.debugprofilestop and (_G.debugprofilestop() - sliceStart) >= budgetMs then
+            if _G.debugprofilestop and (_G.debugprofilestop() - sliceStart) >= activeBudgetMs then
                 coroutine.yield()
                 sliceStart = _G.debugprofilestop()
             end
         end
+        curYieldFn = maybeYield
 
         local initialPos = (snapshot and snapshot.position) or { uiMapID = 1448, instanceID = 1, x = 0, y = 0 }
         local curPos = initialPos
@@ -2542,14 +2548,17 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         return plan
     end)
 
-    function job:Step()
+    function job:Step(overrideBudgetMs)
         if self.status ~= "running" then
             return self.status, self.plan
         end
+        activeBudgetMs = (type(overrideBudgetMs) == "number" and overrideBudgetMs > 0) and overrideBudgetMs or budgetMs
         local prof = CR.Profiler
         local stageName = self.stage or "step"
         local st0, sm0 = prof and prof:Begin("RouteSolver:Step", true)
+        if oracle then oracle._activeYieldFn = curYieldFn end
         local ok, res = coroutine.resume(co)
+        if oracle and oracle._activeYieldFn == curYieldFn then oracle._activeYieldFn = nil end
         if prof and st0 then prof:End("RouteSolver:Step", st0, sm0, stageName) end
         if not ok then
             self.status = "error"

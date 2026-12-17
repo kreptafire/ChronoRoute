@@ -13150,4 +13150,325 @@ do
     CR.lastSnapshot = savedLastSnap
 end
 
+print("[Test 86] BackgroundScheduler throttling, APSP cache preservation, noisy event filtering & failure backoff")
+do
+    local CR = _G.ChronoRoute
+    local eb = assert(CR.EventBus, "EventBus required")
+    local sched = assert(CR.BackgroundScheduler, "BackgroundScheduler required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+
+    -- 1) TravelOracle:ClearCache(true, true) preserves _apspCache; RouteSolver:CreateSolveJob preserves it across solves
+    oracle:ClearCache()
+    local snapT86 = {
+        faction = "Alliance",
+        level = 55,
+        position = { instanceID = 0, uiMapID = 1433, x = 25, y = 59, coordSpace = "map" },
+        knownFlightNodes = { [2] = true, [5] = true, [6] = true },
+        activeQuests = {},
+        completedQuests = {},
+    }
+    local g1 = oracle:GetTransitGraph(snapT86)
+    assertTrue(g1 ~= nil and next(oracle._apspCache) ~= nil, "GetTransitGraph must populate _apspCache")
+    oracle._estimateCache["dummy"] = { seconds = 10 }
+    oracle:ClearCache(true, true)
+    assertEq(oracle._estimateCache["dummy"], nil, "ClearCache(true, true) must clear per-pair _estimateCache")
+    assertTrue(next(oracle._apspCache) ~= nil, "ClearCache(true, true) must preserve _apspCache")
+    local g2 = oracle:GetTransitGraph(snapT86)
+    assertEq(g2, g1, "Second GetTransitGraph must return exact cached APSP table")
+
+    local fakeCollapsed = {
+        graph = { quests = {} },
+        eligibleQuests = {},
+        nodes = {},
+        edges = {},
+        nodesById = {},
+        outEdges = {},
+        inEdges = {},
+    }
+    local j = rs:CreateSolveJob(fakeCollapsed, {}, snapT86, { mode = "auto", autoPreset = "leveling" }, oracle)
+    assertTrue(j ~= nil and next(oracle._apspCache) ~= nil, "RouteSolver:CreateSolveJob must preserve _apspCache")
+
+    -- 2) BackgroundScheduler mutual exclusion, heavy-frame yield (<=4 skips then capped), and combat throttle
+    local savedInCombat = _G.InCombatLockdown
+    local savedGetTime = _G.GetTime
+    local fakeNow = 100.0
+    _G.GetTime = function() return fakeNow end
+    _G.InCombatLockdown = function() return false end
+    sched:Reset()
+
+    sched:OnFrame(0.016)
+    local okS, bS = sched:AcquireSlice("solver", 1.5, fakeNow)
+    local okT, _ = sched:AcquireSlice("terrain", 1.0, fakeNow)
+    assertEq(okS, true, "First AcquireSlice on frame must succeed")
+    assertTrue(bS <= sched.BUDGET_CAPS.solver, "Solver slice budget must be capped to background priority limit")
+    assertEq(okT, false, "Second AcquireSlice on the exact same frameSeq must yield (mutual exclusion)")
+
+    -- Heavy frames (> 24ms) skip up to MAX_CONSECUTIVE_SKIPS = 4 frames, then grant capped <= 0.30ms slice
+    fakeNow = fakeNow + 0.1
+    for i = 1, sched.MAX_CONSECUTIVE_SKIPS do
+        fakeNow = fakeNow + 0.05
+        sched:OnFrame(0.040)
+        local okH = sched:AcquireSlice("solver", 1.5, fakeNow)
+        assertEq(okH, false, "Heavy frame skip #" .. i .. " must yield to game rendering")
+    end
+    fakeNow = fakeNow + 0.05
+    sched:OnFrame(0.040)
+    local okForced, bForced = sched:AcquireSlice("solver", 1.5, fakeNow)
+    assertEq(okForced, true, "Frame after MAX_CONSECUTIVE_SKIPS must grant anti-starvation slice")
+    assertTrue(bForced <= 0.30 + 1e-6, "Anti-starvation heavy-frame slice must cap at <= 0.30ms")
+
+    -- Combat lockdown throttle
+    sched:Reset()
+    _G.InCombatLockdown = function() return true end
+    fakeNow = fakeNow + 1.0
+    sched:OnFrame(0.016)
+    local okC1, bC1 = sched:AcquireSlice("solver", 1.5, fakeNow)
+    assertEq(okC1, true, "First combat slice must succeed")
+    assertTrue(bC1 <= sched.COMBAT_BUDGET_CAPS.solver + 1e-6, "Combat solver budget must cap at <= 0.35ms")
+    fakeNow = fakeNow + 0.040 -- < 0.080 COMBAT_MIN_INTERVAL
+    sched:OnFrame(0.016)
+    local okC2 = sched:AcquireSlice("solver", 1.5, fakeNow)
+    assertEq(okC2, false, "Combat slice within 0.080s interval must wait")
+
+    sched:Reset()
+    _G.InCombatLockdown = savedInCombat
+
+    -- 3) EventBus noisy event filtering (UPDATE_FACTION, SKILL_LINES_CHANGED, same-continent ZONE_CHANGED_NEW_AREA)
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedMarkDirty = eb.MarkDirty
+    local savedDispatch = eb.DispatchPlan
+    local savedDirty = eb.dirty
+    local savedGetReps = cap.GetReputations
+    local savedGetSkills = cap.GetSkills
+    local savedGetPos = cap.GetPosition
+    local savedCachedReps = cap._cachedReps
+    local savedCachedSkills = cap._cachedSkills
+    local savedCF = _G.CreateFrame
+    local savedEbFrame = eb.frame
+
+    _G.CreateFrame = function()
+        local f = { _scripts = {} }
+        function f:RegisterEvent() end
+        function f:SetScript(ev, fn) self._scripts[ev] = fn end
+        function f:GetScript(ev) return self._scripts[ev] end
+        return f
+    end
+    if not eb.frame then eb:EnsureEventFrame() end
+
+    local dirtyCalls = {}
+    eb.MarkDirty = function(_, r) dirtyCalls[#dirtyCalls + 1] = r end
+    local dispatchCalls = 0
+    eb.DispatchPlan = function() dispatchCalls = dispatchCalls + 1 end
+    CR.currentPlan = { orderedNodes = { { id = "pickup:1", kind = "pickup", questID = 1 } } }
+    CR.lastSnapshot = { faction = "Alliance", position = { instanceID = 0, uiMapID = 1433, x = 25, y = 59 } }
+
+    local onEventFn = eb.frame and eb.frame.GetScript and eb.frame:GetScript("OnEvent")
+    assertTrue(type(onEventFn) == "function", "EventBus frame OnEvent handler must exist")
+
+    cap._cachedReps = { [576] = 0, [72] = 5000 }
+    cap.GetReputations = function(self) self._cachedReps = { [576] = 0, [72] = 5250 }; return self._cachedReps end
+    onEventFn(eb.frame, "UPDATE_FACTION")
+    assertEq(#dirtyCalls, 0, "UPDATE_FACTION with unchanged Timbermaw standing must not trigger solve")
+
+    cap._cachedSkills = { ["Skinning"] = 210, ["Swords"] = 180 }
+    cap.GetSkills = function(self) self._cachedSkills = { ["Skinning"] = 211, ["Swords"] = 185 }; return self._cachedSkills end
+    onEventFn(eb.frame, "SKILL_LINES_CHANGED")
+    assertEq(#dirtyCalls, 0, "SKILL_LINES_CHANGED within same 25-pt profession tier must not trigger solve")
+
+    -- Same-continent zone transition dispatches lightweight UI update without MarkDirty
+    cap.GetPosition = function() return { instanceID = 0, uiMapID = 1431, x = 77, y = 44 } end
+    onEventFn(eb.frame, "ZONE_CHANGED_NEW_AREA")
+    assertEq(#dirtyCalls, 0, "Same-continent ZONE_CHANGED_NEW_AREA must not trigger full solve")
+    assertEq(dispatchCalls, 1, "Same-continent uiMapID change must dispatch plan UI refresh")
+
+    -- Cross-continent transition triggers MarkDirty(ZONE_CHANGED_NEW_AREA)
+    cap.GetPosition = function() return { instanceID = 1, uiMapID = 1446, x = 51, y = 29 } end
+    onEventFn(eb.frame, "ZONE_CHANGED_NEW_AREA")
+    assertEq(dirtyCalls[#dirtyCalls], "ZONE_CHANGED_NEW_AREA", "Cross-continent ZONE_CHANGED_NEW_AREA must trigger solve")
+
+    -- 4) TerrainPathfinder failure backoff prevents spamming CheckOffPath on unreachable destination
+    local savedLibStub = _G.LibStub
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then
+            return {
+                ForeverNavigation = {
+                    HasMap = function() return true end,
+                    Route = function() return { state = "unavailable", reason = "unreachable" } end,
+                },
+            }
+        end
+        return savedLibStub and savedLibStub(name)
+    end
+    tp:Cancel()
+    tp:ClearCache()
+    local fromFail = { instanceID = 1, x = -4000, y = -4000 }
+    local toFail = { instanceID = 1, x = -4500, y = -4500 }
+    tp:RequestPath(fromFail, toFail, { faction = "Alliance", level = 50 }, {})
+    assertEq(tp.activePath, nil, "Failed route leaves activePath nil")
+    assertTrue(tp._failedDestKey ~= nil, "Failed route must record _failedDestKey for backoff")
+    -- One 12y step off blocked start allows immediate recovery retry; a second failure engages 12s / 60y backoff
+    tp:CheckOffPath({ instanceID = 1, x = -4020, y = -4000 }, { faction = "Alliance", level = 50 })
+    fakeNow = fakeNow + 1.0
+    local retriedTooSoon = tp:CheckOffPath({ instanceID = 1, x = -4040, y = -4000 }, { faction = "Alliance", level = 50 })
+    assertEq(retriedTooSoon, false, "CheckOffPath within 12s / 60y backoff after repeated failure must not retry failed destination")
+
+    tp:Cancel()
+    tp:ClearCache()
+    _G.LibStub = savedLibStub
+    _G.GetTime = savedGetTime
+    _G.CreateFrame = savedCF
+    eb.frame = savedEbFrame
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    eb.MarkDirty = savedMarkDirty
+    eb.DispatchPlan = savedDispatch
+    eb.dirty = savedDirty
+    cap.GetReputations = savedGetReps
+    cap.GetSkills = savedGetSkills
+    cap.GetPosition = savedGetPos
+    cap._cachedReps = savedCachedReps
+    cap._cachedSkills = savedCachedSkills
+end
+
+print("[Test 87] Circular Route buttons (transparent background, gold icon tint only) & usable quest-item non-overlap")
+do
+    local CR = _G.ChronoRoute
+    local rqt = assert(CR.Automation.RouteQuestTracker, "RouteQuestTracker required")
+    local dbBar = assert(CR.UI.DungeonRecommendBar, "DungeonRecommendBar required")
+    local vaBar = assert(CR.UI.VendorAlertBar, "VendorAlertBar required")
+
+    local savedCF = _G.CreateFrame
+    local savedUIParent = _G.UIParent
+    local savedCQL = _G.C_QuestLog
+    local savedSpecialItem = _G.GetQuestLogSpecialItemInfo
+    local savedTracker = _G.QuestObjectiveTracker
+    local savedMode = CR.Config:Get("mode")
+    local savedPinned = CR.Config.charDb.manualPinnedQuestID
+    local savedDbFrame = dbBar.frame
+    local savedVaFrame = vaBar.frame
+
+    local function MakeMockFrame()
+        local w = { _shown = true, _points = {}, _level = 1, _alpha = 1 }
+        function w:SetSize(x, y) self._w, self._h = x, y end
+        function w:SetWidth(x) self._w = x end
+        function w:SetHeight(y) self._h = y end
+        function w:GetWidth() return self._w or 240 end
+        function w:GetHeight() return self._h or 40 end
+        function w:SetPoint(...) self._points[#self._points + 1] = { ... } end
+        function w:ClearAllPoints() self._points = {} end
+        function w:SetAllPoints() end
+        function w:EnableMouse() end
+        function w:RegisterForClicks() end
+        function w:SetFrameLevel(l) self._level = l end
+        function w:GetFrameLevel() return self._level or 1 end
+        function w:SetBackdrop() end
+        function w:SetBackdropColor() end
+        function w:Show() self._shown = true end
+        function w:Hide() self._shown = false end
+        function w:IsShown() return self._shown == true end
+        function w:SetAlpha(a) self._alpha = a end
+        function w:SetTexture(t) self._tex = t end
+        function w:SetColorTexture(r, g, b, a) self._color = { r, g, b, a } end
+        function w:SetVertexColor(r, g, b, a) self._vcolor = { r, g, b, a } end
+        function w:SetTexCoord() end
+        function w:SetText(t) self._text = t end
+        function w:SetTextColor() end
+        function w:SetJustifyH() end
+        function w:SetHighlightTexture(t)
+            local hl = MakeMockFrame()
+            hl._tex = t
+            self._hl = hl
+            return hl
+        end
+        function w:CreateTexture() return MakeMockFrame() end
+        function w:CreateFontString() return MakeMockFrame() end
+        function w:SetScript() end
+        return w
+    end
+
+    _G.UIParent = MakeMockFrame()
+    _G.CreateFrame = function() return MakeMockFrame() end
+
+    -- 1) Objectives Tracker Route button: no opaque bg/glow square, tints icon gold when pinned, sits left of ItemButton
+    local blkPlain = MakeMockFrame()
+    local blkWithItem = MakeMockFrame()
+    local fakeItemBtn = MakeMockFrame()
+    blkWithItem.ItemButton = fakeItemBtn -- WoW 11.x capitalized ItemButton field
+
+    _G.C_QuestLog = {
+        GetNumQuestWatches = function() return 2 end,
+        GetQuestIDForQuestWatchIndex = function(i) return (i == 1) and 9101 or 9102 end,
+        GetLogIndexForQuestID = function() return nil end,
+    }
+    _G.GetQuestLogSpecialItemInfo = nil
+    _G.QuestObjectiveTracker = {
+        GetExistingBlock = function(_, qID)
+            if qID == 9101 then return blkPlain end
+            if qID == 9102 then return blkWithItem end
+            return nil
+        end,
+    }
+
+    CR.Config:Set("mode", "target")
+    CR.Config.charDb.manualPinnedQuestID = 9101
+    rqt:UpdateTrackerRouteButtons({
+        orderedNodes = {
+            { id = "obj:9101:1", kind = "objective", questID = 9101 },
+            { id = "obj:9102:1", kind = "objective", questID = 9102 },
+        },
+    }, {}, _G.QuestObjectiveTracker)
+
+    local bPlain = rqt:GetBlockRouteButton(blkPlain)
+    local bItem = rqt:GetBlockRouteButton(blkWithItem)
+    assertTrue(bPlain ~= nil and bPlain.icon ~= nil, "Plain tracker block must have Route button with icon")
+    assertEq(bPlain.bg, nil, "Route button must NOT have an opaque background rectangle")
+    assertEq(bPlain.glow, nil, "Route button must NOT have a square glow overlay")
+    assertEq(bPlain.icon._color, nil, "Route icon must NOT replace Icon.tga with SetColorTexture")
+    assertTrue(bPlain.icon._vcolor ~= nil and bPlain.icon._vcolor[1] == 1.00 and bPlain.icon._vcolor[3] < 0.25,
+        "Active Route icon must tint circle gold via SetVertexColor")
+    assertTrue(bItem ~= nil and bItem.icon ~= nil and bItem.icon._vcolor ~= nil and bItem.icon._vcolor[3] > 0.80,
+        "Inactive Route icon must stay muted silver via SetVertexColor")
+
+    assertTrue(#bItem._points >= 1 and bItem._points[1][1] == "RIGHT" and bItem._points[1][2] == fakeItemBtn and bItem._points[1][3] == "LEFT",
+        "Route button must anchor to LEFT of blk.ItemButton so usable quest item remains clickable")
+
+    -- Fallback offset when GetQuestLogSpecialItemInfo reports usable item before ItemButton exists on block
+    local blkNoRefItem = MakeMockFrame()
+    _G.C_QuestLog.GetNumQuestWatches = function() return 1 end
+    _G.C_QuestLog.GetQuestIDForQuestWatchIndex = function() return 9103 end
+    _G.C_QuestLog.GetLogIndexForQuestID = function(qID) return (qID == 9103) and 5 or nil end
+    _G.GetQuestLogSpecialItemInfo = function(idx) if idx == 5 then return "|Hitem:10467|h[Egg]|h", 132834 end end
+    _G.QuestObjectiveTracker.GetExistingBlock = function(_, qID) return (qID == 9103) and blkNoRefItem or nil end
+    rqt:UpdateTrackerRouteButtons({ orderedNodes = { { id = "obj:9103:1", kind = "objective", questID = 9103 } } }, {}, _G.QuestObjectiveTracker)
+    local bFallback = rqt:GetBlockRouteButton(blkNoRefItem)
+    assertTrue(bFallback ~= nil and bFallback._points[1][4] <= -30,
+        "Usable quest item detected via GetQuestLogSpecialItemInfo must shift Route button left (-34px)")
+
+    -- 2) DungeonRecommendBar & VendorAlertBar routeBtns use circle icon tint only (no bg/glow squares)
+    dbBar.frame = nil
+    local fDb = dbBar:EnsureFrame()
+    assertEq(fDb.routeBtn.bg, nil, "DungeonRecommendBar routeBtn must not have opaque bg square")
+    assertEq(fDb.routeBtn.glow, nil, "DungeonRecommendBar routeBtn must not have yellow glow square")
+    vaBar.frame = nil
+    local fVa = vaBar:EnsureFrame()
+    assertEq(fVa.vendorBtn.routeBtn.bg, nil, "Vendor routeBtn must not have opaque bg square")
+    assertEq(fVa.vendorBtn.routeBtn.glow, nil, "Vendor routeBtn must not have yellow glow square")
+    assertEq(fVa.ahBtn.routeBtn.bg, nil, "AH routeBtn must not have opaque bg square")
+    assertEq(fVa.ahBtn.routeBtn.glow, nil, "AH routeBtn must not have yellow glow square")
+
+    _G.CreateFrame = savedCF
+    _G.UIParent = savedUIParent
+    _G.C_QuestLog = savedCQL
+    _G.GetQuestLogSpecialItemInfo = savedSpecialItem
+    _G.QuestObjectiveTracker = savedTracker
+    CR.Config:Set("mode", savedMode)
+    CR.Config.charDb.manualPinnedQuestID = savedPinned
+    dbBar.frame = savedDbFrame
+    vaBar.frame = savedVaFrame
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

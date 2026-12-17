@@ -4,6 +4,97 @@ CR = CR or _G.ChronoRoute
 
 local EventBus = CR.EventBus
 
+local BackgroundScheduler = {
+    frameSeq = 0,
+    usedFrameSeq = -1,
+    lastFrameMs = 16.6,
+    emaFrameMs = 16.6,
+    _onUpdateActive = false,
+    _skipStreak = {},
+    _lastRunAt = {},
+    HEAVY_FRAME_MS = 24.0,
+    HEAVY_EMA_MS = 22.0,
+    MAX_CONSECUTIVE_SKIPS = 4,
+    NORMAL_MIN_INTERVAL = 0.032,
+    COMBAT_MIN_INTERVAL = 0.080,
+    BUDGET_CAPS = {
+        solver = 0.75,
+        terrain = 0.55,
+        terrain_branch = 0.30,
+    },
+    COMBAT_BUDGET_CAPS = {
+        solver = 0.35,
+        terrain = 0.30,
+        terrain_branch = 0.20,
+    },
+}
+CR.BackgroundScheduler = BackgroundScheduler
+
+function BackgroundScheduler:Reset()
+    self.frameSeq = 0
+    self.usedFrameSeq = -1
+    self.lastFrameMs = 16.6
+    self.emaFrameMs = 16.6
+    self._onUpdateActive = false
+    self._skipStreak = {}
+    self._lastRunAt = {}
+end
+
+function BackgroundScheduler:OnFrame(dt)
+    self._onUpdateActive = true
+    self.frameSeq = self.frameSeq + 1
+    local ms = math.max(1, math.min(250, (tonumber(dt) or 0.0166) * 1000))
+    self.lastFrameMs = ms
+    self.emaFrameMs = self.emaFrameMs * 0.85 + ms * 0.15
+end
+
+function BackgroundScheduler:GetNextDelay()
+    local inCombat = (_G.InCombatLockdown and _G.InCombatLockdown() == true) or false
+    if inCombat then
+        return self.COMBAT_MIN_INTERVAL
+    end
+    if self._onUpdateActive and (self.lastFrameMs > self.HEAVY_FRAME_MS or self.emaFrameMs > self.HEAVY_EMA_MS) then
+        return 0.066
+    end
+    return self.NORMAL_MIN_INTERVAL
+end
+
+function BackgroundScheduler:AcquireSlice(kind, requestedBudgetMs, nowOverride)
+    kind = kind or "solver"
+    local inCombat = (_G.InCombatLockdown and _G.InCombatLockdown() == true) or false
+    local caps = inCombat and self.COMBAT_BUDGET_CAPS or self.BUDGET_CAPS
+    local cap = caps[kind] or 0.60
+    local effBudget = (type(requestedBudgetMs) == "number" and requestedBudgetMs > 0)
+        and math.min(requestedBudgetMs, cap)
+        or cap
+
+    if not self._onUpdateActive then
+        return true, effBudget
+    end
+    if self.usedFrameSeq == self.frameSeq then
+        return false, 0
+    end
+    if self.lastFrameMs > self.HEAVY_FRAME_MS or self.emaFrameMs > self.HEAVY_EMA_MS then
+        local sk = (self._skipStreak[kind] or 0) + 1
+        if sk <= self.MAX_CONSECUTIVE_SKIPS then
+            self._skipStreak[kind] = sk
+            return false, 0
+        end
+        effBudget = math.min(effBudget, 0.30)
+    end
+    local now = nowOverride or (_G.GetTime and _G.GetTime()) or 0
+    local minGap = inCombat and self.COMBAT_MIN_INTERVAL or self.NORMAL_MIN_INTERVAL
+    local lastAt = self._lastRunAt[kind] or -10
+    if now > 0 and (now - lastAt) < minGap then
+        return false, 0
+    end
+
+    self._skipStreak[kind] = 0
+    self.usedFrameSeq = self.frameSeq
+    self._lastRunAt[kind] = now
+    return true, effBudget
+end
+
 local FORCE_REPLAN_REASONS = {
     slash_mode = true,
     slash_preset = true,
@@ -1416,8 +1507,25 @@ function EventBus:PumpJob()
         NotifyCalculatingProgress(false, 0)
         return
     end
+    local sched = CR.BackgroundScheduler
+    local reqBudget = CR.Config and CR.Config.Get and CR.Config:Get("solverBudgetMs") or 1.5
+    local canRun, effBudget = true, reqBudget
+    if sched and sched.AcquireSlice then
+        canRun, effBudget = sched:AcquireSlice("solver", reqBudget)
+    end
+    if not canRun then
+        if _G.C_Timer and _G.C_Timer.After then
+            local nextDelay = (sched and sched.GetNextDelay and sched:GetNextDelay()) or 0.032
+            _G.C_Timer.After(nextDelay, function()
+                if EventBus.activeJob == job then
+                    EventBus:PumpJob()
+                end
+            end)
+        end
+        return
+    end
     local prof = CR.Profiler
-    local status, plan = job:Step()
+    local status, plan = job:Step(effBudget)
     if status == "ready" then
         NotifyCalculatingProgress(true, 0.96, "Finalizing")
         self.activeJob = nil
@@ -1491,7 +1599,9 @@ function EventBus:PumpJob()
     elseif status == "running" and _G.C_Timer and _G.C_Timer.After then
         local pct = 0.35 + 0.55 * math.max(0, math.min(1, tonumber(job.progress) or 0))
         NotifyCalculatingProgress(true, pct, "Calculating")
-        _G.C_Timer.After(0, function()
+        local sched = CR.BackgroundScheduler
+        local nextDelay = (sched and sched._onUpdateActive and sched.GetNextDelay and sched:GetNextDelay()) or 0
+        _G.C_Timer.After(nextDelay, function()
             if EventBus.activeJob == job then
                 EventBus:PumpJob()
             end
@@ -1749,8 +1859,10 @@ function EventBus:MarkDirty(reason, immediate, customDelay)
                 EventBus._pendingForceReplanRun = forceThisRun
                 local job = CR.Solver.RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, cfg, CR.Navigation.TravelOracle)
                 EventBus.activeJob = job
+                local sched = CR.BackgroundScheduler
+                local stageDelay = (sched and sched._onUpdateActive and sched.GetNextDelay and sched:GetNextDelay()) or 0
                 if _G.C_Timer and _G.C_Timer.After then
-                    _G.C_Timer.After(0, function()
+                    _G.C_Timer.After(stageDelay, function()
                         if pipeSeq == EventBus._solvePipelineSeq and EventBus.activeJob == job then
                             EventBus:PumpJob()
                         end
@@ -1764,8 +1876,10 @@ function EventBus:MarkDirty(reason, immediate, customDelay)
                 if pipeSeq ~= EventBus._solvePipelineSeq then return end
                 NotifyCalculatingProgress(true, 0.22, "Loading graph")
                 local graph = EventBus:GetOrBuildGraph(snapshot)
+                local sched = CR.BackgroundScheduler
+                local stageDelay = (sched and sched._onUpdateActive and sched.GetNextDelay and sched:GetNextDelay()) or 0
                 if _G.C_Timer and _G.C_Timer.After then
-                    _G.C_Timer.After(0, function()
+                    _G.C_Timer.After(stageDelay, function()
                         runStage3(graph)
                     end)
                 else
@@ -1773,7 +1887,9 @@ function EventBus:MarkDirty(reason, immediate, customDelay)
                 end
             end
 
-            _G.C_Timer.After(0, runStage2)
+            local sched = CR.BackgroundScheduler
+            local stageDelay = (sched and sched._onUpdateActive and sched.GetNextDelay and sched:GetNextDelay()) or 0
+            _G.C_Timer.After(stageDelay, runStage2)
         end)
     end
 end
@@ -1810,8 +1926,12 @@ function EventBus:PrewarmUI()
     return true
 end
 
-if _G.CreateFrame then
+function EventBus:EnsureEventFrame()
+    if self.frame or not _G.CreateFrame then
+        return self.frame
+    end
     local frame = _G.CreateFrame("Frame")
+    if not frame then return nil end
     for _, ev in ipairs(EventBus.EVENTS) do
         pcall(frame.RegisterEvent, frame, ev)
     end
@@ -2104,13 +2224,47 @@ if _G.CreateFrame then
             end
             EventBus:InvalidateGraphCache()
         elseif event == "UPDATE_FACTION" then
-            if CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.InvalidateReputations then
-                CR.Compat.CharacterAPI:InvalidateReputations()
+            local cap = CR.Compat and CR.Compat.CharacterAPI
+            local prevTimbermaw = cap and cap._cachedReps and cap._cachedReps[576]
+            if cap and cap.InvalidateReputations then
+                cap:InvalidateReputations()
             end
+            if CR.currentPlan ~= nil and cap and cap.GetReputations then
+                local newTimbermaw = cap:GetReputations()[576]
+                if newTimbermaw == prevTimbermaw then
+                    return
+                end
+            end
+            EventBus:MarkDirty("UPDATE_FACTION", false, 1.0)
+            return
         elseif event == "SKILL_LINES_CHANGED" then
-            if CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.InvalidateSkills then
-                CR.Compat.CharacterAPI:InvalidateSkills()
+            local cap = CR.Compat and CR.Compat.CharacterAPI
+            local function buildProfSig(skillsTbl)
+                if type(skillsTbl) ~= "table" or not (cap and cap.PROFESSION_NAME_TO_ID) then
+                    return ""
+                end
+                local parts = {}
+                for pName in pairs(cap.PROFESSION_NAME_TO_ID) do
+                    local rank = skillsTbl[pName]
+                    if type(rank) == "number" and rank > 0 then
+                        parts[#parts + 1] = pName .. ":" .. tostring(math.floor(rank / 25))
+                    end
+                end
+                table.sort(parts)
+                return table.concat(parts, "|")
             end
+            local prevSig = cap and cap._cachedSkills and buildProfSig(cap._cachedSkills) or nil
+            if cap and cap.InvalidateSkills then
+                cap:InvalidateSkills()
+            end
+            if CR.currentPlan ~= nil and prevSig ~= nil and cap and cap.GetSkills then
+                local newSkills = cap:GetSkills()
+                if buildProfSig(newSkills) == prevSig then
+                    return
+                end
+            end
+            EventBus:MarkDirty("SKILL_LINES_CHANGED", false, 1.0)
+            return
         elseif event == "PLAYER_CONTROL_LOST" then
             local onTaxiNow = (_G.UnitOnTaxi and _G.UnitOnTaxi("player") == true) or false
             if onTaxiNow or EventBus:IsInTransit() then
@@ -2154,6 +2308,19 @@ if _G.CreateFrame then
                 EventBus._deferredTransitReason = "ZONE_CHANGED_NEW_AREA"
                 return
             end
+            if CR.currentPlan ~= nil and CR.lastSnapshot and CR.lastSnapshot.position then
+                local cap = CR.Compat and CR.Compat.CharacterAPI
+                local pos = cap and cap.GetPosition and cap:GetPosition()
+                if pos and (pos.instanceID or 1) == (CR.lastSnapshot.position.instanceID or 1) then
+                    if pos.uiMapID ~= CR.lastSnapshot.position.uiMapID then
+                        CR.lastSnapshot.position = pos
+                        EventBus:DispatchPlan(CR.currentPlan, CR.lastSnapshot, { skipWatchSync = true })
+                    end
+                    return
+                end
+            end
+            EventBus:MarkDirty("ZONE_CHANGED_NEW_AREA", false, 1.0)
+            return
         elseif event == "QUEST_LOG_UPDATE" or event == "UNIT_QUEST_LOG_CHANGED" then
             if not EventBus._questProgPending and _G.C_Timer and _G.C_Timer.After then
                 EventBus._questProgPending = true
@@ -2168,5 +2335,14 @@ if _G.CreateFrame then
         end
         EventBus:MarkDirty(event, false)
     end)
+    if frame.SetScript then
+        frame:SetScript("OnUpdate", function(_, dt)
+            if CR.BackgroundScheduler and CR.BackgroundScheduler.OnFrame then
+                CR.BackgroundScheduler:OnFrame(dt)
+            end
+        end)
+    end
     EventBus.frame = frame
+    return frame
 end
+EventBus:EnsureEventFrame()
