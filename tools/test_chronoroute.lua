@@ -4625,6 +4625,7 @@ do
     local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
     local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
     local qapi = assert(CR.Compat.QuestAPI, "QuestAPI required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
     local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
     local cfg = { mode = "auto", autoPreset = "leveling", targetSubMode = "recommended" }
     local modeSig = rs:ComputeModeSignature(cfg)
@@ -8228,6 +8229,7 @@ do
     local rqt = assert(CR.Automation.RouteQuestTracker, "RouteQuestTracker required")
     local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
     local qapi = assert(CR.Compat.QuestAPI, "QuestAPI required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
 
     local posArea = { uiMapID = 1451, instanceID = 1, x = 42.5, y = 48.0, mapX = 42.5, mapY = 48.0, coordSpace = "map" }
     local posOther = { uiMapID = 1451, instanceID = 1, x = 68.0, y = 72.0, mapX = 68.0, mapY = 72.0, coordSpace = "map" }
@@ -8419,6 +8421,7 @@ do
     local arr = assert(CR.Navigation.Arrow, "Arrow required")
     local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
     local qapi = assert(CR.Compat.QuestAPI, "QuestAPI required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
 
     -- 1. BuildArrowObjectiveText returns live counters for single and overlapping quests while TrackerDock stays clean
     local posA = { uiMapID = 1451, instanceID = 1, x = 42.5, y = 48.0, mapX = 42.5, mapY = 48.0, coordSpace = "map" }
@@ -9036,6 +9039,7 @@ do
     local guidance = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
     local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
     local qapi = assert(CR.Compat.QuestAPI, "QuestAPI required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
     local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
     local rqt = assert(CR.Automation.RouteQuestTracker, "RouteQuestTracker required")
     local arr = assert(CR.Navigation.Arrow, "Arrow required")
@@ -9493,6 +9497,7 @@ do
     local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
     local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
     local qapi = assert(CR.Compat.QuestAPI, "QuestAPI required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
 
     local savedDB, savedCharDB = _G.ChronoRouteDB, _G.ChronoRouteCharDB
     local savedPlan, savedSnap = CR.currentPlan, CR.lastSnapshot
@@ -15816,6 +15821,7 @@ do
     local guid = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
     local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
     local qapi = assert(CR.Compat.QuestAPI, "QuestAPI required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
 
     -- Part 1: Weighted synergy edges baked into QuestGraph + O(1) lookup
     local lBase = { uiMapID = 2482, instanceID = 1, x = 54.0, y = 84.0, mapX = 54.0, mapY = 84.0, coordSpace = "map" }
@@ -16067,6 +16073,249 @@ do
     tp.RequestPath, tp.RequestOverlayPath, tp.IsAvailable = savedTPReq101, savedTPOver101, savedTPAvail101
     qapi.GetActiveQuests, qapi.IsQuestCompleted, eb.MarkDirty = savedGetAct101, savedIsComp101, savedMark101
     CR.currentPlan, CR.lastSnapshot = nil, nil
+end
+
+do
+    print("[Test 102] Walking into another active quest's live pin area switches yellow pin, tracker highlight & Crazy Arrow in-place")
+
+    local CR = _G.ChronoRoute
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local guid = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local rqt = assert(CR.Automation.RouteQuestTracker, "RouteQuestTracker required")
+    local arr = assert(CR.Navigation.Arrow, "Arrow required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+    local qapi = assert(CR.Compat.QuestAPI, "QuestAPI required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+
+    local locTasteObj = { uiMapID = 2482, instanceID = 1, x = 46.51, y = 73.08, mapX = 46.51, mapY = 73.08, npcID = 260422, coordSpace = "map" }
+    local locBalStatic = { uiMapID = 2482, instanceID = 1, x = 30.69, y = 68.74, mapX = 30.69, mapY = 68.74, npcID = 252063, coordSpace = "map" }
+    local locTreePick = { uiMapID = 2482, instanceID = 1, x = 25.31, y = 75.87, mapX = 25.31, mapY = 75.87, coordSpace = "map" }
+    local locPickSameMob = { uiMapID = 2482, instanceID = 1, x = 60.0, y = 60.0, mapX = 60.0, mapY = 60.0, coordSpace = "map" }
+    local locBase = { uiMapID = 2482, instanceID = 1, x = 48.26, y = 85.72, mapX = 48.26, mapY = 85.72, coordSpace = "map" }
+
+    local gArea = qg:New():BuildFromRecords({
+        [95318] = { questID = 95318, name = "Taste of Ash", minLevel = 54, questLevel = 57, zoneMapID = 2482, starters = { locBase }, finishers = { locBase }, objectives = { { index = 1, kind = "kill", locations = { locTasteObj } } } },
+        [93952] = { questID = 93952, name = "Balance Through Strength", minLevel = 54, questLevel = 57, zoneMapID = 2482, starters = { locBase }, finishers = { locBase }, objectives = { { index = 1, kind = "kill", locations = { locBalStatic } } } },
+        [92064] = { questID = 92064, name = "Tree Free", minLevel = 54, questLevel = 56, zoneMapID = 2482, starters = { locTreePick }, finishers = { locTreePick } },
+        [99901] = { questID = 99901, name = "Shared Pick", minLevel = 54, questLevel = 56, zoneMapID = 2482, starters = { locPickSameMob }, finishers = { locPickSameMob }, objectives = { { index = 1, kind = "kill", locations = { locBalStatic } } } },
+    })
+
+    local savedWM102, savedMM102, savedCF102 = _G.WorldMapFrame, _G.Minimap, _G.CreateFrame
+    local savedPos102, savedArrSet102, savedArrClear102 = cap.GetPosition, arr.SetTarget, arr.Clear
+    local savedTPReq102, savedTPOver102 = tp.RequestPath, tp.RequestOverlayPath
+    local savedMark102, savedQMapOv102 = eb.MarkDirty, guid._questieMapOverride
+    local savedGetAct102, savedSuper102 = qapi.GetActiveQuests, qapi.SuperTrackQuest
+    local savedNumW102, savedWatchIDs102, savedTrack102, savedUntrack102 = qapi.GetNumQuestWatches, qapi.GetQuestWatchIDs, qapi.TrackQuest, qapi.UntrackQuest
+    local savedSuperApi102, savedPin102 = _G.C_SuperTrack, CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    local savedIsTravel102, savedSwitchAt102 = ml.isTravelPhase, eb._lastAreaSwitchAt
+
+    local function MakeStub102()
+        local w = { _shown = true, _level = 10 }
+        function w:IsShown() return self._shown end
+        function w:Show() self._shown = true end
+        function w:Hide() self._shown = false end
+        function w:GetWidth() return 800 end
+        function w:GetHeight() return 600 end
+        function w:GetZoom() return 0 end
+        function w:GetFrameLevel() return self._level end
+        function w:SetFrameLevel(l) self._level = l end
+        function w:SetSize() end
+        function w:SetWidth() end
+        function w:SetHeight() end
+        function w:SetPoint() end
+        function w:ClearAllPoints() end
+        function w:SetAllPoints() end
+        function w:SetParent() end
+        function w:GetParent() return nil end
+        function w:EnableMouse() end
+        function w:SetScript() end
+        function w:SetStartPoint() end
+        function w:SetEndPoint() end
+        function w:SetThickness() end
+        function w:SetColorTexture() end
+        function w:SetVertexColor() end
+        function w:SetTexture() end
+        function w:SetRotation() end
+        function w:SetText() end
+        function w:SetTextColor() end
+        function w:SetJustifyH() end
+        function w:CreateTexture() return MakeStub102() end
+        function w:CreateFontString() return MakeStub102() end
+        function w:CreateLine() return MakeStub102() end
+        function w:GetMapID() return 2482 end
+        function w:GetCanvasScale() return 1 end
+        function w:GetCanvas() return w end
+        return w
+    end
+
+    _G.CreateFrame = function() return MakeStub102() end
+    _G.WorldMapFrame = MakeStub102()
+    _G.Minimap = MakeStub102()
+    ml.worldPool, ml.worldOverlayPool, ml.minimapPool, ml.minimapOverlayPool = {}, {}, {}, {}
+    ml.worldMarker, ml.worldOverlayMarker, ml.minimapMarker, ml.minimapOverlayMarker = nil, nil, nil, nil
+    ml.worldLineFrame, ml.minimapLineFrame = nil, nil
+    ml.isTravelPhase = false
+
+    local curSuperID = 95318
+    _G.C_SuperTrack = { GetSuperTrackedQuestID = function() return curSuperID end }
+    local superCalls = {}
+    qapi.SuperTrackQuest = function(_, qID)
+        curSuperID = qID
+        superCalls[#superCalls + 1] = qID
+    end
+    qapi.GetNumQuestWatches = function() return 2 end
+    qapi.GetQuestWatchIDs = function() return { 95318, 93952 } end
+    qapi.TrackQuest = function() end
+    qapi.UntrackQuest = function() end
+    qapi.GetActiveQuests = function()
+        return {
+            [95318] = { questID = 95318, isComplete = false, objectives = { { numFulfilled = 11, numRequired = 12, text = "11/12 Ashen Acolyte slain", finished = false } } },
+            [93952] = { questID = 93952, isComplete = false, objectives = { { numFulfilled = 0, numRequired = 9, text = "0/9 Deadwood Den Guardian slain", finished = false } } },
+        }
+    end
+    tp.RequestPath = function() return false end
+    tp.RequestOverlayPath = function() return false end
+    local dirtyCount102 = 0
+    eb.MarkDirty = function() dirtyCount102 = dirtyCount102 + 1 end
+    local arrowTarget102 = nil
+    arr.SetTarget = function(_, t) arrowTarget102 = t end
+    arr.Clear = function() end
+
+    -- Live Questie pins: Taste of Ash around (46.51, 73.08), Balance Through Strength extending to (36.3, 77.3)
+    guid:InvalidateCache()
+    guid._questieMapOverride = function(qID)
+        if qID == 95318 then
+            return { { uiMapID = 2482, instanceID = 1, x = 46.51, y = 73.08 } }
+        elseif qID == 93952 then
+            return { { uiMapID = 2482, instanceID = 1, x = 36.3, y = 77.3 } }
+        end
+        return {}
+    end
+
+    local posInsideTaste = { uiMapID = 2482, instanceID = 1, x = 46.51, y = 73.08, mapX = 46.51, mapY = 73.08, coordSpace = "map" }
+    local posEnteredBal  = { uiMapID = 2482, instanceID = 1, x = 36.3, y = 77.3, mapX = 36.3, mapY = 77.3, coordSpace = "map" }
+    cap.GetPosition = function() return posEnteredBal end
+
+    local snapArea = {
+        flavor = "forever", level = 56, faction = "Alliance", position = posInsideTaste,
+        questLogCap = 40, questLogCount = 25, freeLogSlots = 15,
+        activeQuests = qapi:GetActiveQuests(),
+        completedQuests = {}, reputations = {},
+    }
+    local colArea = lc:Collapse(gArea, snapArea, {})
+    local planArea = {
+        mode = "auto", preset = "leveling", graph = gArea, collapsed = colArea,
+        orderedNodes = { gArea.nodes["obj:95318:1"], gArea.nodes["pickup:92064"], gArea.nodes["obj:93952:1"] },
+    }
+    CR.currentPlan = planArea
+    CR.lastSnapshot = snapArea
+    CR.lastAreaRes = { mode = "in_area", suppress = true, qID = 95318 }
+    eb._lastAreaSwitchAt = nil
+    if CR.Config and CR.Config.charDb then CR.Config.charDb.manualPinnedQuestID = nil end
+
+    -- Guard 1: Still inside Taste of Ash area -> must NOT switch away
+    assertEq(eb:SyncLiveAreaOverlap(posInsideTaste), false, "Must not switch active quest while still inside Taste of Ash area")
+    assertEq(planArea.orderedNodes[1].id, "obj:95318:1")
+
+    -- Player walks out of Taste of Ash into Balance Through Strength's Questie pin at (36.3, 77.3)
+    CR.lastAreaRes = { mode = "normal", suppress = false }
+    local switched = eb:SyncLiveAreaOverlap(posEnteredBal)
+    assertEq(switched, true, "Walking into Balance Through Strength's live pin area must switch active quest in-place")
+    assertEq(dirtyCount102, 0, "Live area-entry switch must NOT trigger an expensive full solve")
+    assertEq(planArea.orderedNodes[1].id, "obj:93952:1", "Balance Through Strength must become Step #1 in-place")
+    assertEq(curSuperID, 93952, "Blizzard super-tracked yellow pin must switch to Balance Through Strength (93952)")
+    assertTrue(rqt.activeHighlightSet and rqt.activeHighlightSet[93952] == true,
+        "Objective Tracker golden border highlight must switch to Balance Through Strength")
+    assertTrue(arrowTarget102 and tostring(arrowTarget102.title):find("Balance Through Strength", 1, true) ~= nil,
+        "Crazy Arrow title must update to Balance Through Strength")
+
+    -- Guard 2: Manually pinned quest blocks automatic area switch
+    eb._lastAreaSwitchAt = nil
+    planArea.orderedNodes = { gArea.nodes["obj:95318:1"], gArea.nodes["obj:93952:1"] }
+    CR.lastAreaRes = { mode = "normal", suppress = false }
+    CR.Config.charDb = CR.Config.charDb or {}
+    CR.Config.charDb.manualPinnedQuestID = 95318
+    assertEq(eb:TrySwitchToEnteredQuestArea(planArea, snapArea, CR.lastAreaRes), false, "Manual pinned quest must block automatic area-entry switch")
+    assertEq(planArea.orderedNodes[1].id, "obj:95318:1")
+    CR.Config.charDb.manualPinnedQuestID = nil
+
+    -- Guard 3: Synergistic same-mob pickup stays ahead of entered quest's area
+    eb._lastAreaSwitchAt = nil
+    planArea.orderedNodes = { gArea.nodes["pickup:99901"], gArea.nodes["obj:93952:1"] }
+    assertEq(eb:TrySwitchToEnteredQuestArea(planArea, snapArea, CR.lastAreaRes), false, "Synergistic same-mob pickup must stay first even inside target spawn area")
+    assertEq(planArea.orderedNodes[1].id, "pickup:99901")
+
+    -- Case A & B: Ready turn-in corridor ('?') vs turn-in unlocking co-located overlapping follow-up
+    local locElder = { uiMapID = 2482, instanceID = 1, x = 21.08, y = 80.19, mapX = 21.08, mapY = 80.19, coordSpace = "map" }
+    local gTurninCorr = qg:New():BuildFromRecords({
+        [92064] = { questID = 92064, name = "Tree Free", minLevel = 54, questLevel = 56, zoneMapID = 2482, beforeAll = { 96559 }, starters = { locTreePick }, finishers = { locTreePick } },
+        [96559] = { questID = 96559, name = "Supply Drop", minLevel = 54, questLevel = 57, zoneMapID = 2482, prereqAll = { 92064 }, starters = { locTreePick }, finishers = { locTreePick } },
+        [91697] = { questID = 91697, name = "Meet the Elders", minLevel = 54, questLevel = 57, zoneMapID = 2482, starters = { locElder }, finishers = { locElder } },
+        [93826] = { questID = 93826, name = "Deal Dread to Deadwood", minLevel = 54, questLevel = 57, zoneMapID = 2482, prereqAll = { 91697 }, starters = { locElder }, finishers = { locElder }, objectives = { { index = 1, kind = "kill", locations = { locBalStatic } } } },
+        [93952] = gArea.quests[93952],
+    })
+    qapi.GetActiveQuests = function()
+        return {
+            [92064] = { questID = 92064, isComplete = true, objectives = {} },
+            [91697] = { questID = 91697, isComplete = true, objectives = {} },
+            [93952] = { questID = 93952, isComplete = false, objectives = { { numFulfilled = 0, numRequired = 9, text = "0/9 Deadwood Den Guardian slain", finished = false } } },
+        }
+    end
+    local snapTurnin = {
+        flavor = "forever", level = 56, faction = "Alliance", position = posEnteredBal,
+        questLogCap = 40, questLogCount = 25, freeLogSlots = 15,
+        activeQuests = qapi:GetActiveQuests(),
+        completedQuests = {}, reputations = {},
+    }
+    -- Case A: Unrelated Tree Free turn-in becomes cyan '?' corridor while farming Balance Through Strength
+    eb._lastAreaSwitchAt = nil
+    local planCaseA = {
+        mode = "auto", preset = "leveling", graph = gTurninCorr,
+        orderedNodes = { gTurninCorr.nodes["turnin:92064"], gTurninCorr.nodes["obj:93952:1"] },
+    }
+    CR.currentPlan, CR.lastSnapshot, CR.lastAreaRes = planCaseA, snapTurnin, nil
+    assertEq(eb:SyncLiveAreaOverlap(posEnteredBal), true, "Entering Balance Through Strength must switch ahead of unrelated Tree Free turn-in")
+    assertEq(planCaseA.orderedNodes[1].id, "obj:93952:1")
+    local mtpTurnin = td:FindMediumTermPickup(planCaseA, snapTurnin)
+    assertTrue(mtpTurnin ~= nil and mtpTurnin.questID == 92064 and mtpTurnin.kind == "turnin" and mtpTurnin.badge == "?",
+        "FindMediumTermPickup must surface ready turn-in as '?' corridor goal")
+    assertTrue(arrowTarget102 and tostring(arrowTarget102.subtitle):find("On way to ?: Tree Free", 1, true) ~= nil,
+        "Crazy Arrow must display 'On way to ?: Tree Free' for turn-in corridor")
+    assertTrue(ml.overlayMarker ~= nil and ml.overlayMarker.badge == "?" and ml.overlayMarker.ringOnly == true
+        and tostring(ml.overlayMarker.title):find("Next Turn-in: Tree Free", 1, true) ~= nil,
+        "MapLines overlay marker must show '?' hollow ring and 'Next Turn-in: Tree Free'")
+
+    -- Case B: Turn-in 91697 unlocks co-located overlapping Deal Dread to Deadwood (93826) -> stay on '?' turn-in first!
+    eb._lastAreaSwitchAt = nil
+    local planCaseB = {
+        mode = "auto", preset = "leveling", graph = gTurninCorr,
+        orderedNodes = { gTurninCorr.nodes["turnin:91697"], gTurninCorr.nodes["obj:93952:1"] },
+    }
+    CR.currentPlan, CR.lastSnapshot, CR.lastAreaRes = planCaseB, snapTurnin, nil
+    assertEq(eb:SyncLiveAreaOverlap(posEnteredBal), false,
+        "Turn-in unlocking co-located overlapping follow-up must NOT be preempted by area mobs")
+    assertEq(planCaseB.orderedNodes[1].id, "turnin:91697")
+
+    ml:Clear()
+    ml.worldPool, ml.worldOverlayPool, ml.minimapPool, ml.minimapOverlayPool = {}, {}, {}, {}
+    ml.worldMarker, ml.worldOverlayMarker, ml.minimapMarker, ml.minimapOverlayMarker = nil, nil, nil, nil
+    ml.worldLineFrame, ml.minimapLineFrame = nil, nil
+    ml.isTravelPhase = savedIsTravel102
+    eb._lastAreaSwitchAt = savedSwitchAt102
+    guid._questieMapOverride = savedQMapOv102
+    guid:InvalidateCache()
+    _G.WorldMapFrame, _G.Minimap, _G.CreateFrame = savedWM102, savedMM102, savedCF102
+    cap.GetPosition, arr.SetTarget, arr.Clear = savedPos102, savedArrSet102, savedArrClear102
+    tp.RequestPath, tp.RequestOverlayPath, eb.MarkDirty = savedTPReq102, savedTPOver102, savedMark102
+    qapi.GetActiveQuests, qapi.SuperTrackQuest = savedGetAct102, savedSuper102
+    qapi.GetNumQuestWatches, qapi.GetQuestWatchIDs, qapi.TrackQuest, qapi.UntrackQuest = savedNumW102, savedWatchIDs102, savedTrack102, savedUntrack102
+    _G.C_SuperTrack = savedSuperApi102
+    if CR.Config and CR.Config.charDb then CR.Config.charDb.manualPinnedQuestID = savedPin102 end
+    CR.currentPlan, CR.lastSnapshot, CR.lastAreaRes = nil, nil, nil
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

@@ -15,6 +15,7 @@ Guidance.CONTOUR_RADIUS_YARDS = 85
 Guidance.SINGLE_POINT_RADIUS_YARDS = 95
 Guidance.MIN_AREA_RADIUS_YARDS = 70
 Guidance.MAX_OBJECTIVE_AREAS = 6
+Guidance.ENTERED_AREA_RADIUS = 115
 
 local MAP_PCT_TO_YARDS = 40
 
@@ -1400,4 +1401,90 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
     end
 
     return ordered
+end
+
+function Guidance:MinDistanceToQuestSpawns(pos, questID, nodes, graph, uiMapID, snapshot)
+    if not pos or type(questID) ~= "number" or questID <= 0 then
+        return math.huge
+    end
+    local pts = self:GetQuestSpawnPoints(questID, nodes, graph, uiMapID or pos.uiMapID, snapshot)
+    local best = math.huge
+    for _, pt in ipairs(pts or {}) do
+        local d = PlanarDist(pos, pt)
+        if d < best then
+            best = d
+        end
+    end
+    return best
+end
+
+function Guidance:FindActiveQuestAtPosition(pos, plan, snapshot, excludeQuestID)
+    if not pos or not pos.uiMapID or not plan or not plan.graph or not snapshot or type(snapshot.activeQuests) ~= "table" then
+        return nil
+    end
+    local graph = plan.graph
+    local skippedQuests = CR.Config and CR.Config.charDb and CR.Config.charDb.skippedQuests
+    local nodeByQuest = {}
+    for i, n in ipairs(plan.orderedNodes or {}) do
+        if n and n.kind == "objective" and type(n.questID) == "number" and not nodeByQuest[n.questID] then
+            nodeByQuest[n.questID] = { node = n, idx = i }
+        end
+    end
+
+    local radius = self.ENTERED_AREA_RADIUS or 115
+    local bestQID, bestNode, bestIdx, bestDist = nil, nil, math.huge, math.huge
+
+    for qID, qState in pairs(snapshot.activeQuests) do
+        if type(qID) == "number" and qID > 0 and qID ~= excludeQuestID
+            and qState and qState.isComplete ~= true
+            and (not skippedQuests or not skippedQuests[qID])
+        then
+            local qRec = graph.quests and graph.quests[qID]
+            local skipDungeon = (plan.mode == "auto" and plan.preset == "leveling" and qRec and qRec.isDungeon == true)
+            if not skipDungeon then
+                local entry = nodeByQuest[qID]
+                local candNode = entry and entry.node or nil
+                local candIdx = entry and entry.idx or math.huge
+                if not candNode and type(graph.nodes) == "table" then
+                    local liveObjs = type(qState.objectives) == "table" and qState.objectives or nil
+                    local maxScanIdx = liveObjs and math.max(#liveObjs, 8) or 8
+                    for idx = 1, maxScanIdx do
+                        local gNode = graph.nodes["obj:" .. tostring(qID) .. ":" .. tostring(idx)]
+                        if gNode and gNode.kind == "objective" then
+                            local obDone = liveObjs and liveObjs[idx] and (liveObjs[idx].finished == true
+                                or (type(liveObjs[idx].numRequired) == "number" and liveObjs[idx].numRequired > 0
+                                    and (liveObjs[idx].numFulfilled or 0) >= liveObjs[idx].numRequired))
+                            if not obDone then
+                                candNode = gNode
+                                break
+                            end
+                        end
+                    end
+                end
+                if candNode then
+                    local d = self:MinDistanceToQuestSpawns(pos, qID, { candNode }, graph, pos.uiMapID, snapshot)
+                    if d <= radius then
+                        local better = (d < bestDist - 1e-6)
+                            or (math.abs(d - bestDist) <= 1e-6 and (candIdx < bestIdx or (candIdx == bestIdx and qID < (bestQID or math.huge))))
+                        if better then
+                            bestQID = qID
+                            bestNode = candNode
+                            bestIdx = candIdx
+                            bestDist = d
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if not bestQID or not bestNode then
+        return nil
+    end
+    return {
+        questID = bestQID,
+        node = bestNode,
+        planIndex = (bestIdx < math.huge) and bestIdx or nil,
+        dist = bestDist,
+    }
 end

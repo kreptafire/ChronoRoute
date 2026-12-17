@@ -254,21 +254,176 @@ function EventBus:IsQuestRecentlyProgressedNear(questID, pos)
     return true
 end
 
+local function MinPosToNodeLocations(pos, node)
+    if not pos or not node or type(node.locations) ~= "table" then return math.huge end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local best = math.huge
+    for _, loc in ipairs(node.locations) do
+        if loc then
+            local d
+            if pos.uiMapID and loc.uiMapID and pos.uiMapID == loc.uiMapID then
+                local ax = pos.mapX or (pos.coordSpace == "map" and pos.x)
+                local ay = pos.mapY or (pos.coordSpace == "map" and pos.y)
+                local bx = loc.mapX or (loc.coordSpace == "map" and loc.x)
+                local by = loc.mapY or (loc.coordSpace == "map" and loc.y)
+                if ax and ay and bx and by then
+                    d = math.sqrt((ax - bx) ^ 2 + (ay - by) ^ 2) * 40
+                end
+            end
+            if not d and net and net.PlanarDistance then
+                d = net:PlanarDistance(pos, loc)
+            end
+            if type(d) == "number" and d < best then
+                best = d
+            end
+        end
+    end
+    return best
+end
+
+local function NodesCloseEnough(nodeA, nodeB, maxDist)
+    if not nodeA or type(nodeA.locations) ~= "table" then return false end
+    for _, loc in ipairs(nodeA.locations) do
+        if MinPosToNodeLocations(loc, nodeB) <= maxDist then
+            return true
+        end
+    end
+    return false
+end
+
+local function TurninUnlocksSynergisticPickup(turninNode, enteredNode, graph, snapshot)
+    if not turninNode or not enteredNode or not graph or not turninNode.questID then
+        return false
+    end
+    local unlocks = graph.unlocks and graph.unlocks[turninNode.questID]
+    if type(unlocks) ~= "table" or #unlocks == 0 then
+        return false
+    end
+    local rs = CR.Solver and CR.Solver.RouteSolver
+    if not rs or not rs.ComputePickupObjectiveOverlap then
+        return false
+    end
+    local act = snapshot and snapshot.activeQuests
+    local comp = snapshot and snapshot.completedQuests
+    for _, childQID in ipairs(unlocks) do
+        if not (act and act[childQID]) and not (comp and comp[childQID]) then
+            local childRec = graph.quests and graph.quests[childQID]
+            local childPick = graph.nodes and graph.nodes["pickup:" .. tostring(childQID)]
+            if childRec and rs:ComputePickupObjectiveOverlap(childRec, enteredNode, graph) ~= nil then
+                if not childPick or NodesCloseEnough(turninNode, childPick, 120) then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+function EventBus:TrySwitchToEnteredQuestArea(plan, snap, areaRes)
+    if not plan or not snap or not snap.position or snap.onTaxi or self:IsInTransit() then
+        return false
+    end
+    if plan.preset == "turnins" or plan.mode == "dungeon_prep" then
+        return false
+    end
+    local first = plan.orderedNodes and plan.orderedNodes[1]
+    if not first or (first.kind ~= "objective" and first.kind ~= "pickup" and first.kind ~= "turnin") then
+        return false
+    end
+    local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    if pinnedID and first.questID == pinnedID then
+        return false
+    end
+    local now = (_G.GetTime and _G.GetTime()) or nil
+    if now and self._lastAreaSwitchAt and (now - self._lastAreaSwitchAt) < 4.0 then
+        return false
+    end
+
+    local guid = CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
+    if not guid or not guid.FindActiveQuestAtPosition or not guid.MinDistanceToQuestSpawns then
+        return false
+    end
+
+    if first.kind == "objective" then
+        if areaRes and (areaRes.mode == "in_area" or areaRes.suppress == true) then
+            return false
+        end
+        local firstDist = first.questID
+            and guid:MinDistanceToQuestSpawns(snap.position, first.questID, { first }, plan.graph, snap.position.uiMapID, snap)
+            or math.huge
+        if firstDist <= (guid.ENTERED_AREA_RADIUS or 115) then
+            return false
+        end
+    elseif first.kind == "pickup" then
+        if MinPosToNodeLocations(snap.position, first) <= 160 then
+            return false
+        end
+    elseif first.kind == "turnin" then
+        if MinPosToNodeLocations(snap.position, first) <= 120 then
+            return false
+        end
+    end
+
+    local entered = guid:FindActiveQuestAtPosition(snap.position, plan, snap, first.questID)
+    if not entered or not entered.node then
+        return false
+    end
+
+    if first.kind == "pickup" and first.questID and plan.graph and plan.graph.quests then
+        local firstRec = plan.graph.quests[first.questID]
+        local rs = CR.Solver and CR.Solver.RouteSolver
+        if firstRec and rs and rs.ComputePickupObjectiveOverlap then
+            if rs:ComputePickupObjectiveOverlap(firstRec, entered.node, plan.graph) ~= nil then
+                return false
+            end
+        end
+    elseif first.kind == "turnin" then
+        if TurninUnlocksSynergisticPickup(first, entered.node, plan.graph, snap) then
+            return false
+        end
+    end
+
+    if entered.planIndex and entered.planIndex >= 2 and plan.orderedNodes[entered.planIndex] == entered.node then
+        table.remove(plan.orderedNodes, entered.planIndex)
+        table.insert(plan.orderedNodes, 1, entered.node)
+    else
+        table.insert(plan.orderedNodes, 1, entered.node)
+    end
+
+    self._lastAreasKey = nil
+    self._lastAreasResult = nil
+    guid._lastTargetKey = nil
+    guid._lastQuestID = nil
+    if now then
+        self._lastAreaSwitchAt = now
+    end
+    self:DispatchPlan(plan, snap)
+    return true
+end
+
 function EventBus:SyncLiveAreaOverlap(pos, opts)
     local plan = CR.currentPlan
     local snap = CR.lastSnapshot
     local first = plan and plan.orderedNodes and plan.orderedNodes[1]
     local inTravel = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.isTravelPhase
-    if not first or first.kind ~= "objective" or inTravel or not snap then
+    if not first or (first.kind ~= "objective" and first.kind ~= "pickup" and first.kind ~= "turnin") or inTravel or not snap then
         return false
     end
     if pos then
         snap.position = pos
     end
     local areaRes = CR.lastAreaRes
-    if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.Evaluate and snap.position then
+    if first.kind == "objective" and CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
+        and CR.Navigation.ObjectiveAreaGuidance.Evaluate and snap.position
+    then
         areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, snap.position, plan.graph)
         CR.lastAreaRes = areaRes
+    end
+    if self:TrySwitchToEnteredQuestArea(plan, snap, areaRes) then
+        return true
+    end
+    if first.kind ~= "objective" then
+        return false
     end
     local newSig = ComputeOverlapGroupSignature(plan, snap, areaRes)
     local liveAreas = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.objectiveAreas
@@ -546,12 +701,15 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 local overlayPts = CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.GetGroundPolyline
                     and CR.Navigation.TravelOracle:GetGroundPolyline(snapshot.position, overlayTarget.loc, snapshot)
                     or { snapshot.position, overlayTarget.loc }
-                local prefix = overlayTarget.isCorridorGoal and "Next Pickup: " or "Pickup: "
+                local prefix = overlayTarget.isCorridorGoal
+                    and ((overlayTarget.kind == "turnin") and "Next Turn-in: " or "Next Pickup: ")
+                    or "Pickup: "
+                local ovBadge = overlayTarget.badge or ((overlayTarget.kind == "turnin") and "?" or "!")
                 local overlayMarker = {
                     pos = overlayTarget.loc,
                     title = prefix .. tostring(overlayTarget.name or ("Quest " .. tostring(overlayTarget.questID))),
                     kind = "pickup_overlay",
-                    badge = "!",
+                    badge = ovBadge,
                     ringOnly = true,
                 }
                 if CR.Navigation.MapLines.SetOverlayRoute then
@@ -664,7 +822,10 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 end
                 local function requestOverlay(target, depth)
                     if not target or not target.loc or depth > 2 then return end
-                    local prefix = target.isCorridorGoal and "Next Pickup: " or "Pickup: "
+                    local prefix = target.isCorridorGoal
+                        and ((target.kind == "turnin") and "Next Turn-in: " or "Next Pickup: ")
+                        or "Pickup: "
+                    local overlayBadge = target.badge or ((target.kind == "turnin") and "?" or "!")
                     local overlayTitle = prefix .. tostring(target.name or ("Quest " .. tostring(target.questID)))
                     local overlayDest = target.loc
                     CR.Navigation.TerrainPathfinder:RequestOverlayPath(
@@ -713,7 +874,10 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                         })
                                     end
                                     if nextMtp and nextMtp.loc and nextMtp.questID ~= target.questID then
-                                        local nextPrefix = nextMtp.isCorridorGoal and "Next Pickup: " or "Pickup: "
+                                        local nextPrefix = nextMtp.isCorridorGoal
+                                            and ((nextMtp.kind == "turnin") and "Next Turn-in: " or "Next Pickup: ")
+                                            or "Pickup: "
+                                        local nextBadge = nextMtp.badge or ((nextMtp.kind == "turnin") and "?" or "!")
                                         local nextTitle = nextPrefix .. tostring(nextMtp.name or ("Quest " .. tostring(nextMtp.questID)))
                                         local nextPts = (oraOver.GetGroundPolyline and oraOver:GetGroundPolyline(snapshot.position, nextMtp.loc, snapshot))
                                             or { snapshot.position, nextMtp.loc }
@@ -722,7 +886,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                                 pos = nextMtp.loc,
                                                 title = nextTitle,
                                                 kind = "pickup_overlay",
-                                                badge = "!",
+                                                badge = nextBadge,
                                                 ringOnly = true,
                                             }, "pickup_overlay")
                                         end
@@ -741,7 +905,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                     pos = overlayDest,
                                     title = overlayTitle,
                                     kind = "pickup_overlay",
-                                    badge = "!",
+                                    badge = overlayBadge,
                                     ringOnly = true,
                                 }, "pickup_overlay")
                             end

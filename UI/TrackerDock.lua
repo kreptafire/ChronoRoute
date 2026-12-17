@@ -1658,11 +1658,8 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
     if not first or first.kind ~= "objective" or not first.questID then
         return nil
     end
-    if snapshot and type(snapshot.questLogCount) == "number" and type(snapshot.questLogCap) == "number"
+    local logFull = snapshot and type(snapshot.questLogCount) == "number" and type(snapshot.questLogCap) == "number"
         and snapshot.questLogCount >= snapshot.questLogCap
-    then
-        return nil
-    end
 
     local graph = plan and plan.graph
     local playerPos = snapshot and snapshot.position
@@ -1679,12 +1676,23 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
     local bestCandidate, bestScore = nil, math.huge
     for i = 2, maxScan do
         local cand = nodes[i]
-        if cand and cand.kind == "pickup" and type(cand.questID) == "number" and cand.questID > 0 and cand.questID ~= first.questID then
+        if cand and (cand.kind == "pickup" or cand.kind == "turnin")
+            and type(cand.questID) == "number" and cand.questID > 0 and cand.questID ~= first.questID
+        then
             local qID = cand.questID
-            local notDone = (not activeQuests or activeQuests[qID] == nil)
-                and (not completedQuests or completedQuests[qID] ~= true)
-                and (not skippedQuests or skippedQuests[qID] ~= true)
-            local loc = notDone and cand.locations and cand.locations[1]
+            local eligible = false
+            if cand.kind == "pickup" then
+                eligible = (not logFull)
+                    and (not activeQuests or activeQuests[qID] == nil)
+                    and (not completedQuests or completedQuests[qID] ~= true)
+                    and (not skippedQuests or skippedQuests[qID] ~= true)
+            elseif cand.kind == "turnin" then
+                eligible = (not cand.isInteriorFinisher) and (not cand.isMissingFinisher)
+                    and (not skippedQuests or skippedQuests[qID] ~= true)
+                    and (not completedQuests or completedQuests[qID] ~= true)
+                    and (not activeQuests or (activeQuests[qID] ~= nil and activeQuests[qID].isComplete == true))
+            end
+            local loc = eligible and cand.locations and cand.locations[1]
             if loc then
                 local candInst = loc.instanceID or 1
                 local candMapID = loc.uiMapID
@@ -1703,6 +1711,8 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
                                 bestScore = score
                                 bestCandidate = {
                                     questID = qID,
+                                    kind = cand.kind,
+                                    badge = (cand.kind == "turnin") and "?" or "!",
                                     node = cand,
                                     name = (rec and rec.name) or ("Quest " .. tostring(qID)),
                                     loc = loc,
@@ -1829,7 +1839,8 @@ function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nea
         end
         pickupBlock = table.concat(pLines, "\n")
     elseif mediumTermPickup and mediumTermPickup.name then
-        pickupBlock = "On way to !: " .. tostring(mediumTermPickup.name)
+        local sym = (mediumTermPickup.kind == "turnin") and "?" or "!"
+        pickupBlock = "On way to " .. sym .. ": " .. tostring(mediumTermPickup.name)
     end
 
     local grouped = self:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
