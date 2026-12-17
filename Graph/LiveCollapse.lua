@@ -148,7 +148,7 @@ function LiveCollapse:ResolveExpectedObjectiveLabel(src)
     return nil
 end
 
-function LiveCollapse:IsQuestObjectiveFinished(nodeOrIdx, objDef, activeInfo)
+function LiveCollapse:IsQuestObjectiveFinished(nodeOrIdx, objDef, activeInfo, rec)
     if not activeInfo then return false end
     if activeInfo.isComplete == true then return true end
     local objs = activeInfo.objectives or {}
@@ -161,6 +161,12 @@ function LiveCollapse:IsQuestObjectiveFinished(nodeOrIdx, objDef, activeInfo)
             end
         end
         if allDone then return true end
+        -- When Blizzard reports more objectives than our static graph has (e.g. dynamic prerequisite steps
+        -- such as Saving Sharpbeak: [1] Hexx's Key 1/1 before [2] Open Sharpbeak's Cage 0/1), a single
+        -- static objective node represents ALL remaining unfinished work until every live objective is done.
+        if rec and type(rec.objectives) == "table" and #rec.objectives <= 1 and #objs >= 2 then
+            return false
+        end
     end
 
     local src = type(nodeOrIdx) == "table" and nodeOrIdx or objDef
@@ -181,6 +187,16 @@ function LiveCollapse:IsQuestObjectiveFinished(nodeOrIdx, objDef, activeInfo)
                 return IsBlizzardObjDone(matchObj)
             end
         end
+    end
+
+    if type(nodeOrIdx) == "table" and type(nodeOrIdx.objectiveIndices) == "table" and #nodeOrIdx.objectiveIndices > 1 then
+        for _, idx in ipairs(nodeOrIdx.objectiveIndices) do
+            local obInfo = objs[idx]
+            if not obInfo or not IsBlizzardObjDone(obInfo) then
+                return false
+            end
+        end
+        return true
     end
 
     local objInfo = objIdx and objs[objIdx]
@@ -410,7 +426,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                 if node.kind == "pickup" then
                     state.status = "done"
                 elseif node.kind == "objective" then
-                    if self:IsQuestObjectiveFinished(node, nil, activeInfo) then
+                    if self:IsQuestObjectiveFinished(node, nil, activeInfo, rec) then
                         state.status = "done"
                     else
                         state.status = "ready"
@@ -557,6 +573,46 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                 end
             end
             nodeStates[node.id] = state
+        end
+    end
+
+    -- Safety invariant: never orphan an active quest whose turn-in is still pending (objectives_incomplete)
+    -- because Blizzard's live objective list has more or differently-ordered rows than the static graph.
+    local pendingTurninQ, readyObjQ, reviveObjQ = nil, nil, nil
+    for _, node in ipairs(graph.nodeList) do
+        local qID = node.questID
+        local st = qID and activeQuests[qID] and nodeStates[node.id]
+        if st then
+            if node.kind == "turnin" and st.status == "pending" and st.reason == "objectives_incomplete" then
+                pendingTurninQ = pendingTurninQ or {}
+                pendingTurninQ[qID] = true
+            elseif node.kind == "objective" and st.status ~= "skipped" then
+                if st.status == "ready" then
+                    readyObjQ = readyObjQ or {}
+                    readyObjQ[qID] = true
+                elseif st.status == "done" then
+                    reviveObjQ = reviveObjQ or {}
+                    local prev = reviveObjQ[qID]
+                    local isInteract = (node.objectiveKind == "interact" or node.objectiveKind == "object")
+                    local prevInteract = prev and (prev.objectiveKind == "interact" or prev.objectiveKind == "object")
+                    if (not prev) or (isInteract and not prevInteract) or (isInteract == prevInteract) then
+                        reviveObjQ[qID] = node
+                    end
+                end
+            end
+        end
+    end
+    if pendingTurninQ and reviveObjQ then
+        for qID in pairs(pendingTurninQ) do
+            if not (readyObjQ and readyObjQ[qID]) and reviveObjQ[qID] then
+                local rNode = reviveObjQ[qID]
+                local st = nodeStates[rNode.id]
+                if st then
+                    st.status = "ready"
+                    st.unlocatable = (#(rNode.locations or {}) == 0 and not (options.targetSet and options.targetSet[qID])) or nil
+                    readyNodes[#readyNodes + 1] = rNode
+                end
+            end
         end
     end
 

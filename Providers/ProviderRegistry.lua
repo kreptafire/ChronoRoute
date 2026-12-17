@@ -81,6 +81,12 @@ local function MergeRecord(existing, incoming)
     if not existing.reqClassMask and incoming.reqClassMask then existing.reqClassMask = incoming.reqClassMask end
     if not existing.reqFaction and incoming.reqFaction then existing.reqFaction = incoming.reqFaction end
     if not existing.parentQuestID and incoming.parentQuestID then existing.parentQuestID = incoming.parentQuestID end
+    if not existing.requiredSourceItems and type(incoming.requiredSourceItems) == "table" and #incoming.requiredSourceItems > 0 then
+        existing.requiredSourceItems = incoming.requiredSourceItems
+    end
+    if not existing.sourceItemId and type(incoming.sourceItemId) == "number" and incoming.sourceItemId > 0 then
+        existing.sourceItemId = incoming.sourceItemId
+    end
 
     existing.prereqAll = MergeListUnique(existing.prereqAll, incoming.prereqAll, wasImmutable)
     existing.prereqAny = MergeListUnique(existing.prereqAny, incoming.prereqAny, wasImmutable)

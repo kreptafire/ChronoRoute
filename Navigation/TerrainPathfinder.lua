@@ -690,6 +690,11 @@ function TerrainPathfinder:StepActiveJob(budgetMs)
     local ok, res = coroutine.resume(job.co)
     if not ok then
         self.activeJob = nil
+        self.lastRouteState = "error"
+        self.lastRouteReason = tostring(res)
+        if CR and CR.Debug then
+            CR:Debug("TerrainPathfinder coroutine error:", tostring(res))
+        end
         if prof and t0 then prof:End("TerrainPathfinder:StepActiveJob", t0, m0, "err") end
         return false
     end
@@ -1333,7 +1338,7 @@ function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
                     return false
                 end
             end
-            local moved = (not self.lastAttemptFrom) or Dist2D(wPlayer, self.lastAttemptFrom) >= 12
+            local moved = (self._failedCount == nil) or (not self.lastAttemptFrom) or Dist2D(wPlayer, self.lastAttemptFrom) >= 12
             if moved then
                 return self:RequestPath(wPlayer, self.lastRequestedTo, snapshot, self.lastRequestedOpts, onReady or self.lastRequestedOnReady)
             end

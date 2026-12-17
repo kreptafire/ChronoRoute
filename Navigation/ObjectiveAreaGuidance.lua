@@ -22,6 +22,15 @@ local function CompareByDistPlayer(a, b)
     return (a._distPlayer or 0) < (b._distPlayer or 0)
 end
 
+local function InferInstanceID(uiMapID)
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if uiMapID and net and net.GetInstanceForMap then
+        local inst = net:GetInstanceForMap(uiMapID)
+        if inst ~= nil then return inst end
+    end
+    return 1
+end
+
 local function PlanarDist(a, b)
     if not a or not b then return math.huge end
     local net = CR.Navigation.TravelNetwork
@@ -52,6 +61,8 @@ function Guidance:InvalidateCache()
     self._lastTargetKey = nil
     self._lastQuestID = nil
     self._questSpawnCache = {}
+    self._reqSourceCache = {}
+    self._itemSourceCache = {}
 end
 
 local function ResolvePos2DForArea(pt, net)
@@ -147,7 +158,7 @@ function Guidance:IsPointInArea(pos, area)
     return false
 end
 
-function Guidance:Evaluate(activeNode, playerPos, graph, objectiveAreas)
+function Guidance:Evaluate(activeNode, playerPos, graph, objectiveAreas, snapshot)
     if not activeNode or activeNode.kind ~= "objective" or not playerPos then
         self._lastTargetKey = nil
         return { mode = "normal", suppress = false }
@@ -156,10 +167,75 @@ function Guidance:Evaluate(activeNode, playerPos, graph, objectiveAreas)
     local qID = activeNode.questID
     local rec = graph and graph.quests and qID and graph.quests[qID] or nil
     local qName = (rec and rec.name) or ("Quest " .. tostring(qID or ""))
+    local snap = snapshot or CR.lastSnapshot
+    local targetMap = (activeNode.locations and activeNode.locations[1] and activeNode.locations[1].uiMapID)
+        or (playerPos and playerPos.uiMapID)
+    local reqStep = qID and self:ResolveMissingSourceItemStep(qID, rec, snap, targetMap) or nil
+
+    if reqStep and type(reqStep.spawns) == "table" and #reqStep.spawns > 0 then
+        local itemLabel = reqStep.itemName or "required item"
+        if type(objectiveAreas) == "table" and #objectiveAreas > 0 then
+            for _, area in ipairs(objectiveAreas) do
+                if area.isPrereqItemArea == true and self:IsPointInArea(playerPos, area) then
+                    return {
+                        mode = "in_area",
+                        suppress = true,
+                        target = area.center or reqStep.spawns[1],
+                        questName = qName,
+                        label = "In area — get " .. itemLabel,
+                        isPrereqItemStep = true,
+                        prereqItemID = reqStep.itemID,
+                        prereqItemName = reqStep.itemName,
+                    }
+                end
+            end
+        end
+        local nearestDist, nearestLoc = math.huge, nil
+        local stickyDist, stickyLoc = math.huge, nil
+        for _, loc in ipairs(reqStep.spawns) do
+            local d = PlanarDist(playerPos, loc)
+            if d < nearestDist then
+                nearestDist = d
+                nearestLoc = loc
+            end
+            if self._lastQuestID == qID and self._lastTargetKey == LocKey(loc) then
+                stickyDist = d
+                stickyLoc = loc
+            end
+        end
+        local chosenLoc, chosenDist = nearestLoc, nearestDist
+        if stickyLoc and stickyDist <= (nearestDist + self.RETARGET_HYSTERESIS) then
+            chosenLoc, chosenDist = stickyLoc, stickyDist
+        end
+        self._lastQuestID = qID
+        self._lastTargetKey = LocKey(chosenLoc)
+        if chosenDist <= self.AREA_SPAWN_RADIUS and not (type(objectiveAreas) == "table" and #objectiveAreas > 0) then
+            return {
+                mode = "in_area",
+                suppress = true,
+                target = chosenLoc,
+                questName = qName,
+                label = "In area — get " .. itemLabel,
+                isPrereqItemStep = true,
+                prereqItemID = reqStep.itemID,
+                prereqItemName = reqStep.itemName,
+            }
+        end
+        return {
+            mode = "move_to_area",
+            suppress = false,
+            target = chosenLoc,
+            questName = qName,
+            label = "First: Get " .. itemLabel,
+            isPrereqItemStep = true,
+            prereqItemID = reqStep.itemID,
+            prereqItemName = reqStep.itemName,
+        }
+    end
 
     if objectiveAreas == nil and qID and CR.Navigation.MapLines and type(CR.Navigation.MapLines.objectiveAreas) == "table" then
         local liveAreas = CR.Navigation.MapLines.objectiveAreas
-        if liveAreas[1] and liveAreas[1].questID == qID then
+        if liveAreas[1] and liveAreas[1].questID == qID and not liveAreas[1].isPrereqItemArea then
             objectiveAreas = liveAreas
         end
     end
@@ -255,6 +331,140 @@ end
 
 Guidance._entitySpawnCache = {}
 Guidance._questSpawnCache = {}
+Guidance._reqSourceCache = {}
+Guidance._itemSourceCache = {}
+
+local function AcquireQuestieDBLibrary()
+    local qdbProvider = CR.Providers and CR.Providers.QuestieDB
+    if qdbProvider and qdbProvider.AcquireLibrary then
+        local lib = qdbProvider:AcquireLibrary()
+        if lib then return lib end
+    end
+    return _G.LibQuestieDB
+end
+
+local function ReadDBField(tbl, id, fieldName, methodName)
+    if type(tbl) ~= "table" or type(id) ~= "number" or id <= 0 then return nil end
+    if methodName and type(tbl[methodName]) == "function" then
+        local ok, val = pcall(tbl[methodName], id)
+        if ok and val ~= nil then return val end
+    end
+    if type(tbl.Get) == "function" then
+        local ok, val = pcall(tbl.Get, id, fieldName)
+        if ok and val ~= nil then return val end
+    end
+    return nil
+end
+
+function Guidance:GetQuestRequiredSourceItems(questID, rec)
+    if type(questID) ~= "number" or questID <= 0 then
+        return nil, nil
+    end
+    if type(self._requiredSourceItemsOverride) == "function" then
+        local items, srcItem = self._requiredSourceItemsOverride(questID, rec)
+        if type(items) == "table" and #items > 0 then
+            return items, srcItem
+        end
+        return nil, srcItem
+    end
+    if rec and type(rec.requiredSourceItems) == "table" and #rec.requiredSourceItems > 0 then
+        return rec.requiredSourceItems, rec.sourceItemId
+    end
+    self._reqSourceCache = self._reqSourceCache or {}
+    local cached = self._reqSourceCache[questID]
+    if cached ~= nil then
+        if cached == false then return nil, nil end
+        return cached.items, cached.sourceItemId
+    end
+    local lib = AcquireQuestieDBLibrary()
+    local qdb = (lib and lib.Quest) or _G.QuestDB
+    local items = ReadDBField(qdb, questID, "requiredSourceItems", "GetRequiredSourceItems")
+    local srcItem = (rec and rec.sourceItemId) or ReadDBField(qdb, questID, "sourceItemId", "GetSourceItemId")
+    if type(items) == "table" and #items > 0 then
+        self._reqSourceCache[questID] = { items = items, sourceItemId = srcItem }
+        return items, srcItem
+    end
+    self._reqSourceCache[questID] = false
+    return nil, srcItem
+end
+
+local function CollectEntityIdsSpawns(self, idList, kind, filterUiMapID, out)
+    if type(idList) ~= "table" then return end
+    for _, eid in ipairs(idList) do
+        if type(eid) == "number" and eid > 0 then
+            for _, sp in ipairs(self:QueryLiveEntitySpawns(eid, kind, filterUiMapID)) do
+                out[#out + 1] = sp
+            end
+        end
+    end
+end
+
+function Guidance:ResolveMissingSourceItemStep(questID, rec, snapshot, filterUiMapID)
+    if type(questID) ~= "number" or questID <= 0 then return nil end
+    local reqItems, sourceItemId = self:GetQuestRequiredSourceItems(questID, rec)
+    if type(reqItems) ~= "table" or #reqItems == 0 then
+        return nil
+    end
+    local lc = CR.Graph and CR.Graph.LiveCollapse
+    local snap = snapshot or CR.lastSnapshot
+    local lib = AcquireQuestieDBLibrary()
+    local idb = (lib and lib.Item) or _G.ItemDB
+    self._itemSourceCache = self._itemSourceCache or {}
+
+    for _, itemID in ipairs(reqItems) do
+        if type(itemID) == "number" and itemID > 0 and itemID ~= sourceItemId then
+            local have = (lc and lc.GetBagItemCount and lc:GetBagItemCount(itemID, snap)) or 0
+            if have <= 0 then
+                local meta = nil
+                if type(self._itemSourceOverride) == "function" then
+                    meta = self._itemSourceOverride(itemID)
+                elseif rec and rec.requiredSourceItemMeta and rec.requiredSourceItemMeta[itemID] then
+                    meta = rec.requiredSourceItemMeta[itemID]
+                else
+                    meta = self._itemSourceCache[itemID]
+                    if meta == nil then
+                        local iName = ReadDBField(idb, itemID, "name", "GetName")
+                        local npcDrops = ReadDBField(idb, itemID, "npcDrops", "GetNpcDrops")
+                        local objDrops = ReadDBField(idb, itemID, "objectDrops", "GetObjectDrops")
+                        local vendors = ReadDBField(idb, itemID, "vendors", "GetVendors")
+                        if iName or npcDrops or objDrops or vendors then
+                            meta = {
+                                name = iName,
+                                npcDrops = npcDrops,
+                                objectDrops = objDrops,
+                                vendors = vendors,
+                            }
+                            self._itemSourceCache[itemID] = meta
+                        else
+                            self._itemSourceCache[itemID] = false
+                        end
+                    elseif meta == false then
+                        meta = nil
+                    end
+                end
+                if type(meta) == "table" then
+                    local spawns = {}
+                    CollectEntityIdsSpawns(self, meta.npcDrops, "npc", filterUiMapID, spawns)
+                    CollectEntityIdsSpawns(self, meta.objectDrops, "object", filterUiMapID, spawns)
+                    CollectEntityIdsSpawns(self, meta.vendors, "npc", filterUiMapID, spawns)
+                    if #spawns == 0 and filterUiMapID ~= nil then
+                        CollectEntityIdsSpawns(self, meta.npcDrops, "npc", nil, spawns)
+                        CollectEntityIdsSpawns(self, meta.objectDrops, "object", nil, spawns)
+                        CollectEntityIdsSpawns(self, meta.vendors, "npc", nil, spawns)
+                    end
+                    if #spawns > 0 then
+                        return {
+                            itemID = itemID,
+                            itemName = meta.name,
+                            spawns = spawns,
+                        }
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
 
 local function ResolveAreaToUiMap(areaID)
     if type(areaID) ~= "number" then return nil end
@@ -337,7 +547,7 @@ function Guidance:QueryLiveEntitySpawns(entityID, preferredKind, filterUiMapID)
                     if type(pt) == "table" and type(pt[1]) == "number" and type(pt[2]) == "number" then
                         out[#out + 1] = {
                             uiMapID = uiMapID,
-                            instanceID = 1,
+                            instanceID = InferInstanceID(uiMapID),
                             x = pt[1],
                             y = pt[2],
                             mapX = pt[1],
@@ -526,11 +736,12 @@ function Guidance:QueryQuestieMapObjectiveDots(questID, filterUiMapID)
                 or d.Type == "complete"
                 or d.Type == "incomplete"
                 or d.Type == "manual"
+                or (d.ObjectiveData and d.ObjectiveData.Completed == true)
             )
             if not isNonObjective then
                 out[#out + 1] = {
                     uiMapID = icon.UiMapID,
-                    instanceID = 1,
+                    instanceID = InferInstanceID(icon.UiMapID),
                     x = icon.x,
                     y = icon.y,
                     mapX = icon.x,
@@ -874,45 +1085,58 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
         end
     end
 
+    local net = CR.Navigation.TravelNetwork
     local steerPos = opts.steerPos
     local targetUiMapID = (steerPos and steerPos.uiMapID) or (collected[1] and collected[1].loc.uiMapID)
         or (playerPos and playerPos.uiMapID)
-    local targetInstID = (steerPos and steerPos.instanceID) or (playerPos and playerPos.instanceID) or 1
+    local inferredInst = targetUiMapID and net and net.GetInstanceForMap and net:GetInstanceForMap(targetUiMapID)
+    local targetInstID = (inferredInst ~= nil and inferredInst)
+        or (steerPos and steerPos.instanceID ~= nil and steerPos.instanceID)
+        or (playerPos and playerPos.instanceID ~= nil and playerPos.instanceID)
+        or 1
 
     local rawPoints = {}
     local fromQuestiePins = false
-    local questieDots = qID and self:QueryQuestieMapObjectiveDots(qID, targetUiMapID) or {}
-    if #questieDots > 0 then
-        rawPoints = questieDots
-        fromQuestiePins = true
-    else
-        if #collected == 0 then
-            return nil
+    local reqStep = qID and self:ResolveMissingSourceItemStep(qID, rec, snapshot, targetUiMapID) or nil
+    if reqStep and type(reqStep.spawns) == "table" and #reqStep.spawns > 0 then
+        rawPoints = reqStep.spawns
+        if reqStep.spawns[1].uiMapID then
+            targetUiMapID = reqStep.spawns[1].uiMapID
+            targetInstID = InferInstanceID(targetUiMapID)
         end
-        -- Query live QuestieDB spawns for every entity ID tied to unfinished quest objectives
-        local seenEntities = {}
-        for _, item in ipairs(collected) do
-            local loc = item.loc
-            if not targetUiMapID or not loc.uiMapID or loc.uiMapID == targetUiMapID then
-                rawPoints[#rawPoints + 1] = loc
+    else
+        local questieDots = qID and self:QueryQuestieMapObjectiveDots(qID, targetUiMapID) or {}
+        if #questieDots > 0 then
+            rawPoints = questieDots
+            fromQuestiePins = true
+        else
+            if #collected == 0 then
+                return nil
             end
-            local prefKind = (item.kind == "interact" or item.kind == "object") and "object" or "npc"
-            if loc.objID and not seenEntities["obj:" .. tostring(loc.objID)] then
-                seenEntities["obj:" .. tostring(loc.objID)] = true
-                for _, sp in ipairs(self:QueryLiveEntitySpawns(loc.objID, "object", targetUiMapID)) do
-                    rawPoints[#rawPoints + 1] = sp
+            -- Query live QuestieDB spawns for every entity ID tied to unfinished quest objectives
+            local seenEntities = {}
+            for _, item in ipairs(collected) do
+                local loc = item.loc
+                if not targetUiMapID or not loc.uiMapID or loc.uiMapID == targetUiMapID then
+                    rawPoints[#rawPoints + 1] = loc
                 end
-            end
-            if loc.npcID and not seenEntities[prefKind .. ":" .. tostring(loc.npcID)] then
-                seenEntities[prefKind .. ":" .. tostring(loc.npcID)] = true
-                for _, sp in ipairs(self:QueryLiveEntitySpawns(loc.npcID, prefKind, targetUiMapID)) do
-                    rawPoints[#rawPoints + 1] = sp
+                local prefKind = (item.kind == "interact" or item.kind == "object") and "object" or "npc"
+                if loc.objID and not seenEntities["obj:" .. tostring(loc.objID)] then
+                    seenEntities["obj:" .. tostring(loc.objID)] = true
+                    for _, sp in ipairs(self:QueryLiveEntitySpawns(loc.objID, "object", targetUiMapID)) do
+                        rawPoints[#rawPoints + 1] = sp
+                    end
+                end
+                if loc.npcID and not seenEntities[prefKind .. ":" .. tostring(loc.npcID)] then
+                    seenEntities[prefKind .. ":" .. tostring(loc.npcID)] = true
+                    for _, sp in ipairs(self:QueryLiveEntitySpawns(loc.npcID, prefKind, targetUiMapID)) do
+                        rawPoints[#rawPoints + 1] = sp
+                    end
                 end
             end
         end
     end
 
-    local net = CR.Navigation.TravelNetwork
     local anchors = {}
     if net and type(net.FLIGHT_NODES) == "table" then
         for _, fn in pairs(net.FLIGHT_NODES) do
@@ -927,9 +1151,10 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
     for _, pt in ipairs(rawPoints) do
         if useWorld then
             local wp = net:ToWorldPos(pt)
+            local wpInst = (wp and wp.instanceID ~= nil) and wp.instanceID or 1
             if wp and type(wp.x) == "number" and type(wp.y) == "number"
                 and (math.abs(wp.x) > 100 or math.abs(wp.y) > 100)
-                and (wp.instanceID or 1) == (targetInstID or wp.instanceID or 1)
+                and wpInst == targetInstID
             then
                 normalized[#normalized + 1] = {
                     x = wp.x,
@@ -937,7 +1162,7 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
                     mapX = wp.mapX or pt.mapX,
                     mapY = wp.mapY or pt.mapY,
                     uiMapID = pt.uiMapID or targetUiMapID,
-                    instanceID = wp.instanceID or targetInstID,
+                    instanceID = wpInst,
                 }
             else
                 useWorld = false
@@ -960,7 +1185,7 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
                     mapX = mx,
                     mapY = my,
                     uiMapID = pt.uiMapID or targetUiMapID,
-                    instanceID = pt.instanceID or targetInstID,
+                    instanceID = (pt.instanceID ~= nil) and pt.instanceID or targetInstID,
                 }
             end
         end
@@ -988,7 +1213,7 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
     end
 
     local isInteract = (activeNode.objectiveKind == "interact" or activeNode.objectiveKind == "object")
-    if isInteract and #deduped <= 1 then
+    if isInteract and not reqStep and #deduped <= 1 then
         return nil
     end
 
@@ -1110,6 +1335,9 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
             uiMapID = targetUiMapID,
             instanceID = targetInstID,
             isPrimary = false,
+            isPrereqItemArea = reqStep ~= nil or nil,
+            prereqItemID = reqStep and reqStep.itemID or nil,
+            prereqItemName = reqStep and reqStep.itemName or nil,
         }
     end
 
@@ -1117,8 +1345,9 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
         return nil
     end
 
+    local pInst = (playerPos and playerPos.instanceID ~= nil) and playerPos.instanceID or targetInstID
     local usePlayerPos = playerPos
-        and ((playerPos.instanceID or targetInstID) == targetInstID)
+        and (pInst == targetInstID)
         and opts.forceSteerPos ~= true
     local refTarget = usePlayerPos and playerPos or (steerPos or playerPos)
     local primaryIdx = 1

@@ -939,6 +939,11 @@ function MapLines:FindClosestOutlinePoint(area, fromPos)
                 bestDistSq = d2
                 local oA = outline[i]
                 local oB = outline[(i % n) + 1]
+                local isWorld = (va._isWorld == true) or (math.abs(cx) > 100 or math.abs(cy) > 100)
+                local inst = (va.instanceID ~= nil and va.instanceID)
+                    or (oA.instanceID ~= nil and oA.instanceID)
+                    or (area.instanceID ~= nil and area.instanceID)
+                    or 1
                 local bmX = (oA.mapX and oB.mapX) and (oA.mapX + t * (oB.mapX - oA.mapX)) or nil
                 local bmY = (oA.mapY and oB.mapY) and (oA.mapY + t * (oB.mapY - oA.mapY)) or nil
                 bestPt = {
@@ -947,8 +952,9 @@ function MapLines:FindClosestOutlinePoint(area, fromPos)
                     mapX = bmX,
                     mapY = bmY,
                     uiMapID = oA.uiMapID or area.uiMapID,
-                    instanceID = va.instanceID or oA.instanceID or area.instanceID or 1,
-                    coordSpace = oA.coordSpace,
+                    instanceID = inst,
+                    coordSpace = (not isWorld) and oA.coordSpace or nil,
+                    _isWorld = isWorld or nil,
                 }
             end
         end

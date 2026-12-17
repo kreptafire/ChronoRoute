@@ -1019,6 +1019,8 @@ function TrackerDock:ReleaseHost(skipAnchorRestore)
     self._isRepositioningHost = false
 end
 
+local HostMovedExternally
+
 function TrackerDock:InstallTrackerHooks()
     if self._hooksInstalled or not _G.hooksecurefunc then return end
     local tracker = _G.ObjectiveTrackerFrame
@@ -1090,7 +1092,7 @@ function TrackerDock:InstallTrackerHooks()
     end
 end
 
-local function HostMovedExternally(host, st)
+function HostMovedExternally(host, st)
     if not host or not st or not st.appliedX or not st.appliedY then return false end
     local pts = ReadPoints(host)
     if not pts or #pts ~= 1 then return true end

@@ -14501,4 +14501,299 @@ do
         "ClearCache must invalidate memoized dangerOverrides")
 end
 
+print("[Test 96] Multi-step Saving Sharpbeak (requiredSourceItems + LiveCollapse), EK instanceID/outline, DispatchPlan on subcompletion, TrackerDock HostMovedExternally")
+do
+    local eb = assert(CR.EventBus, "EventBus required")
+    local guid = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local pbg = assert(CR.Providers.PrebuiltGraph, "PrebuiltGraph required")
+
+    -- 1. PrebuiltGraphProvider resolves instanceID = 0 for Hinterlands (uiMapID = 1425) + BuildObjectiveAreas world outline & FindClosestOutlinePoint coordSpace
+    local records96 = pbg:CollectQuests({ flavor = "forever", questIDs = { 2994 } }, { flavor = "forever", questIDs = { 2994 } })
+    local q2994 = records96 and records96[2994]
+    assertTrue(q2994 ~= nil, "PrebuiltGraph must return Saving Sharpbeak Q[2994]")
+    local objLoc = q2994.objectives and q2994.objectives[1] and q2994.objectives[1].locations and q2994.objectives[1].locations[1]
+    assertEq(objLoc and objLoc.instanceID, 0, "Hinterlands Q[2994] objective location must infer instanceID = 0")
+    assertEq(objLoc and objLoc.objID, 144070, "Interact location must preserve objID = 144070")
+
+    guid:InvalidateCache()
+    local savedSpawnOv = guid._spawnQueryOverride
+    local savedQuestieOv = guid._questieMapOverride
+    local savedReqOv = guid._requiredSourceItemsOverride
+    local savedItemOv = guid._itemSourceOverride
+    local savedGetBagItemCount = lc.GetBagItemCount
+    local savedTPReq = tp.RequestPath
+    local savedDispatch = eb.DispatchPlan
+    local savedPrevPlan = CR.currentPlan
+    local savedPrevSnap = CR.lastSnapshot
+
+    guid._questieMapOverride = function() return {} end
+    guid._spawnQueryOverride = function(entityID)
+        if entityID == 7995 then
+            return { [1425] = { { 59.47, 78.26 } } }
+        elseif entityID == 144070 then
+            return { [1425] = { { 53.38, 67.11 } } }
+        end
+        return {}
+    end
+    guid._requiredSourceItemsOverride = function(qID)
+        if qID == 2994 then
+            return { 9472 }, nil
+        end
+        return nil, nil
+    end
+    guid._itemSourceOverride = function(itemID)
+        if itemID == 9472 then
+            return { name = "Hexx's Key", npcDrops = { 7995 } }
+        end
+        return nil
+    end
+
+    local keyCount = 0
+    lc.GetBagItemCount = function(_, itemID)
+        if itemID == 9472 then return keyCount end
+        return 0
+    end
+
+    local reqTargets = {}
+    tp.RequestPath = function(_, _, toPos)
+        reqTargets[#reqTargets + 1] = toPos
+        return true
+    end
+
+    local playerHin = { uiMapID = 1425, instanceID = 0, x = 41.0, y = 55.0, mapX = 41.0, mapY = 55.0, coordSpace = "map" }
+    local sharpNode = {
+        id = "obj:2994:1",
+        kind = "objective",
+        questID = 2994,
+        objectiveIndex = 1,
+        objectiveIndices = { 1 },
+        objectiveKind = "interact",
+        locations = { { uiMapID = 1425, instanceID = 0, x = 53.38, y = 67.11, mapX = 53.38, mapY = 67.11, coordSpace = "map", objID = 144070 } },
+    }
+    local sharpGraph = CR.Graph.QuestGraph:New():BuildFromRecords({
+        [2994] = q2994,
+    })
+
+    -- 2a. Without Hexx's Key (9472): route directly to Vile Priestess Hexx (59.47, 78.26) with 1 world-yard area
+    local areasNoKey = guid:BuildObjectiveAreas(sharpNode, { graph = sharpGraph, orderedNodes = { sharpNode } }, playerHin, { position = playerHin, bagItems = {} }, {})
+    assertTrue(type(areasNoKey) == "table" and #areasNoKey == 1, "Without Hexx's Key, BuildObjectiveAreas must yield 1 prereq area (no secondary cage branch)")
+    assertTrue(areasNoKey[1].isPrereqItemArea == true and areasNoKey[1].prereqItemID == 9472, "Area must be tagged isPrereqItemArea for Hexx's Key")
+    assertEq(areasNoKey[1].instanceID, 0, "Hinterlands prereq area must preserve instanceID = 0")
+    assertTrue(math.abs(areasNoKey[1].center.x) > 100 or math.abs(areasNoKey[1].center.y) > 100, "Area center must use world-yard coordinates when instanceID=0")
+    assertTrue(math.abs((areasNoKey[1].center.mapX or 0) - 59.47) < 2.0 and math.abs((areasNoKey[1].center.mapY or 0) - 78.26) < 2.0,
+        "Hexx's Key area must center on Vile Priestess Hexx (59.47, 78.26)")
+
+    local edgePt = ml:FindClosestOutlinePoint(areasNoKey[1], playerHin)
+    assertTrue(edgePt ~= nil and edgePt.coordSpace == nil and edgePt._isWorld == true,
+        "FindClosestOutlinePoint must never stamp coordSpace='map' on world-yard outline points")
+
+    local evalNoKey = guid:Evaluate(sharpNode, playerHin, sharpGraph, areasNoKey, { position = playerHin, bagItems = {} })
+    assertEq(evalNoKey.isPrereqItemStep, true, "Evaluate without key must flag isPrereqItemStep")
+    assertTrue(math.abs((evalNoKey.target.mapX or 0) - 59.47) < 1.0, "Evaluate without key must target Vile Priestess Hexx")
+
+    -- DispatchPlan without key triggers TerrainPathfinder toward boss (59.47, 78.26)
+    local sharpPlan = {
+        graph = sharpGraph,
+        orderedNodes = { sharpNode },
+        modeSignature = "auto|leveling|recommended|||||",
+    }
+    local snapNoKey = {
+        position = playerHin,
+        activeQuests = {
+            [2994] = {
+                isComplete = false,
+                objectives = {
+                    { text = "Hexx's Key: 0/1", numFulfilled = 0, numRequired = 1, finished = false },
+                    { text = "Open Sharpbeak's Cage: 0/1", numFulfilled = 0, numRequired = 1, finished = false },
+                },
+            },
+        },
+    }
+    reqTargets = {}
+    eb._lastSteerKey = nil
+    eb._lastAreasKey = nil
+    eb:DispatchPlan(sharpPlan, snapNoKey, { skipWatchSync = true })
+    assertTrue(#reqTargets >= 1 and math.abs((reqTargets[#reqTargets].mapX or reqTargets[#reqTargets].x or 0) - 59.47) < 2.0,
+        "DispatchPlan without key must send TerrainPathfinder toward Hexx (59.47, 78.26)")
+
+    -- 2b. Loot Hexx's Key (9472): Blizzard marks objective 1 finished while objective 2 (Open Sharpbeak's Cage) is 0/1.
+    keyCount = 1
+    local snapWithKey = {
+        position = playerHin,
+        faction = "Alliance",
+        level = 56,
+        activeQuests = {
+            [2994] = {
+                isComplete = false,
+                objectives = {
+                    { text = "Hexx's Key: 1/1", numFulfilled = 1, numRequired = 1, finished = true },
+                    { text = "Open Sharpbeak's Cage: 0/1", numFulfilled = 0, numRequired = 1, finished = false },
+                },
+            },
+        },
+    }
+    -- Verify LiveCollapse keeps obj:2994:1 READY (not prematurely marked done!)
+    local collapsedWithKey = lc:Collapse(sharpGraph, snapWithKey, {})
+    local stSharp = collapsedWithKey.nodeStates["obj:2994:1"]
+    assertTrue(stSharp ~= nil and stSharp.status == "ready",
+        "LiveCollapse must keep Saving Sharpbeak objective READY when Hexx's Key is 1/1 and Open Sharpbeak's Cage is 0/1")
+
+    -- Verify HandleBagOrDurabilityUpdate detects requiredSourceItems bag change & DispatchPlan switches to cage (53.38, 67.11)
+    CR.lastSnapshot = snapNoKey
+    CR.currentPlan = sharpPlan
+    local bagAction = nil
+    local savedMarkDirty = eb.MarkDirty
+    eb.MarkDirty = function(_, reason) bagAction = reason end
+    local _, baseBagSig = nil, eb._lastQuestBagSig
+    eb._lastQuestBagSig = nil
+    eb._lastQuestObjSig = nil
+    eb._lastQuestObjFinSig = nil
+    -- Prime bag sig with keyCount = 0 first
+    keyCount = 0
+    assertEq(eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED"), "noop", "Baseline HandleBagOrDurabilityUpdate seeds bag/obj signatures")
+    local prevBagSig0 = eb._lastQuestBagSig
+    assertTrue(prevBagSig0 and prevBagSig0:find("r:9472:0", 1, true) ~= nil, "ComputeQuestBagSignature must track requiredSourceItems state (r:9472:0)")
+    -- Now key arrives in bag and HandleBagOrDurabilityUpdate runs:
+    keyCount = 1
+    local bagRes = eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED")
+    eb.MarkDirty = savedMarkDirty
+    assertEq(bagRes, "full_solve", "Looting Hexx's Key must trigger full_solve via requiredSourceItems signature change")
+    assertEq(bagAction, "bag_quest_item", "Looting Hexx's Key must mark dirty with bag_quest_item")
+
+    guid:InvalidateCache()
+    eb._lastAreasKey = nil
+    eb._lastSteerKey = nil
+    reqTargets = {}
+    eb:DispatchPlan(sharpPlan, snapWithKey, { skipWatchSync = true })
+    assertTrue(#reqTargets >= 1 and math.abs((reqTargets[#reqTargets].mapX or 0) - 53.38) < 1.5,
+        "DispatchPlan after looting Hexx's Key must send TerrainPathfinder to Sharpbeak's Cage (53.38, 67.11)")
+
+    -- Verify ComputeQuestBagSignature does NOT mutate active.objectives in place
+    CR.lastSnapshot = snapWithKey
+    eb._lastQuestBagSig = nil
+    eb._lastQuestObjSig = nil
+    eb._lastQuestObjFinSig = nil
+    local origObjs = snapWithKey.activeQuests[2994].objectives
+    local savedCQL = _G.C_QuestLog
+    _G.C_QuestLog = {
+        GetQuestObjectives = function()
+            return { { text = "New Live Table", numFulfilled = 1, numRequired = 1, finished = true } }
+        end,
+    }
+    local savedHasLiveQ = CR.Compat.QuestAPI.GetQuestObjectives
+    CR.Compat.QuestAPI.GetQuestObjectives = function()
+        return { { text = "New Live Table", numFulfilled = 1, numRequired = 1, finished = true } }
+    end
+    local savedMD2 = eb.MarkDirty
+    eb.MarkDirty = function() end
+    eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED")
+    eb.MarkDirty = savedMD2
+    assertEq(snapWithKey.activeQuests[2994].objectives, origObjs,
+        "ComputeQuestBagSignature must not overwrite activeQuests[qID].objectives in place")
+    CR.Compat.QuestAPI.GetQuestObjectives = savedHasLiveQ
+    _G.C_QuestLog = savedCQL
+
+    -- 3. HandleQuestProgressUpdate on step1ObjSubcompleted=true must DispatchPlan (and trigger TerrainPathfinder) without clicking Auto
+    local dispatchCallsSub = 0
+    eb.DispatchPlan = function(selfBus, p, s, optsArg)
+        dispatchCallsSub = dispatchCallsSub + 1
+        return savedDispatch(selfBus, p, s, optsArg)
+    end
+    local multiNode = {
+        id = "obj:99961:1",
+        kind = "objective",
+        questID = 99961,
+        objectiveIndices = { 1, 2 },
+        locations = { { uiMapID = 1425, instanceID = 0, x = 50, y = 50, coordSpace = "map" } },
+    }
+    local multiPlan = {
+        graph = CR.Graph.QuestGraph:New():BuildFromRecords({
+            [99961] = { questID = 99961, name = "Multi Sub", objectives = { { index = 1, kind = "kill" }, { index = 2, kind = "kill" } } },
+        }),
+        orderedNodes = { multiNode },
+    }
+    CR.currentPlan = multiPlan
+    CR.lastSnapshot = {
+        position = playerHin,
+        activeQuests = {
+            [99961] = {
+                isComplete = false,
+                objectives = {
+                    { text = "Wolf 4/5", numFulfilled = 4, numRequired = 5, finished = false },
+                    { text = "Bear 0/5", numFulfilled = 0, numRequired = 5, finished = false },
+                },
+            },
+        },
+    }
+    local savedGetActive = CR.Compat.QuestAPI.GetActiveQuests
+    CR.Compat.QuestAPI.GetActiveQuests = function()
+        return {
+            [99961] = {
+                isComplete = false,
+                objectives = {
+                    { text = "Wolf 5/5", numFulfilled = 5, numRequired = 5, finished = true },
+                    { text = "Bear 0/5", numFulfilled = 0, numRequired = 5, finished = false },
+                },
+            },
+        }
+    end
+    local savedCTimer = _G.C_Timer
+    _G.C_Timer = nil
+    reqTargets = {}
+    eb._lastSteerKey = nil
+    eb:HandleQuestProgressUpdate("QUEST_LOG_UPDATE")
+    _G.C_Timer = savedCTimer
+    CR.Compat.QuestAPI.GetActiveQuests = savedGetActive
+    assertTrue(dispatchCallsSub >= 1 and #reqTargets >= 1,
+        "Sub-objective completion on step #1 must trigger DispatchPlan and TerrainPathfinder:RequestPath automatically")
+
+    -- 4. TrackerDock ObjectiveTrackerFrame:Update hook must invoke HostMovedExternally without throwing nil-call error
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local savedHook = _G.hooksecurefunc
+    local savedOTF = _G.ObjectiveTrackerFrame
+    local capturedUpdateHook = nil
+    local mockOTF = {
+        Update = function() end,
+        UpdateHeight = function() end,
+        GetHeight = function() return 400 end,
+        GetNumPoints = function() return 0 end,
+    }
+    _G.ObjectiveTrackerFrame = mockOTF
+    _G.hooksecurefunc = function(tbl, method, fn)
+        if tbl == mockOTF and method == "Update" then
+            capturedUpdateHook = fn
+        end
+    end
+    local prevHooks = td._hooksInstalled
+    local prevHostState = td._hostState
+    local savedSched = td.ScheduleRelayout
+    td.ScheduleRelayout = function() end
+    td._hooksInstalled = false
+    td._hostState = { frame = mockOTF, appliedX = 100, appliedY = -100, targetHeight = 400 }
+    td:InstallTrackerHooks()
+    assertTrue(type(capturedUpdateHook) == "function", "TrackerDock must install Update hook on ObjectiveTrackerFrame")
+    local okHook, errHook = pcall(capturedUpdateHook)
+    assertTrue(okHook, "TrackerDock Update hook must not error on HostMovedExternally: " .. tostring(errHook))
+    td._hooksInstalled = prevHooks
+    td._hostState = prevHostState
+    td.ScheduleRelayout = savedSched
+    _G.hooksecurefunc = savedHook
+    _G.ObjectiveTrackerFrame = savedOTF
+
+    -- Restore globals/overrides
+    guid._spawnQueryOverride = savedSpawnOv
+    guid._questieMapOverride = savedQuestieOv
+    guid._requiredSourceItemsOverride = savedReqOv
+    guid._itemSourceOverride = savedItemOv
+    lc.GetBagItemCount = savedGetBagItemCount
+    tp.RequestPath = savedTPReq
+    eb.DispatchPlan = savedDispatch
+    CR.currentPlan = savedPrevPlan
+    CR.lastSnapshot = savedPrevSnap
+    guid:InvalidateCache()
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

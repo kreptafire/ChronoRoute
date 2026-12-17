@@ -9,16 +9,27 @@ local Provider = {
 }
 CR.Providers.PrebuiltGraph = Provider
 
-local function ExpandLocations(compactLocs)
+local function InferInstanceID(uiMapID)
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if uiMapID and net and net.GetInstanceForMap then
+        local inst = net:GetInstanceForMap(uiMapID)
+        if inst ~= nil then return inst end
+    end
+    return 1
+end
+
+local function ExpandLocations(compactLocs, kind)
     if type(compactLocs) ~= "table" or #compactLocs == 0 then return {} end
+    local isObj = (kind == "interact" or kind == "object")
     local out = {}
     for _, l in ipairs(compactLocs) do
         out[#out + 1] = {
             uiMapID = l.m,
-            instanceID = 1,
+            instanceID = InferInstanceID(l.m),
             x = l.x,
             y = l.y,
             npcID = l.id,
+            objID = isObj and l.id or nil,
             coordSpace = "map",
         }
     end
@@ -43,7 +54,7 @@ local function ExpandQuest(qID, raw, ds, flavor)
             finishers = {
                 {
                     uiMapID = dMeta.ent.m,
-                    instanceID = 1,
+                    instanceID = InferInstanceID(dMeta.ent.m),
                     x = dMeta.ent.x,
                     y = dMeta.ent.y,
                     coordSpace = "map",
@@ -70,7 +81,7 @@ local function ExpandQuest(qID, raw, ds, flavor)
                 kind = ob.k or "kill",
                 itemID = ob.i,
                 itemCount = ob.c,
-                locations = ExpandLocations(ob.l),
+                locations = ExpandLocations(ob.l, ob.k),
             }
         end
     end

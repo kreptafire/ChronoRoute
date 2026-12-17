@@ -327,7 +327,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
     local targetLoc = PrimaryLoc(first, plan)
     local areaRes = nil
     if CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.Evaluate and first then
-        areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, snapshot and snapshot.position, plan and plan.graph)
+        areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, snapshot and snapshot.position, plan and plan.graph, nil, snapshot)
         if areaRes and areaRes.target then
             targetLoc = areaRes.target
         end
@@ -364,11 +364,12 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                     finParts[oi] = isDone and "1" or "0"
                 end
             end
-            local areasKey = string.format("%s:%s:%s:%s",
+            local areasKey = string.format("%s:%s:%s:%s:%s",
                 tostring(first.id),
                 tostring(first.questID or 0),
                 tostring((targetLoc and targetLoc.uiMapID) or (snapshot.position and snapshot.position.uiMapID) or 0),
-                table.concat(finParts, ",")
+                table.concat(finParts, ","),
+                tostring((areaRes and areaRes.prereqItemID) or 0)
             )
             if self._lastAreasKey == areasKey and self._lastAreasResult ~= nil then
                 objectiveAreas = self._lastAreasResult
@@ -398,11 +399,12 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
             if objectiveAreas == false then
                 objectiveAreas = nil
             end
-            if type(objectiveAreas) == "table" and objectiveAreas[1]
-                and ((objectiveAreas[1].instanceID or 1) == (snapshot.position.instanceID or 1))
-            then
+            local areaInst = type(objectiveAreas) == "table" and objectiveAreas[1]
+                and (objectiveAreas[1].instanceID ~= nil and objectiveAreas[1].instanceID or 1)
+            local posInst = (snapshot.position.instanceID ~= nil) and snapshot.position.instanceID or 1
+            if type(objectiveAreas) == "table" and objectiveAreas[1] and areaInst == posInst then
                 if CR.Navigation.ObjectiveAreaGuidance.Evaluate then
-                    areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, snapshot.position, plan and plan.graph, objectiveAreas)
+                    areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, snapshot.position, plan and plan.graph, objectiveAreas, snapshot)
                 end
                 if not (areaRes and areaRes.suppress) and (objectiveAreas[1].steerTarget or objectiveAreas[1].center) then
                     steerPos = objectiveAreas[1].steerTarget or objectiveAreas[1].center
@@ -683,9 +685,9 @@ local function ComputeProviderKey(snapshot, options)
     return table.concat(parts, ",")
 end
 
-local function ComputeQuestBagSignature(plan, snapshot)
+local function ComputeQuestBagSignature(plan, snapshot, collectLiveObjs)
     if not plan or not plan.graph or not plan.graph.quests then
-        return "", "", ""
+        return "", "", "", nil
     end
     local lc = CR.Graph and CR.Graph.LiveCollapse
     local sigParts = {}
@@ -720,6 +722,22 @@ local function ComputeQuestBagSignature(plan, snapshot)
                             end
                         end
                     end
+                elseif activeQuests and activeQuests[qID] and CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
+                    and CR.Navigation.ObjectiveAreaGuidance.GetQuestRequiredSourceItems
+                then
+                    local reqItems, srcItemId = CR.Navigation.ObjectiveAreaGuidance:GetQuestRequiredSourceItems(qID, rec)
+                    if type(reqItems) == "table" then
+                        for _, rItemID in ipairs(reqItems) do
+                            if type(rItemID) == "number" and rItemID > 0 and rItemID ~= srcItemId then
+                                local key = "r:" .. tostring(rItemID)
+                                if not sigSeen[key] then
+                                    sigSeen[key] = true
+                                    local have = lc:GetBagItemCount(rItemID, snapshot) or 0
+                                    sigParts[#sigParts + 1] = key .. ":" .. (have >= 1 and "1" or "0")
+                                end
+                            end
+                        end
+                    end
                 end
             end
         end
@@ -733,6 +751,7 @@ local function ComputeQuestBagSignature(plan, snapshot)
 
     local objParts = {}
     local finParts = {}
+    local liveObjsMap = collectLiveObjs and {} or nil
     local hasLiveObjAPI = _G.C_QuestLog and type(_G.C_QuestLog.GetQuestObjectives) == "function"
     local qapi = CR.Compat and CR.Compat.QuestAPI
     if #questIDs > 0 and snapshot and snapshot.activeQuests then
@@ -744,7 +763,9 @@ local function ComputeQuestBagSignature(plan, snapshot)
                 if hasLiveObjAPI and qapi and qapi.GetQuestObjectives then
                     objs = qapi:GetQuestObjectives(qID)
                     if type(objs) == "table" and #objs > 0 then
-                        active.objectives = objs
+                        if liveObjsMap then
+                            liveObjsMap[qID] = objs
+                        end
                     else
                         objs = active.objectives
                     end
@@ -768,7 +789,7 @@ local function ComputeQuestBagSignature(plan, snapshot)
         end
     end
 
-    return itemSig, table.concat(objParts, ","), table.concat(finParts, ",")
+    return itemSig, table.concat(objParts, ","), table.concat(finParts, ","), liveObjsMap
 end
 
 function EventBus:GetOrBuildGraph(snapshot, options)
@@ -973,7 +994,7 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
     end
 
     -- Check if any quest-related item or active quest objective changed count/completion
-    local newBagSig, newObjSig, newFinSig = ComputeQuestBagSignature(plan, evalSnap)
+    local newBagSig, newObjSig, newFinSig, liveObjsMap = ComputeQuestBagSignature(plan, evalSnap, true)
     local samePlanSig = (self._lastQuestSigPlan == nil or self._lastQuestSigPlan == plan)
     if samePlanSig and ((self._lastQuestBagSig ~= nil and newBagSig ~= self._lastQuestBagSig)
         or (self._lastQuestObjFinSig ~= nil and newFinSig ~= self._lastQuestObjFinSig))
@@ -982,6 +1003,11 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
         self._lastQuestBagSig = newBagSig
         self._lastQuestObjSig = newObjSig
         self._lastQuestObjFinSig = newFinSig
+        self._lastAreasKey = nil
+        self._lastAreasResult = nil
+        if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.InvalidateCache then
+            CR.Navigation.ObjectiveAreaGuidance:InvalidateCache()
+        end
         self:MarkDirty("bag_quest_item", false)
         if prof and t0 then
             local ms, kb = prof:End("HandleBagOrDurabilityUpdate", t0, m0, "quest_item")
@@ -992,8 +1018,12 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
     if samePlanSig and self._lastQuestObjSig ~= nil and newObjSig ~= self._lastQuestObjSig then
         if prevSnap and type(prevSnap.activeQuests) == "table" and type(evalSnap.activeQuests) == "table" then
             for qID, eq in pairs(evalSnap.activeQuests) do
-                if prevSnap.activeQuests[qID] and eq and eq.objectives then
-                    prevSnap.activeQuests[qID].objectives = eq.objectives
+                if prevSnap.activeQuests[qID] and eq then
+                    local nextObjs = (liveObjsMap and liveObjsMap[qID]) or eq.objectives
+                    if nextObjs then
+                        prevSnap.activeQuests[qID].objectives = nextObjs
+                        eq.objectives = nextObjs
+                    end
                 end
             end
         end
@@ -1304,15 +1334,22 @@ function EventBus:HandleQuestProgressUpdate(event)
         if step1ObjSubcompleted then
             self._lastAreasKey = nil
             self._lastAreasResult = nil
+            if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.InvalidateCache then
+                CR.Navigation.ObjectiveAreaGuidance:InvalidateCache()
+            end
             if _G.C_Timer and _G.C_Timer.After then
                 local snapRef, planRef = prevSnap, plan
                 _G.C_Timer.After(0, function()
                     if CR.currentPlan == planRef then
-                        EventBus:RefreshStepAreaBorders(planRef, snapRef)
+                        local capNow = CR.Compat and CR.Compat.CharacterAPI
+                        local curPos = (capNow and capNow.GetPosition and capNow:GetPosition()) or nil
+                        if curPos then snapRef.position = curPos end
+                        EventBus:DispatchPlan(planRef, snapRef, { skipWatchSync = true })
                     end
                 end)
             else
-                self:RefreshStepAreaBorders(plan, prevSnap)
+                if livePos then prevSnap.position = livePos end
+                self:DispatchPlan(plan, prevSnap, { skipWatchSync = true })
             end
         end
         if newOverlapSig ~= prevOverlapSig then
@@ -1534,12 +1571,20 @@ function EventBus:PumpJob()
             end
         end
         plan = FinalizeSolvedPlan(self, plan, self._pendingSnapshot, finalSkippedNodes, nil)
+        local dispatchSnap = self._pendingSnapshot
+        local capNow = CR.Compat and CR.Compat.CharacterAPI
+        if dispatchSnap and capNow and capNow.GetPosition then
+            local curPos = capNow:GetPosition()
+            if curPos and (curPos.uiMapID or (curPos.x and curPos.x ~= 0) or (curPos.y and curPos.y ~= 0)) then
+                dispatchSnap.position = curPos
+            end
+        end
         self._pendingSkippedNodes = nil
         self._pendingCollapsed = nil
         self._pendingForceReplanRun = nil
         self._runAcceptedQuests = nil
         self._runTurnedInQuests = nil
-        self:DispatchPlan(plan, self._pendingSnapshot)
+        self:DispatchPlan(plan, dispatchSnap)
         NotifyCalculatingProgress(false, 1.0)
         CR:Debug("Solve complete. Steps:", plan and #plan.orderedNodes or 0)
     elseif status == "running" and _G.C_Timer and _G.C_Timer.After then

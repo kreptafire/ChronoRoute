@@ -111,6 +111,15 @@ function Provider:IsAvailable(snapshot, options)
     return lib ~= nil and type(lib.Quest) == "table"
 end
 
+local function InferInstanceID(uiMapID)
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if uiMapID and net and net.GetInstanceForMap then
+        local inst = net:GetInstanceForMap(uiMapID)
+        if inst ~= nil then return inst end
+    end
+    return 1
+end
+
 local function ExtractSpawns(spawnsMap, npcID, objID)
     local locations = {}
     if type(spawnsMap) ~= "table" then return locations end
@@ -120,7 +129,7 @@ local function ExtractSpawns(spawnsMap, npcID, objID)
                 if type(pt) == "table" and type(pt[1]) == "number" and type(pt[2]) == "number" then
                     locations[#locations + 1] = {
                         uiMapID = uiMapID,
-                        instanceID = 1,
+                        instanceID = InferInstanceID(uiMapID),
                         x = pt[1],
                         y = pt[2],
                         npcID = npcID,
@@ -184,6 +193,16 @@ function Provider:BuildRecord(qID)
     local specialFlags = SafeRead(qdb, "GetSpecialFlags", qID)
     local objText = SafeRead(qdb, "GetObjectivesText", qID)
     local rawObjectives = SafeRead(qdb, "GetObjectives", qID)
+    local requiredSourceItems = SafeRead(qdb, "GetRequiredSourceItems", qID)
+    if requiredSourceItems == nil and type(qdb.Get) == "function" then
+        local okR, vR = pcall(qdb.Get, qID, "requiredSourceItems")
+        if okR then requiredSourceItems = vR end
+    end
+    local sourceItemId = SafeRead(qdb, "GetSourceItemId", qID)
+    if sourceItemId == nil and type(qdb.Get) == "function" then
+        local okS, vS = pcall(qdb.Get, qID, "sourceItemId")
+        if okS then sourceItemId = vS end
+    end
 
     local starterIDs = {}
     local starterCount = 0
@@ -336,6 +355,8 @@ function Provider:BuildRecord(qID)
         finishers = finishers,
         hasMissingFinisher = hasMissingFinisher,
         objectives = objectives,
+        requiredSourceItems = (type(requiredSourceItems) == "table" and #requiredSourceItems > 0) and requiredSourceItems or nil,
+        sourceItemId = (type(sourceItemId) == "number" and sourceItemId > 0) and sourceItemId or nil,
     }
 end
 
