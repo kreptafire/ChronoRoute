@@ -13429,10 +13429,10 @@ do
     local bPlain = rqt:GetBlockRouteButton(blkPlain)
     local bItem = rqt:GetBlockRouteButton(blkWithItem)
     assertTrue(bPlain ~= nil and bPlain.icon ~= nil, "Plain tracker block must have Route button with icon")
-    assertEq(bPlain._w, 12, "Tracker Route button width must be compact 12px")
-    assertEq(bPlain._h, 12, "Tracker Route button height must be compact 12px")
-    assertEq(bItem._w, 12, "POI-anchored Route button width must be compact 12px")
-    assertEq(bItem._h, 12, "POI-anchored Route button height must be compact 12px")
+    assertEq(bPlain._w, 14, "Tracker Route button width must be 14px")
+    assertEq(bPlain._h, 14, "Tracker Route button height must be 14px")
+    assertEq(bItem._w, 14, "POI-anchored Route button width must be 14px")
+    assertEq(bItem._h, 14, "POI-anchored Route button height must be 14px")
     assertEq(bPlain.bg, nil, "Route button must NOT have an opaque background rectangle")
     assertEq(bPlain.glow, nil, "Route button must NOT have a square glow overlay")
     assertEq(bPlain.icon._color, nil, "Route icon must NOT replace Icon.tga with SetColorTexture")
@@ -13441,10 +13441,11 @@ do
     assertTrue(bItem ~= nil and bItem.icon ~= nil and bItem.icon._vcolor ~= nil and bItem.icon._vcolor[3] > 0.80,
         "Inactive Route icon must stay muted silver via SetVertexColor")
 
-    assertTrue(#bItem._points >= 1 and bItem._points[1][1] == "TOP" and bItem._points[1][2] == fakePoiBtn and bItem._points[1][3] == "BOTTOM",
-        "Route button must anchor TOP to BOTTOM of poiButton beneath the ? pin, clear of ItemButton")
+    assertTrue(#bItem._points >= 1 and bItem._points[1][1] == "TOP" and bItem._points[1][2] == fakePoiBtn and bItem._points[1][3] == "BOTTOM"
+        and bItem._points[1][5] <= -4,
+        "Route button must anchor TOP to BOTTOM of poiButton beneath the ? pin (y <= -4), clear of ItemButton")
     assertTrue(#bPlain._points >= 1 and bPlain._points[1][1] == "TOP" and bPlain._points[1][3] == "TOPLEFT"
-        and bPlain._points[1][4] <= -12 and bPlain._points[1][5] <= -20,
+        and bPlain._points[1][4] <= -12 and bPlain._points[1][5] <= -25,
         "Fallback Route button without poiButton must anchor in the left pin gutter beneath the pin")
 
     -- Verify usable item block without poiButton still stays safely in the left pin gutter (away from right edge)
@@ -13547,6 +13548,7 @@ do
         local pt = hl[key]._points[1]
         assertTrue(pt ~= nil and pt[4] <= -28, key .. " left edge must extend outside the POI pin (x <= -28)")
     end
+    assertTrue(hl.top._points[1][5] >= 7, "Top highlight hairline must clear the top rim of the ? pin (y >= 7)")
 
     -- Toggle hide/show reuses existing textures cleanly without allocating new textures
     rqt:UpdateActiveHighlights({ orderedNodes = {} }, snap88, mockTrk88)

@@ -281,7 +281,7 @@ local function EnsureBlockHighlight(block)
     if scrim then
         ApplyHorizontalGradient(scrim, RouteQuestTracker.HIGHLIGHT_SCRIM_COLOR, FadeZero(RouteQuestTracker.HIGHLIGHT_SCRIM_COLOR))
         if scrim.SetPoint then
-            scrim:SetPoint("TOPLEFT", block, "TOPLEFT", -32, 4)
+            scrim:SetPoint("TOPLEFT", block, "TOPLEFT", -32, 8)
             scrim:SetPoint("BOTTOMRIGHT", block, "BOTTOMRIGHT", 2, -3)
         end
     end
@@ -289,7 +289,7 @@ local function EnsureBlockHighlight(block)
     if bg then
         ApplyHorizontalGradient(bg, RouteQuestTracker.HIGHLIGHT_BG_COLOR, FadeZero(RouteQuestTracker.HIGHLIGHT_BG_COLOR))
         if bg.SetPoint then
-            bg:SetPoint("TOPLEFT", block, "TOPLEFT", -32, 4)
+            bg:SetPoint("TOPLEFT", block, "TOPLEFT", -32, 8)
             bg:SetPoint("BOTTOMRIGHT", block, "BOTTOMRIGHT", 2, -3)
         end
     end
@@ -301,7 +301,7 @@ local function EnsureBlockHighlight(block)
         ApplyHorizontalGradient(barGlow, RouteQuestTracker.HIGHLIGHT_GLOW_COLOR, FadeZero(RouteQuestTracker.HIGHLIGHT_GLOW_COLOR))
         if barGlow.SetWidth then barGlow:SetWidth(14) end
         if barGlow.SetPoint then
-            barGlow:SetPoint("TOPLEFT", block, "TOPLEFT", -30, 3)
+            barGlow:SetPoint("TOPLEFT", block, "TOPLEFT", -30, 7)
             barGlow:SetPoint("BOTTOMLEFT", block, "BOTTOMLEFT", -30, -2)
         end
     end
@@ -310,7 +310,7 @@ local function EnsureBlockHighlight(block)
         ApplyTexColor(bar, RouteQuestTracker.HIGHLIGHT_BAR_COLOR)
         if bar.SetWidth then bar:SetWidth(2) end
         if bar.SetPoint then
-            bar:SetPoint("TOPLEFT", block, "TOPLEFT", -32, 2)
+            bar:SetPoint("TOPLEFT", block, "TOPLEFT", -32, 6)
             bar:SetPoint("BOTTOMLEFT", block, "BOTTOMLEFT", -32, -1)
         end
     end
@@ -319,8 +319,8 @@ local function EnsureBlockHighlight(block)
         ApplyHorizontalGradient(top, RouteQuestTracker.HIGHLIGHT_BORDER_COLOR, FadeZero(RouteQuestTracker.HIGHLIGHT_BORDER_COLOR))
         if top.SetHeight then top:SetHeight(1) end
         if top.SetPoint then
-            top:SetPoint("TOPLEFT", block, "TOPLEFT", -32, 4)
-            top:SetPoint("TOPRIGHT", block, "TOPRIGHT", 0, 4)
+            top:SetPoint("TOPLEFT", block, "TOPLEFT", -32, 8)
+            top:SetPoint("TOPRIGHT", block, "TOPRIGHT", 0, 8)
         end
     end
     local bottom = block:CreateTexture(nil, "BORDER", nil, 0)
@@ -543,14 +543,14 @@ function RouteQuestTracker:UpdateTrackerRouteButtons(plan, snapshot, trackerOver
     end
 
     for blk, qID in pairs(desired) do
-        local btn = EnsureQuestRouteButton(blk, blockRouteButtons, 12)
+        local btn = EnsureQuestRouteButton(blk, blockRouteButtons, 14)
         if btn then
             if btn.ClearAllPoints then btn:ClearAllPoints() end
             local poiBtn = FindBlockPOIButton(blk)
             if poiBtn and btn.SetPoint then
-                btn:SetPoint("TOP", poiBtn, "BOTTOM", 0, -2)
+                btn:SetPoint("TOP", poiBtn, "BOTTOM", 0, -5)
             elseif btn.SetPoint then
-                btn:SetPoint("TOP", blk, "TOPLEFT", -16, -24)
+                btn:SetPoint("TOP", blk, "TOPLEFT", -16, -27)
             end
             if btn.SetFrameLevel and blk.GetFrameLevel then
                 btn:SetFrameLevel((blk:GetFrameLevel() or 1) + 8)
