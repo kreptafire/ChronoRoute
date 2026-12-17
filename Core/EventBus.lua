@@ -108,6 +108,8 @@ local FORCE_REPLAN_REASONS = {
     unskip_step = true,
     clear_skips = true,
     dungeon_banner = true,
+    verified_ineligible = true,
+    reset_ineligible = true,
 }
 
 local USER_INITIATED_REASONS = {
@@ -170,6 +172,8 @@ EventBus.EVENTS = {
     "GOSSIP_SHOW",
     "QUEST_GREETING",
     "QUEST_DETAIL",
+    "QUEST_PROGRESS",
+    "BANKFRAME_OPENED",
 }
 
 local function PrimaryLoc(node, plan)
@@ -2036,13 +2040,18 @@ local function ApplyQuestieRuntimeSuppress(questID, reason)
         qc.runtimeHiddenQuests = qc.runtimeHiddenQuests or {}
         qc.hiddenQuests[questID] = true
         qc.runtimeHiddenQuests[questID] = tostring(reason or "runtime_suppressed")
-        local okM, qMap = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieMap")
-        if okM and type(qMap) == "table" and type(qMap.UnloadQuestFrames) == "function" then
-            if coroutine and coroutine.running and not coroutine.running() then
-                local co = coroutine.create(function() qMap:UnloadQuestFrames(questID) end)
-                pcall(coroutine.resume, co)
-            else
-                pcall(qMap.UnloadQuestFrames, qMap, questID)
+        local okA, avail = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "AvailableQuests")
+        if okA and type(avail) == "table" and type(avail.RemoveQuest) == "function" then
+            pcall(avail.RemoveQuest, questID)
+        else
+            local okM, qMap = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieMap")
+            if okM and type(qMap) == "table" and type(qMap.UnloadQuestFrames) == "function" then
+                if coroutine and coroutine.running and not coroutine.running() then
+                    local co = coroutine.create(function() qMap:UnloadQuestFrames(questID) end)
+                    pcall(coroutine.resume, co)
+                else
+                    pcall(qMap.UnloadQuestFrames, qMap, questID)
+                end
             end
         end
         return true
@@ -2074,6 +2083,7 @@ end
 local function ExtractNpcIDFromGUID(guid)
     if type(guid) ~= "string" then return nil end
     local npcStr = guid:match("^Creature%-[^%-]+%-[^%-]+%-[^%-]+%-[^%-]+%-(%d+)%-")
+        or guid:match("^Vehicle%-[^%-]+%-[^%-]+%-[^%-]+%-[^%-]+%-(%d+)%-")
     return npcStr and tonumber(npcStr) or nil
 end
 
@@ -2111,8 +2121,91 @@ local function QuestieHasAvailablePin(questID)
     return false
 end
 
+local function PruneSuppressedPickupsFromPlan(self, questSet)
+    local plan = CR.currentPlan
+    if not plan or type(plan.orderedNodes) ~= "table" or not next(questSet) then
+        return false
+    end
+    local oldHead = plan.orderedNodes[1]
+    local kept, pruned = {}, false
+    for _, n in ipairs(plan.orderedNodes) do
+        if n and n.kind == "pickup" and n.questID and questSet[n.questID] then
+            pruned = true
+        else
+            kept[#kept + 1] = n
+        end
+    end
+    if not pruned then return false end
+    plan.orderedNodes = kept
+    self._lastAreasKey = nil
+    self._lastAreasResult = nil
+    self._lastSteerKey = nil
+    if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.InvalidateCache then
+        CR.Navigation.ObjectiveAreaGuidance:InvalidateCache()
+    end
+    if CR.Config and CR.Config.SaveCommittedPlan and plan.modeSignature then
+        CR.Config:SaveCommittedPlan(plan)
+    end
+    if oldHead ~= kept[1] and CR.lastSnapshot then
+        self:DispatchPlan(plan, CR.lastSnapshot)
+    elseif CR.UI and CR.UI.TrackerDock and CR.UI.TrackerDock.Refresh then
+        CR.UI.TrackerDock:Refresh(plan, CR.activeJourney, CR.activeLegIdx)
+    end
+    return true
+end
+
+function EventBus:SuppressUnavailableQuest(questID, reason, npcID)
+    if type(questID) ~= "number" or questID <= 0 then return false end
+    CR.Config:Init()
+    local graph = (CR.currentPlan and CR.currentPlan.graph) or self._cachedGraph
+    local rec = graph and graph.quests and graph.quests[questID]
+    if not rec and CR.Providers and CR.Providers.PrebuiltGraph and CR.Providers.PrebuiltGraph.GetQuestRecord then
+        rec = CR.Providers.PrebuiltGraph:GetQuestRecord(questID)
+    end
+    local snap = CR.lastSnapshot or {}
+    local starterLoc = rec and rec.starters and rec.starters[1]
+    local effNpcID = npcID or (starterLoc and starterLoc.npcID) or ExtractNpcIDFromGUID(_G.UnitGUID and _G.UnitGUID("npc"))
+    local activeQuests = snap.activeQuests or {}
+    local activeZoneQuests = {}
+    local qZone = (rec and rec.zoneMapID) or (snap.position and snap.position.uiMapID)
+    for aqID in pairs(activeQuests) do
+        local aqRec = graph and graph.quests and graph.quests[aqID]
+        if not qZone or (aqRec and aqRec.zoneMapID == qZone) then
+            activeZoneQuests[#activeZoneQuests + 1] = aqID
+        end
+    end
+    table.sort(activeZoneQuests)
+
+    local effReason = reason or "npc_not_offered"
+    if CR.Config.RecordIneligibleQuest then
+        CR.Config:RecordIneligibleQuest(questID, {
+            name = rec and rec.name,
+            npcID = effNpcID,
+            zoneMapID = qZone,
+            level = snap.level,
+            race = snap.raceFile,
+            classFile = snap.classFile,
+            faction = snap.faction,
+            reason = effReason,
+            activeZoneQuests = #activeZoneQuests > 0 and activeZoneQuests or nil,
+            reps = CollectTrackedReps(snap),
+        })
+    end
+    ApplyQuestieRuntimeSuppress(questID, effReason)
+    PruneSuppressedPickupsFromPlan(self, { [questID] = true })
+    local qName = (rec and rec.name) or ("Quest " .. tostring(questID))
+    CR:Print("Suppressed unavailable quest: " .. tostring(qName) .. " (not offered by NPC)")
+    self:MarkDirty("verified_ineligible", true)
+    return true
+end
+
 function EventBus:VerifyNpcQuestEligibility(event)
-    local guid = _G.UnitGUID and _G.UnitGUID("npc")
+    local guid
+    if event == "QUEST_DETAIL" or event == "QUEST_GREETING" or event == "QUEST_PROGRESS" then
+        guid = (_G.UnitGUID and (_G.UnitGUID("questnpc") or _G.UnitGUID("npc") or _G.UnitGUID("target"))) or nil
+    else
+        guid = (_G.UnitGUID and (_G.UnitGUID("npc") or _G.UnitGUID("target"))) or nil
+    end
     local npcID = ExtractNpcIDFromGUID(guid)
     if not npcID then
         return 0, 0
@@ -2122,20 +2215,25 @@ function EventBus:VerifyNpcQuestEligibility(event)
     if event == "GOSSIP_SHOW" or event == "QUEST_GREETING" then
         self._lastNpcMenuNpcID = npcID
         self._lastNpcMenuAt = now
-    elseif event == "QUEST_DETAIL" and self._lastNpcMenuNpcID == npcID and (now - (self._lastNpcMenuAt or -999)) <= 15 then
-        local qid = _G.GetQuestID and _G.GetQuestID()
-        if type(qid) == "number" and qid > 0 and CR.Config and CR.Config.ClearIneligibleQuestForChar then
-            local snap = CR.lastSnapshot or {}
-            local had = CR.Config:ClearIneligibleQuestForChar(qid, {
-                lastTurnedInQuestID = self._lastTurnedInQuestID,
-                level = snap.level,
-                reason = "npc_offered_after_change",
-                reps = CollectTrackedReps(snap),
-            })
-            if had then
-                ApplyQuestieRuntimeUnsuppress(qid)
-                self:MarkDirty("verified_ineligible", false, 0.05)
-                return 0, 1
+    elseif (event == "QUEST_DETAIL" or event == "QUEST_PROGRESS" or event == "MERCHANT_SHOW"
+        or event == "TRAINER_SHOW" or event == "TAXIMAP_OPENED" or event == "BANKFRAME_OPENED")
+        and self._lastNpcMenuNpcID == npcID and (now - (self._lastNpcMenuAt or -999)) <= 15
+    then
+        if event == "QUEST_DETAIL" then
+            local qid = _G.GetQuestID and _G.GetQuestID()
+            if type(qid) == "number" and qid > 0 and CR.Config and CR.Config.ClearIneligibleQuestForChar then
+                local snap = CR.lastSnapshot or {}
+                local had = CR.Config:ClearIneligibleQuestForChar(qid, {
+                    lastTurnedInQuestID = self._lastTurnedInQuestID,
+                    level = snap.level,
+                    reason = "npc_offered_after_change",
+                    reps = CollectTrackedReps(snap),
+                })
+                if had then
+                    ApplyQuestieRuntimeUnsuppress(qid)
+                    self:MarkDirty("verified_ineligible", true)
+                    return 0, 1
+                end
             end
         end
         return 0, 0
@@ -2196,6 +2294,8 @@ function EventBus:VerifyNpcQuestEligibility(event)
         local title = _G.GetTitleText and _G.GetTitleText()
         addOffered(qid, title)
     end
+    -- QUEST_PROGRESS, MERCHANT_SHOW, TRAINER_SHOW, TAXIMAP_OPENED, BANKFRAME_OPENED opened directly
+    -- (not via GOSSIP_SHOW) mean the NPC currently offers zero available quests (empty offeredByID).
 
     local graph = (CR.currentPlan and CR.currentPlan.graph) or self._cachedGraph
     if not graph or type(graph.quests) ~= "table" then
@@ -2206,9 +2306,18 @@ function EventBus:VerifyNpcQuestEligibility(event)
     local charInelig = CR.Config.GetCharIneligibleQuests and CR.Config:GetCharIneligibleQuests() or {}
     local snap = CR.lastSnapshot or {}
     local lastCollapsed = self._lastCollapsed
+    local planPickups = {}
+    if CR.currentPlan and type(CR.currentPlan.orderedNodes) == "table" then
+        for _, n in ipairs(CR.currentPlan.orderedNodes) do
+            if n and n.kind == "pickup" and n.questID then
+                planPickups[n.questID] = true
+            end
+        end
+    end
     local activeZoneQuests = nil
 
     local suppressedCount, unsuppressedCount = 0, 0
+    local suppressedSet = {}
     for qID, rec in pairs(graph.quests) do
         local startsAtNpc = false
         for _, loc in ipairs((type(rec) == "table" and rec.starters) or {}) do
@@ -2233,7 +2342,7 @@ function EventBus:VerifyNpcQuestEligibility(event)
                 end
             elseif not logFull and not charInelig[qID] then
                 local st = lastCollapsed and lastCollapsed.nodeStates and lastCollapsed.nodeStates["pickup:" .. tostring(qID)]
-                local crThoughtEligible = (st ~= nil and st.status == "ready")
+                local crThoughtEligible = (st ~= nil and st.status == "ready") or (planPickups[qID] == true)
                 if crThoughtEligible or QuestieHasAvailablePin(qID) then
                     if not activeZoneQuests then
                         activeZoneQuests = {}
@@ -2259,14 +2368,19 @@ function EventBus:VerifyNpcQuestEligibility(event)
                         reps = CollectTrackedReps(snap),
                     })
                     ApplyQuestieRuntimeSuppress(qID, "npc_not_offered")
+                    suppressedSet[qID] = true
                     suppressedCount = suppressedCount + 1
+                    CR:Print("Suppressed unavailable quest: " .. tostring(rec.name or ("Quest " .. qID)) .. " (not offered by NPC)")
                 end
             end
         end
     end
 
+    if suppressedCount > 0 then
+        PruneSuppressedPickupsFromPlan(self, suppressedSet)
+    end
     if suppressedCount > 0 or unsuppressedCount > 0 then
-        self:MarkDirty("verified_ineligible", false, 0.05)
+        self:MarkDirty("verified_ineligible", true)
         CR:Debug("NPC eligibility check on NPC", npcID, "suppressed=", suppressedCount, "unsuppressed=", unsuppressedCount)
     end
     return suppressedCount, unsuppressedCount
@@ -3005,11 +3119,13 @@ function EventBus:EnsureEventFrame()
                     EventBus:MarkDirty("fp_discovered")
                 end
             end
+            EventBus:VerifyNpcQuestEligibility("TAXIMAP_OPENED")
             return
         elseif event == "MERCHANT_SHOW" then
             if CR.Automation.VendorRouting and CR.Automation.VendorRouting.OnMerchantShow then
                 CR.Automation.VendorRouting:OnMerchantShow()
             end
+            EventBus:VerifyNpcQuestEligibility("MERCHANT_SHOW")
             return
         elseif event == "MERCHANT_CLOSED" then
             if CR.Automation.VendorRouting and CR.Automation.VendorRouting.OnMerchantClosed then
@@ -3025,6 +3141,7 @@ function EventBus:EnsureEventFrame()
             if CR.Automation.ClassTrainerRouting and CR.Automation.ClassTrainerRouting.OnTrainerShow then
                 CR.Automation.ClassTrainerRouting:OnTrainerShow()
             end
+            EventBus:VerifyNpcQuestEligibility("TRAINER_SHOW")
             return
         elseif event == "TRAINER_UPDATE" then
             if CR.Automation.ClassTrainerRouting and CR.Automation.ClassTrainerRouting.OnTrainerUpdate then
@@ -3159,7 +3276,9 @@ function EventBus:EnsureEventFrame()
                 EventBus:HandleQuestProgressUpdate(event)
             end
             return
-        elseif event == "GOSSIP_SHOW" or event == "QUEST_GREETING" or event == "QUEST_DETAIL" then
+        elseif event == "GOSSIP_SHOW" or event == "QUEST_GREETING" or event == "QUEST_DETAIL"
+            or event == "QUEST_PROGRESS" or event == "BANKFRAME_OPENED"
+        then
             EventBus:VerifyNpcQuestEligibility(event)
             return
         elseif event == "QUEST_TURNED_IN" then

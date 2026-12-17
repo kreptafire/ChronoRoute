@@ -16891,4 +16891,176 @@ do
     assertEq(colRepDone.nodeStates["obj:93925:1"].reason, "repeatable_skipped")
 end
 
+do
+    print("[Test 106] Hardened NPC eligibility verification (Mirt / Ewe Wandered Off 96674, direct merchant/questnpc, Skip-at-NPC & instant pruning)")
+
+    local CR = _G.ChronoRoute
+    local pbg = assert(CR.Providers.PrebuiltGraph, "PrebuiltGraph required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local cfg = assert(CR.Config, "Config required")
+    local qapi = assert(CR.Compat.QuestAPI, "QuestAPI required")
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+
+    cfg:Init()
+    cfg:ResetIneligibleQuests()
+    local recMap106 = cfg:GetRecordedIneligibleQuests()
+    local savedRec96674 = recMap106[96674]
+    recMap106[96674] = nil
+
+    local recEwe = pbg:GetQuestRecord(96674, "forever")
+    assertTrue(recEwe ~= nil and recEwe.starters and recEwe.starters[1] and recEwe.starters[1].npcID == 248419,
+        "Ewe Wandered Off (96674) must exist and start at Mirt (248419)")
+    local recBal = pbg:GetQuestRecord(93952, "forever")
+    local gMirt = qg:New():BuildFromRecords({ [93952] = recBal, [96674] = recEwe })
+
+    local removedAvail106, mockHidden106, mockRuntime106 = {}, {}, {}
+    local savedQL106 = _G.QuestieLoader
+    local savedUG106, savedGT106, savedGQI106, savedGTT106 = _G.UnitGUID, _G.GetTime, _G.GetQuestID, _G.GetTitleText
+    local savedCF106, savedEbF106, savedPlan106, savedSnap106, savedLastCol106 =
+        _G.CreateFrame, eb.frame, CR.currentPlan, CR.lastSnapshot, eb._lastCollapsed
+    local savedMark106, savedDisp106, savedGetAct106, savedGetPos106 =
+        eb.MarkDirty, eb.DispatchPlan, qapi.GetActiveQuests, cap.GetPosition
+
+    _G.CreateFrame = function()
+        local f = { _scripts = {} }
+        function f:RegisterEvent() end
+        function f:SetScript(ev, fn) self._scripts[ev] = fn end
+        function f:GetScript(ev) return self._scripts[ev] end
+        return f
+    end
+    if not eb.frame then eb:EnsureEventFrame() end
+
+    _G.QuestieLoader = {
+        ImportModule = function(_, name)
+            if name == "QuestieCorrections" then
+                return {
+                    hiddenQuests = mockHidden106,
+                    runtimeHiddenQuests = mockRuntime106,
+                    SuppressRuntimeQuest = function(qid, r)
+                        mockHidden106[qid] = true
+                        mockRuntime106[qid] = r
+                        return true
+                    end,
+                    UnsuppressRuntimeQuest = function(qid)
+                        if mockRuntime106[qid] == nil then return false end
+                        mockRuntime106[qid] = nil
+                        mockHidden106[qid] = nil
+                        return true
+                    end,
+                }
+            elseif name == "AvailableQuests" then
+                return {
+                    RemoveQuest = function(qid) removedAvail106[qid] = true end,
+                }
+            elseif name == "QuestieMap" then
+                return {
+                    questIdFrames = { [96674] = { ["F96674"] = { data = { Type = "available" } } } },
+                }
+            end
+            return {}
+        end,
+    }
+
+    local curTime106 = 2000
+    _G.GetTime = function() return curTime106 end
+    qapi.GetActiveQuests = function() return {} end
+    local mirtPos = { uiMapID = 2482, instanceID = 1, x = 15.93, y = 52.72, mapX = 15.93, mapY = 52.72, coordSpace = "map" }
+    cap.GetPosition = function() return mirtPos end
+
+    local markCalls106 = {}
+    eb.MarkDirty = function(_, r, imm)
+        markCalls106[#markCalls106 + 1] = { reason = r, immediate = imm }
+    end
+    eb.DispatchPlan = function() end
+
+    -- 1) Direct MERCHANT_SHOW on Mirt (248419) even when _lastCollapsed == nil and pickup:96674 is at Step #2:
+    --    suppresses 96674 immediately, prunes pickup:96674 from orderedNodes, and triggers FORCE_REPLAN MarkDirty
+    CR.lastSnapshot = {
+        flavor = "forever", level = 56, raceFile = "NightElf", classFile = "DRUID", faction = "Alliance",
+        position = mirtPos, questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = {}, completedQuests = {}, reputations = {},
+    }
+    CR.currentPlan = {
+        mode = "auto", preset = "leveling", graph = gMirt,
+        orderedNodes = { gMirt.nodes["pickup:93952"], gMirt.nodes["pickup:96674"] },
+    }
+    eb._lastCollapsed = nil
+    eb._lastNpcMenuNpcID, eb._lastNpcMenuAt = nil, nil
+    _G.UnitGUID = function(u)
+        if u == "npc" then return "Creature-0-0-0-0-248419-000002" end
+        return nil
+    end
+    local sup1, unsup1 = eb:VerifyNpcQuestEligibility("MERCHANT_SHOW")
+    assertEq(sup1, 1, "Direct MERCHANT_SHOW on Mirt (248419) with nil _lastCollapsed must suppress Ewe Wandered Off (96674)")
+    assertEq(unsup1, 0)
+    assertTrue(cfg:GetCharIneligibleQuests()[96674] ~= nil, "charDb.ineligibleQuests must lock 96674")
+    assertTrue(recMap106[96674] ~= nil and recMap106[96674].npcID == 248419, "Telemetry must record 96674 under NPC 248419")
+    assertTrue(mockHidden106[96674] == true, "Questie must runtime-suppress 96674")
+    assertEq(#CR.currentPlan.orderedNodes, 1, "pickup:96674 must be pruned from CR.currentPlan.orderedNodes immediately")
+    assertEq(CR.currentPlan.orderedNodes[1].id, "pickup:93952")
+    assertTrue(#markCalls106 >= 1 and markCalls106[#markCalls106].reason == "verified_ineligible" and markCalls106[#markCalls106].immediate == true,
+        "VerifyNpcQuestEligibility must trigger immediate verified_ineligible force replan")
+
+    -- 2) UnitGUID("questnpc") + Vehicle GUID support on QUEST_DETAIL
+    cfg:ResetIneligibleQuests()
+    mockHidden106[96674], mockRuntime106[96674], recMap106[96674] = nil, nil, nil
+    CR.currentPlan.orderedNodes = { gMirt.nodes["pickup:96674"] }
+    _G.UnitGUID = function(u)
+        if u == "questnpc" then return "Vehicle-0-0-0-0-248419-000003" end
+        return nil
+    end
+    _G.GetQuestID = function() return 99999 end
+    _G.GetTitleText = function() return "Some Other Quest" end
+    local supVeh = eb:VerifyNpcQuestEligibility("QUEST_DETAIL")
+    assertEq(supVeh, 1, "QUEST_DETAIL using UnitGUID('questnpc') & Vehicle GUID must detect & suppress missing quest 96674")
+
+    -- 3) Opening vendor inside GOSSIP_SHOW within 15s (menu drilldown) must NOT re-trigger/suppress offered quests
+    cfg:ResetIneligibleQuests()
+    mockHidden106[96674], mockRuntime106[96674], recMap106[96674] = nil, nil, nil
+    _G.UnitGUID = function(u) if u == "npc" then return "Creature-0-0-0-0-248419-000004" end end
+    eb._lastNpcMenuNpcID, eb._lastNpcMenuAt = 248419, 2005
+    curTime106 = 2008
+    local supMenuVendor = eb:VerifyNpcQuestEligibility("MERCHANT_SHOW")
+    assertEq(supMenuVendor, 0, "MERCHANT_SHOW opened from GOSSIP_SHOW within 15s must not override GOSSIP verification")
+
+    -- 4) Silent-NPC SkipCurrentStep at Mirt (<=35y) suppresses 96674; distant skip (>35y) does NOT suppress
+    CR:ClearSkippedSteps()
+    CR.currentPlan.orderedNodes = { gMirt.nodes["pickup:96674"], gMirt.nodes["pickup:93952"] }
+    _G.UnitGUID = function() return nil end
+    local farPos = { uiMapID = 2482, instanceID = 1, x = 50.0, y = 50.0, mapX = 50.0, mapY = 50.0, coordSpace = "map" }
+    cap.GetPosition = function() return farPos end
+    CR.lastSnapshot.position = farPos
+    local okSkipFar = CR:SkipCurrentStep()
+    assertTrue(okSkipFar, "Distant SkipCurrentStep must succeed")
+    assertEq(cfg:GetCharIneligibleQuests()[96674], nil, "Distant skip (>35y) must NOT suppress quest in Questie or mark ineligible")
+
+    -- Now skip while standing next to Mirt (<=35y) -> automatically suppresses + Unskip restores cleanly
+    CR:ClearSkippedSteps()
+    CR.currentPlan.orderedNodes = { gMirt.nodes["pickup:96674"], gMirt.nodes["pickup:93952"] }
+    cap.GetPosition = function() return mirtPos end
+    CR.lastSnapshot.position = mirtPos
+    local okSkipNear = CR:SkipCurrentStep()
+    assertTrue(okSkipNear, "SkipCurrentStep at Mirt must succeed")
+    assertTrue(cfg:GetCharIneligibleQuests()[96674] ~= nil and cfg:GetCharIneligibleQuests()[96674].reason == "npc_visited_not_offered",
+        "SkipCurrentStep within 35y of Mirt must mark 96674 as npc_visited_not_offered")
+    assertEq(mockHidden106[96674], true, "SkipCurrentStep within 35y of Mirt must hide 96674 pin in Questie")
+    local okUndo = CR:UnskipLastStep()
+    assertTrue(okUndo, "UnskipLastStep must succeed")
+    assertEq(cfg:GetCharIneligibleQuests()[96674], nil, "UnskipLastStep must clear npc_visited_not_offered suppression")
+    assertEq(mockHidden106[96674], nil, "UnskipLastStep must restore Questie pin")
+
+    -- Restore globals & test state
+    CR:ClearSkippedSteps()
+    cfg:ResetIneligibleQuests()
+    recMap106[96674] = savedRec96674
+    _G.QuestieLoader = savedQL106
+    _G.UnitGUID, _G.GetTime, _G.GetQuestID, _G.GetTitleText = savedUG106, savedGT106, savedGQI106, savedGTT106
+    _G.CreateFrame, eb.frame, CR.currentPlan, CR.lastSnapshot, eb._lastCollapsed =
+        savedCF106, savedEbF106, savedPlan106, savedSnap106, savedLastCol106
+    eb.MarkDirty, eb.DispatchPlan, qapi.GetActiveQuests, cap.GetPosition =
+        savedMark106, savedDisp106, savedGetAct106, savedGetPos106
+    eb._lastNpcMenuNpcID, eb._lastNpcMenuAt = nil, nil
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

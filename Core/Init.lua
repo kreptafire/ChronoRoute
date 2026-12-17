@@ -320,6 +320,42 @@ function CR:SkipCurrentStep()
         }
     end
 
+    local suppressedAtNpc = false
+    if first.kind == "pickup" and first.questID then
+        local logFull = (self.lastSnapshot and type(self.lastSnapshot.freeLogSlots) == "number" and self.lastSnapshot.freeLogSlots <= 0) or false
+        if not logFull then
+            local net = self.Navigation and self.Navigation.TravelNetwork
+            local cap = self.Compat and self.Compat.CharacterAPI
+            local curPos = (cap and cap.GetPosition and cap:GetPosition()) or (self.lastSnapshot and self.lastSnapshot.position)
+            local targetGuid = _G.UnitGUID and _G.UnitGUID("target")
+            local targetNpcStr = type(targetGuid) == "string"
+                and (targetGuid:match("^Creature%-[^%-]+%-[^%-]+%-[^%-]+%-[^%-]+%-(%d+)%-")
+                    or targetGuid:match("^Vehicle%-[^%-]+%-[^%-]+%-[^%-]+%-[^%-]+%-(%d+)%-"))
+                or nil
+            local targetNpcID = targetNpcStr and tonumber(targetNpcStr) or nil
+            local matchedNpcID = nil
+            local nearStarter = false
+            for _, loc in ipairs(first.locations or {}) do
+                if targetNpcID and loc.npcID and loc.npcID == targetNpcID then
+                    nearStarter = true
+                    matchedNpcID = loc.npcID
+                    break
+                end
+                if curPos and net and net.PlanarDistance then
+                    local d = net:PlanarDistance(curPos, loc)
+                    if type(d) == "number" and d <= 35 then
+                        nearStarter = true
+                        matchedNpcID = loc.npcID
+                        break
+                    end
+                end
+            end
+            if nearStarter and self.EventBus and self.EventBus.SuppressUnavailableQuest then
+                suppressedAtNpc = self.EventBus:SuppressUnavailableQuest(first.questID, "npc_visited_not_offered", matchedNpcID)
+            end
+        end
+    end
+
     self.Config:PushSkippedStep(entry)
 
     if self.EventBus then
@@ -366,7 +402,7 @@ function CR:SkipCurrentStep()
     elseif self.UI and self.UI.TrackerDock and self.UI.TrackerDock.Refresh then
         self.UI.TrackerDock:Refresh(plan)
     end
-    if self.EventBus and self.EventBus.MarkDirty and _G.C_Timer and _G.C_Timer.After then
+    if self.EventBus and self.EventBus.MarkDirty and _G.C_Timer and _G.C_Timer.After and not suppressedAtNpc then
         self.EventBus:MarkDirty("skip_step", true)
     end
     return true, entry
@@ -376,6 +412,19 @@ function CR:UnskipLastStep()
     self.Config:Init()
     local popped = self.Config:PopSkippedStep()
     if not popped then return false end
+    if popped.questID and self.Config and self.Config.GetCharIneligibleQuests then
+        local ch = self.Config:GetCharIneligibleQuests()
+        local inel = ch and ch[popped.questID]
+        if type(inel) == "table" and inel.reason == "npc_visited_not_offered" then
+            self.Config:ClearIneligibleQuestForChar(popped.questID)
+            if _G.QuestieLoader and type(_G.QuestieLoader.ImportModule) == "function" then
+                local okC, qc = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieCorrections")
+                if okC and type(qc) == "table" and type(qc.UnsuppressRuntimeQuest) == "function" then
+                    pcall(qc.UnsuppressRuntimeQuest, popped.questID)
+                end
+            end
+        end
+    end
     if self.EventBus then
         self.EventBus.activeJob = nil
         self.EventBus._lastSteerKey = nil
@@ -684,6 +733,20 @@ function CR:HandleSlashCommand(raw)
             self.EventBus:MarkDirty("reset_ineligible", true)
         end
         self:Print(string.format("Cleared %d per-character ineligible quest suppressions.", #cleared))
+    elseif cmd == "unavailable" or cmd == "suppress" then
+        self.Config:Init()
+        local targetQID = arg and tonumber(arg) or nil
+        if not targetQID then
+            local first = self.currentPlan and self.currentPlan.orderedNodes and self.currentPlan.orderedNodes[1]
+            if first and first.kind == "pickup" and first.questID then
+                targetQID = first.questID
+            end
+        end
+        if targetQID and self.EventBus and self.EventBus.SuppressUnavailableQuest then
+            self.EventBus:SuppressUnavailableQuest(targetQID, "manual_unavailable")
+        else
+            self:Print("Usage: /cr unavailable [questID] (or have a quest pickup as your active step).")
+        end
     else
         local mode = self.Config and self.Config:Get("mode") or "auto"
         local preset = self.Config and self.Config:Get("autoPreset") or "leveling"
@@ -695,7 +758,7 @@ function CR:HandleSlashCommand(raw)
             "v%s | flavor=%s | mode=%s (%s / %s) | logCap=%s | planSteps=%d",
             self.version, flavor, mode, preset, subMode, tostring(logCap), planCount
         ))
-        self:Print("Commands: /cr routes | mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation|turnins> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | prof | train [done|auto|notify] | vendor | ah [go] | ineligible | reset_ineligible | cost | debug | perf [reset|on|off]")
+        self:Print("Commands: /cr routes | mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation|turnins> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | prof | train [done|auto|notify] | vendor | ah [go] | ineligible | unavailable [questID] | reset_ineligible | cost | debug | perf [reset|on|off]")
     end
 end
 
