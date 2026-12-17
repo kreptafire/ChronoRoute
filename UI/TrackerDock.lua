@@ -223,6 +223,21 @@ local function QueryZoneName(uiMapID)
             return info.name
         end
     end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if net and type(net.ZONE_NAMES) == "table" and net.ZONE_NAMES[uiMapID] then
+        return net.ZONE_NAMES[uiMapID]
+    end
+    local prebuilt = CR.Providers and CR.Providers.PrebuiltGraph
+    if prebuilt and type(prebuilt.GetDataset) == "function" then
+        local flavor = (CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor.GetProfile and CR.Compat.Flavor:GetProfile())
+            or "forever"
+        local ds = prebuilt:GetDataset(flavor)
+        if ds and type(ds.zones) == "table" and ds.zones[uiMapID] then
+            local z = ds.zones[uiMapID]
+            if type(z) == "string" and z ~= "" then return z end
+            if type(z) == "table" and type(z.n) == "string" and z.n ~= "" then return z.n end
+        end
+    end
     return nil
 end
 
@@ -269,13 +284,7 @@ function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
     local loc = node.locations and node.locations[1]
     local npcName = loc and QueryEntityName(loc.npcID, node.objectiveKind)
     local zoneName = loc and QueryZoneName(loc.uiMapID)
-    local coordStr = nil
-    if loc and type(loc.x) == "number" and type(loc.y) == "number" and (loc.coordSpace == "map" or (loc.x >= 0 and loc.x <= 100 and loc.y >= 0 and loc.y <= 100)) then
-        if loc.x > 0 or loc.y > 0 then
-            coordStr = string.format("(%.1f, %.1f)", loc.x, loc.y)
-        end
-    end
-    local placePart = zoneName and (coordStr and (zoneName .. " " .. coordStr) or zoneName) or coordStr
+    local placePart = zoneName
 
     if node.kind == "pickup" then
         if npcName and placePart then
@@ -1272,13 +1281,7 @@ end
 
 function TrackerDock:FormatPosPlace(pos)
     if not pos then return nil end
-    local zoneName = QueryZoneName(pos.uiMapID)
-    local mx = pos.mapX or (pos.coordSpace == "map" and pos.x)
-    local my = pos.mapY or (pos.coordSpace == "map" and pos.y)
-    local coordStr = (type(mx) == "number" and type(my) == "number" and (mx > 0 or my > 0))
-        and string.format("(%.1f, %.1f)", mx, my) or nil
-    if zoneName and coordStr then return zoneName .. " " .. coordStr end
-    return zoneName or coordStr
+    return QueryZoneName(pos.uiMapID)
 end
 
 function TrackerDock:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
@@ -1458,14 +1461,7 @@ function TrackerDock:BuildAreaGroupDisplay(plan, snapshot, areaRes)
     end
 
     local loc = first and first.locations and first.locations[1]
-    local zoneName = loc and QueryZoneName(loc.uiMapID)
-    local coordStr = nil
-    if loc and type(loc.x) == "number" and type(loc.y) == "number" and (loc.coordSpace == "map" or (loc.x >= 0 and loc.x <= 100 and loc.y >= 0 and loc.y <= 100)) then
-        if loc.x > 0 or loc.y > 0 then
-            coordStr = string.format("(%.1f, %.1f)", loc.x, loc.y)
-        end
-    end
-    local placePart = zoneName and (coordStr and (zoneName .. " " .. coordStr) or zoneName) or coordStr
+    local placePart = loc and QueryZoneName(loc.uiMapID)
     if placePart then
         detailLines[#detailLines + 1] = "Area: " .. placePart
     end

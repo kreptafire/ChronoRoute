@@ -1151,7 +1151,7 @@ do
     assertEq(collapsedBag.nodeStates["pickup:9178"].status, "ready",
         "Item-started quest 9178 must unlock when starter item is in bags")
 
-    -- Verify ResolveLocationDetails outputs NPC, Zone, Coords & active objective text
+    -- Verify ResolveLocationDetails outputs NPC, Zone (omitting coordinates) & active objective text
     local savedQDB, savedCMap, savedCItem = _G.QuestieDB, _G.C_Map, _G.C_Item
     _G.QuestieDB = { QueryNPCSingle = function() return "Quartermaster Miranda Breechlock" end }
     _G.C_Map = { GetMapInfo = function() return { name = "Eastern Plaguelands" } end }
@@ -1162,8 +1162,19 @@ do
         "Item starter direction must tell user to use item in bags, got: " .. tostring(itemDir))
 
     local turninDir = CR.UI.TrackerDock:ResolveLocationDetails(graph.nodes["turnin:9178"], graph, snapshot)
-    assertTrue(turninDir and turninDir:find("Miranda Breechlock", 1, true) and turninDir:find("Eastern Plaguelands", 1, true) and turninDir:find("70.7", 1, true),
-        "Turnin direction must include NPC, Zone, and coords, got: " .. tostring(turninDir))
+    assertTrue(turninDir and turninDir:find("Miranda Breechlock", 1, true) and turninDir:find("Eastern Plaguelands", 1, true),
+        "Turnin direction must include NPC and Zone, got: " .. tostring(turninDir))
+    assertTrue(not turninDir:find("70.7", 1, true) and not turninDir:find("%(%d+%.%d, %d+%.%d%)"),
+        "Turnin direction must omit (x, y) coordinates, got: " .. tostring(turninDir))
+
+    local posPlace = CR.UI.TrackerDock:FormatPosPlace({ uiMapID = 1423, mapX = 70.7, mapY = 50.1 })
+    assertEq(posPlace, "Eastern Plaguelands", "FormatPosPlace must return Zone name without coordinates")
+
+    local objDir = CR.UI.TrackerDock:ResolveLocationDetails({
+        kind = "objective",
+        locations = { { uiMapID = 1423, x = 70.7, y = 50.1, coordSpace = "map" } },
+    }, graph, snapshot)
+    assertEq(objDir, "Area: Eastern Plaguelands", "Objective location details must omit coordinates")
 
     _G.QuestieDB, _G.C_Map, _G.C_Item = savedQDB, savedCMap, savedCItem
 end
