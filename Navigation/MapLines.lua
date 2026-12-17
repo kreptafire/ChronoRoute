@@ -17,11 +17,16 @@ MapLines.BATTLEFIELD_THICKNESS = 2.0
 MapLines.MINIMAP_THICKNESS = 2.6
 MapLines.WORLD_MARKER_SIZE = 18
 MapLines.BATTLEFIELD_MARKER_SIZE = 14
+MapLines.WORLD_RING_SIZE = 24
+MapLines.BATTLEFIELD_RING_SIZE = 18
 MapLines.UPDATE_INTERVAL = 0.066 -- ~15 Hz for smooth, low-overhead real-time guidance
 
 MapLines.ROUTE_STYLES = {
-    walk          = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "1" },
-    pickup_overlay = { color = { 0.32, 0.92, 1.00, 0.95 }, markerColor = { 1.00, 0.88, 0.20, 1.0 }, dashed = true,  dashPx = 10, badge = "!" },
+    walk           = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "1" },
+    pickup         = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "!", ringOnly = true },
+    turnin         = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "?", ringOnly = true },
+    objective      = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "",  ringOnly = true },
+    pickup_overlay = { color = { 0.32, 0.92, 1.00, 0.95 }, markerColor = { 0.32, 0.92, 1.00, 1.0 }, dashed = true,  dashPx = 10, badge = "!", ringOnly = true },
     discover_fp   = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "1" },
     vendor        = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "$" },
     auction       = { color = { 1.00, 0.78, 0.12, 0.94 }, markerColor = { 1.00, 0.85, 0.15, 1.0 }, dashed = false, badge = "AH" },
@@ -367,7 +372,50 @@ local function ConfigureMarkerButton(btn, title, subtitle)
     btn.markerSubtitle = subtitle
 end
 
-local function EnsureMarkerFrame(existing, parent, size, level, badgeText, color)
+local RING_SEGMENTS = 16
+local function ApplyRingGeometry(btn, size, color)
+    if not btn or not btn.CreateLine then return false end
+    if not btn.ringSegs then
+        btn.ringSegs = {}
+        for i = 1, RING_SEGMENTS do
+            local line = btn:CreateLine(nil, "OVERLAY")
+            if line then
+                btn.ringSegs[i] = line
+            end
+        end
+    end
+    if #btn.ringSegs < RING_SEGMENTS then return false end
+    local rad = math.max(8, size * 0.54)
+    local thick = math.max(1.8, math.min(3.0, size * 0.11))
+    local step = (2 * math.pi) / RING_SEGMENTS
+    for i = 1, RING_SEGMENTS do
+        local a0 = (i - 1) * step
+        local a1 = i * step
+        local line = btn.ringSegs[i]
+        line:SetThickness(thick)
+        if line.SetColorTexture then
+            line:SetColorTexture(color[1], color[2], color[3], color[4] or 1.0)
+        elseif line.SetVertexColor then
+            line:SetVertexColor(color[1], color[2], color[3], color[4] or 1.0)
+        end
+        line:SetStartPoint("CENTER", btn, math.cos(a0) * rad, math.sin(a0) * rad)
+        line:SetEndPoint("CENTER", btn, math.cos(a1) * rad, math.sin(a1) * rad)
+        line:Show()
+    end
+    return true
+end
+
+local function HideRingGeometry(btn)
+    if btn and type(btn.ringSegs) == "table" then
+        for i = 1, #btn.ringSegs do
+            if btn.ringSegs[i] and btn.ringSegs[i].Hide then
+                btn.ringSegs[i]:Hide()
+            end
+        end
+    end
+end
+
+local function EnsureMarkerFrame(existing, parent, size, level, badgeText, color, ringOnly)
     local mc = color or MapLines.MARKER_COLOR
     if not existing and parent and _G.CreateFrame then
         local btn = _G.CreateFrame("Button", nil, parent)
@@ -375,13 +423,13 @@ local function EnsureMarkerFrame(existing, parent, size, level, badgeText, color
         if level and btn.SetFrameLevel then
             btn:SetFrameLevel(level)
         end
-        btn:EnableMouse(true)
+        btn:EnableMouse(not ringOnly)
         local tex = btn:CreateTexture(nil, "OVERLAY")
         tex:SetTexture(MapLines.MARKER_TEXTURE)
         tex:SetAllPoints(btn)
         tex:SetVertexColor(mc[1], mc[2], mc[3], mc[4])
         btn.icon = tex
-        if badgeText then
+        if badgeText ~= nil then
             local text = btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
             text:SetPoint("CENTER", btn, "CENTER", 0, 0)
             text:SetTextColor(1, 1, 1, 1)
@@ -400,6 +448,12 @@ local function EnsureMarkerFrame(existing, parent, size, level, badgeText, color
         btn:SetScript("OnLeave", function()
             if _G.GameTooltip then _G.GameTooltip:Hide() end
         end)
+        if ringOnly then
+            local drewRing = ApplyRingGeometry(btn, size, mc)
+            if drewRing and btn.icon and btn.icon.Hide then btn.icon:Hide() end
+            if btn.text and btn.text.Hide then btn.text:Hide() end
+        end
+        btn._ringOnly = (ringOnly == true)
         btn:Hide()
         return btn
     end
@@ -411,12 +465,30 @@ local function EnsureMarkerFrame(existing, parent, size, level, badgeText, color
             existing:SetFrameLevel(level)
         end
         existing:SetSize(size, size)
-        if existing.icon and existing.icon.SetVertexColor then
-            existing.icon:SetVertexColor(mc[1], mc[2], mc[3], mc[4])
+        if existing.EnableMouse then
+            existing:EnableMouse(not ringOnly)
         end
-        if existing.text and badgeText ~= nil then
-            existing.text:SetText(badgeText)
+        if ringOnly then
+            local drewRing = ApplyRingGeometry(existing, size, mc)
+            if drewRing and existing.icon and existing.icon.Hide then
+                existing.icon:Hide()
+            elseif existing.icon then
+                if existing.icon.SetVertexColor then existing.icon:SetVertexColor(mc[1], mc[2], mc[3], mc[4]) end
+                if existing.icon.Show then existing.icon:Show() end
+            end
+            if existing.text and existing.text.Hide then existing.text:Hide() end
+        else
+            HideRingGeometry(existing)
+            if existing.icon then
+                if existing.icon.SetVertexColor then existing.icon:SetVertexColor(mc[1], mc[2], mc[3], mc[4]) end
+                if existing.icon.Show then existing.icon:Show() end
+            end
+            if existing.text then
+                if badgeText ~= nil then existing.text:SetText(badgeText) end
+                if existing.text.Show then existing.text:Show() end
+            end
         end
+        existing._ringOnly = (ringOnly == true)
     end
     return existing
 end
@@ -1165,7 +1237,6 @@ local function RenderSingleMapMarker(self, mapFrame, markerField, m, container, 
     end
     mx = math.max(0, math.min(1, mx))
     my = math.max(0, math.min(1, my))
-    local mSize = (baseSize or self.WORLD_MARKER_SIZE) / math.max(0.5, scale or 1)
     local baseLevel = container.GetFrameLevel and container:GetFrameLevel()
     local level = (IsSafeNumber(baseLevel) and baseLevel or 2020) + 30
     local superStart = QueryPinLevelStart(mapFrame, "PIN_FRAME_LEVEL_SUPER_TRACKED_QUEST")
@@ -1173,7 +1244,12 @@ local function RenderSingleMapMarker(self, mapFrame, markerField, m, container, 
         level = superStart + 5
     end
     local style = self:GetRouteStyle((m and m.kind) or defaultKind or self.routeKind)
-    marker = EnsureMarkerFrame(marker, container, mSize, level, m.badge or style.badge or "1", style.markerColor)
+    local ringOnly = (m and m.ringOnly == true) or (style.ringOnly == true)
+    local effectiveBase = ringOnly
+        and ((baseSize == self.BATTLEFIELD_MARKER_SIZE) and self.BATTLEFIELD_RING_SIZE or self.WORLD_RING_SIZE)
+        or (baseSize or self.WORLD_MARKER_SIZE)
+    local mSize = effectiveBase / math.max(0.5, scale or 1)
+    marker = EnsureMarkerFrame(marker, container, mSize, level, (m and m.badge) or style.badge or "", style.markerColor, ringOnly)
     self[markerField] = marker
     if marker then
         ConfigureMarkerButton(marker, m.title, m.subtitle)

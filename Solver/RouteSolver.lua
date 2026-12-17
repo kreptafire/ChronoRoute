@@ -695,6 +695,10 @@ function RouteSolver:ComputePickupObjectiveOverlap(pickupQuestRec, objNode, grap
     if not pickupQuestRec or not objNode or objNode.kind ~= "objective" or not pickupQuestRec.questID or pickupQuestRec.questID == objNode.questID then
         return nil, 0
     end
+    if graph and graph.synergyBuilt == true and graph.GetPickupObjectiveSynergy then
+        local kind, save = graph:GetPickupObjectiveSynergy(pickupQuestRec.questID, objNode)
+        return kind, save or 0
+    end
     local pObjs = pickupQuestRec.objectives
     if type(pObjs) ~= "table" or #pObjs == 0 then
         return nil, 0
@@ -1525,7 +1529,7 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                             if not existingIdx or existingIdx > firstMatchIdx then
                                 local baseDetour = self.EN_ROUTE_PICKUP_MAX_DETOUR_SEC or 18
                                 local maxDetourSec = baseDetour
-                                if matchedOverlapKind == "same_mob" then
+                                if matchedOverlapKind == "same_mob" or matchedOverlapKind == "same_item" then
                                     maxDetourSec = math.min(self.SYNERGY_SAME_MOB_MAX_DETOUR_SEC or 95, math.max(baseDetour, matchedWorkSave + 25))
                                 elseif matchedOverlapKind == "same_area" then
                                     maxDetourSec = math.min(self.SYNERGY_SAME_AREA_MAX_DETOUR_SEC or 70, math.max(baseDetour, matchedWorkSave + 18))
@@ -2841,7 +2845,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                                 local tCurP = oracle:EstimateTravelSeconds(curPos, pLoc, evalSnap)
                                                 local tPO = oracle:EstimateTravelSeconds(pLoc, loc, evalSnap)
                                                 local detour = (tCurP + tPO) - t
-                                                local maxDetour = (ovKind == "same_mob")
+                                                local maxDetour = (ovKind == "same_mob" or ovKind == "same_item")
                                                     and (self.SYNERGY_SAME_MOB_MAX_DETOUR_SEC or 95)
                                                     or (self.SYNERGY_SAME_AREA_MAX_DETOUR_SEC or 70)
                                                 if tCurP <= (self.SYNERGY_MAX_PICKUP_TRAVEL_SEC or 120)
@@ -2877,7 +2881,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                                 local tPO = oracle:EstimateTravelSeconds(loc, oLoc, evalSnap)
                                                 local tCurO = oracle:EstimateTravelSeconds(curPos, oLoc, evalSnap)
                                                 local detour = (t + tPO) - tCurO
-                                                local maxDetour = (ovKind == "same_mob")
+                                                local maxDetour = (ovKind == "same_mob" or ovKind == "same_item")
                                                     and (self.SYNERGY_SAME_MOB_MAX_DETOUR_SEC or 95)
                                                     or (self.SYNERGY_SAME_AREA_MAX_DETOUR_SEC or 70)
                                                 if detour <= maxDetour and (workSave + 25) > detour then

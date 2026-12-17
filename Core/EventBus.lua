@@ -517,12 +517,13 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
             if first.kind == "bind_hearth" or first.kind == "corpse_run" or first.kind == "spirit_healer"
                 or first.kind == "dead_release" or first.kind == "vendor" or first.kind == "auction"
                 or first.kind == "prof_trainer" or first.kind == "prof_recipe" or first.kind == "class_trainer"
-                or first.kind == "discover_fp"
+                or first.kind == "discover_fp" or first.kind == "pickup" or first.kind == "turnin" or first.kind == "objective"
             then
                 markerKind = first.kind
             end
         end
         local badge = (CR.Navigation.MapLines and CR.Navigation.MapLines.GetRouteStyle and CR.Navigation.MapLines:GetRouteStyle(markerKind).badge) or "1"
+        local markerRingOnly = (markerKind == "pickup" or markerKind == "turnin" or markerKind == "objective")
         if CR.Navigation.MapLines and CR.Navigation.MapLines.SetObjectiveAreas then
             CR.Navigation.MapLines:SetObjectiveAreas(objectiveAreas, true)
         end
@@ -536,6 +537,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 subtitle = subtitle,
                 kind = markerKind,
                 badge = badge,
+                ringOnly = markerRingOnly,
             })
         end
         local overlayTarget = (not isTravelPhase) and ((nearbyPickups and nearbyPickups.primary) or mediumTermPickup) or nil
@@ -550,6 +552,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                     title = prefix .. tostring(overlayTarget.name or ("Quest " .. tostring(overlayTarget.questID))),
                     kind = "pickup_overlay",
                     badge = "!",
+                    ringOnly = true,
                 }
                 if CR.Navigation.MapLines.SetOverlayRoute then
                     CR.Navigation.MapLines:SetOverlayRoute(overlayPts, overlayMarker, "pickup_overlay")
@@ -656,27 +659,96 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 )
             end
             if overlayTarget and overlayTarget.loc and CR.Navigation.TerrainPathfinder.RequestOverlayPath then
-                local prefix = overlayTarget.isCorridorGoal and "Next Pickup: " or "Pickup: "
-                local overlayTitle = prefix .. tostring(overlayTarget.name or ("Quest " .. tostring(overlayTarget.questID)))
-                local overlayDest = overlayTarget.loc
-                CR.Navigation.TerrainPathfinder:RequestOverlayPath(
-                    snapshot.position,
-                    overlayDest,
-                    snapshot,
-                    function(smartOverlay)
-                        if EventBus._lastSteerKey ~= steerKey or type(smartOverlay) ~= "table" or #smartOverlay < 2 then
-                            return
+                if destChanged then
+                    self._overlayRecheckCount = 0
+                end
+                local function requestOverlay(target, depth)
+                    if not target or not target.loc or depth > 2 then return end
+                    local prefix = target.isCorridorGoal and "Next Pickup: " or "Pickup: "
+                    local overlayTitle = prefix .. tostring(target.name or ("Quest " .. tostring(target.questID)))
+                    local overlayDest = target.loc
+                    CR.Navigation.TerrainPathfinder:RequestOverlayPath(
+                        snapshot.position,
+                        overlayDest,
+                        snapshot,
+                        function(smartOverlay)
+                            if EventBus._lastSteerKey ~= steerKey or type(smartOverlay) ~= "table" or #smartOverlay < 2 then
+                                return
+                            end
+                            local tpOver = CR.Navigation and CR.Navigation.TerrainPathfinder
+                            local oraOver = CR.Navigation and CR.Navigation.TravelOracle
+                            local overlayLen = tpOver and tpOver.ComputePolylineLength and tpOver:ComputePolylineLength(smartOverlay)
+                            if overlayLen and overlayLen > 0 and oraOver then
+                                if oraOver.RecordGeodesicWalkYards then
+                                    oraOver:RecordGeodesicWalkYards(snapshot.position, overlayDest, overlayLen)
+                                end
+                                local sp = (snapshot and snapshot.travelSpeedYPS) or oraOver.GROUND_SPEED_YPS or 11.2
+                                local overlaySec = overlayLen / math.max(1, sp)
+                                local tdOver = CR.UI and CR.UI.TrackerDock
+                                if target.isCorridorGoal and overlaySec > 240 and depth < 2 and tdOver and tdOver.FindMediumTermPickup then
+                                    EventBus._overlayRecheckCount = (EventBus._overlayRecheckCount or 0) + 1
+                                    if oraOver.ClearCache then
+                                        oraOver:ClearCache(true, true)
+                                    end
+                                    local nextMtp = tdOver:FindMediumTermPickup(plan, snapshot, objectiveAreas)
+                                    if CR.Navigation.Arrow and CR.Navigation.Arrow.SetTarget and tdOver.BuildArrowObjectiveText then
+                                        local aTitle2, aSub2, aInArea2 = tdOver:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nearbyPickups, nextMtp)
+                                        local cleanTitle2 = tostring(aTitle2 or cleanTitle):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+                                        if tdOver.FilterRedundantDetail then
+                                            aSub2 = tdOver:FilterRedundantDetail(cleanTitle2, aSub2)
+                                        end
+                                        local curPoly = (CR.Navigation.MapLines and CR.Navigation.MapLines.rawPoints and #CR.Navigation.MapLines.rawPoints >= 3)
+                                            and CR.Navigation.MapLines.rawPoints or polyline
+                                        CR.Navigation.Arrow:SetTarget({
+                                            pos = steerPos,
+                                            polyline = curPoly,
+                                            title = cleanTitle2,
+                                            subtitle = aSub2,
+                                            inAreaText = aInArea2,
+                                            travelMode = legKind,
+                                            hasRealFlightPath = hasRealFlightPath,
+                                            suppressed = suppress,
+                                            isSmartPath = (curPoly ~= polyline) or hasSmartPath,
+                                            awaitingSmartPath = false,
+                                        })
+                                    end
+                                    if nextMtp and nextMtp.loc and nextMtp.questID ~= target.questID then
+                                        local nextPrefix = nextMtp.isCorridorGoal and "Next Pickup: " or "Pickup: "
+                                        local nextTitle = nextPrefix .. tostring(nextMtp.name or ("Quest " .. tostring(nextMtp.questID)))
+                                        local nextPts = (oraOver.GetGroundPolyline and oraOver:GetGroundPolyline(snapshot.position, nextMtp.loc, snapshot))
+                                            or { snapshot.position, nextMtp.loc }
+                                        if CR.Navigation.MapLines and CR.Navigation.MapLines.SetOverlayRoute then
+                                            CR.Navigation.MapLines:SetOverlayRoute(nextPts, {
+                                                pos = nextMtp.loc,
+                                                title = nextTitle,
+                                                kind = "pickup_overlay",
+                                                badge = "!",
+                                                ringOnly = true,
+                                            }, "pickup_overlay")
+                                        end
+                                        requestOverlay(nextMtp, depth + 1)
+                                        return
+                                    elseif not nextMtp then
+                                        if CR.Navigation.MapLines and CR.Navigation.MapLines.ClearOverlayRoute then
+                                            CR.Navigation.MapLines:ClearOverlayRoute()
+                                        end
+                                        return
+                                    end
+                                end
+                            end
+                            if CR.Navigation.MapLines and CR.Navigation.MapLines.SetOverlayRoute then
+                                CR.Navigation.MapLines:SetOverlayRoute(smartOverlay, {
+                                    pos = overlayDest,
+                                    title = overlayTitle,
+                                    kind = "pickup_overlay",
+                                    badge = "!",
+                                    ringOnly = true,
+                                }, "pickup_overlay")
+                            end
                         end
-                        if CR.Navigation.MapLines and CR.Navigation.MapLines.SetOverlayRoute then
-                            CR.Navigation.MapLines:SetOverlayRoute(smartOverlay, {
-                                pos = overlayDest,
-                                title = overlayTitle,
-                                kind = "pickup_overlay",
-                                badge = "!",
-                            }, "pickup_overlay")
-                        end
-                    end
-                )
+                    )
+                end
+                requestOverlay(overlayTarget, 0)
             end
         end
     else
@@ -750,6 +822,7 @@ end
 
 function EventBus:InvalidateGraphCache()
     self._cachedGraphKey = nil
+    self._cachedGraphBaseKey = nil
     self._cachedGraph = nil
     self._lastAreasKey = nil
     self._lastAreasResult = nil
@@ -909,7 +982,7 @@ function EventBus:GetOrBuildGraph(snapshot, options)
             end
             table.sort(profParts)
         end
-        local key = table.concat({
+        local baseKey = table.concat({
             tostring(snapshot and snapshot.flavor or "forever"),
             tostring(mode),
             tostring(preset),
@@ -921,11 +994,23 @@ function EventBus:GetOrBuildGraph(snapshot, options)
             tostring((CR.Config and CR.Config.Get and CR.Config:Get("includeProfessions")) ~= false),
             table.concat(profParts, ","),
             ComputeProviderKey(snapshot, options),
-            table.concat(activeIDs, ","),
             table.concat(targetIDs, ","),
         }, "|")
+        local key = baseKey .. "|" .. table.concat(activeIDs, ",")
 
-        if self._cachedGraphKey == key and self._cachedGraph then
+        local canReuse = (self._cachedGraph ~= nil)
+            and (self._cachedGraphKey == key or self._cachedGraphBaseKey == baseKey)
+        if canReuse and self._cachedGraphKey ~= key then
+            local qs = self._cachedGraph.quests
+            for _, qID in ipairs(activeIDs) do
+                if not qs or not qs[qID] then
+                    canReuse = false
+                    break
+                end
+            end
+        end
+        if canReuse then
+            self._cachedGraphKey = key
             self._lastGraphCacheHit = true
             self._lastQuestBagSig = self._lastQuestBagSig or ""
             return self._cachedGraph
@@ -933,6 +1018,7 @@ function EventBus:GetOrBuildGraph(snapshot, options)
         local records = CR.Providers.Registry:CollectQuests(snapshot, options)
         local graph = CR.Graph.QuestGraph:New():BuildFromRecords(records)
         self._cachedGraphKey = key
+        self._cachedGraphBaseKey = baseKey
         self._cachedGraph = graph
         self._lastGraphCacheHit = false
         return graph
@@ -1240,6 +1326,165 @@ function EventBus:RefreshStepAreaBorders(plan, snapshot)
     end
 end
 
+local function NodePairMinDistYards(nodeA, nodeB)
+    if not nodeA or not nodeB then return math.huge end
+    local la = nodeA.locations
+    local lb = nodeB.locations
+    if type(la) ~= "table" or #la == 0 or type(lb) ~= "table" or #lb == 0 then
+        return math.huge
+    end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local best = math.huge
+    for _, a in ipairs(la) do
+        local wa = (net and net.ToWorldPos and net:ToWorldPos(a)) or a
+        local ax, ay = wa and (wa.worldX or wa.x), wa and (wa.worldY or wa.y)
+        local aInst = (wa and wa.instanceID) or (a and a.instanceID) or 1
+        local aMap = a and a.uiMapID
+        if type(ax) == "number" and type(ay) == "number" then
+            for _, b in ipairs(lb) do
+                local wb = (net and net.ToWorldPos and net:ToWorldPos(b)) or b
+                local bx, by = wb and (wb.worldX or wb.x), wb and (wb.worldY or wb.y)
+                local bInst = (wb and wb.instanceID) or (b and b.instanceID) or 1
+                local bMap = b and b.uiMapID
+                if type(bx) == "number" and type(by) == "number" and aInst == bInst then
+                    local sameSpace = not (wa.coordSpace == "map" or wb.coordSpace == "map") or not aMap or not bMap or aMap == bMap
+                    if sameSpace then
+                        local dx, dy = bx - ax, by - ay
+                        if wa.coordSpace == "map" or wb.coordSpace == "map" then
+                            dx, dy = dx * 50, dy * 50
+                        end
+                        local d = math.sqrt(dx * dx + dy * dy)
+                        if d < best then best = d end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+function EventBus:TryIncrementalPlanAdvance(event, questID, liveActive)
+    local plan = CR.currentPlan
+    local snap = CR.lastSnapshot
+    if not plan or not snap or type(plan.orderedNodes) ~= "table" or #plan.orderedNodes < 2 then
+        return false
+    end
+    local head = plan.orderedNodes[1]
+    local nextNode = plan.orderedNodes[2]
+    if not head or not nextNode or nextNode.questID == head.questID then
+        return false
+    end
+    local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+
+    -- Case A: Consecutive same-hub turn-in or pickup
+    if event == "QUEST_TURNED_IN" or event == "QUEST_ACCEPTED" then
+        if type(questID) ~= "number" or questID <= 0 or (pinnedID and head.questID == pinnedID) then
+            return false
+        end
+        local matchedHead = (event == "QUEST_TURNED_IN" and head.kind == "turnin" and head.questID == questID)
+            or (event == "QUEST_ACCEPTED" and head.kind == "pickup" and head.questID == questID)
+        if not matchedHead then
+            return false
+        end
+        if nextNode.kind ~= "turnin" and nextNode.kind ~= "pickup" then
+            return false
+        end
+        if NodePairMinDistYards(head, nextNode) > 80 then
+            return false
+        end
+        snap.activeQuests = snap.activeQuests or {}
+        snap.completedQuests = snap.completedQuests or {}
+        if event == "QUEST_TURNED_IN" then
+            if snap.activeQuests[questID] then
+                snap.activeQuests[questID] = nil
+                if type(snap.questLogCount) == "number" and snap.questLogCount > 0 then
+                    snap.questLogCount = snap.questLogCount - 1
+                end
+                if type(snap.freeLogSlots) == "number" then
+                    snap.freeLogSlots = snap.freeLogSlots + 1
+                end
+            end
+            snap.completedQuests[questID] = true
+        else
+            if not snap.activeQuests[questID] then
+                snap.activeQuests[questID] = { questID = questID, isComplete = false, objectives = {} }
+                if type(snap.questLogCount) == "number" then
+                    snap.questLogCount = snap.questLogCount + 1
+                end
+                if type(snap.freeLogSlots) == "number" and snap.freeLogSlots > 0 then
+                    snap.freeLogSlots = snap.freeLogSlots - 1
+                end
+            end
+        end
+        if nextNode.kind == "turnin" then
+            local nAct = nextNode.questID and snap.activeQuests[nextNode.questID]
+            if not (nAct and nAct.isComplete == true) then
+                return false
+            end
+        elseif nextNode.kind == "pickup" then
+            if not nextNode.questID or snap.activeQuests[nextNode.questID] or snap.completedQuests[nextNode.questID] then
+                return false
+            end
+            if type(snap.freeLogSlots) == "number" and snap.freeLogSlots <= 0 then
+                return false
+            end
+        end
+
+        table.remove(plan.orderedNodes, 1)
+        self._lastAreasKey = nil
+        self._lastAreasResult = nil
+        self._inFlightStructSig = nil
+        if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.InvalidateCache then
+            CR.Navigation.ObjectiveAreaGuidance:InvalidateCache()
+        end
+        if CR.Config and CR.Config.SaveCommittedPlan and plan.modeSignature then
+            CR.Config:SaveCommittedPlan(plan)
+        end
+        self:DispatchPlan(plan, snap)
+        self:MarkDirty("hub_batch_consistency", false, 1.8, true)
+        return true
+    end
+
+    -- Case B: Concurrent active area quest completed -> advance to next nearby objective
+    if type(liveActive) == "table" and head.kind == "objective" and head.questID and nextNode.kind == "objective" and nextNode.questID then
+        if pinnedID and head.questID == pinnedID then
+            return false
+        end
+        local headLive = liveActive[head.questID]
+        local nextLive = liveActive[nextNode.questID]
+        if not (headLive and headLive.isComplete == true and nextLive and nextLive.isComplete ~= true) then
+            return false
+        end
+        if NodePairMinDistYards(head, nextNode) > 260 then
+            return false
+        end
+        local turninNode = plan.graph and plan.graph.nodes and plan.graph.nodes["turnin:" .. tostring(head.questID)]
+        if turninNode and snap.position then
+            local tDummy = { locations = { snap.position } }
+            if NodePairMinDistYards(turninNode, tDummy) <= 160 then
+                return false
+            end
+        end
+
+        table.remove(plan.orderedNodes, 1)
+        snap.activeQuests = liveActive
+        self._lastAreasKey = nil
+        self._lastAreasResult = nil
+        self._inFlightStructSig = nil
+        if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.InvalidateCache then
+            CR.Navigation.ObjectiveAreaGuidance:InvalidateCache()
+        end
+        if CR.Config and CR.Config.SaveCommittedPlan and plan.modeSignature then
+            CR.Config:SaveCommittedPlan(plan)
+        end
+        self:DispatchPlan(plan, snap)
+        self:MarkDirty("area_step_consistency", false, 2.0, true)
+        return true
+    end
+
+    return false
+end
+
 function EventBus:HandleQuestProgressUpdate(event)
     local prof = CR.Profiler
     local t0, m0 = prof and prof:Begin("HandleQuestProgressUpdate", true)
@@ -1356,6 +1601,18 @@ function EventBus:HandleQuestProgressUpdate(event)
     end
 
     if structuralChange then
+        if questCompletedChanged and not questSetChanged and self:TryIncrementalPlanAdvance(event or "QUEST_LOG_UPDATE", nil, liveActive) then
+            local bagSig, objSig, finSig = ComputeQuestBagSignature(plan, prevSnap)
+            self._lastQuestSigPlan = plan
+            self._lastQuestBagSig = bagSig
+            self._lastQuestObjSig = objSig
+            self._lastQuestObjFinSig = finSig
+            if prof and t0 then
+                local ms, kb = prof:End("HandleQuestProgressUpdate", t0, m0, "incremental_advance")
+                prof:RecordEvent(event or "QUEST_LOG_UPDATE", "incremental_advance", ms, kb)
+            end
+            return "incremental_advance"
+        end
         local structSig = ComputeStructuralQuestSig(liveActive)
         local sigEvalSnap = {}
         for k, v in pairs(prevSnap) do sigEvalSnap[k] = v end
@@ -1375,7 +1632,17 @@ function EventBus:HandleQuestProgressUpdate(event)
         end
         self._inFlightStructSig = structSig
 
-        if questSetChanged then
+        local missingInCachedGraph = not (self._cachedGraph and self._cachedGraph.quests)
+        if questSetChanged and not missingInCachedGraph then
+            local qs = self._cachedGraph.quests
+            for qID in pairs(liveActive) do
+                if not qs[qID] then
+                    missingInCachedGraph = true
+                    break
+                end
+            end
+        end
+        if questSetChanged and missingInCachedGraph then
             self:InvalidateGraphCache()
             self._inFlightStructSig = structSig
         else
@@ -1823,7 +2090,7 @@ function EventBus:OnTransitEnded(pos)
     return false
 end
 
-function EventBus:MarkDirty(reason, immediate, customDelay)
+function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
     if CR.currentPlan ~= nil and not IsUserInitiatedReason(reason) and self:IsInTransit() then
         self._wasInTransit = true
         self._deferredTransitReason = reason or self._deferredTransitReason or "transit_deferred"
@@ -1836,7 +2103,9 @@ function EventBus:MarkDirty(reason, immediate, customDelay)
     end
     local delay = customDelay or (immediate and 0 or 0.35)
     if self.timerPending then
-        if not self._pendingDelay or delay >= self._pendingDelay then
+        if pushForward and not self._pendingForceReplan then
+            -- Allow debounced batch consistency checks to extend their timer cleanly
+        elseif not self._pendingDelay or delay >= self._pendingDelay then
             return
         end
     end
@@ -2298,12 +2567,16 @@ function EventBus:EnsureEventFrame()
                 EventBus._pendingTurnedInQuests = EventBus._pendingTurnedInQuests or {}
                 EventBus._pendingTurnedInQuests[arg1] = true
             end
-            EventBus:InvalidateGraphCache()
+            EventBus._lastAreasKey = nil
+            EventBus._lastAreasResult = nil
+            EventBus._inFlightStructSig = nil
             if CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID and arg1 == CR.Config.charDb.manualPinnedQuestID then
                 CR.Config:ClearTargets()
                 CR.Config:Set("mode", "auto")
             end
-            EventBus:MarkDirty(event, false, 0.05)
+            if not EventBus:TryIncrementalPlanAdvance("QUEST_TURNED_IN", arg1) then
+                EventBus:MarkDirty(event, false, 0.05)
+            end
             return
         elseif event == "QUEST_ACCEPTED" then
             CR.Config:Init()
@@ -2317,11 +2590,27 @@ function EventBus:EnsureEventFrame()
                     CR.Config:RemoveSkippedForQuest(acceptedID)
                 end
             end
-            EventBus:InvalidateGraphCache()
-            EventBus:MarkDirty(event, false, 0.05)
+            if not EventBus._cachedGraph or not EventBus._cachedGraph.quests
+                or (acceptedID and not EventBus._cachedGraph.quests[acceptedID])
+            then
+                EventBus:InvalidateGraphCache()
+            else
+                EventBus._lastAreasKey = nil
+                EventBus._lastAreasResult = nil
+                EventBus._inFlightStructSig = nil
+            end
+            if not EventBus:TryIncrementalPlanAdvance("QUEST_ACCEPTED", acceptedID) then
+                EventBus:MarkDirty(event, false, 0.05)
+            end
             return
         elseif event == "QUEST_REMOVED" then
-            EventBus:InvalidateGraphCache()
+            if not EventBus._cachedGraph then
+                EventBus:InvalidateGraphCache()
+            else
+                EventBus._lastAreasKey = nil
+                EventBus._lastAreasResult = nil
+                EventBus._inFlightStructSig = nil
+            end
         elseif event == "PLAYER_LEVEL_UP" then
             if CR.Automation.ClassTrainerRouting and CR.Automation.ClassTrainerRouting.OnLevelUp then
                 CR.Automation.ClassTrainerRouting:OnLevelUp(arg1)

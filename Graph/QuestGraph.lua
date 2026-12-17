@@ -17,6 +17,10 @@ function QuestGraph:New()
         unlocks = {}, -- [prereqQuestID] = { childQuestID, ... }
         repUnlockers = {}, -- [factionID] = { questID = true }
         componentStats = {},
+        synergyEdges = {},
+        synergyByObj = {},
+        synergyByPickup = {},
+        synergyBuilt = false,
     }, self)
 end
 
@@ -296,6 +300,244 @@ function QuestGraph:AnalyzeConnectivity()
             }
         end
     end
+
+    self:BuildSynergyEdges()
+end
+
+local function ExtractSynergyTargetID(loc)
+    if type(loc) ~= "table" then return nil end
+    local id = loc.npcID or loc.objectID or loc.objID or loc.id
+    if type(id) == "number" and id > 0 then return id end
+    return nil
+end
+
+local function ToSynergyWorld(loc, net)
+    if type(loc) ~= "table" then return nil end
+    local w = (net and net.ToWorldPos and net:ToWorldPos(loc)) or loc
+    local wx = w and (w.worldX or w.x)
+    local wy = w and (w.worldY or w.y)
+    if type(wx) ~= "number" or type(wy) ~= "number" then return nil end
+    local isMapFallback = (w.coordSpace == "map")
+    if isMapFallback and math.abs(wx) <= 105 and math.abs(wy) <= 105 and wx >= 0 and wy >= 0 then
+        wx = wx * 50
+        wy = wy * 50
+    end
+    return wx, wy, (w.instanceID or loc.instanceID or 1), (loc.uiMapID or w.uiMapID or 0), isMapFallback
+end
+
+local function PairWorldDist(ax, ay, aInst, aMap, aFallback, bx, by, bInst, bMap, bFallback)
+    if (aInst or 1) ~= (bInst or 1) then return math.huge end
+    if (aFallback or bFallback) and aMap and bMap and aMap ~= 0 and bMap ~= 0 and aMap ~= bMap then
+        return math.huge
+    end
+    local dx, dy = bx - ax, by - ay
+    return math.sqrt(dx * dx + dy * dy)
+end
+
+--- Precomputes weighted pickup<->objective synergy edges for same_mob, same_item, and same_area overlaps.
+function QuestGraph:BuildSynergyEdges()
+    self.synergyEdges = {}
+    self.synergyByObj = {}
+    self.synergyByPickup = {}
+
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local byMobID = {}
+    local byItemID = {}
+    local byCell = {}
+    local nodePoints = {}
+    local CELL_YARDS = 260
+
+    local function appendTo(tbl, k, v)
+        local list = tbl[k]
+        if not list then
+            list = {}
+            tbl[k] = list
+        end
+        list[#list + 1] = v
+    end
+
+    for _, node in ipairs(self.nodeList) do
+        if node and node.kind == "objective" and type(node.questID) == "number" then
+            if type(node.itemID) == "number" and node.itemID > 0 then
+                appendTo(byItemID, node.itemID, node)
+            end
+            local pts = {}
+            local seenCell = {}
+            local seenMob = {}
+            for _, loc in ipairs(node.locations or {}) do
+                local tid = ExtractSynergyTargetID(loc)
+                if tid and not seenMob[tid] then
+                    seenMob[tid] = true
+                    appendTo(byMobID, tid, node)
+                end
+                local wx, wy, inst, mapID, isFallback = ToSynergyWorld(loc, net)
+                if wx then
+                    pts[#pts + 1] = { wx, wy, inst, mapID, isFallback }
+                    local cx = math.floor(wx / CELL_YARDS)
+                    local cy = math.floor(wy / CELL_YARDS)
+                    local cKey = string.format("%d:%d:%d", inst, cx, cy)
+                    if not seenCell[cKey] then
+                        seenCell[cKey] = true
+                        appendTo(byCell, cKey, node)
+                    end
+                end
+            end
+            if #pts > 0 then
+                nodePoints[node.id] = pts
+            end
+        end
+    end
+
+    local function recordSynergy(pickupQID, objNode, overlapKind, weight, workSave, sharedMobID, sharedItemID)
+        if not pickupQID or not objNode or not objNode.id or pickupQID == objNode.questID then
+            return
+        end
+        local byQ = self.synergyByObj[objNode.id]
+        if not byQ then
+            byQ = {}
+            self.synergyByObj[objNode.id] = byQ
+        end
+        local existing = byQ[pickupQID]
+        if existing then
+            if weight > existing.weight or (weight == existing.weight and workSave > existing.workSavingsSec) then
+                existing.overlapKind = overlapKind
+                existing.weight = weight
+                existing.workSavingsSec = workSave
+                existing.sharedMobID = sharedMobID or existing.sharedMobID
+                existing.sharedItemID = sharedItemID or existing.sharedItemID
+            end
+            return
+        end
+        local edge = {
+            pickupQuestID = pickupQID,
+            objNodeID = objNode.id,
+            objQuestID = objNode.questID,
+            overlapKind = overlapKind,
+            weight = weight,
+            workSavingsSec = workSave,
+            sharedMobID = sharedMobID,
+            sharedItemID = sharedItemID,
+        }
+        byQ[pickupQID] = edge
+        local byP = self.synergyByPickup[pickupQID]
+        if not byP then
+            byP = {}
+            self.synergyByPickup[pickupQID] = byP
+        end
+        byP[objNode.id] = edge
+        self.synergyEdges[#self.synergyEdges + 1] = edge
+    end
+
+    local function nodesWithinDist(a, b, maxYards)
+        local pa = nodePoints[a.id]
+        local pb = nodePoints[b.id]
+        if not pa or not pb then return false end
+        for i = 1, #pa do
+            local ai = pa[i]
+            for j = 1, #pb do
+                local bj = pb[j]
+                if PairWorldDist(ai[1], ai[2], ai[3], ai[4], ai[5], bj[1], bj[2], bj[3], bj[4], bj[5]) <= maxYards then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
+    -- 1. Same mob/object NPC IDs (weight 1.0)
+    for mobID, list in pairs(byMobID) do
+        local n = #list
+        if n >= 2 and n <= 50 then
+            for i = 1, n - 1 do
+                local a = list[i]
+                local aWork = a.estimatedWorkSeconds or 55
+                for j = i + 1, n do
+                    local b = list[j]
+                    if a.questID ~= b.questID then
+                        local save = math.max(30, math.min(90, math.floor(math.min(aWork, b.estimatedWorkSeconds or 55) * 0.90 + 0.5)))
+                        recordSynergy(a.questID, b, "same_mob", 1.0, save, mobID, nil)
+                        recordSynergy(b.questID, a, "same_mob", 1.0, save, mobID, nil)
+                    end
+                end
+            end
+        end
+    end
+
+    -- 2. Same quest/drop itemID within 450 yards (weight 0.95)
+    for itemID, list in pairs(byItemID) do
+        local n = #list
+        if n >= 2 and n <= 50 then
+            for i = 1, n - 1 do
+                local a = list[i]
+                local aWork = a.estimatedWorkSeconds or 55
+                for j = i + 1, n do
+                    local b = list[j]
+                    if a.questID ~= b.questID and nodesWithinDist(a, b, 450) then
+                        local save = math.max(30, math.min(90, math.floor(math.min(aWork, b.estimatedWorkSeconds or 55) * 0.85 + 0.5)))
+                        recordSynergy(a.questID, b, "same_item", 0.95, save, nil, itemID)
+                        recordSynergy(b.questID, a, "same_item", 0.95, save, nil, itemID)
+                    end
+                end
+            end
+        end
+    end
+
+    -- 3. Same spatial spawn area within 260 yards (weight 0.65)
+    for cKey, list in pairs(byCell) do
+        if #list <= 40 then
+            local instS, cxS, cyS = cKey:match("^([^:]+):([^:]+):([^:]+)$")
+            local inst = tonumber(instS) or 1
+            local cx = tonumber(cxS) or 0
+            local cy = tonumber(cyS) or 0
+            for dx = -1, 1 do
+                for dy = -1, 1 do
+                    local nbKey = string.format("%d:%d:%d", inst, cx + dx, cy + dy)
+                    local nbList = byCell[nbKey]
+                    if nbList and #nbList <= 40 and (cKey <= nbKey) then
+                        for i = 1, #list do
+                            local a = list[i]
+                            local aWork = a.estimatedWorkSeconds or 55
+                            local startJ = (cKey == nbKey) and (i + 1) or 1
+                            for j = startJ, #nbList do
+                                local b = nbList[j]
+                                if a.questID ~= b.questID and nodesWithinDist(a, b, CELL_YARDS) then
+                                    local save = math.max(20, math.min(70, math.floor(math.min(aWork, b.estimatedWorkSeconds or 55) * 0.60 + 0.5)))
+                                    recordSynergy(a.questID, b, "same_area", 0.65, save, nil, nil)
+                                    recordSynergy(b.questID, a, "same_area", 0.65, save, nil, nil)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    self.synergyBuilt = true
+end
+
+function QuestGraph:GetPickupObjectiveSynergy(pickupQuestID, objNode)
+    if not self.synergyBuilt or type(pickupQuestID) ~= "number" or not objNode then
+        return nil, 0, 0, nil
+    end
+    local best = nil
+    local direct = objNode.id and self.synergyByObj[objNode.id] and self.synergyByObj[objNode.id][pickupQuestID]
+    if direct then
+        best = direct
+    end
+    if type(objNode.objectiveIndices) == "table" and objNode.questID then
+        for _, idx in ipairs(objNode.objectiveIndices) do
+            local nid = "obj:" .. tostring(objNode.questID) .. ":" .. tostring(idx)
+            local edge = self.synergyByObj[nid] and self.synergyByObj[nid][pickupQuestID]
+            if edge and (not best or edge.weight > best.weight or (edge.weight == best.weight and edge.workSavingsSec > best.workSavingsSec)) then
+                best = edge
+            end
+        end
+    end
+    if best then
+        return best.overlapKind, best.workSavingsSec, best.weight, best
+    end
+    return nil, 0, 0, nil
 end
 
 function QuestGraph:BuildFromRecords(records)

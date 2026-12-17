@@ -15800,4 +15800,273 @@ do
     guid.Evaluate, guid.BuildObjectiveAreas, eb.MarkDirty = savedEval100, savedBuild100, savedMark100
 end
 
+do
+    print("[Test 101] Weighted QuestGraph synergy edges, live overlay geodesic switch, incremental advance, and hollow map rings")
+
+    local CR = _G.ChronoRoute
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local net = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+    local arr = assert(CR.Navigation.Arrow, "Arrow required")
+    local guid = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+    local qapi = assert(CR.Compat.QuestAPI, "QuestAPI required")
+
+    -- Part 1: Weighted synergy edges baked into QuestGraph + O(1) lookup
+    local lBase = { uiMapID = 2482, instanceID = 1, x = 54.0, y = 84.0, mapX = 54.0, mapY = 84.0, coordSpace = "map" }
+    local lSameMobA = { uiMapID = 2482, instanceID = 1, x = 63.7, y = 71.7, mapX = 63.7, mapY = 71.7, npcID = 248395, coordSpace = "map" }
+    local lSameMobB = { uiMapID = 2482, instanceID = 1, x = 64.0, y = 72.0, mapX = 64.0, mapY = 72.0, npcID = 248395, coordSpace = "map" }
+    local lItemMobB = { uiMapID = 2482, instanceID = 1, x = 65.5, y = 72.5, mapX = 65.5, mapY = 72.5, npcID = 249999, coordSpace = "map" }
+    local lAreaMobC = { uiMapID = 2482, instanceID = 1, x = 64.2, y = 72.2, mapX = 64.2, mapY = 72.2, npcID = 250001, coordSpace = "map" }
+    local lFarMobD  = { uiMapID = 2482, instanceID = 1, x = 20.0, y = 20.0, mapX = 20.0, mapY = 20.0, npcID = 250002, coordSpace = "map" }
+    local gSyn = qg:New():BuildFromRecords({
+        [91755] = { questID = 91755, name = "A", minLevel = 54, questLevel = 56, zoneMapID = 2482, starters = { lBase }, finishers = { lBase }, objectives = { { index = 1, kind = "loot", itemID = 247892, locations = { lSameMobA }, estimatedWorkSeconds = 55 } } },
+        [92594] = { questID = 92594, name = "B_mob", minLevel = 54, questLevel = 56, zoneMapID = 2482, starters = { lBase }, finishers = { lBase }, objectives = { { index = 1, kind = "kill", locations = { lSameMobB }, estimatedWorkSeconds = 55 } } },
+        [92595] = { questID = 92595, name = "B_item", minLevel = 54, questLevel = 56, zoneMapID = 2482, starters = { lBase }, finishers = { lBase }, objectives = { { index = 1, kind = "loot", itemID = 247892, locations = { lItemMobB }, estimatedWorkSeconds = 55 } } },
+        [92596] = { questID = 92596, name = "C_area", minLevel = 54, questLevel = 56, zoneMapID = 2482, starters = { lBase }, finishers = { lBase }, objectives = { { index = 1, kind = "kill", locations = { lAreaMobC }, estimatedWorkSeconds = 55 } } },
+        [92597] = { questID = 92597, name = "D_far", minLevel = 54, questLevel = 56, zoneMapID = 2482, starters = { lBase }, finishers = { lBase }, objectives = { { index = 1, kind = "kill", locations = { lFarMobD }, estimatedWorkSeconds = 55 } } },
+    })
+    assertTrue(gSyn.synergyBuilt == true, "AnalyzeConnectivity must build weighted synergy edges")
+    assertTrue(#gSyn.synergyEdges >= 6, "QuestGraph must store symmetric synergy edges (got " .. tostring(#gSyn.synergyEdges) .. ")")
+    local kMob, _, wMob = gSyn:GetPickupObjectiveSynergy(92594, gSyn.nodes["obj:91755:1"])
+    local kItem, _, wItem = gSyn:GetPickupObjectiveSynergy(92595, gSyn.nodes["obj:91755:1"])
+    local kArea, _, wArea = gSyn:GetPickupObjectiveSynergy(92596, gSyn.nodes["obj:91755:1"])
+    local kFar = gSyn:GetPickupObjectiveSynergy(92597, gSyn.nodes["obj:91755:1"])
+    assertEq(kMob, "same_mob", "Shared npcID must bake same_mob synergy edge")
+    assertEq(wMob, 1.0, "same_mob weight must be 1.0")
+    assertEq(kItem, "same_item", "Shared itemID must bake same_item synergy edge")
+    assertEq(wItem, 0.95, "same_item weight must be 0.95")
+    assertEq(kArea, "same_area", "Nearby spawn within 260y must bake same_area synergy edge")
+    assertEq(wArea, 0.65, "same_area weight must be 0.65")
+    assertEq(kFar, nil, "Far quest must not create synergy edge")
+    local rsKind = rs:ComputePickupObjectiveOverlap(gSyn.quests[92594], gSyn.nodes["obj:91755:1"], gSyn)
+    assertEq(rsKind, "same_mob", "RouteSolver:ComputePickupObjectiveOverlap must read O(1) synergy from QuestGraph")
+
+    -- Part 2: Live geodesic self-correction on medium-term overlay (Shrine of Aviana -> Tree Free without /reload)
+    oracle:ClearCache(false, false)
+    local player50 = { uiMapID = 2482, instanceID = 1, x = 50.4, y = 73.8, mapX = 50.4, mapY = 73.8, coordSpace = "map" }
+    local locObjNot = { uiMapID = 2482, instanceID = 1, x = 46.51, y = 73.08, mapX = 46.51, mapY = 73.08, coordSpace = "map" }
+    local locShrine = { uiMapID = 2482, instanceID = 1, x = 54.48, y = 63.91, mapX = 54.48, mapY = 63.91, coordSpace = "map" }
+    local locTreeFree = { uiMapID = 2482, instanceID = 1, x = 25.31, y = 75.87, mapX = 25.31, mapY = 75.87, coordSpace = "map" }
+    local locTurnBase = { uiMapID = 2482, instanceID = 1, x = 48.26, y = 85.72, mapX = 48.26, mapY = 85.72, coordSpace = "map" }
+    local gLive = qg:New():BuildFromRecords({
+        [95317] = { questID = 95317, name = "Notation, Notation, Notation", minLevel = 54, questLevel = 57, zoneMapID = 2482, starters = { locTurnBase }, finishers = { locTurnBase }, objectives = { { index = 1, kind = "loot", itemID = 273007, locations = { locObjNot } } } },
+        [96252] = { questID = 96252, name = "Tarnished Treasures", minLevel = 55, questLevel = 58, zoneMapID = 2482, starters = { locShrine }, finishers = { locShrine } },
+        [92064] = { questID = 92064, name = "Tree Free", minLevel = 54, questLevel = 56, zoneMapID = 2482, starters = { locTreeFree }, finishers = { locTreeFree } },
+    })
+    local snapLive = {
+        flavor = "forever", level = 56, faction = "Alliance", position = player50,
+        questLogCap = 40, questLogCount = 25, freeLogSlots = 15,
+        activeQuests = { [95317] = { questID = 95317, isComplete = false, objectives = { { text = "1/12 Notes", finished = false } } } },
+        completedQuests = {}, reputations = {},
+    }
+    local colLive = lc:Collapse(gLive, snapLive, {})
+    local planLive = {
+        mode = "auto", preset = "leveling", graph = gLive, collapsed = colLive,
+        orderedNodes = { gLive.nodes["obj:95317:1"], gLive.nodes["pickup:96252"], gLive.nodes["pickup:92064"] },
+    }
+    local savedWM101, savedMM101, savedCF101 = _G.WorldMapFrame, _G.Minimap, _G.CreateFrame
+    local savedPos101, savedArrSet101, savedArrClear101 = cap.GetPosition, arr.SetTarget, arr.Clear
+    local savedEval101, savedBuild101 = guid.Evaluate, guid.BuildObjectiveAreas
+    local savedTPReq101, savedTPOver101, savedTPAvail101 = tp.RequestPath, tp.RequestOverlayPath, tp.IsAvailable
+    local savedGetAct101, savedIsComp101, savedMark101 = qapi.GetActiveQuests, qapi.IsQuestCompleted, eb.MarkDirty
+
+    local function MakeFrame101()
+        local f = { _shown = true, _mouse = true, _text = "", _lines = {} }
+        function f:IsShown() return self._shown end
+        function f:Show() self._shown = true end
+        function f:Hide() self._shown = false end
+        function f:GetWidth() return 800 end
+        function f:GetHeight() return 600 end
+        function f:GetZoom() return 0 end
+        function f:GetFrameLevel() return 10 end
+        function f:SetFrameLevel() end
+        function f:SetSize() end
+        function f:SetWidth() end
+        function f:SetHeight() end
+        function f:SetPoint() end
+        function f:ClearAllPoints() end
+        function f:SetAllPoints() end
+        function f:SetParent() end
+        function f:GetParent() return nil end
+        function f:EnableMouse(v) self._mouse = (v == true) end
+        function f:IsMouseEnabled() return self._mouse end
+        function f:SetScript() end
+        function f:SetStartPoint() end
+        function f:SetEndPoint() end
+        function f:SetThickness() end
+        function f:SetColorTexture() end
+        function f:SetVertexColor() end
+        function f:SetTexture() end
+        function f:SetRotation() end
+        function f:SetText(t) self._text = t end
+        function f:GetText() return self._text end
+        function f:SetTextColor() end
+        function f:SetJustifyH() end
+        function f:CreateTexture() return MakeFrame101() end
+        function f:CreateFontString() return MakeFrame101() end
+        function f:CreateLine()
+            local l = MakeFrame101()
+            self._lines[#self._lines + 1] = l
+            return l
+        end
+        function f:GetMapID() return 2482 end
+        function f:GetCanvasScale() return 1 end
+        function f:GetCanvas() return f end
+        return f
+    end
+    _G.CreateFrame = function() return MakeFrame101() end
+    _G.WorldMapFrame = MakeFrame101()
+    _G.Minimap = MakeFrame101()
+    ml.worldPool, ml.worldOverlayPool, ml.minimapPool, ml.minimapOverlayPool = {}, {}, {}, {}
+    ml.worldMarker, ml.worldOverlayMarker, ml.minimapMarker, ml.minimapOverlayMarker = nil, nil, nil, nil
+    ml.worldLineFrame, ml.minimapLineFrame = nil, nil
+    cap.GetPosition = function() return player50 end
+    guid.BuildObjectiveAreas = function() return nil end
+    guid.Evaluate = function() return { mode = "in_area", suppress = true, label = "Area" } end
+    tp.IsAvailable = function() return true end
+    tp.RequestPath = function() return false end
+    local lastArrowTarget = nil
+    arr.SetTarget = function(_, t) lastArrowTarget = t end
+    arr.Clear = function() end
+    local overlayCBs = {}
+    tp.RequestOverlayPath = function(_, _, toPos, _, cb)
+        overlayCBs[#overlayCBs + 1] = { toPos = toPos, cb = cb }
+        return true
+    end
+
+    eb._lastSteerKey = nil
+    eb:DispatchPlan(planLive, snapLive)
+    assertTrue(#overlayCBs == 1, "Initial DispatchPlan must request overlay path for Tarnished Treasures")
+    local wP50 = net:ToWorldPos(player50)
+    local wSh = net:ToWorldPos(locShrine)
+    -- Simulate 3,600-yard road loop for Tarnished Treasures
+    overlayCBs[1].cb({
+        { x = wP50.x, y = wP50.y, instanceID = 1, coordSpace = "world" },
+        { x = wP50.x - 1800, y = wP50.y, instanceID = 1, coordSpace = "world" },
+        { x = wSh.x, y = wSh.y, instanceID = 1, coordSpace = "world" },
+    })
+    assertTrue(#overlayCBs == 2, "Exceeding 240s on overlay must trigger immediate live re-query + RequestOverlayPath for Tree Free")
+    local wTf = net:ToWorldPos(locTreeFree)
+    overlayCBs[2].cb({
+        { x = wP50.x, y = wP50.y, instanceID = 1, coordSpace = "world" },
+        { x = wP50.x - 650, y = wP50.y, instanceID = 1, coordSpace = "world" },
+        { x = wTf.x, y = wTf.y, instanceID = 1, coordSpace = "world" },
+    })
+    assertTrue(ml.overlayMarker ~= nil and tostring(ml.overlayMarker.title):find("Next Pickup: Tree Free", 1, true) ~= nil,
+        "Live geodesic self-correction must switch overlay marker to Tree Free (got " .. tostring(ml.overlayMarker and ml.overlayMarker.title) .. ")")
+    assertTrue(lastArrowTarget and tostring(lastArrowTarget.subtitle):find("On way to !: Tree Free", 1, true) ~= nil,
+        "Live geodesic self-correction must update Arrow subtitle to 'On way to !: Tree Free'")
+
+    -- Part 3: Incremental step advance + smart _cachedGraph retention
+    local hubPos = { uiMapID = 2482, instanceID = 1, x = 54.05, y = 84.39, mapX = 54.05, mapY = 84.39, coordSpace = "map" }
+    local gInc = qg:New():BuildFromRecords({
+        [10] = { questID = 10, name = "HubT1", minLevel = 54, questLevel = 56, zoneMapID = 2482, starters = { hubPos }, finishers = { hubPos } },
+        [11] = { questID = 11, name = "HubT2", minLevel = 54, questLevel = 56, zoneMapID = 2482, starters = { hubPos }, finishers = { hubPos } },
+        [12] = { questID = 12, name = "HubP1", minLevel = 54, questLevel = 56, zoneMapID = 2482, starters = { hubPos }, finishers = { hubPos } },
+        [14] = { questID = 14, name = "HubP2", minLevel = 54, questLevel = 56, zoneMapID = 2482, starters = { hubPos }, finishers = { hubPos } },
+        [91755] = gSyn.quests[91755],
+        [92594] = gSyn.quests[92594],
+    })
+    eb._cachedGraph = gInc
+    eb._cachedGraphKey = "k1"
+    eb._cachedGraphBaseKey = "bk1"
+    CR.lastSnapshot = {
+        flavor = "forever", level = 56, faction = "Alliance", position = lSameMobA,
+        questLogCap = 40, questLogCount = 12, freeLogSlots = 28,
+        activeQuests = {
+            [10] = { questID = 10, isComplete = true },
+            [11] = { questID = 11, isComplete = true },
+            [91755] = { questID = 91755, isComplete = false, objectives = { { numFulfilled = 11, numRequired = 12, finished = false } } },
+            [92594] = { questID = 92594, isComplete = false, objectives = { { numFulfilled = 5, numRequired = 15, finished = false } } },
+        },
+        completedQuests = {},
+    }
+    CR.currentPlan = {
+        mode = "auto", preset = "leveling", graph = gInc,
+        orderedNodes = {
+            gInc.nodes["turnin:10"],
+            gInc.nodes["turnin:11"],
+            gInc.nodes["pickup:12"],
+            gInc.nodes["pickup:14"],
+            gInc.nodes["obj:91755:1"],
+            gInc.nodes["obj:92594:1"],
+        },
+    }
+    local markCalls101 = {}
+    eb.MarkDirty = function(_, reason, imm, delay, push)
+        markCalls101[#markCalls101 + 1] = { reason = reason, imm = imm, delay = delay, push = push }
+    end
+    tp.RequestOverlayPath = function() return false end
+
+    -- Hub turn-ins & pickups advance in-place without invalidating _cachedGraph
+    assertEq(eb:TryIncrementalPlanAdvance("QUEST_TURNED_IN", 10), true, "Turn-in 10 must incrementally advance to same-hub turnin:11")
+    assertEq(CR.currentPlan.orderedNodes[1].id, "turnin:11")
+    assertTrue(eb._cachedGraph == gInc, "Incremental hub turn-in must retain _cachedGraph")
+    assertEq(markCalls101[#markCalls101].reason, "hub_batch_consistency")
+    assertTrue(markCalls101[#markCalls101].push == true and markCalls101[#markCalls101].delay >= 1.5,
+        "Hub turn-in incremental advance must only schedule debounced consistency check")
+
+    assertEq(eb:TryIncrementalPlanAdvance("QUEST_TURNED_IN", 11), true, "Turn-in 11 must advance in-place to same-hub pickup:12")
+    assertEq(CR.currentPlan.orderedNodes[1].id, "pickup:12")
+    assertEq(eb:TryIncrementalPlanAdvance("QUEST_ACCEPTED", 12), true, "Pickup 12 must advance in-place to same-hub pickup:14")
+    assertEq(CR.currentPlan.orderedNodes[1].id, "pickup:14")
+
+    -- Concurrent area quest completion advances obj:91755:1 -> obj:92594:1 in-place
+    table.remove(CR.currentPlan.orderedNodes, 1) -- now obj:91755:1 is Step #1, obj:92594:1 is Step #2
+    qapi.IsQuestCompleted = function() return false end
+    qapi.GetActiveQuests = function()
+        return {
+            [12] = { questID = 12, isComplete = false, objectives = {} },
+            [91755] = { questID = 91755, isComplete = true, objectives = { { numFulfilled = 12, numRequired = 12, finished = true } } },
+            [92594] = { questID = 92594, isComplete = false, objectives = { { numFulfilled = 6, numRequired = 15, finished = false } } },
+        }
+    end
+    local hqRes = eb:HandleQuestProgressUpdate("QUEST_LOG_UPDATE")
+    assertEq(hqRes, "incremental_advance", "Completing concurrent area quest 91755 must advance in-place to nearby 92594")
+    assertEq(CR.currentPlan.orderedNodes[1].id, "obj:92594:1")
+    assertTrue(eb._cachedGraph == gInc, "Concurrent area step incremental advance must retain _cachedGraph")
+
+    -- Part 4: Clean hollow ring markers on WorldMap (no "(1)" disc covering '!' / '?')
+    ml:Clear()
+    ml:SetObjectiveAreas(nil, false)
+    ml:SetTargetMarker({ pos = locShrine, title = "Pick up: Tarnished Treasures", kind = "pickup", badge = "!", ringOnly = true })
+    ml:UpdateWorldMap(nil, false, player50)
+    assertTrue(ml.worldMarker ~= nil and ml.worldMarker:IsShown(), "World map ring marker must be shown")
+    assertTrue(ml.worldMarker._ringOnly == true and ml.worldMarker:IsMouseEnabled() == false,
+        "ringOnly marker must not block mouse clicks on underlying '!'/'?' pins")
+    assertTrue(type(ml.worldMarker.ringSegs) == "table" and #ml.worldMarker.ringSegs == 16 and ml.worldMarker.ringSegs[1]:IsShown(),
+        "ringOnly marker must render 16-segment hollow circle ring")
+    assertTrue(ml.worldMarker.text and not ml.worldMarker.text:IsShown(),
+        "ringOnly marker must hide badge text so no '(1)' covers map pin")
+    assertTrue(ml.worldMarker.icon and not ml.worldMarker.icon:IsShown(),
+        "ringOnly marker must hide solid background disc")
+
+    -- Reused frame switches cleanly back to badge mode for utility/flight markers (e.g. "FP")
+    ml:SetTargetMarker({ pos = locShrine, title = "Fly", kind = "taxi", badge = "FP", ringOnly = false })
+    ml:UpdateWorldMap(nil, false, player50)
+    assertTrue(ml.worldMarker._ringOnly == false and ml.worldMarker:IsMouseEnabled() == true,
+        "Utility/taxi marker must restore badge mode and mouse tooltip")
+    assertTrue(ml.worldMarker.ringSegs and not ml.worldMarker.ringSegs[1]:IsShown(),
+        "Utility/taxi marker must hide hollow ring segments")
+    assertTrue(ml.worldMarker.text and ml.worldMarker.text:IsShown() and ml.worldMarker.text:GetText() == "FP",
+        "Taxi marker must restore 'FP' badge text")
+
+    ml:Clear()
+    ml.worldPool, ml.worldOverlayPool, ml.minimapPool, ml.minimapOverlayPool = {}, {}, {}, {}
+    ml.worldMarker, ml.worldOverlayMarker, ml.minimapMarker, ml.minimapOverlayMarker = nil, nil, nil, nil
+    ml.worldLineFrame, ml.minimapLineFrame = nil, nil
+    _G.WorldMapFrame, _G.Minimap, _G.CreateFrame = savedWM101, savedMM101, savedCF101
+    cap.GetPosition, arr.SetTarget, arr.Clear = savedPos101, savedArrSet101, savedArrClear101
+    guid.Evaluate, guid.BuildObjectiveAreas = savedEval101, savedBuild101
+    tp.RequestPath, tp.RequestOverlayPath, tp.IsAvailable = savedTPReq101, savedTPOver101, savedTPAvail101
+    qapi.GetActiveQuests, qapi.IsQuestCompleted, eb.MarkDirty = savedGetAct101, savedIsComp101, savedMark101
+    CR.currentPlan, CR.lastSnapshot = nil, nil
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
