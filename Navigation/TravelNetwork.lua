@@ -474,6 +474,21 @@ function TravelNetwork:ToWorldPos(pos)
     local pmx = IsSafeNumber(pos.mapX) and pos.mapX or nil
     local pmy = IsSafeNumber(pos.mapY) and pos.mapY or nil
 
+    if IsSafeNumber(pos.worldX) and IsSafeNumber(pos.worldY)
+        and (math.abs(pos.worldX) > 100 or math.abs(pos.worldY) > 100)
+    then
+        return {
+            instanceID = instID,
+            uiMapID = uiMapID,
+            x = pos.worldX,
+            y = pos.worldY,
+            z = pz,
+            mapX = pmx or (pos.coordSpace == "map" and px or nil),
+            mapY = pmy or (pos.coordSpace == "map" and py or nil),
+            _isWorld = true,
+        }
+    end
+
     local isMapSpace = (pos.coordSpace == "map")
         or (px and py and px >= 0 and px <= 100 and py >= 0 and py <= 100)
     if not isMapSpace and px and py and (math.abs(px) > 100 or math.abs(py) > 100) then

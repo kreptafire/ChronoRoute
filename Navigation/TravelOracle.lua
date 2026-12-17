@@ -29,7 +29,23 @@ local function Net()
     return CR.Navigation.TravelNetwork
 end
 
+local function IsDeadOrGhost(snapshot)
+    return type(snapshot) == "table"
+        and (snapshot.isDeadOrGhost == true or snapshot.isDead == true or snapshot.isGhost == true)
+end
+
 local function SpeedFor(snapshot)
+    if IsDeadOrGhost(snapshot) then
+        local dr = CR.Automation and CR.Automation.DeathRouting
+        if dr and type(dr.GetGhostSpeedYPS) == "function" then
+            return dr:GetGhostSpeedYPS(snapshot)
+        end
+        local base = (snapshot and snapshot.flavor == "retail") and 12.5 or 8.75
+        if snapshot and snapshot.raceFile == "NightElf" then
+            base = base * 1.50
+        end
+        return base
+    end
     local sp = snapshot and snapshot.travelSpeedYPS
     if type(sp) == "number" and sp > 1 then
         return sp
@@ -866,6 +882,22 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
     local directDist = sameInst and DistYards(wFrom, wTo) or math.huge
     local walkSecDirect = sameInst and DirectWalkSeconds(wFrom, wTo, speed, snapshot) or nil
 
+    if sameInst and IsDeadOrGhost(snapshot) then
+        local ghostSec = walkSecDirect or ((directDist < math.huge) and math.max(1, directDist / math.max(1, speed))) or 1
+        if collectCandidates then
+            local dw = {
+                seconds = ghostSec,
+                effectiveSeconds = ghostSec,
+                mode = "walk",
+                legs = {
+                    { kind = "walk", label = "Run to destination", from = wFrom, to = wTo, seconds = ghostSec },
+                },
+            }
+            return dw, { dw }
+        end
+        return { seconds = ghostSec, effectiveSeconds = ghostSec, mode = "walk" }, nil
+    end
+
     if sameInst and directDist < 450 and walkSecDirect then
         if collectCandidates then
             local dw = {
@@ -1350,6 +1382,26 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
     local speed = SpeedFor(snapshot)
     local wFrom = net and net:ToWorldPos(fromPos) or fromPos
     local wTo = net and net:ToWorldPos(toPos) or toPos
+
+    -- Ghosts cannot fly, use portals/boats, or cast Hearthstone; always walk on ground.
+    if IsDeadOrGhost(snapshot) and wFrom and wTo and (wFrom.instanceID or 1) == (wTo.instanceID or 1) then
+        local d = DistYards(wFrom, wTo)
+        local sec = (d < math.huge) and math.max(1, d / math.max(1, speed)) or 1
+        return {
+            seconds = sec,
+            effectiveSeconds = sec,
+            mode = "walk",
+            legs = {
+                {
+                    kind = "walk",
+                    label = "Run to destination",
+                    from = wFrom,
+                    to = wTo,
+                    seconds = sec,
+                },
+            },
+        }
+    end
 
     -- Preserve locked taxi itinerary while airborne so routes do not thrash mid-flight
     local targetKey = PosKey(toPos)

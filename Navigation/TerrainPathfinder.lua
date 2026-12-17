@@ -199,7 +199,11 @@ function TerrainPathfinder:Cancel()
     self.activeBranchJob = nil
 end
 
-function TerrainPathfinder:ComputeDestKey(toPos, opts)
+local function IsGhostSnapshot(snapshot)
+    return type(snapshot) == "table" and (snapshot.isGhost == true or snapshot.isDeadOrGhost == true)
+end
+
+function TerrainPathfinder:ComputeDestKey(toPos, opts, snapshot)
     if not toPos then return nil, nil, nil end
     local net = CR.Navigation and CR.Navigation.TravelNetwork
     local wTo = (net and net.ToWorldPos and net:ToWorldPos(toPos)) or toPos
@@ -208,7 +212,8 @@ function TerrainPathfinder:ComputeDestKey(toPos, opts)
     end
     local inst = wTo.instanceID or 1
     local style = (opts and opts.inQuestArea) and "fastest" or "balanced"
-    local destKey = string.format("%d:%.1f:%.1f:%s", inst, wTo.x, wTo.y, style)
+    local ghostTag = IsGhostSnapshot(snapshot) and ":ghost" or ""
+    local destKey = string.format("%d:%.1f:%.1f:%s%s", inst, wTo.x, wTo.y, style, ghostTag)
     return destKey, wTo, style
 end
 
@@ -216,7 +221,7 @@ function TerrainPathfinder:GetReusablePath(fromPos, toPos, snapshot, opts)
     if not fromPos or not toPos then return nil end
     local net = CR.Navigation and CR.Navigation.TravelNetwork
     local wFrom = (net and net.ToWorldPos and net:ToWorldPos(fromPos)) or fromPos
-    local destKey, wTo, style = self:ComputeDestKey(toPos, opts)
+    local destKey, wTo, style = self:ComputeDestKey(toPos, opts, snapshot)
     if not wFrom or not wTo or not destKey or type(wFrom.x) ~= "number" then
         return nil
     end
@@ -230,9 +235,10 @@ function TerrainPathfinder:GetReusablePath(fromPos, toPos, snapshot, opts)
         end
     end
     local faction = (snapshot and snapshot.faction) or "Alliance"
+    local isGhost = IsGhostSnapshot(snapshot)
     local bx = math.floor((wFrom.x or 0) / self.START_BUCKET_YARDS)
     local by = math.floor((wFrom.y or 0) / self.START_BUCKET_YARDS)
-    local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s", inst, bx, by, wTo.x, wTo.y, style, faction)
+    local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s%s", inst, bx, by, wTo.x, wTo.y, style, faction, isGhost and ":ghost" or "")
     local cached = pathCache[cacheKey]
     if cached and #cached >= 2 then
         self.activeDestKey = destKey
@@ -333,7 +339,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
     end
     local net = CR.Navigation and CR.Navigation.TravelNetwork
     local wFrom = (net and net.ToWorldPos and net:ToWorldPos(fromPos)) or fromPos
-    local destKey, wTo, style = self:ComputeDestKey(toPos, opts)
+    local destKey, wTo, style = self:ComputeDestKey(toPos, opts, snapshot)
     if not wFrom or not wTo or not destKey or type(wFrom.x) ~= "number" or type(wTo.x) ~= "number" then
         self:Cancel()
         return false
@@ -375,9 +381,10 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
 
     local faction = (snapshot and snapshot.faction) or "Alliance"
     local level = (snapshot and snapshot.level) or 1
+    local isGhost = IsGhostSnapshot(snapshot)
     local bx = math.floor((wFrom.x or 0) / self.START_BUCKET_YARDS)
     local by = math.floor((wFrom.y or 0) / self.START_BUCKET_YARDS)
-    local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s", inst, bx, by, wTo.x, wTo.y, style, faction)
+    local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s%s", inst, bx, by, wTo.x, wTo.y, style, faction, isGhost and ":ghost" or "")
 
     local engine = GetEngine()
     if not engine then return false end
@@ -405,9 +412,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
 
     local routeOpts = {
         style = style,
-        profile = faction,
-        level = level,
-        waterWalking = false,
+        waterWalking = (isGhost == true),
         walkingOrigin = fromArg,
         walkingGoal = toArg,
         preview = function(previewArg)
@@ -427,6 +432,12 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
             end
         end,
     }
+    if isGhost then
+        routeOpts.danger = false
+    else
+        routeOpts.profile = faction
+        routeOpts.level = level
+    end
 
     job = {
         instanceID = inst,
@@ -447,6 +458,51 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
                 return res
             end
 
+            local hasHeightFn = type(engine.Height) == "function"
+            local function hasSurface(pt)
+                if not hasHeightFn then return true end
+                local okH, h = pcall(engine.Height, inst, pt, nil, work)
+                return okH and h ~= nil
+            end
+
+            local dx = (fromArg.x or 0) - (toArg.x or 0)
+            local dy = (fromArg.y or 0) - (toArg.y or 0)
+            local len = math.sqrt(dx * dx + dy * dy)
+            local ux = (len > 0.001) and (dx / len) or 1
+            local uy = (len > 0.001) and (dy / len) or 0
+
+            -- Origin-ledge/graveyard recovery when player spawned onto an off-mesh archway, ledge, or tomb
+            local workFrom = fromArg
+            if type(res) == "table" and res.state == "unavailable" and res.reason == "surface"
+                and (not hasHeightFn or not hasSurface(fromArg))
+            then
+                local originOffsets = {
+                    { -ux * 6, -uy * 6 },
+                    { -ux * 14, -uy * 14 },
+                    { -ux * 24, -uy * 24 },
+                    { -uy * 8, ux * 8 },
+                    { uy * 8, -ux * 8 },
+                    { -uy * 18, ux * 18 },
+                    { uy * 18, -ux * 18 },
+                }
+                local workFromPicked = false
+                for _, off in ipairs(originOffsets) do
+                    work()
+                    local probeFrom = { instanceID = inst, x = fromArg.x + off[1], y = fromArg.y + off[2] }
+                    if hasSurface(probeFrom) then
+                        if not workFromPicked then
+                            workFrom = probeFrom
+                            workFromPicked = true
+                        end
+                        local probeRes = engine.Route(inst, probeFrom, toArg, CopyRouteOpts(routeOpts, toArg, probeFrom), work)
+                        if IsUsableRouteResult(probeRes) then
+                            probeRes._usedApproach = true
+                            return probeRes
+                        end
+                    end
+                end
+            end
+
             -- Snap to walkable green objective border point if interior spawn/object is off-mesh
             if opts and opts.fallbackGoal then
                 local wFb = (net and net.ToWorldPos and net:ToWorldPos(opts.fallbackGoal)) or opts.fallbackGoal
@@ -458,7 +514,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
                         y = wFb.y,
                         z = opts.fallbackGoal.z or wFb.z,
                     }
-                    local fbRes = engine.Route(inst, fromArg, fbTo, CopyRouteOpts(routeOpts, fbTo), work)
+                    local fbRes = engine.Route(inst, workFrom, fbTo, CopyRouteOpts(routeOpts, fbTo, workFrom), work)
                     if IsUsableRouteResult(fbRes) then
                         fbRes._usedApproach = true
                         return fbRes
@@ -466,7 +522,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
                     if fbTo.z ~= nil then
                         work()
                         local fbZless = { instanceID = inst, x = fbTo.x, y = fbTo.y }
-                        local fbZlessRes = engine.Route(inst, fromArg, fbZless, CopyRouteOpts(routeOpts, fbZless), work)
+                        local fbZlessRes = engine.Route(inst, workFrom, fbZless, CopyRouteOpts(routeOpts, fbZless, workFrom), work)
                         if IsUsableRouteResult(fbZlessRes) then
                             fbZlessRes._usedApproach = true
                             return fbZlessRes
@@ -479,25 +535,14 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
             if toArg.z ~= nil then
                 work()
                 local probeTo = { instanceID = inst, x = toArg.x, y = toArg.y }
-                local probeRes = engine.Route(inst, fromArg, probeTo, CopyRouteOpts(routeOpts, probeTo), work)
+                local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(routeOpts, probeTo, workFrom), work)
                 if IsUsableRouteResult(probeRes) then
                     probeRes._usedApproach = true
                     return probeRes
                 end
             end
 
-            local function hasSurface(pt)
-                if type(engine.Height) ~= "function" then return true end
-                local okH, h = pcall(engine.Height, inst, pt, nil, work)
-                return okH and h ~= nil
-            end
-
             -- Probe nearby walkable approach spots around indoor/behind-counter NPCs (Ring 1)
-            local dx = (fromArg.x or 0) - (toArg.x or 0)
-            local dy = (fromArg.y or 0) - (toArg.y or 0)
-            local len = math.sqrt(dx * dx + dy * dy)
-            local ux = (len > 0.001) and (dx / len) or 1
-            local uy = (len > 0.001) and (dy / len) or 0
             local offsets = {
                 { ux * 6, uy * 6 },
                 { ux * 12, uy * 12 },
@@ -509,7 +554,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
             for _, off in ipairs(offsets) do
                 work()
                 local probeTo = { instanceID = inst, x = toArg.x + off[1], y = toArg.y + off[2] }
-                local probeRes = engine.Route(inst, fromArg, probeTo, CopyRouteOpts(routeOpts, probeTo), work)
+                local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(routeOpts, probeTo, workFrom), work)
                 if IsUsableRouteResult(probeRes) then
                     probeRes._usedApproach = true
                     return probeRes
@@ -531,7 +576,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
                 work()
                 local probeTo = { instanceID = inst, x = toArg.x + off[1], y = toArg.y + off[2] }
                 if hasSurface(probeTo) then
-                    local probeRes = engine.Route(inst, fromArg, probeTo, CopyRouteOpts(routeOpts, probeTo), work)
+                    local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(routeOpts, probeTo, workFrom), work)
                     if IsUsableRouteResult(probeRes) then
                         probeRes._usedApproach = true
                         return probeRes
@@ -539,23 +584,21 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
                 end
             end
 
-            -- Origin-ledge recovery if player spawned/stepped onto an off-mesh archway/ledge/stair
-            if type(res) == "table" and res.state == "unavailable" and res.reason == "surface" then
-                local originOffsets = {
-                    { -ux * 6, -uy * 6 },
-                    { -ux * 14, -uy * 14 },
-                    { -uy * 8, ux * 8 },
-                    { uy * 8, -ux * 8 },
-                }
-                for _, off in ipairs(originOffsets) do
-                    work()
-                    local probeFrom = { instanceID = inst, x = fromArg.x + off[1], y = fromArg.y + off[2] }
-                    if hasSurface(probeFrom) then
-                        local probeRes = engine.Route(inst, probeFrom, toArg, CopyRouteOpts(routeOpts, toArg, probeFrom), work)
-                        if IsUsableRouteResult(probeRes) then
-                            probeRes._usedApproach = true
-                            return probeRes
-                        end
+            -- Ring 3: deep cave/crypt approach probes (e.g. corpse recovery deep inside temple/tunnel)
+            local ring3Offsets = {
+                { ux * 95, uy * 95 },
+                { ux * 130, uy * 130 },
+                { (ux - uy) * 70, (uy + ux) * 70 },
+                { (ux + uy) * 70, (uy - ux) * 70 },
+            }
+            for _, off in ipairs(ring3Offsets) do
+                work()
+                local probeTo = { instanceID = inst, x = toArg.x + off[1], y = toArg.y + off[2] }
+                if hasSurface(probeTo) then
+                    local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(routeOpts, probeTo, workFrom), work)
+                    if IsUsableRouteResult(probeRes) then
+                        probeRes._usedApproach = true
+                        return probeRes
                     end
                 end
             end
@@ -733,6 +776,11 @@ function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
             return self:RequestPath(wPlayer, self.activeTo, snapshot, self.activeOpts, cb)
         end
         return false
+    end
+    if not self.activePath and self._pendingCombatRetry
+        and not (_G.InCombatLockdown and _G.InCombatLockdown())
+    then
+        return self:OnCombatEnd(wPlayer, snapshot)
     end
     if not self.activePath and self.lastRequestedTo and self.lastRequestedOnReady
         and not (_G.InCombatLockdown and _G.InCombatLockdown())

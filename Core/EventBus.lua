@@ -1842,7 +1842,19 @@ if _G.CreateFrame then
             if CR.Compat and CR.Compat.CharacterAPI then
                 if _G.UnitIsGhost and _G.UnitIsGhost("player") == true then
                     CR.Compat.CharacterAPI._lastGraveyardPos = CR.Compat.CharacterAPI:GetPosition()
+                    EventBus._ghostSettleSeq = (EventBus._ghostSettleSeq or 0) + 1
+                    local seq = EventBus._ghostSettleSeq
+                    if _G.C_Timer and _G.C_Timer.After then
+                        _G.C_Timer.After(0.55, function()
+                            if seq ~= EventBus._ghostSettleSeq then return end
+                            if _G.UnitIsGhost and _G.UnitIsGhost("player") == true then
+                                CR.Compat.CharacterAPI._lastGraveyardPos = CR.Compat.CharacterAPI:GetPosition()
+                                EventBus:MarkDirty("PLAYER_ALIVE_SETTLED", false, 0.05)
+                            end
+                        end)
+                    end
                 else
+                    EventBus._ghostSettleSeq = (EventBus._ghostSettleSeq or 0) + 1
                     CR.Compat.CharacterAPI._lastDeathPos = nil
                     CR.Compat.CharacterAPI._lastGraveyardPos = nil
                     CR.Compat.CharacterAPI._corpseInRange = false
@@ -1851,6 +1863,7 @@ if _G.CreateFrame then
             EventBus:MarkDirty(event, true)
             return
         elseif event == "PLAYER_UNGHOST" then
+            EventBus._ghostSettleSeq = (EventBus._ghostSettleSeq or 0) + 1
             if CR.Compat and CR.Compat.CharacterAPI then
                 CR.Compat.CharacterAPI._lastDeathPos = nil
                 CR.Compat.CharacterAPI._lastGraveyardPos = nil

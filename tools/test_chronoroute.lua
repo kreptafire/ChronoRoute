@@ -12152,4 +12152,137 @@ do
     _G.LibStub = savedLibStub
 end
 
+-- Test 80: Dead/Ghost smart terrain pathing & corpse world-coord resolution
+do
+    print("[Test 80] Dead/ghost walk-only journey, corpse worldX/worldY resolution, ghost waterWalking, joint off-mesh/Ring-3 recovery & combat-retry flush...")
+    local oracle = CR.Navigation.TravelOracle
+    local net = CR.Navigation.TravelNetwork
+    local tp = CR.Navigation.TerrainPathfinder
+
+    -- 1. Ghost Druid with Teleport: Moonglade, hearthReady, and known FPs must walk (no taxi/spell/hearth/discover_fp)
+    local gyHinterlands = { uiMapID = 1425, instanceID = 0, x = 140, y = -3550 }
+    local corpseJintha = { uiMapID = 1425, instanceID = 0, x = -280, y = -4100 }
+    local ghostDruidSnap = {
+        flavor = "forever",
+        faction = "Alliance",
+        level = 56,
+        classFile = "DRUID",
+        isDead = false,
+        isGhost = true,
+        isDeadOrGhost = true,
+        hearthReady = true,
+        hearthBindLocation = "Theramore",
+        hearthBindPos = { uiMapID = 1445, instanceID = 1, x = -3828, y = -4517 },
+        knownSpells = { [18960] = true },
+        knownFlightNodes = { [43] = true, [66] = true },
+        allowCapitalFlightFallback = true,
+    }
+    oracle:ClearCache()
+    local jGhost = oracle:PlanJourney(gyHinterlands, corpseJintha, ghostDruidSnap)
+    assertEq(jGhost.mode, "walk", "Ghost PlanJourney must force walk mode (no taxi/spell/hearth)")
+    assertEq(#jGhost.legs, 1, "Ghost PlanJourney must have a single ground walk leg")
+    assertEq(jGhost.legs[1].kind, "walk", "Ghost leg kind must be 'walk' so EventBus runs TerrainPathfinder")
+
+    -- 2. TravelNetwork:ToWorldPos honors corpsePos.worldX/worldY even when uiMapID is unmapped (e.g. cosmic map 947)
+    local corpseWithWorld = {
+        uiMapID = 947,
+        instanceID = 0,
+        x = 50,
+        y = 50,
+        mapX = 50,
+        mapY = 50,
+        coordSpace = "map",
+        worldX = -285.5,
+        worldY = -4120.25,
+    }
+    local resolvedCorpse = net:ToWorldPos(corpseWithWorld)
+    assertTrue(resolvedCorpse ~= nil and resolvedCorpse._isWorld == true, "Corpse with worldX/worldY must resolve to _isWorld=true")
+    assertEq(resolvedCorpse.instanceID, 0, "Corpse with worldX/worldY must preserve continent instanceID=0")
+    assertTrue(math.abs(resolvedCorpse.x - (-285.5)) < 0.01 and math.abs(resolvedCorpse.y - (-4120.25)) < 0.01,
+        "Corpse ToWorldPos must preserve exact worldX/worldY instead of 0..100 map coordinates")
+
+    -- 3. TerrainPathfinder ghost options + joint off-mesh origin + Ring 3 cave recovery + data combat-retry flush
+    local savedLibStub = _G.LibStub
+    tp:Cancel()
+    tp:ClearCache()
+
+    local gyX, gyY = 200, -3500
+    local caveCorpseX, caveCorpseY = 200, -4000
+    local seenOpts = nil
+    local dataUnavailableLeft = 1
+    local combatRetryResult = nil
+
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then
+            return {
+                ForeverNavigation = {
+                    HasMap = function(inst) return inst == 0 end,
+                    Height = function(inst, pt)
+                        local dGy = math.sqrt((pt.x - gyX) ^ 2 + (pt.y - gyY) ^ 2)
+                        local dCave = math.sqrt((pt.x - caveCorpseX) ^ 2 + (pt.y - caveCorpseY) ^ 2)
+                        if dGy <= 4 or dCave <= 80 then
+                            return nil
+                        end
+                        return 350
+                    end,
+                    Route = function(inst, from, to, opts)
+                        seenOpts = opts
+                        if dataUnavailableLeft > 0 then
+                            dataUnavailableLeft = dataUnavailableLeft - 1
+                            return { state = "unavailable", reason = "data" }
+                        end
+                        local dGy = math.sqrt((from.x - gyX) ^ 2 + (from.y - gyY) ^ 2)
+                        if dGy <= 4 then
+                            return { state = "unavailable", reason = "surface" }
+                        end
+                        local dCave = math.sqrt((to.x - caveCorpseX) ^ 2 + (to.y - caveCorpseY) ^ 2)
+                        if dCave <= 80 then
+                            return { state = "no_path" }
+                        end
+                        return {
+                            state = "ready",
+                            path = {
+                                { x = from.x, y = from.y, z = 350 },
+                                { x = from.x - 40, y = (from.y + to.y) * 0.5, z = 350 },
+                                { x = to.x, y = to.y, z = 350 },
+                            },
+                        }
+                    end,
+                },
+            }
+        end
+    end
+
+    -- Trigger initial request while map tiles still loading -> unavailable/data -> records _pendingCombatRetry
+    local kGhost, _, _ = tp:ComputeDestKey({ instanceID = 0, x = caveCorpseX, y = caveCorpseY }, {}, { isGhost = true })
+    local kLive, _, _ = tp:ComputeDestKey({ instanceID = 0, x = caveCorpseX, y = caveCorpseY }, {}, { isGhost = false })
+    assertTrue(kGhost ~= kLive, "ComputeDestKey must separate ghost and live cache keys")
+
+    tp:RequestPath(
+        { instanceID = 0, x = gyX, y = gyY },
+        { instanceID = 0, x = caveCorpseX, y = caveCorpseY },
+        { faction = "Alliance", level = 56, isGhost = true, isDeadOrGhost = true },
+        {},
+        function(norm) combatRetryResult = norm end
+    )
+    assertTrue(tp._pendingCombatRetry ~= nil, "unavailable/data must schedule _pendingCombatRetry")
+    assertEq(combatRetryResult, nil, "Initial blocked tile load must not fire callback yet")
+
+    -- CheckOffPath standing still at graveyard must flush _pendingCombatRetry & recover joint off-mesh gy + 95y Ring 3 cave
+    local flushed = tp:CheckOffPath(
+        { instanceID = 0, x = gyX, y = gyY },
+        { faction = "Alliance", level = 56, isGhost = true, isDeadOrGhost = true }
+    )
+    assertEq(flushed, true, "CheckOffPath must auto-flush _pendingCombatRetry even before moving 12y")
+    assertTrue(seenOpts ~= nil and seenOpts.waterWalking == true and seenOpts.danger == false and seenOpts.profile == nil,
+        "Ghost TerrainPathfinder must set waterWalking=true, danger=false, profile=nil")
+    assertTrue(combatRetryResult ~= nil and #combatRetryResult >= 4,
+        "Joint off-mesh graveyard + Ring 3 deep cave corpse must produce multi-vertex curved path")
+    assertEq(tp.lastUsedApproach, true, "Joint graveyard/cave recovery must flag lastUsedApproach = true")
+
+    tp:Cancel()
+    tp:ClearCache()
+    _G.LibStub = savedLibStub
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
