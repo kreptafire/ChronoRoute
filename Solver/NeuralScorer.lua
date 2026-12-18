@@ -14,14 +14,14 @@ for i = 1, 32 do _h1[i] = 0 end
 for i = 1, 16 do _h2[i] = 0 end
 for i = 1, 28 do _x[i] = 0; _abx[i] = 0 end
 
--- Preallocated scratch buffers for Macro Cluster Neural Scorer (22 -> 32 -> 16 -> 1)
+-- Preallocated scratch buffers for Macro Cluster Neural Scorer (26 -> 32 -> 16 -> 1)
 local _mx = {}
 local _mh1 = {}
 local _mh2 = {}
 local _mabx = {}
 for i = 1, 32 do _mh1[i] = 0 end
 for i = 1, 16 do _mh2[i] = 0 end
-for i = 1, 22 do _mx[i] = 0; _mabx[i] = 0 end
+for i = 1, 26 do _mx[i] = 0; _mabx[i] = 0 end
 
 local MACRO_HUMAN_LABELS = {
     "Cluster travel time",
@@ -46,6 +46,10 @@ local MACRO_HUMAN_LABELS = {
     "Mode: Gold / Profession",
     "Mode: Dungeon",
     "Mode: Completionist / Rep",
+    "Cross-continent transit",
+    "Active horizon chapter",
+    "Current-zone remaining quests",
+    "Stranded active quests in zone",
 }
 
 local function clamp(v, lo, hi)
@@ -234,6 +238,10 @@ function NeuralScorer:ExtractMacroFeatures(ctx, out)
     out[20] = ctx.modeIsGoldOrProf and 1 or 0
     out[21] = ctx.modeIsDungeon and 1 or 0
     out[22] = ctx.modeIsCompletionistOrRep and 1 or 0
+    out[23] = ctx.isCrossContinent and 1 or 0
+    out[24] = ctx.inActiveChapter and 1 or 0
+    out[25] = clamp((ctx.curZoneElig or 0) / 8, 0, 1.5)
+    out[26] = clamp((ctx.activeInCurZone or 0) / 4, 0, 1.5)
     return out
 end
 
@@ -298,6 +306,33 @@ function NeuralScorer:ExplainMacroClusters(clusters, fromPos, snapshot, config, 
     end
     local scoring = CR.Solver and CR.Solver.Scoring
     local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local preset = (config and config.autoPreset) or "leveling"
+    local fromInst = (fromPos and fromPos.instanceID) or 1
+    local actCh = (config and config.stabilize and config.stabilize.prevPlan and config.stabilize.prevPlan.activeChapter)
+        or (CR.currentPlan and CR.currentPlan.activeChapter)
+    local actChMap = (actCh and actCh.uiMapID) or (fromPos and fromPos.uiMapID)
+    local curZoneElig, activeInCurZone = 0, 0
+    if fromPos and fromPos.uiMapID then
+        local seenZQ = {}
+        for _, cl in ipairs(clusters) do
+            if cl and cl.uiMapID == fromPos.uiMapID then
+                for qID in pairs(cl.quests or {}) do
+                    if not seenZQ[qID] then
+                        seenZQ[qID] = true
+                        curZoneElig = curZoneElig + 1
+                    end
+                end
+            end
+        end
+        for qID in pairs((snapshot and snapshot.activeQuests) or {}) do
+            if seenZQ[qID]
+                or (collapsed and collapsed.graph and collapsed.graph.quests and collapsed.graph.quests[qID]
+                    and collapsed.graph.quests[qID].zoneMapID == fromPos.uiMapID)
+            then
+                activeInCurZone = activeInCurZone + 1
+            end
+        end
+    end
     local out = {}
     local limit = math.min(6, #clusters)
     for idx = 1, limit do
@@ -338,6 +373,7 @@ function NeuralScorer:ExplainMacroClusters(clusters, fromPos, snapshot, config, 
                         end
                     end
                 end
+                local cInst = c.instanceID or fromInst
                 local feat = {}
                 self:ExtractMacroFeatures({
                     playerLevel = pLevel,
@@ -356,6 +392,13 @@ function NeuralScorer:ExplainMacroClusters(clusters, fromPos, snapshot, config, 
                     bestNeighborXPS = 0,
                     avgQuestLevel = qCount > 0 and (sumLvl / qCount) or pLevel,
                     decayUrgency = 0,
+                    modeIsGoldOrProf = (preset == "gold"),
+                    modeIsDungeon = (preset == "dungeons"),
+                    modeIsCompletionistOrRep = (preset == "completionist" or preset == "reputation"),
+                    isCrossContinent = (fromPos ~= nil and cInst ~= fromInst),
+                    inActiveChapter = (actChMap ~= nil and c.uiMapID == actChMap),
+                    curZoneElig = curZoneElig,
+                    activeInCurZone = activeInCurZone,
                 }, feat)
                 local macN = (CR.ModelWeights and CR.ModelWeights.macro and CR.ModelWeights.macro.nFeatures) or 16
                 local reg = self:ForwardMacro(feat)

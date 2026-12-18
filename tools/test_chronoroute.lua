@@ -22777,13 +22777,13 @@ do
     local rs = CR.Solver.RouteSolver
     local oracle = CR.Navigation.TravelOracle
 
-    -- Case 1: Whole-world v3 ModelWeights schema & multi-modal feature activation
-    assertTrue(type(mw) == "table" and (mw.version or 0) >= 4, "Case 1: ModelWeights.version must be >= 4")
+    -- Case 1: Whole-world v5 ModelWeights schema & multi-modal feature activation
+    assertTrue(type(mw) == "table" and (mw.version or 0) >= 5, "Case 1: ModelWeights.version must be >= 5")
     assertTrue(type(mw.worldCoverage) == "table" and (mw.worldCoverage.zones or 0) >= 45 and (mw.worldCoverage.quests or 0) >= 3000,
         "Case 1: worldCoverage must cover >= 45 zones and >= 3000 quests")
-    assertTrue(type(mw.macro) == "table" and mw.macro.nFeatures == 22 and mw.macro.h1Dim == 32 and mw.macro.h2Dim == 16
+    assertTrue(type(mw.macro) == "table" and mw.macro.nFeatures == 26 and mw.macro.h1Dim == 32 and mw.macro.h2Dim == 16
         and type(mw.macro.wLin) == "table" and type(mw.macro.W1) == "table" and type(mw.macro.W3) == "table",
-        "Case 1: ModelWeights.macro must expose 22->32->16->1 dual-hidden network")
+        "Case 1: ModelWeights.macro must expose 26->32->16->1 Option-Critic dual-hidden network")
     assertTrue(math.abs(mw.wLin[7] or 0) > 1e-4 or math.abs(mw.wLin[26] or 0) > 1e-4,
         "Case 1: Multi-modal hearth/hearth_blocked weights must be actively trained (non-zero)")
     assertTrue(math.abs(mw.wLin[8] or 0) > 1e-4,
@@ -22981,7 +22981,8 @@ do
         assertTrue(pCls and pNeu and pNeu.orderedNodes and #pNeu.orderedNodes >= 10, "Case 4: Benchmark solve must return full multi-node plan")
         print(string.format("[Benchmark] NeuralFastPath=%.2fms (cold %.2fms) Classic=%.2fms (cold %.2fms) Nodes=%d",
             neuralWarmMs, neuralColdMs, classicWarmMs, classicColdMs, #pNeu.orderedNodes))
-        assertTrue(neuralWarmMs < 15.0, string.format("Case 4: Neural Fast-Path warm solve must finish in < 15 ms (took %.2f ms)", neuralWarmMs))
+        assertTrue(neuralWarmMs < 25.0 and neuralWarmMs < classicWarmMs * 0.45,
+            string.format("Case 4: Neural Fast-Path warm solve must finish in < 25 ms and > 2.2x faster than Classic (neural=%.2f ms, classic=%.2f ms)", neuralWarmMs, classicWarmMs))
     end
 
     -- Restore
@@ -23361,6 +23362,90 @@ do
     CR.Print = savedPrint140
     CR.currentPlan = savedPlan140
     CR.lastSnapshot = savedSnap140
+end
+
+-- =====================================================================
+-- Test 141: v5 Co-Trained 2-Tier Neuro-Symbolic HRL (26-feat Option-Critic Macro)
+-- =====================================================================
+print("[Test 141] v5 Co-Trained 2-Tier Neuro-Symbolic HRL Option-Critic Macro Scorer")
+do
+    local mw = CR.ModelWeights
+    local ns = CR.Solver.NeuralScorer
+    local scoring = CR.Solver.Scoring
+    local sc = CR.Graph.SpatialCluster
+    local lc = CR.Graph.LiveCollapse
+    local qg = CR.Graph.QuestGraph
+    local oracle = CR.Navigation.TravelOracle
+
+    -- Case 1: Schema & scalar b3 checks
+    assertEq(mw.version, 5, "Case 1: ModelWeights.version must equal 5")
+    assertEq(mw.macro.nFeatures, 26, "Case 1: ModelWeights.macro.nFeatures must equal 26")
+    assertEq(#mw.macro.wLin, 26, "Case 1: macro.wLin length must equal 26")
+    assertEq(#mw.macro.W1, 26 * 32, "Case 1: macro.W1 length must equal 832")
+    assertEq(type(mw.b3), "number", "Case 1: micro b3 must be scalar number")
+    assertEq(type(mw.macro.b3), "number", "Case 1: macro b3 must be scalar number")
+
+    -- Case 2: Option-Critic HRL commitment monotonicity
+    local baseMacroCtx = {
+        playerLevel = 56, freeSlots = 20, travelSec = 95, travelMode = "walk",
+        workSec = 180, rawXPS = 52, downstreamXP = 2500, questCount = 3, turninCount = 1,
+        hasActiveWork = true, localLoopCount = 1, sameZone = false, discoversNewFP = false,
+        bestNeighborXPS = 45, avgQuestLevel = 56, decayUrgency = 0,
+        curZoneElig = 6, activeInCurZone = 2,
+    }
+    local chCtx = {}
+    local crossCtx = {}
+    for k, v in pairs(baseMacroCtx) do chCtx[k] = v; crossCtx[k] = v end
+    chCtx.inActiveChapter = true
+    chCtx.isCrossContinent = false
+    crossCtx.inActiveChapter = false
+    crossCtx.isCrossContinent = true
+    local regInCh = ns:ScoreMacroCluster(chCtx)
+    local regCross = ns:ScoreMacroCluster(crossCtx)
+    assertTrue(regInCh == regInCh and regCross == regCross and regInCh < regCross,
+        string.format("Case 2: Active-chapter cluster must predict strictly lower regret than cross-continent switch (inCh=%.3f, cross=%.3f)", regInCh, regCross))
+
+    -- Case 3: End-to-end Scoring:RankClusters populates/cleans up zone counts & prefers active chapter
+    local g141 = qg:New():BuildFromRecords({
+        [999301] = {
+            questID = 999301, name = "Hyjal Chapter Quest", minLevel = 54, questLevel = 57, rewardXP = 8500, zoneMapID = 2482,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 22.0, y = 55.0, coordSpace = "map" } },
+            finishers = { { uiMapID = 2482, instanceID = 1, x = 22.0, y = 55.0, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 45, locations = { { uiMapID = 2482, instanceID = 1, x = 24.0, y = 55.0, coordSpace = "map" } } } },
+        },
+        [999302] = {
+            questID = 999302, name = "Stormwind Cross-Cont Quest", minLevel = 54, questLevel = 57, rewardXP = 8500, zoneMapID = 1453,
+            starters = { { uiMapID = 1453, instanceID = 0, x = 50.0, y = 50.0, coordSpace = "map" } },
+            finishers = { { uiMapID = 1453, instanceID = 0, x = 50.0, y = 50.0, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 45, locations = { { uiMapID = 1453, instanceID = 0, x = 52.0, y = 50.0, coordSpace = "map" } } } },
+        },
+    })
+    local snap141 = {
+        flavor = "forever", level = 57, faction = "Alliance",
+        position = { uiMapID = 2482, instanceID = 1, x = 20.0, y = 55.0, mapX = 20.0, mapY = 55.0, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 12, freeLogSlots = 28,
+        hearthReady = false, knownFlightNodes = { [65] = true }, completedQuests = {}, reputations = {},
+        activeQuests = {
+            [999301] = { questID = 999301, isComplete = false, objectives = { { numFulfilled = 0, numRequired = 8, finished = false } } },
+        },
+    }
+    local col141 = lc:Collapse(g141, snap141, { allowRepeatable = false })
+    local cl141 = sc:Build(col141, false)
+    assertTrue(#cl141 >= 2, "Case 3: Must build both Hyjal and Stormwind clusters")
+    local cfg141 = {
+        mode = "auto", autoPreset = "leveling", solverPolicy = "neural",
+        stabilize = { prevPlan = { activeChapter = { uiMapID = 2482, instanceID = 1 } } },
+    }
+    local ranked141 = scoring:RankClusters(cl141, snap141.position, snap141, cfg141, oracle, col141)
+    assertEq(col141._activeZoneQuestCount, nil, "Case 3: _activeZoneQuestCount must be cleaned up after RankClusters")
+    assertEq(col141._activeInCurZoneCount, nil, "Case 3: _activeInCurZoneCount must be cleaned up after RankClusters")
+    assertTrue(#ranked141 >= 2 and ranked141[1].cluster.uiMapID == 2482,
+        "Case 3: Active-chapter Hyjal cluster must rank ahead of cross-continent Stormwind cluster")
+
+    -- Case 4: ExplainMacroClusters with 26-feature weights produces clean drivers
+    local expl = ns:ExplainMacroClusters(cl141, snap141.position, snap141, cfg141, oracle, col141)
+    assertTrue(type(expl) == "table" and #expl >= 1 and expl[1].macroRegret == expl[1].macroRegret and type(expl[1].drivers) == "table",
+        "Case 4: ExplainMacroClusters must return valid non-NaN 26-feature explanation")
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

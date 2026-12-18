@@ -8,6 +8,7 @@ CR.Solver.Scoring = Scoring
 Scoring.GREY_OFFSET = 7
 
 local _macroCtx = {}
+local _seenZoneQuests = {}
 
 local function ClampVal(v, lo, hi)
     if v < lo then return lo end
@@ -385,6 +386,15 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
         _macroCtx.modeIsGoldOrProf = (preset == "gold")
         _macroCtx.modeIsDungeon = (preset == "dungeons")
         _macroCtx.modeIsCompletionistOrRep = (preset == "completionist" or preset == "reputation")
+        local fromInst = (fromPos and fromPos.instanceID) or 1
+        local clustInst = cluster.instanceID or fromInst
+        local stabPrev = config and config.stabilize and config.stabilize.prevPlan
+        local actCh = stabPrev and stabPrev.activeChapter
+        local actChMap = (actCh and actCh.uiMapID) or (fromPos and fromPos.uiMapID)
+        _macroCtx.isCrossContinent = (fromPos ~= nil and clustInst ~= fromInst)
+        _macroCtx.inActiveChapter = (actChMap ~= nil and cluster.uiMapID == actChMap)
+        _macroCtx.curZoneElig = (collapsed and collapsed._activeZoneQuestCount) or ((curZoneClusterCount or 0) * 2)
+        _macroCtx.activeInCurZone = (collapsed and collapsed._activeInCurZoneCount) or 0
         local macroRegret = ns:ScoreMacroCluster(_macroCtx)
         local mwVer = (CR.ModelWeights and CR.ModelWeights.version) or 0
         local neuralMult
@@ -418,14 +428,34 @@ function Scoring:RankClusters(clusters, fromPos, snapshot, config, oracle, colla
     end
 
     local prevActiveZoneCount = collapsed and collapsed._activeZoneClusterCount or nil
+    local prevActiveZoneQuestCount = collapsed and collapsed._activeZoneQuestCount or nil
+    local prevActiveInCurZoneCount = collapsed and collapsed._activeInCurZoneCount or nil
     if collapsed and fromPos and fromPos.uiMapID then
-        local zc = 0
+        for k in pairs(_seenZoneQuests) do _seenZoneQuests[k] = nil end
+        local zc, zqc, zAct = 0, 0, 0
         for _, c in ipairs(clusters or {}) do
             if c.uiMapID == fromPos.uiMapID then
                 zc = zc + 1
+                for qID in pairs(c.quests or {}) do
+                    if not _seenZoneQuests[qID] then
+                        _seenZoneQuests[qID] = true
+                        zqc = zqc + 1
+                    end
+                end
             end
         end
+        for qID in pairs((snapshot and snapshot.activeQuests) or {}) do
+            if _seenZoneQuests[qID]
+                or (collapsed.graph and collapsed.graph.quests and collapsed.graph.quests[qID]
+                    and collapsed.graph.quests[qID].zoneMapID == fromPos.uiMapID)
+            then
+                zAct = zAct + 1
+            end
+        end
+        for k in pairs(_seenZoneQuests) do _seenZoneQuests[k] = nil end
         collapsed._activeZoneClusterCount = zc
+        collapsed._activeZoneQuestCount = zqc
+        collapsed._activeInCurZoneCount = zAct
     end
 
     for _, cluster in ipairs(clusters or {}) do
@@ -450,6 +480,8 @@ function Scoring:RankClusters(clusters, fromPos, snapshot, config, oracle, colla
     end
     if collapsed then
         collapsed._activeZoneClusterCount = prevActiveZoneCount
+        collapsed._activeZoneQuestCount = prevActiveZoneQuestCount
+        collapsed._activeInCurZoneCount = prevActiveInCurZoneCount
     end
 
     if #entries == 0 then
