@@ -315,9 +315,21 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
         end
     end
 
-    -- Whole-World Macro Cluster Neural modulation (bounded [0.88, 1.14] to preserve hard invariants)
+    -- Zone-switching hysteresis when active zone still holds >= 2 outdoor quest clusters
+    local curZoneClusterCount = collapsed and collapsed._activeZoneClusterCount or 0
+    if curZoneClusterCount >= 2 and fromPos and fromPos.uiMapID and cluster.uiMapID
+        and fromPos.uiMapID ~= cluster.uiMapID and turninCount == 0 and not hasCriticalClass
+        and not hasMajorProf and (travelMode ~= "walk" or travelSec > 95)
+    then
+        local newDenom = denom + 130
+        score = score * (denom / newDenom)
+        denom = newDenom
+    end
+
+    -- Whole-World Macro Cluster Neural modulation (multi-mode v4 authority vs legacy v3)
     local ns = CR.Solver and CR.Solver.NeuralScorer
-    if mode == "auto" and preset == "leveling" and not hasCriticalClass and ns and ns.IsMacroEnabled and ns:IsMacroEnabled(config) then
+    local multiModeOk = (preset == "leveling" or preset == "gold" or preset == "dungeons" or preset == "completionist" or preset == "reputation")
+    if mode == "auto" and multiModeOk and not hasCriticalClass and ns and ns.IsMacroEnabled and ns:IsMacroEnabled(config) then
         local discNewFP = false
         local net = CR.Navigation and CR.Navigation.TravelNetwork
         if snapshot and snapshot.knownFlightNodes and next(snapshot.knownFlightNodes) ~= nil and net and net.FLIGHT_NODES and cluster.centroid then
@@ -352,8 +364,20 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
         _macroCtx.bestNeighborXPS = 0
         _macroCtx.avgQuestLevel = questCount > 0 and (sumQuestLevel / questCount) or playerLevel
         _macroCtx.decayUrgency = maxDecayUrgency
+        _macroCtx.classOrTrainerUrgency = hasCriticalClass and 1.0 or (hasRecommendedClass and 0.72 or 0)
+        _macroCtx.profOrMountEcon = hasMajorProf and 0.90 or (hasRecommendedProf and 0.55 or 0)
+        _macroCtx.repOrDungeonSynergy = unlocksGate and 0.85 or ((dungeonCount or 0) > 0 and 0.65 or ((totalRep or 0) > 0 and 0.35 or 0))
+        _macroCtx.modeIsGoldOrProf = (preset == "gold")
+        _macroCtx.modeIsDungeon = (preset == "dungeons")
+        _macroCtx.modeIsCompletionistOrRep = (preset == "completionist" or preset == "reputation")
         local macroRegret = ns:ScoreMacroCluster(_macroCtx)
-        local neuralMult = ClampVal(1.12 - 0.0045 * macroRegret, 0.88, 1.14)
+        local mwVer = (CR.ModelWeights and CR.ModelWeights.version) or 0
+        local neuralMult
+        if mwVer >= 4 then
+            neuralMult = math.exp(ClampVal(-0.015 * macroRegret, -0.55, 0.55))
+        else
+            neuralMult = ClampVal(1.12 - 0.0045 * macroRegret, 0.88, 1.14)
+        end
         score = score * neuralMult
     end
 
@@ -378,6 +402,17 @@ function Scoring:RankClusters(clusters, fromPos, snapshot, config, oracle, colla
         end
     end
 
+    local prevActiveZoneCount = collapsed and collapsed._activeZoneClusterCount or nil
+    if collapsed and fromPos and fromPos.uiMapID then
+        local zc = 0
+        for _, c in ipairs(clusters or {}) do
+            if c.uiMapID == fromPos.uiMapID then
+                zc = zc + 1
+            end
+        end
+        collapsed._activeZoneClusterCount = zc
+    end
+
     for _, cluster in ipairs(clusters or {}) do
         if maybeYield then maybeYield() end
         local baseScore, travelSec, denom = self:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collapsed, lockedRepReasonSet)
@@ -397,6 +432,9 @@ function Scoring:RankClusters(clusters, fromPos, snapshot, config, oracle, colla
             entries[#entries + 1] = entry
             byCluster[cluster] = entry
         end
+    end
+    if collapsed then
+        collapsed._activeZoneClusterCount = prevActiveZoneCount
     end
 
     if #entries == 0 then

@@ -1,29 +1,31 @@
 #!/usr/bin/env node
-// Whole-World Forever v3 High-Fidelity Multi-Modal Simulator (8 Race/Class Archetypes, Levels 1-60),
-// Hierarchical Macro Cluster (16->24->1 + DAgger) & Micro Step Held-Karp DP/DAgger (28->32->16->1, ~22k states),
-// True Node-by-Node Leveling Campaigns, Monte Carlo Variance Checks & Lua Weight Exporter.
+// Whole-World Forever v4 High-Fidelity Multi-Modal Simulator (8 Race/Class Archetypes, Levels 1-60),
+// Hierarchical Macro Cluster (22->32->16->1 + DAgger + 24-Worker Long-Horizon ES/RL) & Micro Held-Karp DP/DAgger (28->32->16->1),
+// Class Trainers, Class Quests, All 12 Professions, Gold/L40 Mount Economy, Rep Gates & Consolidated Dungeons.
 //
-// Usage: node tools/ml/train_neural_solver.mjs [--rounds=4] [--epochs=45] [--seed=42] [--metrics-out=path]
+// Usage: node tools/ml/train_neural_solver.mjs [--rounds=5] [--epochs=48] [--es-gens=24] [--workers=24] [--hours=0] [--env-in=path] [--progress-out=path] [--metrics-out=path]
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CHRONO_ROOT = path.resolve(__dirname, "..", "..");
 const LUA_BIN = path.resolve(CHRONO_ROOT, "..", "..", "..", "..", "_addon_manager", "tools", "lua", "lua.exe");
 const EXPORTER_LUA = path.join(__dirname, "export_sim_env.lua");
 const WEIGHTS_OUT = path.join(CHRONO_ROOT, "Data", "ModelWeights.lua");
-const DEFAULT_METRICS_OUT = path.join(os.tmpdir(), "chronoroute_world_v3_metrics.json");
+const DEFAULT_METRICS_OUT = path.join(os.tmpdir(), "chronoroute_world_v4_metrics.json");
 
 const N_MICRO_FEATURES = 28;
 const MICRO_H1 = 32;
 const MICRO_H2 = 16;
 
-const N_MACRO_FEATURES = 16;
-const MACRO_H1 = 24;
+const N_MACRO_FEATURES = 22;
+const MACRO_H1 = 32;
+const MACRO_H2 = 16;
 
 const MICRO_FEATURE_NAMES = [
     "travel_sec_norm",
@@ -73,6 +75,12 @@ const MACRO_FEATURE_NAMES = [
     "level_delta_norm",
     "decay_urgency",
     "slot_pressure",
+    "class_or_trainer_urgency",
+    "profession_or_mount_econ",
+    "rep_or_dungeon_synergy",
+    "mode_is_gold_or_prof",
+    "mode_is_dungeon",
+    "mode_is_completionist_or_rep",
 ];
 
 // Classic / Forever Level 1..60 XP table
@@ -95,6 +103,7 @@ const ARCHETYPES = [
         startZone: 1429,
         startLoc: { m: 1429, i: 0, wx: -8902.7, wy: -162.5, mx: 48.92, my: 41.61 },
         startFPs: [],
+        professions: [186, 202, 129], // Mining, Engineering, First Aid
     },
     {
         id: "nightelf_druid",
@@ -105,6 +114,7 @@ const ARCHETYPES = [
         startZone: 1438,
         startLoc: { m: 1438, i: 1, wx: 10625.8, wy: 829.5, mx: 58.69, my: 44.27 },
         startFPs: [],
+        professions: [182, 171, 129], // Herbalism, Alchemy, First Aid
     },
     {
         id: "dwarf_paladin",
@@ -115,6 +125,7 @@ const ARCHETYPES = [
         startZone: 1455,
         startLoc: { m: 1455, i: 0, wx: -4821.1, wy: -1152.4, mx: 55.9, my: 47.9 },
         startFPs: ["6"],
+        professions: [186, 164, 129], // Mining, Blacksmithing, First Aid
     },
     {
         id: "human_mage",
@@ -125,6 +136,7 @@ const ARCHETYPES = [
         startZone: 1429,
         startLoc: { m: 1429, i: 0, wx: -8902.7, wy: -162.5, mx: 48.92, my: 41.61 },
         startFPs: [],
+        professions: [197, 333, 129], // Tailoring, Enchanting, First Aid
     },
     {
         id: "skyborne_hunter",
@@ -136,6 +148,7 @@ const ARCHETYPES = [
         startLoc: { m: 2521, i: 2521, wx: 799.5, wy: 215.4, mx: 42.82, my: 23.35 },
         startFPs: [],
         exitPortalTo: { m: 1453, i: 0, wx: -8832.5, wy: 484.2, mx: 71.6, my: 72.3, zoneName: "Stormwind City", sec: 95 },
+        professions: [393, 165, 129, 185], // Skinning, LW, First Aid, Cooking
     },
     {
         id: "orc_shaman",
@@ -146,6 +159,7 @@ const ARCHETYPES = [
         startZone: 1411,
         startLoc: { m: 1411, i: 1, wx: -600.3, wy: -4186.4, mx: 42.06, my: 68.33 },
         startFPs: [],
+        professions: [182, 171, 129], // Herbalism, Alchemy, First Aid
     },
     {
         id: "tauren_druid",
@@ -156,6 +170,7 @@ const ARCHETYPES = [
         startZone: 1412,
         startLoc: { m: 1412, i: 1, wx: -2912.4, wy: -257.6, mx: 44.47, my: 77.50 },
         startFPs: [],
+        professions: [393, 165, 129, 185], // Skinning, LW, First Aid, Cooking
     },
     {
         id: "undead_mage",
@@ -166,16 +181,35 @@ const ARCHETYPES = [
         startZone: 1420,
         startLoc: { m: 1420, i: 0, wx: 1679.0, wy: 1667.8, mx: 30.22, my: 71.65 },
         startFPs: [],
+        professions: [197, 333, 129], // Tailoring, Enchanting, First Aid
     },
 ];
 
+const COASTAL_WET_ZONES = new Set([1436, 1437, 1440, 1434, 1444, 1445, 1446, 1447, 1419, 1435]);
+
 function parseCliFlags(argv) {
-    const out = { rounds: 4, epochs: 44, seed: 42, metricsOut: DEFAULT_METRICS_OUT };
+    const cpuCount = os.cpus().length || 8;
+    const out = {
+        rounds: 5,
+        epochs: 48,
+        esGens: 24,
+        workers: Math.min(24, Math.max(2, cpuCount - 4)),
+        hours: 0,
+        seed: 42,
+        envIn: null,
+        metricsOut: DEFAULT_METRICS_OUT,
+        progressOut: path.join(os.tmpdir(), "chronoroute_training_progress.json"),
+    };
     for (const a of argv) {
-        if (a.startsWith("--rounds=")) out.rounds = Math.max(1, Number(a.slice(9)) || 4);
-        else if (a.startsWith("--epochs=")) out.epochs = Math.max(10, Number(a.slice(9)) || 44);
+        if (a.startsWith("--rounds=")) out.rounds = Math.max(1, Number(a.slice(9)) || 5);
+        else if (a.startsWith("--epochs=")) out.epochs = Math.max(10, Number(a.slice(9)) || 48);
+        else if (a.startsWith("--es-gens=")) out.esGens = Math.max(2, Number(a.slice(10)) || 24);
+        else if (a.startsWith("--workers=")) out.workers = Math.max(1, Math.min(32, Number(a.slice(10)) || 24));
+        else if (a.startsWith("--hours=")) out.hours = Math.max(0, Number(a.slice(8)) || 0);
         else if (a.startsWith("--seed=")) out.seed = Number(a.slice(7)) || 42;
+        else if (a.startsWith("--env-in=")) out.envIn = a.slice(9);
         else if (a.startsWith("--metrics-out=")) out.metricsOut = a.slice(14);
+        else if (a.startsWith("--progress-out=")) out.progressOut = a.slice(15);
     }
     return out;
 }
@@ -194,9 +228,9 @@ function clamp(v, lo, hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-function groundSpeedForState(level, classFile) {
-    if (level >= 60) return 14.0;
-    if (level >= 40) return 11.2;
+function groundSpeedForState(level, classFile, hasMount40 = (level >= 40)) {
+    if (level >= 60 && hasMount40) return 14.0;
+    if (hasMount40) return 11.2;
     if (level >= 20 && (classFile === "DRUID" || classFile === "SHAMAN" || classFile === "HUNTER")) {
         return 9.8; // Travel/Cat Form, Ghost Wolf, Aspect of the Cheetah
     }
@@ -266,21 +300,29 @@ function computeQuestCombatAndXP(q, level) {
 }
 
 // ---------- Load Whole-World Forever Export ----------
-function loadWorldEnv() {
-    if (!fs.existsSync(LUA_BIN)) {
-        throw new Error(`Missing Lua binary at ${LUA_BIN}`);
-    }
-    const tmpJson = path.join(os.tmpdir(), `chronoroute_world_v3_sim_${process.pid}.json`);
-    try {
-        execFileSync(LUA_BIN, [EXPORTER_LUA, `--out=${tmpJson}`], {
+function loadWorldEnv(envInPath = null) {
+    let jsonPath = envInPath;
+    let shouldDelete = false;
+    if (!jsonPath || !fs.existsSync(jsonPath)) {
+        if (!fs.existsSync(LUA_BIN)) {
+            throw new Error(`Missing Lua binary at ${LUA_BIN}`);
+        }
+        jsonPath = path.join(os.tmpdir(), `chronoroute_world_v4_sim_${process.pid}.json`);
+        shouldDelete = true;
+        execFileSync(LUA_BIN, [EXPORTER_LUA, `--out=${jsonPath}`], {
             cwd: CHRONO_ROOT,
             stdio: ["ignore", "ignore", "pipe"],
             maxBuffer: 40 * 1024 * 1024,
         });
-        const env = JSON.parse(fs.readFileSync(tmpJson, "utf8"));
+    }
+    try {
+        const env = JSON.parse(fs.readFileSync(jsonPath, "utf8"));
         env.zoneByID = new Map();
         for (const z of env.zones) env.zoneByID.set(z.uiMapID, z);
         env.zoneMobLevels = env.zoneMobLevels || {};
+        env.classTrainers = env.classTrainers || {};
+        env.professions = env.professions || { list: [], trainers: [], recipes: [] };
+        env.dungeons = env.dungeons || [];
 
         env.questByID = new Map();
         env.questsByZone = new Map();
@@ -293,6 +335,7 @@ function loadWorldEnv() {
             }
             q.ex = q.ex || [];
             q.ba = q.ba || [];
+            q.rep = q.rep || [];
             env.questByID.set(q.qID, q);
             if (!env.questsByZone.has(q.z)) env.questsByZone.set(q.z, []);
             env.questsByZone.get(q.z).push(q);
@@ -311,7 +354,7 @@ function loadWorldEnv() {
         }
         return env;
     } finally {
-        if (fs.existsSync(tmpJson)) fs.rmSync(tmpJson, { force: true });
+        if (shouldDelete && fs.existsSync(jsonPath)) fs.rmSync(jsonPath, { force: true });
     }
 }
 
@@ -443,7 +486,7 @@ class WorldTravelOracle {
         return cands.slice(0, limit);
     }
 
-    geodesicYards(a, b) {
+    geodesicYards(a, b, opts = null) {
         const straight = this.planarYards(a, b);
         if (!Number.isFinite(straight)) return Infinity;
         if (straight < 140 || straight > 9500) return straight;
@@ -452,60 +495,52 @@ class WorldTravelOracle {
         const idx = this.geoIndex.get(gInst);
         if (!idx) return straight * 1.15;
 
-        const bAx = Math.round((a.wx ?? a.x) / 64), bAy = Math.round((a.wy ?? a.y) / 64);
-        const bBx = Math.round((b.wx ?? b.x) / 64), bBy = Math.round((b.wy ?? b.y) / 64);
-        const k1 = `${gInst}:${bAx}:${bAy}|${bBx}:${bBy}`;
-        const k2 = `${gInst}:${bBx}:${bBy}|${bAx}:${bAy}`;
-        const key = k1 <= k2 ? k1 : k2;
-        if (this.geoMemo.has(key)) return Math.max(straight, this.geoMemo.get(key));
+        const starts = this._nearestVertices(gInst, a.wx ?? a.x, a.wy ?? a.y, 350, 1);
+        const goals = this._nearestVertices(gInst, b.wx ?? b.x, b.wy ?? b.y, 320, 1);
+        if (starts.length === 0 || goals.length === 0) return straight * 1.15;
+        const s0 = starts[0], g0 = goals[0];
+        if (s0.vi === g0.vi) return Math.max(straight, s0.d + g0.d);
 
-        const starts = this._nearestVertices(gInst, a.wx ?? a.x, a.wy ?? a.y, 350, 3);
-        const goals = this._nearestVertices(gInst, b.wx ?? b.x, b.wy ?? b.y, 320, 3);
-        if (starts.length === 0 || goals.length === 0) {
-            const est = straight * 1.15;
-            if (this.geoMemo.size > 50000) this.geoMemo.clear();
-            this.geoMemo.set(key, est);
-            return est;
-        }
-
-        const goalMap = new Map();
-        for (const g of goals) goalMap.set(g.vi, g.d);
-        const pg = idx.pg;
-        const gx = b.wx ?? b.x, gy = b.wy ?? b.y;
-        const dist = new Map();
-        const pq = [];
-        for (const s of starts) {
-            dist.set(s.vi, s.d);
-            pq.push({ vi: s.vi, g: s.d, f: s.d + Math.hypot(pg.nx[s.vi - 1] - gx, pg.ny[s.vi - 1] - gy) });
-        }
-        let bestAns = Infinity, exp = 0;
-        while (pq.length > 0 && exp < 450) {
-            let bi = 0;
-            for (let i = 1; i < pq.length; i++) if (pq[i].f < pq[bi].f) bi = i;
-            const cur = pq.splice(bi, 1)[0];
-            if (cur.g >= bestAns) break;
-            if (cur.g > (dist.get(cur.vi) ?? Infinity)) continue;
-            exp++;
-            if (goalMap.has(cur.vi)) {
-                const tot = cur.g + goalMap.get(cur.vi);
-                if (tot < bestAns) bestAns = tot;
-            }
-            const edges = pg.adj[cur.vi - 1] || [];
-            for (let ei = 0; ei < edges.length; ei += 2) {
-                const nv = edges[ei], ng = cur.g + edges[ei + 1];
-                if (ng < (dist.get(nv) ?? Infinity) && ng < bestAns) {
-                    dist.set(nv, ng);
-                    pq.push({ vi: nv, g: ng, f: ng + Math.hypot(pg.nx[nv - 1] - gx, pg.ny[nv - 1] - gy) });
+        const timbermawUnlocked = Boolean(opts && opts.timbermawUnlocked);
+        const vMin = Math.min(s0.vi, g0.vi), vMax = Math.max(s0.vi, g0.vi);
+        const key = `${gInst}:${timbermawUnlocked ? 1 : 0}:${vMin}|${vMax}`;
+        let vDist = this.geoMemo.get(key);
+        if (vDist === undefined) {
+            const pg = idx.pg;
+            const gx = pg.nx[vMax - 1], gy = pg.ny[vMax - 1];
+            const dist = new Map([[vMin, 0]]);
+            const pq = [{ vi: vMin, g: 0, f: Math.hypot(pg.nx[vMin - 1] - gx, pg.ny[vMin - 1] - gy) }];
+            let bestAns = Infinity, exp = 0;
+            while (pq.length > 0 && exp < 450) {
+                let bi = 0;
+                for (let i = 1; i < pq.length; i++) if (pq[i].f < pq[bi].f) bi = i;
+                const cur = pq.splice(bi, 1)[0];
+                if (cur.g >= bestAns) break;
+                if (cur.g > (dist.get(cur.vi) ?? Infinity)) continue;
+                exp++;
+                if (cur.vi === vMax) {
+                    if (cur.g < bestAns) bestAns = cur.g;
+                    break;
+                }
+                const edges = pg.adj[cur.vi - 1] || [];
+                for (let ei = 0; ei < edges.length; ei += 2) {
+                    const rawW = edges[ei + 1];
+                    if (rawW < 0 && !timbermawUnlocked) continue;
+                    const nv = edges[ei], ng = cur.g + Math.abs(rawW);
+                    if (ng < (dist.get(nv) ?? Infinity) && ng < bestAns) {
+                        dist.set(nv, ng);
+                        pq.push({ vi: nv, g: ng, f: ng + Math.hypot(pg.nx[nv - 1] - gx, pg.ny[nv - 1] - gy) });
+                    }
                 }
             }
+            vDist = bestAns;
+            if (this.geoMemo.size > 80000) this.geoMemo.clear();
+            this.geoMemo.set(key, vDist);
         }
-        const ans = Number.isFinite(bestAns) ? Math.max(straight, bestAns) : straight * 1.18;
-        if (this.geoMemo.size > 50000) this.geoMemo.clear();
-        this.geoMemo.set(key, ans);
-        return ans;
+        return Number.isFinite(vDist) ? Math.max(straight, s0.d + vDist + g0.d) : straight * 1.18;
     }
 
-    _directOrFlight(fromLoc, toLoc, faction, speed, knownFPs, allowAllKnown = false) {
+    _directOrFlight(fromLoc, toLoc, faction, speed, knownFPs, allowAllKnown = false, geoOpts = null) {
         const instA = fromLoc.i ?? fromLoc.instanceID;
         const instB = toLoc.i ?? toLoc.instanceID;
         let bestSec = Infinity;
@@ -513,7 +548,8 @@ class WorldTravelOracle {
         let walkSec = 1800;
 
         if (instA === instB) {
-            const gy = this.geodesicYards(fromLoc, toLoc);
+            let gy = this.geodesicYards(fromLoc, toLoc, geoOpts);
+            if (geoOpts && geoOpts.waterShortcut) gy *= 0.86;
             walkSec = gy / speed;
             bestSec = walkSec;
             bestMode = "walk";
@@ -565,11 +601,16 @@ class WorldTravelOracle {
         const raceBit = state.raceBit !== undefined ? state.raceBit : 0n;
         const level = state.level || 50;
         const classFile = state.classFile || "WARRIOR";
-        const speed = state.speed || groundSpeedForState(level, classFile);
+        const hasMount40 = state.hasMount40 !== undefined ? state.hasMount40 : (level >= 40);
+        const speed = state.speed || groundSpeedForState(level, classFile, hasMount40);
         const knownFPs = state.knownFPs !== undefined ? state.knownFPs : null;
         const allowAllKnown = (knownFPs === null);
         const hearthReady = Boolean(state.hearthReady);
         const hearthLoc = state.hearthLoc || null;
+        const timbermawUnlocked = Boolean(state.timbermawUnlocked);
+        const toZ = toLoc.m || 0;
+        const waterShortcut = COASTAL_WET_ZONES.has(toZ) && ((classFile === "SHAMAN" && level >= 28) || (classFile === "DRUID" && level >= 16));
+        const geoOpts = { timbermawUnlocked, waterShortcut };
 
         const instA = fromLoc.i ?? fromLoc.instanceID;
         const instB = toLoc.i ?? toLoc.instanceID;
@@ -579,7 +620,22 @@ class WorldTravelOracle {
             return { sec: 0, walkSec: 0, mode: "walk", planarYards: 0 };
         }
 
-        let best = this._directOrFlight(fromLoc, toLoc, faction, speed, knownFPs, allowAllKnown);
+        let best = this._directOrFlight(fromLoc, toLoc, faction, speed, knownFPs, allowAllKnown, geoOpts);
+
+        // Engineering Item Teleporters (Everlook / Gadgetzan at 200+ skill & Lvl 35+)
+        if (instB === 1 && level >= 35 && state.engSkill >= 200) {
+            const engTargets = [
+                { m: 1446, i: 1, wx: -7177, wy: -3785 }, // Gadgetzan
+                { m: 1452, i: 1, wx: 6723, wy: -4649 },  // Everlook
+            ];
+            for (const et of engTargets) {
+                const after = this._directOrFlight(et, toLoc, faction, speed, knownFPs, allowAllKnown, geoOpts).sec;
+                const tot = 12 + after;
+                if (tot < best.sec && (instA !== instB || best.sec - tot >= 90)) {
+                    best = { sec: tot, walkSec: best.walkSec, mode: "teleport" };
+                }
+            }
+        }
 
         // Boats / Zeppelins / Deeprun Tram (with realistic dock/platform wait)
         if (instA !== instB || best.sec > 180) {
@@ -592,9 +648,9 @@ class WorldTravelOracle {
                 const pairs = tr.bidirectional ? [[tr.from, tr.to], [tr.to, tr.from]] : [[tr.from, tr.to]];
                 for (const [fT, tT] of pairs) {
                     if ((fT.i ?? fT.instanceID) !== instA || (tT.i ?? tT.instanceID) !== instB) continue;
-                    const leg1 = this._directOrFlight(fromLoc, fT, faction, speed, knownFPs, allowAllKnown);
+                    const leg1 = this._directOrFlight(fromLoc, fT, faction, speed, knownFPs, allowAllKnown, geoOpts);
                     if (!Number.isFinite(leg1.sec)) continue;
-                    const leg2 = this._directOrFlight(tT, toLoc, faction, speed, knownFPs, allowAllKnown);
+                    const leg2 = this._directOrFlight(tT, toLoc, faction, speed, knownFPs, allowAllKnown, geoOpts);
                     if (!Number.isFinite(leg2.sec)) continue;
                     const tot = leg1.sec + tr.seconds + waitSec + leg2.sec;
                     if (tot < best.sec) {
@@ -614,13 +670,12 @@ class WorldTravelOracle {
                 const tInst = tp.to.i ?? tp.to.instanceID;
                 let afterSec = Infinity;
                 if (tInst === instB) {
-                    afterSec = this._directOrFlight(tp.to, toLoc, faction, speed, knownFPs, allowAllKnown).sec;
-                    // Druid Nighthaven -> Rut'theran [27] (140s) / Thunder Bluff [22] (270s) free shortcut
+                    afterSec = this._directOrFlight(tp.to, toLoc, faction, speed, knownFPs, allowAllKnown, geoOpts).sec;
                     if (classFile === "DRUID") {
                         const hubID = faction === "Alliance" ? "27" : "22";
                         const hubFP = this.fpByID.get(hubID);
                         if (hubFP && hubFP.instanceID === instB) {
-                            const druidCost = (faction === "Alliance" ? 140 : 270) + this._directOrFlight(hubFP, toLoc, faction, speed, knownFPs, allowAllKnown).sec;
+                            const druidCost = (faction === "Alliance" ? 140 : 270) + this._directOrFlight(hubFP, toLoc, faction, speed, knownFPs, allowAllKnown, geoOpts).sec;
                             if (druidCost < afterSec) afterSec = druidCost;
                         }
                     }
@@ -642,7 +697,7 @@ class WorldTravelOracle {
         if (hearthReady && hearthLoc) {
             const dFromH = this.planarYards(fromLoc, hearthLoc);
             const postH = (hearthLoc.i ?? hearthLoc.instanceID) === instB
-                ? this.geodesicYards(hearthLoc, toLoc) / speed
+                ? this.geodesicYards(hearthLoc, toLoc, geoOpts) / speed
                 : this.estimateMultiModalTravel(hearthLoc, toLoc, { ...state, hearthReady: false }).sec;
             const hTot = 10.0 + postH;
             if ((instA !== (hearthLoc.i ?? hearthLoc.instanceID) || dFromH > 500) && (best.sec - hTot >= 90)) {
@@ -672,8 +727,13 @@ class WorldTravelOracle {
     }
 }
 
-// ---------- Eligibility, Zone Aggro Gate & Spatial Clustering ----------
-function isQuestEligibleForState(env, q, faction, raceBit, classFile, level, completedSet, activeSet, curLoc = null, allowStretchLevel = false) {
+// ---------- Eligibility, Zone Aggro Gate, Rep/Skill Gates & Spatial Clustering ----------
+function estimateQuestCopper(q, level) {
+    if (q.rc && q.rc > 0) return q.rc;
+    return Math.round(((q.ql || level) * 85) + ((q.xp || 0) * 0.35));
+}
+
+function isQuestEligibleForState(env, q, faction, raceBit, classFile, level, completedSet, activeSet, curLoc = null, allowStretchLevel = false, repMap = null, skills = null) {
     if (q.f !== "Both" && q.f !== faction) return false;
     if (raceBit && !raceMaskMatches(q.rmBig, raceBit)) return false;
     if (classFile && !classMaskMatches(q.cm, classFile)) return false;
@@ -688,6 +748,14 @@ function isQuestEligibleForState(env, q, faction, raceBit, classFile, level, com
 
     if (activeSet.has(q.qID)) return true;
 
+    if (q.mrep && q.mrep.f) {
+        const curRep = repMap ? (repMap.get(q.mrep.f) || 0) : 0;
+        if (curRep < (q.mrep.s || 0)) return false;
+    }
+    if (q.rsk && q.rsk.sid) {
+        const curSk = skills ? (skills.get(q.rsk.sid) || 0) : 0;
+        if (curSk < (q.rsk.r || 1)) return false;
+    }
     if (q.xp === 0 && q.ob.some((o) => o.l.i !== q.p.i || Math.hypot(o.l.wx - q.p.wx, o.l.wy - q.p.wy) > 2500)) {
         return false;
     }
@@ -711,15 +779,22 @@ function buildMacroClusters(env, oracle, state) {
         faction, raceBit = 0n, classFile = "WARRIOR", level,
         completedSet, activeSet, activeMap = null, curLoc, hearthLoc, hearthReady,
         knownFPs, freeSlots, allowStretchLevel = false,
+        repMap = null, skills = null, skillCaps = null, hasMount40 = (level >= 40),
+        lastTrainedLevel = level, copper = 0, engSkill = 0, timbermawUnlocked = false,
+        goalMode = "leveling", completedDungeons = null,
     } = state;
-    const speed = groundSpeedForState(level, classFile);
+    const speed = groundSpeedForState(level, classFile, hasMount40);
+    const travelCtx = {
+        faction, raceBit, level, classFile, speed, knownFPs, hearthLoc, hearthReady,
+        hasMount40, engSkill, timbermawUnlocked,
+    };
+
     const elig = [];
     for (const q of env.quests) {
-        if (isQuestEligibleForState(env, q, faction, raceBit, classFile, level, completedSet, activeSet, curLoc, allowStretchLevel)) {
+        if (isQuestEligibleForState(env, q, faction, raceBit, classFile, level, completedSet, activeSet, curLoc, allowStretchLevel, repMap, skills)) {
             elig.push(q);
         }
     }
-    if (elig.length === 0) return [];
 
     const rawClusters = [];
     for (const q of elig) {
@@ -733,7 +808,7 @@ function buildMacroClusters(env, oracle, state) {
         const zone = primaryLoc.m || q.z;
         let placed = null;
         for (const c of rawClusters) {
-            if (c.uiMapID === zone && c.quests.length < 7 && oracle.planarYards(c.centroid, primaryLoc) <= 380) {
+            if (!c.isDungeonRun && c.uiMapID === zone && c.quests.length < 7 && oracle.planarYards(c.centroid, primaryLoc) <= 380) {
                 placed = c;
                 break;
             }
@@ -747,6 +822,7 @@ function buildMacroClusters(env, oracle, state) {
                 centroid: { m: zone, i: primaryLoc.i, wx: primaryLoc.wx, wy: primaryLoc.wy, mx: primaryLoc.mx, my: primaryLoc.my },
                 sumX: 0,
                 sumY: 0,
+                isDungeonRun: false,
             };
             rawClusters.push(placed);
         }
@@ -758,72 +834,173 @@ function buildMacroClusters(env, oracle, state) {
         placed.centroid.wy = placed.sumY / k;
     }
 
+    // Eligible Consolidated Dungeon Runs (4+ quests in speed-leveling, or 1+ in dungeons mode)
+    const minDQ = goalMode === "dungeons" ? 1 : 4;
+    for (const d of env.dungeons || []) {
+        if (!d.ent || d.isRaid) continue;
+        if (completedDungeons && completedDungeons.has(d.id)) continue;
+        if (level < d.ml - 1 || level > d.xl + 3) continue;
+        const eligDQ = (d.qMeta || []).filter((qm) =>
+            (qm.f === "Both" || qm.f === faction)
+            && !completedSet.has(qm.id)
+            && level >= (qm.ml || d.ml) - 1
+            && (qm.pa || []).every((p) => completedSet.has(p)));
+        if (eligDQ.length >= minDQ) {
+            const sumDQXP = eligDQ.reduce((a, qm) => a + (qm.xp > 0 ? qm.xp : d.ml * 150), 0);
+            const bossXP = Math.round(d.ml * 920);
+            rawClusters.push({
+                id: `dng_${d.id}`,
+                uiMapID: d.ent.m || d.z,
+                instanceID: d.ent.i,
+                quests: [],
+                centroid: d.ent,
+                isDungeonRun: true,
+                dungeon: d,
+                dungeonQuests: eligDQ,
+                dungeonXP: sumDQXP + bossXP,
+                dungeonWorkSec: 1850,
+            });
+        }
+    }
+    if (rawClusters.length === 0) return [];
+
+    const fShort = faction === "Alliance" ? "A" : "H";
+    const cTrainers = (env.classTrainers && env.classTrainers[classFile]) || [];
+    const untrainedEvenLevels = Math.max(0, Math.floor((level - lastTrainedLevel) / 2));
+    const needMount40Gold = level >= 32 && level <= 44 && !hasMount40 && classFile !== "PALADIN" && classFile !== "WARLOCK";
+    let curZoneClusters = 0;
+    for (const rc of rawClusters) {
+        if (!rc.isDungeonRun && rc.uiMapID === curLoc.m) curZoneClusters++;
+    }
+
     const enriched = [];
     for (const c of rawClusters) {
         let totalXP = 0, downstreamXP = 0, workSec = 0, turninCount = 0;
         let hasActiveWork = false, sumLvl = 0, maxDecay = 0, loopCount = 0;
-        const clusterQSet = new Set(c.quests.map((q) => q.qID));
-        const zm = env.zoneMobLevels[String(c.uiMapID)];
-        const aggroMult = (zm && zm.min > level + 1) ? (1.0 + 0.25 * (zm.min - level)) : 1.0;
+        let totalCopper = 0, classUrg = 0, profMountScore = 0, repDngScore = 0;
 
-        for (const q of c.quests) {
-            const isAct = activeSet.has(q.qID);
-            const actRec = activeMap ? activeMap.get(q.qID) : null;
-            const remObs = actRec ? q.ob.filter((o) => !actRec.doneObj.has(o.id)) : q.ob;
-            const isReadyTurnin = isAct && (remObs.length === 0 || (actRec && actRec.readyToTurnIn));
-            const comb = computeQuestCombatAndXP(q, level);
-            totalXP += comb.effCostXP;
-            downstreamXP += (q.dx || 0) * comb.xpDecay;
-            sumLvl += q.ql || level;
-            const dLvl = (q.ql || level) - level;
-            if (dLvl === -6 || dLvl === -5) maxDecay = Math.max(maxDecay, 1.0);
-            else if (dLvl === -4) maxDecay = Math.max(maxDecay, 0.5);
+        if (c.isDungeonRun) {
+            totalXP = c.dungeonXP;
+            downstreamXP = 0;
+            workSec = c.dungeonWorkSec;
+            sumLvl = c.dungeon.ml;
+            totalCopper = Math.round(c.dungeon.ml * 320 * (1 + 0.35 * c.dungeonQuests.length));
+            repDngScore = Math.min(1.0, 0.45 + 0.15 * c.dungeonQuests.length);
+        } else {
+            const clusterQSet = new Set(c.quests.map((q) => q.qID));
+            const zm = env.zoneMobLevels[String(c.uiMapID)];
+            const aggroMult = (zm && zm.min > level + 1) ? (1.0 + 0.25 * (zm.min - level)) : 1.0;
 
-            let qWork = 0;
-            if (!isAct) qWork += q.pw || 3;
-            for (const ob of remObs) qWork += (ob.w || 40) * comb.ttkMult * aggroMult;
-            qWork += q.tw || 3;
-            if (!isAct) {
-                for (const s of (env.synergyByPickupQID.get(q.qID) || [])) {
-                    const oRef = env.nodesByID.get(s.oNodeID);
-                    if (oRef && clusterQSet.has(oRef.q.qID)) {
-                        qWork = Math.max(8, qWork - 0.35 * s.saveSec);
-                        loopCount++;
+            for (const q of c.quests) {
+                const isAct = activeSet.has(q.qID);
+                const actRec = activeMap ? activeMap.get(q.qID) : null;
+                const remObs = actRec ? q.ob.filter((o) => !actRec.doneObj.has(o.id)) : q.ob;
+                const isReadyTurnin = isAct && (remObs.length === 0 || (actRec && actRec.readyToTurnIn));
+                const comb = computeQuestCombatAndXP(q, level);
+                totalXP += comb.effCostXP;
+                downstreamXP += (q.dx || 0) * comb.xpDecay;
+                sumLvl += q.ql || level;
+                totalCopper += estimateQuestCopper(q, level);
+                const dLvl = (q.ql || level) - level;
+                if (dLvl === -6 || dLvl === -5) maxDecay = Math.max(maxDecay, 1.0);
+                else if (dLvl === -4) maxDecay = Math.max(maxDecay, 0.5);
+
+                if (q.cq && level >= (q.cq.min || 1) && level <= (q.cq.max || 60)) {
+                    const cw = q.cq.t === "critical" ? 1.0 : (q.cq.t === "recommended" ? 0.72 : 0.45);
+                    if (cw > classUrg) classUrg = cw;
+                }
+                if (q.pq && skills && skills.has(q.pq.sid)) {
+                    const sk = skills.get(q.pq.sid) || 0;
+                    if (sk >= (q.pq.ms || 0)) profMountScore = Math.max(profMountScore, q.pq.t === "major" ? 0.90 : 0.55);
+                }
+                if (q.rep && q.rep.length > 0) {
+                    const isTM = q.rep.some((r) => r.f === 576 && (repMap ? (repMap.get(576) || 0) < 3000 : true));
+                    repDngScore = Math.max(repDngScore, isTM ? 0.85 : 0.35);
+                }
+
+                let qWork = 0;
+                if (!isAct) qWork += q.pw || 3;
+                for (const ob of remObs) qWork += (ob.w || 40) * comb.ttkMult * aggroMult;
+                qWork += q.tw || 3;
+                if (!isAct) {
+                    for (const s of (env.synergyByPickupQID.get(q.qID) || [])) {
+                        const oRef = env.nodesByID.get(s.oNodeID);
+                        if (oRef && clusterQSet.has(oRef.q.qID)) {
+                            qWork = Math.max(8, qWork - 0.35 * s.saveSec);
+                            loopCount++;
+                        }
+                    }
+                }
+                if (isAct) {
+                    hasActiveWork = true;
+                    turninCount += isReadyTurnin ? 1 : 0.5;
+                }
+                workSec += qWork + 12;
+            }
+
+            if (untrainedEvenLevels >= 1) {
+                for (const tr of cTrainers) {
+                    if ((tr.faction === "Both" || tr.faction === faction) && tr.loc && oracle.planarYards(c.centroid, tr.loc) <= 550) {
+                        classUrg = Math.max(classUrg, Math.min(1.0, untrainedEvenLevels * 0.45));
+                        break;
                     }
                 }
             }
-            if (isAct) {
-                hasActiveWork = true;
-                turninCount += isReadyTurnin ? 1 : 0.5;
+            if (skills && skillCaps) {
+                for (const pt of env.professions.trainers || []) {
+                    if (!skills.has(pt.skillID)) continue;
+                    if (pt.faction !== "B" && pt.faction !== fShort) continue;
+                    const cap = skillCaps.get(pt.skillID) || 75;
+                    const sk = skills.get(pt.skillID) || 1;
+                    if (pt.maxCap > cap && sk >= cap - 15 && pt.loc && oracle.planarYards(c.centroid, pt.loc) <= 550) {
+                        profMountScore = Math.max(profMountScore, 0.85);
+                        break;
+                    }
+                }
             }
-            workSec += qWork + 12;
         }
-        const travel = oracle.estimateMultiModalTravel(curLoc, c.centroid, {
-            faction, raceBit, level, classFile, speed, knownFPs, hearthLoc, hearthReady,
-        });
-        const denom = Math.max(8, travel.sec + workSec);
-        const effXPWithChain = totalXP + 0.55 * downstreamXP;
+
+        const travel = oracle.estimateMultiModalTravel(curLoc, c.centroid, travelCtx);
+        let switchCostSec = 0;
+        if (curZoneClusters >= 2 && c.uiMapID !== curLoc.m && turninCount === 0 && !c.isDungeonRun
+            && (travel.mode !== "walk" || travel.sec > 95) && classUrg < 0.7) {
+            switchCostSec = Math.min(220, 95 + 35 * curZoneClusters);
+        }
+        const denom = Math.max(8, travel.sec + workSec + switchCostSec);
+        const effXPWithChain = totalXP + Math.min(totalXP * 0.35, downstreamXP * 0.10);
         const rawXPS = effXPWithChain / denom;
         const fpDiscover = oracle.findDiscoverableFPNear(c.centroid, faction, knownFPs, 450);
 
+        if (needMount40Gold) {
+            const cph = (totalCopper / denom) * 3600;
+            profMountScore = Math.max(profMountScore, clamp(cph / 60000, 0, 1.0));
+        } else if (goalMode === "gold") {
+            const cph = (totalCopper / denom) * 3600;
+            profMountScore = Math.max(profMountScore, clamp(cph / 80000, 0, 1.0));
+        }
+
         enriched.push({
             ...c,
-            questCount: c.quests.length,
+            questCount: c.isDungeonRun ? Math.max(1, c.dungeonQuests.length) : c.quests.length,
             turninCount,
             hasActiveWork,
             totalXP,
             downstreamXP,
             effXPWithChain,
+            totalCopper,
             workSec,
             travelSec: travel.sec,
             travelMode: travel.mode,
             denom,
             rawXPS,
             localLoopCount: Math.min(4, loopCount),
-            avgQuestLevel: sumLvl / c.quests.length,
+            avgQuestLevel: c.isDungeonRun ? c.dungeon.ml : (sumLvl / c.quests.length),
             decayUrgency: maxDecay,
             discoversFP: fpDiscover,
             bestNeighborXPS: 0,
+            classOrTrainerUrgency: classUrg,
+            profOrMountEcon: profMountScore,
+            repOrDungeonSynergy: repDngScore,
         });
     }
 
@@ -845,7 +1022,7 @@ function buildMacroClusters(env, oracle, state) {
 }
 
 function extractMacroFeatures(cluster, state) {
-    const { curLoc, level, freeSlots } = state;
+    const { curLoc, level, freeSlots, goalMode = "leveling" } = state;
     const baselineXPS = Math.max(15, level * 1.4);
     const x = new Float64Array(N_MACRO_FEATURES);
     x[0] = clamp(cluster.travelSec / 180, 0, 4);
@@ -864,6 +1041,12 @@ function extractMacroFeatures(cluster, state) {
     x[13] = clamp((cluster.avgQuestLevel - level) / 5, -1, 1);
     x[14] = clamp(cluster.decayUrgency, 0, 1);
     x[15] = freeSlots < 6 ? clamp((6 - freeSlots) / 6, 0, 1) : 0;
+    x[16] = clamp(cluster.classOrTrainerUrgency || 0, 0, 1);
+    x[17] = clamp(cluster.profOrMountEcon || 0, 0, 1);
+    x[18] = clamp(cluster.repOrDungeonSynergy || 0, 0, 1);
+    x[19] = goalMode === "gold" ? 1 : 0;
+    x[20] = goalMode === "dungeons" ? 1 : 0;
+    x[21] = (goalMode === "completionist" || goalMode === "reputation") ? 1 : 0;
     return x;
 }
 
@@ -1110,14 +1293,14 @@ function trainEpochs(model, trainRecords, valRecords, epochs, lrStart, rng, hist
     }
 }
 
-// ---------- Whole-World Macro Cluster Teacher Dataset (4,200+ States + 2 Macro DAgger Rounds) ----------
+// ---------- Whole-World Multi-Mode Macro Cluster Teacher Dataset ----------
 function computeMacroRolloutRecord(oracle, state, clusters, level, curZoneID) {
-    const { faction, raceBit = 0n, classFile, knownFPs, hearthLoc, hearthReady, freeSlots } = state;
-    // Stratified mix: closest, top XPS, FP-discovering, and cross-zone/transport candidates
+    const { faction, raceBit = 0n, classFile, knownFPs, hearthLoc, hearthReady, freeSlots, goalMode = "leveling" } = state;
     const byScore = [...clusters].sort((a, b) => b.rawXPS - a.rawXPS).slice(0, 6);
     const byDist = [...clusters].sort((a, b) => a.travelSec - b.travelSec).slice(0, 4);
     const byFP = clusters.filter((c) => c.discoversFP).slice(0, 2);
-    const cands = [...new Set([...byScore, ...byDist, ...byFP])].slice(0, 12);
+    const byDomain = clusters.filter((c) => (c.classOrTrainerUrgency || 0) > 0.3 || (c.profOrMountEcon || 0) > 0.4 || c.isDungeonRun).slice(0, 3);
+    const cands = [...new Set([...byScore, ...byDist, ...byFP, ...byDomain])].slice(0, 14);
     if (cands.length < 3) return null;
 
     const rates = new Float64Array(cands.length);
@@ -1129,7 +1312,12 @@ function computeMacroRolloutRecord(oracle, state, clusters, level, curZoneID) {
         const sameZone1 = (c1.uiMapID === curZoneID) ? (0.09 * c1.effXPWithChain) : 0;
         const turninBonus1 = c1.turninCount * 240;
         const slotRelief1 = (freeSlots <= 3 && c1.turninCount > 0) ? 950 : 0;
-        const baseNum1 = c1.effXPWithChain + fpBonus1 + actBonus1 + sameZone1 + turninBonus1 + slotRelief1;
+        const classBonus1 = (c1.classOrTrainerUrgency || 0) * Math.max(700, 32 * level);
+        const econBonus1 = (c1.profOrMountEcon || 0) * (goalMode === "gold" ? 2600 : 850);
+        const dngBonus1 = c1.isDungeonRun ? (goalMode === "dungeons" ? 4200 : 650) : ((c1.repOrDungeonSynergy || 0) * (goalMode === "reputation" ? 2200 : 400));
+        const compBonus1 = (goalMode === "completionist") ? (c1.questCount * 360) : 0;
+
+        const baseNum1 = c1.effXPWithChain + fpBonus1 + actBonus1 + sameZone1 + turninBonus1 + slotRelief1 + classBonus1 + econBonus1 + dngBonus1 + compBonus1;
         let best2 = baseNum1 / c1.denom;
 
         for (let j = 0; j < cands.length; j++) {
@@ -1163,17 +1351,20 @@ function computeMacroRolloutRecord(oracle, state, clusters, level, curZoneID) {
     };
 }
 
-function generateMacroDataset(env, oracle, rng, targetTrain = 4200, targetVal = 850) {
+const MACRO_GOAL_MODES = ["leveling", "leveling", "leveling", "gold", "dungeons", "completionist", "reputation"];
+
+function generateMacroDataset(env, oracle, rng, targetTrain = 5800, targetVal = 1200) {
     const trainRecords = [];
     const valRecords = [];
     const outdoorZones = env.zones.filter((z) => z.questCount >= 6 && z.uiMapID !== 1415 && z.uiMapID !== 1414);
     const allFPs = env.travel.flightNodes.filter((f) => !f.druidOnly);
 
     let attempt = 0;
-    while ((trainRecords.length < targetTrain || valRecords.length < targetVal) && attempt < 15000) {
+    while ((trainRecords.length < targetTrain || valRecords.length < targetVal) && attempt < 22000) {
         attempt++;
         const arch = ARCHETYPES[attempt % ARCHETYPES.length];
         const faction = arch.faction;
+        const goalMode = MACRO_GOAL_MODES[attempt % MACRO_GOAL_MODES.length];
         const fZones = outdoorZones.filter((z) => (faction === "Alliance" ? z.allianceQuests : z.hordeQuests) >= 5 && (arch.raceBit === 4294967296n || z.uiMapID !== 2521));
         const seedZ = fZones[Math.floor(rng() * fZones.length)];
         const level = clamp(Math.round((seedZ.minLevel + seedZ.maxLevel) * 0.5 + (rng() * 8 - 4)), 2, 60);
@@ -1192,6 +1383,8 @@ function generateMacroDataset(env, oracle, rng, targetTrain = 4200, targetVal = 
         const hearthLoc = (faction === "Alliance" ? seedZ.hearthA : seedZ.hearthH) || curLoc;
         const hearthReady = rng() < 0.45;
         const freeSlots = rng() < 0.18 ? (1 + Math.floor(rng() * 4)) : (12 + Math.floor(rng() * 22));
+        const lastTrainedLevel = rng() < 0.35 ? Math.max(1, level - 4) : level;
+        const hasMount40 = level >= 40 && rng() < 0.72;
 
         const completedSet = new Set();
         const activeSet = new Set();
@@ -1201,9 +1394,18 @@ function generateMacroDataset(env, oracle, rng, targetTrain = 4200, targetVal = 
             else if (q.z === seedZ.uiMapID && q.ml <= level && q.ql <= level + 2 && q.pa.length === 0 && rng() < 0.25) activeSet.add(q.qID);
         }
 
+        const skills = new Map();
+        const skillCaps = new Map();
+        for (const sid of (arch.professions || [129])) {
+            const cap = level >= 35 ? 225 : (level >= 15 ? 150 : 75);
+            skills.set(sid, Math.min(cap, Math.max(1, Math.round(level * 4.5))));
+            skillCaps.set(sid, cap);
+        }
+
         const state = {
             faction, raceBit: arch.raceBit, classFile: arch.classFile,
             level, completedSet, activeSet, curLoc, hearthLoc, hearthReady, knownFPs, freeSlots,
+            lastTrainedLevel, hasMount40, skills, skillCaps, goalMode,
         };
         const clusters = buildMacroClusters(env, oracle, state);
         if (clusters.length < 3) continue;
@@ -1216,11 +1418,12 @@ function generateMacroDataset(env, oracle, rng, targetTrain = 4200, targetVal = 
     return { trainRecords, valRecords };
 }
 
-function collectMacroDaggerRecords(env, oracle, macroModel, rng, episodes = 280) {
+function collectMacroDaggerRecords(env, oracle, macroModel, rng, episodes = 320) {
     const out = [];
     const allFPs = env.travel.flightNodes.filter((f) => !f.druidOnly);
     for (let ep = 0; ep < episodes; ep++) {
         const arch = ARCHETYPES[ep % ARCHETYPES.length];
+        const goalMode = MACRO_GOAL_MODES[ep % MACRO_GOAL_MODES.length];
         const levelStart = 4 + Math.floor(rng() * 50);
         const completedSet = new Set();
         const activeSet = new Set();
@@ -1241,7 +1444,8 @@ function collectMacroDaggerRecords(env, oracle, macroModel, rng, episodes = 280)
         for (let step = 0; step < 5; step++) {
             const state = {
                 faction: arch.faction, raceBit: arch.raceBit, classFile: arch.classFile,
-                level: lvl, completedSet, activeSet, curLoc, hearthLoc, hearthReady: step % 2 === 0, knownFPs, freeSlots: 26,
+                level: lvl, completedSet, activeSet, curLoc, hearthLoc, hearthReady: step % 2 === 0,
+                knownFPs, freeSlots: 26, goalMode,
             };
             const clusters = buildMacroClusters(env, oracle, state);
             if (clusters.length < 3) break;
@@ -1832,18 +2036,39 @@ function collectMicroRecords(prob, solver, dest, maxStates = 4) {
 }
 
 // ---------- True Node-by-Node Level 1 -> 60 Archetype Campaign Simulator ----------
-function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microModel, noiseScale = 0, seed = 42) {
+function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microModel, noiseScale = 0, seed = 42, goalMode = "leveling") {
     const rng = makeRng(seed);
     const { faction, raceBit, classFile } = arch;
+    const fShort = faction === "Alliance" ? "A" : "H";
     const isNeural = policyName === "neural";
 
     const completedSet = new Set();
     const activeMap = new Map(); // qID -> { q, doneObj: Set, readyToTurnIn: bool }
     const knownFPs = new Set(arch.startFPs || []);
     const discoveredZones = new Set([arch.startZone]);
+    const completedDungeons = new Set();
+    const repMap = new Map();
+
+    const skills = new Map();
+    const skillCaps = new Map();
+    for (const sid of (arch.professions || [129])) {
+        skills.set(sid, 1);
+        skillCaps.set(sid, 75);
+    }
 
     let level = 1;
     let curXP = 0;
+    let lastTrainedLevel = 1;
+    let classKitTTKMult = 1.0;
+    let copper = 0;
+    let totalCopperEarned = 0;
+    let hasMount40 = false;
+    let mount40Level = null;
+    let timbermawUnlocked = false;
+    let dungeonsRun = 0;
+    let dungeonBuffUntilLevel = 0;
+    let classQuestsDone = 0;
+
     let elapsedSec = 0;
     let totalTravelSec = 0;
     let totalWorkSec = 0;
@@ -1875,8 +2100,63 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
     };
     discoverNear(curLoc, 380);
 
+    const checkAutoMount40 = () => {
+        if (!hasMount40 && level >= 40 && copper >= 900000) {
+            copper -= 900000;
+            hasMount40 = true;
+            mount40Level = level;
+        }
+    };
+
+    const advanceProfessions = (delta = 1) => {
+        for (const [sid, rank] of skills.entries()) {
+            const cap = skillCaps.get(sid) || 75;
+            if (rank < cap) skills.set(sid, Math.min(cap, rank + delta));
+        }
+    };
+
+    const applyArrivalServices = (loc) => {
+        // Class Trainer visit at even levels when near a friendly trainer
+        const evenCap = level - (level % 2);
+        if (evenCap >= 2 && evenCap > lastTrainedLevel) {
+            const trs = (env.classTrainers && env.classTrainers[classFile]) || [];
+            for (const tr of trs) {
+                if ((tr.faction === "Both" || tr.faction === faction) && tr.loc && oracle.planarYards(loc, tr.loc) <= 580) {
+                    const fee = Math.min(copper, evenCap * 65);
+                    copper -= fee;
+                    lastTrainedLevel = evenCap;
+                    trainerStops++;
+                    elapsedSec += 25;
+                    totalWorkSec += 25;
+                    break;
+                }
+            }
+        }
+        // Profession Trainers & Books within 580y
+        for (const pt of env.professions.trainers || []) {
+            if (!skills.has(pt.skillID)) continue;
+            if (pt.faction !== "B" && pt.faction !== fShort) continue;
+            const curCap = skillCaps.get(pt.skillID) || 75;
+            const sk = skills.get(pt.skillID) || 1;
+            if (pt.maxCap > curCap && sk >= curCap - 15 && pt.loc && oracle.planarYards(loc, pt.loc) <= 580) {
+                skillCaps.set(pt.skillID, pt.maxCap);
+                elapsedSec += 15;
+                totalWorkSec += 15;
+            }
+        }
+        for (const recp of env.professions.recipes || []) {
+            if (!recp.exactCap || !skills.has(recp.skillID)) continue;
+            if (recp.faction !== "B" && recp.faction !== fShort) continue;
+            const curCap = skillCaps.get(recp.skillID) || 75;
+            const sk = skills.get(recp.skillID) || 1;
+            if (curCap === recp.exactCap && sk >= recp.minSkill && recp.loc && oracle.planarYards(loc, recp.loc) <= 580) {
+                skillCaps.set(recp.skillID, 225);
+            }
+        }
+    };
+
     const events = [];
-    const pushEvent = (zoneID, loc, enterLvl, mode, trSec, wkSec, xpGain, qCount) => {
+    const pushEvent = (zoneID, loc, enterLvl, mode, trSec, wkSec, xpGain, qCount, extra = null) => {
         const zMeta = env.zoneByID.get(zoneID);
         const zName = (zMeta && zMeta.name) || `Zone ${zoneID}`;
         const cont = loc.i === 0 ? "EK" : (loc.i === 1 ? "KAL" : "ISL");
@@ -1887,6 +2167,7 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
             zoneID, zName, cont, Math.round(loc.wx), Math.round(loc.wy),
             enterLvl, level, mode, qCount, Math.round(xpGain),
             Number((elapsedSec / 3600).toFixed(2)), Math.round(trSec), Math.round(wkSec),
+            extra,
         ]);
     };
 
@@ -1895,12 +2176,16 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
     const clusterKeyOf = (c) => `${c.uiMapID}:${Math.round(c.centroid.wx / 200)}:${Math.round(c.centroid.wy / 200)}`;
 
     for (let step = 0; step < MAX_CLUSTERS && level < 60; step++) {
+        checkAutoMount40();
         const hearthReady = elapsedSec >= hearthCooldownAt;
         const activeIDs = new Set(activeMap.keys());
         const freeSlots = Math.max(0, 40 - activeMap.size);
+        const engSkill = skills.get(202) || 0;
         const state = {
             faction, raceBit, classFile, level, completedSet,
             activeSet: activeIDs, activeMap, curLoc, hearthLoc, hearthReady, knownFPs, freeSlots,
+            repMap, skills, skillCaps, hasMount40, lastTrainedLevel, copper, engSkill,
+            timbermawUnlocked, goalMode, completedDungeons,
         };
 
         // Zephras Isle mainland bridge once starter island quests run low
@@ -1935,7 +2220,10 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
             totalWorkSec += grindSec;
             curXP = 0;
             level++;
-            if (level % 2 === 0 && level <= 58) trainerStops++;
+            const lootCopper = Math.round(level * 120);
+            copper += lootCopper;
+            totalCopperEarned += lootCopper;
+            checkAutoMount40();
             pushEvent(lastZoneID, curLoc, enterLvl, "walk", 0, grindSec, needXP, 0);
             continue;
         }
@@ -1943,25 +2231,37 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
         const freshClusters = clusters.filter((c) => (cooldownClusters.get(clusterKeyOf(c)) || 0) <= step);
         if (freshClusters.length > 0) clusters = freshClusters;
 
-        const speedCluster = groundSpeedForState(level, classFile);
+        const speedCluster = groundSpeedForState(level, classFile, hasMount40);
         let chosenCluster = clusters[0];
         if (isNeural) {
             const baseRateOf = (c) => {
-                let s = c.rawXPS * (c.localLoopCount > 0 ? 1 + 0.08 * c.localLoopCount : 1);
-                if (c.turninCount > 0) s *= (c.travelSec <= 45 ? 2.10 : 1.85);
-                else if (c.hasActiveWork) s *= 1.30;
-                if (c.uiMapID === lastZoneID) s *= 1.22;
-                else if (c.instanceID !== curLoc.i) s *= 0.88;
+                const pDist = oracle.planarYards(curLoc, c.centroid);
+                const estTr = Number.isFinite(pDist)
+                    ? (pDist <= 1400 ? c.travelSec : (0.90 * (pDist / speedCluster) + 0.10 * c.travelSec))
+                    : (c.travelSec * 1.18);
+                let rawImmXP = c.isDungeonRun ? c.dungeonXP : 0;
+                for (const q of c.quests) rawImmXP += computeQuestCombatAndXP(q, level).questXP;
+                let objectiveVal = rawImmXP;
+                if (goalMode === "gold") {
+                    objectiveVal = rawImmXP * 0.45 + (c.totalCopper || 0) * 1.25 + (c.profOrMountEcon || 0) * 1800;
+                } else if (goalMode === "dungeons") {
+                    objectiveVal = rawImmXP * (c.isDungeonRun ? 1.55 : 0.90) + (c.repOrDungeonSynergy || 0) * 1200;
+                } else if (goalMode === "completionist") {
+                    objectiveVal = rawImmXP + c.questCount * Math.max(250, 22 * level);
+                } else if (goalMode === "reputation") {
+                    objectiveVal = rawImmXP + (c.repOrDungeonSynergy || 0) * 2600;
+                }
+                let s = objectiveVal / Math.max(10, estTr + c.workSec);
+                if (c.turninCount > 0) s *= 1.35;
+                if (c.uiMapID === lastZoneID) s *= 1.09;
+                if (c.localLoopCount > 0) s *= (1 + 0.04 * c.localLoopCount);
                 return s;
             };
-            const byBase = [...clusters].sort((a, b) => baseRateOf(b) - baseRateOf(a)).slice(0, 16);
-            const fpNear = clusters.filter((c) => c.discoversFP).sort((a, b) => a.travelSec - b.travelSec).slice(0, 2);
-            const shortlist = [...new Set([...byBase, ...fpNear])];
             let bestVal = -Infinity;
-            for (const c of shortlist) {
+            for (const c of clusters) {
                 const feat = extractMacroFeatures(c, state);
                 const reg = forwardGeneric(macroModel, feat);
-                const mult = clamp(1.15 - 0.0055 * reg, 0.86, 1.16);
+                const mult = Math.exp(clamp(-0.015 * reg, -0.55, 0.55));
                 const val = baseRateOf(c) * mult;
                 if (val > bestVal) { bestVal = val; chosenCluster = c; }
             }
@@ -1970,13 +2270,65 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
             for (const c of clusters) {
                 const pDist = oracle.planarYards(curLoc, c.centroid);
                 const estTr = Number.isFinite(pDist) ? (pDist / speedCluster) : (c.travelSec * 1.18);
-                let rawImmXP = 0;
+                let rawImmXP = c.isDungeonRun ? c.dungeonXP : 0;
                 for (const q of c.quests) rawImmXP += computeQuestCombatAndXP(q, level).questXP;
-                let s = rawImmXP / Math.max(10, estTr + c.workSec);
+                let objectiveVal = rawImmXP;
+                if (goalMode === "gold") {
+                    objectiveVal = rawImmXP * 0.45 + (c.totalCopper || 0) * 1.25 + (c.profOrMountEcon || 0) * 1800;
+                } else if (goalMode === "dungeons") {
+                    objectiveVal = rawImmXP * (c.isDungeonRun ? 1.55 : 0.90) + (c.repOrDungeonSynergy || 0) * 1200;
+                } else if (goalMode === "completionist") {
+                    objectiveVal = rawImmXP + c.questCount * Math.max(250, 22 * level);
+                } else if (goalMode === "reputation") {
+                    objectiveVal = rawImmXP + (c.repOrDungeonSynergy || 0) * 2600;
+                }
+                let s = objectiveVal / Math.max(10, estTr + c.workSec);
                 if (c.turninCount > 0) s *= 1.35;
                 if (c.uiMapID === lastZoneID) s *= 1.08;
                 if (s > bestVal) { bestVal = s; chosenCluster = c; }
             }
+        }
+
+        // Consolidated Dungeon Run Execution
+        if (chosenCluster.isDungeonRun) {
+            const dng = chosenCluster.dungeon;
+            const tr = oracle.estimateMultiModalTravel(curLoc, dng.ent, {
+                faction, raceBit, level, classFile, speed: speedCluster, knownFPs, hearthLoc,
+                hearthReady, hasMount40, engSkill, timbermawUnlocked,
+            });
+            if (tr.mode === "taxi") flightHops++;
+            else if (tr.mode === "boat" || tr.mode === "zeppelin" || tr.mode === "tram") boatZepHops++;
+            else if (tr.mode === "teleport") teleportUses++;
+            else if (tr.mode === "hearth") { hearthUses++; hearthCooldownAt = elapsedSec + 3600; }
+
+            const dWork = chosenCluster.dungeonWorkSec;
+            const dXP = chosenCluster.dungeonXP;
+            const dCopper = chosenCluster.totalCopper;
+            const enterLvl = level;
+            elapsedSec += tr.sec + dWork;
+            totalTravelSec += tr.sec;
+            totalWorkSec += dWork;
+            curLoc = { ...dng.ent };
+            discoverNear(curLoc, 450);
+            applyArrivalServices(curLoc);
+
+            completedDungeons.add(dng.id);
+            dungeonsRun++;
+            dungeonBuffUntilLevel = Math.max(dungeonBuffUntilLevel, level + 6);
+            for (const qm of chosenCluster.dungeonQuests) completedSet.add(qm.id);
+            curXP += dXP;
+            copper += dCopper;
+            totalCopperEarned += dCopper;
+            advanceProfessions(4);
+            while (level < 60 && curXP >= XP_TO_NEXT[level]) {
+                curXP -= XP_TO_NEXT[level];
+                level++;
+            }
+            checkAutoMount40();
+            pushEvent(chosenCluster.uiMapID, curLoc, enterLvl, "dungeon", tr.sec, dWork, dXP, chosenCluster.dungeonQuests.length, { dungeon: dng.name });
+            lastZoneID = chosenCluster.uiMapID;
+            discoveredZones.add(chosenCluster.uiMapID);
+            continue;
         }
 
         // Expand cluster + nearby ready turnins/active objectives (<=550y) into concrete nodes
@@ -1997,7 +2349,6 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
                     localNodes.push({ key: ob.id, kind: "objective", qID: q.qID, loc: ob.l, workSec: ob.w || 40, qRec: q });
                 }
             }
-            // Emit turnin when in cluster zone, within 950y, or explicitly targeted as a readyToTurnIn cluster
             const tDist = oracle.planarYards(chosenCluster.centroid, q.t);
             const forceTurnin = actObj && actObj.readyToTurnIn && clusterQSet.has(q.qID);
             if (forceTurnin || ((tDist <= 950 || q.t.m === chosenCluster.uiMapID) && q.t.i === chosenCluster.instanceID)) {
@@ -2016,7 +2367,6 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
             continue;
         }
 
-        // Opportunistic new-zone FP discovery & innkeeper bind on arrival
         const zMeta = env.zoneByID.get(chosenCluster.uiMapID);
         if (chosenCluster.uiMapID !== lastZoneID && zMeta && zMeta.questCount >= 10) {
             const zInn = faction === "Alliance" ? zMeta.hearthA : zMeta.hearthH;
@@ -2028,9 +2378,17 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
         let clusterTravel = 0, clusterWork = 0, clusterXP = 0, completedInCluster = 0;
         let primaryMode = chosenCluster.travelMode;
         const enterLevel = level;
-        const speed = groundSpeedForState(level, classFile);
+        const speed = groundSpeedForState(level, classFile, hasMount40);
         const zm = env.zoneMobLevels[String(chosenCluster.uiMapID)];
         const aggroMult = (zm && zm.min > level + 1) ? (1.0 + 0.25 * (zm.min - level)) : 1.0;
+
+        // Domain combat efficiency multipliers (untrained even levels, class quest gear, First Aid, dungeon blue loot)
+        const untrainedPairs = Math.max(0, Math.floor((level - lastTrainedLevel) / 2));
+        const trainPenalty = 1.0 + Math.min(0.22, untrainedPairs * 0.055);
+        const faSkill = skills.get(129) || 0;
+        const firstAidMult = faSkill >= 225 ? 0.89 : (faSkill >= 150 ? 0.94 : 1.0);
+        const gearMult = level <= dungeonBuffUntilLevel ? 0.95 : 1.0;
+        const domainWorkMult = classKitTTKMult * trainPenalty * firstAidMult * gearMult;
 
         const isNodeReady = (n) => {
             if (doneLocal.has(n.key)) return false;
@@ -2052,36 +2410,87 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
 
             let chosenN = ready[0];
             if (isNeural && ready.length > 1) {
-                const winQ = [];
-                const seenQ = new Set();
-                for (const n of ready) if (!seenQ.has(n.qID) && winQ.length < 4) { seenQ.add(n.qID); winQ.push(n.qRec); }
-                const subAct = new Set(activeMap.keys());
-                const subBefore = new Set();
-                for (const q of winQ) for (const p of q.pa) if (!seenQ.has(p)) subBefore.add(p);
-                const progMap = new Map();
-                for (const q of winQ) {
-                    const act = activeMap.get(q.qID);
-                    if (act) for (const doneId of act.doneObj) progMap.set(doneId, 1.0);
+                const hearthAvailNow = elapsedSec >= hearthCooldownAt;
+                const remLocal = localNodes.filter((n) => !doneLocal.has(n.key));
+                const readySorted = [...ready].sort((a, b) => oracle.planarYards(curLoc, a.loc) - oracle.planarYards(curLoc, b.loc));
+                chosenN = readySorted[0];
+                const winNodes = readySorted.slice(0, 12);
+                if (winNodes.length < 12) {
+                    const extra = remLocal.filter((n) => !winNodes.includes(n))
+                        .sort((a, b) => oracle.planarYards(curLoc, a.loc) - oracle.planarYards(curLoc, b.loc));
+                    for (const en of extra) { if (winNodes.length >= 12) break; winNodes.push(en); }
                 }
-                const subProb = buildMicroSubproblem(env, oracle, {
-                    quests: winQ, faction, raceBit, classFile, playerLevel: level,
-                    startLoc: curLoc, hearthLoc, hearthReady: elapsedSec >= hearthCooldownAt,
-                    knownFPs, activeSet: subAct, completedBefore: subBefore, progressMap: progMap,
-                    freeSlots: Math.max(0, 40 - activeMap.size), xpPct: curXP / Math.max(1, XP_TO_NEXT[level] || 1000),
-                    classUrgentQID: null,
-                });
-                if (subProb) {
-                    const feats = extractMicroFeatures(subProb, 0, subProb.startLocIdx, elapsedSec >= hearthCooldownAt, subProb.startLocIdx);
-                    let bestSc = Infinity, bestKey = ready[0].key;
-                    for (const [ci, f] of feats.entries()) {
-                        const it = subProb.items[ci];
-                        if (ready.some((r) => r.key === it.key)) {
-                            const sc = forwardGeneric(microModel, f);
-                            if (sc < bestSc) { bestSc = sc; bestKey = it.key; }
+                const locs = [];
+                const lMap = new Map();
+                const intern = (l) => {
+                    const lk = `${l.i}:${l.wx.toFixed(1)}:${l.wy.toFixed(1)}`;
+                    if (!lMap.has(lk)) { lMap.set(lk, locs.length); locs.push(l); }
+                    return lMap.get(lk);
+                };
+                const startLocIdx = intern(curLoc);
+                const hearthLocIdx = intern(hearthLoc);
+                const items = winNodes.map((n, wi) => ({
+                    idx: wi, key: n.key, kind: n.kind, qID: n.qID, loc: n.loc, locIdx: intern(n.loc),
+                    workSec: n.workSec, progress: 0, qRec: n.qRec, prereqBits: 0,
+                }));
+                const itemByNodeKey = new Map(items.map((it) => [it.key, it.idx]));
+                const readyKeys = new Set(ready.map((r) => r.key));
+                for (const it of items) {
+                    if (!readyKeys.has(it.key)) {
+                        let pre = 0;
+                        const pWi = itemByNodeKey.get(`pickup:${it.qID}`);
+                        if (it.kind === "objective" && pWi !== undefined) pre |= (1 << pWi);
+                        else if (it.kind === "turnin") {
+                            if (pWi !== undefined) pre |= (1 << pWi);
+                            for (const o of it.qRec.ob) {
+                                const oWi = itemByNodeKey.get(o.id);
+                                if (oWi !== undefined) pre |= (1 << oWi);
+                            }
                         }
+                        it.prereqBits = pre || (1 << 29);
                     }
-                    chosenN = ready.find((r) => r.key === bestKey) || ready[0];
                 }
+                const nL = locs.length;
+                const trCtxNoH = { faction, raceBit, level, classFile, speed, knownFPs, hearthLoc, hearthReady: false, hasMount40, engSkill, timbermawUnlocked };
+                const trCtxH = { ...trCtxNoH, hearthReady: true };
+                const travelNoH = Array.from({ length: nL }, (_, i) => Array.from({ length: nL }, (__, j) =>
+                    i === j ? { sec: 0, walkSec: 0, mode: "walk" } : oracle.estimateMultiModalTravel(locs[i], locs[j], trCtxNoH)));
+                const travelWithH = hearthAvailNow
+                    ? Array.from({ length: nL }, (_, i) => Array.from({ length: nL }, (__, j) =>
+                        i === j ? { sec: 0, walkSec: 0, mode: "walk" } : oracle.estimateMultiModalTravel(locs[i], locs[j], trCtxH)))
+                    : travelNoH;
+                const planarMat = Array.from({ length: nL }, (_, i) => Float64Array.from({ length: nL }, (__, j) => {
+                    const pd = oracle.planarYards(locs[i], locs[j]);
+                    return Number.isFinite(pd) ? pd : 6000;
+                }));
+                const unlocksMap = new Map();
+                for (const it of items) {
+                    if (!unlocksMap.has(it.qID)) {
+                        const kids = [];
+                        for (const kt of items) if (kt.kind === "pickup" && kt.qRec.pa.includes(it.qID)) kids.push(kt.idx);
+                        unlocksMap.set(it.qID, kids);
+                    }
+                }
+                const urgentCq = winNodes.find((n) => n.qRec.cq && (n.qRec.cq.t === "critical" || n.qRec.cq.t === "recommended"));
+                const subProb = {
+                    env, items, itemByNodeKey, n: items.length, qSet: new Set(winNodes.map((n) => n.qID)),
+                    activeSet: new Set(activeMap.keys()), completedBefore: completedSet,
+                    locs, startLocIdx, hearthLocIdx, hearthReady: hearthAvailNow,
+                    freeSlots: Math.max(0, 40 - activeMap.size), playerLevel: level,
+                    xpPct: curXP / Math.max(1, XP_TO_NEXT[level] || 1000),
+                    classUrgentQID: urgentCq ? urgentCq.qID : null, unlocksMap,
+                    travelNoH, travelWithH, planarMat,
+                };
+                const feats = extractMicroFeatures(subProb, 0, startLocIdx, hearthAvailNow, startLocIdx);
+                let bestSc = Infinity, bestKey = chosenN.key;
+                for (const [ci, f] of feats.entries()) {
+                    const it = subProb.items[ci];
+                    if (readyKeys.has(it.key)) {
+                        const sc = forwardGeneric(microModel, f);
+                        if (sc < bestSc) { bestSc = sc; bestKey = it.key; }
+                    }
+                }
+                chosenN = ready.find((r) => r.key === bestKey) || chosenN;
             } else if (!isNeural && ready.length > 1) {
                 let bestSc = Infinity;
                 for (const r of ready) {
@@ -2093,7 +2502,7 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
 
             const tr = oracle.estimateMultiModalTravel(curLoc, chosenN.loc, {
                 faction, raceBit, level, classFile, speed, knownFPs, hearthLoc,
-                hearthReady: elapsedSec >= hearthCooldownAt,
+                hearthReady: elapsedSec >= hearthCooldownAt, hasMount40, engSkill, timbermawUnlocked,
             });
             if (tr.mode === "taxi") flightHops++;
             else if (tr.mode === "boat" || tr.mode === "zeppelin" || tr.mode === "tram") boatZepHops++;
@@ -2108,8 +2517,7 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
             const comb = computeQuestCombatAndXP(chosenN.qRec, level);
             if (chosenN.kind === "objective") {
                 const noise = noiseScale > 0 ? (1 + (rng() * 2 - 1) * noiseScale) : 1.0;
-                stepW = stepW * comb.ttkMult * aggroMult * noise;
-                // Co-progress synergy discount if overlapping quest is simultaneously active
+                stepW = stepW * comb.ttkMult * aggroMult * domainWorkMult * noise;
                 for (const s of (env.synergyByObjID.get(chosenN.key) || [])) {
                     if (activeMap.has(s.pQID) && s.pQID !== chosenN.qID) {
                         stepW = Math.max(5, stepW - 0.45 * s.saveSec);
@@ -2127,6 +2535,7 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
             doneLocal.add(chosenN.key);
             curLoc = { ...chosenN.loc };
             discoverNear(curLoc, 380);
+            applyArrivalServices(curLoc);
 
             if (chosenN.kind === "pickup") {
                 activeMap.set(chosenN.qID, { q: chosenN.qRec, doneObj: new Set(), readyToTurnIn: chosenN.qRec.ob.length === 0 });
@@ -2139,10 +2548,17 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
                 const objXP = Math.round((45 + level * 5) * 6.5 * comb.xpDecay);
                 curXP += objXP;
                 clusterXP += objXP;
+                const lootC = Math.round(level * 45 + (chosenN.qRec.ql || level) * 18);
+                copper += lootC;
+                totalCopperEarned += lootC;
+                advanceProfessions(2);
                 objSinceVendor++;
                 if (objSinceVendor >= 18) {
                     objSinceVendor = 0;
                     vendorStops++;
+                    const vendorLoot = Math.round(1200 + level * 320);
+                    copper += vendorLoot;
+                    totalCopperEarned += vendorLoot;
                     elapsedSec += 30;
                     totalWorkSec += 30;
                     clusterWork += 30;
@@ -2153,18 +2569,34 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
                 completedInCluster++;
                 curXP += comb.questXP;
                 clusterXP += comb.questXP;
+                const qCopper = estimateQuestCopper(chosenN.qRec, level);
+                copper += qCopper;
+                totalCopperEarned += qCopper;
+                for (const rp of (chosenN.qRec.rep || [])) {
+                    const nextR = (repMap.get(rp.f) || 0) + (rp.a || 0);
+                    repMap.set(rp.f, nextR);
+                    if (rp.f === 576 && nextR >= 3000) timbermawUnlocked = true;
+                }
+                if (chosenN.qRec.cq) {
+                    classQuestsDone++;
+                    if (chosenN.qRec.cq.t === "critical" || chosenN.qRec.cq.t === "recommended") {
+                        classKitTTKMult = Math.max(0.82, classKitTTKMult * 0.93);
+                    }
+                    if (level >= 40 && (classFile === "PALADIN" || classFile === "WARLOCK") && !hasMount40) {
+                        hasMount40 = true;
+                        mount40Level = level;
+                    }
+                }
+                if (chosenN.qRec.pq && chosenN.qRec.pq.t === "major" && skills.has(chosenN.qRec.pq.sid)) {
+                    skillCaps.set(chosenN.qRec.pq.sid, 300);
+                }
             }
 
             while (level < 60 && curXP >= XP_TO_NEXT[level]) {
                 curXP -= XP_TO_NEXT[level];
                 level++;
-                if (level % 2 === 0 && level <= 58) {
-                    trainerStops++;
-                    elapsedSec += 35;
-                    totalWorkSec += 35;
-                    clusterWork += 35;
-                }
             }
+            checkAutoMount40();
             if (level >= 60) break;
         }
 
@@ -2183,7 +2615,7 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
     const timeline = [];
     for (const ev of events) {
         const last = timeline[timeline.length - 1];
-        if (last && last[0] === ev[0] && last[7] === ev[7] && ev[6] - last[5] <= 2) {
+        if (last && last[0] === ev[0] && last[7] === ev[7] && ev[6] - last[5] <= 2 && last[7] !== "dungeon") {
             last[6] = ev[6];
             last[8] += ev[8];
             last[9] += ev[9];
@@ -2200,6 +2632,8 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
         xpHr: bracketSec[idx] > 60 ? Math.round(xp / (bracketSec[idx] / 3600)) : 0,
         hours: Number((bracketSec[idx] / 3600).toFixed(2)),
     }));
+    let profMaxSkill = 0;
+    for (const sk of skills.values()) if (sk > profMaxSkill) profMaxSkill = sk;
 
     return {
         id: arch.id,
@@ -2207,6 +2641,7 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
         faction,
         classFile,
         policy: policyName,
+        goalMode,
         finalLevel: level,
         questsCompleted: completedSet.size,
         zonesVisited: discoveredZones.size,
@@ -2214,6 +2649,13 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
         travelHours: Number((totalTravelSec / 3600).toFixed(2)),
         workHours: Number((totalWorkSec / 3600).toFixed(2)),
         avgXPHr: Math.round(events.reduce((a, e) => a + e[9], 0) / Math.max(0.1, elapsedSec / 3600)),
+        goldEarned: Number((totalCopperEarned / 10000).toFixed(1)),
+        goldPerHr: Number(((totalCopperEarned / 10000) / Math.max(0.1, elapsedSec / 3600)).toFixed(2)),
+        mount40Level: mount40Level || (hasMount40 ? 40 : null),
+        profMaxSkill,
+        dungeonsRun,
+        classQuestsDone,
+        repUnlocked: timbermawUnlocked ? 1 : 0,
         flightHops,
         boatZepHops,
         teleportUses,
@@ -2521,7 +2963,31 @@ function computeFeatureImportances(model, valRecords, featNames) {
     return out;
 }
 
-function writeLuaWeights(microModel, microSummary, macroModel, macroSummary, env) {
+function packParams(model) {
+    const p = model.params;
+    const keys = model.h2Dim > 0 ? ["wLin", "W1", "b1", "W2", "b2", "W3", "b3"] : ["wLin", "W1", "b1", "W2", "b2"];
+    let total = 0;
+    for (const k of keys) total += p[k].length;
+    const out = new Float64Array(total);
+    let off = 0;
+    for (const k of keys) {
+        out.set(p[k], off);
+        off += p[k].length;
+    }
+    return out;
+}
+
+function unpackParams(model, flat) {
+    const p = model.params;
+    const keys = model.h2Dim > 0 ? ["wLin", "W1", "b1", "W2", "b2", "W3", "b3"] : ["wLin", "W1", "b1", "W2", "b2"];
+    let off = 0;
+    for (const k of keys) {
+        p[k].set(flat.subarray(off, off + p[k].length));
+        off += p[k].length;
+    }
+}
+
+function writeLuaWeights(microModel, microSummary, macroModel, macroSummary, env, esSummary = null) {
     const round6 = (v) => Number(v.toFixed(6));
     const fmtArr = (arr) => {
         const parts = [];
@@ -2531,18 +2997,18 @@ function writeLuaWeights(microModel, microSummary, macroModel, macroSummary, env
     const p = microModel.params;
     const mp = macroModel.params;
     const lines = [
-        "-- Auto-generated by tools/ml/train_neural_solver.mjs (v3 High-Fidelity Multi-Modal) — do not hand-edit.",
-        "-- Whole-World Hierarchical Neural Scorer: Micro (28->32->16->1) + Macro Cluster (16->24->1).",
+        "-- Auto-generated by tools/ml/train_neural_solver.mjs (v4 Multi-Core ES/RL + Full WoW Domain) — do not hand-edit.",
+        "-- Whole-World Hierarchical Neural Scorer: Micro (28->32->16->1) + Macro Cluster (22->32->16->1).",
         "local _, CR = ...",
         "CR = CR or _G.ChronoRoute",
         "",
         "CR.ModelWeights = {",
-        `    version = 3,`,
+        `    version = 4,`,
         `    nFeatures = ${N_MICRO_FEATURES},`,
         `    h1Dim = ${MICRO_H1},`,
         `    h2Dim = ${MICRO_H2},`,
         `    trainedAt = ${JSON.stringify(new Date().toISOString())},`,
-        `    worldCoverage = { zones = ${env.zones.length}, quests = ${env.quests.length}, synergies = ${env.synergies.length}, archetypes = ${ARCHETYPES.length}, factions = { "Alliance", "Horde" }, levelMin = 1, levelMax = 60 },`,
+        `    worldCoverage = { zones = ${env.zones.length}, quests = ${env.quests.length}, synergies = ${env.synergies.length}, dungeons = ${(env.dungeons || []).length}, archetypes = ${ARCHETYPES.length}, factions = { "Alliance", "Horde" }, levelMin = 1, levelMax = 60 },`,
         `    metrics = { top1Acc = ${microSummary.top1Acc}, nearOptimalAcc = ${microSummary.nearOptimalAcc}, meanRegretSec = ${microSummary.meanRegretSec}, valStates = ${microSummary.states} },`,
         `    featureNames = { ${MICRO_FEATURE_NAMES.map((n) => JSON.stringify(n)).join(", ")} },`,
         `    wLin = ${fmtArr(p.wLin)},`,
@@ -2555,13 +3021,16 @@ function writeLuaWeights(microModel, microSummary, macroModel, macroSummary, env
         `    macro = {`,
         `        nFeatures = ${N_MACRO_FEATURES},`,
         `        h1Dim = ${MACRO_H1},`,
-        `        metrics = { top1Acc = ${macroSummary.top1Acc}, nearOptimalAcc = ${macroSummary.nearOptimalAcc}, meanRegretSec = ${macroSummary.meanRegretSec}, valStates = ${macroSummary.states} },`,
+        `        h2Dim = ${MACRO_H2},`,
+        `        metrics = { top1Acc = ${macroSummary.top1Acc}, nearOptimalAcc = ${macroSummary.nearOptimalAcc}, meanRegretSec = ${macroSummary.meanRegretSec}, valStates = ${macroSummary.states}, esMeanHours = ${esSummary ? esSummary.bestMeanHours : 0} },`,
         `        featureNames = { ${MACRO_FEATURE_NAMES.map((n) => JSON.stringify(n)).join(", ")} },`,
         `        wLin = ${fmtArr(mp.wLin)},`,
         `        W1 = ${fmtArr(mp.W1)},`,
         `        b1 = ${fmtArr(mp.b1)},`,
         `        W2 = ${fmtArr(mp.W2)},`,
-        `        b2 = ${round6(mp.b2[0])},`,
+        `        b2 = ${fmtArr(mp.b2)},`,
+        `        W3 = ${fmtArr(mp.W3)},`,
+        `        b3 = ${round6(mp.b3[0])},`,
         `    },`,
         "}",
         "",
@@ -2569,202 +3038,646 @@ function writeLuaWeights(microModel, microSummary, macroModel, macroSummary, env
     fs.writeFileSync(WEIGHTS_OUT, lines.join("\n"), "utf8");
 }
 
-function main() {
-    const flags = parseCliFlags(process.argv.slice(2));
-    const rng = makeRng(flags.seed);
+// ---------- Worker Thread Pool Engine (24 Workers) ----------
+class WorkerPool {
+    constructor(workerCount, workerInitData) {
+        this.workers = [];
+        this.idle = [];
+        this.queue = [];
+        this.pending = new Map();
+        this.nextJobId = 1;
 
-    console.log("Exporting Whole-World v3 Forever environment (zones, mob levels, race masks, FP network, transports)...");
-    const tExport = Date.now();
-    const env = loadWorldEnv();
-    const oracle = new WorldTravelOracle(env);
-    console.log(`Loaded world (${env.zones.length} zones, ${env.quests.length} quests, ${env.synergies.length} synergies, ${env.travel.flightNodes.length} FPs, ${env.travel.transports.length} transports) in ${Date.now() - tExport} ms.`);
-
-    // 1. Macro Cluster Dataset (4,200 init + 2 DAgger rounds -> ~5,000+ states)
-    console.log("Generating Whole-World Macro Cluster dataset (8 Race/Class archetypes, known-FP subgraphs, Lvl 1-60)...");
-    const tMacro = Date.now();
-    const macroData = generateMacroDataset(env, oracle, rng, 4200, 850);
-    const macroModel = createModel(rng, N_MACRO_FEATURES, MACRO_H1, 0);
-    const macroHistory = [];
-    const macroBest = { score: -Infinity, metric: null, params: null };
-    trainEpochs(macroModel, macroData.trainRecords, macroData.valRecords, 48, 0.015, rng, macroHistory, "Macro Init", macroBest);
-    for (let r = 1; r <= 2; r++) {
-        const addedRecs = collectMacroDaggerRecords(env, oracle, macroModel, rng, 280);
-        for (const rec of addedRecs) macroData.trainRecords.push(rec);
-        trainEpochs(macroModel, macroData.trainRecords, macroData.valRecords, 24, 0.008 / r, rng, macroHistory, `Macro DAgger ${r}`, macroBest);
-    }
-    if (macroBest.params) macroModel.params = macroBest.params;
-    const macroMetric = macroBest.metric || macroHistory[macroHistory.length - 1];
-    console.log(`  Macro Model (${macroData.trainRecords.length} train / ${macroData.valRecords.length} val in ${Date.now() - tMacro} ms): Top1=${macroMetric.top1Acc}%, NearOpt=${macroMetric.nearOptimalAcc}%, MeanRegret=${macroMetric.meanRegretSec}s`);
-
-    // 2. Micro Held-Karp DP Dataset (14,500 init + 4 DAgger rounds -> ~21,000+ states)
-    console.log("Sampling 6x Whole-World Multi-Modal Micro subproblems + Exact Held-Karp DP Teacher...");
-    const tMicro = Date.now();
-    const trainRecords = [];
-    const valRecords = [];
-    let attempts = 0;
-    while ((trainRecords.length < 14500 || valRecords.length < 2400) && attempts < 28000) {
-        attempts++;
-        const prob = sampleWorldMicroSubproblem(env, oracle, rng, attempts);
-        if (!prob) continue;
-        const solver = solveExactHeldKarpDP(prob);
-        const dest = (valRecords.length < 2400 && attempts % 6 === 0) ? valRecords : trainRecords;
-        collectMicroRecords(prob, solver, dest, 4);
-    }
-    const dpMs = Date.now() - tMicro;
-    console.log(`  Micro DP generated ${trainRecords.length} train + ${valRecords.length} val records in ${dpMs} ms.`);
-
-    const microModel = createModel(rng, N_MICRO_FEATURES, MICRO_H1, MICRO_H2);
-    const microHistory = [];
-    const microBest = { score: -Infinity, metric: null, params: null };
-    trainEpochs(microModel, trainRecords, valRecords, flags.epochs, 0.012, rng, microHistory, "Init Imitation", microBest);
-    let lastMicro = microHistory[microHistory.length - 1];
-    console.log(`  Micro Round 0 Val: Top1=${lastMicro.top1Acc}%, NearOpt=${lastMicro.nearOptimalAcc}%, MeanRegret=${lastMicro.meanRegretSec}s`);
-
-    const daggerStats = [{ round: 0, addedStates: trainRecords.length, ...lastMicro }];
-    for (let r = 1; r <= flags.rounds; r++) {
-        let added = 0;
-        for (let ep = 0; ep < 550; ep++) {
-            const prob = sampleWorldMicroSubproblem(env, oracle, rng, r * 10000 + ep);
-            if (!prob) continue;
-            const solver = solveExactHeldKarpDP(prob);
-            let curMask = 0, curLoc = prob.startLocIdx, curHearth = prob.hearthReady;
-            const full = (1 << prob.n) - 1;
-            let guard = 0;
-            while (curMask !== full && guard < prob.n) {
-                guard++;
-                const feats = extractMicroFeatures(prob, curMask, curLoc, curHearth, prob.startLocIdx);
-                if (feats.size <= 1) break;
-                let bestPred = Infinity, chosenIdx = -1;
-                for (const [ci, f] of feats.entries()) {
-                    const sc = forwardGeneric(microModel, f);
-                    if (sc < bestPred) { bestPred = sc; chosenIdx = ci; }
+        for (let i = 0; i < workerCount; i++) {
+            const w = new Worker(fileURLToPath(import.meta.url), {
+                workerData: { ...workerInitData, workerId: i },
+            });
+            w.on("message", (msg) => {
+                const entry = this.pending.get(msg.jobId);
+                if (entry) {
+                    this.pending.delete(msg.jobId);
+                    if (msg.error) entry.reject(new Error(msg.error));
+                    else entry.resolve(msg.result);
                 }
-                const qs = solver.qValues(curMask, curLoc, curHearth);
-                const chosenQ = qs.find((q) => q.candIdx === chosenIdx);
-                if (chosenQ && chosenQ.regret > 1.0 && qs.length >= 2) {
-                    const cands = [];
-                    for (const q of qs) {
-                        const f = feats.get(q.candIdx);
-                        if (f) cands.push({ feat: f, regret: Math.min(250, q.regret) });
-                    }
-                    if (cands.length >= 2) { trainRecords.push({ cands }); added++; }
-                }
-                if (chosenQ) {
-                    curMask |= (1 << chosenQ.candIdx);
-                    curLoc = chosenQ.step.nextLocIdx;
-                    curHearth = chosenQ.step.nextHearth;
-                } else break;
-            }
+                this.idle.push(w);
+                this._drain();
+            });
+            w.on("error", (err) => {
+                console.error(`Worker ${i} error:`, err);
+            });
+            this.workers.push(w);
+            this.idle.push(w);
         }
-        trainEpochs(microModel, trainRecords, valRecords, 22, 0.008 / r, rng, microHistory, `DAgger Round ${r}`, microBest);
-        lastMicro = microHistory[microHistory.length - 1];
-        daggerStats.push({ round: r, addedStates: added, totalStates: trainRecords.length, ...lastMicro });
-        console.log(`  Micro DAgger Round ${r} (+${added} -> ${trainRecords.length}): Top1=${lastMicro.top1Acc}%, NearOpt=${lastMicro.nearOptimalAcc}%, MeanRegret=${lastMicro.meanRegretSec}s`);
     }
 
-    if (microBest.params) {
-        microModel.params = microBest.params;
-        lastMicro = microBest.metric;
-        console.log(`  Restored peak Micro val checkpoint: Top1=${lastMicro.top1Acc}%, NearOpt=${lastMicro.nearOptimalAcc}%, MeanRegret=${lastMicro.meanRegretSec}s`);
-    }
-
-    const microFeatImp = computeFeatureImportances(microModel, valRecords, MICRO_FEATURE_NAMES);
-    const macroFeatImp = computeFeatureImportances(macroModel, macroData.valRecords, MACRO_FEATURE_NAMES);
-
-    // 3. Simulate All 8 Race/Class 1 -> 60 Node-by-Node Campaigns (Neural vs Classic)
-    console.log("Running 8 Race/Class Level 1-60 True Node-by-Node Campaigns (Neural vs Classic)...");
-    const campaigns = {};
-    for (const arch of ARCHETYPES) {
-        const neuralC = simulateWorldCampaign(env, oracle, arch, "neural", macroModel, microModel, 0, flags.seed);
-        const classicC = simulateWorldCampaign(env, oracle, arch, "classic", macroModel, microModel, 0, flags.seed);
-        campaigns[arch.id] = { neural: neuralC, classic: classicC };
-        console.log(`  [${arch.label}] Neural=${neuralC.totalHours}h (L${neuralC.finalLevel}, ${neuralC.questsCompleted}q, ${neuralC.flightHops} flights, ${neuralC.fpDiscovered} FPs, ${neuralC.boatZepHops} boats, ${neuralC.teleportUses} ports, ${neuralC.hearthUses} HS) vs Classic=${classicC.totalHours}h (L${classicC.finalLevel})`);
-    }
-
-    // Multi-Seed Monte Carlo Check (3 perturbed seeds on Human Warrior & Orc Shaman)
-    const monteCarlo = {};
-    for (const baseId of ["human_warrior", "orc_shaman"]) {
-        const arch = ARCHETYPES.find((a) => a.id === baseId);
-        const nHrs = [], cHrs = [];
-        for (const s of [101, 202, 303]) {
-            nHrs.push(simulateWorldCampaign(env, oracle, arch, "neural", macroModel, microModel, 0.12, s).totalHours);
-            cHrs.push(simulateWorldCampaign(env, oracle, arch, "classic", macroModel, microModel, 0.12, s).totalHours);
-        }
-        const mean = (a) => Number((a.reduce((x, y) => x + y, 0) / a.length).toFixed(2));
-        const std = (a, m) => Number(Math.sqrt(a.reduce((x, y) => x + (y - m) ** 2, 0) / a.length).toFixed(2));
-        const nm = mean(nHrs), cm = mean(cHrs);
-        monteCarlo[baseId] = { neuralMean: nm, neuralStd: std(nHrs, nm), classicMean: cm, classicStd: std(cHrs, cm), runs: 3 };
-        console.log(`  Monte Carlo (3x +/-12% noise) [${arch.label}]: Neural=${nm}+/-${monteCarlo[baseId].neuralStd}h vs Classic=${cm}+/-${monteCarlo[baseId].classicStd}h`);
-    }
-
-    // 4. Micro Zone Benchmarks across 14 Forever Zones (Lvl 1-60)
-    const BENCH_IDS = [1429, 1436, 1413, 1440, 1434, 1446, 1444, 1449, 1448, 1452, 1451, 1423, 2548, 2482];
-    const benchmarkZones = [];
-    for (const zid of BENCH_IDS) {
-        const z = env.zoneByID.get(zid);
-        if (!z) continue;
-        const teacherSim = simulateFullZoneMicroBenchmark(env, oracle, z, "teacher_windowed", microModel);
-        const neuralBeamSim = simulateFullZoneMicroBenchmark(env, oracle, z, "neural_beam", microModel);
-        const classicSim = simulateFullZoneMicroBenchmark(env, oracle, z, "classic_heuristic", microModel);
-        if (!teacherSim || !neuralBeamSim || !classicSim) continue;
-        const hearthPt = (z.hearthA || z.hearthH);
-        benchmarkZones.push({
-            uiMapID: z.uiMapID,
-            name: z.name,
-            levelRange: `${z.minLevel}-${z.maxLevel}`,
-            questCount: z.questCount,
-            hearth: hearthPt ? { x: hearthPt.mx, y: hearthPt.my } : { x: 50, y: 50 },
-            results: { teacher: teacherSim, neuralBeam: neuralBeamSim, classic: classicSim },
+    run(payload) {
+        return new Promise((resolve, reject) => {
+            this.queue.push({ payload, resolve, reject });
+            this._drain();
         });
     }
 
-    writeLuaWeights(microModel, lastMicro, macroModel, macroMetric, env);
-    const luaSizeKB = Number((fs.statSync(WEIGHTS_OUT).size / 1024).toFixed(2));
+    _drain() {
+        while (this.idle.length > 0 && this.queue.length > 0) {
+            const w = this.idle.pop();
+            const job = this.queue.shift();
+            const jobId = this.nextJobId++;
+            this.pending.set(jobId, { resolve: job.resolve, reject: job.reject });
+            w.postMessage({ jobId, ...job.payload });
+        }
+    }
 
-    const microParamsCount = N_MICRO_FEATURES + MICRO_H1 * N_MICRO_FEATURES + MICRO_H1 + MICRO_H2 * MICRO_H1 + MICRO_H2 + MICRO_H2 + 1;
-    const macroParamsCount = N_MACRO_FEATURES + MACRO_H1 * N_MACRO_FEATURES + MACRO_H1 + MACRO_H1 + 1;
-
-    const metricsPayload = {
-        generatedAt: new Date().toISOString(),
-        version: 3,
-        architecture: {
-            name: "v3 Whole-World High-Fidelity Multi-Modal Macro+Micro Neural Solver",
-            nFeatures: N_MICRO_FEATURES,
-            h1Dim: MICRO_H1,
-            h2Dim: MICRO_H2,
-            macroFeatures: N_MACRO_FEATURES,
-            macroH1Dim: MACRO_H1,
-            paramCount: microParamsCount + macroParamsCount,
-            microParamCount: microParamsCount,
-            macroParamCount: macroParamsCount,
-            luaWeightsKB: luaSizeKB,
-        },
-        dataset: {
-            zonesCount: env.zones.length,
-            totalQuests: env.quests.length,
-            totalSynergies: env.synergies.length,
-            flightNodesCount: env.travel.flightNodes.length,
-            transportsCount: env.travel.transports.length,
-            trainStates: trainRecords.length,
-            valStates: valRecords.length,
-            macroTrainStates: macroData.trainRecords.length,
-            macroValStates: macroData.valRecords.length,
-            dpSolveMs: dpMs,
-        },
-        finalMetrics: lastMicro,
-        macroMetrics: macroMetric,
-        history: microHistory,
-        macroHistory,
-        daggerStats,
-        featureImportances: microFeatImp,
-        macroFeatureImportances: macroFeatImp,
-        campaigns,
-        monteCarlo,
-        benchmarkZones,
-    };
-    fs.mkdirSync(path.dirname(flags.metricsOut), { recursive: true });
-    fs.writeFileSync(flags.metricsOut, JSON.stringify(metricsPayload, null, 2), "utf8");
-    console.log(`Exported ${WEIGHTS_OUT} (${luaSizeKB} KB) & ${flags.metricsOut}`);
+    async close() {
+        await Promise.all(this.workers.map((w) => w.terminate()));
+    }
 }
 
-main();
+function runWorkerLoop() {
+    const env = loadWorldEnv(workerData.envPath);
+    const oracle = new WorldTravelOracle(env);
+    const rngStub = makeRng(1);
+    const macroModel = createModel(rngStub, N_MACRO_FEATURES, MACRO_H1, MACRO_H2);
+    const microModel = createModel(rngStub, N_MICRO_FEATURES, MICRO_H1, MICRO_H2);
+
+    parentPort.on("message", (msg) => {
+        try {
+            if (msg.type === "micro_dp") {
+                const rng = makeRng(msg.seed);
+                const trainRecords = [];
+                const valRecords = [];
+                let attempts = 0;
+                while ((trainRecords.length < msg.targetTrain || valRecords.length < msg.targetVal) && attempts < msg.maxAttempts) {
+                    attempts++;
+                    const prob = sampleWorldMicroSubproblem(env, oracle, rng, msg.seedOffset + attempts);
+                    if (!prob) continue;
+                    const solver = solveExactHeldKarpDP(prob);
+                    const dest = (valRecords.length < msg.targetVal && attempts % 7 === 0) ? valRecords : trainRecords;
+                    collectMicroRecords(prob, solver, dest, 4);
+                }
+                parentPort.postMessage({ jobId: msg.jobId, result: { trainRecords, valRecords } });
+            } else if (msg.type === "micro_dagger") {
+                unpackParams(microModel, Float64Array.from(msg.flatMicroParams));
+                const rng = makeRng(msg.seed);
+                const addedRecords = [];
+                for (let ep = 0; ep < msg.episodes; ep++) {
+                    const prob = sampleWorldMicroSubproblem(env, oracle, rng, msg.seedOffset + ep);
+                    if (!prob) continue;
+                    const solver = solveExactHeldKarpDP(prob);
+                    let curMask = 0, curLoc = prob.startLocIdx, curHearth = prob.hearthReady;
+                    const full = (1 << prob.n) - 1;
+                    let guard = 0;
+                    while (curMask !== full && guard < prob.n) {
+                        guard++;
+                        const feats = extractMicroFeatures(prob, curMask, curLoc, curHearth, prob.startLocIdx);
+                        if (feats.size <= 1) break;
+                        let bestPred = Infinity, chosenIdx = -1;
+                        for (const [ci, f] of feats.entries()) {
+                            const sc = forwardGeneric(microModel, f);
+                            if (sc < bestPred) { bestPred = sc; chosenIdx = ci; }
+                        }
+                        const qs = solver.qValues(curMask, curLoc, curHearth);
+                        const chosenQ = qs.find((q) => q.candIdx === chosenIdx);
+                        if (chosenQ && chosenQ.regret > 1.0 && qs.length >= 2) {
+                            const cands = [];
+                            for (const q of qs) {
+                                const f = feats.get(q.candIdx);
+                                if (f) cands.push({ feat: f, regret: Math.min(250, q.regret) });
+                            }
+                            if (cands.length >= 2) addedRecords.push({ cands });
+                        }
+                        if (chosenQ) {
+                            curMask |= (1 << chosenQ.candIdx);
+                            curLoc = chosenQ.step.nextLocIdx;
+                            curHearth = chosenQ.step.nextHearth;
+                        } else break;
+                    }
+                }
+                parentPort.postMessage({ jobId: msg.jobId, result: { addedRecords } });
+            } else if (msg.type === "eval_classic_baselines") {
+                const res = {};
+                for (const arch of ARCHETYPES) {
+                    res[arch.id] = simulateWorldCampaign(env, oracle, arch, "classic", macroModel, microModel, 0, msg.seed, "leveling");
+                }
+                parentPort.postMessage({ jobId: msg.jobId, result: res });
+            } else if (msg.type === "eval_es_candidate") {
+                unpackParams(macroModel, Float64Array.from(msg.flatMacroParams));
+                unpackParams(microModel, Float64Array.from(msg.flatMicroParams));
+                const hoursByArch = {};
+                let sumHours = 0;
+                let maxLag = 0;
+                let sumLag = 0;
+                let winCount = 0;
+                let sumGoldHr = 0;
+                let sumQuests = 0;
+                for (const arch of ARCHETYPES) {
+                    const sim = simulateWorldCampaign(env, oracle, arch, "neural", macroModel, microModel, 0, msg.seed, "leveling");
+                    hoursByArch[arch.id] = sim.totalHours;
+                    sumHours += sim.totalHours;
+                    sumGoldHr += sim.goldPerHr;
+                    sumQuests += sim.questsCompleted;
+                    const classicH = msg.classicHours[arch.id] || 999;
+                    const diff = sim.totalHours - classicH;
+                    if (diff < 0) winCount++;
+                    const lag = Math.max(0, diff + 0.25);
+                    sumLag += lag;
+                    if (lag > maxLag) maxLag = lag;
+                }
+                const meanHours = sumHours / ARCHETYPES.length;
+                // Secondary gold/dungeon mode check on 2 representative archetypes
+                const gSim = simulateWorldCampaign(env, oracle, ARCHETYPES[0], "neural", macroModel, microModel, 0, msg.seed, "gold");
+                const dSim = simulateWorldCampaign(env, oracle, ARCHETYPES[5], "neural", macroModel, microModel, 0, msg.seed, "dungeons");
+                const multiModeBonus = Math.min(2.0, gSim.goldPerHr * 0.08 + dSim.dungeonsRun * 0.25);
+                const missPenalty = (ARCHETYPES.length - winCount) * 1.5;
+                const fitness = meanHours + missPenalty + 2.8 * sumLag + 1.6 * maxLag - 0.15 * multiModeBonus;
+                parentPort.postMessage({
+                    jobId: msg.jobId,
+                    result: {
+                        candidateId: msg.candidateId,
+                        meanHours: Number(meanHours.toFixed(3)),
+                        maxLag: Number(maxLag.toFixed(3)),
+                        sumLag: Number(sumLag.toFixed(3)),
+                        winCount,
+                        meanGoldHr: Number((sumGoldHr / ARCHETYPES.length).toFixed(2)),
+                        meanQuests: Math.round(sumQuests / ARCHETYPES.length),
+                        goldModeGoldHr: gSim.goldPerHr,
+                        dngModeRuns: dSim.dungeonsRun,
+                        fitness: Number(fitness.toFixed(4)),
+                        hoursByArch,
+                    },
+                });
+            }
+        } catch (err) {
+            parentPort.postMessage({ jobId: msg.jobId, error: err?.stack || String(err) });
+        }
+    });
+}
+
+function writeProgress(progressOut, t0, payload) {
+    if (!progressOut) return;
+    try {
+        fs.mkdirSync(path.dirname(progressOut), { recursive: true });
+        fs.writeFileSync(progressOut, JSON.stringify({
+            updatedAt: new Date().toISOString(),
+            elapsedSec: Math.round((Date.now() - t0) / 1000),
+            ...payload,
+        }, null, 2), "utf8");
+    } catch { /* non-fatal */ }
+}
+
+async function main() {
+    const flags = parseCliFlags(process.argv.slice(2));
+    const rng = makeRng(flags.seed);
+    const t0 = Date.now();
+
+    console.log(`Starting Whole-World v4 Multi-Core Trainer (${flags.workers} workers, esGens=${flags.esGens}, rounds=${flags.rounds}, hoursBudget=${flags.hours})...`);
+    writeProgress(flags.progressOut, t0, {
+        pct: 2, stageIdx: 1, stageName: "Domain & Manifold Export",
+        detail: "Loading Azeroth connected graphs, trainers, professions & dungeons",
+        workers: flags.workers, cpuHours: 0,
+    });
+
+    // Ensure shared env JSON exists on disk for worker threads
+    let envFile = flags.envIn;
+    let tempEnvFile = null;
+    if (!envFile || !fs.existsSync(envFile)) {
+        tempEnvFile = path.join(os.tmpdir(), `chronoroute_world_v4_shared_${process.pid}.json`);
+        execFileSync(LUA_BIN, [EXPORTER_LUA, `--out=${tempEnvFile}`], {
+            cwd: CHRONO_ROOT,
+            stdio: ["ignore", "ignore", "pipe"],
+            maxBuffer: 40 * 1024 * 1024,
+        });
+        envFile = tempEnvFile;
+    }
+
+    const env = loadWorldEnv(envFile);
+    const oracle = new WorldTravelOracle(env);
+    console.log(`Loaded v4 world (${env.zones.length} zones, ${env.quests.length} quests, ${env.dungeons.length} dungeons, ${env.synergies.length} synergies, ${env.travel.flightNodes.length} FPs) in ${Date.now() - t0} ms.`);
+
+    const pool = new WorkerPool(flags.workers, { envPath: envFile });
+
+    try {
+        // 1. Macro Supervised Warm-Start (22 -> 32 -> 16 -> 1)
+        writeProgress(flags.progressOut, t0, {
+            pct: 6, stageIdx: 1, stageName: "Domain & Manifold Export",
+            detail: "Generating 6,000+ multi-mode Macro cluster states & warm-starting 22->32->16->1",
+            workers: flags.workers, cpuHours: 0,
+        });
+        const tMacro = Date.now();
+        const macroData = generateMacroDataset(env, oracle, rng, 5800, 1100);
+        const macroModel = createModel(rng, N_MACRO_FEATURES, MACRO_H1, MACRO_H2);
+        const macroHistory = [];
+        const macroBest = { score: -Infinity, metric: null, params: null };
+        trainEpochs(macroModel, macroData.trainRecords, macroData.valRecords, 50, 0.015, rng, macroHistory, "Macro Init", macroBest);
+        for (let r = 1; r <= 2; r++) {
+            const addedRecs = collectMacroDaggerRecords(env, oracle, macroModel, rng, 320);
+            for (const rec of addedRecs) macroData.trainRecords.push(rec);
+            trainEpochs(macroModel, macroData.trainRecords, macroData.valRecords, 24, 0.008 / r, rng, macroHistory, `Macro DAgger ${r}`, macroBest);
+        }
+        if (macroBest.params) macroModel.params = macroBest.params;
+        const macroMetric = macroBest.metric || macroHistory[macroHistory.length - 1];
+        console.log(`  Macro Warm-Start (${macroData.trainRecords.length} train / ${macroData.valRecords.length} val in ${Date.now() - tMacro} ms): Top1=${macroMetric.top1Acc}%, NearOpt=${macroMetric.nearOptimalAcc}%, MeanRegret=${macroMetric.meanRegretSec}s`);
+
+        // 2. Parallel 24-Worker Exact Held-Karp Micro DP + 5x DAgger
+        writeProgress(flags.progressOut, t0, {
+            pct: 15, stageIdx: 2, stageName: "24-Worker Micro Held-Karp DP",
+            detail: `Solving 24,000+ exact Held-Karp DP trajectories across ${flags.workers} workers`,
+            workers: flags.workers, cpuHours: Number((((Date.now() - t0) * flags.workers) / 3600000).toFixed(3)),
+        });
+        const tMicro = Date.now();
+        const perWorkerTrain = Math.ceil(22000 / flags.workers);
+        const perWorkerVal = Math.ceil(3400 / flags.workers);
+        const dpChunks = await Promise.all(Array.from({ length: flags.workers }, (_, wi) =>
+            pool.run({
+                type: "micro_dp",
+                seed: flags.seed + wi * 7919,
+                seedOffset: wi * 100000,
+                targetTrain: perWorkerTrain,
+                targetVal: perWorkerVal,
+                maxAttempts: 2400,
+            })));
+        const trainRecords = [];
+        const valRecords = [];
+        for (const ch of dpChunks) {
+            trainRecords.push(...ch.trainRecords);
+            valRecords.push(...ch.valRecords);
+        }
+        const dpMs = Date.now() - tMicro;
+        console.log(`  24-Worker Micro DP generated ${trainRecords.length} train + ${valRecords.length} val records in ${dpMs} ms.`);
+
+        const microModel = createModel(rng, N_MICRO_FEATURES, MICRO_H1, MICRO_H2);
+        const microHistory = [];
+        const microBest = { score: -Infinity, metric: null, params: null };
+        trainEpochs(microModel, trainRecords, valRecords, flags.epochs, 0.012, rng, microHistory, "Init Imitation", microBest);
+        let lastMicro = microHistory[microHistory.length - 1];
+        console.log(`  Micro Round 0 Val: Top1=${lastMicro.top1Acc}%, NearOpt=${lastMicro.nearOptimalAcc}%, MeanRegret=${lastMicro.meanRegretSec}s`);
+
+        const daggerStats = [{ round: 0, addedStates: trainRecords.length, ...lastMicro }];
+        const epPerWorkerDagger = Math.max(15, Math.ceil(720 / flags.workers));
+        for (let r = 1; r <= flags.rounds; r++) {
+            writeProgress(flags.progressOut, t0, {
+                pct: Math.round(20 + (r / flags.rounds) * 25),
+                stageIdx: 2, stageName: "24-Worker Micro Held-Karp DP",
+                detail: `Micro DAgger Round ${r}/${flags.rounds} (${trainRecords.length} states, Top1=${lastMicro.top1Acc}%)`,
+                workers: flags.workers, cpuHours: Number((((Date.now() - t0) * flags.workers) / 3600000).toFixed(3)),
+            });
+            const flatMicro = Array.from(packParams(microModel));
+            const chunks = await Promise.all(Array.from({ length: flags.workers }, (_, wi) =>
+                pool.run({
+                    type: "micro_dagger",
+                    flatMicroParams: flatMicro,
+                    seed: flags.seed + r * 997 + wi * 313,
+                    seedOffset: r * 200000 + wi * 5000,
+                    episodes: epPerWorkerDagger,
+                })));
+            let added = 0;
+            for (const ch of chunks) {
+                for (const rec of ch.addedRecords) {
+                    trainRecords.push(rec);
+                    added++;
+                }
+            }
+            trainEpochs(microModel, trainRecords, valRecords, 22, 0.008 / r, rng, microHistory, `DAgger Round ${r}`, microBest);
+            lastMicro = microHistory[microHistory.length - 1];
+            daggerStats.push({ round: r, addedStates: added, totalStates: trainRecords.length, ...lastMicro });
+            console.log(`  Micro DAgger Round ${r} (+${added} -> ${trainRecords.length}): Top1=${lastMicro.top1Acc}%, NearOpt=${lastMicro.nearOptimalAcc}%, MeanRegret=${lastMicro.meanRegretSec}s`);
+        }
+        if (microBest.params) {
+            microModel.params = microBest.params;
+            lastMicro = microBest.metric;
+            console.log(`  Restored peak Micro val checkpoint: Top1=${lastMicro.top1Acc}%, NearOpt=${lastMicro.nearOptimalAcc}%, MeanRegret=${lastMicro.meanRegretSec}s`);
+        }
+
+        // 3. 24-Worker Long-Horizon CEM / Evolution Strategies (ES/RL) over 8 L1-60 Campaigns
+        writeProgress(flags.progressOut, t0, {
+            pct: 48, stageIdx: 3, stageName: "Multi-Core Long-Horizon ES/RL",
+            detail: "Evaluating Classic baseline across 8 Race/Class Level 1-60 archetypes",
+            workers: flags.workers, cpuHours: Number((((Date.now() - t0) * flags.workers) / 3600000).toFixed(3)),
+        });
+
+        const classicCampaigns = await pool.run({ type: "eval_classic_baselines", seed: flags.seed });
+        const classicHours = {};
+        let classicMeanHours = 0;
+        for (const arch of ARCHETYPES) {
+            classicHours[arch.id] = classicCampaigns[arch.id].totalHours;
+            classicMeanHours += classicCampaigns[arch.id].totalHours;
+        }
+        classicMeanHours = Number((classicMeanHours / ARCHETYPES.length).toFixed(2));
+        console.log(`  Classic L1-60 Baseline Mean: ${classicMeanHours}h across 8 Race/Class archetypes.`);
+
+        const flatMicro = Array.from(packParams(microModel));
+        let mu = packParams(macroModel);
+        const dim = mu.length;
+        // Structured high-SNR ES perturbation mask: explore policy head (wLin, W3, b3) + light W2/b2, keep W1 ReLU basis
+        const paramScale = new Float64Array(dim);
+        {
+            const pKeys = macroModel.h2Dim > 0 ? ["wLin", "W1", "b1", "W2", "b2", "W3", "b3"] : ["wLin", "W1", "b1", "W2", "b2"];
+            let off = 0;
+            for (const k of pKeys) {
+                const len = macroModel.params[k].length;
+                const sc = (k === "wLin" || k === "W3" || k === "b3") ? 1.0 : ((k === "W2" || k === "b2") ? 0.08 : 0.0);
+                for (let j = 0; j < len; j++) paramScale[off + j] = sc;
+                off += len;
+            }
+        }
+        const anchorInit = Float64Array.from(mu);
+        for (let d = 0; d < N_MACRO_FEATURES; d++) anchorInit[d] = 0;
+        const headStart0 = dim - (MACRO_H2 + 1);
+        for (let d = headStart0; d < dim; d++) anchorInit[d] = 0;
+        const [supEval, anchEval] = await Promise.all([
+            pool.run({ type: "eval_es_candidate", candidateId: 0, flatMacroParams: Array.from(mu), flatMicroParams: flatMicro, classicHours, seed: flags.seed }),
+            pool.run({ type: "eval_es_candidate", candidateId: 1, flatMacroParams: Array.from(anchorInit), flatMicroParams: flatMicro, classicHours, seed: flags.seed }),
+        ]);
+        const useAnchor = anchEval.fitness < supEval.fitness;
+        if (useAnchor) mu = anchorInit;
+        const initEval = useAnchor ? anchEval : supEval;
+        let bestParams = Float64Array.from(mu);
+        let bestEval = initEval;
+        console.log(`  Initial ES Gen-0 (${useAnchor ? "Zero-Head Residual Anchor" : "Supervised Macro"}): NeuralMean=${initEval.meanHours}h vs ClassicMean=${classicMeanHours}h (wins=${initEval.winCount}/8, sumLag=${initEval.sumLag}h, fitness=${initEval.fitness})`);
+
+        const esHistory = [{
+            gen: 0,
+            bestMeanHours: initEval.meanHours,
+            classicMeanHours,
+            bestFitness: initEval.fitness,
+            maxLag: initEval.maxLag,
+            sigma: 0.18,
+        }];
+
+        let sigma = 0.18;
+        const popSize = Math.max(flags.workers, 24);
+        const eliteK = Math.max(4, Math.floor(popSize * 0.25));
+        const budgetEndMs = flags.hours > 0 ? (t0 + flags.hours * 3600 * 1000) : Infinity;
+
+        for (let gen = 1; gen <= (flags.hours > 0 ? 9999 : flags.esGens); gen++) {
+            if (flags.hours > 0 && Date.now() >= budgetEndMs) break;
+
+            // Candidate 0 = bestParams; on Gen 1 Candidate 1 = neutral head anchor; remaining slots = antithetic Gaussian pairs
+            const candidates = [Float64Array.from(bestParams)];
+            if (gen === 1 && popSize >= 4) {
+                const anchor = Float64Array.from(mu);
+                for (let d = 0; d < N_MACRO_FEATURES; d++) anchor[d] = 0;
+                const headStart = dim - (MACRO_H2 + 1);
+                for (let d = headStart; d < dim; d++) anchor[d] = 0;
+                candidates.push(anchor);
+            }
+            const half = Math.floor((popSize - candidates.length) / 2);
+            for (let pi = 0; pi < half; pi++) {
+                const eps = new Float64Array(dim);
+                for (let d = 0; d < dim; d++) {
+                    if (paramScale[d] === 0) continue;
+                    const u1 = Math.max(1e-7, rng());
+                    const u2 = rng();
+                    eps[d] = paramScale[d] * Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+                }
+                const plus = new Float64Array(dim);
+                const minus = new Float64Array(dim);
+                for (let d = 0; d < dim; d++) {
+                    plus[d] = mu[d] + sigma * eps[d];
+                    minus[d] = mu[d] - sigma * eps[d];
+                }
+                candidates.push(plus, minus);
+            }
+            while (candidates.length < popSize) {
+                const cand = new Float64Array(dim);
+                for (let d = 0; d < dim; d++) {
+                    const g = paramScale[d] === 0 ? 0 : paramScale[d] * Math.sqrt(-2 * Math.log(Math.max(1e-7, rng()))) * Math.cos(2 * Math.PI * rng());
+                    cand[d] = mu[d] + sigma * g;
+                }
+                candidates.push(cand);
+            }
+
+            const evals = await Promise.all(candidates.map((cand, ci) =>
+                pool.run({
+                    type: "eval_es_candidate",
+                    candidateId: ci,
+                    flatMacroParams: Array.from(cand),
+                    flatMicroParams: flatMicro,
+                    classicHours,
+                    seed: flags.seed,
+                })));
+
+            evals.sort((a, b) => a.fitness - b.fitness);
+            const top = evals[0];
+            if (top.fitness < bestEval.fitness) {
+                bestEval = top;
+                bestParams = Float64Array.from(candidates[top.candidateId]);
+            }
+
+            // CEM elite weighted mean update toward best + top-K elites
+            const nextMu = new Float64Array(dim);
+            let wSum = 0;
+            for (let ei = 0; ei < eliteK; ei++) {
+                const w = Math.log(eliteK + 0.5) - Math.log(ei + 1);
+                const candArr = candidates[evals[ei].candidateId];
+                for (let d = 0; d < dim; d++) nextMu[d] += w * candArr[d];
+                wSum += w;
+            }
+            for (let d = 0; d < dim; d++) mu[d] = 0.25 * mu[d] + 0.75 * (nextMu[d] / wSum);
+            sigma = Math.max(0.04, sigma * 0.95);
+
+            esHistory.push({
+                gen,
+                bestMeanHours: bestEval.meanHours,
+                classicMeanHours,
+                genBestHours: top.meanHours,
+                bestFitness: bestEval.fitness,
+                maxLag: bestEval.maxLag,
+                sigma: Number(sigma.toFixed(4)),
+            });
+
+            const esFrac = flags.hours > 0
+                ? clamp((Date.now() - t0) / (flags.hours * 3600000), 0, 1)
+                : (gen / flags.esGens);
+            const totalPct = Math.min(89, Math.round(48 + esFrac * 41));
+            writeProgress(flags.progressOut, t0, {
+                pct: totalPct,
+                stageIdx: 3, stageName: "Multi-Core Long-Horizon ES/RL",
+                detail: `ES Gen ${gen}/${flags.esGens}: Best=${bestEval.meanHours}h vs Classic=${classicMeanHours}h (wins=${bestEval.winCount}/8, sumLag=${bestEval.sumLag}h)`,
+                workers: flags.workers,
+                cpuHours: Number((((Date.now() - t0) * flags.workers) / 3600000).toFixed(3)),
+                bestMeanHours: bestEval.meanHours,
+                classicMeanHours,
+            });
+            console.log(`  [ES Gen ${gen}/${flags.esGens}] Top=${top.meanHours}h, BestEver=${bestEval.meanHours}h vs Classic=${classicMeanHours}h (wins=${bestEval.winCount}/8, sumLag=${bestEval.sumLag}h, maxLag=${bestEval.maxLag}h, sigma=${sigma.toFixed(3)})`);
+        }
+
+        unpackParams(macroModel, bestParams);
+        const esSummary = {
+            generations: esHistory.length - 1,
+            initMeanHours: initEval.meanHours,
+            bestMeanHours: bestEval.meanHours,
+            classicMeanHours,
+            maxLagOverClassic: bestEval.maxLag,
+            workers: flags.workers,
+            campaignsEvaluated: (esHistory.length - 1) * popSize * ARCHETYPES.length,
+        };
+
+        // 4. Final 8 L1->60 Campaigns, Multi-Mode Bench, Monte Carlo & 14-Zone Micro Benchmarks
+        writeProgress(flags.progressOut, t0, {
+            pct: 92, stageIdx: 5, stageName: "8-Archetype Verification & Export",
+            detail: "Running final 8 Race/Class L1-60 campaigns, 3-seed Monte Carlo & 14-zone Micro benchmarks",
+            workers: flags.workers,
+            cpuHours: Number((((Date.now() - t0) * flags.workers) / 3600000).toFixed(3)),
+            bestMeanHours: bestEval.meanHours,
+            classicMeanHours,
+        });
+
+        const microFeatImp = computeFeatureImportances(microModel, valRecords, MICRO_FEATURE_NAMES);
+        const macroFeatImp = computeFeatureImportances(macroModel, macroData.valRecords, MACRO_FEATURE_NAMES);
+
+        console.log("Running final 8 Race/Class Level 1-60 Campaigns (Neural v4 vs Classic)...");
+        const campaigns = {};
+        for (const arch of ARCHETYPES) {
+            const neuralC = simulateWorldCampaign(env, oracle, arch, "neural", macroModel, microModel, 0, flags.seed, "leveling");
+            const classicC = classicCampaigns[arch.id] || simulateWorldCampaign(env, oracle, arch, "classic", macroModel, microModel, 0, flags.seed, "leveling");
+            campaigns[arch.id] = { neural: neuralC, classic: classicC };
+            console.log(`  [${arch.label}] Neural=${neuralC.totalHours}h (${neuralC.goldEarned}g, M40=L${neuralC.mount40Level}, Prof=${neuralC.profMaxSkill}, Dng=${neuralC.dungeonsRun}, Tr=${neuralC.trainerStops}, Q=${neuralC.questsCompleted}) vs Classic=${classicC.totalHours}h`);
+        }
+
+        // Multi-mode comparison summary (Gold, Dungeons, Completionist, Reputation)
+        const multiModeBench = {
+            gold: {
+                neural: simulateWorldCampaign(env, oracle, ARCHETYPES[0], "neural", macroModel, microModel, 0, flags.seed, "gold"),
+                classic: simulateWorldCampaign(env, oracle, ARCHETYPES[0], "classic", macroModel, microModel, 0, flags.seed, "gold"),
+            },
+            dungeons: {
+                neural: simulateWorldCampaign(env, oracle, ARCHETYPES[5], "neural", macroModel, microModel, 0, flags.seed, "dungeons"),
+                classic: simulateWorldCampaign(env, oracle, ARCHETYPES[5], "classic", macroModel, microModel, 0, flags.seed, "dungeons"),
+            },
+            completionist: {
+                neural: simulateWorldCampaign(env, oracle, ARCHETYPES[3], "neural", macroModel, microModel, 0, flags.seed, "completionist"),
+                classic: simulateWorldCampaign(env, oracle, ARCHETYPES[3], "classic", macroModel, microModel, 0, flags.seed, "completionist"),
+            },
+        };
+        for (const [mName, pair] of Object.entries(multiModeBench)) {
+            console.log(`  [Mode: ${mName}] Neural=${pair.neural.totalHours}h (g/hr=${pair.neural.goldPerHr}, dng=${pair.neural.dungeonsRun}, q=${pair.neural.questsCompleted}) vs Classic=${pair.classic.totalHours}h (g/hr=${pair.classic.goldPerHr}, dng=${pair.classic.dungeonsRun}, q=${pair.classic.questsCompleted})`);
+        }
+
+        // Multi-Seed Monte Carlo Check (3 perturbed seeds on Human Warrior, Orc Shaman & Skyborne Hunter)
+        const monteCarlo = {};
+        for (const baseId of ["human_warrior", "orc_shaman", "skyborne_hunter"]) {
+            const arch = ARCHETYPES.find((a) => a.id === baseId);
+            const nHrs = [], cHrs = [];
+            for (const s of [101, 202, 303]) {
+                nHrs.push(simulateWorldCampaign(env, oracle, arch, "neural", macroModel, microModel, 0.12, s, "leveling").totalHours);
+                cHrs.push(simulateWorldCampaign(env, oracle, arch, "classic", macroModel, microModel, 0.12, s, "leveling").totalHours);
+            }
+            const mean = (a) => Number((a.reduce((x, y) => x + y, 0) / a.length).toFixed(2));
+            const std = (a, m) => Number(Math.sqrt(a.reduce((x, y) => x + (y - m) ** 2, 0) / a.length).toFixed(2));
+            const nm = mean(nHrs), cm = mean(cHrs);
+            monteCarlo[baseId] = { neuralMean: nm, neuralStd: std(nHrs, nm), classicMean: cm, classicStd: std(cHrs, cm), runs: 3 };
+            console.log(`  Monte Carlo (3x +/-12% noise) [${arch.label}]: Neural=${nm}+/-${monteCarlo[baseId].neuralStd}h vs Classic=${cm}+/-${monteCarlo[baseId].classicStd}h`);
+        }
+
+        // Micro Zone Benchmarks across 14 Forever Zones (Lvl 1-60)
+        const BENCH_IDS = [1429, 1436, 1413, 1440, 1434, 1446, 1444, 1449, 1448, 1452, 1451, 1423, 2548, 2482];
+        const benchmarkZones = [];
+        for (const zid of BENCH_IDS) {
+            const z = env.zoneByID.get(zid);
+            if (!z) continue;
+            const teacherSim = simulateFullZoneMicroBenchmark(env, oracle, z, "teacher_windowed", microModel);
+            const neuralBeamSim = simulateFullZoneMicroBenchmark(env, oracle, z, "neural_beam", microModel);
+            const classicSim = simulateFullZoneMicroBenchmark(env, oracle, z, "classic_heuristic", microModel);
+            if (!teacherSim || !neuralBeamSim || !classicSim) continue;
+            const hearthPt = (z.hearthA || z.hearthH);
+            benchmarkZones.push({
+                uiMapID: z.uiMapID,
+                name: z.name,
+                levelRange: `${z.minLevel}-${z.maxLevel}`,
+                questCount: z.questCount,
+                hearth: hearthPt ? { x: hearthPt.mx, y: hearthPt.my } : { x: 50, y: 50 },
+                results: { teacher: teacherSim, neuralBeam: neuralBeamSim, classic: classicSim },
+            });
+        }
+
+        writeLuaWeights(microModel, lastMicro, macroModel, macroMetric, env, esSummary);
+        const luaSizeKB = Number((fs.statSync(WEIGHTS_OUT).size / 1024).toFixed(2));
+
+        const microParamsCount = N_MICRO_FEATURES + MICRO_H1 * N_MICRO_FEATURES + MICRO_H1 + MICRO_H2 * MICRO_H1 + MICRO_H2 + MICRO_H2 + 1;
+        const macroParamsCount = N_MACRO_FEATURES + MACRO_H1 * N_MACRO_FEATURES + MACRO_H1 + MACRO_H2 * MACRO_H1 + MACRO_H2 + MACRO_H2 + 1;
+        const totalElapsedSec = Math.round((Date.now() - t0) / 1000);
+        const totalCpuHours = Number(((totalElapsedSec * flags.workers) / 3600).toFixed(3));
+
+        const metricsPayload = {
+            generatedAt: new Date().toISOString(),
+            version: 4,
+            architecture: {
+                name: "v4 Multi-Core Long-Horizon ES/RL + Full WoW Domain Neural Solver",
+                nFeatures: N_MICRO_FEATURES,
+                h1Dim: MICRO_H1,
+                h2Dim: MICRO_H2,
+                macroFeatures: N_MACRO_FEATURES,
+                macroH1Dim: MACRO_H1,
+                macroH2Dim: MACRO_H2,
+                paramCount: microParamsCount + macroParamsCount,
+                microParamCount: microParamsCount,
+                macroParamCount: macroParamsCount,
+                luaWeightsKB: luaSizeKB,
+            },
+            trainingMeta: {
+                workers: flags.workers,
+                elapsedSec: totalElapsedSec,
+                cpuHours: totalCpuHours,
+                esSummary,
+            },
+            dataset: {
+                zonesCount: env.zones.length,
+                totalQuests: env.quests.length,
+                totalSynergies: env.synergies.length,
+                dungeonsCount: (env.dungeons || []).length,
+                flightNodesCount: env.travel.flightNodes.length,
+                transportsCount: env.travel.transports.length,
+                trainStates: trainRecords.length,
+                valStates: valRecords.length,
+                macroTrainStates: macroData.trainRecords.length,
+                macroValStates: macroData.valRecords.length,
+                dpSolveMs: dpMs,
+            },
+            finalMetrics: lastMicro,
+            macroMetrics: macroMetric,
+            history: microHistory,
+            macroHistory,
+            esHistory,
+            daggerStats,
+            featureImportances: microFeatImp,
+            macroFeatureImportances: macroFeatImp,
+            campaigns,
+            multiModeBench: Object.fromEntries(Object.entries(multiModeBench).map(([k, v]) => [k, {
+                neuralHours: v.neural.totalHours,
+                classicHours: v.classic.totalHours,
+                neuralGoldHr: v.neural.goldPerHr,
+                classicGoldHr: v.classic.goldPerHr,
+                neuralDungeons: v.neural.dungeonsRun,
+                classicDungeons: v.classic.dungeonsRun,
+                neuralQuests: v.neural.questsCompleted,
+                classicQuests: v.classic.questsCompleted,
+            }])),
+            monteCarlo,
+            benchmarkZones,
+        };
+        fs.mkdirSync(path.dirname(flags.metricsOut), { recursive: true });
+        fs.writeFileSync(flags.metricsOut, JSON.stringify(metricsPayload, null, 2), "utf8");
+        writeProgress(flags.progressOut, t0, {
+            pct: 100,
+            stageIdx: 5,
+            stageName: "8-Archetype Verification & Export Complete",
+            detail: `Exported ModelWeights.lua v4 (${luaSizeKB} KB); ES Best=${bestEval.meanHours}h vs Classic=${classicMeanHours}h`,
+            workers: flags.workers,
+            cpuHours: totalCpuHours,
+            bestMeanHours: bestEval.meanHours,
+            classicMeanHours,
+        });
+        console.log(`Exported ${WEIGHTS_OUT} (${luaSizeKB} KB) & ${flags.metricsOut} in ${totalElapsedSec}s (${totalCpuHours} CPU-hrs).`);
+    } finally {
+        await pool.close();
+        if (tempEnvFile && fs.existsSync(tempEnvFile)) fs.rmSync(tempEnvFile, { force: true });
+    }
+}
+
+if (isMainThread) {
+    main().catch((err) => {
+        console.error(err);
+        process.exit(1);
+    });
+} else {
+    runWorkerLoop();
+}

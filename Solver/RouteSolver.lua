@@ -1775,7 +1775,8 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
         return minSave
     end
     local bestCost, bestDoubleFarm = evaluatePrefixCost(orderedNodes)
-    local maxBlock = math.min(3, limit - 1)
+    local maxBlock = math.min((opts and opts.maxBlock) or 3, limit - 1)
+    local maxPasses = (opts and opts.maxPasses) or 2
     local allowHeadDisp = opts and opts.allowHeadDisplacement == true
 
     local function preservesLocalHead(cand, candCost, candDoubleFarm)
@@ -1806,7 +1807,7 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
     end
 
     local sopEvalCount, sopSkipCount = 0, 0
-    for _ = 1, 2 do
+    for _ = 1, maxPasses do
         local improved = false
 
         -- Neighborhood A: Precedence-constrained Or-opt block relocation (L = 1..3, preserves internal order)
@@ -4009,11 +4010,16 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                     probeSliceAt = nowMs
                 end
             end
+            local nsHead = CR.Solver and CR.Solver.NeuralScorer
+            local fastGeoOnly = (not isTurninAll) and hasPrebuiltGeo
+                and ((CR.ModelWeights and CR.ModelWeights.version or 0) >= 4)
+                and nsHead and nsHead.IsEnabled and nsHead:IsEnabled(config)
+            local preMap = nil
             if hasPrebuiltGeo and #probeCands > 0 then
                 local rep576 = snapshot and snapshot.reputations and snapshot.reputations[576]
                 local tmBlocked = (type(rep576) == "number" and rep576 < 0) or false
                 local anchorChecks = 0
-                local verifyAnchorFn = hasLiveGeo and function(fromW, anchorW, straightD)
+                local verifyAnchorFn = (hasLiveGeo and not fastGeoOnly) and function(fromW, anchorW, straightD)
                     if straightD <= 40 then
                         return straightD
                     elseif straightD <= 350 then
@@ -4025,7 +4031,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                     end
                     return nil
                 end or nil
-                local preMap = geoGraph:ComputeSingleSource(wHeadPos, probeCands, self.GEODESIC_PROBE_MAX_YARDS, {
+                preMap = geoGraph:ComputeSingleSource(wHeadPos, probeCands, self.GEODESIC_PROBE_MAX_YARDS, {
                     timbermawBlocked = tmBlocked,
                     verifyAnchorFn = verifyAnchorFn,
                 })
@@ -4043,41 +4049,44 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             end
             setProgress(0.26)
             probePhase = "live"
+            local skipLiveHeadProbes = fastGeoOnly and preMap ~= nil and next(preMap) ~= nil
             local limit = math.min(#probeCands, self.MAX_GEODESIC_HEAD_PROBES or 18)
             curProbeLimit = math.max(1, limit)
-            for pi = 1, limit do
-                curProbeIdx = pi
-                setProgress(0.26 + 0.18 * ((pi - 1) / math.max(1, limit)))
-                local cand = probeCands[pi]
-                if not cand.preResolved and hasLiveGeo then
-                    if probeCpuMs >= maxProbeCpuMs and (not cand.isLocalPriority or probeLocalDone >= minLocalProbes) then
-                        break
+            if not skipLiveHeadProbes then
+                for pi = 1, limit do
+                    curProbeIdx = pi
+                    setProgress(0.26 + 0.18 * ((pi - 1) / math.max(1, limit)))
+                    local cand = probeCands[pi]
+                    if not cand.preResolved and hasLiveGeo then
+                        if probeCpuMs >= maxProbeCpuMs and (not cand.isLocalPriority or probeLocalDone >= minLocalProbes) then
+                            break
+                        end
+                        if not (bestKnownGeoYards < math.huge and cand.dYards > (bestKnownGeoYards + 300)) then
+                            if profFn then probeSliceAt = profFn() end
+                            local yards, fresh = tp:MeasureGeodesicWalkYards(wHeadPos, cand.wLoc, initSnap, probeYield, batchCache)
+                            if profFn then
+                                local nowMs = profFn()
+                                probeCpuMs = probeCpuMs + math.max(0, nowMs - probeSliceAt)
+                                probeSliceAt = nowMs
+                            end
+                            if fresh then
+                                anyFreshProbe = true
+                            end
+                            if type(yards) == "number" and yards > 0 and yards < bestKnownGeoYards then
+                                bestKnownGeoYards = yards
+                            end
+                            if cand.isLocalPriority then
+                                probeLocalDone = probeLocalDone + 1
+                            end
+                            probeYield()
+                        end
+                    elseif cand.preResolved and cand.isLocalPriority then
+                        probeLocalDone = probeLocalDone + 1
                     end
-                    if not (bestKnownGeoYards < math.huge and cand.dYards > (bestKnownGeoYards + 300)) then
-                        if profFn then probeSliceAt = profFn() end
-                        local yards, fresh = tp:MeasureGeodesicWalkYards(wHeadPos, cand.wLoc, initSnap, probeYield, batchCache)
-                        if profFn then
-                            local nowMs = profFn()
-                            probeCpuMs = probeCpuMs + math.max(0, nowMs - probeSliceAt)
-                            probeSliceAt = nowMs
-                        end
-                        if fresh then
-                            anyFreshProbe = true
-                        end
-                        if type(yards) == "number" and yards > 0 and yards < bestKnownGeoYards then
-                            bestKnownGeoYards = yards
-                        end
-                        if cand.isLocalPriority then
-                            probeLocalDone = probeLocalDone + 1
-                        end
-                        probeYield()
-                    end
-                elseif cand.preResolved and cand.isLocalPriority then
-                    probeLocalDone = probeLocalDone + 1
                 end
-            end
-            if anyFreshProbe and oracle.ClearCache then
-                oracle:ClearCache(true, true)
+                if anyFreshProbe and oracle.ClearCache then
+                    oracle:ClearCache(true, true)
+                end
             end
         end
         setProgress(0.44)
@@ -4088,6 +4097,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         local interStepBatchCache = {}
         local neuralScorer = CR.Solver and CR.Solver.NeuralScorer
         local useNeuralPolicy = (not isTurninAll) and neuralScorer and neuralScorer.IsEnabled and neuralScorer:IsEnabled(config)
+        local useNeuralFastPath = useNeuralPolicy and ((CR.ModelWeights and CR.ModelWeights.version or 0) >= 4)
         local beamRunnerUpId = nil
 
         local function runRollout(deferHearth, pStart, pEnd, forcedFirstId)
@@ -4226,6 +4236,20 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                     end
                 end
                 if minExecTravelSec == math.huge then minExecTravelSec = 0 end
+                local satHubNodes = nil
+                if useNeuralPolicy then
+                    satHubNodes = {}
+                    for _, cand in ipairs(remaining) do
+                        if cand and cand.questID and (cand.kind == "pickup" or cand.kind == "turnin")
+                            and IsNodeSatisfied(cand, doneNodes, collapsed.graph, snapshot, collapsed)
+                        then
+                            satHubNodes[#satHubNodes + 1] = {
+                                node = cand,
+                                loc = (#(cand.locations or {}) == 1 and cand.locations[1]) or BestNodeLocation(cand, rCurPos, nil, oracle, evalSnap, collapsed.graph),
+                            }
+                        end
+                    end
+                end
                 for i, node in ipairs(remaining) do
                     local qDelta = QuestLogDelta(node, collapsed.graph, snapshot)
                     local capBlocked = enforceCapGate and qDelta > 0 and (simLogCount + qDelta) > logCap
@@ -4560,19 +4584,18 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                 local qRec = node.questID and collapsed.graph.quests and collapsed.graph.quests[node.questID]
                                 local sameHubN, newlyUnl, dfRisk = 0, 0, 0
                                 local walkSec = (mode == "walk" or not noHearthSnap) and t or (oracle:EstimateTravelSeconds(rCurPos, loc, noHearthSnap) or t)
-                                if loc then
-                                    for _, other in ipairs(remaining) do
-                                        if other ~= node and other.questID and IsNodeSatisfied(other, doneNodes, collapsed.graph, snapshot, collapsed) then
-                                            if (other.kind == "pickup" or other.kind == "turnin") then
-                                                local oLoc = BestNodeLocation(other, loc, nil, oracle, evalSnap, collapsed.graph)
-                                                if oLoc and LocationPairDistance(loc, oLoc) <= 85 then
-                                                    sameHubN = sameHubN + 1
-                                                end
-                                                if node.kind == "turnin" and other.kind == "pickup" and collapsed.graph.quests then
-                                                    local oRec = collapsed.graph.quests[other.questID]
-                                                    if oRec and IsQuestNewlyUnlockedByTurnin(oRec, node.questID, doneNodes, snapshot, nil, qRec) then
-                                                        newlyUnl = newlyUnl + 1
-                                                    end
+                                if loc and satHubNodes then
+                                    for _, entry in ipairs(satHubNodes) do
+                                        local other = entry.node
+                                        if other ~= node then
+                                            local oLoc = (#(other.locations or {}) > 1 and BestNodeLocation(other, loc, nil, oracle, evalSnap, collapsed.graph)) or entry.loc
+                                            if oLoc and LocationPairDistance(loc, oLoc) <= 85 then
+                                                sameHubN = sameHubN + 1
+                                            end
+                                            if node.kind == "turnin" and other.kind == "pickup" and collapsed.graph.quests then
+                                                local oRec = collapsed.graph.quests[other.questID]
+                                                if oRec and IsQuestNewlyUnlockedByTurnin(oRec, node.questID, doneNodes, snapshot, nil, qRec) then
+                                                    newlyUnl = newlyUnl + 1
                                                 end
                                             end
                                             if node.kind == "objective" and other.kind == "pickup" and collapsed.graph.quests then
@@ -4756,7 +4779,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                         if type(preYards) == "number" and preYards > 0 then
                             oracle:RecordGeodesicWalkYards(wFromStep, stepCands[si].wLoc, preYards)
                             anyFreshStep = true
-                        elseif hasLiveGeo and liveStepUsed < stepBudget then
+                        elseif hasLiveGeo and (not (useNeuralFastPath and stepPrebuiltGeo)) and liveStepUsed < stepBudget then
                             local _, fresh = tp:MeasureGeodesicWalkYards(wFromStep, stepCands[si].wLoc, noHearthSnap, maybeYield, interStepBatchCache)
                             if fresh then
                                 anyFreshStep = true
@@ -4766,7 +4789,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                             maybeYield()
                         end
                     end
-                    if anyFreshStep and oracle.ClearCache then
+                    if anyFreshStep and (not useNeuralFastPath) and oracle.ClearCache then
                         oracle:ClearCache(true, true)
                     end
                 end
@@ -4779,7 +4802,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         local orderedNodes = seq1
 
         -- 2-Beam Neural Connected-Graph Rollout: when top-2 initial candidates are close (<=5s), compare full tour cost
-        if useNeuralPolicy and beamRunnerUpId and #seq1 >= 4 and #candidateNodes <= 28 then
+        if useNeuralPolicy and (not useNeuralFastPath) and beamRunnerUpId and #seq1 >= 4 and #candidateNodes <= 28 then
             local seqBeam, hBeam = runRollout(false, 0.72, 0.76, beamRunnerUpId)
             if #seqBeam == #seq1 and seqBeam[1] and seq1[1] and seqBeam[1].id ~= seq1[1].id then
                 local function evalFastTour(seq)
@@ -4824,7 +4847,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         local sameMapBind = hsBindPos and initialPos and initialPos.uiMapID ~= nil
             and (hsBindPos.uiMapID == nil or hsBindPos.uiMapID == initialPos.uiMapID)
         if rolloutHearthCtx and snapshot and snapshot.hearthReady == true
-            and hearthIdx1 ~= nil and sameMapBind
+            and hearthIdx1 ~= nil and (not useNeuralFastPath or hearthIdx1 == 1) and sameMapBind
             and not isTurninAll and not (config and config.mode == "dungeon_prep")
             and #seq1 >= 3 and #candidateNodes <= 140
         then
@@ -4926,12 +4949,13 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                     otherNodes[#otherNodes + 1] = node
                 end
             end
+            local polishOpts = useNeuralFastPath and { windowLimit = 6, maxBlock = 2, maxPasses = 1 } or nil
             if #prefNodes > 1 then
-                prefNodes = self:PolishOrderWith2Opt(prefNodes, initialPos, collapsed, snapshot, oracle, maybeYield)
+                prefNodes = self:PolishOrderWith2Opt(prefNodes, initialPos, collapsed, snapshot, oracle, maybeYield, polishOpts)
             end
             local afterPrefPos = (#prefNodes > 0 and NodeLocation(prefNodes[#prefNodes])) or initialPos
             if #otherNodes > 1 then
-                otherNodes = self:PolishOrderWith2Opt(otherNodes, afterPrefPos, collapsed, snapshot, oracle, maybeYield)
+                otherNodes = self:PolishOrderWith2Opt(otherNodes, afterPrefPos, collapsed, snapshot, oracle, maybeYield, polishOpts)
             end
             local combined = {}
             for _, n in ipairs(prefNodes) do combined[#combined + 1] = n end
@@ -4939,7 +4963,8 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             orderedNodes = combined
             setProgress(0.88)
         else
-            orderedNodes = self:PolishOrderWith2Opt(orderedNodes, initialPos, collapsed, snapshot, oracle, maybeYield)
+            local polishOpts = useNeuralFastPath and { windowLimit = 6, maxBlock = 2, maxPasses = 1 } or nil
+            orderedNodes = self:PolishOrderWith2Opt(orderedNodes, initialPos, collapsed, snapshot, oracle, maybeYield, polishOpts)
             setProgress(0.88)
             orderedNodes = self:WeaveEnRouteTurninsAndPickups(orderedNodes, initialPos, collapsed, snapshot, config, oracle, {
                 isStabilize = false,

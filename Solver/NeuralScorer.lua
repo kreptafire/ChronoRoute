@@ -14,12 +14,14 @@ for i = 1, 32 do _h1[i] = 0 end
 for i = 1, 16 do _h2[i] = 0 end
 for i = 1, 28 do _x[i] = 0; _abx[i] = 0 end
 
--- Preallocated scratch buffers for Macro Cluster Neural Scorer (16 -> 24 ReLU -> 1)
+-- Preallocated scratch buffers for Macro Cluster Neural Scorer (22 -> 32 -> 16 -> 1)
 local _mx = {}
 local _mh1 = {}
+local _mh2 = {}
 local _mabx = {}
-for i = 1, 24 do _mh1[i] = 0 end
-for i = 1, 16 do _mx[i] = 0; _mabx[i] = 0 end
+for i = 1, 32 do _mh1[i] = 0 end
+for i = 1, 16 do _mh2[i] = 0 end
+for i = 1, 22 do _mx[i] = 0; _mabx[i] = 0 end
 
 local MACRO_HUMAN_LABELS = {
     "Cluster travel time",
@@ -38,6 +40,12 @@ local MACRO_HUMAN_LABELS = {
     "Level bracket delta",
     "XP decay urgency",
     "Quest log slot pressure",
+    "Class quest / trainer urgency",
+    "Profession / L40 mount economy",
+    "Reputation / dungeon synergy",
+    "Mode: Gold / Profession",
+    "Mode: Dungeon",
+    "Mode: Completionist / Rep",
 }
 
 local function clamp(v, lo, hi)
@@ -220,6 +228,12 @@ function NeuralScorer:ExtractMacroFeatures(ctx, out)
     out[14] = clamp(((ctx.avgQuestLevel or pLevel) - pLevel) / 5, -1, 1)
     out[15] = clamp(ctx.decayUrgency or 0, 0, 1)
     out[16] = slotP
+    out[17] = clamp(ctx.classOrTrainerUrgency or 0, 0, 1)
+    out[18] = clamp(ctx.profOrMountEcon or 0, 0, 1)
+    out[19] = clamp(ctx.repOrDungeonSynergy or 0, 0, 1)
+    out[20] = ctx.modeIsGoldOrProf and 1 or 0
+    out[21] = ctx.modeIsDungeon and 1 or 0
+    out[22] = ctx.modeIsCompletionistOrRep and 1 or 0
     return out
 end
 
@@ -228,6 +242,7 @@ function NeuralScorer:ForwardMacro(feat)
     if not mac then return 0 end
     local nf = mac.nFeatures or 16
     local h1d = mac.h1Dim or 24
+    local h2d = mac.h2Dim or 0
     local wLin = mac.wLin
     local W1, b1 = mac.W1, mac.b1
     local W2, b2 = mac.W2, mac.b2 or 0
@@ -243,6 +258,22 @@ function NeuralScorer:ForwardMacro(feat)
             s = s + (W1[off + i] or 0) * (feat[i] or 0)
         end
         _mh1[j] = (s > 0) and s or 0
+    end
+    if h2d > 0 and type(mac.W3) == "table" and type(W2) == "table" and type(b2) == "table" then
+        for k = 1, h2d do
+            local s = b2[k] or 0
+            local off = (k - 1) * h1d
+            for j = 1, h1d do
+                s = s + (W2[off + j] or 0) * _mh1[j]
+            end
+            _mh2[k] = (s > 0) and s or 0
+        end
+        local W3, b3 = mac.W3, mac.b3 or 0
+        local mlp = b3
+        for k = 1, h2d do
+            mlp = mlp + (W3[k] or 0) * _mh2[k]
+        end
+        return lin + mlp
     end
     local mlp = b2
     for j = 1, h1d do
@@ -326,11 +357,12 @@ function NeuralScorer:ExplainMacroClusters(clusters, fromPos, snapshot, config, 
                     avgQuestLevel = qCount > 0 and (sumLvl / qCount) or pLevel,
                     decayUrgency = 0,
                 }, feat)
+                local macN = (CR.ModelWeights and CR.ModelWeights.macro and CR.ModelWeights.macro.nFeatures) or 16
                 local reg = self:ForwardMacro(feat)
                 local drivers = {}
-                for k = 1, 16 do
+                for k = 1, macN do
                     if feat[k] ~= 0 then
-                        for j = 1, 16 do _mabx[j] = feat[j] end
+                        for j = 1, macN do _mabx[j] = feat[j] end
                         _mabx[k] = 0
                         local delta = reg - self:ForwardMacro(_mabx)
                         if math.abs(delta) >= 0.25 then

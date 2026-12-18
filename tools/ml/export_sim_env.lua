@@ -61,6 +61,10 @@ local qg = CR.Graph.QuestGraph
 local rs = CR.Solver.RouteSolver
 local qdb = CR.Providers.QuestieDB
 local hr = CR.Automation and CR.Automation.HearthstoneRouting
+local ct = CR.Automation and CR.Automation.ClassTrainerRouting
+local cp = CR.Solver and CR.Solver.ClassQuestPlanner
+local pp = CR.Solver and CR.Solver.ProfessionPlanner
+local pgov = CR.Providers and CR.Providers.PrebuiltGraph
 
 local ALLIANCE_RACE_MASK = 1 + 4 + 8 + 64 + 1024 + 2097152 + 4294967296
 local HORDE_RACE_MASK = 2 + 16 + 32 + 128 + 256 + 512 + 8589934592
@@ -265,6 +269,8 @@ for _, qID in ipairs(SortedKeys(graph.quests)) do
                         zs.cntH = zs.cntH + 1
                     end
                 end
+                local cqInfo = (cp and cp.ClassifyQuest) and cp:ClassifyQuest(rec, qID) or nil
+                local pqInfo = (pp and pp.ClassifyQuest) and pp:ClassifyQuest(rec, qID) or nil
                 exportedQuests[#exportedQuests + 1] = {
                     qID = qID,
                     name = rec.name or ("Quest " .. qID),
@@ -275,10 +281,18 @@ for _, qID in ipairs(SortedKeys(graph.quests)) do
                     minLevel = rec.minLevel or 1,
                     questLevel = rec.questLevel or rec.minLevel or 1,
                     rewardXP = rec.rewardXP or 0,
+                    rewardCopper = tonumber(rec.rewardCopper) or 0,
                     downstreamXP = rec.downstreamXP or 0,
                     downstreamCount = rec.downstreamCount or 0,
                     isElite = rec.isElite == true,
                     isDirectTurnin = rec.isDirectTurnin == true,
+                    isDungeon = rec.isDungeon == true,
+                    dungeonID = tonumber(rec.dungeonID) or 0,
+                    cq = cqInfo,
+                    pq = pqInfo,
+                    rewardRep = rec.rewardRep or {},
+                    minRep = rec.minRep,
+                    reqSkill = rec.reqSkill,
                     prereqAll = rec.prereqAll or {},
                     prereqAny = rec.prereqAny or {},
                     exclusiveWith = rec.exclusiveWith or {},
@@ -469,7 +483,7 @@ local function encLoc(l)
         l.uiMapID or 0, l.instanceID or 1, l.wx or 0, l.wy or 0, l.mx or 50, l.my or 50, l.npcID or 0)
 end
 
-w('{\n"generatedAt":"whole_world_forever_export",\n')
+w('{\n"generatedAt":"whole_world_forever_export_v4",\n')
 
 -- Zones
 w('"zones":[\n')
@@ -561,14 +575,121 @@ for _, instID in ipairs(geoInstKeys) do
 end
 w('\n  }\n},\n')
 
+-- Class Trainers
+w('"classTrainers":{\n')
+local ctClasses = SortedKeys(ct and ct.TRAINERS_BY_CLASS or {})
+for ci, cls in ipairs(ctClasses) do
+    if ci > 1 then w(",\n") end
+    w(string.format('  %s:[', JsonEscape(cls)))
+    local list = ct.TRAINERS_BY_CLASS[cls] or {}
+    local written = 0
+    for _, tr in ipairs(list) do
+        local loc = ProjectLoc({ uiMapID = tr.mapID, x = tr.x, y = tr.y, coordSpace = "map", npcID = tr.npcID }, tr.mapID)
+        if loc then
+            if written > 0 then w(",") end
+            written = written + 1
+            w(string.format('{"npcID":%d,"name":%s,"faction":%s,"loc":%s}',
+                tr.npcID or 0, JsonEscape(tr.name), JsonEscape(tr.faction or "Both"), encLoc(loc)))
+        end
+    end
+    w(']')
+end
+w('\n},\n')
+
+-- Professions (12 skills, trainers, Expert books & key vendor recipes)
+w('"professions":{\n  "list":[')
+local profKeys = SortedKeys(pp and pp.PROFESSIONS or {})
+for pi, sid in ipairs(profKeys) do
+    if pi > 1 then w(",") end
+    local pr = pp.PROFESSIONS[sid]
+    w(string.format('{"id":%d,"name":%s,"secondary":%s,"bookExpert":%s,"questArtisan":%s}',
+        pr.id or sid, JsonEscape(pr.name), pr.secondary and "true" or "false",
+        pr.bookExpert and "true" or "false", pr.questArtisan and "true" or "false"))
+end
+w('],\n  "trainers":[')
+local ptWritten = 0
+for _, tr in ipairs(pp and pp.TRAINERS or {}) do
+    local loc = ProjectLoc({ uiMapID = tr.mapID, x = tr.x, y = tr.y, coordSpace = "map", npcID = tr.npcID }, tr.mapID)
+    if loc then
+        if ptWritten > 0 then w(",") end
+        ptWritten = ptWritten + 1
+        w(string.format('{"skillID":%d,"tier":%s,"maxCap":%d,"npcID":%d,"name":%s,"faction":%s,"loc":%s}',
+            tr.skillID or 0, JsonEscape(tr.tier or "artisan"), tr.maxCap or 300, tr.npcID or 0,
+            JsonEscape(tr.name), JsonEscape(tr.faction or "B"), encLoc(loc)))
+    end
+end
+w('],\n  "recipes":[')
+local prWritten = 0
+for _, recp in ipairs(pp and pp.VENDOR_RECIPES or {}) do
+    local loc = ProjectLoc({ uiMapID = recp.mapID, x = recp.x, y = recp.y, coordSpace = "map", npcID = recp.npcID }, recp.mapID)
+    if loc then
+        if prWritten > 0 then w(",") end
+        prWritten = prWritten + 1
+        w(string.format('{"itemID":%d,"name":%s,"skillID":%d,"minSkill":%d,"maxSkill":%d,"exactCap":%d,"faction":%s,"loc":%s}',
+            recp.itemID or 0, JsonEscape(recp.name), recp.skillID or 0, recp.minSkill or 1, recp.maxSkill or 300,
+            recp.exactCap or 0, JsonEscape(recp.faction or "B"), encLoc(loc)))
+    end
+end
+w(']\n},\n')
+
+-- Dungeons Catalog
+w('"dungeons":[\n')
+local dCat = (pgov and pgov.GetDungeonCatalog) and pgov:GetDungeonCatalog("forever") or {}
+local dKeys = SortedKeys(dCat)
+for di, did in ipairs(dKeys) do
+    if di > 1 then w(",\n") end
+    local d = dCat[did]
+    local ent = d.ent and ProjectLoc({ uiMapID = d.ent.m, x = d.ent.x, y = d.ent.y, coordSpace = "map" }, d.ent.m) or nil
+    local qmParts = {}
+    for _, qid in ipairs(d.q or {}) do
+        local qrec = graph.quests and graph.quests[qid]
+        if qrec then
+            qmParts[#qmParts + 1] = string.format('{"id":%d,"f":%s,"ml":%d,"ql":%d,"xp":%d,"pa":%s}',
+                qid, JsonEscape(ResolveFaction(qrec)), qrec.minLevel or d.ml or 1,
+                qrec.questLevel or d.ml or 1, qrec.rewardXP or 0, encNumArr(qrec.prereqAll or {}))
+        end
+    end
+    w(string.format('  {"id":%d,"name":%s,"ml":%d,"xl":%d,"z":%d,"isRaid":%s,"ent":%s,"q":%s,"qMeta":[%s]}',
+        tonumber(did) or 0, JsonEscape(d.n), d.ml or 1, d.xl or 60, d.z or 0,
+        d.isRaid and "true" or "false", encLoc(ent), encNumArr(d.q or {}), table.concat(qmParts, ",")))
+end
+w('\n],\n')
+
 -- World Quests
 w('"quests":[\n')
 for qi, q in ipairs(exportedQuests) do
     if qi > 1 then w(",\n") end
-    w(string.format('  {"qID":%d,"name":%s,"z":%d,"f":%s,"rm":"%.0f","cm":%d,"ml":%d,"ql":%d,"xp":%d,"dx":%d,"dc":%d,"el":%s,"dt":%s,"pw":%.1f,"tw":%.1f,"p":%s,"t":%s,"pa":%s,"po":%s,"ul":%s,"ex":%s,"ba":%s,"ob":[',
+    local cqJson = "null"
+    if q.cq and q.cq.tier then
+        cqJson = string.format('{"t":%s,"min":%d,"max":%d}',
+            JsonEscape(q.cq.tier), q.cq.idealMin or q.minLevel or 1, q.cq.idealMax or 60)
+    end
+    local pqJson = "null"
+    if q.pq and q.pq.tier then
+        pqJson = string.format('{"t":%s,"sid":%d,"ms":%d,"min":%d,"max":%d}',
+            JsonEscape(q.pq.tier), q.pq.skillID or 0, q.pq.minSkill or 0, q.pq.idealMin or q.minLevel or 1, q.pq.idealMax or 60)
+    end
+    local repParts = {}
+    for _, rp in ipairs(q.rewardRep or {}) do
+        if type(rp.factionID) == "number" and (rp.amount or 0) ~= 0 then
+            repParts[#repParts + 1] = string.format('{"f":%d,"a":%d}', rp.factionID, rp.amount)
+        end
+    end
+    local repJson = "[" .. table.concat(repParts, ",") .. "]"
+    local mrepJson = "null"
+    if q.minRep and q.minRep.factionID then
+        mrepJson = string.format('{"f":%d,"s":%d}', q.minRep.factionID, q.minRep.standing or 0)
+    end
+    local rskJson = "null"
+    if q.reqSkill and q.reqSkill.skillID then
+        rskJson = string.format('{"sid":%d,"r":%d}', q.reqSkill.skillID, q.reqSkill.rank or 1)
+    end
+    w(string.format('  {"qID":%d,"name":%s,"z":%d,"f":%s,"rm":"%.0f","cm":%d,"ml":%d,"ql":%d,"xp":%d,"rc":%d,"dx":%d,"dc":%d,"el":%s,"dt":%s,"dng":%s,"did":%d,"cq":%s,"pq":%s,"rep":%s,"mrep":%s,"rsk":%s,"pw":%.1f,"tw":%.1f,"p":%s,"t":%s,"pa":%s,"po":%s,"ul":%s,"ex":%s,"ba":%s,"ob":[',
         q.qID, JsonEscape(q.name), q.zoneMapID, JsonEscape(q.faction), q.raceMask or 0, q.classMask,
-        q.minLevel, q.questLevel, q.rewardXP, q.downstreamXP, q.downstreamCount,
+        q.minLevel, q.questLevel, q.rewardXP, q.rewardCopper or 0, q.downstreamXP, q.downstreamCount,
         q.isElite and "true" or "false", q.isDirectTurnin and "true" or "false",
+        q.isDungeon and "true" or "false", q.dungeonID or 0,
+        cqJson, pqJson, repJson, mrepJson, rskJson,
         q.pickupWorkSec, q.turninWorkSec, encLoc(q.pickupLoc), encLoc(q.turninLoc),
         encNumArr(q.prereqAll), encNumArr(q.prereqAny), encNumArr(q.unlocks), encNumArr(q.exclusiveWith), encNumArr(q.blockedAfter)))
     for oi, ob in ipairs(q.objectives) do
