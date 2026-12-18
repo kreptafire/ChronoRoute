@@ -12,6 +12,7 @@ Config.DEFAULTS = {
     reputationFactionID = nil,
     detourRatio = 0.25,
     solverBudgetMs = 4.5,
+    solverPolicy = "neural",        -- "neural" | "classic"
     autoVendorRouting = true,
     vendorRoutingMode = "notify",   -- "notify" | "auto"
     autoVendorFreeSlots = 4,

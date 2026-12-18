@@ -3617,6 +3617,7 @@ function EventBus:TryExecutePartialRecalc(reason, forceThisRun, snapshot, skippe
         targetQuests = CR.Config:GetTargetQuests(),
         detourRatio = CR.Config:Get("detourRatio"),
         solverBudgetMs = CR.Config:Get("solverBudgetMs"),
+        solverPolicy = CR.Config:Get("solverPolicy"),
     }
     local repaired, status = rs:TryPartialRecalculate(prevPlan, graph, snapshot, cfg, CR.Navigation and CR.Navigation.TravelOracle, {
         forceReplan = false,

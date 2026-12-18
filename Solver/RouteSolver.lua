@@ -4086,7 +4086,11 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         local interStepProbes = 0
         local maxInterStepProbes = self.MAX_INTERSTEP_GEODESIC_PROBES or 6
         local interStepBatchCache = {}
-        local function runRollout(deferHearth, pStart, pEnd)
+        local neuralScorer = CR.Solver and CR.Solver.NeuralScorer
+        local useNeuralPolicy = (not isTurninAll) and neuralScorer and neuralScorer.IsEnabled and neuralScorer:IsEnabled(config)
+        local beamRunnerUpId = nil
+
+        local function runRollout(deferHearth, pStart, pEnd, forcedFirstId)
             pStart = pStart or 0.44
             pEnd = pEnd or 0.76
             local seq = {}
@@ -4136,11 +4140,14 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
 
             local function findBestCandidate(enforceCapGate, evalSnap)
                 local bestIdx, bestCost, bestLoc, bestTravel, bestMode = nil, math.huge, nil, 0, nil
+                local secondIdx, secondCost = nil, math.huge
                 local lowSlots = hasExplicitCap and ((logCap - simLogCount) <= 2)
                 local hasLocalActiveWorkInZone = false
                 local minLocalHubPickupDist = math.huge
                 local hubSweepRadius = self.HUB_SWEEP_RADIUS_YARDS or 195
                 local hasRemainingInitHubPickup = false
+                local remInitHubCount = 0
+                local minExecTravelSec = math.huge
                 local nearInitHub = initNearHubPickup and initialPos and rCurPos
                     and (not initialPos.uiMapID or not rCurPos.uiMapID or initialPos.uiMapID == rCurPos.uiMapID)
                     and LocationPairDistance(initialPos, rCurPos) <= (hubSweepRadius + 65)
@@ -4149,7 +4156,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                     for _, cand in ipairs(remaining) do
                         if cand and cand.questID and IsNodeSatisfied(cand, doneNodes, collapsed.graph, snapshot, collapsed) then
                             local isActObj = cand.kind == "objective" and snapshot and snapshot.activeQuests and snapshot.activeQuests[cand.questID] ~= nil
-                            if not hasLocalActiveWorkInZone and (isActObj or cand.kind == "turnin") then
+                            if (not hasLocalActiveWorkInZone or useNeuralPolicy) and (isActObj or cand.kind == "turnin") then
                                 local cloc = BestNodeLocation(cand, rCurPos, nil, oracle, evalSnap, collapsed.graph)
                                 if cloc and (not rCurPos.uiMapID or not cloc.uiMapID or cloc.uiMapID == rCurPos.uiMapID) then
                                     local dCand = LocationPairDistance(rCurPos, cloc)
@@ -4161,20 +4168,24 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                             dCand = ld
                                         end
                                     end
-                                    if dCand <= 450 then
-                                        local tCand, mCand = oracle:EstimateTravelSeconds(rCurPos, cloc, evalSnap)
-                                        if tCand and tCand <= 45 then
-                                            if cand.kind == "objective" then
+                                    local tCand, mCand = nil, nil
+                                    if useNeuralPolicy or dCand <= 450 then
+                                        tCand, mCand = oracle:EstimateTravelSeconds(rCurPos, cloc, evalSnap)
+                                        if tCand and tCand < minExecTravelSec then
+                                            minExecTravelSec = tCand
+                                        end
+                                    end
+                                    if not hasLocalActiveWorkInZone and dCand <= 450 and tCand and tCand <= 45 then
+                                        if cand.kind == "objective" then
+                                            hasLocalActiveWorkInZone = true
+                                        else
+                                            local hPen = self:EvaluateSameHubTurninHoldback(
+                                                cand, cloc, rCurPos, remaining, remainingTurninByQuest, remainingNonTurninCount,
+                                                collapsed.graph, doneNodes, snapshot, collapsed, oracle, evalSnap, noHearthSnap,
+                                                tCand, mCand, { isTurninAll = false }
+                                            )
+                                            if (hPen or 0) == 0 then
                                                 hasLocalActiveWorkInZone = true
-                                            else
-                                                local hPen = self:EvaluateSameHubTurninHoldback(
-                                                    cand, cloc, rCurPos, remaining, remainingTurninByQuest, remainingNonTurninCount,
-                                                    collapsed.graph, doneNodes, snapshot, collapsed, oracle, evalSnap, noHearthSnap,
-                                                    tCand, mCand, { isTurninAll = false }
-                                                )
-                                                if (hPen or 0) == 0 then
-                                                    hasLocalActiveWorkInZone = true
-                                                end
                                             end
                                         end
                                     end
@@ -4186,24 +4197,35 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                     if ploc and (not rCurPos.uiMapID or not ploc.uiMapID or ploc.uiMapID == rCurPos.uiMapID) then
                                         local dPick = LocationPairDistance(rCurPos, ploc)
                                         local tPick = nil
-                                        if dPick <= hubSweepRadius and dPick < minLocalHubPickupDist then
+                                        if useNeuralPolicy or (dPick <= hubSweepRadius and dPick < minLocalHubPickupDist) then
                                             tPick = oracle:EstimateTravelSeconds(rCurPos, ploc, evalSnap)
-                                            if tPick and tPick <= 20 then
+                                            if tPick and tPick < minExecTravelSec then
+                                                minExecTravelSec = tPick
+                                            end
+                                            if dPick <= hubSweepRadius and dPick < minLocalHubPickupDist and tPick and tPick <= 20 then
                                                 minLocalHubPickupDist = dPick
                                             end
                                         end
-                                        if nearInitHub and not hasRemainingInitHubPickup and LocationPairDistance(initialPos, ploc) <= hubSweepRadius then
+                                        if nearInitHub and LocationPairDistance(initialPos, ploc) <= hubSweepRadius then
                                             tPick = tPick or oracle:EstimateTravelSeconds(rCurPos, ploc, evalSnap)
                                             if tPick and tPick <= 24 then
                                                 hasRemainingInitHubPickup = true
+                                                remInitHubCount = remInitHubCount + 1
                                             end
                                         end
                                     end
+                                end
+                            elseif useNeuralPolicy and cand.kind == "objective" then
+                                local oloc = BestNodeLocation(cand, rCurPos, nil, oracle, evalSnap, collapsed.graph)
+                                if oloc then
+                                    local tO = oracle:EstimateTravelSeconds(rCurPos, oloc, evalSnap)
+                                    if tO and tO < minExecTravelSec then minExecTravelSec = tO end
                                 end
                             end
                         end
                     end
                 end
+                if minExecTravelSec == math.huge then minExecTravelSec = 0 end
                 for i, node in ipairs(remaining) do
                     local qDelta = QuestLogDelta(node, collapsed.graph, snapshot)
                     local capBlocked = enforceCapGate and qDelta > 0 and (simLogCount + qDelta) > logCap
@@ -4484,6 +4506,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                             end
 
                             -- Intra-zone Hearthstone opportunity cost while active non-hub field objectives or ready turn-ins remain
+                            local hearthBlockedInZone = false
                             if mode == "hearth" and loc and rCurPos and loc.uiMapID ~= nil and rCurPos.uiMapID == loc.uiMapID then
                                 local hubGuard = math.max(self.HUB_BATCH_RADIUS_YARDS or 85, 260)
                                 local hasSameZoneReadyTurnin = false
@@ -4526,19 +4549,121 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                 end
                                 if hasSameZoneReadyTurnin then
                                     cost = cost + ((snapshot and snapshot.flavor == "retail") and 50 or 95)
+                                    hearthBlockedInZone = true
                                 elseif hasSameZoneActiveObj then
                                     cost = cost + ((snapshot and snapshot.flavor == "retail") and 25 or 45)
+                                    hearthBlockedInZone = true
                                 end
+                            end
+
+                            if useNeuralPolicy then
+                                local qRec = node.questID and collapsed.graph.quests and collapsed.graph.quests[node.questID]
+                                local sameHubN, newlyUnl, dfRisk = 0, 0, 0
+                                local walkSec = (mode == "walk" or not noHearthSnap) and t or (oracle:EstimateTravelSeconds(rCurPos, loc, noHearthSnap) or t)
+                                if loc then
+                                    for _, other in ipairs(remaining) do
+                                        if other ~= node and other.questID and IsNodeSatisfied(other, doneNodes, collapsed.graph, snapshot, collapsed) then
+                                            if (other.kind == "pickup" or other.kind == "turnin") then
+                                                local oLoc = BestNodeLocation(other, loc, nil, oracle, evalSnap, collapsed.graph)
+                                                if oLoc and LocationPairDistance(loc, oLoc) <= 85 then
+                                                    sameHubN = sameHubN + 1
+                                                end
+                                                if node.kind == "turnin" and other.kind == "pickup" and collapsed.graph.quests then
+                                                    local oRec = collapsed.graph.quests[other.questID]
+                                                    if oRec and IsQuestNewlyUnlockedByTurnin(oRec, node.questID, doneNodes, snapshot, nil, qRec) then
+                                                        newlyUnl = newlyUnl + 1
+                                                    end
+                                                end
+                                            end
+                                            if node.kind == "objective" and other.kind == "pickup" and collapsed.graph.quests then
+                                                local pRec = collapsed.graph.quests[other.questID]
+                                                local ovK, wSave = self:ComputePickupObjectiveOverlap(pRec, node, collapsed.graph)
+                                                if ovK and wSave and wSave > dfRisk then
+                                                    dfRisk = wSave
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                                local pLvl = (snapshot and snapshot.level) or 1
+                                local qLvl = (qRec and (qRec.questLevel or qRec.minLevel)) or pLvl
+                                local dLvl = qLvl - pLvl
+                                local qProg = 0
+                                if node.kind == "objective" and cmRoll and cmRoll.ComputeNodeProgress then
+                                    qProg = cmRoll:ComputeNodeProgress(node, collapsed, snapshot) or 0
+                                end
+                                local isActQ = (snapshot and snapshot.activeQuests and node.questID and snapshot.activeQuests[node.questID] ~= nil)
+                                    or (doneNodes and node.questID and doneNodes["pickup:" .. tostring(node.questID)] == true)
+                                local cUrg = 0
+                                local cqpN = CR.Solver and CR.Solver.ClassQuestPlanner
+                                if cqpN and qRec and cqpN:IsEnabled(config) then
+                                    local cs = cqpN:EvaluateTiming(qRec, pLvl, isActQ, node.questID)
+                                    cUrg = (cs == "active_critical") and 1.0 or ((cs == "active_recommended") and 0.25 or 0)
+                                end
+                                local dCur = loc and rCurPos and LocationPairDistance(rCurPos, loc) or math.huge
+                                if node.kind == "objective" and isActQ and rCurPos == initialPos and dCur > 155 and rCurPos.uiMapID
+                                    and guidLive and guidLive.MinDistanceToQuestSpawns
+                                then
+                                    local ld = guidLive:MinDistanceToQuestSpawns(rCurPos, node.questID, { node }, collapsed.graph, rCurPos.uiMapID, snapshot)
+                                    if type(ld) == "number" and ld < dCur then dCur = ld end
+                                end
+                                local suppressAreaN = (hasRemainingInitHubPickup or minLocalHubPickupDist <= 140) and dCur > 220
+                                local heuristicBase = cost
+                                local simFreeN = hasExplicitCap and math.max(0, logCap - simLogCount) or 20
+                                local neuralRegret = neuralScorer:ScoreCandidate({
+                                    travelSec = t,
+                                    walkSec = walkSec,
+                                    minExecTravelSec = minExecTravelSec,
+                                    kind = node.kind,
+                                    mode = mode,
+                                    distCurYards = dCur,
+                                    distInitYards = (initialPos and loc) and LocationPairDistance(initialPos, loc) or math.huge,
+                                    remWorkSec = EffectiveNodeWorkSeconds(node, collapsed, evalSnap),
+                                    questProgress = qProg,
+                                    remInitHubPickups = remInitHubCount,
+                                    sameHubNeighbors85y = sameHubN,
+                                    pickupOverlapSaveSec = (node.kind == "pickup" and contBonus < 0) and (-contBonus) or 0,
+                                    doubleFarmRiskSec = dfRisk,
+                                    holdbackPenaltySec = holdbackPenalty,
+                                    newlyUnlockedCount = newlyUnl,
+                                    unlockSynergySec = (rolloutUnlockBonus < 0) and (-rolloutUnlockBonus) or 0,
+                                    activeNearFocus = (not suppressAreaN and node.kind == "objective" and holdbackPenalty == 0 and t <= 35 and (dCur <= 155 or t <= 18)),
+                                    activeMidFocus = (not suppressAreaN and node.kind == "objective" and holdbackPenalty == 0 and isActQ and t <= 60 and (dCur <= 400 or t <= 40)),
+                                    freeSlots = simFreeN,
+                                    xpEfficiencyRatio = (qRec and (qRec.rewardXP or (pLvl * 110)) or pLvl * 110) / math.max(1000, pLvl * 120),
+                                    decayUrgency = (dLvl == -5 or (dLvl == -4 and ((snapshot and snapshot.xpPct) or 0) >= 0.75)) and 1 or (dLvl == -4 and 0.5 or 0),
+                                    intraZoneHearthBlocked = hearthBlockedInZone,
+                                    classUrgency = cUrg,
+                                    hasLocalActiveWork = hasLocalActiveWorkInZone,
+                                })
+                                -- Keep WSPT partial completion, hearthstone block, class/elite/macro guardrails unattenuated;
+                                -- combine ML regret with continuous routing baseline.
+                                local wsptCredit = 0
+                                if node.kind == "objective" and isActQ and qProg >= 0.45 then
+                                    wsptCredit = -math.min(35, qProg * 36)
+                                end
+                                cost = 0.60 * neuralRegret + 0.40 * heuristicBase + wsptCredit
+                            end
+                            if #seq == 0 and forcedFirstId and node.id == forcedFirstId then
+                                cost = cost - 100000
                             end
                         end
                         if cost < bestCost - 1e-6
                             or (math.abs(cost - bestCost) <= 1e-6 and bestIdx and CompareIDs(node.id, remaining[bestIdx].id))
                         then
+                            secondIdx, secondCost = bestIdx, bestCost
                             bestIdx, bestCost, bestLoc, bestTravel, bestMode = i, cost, loc, t, mode
+                        elseif cost < secondCost then
+                            secondIdx, secondCost = i, cost
                         end
                         rolloutEvalCount = rolloutEvalCount + 1
                         if (rolloutEvalCount % 6 == 0) then maybeYield() end
                     end
+                end
+                if #seq == 0 and not forcedFirstId and useNeuralPolicy and bestIdx and secondIdx
+                    and (secondCost - bestCost) <= 5.0 and remaining[secondIdx]
+                then
+                    beamRunnerUpId = remaining[secondIdx].id
                 end
                 return bestIdx, bestLoc, bestTravel, bestMode
             end
@@ -4650,8 +4775,48 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         end
 
         job.stage = "rollout"
-        local seq1, hearthIdx1 = runRollout(false, 0.44, 0.76)
+        local seq1, hearthIdx1 = runRollout(false, 0.44, 0.72)
         local orderedNodes = seq1
+
+        -- 2-Beam Neural Connected-Graph Rollout: when top-2 initial candidates are close (<=5s), compare full tour cost
+        if useNeuralPolicy and beamRunnerUpId and #seq1 >= 4 and #candidateNodes <= 28 then
+            local seqBeam, hBeam = runRollout(false, 0.72, 0.76, beamRunnerUpId)
+            if #seqBeam == #seq1 and seqBeam[1] and seq1[1] and seqBeam[1].id ~= seq1[1].id then
+                local function evalFastTour(seq)
+                    local pos = initialPos
+                    local sum = 0
+                    local pickAt = {}
+                    for k, sn in ipairs(seq) do
+                        if sn.kind == "pickup" and sn.questID and not pickAt[sn.questID] then
+                            pickAt[sn.questID] = k
+                        end
+                    end
+                    for k, sn in ipairs(seq) do
+                        local sl = BestNodeLocation(sn, pos, nil, oracle, snapshot, collapsed.graph) or pos
+                        local t = oracle:EstimateTravelSeconds(pos, sl, snapshot) or 0
+                        sum = sum + t
+                        if sn.kind == "objective" and collapsed.graph and collapsed.graph.quests then
+                            local bestOv = 0
+                            for pqid, pIdx in pairs(pickAt) do
+                                if pIdx > k then
+                                    local ovK, wSave = self:ComputePickupObjectiveOverlap(collapsed.graph.quests[pqid], sn, collapsed.graph)
+                                    if ovK and wSave and wSave > bestOv then bestOv = wSave end
+                                end
+                            end
+                            sum = sum + bestOv
+                        end
+                        pos = sl
+                    end
+                    return sum
+                end
+                if evalFastTour(seqBeam) < evalFastTour(seq1) - 6.0 then
+                    orderedNodes = seqBeam
+                    seq1 = seqBeam
+                    hearthIdx1 = hBeam
+                end
+            end
+        end
+        setProgress(0.76)
 
         -- Deferred-Hearth Candidate Rollout (Out-and-Back Spiral): when Pass 1 burned Hearthstone early while
         -- same-zone non-hub field work remained later, test an outward-first sweep that reserves Hearthstone for the return.

@@ -690,6 +690,47 @@ function CR:HandleSlashCommand(raw)
         else
             self:Print("CostModel module unavailable.")
         end
+    elseif cmd == "policy" then
+        local pol = arg and arg:lower() or ""
+        if pol == "" then
+            local cur = self.Config and self.Config:Get("solverPolicy") or "neural"
+            pol = (cur == "classic") and "neural" or "classic"
+        end
+        if pol ~= "neural" and pol ~= "classic" then
+            self:Print("Usage: /cr policy [neural|classic]")
+        else
+            self.Config:Set("solverPolicy", pol)
+            self:Print("Solver policy set to:", pol)
+            if self.EventBus and self.EventBus.MarkDirty then
+                self.EventBus:MarkDirty("policy_changed", true)
+            end
+        end
+    elseif cmd == "why" then
+        local ns = self.Solver and self.Solver.NeuralScorer
+        if not ns or not ns.ExplainStep then
+            self:Print("NeuralScorer module unavailable.")
+        elseif not self.currentPlan or not self.lastSnapshot then
+            self:Print("No active route plan to explain.")
+        else
+            local scored, err = ns:ExplainStep(self.currentPlan, self.lastSnapshot, self.Navigation and self.Navigation.TravelOracle)
+            if not scored or #scored == 0 then
+                self:Print(err or "No executable steps found.")
+            else
+                local policyName = (ns:IsEnabled() and "neural") or "classic"
+                self:Print(string.format("Route Decision Breakdown (%s policy):", policyName))
+                for i = 1, math.min(4, #scored) do
+                    local s = scored[i]
+                    local parts = {}
+                    for di = 1, math.min(3, #(s.drivers or {})) do
+                        local d = s.drivers[di]
+                        parts[#parts + 1] = string.format("%+.1fs %s", d.delta, d.label)
+                    end
+                    local drvStr = (#parts > 0) and (" [" .. table.concat(parts, ", ") .. "]") or ""
+                    self:Print(string.format("  #%d %s (%s, %.0fs walk, regret=%.1fs)%s",
+                        i, tostring(s.title), tostring(s.kind), s.travelSec or 0, s.score or 0, drvStr))
+                end
+            end
+        end
     elseif cmd == "debug" then
         local nextVal = not self.Config:Get("debug")
         self.Config:Set("debug", nextVal)
@@ -776,7 +817,7 @@ function CR:HandleSlashCommand(raw)
             "v%s | flavor=%s | mode=%s (%s / %s) | logCap=%s | planSteps=%d",
             self.version, flavor, mode, preset, subMode, tostring(logCap), planCount
         ))
-        self:Print("Commands: /cr routes | mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation|turnins> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | prof | train [done|auto|notify] | vendor | ah [go] | ineligible | unavailable [questID] | reset_ineligible | cost | debug | perf [reset|on|off]")
+        self:Print("Commands: /cr routes | mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation|turnins> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | prof | train [done|auto|notify] | vendor | ah [go] | policy [neural|classic] | why | ineligible | unavailable [questID] | reset_ineligible | cost | debug | perf [reset|on|off]")
     end
 end
 

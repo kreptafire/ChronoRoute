@@ -22620,4 +22620,148 @@ do
     end
 end
 
+-- =====================================================================
+-- Test 137: NeuralScorer ML Policy, ModelWeights Speed/Explainability & QuestieDB Auto-Sync Hook
+-- =====================================================================
+print("[Test 137] NeuralScorer ML policy, /cr why explainability, Lua inference speed & QuestieDB auto-sync hook")
+do
+    local ns = assert(CR.Solver and CR.Solver.NeuralScorer, "CR.Solver.NeuralScorer must load from TOC")
+    local mw = assert(CR.ModelWeights, "CR.ModelWeights must load from TOC")
+    local rs = CR.Solver.RouteSolver
+    local qg = CR.Graph.QuestGraph
+    local lc = CR.Graph.LiveCollapse
+    local sc = CR.Graph.SpatialCluster
+    local oracle = CR.Navigation.TravelOracle
+
+    -- Case 1: ModelWeights architecture, regret sanity, and zero-alloc speed benchmark
+    assertEq(mw.nFeatures, 28, "Case 1: nFeatures must equal 28")
+    assertEq(mw.h1Dim, 32, "Case 1: h1Dim must equal 32")
+    assertEq(mw.h2Dim, 16, "Case 1: h2Dim must equal 16")
+    assertEq(#mw.wLin, 28, "Case 1: wLin length must equal 28")
+    assertEq(#mw.W1, 28 * 32, "Case 1: W1 length must equal 896")
+    assertEq(#mw.b1, 32, "Case 1: b1 length must equal 32")
+    assertEq(#mw.W2, 32 * 16, "Case 1: W2 length must equal 512")
+    assertEq(#mw.b2, 16, "Case 1: b2 length must equal 16")
+    assertEq(#mw.W3, 16, "Case 1: W3 length must equal 16")
+    assertTrue(type(mw.b3) == "number", "Case 1: b3 must be numeric")
+
+    local scoreGood = ns:ScoreCandidate({
+        travelSec = 4, walkSec = 4, minExecTravelSec = 4,
+        kind = "pickup", mode = "walk",
+        distCurYards = 40, distInitYards = 40, remWorkSec = 3, questProgress = 0,
+        remInitHubPickups = 3, sameHubNeighbors85y = 2,
+        pickupOverlapSaveSec = 40, doubleFarmRiskSec = 0, holdbackPenaltySec = 0,
+        newlyUnlockedCount = 0, unlockSynergySec = 0,
+        freeSlots = 24, xpEfficiencyRatio = 1.0, decayUrgency = 0,
+        intraZoneHearthBlocked = false, classUrgency = 0, hasLocalActiveWork = true,
+    })
+    local scoreBad = ns:ScoreCandidate({
+        travelSec = 95, walkSec = 95, minExecTravelSec = 4,
+        kind = "objective", mode = "walk",
+        distCurYards = 950, distInitYards = 950, remWorkSec = 85, questProgress = 0,
+        remInitHubPickups = 0, sameHubNeighbors85y = 0,
+        pickupOverlapSaveSec = 0, doubleFarmRiskSec = 50, holdbackPenaltySec = 80,
+        newlyUnlockedCount = 0, unlockSynergySec = 0,
+        freeSlots = 2, xpEfficiencyRatio = 0.5, decayUrgency = 0,
+        intraZoneHearthBlocked = false, classUrgency = 0, hasLocalActiveWork = true,
+    })
+    assertTrue(scoreGood < scoreBad,
+        "Case 1: Low-travel hub-synergy pickup must predict strictly lower regret than high-excess-travel double-farm step (" .. tostring(scoreGood) .. " vs " .. tostring(scoreBad) .. ")")
+
+    local t0 = os.clock()
+    local benchCtx = {
+        travelSec = 18, walkSec = 18, minExecTravelSec = 6,
+        kind = "objective", mode = "walk",
+        distCurYards = 180, remWorkSec = 35, questProgress = 0.5,
+        freeSlots = 18, xpEfficiencyRatio = 1.0,
+    }
+    local sumBench = 0
+    for _ = 1, 1000 do
+        sumBench = sumBench + ns:ScoreCandidate(benchCtx)
+    end
+    local elapsed = os.clock() - t0
+    assertTrue(sumBench == sumBench, "Case 1: NeuralScorer forward pass must not produce NaN")
+    assertTrue(elapsed < 0.25, "Case 1: 1,000 neural evaluations must execute in < 250ms in Lua 5.1 (took " .. string.format("%.3fs", elapsed) .. ")")
+
+    -- Case 2: /cr policy switching and /cr why feature attribution breakdown
+    local savedPolicy = CR.Config:Get("solverPolicy")
+    local savedPrint = CR.Print
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedMarkDirty = CR.EventBus.MarkDirty
+    local printedLines = {}
+    CR.Print = function(_, ...)
+        local parts = {}
+        for i = 1, select("#", ...) do parts[i] = tostring(select(i, ...)) end
+        printedLines[#printedLines + 1] = table.concat(parts, " ")
+    end
+    CR.EventBus.MarkDirty = function() end
+
+    CR:HandleSlashCommand("policy classic")
+    assertEq(CR.Config:Get("solverPolicy"), "classic", "Case 2: /cr policy classic must persist classic mode")
+    assertEq(ns:IsEnabled(), false, "Case 2: NeuralScorer must be disabled in classic policy")
+
+    CR:HandleSlashCommand("policy neural")
+    assertEq(CR.Config:Get("solverPolicy"), "neural", "Case 2: /cr policy neural must persist neural mode")
+    assertEq(ns:IsEnabled(), true, "Case 2: NeuralScorer must be enabled in neural policy")
+
+    local p137 = { uiMapID = 2482, instanceID = 1, x = 20.0, y = 55.0, mapX = 20.0, mapY = 55.0, coordSpace = "map" }
+    local g137 = qg:New():BuildFromRecords({
+        [98901] = {
+            questID = 98901, name = "Neural Alpha", minLevel = 56, questLevel = 58, rewardXP = 8500, zoneMapID = 2482,
+            starters = { p137 }, finishers = { p137 },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 40, locations = { { uiMapID = 2482, instanceID = 1, x = 24.0, y = 55.0, npcID = 77901, coordSpace = "map" } } } },
+        },
+        [98902] = {
+            questID = 98902, name = "Neural Synergy", minLevel = 56, questLevel = 58, rewardXP = 8200, zoneMapID = 2482,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 20.8, y = 55.0, coordSpace = "map" } },
+            finishers = { p137 },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 40, locations = { { uiMapID = 2482, instanceID = 1, x = 24.0, y = 55.0, npcID = 77901, coordSpace = "map" } } } },
+        },
+        [98903] = {
+            questID = 98903, name = "Neural Distant", minLevel = 56, questLevel = 58, rewardXP = 8000, zoneMapID = 2482,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 35.0, y = 62.0, coordSpace = "map" } },
+            finishers = { { uiMapID = 2482, instanceID = 1, x = 35.0, y = 62.0, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 45, locations = { { uiMapID = 2482, instanceID = 1, x = 36.0, y = 63.0, coordSpace = "map" } } } },
+        },
+    })
+    local snap137 = {
+        flavor = "forever", level = 58, faction = "Alliance", position = p137,
+        questLogCap = 40, questLogCount = 12, freeLogSlots = 28,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        activeQuests = {
+            [98901] = { questID = 98901, isComplete = false, objectives = { { numFulfilled = 0, numRequired = 10, finished = false } } },
+        },
+    }
+    oracle:ClearCache()
+    local col137 = lc:Collapse(g137, snap137, { allowRepeatable = false })
+    local plan137 = rs:CreateSolveJob(col137, sc:Build(col137, false), snap137, { mode = "auto", autoPreset = "leveling", solverPolicy = "neural" }, oracle):RunToCompletion()
+    assertTrue(plan137.orderedNodes[1].id == "pickup:98902", "Case 2: Neural-guided connected-graph solver must pick synergistic nearby pickup:98902 first (got " .. tostring(plan137.orderedNodes[1] and plan137.orderedNodes[1].id) .. ")")
+
+    CR.currentPlan = plan137
+    CR.lastSnapshot = snap137
+    printedLines = {}
+    CR:HandleSlashCommand("why")
+    assertTrue(#printedLines >= 2 and printedLines[1]:find("Route Decision Breakdown %(neural policy%)") ~= nil,
+        "Case 2: /cr why must print neural policy explanation header")
+    local explained, err137 = ns:ExplainStep(plan137, snap137, oracle)
+    assertTrue(explained and #explained >= 2 and explained[1].drivers and #explained[1].drivers >= 1,
+        "Case 2: NeuralScorer:ExplainStep must include ranked candidates and feature drivers (" .. tostring(err137) .. ")")
+
+    -- Case 3: Verify _addon_manager/addon_mgr.mjs contains automatic QuestieDB -> ChronoRoute graph rebuild hooks
+    local mgrFile = assert(io.open("../../../../_addon_manager/addon_mgr.mjs", "r"), "Case 3: _addon_manager/addon_mgr.mjs must be readable")
+    local mgrSrc = mgrFile:read("*a")
+    mgrFile:close()
+    assertTrue(mgrSrc:find("computeForeverQuestieGraphFingerprint", 1, true) ~= nil, "Case 3: addon_mgr.mjs must define computeForeverQuestieGraphFingerprint")
+    assertTrue(mgrSrc:find("maybeRebuildChronoRouteGraphs", 1, true) ~= nil, "Case 3: addon_mgr.mjs must define maybeRebuildChronoRouteGraphs")
+    assertTrue(mgrSrc:find("rebuild-cr-graph", 1, true) ~= nil, "Case 3: addon_mgr.mjs must support rebuild-cr-graph command")
+
+    -- Restore
+    CR.Print = savedPrint
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    CR.EventBus.MarkDirty = savedMarkDirty
+    CR.Config:Set("solverPolicy", savedPolicy)
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

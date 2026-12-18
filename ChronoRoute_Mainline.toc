@@ -40,6 +40,8 @@ Solver\CostModel.lua
 Solver\Scoring.lua
 Solver\TargetSlicer.lua
 Solver\DungeonPrep.lua
+Data\ModelWeights.lua
+Solver\NeuralScorer.lua
 Solver\RouteSolver.lua
 Solver\RouteOptions.lua
 Automation\RouteQuestTracker.lua
