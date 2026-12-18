@@ -702,14 +702,78 @@ local function IsDungeonQuest(qID, activeQuests, plan, ds)
     return false
 end
 
-local function IsQuestInTargetedDungeon(qID, selDunID, ds, order)
-    if order and order[qID] then return true end
-    if not ds or not selDunID then return false end
-    local raw = ds.quests and ds.quests[qID]
-    if raw and raw.di == selDunID then
+local DUNGEON_NAME_ALIASES = {
+    ["sunken temple"] = "temple of atalhakkar",
+    ["temple of atalhakkar"] = "sunken temple",
+}
+
+local function NormalizeDungeonName(s)
+    if type(s) ~= "string" or s == "" then return "" end
+    local norm = s:lower()
+    norm = norm:gsub("[%p]", " ")
+    norm = norm:gsub("^%s*the%s+", "")
+    norm = norm:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+    return norm
+end
+
+local function DungeonNamesMatch(a, b)
+    local na = NormalizeDungeonName(a)
+    local nb = NormalizeDungeonName(b)
+    if na == "" or nb == "" then return false end
+    if na == nb or DUNGEON_NAME_ALIASES[na] == nb then
         return true
     end
-    local dMeta = ds.dungeons and ds.dungeons[selDunID]
+    local shorter = (#na <= #nb) and na or nb
+    if #shorter >= 5 and (na:find(nb, 1, true) ~= nil or nb:find(na, 1, true) ~= nil) then
+        return true
+    end
+    local alt = DUNGEON_NAME_ALIASES[na]
+    if alt and #alt >= 5 and (alt:find(nb, 1, true) ~= nil or nb:find(alt, 1, true) ~= nil) then
+        return true
+    end
+    return false
+end
+
+local function GetCurrentDungeonInstanceContext(snapshot)
+    local inDungeon = nil
+    if type(snapshot) == "table" and type(snapshot.inDungeonInstance) == "boolean" then
+        inDungeon = snapshot.inDungeonInstance
+    elseif type(_G.IsInInstance) == "function" then
+        local ok, inInst, instType = pcall(_G.IsInInstance)
+        inDungeon = (ok and inInst == true and (instType == "party" or instType == "raid")) == true
+    else
+        inDungeon = false
+    end
+    if not inDungeon then
+        return { inDungeon = false, name = nil }
+    end
+    local name = (type(snapshot) == "table" and type(snapshot.instanceName) == "string" and snapshot.instanceName ~= "")
+        and snapshot.instanceName or nil
+    if not name and type(_G.GetInstanceInfo) == "function" then
+        local ok, instName = pcall(_G.GetInstanceInfo)
+        if ok and type(instName) == "string" and instName ~= "" then
+            name = instName
+        end
+    end
+    if not name and type(_G.GetRealZoneText) == "function" then
+        local ok, zName = pcall(_G.GetRealZoneText)
+        if ok and type(zName) == "string" and zName ~= "" then
+            name = zName
+        end
+    end
+    if not name and type(_G.GetZoneText) == "function" then
+        local ok, zName = pcall(_G.GetZoneText)
+        if ok and type(zName) == "string" and zName ~= "" then
+            name = zName
+        end
+    end
+    return { inDungeon = true, name = name }
+end
+
+local function IsQuestInDungeonEntry(qID, dID, dMeta, raw)
+    if raw and raw.di == dID then
+        return true
+    end
     if dMeta and type(dMeta.q) == "table" then
         for _, dqID in ipairs(dMeta.q) do
             if dqID == qID then
@@ -720,7 +784,54 @@ local function IsQuestInTargetedDungeon(qID, selDunID, ds, order)
     return false
 end
 
-local function ShouldAllowDungeonQuestInTracker(qID, activeQuests, manualPrio, order, turninInPlan, ds)
+local function IsQuestInTargetedDungeon(qID, selDunID, ds, order, activeQuests)
+    if order and order[qID] then return true end
+    if not selDunID then return false end
+    local raw = ds and ds.quests and ds.quests[qID]
+    local selMeta = ds and ds.dungeons and ds.dungeons[selDunID]
+    if IsQuestInDungeonEntry(qID, selDunID, selMeta, raw) then
+        return true
+    end
+    local aq = activeQuests and activeQuests[qID]
+    if selMeta and selMeta.n then
+        if aq and aq.header and DungeonNamesMatch(aq.header, selMeta.n) then
+            return true
+        end
+        if ds and ds.dungeons then
+            for dID, dMeta in pairs(ds.dungeons) do
+                if dID ~= selDunID and dMeta and dMeta.n and DungeonNamesMatch(dMeta.n, selMeta.n) then
+                    if IsQuestInDungeonEntry(qID, dID, dMeta, raw) then
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function IsQuestInCurrentInstance(qID, instCtx, ds, activeQuests)
+    if not instCtx or not instCtx.inDungeon or not instCtx.name then
+        return false
+    end
+    local aq = activeQuests and activeQuests[qID]
+    if aq and aq.header and DungeonNamesMatch(aq.header, instCtx.name) then
+        return true
+    end
+    local raw = ds and ds.quests and ds.quests[qID]
+    if ds and ds.dungeons then
+        for dID, dMeta in pairs(ds.dungeons) do
+            if dMeta and dMeta.n and DungeonNamesMatch(dMeta.n, instCtx.name) then
+                if IsQuestInDungeonEntry(qID, dID, dMeta, raw) then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function ShouldAllowDungeonQuestInTracker(qID, activeQuests, manualPrio, order, turninInPlan, ds, instCtx)
     if manualPrio and manualPrio[qID] then
         return true
     end
@@ -732,10 +843,16 @@ local function ShouldAllowDungeonQuestInTracker(qID, activeQuests, manualPrio, o
         if not selDunID then
             return true
         end
-        if IsQuestInTargetedDungeon(qID, selDunID, ds, order) then
+        if IsQuestInTargetedDungeon(qID, selDunID, ds, order, activeQuests) then
+            return true
+        end
+        if instCtx and instCtx.inDungeon and IsQuestInCurrentInstance(qID, instCtx, ds, activeQuests) then
             return true
         end
         return isTurninOnWay == true
+    end
+    if instCtx and instCtx.inDungeon and IsQuestInCurrentInstance(qID, instCtx, ds, activeQuests) then
+        return true
     end
     return isTurninOnWay == true
 end
@@ -763,11 +880,49 @@ function RouteQuestTracker:SyncWatches(plan, snapshot)
     local manualPrio = GetManualPriorityMap()
     local turninInPlan = BuildTurninPlanSet(plan)
     local prebuiltDS = GetCurrentPrebuiltDataset()
+    local instCtx = GetCurrentDungeonInstanceContext(snapshot)
+    local mode = CR.Config and CR.Config.Get and CR.Config:Get("mode")
+    local selDunID = (mode == "dungeon_prep") and (CR.Config and CR.Config.Get and CR.Config:Get("selectedDungeonID")) or nil
+
+    local focusedDungeonQuests = {}
+    for qID, _ in pairs(activeQuests) do
+        if type(qID) == "number" and qID > 0 then
+            local inCur = instCtx.inDungeon and IsQuestInCurrentInstance(qID, instCtx, prebuiltDS, activeQuests)
+            local inFocused = (mode == "dungeon_prep")
+                and IsDungeonQuest(qID, activeQuests, plan, prebuiltDS)
+                and (not selDunID or IsQuestInTargetedDungeon(qID, selDunID, prebuiltDS, order, activeQuests))
+            if inCur or inFocused then
+                focusedDungeonQuests[#focusedDungeonQuests + 1] = qID
+            end
+        end
+    end
+    if #focusedDungeonQuests > 1 then
+        table.sort(focusedDungeonQuests, function(a, b)
+            local aqA, aqB = activeQuests[a], activeQuests[b]
+            local compA = (aqA and aqA.isComplete == true) and 1 or 0
+            local compB = (aqB and aqB.isComplete == true) and 1 or 0
+            if compA ~= compB then return compA < compB end
+            local lvA = (aqA and aqA.level) or 0
+            local lvB = (aqB and aqB.level) or 0
+            if lvA ~= lvB then return lvA < lvB end
+            return a < b
+        end)
+    end
+    for idx, qID in ipairs(focusedDungeonQuests) do
+        local fRank = instCtx.inDungeon and (-200 + idx) or (1000 + idx)
+        if not order[qID] or fRank < order[qID] then
+            order[qID] = fRank
+        end
+    end
+    if instCtx.inDungeon and focusedDungeonQuests[1] then
+        self.firstActiveQuestID = focusedDungeonQuests[1]
+    end
+
     local function isAllowedWatch(qID)
         if not IsDungeonQuest(qID, activeQuests, plan, prebuiltDS) then
             return true
         end
-        return ShouldAllowDungeonQuestInTracker(qID, activeQuests, manualPrio, order, turninInPlan, prebuiltDS)
+        return ShouldAllowDungeonQuestInTracker(qID, activeQuests, manualPrio, order, turninInPlan, prebuiltDS, instCtx)
     end
 
     local trackList = {}
@@ -912,7 +1067,8 @@ function RouteQuestTracker:SyncWatches(plan, snapshot)
                 end
             end
         end
-        local superTrackID = (firstActive and isAllowedWatch(firstActive)) and firstActive or desiredList[1] or nil
+        local superTrackID = (firstActive and isAllowedWatch(firstActive) and not (instCtx.inDungeon and focusedDungeonQuests[1]))
+            and firstActive or desiredList[1] or nil
         if CR.Config and CR.Config.Get and CR.Config:Get("mode") == "target" then
             local pinned = CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
             if not pinned and CR.Config.GetTargetQuests then

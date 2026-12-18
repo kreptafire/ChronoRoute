@@ -521,6 +521,27 @@ function CharacterAPI:GetCharacterSnapshot()
     local xp = IsSafeNumber(rawXP) and rawXP or nil
     local xpMax = (IsSafeNumber(rawXPMax) and rawXPMax > 0) and rawXPMax or nil
     local xpPct = (xp and xpMax) and math.min(1, math.max(0, xp / xpMax)) or 0
+    local inInst, instType = nil, nil
+    if type(_G.IsInInstance) == "function" then
+        local okI, a, b = pcall(_G.IsInInstance)
+        if okI then inInst, instType = a, b end
+    end
+    local inDungeonInstance = (inInst == true and (instType == "party" or instType == "raid")) == true
+    local instanceName = nil
+    if inDungeonInstance then
+        if type(_G.GetInstanceInfo) == "function" then
+            local okN, name = pcall(_G.GetInstanceInfo)
+            if okN and type(name) == "string" and name ~= "" then
+                instanceName = name
+            end
+        end
+        if not instanceName and type(_G.GetRealZoneText) == "function" then
+            local okZ, zName = pcall(_G.GetRealZoneText)
+            if okZ and type(zName) == "string" and zName ~= "" then
+                instanceName = zName
+            end
+        end
+    end
 
     return {
         flavor = Flavor:GetProfile(),
@@ -529,6 +550,8 @@ function CharacterAPI:GetCharacterSnapshot()
         xpMax = xpMax,
         xpPct = xpPct,
         inGroup = inGroup,
+        inDungeonInstance = inDungeonInstance,
+        instanceName = instanceName,
         faction = faction,
         raceID = raceID,
         raceFile = raceFile,

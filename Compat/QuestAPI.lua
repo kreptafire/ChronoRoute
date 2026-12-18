@@ -89,15 +89,19 @@ function QuestAPI:GetActiveQuests()
         and type(_G.C_QuestLog.GetInfo) == "function"
     then
         local numEntries = _G.C_QuestLog.GetNumQuestLogEntries() or 0
+        local currentHeader = nil
         for i = 1, numEntries do
             local info = _G.C_QuestLog.GetInfo(i)
-            if info and not info.isHeader and not info.isHidden and type(info.questID) == "number" and info.questID > 0 then
+            if info and info.isHeader then
+                currentHeader = info.title
+            elseif info and not info.isHidden and type(info.questID) == "number" and info.questID > 0 then
                 local isComplete = (_G.C_QuestLog.IsComplete and _G.C_QuestLog.IsComplete(info.questID))
                     or info.isComplete == true
                 local objs = self:GetQuestObjectives(info.questID)
                 active[info.questID] = {
                     questID = info.questID,
                     title = info.title,
+                    header = currentHeader,
                     level = info.level or info.questLevel,
                     isComplete = isComplete == true,
                     isDungeon = IsDungeonTagCompat(info.questID),
@@ -111,13 +115,17 @@ function QuestAPI:GetActiveQuests()
 
     if type(_G.GetNumQuestLogEntries) == "function" and type(_G.GetQuestLogTitle) == "function" then
         local numEntries = _G.GetNumQuestLogEntries() or 0
+        local currentHeader = nil
         for i = 1, numEntries do
             local title, level, _, isHeader, _, isComplete, _, questID = _G.GetQuestLogTitle(i)
-            if not isHeader and type(questID) == "number" and questID > 0 then
+            if isHeader then
+                currentHeader = title
+            elseif type(questID) == "number" and questID > 0 then
                 local objs = self:GetQuestObjectives(questID)
                 active[questID] = {
                     questID = questID,
                     title = title,
+                    header = currentHeader,
                     level = level,
                     isComplete = (isComplete == 1 or isComplete == true),
                     objectives = objs,

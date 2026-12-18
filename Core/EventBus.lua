@@ -4111,6 +4111,35 @@ function EventBus:EnsureEventFrame()
                 EventBus._deferredTransitReason = "ZONE_CHANGED_NEW_AREA"
                 return
             end
+            local inInst, instType = nil, nil
+            if type(_G.IsInInstance) == "function" then
+                local okI, a, b = pcall(_G.IsInInstance)
+                if okI then inInst, instType = a, b end
+            end
+            local curInDungeon = (inInst == true and (instType == "party" or instType == "raid")) == true
+            local prevInDungeon = (CR.lastSnapshot and CR.lastSnapshot.inDungeonInstance == true) or false
+            if curInDungeon ~= prevInDungeon then
+                if CR.lastSnapshot then
+                    CR.lastSnapshot.inDungeonInstance = curInDungeon
+                    local iName = nil
+                    if curInDungeon then
+                        if type(_G.GetInstanceInfo) == "function" then
+                            local okN, n = pcall(_G.GetInstanceInfo)
+                            if okN and type(n) == "string" and n ~= "" then iName = n end
+                        end
+                        if not iName and type(_G.GetRealZoneText) == "function" then
+                            local okZ, zn = pcall(_G.GetRealZoneText)
+                            if okZ and type(zn) == "string" and zn ~= "" then iName = zn end
+                        end
+                    end
+                    CR.lastSnapshot.instanceName = iName
+                    if CR.currentPlan and CR.Automation and CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.OnPlanUpdated then
+                        CR.Automation.RouteQuestTracker:OnPlanUpdated(CR.currentPlan, CR.lastSnapshot)
+                    end
+                end
+                EventBus:MarkDirty("ZONE_CHANGED_NEW_AREA", false, 0.5)
+                return
+            end
             if CR.currentPlan ~= nil and CR.lastSnapshot and CR.lastSnapshot.position then
                 local cap = CR.Compat and CR.Compat.CharacterAPI
                 local pos = cap and cap.GetPosition and cap:GetPosition()

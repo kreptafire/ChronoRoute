@@ -20249,6 +20249,61 @@ do
     setWatches({})
     rqt:SyncWatches({ orderedNodes = { { id = "obj:98001:1", kind = "objective", questID = 98001 } } }, { activeQuests = activeQ })
     assertTrue(containsWatch(curWatches, 98002), "Case 4: Explicitly manually pinned dungeon quest must remain tracked")
+    CR.Config.charDb.manualPinnedQuestID = nil
+
+    -- Add real Sunken Temple (1477), custom Atal'Hakkar header quest, and Dire Maul wing (10027/7463) entries
+    activeQ[1446]  = { questID = 1446, isComplete = false, isDungeon = true, level = 52, header = "The Temple of Atal'Hakkar" }
+    activeQ[98006] = { questID = 98006, isComplete = false, isDungeon = true, level = 53, header = "The Temple of Atal'Hakkar" }
+    activeQ[7463]  = { questID = 7463, isComplete = false, isDungeon = true, level = 58, header = "Dire Maul" }
+    activeQ[98005].header = "Zul'Farrak"
+
+    -- Case 5: Focus Dungeon (dungeon_prep) with interior active quests NOT in plan.orderedNodes
+    modeVal, selDunVal = "dungeon_prep", 1477
+    setWatches({})
+    rqt:SyncWatches({ orderedNodes = { { id = "enter_dungeon:1477", kind = "enter_dungeon" } } }, {
+        inDungeonInstance = false,
+        activeQuests = activeQ,
+    })
+    assertTrue(containsWatch(curWatches, 1446), "Case 5: Active dungeon quest in Focus Dungeon must be tracked even when plan has no questID nodes")
+    assertTrue(containsWatch(curWatches, 98006), "Case 5: Custom dungeon quest matching focused dungeon header must be tracked")
+    assertTrue(not containsWatch(curWatches, 98005), "Case 5: Other-dungeon quest (ZF) must stay hidden while focusing Temple of Atal'Hakkar")
+
+    -- Case 6: Inside the dungeon + Focus Dungeon ranks dungeon quests ahead of outdoor plan quests
+    modeVal, selDunVal = "dungeon_prep", 1477
+    setWatches({ 98001, 98005 })
+    rqt:SyncWatches({ orderedNodes = { { id = "obj:98001:1", kind = "objective", questID = 98001 } } }, {
+        inDungeonInstance = true,
+        instanceName = "The Temple of Atal'Hakkar",
+        activeQuests = activeQ,
+    })
+    assertTrue(containsWatch(curWatches, 1446) and containsWatch(curWatches, 98006),
+        "Case 6: Inside dungeon + Focus Dungeon must actively watch all current dungeon quests")
+    assertTrue((rqt.routeOrder[1446] or 999) < (rqt.routeOrder[98001] or 999)
+        and (rqt.routeOrder[98006] or 999) < (rqt.routeOrder[98001] or 999),
+        "Case 6: Current dungeon quests must sort ahead of outdoor quests in Tracker")
+    assertTrue(not containsWatch(curWatches, 98005), "Case 6: Other-dungeon quest must stay hidden inside Temple of Atal'Hakkar")
+
+    -- Case 7: Inside a dungeon even when mode == auto -> track current dungeon quests only
+    modeVal, selDunVal = "auto", nil
+    setWatches({})
+    rqt:SyncWatches({ orderedNodes = {} }, {
+        inDungeonInstance = true,
+        instanceName = "The Temple of Atal'Hakkar",
+        activeQuests = activeQ,
+    })
+    assertTrue(containsWatch(curWatches, 1446) and containsWatch(curWatches, 98006),
+        "Case 7: Inside dungeon in auto mode must still show quests for the current dungeon")
+    assertTrue(not containsWatch(curWatches, 98005), "Case 7: Inside dungeon in auto mode must keep other-dungeon quests hidden")
+
+    -- Case 8: Dire Maul multi-wing matching (selectedDungeonID = 2557 matches wing 10027 quest 7463)
+    modeVal, selDunVal = "dungeon_prep", 2557
+    setWatches({})
+    rqt:SyncWatches({ orderedNodes = {} }, {
+        inDungeonInstance = false,
+        activeQuests = activeQ,
+    })
+    assertTrue(containsWatch(curWatches, 7463), "Case 8: Focus Dungeon on Dire Maul 2557 must also watch sibling Dire Maul wing quest 7463")
+    assertTrue(not containsWatch(curWatches, 1446), "Case 8: Unrelated Sunken Temple quest must stay untracked when focusing Dire Maul")
 
     -- Restore mocks cleanly
     CR.Config.charDb.manualPinnedQuestID = savedPinned
