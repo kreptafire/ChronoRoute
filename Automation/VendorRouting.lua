@@ -33,11 +33,25 @@ VendorRouting.FALLBACK_VENDORS = {
 }
 
 VendorRouting._indexByFlavor = {}
+VendorRouting._bankIndexByFlavor = {}
 VendorRouting._userRequestedDetour = false
 VendorRouting._dismissedSig = nil
 VendorRouting._userRequestedAHDetour = false
 VendorRouting._dismissedAHSig = nil
 VendorRouting._recentAHVisitUntil = 0
+VendorRouting._userRequestedBankDetour = false
+
+VendorRouting.FALLBACK_BANKERS = {
+    { faction = "A", mapID = 1453, mapName = "Stormwind City",     name = "Olivia Burnside",    npcID = 2455,  service = "bank", x = 64.1, y = 80.5 },
+    { faction = "A", mapID = 1455, mapName = "Ironforge",          name = "Barnum Stonemantle", npcID = 2460,  service = "bank", x = 35.0, y = 58.4 },
+    { faction = "A", mapID = 1457, mapName = "Darnassus",          name = "Idriana",            npcID = 4155,  service = "bank", x = 39.6, y = 42.6 },
+    { faction = "H", mapID = 1454, mapName = "Orgrimmar",          name = "Karus",              npcID = 3309,  service = "bank", x = 49.6, y = 69.1 },
+    { faction = "H", mapID = 1456, mapName = "Thunder Bluff",      name = "Torn",               npcID = 2996,  service = "bank", x = 47.6, y = 58.6 },
+    { faction = "H", mapID = 1458, mapName = "Undercity",          name = "Randolph Montague",  npcID = 2458,  service = "bank", x = 65.9, y = 43.4 },
+    { faction = "B", mapID = 1434, mapName = "Stranglethorn Vale", name = "Viznik Goldgrubber", npcID = 2625,  service = "bank", x = 26.5, y = 76.6 },
+    { faction = "B", mapID = 1446, mapName = "Tanaris",            name = "Qizzik",             npcID = 8124,  service = "bank", x = 52.4, y = 29.0 },
+    { faction = "B", mapID = 1452, mapName = "Winterspring",       name = "Izzy Coppergrab",    npcID = 13917, service = "bank", x = 61.5, y = 37.0 },
+}
 
 VendorRouting.AUCTIONEERS = {
     { faction = "A", mapID = 1453, mapName = "Stormwind City",     name = "Auctioneer Fitch",    npcID = 8719,  x = 61.4, y = 71.2 },
@@ -700,6 +714,24 @@ function VendorRouting:ApplyDetourFastPath(reason)
     return false
 end
 
+function VendorRouting:IsBankDetourActive()
+    return self._userRequestedBankDetour == true
+end
+
+function VendorRouting:RequestBankDetour()
+    self._userRequestedBankDetour = true
+    self._userRequestedDetour = false
+    self._userRequestedAHDetour = false
+    self:ApplyDetourFastPath("bank_quick_click")
+    return true
+end
+
+function VendorRouting:CancelBankDetour()
+    self._userRequestedBankDetour = false
+    self:ApplyDetourFastPath("bank_quick_cancel")
+    return true
+end
+
 function VendorRouting:IsAHDetourActive()
     return self._userRequestedAHDetour == true
 end
@@ -707,6 +739,7 @@ end
 function VendorRouting:RequestAHDetour()
     self._userRequestedAHDetour = true
     self._userRequestedDetour = false
+    self._userRequestedBankDetour = false
     self._dismissedAHSig = nil
     self._recentAHVisitUntil = 0
     self:ApplyDetourFastPath("ah_banner_click")
@@ -729,6 +762,8 @@ end
 
 function VendorRouting:RequestVendorDetour()
     self._userRequestedDetour = true
+    self._userRequestedAHDetour = false
+    self._userRequestedBankDetour = false
     self._dismissedSig = nil
     self._recentMerchantVisitUntil = 0
     self:ApplyDetourFastPath("vendor_banner_click")
@@ -774,7 +809,11 @@ end
 
 local NormalizeFactionTag = CR.NormalizeFactionTag
 
-local function BuildMergedVendorRecords(listA, listB)
+local VENDOR_SERVICES = { repair = true, vendor = true }
+local BANK_SERVICES = { bank = true }
+
+local function BuildMergedServiceRecords(listA, listB, allowedServices)
+    allowedServices = allowedServices or VENDOR_SERVICES
     local npcHasA, npcHasH = {}, {}
     for pass = 1, 2 do
         local list = (pass == 1) and listA or listB
@@ -797,7 +836,7 @@ local function BuildMergedVendorRecords(listA, listB)
     local seen = {}
     local function addRec(rec)
         if type(rec) ~= "table" then return end
-        if rec.service ~= "repair" and rec.service ~= "vendor" then return end
+        if not allowedServices[rec.service] then return end
         if type(rec.x) ~= "number" or type(rec.y) ~= "number" or type(rec.mapID) ~= "number" then return end
         local npcKey = tostring(rec.npcID or rec.name or "") .. ":" .. tostring(rec.mapID)
         local dKey = npcKey .. ":" .. tostring(rec.service)
@@ -837,7 +876,7 @@ local function BuildMergedVendorRecords(listA, listB)
     return all
 end
 
-function VendorRouting:GetVendorIndexForFlavor(flavor)
+local function BuildFlavorServiceIndex(cacheTbl, flavor, fallbackList, allowedServices)
     local key = NormalizeFlavorKey(flavor)
     local aprNav = nil
     if _G.LibStub then
@@ -847,12 +886,12 @@ function VendorRouting:GetVendorIndexForFlavor(flavor)
     local rawList = aprNav and aprNav.serviceLocations and aprNav.serviceLocations[key]
     local rawLen = type(rawList) == "table" and #rawList or 0
 
-    local cached = self._indexByFlavor[key]
+    local cached = cacheTbl[key]
     if cached and cached.rawLen == rawLen then
         return cached
     end
 
-    local all = BuildMergedVendorRecords(rawList, self.FALLBACK_VENDORS)
+    local all = BuildMergedServiceRecords(rawList, fallbackList, allowedServices)
 
     local byMap = {}
     local byInst = {}
@@ -875,13 +914,22 @@ function VendorRouting:GetVendorIndexForFlavor(flavor)
     end
 
     local built = { rawLen = rawLen, all = all, byMap = byMap, byInst = byInst }
-    self._indexByFlavor[key] = built
+    cacheTbl[key] = built
     return built
+end
+
+function VendorRouting:GetVendorIndexForFlavor(flavor)
+    return BuildFlavorServiceIndex(self._indexByFlavor, flavor, self.FALLBACK_VENDORS, VENDOR_SERVICES)
+end
+
+function VendorRouting:GetBankIndexForFlavor(flavor)
+    self._bankIndexByFlavor = self._bankIndexByFlavor or {}
+    return BuildFlavorServiceIndex(self._bankIndexByFlavor, flavor, self.FALLBACK_BANKERS, BANK_SERVICES)
 end
 
 function VendorRouting:GetVendorsForFlavor(flavor)
     if type(self._serviceOverride) == "table" then
-        return BuildMergedVendorRecords(self._serviceOverride, nil)
+        return BuildMergedServiceRecords(self._serviceOverride, nil, VENDOR_SERVICES)
     end
     return self:GetVendorIndexForFlavor(flavor).all
 end
@@ -951,7 +999,7 @@ function VendorRouting:FindNearestVendor(pos, faction, flavor, requireRepair, ma
     end
 
     if type(self._serviceOverride) == "table" then
-        scanList(BuildMergedVendorRecords(self._serviceOverride, nil))
+        scanList(BuildMergedServiceRecords(self._serviceOverride, nil, VENDOR_SERVICES))
     else
         local index = self:GetVendorIndexForFlavor(flavor)
         local mapList = pos.uiMapID and index.byMap and index.byMap[pos.uiMapID]
@@ -981,7 +1029,8 @@ function VendorRouting:FindNearestVendor(pos, faction, flavor, requireRepair, ma
 end
 
 function VendorRouting:EvaluateNeed(snapshot, currentPlan, skippedNodes, opts)
-    if CR.Config and CR.Config.Get and CR.Config:Get("autoVendorRouting") == false then
+    local forceRoute = (self._userRequestedDetour == true) or (opts and opts.forceRoute == true)
+    if not forceRoute and CR.Config and CR.Config.Get and CR.Config:Get("autoVendorRouting") == false then
         return nil
     end
     if not snapshot or not snapshot.position or snapshot.onTaxi
@@ -991,7 +1040,6 @@ function VendorRouting:EvaluateNeed(snapshot, currentPlan, skippedNodes, opts)
         return nil
     end
 
-    local forceRoute = (self._userRequestedDetour == true) or (opts and opts.forceRoute == true)
     local freeSlots = snapshot.freeBagSlots
     local lowestDur = snapshot.lowestDurability or 100
     local now = _G.GetTime and _G.GetTime() or 0
@@ -1022,7 +1070,7 @@ function VendorRouting:EvaluateNeed(snapshot, currentPlan, skippedNodes, opts)
     local isUrgent = urgentBags or urgentRepair
     local wantsStop = hasTrash or hasDamagedGear
 
-    if not isUrgent and not wantsStop then
+    if not isUrgent and not wantsStop and not forceRoute then
         return nil
     end
 
@@ -1033,10 +1081,11 @@ function VendorRouting:EvaluateNeed(snapshot, currentPlan, skippedNodes, opts)
         maxYards = alreadyActive and exitYards or enterYards
     end
 
+    local needRepair = hasDamagedGear or forceRoute
     local vendor, dist = self:FindNearestVendor(
-        snapshot.position, snapshot.faction, snapshot.flavor, hasDamagedGear, maxYards
+        snapshot.position, snapshot.faction, snapshot.flavor, needRepair, maxYards
     )
-    if not vendor and hasDamagedGear and hasTrash then
+    if not vendor and needRepair and (hasTrash or forceRoute) then
         vendor, dist = self:FindNearestVendor(
             snapshot.position, snapshot.faction, snapshot.flavor, false, maxYards
         )
@@ -1078,13 +1127,14 @@ function VendorRouting:EvaluateNeed(snapshot, currentPlan, skippedNodes, opts)
     end
 
     local nid = "vendor:" .. tostring(vendor.npcID or vendor.name or "npc")
-    if skippedNodes and skippedNodes[nid] then
+    if skippedNodes and skippedNodes[nid] and not forceRoute then
         return nil
     end
 
     local instID = vendor.instanceID or (vendor.mapID and net and net.GetInstanceForMap and net:GetInstanceForMap(vendor.mapID)) or 1
     local reason = urgentBags and "bags_full"
         or (urgentRepair and "low_durability")
+        or (forceRoute and not wantsStop and "manual_repair")
         or "vicinity"
 
     return {
@@ -1113,6 +1163,95 @@ function VendorRouting:EvaluateNeed(snapshot, currentPlan, skippedNodes, opts)
                 mapY = vendor.y,
                 coordSpace = "map",
                 npcID = vendor.npcID,
+            },
+        },
+    }
+end
+
+function VendorRouting:FindNearestBanker(pos, faction, flavor)
+    if not pos then return nil, math.huge end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local wPos = (net and net.ToWorldPos and net:ToWorldPos(pos)) or pos
+    local hasWorldPos = wPos and type(wPos.x) == "number" and type(wPos.y) == "number"
+        and (math.abs(wPos.x) > 100 or math.abs(wPos.y) > 100)
+    local posInst = (wPos and wPos.instanceID) or pos.instanceID
+        or (pos.uiMapID and net and net.GetInstanceForMap and net:GetInstanceForMap(pos.uiMapID))
+    local posMapX = pos.mapX or ((pos.coordSpace == "map") and pos.x)
+    local posMapY = pos.mapY or ((pos.coordSpace == "map") and pos.y)
+
+    local best, bestDistSq = nil, math.huge
+    local function scanList(list)
+        if type(list) ~= "table" or #list == 0 then return end
+        for i = 1, #list do
+            local rec = list[i]
+            if rec.service == "bank" and IsFactionCompatible(rec.faction, faction) then
+                local dSq = ComputeServiceDistSq(rec, pos, wPos, hasWorldPos, posInst, posMapX, posMapY, net)
+                if dSq < bestDistSq then
+                    bestDistSq = dSq
+                    best = rec
+                end
+            end
+        end
+    end
+
+    if type(self._bankServiceOverride) == "table" then
+        scanList(BuildMergedServiceRecords(self._bankServiceOverride, nil, BANK_SERVICES))
+    else
+        local index = self:GetBankIndexForFlavor(flavor)
+        scanList(pos.uiMapID and index.byMap and index.byMap[pos.uiMapID])
+        if not best and posInst and index.byInst and index.byInst[posInst] then
+            scanList(index.byInst[posInst])
+        end
+        if not best then
+            for i = 1, #(index.all or {}) do
+                local rec = index.all[i]
+                if IsFactionCompatible(rec.faction, faction) then
+                    best = rec
+                    break
+                end
+            end
+        end
+    end
+    local dist = (bestDistSq < math.huge) and math.sqrt(bestDistSq) or math.huge
+    return best, dist
+end
+
+function VendorRouting:EvaluateBankNeed(snapshot, currentPlan, skippedNodes, opts)
+    local forceRoute = (self._userRequestedBankDetour == true) or (opts and opts.forceRoute == true)
+    if not forceRoute then
+        return nil
+    end
+    if not snapshot or not snapshot.position or snapshot.onTaxi
+        or snapshot.isDeadOrGhost or snapshot.isDead or snapshot.isGhost
+        or (_G.UnitIsDeadOrGhost and _G.UnitIsDeadOrGhost("player") == true)
+    then
+        return nil
+    end
+    local banker, dist = self:FindNearestBanker(snapshot.position, snapshot.faction, snapshot.flavor)
+    if not banker then
+        return nil
+    end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local instID = banker.instanceID or (banker.mapID and net and net.GetInstanceForMap and net:GetInstanceForMap(banker.mapID)) or 1
+    return {
+        id = "bank:" .. tostring(banker.npcID or banker.name or "npc"),
+        kind = "bank",
+        bankerName = banker.name or "Banker",
+        mapName = banker.mapName,
+        npcID = banker.npcID,
+        distanceYards = dist,
+        estimatedWorkSeconds = 15,
+        locations = {
+            {
+                uiMapID = banker.mapID,
+                instanceID = instID,
+                x = banker.x,
+                y = banker.y,
+                z = (type(banker.z) == "number") and banker.z or nil,
+                mapX = banker.x,
+                mapY = banker.y,
+                coordSpace = "map",
+                npcID = banker.npcID,
             },
         },
     }
@@ -1300,16 +1439,21 @@ function VendorRouting:InjectVendorStep(plan, snapshot, skippedNodes)
 
     local vendorNode = self:EvaluateNeed(snapshot, plan, skippedNodes)
     local ahNode = self:EvaluateAuctionNeed(snapshot, plan, skippedNodes)
-    local cleaned = CR.StripPlanSteps(plan.orderedNodes, "vendor", "auction")
+    local bankNode = self:EvaluateBankNeed(snapshot, plan, skippedNodes)
+    local cleaned = CR.StripPlanSteps(plan.orderedNodes, "vendor", "auction", "bank")
 
     plan.vendorRecommendation = vendorNode
     plan.ahRecommendation = ahNode
     plan.vendorStepActive = nil
     plan.ahStepActive = nil
+    plan.bankStepActive = nil
 
     local vendorMode = (CR.Config and CR.Config.Get and CR.Config:Get("vendorRoutingMode")) or "notify"
     local stepToInsert = nil
-    if self._userRequestedAHDetour == true and ahNode then
+    if self._userRequestedBankDetour == true and bankNode then
+        stepToInsert = bankNode
+        plan.bankStepActive = true
+    elseif self._userRequestedAHDetour == true and ahNode then
         stepToInsert = ahNode
         plan.ahStepActive = true
     elseif vendorNode and (vendorMode == "auto" or self._userRequestedDetour == true) then
@@ -1564,5 +1708,13 @@ function VendorRouting:OnAuctionHouseClosed()
         self:ApplyDetourFastPath("ah_detour_resumed")
     elseif CR.EventBus and CR.EventBus.MarkDirty then
         CR.EventBus:MarkDirty("ah_closed", true)
+    end
+end
+
+function VendorRouting:OnBankClosed()
+    local wasDetour = (self._userRequestedBankDetour == true)
+    self._userRequestedBankDetour = false
+    if wasDetour then
+        self:ApplyDetourFastPath("bank_detour_resumed")
     end
 end

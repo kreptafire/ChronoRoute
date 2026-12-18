@@ -174,6 +174,7 @@ EventBus.EVENTS = {
     "QUEST_DETAIL",
     "QUEST_PROGRESS",
     "BANKFRAME_OPENED",
+    "BANKFRAME_CLOSED",
     "UI_ERROR_MESSAGE",
     "QUEST_POI_UPDATE",
     "WAYPOINT_UPDATE",
@@ -851,7 +852,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         local markerKind = legKind
         if not isTravelPhase then
             if first.kind == "bind_hearth" or first.kind == "corpse_run" or first.kind == "spirit_healer"
-                or first.kind == "dead_release" or first.kind == "vendor" or first.kind == "auction"
+                or first.kind == "dead_release" or first.kind == "vendor" or first.kind == "auction" or first.kind == "bank"
                 or first.kind == "prof_trainer" or first.kind == "prof_recipe" or first.kind == "class_trainer"
                 or first.kind == "discover_fp" or first.kind == "pickup" or first.kind == "turnin" or first.kind == "objective"
             then
@@ -3756,6 +3757,11 @@ function EventBus:EnsureEventFrame()
         elseif event == "AUCTION_HOUSE_CLOSED" then
             if CR.Automation.VendorRouting and CR.Automation.VendorRouting.OnAuctionHouseClosed then
                 CR.Automation.VendorRouting:OnAuctionHouseClosed()
+            end
+            return
+        elseif event == "BANKFRAME_CLOSED" then
+            if CR.Automation.VendorRouting and CR.Automation.VendorRouting.OnBankClosed then
+                CR.Automation.VendorRouting:OnBankClosed()
             end
             return
         elseif event == "TRAINER_SHOW" then

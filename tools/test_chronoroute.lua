@@ -19684,4 +19684,267 @@ do
     ora:ClearCache()
 end
 
+do
+    print("[Test 122] Geodesic Branch-and-Bound / Engine.Sight / CPU cap (no 45% stall) & Always-Available Bank/Repair Quick Routing")
+
+    local CR = _G.ChronoRoute
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local ora = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local net = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local vr = assert(CR.Automation.VendorRouting, "VendorRouting required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local eb = assert(CR.EventBus, "EventBus required")
+
+    local savedTpAvail, savedTpMeas = tp.IsAvailable, tp.MeasureGeodesicWalkYards
+    local savedLibStub, savedDbgStop = _G.LibStub, _G.debugprofilestop
+
+    -- Case 1: Branch-and-Bound pruning skips candidates whose straight-line distance exceeds bestKnownGeoYards + 300
+    local pHyjal = { uiMapID = 2482, instanceID = 1, x = 62.2, y = 61.7, mapX = 62.2, mapY = 61.7, coordSpace = "map" }
+    local locOldstone = { uiMapID = 2482, instanceID = 1, x = 73.34, y = 81.88, mapX = 73.34, mapY = 81.88, coordSpace = "map" }
+    local recs1 = {
+        [96131] = {
+            questID = 96131, name = "An Oldstone But An Old Friend", minLevel = 54, questLevel = 58, rewardXP = 6000, zoneMapID = 2482,
+            starters = { locOldstone }, finishers = { locOldstone }, objectives = {},
+        },
+    }
+    for i = 1, 10 do
+        -- Place distractors 1600y..3000y west/northwest (> 922 + 300y)
+        local dLoc = { uiMapID = 2482, instanceID = 1, x = 22.0 - i * 1.4, y = 20.0 + i * 2.5, coordSpace = "map" }
+        recs1[999400 + i] = {
+            questID = 999400 + i, name = "Far Distractor " .. i, minLevel = 54, questLevel = 58, rewardXP = 6000, zoneMapID = 2482,
+            starters = { dLoc }, finishers = { dLoc },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 40, locations = { dLoc } } },
+        }
+    end
+    local g1 = qg:New():BuildFromRecords(recs1)
+    local snap1 = {
+        flavor = "forever", level = 58, faction = "Alliance", position = pHyjal,
+        questLogCap = 40, questLogCount = 26, freeLogSlots = 14, hearthReady = false,
+        knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        activeQuests = { [96131] = { questID = 96131, isComplete = true, objectives = {} } },
+    }
+    local wHead1 = net:ToWorldPos(pHyjal)
+    local headProbed1, totalProbed1 = 0, 0
+    tp.IsAvailable = function() return true end
+    tp.MeasureGeodesicWalkYards = function(_, wFrom, wTo)
+        totalProbed1 = totalProbed1 + 1
+        if ((wFrom.x - wHead1.x) ^ 2 + (wFrom.y - wHead1.y) ^ 2) < 2500 then
+            headProbed1 = headProbed1 + 1
+        end
+        local d = math.sqrt((wTo.x - wFrom.x) ^ 2 + (wTo.y - wFrom.y) ^ 2)
+        ora:RecordGeodesicWalkYards(wFrom, wTo, d)
+        return d, true
+    end
+    ora:ClearCache()
+    local col1 = lc:Collapse(g1, snap1, {})
+    local plan1 = rs:CreateSolveJob(col1, sc:Build(col1, false), snap1, { mode = "auto", autoPreset = "leveling" }, ora):RunToCompletion()
+    assertEq(plan1.orderedNodes[1].id, "turnin:96131", "Case 1: Must pick Oldstone turn-in")
+    assertEq(headProbed1, 1, "Case 1: Head Branch-and-Bound must prune all 10 distant (>bestKnownGeoYards+300) candidates (got headProbed=" .. tostring(headProbed1) .. ", total=" .. tostring(totalProbed1) .. ")")
+
+    -- Case 2: Engine.Sight fast-path skips engine.Route for clear <=450y batch probes and records straightYards * 1.05
+    tp.IsAvailable, tp.MeasureGeodesicWalkYards = savedTpAvail, savedTpMeas
+    local sightCalls, routeCalls = 0, 0
+    local fakeEngine2 = {
+        HasMap = function(inst) return inst == 1 end,
+        Sight = function() sightCalls = sightCalls + 1; return true, "walk" end,
+        Route = function() routeCalls = routeCalls + 1; return { state = "ready", yards = 999, path = {} } end,
+    }
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then return { ForeverNavigation = fakeEngine2 } end
+        return type(savedLibStub) == "function" and savedLibStub(name) or nil
+    end
+    ora:ClearCache()
+    local near300 = { uiMapID = 2482, instanceID = 1, x = 69.7, y = 61.7, mapX = 69.7, mapY = 61.7, coordSpace = "map" } -- 300y
+    local sy2, sf2 = tp:MeasureGeodesicWalkYards(pHyjal, near300, snap1, nil, {})
+    assertTrue(sf2 == true and sightCalls == 1 and routeCalls == 0,
+        "Case 2: Engine.Sight=true on <=450y batch probe must skip engine.Route completely (sight=" .. tostring(sightCalls) .. ", route=" .. tostring(routeCalls) .. ")")
+    assertTrue(math.abs(sy2 - 300 * 1.05) < 5, "Case 2: Engine.Sight fast-path must record ~315y (got " .. tostring(sy2) .. ")")
+
+    -- Case 3: Cumulative CPU cap stops probing cleanly at MAX_GEODESIC_HEAD_CPU_MS & advances progress monotonically
+    local fakeMs = 1000
+    _G.debugprofilestop = function() return fakeMs end
+    local cpuProbes = 0
+    fakeEngine2.Sight = nil
+    fakeEngine2.Route = function(_, fA, tA)
+        cpuProbes = cpuProbes + 1
+        fakeMs = fakeMs + 25 -- 25ms per probe -> hits 85ms cap around probe 4
+        local d = math.sqrt((tA.x - fA.x) ^ 2 + (tA.y - fA.y) ^ 2)
+        return { state = "ready", yards = d, path = { fA, tA } }
+    end
+    local recs3 = {}
+    for i = 1, 16 do
+        local ang = (i / 16) * math.pi * 2
+        local pL = { uiMapID = 2482, instanceID = 1, x = 62.2 + math.cos(ang) * 7.5, y = 61.7 + math.sin(ang) * 7.5, coordSpace = "map" }
+        recs3[999450 + i] = {
+            questID = 999450 + i, name = "Slow Probe Pick " .. i, minLevel = 54, questLevel = 58, rewardXP = 6000, zoneMapID = 2482,
+            starters = { pL }, finishers = { pL }, objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 40, locations = { pL } } },
+        }
+    end
+    local g3 = qg:New():BuildFromRecords(recs3)
+    local snap3 = {
+        flavor = "forever", level = 58, faction = "Alliance", position = pHyjal,
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30, hearthReady = false,
+        knownFlightNodes = {}, completedQuests = {}, reputations = {}, activeQuests = {},
+    }
+    ora:ClearCache()
+    local col3 = lc:Collapse(g3, snap3, {})
+    local job3 = rs:CreateSolveJob(col3, sc:Build(col3, false), snap3, { mode = "auto", autoPreset = "leveling" }, ora)
+    local prevProg = -1
+    local mono = true
+    while job3.status == "running" do
+        job3:Step()
+        if (job3.progress or 0) < prevProg - 1e-6 then mono = false end
+        prevProg = job3.progress or 0
+    end
+    assertTrue(mono and job3.progress == 1, "Case 3: job.progress must advance monotonically to 1.0")
+    assertTrue(cpuProbes >= 3 and cpuProbes <= 6, "Case 3: Active CPU cap (85ms at 25ms/probe) must stop after ~4 probes (got " .. tostring(cpuProbes) .. ")")
+
+    _G.LibStub = savedLibStub
+    _G.debugprofilestop = savedDbgStop
+
+    -- Case 4 & 5: Always-available Repair (100% gear / 0 trash) & Always-available Bank routing + OnBankClosed resume
+    local savedPlan, savedSnap = CR.currentPlan, CR.lastSnapshot
+    local savedMarkDirty = eb.MarkDirty
+    local savedDispatch = eb.DispatchPlan
+    local savedBankOvr, savedSvcOvr = vr._bankServiceOverride, vr._serviceOverride
+    local savedAutoVendor = CR.Config:Get("autoVendorRouting")
+
+    vr._userRequestedDetour = false
+    vr._userRequestedAHDetour = false
+    vr._userRequestedBankDetour = false
+    vr._recentMerchantVisitUntil = 0
+    vr._dismissedSig = nil
+
+    local qAnchor = { id = "turnin:96131", kind = "turnin", questID = 96131, locations = { locOldstone } }
+    local cleanSnap = {
+        flavor = "forever", level = 58, faction = "Alliance", position = { uiMapID = 1453, instanceID = 0, x = 60.0, y = 70.0, coordSpace = "map" },
+        freeBagSlots = 20, trashCount = 0, hasTrash = false, damagedSlots = 0, hasDamagedGear = false, lowestDurability = 100,
+    }
+    local dispatchedPlan = nil
+    eb.MarkDirty = function() end
+    eb.DispatchPlan = function(_, p) dispatchedPlan = p end
+    CR.lastSnapshot = cleanSnap
+    CR.currentPlan = { mode = "auto", preset = "leveling", graph = g1, orderedNodes = { qAnchor } }
+
+    -- 4a: RequestVendorDetour routes to nearest repair NPC even at 100% durability & 0 trash (and even if autoVendorRouting==false)
+    CR.Config:Set("autoVendorRouting", false)
+    vr:RequestVendorDetour()
+    assertEq(vr:IsDetourActive(), true, "Case 4a: RequestVendorDetour must activate repair detour")
+    assertTrue(dispatchedPlan and dispatchedPlan.orderedNodes[1] and dispatchedPlan.orderedNodes[1].kind == "vendor"
+        and dispatchedPlan.orderedNodes[1].canRepair == true
+        and dispatchedPlan.orderedNodes[1].reason == "manual_repair",
+        "Case 4a: Repair quick route must work even at 100% durability and 0 trash")
+    assertEq(td:FormatNodeLine(dispatchedPlan.orderedNodes[1], nil, cleanSnap),
+        "|cffffd200Repair Gear:|r " .. tostring(dispatchedPlan.orderedNodes[1].vendorName),
+        "Case 4a: TrackerDock FormatNodeLine must show 'Repair Gear:' for manual repair")
+
+    vr:CancelVendorDetour()
+    assertEq(vr:IsDetourActive(), false, "Case 4b: CancelVendorDetour must deactivate repair detour")
+    assertEq(dispatchedPlan.orderedNodes[1].id, "turnin:96131", "Case 4b: CancelVendorDetour must restore quest route")
+
+    -- 5: Bank quick routing & OnBankClosed auto-resume
+    vr:RequestBankDetour()
+    assertEq(vr:IsBankDetourActive(), true, "Case 5a: RequestBankDetour must activate bank detour")
+    assertTrue(dispatchedPlan and dispatchedPlan.orderedNodes[1] and dispatchedPlan.orderedNodes[1].kind == "bank",
+        "Case 5a: Bank quick route must inject kind='bank' at Step #1")
+    assertEq(dispatchedPlan.orderedNodes[1].bankerName, "Olivia Burnside",
+        "Case 5a: Alliance in Stormwind (1453) must pick Olivia Burnside as nearest banker")
+    assertTrue(td:FormatNodeLine(dispatchedPlan.orderedNodes[1], nil, cleanSnap):find("Olivia Burnside", 1, true) ~= nil,
+        "Case 5a: TrackerDock FormatNodeLine must display Banker name")
+
+    vr:OnBankClosed()
+    assertEq(vr:IsBankDetourActive(), false, "Case 5b: OnBankClosed must clear bank detour")
+    assertEq(dispatchedPlan.orderedNodes[1].id, "turnin:96131", "Case 5b: OnBankClosed must resume quest route")
+
+    -- Case 6: TrackerDock quick bar creates persistent Repair | Bank buttons and toggles routes cleanly
+    local savedTDFrame = td.frame
+    local savedCF, savedUI = _G.CreateFrame, _G.UIParent
+    local function MakeDockWidget(kind, name, parent)
+        local w = { _kind = kind, _name = name, _parent = parent, _shown = true, _scripts = {}, _level = 1, _width = 240, _height = 92, _text = "" }
+        function w:SetSize(wd, ht) self._width, self._height = wd, ht end
+        function w:SetWidth(wd) self._width = wd end
+        function w:GetWidth() return self._width end
+        function w:SetHeight(ht) self._height = ht end
+        function w:GetHeight() return self._height end
+        function w:SetPoint(...) end
+        function w:ClearAllPoints() end
+        function w:SetAllPoints() end
+        function w:SetClampedToScreen() end
+        function w:EnableMouse() end
+        function w:RegisterForClicks() end
+        function w:SetFrameLevel(l) self._level = l end
+        function w:GetFrameLevel() return self._level end
+        function w:SetBackdrop() end
+        function w:SetBackdropColor() end
+        function w:SetBackdropBorderColor() end
+        function w:SetHighlightTexture() end
+        function w:SetNormalTexture() end
+        function w:SetPushedTexture() end
+        function w:SetDisabledTexture() end
+        function w:SetAlpha() end
+        function w:SetShown(s) self._shown = (s == true) end
+        function w:IsShown() return self._shown end
+        function w:Show() self._shown = true end
+        function w:Hide() self._shown = false end
+        function w:SetText(t) self._text = t end
+        function w:GetText() return self._text end
+        function w:SetJustifyH() end
+        function w:SetWordWrap() end
+        function w:SetTextColor() end
+        function w:GetStringHeight() return 14 end
+        function w:SetTexture() end
+        function w:SetTexCoord() end
+        function w:SetColorTexture() end
+        function w:SetVertexColor() end
+        function w:SetBlendMode() end
+        function w:SetScript(ev, fn) self._scripts[ev] = fn end
+        function w:Click(btn) if self._scripts.OnClick then self._scripts.OnClick(self, btn or "LeftButton") end end
+        function w:CreateTexture() return MakeDockWidget("Texture") end
+        function w:CreateFontString() return MakeDockWidget("FontString") end
+        function w:SetReverse() end
+        function w:SetHideCountdownNumbers() end
+        function w:SetDrawBling() end
+        function w:SetDrawEdge() end
+        function w:SetDrawSwipe() end
+        function w:SetSwipeTexture() end
+        function w:SetSwipeColor() end
+        return w
+    end
+    _G.UIParent = MakeDockWidget("Frame", "UIParent")
+    _G.CreateFrame = function(kind, name, parent) return MakeDockWidget(kind, name, parent) end
+    td.frame = nil
+    local f6 = td:EnsureFrame()
+    assertTrue(f6 and f6.quickBar and f6.repairQuickBtn and f6.bankQuickBtn,
+        "Case 6: TrackerDock must create quickBar with always-available repairQuickBtn and bankQuickBtn")
+    f6.bankQuickBtn:Click("LeftButton")
+    assertEq(vr:IsBankDetourActive(), true, "Case 6: Clicking bankQuickBtn must activate Bank route")
+    td:Refresh(dispatchedPlan)
+    assertEq(f6.bankQuickBtn.label:GetText(), "Cancel Bank", "Case 6: Active Bank button must label 'Cancel Bank'")
+    f6.repairQuickBtn:Click("LeftButton")
+    assertEq(vr:IsDetourActive(), true, "Case 6: Clicking repairQuickBtn must activate Repair route & clear Bank")
+    assertEq(vr:IsBankDetourActive(), false, "Case 6: Switching to Repair must clear Bank detour")
+    td:Refresh(dispatchedPlan)
+    assertEq(f6.repairQuickBtn.label:GetText(), "Cancel Repair", "Case 6: Active Repair button must label 'Cancel Repair'")
+    f6.repairQuickBtn:Click("LeftButton")
+    assertEq(vr:IsDetourActive(), false, "Case 6: Second click on repairQuickBtn must cancel Repair route")
+
+    td.frame = savedTDFrame
+    _G.CreateFrame, _G.UIParent = savedCF, savedUI
+    CR.Config:Set("autoVendorRouting", savedAutoVendor)
+    vr._userRequestedDetour = false
+    vr._userRequestedAHDetour = false
+    vr._userRequestedBankDetour = false
+    vr._bankServiceOverride = savedBankOvr
+    vr._serviceOverride = savedSvcOvr
+    eb.MarkDirty, eb.DispatchPlan = savedMarkDirty, savedDispatch
+    CR.currentPlan, CR.lastSnapshot = savedPlan, savedSnap
+    tp.IsAvailable, tp.MeasureGeodesicWalkYards = savedTpAvail, savedTpMeas
+    _G.LibStub, _G.debugprofilestop = savedLibStub, savedDbgStop
+    ora:ClearCache()
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

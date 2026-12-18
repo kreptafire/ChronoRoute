@@ -41,7 +41,9 @@ RouteSolver.SWITCH_COST_CROSS_ZONE_SEC = 150
 RouteSolver.SWITCH_COST_CROSS_CONTINENT_SEC = 270
 RouteSolver.SWITCH_COST_EDIT_WEIGHT_SEC = 90
 RouteSolver.SWITCH_COST_PREFIX_HORIZON = 5
-RouteSolver.MAX_GEODESIC_HEAD_PROBES = 28
+RouteSolver.MAX_GEODESIC_HEAD_PROBES = 18
+RouteSolver.MAX_GEODESIC_HEAD_CPU_MS = 85
+RouteSolver.GEODESIC_PROBE_MIN_LOCAL = 6
 RouteSolver.GEODESIC_PROBE_MAX_YARDS = 3500
 
 local function CompareIDs(a, b)
@@ -3458,9 +3460,11 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             and tp and tp.MeasureGeodesicWalkYards and tp.IsAvailable and tp:IsAvailable(curInst)
             and oracle and oracle.RecordGeodesicWalkYards
         then
+            job.stage = "geodesic"
             local probeCands = {}
             local bucketIdx = {}
             local emptyDone = {}
+            local bestKnownGeoYards = math.huge
             local initSnap = rolloutHearthCtx and rolloutHearthCtx.stepSnap or snapshot
             for _, node in ipairs(candidateNodes) do
                 if IsNodeSatisfied(node, emptyDone, collapsed.graph, snapshot, collapsed) then
@@ -3469,31 +3473,40 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                         local wLoc = (net and net.ToWorldPos and net:ToWorldPos(loc)) or loc
                         local locInst = (wLoc and wLoc.instanceID) or curInst
                         local dYards = LocationPairDistance(initialPos, loc)
-                        if locInst == curInst and dYards <= self.GEODESIC_PROBE_MAX_YARDS
-                            and oracle:LookupGeodesicWalkYards(wHeadPos, wLoc) == nil
-                        then
-                            local estSec = oracle:EstimateTravelSeconds(initialPos, loc, initSnap) or math.huge
-                            local isLocalPriority = (node.kind == "turnin")
-                                or (node.kind == "objective" and snapshot and snapshot.activeQuests and node.questID and snapshot.activeQuests[node.questID] ~= nil)
-                            local sortSec = estSec - (isLocalPriority and 120 or 0)
-                            local bKey = string.format("%d:%d:%d", locInst, math.floor((wLoc.x or 0) / 40), math.floor((wLoc.y or 0) / 40))
-                            local prevIdx = bucketIdx[bKey]
-                            if not prevIdx then
-                                local idx = #probeCands + 1
-                                bucketIdx[bKey] = idx
-                                probeCands[idx] = {
-                                    loc = loc,
-                                    wLoc = wLoc,
-                                    estSec = estSec,
-                                    sortSec = sortSec,
-                                }
-                            elseif sortSec < probeCands[prevIdx].sortSec or (math.abs(sortSec - probeCands[prevIdx].sortSec) <= 1e-6 and estSec < probeCands[prevIdx].estSec) then
-                                probeCands[prevIdx] = {
-                                    loc = loc,
-                                    wLoc = wLoc,
-                                    estSec = estSec,
-                                    sortSec = sortSec,
-                                }
+                        if locInst == curInst and dYards <= self.GEODESIC_PROBE_MAX_YARDS then
+                            local cachedGeo = oracle:LookupGeodesicWalkYards(wHeadPos, wLoc)
+                            if type(cachedGeo) == "number" and cachedGeo > 0 then
+                                if cachedGeo < bestKnownGeoYards then
+                                    bestKnownGeoYards = cachedGeo
+                                end
+                            elseif cachedGeo == nil then
+                                local estSec = oracle:EstimateTravelSeconds(initialPos, loc, initSnap) or math.huge
+                                local isLocalPriority = (node.kind == "turnin")
+                                    or (node.kind == "objective" and snapshot and snapshot.activeQuests and node.questID and snapshot.activeQuests[node.questID] ~= nil)
+                                local sortSec = estSec - (isLocalPriority and 120 or 0)
+                                local bKey = string.format("%d:%d:%d", locInst, math.floor((wLoc.x or 0) / 48 + 0.5), math.floor((wLoc.y or 0) / 48 + 0.5))
+                                local prevIdx = bucketIdx[bKey]
+                                if not prevIdx then
+                                    local idx = #probeCands + 1
+                                    bucketIdx[bKey] = idx
+                                    probeCands[idx] = {
+                                        loc = loc,
+                                        wLoc = wLoc,
+                                        dYards = dYards,
+                                        isLocalPriority = isLocalPriority,
+                                        estSec = estSec,
+                                        sortSec = sortSec,
+                                    }
+                                elseif sortSec < probeCands[prevIdx].sortSec or (math.abs(sortSec - probeCands[prevIdx].sortSec) <= 1e-6 and estSec < probeCands[prevIdx].estSec) then
+                                    probeCands[prevIdx] = {
+                                        loc = loc,
+                                        wLoc = wLoc,
+                                        dYards = dYards,
+                                        isLocalPriority = isLocalPriority,
+                                        estSec = estSec,
+                                        sortSec = sortSec,
+                                    }
+                                end
                             end
                         end
                     end
@@ -3504,18 +3517,56 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             end
             local batchCache = {}
             local anyFreshProbe = false
-            local limit = math.min(#probeCands, self.MAX_GEODESIC_HEAD_PROBES or 6)
-            for pi = 1, limit do
-                local _, fresh = tp:MeasureGeodesicWalkYards(wHeadPos, probeCands[pi].wLoc, initSnap, maybeYield, batchCache)
-                if fresh then
-                    anyFreshProbe = true
+            local limit = math.min(#probeCands, self.MAX_GEODESIC_HEAD_PROBES or 18)
+            local profFn = _G.debugprofilestop
+            local probeSliceAt = profFn and profFn() or 0
+            local probeCpuMs = 0
+            local probeLocalDone = 0
+            local maxProbeCpuMs = self.MAX_GEODESIC_HEAD_CPU_MS or 85
+            local minLocalProbes = self.GEODESIC_PROBE_MIN_LOCAL or 6
+            local function probeYield()
+                if profFn then
+                    local nowMs = profFn()
+                    probeCpuMs = probeCpuMs + math.max(0, nowMs - probeSliceAt)
+                    if (nowMs - sliceStart) >= activeBudgetMs then
+                        coroutine.yield()
+                        nowMs = profFn()
+                        sliceStart = nowMs
+                    end
+                    probeSliceAt = nowMs
                 end
-                maybeYield()
+            end
+            for pi = 1, limit do
+                job.progress = 0.18 + 0.12 * ((pi - 1) / math.max(1, limit))
+                local cand = probeCands[pi]
+                if probeCpuMs >= maxProbeCpuMs and (not cand.isLocalPriority or probeLocalDone >= minLocalProbes) then
+                    break
+                end
+                if not (bestKnownGeoYards < math.huge and cand.dYards > (bestKnownGeoYards + 300)) then
+                    if profFn then probeSliceAt = profFn() end
+                    local yards, fresh = tp:MeasureGeodesicWalkYards(wHeadPos, cand.wLoc, initSnap, probeYield, batchCache)
+                    if profFn then
+                        local nowMs = profFn()
+                        probeCpuMs = probeCpuMs + math.max(0, nowMs - probeSliceAt)
+                        probeSliceAt = nowMs
+                    end
+                    if fresh then
+                        anyFreshProbe = true
+                    end
+                    if type(yards) == "number" and yards > 0 and yards < bestKnownGeoYards then
+                        bestKnownGeoYards = yards
+                    end
+                    if cand.isLocalPriority then
+                        probeLocalDone = probeLocalDone + 1
+                    end
+                    probeYield()
+                end
             end
             if anyFreshProbe and oracle.ClearCache then
                 oracle:ClearCache(true, true)
             end
         end
+        job.progress = 0.30
 
         local totalRollout = math.max(1, #candidateNodes)
         local interStepProbes = 0
@@ -3906,7 +3957,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
 
             while #remaining > 0 and safety < 256 do
                 safety = safety + 1
-                job.progress = 0.20 + 0.58 * (math.min(safety, totalRollout) / totalRollout)
+                job.progress = 0.30 + 0.48 * (math.min(safety, totalRollout) / totalRollout)
                 local evalSnap = snapshot
                 if rolloutHearthCtx then
                     rolloutHearthCtx.stepSnap.hearthReady = (not rolloutHearthUsed) and (rolloutElapsed >= rolloutReadyAt)

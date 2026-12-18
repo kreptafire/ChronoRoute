@@ -79,12 +79,12 @@ function CR.NormalizeFlavorKey(flavor)
     return "forever"
 end
 
-function CR.StripPlanSteps(orderedNodes, kindA, kindB)
+function CR.StripPlanSteps(orderedNodes, kindA, kindB, kindC)
     if type(orderedNodes) ~= "table" then return orderedNodes end
     local found = false
     for i = 1, #orderedNodes do
         local n = orderedNodes[i]
-        if n and (n.kind == kindA or (kindB and n.kind == kindB)) then
+        if n and (n.kind == kindA or (kindB and n.kind == kindB) or (kindC and n.kind == kindC)) then
             found = true
             break
         end
@@ -93,7 +93,7 @@ function CR.StripPlanSteps(orderedNodes, kindA, kindB)
     local cleaned = {}
     for i = 1, #orderedNodes do
         local n = orderedNodes[i]
-        if n and n.kind ~= kindA and not (kindB and n.kind == kindB) then
+        if n and n.kind ~= kindA and not (kindB and n.kind == kindB) and not (kindC and n.kind == kindC) then
             cleaned[#cleaned + 1] = n
         end
     end

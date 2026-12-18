@@ -30,6 +30,7 @@ MapLines.ROUTE_STYLES = {
     discover_fp   = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "1" },
     vendor        = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "$" },
     auction       = { color = { 1.00, 0.78, 0.12, 0.94 }, markerColor = { 1.00, 0.85, 0.15, 1.0 }, dashed = false, badge = "AH" },
+    bank          = { color = { 0.45, 0.85, 1.00, 0.94 }, markerColor = { 0.55, 0.90, 1.00, 1.0 }, dashed = false, badge = "B" },
     prof_trainer  = { color = { 0.40, 0.92, 0.72, 0.94 }, markerColor = { 0.40, 0.92, 0.72, 1.0 }, dashed = false, badge = "TR" },
     class_trainer = { color = { 0.45, 0.78, 1.00, 0.94 }, markerColor = { 0.45, 0.78, 1.00, 1.0 }, dashed = false, badge = "TR" },
     prof_recipe   = { color = { 0.40, 0.92, 0.72, 0.94 }, markerColor = { 0.40, 0.92, 0.72, 1.0 }, dashed = false, badge = "RX" },

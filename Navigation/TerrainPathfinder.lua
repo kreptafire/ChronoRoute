@@ -1153,6 +1153,23 @@ function TerrainPathfinder:MeasureGeodesicWalkYards(fromPos, toPos, snapshot, yi
         end
     end
     local work = (type(yieldFn) == "function") and yieldFn or nil
+    local straightYards = math.sqrt((wTo.x - wFrom.x) ^ 2 + (wTo.y - wFrom.y) ^ 2)
+    if isBatchProbe and straightYards > 0 and straightYards <= 450 and type(engine.Sight) == "function" then
+        local clear
+        if work then
+            clear = engine.Sight(inst, fromArg, toArg, probeOpts, work)
+        else
+            local okS, sRes = pcall(engine.Sight, inst, fromArg, toArg, probeOpts, nil)
+            clear = okS and sRes
+        end
+        if clear == true then
+            local sightYards = straightYards * 1.05
+            if ora and ora.RecordGeodesicWalkYards then
+                ora:RecordGeodesicWalkYards(wFrom, wTo, sightYards)
+            end
+            return sightYards, true
+        end
+    end
     local function runRoute(fArg, tArg)
         probeOpts.walkingOrigin = fArg
         probeOpts.walkingGoal = tArg
@@ -1167,7 +1184,7 @@ function TerrainPathfinder:MeasureGeodesicWalkYards(fromPos, toPos, snapshot, yi
         if toArg.z ~= nil then
             res = runRoute(fromArg, { instanceID = inst, x = toArg.x, y = toArg.y })
         end
-        if type(res) == "table" and res.state == "unavailable" and res.reason == "surface" then
+        if not isBatchProbe and type(res) == "table" and res.state == "unavailable" and res.reason == "surface" then
             local dx = (fromArg.x or 0) - (toArg.x or 0)
             local dy = (fromArg.y or 0) - (toArg.y or 0)
             local len = math.sqrt(dx * dx + dy * dy)
