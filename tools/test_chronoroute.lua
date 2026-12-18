@@ -20406,6 +20406,23 @@ do
     assertContainsNode(planExited.orderedNodes, "turnin:992502", "Case 2: Post-dungeon tour must include completed SoS dungeon turnin 992502")
     assertContainsNode(planExited.orderedNodes, "turnin:992503", "Case 2: Post-dungeon tour must include ready outdoor turnin 992503")
 
+    -- Case 2b: Already outside after /reload (exitedDungeonID = nil) with all active dungeon quests complete -> STILL routes turn-in tour
+    local snapReloadOutside = {
+        flavor = "forever", level = 54, faction = "Alliance", position = basePos,
+        questLogCap = 40, questLogCount = 4, freeLogSlots = 36,
+        inDungeonInstance = false, exitedDungeonID = nil,
+        completedQuests = {}, reputations = {}, knownFlightNodes = { [45] = true, [2] = true },
+        activeQuests = snapInside.activeQuests,
+    }
+    local colReload = lc:Collapse(g125, snapReloadOutside, {})
+    local cluReload = sc:Build(colReload, true)
+    local planReload = rs:CreateSolveJob(colReload, cluReload, snapReloadOutside, prepCfg, oracle):RunToCompletion()
+    assertEq(planReload.postDungeonTurnin, true, "Case 2b: Outdoors /reload with all active dungeon quests complete must route turn-ins without needing exitedDungeonID")
+    assertNotContainsNode(planReload.orderedNodes, "dungeon:1477", "Case 2b: Turn-in tour on reload must omit Enter Dungeon node")
+    assertContainsNode(planReload.orderedNodes, "turnin:992501", "Case 2b: Reload outside must include completed dungeon turnin 992501")
+    assertContainsNode(planReload.orderedNodes, "turnin:992502", "Case 2b: Reload outside must include completed dungeon turnin 992502")
+    assertContainsNode(planReload.orderedNodes, "turnin:992503", "Case 2b: Reload outside must include ready outdoor turnin 992503")
+
     -- Case 3: StabilizePlan replaces stale pre-exit { dungeon:1477 } plan with post-dungeon turnin tour
     local staleEnter = {
         mode = "dungeon_prep", dungeonID = 1477, postDungeonTurnin = false,

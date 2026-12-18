@@ -506,12 +506,11 @@ function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot, option
                 hasAnyCompletedOutdoor = true
             end
             if belongsToDungeon then
-                if aq.isComplete == true then
-                    if outdoorReady then
-                        completedDungeonTurnins[#completedDungeonTurnins + 1] = qID
-                        completedDungeonTurninSet[qID] = true
-                    end
+                if aq.isComplete == true and outdoorReady then
+                    completedDungeonTurnins[#completedDungeonTurnins + 1] = qID
+                    completedDungeonTurninSet[qID] = true
                 else
+                    -- Incomplete quests OR interior-finisher quests (e.g. 3447) still require entering the dungeon
                     incompleteDungeonCount = incompleteDungeonCount + 1
                 end
             end
@@ -559,8 +558,10 @@ function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot, option
     local inDungeon = (snapshot.inDungeonInstance == true)
     local exitedThisDungeon = (snapshot.exitedDungeonID == dungeonID)
         or (CR.Config and CR.Config.charDb and CR.Config.charDb.exitedDungeonID == dungeonID)
-    local postDungeonTurnin = (not inDungeon) and exitedThisDungeon
-        and (#completedDungeonTurnins > 0 or (incompleteDungeonCount == 0 and hasAnyCompletedOutdoor))
+    local postDungeonTurnin = (not inDungeon) and (
+        (#completedDungeonTurnins > 0 and incompleteDungeonCount == 0)
+        or (exitedThisDungeon and (#completedDungeonTurnins > 0 or (incompleteDungeonCount == 0 and hasAnyCompletedOutdoor)))
+    )
 
     local cap = snapshot.questLogCap or 25
     local count = snapshot.questLogCount or 0
