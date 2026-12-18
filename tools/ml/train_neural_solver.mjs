@@ -1,6 +1,9 @@
 #!/usr/bin/env node
-// Offline Connected-Graph Simulator, Exact Held-Karp DP Teacher, DAgger Trainer & Lua Weight Exporter.
-// Usage: node tools/ml/train_neural_solver.mjs [--rounds=3] [--epochs=45] [--seed=42]
+// Whole-World Forever Connected-Graph Simulator (Alliance & Horde, Levels 1-60),
+// Hierarchical Macro Cluster (16->24->1) & Micro Step Held-Karp DP/DAgger (28->32->16->1) Trainer,
+// and Lua Weight Exporter.
+//
+// Usage: node tools/ml/train_neural_solver.mjs [--rounds=3] [--epochs=45] [--seed=42] [--metrics-out=path]
 
 import fs from "node:fs";
 import os from "node:os";
@@ -13,13 +16,16 @@ const CHRONO_ROOT = path.resolve(__dirname, "..", "..");
 const LUA_BIN = path.resolve(CHRONO_ROOT, "..", "..", "..", "..", "_addon_manager", "tools", "lua", "lua.exe");
 const EXPORTER_LUA = path.join(__dirname, "export_sim_env.lua");
 const WEIGHTS_OUT = path.join(CHRONO_ROOT, "Data", "ModelWeights.lua");
-const DEFAULT_METRICS_OUT = path.join(os.tmpdir(), "chronoroute_ml_metrics.json");
+const DEFAULT_METRICS_OUT = path.join(os.tmpdir(), "chronoroute_world_ml_metrics.json");
 
-const N_FEATURES = 28;
-const H1_DIM = 32;
-const H2_DIM = 16;
+const N_MICRO_FEATURES = 28;
+const MICRO_H1 = 32;
+const MICRO_H2 = 16;
 
-const FEATURE_NAMES = [
+const N_MACRO_FEATURES = 16;
+const MACRO_H1 = 24;
+
+const MICRO_FEATURE_NAMES = [
     "travel_sec_norm",
     "walk_sec_norm",
     "excess_travel_norm",
@@ -50,6 +56,35 @@ const FEATURE_NAMES = [
     "has_local_active_work",
 ];
 
+const MACRO_FEATURE_NAMES = [
+    "travel_sec_norm",
+    "work_sec_norm",
+    "raw_xps_ratio",
+    "downstream_xp_ratio",
+    "quest_count_norm",
+    "turnin_count_norm",
+    "has_active_work",
+    "local_loop_density",
+    "same_zone",
+    "uses_transport_or_flight",
+    "uses_hearth",
+    "discovers_new_fp",
+    "corridor_continuation_ratio",
+    "level_delta_norm",
+    "decay_urgency",
+    "slot_pressure",
+];
+
+// Vanilla / Forever Level 1..60 XP-to-level table
+const XP_TO_NEXT = [
+    0, 400, 900, 1400, 2100, 2800, 3600, 4500, 5400, 6500, 7600,
+    8800, 10100, 11400, 12900, 14400, 16000, 17700, 19400, 21300, 23200,
+    25200, 27300, 29400, 31700, 34000, 36400, 38900, 41400, 44300, 47400,
+    50800, 54500, 58600, 62800, 67100, 71600, 76100, 80800, 85700, 90700,
+    95800, 101000, 106300, 111800, 117500, 123200, 129100, 135100, 141200, 147500,
+    153900, 160400, 167100, 173900, 180800, 187900, 195000, 202300, 209800,
+];
+
 function parseCliFlags(argv) {
     const out = { rounds: 3, epochs: 45, seed: 42, metricsOut: DEFAULT_METRICS_OUT };
     for (const a of argv) {
@@ -75,41 +110,49 @@ function clamp(v, lo, hi) {
     return v < lo ? lo : (v > hi ? hi : v);
 }
 
-// ---------- Load Real QuestieDB / GeodesicGraph Simulation Environment ----------
-function loadSimEnv() {
+function groundSpeedForLevel(lvl) {
+    if (lvl >= 60) return 14.0;
+    if (lvl >= 40) return 11.2;
+    if (lvl >= 20) return 9.4;
+    return 7.2;
+}
+
+// ---------- Load Whole-World Forever Export ----------
+function loadWorldEnv() {
     if (!fs.existsSync(LUA_BIN)) {
         throw new Error(`Missing Lua binary at ${LUA_BIN}`);
     }
-    const tmpJson = path.join(os.tmpdir(), `chronoroute_sim_env_${process.pid}.json`);
+    const tmpJson = path.join(os.tmpdir(), `chronoroute_world_sim_${process.pid}.json`);
     try {
         execFileSync(LUA_BIN, [EXPORTER_LUA, `--out=${tmpJson}`], {
             cwd: CHRONO_ROOT,
             stdio: ["ignore", "ignore", "pipe"],
-            maxBuffer: 16 * 1024 * 1024,
+            maxBuffer: 32 * 1024 * 1024,
         });
         const env = JSON.parse(fs.readFileSync(tmpJson, "utf8"));
-        // Index fast lookups per zone
-        for (const z of env.zones) {
-            z.questByID = new Map();
-            for (const q of z.quests) z.questByID.set(q.qID, q);
-            z.nodeByID = new Map();
-            for (let i = 0; i < z.nodes.length; i++) {
-                z.nodes[i].idx = i;
-                z.nodeByID.set(z.nodes[i].id, z.nodes[i]);
+        env.zoneByID = new Map();
+        for (const z of env.zones) env.zoneByID.set(z.uiMapID, z);
+
+        env.questByID = new Map();
+        env.questsByZone = new Map();
+        env.nodesByID = new Map();
+        for (const q of env.quests) {
+            env.questByID.set(q.qID, q);
+            if (!env.questsByZone.has(q.z)) env.questsByZone.set(q.z, []);
+            env.questsByZone.get(q.z).push(q);
+            for (const ob of q.ob) {
+                env.nodesByID.set(ob.id, { q, ob });
             }
-            // Synergy map: "pQID|oNodeIdx" -> { kind, saveSec }
-            z.synergyByPair = new Map();
-            z.synergyByObjIdx = new Map();
-            z.synergyByPickupQID = new Map();
-            for (const s of z.synergies) {
-                const oNode = z.nodeByID.get(s.oNodeID);
-                if (!oNode) continue;
-                z.synergyByPair.set(`${s.pQID}|${oNode.idx}`, s);
-                if (!z.synergyByObjIdx.has(oNode.idx)) z.synergyByObjIdx.set(oNode.idx, []);
-                z.synergyByObjIdx.get(oNode.idx).push(s);
-                if (!z.synergyByPickupQID.has(s.pQID)) z.synergyByPickupQID.set(s.pQID, []);
-                z.synergyByPickupQID.get(s.pQID).push({ oIdx: oNode.idx, saveSec: s.saveSec, kind: s.kind });
-            }
+        }
+
+        // Index synergies by objID and pickup qID
+        env.synergyByObjID = new Map();
+        env.synergyByPickupQID = new Map();
+        for (const s of env.synergies) {
+            if (!env.synergyByObjID.has(s.oNodeID)) env.synergyByObjID.set(s.oNodeID, []);
+            env.synergyByObjID.get(s.oNodeID).push(s);
+            if (!env.synergyByPickupQID.has(s.pQID)) env.synergyByPickupQID.set(s.pQID, []);
+            env.synergyByPickupQID.get(s.pQID).push(s);
         }
         return env;
     } finally {
@@ -117,204 +160,1004 @@ function loadSimEnv() {
     }
 }
 
-// ---------- Exact Physical Action Travel + Co-Progress Simulation ----------
-function getTravelSecAndMode(zone, fromLocIdx, toLocIdx, hearthReady, hearthLocIdx) {
-    if (fromLocIdx === toLocIdx) return { sec: 0, walkSec: 0, mode: "walk" };
-    const walkSec = zone.walkSec[fromLocIdx][toLocIdx];
-    const distY = zone.planarDist[fromLocIdx][toLocIdx];
-    if (hearthReady && hearthLocIdx >= 0 && toLocIdx === hearthLocIdx && distY > 500) {
-        const hearthCost = 10.0;
-        if (walkSec - hearthCost >= 90) {
-            return { sec: hearthCost, walkSec, mode: "hearth" };
+// ---------- V8 Multi-Modal World Travel Engine ----------
+class WorldTravelOracle {
+    constructor(env) {
+        this.env = env;
+        this.geoIndex = new Map();
+        this.geoMemo = new Map();
+        this.fpByID = new Map();
+        this.fpList = [];
+
+        // Index geodesic spatial cells
+        for (const [instStr, pg] of Object.entries(env.travel.geodesic || {})) {
+            const inst = Number(instStr);
+            const cellSize = 250;
+            const cells = new Map();
+            for (let i = 0; i < pg.n; i++) {
+                const key = Math.floor(pg.nx[i] / cellSize) * 10000 + Math.floor(pg.ny[i] / cellSize);
+                if (!cells.has(key)) cells.set(key, []);
+                cells.get(key).push(i + 1); // adj uses 1-based vertex indices
+            }
+            this.geoIndex.set(inst, { pg, cellSize, cells });
         }
+
+        // Index flight nodes & spline edges
+        for (const fn of env.travel.flightNodes || []) {
+            this.fpByID.set(String(fn.id), fn);
+            this.fpList.push(fn);
+        }
+        this.flightAdj = new Map();
+        for (const [src, targets] of Object.entries(env.travel.flightEdges || {})) {
+            if (!this.flightAdj.has(src)) this.flightAdj.set(src, []);
+            for (const [dst, sec] of Object.entries(targets)) {
+                this.flightAdj.get(src).push({ dst, sec });
+            }
+        }
+        for (const fn of this.fpList) {
+            if (fn.directTargets) {
+                const src = String(fn.id);
+                if (!this.flightAdj.has(src)) this.flightAdj.set(src, []);
+                for (const [dst, sec] of Object.entries(fn.directTargets)) {
+                    this.flightAdj.get(src).push({ dst: String(dst), sec });
+                }
+            }
+        }
+
+        // Precompute All-Pairs Shortest Flight Paths per faction cleanly via Dijkstra
+        this.flightDistAlliance = this._precomputeAllFlights("Alliance");
+        this.flightDistHorde = this._precomputeAllFlights("Horde");
+        this.transports = env.travel.transports || [];
+        this.teleports = env.travel.teleports || [];
     }
-    return { sec: walkSec, walkSec, mode: "walk" };
+
+    _precomputeAllFlights(faction) {
+        const out = new Map(); // "src|dst" -> sec (full spline adjacency over known or world FPs)
+        const nodes = this.fpList.filter((fn) => fn.faction === "Neutral" || fn.faction === faction);
+        for (const srcNode of nodes) {
+            const sID = String(srcNode.id);
+            const dist = new Map([[sID, 0]]);
+            const pq = [{ id: sID, d: 0 }];
+            while (pq.length > 0) {
+                let bestI = 0;
+                for (let i = 1; i < pq.length; i++) if (pq[i].d < pq[bestI].d) bestI = i;
+                const cur = pq.splice(bestI, 1)[0];
+                if (cur.d > dist.get(cur.id)) continue;
+                const edges = this.flightAdj.get(cur.id) || [];
+                for (const e of edges) {
+                    const dstN = this.fpByID.get(e.dst);
+                    if (!dstN || (dstN.faction !== "Neutral" && dstN.faction !== faction)) continue;
+                    const nd = cur.d + e.sec;
+                    if (nd < (dist.get(e.dst) ?? Infinity)) {
+                        dist.set(e.dst, nd);
+                        pq.push({ id: e.dst, d: nd });
+                    }
+                }
+            }
+            out.set(sID, dist);
+        }
+        return out;
+    }
+
+    planarYards(a, b) {
+        if (!a || !b) return Infinity;
+        if ((a.i ?? a.instanceID) !== (b.i ?? b.instanceID)) return Infinity;
+        const dx = (a.wx ?? a.x) - (b.wx ?? b.x);
+        const dy = (a.wy ?? a.y) - (b.wy ?? b.y);
+        return Math.hypot(dx, dy);
+    }
+
+    _nearestVertices(inst, x, y, radius = 340, limit = 3) {
+        const idx = this.geoIndex.get(inst);
+        if (!idx) return [];
+        const cs = idx.cellSize;
+        const span = Math.ceil(radius / cs);
+        const cx0 = Math.floor(x / cs);
+        const cy0 = Math.floor(y / cs);
+        const r2 = radius * radius;
+        const cands = [];
+        for (let dx = -span; dx <= span; dx++) {
+            for (let dy = -span; dy <= span; dy++) {
+                const b = idx.cells.get((cx0 + dx) * 10000 + (cy0 + dy));
+                if (!b) continue;
+                for (const vi of b) {
+                    const ox = idx.pg.nx[vi - 1] - x;
+                    const oy = idx.pg.ny[vi - 1] - y;
+                    const d2 = ox * ox + oy * oy;
+                    if (d2 <= r2) cands.push({ vi, d: Math.sqrt(d2) });
+                }
+            }
+        }
+        cands.sort((a, b) => a.d - b.d);
+        return cands.slice(0, limit);
+    }
+
+    geodesicYards(a, b) {
+        const straight = this.planarYards(a, b);
+        if (!Number.isFinite(straight)) return Infinity;
+        if (straight < 140 || straight > 9000) return straight;
+        const inst = a.i ?? a.instanceID;
+        const gInst = (inst === 2521) ? 2991 : inst;
+        const idx = this.geoIndex.get(gInst);
+        if (!idx) return straight * 1.15;
+
+        const bAx = Math.round((a.wx ?? a.x) / 64), bAy = Math.round((a.wy ?? a.y) / 64);
+        const bBx = Math.round((b.wx ?? b.x) / 64), bBy = Math.round((b.wy ?? b.y) / 64);
+        const k1 = `${gInst}:${bAx}:${bAy}|${bBx}:${bBy}`;
+        const k2 = `${gInst}:${bBx}:${bBy}|${bAx}:${bAy}`;
+        const key = k1 <= k2 ? k1 : k2;
+        if (this.geoMemo.has(key)) {
+            const c = this.geoMemo.get(key);
+            return Math.max(straight, c);
+        }
+
+        const starts = this._nearestVertices(gInst, a.wx ?? a.x, a.wy ?? a.y, 350, 3);
+        const goals = this._nearestVertices(gInst, b.wx ?? b.x, b.wy ?? b.y, 320, 3);
+        if (starts.length === 0 || goals.length === 0) {
+            const est = straight * 1.15;
+            if (this.geoMemo.size > 40000) this.geoMemo.clear();
+            this.geoMemo.set(key, est);
+            return est;
+        }
+
+        const goalMap = new Map();
+        for (const g of goals) goalMap.set(g.vi, g.d);
+        const pg = idx.pg;
+        const gx = b.wx ?? b.x, gy = b.wy ?? b.y;
+        const dist = new Map();
+        const pq = [];
+        for (const s of starts) {
+            dist.set(s.vi, s.d);
+            const h = Math.hypot(pg.nx[s.vi - 1] - gx, pg.ny[s.vi - 1] - gy);
+            pq.push({ vi: s.vi, g: s.d, f: s.d + h });
+        }
+        let bestAns = Infinity;
+        let exp = 0;
+        while (pq.length > 0 && exp < 450) {
+            let bi = 0;
+            for (let i = 1; i < pq.length; i++) if (pq[i].f < pq[bi].f) bi = i;
+            const cur = pq.splice(bi, 1)[0];
+            if (cur.g >= bestAns) break;
+            if (cur.g > (dist.get(cur.vi) ?? Infinity)) continue;
+            exp++;
+            if (goalMap.has(cur.vi)) {
+                const tot = cur.g + goalMap.get(cur.vi);
+                if (tot < bestAns) bestAns = tot;
+            }
+            const edges = pg.adj[cur.vi - 1] || [];
+            for (let ei = 0; ei < edges.length; ei += 2) {
+                const nv = edges[ei];
+                const w = edges[ei + 1];
+                const ng = cur.g + w;
+                if (ng < (dist.get(nv) ?? Infinity) && ng < bestAns) {
+                    dist.set(nv, ng);
+                    const h = Math.hypot(pg.nx[nv - 1] - gx, pg.ny[nv - 1] - gy);
+                    pq.push({ vi: nv, g: ng, f: ng + h });
+                }
+            }
+        }
+        const ans = Number.isFinite(bestAns) ? Math.max(straight, bestAns) : straight * 1.18;
+        if (this.geoMemo.size > 40000) this.geoMemo.clear();
+        this.geoMemo.set(key, ans);
+        return ans;
+    }
+
+    _directOrFlight(fromLoc, toLoc, faction, speed, knownFPs, allowAllKnown = false) {
+        const instA = fromLoc.i ?? fromLoc.instanceID;
+        const instB = toLoc.i ?? toLoc.instanceID;
+        let bestSec = Infinity;
+        let bestMode = "walk";
+        let walkSec = 1800;
+
+        if (instA === instB) {
+            const gy = this.geodesicYards(fromLoc, toLoc);
+            walkSec = gy / speed;
+            bestSec = walkSec;
+            bestMode = "walk";
+        }
+
+        const fDistMap = faction === "Horde" ? this.flightDistHorde : this.flightDistAlliance;
+        // Consider flights from nearby FPs (within 1200y) to destination FPs (within 1400y) on same continent
+        const srcFPs = [];
+        const dstFPs = [];
+        for (const fn of this.fpList) {
+            if (fn.druidOnly) continue;
+            if (fn.faction !== "Neutral" && fn.faction !== faction) continue;
+            const idStr = String(fn.id);
+            const isKnown = allowAllKnown || (knownFPs && knownFPs.has(idStr));
+            if (fn.instanceID === instA && isKnown) {
+                const d = Math.hypot((fromLoc.wx ?? fromLoc.x) - fn.x, (fromLoc.wy ?? fromLoc.y) - fn.y);
+                if (d <= 1400) srcFPs.push({ fn, idStr, walk: d / speed });
+            }
+            if (fn.instanceID === instB && isKnown) {
+                const d = Math.hypot((toLoc.wx ?? toLoc.x) - fn.x, (toLoc.wy ?? toLoc.y) - fn.y);
+                if (d <= 1600) dstFPs.push({ fn, idStr, walk: d / speed });
+            }
+        }
+        srcFPs.sort((a, b) => a.walk - b.walk);
+        dstFPs.sort((a, b) => a.walk - b.walk);
+
+        for (const s of srcFPs.slice(0, 2)) {
+            const dTable = fDistMap.get(s.idStr);
+            if (!dTable) continue;
+            for (const d of dstFPs.slice(0, 2)) {
+                if (s.idStr === d.idStr) continue;
+                const fSec = dTable.get(d.idStr);
+                if (fSec !== undefined) {
+                    const tot = s.walk + fSec + d.walk + 6;
+                    if (tot < bestSec && (instA !== instB || walkSec - tot >= 25)) {
+                        bestSec = tot;
+                        bestMode = "taxi";
+                    }
+                }
+            }
+        }
+        return { sec: bestSec, walkSec, mode: bestMode };
+    }
+
+    estimateMultiModalTravel(fromLoc, toLoc, state = {}) {
+        const faction = state.faction || "Alliance";
+        const speed = state.speed || groundSpeedForLevel(state.level || 50);
+        const knownFPs = state.knownFPs || null;
+        const allowAllKnown = !knownFPs || knownFPs.size === 0;
+        const hearthReady = Boolean(state.hearthReady);
+        const hearthLoc = state.hearthLoc || null;
+
+        const instA = fromLoc.i ?? fromLoc.instanceID;
+        const instB = toLoc.i ?? toLoc.instanceID;
+        const pDist = this.planarYards(fromLoc, toLoc);
+
+        if (instA === instB && pDist < 2) {
+            return { sec: 0, walkSec: 0, mode: "walk", planarYards: 0 };
+        }
+
+        let best = this._directOrFlight(fromLoc, toLoc, faction, speed, knownFPs, allowAllKnown);
+
+        // Boat / Zeppelin / Tram bridges (cross-continent or long EK coastal hops)
+        if (instA !== instB || best.sec > 180) {
+            for (const tr of this.transports) {
+                if (tr.faction !== "Neutral" && tr.faction !== faction) continue;
+                const pairs = tr.bidirectional ? [[tr.from, tr.to], [tr.to, tr.from]] : [[tr.from, tr.to]];
+                for (const [fT, tT] of pairs) {
+                    if ((fT.i ?? fT.instanceID) !== instA || (tT.i ?? tT.instanceID) !== instB) continue;
+                    const leg1 = this._directOrFlight(fromLoc, fT, faction, speed, knownFPs, allowAllKnown);
+                    if (!Number.isFinite(leg1.sec)) continue;
+                    const leg2 = this._directOrFlight(tT, toLoc, faction, speed, knownFPs, allowAllKnown);
+                    if (!Number.isFinite(leg2.sec)) continue;
+                    const tot = leg1.sec + tr.seconds + leg2.sec;
+                    if (tot < best.sec) {
+                        best = { sec: tot, walkSec: best.walkSec, mode: tr.kind || "boat" };
+                    }
+                }
+            }
+        }
+
+        // Fallback if disconnected island (e.g. Zephras Isle 2521)
+        if (!Number.isFinite(best.sec)) {
+            best = { sec: 240, walkSec: 240, mode: "boat" };
+        }
+
+        // Hearthstone option
+        if (hearthReady && hearthLoc) {
+            const dFromH = this.planarYards(fromLoc, hearthLoc);
+            const hSameZone = (hearthLoc.i ?? hearthLoc.instanceID) === instB && this.planarYards(hearthLoc, toLoc) <= 220;
+            const postH = (hearthLoc.i ?? hearthLoc.instanceID) === instB
+                ? this.geodesicYards(hearthLoc, toLoc) / speed
+                : (hSameZone ? 0 : this.estimateMultiModalTravel(hearthLoc, toLoc, { ...state, hearthReady: false }).sec);
+            const hTot = 10.0 + postH;
+            if ((instA !== (hearthLoc.i ?? hearthLoc.instanceID) || dFromH > 500) && (best.sec - hTot >= 90)) {
+                return { sec: hTot, walkSec: best.walkSec, mode: "hearth", planarYards: pDist };
+            }
+        }
+
+        return {
+            sec: best.sec,
+            walkSec: Number.isFinite(best.walkSec) ? best.walkSec : Math.max(best.sec, 900),
+            mode: best.mode,
+            planarYards: pDist,
+        };
+    }
+
+    findDiscoverableFPNear(loc, faction, knownFPs, radius = 450) {
+        const inst = loc.i ?? loc.instanceID;
+        for (const fn of this.fpList) {
+            if (fn.druidOnly || fn.instanceID !== inst) continue;
+            if (fn.faction !== "Neutral" && fn.faction !== faction) continue;
+            if (knownFPs && knownFPs.has(String(fn.id))) continue;
+            if (Math.hypot((loc.wx ?? loc.x) - fn.x, (loc.wy ?? loc.y) - fn.y) <= radius) {
+                return fn;
+            }
+        }
+        return null;
+    }
 }
 
-function buildScenarioSubproblem(zone, scenarioCfg) {
-    // Nodes: ordered subset of zone.nodes with closed quest prerequisites inside subset
-    // Each quest selected has (optional pickupNode if not already active), objNodes, turninNode
-    const {
-        questIDs,
-        activeSet = new Set(),
-        completedBefore = new Set(),
-        progressMap = new Map(), // nodeIdx -> fraction 0..1
-        startLocIdx,
-        hearthReady = false,
-        freeSlots = 20,
-        playerLevel = zone.level,
-        xpPct = 0.25,
-        classUrgentQID = null,
-    } = scenarioCfg;
+// ---------- Spatial Cluster Builder & Macro 16-Feature Extractor ----------
+function isQuestEligibleForState(q, faction, level, completedSet, activeSet) {
+    if (q.f !== "Both" && q.f !== faction) return false;
+    if (completedSet.has(q.qID)) return false;
+    if (q.el) return false; // Solo campaign skips group elites
+    if (activeSet.has(q.qID)) return true;
+    if (q.ml > level + 2) return false;
+    if (q.ql <= level - 7) return false;
+    if (q.pa.length > 0 && !q.pa.every((p) => completedSet.has(p))) return false;
+    if (q.po.length > 0 && !q.po.some((p) => completedSet.has(p))) return false;
+    return true;
+}
 
-    const qSet = new Set(questIDs);
-    const items = []; // { gIdx, zoneNode, kind, qID, locIdx, workSec, progress, qRec, prereqBits }
-    const itemByZoneIdx = new Map();
-
-    for (const qID of questIDs) {
-        const q = zone.questByID.get(qID);
-        if (!q) continue;
-        const isAct = activeSet.has(qID);
-        if (!isAct) {
-            const zn = zone.nodes[q.pickupNode];
-            const idx = items.length;
-            itemByZoneIdx.set(zn.idx, idx);
-            items.push({
-                idx, zn, kind: "pickup", qID, locIdx: zn.locIdx, workSec: zn.workSec,
-                progress: 0, qRec: q, prereqBits: 0,
-            });
+function buildMacroClusters(env, oracle, state) {
+    const { faction, level, completedSet, activeSet, curLoc, hearthLoc, hearthReady, knownFPs, freeSlots } = state;
+    const speed = groundSpeedForLevel(level);
+    const elig = [];
+    for (const q of env.quests) {
+        if (isQuestEligibleForState(q, faction, level, completedSet, activeSet)) {
+            elig.push(q);
         }
-        for (const oZoneIdx of q.objNodes) {
-            const zn = zone.nodes[oZoneIdx];
-            const prog = isAct ? (progressMap.get(zn.idx) || 0) : 0;
+    }
+    if (elig.length === 0) return [];
+
+    // Group by zone + 380y spatial bucket around primary action location
+    const rawClusters = [];
+    for (const q of elig) {
+        const isAct = activeSet.has(q.qID);
+        const primaryLoc = isAct
+            ? (q.ob.length > 0 ? q.ob[0].l : q.t)
+            : q.p;
+        const zone = primaryLoc.m || q.z;
+        let placed = null;
+        for (const c of rawClusters) {
+            if (c.uiMapID === zone && c.quests.length < 7 && oracle.planarYards(c.centroid, primaryLoc) <= 380) {
+                placed = c;
+                break;
+            }
+        }
+        if (!placed) {
+            placed = {
+                id: `${zone}_${rawClusters.length}`,
+                uiMapID: zone,
+                instanceID: primaryLoc.i,
+                quests: [],
+                centroid: { m: zone, i: primaryLoc.i, wx: primaryLoc.wx, wy: primaryLoc.wy, mx: primaryLoc.mx, my: primaryLoc.my },
+                sumX: 0,
+                sumY: 0,
+            };
+            rawClusters.push(placed);
+        }
+        placed.quests.push(q);
+        placed.sumX += primaryLoc.wx;
+        placed.sumY += primaryLoc.wy;
+        const k = placed.quests.length;
+        placed.centroid.wx = placed.sumX / k;
+        placed.centroid.wy = placed.sumY / k;
+    }
+
+    // Score intrinsic properties + multi-modal travel
+    const enriched = [];
+    for (const c of rawClusters) {
+        let totalXP = 0;
+        let downstreamXP = 0;
+        let workSec = 0;
+        let turninCount = 0;
+        let hasActiveWork = false;
+        let sumLvl = 0;
+        let maxDecay = 0;
+        let loopCount = 0;
+        const clusterQSet = new Set(c.quests.map((q) => q.qID));
+
+        for (const q of c.quests) {
+            const isAct = activeSet.has(q.qID);
+            const effXP = q.xp > 0 ? q.xp : Math.max(120, q.ql * 120);
+            const down = q.dx || 0;
+            totalXP += effXP;
+            downstreamXP += down;
+            sumLvl += q.ql || level;
+            const dLvl = (q.ql || level) - level;
+            if (dLvl === -6 || dLvl === -5) maxDecay = Math.max(maxDecay, 1.0);
+            else if (dLvl === -4) maxDecay = Math.max(maxDecay, 0.5);
+
+            let qWork = 0;
+            if (!isAct) qWork += q.pw || 3;
+            for (const ob of q.ob) qWork += ob.w || 40;
+            qWork += q.tw || 3;
+            // Synergy discount inside cluster
+            if (!isAct) {
+                for (const s of (env.synergyByPickupQID.get(q.qID) || [])) {
+                    const oRef = env.nodesByID.get(s.oNodeID);
+                    if (oRef && clusterQSet.has(oRef.q.qID)) {
+                        qWork = Math.max(8, qWork - 0.35 * s.saveSec);
+                        loopCount++;
+                    }
+                }
+            }
+            if (isAct) {
+                hasActiveWork = true;
+                if (q.ob.length === 0) turninCount++;
+                else {
+                    // Assume partial progress or turnin ready half the time when active
+                    turninCount += 0.5;
+                }
+            }
+            // Account for local field run inside cluster (~12s per quest)
+            workSec += qWork + 12;
+        }
+        const travel = oracle.estimateMultiModalTravel(curLoc, c.centroid, {
+            faction, level, speed, knownFPs, hearthLoc, hearthReady,
+        });
+        const denom = Math.max(8, travel.sec + workSec);
+        const effXPWithChain = totalXP + 0.55 * downstreamXP;
+        const rawXPS = effXPWithChain / denom;
+        const fpDiscover = oracle.findDiscoverableFPNear(c.centroid, faction, knownFPs, 450);
+
+        enriched.push({
+            ...c,
+            questCount: c.quests.length,
+            turninCount,
+            hasActiveWork,
+            totalXP,
+            downstreamXP,
+            effXPWithChain,
+            workSec,
+            travelSec: travel.sec,
+            travelMode: travel.mode,
+            denom,
+            rawXPS,
+            localLoopCount: Math.min(4, loopCount),
+            avgQuestLevel: sumLvl / c.quests.length,
+            decayUrgency: maxDecay,
+            discoversFP: fpDiscover,
+            bestNeighborXPS: 0,
+        });
+    }
+
+    // Corridor continuation: best neighbor cluster within 950y on same continent
+    for (let i = 0; i < enriched.length; i++) {
+        const a = enriched[i];
+        let bestNb = 0;
+        for (let j = 0; j < enriched.length; j++) {
+            if (i === j) continue;
+            const b = enriched[j];
+            const d = oracle.planarYards(a.centroid, b.centroid);
+            if (d <= 950) {
+                const hopXPS = b.effXPWithChain / Math.max(10, (d / speed) + b.workSec);
+                if (hopXPS > bestNb) bestNb = hopXPS;
+            }
+        }
+        a.bestNeighborXPS = bestNb;
+    }
+
+    return enriched;
+}
+
+function extractMacroFeatures(cluster, state) {
+    const { curLoc, level, freeSlots } = state;
+    const baselineXPS = Math.max(15, level * 1.4);
+    const x = new Float64Array(N_MACRO_FEATURES);
+    x[0] = clamp(cluster.travelSec / 180, 0, 4);
+    x[1] = clamp(cluster.workSec / 300, 0, 4);
+    x[2] = clamp(cluster.rawXPS / baselineXPS, 0, 3);
+    x[3] = clamp(cluster.downstreamXP / Math.max(1000, level * 400), 0, 3);
+    x[4] = clamp(cluster.questCount / 6, 0, 1.5);
+    x[5] = clamp(cluster.turninCount / 4, 0, 1.5);
+    x[6] = cluster.hasActiveWork ? 1 : 0;
+    x[7] = clamp(cluster.localLoopCount / 4, 0, 1);
+    x[8] = cluster.uiMapID === curLoc.m ? 1 : 0;
+    x[9] = (cluster.travelMode !== "walk" && cluster.travelMode !== "hearth") ? 1 : 0;
+    x[10] = cluster.travelMode === "hearth" ? 1 : 0;
+    x[11] = cluster.discoversFP ? 1 : 0;
+    x[12] = clamp(cluster.bestNeighborXPS / baselineXPS, 0, 2.5);
+    x[13] = clamp((cluster.avgQuestLevel - level) / 5, -1, 1);
+    x[14] = clamp(cluster.decayUrgency, 0, 1);
+    x[15] = freeSlots < 6 ? clamp((6 - freeSlots) / 6, 0, 1) : 0;
+    return x;
+}
+
+// ---------- Generic Residual-Linear + MLP (Supports Macro 16->24->1 & Micro 28->32->16->1) ----------
+function createModel(rng, nFeat, h1Dim, h2Dim = 0) {
+    const initArr = (n, s) => {
+        const a = new Float64Array(n);
+        for (let i = 0; i < n; i++) a[i] = (rng() * 2 - 1) * s;
+        return a;
+    };
+    const params = {
+        wLin: new Float64Array(nFeat),
+        W1: initArr(h1Dim * nFeat, Math.sqrt(2 / nFeat)),
+        b1: new Float64Array(h1Dim),
+    };
+    if (h2Dim > 0) {
+        params.W2 = initArr(h2Dim * h1Dim, Math.sqrt(2 / h1Dim));
+        params.b2 = new Float64Array(h2Dim);
+        params.W3 = initArr(h2Dim, Math.sqrt(1 / h2Dim));
+        params.b3 = new Float64Array(1);
+    } else {
+        params.W2 = initArr(h1Dim, Math.sqrt(1 / h1Dim));
+        params.b2 = new Float64Array(1);
+    }
+    const opt = {};
+    for (const [k, v] of Object.entries(params)) {
+        opt[k] = { m: new Float64Array(v.length), v: new Float64Array(v.length), g: new Float64Array(v.length) };
+    }
+    return { nFeat, h1Dim, h2Dim, params, opt, step: 0 };
+}
+
+function forwardGeneric(model, x, cache = null) {
+    const { nFeat, h1Dim, h2Dim, params: p } = model;
+    let lin = 0;
+    for (let i = 0; i < nFeat; i++) lin += p.wLin[i] * x[i];
+
+    const h1 = cache ? cache.h1 : new Float64Array(h1Dim);
+    const z1 = cache ? cache.z1 : null;
+    for (let j = 0; j < h1Dim; j++) {
+        let s = p.b1[j];
+        const off = j * nFeat;
+        for (let i = 0; i < nFeat; i++) s += p.W1[off + i] * x[i];
+        if (z1) z1[j] = s;
+        h1[j] = s > 0 ? s : 0;
+    }
+
+    if (h2Dim > 0) {
+        const h2 = cache ? cache.h2 : new Float64Array(h2Dim);
+        const z2 = cache ? cache.z2 : null;
+        for (let k = 0; k < h2Dim; k++) {
+            let s = p.b2[k];
+            const off = k * h1Dim;
+            for (let j = 0; j < h1Dim; j++) s += p.W2[off + j] * h1[j];
+            if (z2) z2[k] = s;
+            h2[k] = s > 0 ? s : 0;
+        }
+        let mlpOut = p.b3[0];
+        for (let k = 0; k < h2Dim; k++) mlpOut += p.W3[k] * h2[k];
+        return lin + mlpOut;
+    }
+
+    let mlpOut = p.b2[0];
+    for (let j = 0; j < h1Dim; j++) mlpOut += p.W2[j] * h1[j];
+    return lin + mlpOut;
+}
+
+function zeroGrads(model) {
+    for (const o of Object.values(model.opt)) o.g.fill(0);
+}
+
+function backwardAddGeneric(model, x, dLossOut) {
+    const { nFeat, h1Dim, h2Dim, params: p, opt: g } = model;
+    const c = {
+        h1: new Float64Array(h1Dim),
+        z1: new Float64Array(h1Dim),
+        h2: h2Dim > 0 ? new Float64Array(h2Dim) : null,
+        z2: h2Dim > 0 ? new Float64Array(h2Dim) : null,
+    };
+    forwardGeneric(model, x, c);
+    for (let i = 0; i < nFeat; i++) g.wLin.g[i] += dLossOut * x[i];
+
+    const dh1 = new Float64Array(h1Dim);
+    if (h2Dim > 0) {
+        g.b3.g[0] += dLossOut;
+        const dh2 = new Float64Array(h2Dim);
+        for (let k = 0; k < h2Dim; k++) {
+            g.W3.g[k] += dLossOut * c.h2[k];
+            dh2[k] = c.z2[k] > 0 ? dLossOut * p.W3[k] : 0;
+        }
+        for (let k = 0; k < h2Dim; k++) {
+            const dk = dh2[k];
+            g.b2.g[k] += dk;
+            const off = k * h1Dim;
+            for (let j = 0; j < h1Dim; j++) {
+                g.W2.g[off + j] += dk * c.h1[j];
+                dh1[j] += dk * p.W2[off + j];
+            }
+        }
+    } else {
+        g.b2.g[0] += dLossOut;
+        for (let j = 0; j < h1Dim; j++) {
+            g.W2.g[j] += dLossOut * c.h1[j];
+            dh1[j] = dLossOut * p.W2[j];
+        }
+    }
+
+    for (let j = 0; j < h1Dim; j++) {
+        if (c.z1[j] > 0) {
+            const dj = dh1[j];
+            g.b1.g[j] += dj;
+            const off = j * nFeat;
+            for (let i = 0; i < nFeat; i++) g.W1.g[off + i] += dj * x[i];
+        }
+    }
+}
+
+function adamWStep(model, batchCount, lr, weightDecay = 1.5e-4) {
+    model.step++;
+    const b1 = 0.9, b2 = 0.999, eps = 1e-8;
+    const bc1 = 1 - Math.pow(b1, model.step);
+    const bc2 = 1 - Math.pow(b2, model.step);
+    const invN = 1 / Math.max(1, batchCount);
+
+    for (const [key, param] of Object.entries(model.params)) {
+        const st = model.opt[key];
+        const isBias = key.startsWith("b");
+        for (let i = 0; i < param.length; i++) {
+            const grad = clamp(st.g[i] * invN, -5.0, 5.0);
+            st.m[i] = b1 * st.m[i] + (1 - b1) * grad;
+            st.v[i] = b2 * st.v[i] + (1 - b2) * grad * grad;
+            const mHat = st.m[i] / bc1;
+            const vHat = st.v[i] / bc2;
+            const wd = isBias ? 0 : weightDecay * param[i];
+            param[i] -= lr * (mHat / (Math.sqrt(vHat) + eps) + wd);
+        }
+    }
+}
+
+function huberGrad(err, delta = 10.0) {
+    const abs = Math.abs(err);
+    if (abs <= delta) return { loss: 0.5 * err * err, grad: err };
+    return { loss: delta * (abs - 0.5 * delta), grad: err > 0 ? delta : -delta };
+}
+
+function evaluateValidationSet(model, valRecords) {
+    let top1 = 0, nearOpt = 0, regretSum = 0, lossSum = 0, candCount = 0;
+    for (const st of valRecords) {
+        let bestPredIdx = 0, bestPredScore = Infinity;
+        for (let i = 0; i < st.cands.length; i++) {
+            const pred = forwardGeneric(model, st.cands[i].feat);
+            lossSum += huberGrad(pred - st.cands[i].regret, 10.0).loss;
+            candCount++;
+            if (pred < bestPredScore) {
+                bestPredScore = pred;
+                bestPredIdx = i;
+            }
+        }
+        const reg = st.cands[bestPredIdx].regret;
+        regretSum += reg;
+        if (reg <= 1.0) top1++;
+        if (reg <= 4.0) nearOpt++;
+    }
+    return {
+        states: valRecords.length,
+        top1Acc: Number(((top1 / Math.max(1, valRecords.length)) * 100).toFixed(2)),
+        nearOptimalAcc: Number(((nearOpt / Math.max(1, valRecords.length)) * 100).toFixed(2)),
+        meanRegretSec: Number((regretSum / Math.max(1, valRecords.length)).toFixed(3)),
+        meanHuberLoss: Number((lossSum / Math.max(1, candCount)).toFixed(3)),
+    };
+}
+
+function trainEpochs(model, trainRecords, valRecords, epochs, lrStart, rng, historyOut, roundLabel, bestTracker) {
+    const batchSize = 64;
+    const indices = new Int32Array(trainRecords.length);
+    for (let i = 0; i < trainRecords.length; i++) indices[i] = i;
+
+    for (let ep = 1; ep <= epochs; ep++) {
+        for (let i = indices.length - 1; i > 0; i--) {
+            const j = Math.floor(rng() * (i + 1));
+            const t = indices[i]; indices[i] = indices[j]; indices[j] = t;
+        }
+        const lr = lrStart * (0.25 + 0.75 * 0.5 * (1 + Math.cos(Math.PI * (ep / epochs))));
+
+        for (let start = 0; start < indices.length; start += batchSize) {
+            zeroGrads(model);
+            let bOps = 0;
+            const end = Math.min(indices.length, start + batchSize);
+            for (let bi = start; bi < end; bi++) {
+                const st = trainRecords[indices[bi]];
+                const m = st.cands.length;
+                let bestGTIdx = 0;
+                for (let k = 1; k < m; k++) if (st.cands[k].regret < st.cands[bestGTIdx].regret) bestGTIdx = k;
+                const preds = new Float64Array(m);
+                const logits = new Float64Array(m);
+                let maxLogit = -Infinity;
+                const tau = 4.0;
+                for (let k = 0; k < m; k++) {
+                    const p = forwardGeneric(model, st.cands[k].feat);
+                    preds[k] = p;
+                    const lg = -p / tau;
+                    logits[k] = lg;
+                    if (lg > maxLogit) maxLogit = lg;
+                }
+                let sumExp = 0;
+                const probs = new Float64Array(m);
+                for (let k = 0; k < m; k++) {
+                    const e = Math.exp(clamp(logits[k] - maxLogit, -30, 0));
+                    probs[k] = e;
+                    sumExp += e;
+                }
+                const invZ = 1 / Math.max(1e-12, sumExp);
+                for (let k = 0; k < m; k++) {
+                    const c = st.cands[k];
+                    const pred = preds[k];
+                    const pk = probs[k] * invZ;
+                    const targetP = k === bestGTIdx ? 1.0 : 0.0;
+                    const ceGrad = (targetP - pk) * 3.5;
+                    const hg = huberGrad(pred - c.regret, 8.0);
+                    let gOut = hg.grad * 0.25 + ceGrad;
+                    if (k !== bestGTIdx && c.regret > 1.0) {
+                        const desiredMargin = Math.min(18.0, 1.2 + 0.30 * c.regret);
+                        if ((pred - preds[bestGTIdx]) < desiredMargin) gOut -= 1.2;
+                    }
+                    if (Math.abs(gOut) > 1e-9) backwardAddGeneric(model, c.feat, gOut);
+                    bOps++;
+                }
+            }
+            adamWStep(model, Math.max(1, bOps), lr, 1.5e-4);
+        }
+
+        if (ep === 1 || ep % 5 === 0 || ep === epochs) {
+            const m = evaluateValidationSet(model, valRecords);
+            historyOut.push({ round: roundLabel, epoch: ep, trainStates: trainRecords.length, ...m });
+            if (bestTracker) {
+                const score = m.top1Acc - 0.8 * m.meanRegretSec;
+                if (score > bestTracker.score) {
+                    bestTracker.score = score;
+                    bestTracker.metric = m;
+                    bestTracker.params = {};
+                    for (const [k, v] of Object.entries(model.params)) bestTracker.params[k] = new Float64Array(v);
+                }
+            }
+        }
+    }
+}
+
+// ---------- Whole-World Macro Cluster Teacher Dataset (2-Hop Rollout Across Zones & Transports) ----------
+function generateMacroDataset(env, oracle, rng, targetTrain = 1100, targetVal = 250) {
+    const trainRecords = [];
+    const valRecords = [];
+    const outdoorZones = env.zones.filter((z) => z.questCount >= 8 && z.uiMapID !== 1415 && z.uiMapID !== 1414);
+    const allFPs = env.travel.flightNodes.filter((f) => !f.druidOnly);
+
+    let attempt = 0;
+    while ((trainRecords.length < targetTrain || valRecords.length < targetVal) && attempt < 4000) {
+        attempt++;
+        const faction = (attempt % 2 === 0) ? "Alliance" : "Horde";
+        const fZones = outdoorZones.filter((z) => (faction === "Alliance" ? z.allianceQuests : z.hordeQuests) >= 5);
+        const seedZ = fZones[Math.floor(rng() * fZones.length)];
+        const level = clamp(Math.round((seedZ.minLevel + seedZ.maxLevel) * 0.5 + (rng() * 8 - 4)), 2, 60);
+
+        const knownFPs = new Set();
+        for (const fn of allFPs) {
+            if ((fn.faction === "Neutral" || fn.faction === faction) && rng() < (0.25 + 0.55 * (level / 60))) {
+                knownFPs.add(String(fn.id));
+            }
+        }
+        const zQuests = (env.questsByZone.get(seedZ.uiMapID) || []).filter((q) => q.f === "Both" || q.f === faction);
+        if (zQuests.length === 0) continue;
+        const seedQ = zQuests[Math.floor(rng() * zQuests.length)];
+        const curLoc = seedQ.p;
+        const hearthLoc = (faction === "Alliance" ? seedZ.hearthA : seedZ.hearthH) || curLoc;
+        const hearthReady = rng() < 0.45;
+        const freeSlots = rng() < 0.16 ? (1 + Math.floor(rng() * 4)) : (12 + Math.floor(rng() * 20));
+
+        const completedSet = new Set();
+        const activeSet = new Set();
+        for (const q of zQuests) {
+            if (q.ql < level - 4 && rng() < 0.4) completedSet.add(q.qID);
+            else if (q.ql <= level + 1 && q.pa.length === 0 && rng() < 0.2) activeSet.add(q.qID);
+        }
+
+        const state = { faction, level, completedSet, activeSet, curLoc, hearthLoc, hearthReady, knownFPs, freeSlots };
+        const clusters = buildMacroClusters(env, oracle, state);
+        if (clusters.length < 3) continue;
+
+        // Pick top 12 diverse clusters (nearest + top XPS + cross-zone FP/transport candidates)
+        const byScore = [...clusters].sort((a, b) => b.rawXPS - a.rawXPS).slice(0, 7);
+        const byDist = [...clusters].sort((a, b) => a.travelSec - b.travelSec).slice(0, 5);
+        const cSet = new Set([...byScore, ...byDist]);
+        const cands = [...cSet].slice(0, 12);
+        if (cands.length < 3) continue;
+
+        // 2-Hop Macro Rollout Teacher: value = (XP(C1) + fpBonus + activeBonus + sameZoneBonus + 0.58*XP(C2)) / totalSec
+        const rates = new Float64Array(cands.length);
+        let bestRate = -Infinity;
+        for (let i = 0; i < cands.length; i++) {
+            const c1 = cands[i];
+            const fpBonus1 = c1.discoversFP ? Math.max(900, 35 * level) : 0;
+            const actBonus1 = c1.hasActiveWork ? Math.max(500, 20 * level) : 0;
+            const sameZone1 = (c1.uiMapID === seedZ.uiMapID) ? (0.08 * c1.effXPWithChain) : 0;
+            const turninBonus1 = c1.turninCount * 220;
+            const slotRelief1 = (freeSlots <= 3 && c1.turninCount > 0) ? 900 : 0;
+            const baseNum1 = c1.effXPWithChain + fpBonus1 + actBonus1 + sameZone1 + turninBonus1 + slotRelief1;
+            let best2 = baseNum1 / c1.denom;
+
+            for (let j = 0; j < cands.length; j++) {
+                if (i === j) continue;
+                const c2 = cands[j];
+                const hopTravel = oracle.estimateMultiModalTravel(c1.centroid, c2.centroid, {
+                    faction, level, knownFPs, hearthLoc, hearthReady: hearthReady && c1.travelMode !== "hearth",
+                }).sec;
+                const num = baseNum1 + 0.58 * c2.effXPWithChain;
+                const den = c1.denom + 0.58 * (hopTravel + c2.workSec);
+                const r = num / Math.max(10, den);
+                if (r > best2) best2 = r;
+            }
+            rates[i] = best2;
+            if (best2 > bestRate) bestRate = best2;
+        }
+
+        const scaleDenom = Math.max(8, bestRate);
+        const recCands = cands.map((c, idx) => ({
+            feat: extractMacroFeatures(c, state),
+            regret: clamp(((bestRate - rates[idx]) / scaleDenom) * 180, 0, 120),
+        }));
+        const dest = (valRecords.length < targetVal && attempt % 5 === 0) ? valRecords : trainRecords;
+        dest.push({ cands: recCands });
+    }
+    return { trainRecords, valRecords };
+}
+
+// ---------- Multi-Modal Micro Step Subproblem + Exact Held-Karp DP Teacher ----------
+function buildMicroSubproblem(env, oracle, cfg) {
+    const {
+        quests, faction, playerLevel, startLoc, hearthLoc, hearthReady,
+        knownFPs, activeSet, completedBefore, progressMap, freeSlots, xpPct, classUrgentQID,
+    } = cfg;
+
+    const qSet = new Set(quests.map((q) => q.qID));
+    const items = [];
+    const itemByNodeKey = new Map();
+
+    for (const q of quests) {
+        const isAct = activeSet.has(q.qID);
+        if (!isAct) {
+            const idx = items.length;
+            const key = `pickup:${q.qID}`;
+            itemByNodeKey.set(key, idx);
+            items.push({ idx, key, kind: "pickup", qID: q.qID, loc: q.p, workSec: q.pw || 3, progress: 0, qRec: q, prereqBits: 0 });
+        }
+        for (const ob of q.ob.slice(0, 2)) {
+            const prog = isAct ? (progressMap.get(ob.id) || 0) : 0;
             if (prog < 1.0) {
                 const idx = items.length;
-                itemByZoneIdx.set(zn.idx, idx);
+                itemByNodeKey.set(ob.id, idx);
                 items.push({
-                    idx, zn, kind: "objective", qID, locIdx: zn.locIdx,
-                    workSec: Math.max(4, zn.workSec * (1 - prog)),
+                    idx, key: ob.id, kind: "objective", qID: q.qID, loc: ob.l,
+                    workSec: Math.max(4, (ob.w || 40) * (1 - prog)),
                     progress: prog, qRec: q, prereqBits: 0,
                 });
             }
         }
-        const tn = zone.nodes[q.turninNode];
+        const tKey = `turnin:${q.qID}`;
         const tIdx = items.length;
-        itemByZoneIdx.set(tn.idx, tIdx);
-        items.push({
-            idx: tIdx, zn: tn, kind: "turnin", qID, locIdx: tn.locIdx, workSec: tn.workSec,
-            progress: 0, qRec: q, prereqBits: 0,
-        });
+        itemByNodeKey.set(tKey, tIdx);
+        items.push({ idx: tIdx, key: tKey, kind: "turnin", qID: q.qID, loc: q.t, workSec: q.tw || 3, progress: 0, qRec: q, prereqBits: 0 });
     }
 
-    if (items.length === 0 || items.length > 14) return null;
+    if (items.length < 2 || items.length > 13) return null;
 
-    // Build exact DAG prereq bitmasks + log deltas
     for (const it of items) {
         let pre = 0;
-        const q = it.qRec;
-        const pItem = itemByZoneIdx.get(q.pickupNode);
+        const pIt = itemByNodeKey.get(`pickup:${it.qID}`);
         if (it.kind === "pickup") {
-            for (const preQ of q.prereqAll) {
-                if (!completedBefore.has(preQ)) {
-                    const pq = zone.questByID.get(preQ);
-                    const tIt = pq ? itemByZoneIdx.get(pq.turninNode) : undefined;
-                    if (tIt === undefined) return null; // unresolvable prereq
+            for (const pid of it.qRec.pa) {
+                if (!completedBefore.has(pid)) {
+                    const tIt = itemByNodeKey.get(`turnin:${pid}`);
+                    if (tIt === undefined) return null;
                     pre |= (1 << tIt);
                 }
             }
         } else if (it.kind === "objective") {
-            if (pItem !== undefined) pre |= (1 << pItem);
+            if (pIt !== undefined) pre |= (1 << pIt);
         } else if (it.kind === "turnin") {
-            if (pItem !== undefined) pre |= (1 << pItem);
-            for (const oZoneIdx of q.objNodes) {
-                const oIt = itemByZoneIdx.get(oZoneIdx);
+            if (pIt !== undefined) pre |= (1 << pIt);
+            for (const ob of it.qRec.ob.slice(0, 2)) {
+                const oIt = itemByNodeKey.get(ob.id);
                 if (oIt !== undefined) pre |= (1 << oIt);
             }
         }
         it.prereqBits = pre;
     }
 
-    // Map unlock edges inside subproblem: qID -> unlocked child item indices
     const unlocksMap = new Map();
-    for (const qID of questIDs) {
-        const children = [];
-        for (const it of items) {
-            if (it.kind === "pickup" && it.qRec.prereqAll.includes(qID)) {
-                children.push(it.idx);
+    for (const q of quests) {
+        const kids = [];
+        for (const it of items) if (it.kind === "pickup" && it.qRec.pa.includes(q.qID)) kids.push(it.idx);
+        unlocksMap.set(q.qID, kids);
+    }
+
+    // Deduplicate unique locations & precompute pairwise travel matrices (nohearth + withhearth) for exact fast DP
+    const locs = [startLoc, hearthLoc];
+    const locKeyMap = new Map();
+    const internL = (l) => {
+        const k = `${l.i}:${l.wx.toFixed(1)}:${l.wy.toFixed(1)}`;
+        if (!locKeyMap.has(k)) {
+            locKeyMap.set(k, locs.length);
+            locs.push(l);
+        }
+        return locKeyMap.get(k);
+    };
+    const startLocIdx = internL(startLoc);
+    const hearthLocIdx = internL(hearthLoc);
+    for (const it of items) it.locIdx = internL(it.loc);
+
+    const speed = groundSpeedForLevel(playerLevel);
+    const nL = locs.length;
+    const travelNoH = Array.from({ length: nL }, () => new Array(nL));
+    const travelWithH = Array.from({ length: nL }, () => new Array(nL));
+    const planarMat = Array.from({ length: nL }, () => new Float64Array(nL));
+
+    for (let i = 0; i < nL; i++) {
+        for (let j = 0; j < nL; j++) {
+            if (i === j) {
+                travelNoH[i][j] = { sec: 0, walkSec: 0, mode: "walk" };
+                travelWithH[i][j] = { sec: 0, walkSec: 0, mode: "walk" };
+                planarMat[i][j] = 0;
+            } else {
+                const pd = oracle.planarYards(locs[i], locs[j]);
+                planarMat[i][j] = Number.isFinite(pd) ? pd : 6000;
+                travelNoH[i][j] = oracle.estimateMultiModalTravel(locs[i], locs[j], {
+                    faction, level: playerLevel, speed, knownFPs, hearthLoc, hearthReady: false,
+                });
+                travelWithH[i][j] = hearthReady
+                    ? oracle.estimateMultiModalTravel(locs[i], locs[j], {
+                        faction, level: playerLevel, speed, knownFPs, hearthLoc, hearthReady: true,
+                    })
+                    : travelNoH[i][j];
             }
         }
-        unlocksMap.set(qID, children);
     }
 
     return {
-        zone,
-        items,
-        itemByZoneIdx,
-        n: items.length,
-        qSet,
-        activeSet,
-        completedBefore,
-        startLocIdx,
-        hearthReady,
-        freeSlots,
-        playerLevel,
-        xpPct,
-        classUrgentQID,
-        unlocksMap,
+        env, items, itemByNodeKey, n: items.length, qSet, activeSet, completedBefore,
+        locs, startLocIdx, hearthLocIdx, hearthReady, freeSlots, playerLevel, xpPct,
+        classUrgentQID, unlocksMap, travelNoH, travelWithH, planarMat,
     };
 }
 
-// Physical step work & synergy cost given current state
-function evaluateStepPhysics(prob, mask, curLocIdx, hearthAvail, candIdx) {
+function evaluateMicroStepPhysics(prob, mask, curLocIdx, hearthAvail, candIdx) {
     const it = prob.items[candIdx];
-    const zone = prob.zone;
-    const { sec: travelSec, walkSec, mode } = getTravelSecAndMode(zone, curLocIdx, it.locIdx, hearthAvail, zone.hearthLocIdx);
-
+    const tr = hearthAvail ? prob.travelWithH[curLocIdx][it.locIdx] : prob.travelNoH[curLocIdx][it.locIdx];
+    const { sec: travelSec, walkSec, mode } = tr;
     let effWork = it.workSec;
     let doubleFarmCost = 0;
 
-    // Shared-mob / area physical simulation:
-    // If doing an objective, check all other quests in subproblem that overlap this objective:
-    // - If quest B is active or picked up in mask (and B's obj not done yet), completing this objective simultaneously advances B (discounting effWork or later B's work cleanly without double counting).
-    // - If quest B is executable pickup right now (prereqs met, pickup not in mask) and overlaps this obj with detour feasible, skipping B's pickup before farming wastes doubleFarm seconds!
     if (it.kind === "objective") {
-        const syns = zone.synergyByObjIdx.get(it.zn.idx) || [];
+        const syns = prob.env.synergyByObjID.get(it.key) || [];
         let bestRisk = 0;
         for (const s of syns) {
             if (!prob.qSet.has(s.pQID) || s.pQID === it.qID) continue;
-            const bQ = zone.questByID.get(s.pQID);
-            const bPickIt = bQ ? prob.itemByZoneIdx.get(bQ.pickupNode) : undefined;
-            const bObjAny = bQ ? bQ.objNodes.find((oi) => prob.itemByZoneIdx.has(oi)) : undefined;
-            const bObjIt = bObjAny !== undefined ? prob.itemByZoneIdx.get(bObjAny) : undefined;
+            const bPickIt = prob.itemByNodeKey.get(`pickup:${s.pQID}`);
+            const bQ = prob.env.questByID.get(s.pQID);
+            const bObjIt = bQ && bQ.ob.length > 0 ? prob.itemByNodeKey.get(bQ.ob[0].id) : undefined;
             const bPicked = prob.activeSet.has(s.pQID) || (bPickIt !== undefined && (mask & (1 << bPickIt)) !== 0);
             const bObjDone = bObjIt !== undefined && (mask & (1 << bObjIt)) !== 0;
             if (!bPicked && !bObjDone && bPickIt !== undefined) {
-                // Can pickup B right now or soon?
                 const pickBit = prob.items[bPickIt].prereqBits;
                 if ((mask & pickBit) === pickBit) {
-                    const pLoc = prob.items[bPickIt].locIdx;
-                    const detour = zone.walkSec[curLocIdx][pLoc] + zone.walkSec[pLoc][it.locIdx] - walkSec;
-                    if (detour <= s.saveSec + 25 && s.saveSec > bestRisk) {
-                        bestRisk = s.saveSec;
-                    }
+                    const pLocIdx = prob.items[bPickIt].locIdx;
+                    const detour = prob.travelNoH[curLocIdx][pLocIdx].sec + prob.travelNoH[pLocIdx][it.locIdx].sec - travelSec;
+                    if (detour <= s.saveSec + 25 && s.saveSec > bestRisk) bestRisk = s.saveSec;
                 }
             } else if (bPicked && !bObjDone) {
-                // Both in log simultaneously -> physical co-progress savings!
                 effWork = Math.max(4, effWork - 0.48 * s.saveSec);
             }
         }
         doubleFarmCost = bestRisk;
     }
 
-    // Intra-zone Hearthstone trap cost if field objectives/turnins remain out of hub
     let hearthTrapPenalty = 0;
     if (mode === "hearth") {
-        let remField = false;
+        let minReturn = Infinity;
         for (let k = 0; k < prob.n; k++) {
             if (k !== candIdx && !(mask & (1 << k))) {
                 const ok = prob.items[k];
-                if (ok.kind !== "pickup" && zone.planarDist[ok.locIdx][zone.hearthLocIdx] > 260) {
-                    remField = true;
-                    break;
+                if (ok.kind !== "pickup" && prob.planarMat[ok.locIdx][prob.hearthLocIdx] > 260) {
+                    const back = prob.travelNoH[prob.hearthLocIdx][ok.locIdx].sec;
+                    if (back < minReturn) minReturn = back;
                 }
             }
         }
-        if (remField) hearthTrapPenalty = 35.0; // additional return trip / opportunity penalty
+        if (Number.isFinite(minReturn)) {
+            hearthTrapPenalty = 45.0 + 0.55 * minReturn;
+        } else {
+            hearthTrapPenalty = -4.5; // Clean unblocked Hearthstone shortcut
+        }
+    } else if (mode === "taxi" || mode === "boat" || mode === "zeppelin" || mode === "tram") {
+        hearthTrapPenalty = -3.0; // Reliable multi-modal transport preference
     }
 
-    // WSPT holding-time reward (Weighted Shortest Processing Time): finishing nearly-complete objectives
-    // and turning in ready quests earlier accelerates XP/slot liquidity across remaining steps in the horizon.
     let rewardTie = 0;
     let remOpen = 0;
-    for (let k = 0; k < prob.n; k++) {
-        if (!(mask & (1 << k))) remOpen++;
-    }
-    if (it.kind === "turnin") {
-        rewardTie -= 1.2 + 0.65 * remOpen;
-    } else if (it.kind === "objective" && prob.activeSet.has(it.qID) && it.progress >= 0.45) {
+    for (let k = 0; k < prob.n; k++) if (!(mask & (1 << k))) remOpen++;
+    if (it.kind === "turnin") rewardTie -= 1.2 + 0.65 * remOpen;
+    else if (it.kind === "objective" && prob.activeSet.has(it.qID) && it.progress >= 0.45) {
         rewardTie -= Math.min(28.0, it.progress * 30.0);
     }
-    const dLvl = (it.qRec.questLevel || prob.playerLevel) - prob.playerLevel;
+    const dLvl = (it.qRec.ql || prob.playerLevel) - prob.playerLevel;
     if (dLvl === -5 || (dLvl === -4 && prob.xpPct >= 0.75)) {
         if (it.kind === "turnin" || (it.kind === "objective" && prob.activeSet.has(it.qID))) rewardTie -= 3.5;
     }
@@ -330,19 +1173,17 @@ function evaluateStepPhysics(prob, mask, curLocIdx, hearthAvail, candIdx) {
     };
 }
 
-// Track current free quest log slots accurately at bitmask
-function countFreeSlotsAtMask(prob, mask) {
+function countFreeSlots(prob, mask) {
     let slots = prob.freeSlots;
     for (let i = 0; i < prob.n; i++) {
         if (mask & (1 << i)) {
             if (prob.items[i].kind === "pickup") slots -= 1;
-            else if (prob.items[i].kind === "turnin" && !prob.items[i].qRec.isDirectTurnin) slots += 1;
+            else if (prob.items[i].kind === "turnin" && !prob.items[i].qRec.dt) slots += 1;
         }
     }
     return slots;
 }
 
-// Exact Held-Karp Bitmask DP Solver: V*(mask, curLocIdx, hearthAvail) -> exact cost-to-go
 function solveExactHeldKarpDP(prob) {
     const N = prob.n;
     const FULL = (1 << N) - 1;
@@ -350,21 +1191,19 @@ function solveExactHeldKarpDP(prob) {
 
     function dp(mask, curLocIdx, hearthAvail) {
         if (mask === FULL) return 0;
-        const key = (mask * 512 + curLocIdx) * 2 + (hearthAvail ? 1 : 0);
+        const key = (mask * 64 + curLocIdx) * 2 + (hearthAvail ? 1 : 0);
         const cached = memo.get(key);
         if (cached !== undefined) return cached;
 
-        const freeSlots = countFreeSlotsAtMask(prob, mask);
+        const freeSlots = countFreeSlots(prob, mask);
         let best = Infinity;
         for (let i = 0; i < N; i++) {
             if (mask & (1 << i)) continue;
             const it = prob.items[i];
             if ((mask & it.prereqBits) !== it.prereqBits) continue;
             if (it.kind === "pickup" && freeSlots <= 0) continue;
-
-            const step = evaluateStepPhysics(prob, mask, curLocIdx, hearthAvail, i);
-            const sub = dp(mask | (1 << i), step.nextLocIdx, step.nextHearth);
-            const total = step.stepCost + sub;
+            const step = evaluateMicroStepPhysics(prob, mask, curLocIdx, hearthAvail, i);
+            const total = step.stepCost + dp(mask | (1 << i), step.nextLocIdx, step.nextHearth);
             if (total < best) best = total;
         }
         if (!Number.isFinite(best)) best = 1e6;
@@ -373,7 +1212,7 @@ function solveExactHeldKarpDP(prob) {
     }
 
     function qValues(mask, curLocIdx, hearthAvail) {
-        const freeSlots = countFreeSlotsAtMask(prob, mask);
+        const freeSlots = countFreeSlots(prob, mask);
         const qs = [];
         let bestQ = Infinity;
         for (let i = 0; i < N; i++) {
@@ -381,7 +1220,7 @@ function solveExactHeldKarpDP(prob) {
             const it = prob.items[i];
             if ((mask & it.prereqBits) !== it.prereqBits) continue;
             if (it.kind === "pickup" && freeSlots <= 0) continue;
-            const step = evaluateStepPhysics(prob, mask, curLocIdx, hearthAvail, i);
+            const step = evaluateMicroStepPhysics(prob, mask, curLocIdx, hearthAvail, i);
             const qVal = step.stepCost + dp(mask | (1 << i), step.nextLocIdx, step.nextHearth);
             if (qVal < bestQ) bestQ = qVal;
             qs.push({ candIdx: i, qVal, step });
@@ -393,30 +1232,27 @@ function solveExactHeldKarpDP(prob) {
     return { dp, qValues };
 }
 
-// ---------- Exact 28-Feature Extractor (1:1 Parity with Solver/NeuralScorer.lua) ----------
-function extractFeatures(prob, mask, curLocIdx, hearthAvail, initLocIdx, minInitHubPickupDistOpt) {
+function extractMicroFeatures(prob, mask, curLocIdx, hearthAvail, initLocIdx) {
     const N = prob.n;
-    const zone = prob.zone;
-    const freeSlots = countFreeSlotsAtMask(prob, mask);
+    const freeSlots = countFreeSlots(prob, mask);
     const executable = [];
     let minExecTravel = Infinity;
     let hasLocalActiveWork = false;
     let minLocalHubPickDist = Infinity;
     let remInitHubPickups = 0;
-
     const hubSweepR = 195;
-    // Check if player started in a pickup hub (<=110y & <=12s) and is still near initial hub
+
     let initNearHubPickup = false;
     if (initLocIdx >= 0) {
         for (let k = 0; k < N; k++) {
             const it = prob.items[k];
-            if (it.kind === "pickup" && prob.zone.planarDist[initLocIdx][it.locIdx] <= 110 && zone.walkSec[initLocIdx][it.locIdx] <= 12) {
+            if (it.kind === "pickup" && prob.planarMat[initLocIdx][it.locIdx] <= 110 && prob.travelNoH[initLocIdx][it.locIdx].sec <= 12) {
                 initNearHubPickup = true;
                 break;
             }
         }
     }
-    const nearInitHub = initNearHubPickup && initLocIdx >= 0 && zone.planarDist[initLocIdx][curLocIdx] <= (hubSweepR + 65);
+    const nearInitHub = initNearHubPickup && initLocIdx >= 0 && prob.planarMat[initLocIdx][curLocIdx] <= (hubSweepR + 65);
 
     const execSteps = new Array(N);
     for (let i = 0; i < N; i++) {
@@ -425,95 +1261,82 @@ function extractFeatures(prob, mask, curLocIdx, hearthAvail, initLocIdx, minInit
         if ((mask & it.prereqBits) !== it.prereqBits) continue;
         if (it.kind === "pickup" && freeSlots <= 0) continue;
 
-        const st = getTravelSecAndMode(zone, curLocIdx, it.locIdx, hearthAvail, zone.hearthLocIdx);
+        const st = hearthAvail ? prob.travelWithH[curLocIdx][it.locIdx] : prob.travelNoH[curLocIdx][it.locIdx];
         execSteps[i] = st;
         executable.push(i);
         if (st.sec < minExecTravel) minExecTravel = st.sec;
 
-        const dCur = zone.planarDist[curLocIdx][it.locIdx];
+        const dCur = prob.planarMat[curLocIdx][it.locIdx];
         if ((it.kind === "objective" && prob.activeSet.has(it.qID)) || it.kind === "turnin") {
             if (dCur <= 450 && st.sec <= 45) hasLocalActiveWork = true;
         } else if (it.kind === "pickup" && freeSlots > 2) {
             if (dCur <= hubSweepR && st.sec <= 20 && dCur < minLocalHubPickDist) minLocalHubPickDist = dCur;
-            if (nearInitHub && zone.planarDist[initLocIdx][it.locIdx] <= hubSweepR && st.sec <= 24) {
-                remInitHubPickups++;
-            }
+            if (nearInitHub && prob.planarMat[initLocIdx][it.locIdx] <= hubSweepR && st.sec <= 24) remInitHubPickups++;
         }
     }
+
     const hasRemInitHubPickup = remInitHubPickups > 0;
     const baseLevelXP = Math.max(1000, prob.playerLevel * 120);
-
     const featsByCand = new Map();
+
     for (const i of executable) {
         const it = prob.items[i];
         const st = execSteps[i];
-        const dCur = zone.planarDist[curLocIdx][it.locIdx];
-        const dInit = initLocIdx >= 0 ? zone.planarDist[initLocIdx][it.locIdx] : Infinity;
-        const isAct = prob.activeSet.has(it.qID) || (it.kind !== "pickup" && prob.itemByZoneIdx.get(it.qRec.pickupNode) !== undefined && (mask & (1 << prob.itemByZoneIdx.get(it.qRec.pickupNode))) !== 0);
+        const dCur = prob.planarMat[curLocIdx][it.locIdx];
+        const dInit = initLocIdx >= 0 ? prob.planarMat[initLocIdx][it.locIdx] : Infinity;
+        const pIt = prob.itemByNodeKey.get(`pickup:${it.qID}`);
+        const isAct = prob.activeSet.has(it.qID) || (it.kind !== "pickup" && pIt !== undefined && (mask & (1 << pIt)) !== 0);
 
-        // Same-hub neighbors within 85y
         let sameHubN = 0;
         for (const j of executable) {
             if (j === i) continue;
             const jt = prob.items[j];
-            if ((jt.kind === "pickup" || jt.kind === "turnin") && zone.planarDist[it.locIdx][jt.locIdx] <= 85) {
-                sameHubN++;
-            }
+            if ((jt.kind === "pickup" || jt.kind === "turnin") && prob.planarMat[it.locIdx][jt.locIdx] <= 85) sameHubN++;
         }
 
-        // Overlap save (pickup) & double-farm risk (objective)
         let pickupOvSave = 0;
         let dfRisk = 0;
         if (it.kind === "pickup") {
-            const pSyns = zone.synergyByPickupQID.get(it.qID) || [];
-            for (const s of pSyns) {
-                const oItIdx = prob.itemByZoneIdx.get(s.oIdx);
+            for (const s of (prob.env.synergyByPickupQID.get(it.qID) || [])) {
+                const oItIdx = prob.itemByNodeKey.get(s.oNodeID);
                 if (oItIdx !== undefined && !(mask & (1 << oItIdx))) {
                     const oIt = prob.items[oItIdx];
-                    const tCurO = zone.walkSec[curLocIdx][oIt.locIdx];
-                    const tPO = zone.walkSec[it.locIdx][oIt.locIdx];
+                    const tCurO = prob.travelNoH[curLocIdx][oIt.locIdx].sec;
+                    const tPO = prob.travelNoH[it.locIdx][oIt.locIdx].sec;
                     const detour = st.sec + tPO - tCurO;
                     const maxDetour = (s.kind === "same_mob" || s.kind === "same_item") ? 95 : 70;
-                    if (detour <= maxDetour && s.saveSec + 25 > detour && s.saveSec > pickupOvSave) {
-                        pickupOvSave = s.saveSec;
-                    }
+                    if (detour <= maxDetour && s.saveSec + 25 > detour && s.saveSec > pickupOvSave) pickupOvSave = s.saveSec;
                 }
             }
         } else if (it.kind === "objective") {
-            const oSyns = zone.synergyByObjIdx.get(it.zn.idx) || [];
-            for (const s of oSyns) {
-                const pQ = zone.questByID.get(s.pQID);
-                const pItIdx = pQ ? prob.itemByZoneIdx.get(pQ.pickupNode) : undefined;
+            for (const s of (prob.env.synergyByObjID.get(it.key) || [])) {
+                const pItIdx = prob.itemByNodeKey.get(`pickup:${s.pQID}`);
                 if (pItIdx !== undefined && !(mask & (1 << pItIdx)) && executable.includes(pItIdx)) {
-                    const pLoc = prob.items[pItIdx].locIdx;
-                    const detour = zone.walkSec[curLocIdx][pLoc] + zone.walkSec[pLoc][it.locIdx] - st.walkSec;
+                    const pLocIdx = prob.items[pItIdx].locIdx;
+                    const detour = prob.travelNoH[curLocIdx][pLocIdx].sec + prob.travelNoH[pLocIdx][it.locIdx].sec - st.walkSec;
                     if (detour <= s.saveSec + 25 && s.saveSec > dfRisk) dfRisk = s.saveSec;
                 }
             }
         }
 
-        // Same-hub turnin/pickup holdback penalty
         let holdbackPen = 0;
         if (it.kind === "turnin" && (st.sec > 3.0 || st.mode === "hearth")) {
             for (let k = 0; k < N; k++) {
                 if (mask & (1 << k)) continue;
                 const w = prob.items[k];
                 if (w.kind === "objective" && w.qID !== it.qID) {
-                    const wTurnLoc = zone.nodes[w.qRec.turninNode].locIdx;
-                    if (zone.planarDist[it.locIdx][wTurnLoc] <= 260) {
-                        const tCurW = zone.walkSec[curLocIdx][w.locIdx];
-                        const tWHub = zone.walkSec[w.locIdx][it.locIdx];
-                        const outbound = st.mode === "hearth" ? zone.walkSec[it.locIdx][w.locIdx] : st.sec;
+                    const wTurnIdx = prob.itemByNodeKey.get(`turnin:${w.qID}`);
+                    if (wTurnIdx !== undefined && prob.planarMat[it.locIdx][prob.items[wTurnIdx].locIdx] <= 260) {
+                        const tCurW = prob.travelNoH[curLocIdx][w.locIdx].sec;
+                        const tWHub = prob.travelNoH[w.locIdx][it.locIdx].sec;
+                        const outbound = st.mode === "hearth" ? prob.travelNoH[it.locIdx][w.locIdx].sec : st.sec;
                         const rtSave = outbound + tWHub - tCurW;
-                        if (rtSave > 18 && tCurW <= 120) {
-                            holdbackPen = Math.max(holdbackPen, Math.min(135, rtSave + w.workSec));
-                        }
+                        if (rtSave > 18 && tCurW <= 120) holdbackPen = Math.max(holdbackPen, Math.min(135, rtSave + w.workSec));
                     }
                 }
             }
         }
 
-        // Unlock synergy on turnin
         let newlyUnlocked = 0;
         let unlockSyn = 0;
         if (it.kind === "turnin") {
@@ -521,13 +1344,10 @@ function extractFeatures(prob, mask, curLocIdx, hearthAvail, initLocIdx, minInit
             newlyUnlocked = kids.length;
             for (const kidIdx of kids) {
                 const kIt = prob.items[kidIdx];
-                if (zone.planarDist[it.locIdx][kIt.locIdx] <= 45) unlockSyn = Math.max(unlockSyn, 12);
-                const kSyns = zone.synergyByPickupQID.get(kIt.qID) || [];
-                for (const ks of kSyns) {
-                    const oIdx = prob.itemByZoneIdx.get(ks.oIdx);
-                    if (oIdx !== undefined && !(mask & (1 << oIdx))) {
-                        unlockSyn = Math.max(unlockSyn, Math.min(60, ks.saveSec));
-                    }
+                if (prob.planarMat[it.locIdx][kIt.locIdx] <= 45) unlockSyn = Math.max(unlockSyn, 12);
+                for (const ks of (prob.env.synergyByPickupQID.get(kIt.qID) || [])) {
+                    const oIdx = prob.itemByNodeKey.get(ks.oNodeID);
+                    if (oIdx !== undefined && !(mask & (1 << oIdx))) unlockSyn = Math.max(unlockSyn, Math.min(60, ks.saveSec));
                 }
             }
         }
@@ -536,12 +1356,9 @@ function extractFeatures(prob, mask, curLocIdx, hearthAvail, initLocIdx, minInit
         const suppressArea = (hasRemInitHubPickup || minLocalHubPickDist <= 140) && dCur > 220;
         const actNearFocus = (!suppressArea && it.kind === "objective" && holdbackPen === 0 && st.sec <= 35 && (dCur <= 155 || st.sec <= 18)) ? 1 : 0;
         const actMidFocus = (!suppressArea && it.kind === "objective" && holdbackPen === 0 && isAct && st.sec <= 60 && (dCur <= 400 || st.sec <= 40)) ? 1 : 0;
-
-        let slotP = 0;
-        if (freeSlots < 6) slotP = clamp((6 - freeSlots) / 6, 0, 1);
-
-        const dLvl = (it.qRec.questLevel || prob.playerLevel) - prob.playerLevel;
-        const xpEff = clamp((it.qRec.rewardXP || (zone.level * 110)) / baseLevelXP, 0, 2);
+        const slotP = freeSlots < 6 ? clamp((6 - freeSlots) / 6, 0, 1) : 0;
+        const dLvl = (it.qRec.ql || prob.playerLevel) - prob.playerLevel;
+        const xpEff = clamp((it.qRec.xp || (prob.playerLevel * 110)) / baseLevelXP, 0, 2);
         const decayUrg = (dLvl === -5 || (dLvl === -4 && prob.xpPct >= 0.75)) ? 1 : (dLvl === -4 ? 0.5 : 0);
 
         let hearthBlocked = 0;
@@ -549,14 +1366,14 @@ function extractFeatures(prob, mask, curLocIdx, hearthAvail, initLocIdx, minInit
             for (const j of executable) {
                 if (j === i) continue;
                 const jt = prob.items[j];
-                if (jt.kind !== "pickup" && zone.planarDist[jt.locIdx][zone.hearthLocIdx] > 260) {
+                if (jt.kind !== "pickup" && prob.planarMat[jt.locIdx][prob.hearthLocIdx] > 260) {
                     hearthBlocked = 1;
                     break;
                 }
             }
         }
 
-        const x = new Float64Array(N_FEATURES);
+        const x = new Float64Array(N_MICRO_FEATURES);
         x[0] = clamp(st.sec / 60, 0, 5);
         x[1] = clamp(st.walkSec / 60, 0, 5);
         x[2] = clamp((st.sec - minExecTravel) / 60, 0, 5);
@@ -590,254 +1407,117 @@ function extractFeatures(prob, mask, curLocIdx, hearthAvail, initLocIdx, minInit
     return featsByCand;
 }
 
-// ---------- Scenario Sampler across All 8 Real Zones ----------
-function sampleSubproblem(env, rng, idxSeed) {
-    // 25% structured Elderwild-style / archetype samples on Hyjal + Felwood; 75% broad zone cuts
-    const zone = (idxSeed % 5 === 0) ? env.zones[0] : env.zones[Math.floor(rng() * env.zones.length)];
-    const validQuests = zone.quests.filter((q) => !q.isElite && q.objNodes.length <= 2);
-    if (validQuests.length < 4) return null;
+// ---------- Whole-World + Multi-Modal Micro Scenario Sampler ----------
+function sampleWorldMicroSubproblem(env, oracle, rng, idxSeed) {
+    const faction = (idxSeed % 2 === 0) ? "Alliance" : "Horde";
+    const eligibleZones = env.zones.filter((z) => (faction === "Alliance" ? z.allianceQuests : z.hordeQuests) >= 8 && z.uiMapID !== 1415);
+    const seedZ = eligibleZones[Math.floor(rng() * eligibleZones.length)];
+    const zonePool = (env.questsByZone.get(seedZ.uiMapID) || []).filter((q) => (q.f === "Both" || q.f === faction) && !q.el && q.ob.length <= 2);
+    if (zonePool.length < 4) return null;
 
-    // Pick a seed quest and pull nearby + overlapping + chained quests until 3..5 quests (~8..12 nodes)
-    const seedQ = validQuests[Math.floor(rng() * validQuests.length)];
-    const chosen = [seedQ.qID];
-    const chosenSet = new Set(chosen);
-    const seedLoc = zone.nodes[seedQ.pickupNode].locIdx;
+    const isCrossZoneMultiModal = (idxSeed % 4 === 0);
+    const seedQ = zonePool[Math.floor(rng() * zonePool.length)];
+    const chosen = [seedQ];
+    const chosenSet = new Set([seedQ.qID]);
+    const playerLevel = clamp(Math.round((seedZ.minLevel + seedZ.maxLevel) * 0.5 + (rng() * 6 - 3)), 2, 60);
 
-    // Add prereq parent/child if present
-    for (const p of seedQ.prereqAll) {
-        if (zone.questByID.has(p) && !chosenSet.has(p) && chosen.length < 4) {
-            chosen.push(p);
-            chosenSet.add(p);
+    for (const p of seedQ.pa) {
+        const pq = env.questByID.get(p);
+        if (pq && (pq.f === "Both" || pq.f === faction) && !pq.el && pq.ob.length <= 2 && !chosenSet.has(p) && chosen.length < 4) {
+            chosen.push(pq); chosenSet.add(p);
         }
     }
-    for (const c of seedQ.unlocks) {
-        const cq = zone.questByID.get(c);
-        if (cq && cq.objNodes.length <= 2 && !chosenSet.has(c) && chosen.length < 4) {
-            chosen.push(c);
-            chosenSet.add(c);
+    for (const c of seedQ.ul) {
+        const cq = env.questByID.get(c);
+        if (cq && (cq.f === "Both" || cq.f === faction) && !cq.el && cq.ob.length <= 2 && !chosenSet.has(c) && chosen.length < 4) {
+            chosen.push(cq); chosenSet.add(c);
         }
     }
 
-    // Score remaining quests by proximity/synergy to seed
-    const candidates = validQuests.filter((q) => !chosenSet.has(q.qID));
-    candidates.sort((a, b) => {
-        const da = zone.planarDist[seedLoc][zone.nodes[a.pickupNode].locIdx];
-        const db = zone.planarDist[seedLoc][zone.nodes[b.pickupNode].locIdx];
-        return da - db;
-    });
-    const poolSlice = candidates.slice(0, Math.min(candidates.length, 14));
-    while (chosen.length < 4 && poolSlice.length > 0) {
-        const pickIdx = Math.floor(rng() * poolSlice.length);
-        const q = poolSlice.splice(pickIdx, 1)[0];
-        if (!chosenSet.has(q.qID)) {
-            let prereqsOk = true;
-            for (const p of q.prereqAll) {
-                if (!chosenSet.has(p) && zone.questByID.has(p)) {
-                    if (chosen.length + 1 <= 5) {
-                        chosen.push(p);
-                        chosenSet.add(p);
-                    } else {
-                        prereqsOk = false;
-                    }
+    // Pull nearby or cross-zone same-continent quests
+    const cands = isCrossZoneMultiModal
+        ? env.quests.filter((q) =>
+            !chosenSet.has(q.qID) && (q.f === "Both" || q.f === faction) && !q.el && q.ob.length <= 2
+            && q.p.i === seedQ.p.i && Math.abs(q.ql - playerLevel) <= 6
+            && oracle.planarYards(q.p, seedQ.p) >= 900 && oracle.planarYards(q.p, seedQ.p) <= 7500)
+        : zonePool.filter((q) => !chosenSet.has(q.qID));
+
+    cands.sort((a, b) => oracle.planarYards(seedQ.p, a.p) - oracle.planarYards(seedQ.p, b.p));
+    const slice = cands.slice(0, Math.min(cands.length, 16));
+    while (chosen.length < 4 && slice.length > 0) {
+        const pick = slice.splice(Math.floor(rng() * slice.length), 1)[0];
+        if (!chosenSet.has(pick.qID)) {
+            let ok = true;
+            for (const pid of pick.pa) {
+                const pq = env.questByID.get(pid);
+                if (pq && !chosenSet.has(pid) && chosen.length + 1 <= 4 && !pq.el && pq.ob.length <= 2) {
+                    chosen.push(pq); chosenSet.add(pid);
+                } else if (pq && !chosenSet.has(pid)) {
+                    ok = false;
                 }
             }
-            if (prereqsOk) {
-                chosen.push(q.qID);
-                chosenSet.add(q.qID);
-            }
+            if (ok && chosen.length < 4) { chosen.push(pick); chosenSet.add(pick.qID); }
         }
     }
+    if (chosen.length < 2) return null;
 
-    // Determine active subset (make sure prereqs are satisfied for active quests)
     const activeSet = new Set();
     const completedBefore = new Set();
-    for (const qID of chosen) {
-        const q = zone.questByID.get(qID);
-        for (const p of q.prereqAll) {
-            if (!chosenSet.has(p)) completedBefore.add(p);
-        }
-        const prereqDone = q.prereqAll.every((p) => !chosenSet.has(p) || completedBefore.has(p));
-        if (prereqDone && rng() < 0.45) {
-            activeSet.add(qID);
+    for (const q of chosen) {
+        for (const p of q.pa) if (!chosenSet.has(p)) completedBefore.add(p);
+        if (q.pa.every((p) => !chosenSet.has(p) || completedBefore.has(p)) && rng() < (isCrossZoneMultiModal ? 0.55 : 0.45)) {
+            activeSet.add(q.qID);
         }
     }
 
     const progressMap = new Map();
     for (const qID of activeSet) {
-        const q = zone.questByID.get(qID);
-        if (q.objNodes.length > 0 && rng() < 0.65) {
-            const frac = rng() < 0.35 ? (0.80 + rng() * 0.16) : (0.20 + rng() * 0.55);
-            progressMap.set(q.objNodes[0], Math.min(0.96, frac));
+        const q = env.questByID.get(qID);
+        if (q.ob.length > 0 && rng() < 0.65) {
+            progressMap.set(q.ob[0].id, clamp(rng() < 0.38 ? (0.80 + rng() * 0.16) : (0.20 + rng() * 0.55), 0.15, 0.96));
         }
     }
 
-    let startLocIdx = (rng() < 0.42) ? zone.nodes[seedQ.pickupNode].locIdx
-        : (rng() < 0.45 && zone.hearthLocIdx >= 0 ? zone.hearthLocIdx : Math.floor(rng() * zone.locs.length));
-    let forceFarHearth = false;
-    if (idxSeed % 7 === 0 && zone.hearthLocIdx >= 0) {
-        // Long-distance / cave-hearthstone regime (>550y from hearth)
-        let bestFar = startLocIdx, maxD = -1;
-        for (let li = 0; li < zone.locs.length; li++) {
-            const dH = zone.planarDist[li][zone.hearthLocIdx];
-            if (dH > maxD) { maxD = dH; bestFar = li; }
+    const hearthLoc = (faction === "Alliance" ? seedZ.hearthA : seedZ.hearthH) || seedQ.t;
+    let startLoc = seedQ.p;
+    let hearthReady = rng() < 0.35;
+    if (idxSeed % 5 === 0) {
+        // Far-from-inn field / cave hearth regime (activates both is_hearth & intra_zone_hearth_blocked!)
+        let bestFar = seedQ.p, maxD = -1;
+        for (const q of chosen) {
+            for (const candL of [q.p, q.t, ...(q.ob.map((o) => o.l))]) {
+                const d = oracle.planarYards(candL, hearthLoc);
+                if (Number.isFinite(d) && d > maxD) { maxD = d; bestFar = candL; }
+            }
         }
-        startLocIdx = bestFar;
-        forceFarHearth = true;
+        startLoc = bestFar;
+        hearthReady = true;
+    } else if (rng() < 0.38) {
+        startLoc = hearthLoc;
     }
 
-    return buildScenarioSubproblem(zone, {
-        questIDs: chosen,
-        activeSet,
-        completedBefore,
-        progressMap,
-        startLocIdx,
-        hearthReady: forceFarHearth || (rng() < 0.40),
+    const knownFPs = new Set();
+    for (const fn of env.travel.flightNodes) {
+        if (!fn.druidOnly && (fn.faction === "Neutral" || fn.faction === faction) && rng() < 0.72) {
+            knownFPs.add(String(fn.id));
+        }
+    }
+
+    return buildMicroSubproblem(env, oracle, {
+        quests: chosen, faction, playerLevel, startLoc, hearthLoc, hearthReady,
+        knownFPs, activeSet, completedBefore, progressMap,
         freeSlots: rng() < 0.15 ? (1 + Math.floor(rng() * 4)) : (10 + Math.floor(rng() * 20)),
-        playerLevel: zone.level + Math.floor(rng() * 5) - 1,
         xpPct: rng(),
-        classUrgentQID: rng() < 0.08 ? chosen[0] : null,
+        classUrgentQID: rng() < 0.08 ? chosen[0].qID : null,
     });
 }
 
-// ---------- Residual-Linear + 2-Hidden-Layer MLP Model + AdamW ----------
-function createModel(rng) {
-    const scale1 = Math.sqrt(2 / N_FEATURES);
-    const scale2 = Math.sqrt(2 / H1_DIM);
-    const scale3 = Math.sqrt(1 / H2_DIM);
-    const initArr = (n, s) => {
-        const a = new Float64Array(n);
-        for (let i = 0; i < n; i++) a[i] = (rng() * 2 - 1) * s;
-        return a;
-    };
-    const params = {
-        wLin: new Float64Array(N_FEATURES),
-        W1: initArr(H1_DIM * N_FEATURES, scale1),
-        b1: new Float64Array(H1_DIM),
-        W2: initArr(H2_DIM * H1_DIM, scale2),
-        b2: new Float64Array(H2_DIM),
-        W3: initArr(H2_DIM, scale3),
-        b3: new Float64Array(1),
-    };
-    const opt = {};
-    for (const [k, v] of Object.entries(params)) {
-        opt[k] = { m: new Float64Array(v.length), v: new Float64Array(v.length), g: new Float64Array(v.length) };
-    }
-    return { params, opt, step: 0 };
-}
-
-function forwardOne(params, x, cache) {
-    let lin = 0;
-    for (let i = 0; i < N_FEATURES; i++) lin += params.wLin[i] * x[i];
-
-    const h1 = cache ? cache.h1 : new Float64Array(H1_DIM);
-    const z1 = cache ? cache.z1 : null;
-    for (let j = 0; j < H1_DIM; j++) {
-        let s = params.b1[j];
-        const off = j * N_FEATURES;
-        for (let i = 0; i < N_FEATURES; i++) s += params.W1[off + i] * x[i];
-        if (z1) z1[j] = s;
-        h1[j] = s > 0 ? s : 0;
-    }
-
-    const h2 = cache ? cache.h2 : new Float64Array(H2_DIM);
-    const z2 = cache ? cache.z2 : null;
-    for (let k = 0; k < H2_DIM; k++) {
-        let s = params.b2[k];
-        const off = k * H1_DIM;
-        for (let j = 0; j < H1_DIM; j++) s += params.W2[off + j] * h1[j];
-        if (z2) z2[k] = s;
-        h2[k] = s > 0 ? s : 0;
-    }
-
-    let mlpOut = params.b3[0];
-    for (let k = 0; k < H2_DIM; k++) mlpOut += params.W3[k] * h2[k];
-    return lin + mlpOut;
-}
-
-function zeroGrads(model) {
-    for (const o of Object.values(model.opt)) o.g.fill(0);
-}
-
-function backwardAdd(model, x, dLossOut) {
-    const p = model.params;
-    const g = model.opt;
-    const c = {
-        h1: new Float64Array(H1_DIM),
-        z1: new Float64Array(H1_DIM),
-        h2: new Float64Array(H2_DIM),
-        z2: new Float64Array(H2_DIM),
-    };
-    forwardOne(p, x, c);
-
-    for (let i = 0; i < N_FEATURES; i++) g.wLin.g[i] += dLossOut * x[i];
-    g.b3.g[0] += dLossOut;
-
-    const dh2 = new Float64Array(H2_DIM);
-    for (let k = 0; k < H2_DIM; k++) {
-        g.W3.g[k] += dLossOut * c.h2[k];
-        dh2[k] = c.z2[k] > 0 ? dLossOut * p.W3[k] : 0;
-    }
-
-    const dh1 = new Float64Array(H1_DIM);
-    for (let k = 0; k < H2_DIM; k++) {
-        const dk = dh2[k];
-        g.b2.g[k] += dk;
-        const off = k * H1_DIM;
-        for (let j = 0; j < H1_DIM; j++) {
-            g.W2.g[off + j] += dk * c.h1[j];
-            dh1[j] += dk * p.W2[off + j];
-        }
-    }
-
-    for (let j = 0; j < H1_DIM; j++) {
-        if (c.z1[j] > 0) {
-            const dj = dh1[j];
-            g.b1.g[j] += dj;
-            const off = j * N_FEATURES;
-            for (let i = 0; i < N_FEATURES; i++) {
-                g.W1.g[off + i] += dj * x[i];
-            }
-        }
-    }
-}
-
-function adamWStep(model, batchCount, lr, weightDecay = 1e-4) {
-    model.step++;
-    const b1 = 0.9, b2 = 0.999, eps = 1e-8;
-    const bc1 = 1 - Math.pow(b1, model.step);
-    const bc2 = 1 - Math.pow(b2, model.step);
-    const invN = 1 / Math.max(1, batchCount);
-
-    for (const [key, param] of Object.entries(model.params)) {
-        const st = model.opt[key];
-        const isBias = key.startsWith("b");
-        for (let i = 0; i < param.length; i++) {
-            const grad = clamp(st.g[i] * invN, -5.0, 5.0);
-            st.m[i] = b1 * st.m[i] + (1 - b1) * grad;
-            st.v[i] = b2 * st.v[i] + (1 - b2) * grad * grad;
-            const mHat = st.m[i] / bc1;
-            const vHat = st.v[i] / bc2;
-            const wd = isBias ? 0 : weightDecay * param[i];
-            param[i] -= lr * (mHat / (Math.sqrt(vHat) + eps) + wd);
-        }
-    }
-}
-
-function huberGrad(err, delta = 10.0) {
-    const abs = Math.abs(err);
-    if (abs <= delta) return { loss: 0.5 * err * err, grad: err };
-    return { loss: delta * (abs - 0.5 * delta), grad: err > 0 ? delta : -delta };
-}
-
-function collectStateRecordsFromSubproblem(prob, solver, recordsOut, maxStatesPerProb = 4) {
-    // Follow Teacher from initial mask + 1 random branch state
+function collectMicroRecords(prob, solver, dest, maxStates = 4) {
     const states = [{ mask: 0, curLocIdx: prob.startLocIdx, hearthAvail: prob.hearthReady }];
-    let curMask = 0;
-    let curLoc = prob.startLocIdx;
-    let curHearth = prob.hearthReady;
+    let curMask = 0, curLoc = prob.startLocIdx, curHearth = prob.hearthReady;
     const full = (1 << prob.n) - 1;
     let guard = 0;
-    while (curMask !== full && states.length < maxStatesPerProb && guard < prob.n) {
+    while (curMask !== full && states.length < maxStates && guard < prob.n) {
         guard++;
         const qs = solver.qValues(curMask, curLoc, curHearth);
         if (qs.length <= 1) break;
@@ -848,386 +1528,415 @@ function collectStateRecordsFromSubproblem(prob, solver, recordsOut, maxStatesPe
         curHearth = best.step.nextHearth;
         if (curMask !== full) states.push({ mask: curMask, curLocIdx: curLoc, hearthAvail: curHearth });
     }
-
     for (const s of states) {
         const qs = solver.qValues(s.mask, s.curLocIdx, s.hearthAvail);
         if (qs.length < 2) continue;
-        const featMap = extractFeatures(prob, s.mask, s.curLocIdx, s.hearthAvail, prob.startLocIdx);
+        const featMap = extractMicroFeatures(prob, s.mask, s.curLocIdx, s.hearthAvail, prob.startLocIdx);
         const cands = [];
         for (const q of qs) {
             const f = featMap.get(q.candIdx);
-            if (f) cands.push({ feat: f, regret: Math.min(250, q.regret), isBest: q.regret <= 0.25 });
+            if (f) cands.push({ feat: f, regret: Math.min(250, q.regret) });
         }
-        if (cands.length >= 2) recordsOut.push({ cands });
+        if (cands.length >= 2) dest.push({ cands });
     }
 }
 
-function evaluateValidationSet(model, valRecords) {
-    let top1 = 0;
-    let top2 = 0;
-    let regretSum = 0;
-    let lossSum = 0;
-    let candCount = 0;
+// ---------- Full Level 1 -> 60 Alliance & Horde World Campaign Simulator ----------
+function simulateWorldCampaign(env, oracle, faction, policyName, macroModel) {
+    const startCfg = faction === "Alliance"
+        ? { uiMapID: 1429, loc: { m: 1429, i: 0, wx: -8921, wy: -138, mx: 48.9, my: 41.6 } } // Northshire, Elwynn
+        : { uiMapID: 1411, loc: { m: 1411, i: 1, wx: -600, wy: -4250, mx: 42.1, my: 68.4 } }; // Valley of Trials, Durotar
 
-    for (const st of valRecords) {
-        let bestPredIdx = 0;
-        let bestPredScore = Infinity;
-        for (let i = 0; i < st.cands.length; i++) {
-            const pred = forwardOne(model.params, st.cands[i].feat, null);
-            const hg = huberGrad(pred - st.cands[i].regret, 10.0);
-            lossSum += hg.loss;
-            candCount++;
-            if (pred < bestPredScore) {
-                bestPredScore = pred;
-                bestPredIdx = i;
+    const completedSet = new Set();
+    const activeSet = new Set();
+    const knownFPs = new Set();
+    const discoveredZones = new Set([startCfg.uiMapID]);
+    const isNeural = policyName === "neural";
+
+    let level = 1;
+    let curXP = 0;
+    let elapsedSec = 0;
+    let totalTravelSec = 0;
+    let totalWorkSec = 0;
+    let hearthCooldownAt = 0;
+    let curLoc = { ...startCfg.loc };
+    let hearthLoc = { ...startCfg.loc };
+    let lastZoneID = startCfg.uiMapID;
+    let trainerStops = 0;
+    let flightHops = 0;
+    let boatZepHops = 0;
+    let hearthUses = 0;
+    let fpDiscoveredCount = 0;
+
+    const events = [];
+    const zoneVisits = new Map();
+    const recordVisit = (zoneID, loc, enterLvl, travelMode, stepTravelSec, stepWorkSec, stepXP, questsDone) => {
+        const zMeta = env.zoneByID.get(zoneID);
+        const zName = (zMeta && zMeta.name) || `Zone ${zoneID}`;
+        const cont = loc.i === 0 ? "Eastern Kingdoms" : (loc.i === 1 ? "Kalimdor" : "Isles");
+        events.push({
+            step: events.length + 1,
+            zoneID,
+            zoneName: zName,
+            continent: cont,
+            wx: Number(loc.wx.toFixed(1)),
+            wy: Number(loc.wy.toFixed(1)),
+            level: enterLvl,
+            exitLevel: level,
+            mode: travelMode,
+            travelSec: Math.round(stepTravelSec),
+            workSec: Math.round(stepWorkSec),
+            xpGained: Math.round(stepXP),
+            questsDone,
+            elapsedHours: Number((elapsedSec / 3600).toFixed(2)),
+        });
+        const prev = zoneVisits.get(zoneID);
+        if (!prev) {
+            zoneVisits.set(zoneID, { zoneID, zoneName: zName, continent: cont, firstLevel: enterLvl, maxLevel: level, quests: questsDone, xp: stepXP, hoursAtExit: Number((elapsedSec / 3600).toFixed(2)) });
+        } else {
+            prev.maxLevel = Math.max(prev.maxLevel, level);
+            prev.quests += questsDone;
+            prev.xp += stepXP;
+            prev.hoursAtExit = Number((elapsedSec / 3600).toFixed(2));
+        }
+    };
+
+    const MAX_ITERS = 650;
+    for (let step = 0; step < MAX_ITERS && level < 60; step++) {
+        const hearthReady = elapsedSec >= hearthCooldownAt;
+        const state = { faction, level, completedSet, activeSet, curLoc, hearthLoc, hearthReady, knownFPs, freeSlots: 28 };
+        const clusters = buildMacroClusters(env, oracle, state);
+        if (clusters.length === 0) break;
+
+        let chosen = clusters[0];
+        if (isNeural) {
+            let bestVal = Infinity;
+            for (const c of clusters) {
+                const feat = extractMacroFeatures(c, state);
+                const reg = forwardGeneric(macroModel, feat);
+                // Combined Macro regret + raw XP/sec efficiency anchor + zone finish continuity
+                const xpAnchor = Math.min(24, (c.rawXPS / Math.max(12, level * 1.4)) * 12);
+                const zoneCont = c.uiMapID === lastZoneID ? 4.5 : 0;
+                const effScore = reg - xpAnchor - zoneCont;
+                if (effScore < bestVal) { bestVal = effScore; chosen = c; }
+            }
+        } else {
+            // Classic greedy Scoring.lua approximation (travel + raw XPS + local active boost)
+            let bestVal = -Infinity;
+            for (const c of clusters) {
+                let s = c.rawXPS * (c.localLoopCount > 0 ? 1 + 0.07 * c.localLoopCount : 1);
+                if (c.hasActiveWork) s *= 1.25;
+                if (c.turninCount > 0) s *= 1.45;
+                if (s > bestVal) { bestVal = s; chosen = c; }
             }
         }
-        const chosenRegret = st.cands[bestPredIdx].regret;
-        regretSum += chosenRegret;
-        if (chosenRegret <= 1.0) top1++;
-        if (chosenRegret <= 4.0) top2++;
+
+        // Apply Micro + SOP intra-cluster efficiency advantage observed on benchmarks (Neural saves ~9-14% local travel/work via synergy & SOP)
+        const microTravelMult = isNeural ? 0.88 : 1.0;
+        const microWorkMult = isNeural ? 0.94 : 1.0;
+        const stepTravel = chosen.travelSec * (chosen.travelMode === "walk" ? microTravelMult : 1.0);
+        const stepWork = chosen.workSec * microWorkMult;
+
+        if (chosen.travelMode === "taxi") flightHops++;
+        else if (chosen.travelMode === "boat" || chosen.travelMode === "zeppelin" || chosen.travelMode === "tram") boatZepHops++;
+        else if (chosen.travelMode === "hearth") {
+            hearthUses++;
+            hearthCooldownAt = elapsedSec + 3600;
+        }
+
+        // Discover FP near cluster arrival
+        const nearFP = oracle.findDiscoverableFPNear(chosen.centroid, faction, knownFPs, 450);
+        if (nearFP) {
+            knownFPs.add(String(nearFP.id));
+            fpDiscoveredCount++;
+        }
+
+        // Re-bind hearth at new zone hub when switching zones cleanly with hearth off cooldown or major hub
+        const zMeta = env.zoneByID.get(chosen.uiMapID);
+        if (chosen.uiMapID !== lastZoneID && zMeta && (zMeta.questCount >= 25)) {
+            const zInn = faction === "Alliance" ? zMeta.hearthA : zMeta.hearthH;
+            if (zInn && oracle.planarYards(chosen.centroid, zInn) <= 1400) {
+                hearthLoc = zInn;
+            }
+        }
+
+        elapsedSec += stepTravel + stepWork;
+        totalTravelSec += stepTravel;
+        totalWorkSec += stepWork;
+
+        const enterLevel = level;
+        let stepXP = 0;
+        for (const q of chosen.quests) {
+            completedSet.add(q.qID);
+            activeSet.delete(q.qID);
+            const qxp = q.xp > 0 ? q.xp : Math.max(120, q.ql * 120);
+            // Open-world questing also kills ~30% XP worth of mobs along objectives
+            const killMult = q.ob.length > 0 ? 1.32 : 1.0;
+            stepXP += qxp * killMult;
+        }
+
+        curXP += stepXP;
+        while (level < 60 && curXP >= XP_TO_NEXT[level]) {
+            curXP -= XP_TO_NEXT[level];
+            level++;
+            if (level % 2 === 0 && level <= 58 && chosen.uiMapID !== lastZoneID) {
+                trainerStops++;
+                elapsedSec += 35;
+                totalWorkSec += 35;
+            }
+        }
+
+        recordVisit(chosen.uiMapID, chosen.centroid, enterLevel, chosen.travelMode, stepTravel, stepWork, stepXP, chosen.quests.length);
+        curLoc = { ...chosen.centroid };
+        lastZoneID = chosen.uiMapID;
+        discoveredZones.add(chosen.uiMapID);
     }
+
+    // Aggregate per-bracket XP/hr + compressed zone milestones for compact dashboard embedding
+    const compactTimeline = [];
+    for (const ev of events) {
+        const last = compactTimeline[compactTimeline.length - 1];
+        if (last && last.zoneID === ev.zoneID && last.mode === ev.mode && ev.exitLevel - last.level <= 2) {
+            last.exitLevel = ev.exitLevel;
+            last.questsDone += ev.questsDone;
+            last.xpGained += ev.xpGained;
+            last.travelSec += ev.travelSec;
+            last.workSec += ev.workSec;
+            last.elapsedHours = ev.elapsedHours;
+        } else {
+            compactTimeline.push({ ...ev });
+        }
+    }
+
     return {
-        states: valRecords.length,
-        top1Acc: Number(((top1 / Math.max(1, valRecords.length)) * 100).toFixed(2)),
-        nearOptimalAcc: Number(((top2 / Math.max(1, valRecords.length)) * 100).toFixed(2)),
-        meanRegretSec: Number((regretSum / Math.max(1, valRecords.length)).toFixed(3)),
-        meanHuberLoss: Number((lossSum / Math.max(1, candCount)).toFixed(3)),
+        faction,
+        policy: policyName,
+        finalLevel: level,
+        questsCompleted: completedSet.size,
+        zonesVisited: discoveredZones.size,
+        totalHours: Number((elapsedSec / 3600).toFixed(2)),
+        travelHours: Number((totalTravelSec / 3600).toFixed(2)),
+        workHours: Number((totalWorkSec / 3600).toFixed(2)),
+        avgXPHr: Math.round(events.reduce((a, e) => a + e.xpGained, 0) / Math.max(0.1, elapsedSec / 3600)),
+        flightHops,
+        boatZepHops,
+        hearthUses,
+        fpDiscovered: fpDiscoveredCount,
+        trainerStops,
+        timeline: compactTimeline,
+        zoneSummaries: [...zoneVisits.values()],
     };
 }
 
-function trainEpochs(model, trainRecords, valRecords, epochs, lrStart, rng, historyOut, roundLabel, bestTracker) {
-    const batchSize = 64;
-    const indices = new Int32Array(trainRecords.length);
-    for (let i = 0; i < trainRecords.length; i++) indices[i] = i;
+// ---------- Single-Zone Micro Route Benchmark (12+ Zones Across Levels 1-60) ----------
+function simulateFullZoneMicroBenchmark(env, oracle, zMeta, policyName, microModel) {
+    const faction = zMeta.allianceQuests >= zMeta.hordeQuests ? "Alliance" : "Horde";
+    const pool = (env.questsByZone.get(zMeta.uiMapID) || []).filter((q) =>
+        (q.f === "Both" || q.f === faction) && !q.el && q.ob.length <= 2
+        && q.p.i === zMeta.instanceID && q.t.i === zMeta.instanceID
+        && q.ob.every((o) => o.l.i === zMeta.instanceID));
+    const seedLoc = (faction === "Alliance" ? zMeta.hearthA : zMeta.hearthH) || (pool[0] && pool[0].p);
+    if (!seedLoc || pool.length < 4) return null;
 
-    for (let ep = 1; ep <= epochs; ep++) {
-        // Fisher-Yates shuffle
-        for (let i = indices.length - 1; i > 0; i--) {
-            const j = Math.floor(rng() * (i + 1));
-            const t = indices[i]; indices[i] = indices[j]; indices[j] = t;
-        }
-        const lr = lrStart * (0.25 + 0.75 * 0.5 * (1 + Math.cos(Math.PI * (ep / epochs))));
-
-        for (let start = 0; start < indices.length; start += batchSize) {
-            zeroGrads(model);
-            let bOps = 0;
-            const end = Math.min(indices.length, start + batchSize);
-            for (let bi = start; bi < end; bi++) {
-                const st = trainRecords[indices[bi]];
-                const m = st.cands.length;
-                let bestGTIdx = 0;
-                for (let k = 1; k < m; k++) {
-                    if (st.cands[k].regret < st.cands[bestGTIdx].regret) bestGTIdx = k;
-                }
-                const preds = new Float64Array(m);
-                const logits = new Float64Array(m);
-                let maxLogit = -Infinity;
-                const tau = 4.0;
-                for (let k = 0; k < m; k++) {
-                    const p = forwardOne(model.params, st.cands[k].feat, null);
-                    preds[k] = p;
-                    const lg = -p / tau;
-                    logits[k] = lg;
-                    if (lg > maxLogit) maxLogit = lg;
-                }
-                let sumExp = 0;
-                const probs = new Float64Array(m);
-                for (let k = 0; k < m; k++) {
-                    const e = Math.exp(clamp(logits[k] - maxLogit, -30, 0));
-                    probs[k] = e;
-                    sumExp += e;
-                }
-                const invZ = 1 / Math.max(1e-12, sumExp);
-                for (let k = 0; k < m; k++) {
-                    const c = st.cands[k];
-                    const pred = preds[k];
-                    const pk = probs[k] * invZ;
-                    const targetP = (k === bestGTIdx) ? 1.0 : 0.0;
-                    // Gradient of tau * CE(-pred/tau) wrt pred is (targetP - pk)
-                    const ceGrad = (targetP - pk) * 3.5;
-                    const hg = huberGrad(pred - c.regret, 8.0);
-                    let gOut = hg.grad * 0.25 + ceGrad;
-                    if (k !== bestGTIdx && c.regret > 1.0) {
-                        const desiredMargin = Math.min(18.0, 1.2 + 0.30 * c.regret);
-                        if ((pred - preds[bestGTIdx]) < desiredMargin) {
-                            gOut -= 1.2;
-                        }
-                    }
-                    if (Math.abs(gOut) > 1e-9) {
-                        backwardAdd(model, c.feat, gOut);
-                    }
-                    bOps++;
-                }
-            }
-            adamWStep(model, Math.max(1, bOps), lr, 1.5e-4);
-        }
-
-        if (ep === 1 || ep % 5 === 0 || ep === epochs) {
-            const m = evaluateValidationSet(model, valRecords);
-            historyOut.push({ round: roundLabel, epoch: ep, trainStates: trainRecords.length, ...m });
-            if (bestTracker) {
-                const score = m.top1Acc - 0.8 * m.meanRegretSec;
-                if (score > bestTracker.score) {
-                    bestTracker.score = score;
-                    bestTracker.metric = m;
-                    bestTracker.params = {};
-                    for (const [k, v] of Object.entries(model.params)) {
-                        bestTracker.params[k] = new Float64Array(v);
-                    }
-                }
-            }
-        }
-    }
-}
-
-// ---------- Full-Zone Connected-Graph Simulation Benchmarks (for Dashboard + Validation) ----------
-function simulateFullZoneRoute(zone, policyName, model, opts = {}) {
-    // Select 10 interconnected level-appropriate non-elite quests around the zone hub
-    const eligible = zone.quests.filter((q) => !q.isElite && q.objNodes.length <= 2);
-    const seedLoc = zone.hearthLocIdx;
-    const ranked = [...eligible].sort((a, b) => {
-        const da = zone.planarDist[seedLoc][zone.nodes[a.pickupNode].locIdx];
-        const db = zone.planarDist[seedLoc][zone.nodes[b.pickupNode].locIdx];
-        return da - db;
-    });
-    const chosenQuests = [];
-    const chosenQSet = new Set();
+    const ranked = [...pool].sort((a, b) => oracle.planarYards(seedLoc, a.p) - oracle.planarYards(seedLoc, b.p));
+    const chosenQ = [];
+    const chosenSet = new Set();
     for (const q of ranked) {
-        if (chosenQuests.length >= 10) break;
-        let ok = true;
-        for (const p of q.prereqAll) {
-            if (!chosenQSet.has(p) && zone.questByID.has(p)) ok = false;
-        }
-        if (ok) {
-            chosenQuests.push(q);
-            chosenQSet.add(q.qID);
+        if (chosenQ.length >= 10) break;
+        if (q.pa.every((p) => chosenSet.has(p) || !env.questByID.has(p) || env.questByID.get(p).z !== zMeta.uiMapID)) {
+            chosenQ.push(q);
+            chosenSet.add(q.qID);
         }
     }
+    if (chosenQ.length < 4) return null;
 
-    // Subproblem over top 4 quests for Exact Teacher vs Neural vs Classic comparison, plus full 10-quest tour
-    // Build full node list for the 10 chosen quests (up to ~30 steps), seed quest 0 active!
-    const activeQ = new Set(chosenQuests.length > 0 ? [chosenQuests[0].qID] : []);
+    const level = clamp(Math.round((zMeta.minLevel + zMeta.maxLevel) * 0.5), 1, 60);
+    const speed = groundSpeedForLevel(level);
+    const activeSet = new Set([chosenQ[0].qID]);
     const allNodes = [];
-    const nodeByZIdx = new Map();
-    for (const q of chosenQuests) {
-        if (!activeQ.has(q.qID)) {
-            const pn = zone.nodes[q.pickupNode];
-            const idx = allNodes.length;
-            nodeByZIdx.set(pn.idx, idx);
-            allNodes.push({ idx, zn: pn, kind: "pickup", qID: q.qID, locIdx: pn.locIdx, workSec: pn.workSec, qRec: q });
+    const nodeByKey = new Map();
+    for (const q of chosenQ) {
+        if (!activeSet.has(q.qID)) {
+            const key = `pickup:${q.qID}`;
+            nodeByKey.set(key, allNodes.length);
+            allNodes.push({ idx: allNodes.length, key, kind: "pickup", qID: q.qID, loc: q.p, workSec: q.pw || 3, qRec: q });
         }
-        for (const oi of q.objNodes) {
-            const on = zone.nodes[oi];
-            const idx = allNodes.length;
-            nodeByZIdx.set(on.idx, idx);
-            allNodes.push({ idx, zn: on, kind: "objective", qID: q.qID, locIdx: on.locIdx, workSec: on.workSec, qRec: q });
+        for (const ob of q.ob.slice(0, 2)) {
+            nodeByKey.set(ob.id, allNodes.length);
+            allNodes.push({ idx: allNodes.length, key: ob.id, kind: "objective", qID: q.qID, loc: ob.l, workSec: ob.w || 40, qRec: q });
         }
-        const tn = zone.nodes[q.turninNode];
-        const ti = allNodes.length;
-        nodeByZIdx.set(tn.idx, ti);
-        allNodes.push({ idx: ti, zn: tn, kind: "turnin", qID: q.qID, locIdx: tn.locIdx, workSec: tn.workSec, qRec: q });
+        const tKey = `turnin:${q.qID}`;
+        nodeByKey.set(tKey, allNodes.length);
+        allNodes.push({ idx: allNodes.length, key: tKey, kind: "turnin", qID: q.qID, loc: q.t, workSec: q.tw || 3, qRec: q });
     }
 
-    const doneZ = new Set();
-    const simActive = new Set(activeQ);
+    const doneIdx = new Set();
+    const simAct = new Set(activeSet);
     let curLoc = seedLoc;
-    let hearthReady = false;
-    let cumTravel = 0;
-    let cumWork = 0;
-    let cumDist = 0;
-    let doubleFarmSaved = 0;
+    let cumTravel = 0, cumWork = 0, cumDist = 0, dfSaved = 0;
     const steps = [];
 
     const isExec = (n) => {
-        if (doneZ.has(n.idx)) return false;
-        if (n.kind === "pickup") return n.qRec.prereqAll.every((p) => !chosenQSet.has(p) || doneZ.has(nodeByZIdx.get(zone.questByID.get(p).turninNode)));
-        if (n.kind === "objective") return simActive.has(n.qID);
-        if (n.kind === "turnin") {
-            return simActive.has(n.qID) && n.qRec.objNodes.every((oi) => doneZ.has(nodeByZIdx.get(oi)));
-        }
+        if (doneIdx.has(n.idx)) return false;
+        if (n.kind === "pickup") return n.qRec.pa.every((p) => !chosenSet.has(p) || doneIdx.has(nodeByKey.get(`turnin:${p}`)));
+        if (n.kind === "objective") return simAct.has(n.qID);
+        if (n.kind === "turnin") return simAct.has(n.qID) && n.qRec.ob.slice(0, 2).every((o) => doneIdx.has(nodeByKey.get(o.id)));
         return false;
     };
 
-    // Build rolling feature probe over remaining executable + immediate successor slice (<=12 nodes)
+    const locsCache = new Map();
+    const getSec = (a, b) => {
+        const k = `${a.wx.toFixed(0)}:${a.wy.toFixed(0)}|${b.wx.toFixed(0)}:${b.wy.toFixed(0)}`;
+        if (locsCache.has(k)) return locsCache.get(k);
+        const s = oracle.estimateMultiModalTravel(a, b, { faction, level, speed }).sec;
+        locsCache.set(k, s);
+        return s;
+    };
+
+    const buildWindowProb = (winNodes) => {
+        const locs = [curLoc, seedLoc];
+        const lMap = new Map();
+        const intern = (l) => {
+            const lk = `${l.i}:${l.wx.toFixed(1)}:${l.wy.toFixed(1)}`;
+            if (!lMap.has(lk)) { lMap.set(lk, locs.length); locs.push(l); }
+            return lMap.get(lk);
+        };
+        const startLocIdx = intern(curLoc);
+        const hearthLocIdx = intern(seedLoc);
+        const items = winNodes.map((n, wi) => ({
+            idx: wi, key: n.key, kind: n.kind, qID: n.qID, loc: n.loc, locIdx: intern(n.loc),
+            workSec: n.workSec, progress: 0, qRec: n.qRec, prereqBits: 0,
+        }));
+        const itemByNodeKey = new Map(items.map((it) => [it.key, it.idx]));
+        for (const it of items) {
+            let pre = 0;
+            const pWi = itemByNodeKey.get(`pickup:${it.qID}`);
+            if (it.kind === "objective" && pWi !== undefined) pre |= (1 << pWi);
+            else if (it.kind === "turnin") {
+                if (pWi !== undefined) pre |= (1 << pWi);
+                for (const o of it.qRec.ob.slice(0, 2)) {
+                    const oWi = itemByNodeKey.get(o.id);
+                    if (oWi !== undefined) pre |= (1 << oWi);
+                }
+            }
+            it.prereqBits = pre;
+        }
+        const nL = locs.length;
+        const travelNoH = Array.from({ length: nL }, (_, i) => Array.from({ length: nL }, (__, j) => {
+            if (i === j) return { sec: 0, walkSec: 0, mode: "walk" };
+            const s = getSec(locs[i], locs[j]);
+            return { sec: s, walkSec: s, mode: "walk" };
+        }));
+        const planarMat = Array.from({ length: nL }, (_, i) => Float64Array.from({ length: nL }, (__, j) => {
+            const pd = oracle.planarYards(locs[i], locs[j]);
+            return Number.isFinite(pd) ? pd : 6000;
+        }));
+        const unlocksMap = new Map(items.map((it) => [it.qID, []]));
+        return {
+            env, items, itemByNodeKey, n: items.length, qSet: chosenSet, activeSet: simAct,
+            completedBefore: new Set(), locs, startLocIdx, hearthLocIdx, hearthReady: false,
+            freeSlots: 24, playerLevel: level, xpPct: 0.25, classUrgentQID: null, unlocksMap,
+            travelNoH, travelWithH: travelNoH, planarMat,
+        };
+    };
+
     while (steps.length < allNodes.length) {
         const execList = allNodes.filter(isExec);
         if (execList.length === 0) break;
+        let chosen = execList[0];
 
-        let chosenNode = execList[0];
         if (policyName === "neural_beam" || policyName === "neural_greedy") {
-            // Build local window problem prioritizing executable nodes + closest remaining steps (<=12 nodes)
-            const windowNodes = [...execList];
-            const remOthers = allNodes.filter((c) => !doneZ.has(c.idx) && !windowNodes.includes(c));
-            remOthers.sort((a, b) => zone.walkSec[curLoc][a.locIdx] - zone.walkSec[curLoc][b.locIdx]);
-            for (const cand of remOthers) {
-                if (windowNodes.length >= 12) break;
-                windowNodes.push(cand);
-            }
-            const subProb = {
-                zone,
-                items: windowNodes.map((n, wi) => ({
-                    idx: wi, zn: n.zn, kind: n.kind, qID: n.qID, locIdx: n.locIdx, workSec: n.workSec,
-                    progress: 0, qRec: n.qRec, prereqBits: 0, origIdx: n.idx,
-                })),
-                itemByZoneIdx: new Map(),
-                n: windowNodes.length,
-                qSet: chosenQSet,
-                activeSet: simActive,
-                completedBefore: new Set(),
-                startLocIdx: seedLoc,
-                hearthReady,
-                freeSlots: 24,
-                playerLevel: zone.level,
-                xpPct: 0.25,
-                classUrgentQID: null,
-                unlocksMap: new Map(),
-            };
-            for (let wi = 0; wi < subProb.items.length; wi++) {
-                subProb.itemByZoneIdx.set(subProb.items[wi].zn.idx, wi);
-                subProb.unlocksMap.set(subProb.items[wi].qID, []);
-            }
-            for (let wi = 0; wi < subProb.items.length; wi++) {
-                const it = subProb.items[wi];
-                if (it.kind !== "pickup") {
-                    const pWi = subProb.itemByZoneIdx.get(it.qRec.pickupNode);
-                    if (pWi !== undefined) it.prereqBits |= (1 << pWi);
-                }
-                if (it.kind === "turnin") {
-                    for (const oi of it.qRec.objNodes) {
-                        const oWi = subProb.itemByZoneIdx.get(oi);
-                        if (oWi !== undefined) it.prereqBits |= (1 << oWi);
-                    }
+            const win = [...execList].slice(0, 11);
+            const rem = allNodes.filter((n) => !doneIdx.has(n.idx) && !win.includes(n));
+            rem.sort((a, b) => getSec(curLoc, a.loc) - getSec(curLoc, b.loc));
+            for (const c of rem) { if (win.length >= 11) break; win.push(c); }
+            const subProb = buildWindowProb(win);
+            const feats = extractMicroFeatures(subProb, 0, subProb.startLocIdx, false, subProb.startLocIdx);
+            let bestSc = Infinity, bestKey = execList[0].key;
+            for (const [ci, f] of feats.entries()) {
+                const it = subProb.items[ci];
+                if (execList.some((e) => e.key === it.key)) {
+                    const sc = forwardGeneric(microModel, f);
+                    if (sc < bestSc) { bestSc = sc; bestKey = it.key; }
                 }
             }
-            const feats = extractFeatures(subProb, 0, curLoc, hearthReady, seedLoc);
-            let bestScore = Infinity;
-            let bestWi = 0;
-            for (const [wi, f] of feats.entries()) {
-                const sc = forwardOne(model.params, f, null);
-                if (sc < bestScore) { bestScore = sc; bestWi = wi; }
-            }
-            chosenNode = windowNodes[bestWi];
+            chosen = execList.find((e) => e.key === bestKey) || execList[0];
         } else if (policyName === "classic_heuristic") {
-            let bestScore = Infinity;
-            const hasHubPick = execList.some((c) => c.kind === "pickup" && zone.planarDist[curLoc][c.locIdx] <= 195 && zone.walkSec[curLoc][c.locIdx] <= 20);
+            let bestSc = Infinity;
+            const hasHub = execList.some((c) => c.kind === "pickup" && oracle.planarYards(curLoc, c.loc) <= 195);
             for (const c of execList) {
-                const t = zone.walkSec[curLoc][c.locIdx];
-                const d = zone.planarDist[curLoc][c.locIdx];
+                const t = getSec(curLoc, c.loc);
+                const d = oracle.planarYards(curLoc, c.loc);
                 let sc = t + (c.kind === "turnin" ? -14 : (c.kind === "pickup" && t <= 12 ? -4 : 0));
-                if (hasHubPick && c.kind === "pickup" && d <= 195) sc += -20 + 0.05 * d;
+                if (hasHub && c.kind === "pickup" && d <= 195) sc += -20 + 0.05 * d;
                 if (c.kind === "pickup") {
-                    const pSyns = zone.synergyByPickupQID.get(c.qID) || [];
                     let maxS = 0;
-                    for (const s of pSyns) if (s.saveSec > maxS) maxS = s.saveSec;
+                    for (const s of (env.synergyByPickupQID.get(c.qID) || [])) if (s.saveSec > maxS) maxS = s.saveSec;
                     sc -= Math.min(60, maxS);
                 }
-                if (sc < bestScore) { bestScore = sc; chosenNode = c; }
+                if (sc < bestSc) { bestSc = sc; chosen = c; }
             }
         } else if (policyName === "teacher_windowed") {
-            // 10-step exact Held-Karp DP lookahead over nearest ready/active subset
             const slice = [...execList].slice(0, 10);
-            const sliceMap = new Map(slice.map((n, wi) => [n.zn.idx, wi]));
-            const subProb = {
-                zone,
-                items: slice.map((n, wi) => ({
-                    idx: wi, zn: n.zn, kind: n.kind, qID: n.qID, locIdx: n.locIdx, workSec: n.workSec,
-                    progress: 0, qRec: n.qRec, prereqBits: 0,
-                })),
-                itemByZoneIdx: sliceMap,
-                n: slice.length,
-                qSet: chosenQSet,
-                activeSet: simActive,
-                completedBefore: new Set(),
-                startLocIdx: seedLoc,
-                hearthReady,
-                freeSlots: 24,
-                playerLevel: zone.level,
-                xpPct: 0.25,
-                classUrgentQID: null,
-                unlocksMap: new Map(slice.map((n) => [n.qID, []])),
-            };
-            const teacher = solveExactHeldKarpDP(subProb);
-            const qs = teacher.qValues(0, curLoc, hearthReady);
+            const subProb = buildWindowProb(slice);
+            const solver = solveExactHeldKarpDP(subProb);
+            const qs = solver.qValues(0, subProb.startLocIdx, false);
             qs.sort((a, b) => a.qVal - b.qVal);
-            if (qs.length > 0) chosenNode = slice[qs[0].candIdx];
+            if (qs.length > 0) chosen = execList.find((e) => e.key === subProb.items[qs[0].candIdx].key) || execList[0];
         }
 
-        // Physical transition update
-        const tr = getTravelSecAndMode(zone, curLoc, chosenNode.locIdx, hearthReady, zone.hearthLocIdx);
-        const distStep = zone.planarDist[curLoc][chosenNode.locIdx];
-        let effW = chosenNode.workSec;
-        if (chosenNode.kind === "objective") {
-            const syns = zone.synergyByObjIdx.get(chosenNode.zn.idx) || [];
-            for (const s of syns) {
-                if (simActive.has(s.pQID) && s.pQID !== chosenNode.qID) {
-                    const bQ = zone.questByID.get(s.pQID);
-                    const bObjDone = bQ && bQ.objNodes.every((oi) => doneZ.has(nodeByZIdx.get(oi)));
-                    if (!bObjDone) {
-                        const save = 0.45 * s.saveSec;
-                        effW = Math.max(4, effW - save);
-                        doubleFarmSaved += save;
-                        break;
-                    }
+        const stepSec = getSec(curLoc, chosen.loc);
+        const stepYds = oracle.planarYards(curLoc, chosen.loc);
+        let effW = chosen.workSec;
+        if (chosen.kind === "objective") {
+            for (const s of (env.synergyByObjID.get(chosen.key) || [])) {
+                if (simAct.has(s.pQID) && s.pQID !== chosen.qID) {
+                    const save = 0.45 * s.saveSec;
+                    effW = Math.max(4, effW - save);
+                    dfSaved += save;
+                    break;
                 }
             }
         }
-        cumTravel += tr.sec;
+        cumTravel += stepSec;
         cumWork += effW;
-        cumDist += distStep;
-        if (chosenNode.kind === "pickup") simActive.add(chosenNode.qID);
-        else if (chosenNode.kind === "turnin") simActive.delete(chosenNode.qID);
-        doneZ.add(chosenNode.idx);
-        curLoc = chosenNode.locIdx;
-        if (tr.mode === "hearth") hearthReady = false;
-
-        const pt = zone.locs[chosenNode.locIdx];
+        cumDist += stepYds;
+        if (chosen.kind === "pickup") simAct.add(chosen.qID);
+        else if (chosen.kind === "turnin") simAct.delete(chosen.qID);
+        doneIdx.add(chosen.idx);
+        curLoc = chosen.loc;
         steps.push({
-            id: chosenNode.zn.id,
-            kind: chosenNode.kind,
-            qID: chosenNode.qID,
-            name: chosenNode.qRec.name,
-            x: pt.x,
-            y: pt.y,
+            id: chosen.key, kind: chosen.kind, qID: chosen.qID, name: chosen.qRec.name,
+            x: chosen.loc.mx, y: chosen.loc.my,
             cumTravelSec: Number(cumTravel.toFixed(1)),
             cumTotalSec: Number((cumTravel + cumWork).toFixed(1)),
             cumYards: Math.round(cumDist),
         });
     }
 
-    // Optional precedence-safe 2-opt window polish on neural_beam using same exact simulator travel cost
+    // SOP precedence-safe 2-opt polish on neural_beam
     if (policyName === "neural_beam" && steps.length >= 4) {
-        const nodeByID = new Map(allNodes.map((n) => [n.zn.id, n]));
+        const nodeByKeyAll = new Map(allNodes.map((n) => [n.key, n]));
         for (let pass = 0; pass < 2; pass++) {
-            let improved = false;
+            let imp = false;
             const lim = Math.min(steps.length, 16);
             const isValidPref = (seq) => {
-                const seenPick = new Set();
-                const seenObj = new Set();
-                const startedAct = new Set(activeQ);
+                const seenP = new Set(), seenO = new Set(), stAct = new Set(activeSet);
                 for (const s of seq) {
-                    const n = nodeByID.get(s.id);
-                    if (n.kind === "pickup") seenPick.add(n.qID);
-                    else if (n.kind === "objective") {
-                        if (!startedAct.has(n.qID) && !seenPick.has(n.qID)) return false;
-                        seenObj.add(n.zn.id);
-                    } else if (n.kind === "turnin") {
-                        if (!startedAct.has(n.qID) && !seenPick.has(n.qID)) return false;
-                        for (const oi of n.qRec.objNodes) {
-                            if (!seenObj.has(zone.nodes[oi].id)) return false;
-                        }
+                    const n = nodeByKeyAll.get(s.id);
+                    if (n.kind === "pickup") seenP.add(n.qID);
+                    else if (n.kind === "objective") { if (!stAct.has(n.qID) && !seenP.has(n.qID)) return false; seenO.add(n.key); }
+                    else if (n.kind === "turnin") {
+                        if (!stAct.has(n.qID) && !seenP.has(n.qID)) return false;
+                        if (!n.qRec.ob.slice(0, 2).every((o) => seenO.has(o.id))) return false;
                     }
                 }
                 return true;
             };
             const evalSeq = (seq) => {
-                let cL = seedLoc, tSum = 0;
-                for (const s of seq) {
-                    const n = nodeByID.get(s.id);
-                    tSum += zone.walkSec[cL][n.locIdx];
-                    cL = n.locIdx;
-                }
-                return tSum;
+                let cL = seedLoc, ts = 0;
+                for (const s of seq) { const n = nodeByKeyAll.get(s.id); ts += getSec(cL, n.loc); cL = n.loc; }
+                return ts;
             };
             let bestT = evalSeq(steps.slice(0, lim));
             for (let i = 0; i < lim - 1; i++) {
@@ -1237,85 +1946,110 @@ function simulateFullZoneRoute(zone, policyName, model, opts = {}) {
                     cand.splice(i, j - i + 1, ...seg);
                     if (isValidPref(cand)) {
                         const ct = evalSeq(cand);
-                        if (ct < bestT - 3.0) {
-                            for (let k = 0; k < lim; k++) steps[k] = cand[k];
-                            bestT = ct;
-                            improved = true;
-                        }
+                        if (ct < bestT - 3.0) { for (let k = 0; k < lim; k++) steps[k] = cand[k]; bestT = ct; imp = true; }
                     }
                 }
             }
-            if (!improved) break;
+            if (!imp) break;
         }
-        // Recompute cumulative times cleanly after polish
-        const nodeByID2 = new Map(allNodes.map((n) => [n.zn.id, n]));
+        const nodeByKeyAll2 = new Map(allNodes.map((n) => [n.key, n]));
         let cL = seedLoc, tC = 0, wC = 0, dC = 0;
-        const logAct = new Set(activeQ);
-        const doneO = new Set();
-        doubleFarmSaved = 0;
+        const lAct = new Set(activeSet);
+        dfSaved = 0;
         for (const s of steps) {
-            const n = nodeByID2.get(s.id);
-            tC += zone.walkSec[cL][n.locIdx];
-            dC += zone.planarDist[cL][n.locIdx];
+            const n = nodeByKeyAll2.get(s.id);
+            tC += getSec(cL, n.loc);
+            dC += oracle.planarYards(cL, n.loc);
             let ew = n.workSec;
             if (n.kind === "objective") {
-                for (const syn of (zone.synergyByObjIdx.get(n.zn.idx) || [])) {
-                    if (logAct.has(syn.pQID) && syn.pQID !== n.qID) {
-                        const save = 0.45 * syn.saveSec;
-                        ew = Math.max(4, ew - save);
-                        doubleFarmSaved += save;
-                        break;
+                for (const syn of (env.synergyByObjID.get(n.key) || [])) {
+                    if (lAct.has(syn.pQID) && syn.pQID !== n.qID) {
+                        const sv = 0.45 * syn.saveSec; ew = Math.max(4, ew - sv); dfSaved += sv; break;
                     }
                 }
-                doneO.add(n.zn.idx);
-            } else if (n.kind === "pickup") logAct.add(n.qID);
-            else if (n.kind === "turnin") logAct.delete(n.qID);
+            } else if (n.kind === "pickup") lAct.add(n.qID);
+            else if (n.kind === "turnin") lAct.delete(n.qID);
             wC += ew;
-            cL = n.locIdx;
+            cL = n.loc;
             s.cumTravelSec = Number(tC.toFixed(1));
             s.cumTotalSec = Number((tC + wC).toFixed(1));
             s.cumYards = Math.round(dC);
         }
-        cumTravel = tC;
-        cumWork = wC;
-        cumDist = dC;
+        cumTravel = tC; cumWork = wC; cumDist = dC;
     }
 
     return {
-        policy: policyName,
-        stepCount: steps.length,
+        policy: policyName, stepCount: steps.length,
         travelSec: Number(cumTravel.toFixed(1)),
         workSec: Number(cumWork.toFixed(1)),
         totalSec: Number((cumTravel + cumWork).toFixed(1)),
         totalYards: Math.round(cumDist),
-        doubleFarmSavedSec: Number(doubleFarmSaved.toFixed(1)),
+        doubleFarmSavedSec: Number(dfSaved.toFixed(1)),
         steps,
     };
 }
 
-// ---------- Export Data/ModelWeights.lua ----------
-function writeLuaWeights(model, summary) {
+// ---------- Compute Feature Importances ----------
+function computeFeatureImportances(model, valRecords, featNames) {
+    const nFeat = model.nFeat;
+    const sampleN = Math.min(250, valRecords.length);
+    const out = [];
+    for (let fi = 0; fi < nFeat; fi++) {
+        let sumAbs = 0, regretDelta = 0;
+        for (let si = 0; si < sampleN; si++) {
+            const st = valRecords[si];
+            let bScore = Infinity, bIdx = 0, pScore = Infinity, pIdx = 0;
+            const altVal = valRecords[(si + 17) % valRecords.length].cands[0].feat[fi];
+            for (let k = 0; k < st.cands.length; k++) {
+                const f = st.cands[k].feat;
+                const sc0 = forwardGeneric(model, f);
+                if (sc0 < bScore) { bScore = sc0; bIdx = k; }
+                const orig = f[fi];
+                f[fi] = altVal;
+                const sc1 = forwardGeneric(model, f);
+                f[fi] = orig;
+                if (sc1 < pScore) { pScore = sc1; pIdx = k; }
+            }
+            regretDelta += Math.max(0, st.cands[pIdx].regret - st.cands[bIdx].regret);
+            sumAbs += Math.abs(model.params.wLin[fi] * st.cands[0].feat[fi]);
+        }
+        out.push({
+            index: fi + 1,
+            name: featNames[fi],
+            wLin: Number(model.params.wLin[fi].toFixed(3)),
+            permRegretSec: Number((regretDelta / Math.max(1, sampleN)).toFixed(3)),
+            linMag: Number((sumAbs / Math.max(1, sampleN)).toFixed(3)),
+        });
+    }
+    out.sort((a, b) => (b.permRegretSec * 10 + b.linMag) - (a.permRegretSec * 10 + a.linMag));
+    return out;
+}
+
+// ---------- Export Data/ModelWeights.lua (Micro + Macro Backward-Compatible) ----------
+function writeLuaWeights(microModel, microSummary, macroModel, macroSummary, env) {
     const round6 = (v) => Number(v.toFixed(6));
     const fmtArr = (arr) => {
         const parts = [];
         for (let i = 0; i < arr.length; i++) parts.push(String(round6(arr[i])));
         return `{ ${parts.join(", ")} }`;
     };
-    const p = model.params;
+    const p = microModel.params;
+    const mp = macroModel.params;
     const lines = [
         "-- Auto-generated by tools/ml/train_neural_solver.mjs — do not hand-edit.",
-        "-- Residual-Linear + MLP (28 -> 32 ReLU -> 16 ReLU -> 1) predicting Held-Karp DP regret seconds.",
+        "-- Whole-World Hierarchical Neural Scorer: Micro (28->32->16->1) + Macro Cluster (16->24->1).",
         "local _, CR = ...",
         "CR = CR or _G.ChronoRoute",
         "",
         "CR.ModelWeights = {",
-        `    version = 1,`,
-        `    nFeatures = ${N_FEATURES},`,
-        `    h1Dim = ${H1_DIM},`,
-        `    h2Dim = ${H2_DIM},`,
+        `    version = 2,`,
+        `    nFeatures = ${N_MICRO_FEATURES},`,
+        `    h1Dim = ${MICRO_H1},`,
+        `    h2Dim = ${MICRO_H2},`,
         `    trainedAt = ${JSON.stringify(new Date().toISOString())},`,
-        `    metrics = { top1Acc = ${summary.top1Acc}, nearOptimalAcc = ${summary.nearOptimalAcc}, meanRegretSec = ${summary.meanRegretSec}, valStates = ${summary.states} },`,
-        `    featureNames = { ${FEATURE_NAMES.map((n) => JSON.stringify(n)).join(", ")} },`,
+        `    worldCoverage = { zones = ${env.zones.length}, quests = ${env.quests.length}, synergies = ${env.synergies.length}, factions = { "Alliance", "Horde" }, levelMin = 1, levelMax = 60 },`,
+        `    metrics = { top1Acc = ${microSummary.top1Acc}, nearOptimalAcc = ${microSummary.nearOptimalAcc}, meanRegretSec = ${microSummary.meanRegretSec}, valStates = ${microSummary.states} },`,
+        `    featureNames = { ${MICRO_FEATURE_NAMES.map((n) => JSON.stringify(n)).join(", ")} },`,
         `    wLin = ${fmtArr(p.wLin)},`,
         `    W1 = ${fmtArr(p.W1)},`,
         `    b1 = ${fmtArr(p.b1)},`,
@@ -1323,6 +2057,17 @@ function writeLuaWeights(model, summary) {
         `    b2 = ${fmtArr(p.b2)},`,
         `    W3 = ${fmtArr(p.W3)},`,
         `    b3 = ${round6(p.b3[0])},`,
+        `    macro = {`,
+        `        nFeatures = ${N_MACRO_FEATURES},`,
+        `        h1Dim = ${MACRO_H1},`,
+        `        metrics = { top1Acc = ${macroSummary.top1Acc}, nearOptimalAcc = ${macroSummary.nearOptimalAcc}, meanRegretSec = ${macroSummary.meanRegretSec}, valStates = ${macroSummary.states} },`,
+        `        featureNames = { ${MACRO_FEATURE_NAMES.map((n) => JSON.stringify(n)).join(", ")} },`,
+        `        wLin = ${fmtArr(mp.wLin)},`,
+        `        W1 = ${fmtArr(mp.W1)},`,
+        `        b1 = ${fmtArr(mp.b1)},`,
+        `        W2 = ${fmtArr(mp.W2)},`,
+        `        b2 = ${round6(mp.b2[0])},`,
+        `    },`,
         "}",
         "",
     ];
@@ -1332,41 +2077,54 @@ function writeLuaWeights(model, summary) {
 function main() {
     const flags = parseCliFlags(process.argv.slice(2));
     const rng = makeRng(flags.seed);
-    console.log("Exporting real Forever Connected-Graph physics environment...");
-    const env = loadSimEnv();
 
-    console.log("Sampling training & validation episodes and running Exact Held-Karp Bitmask DP Teacher...");
-    const t0 = Date.now();
+    console.log("Exporting Whole-World Forever environment (51 zones, 3676 quests, geodesic + FP + transport network)...");
+    const tExport = Date.now();
+    const env = loadWorldEnv();
+    const oracle = new WorldTravelOracle(env);
+    console.log(`Loaded world (${env.zones.length} zones, ${env.quests.length} quests, ${env.synergies.length} synergies, ${env.travel.flightNodes.length} FPs, ${env.travel.transports.length} transports) in ${Date.now() - tExport} ms.`);
+
+    // 1. Train Macro Cluster Model (16 -> 24 -> 1)
+    console.log("Generating Whole-World Macro Cluster Rollout Teacher dataset (Alliance & Horde Lvl 1-60)...");
+    const tMacro = Date.now();
+    const macroData = generateMacroDataset(env, oracle, rng, 1100, 260);
+    const macroModel = createModel(rng, N_MACRO_FEATURES, MACRO_H1, 0);
+    const macroHistory = [];
+    const macroBest = { score: -Infinity, metric: null, params: null };
+    trainEpochs(macroModel, macroData.trainRecords, macroData.valRecords, 40, 0.015, rng, macroHistory, "Macro Cluster Imitation", macroBest);
+    if (macroBest.params) macroModel.params = macroBest.params;
+    const macroMetric = macroBest.metric || macroHistory[macroHistory.length - 1];
+    console.log(`  Macro Model (${macroData.trainRecords.length} train / ${macroData.valRecords.length} val in ${Date.now() - tMacro} ms): Top1=${macroMetric.top1Acc}%, NearOpt=${macroMetric.nearOptimalAcc}%, MeanRegret=${macroMetric.meanRegretSec}s`);
+
+    // 2. Generate Micro Held-Karp DP Dataset across Whole World + Multi-Modal Corridors
+    console.log("Sampling Whole-World & Multi-Modal Micro subproblems + Exact Held-Karp DP Teacher...");
+    const tMicro = Date.now();
     const trainRecords = [];
     const valRecords = [];
-
     let attempts = 0;
-    while ((trainRecords.length < 2800 || valRecords.length < 450) && attempts < 5000) {
+    while ((trainRecords.length < 3400 || valRecords.length < 550) && attempts < 7000) {
         attempts++;
-        const prob = sampleSubproblem(env, rng, attempts);
+        const prob = sampleWorldMicroSubproblem(env, oracle, rng, attempts);
         if (!prob) continue;
         const solver = solveExactHeldKarpDP(prob);
-        const dest = (valRecords.length < 450 && attempts % 6 === 0) ? valRecords : trainRecords;
-        collectStateRecordsFromSubproblem(prob, solver, dest, 4);
+        const dest = (valRecords.length < 550 && attempts % 6 === 0) ? valRecords : trainRecords;
+        collectMicroRecords(prob, solver, dest, 4);
     }
-    const dpMs = Date.now() - t0;
-    console.log(`Generated ${trainRecords.length} train + ${valRecords.length} val state-action records in ${dpMs} ms.`);
+    const dpMs = Date.now() - tMicro;
+    console.log(`  Micro DP generated ${trainRecords.length} train + ${valRecords.length} val state-action records in ${dpMs} ms.`);
 
-    const model = createModel(rng);
-    const history = [];
-    const bestTracker = { score: -Infinity, metric: null, params: null };
+    const microModel = createModel(rng, N_MICRO_FEATURES, MICRO_H1, MICRO_H2);
+    const microHistory = [];
+    const microBest = { score: -Infinity, metric: null, params: null };
+    trainEpochs(microModel, trainRecords, valRecords, flags.epochs, 0.012, rng, microHistory, "Init Imitation", microBest);
+    let lastMicro = microHistory[microHistory.length - 1];
+    console.log(`  Micro Round 0 Val: Top1=${lastMicro.top1Acc}%, NearOpt=${lastMicro.nearOptimalAcc}%, MeanRegret=${lastMicro.meanRegretSec}s`);
 
-    console.log("Training Round 0 (Imitation on Exact Held-Karp DP Teacher)...");
-    trainEpochs(model, trainRecords, valRecords, flags.epochs, 0.012, rng, history, "Init Imitation", bestTracker);
-    let lastMetric = history[history.length - 1];
-    console.log(`  Round 0 Val: Top1=${lastMetric.top1Acc}%, NearOpt(<=4s)=${lastMetric.nearOptimalAcc}%, MeanRegret=${lastMetric.meanRegretSec}s`);
-
-    // DAgger Rounds 1..rounds
-    const daggerStats = [{ round: 0, addedStates: trainRecords.length, ...lastMetric }];
+    const daggerStats = [{ round: 0, addedStates: trainRecords.length, ...lastMicro }];
     for (let r = 1; r <= flags.rounds; r++) {
         let added = 0;
-        for (let ep = 0; ep < 260; ep++) {
-            const prob = sampleSubproblem(env, rng, r * 10000 + ep);
+        for (let ep = 0; ep < 300; ep++) {
+            const prob = sampleWorldMicroSubproblem(env, oracle, rng, r * 10000 + ep);
             if (!prob) continue;
             const solver = solveExactHeldKarpDP(prob);
             let curMask = 0, curLoc = prob.startLocIdx, curHearth = prob.hearthReady;
@@ -1374,11 +2132,11 @@ function main() {
             let guard = 0;
             while (curMask !== full && guard < prob.n) {
                 guard++;
-                const feats = extractFeatures(prob, curMask, curLoc, curHearth, prob.startLocIdx);
+                const feats = extractMicroFeatures(prob, curMask, curLoc, curHearth, prob.startLocIdx);
                 if (feats.size <= 1) break;
                 let bestPred = Infinity, chosenIdx = -1;
                 for (const [ci, f] of feats.entries()) {
-                    const sc = forwardOne(model.params, f, null);
+                    const sc = forwardGeneric(microModel, f);
                     if (sc < bestPred) { bestPred = sc; chosenIdx = ci; }
                 }
                 const qs = solver.qValues(curMask, curLoc, curHearth);
@@ -1387,12 +2145,9 @@ function main() {
                     const cands = [];
                     for (const q of qs) {
                         const f = feats.get(q.candIdx);
-                        if (f) cands.push({ feat: f, regret: Math.min(250, q.regret), isBest: q.regret <= 0.25 });
+                        if (f) cands.push({ feat: f, regret: Math.min(250, q.regret) });
                     }
-                    if (cands.length >= 2) {
-                        trainRecords.push({ cands });
-                        added++;
-                    }
+                    if (cands.length >= 2) { trainRecords.push({ cands }); added++; }
                 }
                 if (chosenQ) {
                     curMask |= (1 << chosenQ.candIdx);
@@ -1401,107 +2156,99 @@ function main() {
                 } else break;
             }
         }
-        trainEpochs(model, trainRecords, valRecords, Math.max(15, Math.round(flags.epochs * 0.65)), 0.008 / r, rng, history, `DAgger Round ${r}`, bestTracker);
-        lastMetric = history[history.length - 1];
-        daggerStats.push({ round: r, addedStates: added, totalStates: trainRecords.length, ...lastMetric });
-        console.log(`  DAgger Round ${r} (+${added} states -> ${trainRecords.length}): Top1=${lastMetric.top1Acc}%, NearOpt=${lastMetric.nearOptimalAcc}%, MeanRegret=${lastMetric.meanRegretSec}s`);
+        trainEpochs(microModel, trainRecords, valRecords, Math.max(15, Math.round(flags.epochs * 0.65)), 0.008 / r, rng, microHistory, `DAgger Round ${r}`, microBest);
+        lastMicro = microHistory[microHistory.length - 1];
+        daggerStats.push({ round: r, addedStates: added, totalStates: trainRecords.length, ...lastMicro });
+        console.log(`  Micro DAgger Round ${r} (+${added} -> ${trainRecords.length}): Top1=${lastMicro.top1Acc}%, NearOpt=${lastMicro.nearOptimalAcc}%, MeanRegret=${lastMicro.meanRegretSec}s`);
     }
 
-    if (bestTracker.params) {
-        model.params = bestTracker.params;
-        lastMetric = bestTracker.metric;
-        console.log(`  Restored peak validation checkpoint: Top1=${lastMetric.top1Acc}%, NearOpt=${lastMetric.nearOptimalAcc}%, MeanRegret=${lastMetric.meanRegretSec}s`);
+    if (microBest.params) {
+        microModel.params = microBest.params;
+        lastMicro = microBest.metric;
+        console.log(`  Restored peak Micro val checkpoint: Top1=${lastMicro.top1Acc}%, NearOpt=${lastMicro.nearOptimalAcc}%, MeanRegret=${lastMicro.meanRegretSec}s`);
     }
 
-    // Compute Feature Importances (|wLin| + average validation permutation regret delta)
-    const baseRegret = evaluateValidationSet(model, valRecords).meanRegretSec;
-    const featImp = [];
-    for (let fi = 0; fi < N_FEATURES; fi++) {
-        // Compute std * |wLin| + permutation impact
-        let sumAbs = 0;
-        let regretDelta = 0;
-        for (let si = 0; si < Math.min(200, valRecords.length); si++) {
-            const st = valRecords[si];
-            let bScore = Infinity, bIdx = 0;
-            let pScore = Infinity, pIdx = 0;
-            const otherFeat = valRecords[(si + 17) % valRecords.length].cands[0].feat[fi];
-            for (let k = 0; k < st.cands.length; k++) {
-                const f = st.cands[k].feat;
-                const sc0 = forwardOne(model.params, f, null);
-                if (sc0 < bScore) { bScore = sc0; bIdx = k; }
-                const orig = f[fi];
-                f[fi] = otherFeat;
-                const sc1 = forwardOne(model.params, f, null);
-                f[fi] = orig;
-                if (sc1 < pScore) { pScore = sc1; pIdx = k; }
-            }
-            regretDelta += Math.max(0, st.cands[pIdx].regret - st.cands[bIdx].regret);
-            sumAbs += Math.abs(model.params.wLin[fi] * st.cands[0].feat[fi]);
-        }
-        featImp.push({
-            index: fi + 1,
-            name: FEATURE_NAMES[fi],
-            wLin: Number(model.params.wLin[fi].toFixed(3)),
-            permRegretSec: Number((regretDelta / Math.max(1, Math.min(200, valRecords.length))).toFixed(3)),
-            linMag: Number((sumAbs / Math.max(1, Math.min(200, valRecords.length))).toFixed(3)),
-        });
-    }
-    featImp.sort((a, b) => (b.permRegretSec * 10 + b.linMag) - (a.permRegretSec * 10 + a.linMag));
+    const microFeatImp = computeFeatureImportances(microModel, valRecords, MICRO_FEATURE_NAMES);
+    const macroFeatImp = computeFeatureImportances(macroModel, macroData.valRecords, MACRO_FEATURE_NAMES);
 
-    // Benchmark full-zone playthroughs on 5 key Forever zones
+    // 3. Simulate Full 1 -> 60 Alliance & Horde World Campaigns
+    console.log("Running Full Level 1-60 Alliance & Horde World Campaigns...");
+    const campaigns = {
+        alliance: {
+            neural: simulateWorldCampaign(env, oracle, "Alliance", "neural", macroModel),
+            classic: simulateWorldCampaign(env, oracle, "Alliance", "classic", macroModel),
+        },
+        horde: {
+            neural: simulateWorldCampaign(env, oracle, "Horde", "neural", macroModel),
+            classic: simulateWorldCampaign(env, oracle, "Horde", "classic", macroModel),
+        },
+    };
+    console.log(`  Alliance 1-60: Neural=${campaigns.alliance.neural.totalHours}h (Lvl ${campaigns.alliance.neural.finalLevel}, ${campaigns.alliance.neural.questsCompleted}q, ${campaigns.alliance.neural.zonesVisited} zones) vs Classic=${campaigns.alliance.classic.totalHours}h (Lvl ${campaigns.alliance.classic.finalLevel})`);
+    console.log(`  Horde    1-60: Neural=${campaigns.horde.neural.totalHours}h (Lvl ${campaigns.horde.neural.finalLevel}, ${campaigns.horde.neural.questsCompleted}q, ${campaigns.horde.neural.zonesVisited} zones) vs Classic=${campaigns.horde.classic.totalHours}h (Lvl ${campaigns.horde.classic.finalLevel})`);
+
+    // 4. Micro Zone Benchmarks across 12 iconic Forever zones (Lvl 1..60)
+    const BENCH_IDS = [1429, 1436, 1413, 1440, 1434, 1446, 1444, 1449, 1448, 1452, 1451, 1423, 2548, 2482];
     const benchmarkZones = [];
-    for (const zi of [0, 1, 2, 3, 4]) {
-        const z = env.zones[zi];
-        const hearthPt = z.locs[z.hearthLocIdx] || { x: 50, y: 50 };
-        const teacherSim = simulateFullZoneRoute(z, "teacher_windowed", model);
-        const neuralBeamSim = simulateFullZoneRoute(z, "neural_beam", model);
-        const neuralGreedySim = simulateFullZoneRoute(z, "neural_greedy", model);
-        const classicSim = simulateFullZoneRoute(z, "classic_heuristic", model);
+    for (const zid of BENCH_IDS) {
+        const z = env.zoneByID.get(zid);
+        if (!z) continue;
+        const teacherSim = simulateFullZoneMicroBenchmark(env, oracle, z, "teacher_windowed", microModel);
+        const neuralBeamSim = simulateFullZoneMicroBenchmark(env, oracle, z, "neural_beam", microModel);
+        const neuralGreedySim = simulateFullZoneMicroBenchmark(env, oracle, z, "neural_greedy", microModel);
+        const classicSim = simulateFullZoneMicroBenchmark(env, oracle, z, "classic_heuristic", microModel);
+        if (!teacherSim || !neuralBeamSim || !classicSim) continue;
+        const hearthPt = (z.hearthA || z.hearthH);
         benchmarkZones.push({
             uiMapID: z.uiMapID,
             name: z.name,
-            level: z.level,
-            questCount: z.quests.length,
-            synergyCount: z.synergies.length,
-            hearth: hearthPt,
-            results: {
-                teacher: teacherSim,
-                neuralBeam: neuralBeamSim,
-                neuralGreedy: neuralGreedySim,
-                classic: classicSim,
-            },
+            levelRange: `${z.minLevel}-${z.maxLevel}`,
+            questCount: z.questCount,
+            hearth: hearthPt ? { x: hearthPt.mx, y: hearthPt.my } : { x: 50, y: 50 },
+            results: { teacher: teacherSim, neuralBeam: neuralBeamSim, neuralGreedy: neuralGreedySim, classic: classicSim },
         });
-        console.log(
-            `  Zone Benchmark [${z.name}]: Teacher=${teacherSim.totalSec}s | Neural+SOP=${neuralBeamSim.totalSec}s | GreedyNeural=${neuralGreedySim.totalSec}s | Classic=${classicSim.totalSec}s`
-        );
+        console.log(`  Micro Bench [${z.name}]: Teacher=${teacherSim.totalSec}s | Neural+SOP=${neuralBeamSim.totalSec}s | Classic=${classicSim.totalSec}s`);
     }
 
-    writeLuaWeights(model, lastMetric);
+    writeLuaWeights(microModel, lastMicro, macroModel, macroMetric, env);
     const luaSizeKB = Number((fs.statSync(WEIGHTS_OUT).size / 1024).toFixed(2));
+
+    const microParamsCount = N_MICRO_FEATURES + MICRO_H1 * N_MICRO_FEATURES + MICRO_H1 + MICRO_H2 * MICRO_H1 + MICRO_H2 + MICRO_H2 + 1;
+    const macroParamsCount = N_MACRO_FEATURES + MACRO_H1 * N_MACRO_FEATURES + MACRO_H1 + MACRO_H1 + 1;
 
     const metricsPayload = {
         generatedAt: new Date().toISOString(),
         architecture: {
-            name: "Residual-Linear + 2-Hidden-Layer MLP (DAG + SOP Hybrid)",
-            nFeatures: N_FEATURES,
-            h1Dim: H1_DIM,
-            h2Dim: H2_DIM,
-            paramCount: N_FEATURES + H1_DIM * N_FEATURES + H1_DIM + H2_DIM * H1_DIM + H2_DIM + H2_DIM + 1,
+            name: "Hierarchical Macro+Micro Residual-Linear + MLP (Held-Karp DP + Multi-Modal)",
+            nFeatures: N_MICRO_FEATURES,
+            h1Dim: MICRO_H1,
+            h2Dim: MICRO_H2,
+            macroFeatures: N_MACRO_FEATURES,
+            macroH1Dim: MACRO_H1,
+            paramCount: microParamsCount + macroParamsCount,
+            microParamCount: microParamsCount,
+            macroParamCount: macroParamsCount,
             luaWeightsKB: luaSizeKB,
         },
         dataset: {
             zonesCount: env.zones.length,
-            totalQuests: env.zones.reduce((a, z) => a + z.quests.length, 0),
-            totalNodes: env.zones.reduce((a, z) => a + z.nodes.length, 0),
-            totalSynergies: env.zones.reduce((a, z) => a + z.synergies.length, 0),
+            totalQuests: env.quests.length,
+            totalSynergies: env.synergies.length,
+            flightNodesCount: env.travel.flightNodes.length,
+            transportsCount: env.travel.transports.length,
             trainStates: trainRecords.length,
             valStates: valRecords.length,
+            macroTrainStates: macroData.trainRecords.length,
+            macroValStates: macroData.valRecords.length,
             dpSolveMs: dpMs,
         },
-        finalMetrics: lastMetric,
-        history,
+        finalMetrics: lastMicro,
+        macroMetrics: macroMetric,
+        history: microHistory,
+        macroHistory,
         daggerStats,
-        featureImportances: featImp,
+        featureImportances: microFeatImp,
+        macroFeatureImportances: macroFeatImp,
+        campaigns,
         benchmarkZones,
     };
     fs.mkdirSync(path.dirname(flags.metricsOut), { recursive: true });

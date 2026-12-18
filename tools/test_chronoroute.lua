@@ -22764,4 +22764,151 @@ do
     CR.Config:Set("solverPolicy", savedPolicy)
 end
 
+-- [Test 138] Whole-World Multi-Modal Macro+Micro Neural Weights, Hearth Trap Sensitivity, & Cross-Zone Solve
+do
+    print("[Test 138] Verifying Whole-World Macro+Micro NeuralScorer & Cross-Zone Multi-Modal Solve...")
+    local mw = CR.ModelWeights
+    local ns = CR.Solver.NeuralScorer
+    local scoring = CR.Solver.Scoring
+    local sc = CR.Graph.SpatialCluster
+    local lc = CR.Graph.LiveCollapse
+    local qg = CR.Graph.QuestGraph
+    local rs = CR.Solver.RouteSolver
+    local oracle = CR.Navigation.TravelOracle
+
+    -- Case 1: Whole-world ModelWeights schema & multi-modal feature activation
+    assertTrue(type(mw) == "table" and (mw.version or 0) >= 2, "Case 1: ModelWeights.version must be >= 2")
+    assertTrue(type(mw.worldCoverage) == "table" and (mw.worldCoverage.zones or 0) >= 45 and (mw.worldCoverage.quests or 0) >= 3000,
+        "Case 1: worldCoverage must cover >= 45 zones and >= 3000 quests")
+    assertTrue(type(mw.macro) == "table" and mw.macro.nFeatures == 16 and type(mw.macro.wLin) == "table" and type(mw.macro.W1) == "table",
+        "Case 1: ModelWeights.macro must expose 16-feature network")
+    assertTrue(math.abs(mw.wLin[7] or 0) > 1e-4 or math.abs(mw.wLin[26] or 0) > 1e-4,
+        "Case 1: Multi-modal hearth/hearth_blocked weights must be actively trained (non-zero)")
+
+    -- Compare clean hearth shortcut vs premature intra-zone hearth trap
+    local hearthClean = ns:ScoreCandidate({
+        travelSec = 10, walkSec = 240, minExecTravelSec = 10,
+        kind = "turnin", mode = "hearth", distCurYards = 2400, remWorkSec = 3,
+        intraZoneHearthBlocked = false, xpEfficiencyRatio = 1.0,
+    })
+    local hearthBlocked = ns:ScoreCandidate({
+        travelSec = 10, walkSec = 240, minExecTravelSec = 10,
+        kind = "turnin", mode = "hearth", distCurYards = 2400, remWorkSec = 3,
+        intraZoneHearthBlocked = true, xpEfficiencyRatio = 1.0,
+    })
+    assertTrue(hearthBlocked > hearthClean + 5,
+        string.format("Case 1: Intra-zone hearth trap must penalize regret (clean=%.2f, blocked=%.2f)", hearthClean, hearthBlocked))
+
+    -- Case 2: Macro Cluster Neural Scorer speed, FP discovery preference & policy toggle
+    local savedPolicy = CR.Config:Get("solverPolicy")
+    local t0 = os.clock()
+    local macroSum = 0
+    for i = 1, 1000 do
+        macroSum = macroSum + ns:ScoreMacroCluster({
+            playerLevel = 35, freeSlots = 18, travelSec = 45, travelMode = "taxi",
+            workSec = 240, rawXPS = 55, downstreamXP = 4000, questCount = 4, turninCount = 1,
+            hasActiveWork = true, localLoopCount = 2, sameZone = false, discoversNewFP = (i % 2 == 0),
+            bestNeighborXPS = 48, avgQuestLevel = 35, decayUrgency = 0,
+        })
+    end
+    local macroElapsed = os.clock() - t0
+    assertTrue(macroSum == macroSum and macroElapsed < 0.20,
+        string.format("Case 2: 1000 Macro evaluations must finish in <200ms without NaN (took %.3fs)", macroElapsed))
+
+    local regHigh = ns:ScoreMacroCluster({
+        playerLevel = 35, freeSlots = 20, travelSec = 35, travelMode = "walk",
+        workSec = 180, rawXPS = 85, downstreamXP = 8000, questCount = 5, turninCount = 2,
+        hasActiveWork = true, localLoopCount = 3, sameZone = true, discoversNewFP = true,
+        bestNeighborXPS = 65, avgQuestLevel = 35, decayUrgency = 0.5,
+    })
+    local regLow = ns:ScoreMacroCluster({
+        playerLevel = 35, freeSlots = 20, travelSec = 340, travelMode = "walk",
+        workSec = 420, rawXPS = 14, downstreamXP = 0, questCount = 1, turninCount = 0,
+        hasActiveWork = false, localLoopCount = 0, sameZone = false, discoversNewFP = false,
+        bestNeighborXPS = 10, avgQuestLevel = 31, decayUrgency = 0,
+    })
+    assertTrue(regHigh < regLow,
+        string.format("Case 2: High-synergy FP-discovering cluster must have lower predicted Macro regret than weak detour (%.2f vs %.2f)", regHigh, regLow))
+
+    -- Verify Scoring:ScoreCluster respects neural vs classic policy cleanly
+    local gM = qg:New():BuildFromRecords({
+        [99101] = {
+            questID = 99101, name = "Macro Cluster Alpha", minLevel = 55, questLevel = 57, rewardXP = 9000, zoneMapID = 2482,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 20.0, y = 55.0, coordSpace = "map" } },
+            finishers = { { uiMapID = 2482, instanceID = 1, x = 20.0, y = 55.0, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 45, locations = { { uiMapID = 2482, instanceID = 1, x = 23.0, y = 55.0, coordSpace = "map" } } } },
+        },
+    })
+    local sM = {
+        flavor = "forever", level = 57, faction = "Alliance",
+        position = { uiMapID = 2482, instanceID = 1, x = 20.0, y = 55.0, mapX = 20.0, mapY = 55.0, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        hearthReady = false, knownFlightNodes = { [65] = true }, completedQuests = {}, activeQuests = {}, reputations = {},
+    }
+    local colM = lc:Collapse(gM, sM, { allowRepeatable = false })
+    local clM = sc:Build(colM, false)
+    assertTrue(#clM >= 1, "Case 2: Must build macro test cluster")
+    local scNeural = scoring:ScoreCluster(clM[1], sM.position, sM, { mode = "auto", autoPreset = "leveling", solverPolicy = "neural" }, oracle, colM)
+    local scClassic = scoring:ScoreCluster(clM[1], sM.position, sM, { mode = "auto", autoPreset = "leveling", solverPolicy = "classic" }, oracle, colM)
+    assertTrue(scNeural > 0 and scClassic > 0 and math.abs(scNeural - scClassic) > 1e-4,
+        string.format("Case 2: Neural Macro modulation must affect auto/leveling cluster score (neural=%.3f, classic=%.3f)", scNeural, scClassic))
+
+    -- Case 3: Cross-zone multi-modal Micro solve & /cr why Macro + Micro breakdown
+    local savedPrint = CR.Print
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local lines138 = {}
+    CR.Print = function(_, ...)
+        local parts = {}
+        for i = 1, select("#", ...) do parts[i] = tostring(select(i, ...)) end
+        lines138[#lines138 + 1] = table.concat(parts, " ")
+    end
+
+    local felPos = { uiMapID = 1448, instanceID = 1, x = 62.5, y = 24.2, mapX = 62.5, mapY = 24.2, coordSpace = "map" }
+    local winPos = { uiMapID = 1452, instanceID = 1, x = 61.3, y = 38.8, mapX = 61.3, mapY = 38.8, coordSpace = "map" }
+    local gCross = qg:New():BuildFromRecords({
+        [99201] = {
+            questID = 99201, name = "Local Field Sweep", minLevel = 54, questLevel = 55, rewardXP = 8200, zoneMapID = 1448,
+            starters = { felPos }, finishers = { felPos },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 35, locations = { { uiMapID = 1448, instanceID = 1, x = 61.0, y = 25.0, coordSpace = "map" } } } },
+        },
+        [99202] = {
+            questID = 99202, name = "Report to Everlook", minLevel = 54, questLevel = 55, rewardXP = 6400, zoneMapID = 1452,
+            starters = { felPos }, finishers = { winPos },
+            objectives = {},
+        },
+    })
+    local sCross = {
+        flavor = "forever", level = 55, faction = "Alliance", position = { uiMapID = 1448, instanceID = 1, x = 61.2, y = 25.1, mapX = 61.2, mapY = 25.1, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 12, freeLogSlots = 28,
+        hearthReady = false, knownFlightNodes = { [65] = true, [52] = true }, completedQuests = {},
+        activeQuests = {
+            [99201] = { questID = 99201, isComplete = false, objectives = { { numFulfilled = 0, numRequired = 8, finished = false } } },
+            [99202] = { questID = 99202, isComplete = true, objectives = {} },
+        },
+        reputations = {},
+    }
+    oracle:ClearCache()
+    local colCross = lc:Collapse(gCross, sCross, { allowRepeatable = false })
+    local planCross = rs:CreateSolveJob(colCross, sc:Build(colCross, false), sCross, { mode = "auto", autoPreset = "leveling", solverPolicy = "neural" }, oracle):RunToCompletion()
+    assertTrue(planCross and planCross.orderedNodes and planCross.orderedNodes[1].id == "obj:99201:1",
+        "Case 3: Cross-zone neural route must finish underfoot local objective obj:99201:1 before flying to Everlook (got " .. tostring(planCross and planCross.orderedNodes and planCross.orderedNodes[1] and planCross.orderedNodes[1].id) .. ")")
+
+    CR.Config:Set("solverPolicy", "neural")
+    CR.currentPlan = planCross
+    CR.lastSnapshot = sCross
+    CR:HandleSlashCommand("why")
+    local hasMacroLine = false
+    for _, ln in ipairs(lines138) do
+        if ln:find("%[Macro Cluster%]") then hasMacroLine = true break end
+    end
+    assertTrue(hasMacroLine, "Case 3: /cr why must emit [Macro Cluster] summary when plan.clusters is present")
+
+    -- Restore
+    CR.Print = savedPrint
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    CR.Config:Set("solverPolicy", savedPolicy)
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

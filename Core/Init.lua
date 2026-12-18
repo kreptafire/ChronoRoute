@@ -718,6 +718,27 @@ function CR:HandleSlashCommand(raw)
             else
                 local policyName = (ns:IsEnabled() and "neural") or "classic"
                 self:Print(string.format("Route Decision Breakdown (%s policy):", policyName))
+                if ns.ExplainMacroClusters and self.currentPlan.clusters and #self.currentPlan.clusters > 0 then
+                    local mScored = ns:ExplainMacroClusters(
+                        self.currentPlan.clusters,
+                        self.lastSnapshot.position,
+                        self.lastSnapshot,
+                        nil,
+                        self.Navigation and self.Navigation.TravelOracle,
+                        self.currentPlan.collapsed
+                    )
+                    if mScored and #mScored > 0 then
+                        local topM = mScored[1]
+                        local mParts = {}
+                        for di = 1, math.min(2, #(topM.drivers or {})) do
+                            local d = topM.drivers[di]
+                            mParts[#mParts + 1] = string.format("%+.1fs %s", d.delta, d.label)
+                        end
+                        local mDrv = (#mParts > 0) and (" [" .. table.concat(mParts, ", ") .. "]") or ""
+                        self:Print(string.format("  [Macro Cluster] #1 %s (%s %.0fs, macroRegret=%.1fs)%s",
+                            tostring(topM.label), tostring(topM.travelMode), topM.travelSec or 0, topM.macroRegret or 0, mDrv))
+                    end
+                end
                 for i = 1, math.min(4, #scored) do
                     local s = scored[i]
                     local parts = {}

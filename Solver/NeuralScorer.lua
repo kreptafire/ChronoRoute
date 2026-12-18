@@ -14,6 +14,32 @@ for i = 1, 32 do _h1[i] = 0 end
 for i = 1, 16 do _h2[i] = 0 end
 for i = 1, 28 do _x[i] = 0; _abx[i] = 0 end
 
+-- Preallocated scratch buffers for Macro Cluster Neural Scorer (16 -> 24 ReLU -> 1)
+local _mx = {}
+local _mh1 = {}
+local _mabx = {}
+for i = 1, 24 do _mh1[i] = 0 end
+for i = 1, 16 do _mx[i] = 0; _mabx[i] = 0 end
+
+local MACRO_HUMAN_LABELS = {
+    "Cluster travel time",
+    "Cluster work time",
+    "XP/sec efficiency",
+    "Downstream chain XP",
+    "Cluster quest density",
+    "Ready turn-ins",
+    "Active work in cluster",
+    "Local co-progress loops",
+    "Same-zone continuity",
+    "Flight / boat / transport",
+    "Hearthstone shortcut",
+    "Discovers new Flight Path",
+    "Corridor follow-up XP/sec",
+    "Level bracket delta",
+    "XP decay urgency",
+    "Quest log slot pressure",
+}
+
 local function clamp(v, lo, hi)
     if v < lo then return lo end
     if v > hi then return hi end
@@ -160,6 +186,174 @@ end
 function NeuralScorer:ScoreCandidate(ctx)
     self:ExtractFeatures(ctx, _x)
     return self:Forward(_x)
+end
+
+function NeuralScorer:IsMacroEnabled(config)
+    if not self:IsEnabled(config) then return false end
+    local mac = CR.ModelWeights and CR.ModelWeights.macro
+    return type(mac) == "table" and type(mac.wLin) == "table" and type(mac.W1) == "table"
+end
+
+function NeuralScorer:ExtractMacroFeatures(ctx, out)
+    out = out or _mx
+    local pLevel = math.max(1, ctx.playerLevel or 1)
+    local baselineXPS = math.max(15, pLevel * 1.4)
+    local freeSlots = ctx.freeSlots
+    local slotP = 0
+    if type(freeSlots) == "number" and freeSlots < 6 then
+        slotP = clamp((6 - freeSlots) / 6, 0, 1)
+    end
+    local travelMode = ctx.travelMode or "walk"
+    out[1]  = clamp((ctx.travelSec or 0) / 180, 0, 4)
+    out[2]  = clamp((ctx.workSec or 0) / 300, 0, 4)
+    out[3]  = clamp((ctx.rawXPS or 0) / baselineXPS, 0, 3)
+    out[4]  = clamp((ctx.downstreamXP or 0) / math.max(1000, pLevel * 400), 0, 3)
+    out[5]  = clamp((ctx.questCount or 1) / 6, 0, 1.5)
+    out[6]  = clamp((ctx.turninCount or 0) / 4, 0, 1.5)
+    out[7]  = ctx.hasActiveWork and 1 or 0
+    out[8]  = clamp((ctx.localLoopCount or 0) / 4, 0, 1)
+    out[9]  = ctx.sameZone and 1 or 0
+    out[10] = (travelMode ~= "walk" and travelMode ~= "hearth") and 1 or 0
+    out[11] = (travelMode == "hearth") and 1 or 0
+    out[12] = ctx.discoversNewFP and 1 or 0
+    out[13] = clamp((ctx.bestNeighborXPS or 0) / baselineXPS, 0, 2.5)
+    out[14] = clamp(((ctx.avgQuestLevel or pLevel) - pLevel) / 5, -1, 1)
+    out[15] = clamp(ctx.decayUrgency or 0, 0, 1)
+    out[16] = slotP
+    return out
+end
+
+function NeuralScorer:ForwardMacro(feat)
+    local mac = CR.ModelWeights and CR.ModelWeights.macro
+    if not mac then return 0 end
+    local nf = mac.nFeatures or 16
+    local h1d = mac.h1Dim or 24
+    local wLin = mac.wLin
+    local W1, b1 = mac.W1, mac.b1
+    local W2, b2 = mac.W2, mac.b2 or 0
+
+    local lin = 0
+    for i = 1, nf do
+        lin = lin + (wLin[i] or 0) * (feat[i] or 0)
+    end
+    for j = 1, h1d do
+        local s = b1[j] or 0
+        local off = (j - 1) * nf
+        for i = 1, nf do
+            s = s + (W1[off + i] or 0) * (feat[i] or 0)
+        end
+        _mh1[j] = (s > 0) and s or 0
+    end
+    local mlp = b2
+    for j = 1, h1d do
+        mlp = mlp + (W2[j] or 0) * _mh1[j]
+    end
+    return lin + mlp
+end
+
+function NeuralScorer:ScoreMacroCluster(ctx)
+    self:ExtractMacroFeatures(ctx, _mx)
+    return self:ForwardMacro(_mx)
+end
+
+function NeuralScorer:ExplainMacroClusters(clusters, fromPos, snapshot, config, oracle, collapsed)
+    if type(clusters) ~= "table" or #clusters == 0 or not self:IsMacroEnabled(config) then
+        return {}
+    end
+    local pLevel = (snapshot and snapshot.level) or 1
+    local freeSlots = snapshot and snapshot.freeLogSlots
+    if freeSlots == nil and snapshot and snapshot.questLogCap then
+        freeSlots = math.max(0, (snapshot.questLogCap or 40) - (snapshot.questLogCount or 0))
+    end
+    local scoring = CR.Solver and CR.Solver.Scoring
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local out = {}
+    local limit = math.min(6, #clusters)
+    for idx = 1, limit do
+        local c = clusters[idx]
+        if c then
+            local travelSec, travelMode = 0, "walk"
+            if oracle and fromPos then
+                travelSec, travelMode = oracle:EstimateTravelSeconds(fromPos, c, snapshot)
+            end
+            local qCount, tCount, rawXP, downXP, sumLvl = 0, 0, 0, 0, 0
+            local hasAct = false
+            local firstTitle = nil
+            for qID, q in pairs(c.quests or {}) do
+                qCount = qCount + 1
+                firstTitle = firstTitle or q.name
+                rawXP = rawXP + ((q.rewardXP and q.rewardXP > 0) and q.rewardXP or (pLevel * 120))
+                downXP = downXP + (q.downstreamXP or 0)
+                sumLvl = sumLvl + (q.questLevel or q.minLevel or pLevel)
+                if snapshot and snapshot.activeQuests and snapshot.activeQuests[qID] then hasAct = true end
+            end
+            for _, node in ipairs(c.nodes or {}) do
+                if node.kind == "turnin" then tCount = tCount + 1 end
+            end
+            local workSec = c.estimatedWorkSeconds or 45
+            local denom = math.max(8, (travelSec or 0) + workSec)
+            local baseScore = scoring and scoring:ScoreCluster(c, fromPos, snapshot, config, oracle, collapsed) or ((rawXP + 0.55 * downXP) / denom)
+            if baseScore and baseScore >= 0 then
+                local discFP = false
+                if snapshot and snapshot.knownFlightNodes and net and net.FLIGHT_NODES and c.centroid then
+                    for id, fn in pairs(net.FLIGHT_NODES) do
+                        if type(id) == "number" and not fn.druidOnly and not snapshot.knownFlightNodes[id]
+                            and fn.uiMapID == c.uiMapID and CR.IsFactionCompatible(fn.faction, snapshot.faction)
+                        then
+                            if net.PlanarDistance and net:PlanarDistance(c.centroid, fn) <= 450 then
+                                discFP = true
+                                break
+                            end
+                        end
+                    end
+                end
+                local feat = {}
+                self:ExtractMacroFeatures({
+                    playerLevel = pLevel,
+                    freeSlots = freeSlots or 20,
+                    travelSec = travelSec or 0,
+                    travelMode = travelMode or "walk",
+                    workSec = workSec,
+                    rawXPS = (rawXP + 0.55 * downXP) / denom,
+                    downstreamXP = downXP,
+                    questCount = math.max(1, qCount),
+                    turninCount = tCount,
+                    hasActiveWork = hasAct,
+                    localLoopCount = c.localLoopCount or 0,
+                    sameZone = (fromPos and c.uiMapID and fromPos.uiMapID == c.uiMapID) or false,
+                    discoversNewFP = discFP,
+                    bestNeighborXPS = 0,
+                    avgQuestLevel = qCount > 0 and (sumLvl / qCount) or pLevel,
+                    decayUrgency = 0,
+                }, feat)
+                local reg = self:ForwardMacro(feat)
+                local drivers = {}
+                for k = 1, 16 do
+                    if feat[k] ~= 0 then
+                        for j = 1, 16 do _mabx[j] = feat[j] end
+                        _mabx[k] = 0
+                        local delta = reg - self:ForwardMacro(_mabx)
+                        if math.abs(delta) >= 0.25 then
+                            drivers[#drivers + 1] = { idx = k, label = MACRO_HUMAN_LABELS[k] or ("m" .. k), delta = delta }
+                        end
+                    end
+                end
+                table.sort(drivers, function(a, b) return math.abs(a.delta) > math.abs(b.delta) end)
+                local zName = (net and net.ZONE_NAMES and c.uiMapID and net.ZONE_NAMES[c.uiMapID]) or ("Zone " .. tostring(c.uiMapID or "?"))
+                out[#out + 1] = {
+                    id = c.id,
+                    label = firstTitle and (zName .. ": " .. firstTitle) or zName,
+                    travelSec = travelSec or 0,
+                    travelMode = travelMode or "walk",
+                    score = baseScore,
+                    macroRegret = reg,
+                    drivers = drivers,
+                }
+            end
+        end
+    end
+    table.sort(out, function(a, b) return a.score > b.score end)
+    return out
 end
 
 local function BestLoc(node, curPos, oracle, snap, graph)

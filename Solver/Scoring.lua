@@ -7,6 +7,14 @@ CR.Solver.Scoring = Scoring
 
 Scoring.GREY_OFFSET = 7
 
+local _macroCtx = {}
+
+local function ClampVal(v, lo, hi)
+    if v < lo then return lo end
+    if v > hi then return hi end
+    return v
+end
+
 function Scoring:EstimateQuestXP(quest, playerLevel)
     if not quest or quest.isRepeatable then return 0 end
     if (quest.rewardXP or 0) > 0 then
@@ -79,7 +87,8 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
     local preset = (config and config.autoPreset) or "leveling"
     local playerLevel = (snapshot and snapshot.level) or 1
 
-    local travelSec = oracle:EstimateTravelSeconds(fromPos, cluster, snapshot)
+    local travelSec, travelMode = oracle:EstimateTravelSeconds(fromPos, cluster, snapshot)
+    travelMode = travelMode or "walk"
     local cm = CR.Solver and CR.Solver.CostModel
     local profile = cm and cm:GetProfile(preset) or nil
     local effWorkSec = (cm and cm:EstimateClusterWorkSeconds(cluster, snapshot, profile))
@@ -116,6 +125,9 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
 
     local hasGreyOnly = true
     local nonGreyDownstreamSum = 0
+    local rawQuestXPSum = 0
+    local sumQuestLevel = 0
+    local maxDecayUrgency = 0
     local allRepeatable = true
     local hasActiveWork = hasDirectBagProgress
     local dungeonCount = 0
@@ -170,6 +182,15 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
         end
         local isGreyQuest = (xpMeta and xpMeta.isGrey == true) or (xp <= 0)
         nonGreyDownstreamSum = nonGreyDownstreamSum + (nonGreyDownstream or 0)
+        rawQuestXPSum = rawQuestXPSum + math.max(0, xp or 0)
+        local ql = quest.questLevel or quest.minLevel or playerLevel
+        sumQuestLevel = sumQuestLevel + ql
+        local dLvl = ql - playerLevel
+        if dLvl == -6 or dLvl == -5 then
+            if maxDecayUrgency < 1.0 then maxDecayUrgency = 1.0 end
+        elseif dLvl == -4 and maxDecayUrgency < 0.5 then
+            maxDecayUrgency = 0.5
+        end
         if not isGreyQuest and xp > 0 then
             hasGreyOnly = false
         end
@@ -292,6 +313,48 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
         elseif hasRecommendedProf then
             score = (score + (1800 / denom)) * 1.25
         end
+    end
+
+    -- Whole-World Macro Cluster Neural modulation (bounded [0.88, 1.14] to preserve hard invariants)
+    local ns = CR.Solver and CR.Solver.NeuralScorer
+    if mode == "auto" and preset == "leveling" and not hasCriticalClass and ns and ns.IsMacroEnabled and ns:IsMacroEnabled(config) then
+        local discNewFP = false
+        local net = CR.Navigation and CR.Navigation.TravelNetwork
+        if snapshot and snapshot.knownFlightNodes and next(snapshot.knownFlightNodes) ~= nil and net and net.FLIGHT_NODES and cluster.centroid then
+            for id, fn in pairs(net.FLIGHT_NODES) do
+                if type(id) == "number" and not fn.druidOnly and not snapshot.knownFlightNodes[id]
+                    and fn.uiMapID == cluster.uiMapID and CR.IsFactionCompatible(fn.faction, snapshot.faction)
+                then
+                    if net.PlanarDistance and net:PlanarDistance(cluster.centroid, fn) <= 420 then
+                        discNewFP = true
+                        break
+                    end
+                end
+            end
+        end
+        local freeSlots = snapshot and snapshot.freeLogSlots
+        if freeSlots == nil and snapshot and snapshot.questLogCap then
+            freeSlots = math.max(0, (snapshot.questLogCap or 40) - (snapshot.questLogCount or 0))
+        end
+        _macroCtx.playerLevel = playerLevel
+        _macroCtx.freeSlots = freeSlots or 20
+        _macroCtx.travelSec = travelSec
+        _macroCtx.travelMode = travelMode
+        _macroCtx.workSec = effWorkSec
+        _macroCtx.rawXPS = (rawQuestXPSum + 0.55 * nonGreyDownstreamSum) / denom
+        _macroCtx.downstreamXP = nonGreyDownstreamSum
+        _macroCtx.questCount = math.max(1, questCount)
+        _macroCtx.turninCount = turninCount
+        _macroCtx.hasActiveWork = hasActiveWork
+        _macroCtx.localLoopCount = cluster.localLoopCount or 0
+        _macroCtx.sameZone = (fromPos and cluster.uiMapID and fromPos.uiMapID == cluster.uiMapID) or false
+        _macroCtx.discoversNewFP = discNewFP
+        _macroCtx.bestNeighborXPS = 0
+        _macroCtx.avgQuestLevel = questCount > 0 and (sumQuestLevel / questCount) or playerLevel
+        _macroCtx.decayUrgency = maxDecayUrgency
+        local macroRegret = ns:ScoreMacroCluster(_macroCtx)
+        local neuralMult = ClampVal(1.12 - 0.0045 * macroRegret, 0.88, 1.14)
+        score = score * neuralMult
     end
 
     return score, travelSec, denom

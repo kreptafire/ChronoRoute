@@ -1,5 +1,7 @@
--- Headless ChronoRoute Forever Connected-Graph Environment Exporter for Offline ML Training & Zone Simulation.
--- Usage: lua.exe tools/ml/export_sim_env.lua [--out=path/to/sim_env.json]
+-- Headless ChronoRoute Whole-World Forever Connected-Graph Environment Exporter
+-- Exports all populated Forever zones, Alliance/Horde quests, multi-modal travel network,
+-- terrain geodesic graphs, and shared-mob/item synergies for hierarchical Macro+Micro ML training.
+-- Usage: lua.exe tools/ml/export_sim_env.lua [--out=path/to/world_sim_env.json]
 
 local outPath = nil
 for _, a in ipairs(arg or {}) do
@@ -7,7 +9,7 @@ for _, a in ipairs(arg or {}) do
     if m then outPath = m end
 end
 if not outPath then
-    outPath = "tools/ml/.cache/sim_env.json"
+    outPath = (os.getenv("TEMP") or os.getenv("TMP") or "/tmp") .. "/chronoroute_world_sim_env.json"
 end
 
 -- Minimal WoW API shim for headless loading
@@ -17,7 +19,7 @@ _G.SlashCmdList = {}
 _G.SLASH_CHRONOROUTE1 = nil
 _G.GetBuildInfo = function() return "1.14.0", "1", "Jan 1", 16001 end
 _G.GetTime = function() return 1000 end
-_G.UnitLevel = function() return 56 end
+_G.UnitLevel = function() return 60 end
 _G.UnitFactionGroup = function() return "Alliance" end
 _G.UnitRace = function() return "Night Elf", "NightElf" end
 _G.UnitClass = function() return "Druid", "DRUID", 11 end
@@ -55,22 +57,13 @@ end
 
 local CR = assert(_G.ChronoRoute, "ChronoRoute namespace failed to load")
 local net = CR.Navigation.TravelNetwork
-local oracle = CR.Navigation.TravelOracle
 local qg = CR.Graph.QuestGraph
-local lc = CR.Graph.LiveCollapse
 local rs = CR.Solver.RouteSolver
-local cm = CR.Solver.CostModel
+local qdb = CR.Providers.QuestieDB
+local hr = CR.Automation and CR.Automation.HearthstoneRouting
 
-local TARGET_ZONES = {
-    { uiMapID = 2482, name = "Mount Hyjal",       level = 58, hearth = { x = 15.7, y = 54.7 } },
-    { uiMapID = 1448, name = "Felwood",           level = 52, hearth = { x = 62.5, y = 24.2 } },
-    { uiMapID = 1449, name = "Un'Goro Crater",    level = 52, hearth = { x = 45.2, y = 5.8  } },
-    { uiMapID = 1451, name = "Silithus",          level = 57, hearth = { x = 50.6, y = 34.5 } },
-    { uiMapID = 1446, name = "Tanaris",           level = 46, hearth = { x = 51.0, y = 29.3 } },
-    { uiMapID = 1452, name = "Winterspring",      level = 57, hearth = { x = 62.3, y = 36.6 } },
-    { uiMapID = 1444, name = "Feralas",           level = 45, hearth = { x = 30.2, y = 43.2 } },
-    { uiMapID = 1423, name = "Eastern Plaguelands", level = 56, hearth = { x = 81.6, y = 59.3 } },
-}
+local ALLIANCE_RACE_MASK = 1 + 4 + 8 + 64 + 1024 + 2097152 + 4294967296
+local HORDE_RACE_MASK = 2 + 16 + 32 + 128 + 256 + 512 + 8589934592
 
 local function JsonEscape(s)
     s = tostring(s or "")
@@ -80,7 +73,7 @@ end
 
 local function Round(v, dec)
     if type(v) ~= "number" or v ~= v or v == math.huge or v == -math.huge then return 0 end
-    local m = 10 ^ (dec or 3)
+    local m = 10 ^ (dec or 2)
     return math.floor(v * m + 0.5) / m
 end
 
@@ -100,108 +93,134 @@ local function SortedKeys(t)
     return keys
 end
 
-local zoneOutputs = {}
+local function encNumArr(arr, prec)
+    local parts = {}
+    for i = 1, #arr do parts[i] = tostring(prec and Round(arr[i], prec) or arr[i]) end
+    return "[" .. table.concat(parts, ",") .. "]"
+end
 
-for _, zMeta in ipairs(TARGET_ZONES) do
-    local uiMapID = zMeta.uiMapID
-    local instID = (net and net.GetInstanceForMap and net:GetInstanceForMap(uiMapID)) or 1
-    local hearthPos = {
-        uiMapID = uiMapID, instanceID = instID,
-        x = zMeta.hearth.x, y = zMeta.hearth.y,
-        mapX = zMeta.hearth.x, mapY = zMeta.hearth.y,
-        coordSpace = "map",
-    }
-    local snap = {
-        flavor = "forever",
-        level = zMeta.level,
-        faction = "Alliance",
-        raceID = 4, raceFile = "NightElf", raceMask = 8,
-        classFile = "DRUID",
-        xpPct = 0.25,
-        position = hearthPos,
-        hearthBindPos = hearthPos,
-        hearthReady = false,
-        knownFlightNodes = {},
-        completedQuests = {},
-        activeQuests = {},
-        reputations = {},
-        skills = {},
-        travelSpeedYPS = 11.2,
-        questLogCap = 40,
-        questLogCount = 8,
-        freeLogSlots = 32,
-    }
-    local records = CR.Providers.Registry:CollectQuests(snap, { fullGraph = false, zones = { uiMapID } })
-    local graph = qg:New():BuildFromRecords(records)
-    local col = lc:Collapse(graph, snap, { allowRepeatable = false })
+local function ResolveFaction(rec)
+    if rec.reqFaction == "Alliance" then return "Alliance" end
+    if rec.reqFaction == "Horde" then return "Horde" end
+    local rm = tonumber(rec.reqRaceMask)
+    if rm and rm > 0 and qdb and qdb.MasksOverlap then
+        local canA = qdb.MasksOverlap(rm, ALLIANCE_RACE_MASK)
+        local canH = qdb.MasksOverlap(rm, HORDE_RACE_MASK)
+        if canA and not canH then return "Alliance" end
+        if canH and not canA then return "Horde" end
+        if not canA and not canH then return "None" end
+    end
+    return "Both"
+end
 
-    local exportedQuests = {}
-    local validQSet = {}
-    for _, qID in ipairs(SortedKeys(graph.quests)) do
-        local rec = graph.quests[qID]
-        if rec and not rec.isDungeon and not rec.isRepeatable
-            and not rec.isInteriorFinisher and not rec.hasInteriorFinisher and not rec.hasMissingFinisher
-            and not (col.prunedReasons and col.prunedReasons[qID])
-        then
+local function ProjectLoc(loc, fallbackZoneID)
+    if type(loc) ~= "table" then return nil end
+    local uiMapID = loc.uiMapID or fallbackZoneID
+    local copy = {
+        uiMapID = uiMapID,
+        instanceID = loc.instanceID or (uiMapID and net and net.GetInstanceForMap and net:GetInstanceForMap(uiMapID)) or 1,
+        x = loc.x,
+        y = loc.y,
+        mapX = loc.mapX or (loc.coordSpace == "map" and loc.x) or nil,
+        mapY = loc.mapY or (loc.coordSpace == "map" and loc.y) or nil,
+        coordSpace = loc.coordSpace or "map",
+    }
+    local w = (net and net.ToWorldPos and net:ToWorldPos(copy)) or copy
+    if not w or not IsFiniteNum(w.x) or not IsFiniteNum(w.y) then
+        return nil
+    end
+    -- Skip degenerate 0,0 world coords unless legitimately in a valid city/zone
+    local instID = tonumber(w.instanceID) or copy.instanceID or 1
+    if not IsFiniteNum(w.x) or not IsFiniteNum(w.y) then return nil end
+    return {
+        uiMapID = uiMapID or w.uiMapID or 0,
+        instanceID = instID,
+        wx = Round(w.x, 1),
+        wy = Round(w.y, 1),
+        mx = Round(copy.mapX or loc.x or 50, 2),
+        my = Round(copy.mapY or loc.y or 50, 2),
+        npcID = loc.npcID or loc.objID or loc.id or 0,
+    }
+end
+
+-- Build full world graph from PrebuiltGraph + Registry
+local baseSnap = {
+    flavor = "forever",
+    level = 60,
+    faction = "Alliance",
+    raceID = 4, raceFile = "NightElf", raceMask = 8,
+    classFile = "DRUID",
+    xpPct = 0,
+    position = { uiMapID = 2482, instanceID = 1, x = 20, y = 55, coordSpace = "map" },
+    knownFlightNodes = {},
+    completedQuests = {},
+    activeQuests = {},
+    reputations = {},
+    skills = {},
+    travelSpeedYPS = 14.0,
+    questLogCap = 40,
+}
+
+local records = CR.Providers.Registry:CollectQuests(baseSnap, { fullGraph = true })
+local graph = qg:New():BuildFromRecords(records)
+
+-- Export all locatable outdoor/city quests across all Forever zones
+local exportedQuests = {}
+local validQSet = {}
+local zoneStats = {}
+
+local function ensureZoneStat(uiMapID, instID)
+    if not uiMapID or uiMapID <= 0 then return nil end
+    local zs = zoneStats[uiMapID]
+    if not zs then
+        local zName = (net and net.ZONE_NAMES and net.ZONE_NAMES[uiMapID]) or ("Zone " .. tostring(uiMapID))
+        local mobInfo = net and net.ZONE_MOB_LEVELS and net.ZONE_MOB_LEVELS[uiMapID]
+        local canonicalInst = (mobInfo and mobInfo.instanceID)
+            or (net and net.GetInstanceForMap and net:GetInstanceForMap(uiMapID))
+            or instID or 1
+        zs = {
+            uiMapID = uiMapID,
+            name = zName,
+            instanceID = canonicalInst,
+            minLevel = (mobInfo and mobInfo.min) or 99,
+            maxLevel = (mobInfo and mobInfo.max) or 1,
+            questCount = 0,
+            allianceQuests = 0,
+            hordeQuests = 0,
+            sumX_A = 0, sumY_A = 0, cntA = 0,
+            sumX_H = 0, sumY_H = 0, cntH = 0,
+        }
+        zoneStats[uiMapID] = zs
+    end
+    return zs
+end
+
+for _, qID in ipairs(SortedKeys(graph.quests)) do
+    local rec = graph.quests[qID]
+    if rec and not rec.isDungeon and not rec.isRepeatable
+        and not rec.isInteriorFinisher and not rec.hasInteriorFinisher and not rec.hasMissingFinisher
+        and not rec.isSeasonalEvent and not rec.isHidden
+    then
+        local faction = ResolveFaction(rec)
+        if faction ~= "None" then
             local pNode = graph.nodes["pickup:" .. qID]
             local tNode = graph.nodes["turnin:" .. qID]
-            if pNode and tNode and pNode.locations and #pNode.locations > 0 and tNode.locations and #tNode.locations > 0 then
-                local pLoc = pNode.locations[1]
-                local tLoc = tNode.locations[1]
-                if (not pLoc.uiMapID or pLoc.uiMapID == uiMapID) and (not tLoc.uiMapID or tLoc.uiMapID == uiMapID) then
-                    validQSet[qID] = true
-                end
-            end
-        end
-    end
-
-    local nodeList = {}
-    local nodeIndexByID = {}
-    local locList = {}
-    local locIndexByKey = {}
-
-    local function internLoc(l)
-        if not l or not IsFiniteNum(l.x) or not IsFiniteNum(l.y) then return nil end
-        local mx = l.mapX or l.x
-        local my = l.mapY or l.y
-        if not IsFiniteNum(mx) or not IsFiniteNum(my) then return nil end
-        local m = l.uiMapID or uiMapID
-        local key = string.format("%d:%.2f:%.2f", m, mx, my)
-        if not locIndexByKey[key] then
-            local idx = #locList + 1
-            locIndexByKey[key] = idx
-            locList[idx] = {
-                uiMapID = m,
-                instanceID = l.instanceID or instID,
-                x = mx,
-                y = my,
-                mapX = mx,
-                mapY = my,
-                coordSpace = l.coordSpace or "map",
-            }
-        end
-        return locIndexByKey[key]
-    end
-
-    local hearthLocIdx = internLoc(hearthPos)
-
-    for _, qID in ipairs(SortedKeys(validQSet)) do
-        local rec = graph.quests[qID]
-        local pNode = graph.nodes["pickup:" .. qID]
-        local tNode = graph.nodes["turnin:" .. qID]
-        local pIdx = internLoc(pNode.locations[1])
-        local tIdx = internLoc(tNode.locations[1])
-        if pIdx and tIdx then
-            local obIds = {}
-            local validObs = {}
-            for oi, ob in ipairs(rec.objectives or {}) do
-                local nid = "obj:" .. qID .. ":" .. tostring(ob.index or oi)
-                local oNode = graph.nodes[nid]
-                if oNode and oNode.locations and #oNode.locations > 0 then
-                    local oLoc = oNode.locations[1]
-                    if not oLoc.uiMapID or oLoc.uiMapID == uiMapID then
-                        local oLocIdx = internLoc(oLoc)
-                        if oLocIdx then
+            local pLocRaw = pNode and pNode.locations and pNode.locations[1]
+            local tLocRaw = tNode and tNode.locations and tNode.locations[1]
+            local zMap = rec.zoneMapID or (pLocRaw and pLocRaw.uiMapID) or (tLocRaw and tLocRaw.uiMapID)
+            local pLoc = pLocRaw and ProjectLoc(pLocRaw, zMap)
+            local tLoc = tLocRaw and ProjectLoc(tLocRaw, zMap)
+            if pLoc and tLoc and (pLoc.instanceID == 0 or pLoc.instanceID == 1 or pLoc.instanceID == 2521)
+                and (tLoc.instanceID == 0 or tLoc.instanceID == 1 or tLoc.instanceID == 2521)
+                and zMap and zMap > 0
+            then
+                local objs = {}
+                for oi, ob in ipairs(rec.objectives or {}) do
+                    local nid = "obj:" .. qID .. ":" .. tostring(ob.index or oi)
+                    local oNode = graph.nodes[nid]
+                    if oNode and oNode.locations and #oNode.locations > 0 then
+                        local oLoc = ProjectLoc(oNode.locations[1], zMap)
+                        if oLoc then
                             local targetIDs = {}
                             local seenT = {}
                             for _, l in ipairs(oNode.locations or {}) do
@@ -211,198 +230,347 @@ for _, zMeta in ipairs(TARGET_ZONES) do
                                     targetIDs[#targetIDs + 1] = tid
                                 end
                             end
-                            local ni = #nodeList + 1
-                            nodeIndexByID[nid] = ni
-                            nodeList[ni] = {
-                                id = nid, kind = "objective", qID = qID,
-                                locIdx = oLocIdx, workSec = Round(oNode.estimatedWorkSeconds or 45, 2),
-                                targetIDs = targetIDs,
+                            objs[#objs + 1] = {
+                                id = nid,
+                                kind = ob.kind or "kill",
+                                workSec = Round(oNode.estimatedWorkSeconds or 45, 1),
                                 itemID = ob.itemID or 0,
+                                targetIDs = targetIDs,
+                                loc = oLoc,
                             }
-                            obIds[#obIds + 1] = ni
-                            validObs[#validObs + 1] = nid
                         end
                     end
                 end
+                validQSet[qID] = true
+                local zs = ensureZoneStat(zMap, pLoc.instanceID)
+                if zs then
+                    zs.questCount = zs.questCount + 1
+                    local ml = rec.minLevel or 1
+                    local ql = rec.questLevel or ml
+                    if ml > 0 and ml < zs.minLevel then zs.minLevel = ml end
+                    if ql > zs.maxLevel and ql <= 62 then zs.maxLevel = ql end
+                    if faction == "Alliance" or faction == "Both" then
+                        zs.allianceQuests = zs.allianceQuests + 1
+                        zs.sumX_A = zs.sumX_A + pLoc.wx
+                        zs.sumY_A = zs.sumY_A + pLoc.wy
+                        zs.cntA = zs.cntA + 1
+                    end
+                    if faction == "Horde" or faction == "Both" then
+                        zs.hordeQuests = zs.hordeQuests + 1
+                        zs.sumX_H = zs.sumX_H + pLoc.wx
+                        zs.sumY_H = zs.sumY_H + pLoc.wy
+                        zs.cntH = zs.cntH + 1
+                    end
+                end
+                exportedQuests[#exportedQuests + 1] = {
+                    qID = qID,
+                    name = rec.name or ("Quest " .. qID),
+                    zoneMapID = zMap,
+                    faction = faction,
+                    classMask = rec.reqClassMask or 0,
+                    minLevel = rec.minLevel or 1,
+                    questLevel = rec.questLevel or rec.minLevel or 1,
+                    rewardXP = rec.rewardXP or 0,
+                    downstreamXP = rec.downstreamXP or 0,
+                    downstreamCount = rec.downstreamCount or 0,
+                    isElite = rec.isElite == true,
+                    isDirectTurnin = rec.isDirectTurnin == true,
+                    prereqAll = rec.prereqAll or {},
+                    prereqAny = rec.prereqAny or {},
+                    unlocks = (graph.unlocks and graph.unlocks[qID]) or {},
+                    pickupLoc = pLoc,
+                    turninLoc = tLoc,
+                    pickupWorkSec = Round((pNode and pNode.estimatedWorkSeconds) or 3, 1),
+                    turninWorkSec = Round((tNode and tNode.estimatedWorkSeconds) or 3, 1),
+                    objectives = objs,
+                    _rec = rec,
+                }
             end
-            local pNi = #nodeList + 1
-            nodeIndexByID[pNode.id] = pNi
-            nodeList[pNi] = {
-                id = pNode.id, kind = "pickup", qID = qID,
-                locIdx = pIdx, workSec = Round(pNode.estimatedWorkSeconds or 3, 2),
-                npcID = (pNode.locations[1] and (pNode.locations[1].npcID or pNode.locations[1].id)) or 0,
-            }
-            local tNi = #nodeList + 1
-            nodeIndexByID[tNode.id] = tNi
-            nodeList[tNi] = {
-                id = tNode.id, kind = "turnin", qID = qID,
-                locIdx = tIdx, workSec = Round(tNode.estimatedWorkSeconds or 3, 2),
-                npcID = (tNode.locations[1] and (tNode.locations[1].npcID or tNode.locations[1].id)) or 0,
-            }
-
-            local prereqAll = {}
-            for _, pid in ipairs(rec.prereqAll or {}) do
-                if validQSet[pid] then prereqAll[#prereqAll + 1] = pid end
-            end
-            local prereqAny = {}
-            for _, pid in ipairs(rec.prereqAny or {}) do
-                if validQSet[pid] then prereqAny[#prereqAny + 1] = pid end
-            end
-            local unlocks = {}
-            for _, cid in ipairs((graph.unlocks and graph.unlocks[qID]) or {}) do
-                if validQSet[cid] then unlocks[#unlocks + 1] = cid end
-            end
-            exportedQuests[#exportedQuests + 1] = {
-                qID = qID,
-                name = rec.name or ("Quest " .. qID),
-                minLevel = rec.minLevel or zMeta.level,
-                questLevel = rec.questLevel or zMeta.level,
-                rewardXP = rec.rewardXP or 0,
-                isElite = rec.isElite == true,
-                isDirectTurnin = rec.isDirectTurnin == true,
-                downstreamCount = rec.downstreamCount or #unlocks,
-                prereqAll = prereqAll,
-                prereqAny = prereqAny,
-                unlocks = unlocks,
-                pickupNode = pNi,
-                turninNode = tNi,
-                objNodes = obIds,
-            }
         end
     end
+end
 
-    -- Compute exact overlap pairs among valid quest nodes
-    local synergies = {}
-    for _, q in ipairs(exportedQuests) do
-        local qRec = graph.quests[q.qID]
-        for _, oNode in ipairs(nodeList) do
-            if oNode.kind == "objective" and oNode.qID ~= q.qID then
-                local kind, save = rs:ComputePickupObjectiveOverlap(qRec, graph.nodes[oNode.id], graph)
-                if kind and save and save > 0 then
+-- Filter prereqs/unlocks to validQSet
+for _, q in ipairs(exportedQuests) do
+    local pa, po, ul = {}, {}, {}
+    for _, pid in ipairs(q.prereqAll) do if validQSet[pid] then pa[#pa + 1] = pid end end
+    for _, pid in ipairs(q.prereqAny) do if validQSet[pid] then po[#po + 1] = pid end end
+    for _, cid in ipairs(q.unlocks) do if validQSet[cid] then ul[#ul + 1] = cid end end
+    q.prereqAll = pa
+    q.prereqAny = po
+    q.unlocks = ul
+    q.downstreamCount = math.max(q.downstreamCount, #ul)
+end
+
+-- Fast inverted spatial + target index for cross-quest pickup-objective synergy extraction
+local objByItem = {}
+local objByTarget = {}
+local objByCell = {}
+local allObjRefs = {}
+
+for _, q in ipairs(exportedQuests) do
+    for _, ob in ipairs(q.objectives) do
+        local ref = { qID = q.qID, q = q, ob = ob, oNode = graph.nodes[ob.id] }
+        allObjRefs[#allObjRefs + 1] = ref
+        if ob.itemID and ob.itemID > 0 then
+            local b = objByItem[ob.itemID]
+            if not b then b = {}; objByItem[ob.itemID] = b end
+            b[#b + 1] = ref
+        end
+        for _, tid in ipairs(ob.targetIDs or {}) do
+            local b = objByTarget[tid]
+            if not b then b = {}; objByTarget[tid] = b end
+            b[#b + 1] = ref
+        end
+        local l = ob.loc
+        local ckey = string.format("%d:%d:%d", l.instanceID, math.floor(l.wx / 300), math.floor(l.wy / 300))
+        local cb = objByCell[ckey]
+        if not cb then cb = {}; objByCell[ckey] = cb end
+        cb[#cb + 1] = ref
+    end
+end
+
+local synergies = {}
+local seenSynPair = {}
+for _, pq in ipairs(exportedQuests) do
+    local pFaction = pq.faction
+    local candRefs = {}
+    local seenRef = {}
+    local function addRef(ref)
+        if ref and ref.qID ~= pq.qID and not seenRef[ref] then
+            local oFaction = ref.q.faction
+            if pFaction == "Both" or oFaction == "Both" or pFaction == oFaction then
+                seenRef[ref] = true
+                candRefs[#candRefs + 1] = ref
+            end
+        end
+    end
+    for _, pob in ipairs(pq.objectives) do
+        if pob.itemID and pob.itemID > 0 and objByItem[pob.itemID] then
+            for _, ref in ipairs(objByItem[pob.itemID]) do addRef(ref) end
+        end
+        for _, tid in ipairs(pob.targetIDs or {}) do
+            if objByTarget[tid] then
+                for _, ref in ipairs(objByTarget[tid]) do addRef(ref) end
+            end
+        end
+        local l = pob.loc
+        local cx = math.floor(l.wx / 300)
+        local cy = math.floor(l.wy / 300)
+        for dx = -1, 1 do
+            for dy = -1, 1 do
+                local cb = objByCell[string.format("%d:%d:%d", l.instanceID, cx + dx, cy + dy)]
+                if cb then
+                    for _, ref in ipairs(cb) do addRef(ref) end
+                end
+            end
+        end
+    end
+    for _, ref in ipairs(candRefs) do
+        if ref.oNode then
+            local kind, save = rs:ComputePickupObjectiveOverlap(pq._rec, ref.oNode, graph)
+            if kind and save and save > 0 then
+                local pk = tostring(pq.qID) .. "|" .. ref.ob.id
+                if not seenSynPair[pk] then
+                    seenSynPair[pk] = true
                     synergies[#synergies + 1] = {
-                        pQID = q.qID,
-                        oNodeID = oNode.id,
+                        pQID = pq.qID,
+                        oNodeID = ref.ob.id,
                         kind = kind,
-                        saveSec = Round(save, 2),
+                        saveSec = Round(save, 1),
                     }
                 end
             end
         end
     end
+end
 
-    -- Precompute exact geodesic walk seconds & Euclidean planar yards between all unique zone locations
-    oracle:ClearCache(true, true)
-    local walkSecRows = {}
-    local walkDistRows = {}
-    local nLoc = #locList
-    for i = 1, nLoc do
-        local rowS = {}
-        local rowD = {}
-        local a = locList[i]
-        for j = 1, nLoc do
-            if i == j then
-                rowS[j] = 0
-                rowD[j] = 0
-            else
-                local b = locList[j]
-                local sec, mode = oracle:EstimateTravelSeconds(a, b, snap)
-                if mode ~= "walk" then
-                    sec = sec
-                end
-                local dx = (a.mapX - b.mapX) * 40
-                local dy = (a.mapY - b.mapY) * 40
-                local planarD = math.sqrt(dx * dx + dy * dy)
-                rowS[j] = Round(sec or (planarD / 11.2), 2)
-                rowD[j] = Round(planarD, 1)
+-- Determine zone hearth hubs for Alliance & Horde using FALLBACK_INNS -> FLIGHT_NODES -> zone centroid
+local innByZone = {}
+if hr and hr.FALLBACK_INNS then
+    for _, inn in ipairs(hr.FALLBACK_INNS) do
+        local loc = ProjectLoc({ uiMapID = inn.mapID, x = inn.x, y = inn.y, coordSpace = "map" }, inn.mapID)
+        if loc then
+            innByZone[inn.mapID] = innByZone[inn.mapID] or {}
+            if inn.faction == "A" or inn.faction == "B" then
+                innByZone[inn.mapID].Alliance = innByZone[inn.mapID].Alliance or loc
+            end
+            if inn.faction == "H" or inn.faction == "B" then
+                innByZone[inn.mapID].Horde = innByZone[inn.mapID].Horde or loc
             end
         end
-        walkSecRows[i] = rowS
-        walkDistRows[i] = rowD
     end
+end
 
-    zoneOutputs[#zoneOutputs + 1] = {
-        uiMapID = uiMapID,
-        name = zMeta.name,
-        level = zMeta.level,
-        hearthLocIdx = hearthLocIdx,
-        quests = exportedQuests,
-        nodes = nodeList,
-        locs = locList,
-        synergies = synergies,
-        walkSec = walkSecRows,
-        planarDist = walkDistRows,
-    }
-    io.stderr:write(string.format("Exported %s (%d): %d quests, %d nodes, %d unique locs, %d synergies\n",
-        zMeta.name, uiMapID, #exportedQuests, #nodeList, #locList, #synergies))
+local fpByZone = {}
+for id, fn in pairs(net.FLIGHT_NODES or {}) do
+    if type(id) == "number" and fn.uiMapID then
+        local loc = {
+            uiMapID = fn.uiMapID,
+            instanceID = fn.instanceID,
+            wx = Round(fn.x, 1),
+            wy = Round(fn.y, 1),
+            mx = Round(fn.mapX or 50, 2),
+            my = Round(fn.mapY or 50, 2),
+        }
+        fpByZone[fn.uiMapID] = fpByZone[fn.uiMapID] or {}
+        if fn.faction == "Alliance" or fn.faction == "Neutral" then
+            fpByZone[fn.uiMapID].Alliance = fpByZone[fn.uiMapID].Alliance or loc
+        end
+        if fn.faction == "Horde" or fn.faction == "Neutral" then
+            fpByZone[fn.uiMapID].Horde = fpByZone[fn.uiMapID].Horde or loc
+        end
+    end
+end
+
+local exportedZones = {}
+for _, zID in ipairs(SortedKeys(zoneStats)) do
+    local zs = zoneStats[zID]
+    if zs.questCount >= 1 then
+        if zs.minLevel > 60 then zs.minLevel = 1 end
+        if zs.maxLevel < zs.minLevel then zs.maxLevel = zs.minLevel end
+        local inns = innByZone[zID] or {}
+        local fps = fpByZone[zID] or {}
+        local centA = zs.cntA > 0 and { uiMapID = zID, instanceID = zs.instanceID, wx = Round(zs.sumX_A / zs.cntA, 1), wy = Round(zs.sumY_A / zs.cntA, 1), mx = 50, my = 50 } or nil
+        local centH = zs.cntH > 0 and { uiMapID = zID, instanceID = zs.instanceID, wx = Round(zs.sumX_H / zs.cntH, 1), wy = Round(zs.sumY_H / zs.cntH, 1), mx = 50, my = 50 } or nil
+        local hearthA = inns.Alliance or fps.Alliance or centA or centH
+        local hearthH = inns.Horde or fps.Horde or centH or centA
+        exportedZones[#exportedZones + 1] = {
+            uiMapID = zID,
+            name = zs.name,
+            instanceID = zs.instanceID,
+            minLevel = zs.minLevel,
+            maxLevel = zs.maxLevel,
+            questCount = zs.questCount,
+            allianceQuests = zs.allianceQuests,
+            hordeQuests = zs.hordeQuests,
+            hearthA = hearthA,
+            hearthH = hearthH,
+        }
+    end
 end
 
 -- Serialize JSON
 local out = {}
 local function w(s) out[#out + 1] = s end
-local function encNumArr(arr, prec)
-    local parts = {}
-    for i = 1, #arr do parts[i] = tostring(prec and Round(arr[i], prec) or arr[i]) end
-    return "[" .. table.concat(parts, ",") .. "]"
+local function encLoc(l)
+    if not l then return "null" end
+    return string.format('{"m":%d,"i":%d,"wx":%.1f,"wy":%.1f,"mx":%.2f,"my":%.2f,"npc":%d}',
+        l.uiMapID or 0, l.instanceID or 1, l.wx or 0, l.wy or 0, l.mx or 50, l.my or 50, l.npcID or 0)
 end
 
-w('{\n"generatedAt":"offline_export",\n"zones":[\n')
-for zi, z in ipairs(zoneOutputs) do
+w('{\n"generatedAt":"whole_world_forever_export",\n')
+
+-- Zones
+w('"zones":[\n')
+for zi, z in ipairs(exportedZones) do
     if zi > 1 then w(",\n") end
-    w("  {\n")
-    w(string.format('    "uiMapID":%d,"name":%s,"level":%d,"hearthLocIdx":%d,\n',
-        z.uiMapID, JsonEscape(z.name), z.level, z.hearthLocIdx - 1))
-
-    w('    "locs":[')
-    for li, l in ipairs(z.locs) do
-        if li > 1 then w(",") end
-        w(string.format('{"x":%.2f,"y":%.2f}', l.mapX, l.mapY))
-    end
-    w("],\n")
-
-    w('    "nodes":[\n')
-    for ni, n in ipairs(z.nodes) do
-        if ni > 1 then w(",\n") end
-        w(string.format('      {"id":%s,"kind":%s,"qID":%d,"locIdx":%d,"workSec":%.2f,"npcID":%d,"itemID":%d,"targetIDs":%s}',
-            JsonEscape(n.id), JsonEscape(n.kind), n.qID, n.locIdx - 1, n.workSec, n.npcID or 0, n.itemID or 0, encNumArr(n.targetIDs or {})))
-    end
-    w('\n    ],\n')
-
-    w('    "quests":[\n')
-    for qi, q in ipairs(z.quests) do
-        if qi > 1 then w(",\n") end
-        local obZero = {}
-        for k, v in ipairs(q.objNodes) do obZero[k] = v - 1 end
-        w(string.format('      {"qID":%d,"name":%s,"minLevel":%d,"questLevel":%d,"rewardXP":%d,"isElite":%s,"isDirectTurnin":%s,"downstreamCount":%d,"pickupNode":%d,"turninNode":%d,"objNodes":%s,"prereqAll":%s,"prereqAny":%s,"unlocks":%s}',
-            q.qID, JsonEscape(q.name), q.minLevel, q.questLevel, q.rewardXP,
-            q.isElite and "true" or "false", q.isDirectTurnin and "true" or "false",
-            q.downstreamCount, q.pickupNode - 1, q.turninNode - 1,
-            encNumArr(obZero), encNumArr(q.prereqAll), encNumArr(q.prereqAny), encNumArr(q.unlocks)))
-    end
-    w('\n    ],\n')
-
-    w('    "synergies":[\n')
-    for si, s in ipairs(z.synergies) do
-        if si > 1 then w(",\n") end
-        w(string.format('      {"pQID":%d,"oNodeID":%s,"kind":%s,"saveSec":%.2f}',
-            s.pQID, JsonEscape(s.oNodeID), JsonEscape(s.kind), s.saveSec))
-    end
-    w('\n    ],\n')
-
-    w('    "walkSec":[')
-    for ri, row in ipairs(z.walkSec) do
-        if ri > 1 then w(",") end
-        w(encNumArr(row, 2))
-    end
-    w("],\n")
-
-    w('    "planarDist":[')
-    for ri, row in ipairs(z.planarDist) do
-        if ri > 1 then w(",") end
-        w(encNumArr(row, 1))
-    end
-    w("]\n  }")
+    w(string.format('  {"uiMapID":%d,"name":%s,"instanceID":%d,"minLevel":%d,"maxLevel":%d,"questCount":%d,"allianceQuests":%d,"hordeQuests":%d,"hearthA":%s,"hearthH":%s}',
+        z.uiMapID, JsonEscape(z.name), z.instanceID, z.minLevel, z.maxLevel, z.questCount, z.allianceQuests, z.hordeQuests, encLoc(z.hearthA), encLoc(z.hearthH)))
 end
-w("\n]}\n")
+w('\n],\n')
+
+-- Travel Network (flightNodes, flightEdges, transports, teleports, geodesic)
+w('"travel":{\n  "flightNodes":[\n')
+local fpKeys = SortedKeys(net.FLIGHT_NODES or {})
+local fpWritten = 0
+for _, id in ipairs(fpKeys) do
+    local fn = net.FLIGHT_NODES[id]
+    if fn and IsFiniteNum(fn.x) and IsFiniteNum(fn.y) then
+        if fpWritten > 0 then w(",\n") end
+        fpWritten = fpWritten + 1
+        local dtStr = "{}"
+        if fn.directTargets then
+            local parts = {}
+            for _, tid in ipairs(SortedKeys(fn.directTargets)) do
+                parts[#parts + 1] = string.format('"%s":%d', tostring(tid), fn.directTargets[tid])
+            end
+            dtStr = "{" .. table.concat(parts, ",") .. "}"
+        end
+        w(string.format('    {"id":%s,"name":%s,"faction":%s,"uiMapID":%d,"instanceID":%d,"wx":%.1f,"wy":%.1f,"mx":%.2f,"my":%.2f,"druidOnly":%s,"directTargets":%s}',
+            JsonEscape(tostring(id)), JsonEscape(fn.name), JsonEscape(fn.faction or "Neutral"),
+            fn.uiMapID or 0, fn.instanceID or 1, fn.x, fn.y, fn.mapX or 50, fn.mapY or 50,
+            fn.druidOnly and "true" or "false", dtStr))
+    end
+end
+w('\n  ],\n  "flightEdges":{\n')
+local feSrcKeys = SortedKeys(CR.Data and CR.Data.FlightPaths or {})
+for si, srcID in ipairs(feSrcKeys) do
+    if si > 1 then w(",\n") end
+    local targets = CR.Data.FlightPaths[srcID]
+    local parts = {}
+    for _, dstID in ipairs(SortedKeys(targets)) do
+        local e = targets[dstID]
+        if e and IsFiniteNum(e.s) then
+            parts[#parts + 1] = string.format('"%s":%.1f', tostring(dstID), e.s)
+        end
+    end
+    w(string.format('    "%s":{%s}', tostring(srcID), table.concat(parts, ",")))
+end
+w('\n  },\n  "transports":[\n')
+for ti, tr in ipairs(net.TRANSPORTS or {}) do
+    if ti > 1 then w(",\n") end
+    local fLoc = ProjectLoc(tr.from, tr.from and tr.from.uiMapID)
+    local tLoc = ProjectLoc(tr.to, tr.to and tr.to.uiMapID)
+    w(string.format('    {"id":%s,"kind":%s,"faction":%s,"bidirectional":%s,"seconds":%.1f,"from":%s,"to":%s}',
+        JsonEscape(tr.id), JsonEscape(tr.kind), JsonEscape(tr.faction or "Neutral"),
+        tr.bidirectional and "true" or "false", tr.seconds or 180, encLoc(fLoc), encLoc(tLoc)))
+end
+w('\n  ],\n  "teleports":[\n')
+for ti, tp in ipairs(net.TELEPORTS or {}) do
+    if ti > 1 then w(",\n") end
+    local toLoc = ProjectLoc(tp.to, tp.to and tp.to.uiMapID)
+    w(string.format('    {"spellID":%d,"name":%s,"faction":%s,"classFile":%s,"castSeconds":%.1f,"to":%s}',
+        tp.spellID or 0, JsonEscape(tp.name), JsonEscape(tp.faction or "Neutral"),
+        JsonEscape(tp.classFile or ""), tp.castSeconds or 12, encLoc(toLoc)))
+end
+w('\n  ],\n  "geodesic":{\n')
+local geoInstKeys = SortedKeys(CR.PrebuiltGeodesic or {})
+local geoWritten = 0
+for _, instID in ipairs(geoInstKeys) do
+    local pg = CR.PrebuiltGeodesic[instID]
+    if type(pg) == "table" and (pg.n or 0) > 0 then
+        if geoWritten > 0 then w(",\n") end
+        geoWritten = geoWritten + 1
+        w(string.format('    "%d":{"n":%d,"nx":%s,"ny":%s,"nm":%s,"adj":[',
+            instID, pg.n, encNumArr(pg.nx, 0), encNumArr(pg.ny, 0), encNumArr(pg.nm, 0)))
+        for vi = 1, pg.n do
+            if vi > 1 then w(",") end
+            w(encNumArr(pg.adj[vi] or {}))
+        end
+        w(']}')
+    end
+end
+w('\n  }\n},\n')
+
+-- World Quests
+w('"quests":[\n')
+for qi, q in ipairs(exportedQuests) do
+    if qi > 1 then w(",\n") end
+    w(string.format('  {"qID":%d,"name":%s,"z":%d,"f":%s,"cm":%d,"ml":%d,"ql":%d,"xp":%d,"dx":%d,"dc":%d,"el":%s,"dt":%s,"pw":%.1f,"tw":%.1f,"p":%s,"t":%s,"pa":%s,"po":%s,"ul":%s,"ob":[',
+        q.qID, JsonEscape(q.name), q.zoneMapID, JsonEscape(q.faction), q.classMask,
+        q.minLevel, q.questLevel, q.rewardXP, q.downstreamXP, q.downstreamCount,
+        q.isElite and "true" or "false", q.isDirectTurnin and "true" or "false",
+        q.pickupWorkSec, q.turninWorkSec, encLoc(q.pickupLoc), encLoc(q.turninLoc),
+        encNumArr(q.prereqAll), encNumArr(q.prereqAny), encNumArr(q.unlocks)))
+    for oi, ob in ipairs(q.objectives) do
+        if oi > 1 then w(",") end
+        w(string.format('{"id":%s,"k":%s,"w":%.1f,"item":%d,"tids":%s,"l":%s}',
+            JsonEscape(ob.id), JsonEscape(ob.kind), ob.workSec, ob.itemID,
+            encNumArr(ob.targetIDs or {}), encLoc(ob.loc)))
+    end
+    w(']}')
+end
+w('\n],\n')
+
+-- Synergies
+w('"synergies":[\n')
+for si, s in ipairs(synergies) do
+    if si > 1 then w(",\n") end
+    w(string.format('  {"pQID":%d,"oNodeID":%s,"kind":%s,"saveSec":%.1f}',
+        s.pQID, JsonEscape(s.oNodeID), JsonEscape(s.kind), s.saveSec))
+end
+w('\n]\n}\n')
 
 local dir = outPath:match("^(.*)[/\\][^/\\]+$")
 if dir and dir ~= "" then
@@ -411,4 +579,5 @@ end
 local f = assert(io.open(outPath, "w"), "Could not open " .. outPath)
 f:write(table.concat(out))
 f:close()
-io.stderr:write("Wrote " .. outPath .. "\n")
+io.stderr:write(string.format("World Export Complete: %d zones, %d quests, %d synergies -> %s\n",
+    #exportedZones, #exportedQuests, #synergies, outPath))
