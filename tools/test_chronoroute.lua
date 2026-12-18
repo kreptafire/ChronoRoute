@@ -19499,4 +19499,189 @@ do
     oracle:ClearCache()
 end
 
+do
+    print("[Test 121] Lua 5.1 coroutine yield safety in MeasureGeodesicWalkYards, surface-snap retry, and EventBus preview walkDetour")
+
+    local CR = _G.ChronoRoute
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local ora = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local net = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+    local arr = assert(CR.Navigation.Arrow, "Arrow required")
+    local rqt = assert(CR.Automation.RouteQuestTracker, "RouteQuestTracker required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+
+    local savedLibStub = _G.LibStub
+    local savedDbgStop = _G.debugprofilestop
+    local savedIsIndoors = _G.IsIndoors
+
+    local pHyjal = { uiMapID = 2482, instanceID = 1, x = 62.2, y = 61.7, mapX = 62.2, mapY = 61.7, coordSpace = "map" }
+    local locWindswept = { uiMapID = 2482, instanceID = 1, x = 50.84, y = 58.22, mapX = 50.84, mapY = 58.22, coordSpace = "map" }
+    local locTarnished = { uiMapID = 2482, instanceID = 1, x = 54.48, y = 63.91, mapX = 54.48, mapY = 63.91, coordSpace = "map" }
+    local locOldstone = { uiMapID = 2482, instanceID = 1, x = 73.34, y = 81.88, mapX = 73.34, mapY = 81.88, coordSpace = "map" }
+    local wWindswept = net:ToWorldPos(locWindswept)
+    local wTarnished = net:ToWorldPos(locTarnished)
+
+    -- Case 1: Real coroutine.yield inside LibAPRNavigation engine.Route work() during RouteSolver:CreateSolveJob
+    local fakeNowMs = 1000
+    _G.debugprofilestop = function() return fakeNowMs end
+    _G.IsIndoors = function() return false end
+
+    local fakeEngine1 = {
+        HasMap = function(inst) return inst == 1 end,
+        Route = function(inst, fromA, toA, opts, work)
+            if type(work) == "function" then
+                fakeNowMs = fakeNowMs + 10 -- exceed 6.5ms slice budget so maybeYield() actually calls coroutine.yield()!
+                work()
+            end
+            local isCliffTarget = (((toA.x - wWindswept.x) ^ 2 + (toA.y - wWindswept.y) ^ 2) < 900)
+                or (((toA.x - wTarnished.x) ^ 2 + (toA.y - wTarnished.y) ^ 2) < 900)
+            local d = isCliffTarget and 3400 or math.sqrt((toA.x - fromA.x) ^ 2 + (toA.y - fromA.y) ^ 2)
+            return { state = "ready", yards = d, path = { fromA, toA } }
+        end,
+    }
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then return { ForeverNavigation = fakeEngine1 } end
+        return type(savedLibStub) == "function" and savedLibStub(name) or nil
+    end
+
+    local g1 = qg:New():BuildFromRecords({
+        [93827] = {
+            questID = 93827, name = "Windswept Wards", minLevel = 54, questLevel = 58, rewardXP = 8000, zoneMapID = 2482,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 18.52, y = 78.6, coordSpace = "map" } },
+            finishers = { { uiMapID = 2482, instanceID = 1, x = 18.52, y = 78.6, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "loot", estimatedWorkSeconds = 50, locations = { locWindswept } } },
+        },
+        [96252] = {
+            questID = 96252, name = "Tarnished Treasures", minLevel = 55, questLevel = 58, rewardXP = 6000, zoneMapID = 2482,
+            starters = { locTarnished }, finishers = { locTarnished },
+            objectives = { { index = 1, kind = "loot", estimatedWorkSeconds = 40, locations = { locWindswept } } },
+        },
+        [96131] = {
+            questID = 96131, name = "An Oldstone But An Old Friend", minLevel = 54, questLevel = 58, rewardXP = 6000, zoneMapID = 2482,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 48.26, y = 85.72, coordSpace = "map" } },
+            finishers = { locOldstone },
+            objectives = {},
+        },
+    })
+    local snap1 = {
+        flavor = "forever", level = 58, faction = "Alliance", position = pHyjal,
+        questLogCap = 40, questLogCount = 26, freeLogSlots = 14,
+        hearthReady = false, knownFlightNodes = { [559] = true, [3242] = true }, completedQuests = {}, reputations = {},
+        activeQuests = {
+            [93827] = { questID = 93827, isComplete = false, objectives = { { text = "0/16", finished = false } } },
+            [96131] = { questID = 96131, isComplete = true, objectives = {} },
+        },
+    }
+    ora:ClearCache()
+    local col1 = lc:Collapse(g1, snap1, {})
+    local job1 = rs:CreateSolveJob(col1, sc:Build(col1, false), snap1, { mode = "auto", autoPreset = "leveling" }, ora)
+    local steps1 = 0
+    while job1.status == "running" do
+        steps1 = steps1 + 1
+        job1:Step()
+    end
+    assertTrue(job1.error == nil and job1.plan ~= nil, "Case 1: Solve job yielding inside engine.Route must not error (err=" .. tostring(job1.error) .. ")")
+    assertTrue(steps1 > 1, "Case 1: Solve job must yield across steps during geodesic probes (steps=" .. tostring(steps1) .. ")")
+    assertEq(ora:LookupGeodesicWalkYards(pHyjal, locWindswept), 3400, "Case 1: Must record 3400y for Windswept Wards despite yield")
+    assertEq(ora:LookupGeodesicWalkYards(pHyjal, locTarnished), 3400, "Case 1: Must record 3400y for Tarnished Treasures despite yield")
+    assertEq(job1.plan.orderedNodes[1].id, "turnin:96131",
+        "Case 1: Must choose Oldstone turn-in ahead of mountain-blocked Windswept Wards / Tarnished Treasures (got " .. tostring(job1.plan.orderedNodes[1] and job1.plan.orderedNodes[1].id) .. ")")
+
+    -- Case 2: Surface-snap retry strips bad Z after unavailable/surface and caches probed yards
+    local surfaceAttempts = 0
+    fakeEngine1.Route = function(inst, fromA, toA)
+        surfaceAttempts = surfaceAttempts + 1
+        if toA.z == 120 then
+            return { state = "unavailable", reason = "surface" }
+        end
+        return { state = "ready", yards = 1120, path = { fromA, toA } }
+    end
+    ora:ClearCache()
+    local snapDest = { uiMapID = 2482, instanceID = 1, x = 58.0, y = 78.0, mapX = 58.0, mapY = 78.0, z = 120, coordSpace = "map" }
+    local y2, f2 = tp:MeasureGeodesicWalkYards(pHyjal, snapDest, snap1)
+    assertTrue(f2 == true and y2 == 1120 and surfaceAttempts >= 2, "Case 2: Surface-snap retry must strip Z and resolve 1120y (got y=" .. tostring(y2) .. ", attempts=" .. tostring(surfaceAttempts) .. ")")
+    assertEq(ora:LookupGeodesicWalkYards(pHyjal, snapDest), 1120, "Case 2: Surface-recovered geodesic distance must be cached in TravelOracle")
+
+    -- Case 3: EventBus preserves original planned seconds across preview (isFinal=false) so final (isFinal=true) still fires walkDetour
+    _G.LibStub = savedLibStub
+    local savedReqPath, savedCancel = tp.RequestPath, tp.Cancel
+    local savedMLSetAreas, savedMLSetRoute, savedMLSetTgt = ml.SetObjectiveAreas, ml.SetRoute, ml.SetTargetMarker
+    local savedArrSet, savedRqtOn, savedRqtHi, savedTDRef = arr.SetTarget, rqt.OnPlanUpdated, rqt.UpdateActiveHighlights, td.Refresh
+    local savedMarkDirty = eb.MarkDirty
+    local savedPlan, savedSnap, savedAreaRes = CR.currentPlan, CR.lastSnapshot, CR.lastAreaRes
+    local savedJourney, savedLegIdx = CR.activeJourney, CR.activeLegIdx
+    local savedReplanKey, savedReplanSeen, savedReplanAt, savedReplanOrd = eb._geodesicReplanKey, eb._geodesicReplanSeen, eb._lastGeodesicReplanAt, eb._geodesicReplanOrder
+    local savedAreasKey, savedAreasRes, savedPoiSig = eb._lastAreasKey, eb._lastAreasResult, eb._lastActiveNativePOISig
+
+    local capturedOnReady = nil
+    local dirtyReasons = {}
+    tp.RequestPath = function(_, _, _, _, _, cb) capturedOnReady = cb; return true end
+    tp.Cancel = function() end
+    ml.SetObjectiveAreas = function() end
+    ml.SetRoute = function() end
+    ml.SetTargetMarker = function() end
+    arr.SetTarget = function() end
+    rqt.OnPlanUpdated = function() end
+    rqt.UpdateActiveHighlights = function() end
+    td.Refresh = function() end
+    eb.MarkDirty = function(_, reason) if reason then dirtyReasons[reason] = true end end
+    eb._geodesicReplanKey = nil
+    eb._geodesicReplanSeen = {}
+    eb._lastGeodesicReplanAt = nil
+    eb._geodesicReplanOrder = {}
+    eb._lastAreasKey = nil
+    eb._lastAreasResult = nil
+    eb._lastActiveNativePOISig = {}
+
+    local nearTurn = { uiMapID = 2482, instanceID = 1, x = 72.0, y = 61.7, mapX = 72.0, mapY = 61.7, coordSpace = "map" } -- ~392y walk (~35s)
+    local g3 = qg:New():BuildFromRecords({
+        [999210] = {
+            questID = 999210, name = "Detour Turnin", minLevel = 54, questLevel = 58, rewardXP = 6000, zoneMapID = 2482,
+            starters = { nearTurn }, finishers = { nearTurn }, objectives = {},
+        },
+    })
+    local snap3 = {
+        flavor = "forever", level = 58, faction = "Alliance", position = pHyjal,
+        knownFlightNodes = {}, activeQuests = { [999210] = { questID = 999210, isComplete = true, objectives = {} } },
+    }
+    ora:ClearCache()
+    local plan3 = { mode = "auto", preset = "leveling", graph = g3, orderedNodes = { g3.nodes["turnin:999210"] } }
+    eb:DispatchPlan(plan3, snap3)
+    assertTrue(type(capturedOnReady) == "function", "Case 3: DispatchPlan must register RequestPath callback")
+    local wStart = net:ToWorldPos(pHyjal)
+    local detourPath = {
+        { instanceID = 1, x = wStart.x, y = wStart.y },
+        { instanceID = 1, x = wStart.x + 1700, y = wStart.y },
+        { instanceID = 1, x = wStart.x + 3400, y = wStart.y },
+    }
+    capturedOnReady(detourPath, false) -- preview first!
+    assertEq(dirtyReasons["geodesic_walk_replan"], nil, "Case 3: Preview (isFinal=false) must not fire replan early")
+    assertTrue(CR.activeJourney and CR.activeJourney.legs[1] and CR.activeJourney.legs[1]._origPlannedSeconds
+        and CR.activeJourney.legs[1]._origPlannedSeconds < 50,
+        "Case 3: Preview must preserve original planned seconds in _origPlannedSeconds")
+    capturedOnReady(detourPath, true) -- final arrives with same 3400y length!
+    assertEq(dirtyReasons["geodesic_walk_replan"], true,
+        "Case 3: Final (isFinal=true) after preview must still detect detour vs _origPlannedSeconds and fire geodesic_walk_replan")
+
+    -- Restore globals cleanly
+    _G.LibStub = savedLibStub
+    _G.debugprofilestop = savedDbgStop
+    _G.IsIndoors = savedIsIndoors
+    tp.RequestPath, tp.Cancel = savedReqPath, savedCancel
+    ml.SetObjectiveAreas, ml.SetRoute, ml.SetTargetMarker = savedMLSetAreas, savedMLSetRoute, savedMLSetTgt
+    arr.SetTarget, rqt.OnPlanUpdated, rqt.UpdateActiveHighlights, td.Refresh = savedArrSet, savedRqtOn, savedRqtHi, savedTDRef
+    eb.MarkDirty = savedMarkDirty
+    CR.currentPlan, CR.lastSnapshot, CR.lastAreaRes = savedPlan, savedSnap, savedAreaRes
+    CR.activeJourney, CR.activeLegIdx = savedJourney, savedLegIdx
+    eb._geodesicReplanKey, eb._geodesicReplanSeen, eb._lastGeodesicReplanAt, eb._geodesicReplanOrder = savedReplanKey, savedReplanSeen, savedReplanAt, savedReplanOrd
+    eb._lastAreasKey, eb._lastAreasResult, eb._lastActiveNativePOISig = savedAreasKey, savedAreasRes, savedPoiSig
+    ora:ClearCache()
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

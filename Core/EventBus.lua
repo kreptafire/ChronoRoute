@@ -962,7 +962,10 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                 local sp = (snapshot and snapshot.travelSpeedYPS)
                                     or (CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.GROUND_SPEED_YPS)
                                     or 11.2
-                                local prevSec = curLeg.seconds
+                                if curLeg._origPlannedSeconds == nil and type(curLeg.seconds) == "number" then
+                                    curLeg._origPlannedSeconds = curLeg.seconds
+                                end
+                                local prevSec = curLeg._origPlannedSeconds or curLeg.seconds
                                 local newSec = pathLen / math.max(1, sp)
                                 curLeg.pathLengthYards = pathLen
                                 curLeg.seconds = newSec

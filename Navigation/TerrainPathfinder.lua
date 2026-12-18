@@ -599,7 +599,7 @@ function TerrainPathfinder:AvoidHostileHubs(rawPath, fromPos, toPos, inst, facti
             local py = wy + (oy or 0) * d
             local probe = { instanceID = inst, x = px, y = py }
             if hasHeight then
-                local okH, h = pcall(engine.Height, inst, probe, nil, work)
+                local okH, h = pcall(engine.Height, inst, probe)
                 if okH and h ~= nil then
                     return { instanceID = inst, x = px, y = py, z = h }
                 end
@@ -909,7 +909,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
             local hasHeightFn = type(engine.Height) == "function"
             local function hasSurface(pt)
                 if not hasHeightFn then return true end
-                local okH, h = pcall(engine.Height, inst, pt, nil, work)
+                local okH, h = pcall(engine.Height, inst, pt)
                 return okH and h ~= nil
             end
 
@@ -1123,6 +1123,7 @@ function TerrainPathfinder:MeasureGeodesicWalkYards(fromPos, toPos, snapshot, yi
         x = wFrom.x,
         y = wFrom.y,
         z = fromPos.z or wFrom.z,
+        indoors = (_G.IsIndoors and _G.IsIndoors() == true) or nil,
     }
     local toArg = {
         instanceID = inst,
@@ -1152,8 +1153,41 @@ function TerrainPathfinder:MeasureGeodesicWalkYards(fromPos, toPos, snapshot, yi
         end
     end
     local work = (type(yieldFn) == "function") and yieldFn or nil
-    local okR, res = pcall(engine.Route, inst, fromArg, toArg, probeOpts, work)
-    if not okR or type(res) ~= "table" then
+    local function runRoute(fArg, tArg)
+        probeOpts.walkingOrigin = fArg
+        probeOpts.walkingGoal = tArg
+        if work then
+            return engine.Route(inst, fArg, tArg, probeOpts, work)
+        end
+        local okR, r = pcall(engine.Route, inst, fArg, tArg, probeOpts, nil)
+        return okR and r or nil
+    end
+    local res = runRoute(fromArg, toArg)
+    if type(res) == "table" and res.state == "unavailable" and res.reason == "surface" then
+        if toArg.z ~= nil then
+            res = runRoute(fromArg, { instanceID = inst, x = toArg.x, y = toArg.y })
+        end
+        if type(res) == "table" and res.state == "unavailable" and res.reason == "surface" then
+            local dx = (fromArg.x or 0) - (toArg.x or 0)
+            local dy = (fromArg.y or 0) - (toArg.y or 0)
+            local len = math.sqrt(dx * dx + dy * dy)
+            local ux = (len > 0.001) and (dx / len) or 1
+            local uy = (len > 0.001) and (dy / len) or 0
+            local offsets = {
+                { ux * 10, uy * 10 },
+                { -uy * 10, ux * 10 },
+            }
+            for _, off in ipairs(offsets) do
+                local probeTo = { instanceID = inst, x = toArg.x + off[1], y = toArg.y + off[2] }
+                local cand = runRoute(fromArg, probeTo)
+                if type(cand) == "table" and (cand.state == "ready" or cand.state == "partial" or cand.state == "no_path") then
+                    res = cand
+                    break
+                end
+            end
+        end
+    end
+    if type(res) ~= "table" then
         return nil, false
     end
     if res.state == "ready" and type(res.path) == "table" and #res.path >= 2 then
