@@ -26,27 +26,41 @@ end
 local opts = parseArgs(arg)
 
 local addOnsRoot = "..\\"
-local navBase = addOnsRoot .. "LibAPRNavigation\\LibAPRNavigation-1.0\\"
+local function firstExisting(candidates)
+    for _, p in ipairs(candidates) do
+        local f = io.open(p, "r")
+        if f then
+            f:close()
+            return p
+        end
+    end
+    return nil
+end
+
+local navBase = "Libs\\LibAPRNavigation-1.0\\"
+do
+    local f = io.open(navBase .. "Core.lua", "r")
+    if f then
+        f:close()
+    else
+        navBase = addOnsRoot .. "LibAPRNavigation\\LibAPRNavigation-1.0\\"
+    end
+end
 
 -- Load LibStub + LibDeflate for zlib nav decompression
-dofile(addOnsRoot .. "LibAPRNavigation\\LibStub.lua")
+local libStubPath = assert(
+    firstExisting({ "Libs\\LibStub\\LibStub.lua", addOnsRoot .. "LibAPRNavigation\\LibStub.lua" }),
+    "Could not locate LibStub.lua"
+)
+dofile(libStubPath)
 local deflateCandidates = {
     addOnsRoot .. "LiteMount\\Libs\\LibDeflate\\LibDeflate.lua",
     addOnsRoot .. "Details\\Libs\\LibDeflate\\LibDeflate.lua",
     addOnsRoot .. "DandersFrames\\Libs\\LibDeflate\\LibDeflate.lua",
     addOnsRoot .. "BetterBlizzFrames\\libs\\LibDeflate\\LibDeflate.lua",
 }
-local loadedDeflate = false
-for _, p in ipairs(deflateCandidates) do
-    local f = io.open(p, "r")
-    if f then
-        f:close()
-        dofile(p)
-        loadedDeflate = true
-        break
-    end
-end
-assert(loadedDeflate, "Could not locate LibDeflate.lua in sibling AddOns")
+local deflatePath = assert(firstExisting(deflateCandidates), "Could not locate LibDeflate.lua in sibling AddOns")
+dofile(deflatePath)
 local LibDeflate = LibStub("LibDeflate")
 
 local b64chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"

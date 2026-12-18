@@ -51,22 +51,32 @@ do
         local content = f:read("*a")
         f:close()
         assertTrue(content:find(entry.expect, 1, true) ~= nil, entry.file .. " must declare interface " .. entry.expect)
+        local optDeps = content:match("##%s*OptionalDeps:%s*([^\r\n]+)") or ""
+        assertTrue(not optDeps:find("LibAPRNavigation", 1, true), entry.file .. " OptionalDeps must not list LibAPRNavigation")
+        assertTrue(not optDeps:find("APR", 1, true), entry.file .. " OptionalDeps must not list APR")
         local sharedList = {}
         local allFiles = {}
         local dataCount = 0
         for line in content:gmatch("[^\r\n]+") do
             local trimmed = line:match("^%s*(.-)%s*$")
-            if trimmed ~= "" and trimmed:sub(1, 1) ~= "#" and trimmed:match("%.lua$") then
+            if trimmed ~= "" and trimmed:sub(1, 1) ~= "#" then
                 local norm = trimmed:gsub("\\", "/")
-                allFiles[#allFiles + 1] = norm
-                if norm:match("^Data/Graph_") then
-                    dataCount = dataCount + 1
-                elseif not norm:match("^Data/QuestTips_") then
+                if norm:match("%.lua$") then
+                    allFiles[#allFiles + 1] = norm
+                    if norm:match("^Data/Graph_") then
+                        dataCount = dataCount + 1
+                    elseif not norm:match("^Data/QuestTips_") then
+                        sharedList[#sharedList + 1] = norm
+                    end
+                    local check = io.open(norm, "r")
+                    assertTrue(check ~= nil, "TOC references missing file: " .. norm)
+                    check:close()
+                elseif norm:match("%.xml$") then
                     sharedList[#sharedList + 1] = norm
+                    local check = io.open(norm, "r")
+                    assertTrue(check ~= nil, "TOC references missing XML: " .. norm)
+                    check:close()
                 end
-                local check = io.open(norm, "r")
-                assertTrue(check ~= nil, "TOC references missing file: " .. norm)
-                check:close()
             end
         end
         assertEq(dataCount, 1, entry.file .. " must load exactly 1 flavor prebuilt graph")
@@ -81,11 +91,13 @@ do
 
     -- Load every module in Camelot TOC order
     _G.ChronoRoute = nil
+    _G.LibStub = nil
     _G.SLASH_CHRONOROUTE1 = nil
     _G.SlashCmdList = {}
     for _, path in ipairs(camelotFiles) do
         LoadFile(path)
     end
+    assertTrue(type(_G.LibStub) == "table" and type(_G.LibStub.NewLibrary) == "function", "Embedded LibStub must load from TOC")
     assertTrue(type(_G.ChronoRoute) == "table", "ChronoRoute namespace must initialize")
     assertTrue(type(_G.ChronoRoute.PrebuiltGraphs.forever) == "table", "Graph_Forever must register on ChronoRoute.PrebuiltGraphs")
     local arrowAsset = assert(io.open("Assets/Arrow.blp", "rb"), "Assets/Arrow.blp must exist")
@@ -94,6 +106,9 @@ do
     iconAsset:close()
     local capAsset = assert(io.open("Assets/route-line-cap.tga", "rb"), "Assets/route-line-cap.tga must exist")
     capAsset:close()
+    -- Save embedded LibStub and reset _G.LibStub = nil so Tests 2-125 keep their clean mock baseline
+    _G.ChronoRoute._savedLibStub = _G.LibStub
+    _G.LibStub = nil
     -- Clear PrebuiltGraphs temporarily so Test 3 exercises runtime QuestieDB + BtWQuests providers
     _G.ChronoRoute._savedForeverPrebuilt = _G.ChronoRoute.PrebuiltGraphs.forever
     _G.ChronoRoute.PrebuiltGraphs.forever = nil
@@ -20493,6 +20508,115 @@ do
     _G.IsInInstance, _G.GetInstanceInfo = savedInInst, savedGetInstInfo
     CR.Config.Get, CR.Config.charDb = savedCfgGet125, savedCharDb125
     CR.lastSnapshot, CR.currentPlan = savedLastSnap125, savedCurPlan125
+end
+
+print("[Test 126] Internal vendored LibAPRNavigation-1.0 XML manifest, upgrade precedence, and engine isolation")
+do
+    -- 1. Recursively validate LibAPRNavigation.xml and both Terrain_[Game].xml flavors
+    local xmlVisited = {}
+    local scriptCount = 0
+    local function dirname(p)
+        return p:match("^(.*)/[^/]+$") or ""
+    end
+    local function joinPath(dir, rel)
+        local n = rel:gsub("\\", "/")
+        return dir ~= "" and (dir .. "/" .. n) or n
+    end
+    local function walkXml(xmlPath)
+        if xmlVisited[xmlPath] then return end
+        xmlVisited[xmlPath] = true
+        local f = assert(io.open(xmlPath, "r"), "Missing vendored XML: " .. xmlPath)
+        local body = f:read("*a")
+        f:close()
+        local baseDir = dirname(xmlPath)
+        for tag, attr in body:gmatch("<(%a+)%s+file=\"([^\"]+)\"") do
+            if tag == "Include" or tag == "Script" then
+                local targets = {}
+                if attr:find("[Game]", 1, true) then
+                    targets[#targets + 1] = attr:gsub("%[Game%]", "Camelot")
+                    targets[#targets + 1] = attr:gsub("%[Game%]", "Standard")
+                else
+                    targets[#targets + 1] = attr
+                end
+                for _, rel in ipairs(targets) do
+                    local full = joinPath(baseDir, rel)
+                    local fh = assert(io.open(full, "r"), "XML " .. xmlPath .. " references missing file: " .. full)
+                    fh:close()
+                    if tag == "Include" then
+                        walkXml(full)
+                    else
+                        scriptCount = scriptCount + 1
+                    end
+                end
+            end
+        end
+    end
+    walkXml("Libs/LibAPRNavigation-1.0/LibAPRNavigation.xml")
+    assertTrue(scriptCount > 180, "Vendored LibAPRNavigation XML manifest must reference >180 Lua scripts, got " .. tostring(scriptCount))
+
+    -- 2. Verify vendored Core.lua (minor 10046) supersedes older external LibAPRNavigation-1.0 and isolates CR._internalForeverNav
+    local savedLibStub126 = _G.LibStub
+    local savedStrmatch126 = _G.strmatch
+    local savedNavData126 = _G.APRForeverNavigationData
+    local savedIntLib126, savedIntEng126 = CR._internalNavLib, CR._internalForeverNav
+    local savedSlashCmd126, savedSlash126 = _G.SlashCmdList, _G.SLASH_CHRONOROUTE1
+
+    _G.LibStub = nil
+    _G.strmatch = string.match
+    _G.SlashCmdList = _G.SlashCmdList or {}
+    LoadFile("Libs/LibStub/LibStub.lua")
+
+    local extLib = assert(_G.LibStub:NewLibrary("LibAPRNavigation-1.0", 46), "Simulated external LibAPRNavigation-1.0 must register at minor 46")
+    extLib.modules = { services = 999 }
+    extLib.datasets = { forever = { stale = true } }
+    extLib.dataRevisions = { ["forever:services"] = 999 }
+    extLib.serviceRevisions = { forever = 999 }
+    extLib.serviceLocations = { forever = { { name = "StaleExternal" } } }
+    local staleExternalEngine = {
+        HasMap = function() return false end,
+        Route = function() return {} end,
+    }
+    extLib.ForeverNavigation = staleExternalEngine
+
+    LoadFile("Libs/LibAPRNavigation-1.0/Core.lua")
+    LoadFile("Libs/LibAPRNavigation-1.0/Services.lua")
+    LoadFile("Libs/LibAPRNavigation-1.0/Terrain/ForeverBaseData.lua")
+    LoadFile("Libs/LibAPRNavigation-1.0/Terrain/ForeverBaseDetail.lua")
+    LoadFile("Libs/LibAPRNavigation-1.0/Terrain/ForeverBase.lua")
+
+    local upgradedLib, upgradedMinor = _G.LibStub("LibAPRNavigation-1.0")
+    assertEq(upgradedLib, extLib, "Vendored LibAPRNavigation-1.0 must upgrade the registered LibStub table in-place")
+    assertEq(upgradedMinor, 10046, "Vendored LibAPRNavigation-1.0 minor version must be 10046")
+    assertEq(upgradedLib._crInternal, true, "Vendored LibAPRNavigation-1.0 must set _crInternal = true")
+    assertEq(upgradedLib.serviceRevisions.forever, nil, "Upgrading from external <10000 copy must clear stale serviceRevisions")
+    assertEq(upgradedLib.datasets.forever, nil, "Upgrading from external <10000 copy must clear stale datasets")
+    assertEq(upgradedLib.modules.services, 14, "Vendored Services.lua must re-register after external module state reset")
+    assertTrue(type(upgradedLib.ForeverNavigation) == "table" and upgradedLib.ForeverNavigation ~= staleExternalEngine,
+        "Vendored ForeverBaseData/ForeverBase must replace stale external ForeverNavigation engine")
+
+    -- Snapshot via Core/Init.lua and verify TerrainPathfinder stays isolated if an external script later mutates lib.ForeverNavigation
+    LoadFile("Core/Init.lua")
+    assertEq(CR._internalNavLib, upgradedLib, "Core/Init must snapshot CR._internalNavLib")
+    assertEq(CR._internalForeverNav, upgradedLib.ForeverNavigation, "Core/Init must snapshot CR._internalForeverNav")
+    _G.APRForeverNavigationData = { [0] = { format = "base", ready = true } }
+    upgradedLib.ForeverNavigation = staleExternalEngine
+    local tp126 = CR.Navigation.TerrainPathfinder
+    assertEq(tp126:IsAvailable(0), true, "TerrainPathfinder must prefer snapshotted CR._internalForeverNav over post-load clobber")
+
+    -- Verify test LibStub mocks continue to override cleanly
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then
+            return { ForeverNavigation = staleExternalEngine }
+        end
+        return nil
+    end
+    assertEq(tp126:IsAvailable(0), false, "TerrainPathfinder must still honor external/test _G.LibStub mock tables")
+
+    _G.LibStub = savedLibStub126
+    _G.strmatch = savedStrmatch126
+    _G.APRForeverNavigationData = savedNavData126
+    CR._internalNavLib, CR._internalForeverNav = savedIntLib126, savedIntEng126
+    _G.SlashCmdList, _G.SLASH_CHRONOROUTE1 = savedSlashCmd126, savedSlash126
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

@@ -31,7 +31,7 @@ local function GetEngine()
     if not _G.LibStub then return nil end
     local ok, lib = pcall(_G.LibStub, "LibAPRNavigation-1.0", true)
     if not ok or type(lib) ~= "table" then return nil end
-    local eng = lib.ForeverNavigation
+    local eng = (lib == CR._internalNavLib and CR._internalForeverNav) or lib.ForeverNavigation
     if type(eng) == "table" and type(eng.Route) == "function" and type(eng.HasMap) == "function" then
         return eng
     end

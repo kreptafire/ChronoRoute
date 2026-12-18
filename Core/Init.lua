@@ -17,6 +17,14 @@ CR.UI = CR.UI or {}
 CR.Config = CR.Config or {}
 CR.EventBus = CR.EventBus or {}
 
+if _G.LibStub then
+    local ok, navLib = pcall(_G.LibStub, "LibAPRNavigation-1.0", true)
+    if ok and type(navLib) == "table" and navLib._crInternal then
+        CR._internalNavLib = navLib
+        CR._internalForeverNav = navLib.ForeverNavigation
+    end
+end
+
 function CR.IsSafeNumber(v)
     if type(v) ~= "number" then return false end
     if _G.issecretvalue and _G.issecretvalue(v) then return false end
