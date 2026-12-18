@@ -18296,4 +18296,374 @@ do
     _G.ChronoRouteCharDB, cfg.charDb = savedCharDB114, savedCfgChar114
 end
 
+do
+    print("[Test 115] Connected-graph same-hub turn-in batching & turn-in unlock synergy (Revenge So Sweet / Hydra's Head)")
+
+    local CR = _G.ChronoRoute
+    local pbg = assert(CR.Providers.PrebuiltGraph, "PrebuiltGraph required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local cfg = { mode = "auto", autoPreset = "leveling" }
+    local modeSig = rs:ComputeModeSignature(cfg)
+
+    -- Case 1: Real Forever graph: 95379 (A Revenge So Sweet) ready + 95378 (The Hydra's Head, 3 objs) active at NPC 263757
+    local recsReal = {
+        [95319] = pbg:GetQuestRecord(95319, "forever"),
+        [95378] = pbg:GetQuestRecord(95378, "forever"),
+        [95379] = pbg:GetQuestRecord(95379, "forever"),
+        [96255] = pbg:GetQuestRecord(96255, "forever"),
+        [96322] = pbg:GetQuestRecord(96322, "forever"), -- pa={96255, 95379}
+        [96435] = pbg:GetQuestRecord(96435, "forever"),
+    }
+    local gReal = qg:New():BuildFromRecords(recsReal)
+    local npcLoc115 = recsReal[95379].finishers[1]
+
+    local snapKill = {
+        flavor = "forever", level = 58, faction = "Alliance",
+        position = { uiMapID = 2482, instanceID = 1, x = 49.17, y = 70.43, mapX = 49.17, mapY = 70.43, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 20, freeLogSlots = 20,
+        hearthReady = false, knownFlightNodes = {},
+        completedQuests = { [95319] = true },
+        reputations = {},
+        activeQuests = {
+            [95379] = { questID = 95379, isComplete = true, objectives = {} },
+            [95378] = {
+                questID = 95378, isComplete = false,
+                objectives = {
+                    { text = "0/1 Head 1", finished = false },
+                    { text = "0/1 Head 2", finished = false },
+                    { text = "0/1 Head 3", finished = false },
+                },
+            },
+        },
+    }
+    oracle:ClearCache()
+    local uLocked = rs:GetImmediateTurninUnlocks(95379, npcLoc115, gReal, nil, snapKill)
+    assertEq(#uLocked, 0, "96322 (pa={96255,95379}) must NOT unlock while 96255 is incomplete")
+    local snapWith96255 = {
+        flavor = snapKill.flavor, level = snapKill.level, faction = snapKill.faction, position = snapKill.position,
+        completedQuests = { [95319] = true, [96255] = true }, activeQuests = snapKill.activeQuests,
+    }
+    local uReady = rs:GetImmediateTurninUnlocks(95379, npcLoc115, gReal, nil, snapWith96255)
+    assertTrue(#uReady == 1 and uReady[1].questID == 96322, "Once 96255 is completed, turning in 95379 unlocks 96322")
+
+    local colKill = lc:Collapse(gReal, snapKill, {})
+    local cluKill = sc:Build(colKill, false)
+    local planKill = rs:CreateSolveJob(gReal ~= nil and colKill or nil, cluKill, snapKill, cfg, oracle):RunToCompletion()
+    assertTrue(planKill.orderedNodes[1].questID == 95378 and planKill.orderedNodes[1].kind == "objective",
+        "From kill spot, RouteSolver must finish Hydra's Head objectives before turnin:95379 (got " .. tostring(planKill.orderedNodes[1] and planKill.orderedNodes[1].id) .. ")")
+
+    -- Also when player is ~60y from NPC 263757 (48.9, 72.1): RouteSolver, Weave, and Stabilize keep obj:95378 before turnin:95379
+    local snapClose = {
+        flavor = snapKill.flavor, level = snapKill.level, faction = snapKill.faction,
+        position = { uiMapID = 2482, instanceID = 1, x = 48.9, y = 72.1, mapX = 48.9, mapY = 72.1, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 20, freeLogSlots = 20,
+        hearthReady = false, knownFlightNodes = {},
+        completedQuests = snapKill.completedQuests, reputations = {}, activeQuests = snapKill.activeQuests,
+    }
+    local colClose = lc:Collapse(gReal, snapClose, {})
+    local cluClose = sc:Build(colClose, false)
+    local planClose = rs:CreateSolveJob(colClose, cluClose, snapClose, cfg, oracle):RunToCompletion()
+    assertTrue(planClose.orderedNodes[1].questID == 95378 and planClose.orderedNodes[1].kind == "objective",
+        "At ~60y from NPC 263757, RouteSolver must still finish Hydra's Head before turnin:95379 (got " .. tostring(planClose.orderedNodes[1] and planClose.orderedNodes[1].id) .. ")")
+
+    local wClose = rs:WeaveEnRouteTurninsAndPickups({
+        gReal.nodes["obj:95378:1"], gReal.nodes["obj:95378:2"], gReal.nodes["obj:95378:3"],
+        gReal.nodes["turnin:95378"], gReal.nodes["turnin:95379"],
+    }, snapClose.position, colClose, snapClose, cfg, oracle, {})
+    assertTrue(wClose[1].questID == 95378 and wClose[1].kind == "objective",
+        "WeaveEnRouteTurninsAndPickups must not pull turnin:95379 ahead of sibling Hydra's Head objectives (got " .. tostring(wClose[1] and wClose[1].id) .. ")")
+
+    local prevStaleTurnin = {
+        mode = "auto", preset = "leveling", modeSignature = modeSig, originInstanceID = 1,
+        graph = gReal, activeQuestIDs = { 95378, 95379 },
+        orderedNodes = { gReal.nodes["turnin:95379"], gReal.nodes["obj:95378:1"], gReal.nodes["turnin:95378"] },
+    }
+    local stabClose = rs:StabilizePlan(prevStaleTurnin, planClose, colClose, snapClose, {
+        forceReplan = false, modeSignature = modeSig, oracle = oracle,
+    })
+    assertTrue(stabClose.orderedNodes[1].questID == 95378 and stabClose.orderedNodes[1].kind == "objective",
+        "StabilizePlan must drop stale turnin:95379 head when sibling Hydra's Head has no unlock synergy (got " .. tostring(stabClose.orderedNodes[1] and stabClose.orderedNodes[1].id) .. ")")
+
+    -- Case 2: 1-hop immediate follow-up with shared-mob synergy -> turns in early to grab overlapping follow-up
+    local hubLoc = { uiMapID = 2482, instanceID = 1, x = 50, y = 50, npcID = 77701, coordSpace = "map" }
+    local campLoc = { uiMapID = 2482, instanceID = 1, x = 65, y = 50, npcID = 88801, coordSpace = "map" }
+    local gSyn = qg:New():BuildFromRecords({
+        [999001] = { questID = 999001, name = "Ready Turnin T", minLevel = 54, questLevel = 57, zoneMapID = 2482, starters = { hubLoc }, finishers = { hubLoc }, objectives = {} },
+        [999002] = { questID = 999002, name = "Synergy Followup U", minLevel = 54, questLevel = 57, zoneMapID = 2482, prereqAll = { 999001 }, starters = { hubLoc }, finishers = { hubLoc }, objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 55, locations = { campLoc } } } },
+        [999003] = { questID = 999003, name = "Active Sibling W", minLevel = 54, questLevel = 57, zoneMapID = 2482, starters = { hubLoc }, finishers = { hubLoc }, objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 55, locations = { campLoc } } } },
+    })
+    local snapSyn = {
+        flavor = "forever", level = 57, faction = "Alliance",
+        position = { uiMapID = 2482, instanceID = 1, x = 53, y = 50, mapX = 53, mapY = 50, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 15, freeLogSlots = 25,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        activeQuests = {
+            [999001] = { questID = 999001, isComplete = true, objectives = {} },
+            [999003] = { questID = 999003, isComplete = false, objectives = { { text = "0/10 Mob", finished = false } } },
+        },
+    }
+    oracle:ClearCache()
+    local colSyn = lc:Collapse(gSyn, snapSyn, {})
+    local cluSyn = sc:Build(colSyn, false)
+    local planSyn = rs:CreateSolveJob(colSyn, cluSyn, snapSyn, cfg, oracle):RunToCompletion()
+    assertEq(planSyn.orderedNodes[1].id, "turnin:999001",
+        "When ready turnin unlocks overlapping follow-up at same hub, RouteSolver must turn it in FIRST (got " .. tostring(planSyn.orderedNodes[1] and planSyn.orderedNodes[1].id) .. ")")
+
+    -- Case 3: 1-hop follow-up with NO overlap (different camp) -> holds back turn-in and finishes active sibling first
+    local farCampLoc = { uiMapID = 2482, instanceID = 1, x = 20, y = 80, npcID = 88802, coordSpace = "map" }
+    local gNoOv = qg:New():BuildFromRecords({
+        [999001] = gSyn.quests[999001],
+        [999004] = { questID = 999004, name = "Unrelated Followup", minLevel = 54, questLevel = 57, zoneMapID = 2482, prereqAll = { 999001 }, starters = { hubLoc }, finishers = { hubLoc }, objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 55, locations = { farCampLoc } } } },
+        [999003] = gSyn.quests[999003],
+    })
+    local snapNoOv = {
+        flavor = snapSyn.flavor, level = snapSyn.level, faction = snapSyn.faction,
+        position = { uiMapID = 2482, instanceID = 1, x = 54, y = 50, mapX = 54, mapY = 50, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 15, freeLogSlots = 25,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        activeQuests = snapSyn.activeQuests,
+    }
+    oracle:ClearCache()
+    local colNoOv = lc:Collapse(gNoOv, snapNoOv, {})
+    local cluNoOv = sc:Build(colNoOv, false)
+    local planNoOv = rs:CreateSolveJob(colNoOv, cluNoOv, snapNoOv, cfg, oracle):RunToCompletion()
+    assertEq(planNoOv.orderedNodes[1].id, "obj:999003:1",
+        "When unlocked follow-up does NOT overlap active sibling W, RouteSolver must hold back turnin and do W first (got " .. tostring(planNoOv.orderedNodes[1] and planNoOv.orderedNodes[1].id) .. ")")
+
+    -- Case 4: 2-hop hub-local breadcrumb unlock (T -> 0-obj breadcrumb B -> overlapping U)
+    local hubLoc2 = { uiMapID = 2482, instanceID = 1, x = 50.5, y = 50, npcID = 77702, coordSpace = "map" }
+    local gHop2 = qg:New():BuildFromRecords({
+        [999011] = { questID = 999011, name = "Hop2 Start T", minLevel = 54, questLevel = 57, zoneMapID = 2482, starters = { hubLoc }, finishers = { hubLoc }, objectives = {} },
+        [999012] = { questID = 999012, name = "Hub Breadcrumb B", minLevel = 54, questLevel = 57, zoneMapID = 2482, prereqAll = { 999011 }, starters = { hubLoc }, finishers = { hubLoc2 }, objectives = {} },
+        [999013] = { questID = 999013, name = "Hop2 Synergy U", minLevel = 54, questLevel = 57, zoneMapID = 2482, prereqAll = { 999012 }, starters = { hubLoc2 }, finishers = { hubLoc2 }, objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 55, locations = { campLoc } } } },
+        [999014] = { questID = 999014, name = "Active Sibling W2", minLevel = 54, questLevel = 57, zoneMapID = 2482, starters = { hubLoc }, finishers = { hubLoc }, objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 55, locations = { campLoc } } } },
+    })
+    local snapHop2 = {
+        flavor = "forever", level = 57, faction = "Alliance", position = snapSyn.position,
+        questLogCap = 40, questLogCount = 15, freeLogSlots = 25,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        activeQuests = {
+            [999011] = { questID = 999011, isComplete = true, objectives = {} },
+            [999014] = { questID = 999014, isComplete = false, objectives = { { text = "0/10 Mob", finished = false } } },
+        },
+    }
+    oracle:ClearCache()
+    local unlocks2 = rs:GetImmediateTurninUnlocks(999011, hubLoc, gHop2, nil, snapHop2)
+    assertTrue(#unlocks2 == 1 and unlocks2[1].questID == 999013 and unlocks2[1].hops == 2,
+        "2-hop hub breadcrumb must surface overlapping 999013 at hops == 2")
+    local colHop2 = lc:Collapse(gHop2, snapHop2, {})
+    local cluHop2 = sc:Build(colHop2, false)
+    local planHop2 = rs:CreateSolveJob(colHop2, cluHop2, snapHop2, cfg, oracle):RunToCompletion()
+    assertEq(planHop2.orderedNodes[1].id, "turnin:999011",
+        "2-hop hub breadcrumb leading to overlapping follow-up must trigger early turnin (got " .. tostring(planHop2.orderedNodes[1] and planHop2.orderedNodes[1].id) .. ")")
+
+    -- Case 5: 0-obj delivery follow-up finishing at W's camp
+    local gDeliv = qg:New():BuildFromRecords({
+        [999021] = { questID = 999021, name = "Ready T Deliv", minLevel = 54, questLevel = 57, zoneMapID = 2482, starters = { hubLoc }, finishers = { hubLoc }, objectives = {} },
+        [999022] = { questID = 999022, name = "Report to Camp", minLevel = 54, questLevel = 57, zoneMapID = 2482, prereqAll = { 999021 }, starters = { hubLoc }, finishers = { { uiMapID = 2482, instanceID = 1, x = 65, y = 50, npcID = 77799, coordSpace = "map" } }, objectives = {} },
+        [999023] = { questID = 999023, name = "Active Sibling W3", minLevel = 54, questLevel = 57, zoneMapID = 2482, starters = { hubLoc }, finishers = { hubLoc }, objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 55, locations = { campLoc } } } },
+    })
+    local snapDeliv = {
+        flavor = "forever", level = 57, faction = "Alliance",
+        position = { uiMapID = 2482, instanceID = 1, x = 52, y = 50, mapX = 52, mapY = 50, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 15, freeLogSlots = 25,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        activeQuests = {
+            [999021] = { questID = 999021, isComplete = true, objectives = {} },
+            [999023] = { questID = 999023, isComplete = false, objectives = { { text = "0/10 Mob", finished = false } } },
+        },
+    }
+    oracle:ClearCache()
+    local colDeliv = lc:Collapse(gDeliv, snapDeliv, {})
+    local cluDeliv = sc:Build(colDeliv, false)
+    local planDeliv = rs:CreateSolveJob(colDeliv, cluDeliv, snapDeliv, cfg, oracle):RunToCompletion()
+    assertEq(planDeliv.orderedNodes[1].id, "turnin:999021",
+        "0-obj delivery follow-up finishing at W's camp must trigger early turnin (got " .. tostring(planDeliv.orderedNodes[1] and planDeliv.orderedNodes[1].id) .. ")")
+
+    -- Case 6: Standing on NPC (<= 25y) and collinear pass-through turnin exemptions
+    local snapOnNpc = {
+        flavor = snapKill.flavor, level = snapKill.level, faction = snapKill.faction,
+        position = { uiMapID = 2482, instanceID = 1, x = 48.58, y = 73.30, mapX = 48.58, mapY = 73.30, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 20, freeLogSlots = 20,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = snapKill.completedQuests, reputations = {}, activeQuests = snapKill.activeQuests,
+    }
+    oracle:ClearCache()
+    local colOnNpc = lc:Collapse(gReal, snapOnNpc, {})
+    local planOnNpc = rs:CreateSolveJob(colOnNpc, sc:Build(colOnNpc, false), snapOnNpc, cfg, oracle):RunToCompletion()
+    assertEq(planOnNpc.orderedNodes[1].id, "turnin:95379",
+        "When standing <= 25y from NPC 263757, turnin:95379 must execute immediately (got " .. tostring(planOnNpc.orderedNodes[1] and planOnNpc.orderedNodes[1].id) .. ")")
+
+    local snapCollinear = {
+        flavor = snapKill.flavor, level = snapKill.level, faction = snapKill.faction,
+        position = { uiMapID = 2482, instanceID = 1, x = 50.6, y = 78.6, mapX = 50.6, mapY = 78.6, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 20, freeLogSlots = 20,
+        hearthReady = false, knownFlightNodes = { [3242] = true }, completedQuests = snapKill.completedQuests, reputations = {}, activeQuests = snapKill.activeQuests,
+    }
+    oracle:ClearCache()
+    local colColl = lc:Collapse(gReal, snapCollinear, {})
+    local planColl = rs:CreateSolveJob(colColl, sc:Build(colColl, false), snapCollinear, cfg, oracle):RunToCompletion()
+    assertEq(planColl.orderedNodes[1].id, "turnin:95379",
+        "When walking collinearly past NPC 263757 toward Hydra objectives (detour < 5s), turnin:95379 must turn in on the way (got " .. tostring(planColl.orderedNodes[1] and planColl.orderedNodes[1].id) .. ")")
+
+    -- Case 7: Cross-zone sibling quest does NOT hold back local turn-in
+    local gXZone = qg:New():BuildFromRecords({
+        [999031] = { questID = 999031, name = "Local Turnin", minLevel = 54, questLevel = 57, zoneMapID = 2482, starters = { hubLoc }, finishers = { hubLoc }, objectives = {} },
+        [999032] = { questID = 999032, name = "Cross-Zone Sibling", minLevel = 54, questLevel = 57, zoneMapID = 2482, starters = { hubLoc }, finishers = { hubLoc }, objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 55, locations = { { uiMapID = 1448, instanceID = 1, x = 50, y = 50, coordSpace = "map" } } } } },
+    })
+    local snapXZone = {
+        flavor = "forever", level = 57, faction = "Alliance",
+        position = { uiMapID = 2482, instanceID = 1, x = 52, y = 50, mapX = 52, mapY = 50, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 15, freeLogSlots = 25,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        activeQuests = {
+            [999031] = { questID = 999031, isComplete = true, objectives = {} },
+            [999032] = { questID = 999032, isComplete = false, objectives = { { text = "0/10 Mob", finished = false } } },
+        },
+    }
+    oracle:ClearCache()
+    local colXZone = lc:Collapse(gXZone, snapXZone, {})
+    local planXZone = rs:CreateSolveJob(colXZone, sc:Build(colXZone, false), snapXZone, cfg, oracle):RunToCompletion()
+    assertEq(planXZone.orderedNodes[1].id, "turnin:999031",
+        "Cross-zone sibling objective must NOT hold back ready local hub turn-in (got " .. tostring(planXZone.orderedNodes[1] and planXZone.orderedNodes[1].id) .. ")")
+
+    -- Case 8: EventBus:TrySwitchToEnteredQuestArea strict prereqAll & 2-hop breadcrumb check
+    local guid = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local savedFindAct, savedMinSpawn, savedLastSwitch = guid.FindActiveQuestAtPosition, guid.MinDistanceToQuestSpawns, eb._lastAreaSwitchAt
+    local savedPin = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    if CR.Config and CR.Config.charDb then CR.Config.charDb.manualPinnedQuestID = nil end
+    eb._lastAreaSwitchAt = nil
+    guid.MinDistanceToQuestSpawns = function() return 999 end
+
+    local planEB1 = {
+        mode = "auto", preset = "leveling", graph = gReal,
+        orderedNodes = { gReal.nodes["turnin:95379"], gReal.nodes["obj:95378:1"] },
+    }
+    local snapEB1 = {
+        flavor = "forever", level = 58, faction = "Alliance",
+        position = { uiMapID = 2482, instanceID = 1, x = 46.5, y = 68.5, mapX = 46.5, mapY = 68.5, coordSpace = "map" },
+        completedQuests = { [95319] = true }, activeQuests = snapKill.activeQuests,
+    }
+    guid.FindActiveQuestAtPosition = function() return { node = gReal.nodes["obj:95378:1"], planIndex = 2 } end
+    local switched1 = eb:TrySwitchToEnteredQuestArea(planEB1, snapEB1, nil)
+    assertEq(switched1, true, "With locked 96322 (96255 incomplete), entering Hydra's Head camp must promote obj:95378:1")
+    assertEq(planEB1.orderedNodes[1].id, "obj:95378:1", "Promoted head must be obj:95378:1")
+
+    eb._lastAreaSwitchAt = nil
+    local planEB2 = {
+        mode = "auto", preset = "leveling", graph = gHop2,
+        orderedNodes = { gHop2.nodes["turnin:999011"], gHop2.nodes["obj:999014:1"] },
+    }
+    local snapEB2 = {
+        flavor = "forever", level = 57, faction = "Alliance",
+        position = { uiMapID = 2482, instanceID = 1, x = 65, y = 50, mapX = 65, mapY = 50, coordSpace = "map" },
+        completedQuests = {}, activeQuests = snapHop2.activeQuests,
+    }
+    guid.FindActiveQuestAtPosition = function() return { node = gHop2.nodes["obj:999014:1"], planIndex = 2 } end
+    local switched2 = eb:TrySwitchToEnteredQuestArea(planEB2, snapEB2, nil)
+    assertEq(switched2, false, "2-hop breadcrumb unlock overlapping entered camp must keep turnin:999011 at #1")
+
+    guid.FindActiveQuestAtPosition, guid.MinDistanceToQuestSpawns = savedFindAct, savedMinSpawn
+    eb._lastAreaSwitchAt = savedLastSwitch
+    if CR.Config and CR.Config.charDb then CR.Config.charDb.manualPinnedQuestID = savedPin end
+    oracle:ClearCache()
+end
+
+do
+    print("[Test 116] Native Blizzard POI fallback & active-quest co-location (The Experimental Method 95316 + Hydra's Head 95378)")
+
+    local CR = _G.ChronoRoute
+    local pbg = assert(CR.Providers.PrebuiltGraph, "PrebuiltGraph required")
+    local nat = assert(CR.Providers.NativeAPI, "NativeAPI provider required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local guid = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+
+    local savedCQL = _G.C_QuestLog
+    local savedSpawnCache = guid._questSpawnCache
+    guid._questSpawnCache = {}
+
+    -- 1) NativeAPIProvider handles Blizzard 3-return C_QuestLog.GetNextWaypoint(qID) -> (uiMapID, nx, ny) without leaking uiMapID into x
+    _G.C_QuestLog = {
+        GetNextWaypoint = function(qID)
+            if qID == 95316 then return 2482, 0.435, 0.712 end
+            return nil
+        end,
+        GetQuestsOnMap = function(mID)
+            if mID == 2482 then
+                return { { questID = 95316, x = 0.440, y = 0.718 } }
+            end
+            return {}
+        end,
+    }
+    local snapNat = {
+        flavor = "forever", level = 57, faction = "Alliance",
+        position = { uiMapID = 2482, instanceID = 1, x = 43.2, y = 71.5, mapX = 43.2, mapY = 71.5, coordSpace = "map" },
+        activeQuests = {
+            [95316] = {
+                questID = 95316, title = "The Experimental Method", level = 57, isComplete = false,
+                objectives = {
+                    { text = "0/1 Vessel Workstation disrupted", finished = false },
+                    { text = "0/1 Disease Workstation disrupted", finished = false },
+                },
+            },
+        },
+    }
+    local recsNat = nat:CollectQuests(snapNat)
+    local natLoc = recsNat[95316] and recsNat[95316].objectives[1] and recsNat[95316].objectives[1].locations[1]
+    assertTrue(natLoc ~= nil and natLoc.uiMapID == 2482, "NativeAPI must capture map 2482 waypoint for 95316")
+    assertTrue(math.abs(natLoc.x - 43.5) < 0.01 and math.abs(natLoc.y - 71.2) < 0.01,
+        "NativeAPI 3-return GetNextWaypoint must normalize to (43.5, 71.2), not corrupt x with uiMapID (got " .. tostring(natLoc and natLoc.x) .. ")")
+
+    -- 2) Fallback to GetQuestsOnMap when GetNextWaypoint returns nil
+    _G.C_QuestLog.GetNextWaypoint = function() return nil end
+    local recsMapOnly = nat:CollectQuests(snapNat)
+    local mapOnlyLoc = recsMapOnly[95316] and recsMapOnly[95316].objectives[1] and recsMapOnly[95316].objectives[1].locations[1]
+    assertTrue(mapOnlyLoc ~= nil and math.abs(mapOnlyLoc.x - 44.0) < 0.01 and math.abs(mapOnlyLoc.y - 71.8) < 0.01,
+        "NativeAPI must fallback to GetQuestsOnMap POI (44.0, 71.8) when GetNextWaypoint is nil")
+
+    -- 3) ObjectiveAreaGuidance:GetQuestSpawnPoints & TrackerDock:CollectOverlappingAreaQuests co-locate 95316 with Hydra's Head 95378
+    local r95316 = pbg:GetQuestRecord(95316, "forever")
+    local r95378 = pbg:GetQuestRecord(95378, "forever")
+    local g116 = qg:New():BuildFromRecords({ [95316] = r95316, [95378] = r95378 })
+    local snap116 = {
+        flavor = "forever", level = 57, faction = "Alliance",
+        position = { uiMapID = 2482, instanceID = 1, x = 43.2, y = 71.5, mapX = 43.2, mapY = 71.5, coordSpace = "map" },
+        activeQuests = {
+            [95378] = { questID = 95378, isComplete = false, objectives = { { text = "0/1 Head", finished = false } } },
+            [95316] = {
+                questID = 95316, isComplete = false,
+                objectives = {
+                    { text = "0/1 Vessel Workstation disrupted", finished = false },
+                    { text = "0/1 Disease Workstation disrupted", finished = false },
+                    { text = "0/1 Alchemy Workstation disrupted", finished = false },
+                    { text = "0/1 Slime Workstation disrupted", finished = false },
+                },
+            },
+        },
+        completedQuests = {},
+    }
+    guid._questSpawnCache = {}
+    local spawns95316 = guid:GetQuestSpawnPoints(95316, {}, g116, 2482, snap116)
+    assertTrue(#spawns95316 >= 1 and math.abs(spawns95316[1].x - 44.0) < 0.01,
+        "ObjectiveAreaGuidance:GetQuestSpawnPoints must return native Blizzard POI for 95316 even with empty prebuilt objectives")
+
+    -- Even when 95316 is absent from orderedNodes[1..24], activeQuests fallback flags it as co-located with Hydra's Head 95378
+    local plan116 = { mode = "auto", preset = "leveling", graph = g116, orderedNodes = { g116.nodes["obj:95378:3"] } }
+    local grouped = td:CollectOverlappingAreaQuests(plan116, snap116, { mode = "in_area" })
+    assertTrue(grouped ~= nil and grouped.questSet[95378] == true and grouped.questSet[95316] == true,
+        "TrackerDock:CollectOverlappingAreaQuests must flag active 95316 (The Experimental Method) as co-located with Hydra's Head 95378")
+    local disp = td:BuildAreaGroupDisplay(plan116, snap116, { mode = "in_area" }, false, false)
+    local joined = (disp and disp.details) or ""
+    assertTrue(joined:find("The Experimental Method", 1, true) ~= nil and joined:find("Vessel Workstation disrupted", 1, true) ~= nil,
+        "BuildAreaGroupDisplay must surface The Experimental Method and its live workstation objectives")
+
+    _G.C_QuestLog = savedCQL
+    guid._questSpawnCache = savedSpawnCache
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

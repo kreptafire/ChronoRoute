@@ -660,6 +660,30 @@ function RouteSolver:FindProximityPromotedIndex(orderedNodes, collapsed, snapsho
                                 crossZoneBlocked = true
                             end
                         end
+                        if not crossZoneBlocked and cand.kind == "turnin" and d > 35
+                            and head and head.kind == "objective" and head.questID and head.questID ~= cand.questID
+                            and graph and graph.nodes
+                        then
+                            local headTurnin = graph.nodes["turnin:" .. tostring(head.questID)]
+                            local headTurnLoc = headTurnin and NodeLocation(headTurnin)
+                            if headTurnin and headTurnLoc then
+                                local sameHub = false
+                                local candNpc = candLoc and type(candLoc.npcID) == "number" and candLoc.npcID > 0 and candLoc.npcID
+                                local headNpc = type(headTurnLoc.npcID) == "number" and headTurnLoc.npcID > 0 and headTurnLoc.npcID
+                                if (candNpc and headNpc and candNpc == headNpc)
+                                    or LocationPairDistance(candLoc, headTurnLoc) <= (self.HUB_BATCH_RADIUS_YARDS or 85)
+                                then
+                                    sameHub = true
+                                end
+                                if sameHub then
+                                    local syn = self.EvaluateTurninUnlockSynergy
+                                        and self:EvaluateTurninUnlockSynergy(cand, candLoc, { head }, pos, graph, nil, snapshot, collapsed, oracle, snapshot, nil, d / 11.2, "walk")
+                                    if not (syn and syn.hasSynergy) then
+                                        crossZoneBlocked = true
+                                    end
+                                end
+                            end
+                        end
                         if not crossZoneBlocked then
                             bestDist = d
                             bestIdx = i
@@ -837,6 +861,485 @@ function RouteSolver:ComputePickupObjectiveOverlap(pickupQuestRec, objNode, grap
     return bestKind, bestWorkSave
 end
 
+local function LocationsShareHubOrNPC(locA, locB, radius)
+    if not locA or not locB then
+        return false, false
+    end
+    local idA = type(locA.npcID) == "number" and locA.npcID > 0 and locA.npcID or nil
+    local idB = type(locB.npcID) == "number" and locB.npcID > 0 and locB.npcID or nil
+    local d = LocationPairDistance(locA, locB)
+    local isSameNPC = (idA ~= nil and idB ~= nil and idA == idB) or (d <= 25)
+    if isSameNPC then
+        return true, true
+    end
+    local rad = radius or RouteSolver.HUB_BATCH_RADIUS_YARDS or 85
+    return d <= rad, false
+end
+
+local function NodesShareHubOrNPC(nodeA, locA, nodeB, locB, radius)
+    local matched, sameNPC = LocationsShareHubOrNPC(locA, locB, radius)
+    if sameNPC then
+        return true, true
+    end
+    if nodeA and nodeB and type(nodeA.locations) == "table" and type(nodeB.locations) == "table" then
+        for _, la in ipairs(nodeA.locations) do
+            if type(la) == "table" and type(la.npcID) == "number" and la.npcID > 0 then
+                for _, lb in ipairs(nodeB.locations) do
+                    if type(lb) == "table" and lb.npcID == la.npcID then
+                        return true, true
+                    end
+                end
+            end
+        end
+    end
+    if matched then
+        return true, false
+    end
+    return false, false
+end
+
+local function IsQuestCompletedForUnlock(qID, doneNodes, snapshot, extraDoneQID)
+    if qID == extraDoneQID then
+        return true
+    end
+    if snapshot and snapshot.completedQuests and snapshot.completedQuests[qID] == true then
+        return true
+    end
+    if doneNodes and doneNodes["turnin:" .. tostring(qID)] == true then
+        return true
+    end
+    if CR.Compat and CR.Compat.QuestAPI and CR.Compat.QuestAPI.IsQuestCompleted
+        and CR.Compat.QuestAPI:IsQuestCompleted(qID)
+    then
+        return true
+    end
+    return false
+end
+
+local function IsQuestNewlyUnlockedByTurnin(uRec, turninQuestID, doneNodes, snapshot, extraDoneQID, tRec)
+    if not uRec or not turninQuestID then
+        return false
+    end
+    local hasAll = type(uRec.prereqAll) == "table" and #uRec.prereqAll > 0
+    local inAll = false
+    if hasAll then
+        for _, pID in ipairs(uRec.prereqAll) do
+            if pID == turninQuestID then
+                inAll = true
+            elseif not IsQuestCompletedForUnlock(pID, doneNodes, snapshot, extraDoneQID) then
+                return false
+            end
+        end
+    end
+    if inAll then
+        return true
+    end
+    if type(uRec.prereqAny) == "table" and #uRec.prereqAny > 0 then
+        local inAny = false
+        local otherDone = false
+        for _, pID in ipairs(uRec.prereqAny) do
+            if pID == turninQuestID then
+                inAny = true
+            elseif IsQuestCompletedForUnlock(pID, doneNodes, snapshot, extraDoneQID) then
+                otherDone = true
+            end
+        end
+        if inAny and not otherDone then
+            return true
+        end
+    end
+    if uRec.parentQuestID == turninQuestID then
+        return true
+    end
+    if tRec and tRec.nextQuestID == uRec.questID and not inAll then
+        return true
+    end
+    return false
+end
+
+function RouteSolver:GetImmediateTurninUnlocks(turninQuestID, turninLoc, graph, doneNodes, snapshot, collapsed)
+    if not turninQuestID or not graph or not graph.quests then
+        return {}
+    end
+    local hubRad = math.max(self.HUB_BATCH_RADIUS_YARDS or 85, 120)
+    local visited = { [turninQuestID] = true }
+    local results = {}
+    local act = snapshot and snapshot.activeQuests
+    local comp = snapshot and snapshot.completedQuests
+    local skippedQuests = CR.Config and CR.Config.charDb and CR.Config.charDb.skippedQuests
+    local reps = snapshot and snapshot.reputations
+
+    local queue = { { qID = turninQuestID, loc = turninLoc, hops = 0 } }
+    local head = 1
+    while head <= #queue do
+        local curr = queue[head]
+        head = head + 1
+        local currRec = graph.quests[curr.qID]
+        local candidateIDs = {}
+        local seenCand = {}
+
+        for _, cid in ipairs((graph.unlocks and graph.unlocks[curr.qID]) or {}) do
+            if not seenCand[cid] then
+                seenCand[cid] = "edge"
+                candidateIDs[#candidateIDs + 1] = cid
+            end
+        end
+        if currRec and type(currRec.nextQuestID) == "number" and currRec.nextQuestID > 0 and not seenCand[currRec.nextQuestID] then
+            seenCand[currRec.nextQuestID] = "edge"
+            candidateIDs[#candidateIDs + 1] = currRec.nextQuestID
+        end
+
+        if curr.hops == 0 and collapsed and collapsed.unlockByFaction and currRec then
+            local factionsEarned = {}
+            for _, repEntry in ipairs(currRec.rewardRep or {}) do
+                if type(repEntry) == "table" and type(repEntry.factionID) == "number" and (repEntry.amount or 0) > 0 then
+                    factionsEarned[repEntry.factionID] = true
+                end
+            end
+            for fID, uqList in pairs(collapsed.unlockByFaction) do
+                for _, uqID in ipairs(uqList or {}) do
+                    if uqID == curr.qID then
+                        factionsEarned[fID] = true
+                        break
+                    end
+                end
+            end
+            if next(factionsEarned) ~= nil then
+                local factionKeys = SortedNumericKeys(factionsEarned)
+                for _, fID in ipairs(factionKeys) do
+                    local alreadyRepUnlocked = false
+                    for _, uqID in ipairs(collapsed.unlockByFaction[fID] or {}) do
+                        if uqID ~= curr.qID and IsQuestCompletedForUnlock(uqID, doneNodes, snapshot, nil) then
+                            alreadyRepUnlocked = true
+                            break
+                        end
+                    end
+                    if not alreadyRepUnlocked then
+                        for _, uqID in ipairs(SortedNumericKeys(graph.quests)) do
+                            local uRec = graph.quests[uqID]
+                            if uRec and uRec.minRep and uRec.minRep.factionID == fID
+                                and ((reps and reps[fID]) or 0) < (uRec.minRep.standing or 0)
+                                and not seenCand[uqID]
+                            then
+                                seenCand[uqID] = "rep"
+                                candidateIDs[#candidateIDs + 1] = uqID
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        local extraDone = (curr.hops > 0) and curr.qID or nil
+        for _, childQID in ipairs(candidateIDs) do
+            if not visited[childQID]
+                and not (act and act[childQID] ~= nil)
+                and not (comp and comp[childQID] == true)
+                and not (doneNodes and (doneNodes["pickup:" .. tostring(childQID)] or doneNodes["turnin:" .. tostring(childQID)]))
+                and not (skippedQuests and skippedQuests[childQID] == true)
+            then
+                local childRec = graph.quests[childQID]
+                local stateOK = true
+                if collapsed and collapsed.nodeStates then
+                    local pSt = collapsed.nodeStates["pickup:" .. tostring(childQID)]
+                    local tSt = collapsed.nodeStates["turnin:" .. tostring(childQID)]
+                    if (pSt and pSt.suppressed) or (pSt == nil and tSt == nil) then
+                        stateOK = false
+                    end
+                end
+                local unlockOK = false
+                if stateOK and childRec then
+                    if seenCand[childQID] == "rep" then
+                        unlockOK = true
+                    else
+                        unlockOK = IsQuestNewlyUnlockedByTurnin(childRec, curr.qID, doneNodes, snapshot, extraDone, currRec)
+                    end
+                end
+                if unlockOK then
+                    local pickNode = graph.nodes and graph.nodes["pickup:" .. tostring(childQID)]
+                    local uStartLoc = (childRec.starters and childRec.starters[1])
+                        or (pickNode and pickNode.locations and pickNode.locations[1])
+                    local atHub = (curr.loc == nil and uStartLoc == nil)
+                        or LocationsShareHubOrNPC(curr.loc, uStartLoc, hubRad)
+                    if atHub then
+                        visited[childQID] = true
+                        local objs = childRec.objectives
+                        local hasZeroObjs = (type(objs) ~= "table" or #objs == 0)
+                        local uFinLoc = childRec.finishers and childRec.finishers[1]
+                        local finAtHub = hasZeroObjs and uFinLoc and LocationsShareHubOrNPC(turninLoc or curr.loc, uFinLoc, hubRad)
+                        if finAtHub and curr.hops == 0 then
+                            queue[#queue + 1] = { qID = childQID, loc = uFinLoc, hops = 1 }
+                        else
+                            results[#results + 1] = {
+                                questID = childQID,
+                                rec = childRec,
+                                startLoc = uStartLoc,
+                                hops = curr.hops + 1,
+                            }
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return results
+end
+
+function RouteSolver:EvaluateTurninUnlockSynergy(turninNode, turninLoc, fieldNodes, curPos, graph, doneNodes, snapshot, collapsed, oracle, evalSnap, noHearthSnap, travelSec, travelMode)
+    if not turninNode or not turninNode.questID or not turninLoc or not graph or type(fieldNodes) ~= "table" or #fieldNodes == 0 then
+        return nil
+    end
+    local unlocks = self:GetImmediateTurninUnlocks(turninNode.questID, turninLoc, graph, doneNodes, snapshot, collapsed)
+    if #unlocks == 0 then
+        return nil
+    end
+
+    local function est(a, b, s)
+        if not a or not b then return math.huge end
+        if oracle and oracle.EstimateTravelSeconds then
+            return oracle:EstimateTravelSeconds(a, b, s) or (LocationPairDistance(a, b) / 11.2)
+        end
+        return LocationPairDistance(a, b) / 11.2
+    end
+
+    local tripSnap = evalSnap
+    if travelMode == "hearth" then
+        if noHearthSnap then
+            tripSnap = noHearthSnap
+        elseif type(evalSnap) == "table" then
+            tripSnap = {}
+            for k, v in pairs(evalSnap) do tripSnap[k] = v end
+            tripSnap.hearthReady = false
+        end
+    end
+
+    local hubRad = math.max(self.HUB_BATCH_RADIUS_YARDS or 85, 120)
+    local totalWorkSave = 0
+    local maxSavedTrip = 0
+    local minEarlyDetour = math.huge
+    local bestKind = nil
+    local matchedCount = 0
+
+    for _, u in ipairs(unlocks) do
+        local uRec = u.rec
+        local bestUOvKind, bestUWorkSave, bestUWLoc, bestUTW, bestUDetour = nil, 0, nil, nil, math.huge
+        for _, w in ipairs(fieldNodes) do
+            if w and w.kind == "objective" and w.questID ~= u.questID then
+                local ovKind, wSave = self:ComputePickupObjectiveOverlap(uRec, w, graph)
+                local wLoc = BestNodeLocation(w, curPos, turninLoc, oracle, evalSnap, graph) or NodeLocation(w)
+                if not ovKind and wLoc and (type(uRec.objectives) ~= "table" or #uRec.objectives == 0) then
+                    local uFin = uRec.finishers and uRec.finishers[1]
+                    if uFin and LocationPairDistance(uFin, wLoc) <= (self.SYNERGY_OVERLAP_YARDS or 260) then
+                        ovKind = "same_area"
+                        wSave = 12
+                    end
+                end
+                if ovKind and wLoc and (wLoc.uiMapID == nil or turninLoc.uiMapID == nil or wLoc.uiMapID == turninLoc.uiMapID) then
+                    local tCurW = curPos and est(curPos, wLoc, evalSnap) or 0
+                    local tTW = est(turninLoc, wLoc, tripSnap)
+                    local tCurT = travelSec or (curPos and est(curPos, turninLoc, evalSnap) or 0)
+                    local outbound = (travelMode == "hearth") and tTW or tCurT
+                    local detour = math.max(0, (outbound + tTW) - tCurW) + (u.hops > 1 and 14 or 10)
+                    if not bestUOvKind or wSave > bestUWorkSave or (wSave == bestUWorkSave and detour < bestUDetour) then
+                        bestUOvKind = ovKind
+                        bestUWorkSave = wSave
+                        bestUWLoc = wLoc
+                        bestUTW = tTW
+                        bestUDetour = detour
+                    end
+                end
+            end
+        end
+
+        if bestUOvKind and bestUWLoc then
+            matchedCount = matchedCount + 1
+            totalWorkSave = totalWorkSave + bestUWorkSave
+            if bestUDetour < minEarlyDetour then
+                minEarlyDetour = bestUDetour
+            end
+            if bestUOvKind == "same_mob" or not bestKind then
+                bestKind = bestUOvKind
+            end
+
+            local uFinLoc = uRec.finishers and uRec.finishers[1]
+            local uObjLoc = (uRec.objectives and uRec.objectives[1] and uRec.objectives[1].locations and uRec.objectives[1].locations[1])
+                or uFinLoc
+                or bestUWLoc
+            local tHubU = est(turninLoc, uObjLoc, tripSnap)
+            if tHubU == math.huge then tHubU = bestUTW end
+            local uReturnsToHub = uFinLoc and LocationsShareHubOrNPC(turninLoc, uFinLoc, hubRad)
+            local savedTrip = tHubU
+            if uReturnsToHub then
+                local tBack = est(uObjLoc, uFinLoc, tripSnap)
+                if tBack < math.huge then
+                    savedTrip = savedTrip + tBack
+                end
+            end
+            if savedTrip > maxSavedTrip then
+                maxSavedTrip = savedTrip
+            end
+        end
+    end
+
+    if matchedCount == 0 or minEarlyDetour == math.huge then
+        return nil
+    end
+    local netSavings = (maxSavedTrip + totalWorkSave) - minEarlyDetour
+    return {
+        hasSynergy = netSavings > 12,
+        netSavings = netSavings,
+        bestKind = bestKind,
+        unlockedCount = matchedCount,
+    }
+end
+
+function RouteSolver:EvaluateSameHubTurninHoldback(turninNode, turninLoc, curPos, candidateNodes, remainingTurninByQuest, remainingNonTurninCount, graph, doneNodes, snapshot, collapsed, oracle, evalSnap, noHearthSnap, travelSec, travelMode, opts)
+    if not turninNode or turninNode.kind ~= "turnin" or not turninLoc or not curPos or not graph then
+        return 0, 0, false
+    end
+    if opts and (opts.isTurninAll == true or opts.capBlockedPickupNearby == true) then
+        return 0, 0, false
+    end
+    if travelMode ~= "hearth" and ((travelSec and travelSec <= 2.5) or LocationPairDistance(curPos, turninLoc) <= 30) then
+        return 0, 0, false
+    end
+    if type(candidateNodes) ~= "table" or #candidateNodes == 0 then
+        return 0, 0, false
+    end
+
+    local function est(a, b, s)
+        if not a or not b then return math.huge end
+        if oracle and oracle.EstimateTravelSeconds then
+            return oracle:EstimateTravelSeconds(a, b, s) or (LocationPairDistance(a, b) / 11.2)
+        end
+        return LocationPairDistance(a, b) / 11.2
+    end
+
+    local tripSnap = evalSnap
+    if travelMode == "hearth" then
+        if noHearthSnap then
+            tripSnap = noHearthSnap
+        elseif type(evalSnap) == "table" then
+            tripSnap = {}
+            for k, v in pairs(evalSnap) do tripSnap[k] = v end
+            tripSnap.hearthReady = false
+        end
+    end
+
+    local hubRadius = self.HUB_BATCH_RADIUS_YARDS or 85
+    local cmProg = CR.Solver and CR.Solver.CostModel
+    local act = snapshot and snapshot.activeQuests
+    local localActiveFieldNodes = {}
+    local sameHubSiblings = {}
+    local multiObjScopeOk = {}
+
+    for _, w in ipairs(candidateNodes) do
+        if w and w ~= turninNode and w.kind == "objective" and w.questID and w.questID ~= turninNode.questID then
+            local isActive = (act and act[w.questID] ~= nil) or (doneNodes and doneNodes["pickup:" .. tostring(w.questID)] == true)
+            if isActive and IsNodeSatisfied(w, doneNodes, graph, snapshot, collapsed) then
+                local wLoc = BestNodeLocation(w, curPos, turninLoc, oracle, evalSnap, graph) or NodeLocation(w)
+                if wLoc and (turninLoc.uiMapID == nil or wLoc.uiMapID == nil or wLoc.uiMapID == turninLoc.uiMapID) then
+                    local dCurW = LocationPairDistance(curPos, wLoc)
+                    if dCurW <= 2600 then
+                        localActiveFieldNodes[#localActiveFieldNodes + 1] = w
+                    end
+                    local wTurnin = (remainingTurninByQuest and remainingTurninByQuest[w.questID])
+                        or (graph.nodes and graph.nodes["turnin:" .. tostring(w.questID)])
+                    local wRemSteps = (remainingNonTurninCount and remainingNonTurninCount[w.questID]) or 1
+                    local wTurnLoc = wTurnin and (BestNodeLocation(wTurnin, turninLoc, nil, oracle, evalSnap, graph) or NodeLocation(wTurnin))
+                    local sameHub, sameNPC = false, false
+                    if wTurnin and wTurnLoc and wRemSteps <= 6 then
+                        sameHub, sameNPC = NodesShareHubOrNPC(turninNode, turninLoc, wTurnin, wTurnLoc, hubRadius)
+                    end
+                    if sameHub then
+                        local scopeOK = multiObjScopeOk[w.questID]
+                        if scopeOK == nil then
+                            scopeOK = true
+                            local wRec = graph.quests and graph.quests[w.questID]
+                            local qInfo = act and act[w.questID]
+                            if wRec and type(wRec.objectives) == "table" and #wRec.objectives >= 2 then
+                                for oi, ob in ipairs(wRec.objectives) do
+                                    local st = qInfo and qInfo.objectives and qInfo.objectives[oi]
+                                    local objDone = (st and st.finished == true)
+                                        or (doneNodes and doneNodes["obj:" .. tostring(w.questID) .. ":" .. tostring(ob.index or oi)] == true)
+                                    if not objDone then
+                                        local ol = ob.locations and ob.locations[1]
+                                        if ol then
+                                            if (turninLoc.uiMapID and ol.uiMapID and ol.uiMapID ~= turninLoc.uiMapID)
+                                                or LocationPairDistance(turninLoc, ol) > 1400
+                                            then
+                                                scopeOK = false
+                                                break
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                            multiObjScopeOk[w.questID] = scopeOK
+                        end
+                        if scopeOK then
+                            local effProg = 0
+                            if cmProg and cmProg.ComputeNodeProgress then
+                                local p, qProg = cmProg:ComputeNodeProgress(w, collapsed, snapshot)
+                                effProg = math.max(p or 0, (qProg or 0) * 0.85)
+                            end
+                            local maxFieldYards = (travelMode == "hearth" and effProg >= 0.5)
+                                and 2600
+                                or ((self.HUB_HOLDBACK_MAX_FIELD_SEC or 120) * 14)
+                            local maxFieldSec = (travelMode == "hearth" and effProg >= 0.5)
+                                and 180
+                                or (self.HUB_HOLDBACK_MAX_FIELD_SEC or 120)
+                            if dCurW == math.huge or dCurW <= maxFieldYards then
+                                local tCurW = est(curPos, wLoc, evalSnap)
+                                if tCurW <= maxFieldSec then
+                                    local tTW = est(turninLoc, wLoc, tripSnap)
+                                    local outbound = (travelMode == "hearth") and tTW or (travelSec or est(curPos, turninLoc, evalSnap))
+                                    local travelWaste = (outbound + tTW) - tCurW
+                                    local minWaste = (travelMode == "hearth") and 12 or 5
+                                    if travelWaste >= minWaste then
+                                        sameHubSiblings[#sameHubSiblings + 1] = {
+                                            node = w,
+                                            loc = wLoc,
+                                            sameNPC = sameNPC,
+                                            tCurW = tCurW,
+                                            tTW = tTW,
+                                            travelWaste = travelWaste,
+                                        }
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if #sameHubSiblings == 0 then
+        return 0, 0, false
+    end
+
+    local syn = self:EvaluateTurninUnlockSynergy(
+        turninNode, turninLoc, localActiveFieldNodes, curPos,
+        graph, doneNodes, snapshot, collapsed, oracle, evalSnap, noHearthSnap, travelSec, travelMode
+    )
+    if syn and syn.hasSynergy then
+        return 0, -math.min(55, syn.netSavings), false
+    end
+
+    local bestPen = 0
+    local maxPen = (travelMode == "hearth") and 145 or 115
+    for _, sib in ipairs(sameHubSiblings) do
+        local npcStopFriction = sib.sameNPC and 14 or 8
+        local pen = math.min(maxPen, sib.tTW + 16 + npcStopFriction)
+        if pen > bestPen then
+            bestPen = pen
+        end
+    end
+    return bestPen, 0, (bestPen > 0)
+end
+
 local function EffectiveNodeWorkSeconds(node, collapsed, snapshot)
     if not node then return 6 end
     local st = collapsed and collapsed.nodeStates and node.id and collapsed.nodeStates[node.id]
@@ -908,10 +1411,13 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
 
         local total = 0
         local doubleFarmPenalty = 0
+        local hubRevisitPenalty = 0
         local cPos = startPos
         local simElapsed = 0
         local simHearthUsed = false
         local simReadyAt = hsCtx and hsCtx.initReadyAt or nil
+        local turninVisits = {}
+        local visitedTurninQIDs = {}
         for idx = 1, limit do
             local n = seq[idx]
             local nextNode = (idx < limit) and seq[idx + 1] or boundaryNext
@@ -940,6 +1446,35 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
                 end
                 doubleFarmPenalty = doubleFarmPenalty + bestOv
             end
+            if n and n.kind == "turnin" and loc then
+                for _, prevV in ipairs(turninVisits) do
+                    if LocationsShareHubOrNPC(prevV.loc, loc, self.HUB_BATCH_RADIUS_YARDS or 85) then
+                        local leftHub = false
+                        local hasUnlockedPickupBetween = false
+                        for m = prevV.idx + 1, idx - 1 do
+                            local mid = seq[m]
+                            if mid and mid.kind == "objective" then
+                                local mLoc = NodeLocation(mid)
+                                if mLoc and LocationPairDistance(prevV.loc, mLoc) > (self.HUB_BATCH_RADIUS_YARDS or 85) then
+                                    leftHub = true
+                                end
+                            elseif mid and mid.kind == "pickup" and mid.questID then
+                                local mRec = graph.quests and graph.quests[mid.questID]
+                                if mRec and IsQuestNewlyUnlockedByTurnin(mRec, prevV.node.questID, visitedTurninQIDs, snapshot, nil, graph.quests[prevV.node.questID]) then
+                                    hasUnlockedPickupBetween = true
+                                    break
+                                end
+                            end
+                        end
+                        if leftHub and not hasUnlockedPickupBetween then
+                            hubRevisitPenalty = hubRevisitPenalty + 12
+                            break
+                        end
+                    end
+                end
+                turninVisits[#turninVisits + 1] = { idx = idx, node = n, loc = loc }
+                if n.id then visitedTurninQIDs[n.id] = true end
+            end
             local tie = (n.kind == "turnin") and (-0.02 * (limit - idx)) or 0
             total = total + t + workSec + tie
             simElapsed = simElapsed + t + workSec
@@ -957,7 +1492,7 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
                 total = total + oracle:EstimateTravelSeconds(cPos, bLoc, evalSnap)
             end
         end
-        return total + doubleFarmPenalty, doubleFarmPenalty
+        return total + doubleFarmPenalty + hubRevisitPenalty, doubleFarmPenalty
     end
 
     local minSave = (opts and opts.minSavingsSec) or self.TWO_OPT_MIN_SAVINGS_SEC or 15
@@ -1413,13 +1948,31 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                                         and detour <= (self.PRE_DEPARTURE_TURNIN_MAX_DETOUR_SEC or 90)
                                         and legA <= (directSec * 0.65)
                                     if standardOK or immediateOK or preDepartOK then
-                                        local rankDetour = detour
-                                        if pos == minFloor and sameZoneIns and legA <= 25 then
-                                            rankDetour = rankDetour - 15
+                                        local blockedBySibling = false
+                                        if detour >= 5 and legA > 2.5 then
+                                            local laterSlice = {}
+                                            local sliceEnd = existingIdx and (existingIdx - 1) or math.min(#orderedNodes, pos + 6)
+                                            for k = pos, sliceEnd do
+                                                laterSlice[#laterSlice + 1] = orderedNodes[k]
+                                            end
+                                            if #laterSlice > 0 then
+                                                local _, _, blocked = self:EvaluateSameHubTurninHoldback(
+                                                    tNode, insLoc, prevLoc, laterSlice, nil, nil,
+                                                    graph, doneBefore, snapshot, collapsed, oracle, snapshot, nil,
+                                                    legA, "walk", { isTurninAll = false }
+                                                )
+                                                blockedBySibling = (blocked == true)
+                                            end
                                         end
-                                        if rankDetour < bestDetour - 1e-6 then
-                                            bestDetour = rankDetour
-                                            bestPos = pos
+                                        if not blockedBySibling then
+                                            local rankDetour = detour
+                                            if pos == minFloor and sameZoneIns and legA <= 25 then
+                                                rankDetour = rankDetour - 15
+                                            end
+                                            if rankDetour < bestDetour - 1e-6 then
+                                                bestDetour = rankDetour
+                                                bestPos = pos
+                                            end
                                         end
                                     end
                                 end
@@ -2392,6 +2945,22 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
                         return freshPlan
                     end
                 end
+                if freshHead.kind == "objective" and head.kind == "turnin"
+                    and freshHead.questID and freshHead.questID ~= head.questID
+                    and graph and graph.nodes and headTravel > 2.5
+                then
+                    local headTurnin = graph.nodes["turnin:" .. tostring(freshHead.questID)]
+                    local headTurnLoc = headTurnin and (BestNodeLocation(headTurnin, headLoc, nil, oracle, snapshot, graph) or NodeLocation(headTurnin))
+                    if headTurnin and NodesShareHubOrNPC(head, headLoc, headTurnin, headTurnLoc, self.HUB_BATCH_RADIUS_YARDS or 85) then
+                        local syn = self:EvaluateTurninUnlockSynergy(
+                            head, headLoc, { freshHead }, snapshot.position, graph, nil,
+                            snapshot, collapsed, oracle, snapshot, nil, headTravel, headMode
+                        )
+                        if not (syn and syn.hasSynergy) then
+                            return freshPlan
+                        end
+                    end
+                end
                 if freshHead.kind == "turnin" and freshTravel <= 45 then
                     if head.kind ~= "turnin" and effHeadTravel >= 60 and freshTravel <= (effHeadTravel - 30) then
                         return freshPlan
@@ -2520,6 +3089,25 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
                                     end
                                 end
                                 detour = detour - 0.15 * ((#kept + 2 - pos) / (#kept + 2))
+                            end
+                            if detour and fNode.kind == "turnin" and pos <= #kept and detour >= 5 and prevLoc then
+                                local insTravel = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot) or 0
+                                if insTravel > 2.5 then
+                                    local laterSlice = {}
+                                    for k = pos, math.min(#kept, pos + 6) do
+                                        laterSlice[#laterSlice + 1] = kept[k]
+                                    end
+                                    if #laterSlice > 0 then
+                                        local _, _, blocked = self:EvaluateSameHubTurninHoldback(
+                                            fNode, insLoc, prevLoc, laterSlice, nil, nil,
+                                            graph, doneBefore, snapshot, collapsed, oracle, snapshot, nil,
+                                            insTravel, "walk", { isTurninAll = isTurninAll }
+                                        )
+                                        if blocked then
+                                            detour = nil
+                                        end
+                                    end
+                                end
                             end
                             if detour and detour < bestDetour then
                                 bestDetour = detour
@@ -2877,26 +3465,44 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                 or (node.kind == "pickup" and -4)
                                 or 0
 
-                            -- Co-finisher hub batching holdback: avoid premature turn-in/pickup trip if active quest turns in at same hub
+                            -- Co-finisher hub batching holdback & connected-graph unlock synergy
                             local holdbackPenalty = 0
+                            local rolloutUnlockBonus = 0
                             local isTurninHoldback = (node.kind == "turnin")
                             local isPickupHoldback = (node.kind == "pickup")
-                            if (isTurninHoldback or isPickupHoldback) and (t > 8 or mode == "hearth") and not lowSlots and loc then
-                                local hubRadius = isPickupHoldback and math.max(self.HUB_BATCH_RADIUS_YARDS or 85, 260)
-                                    or (self.HUB_BATCH_RADIUS_YARDS or 85)
-                                local nodeRec = isPickupHoldback and node.questID and collapsed.graph.quests and collapsed.graph.quests[node.questID] or nil
+                            if isTurninHoldback and loc then
+                                local capBlockedPickupNearby = false
+                                if hasExplicitCap and (logCap - simLogCount) <= 0 then
+                                    for _, rp in ipairs(remaining) do
+                                        if rp and rp.kind == "pickup" and rp.questID
+                                            and IsNodeSatisfied(rp, doneNodes, collapsed.graph, snapshot, collapsed)
+                                        then
+                                            local rpLoc = BestNodeLocation(rp, rCurPos, nil, oracle, evalSnap, collapsed.graph) or NodeLocation(rp)
+                                            if rpLoc and LocationPairDistance(rCurPos, rpLoc) <= 160 then
+                                                capBlockedPickupNearby = true
+                                                break
+                                            end
+                                        end
+                                    end
+                                end
+                                holdbackPenalty, rolloutUnlockBonus = self:EvaluateSameHubTurninHoldback(
+                                    node, loc, rCurPos, remaining, remainingTurninByQuest, remainingNonTurninCount,
+                                    collapsed.graph, doneNodes, snapshot, collapsed, oracle, evalSnap, noHearthSnap,
+                                    t, mode, { isTurninAll = false, capBlockedPickupNearby = capBlockedPickupNearby }
+                                )
+                            elseif isPickupHoldback and (t > 8 or mode == "hearth") and not lowSlots and loc then
+                                local hubRadius = math.max(self.HUB_BATCH_RADIUS_YARDS or 85, 260)
+                                local nodeRec = node.questID and collapsed.graph.quests and collapsed.graph.quests[node.questID] or nil
                                 local cmProg = CR.Solver and CR.Solver.CostModel
                                 for _, w in ipairs(remaining) do
                                     if w ~= node and w.kind ~= "turnin" and w.questID and w.questID ~= node.questID then
                                         local wTurnin = remainingTurninByQuest[w.questID]
-                                            or (isPickupHoldback and collapsed.graph.nodes and collapsed.graph.nodes["turnin:" .. tostring(w.questID)])
+                                            or (collapsed.graph.nodes and collapsed.graph.nodes["turnin:" .. tostring(w.questID)])
                                         local wRemSteps = remainingNonTurninCount[w.questID] or 0
+                                        local wActive = snapshot and snapshot.activeQuests and snapshot.activeQuests[w.questID] ~= nil
                                         local allowW = wTurnin and wRemSteps <= 2 and IsNodeSatisfied(w, doneNodes, collapsed.graph, snapshot, collapsed)
-                                        if allowW and isPickupHoldback then
-                                            local wActive = snapshot and snapshot.activeQuests and snapshot.activeQuests[w.questID] ~= nil
-                                            allowW = (w.kind == "objective") and wActive
-                                                and not (nodeRec and self:ComputePickupObjectiveOverlap(nodeRec, w, collapsed.graph) ~= nil)
-                                        end
+                                            and (w.kind == "objective") and wActive
+                                            and not (nodeRec and self:ComputePickupObjectiveOverlap(nodeRec, w, collapsed.graph) ~= nil)
                                         if allowW then
                                             local wTurnLoc = BestNodeLocation(wTurnin, loc, nil, oracle, evalSnap, collapsed.graph)
                                             if wTurnLoc and LocationPairDistance(loc, wTurnLoc) <= hubRadius then
@@ -2916,7 +3522,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                                     local dCurW = LocationPairDistance(rCurPos, wLoc)
                                                     if dCurW == math.huge or dCurW <= maxFieldYards then
                                                         local tCurW = oracle:EstimateTravelSeconds(rCurPos, wLoc, evalSnap)
-                                                        if tCurW <= maxFieldSec and (isTurninHoldback or mode == "hearth" or effProg >= 0.35 or tCurW <= 85) then
+                                                        if tCurW <= maxFieldSec and (mode == "hearth" or effProg >= 0.35 or tCurW <= 85) then
                                                             local tripSnap = (mode == "hearth") and noHearthSnap or evalSnap
                                                             local tWHub = oracle:EstimateTravelSeconds(wLoc, loc, tripSnap)
                                                             local outbound = (mode == "hearth")
@@ -3013,24 +3619,12 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                 end
                             end
                             if loc then
+                                local tRec = node.questID and collapsed.graph.quests and collapsed.graph.quests[node.questID]
                                 for _, other in ipairs(remaining) do
                                     if other ~= node and other.questID then
                                         if node.kind == "turnin" and other.kind == "pickup" then
                                             local oRec = collapsed.graph.quests and collapsed.graph.quests[other.questID]
-                                            local unlocked = false
-                                            if oRec then
-                                                if oRec.prereqAll then
-                                                    for _, pID in ipairs(oRec.prereqAll) do
-                                                        if pID == node.questID then unlocked = true; break end
-                                                    end
-                                                end
-                                                if not unlocked and oRec.prereqAny then
-                                                    for _, pID in ipairs(oRec.prereqAny) do
-                                                        if pID == node.questID then unlocked = true; break end
-                                                    end
-                                                end
-                                            end
-                                            if unlocked then
+                                            if oRec and IsQuestNewlyUnlockedByTurnin(oRec, node.questID, doneNodes, snapshot, nil, tRec) then
                                                 local oLoc = BestNodeLocation(other, loc, nil, oracle, evalSnap, collapsed.graph)
                                                 if oLoc and LocationPairDistance(loc, oLoc) <= 45 then
                                                     contBonus = -12
@@ -3047,6 +3641,9 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                         end
                                     end
                                 end
+                            end
+                            if rolloutUnlockBonus < 0 then
+                                contBonus = math.min(contBonus, rolloutUnlockBonus)
                             end
 
                             local areaFocusBonus = 0

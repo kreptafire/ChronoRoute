@@ -12,12 +12,54 @@ function Provider:IsAvailable()
     return true
 end
 
+local function NormalizeNativeMapLoc(wx, wy, uiMapID, instanceID)
+    if type(wx) ~= "number" or type(wy) ~= "number" or type(uiMapID) ~= "number" or uiMapID <= 0 then
+        return nil
+    end
+    local sx = (wx >= 0 and wx <= 1 and wy >= 0 and wy <= 1) and (wx * 100) or wx
+    local sy = (wx >= 0 and wx <= 1 and wy >= 0 and wy <= 1) and (wy * 100) or wy
+    if sx < 0 or sx > 100 or sy < 0 or sy > 100 then
+        return nil
+    end
+    return {
+        uiMapID = uiMapID,
+        instanceID = instanceID or 1,
+        x = sx,
+        y = sy,
+        mapX = sx,
+        mapY = sy,
+        coordSpace = "map",
+    }
+end
+
 function Provider:CollectQuests(snapshot)
     local records = {}
     local activeQuests = snapshot and snapshot.activeQuests or {}
     local QuestAPI = CR.Compat.QuestAPI
     local curPos = snapshot and snapshot.position or {}
     local mapID = curPos.uiMapID
+    local instID = curPos.instanceID or 1
+    local cql = _G.C_QuestLog
+
+    local poiByQuest = {}
+    if mapID and cql and type(cql.GetQuestsOnMap) == "function" then
+        local okMap, mapQuests = pcall(cql.GetQuestsOnMap, mapID)
+        if okMap and type(mapQuests) == "table" then
+            for _, info in ipairs(mapQuests) do
+                if type(info) == "table" and type(info.questID) == "number" and info.questID > 0 then
+                    local loc = NormalizeNativeMapLoc(info.x, info.y, mapID, instID)
+                    if loc then
+                        local list = poiByQuest[info.questID]
+                        if not list then
+                            list = {}
+                            poiByQuest[info.questID] = list
+                        end
+                        list[#list + 1] = loc
+                    end
+                end
+            end
+        end
+    end
 
     -- 1. Live active Quest Log entries (exact objectives + XP on all WoW versions)
     for qID, info in pairs(activeQuests) do
@@ -26,12 +68,36 @@ function Provider:CollectQuests(snapshot)
         for idx, obj in ipairs(info.objectives or {}) do
             if not obj.finished then
                 local locs = {}
-                if mapID and _G.C_QuestLog and _G.C_QuestLog.GetNextWaypoint then
-                    local ok, wx, wy = pcall(_G.C_QuestLog.GetNextWaypoint, qID)
-                    if ok and type(wx) == "number" and type(wy) == "number" then
-                        local sx = (wx <= 1 and wy <= 1) and (wx * 100) or wx
-                        local sy = (wx <= 1 and wy <= 1) and (wy * 100) or wy
-                        locs[#locs + 1] = { uiMapID = mapID, instanceID = curPos.instanceID or 1, x = sx, y = sy, coordSpace = "map" }
+                local seenLoc = {}
+                local function pushLoc(loc)
+                    if not loc then return end
+                    local key = string.format("%d:%.2f:%.2f", loc.uiMapID, loc.x, loc.y)
+                    if not seenLoc[key] then
+                        seenLoc[key] = true
+                        locs[#locs + 1] = loc
+                    end
+                end
+                if mapID and cql and type(cql.GetNextWaypointForMap) == "function" then
+                    local okWM, wx, wy = pcall(cql.GetNextWaypointForMap, qID, mapID)
+                    if okWM then
+                        pushLoc(NormalizeNativeMapLoc(wx, wy, mapID, instID))
+                    end
+                end
+                if cql and type(cql.GetNextWaypoint) == "function" then
+                    local okW, r1, r2, r3 = pcall(cql.GetNextWaypoint, qID)
+                    if okW then
+                        if type(r3) == "number" then
+                            if type(r1) == "number" and r1 > 0 and (not mapID or r1 == mapID) then
+                                pushLoc(NormalizeNativeMapLoc(r2, r3, r1, instID))
+                            end
+                        elseif mapID and type(r1) == "number" and type(r2) == "number" then
+                            pushLoc(NormalizeNativeMapLoc(r1, r2, mapID, instID))
+                        end
+                    end
+                end
+                if #locs == 0 and poiByQuest[qID] then
+                    for _, pt in ipairs(poiByQuest[qID]) do
+                        pushLoc(pt)
                     end
                 end
                 objs[#objs + 1] = {

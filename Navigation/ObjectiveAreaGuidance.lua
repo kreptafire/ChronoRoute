@@ -649,8 +649,79 @@ function Guidance:GetQuestSpawnPoints(questID, nodes, graph, uiMapID, snapshot)
         end
     end
 
+    if #out == 0 and uiMapID and self.QueryNativeQuestPOI then
+        for _, pt in ipairs(self:QueryNativeQuestPOI(questID, uiMapID)) do
+            pushPt(pt)
+        end
+    end
+
     if allowCache then
         self._questSpawnCache[cacheKey] = out
+    end
+    return out
+end
+
+function Guidance:QueryNativeQuestPOI(questID, uiMapID)
+    if type(questID) ~= "number" or questID <= 0 or type(uiMapID) ~= "number" or uiMapID <= 0 then
+        return {}
+    end
+    local cql = _G.C_QuestLog
+    if type(cql) ~= "table" then
+        return {}
+    end
+    local out = {}
+    local seen = {}
+    local instID = InferInstanceID(uiMapID)
+
+    local function pushNorm(wx, wy, m)
+        if type(wx) ~= "number" or type(wy) ~= "number" or type(m) ~= "number" or m ~= uiMapID then
+            return
+        end
+        local sx = (wx >= 0 and wx <= 1 and wy >= 0 and wy <= 1) and (wx * 100) or wx
+        local sy = (wx >= 0 and wx <= 1 and wy >= 0 and wy <= 1) and (wy * 100) or wy
+        if sx < 0 or sx > 100 or sy < 0 or sy > 100 then
+            return
+        end
+        local key = string.format("%d:%.2f:%.2f", m, sx, sy)
+        if not seen[key] then
+            seen[key] = true
+            out[#out + 1] = {
+                uiMapID = m,
+                instanceID = instID,
+                x = sx,
+                y = sy,
+                mapX = sx,
+                mapY = sy,
+                coordSpace = "map",
+            }
+        end
+    end
+
+    if type(cql.GetNextWaypointForMap) == "function" then
+        local okWM, wx, wy = pcall(cql.GetNextWaypointForMap, questID, uiMapID)
+        if okWM then
+            pushNorm(wx, wy, uiMapID)
+        end
+    end
+    if type(cql.GetNextWaypoint) == "function" then
+        local okW, r1, r2, r3 = pcall(cql.GetNextWaypoint, questID)
+        if okW then
+            if type(r3) == "number" then
+                pushNorm(r2, r3, r1)
+            elseif type(r1) == "number" and type(r2) == "number" then
+                pushNorm(r1, r2, uiMapID)
+            end
+        end
+    end
+    if type(cql.GetQuestsOnMap) == "function" then
+        local okM, mapQuests = pcall(cql.GetQuestsOnMap, uiMapID)
+        if okM and type(mapQuests) == "table" then
+            for _, info in ipairs(mapQuests) do
+                if type(info) == "table" and info.questID == questID then
+                    pushNorm(info.x, info.y, uiMapID)
+                end
+            end
+        end
     end
     return out
 end

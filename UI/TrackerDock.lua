@@ -1457,6 +1457,61 @@ function TrackerDock:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
         end
     end
 
+    local allowFallback = not ((plan.mode == "target" and plan.subMode == "focused") or plan.mode == "dungeon_prep")
+    if allowFallback and type(activeQuests) == "table" and #groups < maxQuests then
+        local inPlanLater = {}
+        for i = maxScan + 1, #nodes do
+            local ln = nodes[i]
+            if ln and ln.kind == "objective" and ln.questID then
+                inPlanLater[ln.questID] = true
+            end
+        end
+        local function hasStaticObjLocs(qID)
+            local qRec = graph and graph.quests and graph.quests[qID]
+            if not (qRec and type(qRec.objectives) == "table") then
+                return false
+            end
+            for _, ob in ipairs(qRec.objectives) do
+                if type(ob) == "table" and type(ob.locations) == "table" and #ob.locations > 0 then
+                    return true
+                end
+            end
+            return false
+        end
+        local skippedQuests = CR.Config and CR.Config.charDb and CR.Config.charDb.skippedQuests
+        local activeIDs = {}
+        for qID, aq in pairs(activeQuests) do
+            if type(qID) == "number" and qID > 0 and not byQuest[qID] and type(aq) == "table" and aq.isComplete ~= true
+                and (not skippedQuests or skippedQuests[qID] ~= true)
+                and (inPlanLater[qID] == true or not hasStaticObjLocs(qID))
+            then
+                activeIDs[#activeIDs + 1] = qID
+            end
+        end
+        table.sort(activeIDs)
+        for _, qID in ipairs(activeIDs) do
+            if #groups >= maxQuests then break end
+            local spawns = getSpawns(qID)
+            if type(spawns) == "table" and #spawns > 0 then
+                local matches = (playerPos ~= nil and MinLocToListDist(playerPos, spawns) <= liveSpawnRadius)
+                    or (ListsOverlapDist(first.locations, spawns) <= overlapRadius)
+                if matches then
+                    local qNodes = nodesByQuest[qID]
+                    if not qNodes or #qNodes == 0 then
+                        qNodes = { { kind = "objective", questID = qID, locations = spawns } }
+                    end
+                    local grp = { questID = qID, nodes = qNodes }
+                    groups[#groups + 1] = grp
+                    byQuest[qID] = grp
+                    questSet[qID] = true
+                    for _, n in ipairs(qNodes) do
+                        if n and n.id then nodeSet[n.id] = true end
+                    end
+                end
+            end
+        end
+    end
+
     if #groups < 2 then
         return nil
     end

@@ -305,12 +305,30 @@ local function TurninUnlocksSynergisticPickup(turninNode, enteredNode, graph, sn
     if not turninNode or not enteredNode or not graph or not turninNode.questID then
         return false
     end
-    local unlocks = graph.unlocks and graph.unlocks[turninNode.questID]
-    if type(unlocks) ~= "table" or #unlocks == 0 then
-        return false
-    end
     local rs = CR.Solver and CR.Solver.RouteSolver
     if not rs or not rs.ComputePickupObjectiveOverlap then
+        return false
+    end
+    local turninLoc = turninNode.locations and turninNode.locations[1]
+    if rs.GetImmediateTurninUnlocks then
+        local unlocks = rs:GetImmediateTurninUnlocks(turninNode.questID, turninLoc, graph, nil, snapshot, nil)
+        for _, u in ipairs(unlocks or {}) do
+            if u and u.rec then
+                if rs:ComputePickupObjectiveOverlap(u.rec, enteredNode, graph) ~= nil then
+                    return true
+                end
+                if type(u.rec.objectives) ~= "table" or #u.rec.objectives == 0 then
+                    local uFin = u.rec.finishers and u.rec.finishers[1]
+                    if uFin and enteredNode.locations and MinPosToNodeLocations(uFin, enteredNode) <= (rs.SYNERGY_OVERLAP_YARDS or 260) then
+                        return true
+                    end
+                end
+            end
+        end
+        return false
+    end
+    local unlocks = graph.unlocks and graph.unlocks[turninNode.questID]
+    if type(unlocks) ~= "table" or #unlocks == 0 then
         return false
     end
     local act = snapshot and snapshot.activeQuests
@@ -1783,8 +1801,14 @@ function EventBus:TryIncrementalPlanAdvance(event, questID, liveActive)
         local turninNode = plan.graph and plan.graph.nodes and plan.graph.nodes["turnin:" .. tostring(head.questID)]
         if turninNode and snap.position then
             local tDummy = { locations = { snap.position } }
-            if NodePairMinDistYards(turninNode, tDummy) <= 160 then
-                return false
+            local distToTurnin = NodePairMinDistYards(turninNode, tDummy)
+            if distToTurnin <= 160 then
+                local nextTurnin = plan.graph.nodes["turnin:" .. tostring(nextNode.questID)]
+                local sameHubSibling = nextTurnin ~= nil and NodesCloseEnough(turninNode, nextTurnin, 85)
+                local hasUnlockSynergy = TurninUnlocksSynergisticPickup(turninNode, nextNode, plan.graph, snap)
+                if distToTurnin <= 30 or not sameHubSibling or hasUnlockSynergy then
+                    return false
+                end
             end
         end
 
