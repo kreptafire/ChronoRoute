@@ -156,6 +156,12 @@ local function FormatModeLabel()
     local sub = CR.Config and CR.Config:Get("targetSubMode") or "recommended"
     if mode == "dungeon_prep" then
         local plan = CR.currentPlan
+        local selID = CR.Config and CR.Config.Get and CR.Config:Get("selectedDungeonID")
+        if not selID or (plan and (plan.dungeonCompleted or plan.noDungeonSelected)) then
+            local doneName = (plan and plan.completedDungeonName)
+                or (CR.Config and CR.Config.charDb and CR.Config.charDb.lastCompletedDungeonName)
+            return doneName and "Dungeon Prep: Complete" or "Dungeon Prep: Select Dungeon"
+        end
         local dName = (plan and plan.dungeonName) or "Dungeon"
         if plan and plan.postDungeonTurnin then
             return "Dungeon Turn-Ins: " .. dName
@@ -999,6 +1005,14 @@ function TrackerDock:EnsureFrame()
         if hl and hl.SetAlpha then hl:SetAlpha(0.22) end
     end
     bodyClickBtn:SetScript("OnClick", function()
+        if TrackerDock._emptyDungeonState then
+            if CR.UI and CR.UI.RoutePickerPanel and CR.UI.RoutePickerPanel.ShowDungeons then
+                CR.UI.RoutePickerPanel:ShowDungeons()
+            elseif CR.UI and CR.UI.ModePanel and CR.UI.ModePanel.Toggle then
+                CR.UI.ModePanel:Toggle()
+            end
+            return
+        end
         if CR.UI.InfoPopups and CR.UI.InfoPopups.ToggleRouteOverview then
             CR.UI.InfoPopups:ToggleRouteOverview()
         end
@@ -1006,8 +1020,13 @@ function TrackerDock:EnsureFrame()
     bodyClickBtn:SetScript("OnEnter", function(selfBtn)
         if _G.GameTooltip then
             _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
-            _G.GameTooltip:SetText("ChronoRoute — Full Route Overview", 1.0, 0.85, 0.25)
-            _G.GameTooltip:AddLine("Click anywhere on this window to view the full route overview.", 1, 1, 1, true)
+            if TrackerDock._emptyDungeonState then
+                _G.GameTooltip:SetText("Select a New Dungeon", 1.0, 0.85, 0.25)
+                _G.GameTooltip:AddLine("Click to open the Dungeons picker and choose your next dungeon, or click 'Auto' to resume leveling.", 1, 1, 1, true)
+            else
+                _G.GameTooltip:SetText("ChronoRoute — Full Route Overview", 1.0, 0.85, 0.25)
+                _G.GameTooltip:AddLine("Click anywhere on this window to view the full route overview.", 1, 1, 1, true)
+            end
             _G.GameTooltip:Show()
         end
     end)
@@ -2682,6 +2701,7 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
     local dirStr
     local tipStr
     local excludePreviewQuests = nil
+    self._emptyDungeonState = nil
     if isTravelPhase then
         primaryLine = "|cffffd200Travel:|r " .. (activeLeg.label or "Follow route")
         if self:ShouldShowTravelPlace(activeLeg) then
@@ -2694,6 +2714,23 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
         if not first and mode == "auto" and preset == "turnins" then
             primaryLine = "|cffffd200All completed quests turned in!|r"
             dirStr = nil
+        elseif not first and mode == "dungeon_prep" then
+            local completedName = (plan and plan.completedDungeonName)
+                or (CR.Config and CR.Config.charDb and CR.Config.charDb.lastCompletedDungeonName)
+            local drb = CR.UI and CR.UI.DungeonRecommendBar
+            local suggested = (drb and drb.FindNextSuggestedDungeon)
+                and drb:FindNextSuggestedDungeon(CR.lastSnapshot, graph, true)
+                or nil
+            self._emptyDungeonState = {
+                suggested = suggested,
+                completedName = completedName,
+            }
+            primaryLine = completedName
+                and ("|cff55ee66" .. tostring(completedName) .. " quests complete!|r")
+                or "|cffffd200No dungeon selected|r"
+            dirStr = suggested
+                and string.format("Suggested: %s (%d-%d)", tostring(suggested.name), suggested.minLevel or 1, suggested.maxLevel or 60)
+                or nil
         else
             local groupDisplay = first and first.kind == "objective"
                 and self:BuildAreaGroupDisplay(plan, CR.lastSnapshot, CR.lastAreaRes, CR.lastNearbyPickups, CR.lastMediumTermPickup)
@@ -2757,6 +2794,8 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
         f.subText:SetText(table.concat(preview, "\n"))
     elseif not first and mode == "auto" and preset == "turnins" then
         f.subText:SetText("Click 'Auto' to resume")
+    elseif self._emptyDungeonState then
+        f.subText:SetText("|cff55ee66Click to select new dungeon|r")
     else
         f.subText:SetText(first and "Final step in queue" or "Click gear icon for Modes & Dungeons")
     end

@@ -239,6 +239,8 @@ function CR:SelectDungeonPrep(dungeonID, dungeonName, reason)
     end
     if self.Config.charDb then
         self.Config.charDb.exitedDungeonID = nil
+        self.Config.charDb.lastCompletedDungeonID = nil
+        self.Config.charDb.lastCompletedDungeonName = nil
     end
     self.Config:Set("selectedDungeonID", dungeonID)
     self.Config:Set("mode", "dungeon_prep")
@@ -272,6 +274,8 @@ function CR:ReturnToAutoMode()
     end
     if self.Config.charDb then
         self.Config.charDb.exitedDungeonID = nil
+        self.Config.charDb.lastCompletedDungeonID = nil
+        self.Config.charDb.lastCompletedDungeonName = nil
     end
     self.Config:Set("mode", "auto")
     if curMode == "auto" and curPreset == "turnins" then

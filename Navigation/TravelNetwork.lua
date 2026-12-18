@@ -1578,6 +1578,7 @@ function TravelNetwork:ObserveTaxiMap()
     local updated = 0
     local newlyLearned = 0
     local observedInstID = nil
+    local currentNodeID = nil
     local slotNodeID = {}
     local slotTypes = {}
     local effFaction = (_G.UnitFactionGroup and _G.UnitFactionGroup("player")) or nil
@@ -1611,6 +1612,9 @@ function TravelNetwork:ObserveTaxiMap()
                 end
             end
             slotNodeID[i] = matchedSlotID
+            if tType == "CURRENT" and matchedSlotID and not currentNodeID then
+                currentNodeID = matchedSlotID
+            end
             if nodeNew then
                 newlyLearned = newlyLearned + 1
             end
@@ -1684,7 +1688,7 @@ function TravelNetwork:ObserveTaxiMap()
     if newlyLearned > 0 or topoAdded then
         self:BumpGraphRevision()
     end
-    return updated, newlyLearned
+    return updated, newlyLearned, currentNodeID
 end
 
 function TravelNetwork:HydrateFromClient(uiMapID)
@@ -1882,6 +1886,29 @@ TravelNetwork.ZONE_CROSSINGS = {
     { c = 1, a = { map = 1412, x = -1404.2,  y = 116.7 },   b = { map = 1456, x = -1288.9,  y = 144.2 } },   -- Mulgore <-> Thunder Bluff west
     { c = 1, a = { map = 1412, x = -926.7,   y = 45.8 },    b = { map = 1456, x = -1069.5,  y = -17.4 } },   -- Mulgore <-> Thunder Bluff east
 }
+
+function TravelNetwork:AreZonesDirectlyAdjacent(mapA, mapB)
+    if type(mapA) ~= "number" or type(mapB) ~= "number" or mapA == mapB then
+        return false
+    end
+    local adj = self._directZoneAdj
+    if not adj then
+        adj = {}
+        for _, c in ipairs(self.ZONE_CROSSINGS or {}) do
+            if c and c.a and c.b and not c.extraYards then
+                local ma, mb = c.a.map, c.b.map
+                if ma and mb then
+                    adj[ma] = adj[ma] or {}
+                    adj[mb] = adj[mb] or {}
+                    adj[ma][mb] = true
+                    adj[mb][ma] = true
+                end
+            end
+        end
+        self._directZoneAdj = adj
+    end
+    return (adj[mapA] and adj[mapA][mapB] == true) or false
+end
 
 local function CrossingEuclidean(ax, ay, bx, by)
     local dx = (ax or 0) - (bx or 0)

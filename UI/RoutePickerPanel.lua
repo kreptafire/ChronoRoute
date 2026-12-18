@@ -359,6 +359,8 @@ function RoutePickerPanel:Refresh(snapshot, graph, collapsed, clusters)
     if f.statusTxt and f.statusTxt.SetText then
         if curMode == "dungeon_prep" and activeDungeonName then
             f.statusTxt:SetText("Current: Dungeon Prep — " .. tostring(activeDungeonName))
+        elseif curMode == "dungeon_prep" then
+            f.statusTxt:SetText("Current: Dungeon Prep — Pick a dungeon to start:")
         elseif curMode == "auto" and curPreset == "turnins" then
             f.statusTxt:SetText("Current: Turn In All Completed Quests")
         elseif prefID then
@@ -445,6 +447,12 @@ function RoutePickerPanel:Refresh(snapshot, graph, collapsed, clusters)
         f.statusTxt:SetText("No eligible outdoor zone clusters found right now.")
     end
     return options
+end
+
+function RoutePickerPanel:ShowDungeons()
+    self._view = "dungeons"
+    self._dungeonPage = 1
+    self:Show()
 end
 
 function RoutePickerPanel:Show()

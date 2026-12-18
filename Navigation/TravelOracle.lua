@@ -23,6 +23,12 @@ TravelOracle.SWITCH_COST_TO_WALK_SEC = 25
 TravelOracle.SWITCH_INERTIA_MAX_SEC = 60
 TravelOracle.APPROACH_LOCK_RADIUS_YARDS = 150
 TravelOracle.APPROACH_LOCK_BONUS_SEC = 180
+TravelOracle.TAXI_INTENT_MAX_EXTRA_SEC = 45
+TravelOracle.TAXI_INTENT_MAX_EXTRA_RATIO = 0.15
+TravelOracle.TAXI_INTENT_MIN_WALK_SEC = 60
+TravelOracle.TAXI_INTENT_MIN_WALK_SAVINGS_SEC = 30
+TravelOracle.TAXI_INTENT_MAX_EXIT_RATIO = 0.85
+TravelOracle.TAXI_INTENT_MAX_ORIGIN_DIST_YARDS = 85
 
 local MAP_PCT_TO_YARDS = 40
 
@@ -282,7 +288,11 @@ local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor)
     local crossZone = IsCrossZoneWalk(a, b)
     local straightD = DistYards(a, b)
     local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
-    if not crossZone and straightD <= 2500
+    local allowGeoGraph = (not crossZone and straightD <= 2500)
+        or (crossZone and crossZoneFactor ~= nil
+            and a and b and net and net.AreZonesDirectlyAdjacent
+            and net:AreZonesDirectlyAdjacent(a.uiMapID, b.uiMapID))
+    if allowGeoGraph
         and not (a and a.uiMapID and COMPACT_CITY_MAPS[a.uiMapID] and straightD < 500)
         and geoGraph and geoGraph.QueryDistance
     then
@@ -1623,8 +1633,25 @@ local function IsCommittedLegCompleted(committedCand, wFrom, bestPlan)
     return false
 end
 
+function TravelOracle:SetActiveTaxiMapOrigin(nodeID, pos)
+    if type(nodeID) ~= "number" or nodeID <= 0 then
+        self:ClearActiveTaxiMapOrigin()
+        return
+    end
+    local net = Net()
+    local wPos = (pos and net and net.ToWorldPos and net:ToWorldPos(pos)) or pos
+    self._activeTaxiOriginNodeID = nodeID
+    self._activeTaxiOriginPos = wPos
+end
+
+function TravelOracle:ClearActiveTaxiMapOrigin()
+    self._activeTaxiOriginNodeID = nil
+    self._activeTaxiOriginPos = nil
+end
+
 function TravelOracle:OnTransitEnded(playerPos)
     self._lockedItinerary = nil
+    self:ClearActiveTaxiMapOrigin()
     local cj = self._committedJourney
     if not cj or type(cj.tokens) ~= "table" or #cj.tokens == 0 then
         self._committedJourney = nil
@@ -1708,6 +1735,22 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
     local targetKey = PosKey(toPos)
     if snapshot and snapshot.onTaxi and self._lockedItinerary and self._lockedItinerary.targetKey == targetKey then
         return self._lockedItinerary.plan
+    end
+
+    local activeTaxiOrigID = (opts and opts.taxiMapOriginNodeID)
+        or (snapshot and snapshot.taxiMapOriginNodeID)
+    if not activeTaxiOrigID and self._activeTaxiOriginNodeID then
+        local origPos = self._activeTaxiOriginPos
+        local maxOrigDist = self.TAXI_INTENT_MAX_ORIGIN_DIST_YARDS or 85
+        if origPos and (origPos.instanceID or 1) == (wFrom.instanceID or 1) and DistYards(wFrom, origPos) <= maxOrigDist then
+            activeTaxiOrigID = self._activeTaxiOriginNodeID
+        else
+            self._activeTaxiOriginNodeID = nil
+            self._activeTaxiOriginPos = nil
+        end
+    end
+    if snapshot and snapshot.onTaxi then
+        activeTaxiOrigID = nil
     end
 
     if not (snapshot and snapshot.onTaxi) and self._committedJourney and self._committedJourney.lastFromPos then
@@ -1803,7 +1846,7 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
         end
     end
 
-    if bestPlan and not (snapshot and snapshot.onTaxi)
+    if bestPlan and not activeTaxiOrigID and not (snapshot and snapshot.onTaxi)
         and self._committedJourney
         and self._committedJourney.targetKey == targetKey
         and self._committedJourney.instanceID == wFrom.instanceID
@@ -1842,6 +1885,97 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
             local activationEnergy = self:ComputeJourneySwitchingCost(committedCand, bestPlan, wFrom, self._committedJourney)
             if not switchForNewHearth and not nearAltFlightMaster and gainSec < activationEnergy then
                 bestPlan = committedCand
+            end
+        end
+    end
+
+    if activeTaxiOrigID and #candidates > 0 then
+        local taxiCand = nil
+        local taxiLegIdx = nil
+        for _, cand in ipairs(candidates) do
+            local legs = cand and cand.legs
+            if type(legs) == "table" then
+                local firstNonWalkIdx, firstNonWalk = nil, nil
+                local leadWalkSec = 0
+                for li, lg in ipairs(legs) do
+                    if lg.kind == "walk" then
+                        leadWalkSec = leadWalkSec + (lg.seconds or 0)
+                    else
+                        firstNonWalkIdx = li
+                        firstNonWalk = lg
+                        break
+                    end
+                end
+                if firstNonWalk and firstNonWalk.kind == "taxi"
+                    and firstNonWalk.originNode and firstNonWalk.originNode.nodeID == activeTaxiOrigID
+                    and leadWalkSec <= 15
+                then
+                    if not taxiCand or cand.seconds < taxiCand.seconds then
+                        taxiCand = cand
+                        taxiLegIdx = firstNonWalkIdx
+                    end
+                end
+            end
+        end
+
+        if taxiCand then
+            local walkSecDirect = nil
+            for _, cand in ipairs(candidates) do
+                if cand and cand.mode == "walk" then
+                    walkSecDirect = cand.seconds
+                    break
+                end
+            end
+            if not walkSecDirect and (wFrom.instanceID or 1) == (wTo.instanceID or 1) and not IsBlockedByTeldrassilCliff(wFrom, wTo) then
+                walkSecDirect = DirectWalkSeconds(wFrom, wTo, speed, snapshot)
+            end
+
+            local lastTaxiIdx = taxiLegIdx
+            for li = taxiLegIdx + 1, #taxiCand.legs do
+                if taxiCand.legs[li] and taxiCand.legs[li].kind == "taxi" then
+                    lastTaxiIdx = li
+                end
+            end
+            local exitWalkSec = 0
+            for li = lastTaxiIdx + 1, #taxiCand.legs do
+                local lg = taxiCand.legs[li]
+                if lg and lg.kind == "walk" then
+                    exitWalkSec = exitWalkSec + (lg.seconds or 0)
+                end
+            end
+
+            local makesSense = false
+            if not walkSecDirect then
+                makesSense = true
+            elseif walkSecDirect > (self.TAXI_INTENT_MIN_WALK_SEC or 60)
+                and exitWalkSec < (walkSecDirect - (self.TAXI_INTENT_MIN_WALK_SAVINGS_SEC or 30))
+                and exitWalkSec < (walkSecDirect * (self.TAXI_INTENT_MAX_EXIT_RATIO or 0.85))
+                and taxiCand.seconds <= (walkSecDirect + math.min(self.TAXI_INTENT_MAX_EXTRA_SEC or 45, walkSecDirect * (self.TAXI_INTENT_MAX_EXTRA_RATIO or 0.15)))
+            then
+                if bestPlan and bestPlan.mode ~= "walk" and bestPlan ~= taxiCand then
+                    makesSense = taxiCand.seconds <= ((bestPlan.seconds or math.huge) + (self.TAXI_INTENT_MAX_EXTRA_SEC or 45))
+                else
+                    makesSense = true
+                end
+            end
+
+            if makesSense then
+                local newLegs = {}
+                local strippedSec = 0
+                for li = 1, taxiLegIdx - 1 do
+                    strippedSec = strippedSec + (taxiCand.legs[li].seconds or 0)
+                end
+                for li = taxiLegIdx, #taxiCand.legs do
+                    newLegs[#newLegs + 1] = taxiCand.legs[li]
+                end
+                local newSec = math.max(1, (taxiCand.seconds or 0) - strippedSec)
+                bestPlan = {
+                    seconds = newSec,
+                    effectiveSeconds = newSec,
+                    mode = taxiCand.mode or "taxi",
+                    taxiIntentPromoted = true,
+                    legs = newLegs,
+                }
             end
         end
     end
@@ -2003,7 +2137,13 @@ function TravelOracle:GetActiveLeg(journey, playerPos, snapshot)
             end
         end
     end
-    if #legs > 1 and (leg.kind == "walk" or leg.kind == "discover_fp") and leg.to and playerPos then
+    local activeOrig = (snapshot and snapshot.taxiMapOriginNodeID) or self._activeTaxiOriginNodeID
+    if activeOrig and #legs > 1 and legs[1].kind == "walk" and legs[2] and legs[2].kind == "taxi"
+        and legs[2].originNode and legs[2].originNode.nodeID == activeOrig
+    then
+        idx = 2
+        leg = legs[2]
+    elseif #legs > 1 and (leg.kind == "walk" or leg.kind == "discover_fp") and leg.to and playerPos then
         local d = DistYards(playerPos, leg.to)
         if d <= 15 and legs[2] then
             idx = 2
@@ -2012,7 +2152,9 @@ function TravelOracle:GetActiveLeg(journey, playerPos, snapshot)
     end
     if not (snapshot and snapshot.onTaxi) and leg.kind == "taxi" and leg.from and playerPos then
         local dOrig = DistYards(playerPos, leg.from)
-        if dOrig > 25 then
+        local atActiveTaxi = activeOrig and leg.originNode and leg.originNode.nodeID == activeOrig
+            and dOrig <= (self.TAXI_INTENT_MAX_ORIGIN_DIST_YARDS or 85)
+        if dOrig > 25 and not atActiveTaxi then
             return {
                 kind = "walk",
                 label = "Go to Flight Master: " .. tostring((leg.originNode and leg.originNode.name) or "Flight Master"),

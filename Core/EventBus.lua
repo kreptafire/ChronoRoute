@@ -155,6 +155,7 @@ EventBus.EVENTS = {
     "HEARTHSTONE_BOUND",
     "SKILL_LINES_CHANGED",
     "TAXIMAP_OPENED",
+    "TAXIMAP_CLOSED",
     "PLAYER_REGEN_ENABLED",
     "PLAYER_DEAD",
     "PLAYER_ALIVE",
@@ -586,7 +587,29 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
     self._inFlightStructSig = nil
     CR.currentPlan = plan
     CR.lastSnapshot = snapshot
-    if plan and plan.mode == "dungeon_prep" and plan.postDungeonTurnin ~= true
+    if plan and plan.mode == "dungeon_prep" and plan.dungeonCompleted == true then
+        if CR.Config then
+            if CR.Config.Get and CR.Config:Get("selectedDungeonID") ~= nil and CR.Config.Set then
+                CR.Config:Set("selectedDungeonID", nil)
+            end
+            if CR.Config.charDb then
+                CR.Config.charDb.exitedDungeonID = nil
+                CR.Config.charDb.lastCompletedDungeonID = plan.completedDungeonID
+                CR.Config.charDb.lastCompletedDungeonName = plan.completedDungeonName
+            end
+            if CR.Config.ClearCommittedPlan then
+                CR.Config:ClearCommittedPlan()
+            end
+        end
+        if CR.UI and CR.UI.DungeonRecommendBar then
+            CR.UI.DungeonRecommendBar._dismissed = false
+        end
+        plan.noDungeonSelected = true
+        plan.orderedNodes = {}
+        if CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.ComputeModeSignature and CR.Config and CR.Config.GetAll then
+            plan.modeSignature = CR.Solver.RouteSolver:ComputeModeSignature(CR.Config:GetAll())
+        end
+    elseif plan and plan.mode == "dungeon_prep" and plan.postDungeonTurnin ~= true
         and CR.Config and CR.Config.charDb and CR.Config.charDb.exitedDungeonID == plan.dungeonID
         and not (snapshot and snapshot.inDungeonInstance)
     then
@@ -1208,7 +1231,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
 
     CR.activeJourney = journey
     CR.activeLegIdx = activeLegIdx
-    if CR.Config and CR.Config.SaveCommittedPlan and plan and plan.modeSignature then
+    if CR.Config and CR.Config.SaveCommittedPlan and plan and plan.modeSignature and not plan.noDungeonSelected then
         CR.Config:SaveCommittedPlan(plan)
     end
     if CR.UI.TrackerDock and CR.UI.TrackerDock.Refresh then
@@ -3849,17 +3872,41 @@ function EventBus:EnsureEventFrame()
             EventBus:InstallWorldInteractHook()
             return
         elseif event == "TAXIMAP_OPENED" then
-            local newlyLearned = 0
+            local newlyLearned, curNodeID = 0, nil
             local net = CR.Navigation and CR.Navigation.TravelNetwork
             if net and net.ObserveTaxiMap then
-                local _, learned = net:ObserveTaxiMap()
+                local _, learned, detectedID = net:ObserveTaxiMap()
                 newlyLearned = learned or 0
+                curNodeID = detectedID
             end
             local charKnown = CR.Config and CR.Config.charDb and CR.Config.charDb.knownFlightNodes
             if CR.lastSnapshot and charKnown then
                 CR.lastSnapshot.knownFlightNodes = CR.lastSnapshot.knownFlightNodes or {}
                 for k, v in pairs(charKnown) do
                     if v == true then CR.lastSnapshot.knownFlightNodes[k] = true end
+                end
+            end
+            local pos = (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.GetPosition and CR.Compat.CharacterAPI:GetPosition())
+                or (CR.lastSnapshot and CR.lastSnapshot.position)
+            if pos and CR.lastSnapshot then
+                CR.lastSnapshot.position = pos
+            end
+            if not curNodeID and net and pos then
+                local wPos = (net.ToWorldPos and net:ToWorldPos(pos)) or pos
+                local bestD = 85
+                local pFac = (CR.lastSnapshot and CR.lastSnapshot.faction)
+                    or (_G.UnitFactionGroup and _G.UnitFactionGroup("player"))
+                    or "Alliance"
+                for nid, fpNode in pairs(net.FLIGHT_NODES or {}) do
+                    if type(nid) == "number" and fpNode and (fpNode.instanceID or 1) == (wPos.instanceID or 1)
+                        and (not net.IsFactionMatch or net:IsFactionMatch(fpNode.faction, pFac))
+                    then
+                        local d = net:PlanarDistance(wPos, fpNode)
+                        if d <= bestD then
+                            bestD = d
+                            curNodeID = nid
+                        end
+                    end
                 end
             end
             local pruned = 0
@@ -3876,12 +3923,25 @@ function EventBus:EnsureEventFrame()
                     CR.currentPlan.orderedNodes = kept
                 end
             end
+            local dispatched = false
+            local oracle = CR.Navigation and CR.Navigation.TravelOracle
+            if curNodeID and oracle and oracle.SetActiveTaxiMapOrigin then
+                oracle:SetActiveTaxiMapOrigin(curNodeID, pos)
+                oracle._committedJourney = nil
+                if oracle.ClearCache then
+                    oracle:ClearCache(true)
+                end
+                if CR.currentPlan and type(CR.currentPlan.orderedNodes) == "table" and #CR.currentPlan.orderedNodes > 0 and CR.lastSnapshot then
+                    EventBus:DispatchPlan(CR.currentPlan, CR.lastSnapshot)
+                    dispatched = true
+                end
+            end
             if newlyLearned > 0 or pruned > 0 then
-                if CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.ClearCache then
-                    CR.Navigation.TravelOracle:ClearCache(true)
+                if not dispatched and oracle and oracle.ClearCache then
+                    oracle:ClearCache(true)
                 end
                 local activeLeg = CR.activeJourney and CR.activeJourney.legs and CR.activeJourney.legs[CR.activeLegIdx or 1]
-                if (pruned > 0 or (activeLeg and activeLeg.kind == "discover_fp")) and CR.currentPlan and CR.lastSnapshot then
+                if not dispatched and (pruned > 0 or (activeLeg and activeLeg.kind == "discover_fp")) and CR.currentPlan and CR.lastSnapshot then
                     EventBus:DispatchPlan(CR.currentPlan, CR.lastSnapshot)
                 end
                 if pruned > 0 then
@@ -3889,6 +3949,24 @@ function EventBus:EnsureEventFrame()
                 end
             end
             EventBus:VerifyNpcQuestEligibility("TAXIMAP_OPENED")
+            return
+        elseif event == "TAXIMAP_CLOSED" then
+            local oracle = CR.Navigation and CR.Navigation.TravelOracle
+            if oracle and oracle.ClearActiveTaxiMapOrigin then
+                oracle:ClearActiveTaxiMapOrigin()
+            end
+            local onTaxiNow = (_G.UnitOnTaxi and _G.UnitOnTaxi("player") == true) or false
+            if not onTaxiNow and CR.activeJourney and CR.activeJourney.taxiIntentPromoted == true
+                and CR.currentPlan and CR.lastSnapshot
+            then
+                if oracle then
+                    oracle._committedJourney = nil
+                    if oracle.ClearCache then
+                        oracle:ClearCache(true)
+                    end
+                end
+                EventBus:DispatchPlan(CR.currentPlan, CR.lastSnapshot)
+            end
             return
         elseif event == "MERCHANT_SHOW" then
             if CR.Automation.VendorRouting and CR.Automation.VendorRouting.OnMerchantShow then

@@ -20969,4 +20969,369 @@ do
     CR.Config.db, CR.Config.charDb = savedDb129, savedCharDb129
 end
 
+print("[Test 130] Dungeon Prep completion removes finished dungeon, stops active route, and suggests next dungeon")
+do
+    local dp = assert(CR.Solver.DungeonPrep, "DungeonPrep required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local drb = assert(CR.UI.DungeonRecommendBar, "DungeonRecommendBar required")
+    local rpp = assert(CR.UI.RoutePickerPanel, "RoutePickerPanel required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+    local arr = assert(CR.Navigation.Arrow, "Arrow required")
+
+    local savedPlan130, savedSnap130 = CR.currentPlan, CR.lastSnapshot
+    local savedDb130, savedCharDb130 = CR.Config.db, CR.Config.charDb
+    local savedMode130 = CR.Config:Get("mode")
+    local savedSelDun130 = CR.Config:Get("selectedDungeonID")
+    local savedSub130 = CR.Config:Get("targetSubMode")
+    local savedShowBanner130 = CR.Config:Get("showDungeonBanner")
+    local savedDockFrame130, savedRelayout130 = td.frame, td.Relayout
+    local savedDrbDismissed130 = drb._dismissed
+    local savedRppShowDungeons = rpp.ShowDungeons
+    local savedMlClear, savedArrClear = ml.Clear, arr.Clear
+    local savedCreateFrame130, savedUIParent130 = _G.CreateFrame, _G.UIParent
+    local savedPreGetDataset = CR.Providers.PrebuiltGraph.GetDataset
+
+    CR.Config.db = CR.Config.db or {}
+    CR.Config.charDb = { exitedDungeonID = 1477 }
+    CR.Config:Set("mode", "dungeon_prep")
+    CR.Config:Set("selectedDungeonID", 1477)
+    CR.Config:Set("targetSubMode", "focused")
+    CR.Config:Set("showDungeonBanner", true)
+
+    local posSwamp = { uiMapID = 1435, instanceID = 0, x = 60, y = 50, coordSpace = "map" }
+    local records130 = {
+        [993001] = {
+            questID = 993001, name = "Haze of Evil", minLevel = 48, questLevel = 52, zoneMapID = 1435,
+            isDungeon = true, dungeonID = 1477, dungeonName = "The Temple of Atal'Hakkar",
+            starters = { { uiMapID = 1435, instanceID = 0, x = 50, y = 50, npcID = 13001, coordSpace = "map" } },
+            finishers = { { uiMapID = 1435, instanceID = 0, x = 50, y = 50, npcID = 13001, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = {} } },
+        },
+        [993002] = {
+            questID = 993002, name = "Into The Temple of Atal'Hakkar", minLevel = 48, questLevel = 50, zoneMapID = 1435,
+            isDungeon = true, dungeonID = 1477, dungeonName = "The Temple of Atal'Hakkar",
+            starters = { { uiMapID = 1435, instanceID = 0, x = 52, y = 52, npcID = 13002, coordSpace = "map" } },
+            finishers = { { uiMapID = 1435, instanceID = 0, x = 52, y = 52, npcID = 13002, coordSpace = "map" } },
+            objectives = {},
+        },
+        [993003] = {
+            questID = 993003, name = "Unrelated Outdoor Turnin", minLevel = 50, questLevel = 54, zoneMapID = 1435,
+            isDungeon = false,
+            starters = { posSwamp }, finishers = { posSwamp }, objectives = {},
+        },
+        [993004] = {
+            questID = 993004, name = "BRD Dark Iron Legacy", minLevel = 50, questLevel = 54, zoneMapID = 1428,
+            isDungeon = true, dungeonID = 1584, dungeonName = "Blackrock Depths",
+            starters = { { uiMapID = 1428, instanceID = 0, x = 35, y = 85, npcID = 13004, coordSpace = "map" } },
+            finishers = { { uiMapID = 1428, instanceID = 0, x = 35, y = 85, npcID = 13004, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = {} } },
+        },
+        [993005] = {
+            questID = 993005, name = "BRD Marshal Windsor", minLevel = 50, questLevel = 56, zoneMapID = 1428,
+            isDungeon = true, dungeonID = 1584, dungeonName = "Blackrock Depths",
+            starters = { { uiMapID = 1428, instanceID = 0, x = 36, y = 86, npcID = 13005, coordSpace = "map" } },
+            finishers = { { uiMapID = 1428, instanceID = 0, x = 36, y = 86, npcID = 13005, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = {} } },
+        },
+    }
+    local g130 = qg:New():BuildFromRecords(records130)
+    CR.Providers.PrebuiltGraph.GetDataset = function()
+        return {
+            dungeons = {
+                [1477] = {
+                    n = "The Temple of Atal'Hakkar", ml = 50, xl = 56, z = 1435,
+                    ent = { m = 1435, x = 70.0, y = 53.5 },
+                    q = { 993001, 993002 },
+                },
+                [1584] = {
+                    n = "Blackrock Depths", ml = 52, xl = 60, z = 1428,
+                    ent = { m = 1428, x = 29.0, y = 38.0 },
+                    q = { 993004, 993005 },
+                },
+            },
+            quests = records130,
+        }
+    end
+
+    -- Case 1 & 2: All Sunken Temple quests completed & turned in (even with exitedDungeonID=1477 & unrelated outdoor turnin)
+    local snapDone = {
+        flavor = "forever", level = 54, faction = "Alliance", position = posSwamp,
+        questLogCap = 40, questLogCount = 1, freeLogSlots = 39,
+        inDungeonInstance = false, exitedDungeonID = 1477,
+        completedQuests = { [993001] = true, [993002] = true },
+        activeQuests = { [993003] = { questID = 993003, isComplete = true, isDungeon = false, objectives = {} } },
+        reputations = {},
+    }
+    local colDone = lc:Collapse(g130, snapDone, {})
+    local specDone = dp:BuildPlanSpec(g130, colDone, 1477, snapDone)
+    assertEq(specDone.dungeonCompleted, true, "Case 1: BuildPlanSpec must flag dungeonCompleted when all dungeon quests are turned in")
+    assertEq(specDone.postDungeonTurnin, false, "Case 1: postDungeonTurnin must be false once all dungeon quests are turned in")
+    assertEq(specDone.entranceNode, nil, "Case 1: entranceNode must be nil when dungeonCompleted is true")
+
+    local cluDone = sc:Build(colDone, true)
+    local prepCfg130 = { mode = "dungeon_prep", selectedDungeonID = 1477, targetSubMode = "focused" }
+    local planDone = rs:CreateSolveJob(colDone, cluDone, snapDone, prepCfg130, CR.Navigation.TravelOracle):RunToCompletion()
+    assertEq(planDone.dungeonCompleted, true, "Case 2: Solved plan must carry dungeonCompleted=true")
+    assertEq(#planDone.orderedNodes, 0, "Case 2: Solved plan must have empty orderedNodes (stop route, no Enter Dungeon)")
+
+    local staleEnter130 = {
+        mode = "dungeon_prep", dungeonID = 1477,
+        modeSignature = rs:ComputeModeSignature(prepCfg130),
+        originInstanceID = 0,
+        orderedNodes = { { id = "dungeon:1477", kind = "dungeon", dungeonID = 1477, locations = { posSwamp } } },
+    }
+    local stabDone = rs:StabilizePlan(staleEnter130, planDone, colDone, snapDone, { modeSignature = staleEnter130.modeSignature })
+    assertEq(#stabDone.orderedNodes, 0, "Case 2: StabilizePlan must drop stale Enter Dungeon when dungeonCompleted=true")
+
+    -- Case 3: DispatchPlan clears selectedDungeonID, stops route (MapLines/Arrow cleared), and TrackerDock shows suggestion & click prompt
+    local clearedMap, clearedArrow = 0, 0
+    ml.Clear = function(self, ...) clearedMap = clearedMap + 1; return savedMlClear(self, ...) end
+    arr.Clear = function(self, ...) clearedArrow = clearedArrow + 1; return savedArrClear(self, ...) end
+
+    local bodyClickScript = nil
+    _G.UIParent = _G.UIParent or {}
+    _G.CreateFrame = function(fType, name, parent, template)
+        local obj = {
+            _w = 240, _h = 100, _shown = true, _text = "", _points = {}, _scripts = {},
+            SetSize = function(s, w, h) s._w = w; s._h = h end,
+            SetWidth = function(s, w) s._w = w end, GetWidth = function(s) return s._w end,
+            SetHeight = function(s, h) s._h = h end, GetHeight = function(s) return s._h end,
+            SetPoint = function(s, ...) s._points[#s._points + 1] = { ... } end,
+            ClearAllPoints = function(s) s._points = {} end,
+            SetScript = function(s, ev, fn)
+                s._scripts[ev] = fn
+                if name == "ChronoRouteTrackerBodyClickBtn" and ev == "OnClick" then bodyClickScript = fn end
+            end,
+            RegisterForClicks = function() end, SetClampedToScreen = function() end,
+            SetText = function(s, t) s._text = t or "" end, GetText = function(s) return s._text end,
+            SetJustifyH = function() end, SetWordWrap = function() end, SetTextColor = function() end,
+            SetColorTexture = function() end, SetBackdrop = function() end, SetBackdropColor = function() end,
+            SetBackdropBorderColor = function() end, SetEnabled = function() end,
+            SetShown = function(s, v) s._shown = v == true end,
+            Show = function(s) s._shown = true end, Hide = function(s) s._shown = false end, IsShown = function(s) return s._shown end,
+            SetNormalTexture = function() end, GetNormalTexture = function() return nil end,
+            SetPushedTexture = function() end, GetPushedTexture = function() return nil end,
+            SetDisabledTexture = function() end, GetDisabledTexture = function() return nil end,
+            SetHighlightTexture = function() end, GetHighlightTexture = function() return nil end,
+            SetFrameLevel = function() end, GetFrameLevel = function() return 5 end, EnableMouse = function() end,
+            SetAlpha = function() end,
+            CreateTexture = function()
+                return {
+                    SetPoint = function() end, ClearAllPoints = function() end, SetSize = function() end,
+                    SetHeight = function() end, SetColorTexture = function() end, SetTexCoord = function() end,
+                    SetTexture = function() end, SetVertexColor = function() end, SetAlpha = function() end,
+                }
+            end,
+            CreateFontString = function()
+                return {
+                    _text = "", _shown = true, _points = {},
+                    SetPoint = function(s, ...) s._points[#s._points + 1] = { ... } end, ClearAllPoints = function(s) s._points = {} end,
+                    SetText = function(s, t) s._text = t or "" end, GetText = function(s) return s._text end,
+                    SetJustifyH = function() end, SetWordWrap = function() end, SetTextColor = function() end,
+                    Show = function(s) s._shown = true end, Hide = function(s) s._shown = false end,
+                    GetStringHeight = function() return 14 end,
+                }
+            end,
+        }
+        return obj
+    end
+    td.frame = nil
+    td.Relayout = function() end
+    local fDock130 = td:EnsureFrame()
+
+    eb:DispatchPlan(planDone, snapDone)
+    assertEq(CR.Config:Get("selectedDungeonID"), nil, "Case 3: DispatchPlan must remove completed dungeon from selectedDungeonID")
+    assertEq(CR.Config.charDb.exitedDungeonID, nil, "Case 3: DispatchPlan must clear exitedDungeonID on dungeon completion")
+    assertEq(CR.Config.charDb.lastCompletedDungeonName, "The Temple of Atal'Hakkar", "Case 3: DispatchPlan must save lastCompletedDungeonName")
+    assertTrue(clearedMap >= 1 and clearedArrow >= 1, "Case 3: DispatchPlan must clear MapLines and Crazy Arrow (stop active route)")
+    assertTrue(fDock130.stepText:GetText():find("quests complete!", 1, true) ~= nil, "Case 3: TrackerDock must show dungeon completion line")
+    assertTrue(fDock130.dirText:GetText():find("Suggested: Blackrock Depths", 1, true) ~= nil, "Case 3: TrackerDock must suggest next level-relevant dungeon (BRD)")
+    assertTrue(fDock130.subText:GetText():find("Click to select new dungeon", 1, true) ~= nil, "Case 3: TrackerDock must show 'Click to select new dungeon' prompt")
+    assertTrue(td._emptyDungeonState ~= nil, "Case 3: TrackerDock must populate _emptyDungeonState")
+
+    local openedDungeonPicker = false
+    rpp.ShowDungeons = function() openedDungeonPicker = true end
+    assertTrue(type(bodyClickScript) == "function", "Case 3: bodyClickBtn OnClick must be hooked")
+    bodyClickScript(fDock130.bodyClickBtn)
+    assertEq(openedDungeonPicker, true, "Case 3: Clicking TrackerDock empty-dungeon prompt must open RoutePickerPanel:ShowDungeons()")
+
+    -- Case 4: DungeonRecommendBar excludes completed 1477 and suggests 1584; if none relevant remain, shows 'Click to select new dungeon' prompt
+    local recNext = drb:GetRecommendedDungeon(snapDone, g130)
+    assertTrue(recNext ~= nil and recNext.id == 1584, "Case 4: DungeonRecommendBar must skip completed ST (1477) and suggest BRD (1584)")
+
+    local snapAllDone = {
+        flavor = "forever", level = 54, faction = "Alliance", position = posSwamp,
+        questLogCap = 40, questLogCount = 0, freeLogSlots = 40,
+        completedQuests = { [993001] = true, [993002] = true, [993004] = true, [993005] = true },
+        activeQuests = {}, reputations = {},
+    }
+    local savedDrbFrame130 = drb.frame
+    drb.frame = nil
+    local drbH = drb:Refresh(fDock130, snapAllDone, g130, 240)
+    assertTrue(drbH > 0 and drb._isSelectPrompt == true, "Case 4: DungeonRecommendBar must render select prompt when no relevant dungeon remains")
+    assertEq(drb.frame.button.infoTxt:GetText(), "Click to select new dungeon", "Case 4: DungeonRecommendBar infoTxt must say 'Click to select new dungeon'")
+    drb.frame = savedDrbFrame130
+
+    -- Case 5: Regression guard — active incomplete dungeon quest still emits Enter Dungeon (dungeonCompleted == false)
+    local snapActiveIncomplete = {
+        flavor = "forever", level = 54, faction = "Alliance", position = posSwamp,
+        questLogCap = 40, questLogCount = 1, freeLogSlots = 39,
+        completedQuests = { [993002] = true },
+        activeQuests = { [993001] = { questID = 993001, isComplete = false, isDungeon = true, objectives = { { finished = false } } } },
+        reputations = {},
+    }
+    local colInc = lc:Collapse(g130, snapActiveIncomplete, {})
+    local specInc = dp:BuildPlanSpec(g130, colInc, 1477, snapActiveIncomplete)
+    assertEq(specInc.dungeonCompleted, false, "Case 5: Incomplete dungeon quest must keep dungeonCompleted=false")
+    assertTrue(specInc.entranceNode ~= nil and specInc.entranceNode.id == "dungeon:1477", "Case 5: Incomplete dungeon quest must still provide Enter Dungeon node")
+
+    CR.Providers.PrebuiltGraph.GetDataset = savedPreGetDataset
+    _G.CreateFrame, _G.UIParent = savedCreateFrame130, savedUIParent130
+    ml.Clear, arr.Clear = savedMlClear, savedArrClear
+    rpp.ShowDungeons = savedRppShowDungeons
+    drb._dismissed = savedDrbDismissed130
+    td.frame, td.Relayout, td._emptyDungeonState = savedDockFrame130, savedRelayout130, nil
+    CR.Config.db, CR.Config.charDb = savedDb130, savedCharDb130
+    CR.Config:Set("mode", savedMode130 or "auto")
+    CR.Config:Set("selectedDungeonID", savedSelDun130)
+    CR.Config:Set("targetSubMode", savedSub130 or "recommended")
+    CR.Config:Set("showDungeonBanner", savedShowBanner130)
+    CR.currentPlan, CR.lastSnapshot = savedPlan130, savedSnap130
+end
+
+print("[Test 131] Cross-zone geodesic Tanaris -> Thousand Needles flight & TAXIMAP_OPENED intent promotion")
+do
+    local to = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local tn = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local gg = assert(CR.Navigation.GeodesicGraph, "GeodesicGraph required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+
+    local savedPlan131, savedSnap131 = CR.currentPlan, CR.lastSnapshot
+    local savedDb131, savedCharDb131 = CR.Config.db, CR.Config.charDb
+    local savedNumTaxi, savedTaxiType, savedTaxiName = _G.NumTaxiNodes, _G.TaxiNodeGetType, _G.TaxiNodeName
+    local savedGetPos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.GetPosition
+    local savedDispatch131 = eb.DispatchPlan
+    local savedUnitOnTaxi131 = _G.UnitOnTaxi
+
+    -- Ensure GeodesicGraph_Forever is loaded if present in CR.Data
+    local startNoonshade = { uiMapID = 1446, instanceID = 1, x = 58.84, y = 24.90, coordSpace = "map" }
+    local gadPos = { uiMapID = 1446, instanceID = 1, x = 51.0, y = 29.3, coordSpace = "map" }
+    local objLegacy = { uiMapID = 1441, instanceID = 1, x = 31.93, y = 24.11, coordSpace = "map" }
+    local closeMirage = { uiMapID = 1441, instanceID = 1, x = 78.0, y = 77.0, coordSpace = "map" }
+    local knownTanaris = {
+        [39] = true, [31] = true, [32] = true, [41] = true, [27] = true, [26] = true, [79] = true, [33] = true,
+    }
+    local snapT = {
+        flavor = "forever", faction = "Alliance", level = 58,
+        mountSpeed = 1.6, moveSpeedYps = 11.2,
+        position = startNoonshade,
+        knownFlightNodes = knownTanaris,
+    }
+
+    -- Case 1: Directly adjacent zone pair (Tanaris 1446 <-> Thousand Needles 1441) uses GeodesicGraph, choosing Gad -> Thalanaar flight
+    assertEq(tn:AreZonesDirectlyAdjacent(1446, 1441), true, "Case 1: Tanaris and Thousand Needles must be 1-hop adjacent")
+    assertEq(tn:AreZonesDirectlyAdjacent(1446, 1451), false, "Case 1: Tanaris and Silithus must NOT be 1-hop adjacent")
+    to:ClearActiveTaxiMapOrigin()
+    to._committedJourney = nil
+    to:ClearCache(true)
+    local jLegacy = to:PlanJourney(startNoonshade, objLegacy, snapT)
+    local hasThalTaxi = false
+    for _, lg in ipairs(jLegacy.legs or {}) do
+        if lg.kind == "taxi" and lg.originNode and lg.originNode.nodeID == 39 and lg.destNode and lg.destNode.nodeID == 31 then
+            hasThalTaxi = true
+            break
+        end
+    end
+    assertEq(hasThalTaxi, true, "Case 1: Noonshade -> Lifted by Legacy with GeodesicGraph must fly Gadgetzan (39) -> Thalanaar (31)")
+
+    -- Case 2: Standing near Gadgetzan FM with active TAXIMAP_OPENED promotes Step 1 directly to 'taxi' and overrides stale walk lock
+    local gadStandPos = { uiMapID = 1446, instanceID = 1, x = 51.3, y = 29.1, coordSpace = "map" }
+    local snapGad = {
+        flavor = "forever", faction = "Alliance", level = 58,
+        mountSpeed = 1.6, moveSpeedYps = 11.2,
+        position = gadStandPos,
+        knownFlightNodes = knownTanaris,
+    }
+    to:SetActiveTaxiMapOrigin(39, gadStandPos)
+    local jProm = to:PlanJourney(gadStandPos, objLegacy, snapGad)
+    assertEq(jProm.taxiIntentPromoted, true, "Case 2: Active TaxiMap at Gadgetzan (39) must promote journey to flight")
+    assertEq(jProm.legs and jProm.legs[1] and jProm.legs[1].kind, "taxi", "Case 2: First leg must become 'taxi' immediately on TAXIMAP_OPENED")
+    assertEq(jProm.legs[1].originNode and jProm.legs[1].originNode.nodeID, 39, "Case 2: Promoted taxi origin must be Gadgetzan (39)")
+    assertEq(jProm.legs[1].destNode and jProm.legs[1].destNode.nodeID, 31, "Case 2: Promoted taxi destination must be Thalanaar (31)")
+    local actLeg, actIdx = to:GetActiveLeg(jProm, gadStandPos, snapGad)
+    assertEq(actLeg and actLeg.kind, "taxi", "Case 2: GetActiveLeg must return 'taxi' leg directly without walking back 15y")
+    assertEq(actIdx, 1, "Case 2: Active leg index must be 1 for promoted taxi leg")
+
+    -- Case 3: Short destination right outside Gadgetzan (Mirage Raceway) must NOT switch to absurd Thalanaar flight even with taxi map open
+    local jMirage = to:PlanJourney(gadStandPos, closeMirage, snapGad)
+    assertEq(jMirage.mode, "walk", "Case 3: Close destination Mirage Raceway must stay 'walk' despite open taxi map")
+    assertTrue(not jMirage.taxiIntentPromoted, "Case 3: Mirage Raceway must NOT promote taxi")
+
+    -- Case 4: EventBus TAXIMAP_OPENED observes node 39 -> sets origin -> dispatches taxi; TAXIMAP_CLOSED (not flying) clears origin & restores
+    CR.Config.db = CR.Config.db or {}
+    CR.Config.charDb = { knownFlightNodes = { [39] = true, [31] = true } }
+    local g131 = qg:New():BuildFromRecords({
+        [92101] = {
+            questID = 92101, name = "Lifted by Legacy", minLevel = 54, questLevel = 58,
+            starters = { objLegacy }, finishers = { objLegacy },
+            objectives = { { index = 1, kind = "explore", locations = { objLegacy } } },
+        },
+    })
+    CR.currentPlan = { mode = "auto", graph = g131, orderedNodes = { g131.nodes["obj:92101:1"] } }
+    CR.lastSnapshot = snapGad
+    if CR.Compat.CharacterAPI then
+        CR.Compat.CharacterAPI.GetPosition = function() return gadStandPos end
+    end
+    _G.NumTaxiNodes = function() return 2 end
+    _G.TaxiNodeGetType = function(i) return (i == 1) and "CURRENT" or "REACHABLE" end
+    _G.TaxiNodeName = function(i) return (i == 1) and "Gadgetzan, Tanaris" or "Thalanaar, Feralas" end
+    _G.UnitOnTaxi = function() return false end
+
+    local savedCF131, savedEbFrame131 = _G.CreateFrame, eb.frame
+    _G.CreateFrame = function()
+        local f = { _scripts = {} }
+        function f:RegisterEvent() end
+        function f:SetScript(ev, fn) self._scripts[ev] = fn end
+        function f:GetScript(ev) return self._scripts[ev] end
+        return f
+    end
+    if not eb.frame then eb:EnsureEventFrame() end
+    local frameOnEvt = assert(eb.frame and eb.frame:GetScript("OnEvent"), "EventBus OnEvent required")
+    local dispatches = 0
+    eb.DispatchPlan = function(self, p, s, o)
+        dispatches = dispatches + 1
+        return savedDispatch131(self, p, s, o)
+    end
+    to:ClearActiveTaxiMapOrigin()
+    frameOnEvt(eb.frame, "TAXIMAP_OPENED")
+    assertEq(to._activeTaxiOriginNodeID, 39, "Case 4: TAXIMAP_OPENED must detect CURRENT node 39 (Gadgetzan)")
+    assertTrue(dispatches >= 1, "Case 4: TAXIMAP_OPENED must immediately dispatch updated plan")
+    assertEq(CR.activeJourney and CR.activeJourney.taxiIntentPromoted, true, "Case 4: Dispatched journey on TAXIMAP_OPENED must be taxiIntentPromoted")
+    assertEq(CR.activeJourney and CR.activeJourney.legs and CR.activeJourney.legs[1] and CR.activeJourney.legs[1].kind, "taxi",
+        "Case 4: First step in activeJourney must become taxi")
+
+    frameOnEvt(eb.frame, "TAXIMAP_CLOSED")
+    assertEq(to._activeTaxiOriginNodeID, nil, "Case 4: TAXIMAP_CLOSED must clear _activeTaxiOriginNodeID")
+    assertTrue(dispatches >= 2, "Case 4: TAXIMAP_CLOSED without flying must re-dispatch to restore normal route")
+    assertTrue(not (CR.activeJourney and CR.activeJourney.taxiIntentPromoted), "Case 4: Dispatched journey after TAXIMAP_CLOSED must no longer carry taxiIntentPromoted")
+
+    _G.CreateFrame, eb.frame = savedCF131, savedEbFrame131
+
+    to:ClearActiveTaxiMapOrigin()
+    to._committedJourney = nil
+    to:ClearCache(true)
+    eb.DispatchPlan = savedDispatch131
+    if CR.Compat.CharacterAPI then CR.Compat.CharacterAPI.GetPosition = savedGetPos end
+    _G.NumTaxiNodes, _G.TaxiNodeGetType, _G.TaxiNodeName = savedNumTaxi, savedTaxiType, savedTaxiName
+    _G.UnitOnTaxi = savedUnitOnTaxi131
+    CR.Config.db, CR.Config.charDb = savedDb131, savedCharDb131
+    CR.currentPlan, CR.lastSnapshot = savedPlan131, savedSnap131
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

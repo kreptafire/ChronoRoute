@@ -7,6 +7,35 @@ CR.UI.DungeonRecommendBar = DungeonRecommendBar
 
 DungeonRecommendBar._dismissed = false
 
+function DungeonRecommendBar:FindNextSuggestedDungeon(snapshot, graph, allowSingleMissing)
+    local dp = CR.Solver and CR.Solver.DungeonPrep
+    if not dp or type(dp.ListDungeons) ~= "function" then return nil end
+
+    snapshot = snapshot or CR.lastSnapshot
+        or (CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetCharacterSnapshot())
+        or {}
+    graph = graph or (CR.currentPlan and CR.currentPlan.graph)
+
+    local list = dp:ListDungeons(snapshot, graph, { includeAll = false })
+    local bestActive = nil
+    local bestMissing = nil
+    local bestSingle = nil
+    for _, d in ipairs(list) do
+        if d.relevant ~= false then
+            if (d.activeCount or 0) > 0 then
+                if not bestActive or d.activeCount > bestActive.activeCount then
+                    bestActive = d
+                end
+            elseif (d.missingCount or 0) >= 2 and not bestMissing then
+                bestMissing = d
+            elseif allowSingleMissing and (d.missingCount or 0) >= 1 and not bestSingle then
+                bestSingle = d
+            end
+        end
+    end
+    return bestActive or bestMissing or bestSingle
+end
+
 function DungeonRecommendBar:GetRecommendedDungeon(snapshot, graph)
     if self._dismissed then return nil end
     if CR.Config and CR.Config.Get and CR.Config:Get("showDungeonBanner") == false then
@@ -35,20 +64,7 @@ function DungeonRecommendBar:GetRecommendedDungeon(snapshot, graph)
         end
     end
 
-    local bestActive = nil
-    local bestMissing = nil
-    for _, d in ipairs(list) do
-        if d.relevant ~= false then
-            if (d.activeCount or 0) > 0 then
-                if not bestActive or d.activeCount > bestActive.activeCount then
-                    bestActive = d
-                end
-            elseif (d.missingCount or 0) >= 2 and not bestMissing then
-                bestMissing = d
-            end
-        end
-    end
-    return bestActive or bestMissing
+    return self:FindNextSuggestedDungeon(snapshot, graph, curMode == "dungeon_prep" and not selectedID)
 end
 
 function DungeonRecommendBar:ActivateRecommended(rec)
@@ -102,12 +118,25 @@ function DungeonRecommendBar:EnsureFrame()
     btn:SetPoint("BOTTOMRIGHT", body, "BOTTOMRIGHT", -30, 3)
 
     btn:SetScript("OnClick", function()
+        if DungeonRecommendBar._isSelectPrompt then
+            if CR.UI and CR.UI.RoutePickerPanel and CR.UI.RoutePickerPanel.ShowDungeons then
+                CR.UI.RoutePickerPanel:ShowDungeons()
+            end
+            return
+        end
         local rec = DungeonRecommendBar._currentRec
         if rec and CR.UI.InfoPopups and CR.UI.InfoPopups.ToggleDungeonPopup then
             CR.UI.InfoPopups:ToggleDungeonPopup(rec)
         end
     end)
     btn:SetScript("OnEnter", function(selfBtn)
+        if _G.GameTooltip and DungeonRecommendBar._isSelectPrompt then
+            _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
+            _G.GameTooltip:SetText("Select New Dungeon", 1.0, 0.85, 0.25)
+            _G.GameTooltip:AddLine("Click to open the Dungeons picker and choose another dungeon.", 1, 1, 1, true)
+            _G.GameTooltip:Show()
+            return
+        end
         if _G.GameTooltip and DungeonRecommendBar._currentRec then
             local rec = DungeonRecommendBar._currentRec
             _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
@@ -124,6 +153,12 @@ function DungeonRecommendBar:EnsureFrame()
     routeBtn:SetPoint("RIGHT", body, "RIGHT", -5, 0)
 
     routeBtn:SetScript("OnClick", function()
+        if DungeonRecommendBar._isSelectPrompt then
+            if CR.UI and CR.UI.RoutePickerPanel and CR.UI.RoutePickerPanel.ShowDungeons then
+                CR.UI.RoutePickerPanel:ShowDungeons()
+            end
+            return
+        end
         local rec = DungeonRecommendBar._currentRec
         if rec then
             if rec.isActiveFocus == true and CR.ReturnToAutoMode then
@@ -134,6 +169,13 @@ function DungeonRecommendBar:EnsureFrame()
         end
     end)
     routeBtn:SetScript("OnEnter", function(selfBtn)
+        if _G.GameTooltip and DungeonRecommendBar._isSelectPrompt then
+            _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
+            _G.GameTooltip:SetText("Open Dungeons Picker", 1.0, 0.85, 0.25)
+            _G.GameTooltip:AddLine("Click to select a new dungeon.", 1, 1, 1, true)
+            _G.GameTooltip:Show()
+            return
+        end
         if _G.GameTooltip and DungeonRecommendBar._currentRec then
             local rec = DungeonRecommendBar._currentRec
             _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
@@ -165,9 +207,41 @@ function DungeonRecommendBar:Refresh(anchorFrame, snapshot, graph, explicitWidth
     if not f then return 0 end
     if anchorFrame then self:AnchorBelow(anchorFrame, explicitWidth) end
 
+    local curMode = (CR.Config and CR.Config.Get and CR.Config:Get("mode")) or "auto"
+    local selectedID = CR.Config and CR.Config.Get and CR.Config:Get("selectedDungeonID")
     local rec = self:GetRecommendedDungeon(snapshot, graph)
     self._currentRec = rec
+    self._isSelectPrompt = false
     if not rec then
+        if not self._dismissed
+            and (not CR.Config or not CR.Config.Get or CR.Config:Get("showDungeonBanner") ~= false)
+            and curMode == "dungeon_prep" and not selectedID
+        then
+            self._isSelectPrompt = true
+            local completedName = CR.Config and CR.Config.charDb and CR.Config.charDb.lastCompletedDungeonName
+            local headerText = "Dungeon Prep"
+            local title = completedName and (tostring(completedName) .. " — Done!") or "No Dungeon Selected"
+            local info = "Click to select new dungeon"
+            if f.header and f.header.Text and f.header.Text.SetText then
+                f.header.Text:SetText(headerText)
+            end
+            local totalH = 62
+            local w = explicitWidth or (anchorFrame and anchorFrame.GetWidth and anchorFrame:GetWidth()) or 0
+            local renderSig = table.concat({ headerText, title, info, tostring(anchorFrame), tostring(w), "select_prompt" }, "\31")
+            if self._lastFrame == f and self._lastVisible == true and self._lastRenderSig == renderSig then
+                return self._lastHeight or (totalH + 3)
+            end
+            f.button.titleTxt:SetText(title)
+            f.button.infoTxt:SetText(info)
+            CR.UI.Shared.UpdateRouteButtonColor(f.routeBtn, false)
+            f:SetHeight(totalH)
+            f:Show()
+            self._lastFrame = f
+            self._lastVisible = true
+            self._lastRenderSig = renderSig
+            self._lastHeight = totalH + 3
+            return self._lastHeight
+        end
         S.HideAlertFrame(self, f)
         return 0
     end

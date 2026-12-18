@@ -220,7 +220,7 @@ local function BuildClusterOrder(clusters, fromPos, snapshot, config, oracle, co
     if mode == "dungeon_prep" and CR.Solver.DungeonPrep then
         local dungeonID = config.selectedDungeonID or (CR.Config and CR.Config:Get("selectedDungeonID"))
         local spec = CR.Solver.DungeonPrep:BuildPlanSpec(collapsed.graph, collapsed, dungeonID, snapshot)
-        if spec and spec.postDungeonTurnin == true then
+        if spec and (spec.postDungeonTurnin == true or spec.dungeonCompleted == true or spec.noDungeonSelected == true) then
             return {}, nil, spec
         end
         -- Stay strictly focused on dungeon pickups and outside prerequisites (ready on-route turn-ins weave in Pass A)
@@ -2769,6 +2769,8 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
     if opts.forceReplan == true
         or type(prevPlan) ~= "table"
         or prevPlan.modeSignature ~= modeSig
+        or freshPlan.dungeonCompleted == true
+        or freshPlan.noDungeonSelected == true
         or type(prevPlan.orderedNodes) ~= "table"
         or #prevPlan.orderedNodes == 0
         or not collapsed
@@ -3478,10 +3480,12 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         job.stage = "macro"
         local orderedClusters, closureSet, dungeonSpec, macroClusterBonus, prefZoneStatus
         local isPostDungeonTurnin = false
+        local isDungeonDoneOrUnselected = false
         if not isTurninAll then
             orderedClusters, closureSet, dungeonSpec, macroClusterBonus, prefZoneStatus = BuildClusterOrder(clusters, curPos, snapshot, config, oracle, collapsed, maybeYield)
             maybeYield()
             isPostDungeonTurnin = (dungeonSpec and dungeonSpec.postDungeonTurnin == true) == true
+            isDungeonDoneOrUnselected = (dungeonSpec and (dungeonSpec.dungeonCompleted == true or dungeonSpec.noDungeonSelected == true)) == true
             if isPostDungeonTurnin then
                 isTurninAll = true
             end
@@ -3507,7 +3511,9 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         end
         local strictOutdoor = (curMode == "auto" and curPreset == "leveling")
         local focusedClosureOnly = ((curMode == "target" and config and config.targetSubMode == "focused") or curMode == "dungeon_prep") and closureSet ~= nil
-        if isTurninAll then
+        if isDungeonDoneOrUnselected then
+            -- Active dungeon is complete or no dungeon selected: leave candidateNodes empty to stop routing
+        elseif isTurninAll then
             local activeQuests = snapshot and snapshot.activeQuests
             for _, n in ipairs(collapsed.readyNodes or {}) do
                 if n and n.id and n.kind == "turnin" and not seenNode[n.id] and NodeLocation(n) ~= nil then
@@ -3543,7 +3549,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         end
 
         -- Tier 0: Guarantee local active quest objectives and same-zone ready turn-ins enter candidates even beyond top-25 clusters
-        if not isTurninAll and not dungeonSpec and not focusedClosureOnly then
+        if not isTurninAll and not isDungeonDoneOrUnselected and not dungeonSpec and not focusedClosureOnly then
             local activeQ = snapshot and snapshot.activeQuests
             local skippedQuests = CR.Config and CR.Config.charDb and CR.Config.charDb.skippedQuests
             local skippedNodes = config and config.stabilize and config.stabilize.skippedNodes
@@ -3604,7 +3610,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             end
         end
 
-        if dungeonSpec and not isPostDungeonTurnin then
+        if dungeonSpec and not isPostDungeonTurnin and not isDungeonDoneOrUnselected then
             -- Pickup-only for missing dungeon quests
             for _, qID in ipairs(SortedNumericKeys(dungeonSpec.dungeonPickupOnlySet)) do
                 local nid = "pickup:" .. qID
@@ -4516,8 +4522,12 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             closureSet = closureSet,
             preferredStartZoneID = (prefZoneStatus == "active") and (config and config.preferredStartZoneID) or nil,
             preferredStartZoneExhausted = (prefZoneStatus == "exhausted"),
-            dungeonID = dungeonSpec and dungeonSpec.dungeonID or nil,
-            dungeonName = dungeonSpec and dungeonSpec.dungeonName or nil,
+            dungeonID = (dungeonSpec and not dungeonSpec.dungeonCompleted and not dungeonSpec.noDungeonSelected) and dungeonSpec.dungeonID or nil,
+            dungeonName = (dungeonSpec and not dungeonSpec.dungeonCompleted and not dungeonSpec.noDungeonSelected) and dungeonSpec.dungeonName or nil,
+            completedDungeonID = (dungeonSpec and dungeonSpec.dungeonCompleted == true) and dungeonSpec.dungeonID or nil,
+            completedDungeonName = (dungeonSpec and dungeonSpec.dungeonCompleted == true) and dungeonSpec.dungeonName or nil,
+            dungeonCompleted = (dungeonSpec and dungeonSpec.dungeonCompleted == true) or false,
+            noDungeonSelected = (dungeonSpec and dungeonSpec.noDungeonSelected == true) or false,
             postDungeonTurnin = isPostDungeonTurnin,
             completedDungeonTurninSet = dungeonSpec and dungeonSpec.completedDungeonTurninSet or nil,
             dungeonPickupOnlySet = dungeonSpec and dungeonSpec.dungeonPickupOnlySet or nil,

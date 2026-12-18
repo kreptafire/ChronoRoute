@@ -451,6 +451,29 @@ end
 --- ending with a synthetic "Enter <Dungeon>" entrance node (or switches to outdoor turn-in tour after exiting).
 function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot, options)
     snapshot = snapshot or {}
+    local cap = snapshot.questLogCap or 25
+    local count = snapshot.questLogCount or 0
+    local freeSlots = snapshot.freeLogSlots ~= nil and snapshot.freeLogSlots or math.max(0, cap - count)
+    if not dungeonID then
+        return {
+            dungeonID = nil,
+            dungeonName = nil,
+            noDungeonSelected = true,
+            dungeonCompleted = false,
+            postDungeonTurnin = false,
+            completedDungeonTurnins = {},
+            completedDungeonTurninSet = {},
+            missingDungeonQuests = {},
+            skippedDungeonCount = 0,
+            turnedInDungeonCount = 0,
+            dungeonPickupOnlySet = {},
+            outsidePrereqSet = {},
+            closure = {},
+            entranceNode = nil,
+            freeSlots = freeSlots,
+            logWarning = nil,
+        }
+    end
     local activeQuests = snapshot.activeQuests or {}
     local eligible = (collapsed and collapsed.eligibleQuests) or (graph and graph.quests) or {}
     local skippedQuests, skippedNodes = GetSkippedSets(snapshot, collapsed, options)
@@ -555,27 +578,72 @@ function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot, option
 
     table.sort(missingDungeonQuests)
 
+    local turnedInDungeonCount = 0
+    local seenTurnedInQ = {}
+    for qID in pairs(dungeonQuestIDs) do
+        seenTurnedInQ[qID] = true
+        if IsCompleted(qID, snapshot) then
+            turnedInDungeonCount = turnedInDungeonCount + 1
+        end
+    end
+    for qID, rec in pairs(graphQuests) do
+        if not seenTurnedInQ[qID] and type(rec) == "table" and rec.isDungeon and (
+            rec.dungeonID == dungeonID
+            or (not dMeta and (rec.instanceID == dungeonID or rec.zoneMapID == dungeonID))
+        ) then
+            seenTurnedInQ[qID] = true
+            if IsCompleted(qID, snapshot) then
+                turnedInDungeonCount = turnedInDungeonCount + 1
+            end
+        end
+    end
+
     local inDungeon = (snapshot.inDungeonInstance == true)
     local exitedThisDungeon = (snapshot.exitedDungeonID == dungeonID)
         or (CR.Config and CR.Config.charDb and CR.Config.charDb.exitedDungeonID == dungeonID)
     local postDungeonTurnin = (not inDungeon) and (
         (#completedDungeonTurnins > 0 and incompleteDungeonCount == 0)
-        or (exitedThisDungeon and (#completedDungeonTurnins > 0 or (incompleteDungeonCount == 0 and hasAnyCompletedOutdoor)))
+        or (exitedThisDungeon and (#completedDungeonTurnins > 0 or (incompleteDungeonCount == 0 and turnedInDungeonCount == 0 and hasAnyCompletedOutdoor)))
     )
-
-    local cap = snapshot.questLogCap or 25
-    local count = snapshot.questLogCount or 0
-    local freeSlots = snapshot.freeLogSlots ~= nil and snapshot.freeLogSlots or math.max(0, cap - count)
 
     if postDungeonTurnin then
         return {
             dungeonID = dungeonID,
             dungeonName = (dMeta and dMeta.n) or ("Dungeon " .. tostring(dungeonID or "")),
+            noDungeonSelected = false,
+            dungeonCompleted = false,
             postDungeonTurnin = true,
             completedDungeonTurnins = completedDungeonTurnins,
             completedDungeonTurninSet = completedDungeonTurninSet,
             missingDungeonQuests = {},
             skippedDungeonCount = skippedDungeonCount,
+            turnedInDungeonCount = turnedInDungeonCount,
+            dungeonPickupOnlySet = {},
+            outsidePrereqSet = {},
+            closure = {},
+            entranceNode = nil,
+            freeSlots = freeSlots,
+            logWarning = nil,
+        }
+    end
+
+    local dungeonCompleted = (not inDungeon)
+        and (incompleteDungeonCount == 0)
+        and (#completedDungeonTurnins == 0)
+        and (#missingDungeonQuests == 0)
+        and (turnedInDungeonCount > 0 or skippedDungeonCount == 0)
+    if dungeonCompleted then
+        return {
+            dungeonID = dungeonID,
+            dungeonName = (dMeta and dMeta.n) or ("Dungeon " .. tostring(dungeonID or "")),
+            noDungeonSelected = false,
+            dungeonCompleted = true,
+            postDungeonTurnin = false,
+            completedDungeonTurnins = {},
+            completedDungeonTurninSet = {},
+            missingDungeonQuests = {},
+            skippedDungeonCount = skippedDungeonCount,
+            turnedInDungeonCount = turnedInDungeonCount,
             dungeonPickupOnlySet = {},
             outsidePrereqSet = {},
             closure = {},
@@ -627,11 +695,14 @@ function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot, option
     return {
         dungeonID = dungeonID,
         dungeonName = (dMeta and dMeta.n) or ("Dungeon " .. tostring(dungeonID or "")),
+        noDungeonSelected = false,
+        dungeonCompleted = false,
         postDungeonTurnin = false,
         completedDungeonTurnins = completedDungeonTurnins,
         completedDungeonTurninSet = completedDungeonTurninSet,
         missingDungeonQuests = missingDungeonQuests,
         skippedDungeonCount = skippedDungeonCount,
+        turnedInDungeonCount = turnedInDungeonCount,
         dungeonPickupOnlySet = dungeonPickupOnlySet,
         outsidePrereqSet = outsidePrereqSet,
         closure = closure,
