@@ -154,6 +154,31 @@ function NeuralScorer:ExtractFeatures(ctx, out)
     return out
 end
 
+local function EnsureTransposedWeights(mw, nf, h1d, h2d)
+    if mw._W1TRef == mw.W1 and mw._W2TRef == mw.W2 and mw._W1T and mw._W2T then
+        return mw._W1T, mw._W2T
+    end
+    local W1, W2 = mw.W1, mw.W2
+    local W1T, W2T = {}, {}
+    for i = 1, nf do
+        local base = (i - 1) * h1d
+        for j = 1, h1d do
+            W1T[base + j] = W1[(j - 1) * nf + i] or 0
+        end
+    end
+    for j = 1, h1d do
+        local base = (j - 1) * h2d
+        for k = 1, h2d do
+            W2T[base + k] = W2[(k - 1) * h1d + j] or 0
+        end
+    end
+    mw._W1T = W1T
+    mw._W2T = W2T
+    mw._W1TRef = W1
+    mw._W2TRef = W2
+    return W1T, W2T
+end
+
 function NeuralScorer:Forward(feat)
     local mw = CR.ModelWeights
     if not mw then return 0 end
@@ -161,36 +186,46 @@ function NeuralScorer:Forward(feat)
     local h1d = mw.h1Dim or 32
     local h2d = mw.h2Dim or 16
     local wLin = mw.wLin
-    local W1, b1 = mw.W1, mw.b1
-    local W2, b2 = mw.W2, mw.b2
+    local b1, b2 = mw.b1, mw.b2
     local W3, b3 = mw.W3, mw.b3 or 0
+    local W1T, W2T = EnsureTransposedWeights(mw, nf, h1d, h2d)
+
+    for j = 1, h1d do
+        _h1[j] = b1[j] or 0
+    end
 
     local lin = 0
     for i = 1, nf do
-        lin = lin + (wLin[i] or 0) * (feat[i] or 0)
-    end
-
-    for j = 1, h1d do
-        local s = b1[j] or 0
-        local off = (j - 1) * nf
-        for i = 1, nf do
-            s = s + (W1[off + i] or 0) * (feat[i] or 0)
+        local xi = feat[i]
+        if xi and xi ~= 0 then
+            lin = lin + (wLin[i] or 0) * xi
+            local base = (i - 1) * h1d
+            for j = 1, h1d do
+                _h1[j] = _h1[j] + W1T[base + j] * xi
+            end
         end
-        _h1[j] = (s > 0) and s or 0
     end
 
     for k = 1, h2d do
-        local s = b2[k] or 0
-        local off = (k - 1) * h1d
-        for j = 1, h1d do
-            s = s + (W2[off + j] or 0) * _h1[j]
+        _h2[k] = b2[k] or 0
+    end
+
+    for j = 1, h1d do
+        local hj = _h1[j]
+        if hj > 0 then
+            local base = (j - 1) * h2d
+            for k = 1, h2d do
+                _h2[k] = _h2[k] + W2T[base + k] * hj
+            end
         end
-        _h2[k] = (s > 0) and s or 0
     end
 
     local mlp = b3
     for k = 1, h2d do
-        mlp = mlp + (W3[k] or 0) * _h2[k]
+        local hk = _h2[k]
+        if hk > 0 then
+            mlp = mlp + (W3[k] or 0) * hk
+        end
     end
     return lin + mlp
 end

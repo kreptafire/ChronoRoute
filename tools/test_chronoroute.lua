@@ -3619,6 +3619,7 @@ do
     CR.EventBus._lastSteerKey = nil
     local pBehind = vr:InjectVendorStep(MakePlan(), evalWinSnap)
     CR.EventBus:DispatchPlan(pBehind, evalWinSnap)
+    while tp.activeJob do tp:StepActiveJob(5) end
     assertTrue(#ml.rawPoints >= 3, "Vendor behind counter must receive curved smart approach path (" .. tostring(#ml.rawPoints) .. ")")
     assertTrue(math.abs((ml.rawPoints[2].y or 0) - (((wVendorPos.y or 0) + (net:ToWorldPos(evalWinSnap.position).y or 0)) * 0.5)) > 15,
         "Vendor rawPoints must reflect smart curved road bend rather than linear fallback")
@@ -9337,32 +9338,36 @@ do
     local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
     local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
 
-    -- 1) Gentle frame budgets & migration of legacy solverBudgetMs 5/1.5/2.0/4.0/4.5/6.5 -> 2.5 (V6)
-    assertEq(CR.Config.DEFAULTS.solverBudgetMs, 2.5, "Default solverBudgetMs must be 2.5ms for hiccup-free route calculation")
-    assertEq(tp.BUDGET_MS, 2.75, "TerrainPathfinder BUDGET_MS must be 2.75ms")
-    assertEq(tp.BRANCH_BUDGET_MS, 1.50, "TerrainPathfinder BRANCH_BUDGET_MS must be 1.50ms")
+    -- 1) Gentle frame budgets & migration of legacy solverBudgetMs 5/1.5/2.0/2.5/4.0/4.5/6.5 -> 1.25 (V7)
+    assertEq(CR.Config.DEFAULTS.solverBudgetMs, 1.25, "Default solverBudgetMs must be 1.25ms for hiccup-free route calculation")
+    assertEq(tp.BUDGET_MS, 1.25, "TerrainPathfinder BUDGET_MS must be 1.25ms")
+    assertEq(tp.BRANCH_BUDGET_MS, 0.75, "TerrainPathfinder BRANCH_BUDGET_MS must be 0.75ms")
     local savedLegacyDB = _G.ChronoRouteDB
     _G.ChronoRouteDB = { solverBudgetMs = 5 }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 2.5, "Config:Init must migrate legacy solverBudgetMs=5 to 2.5ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 1.25, "Config:Init must migrate legacy solverBudgetMs=5 to 1.25ms")
     assertEq(_G.ChronoRouteDB._migratedSmoothSolverBudget, true, "Migration flag must be recorded")
     _G.ChronoRouteDB = { solverBudgetMs = 1.5, _migratedSmoothSolverBudget = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 2.5, "Config:Init must migrate solverBudgetMs=1.5 to 2.5ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 1.25, "Config:Init must migrate solverBudgetMs=1.5 to 1.25ms")
     assertEq(_G.ChronoRouteDB._migratedSmartRouterBudgetV2, true, "V2 smart router budget migration flag must be recorded")
     _G.ChronoRouteDB = { solverBudgetMs = 2.0, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 2.5, "Config:Init must migrate solverBudgetMs=2.0 to 2.5ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 1.25, "Config:Init must migrate solverBudgetMs=2.0 to 1.25ms")
     assertEq(_G.ChronoRouteDB._migratedSolverBudgetV3, true, "V3 solver budget migration flag must be recorded")
     _G.ChronoRouteDB = { solverBudgetMs = 4.0, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true, _migratedSolverBudgetV3 = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 2.5, "Config:Init must migrate solverBudgetMs=4.0 to 2.5ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 1.25, "Config:Init must migrate solverBudgetMs=4.0 to 1.25ms")
     assertEq(_G.ChronoRouteDB._migratedSolverBudgetV4, true, "V4 solver budget migration flag must be recorded")
     assertEq(_G.ChronoRouteDB._migratedSolverBudgetV5, true, "V5 solver budget migration flag must be recorded")
     assertEq(_G.ChronoRouteDB._migratedSolverBudgetV6, true, "V6 solver budget migration flag must be recorded")
+    assertEq(_G.ChronoRouteDB._migratedSolverBudgetV7, true, "V7 solver budget migration flag must be recorded")
     _G.ChronoRouteDB = { solverBudgetMs = 6.5, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true, _migratedSolverBudgetV3 = true, _migratedSolverBudgetV4 = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 2.5, "Config:Init must migrate 6.5ms to 2.5ms under V6")
+    assertEq(CR.Config:Get("solverBudgetMs"), 1.25, "Config:Init must migrate 6.5ms to 1.25ms under V7")
+    _G.ChronoRouteDB = { solverBudgetMs = 2.5, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true, _migratedSolverBudgetV3 = true, _migratedSolverBudgetV4 = true, _migratedSolverBudgetV5 = true, _migratedSolverBudgetV6 = true }
+    CR.Config:Init()
+    assertEq(CR.Config:Get("solverBudgetMs"), 1.25, "Config:Init must migrate 2.5ms to 1.25ms under V7")
     _G.ChronoRouteDB = savedLegacyDB
     CR.Config:Init()
 
@@ -13439,10 +13444,12 @@ do
     local fromFail = { instanceID = 1, x = -4000, y = -4000 }
     local toFail = { instanceID = 1, x = -4500, y = -4500 }
     tp:RequestPath(fromFail, toFail, { faction = "Alliance", level = 50 }, {})
+    while tp.activeJob do tp:StepActiveJob(5) end
     assertEq(tp.activePath, nil, "Failed route leaves activePath nil")
     assertTrue(tp._failedDestKey ~= nil, "Failed route must record _failedDestKey for backoff")
     -- One 12y step off blocked start allows immediate recovery retry; a second failure engages 12s / 60y backoff
     tp:CheckOffPath({ instanceID = 1, x = -4020, y = -4000 }, { faction = "Alliance", level = 50 })
+    while tp.activeJob do tp:StepActiveJob(5) end
     fakeNow = fakeNow + 1.0
     local retriedTooSoon = tp:CheckOffPath({ instanceID = 1, x = -4040, y = -4000 }, { faction = "Alliance", level = 50 })
     assertEq(retriedTooSoon, false, "CheckOffPath within 12s / 60y backoff after repeated failure must not retry failed destination")
@@ -13740,20 +13747,20 @@ do
     arrow.SetTarget = savedArrSet
     CR.currentPlan, CR.lastSnapshot = savedPlan88, savedSnap88
 
-    -- 3) Tuned BackgroundScheduler priority (2.50ms OOC solver cap, 4ms interval, same-frame lock & combat cap intact)
+    -- 3) Tuned BackgroundScheduler priority (1.25ms OOC solver cap, 4ms interval, same-frame lock & combat cap intact)
     local savedInCombat88 = _G.InCombatLockdown
     _G.InCombatLockdown = function() return false end
     sched:Reset()
     sched:OnFrame(0.016)
     local ok88a, b88a = sched:AcquireSlice("solver", 4.0, 200.0)
     assertEq(ok88a, true, "First tuned solver slice must succeed")
-    assertEq(b88a, 2.50, "Tuned out-of-combat solver cap must grant 2.50ms")
+    assertEq(b88a, 1.25, "Tuned out-of-combat solver cap must grant 1.25ms")
     local ok88same = sched:AcquireSlice("terrain", 2.5, 200.0)
     assertEq(ok88same, false, "Same-frame mutex must remain enforced")
     sched:OnFrame(0.016)
     local ok88b, b88b = sched:AcquireSlice("solver", 4.0, 200.005)
     assertEq(ok88b, true, "Next frame after 4ms interval must grant solver slice")
-    assertEq(b88b, 2.50, "Follow-up tuned solver slice must grant 2.50ms")
+    assertEq(b88b, 1.25, "Follow-up tuned solver slice must grant 1.25ms")
 
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)
@@ -14080,25 +14087,25 @@ do
     if gg91 then gg91._enabled = savedGeo91 end
     oracle:ClearCache()
 
-    -- 4) V6 hiccup-free OOC budget caps while preserving same-frame mutex and combat caps
-    assertEq(tp.BUDGET_MS, 2.75, "TerrainPathfinder BUDGET_MS tuned to 2.75ms")
-    assertEq(tp.BRANCH_BUDGET_MS, 1.50, "TerrainPathfinder BRANCH_BUDGET_MS tuned to 1.50ms")
+    -- 4) V7 hiccup-free OOC budget caps while preserving same-frame mutex and combat caps
+    assertEq(tp.BUDGET_MS, 1.25, "TerrainPathfinder BUDGET_MS tuned to 1.25ms")
+    assertEq(tp.BRANCH_BUDGET_MS, 0.75, "TerrainPathfinder BRANCH_BUDGET_MS tuned to 0.75ms")
     assertEq(sched.NORMAL_MIN_INTERVAL, 0.004, "BackgroundScheduler NORMAL_MIN_INTERVAL set to 0.004s")
-    assertEq(sched.BUDGET_CAPS.terrain, 1.75, "BackgroundScheduler OOC terrain cap tuned to 1.75ms")
-    assertEq(sched.BUDGET_CAPS.terrain_branch, 1.00, "BackgroundScheduler OOC branch cap tuned to 1.00ms")
-    assertEq(sched.BUDGET_CAPS.solver, 2.50, "BackgroundScheduler OOC solver cap tuned to 2.50ms")
+    assertEq(sched.BUDGET_CAPS.terrain, 1.15, "BackgroundScheduler OOC terrain cap tuned to 1.15ms")
+    assertEq(sched.BUDGET_CAPS.terrain_branch, 0.65, "BackgroundScheduler OOC branch cap tuned to 0.65ms")
+    assertEq(sched.BUDGET_CAPS.solver, 1.25, "BackgroundScheduler OOC solver cap tuned to 1.25ms")
 
     local savedCombat91 = _G.InCombatLockdown
     sched:Reset()
     _G.InCombatLockdown = function() return false end
     sched:OnFrame(0.016)
     local okT91, bT91 = sched:AcquireSlice("terrain", tp.BUDGET_MS, 300.0)
-    assertTrue(okT91 and math.abs(bT91 - 1.75) < 1e-6, "OOC terrain slice must cap at 1.75ms")
+    assertTrue(okT91 and math.abs(bT91 - 1.15) < 1e-6, "OOC terrain slice must cap at 1.15ms")
     local okS91, _ = sched:AcquireSlice("solver", 4.5, 300.0)
     assertEq(okS91, false, "Same-frame mutex must still block second slice on same frame")
     sched:OnFrame(0.016)
     local okBr91, bBr91 = sched:AcquireSlice("terrain_branch", tp.BRANCH_BUDGET_MS, 300.005)
-    assertTrue(okBr91 and math.abs(bBr91 - 1.00) < 1e-6, "OOC terrain_branch slice must cap at 1.00ms after 5ms")
+    assertTrue(okBr91 and math.abs(bBr91 - 0.65) < 1e-6, "OOC terrain_branch slice must cap at 0.65ms after 5ms")
 
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)
@@ -14949,7 +14956,18 @@ do
         _migratedSolverBudgetV4 = true,
     }
     cfg:Init()
-    assertEq(cfg:Get("solverBudgetMs"), 2.5, "V6 migration must lower 6.5ms to 2.5ms")
+    assertEq(cfg:Get("solverBudgetMs"), 1.25, "V7 migration must lower 6.5ms to 1.25ms")
+    _G.ChronoRouteDB = {
+        solverBudgetMs = 2.5,
+        _migratedSmoothSolverBudget = true,
+        _migratedSmartRouterBudgetV2 = true,
+        _migratedSolverBudgetV3 = true,
+        _migratedSolverBudgetV4 = true,
+        _migratedSolverBudgetV5 = true,
+        _migratedSolverBudgetV6 = true,
+    }
+    cfg:Init()
+    assertEq(cfg:Get("solverBudgetMs"), 1.25, "V7 migration must lower 2.5ms to 1.25ms")
     _G.ChronoRouteDB = savedDB
     cfg:Init()
 
@@ -14958,7 +14976,7 @@ do
     _G.InCombatLockdown = function() return false end
     sched:OnFrame(0.016)
     local okS97, bS97 = sched:AcquireSlice("solver", 10.0, 500.0)
-    assertTrue(okS97 and math.abs(bS97 - 2.50) < 1e-6, "OOC solver slice must cap at 2.50ms")
+    assertTrue(okS97 and math.abs(bS97 - 1.25) < 1e-6, "OOC solver slice must cap at 1.25ms")
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)
     local okCS97, bCS97 = sched:AcquireSlice("solver", 10.0, 501.0)
@@ -17686,11 +17704,11 @@ do
     assertEq(CR.activeJourney and CR.activeJourney.mode, "walk", "Inside live objective area must produce walk journey, not hearth")
     assertEq(ml.isTravelPhase, false, "Inside live objective area must keep isTravelPhase=false")
 
-    -- Verify V6 CPU budget caps & synchronous slice limit
-    assertEq(tp.SYNC_FIRST_SLICE_MS, 1.25, "TerrainPathfinder SYNC_FIRST_SLICE_MS must be 1.25ms")
-    assertEq(sched.BUDGET_CAPS.solver, 2.50, "BackgroundScheduler solver OOC cap must be 2.50ms")
-    assertEq(sched.BUDGET_CAPS.terrain, 1.75, "BackgroundScheduler terrain OOC cap must be 1.75ms")
-    assertEq(sched.BUDGET_CAPS.terrain_branch, 1.00, "BackgroundScheduler terrain_branch OOC cap must be 1.00ms")
+    -- Verify V7 CPU budget caps & synchronous slice limit
+    assertEq(tp.SYNC_FIRST_SLICE_MS, 1.05, "TerrainPathfinder SYNC_FIRST_SLICE_MS must be 1.05ms")
+    assertEq(sched.BUDGET_CAPS.solver, 1.25, "BackgroundScheduler solver OOC cap must be 1.25ms")
+    assertEq(sched.BUDGET_CAPS.terrain, 1.15, "BackgroundScheduler terrain OOC cap must be 1.15ms")
+    assertEq(sched.BUDGET_CAPS.terrain_branch, 0.65, "BackgroundScheduler terrain_branch OOC cap must be 0.65ms")
 
     -- Restore globals & caches
     oracle:ClearGeodesicCache()
@@ -23121,13 +23139,14 @@ do
     local colHeavy = lc:Collapse(gHeavy, sHeavy, { allowRepeatable = false })
     local clsHeavy = sc:Build(colHeavy, false)
     _G.debugprofilestop = function() return os.clock() * 1000.0 end
-    local jobHeavy = rs:CreateSolveJob(colHeavy, clsHeavy, sHeavy, { mode = "auto", autoPreset = "leveling", solverPolicy = "neural", solverBudgetMs = 2.5 }, oracle)
+    local jobHeavy = rs:CreateSolveJob(colHeavy, clsHeavy, sHeavy, { mode = "auto", autoPreset = "leveling", solverPolicy = "neural", solverBudgetMs = 1.25 }, oracle)
     local slices, maxSliceMs, sumSliceMs = 0, 0, 0
     local sliceTimes = {}
+    collectgarbage("collect")
     local th0 = os.clock()
     while jobHeavy.status == "running" do
         local ts0 = os.clock()
-        jobHeavy:Step(2.5)
+        jobHeavy:Step(1.25)
         local dtMs = (os.clock() - ts0) * 1000.0
         slices = slices + 1
         sumSliceMs = sumSliceMs + dtMs
@@ -23143,9 +23162,10 @@ do
     assertTrue(jobHeavy.plan and jobHeavy.plan.orderedNodes and #jobHeavy.plan.orderedNodes >= 20, "Case 3: Heavy solve must produce >= 20 nodes")
     print(string.format("[Benchmark 139] Heavy_%dNodes: total=%.2fms slices=%d avg=%.2fms p95=%.2fms maxSlice=%.2fms",
         #jobHeavy.plan.orderedNodes, totalHeavyMs, slices, avgSliceMs, p95SliceMs, maxSliceMs))
-    assertTrue(avgSliceMs < 5.0, string.format("Case 3: Average solver slice must stay < 5.0 ms (got %.2f ms)", avgSliceMs))
-    assertTrue(p95SliceMs < 8.0, string.format("Case 3: 95th percentile solver slice must stay < 8.0 ms (got %.2f ms)", p95SliceMs))
-    assertTrue(maxSliceMs < 35.0, string.format("Case 3: Single solver slice must stay < 35.0 ms to prevent frame stutter (got %.2f ms)", maxSliceMs))
+    assertTrue(totalHeavyMs < 380.0, string.format("Case 3: Heavy solve total must stay < 380.0 ms (got %.2f ms)", totalHeavyMs))
+    assertTrue(avgSliceMs < 3.0, string.format("Case 3: Average solver slice must stay < 3.0 ms (got %.2f ms)", avgSliceMs))
+    assertTrue(p95SliceMs < 5.0, string.format("Case 3: 95th percentile solver slice must stay < 5.0 ms (got %.2f ms)", p95SliceMs))
+    assertTrue(maxSliceMs < 20.0, string.format("Case 3: Single solver slice must stay < 20.0 ms to prevent frame stutter (got %.2f ms)", maxSliceMs))
 
     cfg:ClearSkippedSteps()
     _G.debugprofilestop = savedDebugProf
@@ -23446,6 +23466,204 @@ do
     local expl = ns:ExplainMacroClusters(cl141, snap141.position, snap141, cfg141, oracle, col141)
     assertTrue(type(expl) == "table" and #expl >= 1 and expl[1].macroRegret == expl[1].macroRegret and type(expl[1].drivers) == "table",
         "Case 4: ExplainMacroClusters must return valid non-NaN 26-feature explanation")
+end
+
+print("[Test 142] Frame-rate & Solver Performance: affine ToWorldPos, factorized transit, durability fast-path")
+do
+    local net = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local eb = assert(CR.EventBus, "EventBus required")
+
+    -- Case 1: ToWorldPos 3-point affine C_Map calibration & weak memoization
+    local savedCMap142 = _G.C_Map
+    local savedVec142 = _G.CreateVector2D
+    local savedAffine142 = net._mapAffineCache
+    net._mapAffineCache = {}
+    local cmapCalls = 0
+    local function makeMockCMap(ox, oy, sx, sy)
+        return function(uiMapID, v)
+            cmapCalls = cmapCalls + 1
+            if uiMapID == 2482 then
+                return 1, { GetXY = function() return ox + sx * v.x, oy + sy * v.y end }
+            end
+            return nil, nil
+        end
+    end
+    _G.CreateVector2D = function(x, y) return { x = x, y = y } end
+    _G.C_Map = { GetWorldPosFromMapPos = makeMockCMap(6000, -1000, -4000, -3500) }
+    local pts142 = {}
+    for i = 1, 20 do
+        pts142[i] = { uiMapID = 2482, instanceID = 1, x = 15 + i * 3.1, y = 20 + i * 2.4 }
+    end
+    for r = 1, 250 do
+        for i = 1, 20 do
+            local d = net:PlanarDistance(pts142[i], pts142[(i % 20) + 1])
+            assertTrue(d >= 0 and d < 10000, "Case 1: valid affine distance")
+        end
+    end
+    assertTrue(cmapCalls <= 6, string.format("Case 1: C_Map.GetWorldPosFromMapPos must calibrate once (got %d calls for 5000 PlanarDistance queries)", cmapCalls))
+    local wCheck = net:ToWorldPos({ uiMapID = 2482, instanceID = 1, x = 50, y = 40 })
+    assertTrue(math.abs(wCheck.x - (6000 - 4000 * 0.5)) < 1e-4 and math.abs(wCheck.y - (-1000 - 3500 * 0.4)) < 1e-4,
+        "Case 1: Affine ToWorldPos must match exact linear transform (< 1e-4)")
+    -- Replace C_Map fnRef -> must invalidate affine cache cleanly
+    cmapCalls = 0
+    _G.C_Map = { GetWorldPosFromMapPos = makeMockCMap(7000, -2000, -5000, -4000) }
+    local wCheck2 = net:ToWorldPos({ uiMapID = 2482, instanceID = 1, x = 50, y = 40 })
+    assertTrue(cmapCalls >= 3, "Case 1: Replacing C_Map.GetWorldPosFromMapPos must recalibrate affine cache")
+    assertTrue(math.abs(wCheck2.x - (7000 - 5000 * 0.5)) < 1e-4 and math.abs(wCheck2.y - (-2000 - 4000 * 0.4)) < 1e-4,
+        "Case 1: Recalibrated affine ToWorldPos must match new transform")
+    net._mapAffineCache = savedAffine142
+    _G.C_Map = savedCMap142
+    _G.CreateVector2D = savedVec142
+
+    -- Case 2: TravelOracle factorized scalar equivalence vs cold uncached queries
+    local s142 = {
+        flavor = "forever", level = 58, faction = "Alliance", raceFile = "NightElf", classFile = "DRUID",
+        travelSpeedYPS = 11.2, hearthReady = true,
+        hearthBindPos = { uiMapID = 2482, instanceID = 1, x = 15.6, y = 50.5, coordSpace = "map" },
+        knownFlightNodes = { [65] = true, [52] = true, [3242] = true, [559] = true },
+        reputations = { [576] = -2160, [2747] = -950 },
+    }
+    local testPairs = {
+        { { uiMapID = 2482, instanceID = 1, x = 43.2, y = 71.5, coordSpace = "map" }, { uiMapID = 2482, instanceID = 1, x = 50.0, y = 60.0, coordSpace = "map" } },
+        { { uiMapID = 2482, instanceID = 1, x = 43.2, y = 71.5, coordSpace = "map" }, { uiMapID = 1448, instanceID = 1, x = 62.0, y = 24.0, coordSpace = "map" } },
+        { { uiMapID = 2482, instanceID = 1, x = 43.2, y = 71.5, coordSpace = "map" }, { uiMapID = 1452, instanceID = 1, x = 61.0, y = 38.0, coordSpace = "map" } },
+        { { uiMapID = 2482, instanceID = 1, x = 43.2, y = 71.5, coordSpace = "map" }, { uiMapID = 2482, instanceID = 1, x = 16.0, y = 50.0, coordSpace = "map" } },
+    }
+    local coldResults = {}
+    for i, pair in ipairs(testPairs) do
+        oracle:ClearCache()
+        local sec, mode = oracle:EstimateJourneySeconds(pair[1], pair[2], s142)
+        coldResults[i] = { sec = sec, mode = mode }
+    end
+    oracle:ClearCache()
+    oracle:BeginSolveBatch(s142)
+    for pass = 1, 2 do
+        for i, pair in ipairs(testPairs) do
+            local sec, mode = oracle:EstimateJourneySeconds(pair[1], pair[2], s142)
+            assertTrue(math.abs(sec - coldResults[i].sec) < 1e-6,
+                string.format("Case 2 (pass %d pair %d): warm sec %.4f != cold sec %.4f", pass, i, sec, coldResults[i].sec))
+            assertEq(mode, coldResults[i].mode, string.format("Case 2 (pass %d pair %d): mode mismatch", pass, i))
+        end
+    end
+    oracle:EndSolveBatch()
+
+    -- Case 3: Heavy 74+ node Mount Hyjal + Felwood + Winterspring + Silithus L58 Druid benchmark
+    local savedDbg142 = _G.debugprofilestop
+    _G.debugprofilestop = function() return os.clock() * 1000.0 end
+    local sHeavy142 = {
+        flavor = "forever", level = 58, faction = "Alliance", raceFile = "NightElf", classFile = "DRUID",
+        travelSpeedYPS = 11.2,
+        position = { uiMapID = 2482, instanceID = 1, x = 43.2, y = 71.5, mapX = 43.2, mapY = 71.5, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 22, freeLogSlots = 18,
+        hearthReady = true, hearthBindPos = { uiMapID = 2482, instanceID = 1, x = 15.6, y = 50.5, coordSpace = "map" },
+        knownFlightNodes = s142.knownFlightNodes, completedQuests = {}, activeQuests = {},
+        reputations = { [576] = -2160, [2747] = -950 },
+    }
+    local recs142 = CR.Providers.Registry:CollectQuests(sHeavy142, { zones = { 2482, 1448, 1452, 1451 } })
+    local g142 = qg:New():BuildFromRecords(recs142)
+    oracle:ClearCache()
+    oracle:GetTransitGraph(sHeavy142)
+    local col142 = lc:Collapse(g142, sHeavy142, { allowRepeatable = false })
+    local cls142 = sc:Build(col142, false)
+    local job142 = rs:CreateSolveJob(col142, cls142, sHeavy142, { mode = "auto", autoPreset = "leveling", solverPolicy = "neural", solverBudgetMs = 1.25 }, oracle)
+    local maxSlice142 = 0
+    collectgarbage("collect")
+    local t142 = os.clock()
+    while job142.status == "running" do
+        local ts = os.clock()
+        job142:Step(1.25)
+        local dt = (os.clock() - ts) * 1000.0
+        if dt > maxSlice142 then maxSlice142 = dt end
+    end
+    local total142 = (os.clock() - t142) * 1000.0
+    _G.debugprofilestop = savedDbg142
+    print(string.format("[Benchmark 142] HyjalCombo_%dNodes: total=%.2fms maxSlice=%.2fms",
+        #(job142.plan and job142.plan.orderedNodes or {}), total142, maxSlice142))
+    assertTrue(total142 < 420.0, string.format("Case 3: Optimized heavy solve must finish < 420ms (got %.2f ms)", total142))
+    assertTrue(maxSlice142 < 15.0, string.format("Case 3: Optimized heavy maxSlice must stay < 15ms (got %.2f ms)", maxSlice142))
+
+    -- Case 4: Combat UPDATE_INVENTORY_DURABILITY zero-bag-scan fast path & _bagDirtyFlag preservation
+    local savedPlan142 = CR.currentPlan
+    local savedSnap142 = CR.lastSnapshot
+    local savedCont142 = _G.C_Container
+    local savedGetNumSlots142 = _G.GetContainerNumSlots
+    local savedGetItemCount142 = _G.GetItemCount
+    local savedGetDur142 = _G.GetInventoryItemDurability
+    local savedRelayout142 = CR.UI.TrackerDock and CR.UI.TrackerDock.Relayout
+    local savedCTimer142 = _G.C_Timer
+    local savedFrame142 = eb.frame
+    local savedAutoRep142 = CR.Config:Get("autoRepairCriticalPct")
+    local bagScans, itemCountCalls = 0, 0
+    _G.C_Container = { GetContainerNumSlots = function() bagScans = bagScans + 1; return 16 end }
+    _G.GetContainerNumSlots = function() bagScans = bagScans + 1; return 16 end
+    _G.GetItemCount = function() itemCountCalls = itemCountCalls + 1; return 0 end
+    local mockDurCur, mockDurMax = 80, 100
+    _G.GetInventoryItemDurability = function(slot)
+        if slot == 1 then return mockDurCur, mockDurMax end
+        return nil
+    end
+    CR.currentPlan = { mode = "auto", preset = "leveling", orderedNodes = { { id = "pickup:1", kind = "pickup", questID = 1 } }, graph = { quests = {} } }
+    CR.lastSnapshot = {
+        position = { uiMapID = 2482, instanceID = 1, x = 20, y = 55, coordSpace = "map" },
+        lowestDurability = 80, damagedSlots = 1, hasDamagedGear = true,
+        freeBagSlots = 10, trashCount = 0, hasTrash = false, activeQuests = {},
+    }
+    -- Unchanged durability -> instant noop with 0 bag scans
+    local dRes1 = eb:HandleBagOrDurabilityUpdate("UPDATE_INVENTORY_DURABILITY")
+    assertEq(dRes1, "noop", "Case 4: Unchanged durability must return noop")
+    assertEq(bagScans, 0, "Case 4: UPDATE_INVENTORY_DURABILITY must make 0 GetContainerNumSlots calls")
+    assertEq(itemCountCalls, 0, "Case 4: UPDATE_INVENTORY_DURABILITY must make 0 GetItemCount calls")
+    -- Minor drop (80 -> 72) -> still 0 bag scans
+    mockDurCur = 72
+    local dRes2 = eb:HandleBagOrDurabilityUpdate("UPDATE_INVENTORY_DURABILITY")
+    assertEq(dRes2, "noop", "Case 4: Minor durability drop must return noop")
+    assertEq(bagScans, 0, "Case 4: Minor durability drop must make 0 bag scans")
+    -- Critical drop (72 -> 10) -> must still evaluate vendor routing with 0 bag scans
+    mockDurCur = 10
+    local vr142 = CR.Automation.VendorRouting
+    local savedShouldBanner142 = vr142.ShouldRefreshBanner
+    local savedShouldLive142 = vr142.ShouldTriggerLiveUpdate
+    vr142.ShouldTriggerLiveUpdate = function() return false end
+    vr142.ShouldRefreshBanner = function() return true end
+    local dRes3 = eb:HandleBagOrDurabilityUpdate("UPDATE_INVENTORY_DURABILITY")
+    assertEq(dRes3, "vendor_banner", "Case 4: Critical durability drop must still trigger repair banner check")
+    assertEq(bagScans, 0, "Case 4: Critical durability drop must still make 0 bag scans")
+    -- _bagDirtyFlag preservation across durability event during debounce
+    local capturedTimerFn = nil
+    _G.C_Timer = { After = function(_, fn) capturedTimerFn = fn end }
+    local origHandle = eb.HandleBagOrDurabilityUpdate
+    local seenEvent = nil
+    eb.HandleBagOrDurabilityUpdate = function(_, ev) seenEvent = ev end
+    eb._bagCheckPending = nil
+    eb._bagDirtyFlag = nil
+    local onEvent = eb.frame and eb.frame._scripts and eb.frame._scripts.OnEvent
+    if onEvent then
+        onEvent(eb.frame, "BAG_UPDATE_DELAYED")
+        onEvent(eb.frame, "UPDATE_INVENTORY_DURABILITY")
+        assertTrue(type(capturedTimerFn) == "function", "Case 4: debounce timer must be scheduled")
+        capturedTimerFn()
+        assertEq(seenEvent, "BAG_UPDATE_DELAYED", "Case 4: UPDATE_INVENTORY_DURABILITY must not clobber pending BAG_UPDATE_DELAYED")
+    end
+    eb.HandleBagOrDurabilityUpdate = origHandle
+    eb._bagCheckPending = nil
+    eb._bagDirtyFlag = nil
+    vr142.ShouldRefreshBanner = savedShouldBanner142
+    vr142.ShouldTriggerLiveUpdate = savedShouldLive142
+    CR.Config:Set("autoRepairCriticalPct", savedAutoRep142)
+    _G.C_Timer = savedCTimer142
+    _G.C_Container = savedCont142
+    _G.GetContainerNumSlots = savedGetNumSlots142
+    _G.GetItemCount = savedGetItemCount142
+    _G.GetInventoryItemDurability = savedGetDur142
+    if CR.UI.TrackerDock then CR.UI.TrackerDock.Relayout = savedRelayout142 end
+    CR.currentPlan = savedPlan142
+    CR.lastSnapshot = savedSnap142
+    eb.frame = savedFrame142
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

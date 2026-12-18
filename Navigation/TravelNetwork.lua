@@ -830,9 +830,126 @@ function TravelNetwork:GetInstanceForMap(uiMapID)
     return nil
 end
 
+local worldPosMemo = setmetatable({}, { __mode = "k" })
+TravelNetwork._mapAffineCache = {}
+
+local function StoreWorldPosMemo(pos, res, curMapFn)
+    if type(pos) ~= "table" or not res or res == pos then return res end
+    local m = worldPosMemo[pos]
+    if not m then
+        m = {}
+        worldPosMemo[pos] = m
+    end
+    m.sx = pos.x
+    m.sy = pos.y
+    m.smx = pos.mapX
+    m.smy = pos.mapY
+    m.swx = pos.worldX
+    m.swy = pos.worldY
+    m.smap = pos.uiMapID
+    m.sinst = pos.instanceID
+    m.sz = pos.z
+    m.scs = pos.coordSpace
+    m.sfn = curMapFn
+    m.res = res
+    return res
+end
+
+local function SampleMapWorldPoint(fn, createVec, uiMapID, u, v)
+    local ok, cInst, vec = pcall(fn, uiMapID, createVec(u, v))
+    if not ok or not IsSafeNumber(cInst) or not vec or not vec.GetXY then
+        return nil, nil, nil, (ok and (cInst == nil or vec == nil))
+    end
+    local okXY, vx, vy = pcall(vec.GetXY, vec)
+    if not okXY or not IsSafeNumber(vx) or not IsSafeNumber(vy) then
+        return nil, nil, nil, false
+    end
+    return cInst, vx, vy, false
+end
+
+local function GetCalibratedMapWorld(self, uiMapID, mx, my)
+    local cMap = _G.C_Map
+    local fn = cMap and cMap.GetWorldPosFromMapPos
+    local createVec = _G.CreateVector2D
+    if type(fn) ~= "function" or type(createVec) ~= "function" then
+        return nil, nil, nil
+    end
+
+    local cache = self._mapAffineCache
+    if not cache then
+        cache = {}
+        self._mapAffineCache = cache
+    end
+    local cal = cache[uiMapID]
+    if not cal or cal.fnRef ~= fn then
+        local c0, x0, y0, hardFail0 = SampleMapWorldPoint(fn, createVec, uiMapID, 0.2, 0.2)
+        if c0 then
+            local c1, x1, y1, hardFail1 = SampleMapWorldPoint(fn, createVec, uiMapID, 0.8, 0.2)
+            local c2, x2, y2, hardFail2 = SampleMapWorldPoint(fn, createVec, uiMapID, 0.2, 0.8)
+            if c1 == c0 and c2 == c0 then
+                cal = {
+                    fnRef = fn,
+                    valid = true,
+                    cInst = c0,
+                    x0 = x0,
+                    y0 = y0,
+                    dxu = x1 - x0,
+                    dxv = x2 - x0,
+                    dyu = y1 - y0,
+                    dyv = y2 - y0,
+                }
+                cache[uiMapID] = cal
+                if self.MAP_INSTANCE[uiMapID] == nil then
+                    self.MAP_INSTANCE[uiMapID] = c0
+                end
+            elseif hardFail1 or hardFail2 or (c1 and c1 ~= c0) or (c2 and c2 ~= c0) then
+                cal = { fnRef = fn, valid = false }
+                cache[uiMapID] = cal
+            end
+        elseif hardFail0 then
+            cal = { fnRef = fn, valid = false }
+            cache[uiMapID] = cal
+        end
+    end
+
+    if cal and cal.fnRef == fn and cal.valid == true then
+        local du = (mx / 100 - 0.2) / 0.6
+        local dv = (my / 100 - 0.2) / 0.6
+        return cal.cInst, cal.x0 + cal.dxu * du + cal.dxv * dv, cal.y0 + cal.dyu * du + cal.dyv * dv
+    end
+
+    local ok, cInst, vec = pcall(fn, uiMapID, createVec(mx / 100, my / 100))
+    if ok and IsSafeNumber(cInst) and vec and vec.GetXY then
+        local okXY, wy, wx = pcall(vec.GetXY, vec)
+        if okXY and IsSafeNumber(wy) and IsSafeNumber(wx) then
+            return cInst, wy, wx
+        end
+    end
+    return nil, nil, nil
+end
+
 --- Converts any position ({uiMapID, x, y, coordSpace} or {instanceID, x, y, mapX, mapY}) to continent world coords + instanceID.
 function TravelNetwork:ToWorldPos(pos)
     if not pos then return nil end
+    if pos._isWorld == true and IsSafeNumber(pos.x) and IsSafeNumber(pos.y) and IsSafeNumber(pos.instanceID) then
+        local mID = pos.uiMapID
+        if pos.instanceID ~= 1 or not IsSafeNumber(mID) or self.MAP_INSTANCE[mID] == nil or self.MAP_INSTANCE[mID] == 1 then
+            return pos
+        end
+    end
+
+    local curMapFn = _G.C_Map and _G.C_Map.GetWorldPosFromMapPos or nil
+    if type(pos) == "table" then
+        local m = worldPosMemo[pos]
+        if m and m.sx == pos.x and m.sy == pos.y and m.smx == pos.mapX and m.smy == pos.mapY
+            and m.swx == pos.worldX and m.swy == pos.worldY and m.smap == pos.uiMapID
+            and m.sinst == pos.instanceID and m.sz == pos.z and m.scs == pos.coordSpace
+            and m.sfn == curMapFn
+        then
+            return m.res
+        end
+    end
+
     local uiMapID = IsSafeNumber(pos.uiMapID) and pos.uiMapID or nil
     local instID = IsSafeNumber(pos.instanceID) and pos.instanceID or nil
     if not instID or instID == 1 then
@@ -850,7 +967,7 @@ function TravelNetwork:ToWorldPos(pos)
     if IsSafeNumber(pos.worldX) and IsSafeNumber(pos.worldY)
         and (math.abs(pos.worldX) > 100 or math.abs(pos.worldY) > 100)
     then
-        return {
+        return StoreWorldPosMemo(pos, {
             instanceID = instID,
             uiMapID = uiMapID,
             x = pos.worldX,
@@ -859,7 +976,7 @@ function TravelNetwork:ToWorldPos(pos)
             mapX = pmx or (pos.coordSpace == "map" and px or nil),
             mapY = pmy or (pos.coordSpace == "map" and py or nil),
             _isWorld = true,
-        }
+        }, curMapFn)
     end
 
     local isMapSpace = (pos.coordSpace == "map")
@@ -868,38 +985,33 @@ function TravelNetwork:ToWorldPos(pos)
         if pos.instanceID == instID and (pos._isWorld == true or pos.uiMapID == uiMapID) then
             return pos
         end
-        return { instanceID = instID, uiMapID = uiMapID, x = px, y = py, z = pz, mapX = pmx, mapY = pmy, _isWorld = true }
+        return StoreWorldPosMemo(pos, { instanceID = instID, uiMapID = uiMapID, x = px, y = py, z = pz, mapX = pmx, mapY = pmy, _isWorld = true }, curMapFn)
     end
 
     local mx = isMapSpace and px or pmx
     local my = isMapSpace and py or pmy
     if uiMapID and mx and my then
-        if _G.C_Map and type(_G.C_Map.GetWorldPosFromMapPos) == "function" and _G.CreateVector2D then
-            local ok, cInst, vec = pcall(_G.C_Map.GetWorldPosFromMapPos, uiMapID, _G.CreateVector2D(mx / 100, my / 100))
-            if ok and IsSafeNumber(cInst) and vec and vec.GetXY then
-                local okXY, wy, wx = pcall(vec.GetXY, vec)
-                if okXY and IsSafeNumber(wy) and IsSafeNumber(wx) then
-                    return { instanceID = cInst, uiMapID = uiMapID, x = wy, y = wx, z = pz, mapX = mx, mapY = my, _isWorld = true }
-                end
-            end
+        local cInst, wy, wx = GetCalibratedMapWorld(self, uiMapID, mx, my)
+        if cInst and wy and wx then
+            return StoreWorldPosMemo(pos, { instanceID = cInst, uiMapID = uiMapID, x = wy, y = wx, z = pz, mapX = mx, mapY = my, _isWorld = true }, curMapFn)
         end
         local anchor = ZONE_ANCHORS[uiMapID]
         if anchor then
             -- Map X increases West->East (UnitPosition Y decreases), Map Y increases North->South (UnitPosition X decreases)
             local scale = anchor.pctScale or 40
-            local wx = anchor.x - (my - anchor.mapY) * scale
-            local wy = anchor.y - (mx - anchor.mapX) * scale
-            return { instanceID = anchor.instanceID, uiMapID = uiMapID, x = wx, y = wy, z = pz, mapX = mx, mapY = my, _isWorld = true }
+            local awx = anchor.x - (my - anchor.mapY) * scale
+            local awy = anchor.y - (mx - anchor.mapX) * scale
+            return StoreWorldPosMemo(pos, { instanceID = anchor.instanceID, uiMapID = uiMapID, x = awx, y = awy, z = pz, mapX = mx, mapY = my, _isWorld = true }, curMapFn)
         end
         local exact = self:ExactMapToWorld(uiMapID, mx, my, instID)
         if exact then
             exact.z = pz
-            return exact
+            return StoreWorldPosMemo(pos, exact, curMapFn)
         end
     end
 
     if px and py then
-        return {
+        return StoreWorldPosMemo(pos, {
             instanceID = instID,
             uiMapID = uiMapID,
             x = px,
@@ -907,7 +1019,7 @@ function TravelNetwork:ToWorldPos(pos)
             z = pz,
             mapX = pmx,
             mapY = pmy,
-        }
+        }, curMapFn)
     end
     return nil
 end

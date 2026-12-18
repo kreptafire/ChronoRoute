@@ -975,6 +975,31 @@ function VendorRouting:FindNearestVendor(pos, faction, flavor, requireRepair, ma
     local repairBonusSq = maxSq
     local scanCount = 0
 
+    local index = nil
+    local cacheKey = nil
+    if type(self._serviceOverride) ~= "table" then
+        index = self:GetVendorIndexForFlavor(flavor)
+        if hasWorldPos then
+            cacheKey = string.format("%s:%s:%d:%d:%s:%s:%s",
+                tostring(posInst), tostring(pos.uiMapID),
+                math.floor(wPos.x / 24), math.floor(wPos.y / 24),
+                tostring(faction), tostring(flavor), tostring(maxYards or ""))
+            local vCache = self._nearestVendorCache
+            local hit = vCache and vCache[cacheKey]
+            if hit and hit.idxRef == index then
+                self._lastScanCount = hit.scanCount
+                if prof and t0 then prof:End("VendorRouting:FindNearestVendor", t0, m0) end
+                if requireRepair then
+                    return hit.bestRepair, hit.bestRepairDist
+                end
+                if hit.bestRepair and (not hit.bestAny or hit.bestRepairDist <= (hit.bestAnyDist + 60) or (repairBonusSq and hit.bestRepairDist <= maxYards)) then
+                    return hit.bestRepair, hit.bestRepairDist
+                end
+                return hit.bestAny, hit.bestAnyDist
+            end
+        end
+    end
+
     local function scanList(list)
         if type(list) ~= "table" or #list == 0 then return end
         for i = 1, #list do
@@ -1001,7 +1026,6 @@ function VendorRouting:FindNearestVendor(pos, faction, flavor, requireRepair, ma
     if type(self._serviceOverride) == "table" then
         scanList(BuildMergedServiceRecords(self._serviceOverride, nil, VENDOR_SERVICES))
     else
-        local index = self:GetVendorIndexForFlavor(flavor)
         local mapList = pos.uiMapID and index.byMap and index.byMap[pos.uiMapID]
         if maxYards then
             scanList(mapList)
@@ -1017,6 +1041,23 @@ function VendorRouting:FindNearestVendor(pos, faction, flavor, requireRepair, ma
 
     local bestAnyDist = (bestAnyDistSq < math.huge) and math.sqrt(bestAnyDistSq) or math.huge
     local bestRepairDist = (bestRepairDistSq < math.huge) and math.sqrt(bestRepairDistSq) or math.huge
+    if cacheKey then
+        self._nearestVendorCache = self._nearestVendorCache or {}
+        self._nearestVendorCount = self._nearestVendorCount or 0
+        if self._nearestVendorCount >= 64 then
+            self._nearestVendorCache = {}
+            self._nearestVendorCount = 0
+        end
+        self._nearestVendorCache[cacheKey] = {
+            idxRef = index,
+            bestAny = bestAny,
+            bestAnyDist = bestAnyDist,
+            bestRepair = bestRepair,
+            bestRepairDist = bestRepairDist,
+            scanCount = scanCount,
+        }
+        self._nearestVendorCount = self._nearestVendorCount + 1
+    end
     if prof and t0 then prof:End("VendorRouting:FindNearestVendor", t0, m0) end
 
     if requireRepair then

@@ -5,13 +5,13 @@ CR = CR or _G.ChronoRoute
 local TerrainPathfinder = {}
 CR.Navigation.TerrainPathfinder = TerrainPathfinder
 
-TerrainPathfinder.BUDGET_MS = 2.75
+TerrainPathfinder.BUDGET_MS = 1.25
 TerrainPathfinder.OFF_PATH_YARDS = 45
 TerrainPathfinder.START_BUCKET_YARDS = 16
 TerrainPathfinder.CACHE_MAX = 40
 TerrainPathfinder.CHECK_INTERVAL = 0.5
-TerrainPathfinder.BRANCH_BUDGET_MS = 1.50
-TerrainPathfinder.SYNC_FIRST_SLICE_MS = 1.25
+TerrainPathfinder.BRANCH_BUDGET_MS = 0.75
+TerrainPathfinder.SYNC_FIRST_SLICE_MS = 1.05
 TerrainPathfinder.ELEVATION_THRESHOLD_YARDS = 8
 TerrainPathfinder.ELEVATION_MAX_DIST_YARDS = 600
 TerrainPathfinder.branchQueue = {}
@@ -1303,6 +1303,7 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
             swimFactor = item.swimFactor,
             walkingOrigin = fromArg,
             walkingGoal = toArg,
+            quick = true,
         }
         bJob = {
             area = item.area,
@@ -1327,12 +1328,6 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
                     local probeRes = engine.Route(inst, fromArg, probeTo, CopyRouteOpts(bOpts, probeTo), work)
                     if IsUsableRouteResult(probeRes) then
                         res = probeRes
-                    end
-                end
-                if IsUsableRouteResult(res) then
-                    local avoided = TerrainPathfinder:AvoidHostileHubs(res.path, wFrom, wTo, inst, item.faction, false, engine, bOpts, work, item.rawLevel)
-                    if type(avoided) == "table" and #avoided >= 2 then
-                        res.path = avoided
                     end
                 end
                 return res
@@ -1400,7 +1395,7 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
     local by = math.floor((wFrom.y or 0) / self.START_BUCKET_YARDS)
     local engine = GetEngine()
 
-    local maxAreas = (CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.MAX_OBJECTIVE_AREAS) or 6
+    local maxAreas = math.min((CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.MAX_OBJECTIVE_AREAS) or 4, 4)
     for idx = 2, math.min(#areas, maxAreas) do
         local area = areas[idx]
         if area then

@@ -7,7 +7,7 @@ CR.UI.DungeonRecommendBar = DungeonRecommendBar
 
 DungeonRecommendBar._dismissed = false
 
-function DungeonRecommendBar:FindNextSuggestedDungeon(snapshot, graph, allowSingleMissing)
+function DungeonRecommendBar:FindNextSuggestedDungeon(snapshot, graph, allowSingleMissing, precomputedList)
     local dp = CR.Solver and CR.Solver.DungeonPrep
     if not dp or type(dp.ListDungeons) ~= "function" then return nil end
 
@@ -16,7 +16,7 @@ function DungeonRecommendBar:FindNextSuggestedDungeon(snapshot, graph, allowSing
         or {}
     graph = graph or (CR.currentPlan and CR.currentPlan.graph)
 
-    local list = dp:ListDungeons(snapshot, graph, { includeAll = false })
+    local list = precomputedList or dp:ListDungeons(snapshot, graph, { includeAll = false })
     local bestActive = nil
     local bestMissing = nil
     local bestSingle = nil
@@ -51,20 +51,47 @@ function DungeonRecommendBar:GetRecommendedDungeon(snapshot, graph)
 
     local curMode = (CR.Config and CR.Config.Get and CR.Config:Get("mode")) or "auto"
     local selectedID = CR.Config and CR.Config.Get and CR.Config:Get("selectedDungeonID")
-    local list = dp:ListDungeons(snapshot, graph, { includeAll = (curMode == "dungeon_prep") })
+    local actCount, actSum = 0, 0
+    if type(snapshot.activeQuests) == "table" then
+        for qID in pairs(snapshot.activeQuests) do
+            actCount = actCount + 1
+            if type(qID) == "number" then actSum = actSum + qID end
+        end
+    end
+    local compCount = 0
+    if type(snapshot.completedQuests) == "table" then
+        for _, v in pairs(snapshot.completedQuests) do
+            if v then compCount = compCount + 1 end
+        end
+    end
+    local memoKey = string.format("%s|%s|%s|%s|%d|%d|%d",
+        tostring(curMode), tostring(selectedID), tostring(snapshot.level),
+        tostring(snapshot.faction), actCount, actSum, compCount)
+    if self._recMemoKey == memoKey and self._recMemoGraph == graph and self._recMemoSnap == snapshot then
+        return self._recMemoResult
+    end
 
+    local list = dp:ListDungeons(snapshot, graph, { includeAll = (curMode == "dungeon_prep") })
+    local result = nil
     if selectedID and (curMode == "dungeon_prep" or curMode == "target") then
         for _, d in ipairs(list) do
             if d.id == selectedID then
                 local copy = {}
                 for k, v in pairs(d) do copy[k] = v end
                 copy.isActiveFocus = (curMode == "dungeon_prep")
-                return copy
+                result = copy
+                break
             end
         end
     end
-
-    return self:FindNextSuggestedDungeon(snapshot, graph, curMode == "dungeon_prep" and not selectedID)
+    if not result then
+        result = self:FindNextSuggestedDungeon(snapshot, graph, curMode == "dungeon_prep" and not selectedID, list)
+    end
+    self._recMemoKey = memoKey
+    self._recMemoGraph = graph
+    self._recMemoSnap = snapshot
+    self._recMemoResult = result
+    return result
 end
 
 function DungeonRecommendBar:ActivateRecommended(rec)

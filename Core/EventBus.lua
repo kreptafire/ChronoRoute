@@ -12,15 +12,15 @@ local BackgroundScheduler = {
     _onUpdateActive = false,
     _skipStreak = {},
     _lastRunAt = {},
-    HEAVY_FRAME_MS = 26.0,
-    HEAVY_EMA_MS = 24.0,
+    HEAVY_FRAME_MS = 20.0,
+    HEAVY_EMA_MS = 18.5,
     MAX_CONSECUTIVE_SKIPS = 3,
     NORMAL_MIN_INTERVAL = 0.004,
     COMBAT_MIN_INTERVAL = 0.080,
     BUDGET_CAPS = {
-        solver = 2.50,
-        terrain = 1.75,
-        terrain_branch = 1.00,
+        solver = 1.25,
+        terrain = 1.15,
+        terrain_branch = 0.65,
     },
     COMBAT_BUDGET_CAPS = {
         solver = 0.35,
@@ -1615,9 +1615,64 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
 
     local cap = CR.Compat and CR.Compat.CharacterAPI
     local prevSnap = CR.lastSnapshot
+    local hasLiveDur = type(_G.GetInventoryItemDurability) == "function"
+
+    -- Combat durability fast path: avoid full 5-bag scans & signature hashing on melee hits
+    if event == "UPDATE_INVENTORY_DURABILITY" and prevSnap then
+        local ld, ds = prevSnap.lowestDurability, prevSnap.damagedSlots
+        if hasLiveDur and cap and cap.GetDurabilityInfo then
+            ld, ds = cap:GetDurabilityInfo()
+        end
+        local durChanged = (ld ~= prevSnap.lowestDurability) or (ds ~= prevSnap.damagedSlots)
+        prevSnap.lowestDurability = ld
+        prevSnap.damagedSlots = ds
+        prevSnap.hasDamagedGear = (ds or 0) > 0 or (ld or 100) < 100
+        if not durChanged then
+            if prof and t0 then
+                local ms, kb = prof:End("HandleBagOrDurabilityUpdate", t0, m0, "dur_noop")
+                prof:RecordEvent(event, "noop", ms, kb)
+            end
+            return "noop"
+        end
+        local vrDur = CR.Automation and CR.Automation.VendorRouting
+        local critPct = (CR.Config and CR.Config.Get and CR.Config:Get("autoRepairCriticalPct")) or 25
+        local barVisible = CR.UI and CR.UI.VendorAlertBar and CR.UI.VendorAlertBar._lastVisible == true
+        local detourActive = vrDur and vrDur.IsDetourActive and vrDur:IsDetourActive()
+        local isDeadDur = prevSnap.isDeadOrGhost or prevSnap.isDead or prevSnap.isGhost
+            or (_G.UnitIsDeadOrGhost and _G.UnitIsDeadOrGhost("player") == true)
+        if not isDeadDur and vrDur and ((ld or 100) <= math.max(50, critPct + 15) or barVisible or detourActive) then
+            local pos = (cap and cap.GetPosition and cap:GetPosition()) or prevSnap.position
+            prevSnap.position = pos or prevSnap.position
+            if vrDur.ShouldTriggerLiveUpdate and vrDur:ShouldTriggerLiveUpdate(plan, pos, prevSnap) then
+                local sq, sn = nil, nil
+                if CR.Config and CR.Config.GetSkippedLookup then
+                    sq, sn = CR.Config:GetSkippedLookup(prevSnap.activeQuests)
+                end
+                vrDur:InjectVendorStep(plan, prevSnap, sn)
+                self:DispatchPlan(plan, prevSnap)
+                if prof and t0 then
+                    local ms, kb = prof:End("HandleBagOrDurabilityUpdate", t0, m0, "vendor_fast")
+                    prof:RecordEvent(event, "vendor_fast", ms, kb)
+                end
+                return "vendor_fast"
+            elseif vrDur.ShouldRefreshBanner and vrDur:ShouldRefreshBanner(plan, pos, prevSnap) then
+                ScheduleDockRelayout(0.05)
+                if prof and t0 then
+                    local ms, kb = prof:End("HandleBagOrDurabilityUpdate", t0, m0, "vendor_banner")
+                    prof:RecordEvent(event, "vendor_banner", ms, kb)
+                end
+                return "vendor_banner"
+            end
+        end
+        if prof and t0 then
+            local ms, kb = prof:End("HandleBagOrDurabilityUpdate", t0, m0, "dur_noop")
+            prof:RecordEvent(event, "noop", ms, kb)
+        end
+        return "noop"
+    end
+
     local hasLiveBags = (_G.C_Container and type(_G.C_Container.GetContainerNumSlots) == "function")
         or type(_G.GetContainerNumSlots) == "function"
-    local hasLiveDur = type(_G.GetInventoryItemDurability) == "function"
 
     local evalSnap = {}
     if type(prevSnap) == "table" then
@@ -3403,7 +3458,7 @@ function EventBus:PumpJob()
         return
     end
     local sched = CR.BackgroundScheduler
-    local reqBudget = CR.Config and CR.Config.Get and CR.Config:Get("solverBudgetMs") or 2.5
+    local reqBudget = CR.Config and CR.Config.Get and CR.Config:Get("solverBudgetMs") or 1.25
     local canRun, effBudget = true, reqBudget
     if sched and sched.AcquireSlice then
         canRun, effBudget = sched:AcquireSlice("solver", reqBudget)
@@ -3784,6 +3839,7 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                     targetQuests = targets,
                     detourRatio = CR.Config:Get("detourRatio"),
                     solverBudgetMs = CR.Config:Get("solverBudgetMs"),
+                    solverPolicy = CR.Config:Get("solverPolicy"),
                 }
                 local modeSig = CR.Solver.RouteSolver.ComputeModeSignature and CR.Solver.RouteSolver:ComputeModeSignature(cfg) or nil
                 local prevCommitted = CR.currentPlan or (CR.Config and CR.Config.GetCommittedPlan and CR.Config:GetCommittedPlan())
@@ -3877,7 +3933,9 @@ end
 
 local function OnBagDebounceTimer()
     EventBus._bagCheckPending = nil
-    EventBus:HandleBagOrDurabilityUpdate(EventBus._bagCheckEvent)
+    local ev = EventBus._bagDirtyFlag and "BAG_UPDATE_DELAYED" or EventBus._bagCheckEvent
+    EventBus._bagDirtyFlag = nil
+    EventBus:HandleBagOrDurabilityUpdate(ev)
 end
 
 local function OnQuestDebounceTimer()
@@ -4177,12 +4235,17 @@ function EventBus:EnsureEventFrame()
             end
             return
         elseif event == "BAG_UPDATE_DELAYED" or event == "UPDATE_INVENTORY_DURABILITY" then
-            EventBus._bagCheckEvent = event
+            if event == "BAG_UPDATE_DELAYED" then
+                EventBus._bagDirtyFlag = true
+            end
+            EventBus._bagCheckEvent = EventBus._bagDirtyFlag and "BAG_UPDATE_DELAYED" or event
             if not EventBus._bagCheckPending and _G.C_Timer and _G.C_Timer.After then
                 EventBus._bagCheckPending = true
                 _G.C_Timer.After(0.35, OnBagDebounceTimer)
             elseif not (_G.C_Timer and _G.C_Timer.After) then
-                EventBus:HandleBagOrDurabilityUpdate(event)
+                local ev = EventBus._bagDirtyFlag and "BAG_UPDATE_DELAYED" or event
+                EventBus._bagDirtyFlag = nil
+                EventBus:HandleBagOrDurabilityUpdate(ev)
             end
             return
         elseif event == "PLAYER_DEAD" then
