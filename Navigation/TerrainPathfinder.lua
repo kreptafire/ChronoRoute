@@ -12,6 +12,8 @@ TerrainPathfinder.CACHE_MAX = 40
 TerrainPathfinder.CHECK_INTERVAL = 0.5
 TerrainPathfinder.BRANCH_BUDGET_MS = 1.50
 TerrainPathfinder.SYNC_FIRST_SLICE_MS = 1.25
+TerrainPathfinder.ELEVATION_THRESHOLD_YARDS = 8
+TerrainPathfinder.ELEVATION_MAX_DIST_YARDS = 600
 TerrainPathfinder.branchQueue = {}
 TerrainPathfinder.activeBranchJob = nil
 
@@ -20,6 +22,14 @@ local cacheOrder = {}
 local mobOverrideCache = {}
 local mobOverrideOrder = {}
 local MOB_OVERRIDE_CACHE_MAX = 64
+
+local function ResolveWaterOptions(snapshot, isGhost)
+    local waterWalking = (isGhost == true) or (snapshot and snapshot.canWaterWalk == true) or false
+    local swimFactor = (not waterWalking and snapshot and type(snapshot.waterSwimFactor) == "number" and snapshot.waterSwimFactor >= 1)
+        and snapshot.waterSwimFactor or nil
+    local waterTag = waterWalking and ":ww" or (swimFactor and string.format(":sw%.2f", swimFactor) or "")
+    return waterWalking, swimFactor, waterTag
+end
 
 local function BuildPathCacheKey(bx, by, destKey)
     return string.format("%d:%d:%s", bx, by, destKey)
@@ -389,10 +399,11 @@ function TerrainPathfinder:ComputeDestKey(toPos, opts, snapshot, fromPos)
     local style = avoidProfile.style
     local faction = (snapshot and snapshot.faction) or "Alliance"
     local isGhost = IsGhostSnapshot(snapshot)
+    local _, _, waterTag = ResolveWaterOptions(snapshot, isGhost)
     local ghostTag = isGhost and ":ghost" or ""
     local levelTag = (not isGhost and snapshot and type(snapshot.level) == "number" and snapshot.level > 0)
         and (":L" .. tostring(math.floor(snapshot.level))) or ""
-    local destKey = string.format("%d:%.1f:%.1f:%s:%s%s%s", inst, wTo.x, wTo.y, style, faction, ghostTag, levelTag)
+    local destKey = string.format("%d:%.1f:%.1f:%s:%s%s%s%s", inst, wTo.x, wTo.y, style, faction, ghostTag, levelTag, waterTag)
     return destKey, wTo, style, avoidProfile
 end
 
@@ -865,9 +876,11 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
         end
     end
 
+    local waterWalking, swimFactor = ResolveWaterOptions(snapshot, isGhost)
     local routeOpts = {
         style = style,
-        waterWalking = (isGhost == true),
+        waterWalking = waterWalking,
+        swimFactor = swimFactor,
         walkingOrigin = fromArg,
         walkingGoal = toArg,
         preview = function(previewArg)
@@ -1131,9 +1144,11 @@ function TerrainPathfinder:MeasureGeodesicWalkYards(fromPos, toPos, snapshot, yi
         y = wTo.y,
         z = toPos.z or wTo.z,
     }
+    local waterWalking, swimFactor = ResolveWaterOptions(snapshot, isGhost)
     local probeOpts = {
         style = isBatchProbe and "fastest" or avoidProfile.style,
-        waterWalking = (isGhost == true),
+        waterWalking = waterWalking,
+        swimFactor = swimFactor,
         walkingOrigin = fromArg,
         walkingGoal = toArg,
         quick = true,
@@ -1280,7 +1295,8 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
             profile = item.faction,
             level = item.level,
             dangerOverrides = branchAvoid.dangerOverrides,
-            waterWalking = false,
+            waterWalking = (item.waterWalking == true),
+            swimFactor = item.swimFactor,
             walkingOrigin = fromArg,
             walkingGoal = toArg,
         }
@@ -1375,6 +1391,7 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
     local faction = (snapshot and snapshot.faction) or "Alliance"
     local rawLevel = (snapshot and type(snapshot.level) == "number" and snapshot.level > 0) and snapshot.level or nil
     local level = rawLevel or 1
+    local waterWalking, swimFactor, waterTag = ResolveWaterOptions(snapshot, IsGhostSnapshot(snapshot))
     local bx = math.floor((wFrom.x or 0) / self.START_BUCKET_YARDS)
     local by = math.floor((wFrom.y or 0) / self.START_BUCKET_YARDS)
     local engine = GetEngine()
@@ -1389,7 +1406,7 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
             if wTo and type(wTo.x) == "number" and type(wTo.y) == "number" and (wTo.instanceID or inst) == inst then
                 local branchAvoid = self:ComputeMobAvoidanceProfile(inst, wFrom, wTo, snapshot, nil, engine)
                 local levelTag = rawLevel and (":L" .. tostring(math.floor(rawLevel))) or ""
-                local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s%s", inst, bx, by, wTo.x, wTo.y, branchAvoid.style, faction, levelTag)
+                local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s%s%s", inst, bx, by, wTo.x, wTo.y, branchAvoid.style, faction, levelTag, waterTag)
                 local cached = pathCache[cacheKey]
                 if cached and #cached >= 2 then
                     if type(onBranchReady) == "function" then
@@ -1405,6 +1422,8 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
                         faction = faction,
                         level = level,
                         rawLevel = rawLevel,
+                        waterWalking = waterWalking,
+                        swimFactor = swimFactor,
                         onReady = onBranchReady,
                     }
                 end
@@ -1436,12 +1455,13 @@ function TerrainPathfinder:RequestOverlayPath(fromPos, toPos, snapshot, onReady)
     local faction = (snapshot and snapshot.faction) or "Alliance"
     local rawLevel = (snapshot and type(snapshot.level) == "number" and snapshot.level > 0) and snapshot.level or nil
     local level = rawLevel or 1
+    local waterWalking, swimFactor, waterTag = ResolveWaterOptions(snapshot, IsGhostSnapshot(snapshot))
     local bx = math.floor((wFrom.x or 0) / self.START_BUCKET_YARDS)
     local by = math.floor((wFrom.y or 0) / self.START_BUCKET_YARDS)
     local engine = GetEngine()
     local avoid = self:ComputeMobAvoidanceProfile(inst, wFrom, wTo, snapshot, nil, engine)
     local levelTag = rawLevel and (":L" .. tostring(math.floor(rawLevel))) or ""
-    local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s%s:overlay", inst, bx, by, wTo.x, wTo.y, avoid.style, faction, levelTag)
+    local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s%s%s:overlay", inst, bx, by, wTo.x, wTo.y, avoid.style, faction, levelTag, waterTag)
     local cached = pathCache[cacheKey]
     if cached and #cached >= 2 then
         onReady(cached)
@@ -1458,6 +1478,8 @@ function TerrainPathfinder:RequestOverlayPath(fromPos, toPos, snapshot, onReady)
             faction = faction,
             level = level,
             rawLevel = rawLevel,
+            waterWalking = waterWalking,
+            swimFactor = swimFactor,
             onReady = function(_, pathPts)
                 onReady(pathPts)
             end,
@@ -1509,6 +1531,100 @@ function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
         end
     end
     return false
+end
+
+function TerrainPathfinder:ResolveTerrainHeight(pos)
+    if not pos then return nil end
+    if type(pos.z) == "number" and pos.z == pos.z and (math.abs(pos.z) > 1e-4 or pos._explicitZ) then
+        return pos.z
+    end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local wPos = (net and net.ToWorldPos and net:ToWorldPos(pos)) or pos
+    if not wPos or type(wPos.x) ~= "number" or type(wPos.y) ~= "number" then
+        return nil
+    end
+    if type(wPos.z) == "number" and wPos.z == wPos.z and (math.abs(wPos.z) > 1e-4 or wPos._explicitZ) then
+        return wPos.z
+    end
+    local engine = GetEngine()
+    if not engine or type(engine.Height) ~= "function" then
+        return nil
+    end
+    local inst = wPos.instanceID or pos.instanceID or 1
+    self._heightCache = self._heightCache or {}
+    self._heightOrder = self._heightOrder or {}
+    local cKey = string.format("%d:%d:%d", inst, math.floor(wPos.x / 16 + 0.5), math.floor(wPos.y / 16 + 0.5))
+    local cached = self._heightCache[cKey]
+    if cached ~= nil then
+        return (cached ~= false) and cached or nil
+    end
+    local ok, z = pcall(engine.Height, inst, { x = wPos.x, y = wPos.y })
+    local val = (ok and type(z) == "number" and z == z and z ~= math.huge and z ~= -math.huge) and z or false
+    self._heightCache[cKey] = val
+    self._heightOrder[#self._heightOrder + 1] = cKey
+    if #self._heightOrder > 512 then
+        local old = table.remove(self._heightOrder, 1)
+        if old then self._heightCache[old] = nil end
+    end
+    return (val ~= false) and val or nil
+end
+
+function TerrainPathfinder:ResolveElevationDelta(fromPos, toPos, path)
+    if not fromPos or not toPos then return nil, nil end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local wFrom = (net and net.ToWorldPos and net:ToWorldPos(fromPos)) or fromPos
+    local wTo = (net and net.ToWorldPos and net:ToWorldPos(toPos)) or toPos
+    if not wFrom or not wTo or type(wFrom.x) ~= "number" or type(wFrom.y) ~= "number"
+        or type(wTo.x) ~= "number" or type(wTo.y) ~= "number"
+    then
+        return nil, nil
+    end
+    if (wFrom.instanceID or 1) ~= (wTo.instanceID or 1) then
+        return nil, nil
+    end
+    if Dist2D(wFrom, wTo) > (self.ELEVATION_MAX_DIST_YARDS or 600) then
+        return nil, nil
+    end
+
+    local fromZ = (type(fromPos.z) == "number" and fromPos.z == fromPos.z and (math.abs(fromPos.z) > 1e-4 or fromPos._explicitZ))
+        and fromPos.z or nil
+    if not fromZ and type(wFrom.z) == "number" and wFrom.z == wFrom.z and (math.abs(wFrom.z) > 1e-4 or wFrom._explicitZ) then
+        fromZ = wFrom.z
+    end
+    if not fromZ and type(path) == "table" and #path >= 2 and path[1] and type(path[1].z) == "number"
+        and path[1].z == path[1].z and Dist2D(wFrom, path[1]) <= 40
+    then
+        fromZ = path[1].z
+    end
+    if not fromZ then
+        fromZ = self:ResolveTerrainHeight(wFrom)
+    end
+
+    local toZ = (type(toPos.z) == "number" and toPos.z == toPos.z and (math.abs(toPos.z) > 1e-4 or toPos._explicitZ))
+        and toPos.z or nil
+    if not toZ and type(wTo.z) == "number" and wTo.z == wTo.z and (math.abs(wTo.z) > 1e-4 or wTo._explicitZ) then
+        toZ = wTo.z
+    end
+    if not toZ and type(path) == "table" and #path >= 2 and path[#path] and type(path[#path].z) == "number"
+        and path[#path].z == path[#path].z and Dist2D(wTo, path[#path]) <= 40
+    then
+        toZ = path[#path].z
+    end
+    if not toZ then
+        toZ = self:ResolveTerrainHeight(wTo)
+    end
+
+    if type(fromZ) ~= "number" or type(toZ) ~= "number" then
+        return nil, nil
+    end
+    local dz = toZ - fromZ
+    local thresh = self.ELEVATION_THRESHOLD_YARDS or 8
+    if dz >= thresh then
+        return "up", dz
+    elseif dz <= -thresh then
+        return "down", dz
+    end
+    return nil, dz
 end
 
 if _G.CreateFrame then

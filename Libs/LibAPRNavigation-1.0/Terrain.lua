@@ -655,6 +655,7 @@ local function ExactRoute(job, from, target, refusedApproachAnchors)
     local start, goal = Copy(from), Copy(to)
     local request = { map = map, from = start, to = goal,
         profile = job.context.faction, style = job.context.style, waterWalking = job.context.waterWalking,
+        swimFactor = job.context.swimFactor,
         quick = not job.localApproach and job.context.quick or nil, originTree = job.originTree, rejected = job.rejected,
         refusedApproachAnchors = refusedApproachAnchors,
         observedFromZ = from.z, observedToZ = to.z,
@@ -676,7 +677,7 @@ local function ExactRoute(job, from, target, refusedApproachAnchors)
             and b.x == goal.x and b.y == goal.y and previous.observedToZ == goal.z
             and previous.serviceTarget == request.serviceTarget and previous.resolveGoalXY == request.resolveGoalXY
             and previous.profile == request.profile and previous.style == request.style
-            and previous.waterWalking == request.waterWalking and previous.quick == request.quick then
+            and previous.waterWalking == request.waterWalking and previous.swimFactor == request.swimFactor and previous.quick == request.quick then
             points, reason, refusal = previous.points, previous.reason, previous.approachPages
             geometryVerified = previous.geometryVerified == true
             start.z, goal.z = a.z, b.z
@@ -823,7 +824,7 @@ local function PreviewDeparture(job, from, entry)
     local terrain = {}
     local factionCosts = Runtime.FactionCostContext(st, job.context.faction, true)
     terrain.land, terrain.water = Runtime.Prices({profile = job.context.faction, style = job.context.style,
-        waterWalking = job.context.waterWalking}, st.data.swim)
+        waterWalking = job.context.waterWalking, swimFactor = job.context.swimFactor}, st.data.swim)
     local function test(length, angle)
         Work()
         local point = Copy(from)
@@ -937,7 +938,7 @@ local function PartialRoute(job, from, goal, requireUniqueSurface)
     job.originTree = job.originTree or {}
     local sourceKey, reachable, exits = Runtime.ApproachOrigin({map = map, from = start,
         profile = job.context.faction, style = job.context.style, waterWalking = job.context.waterWalking,
-        originTree = job.originTree})
+        swimFactor = job.context.swimFactor, originTree = job.originTree})
     local gx = math.floor((goal.x - st.x0) / unit)
     local gy = math.floor((goal.y - st.y0) / unit)
     local nx, ny = st.data.nx * st.c, st.data.ny * st.c
@@ -1103,7 +1104,7 @@ local function PrepareBaseJoin(job, path)
         if along > displacement * 2 + 100 then break end
     end
     if not best or nearestSquared > 100^2 then return end
-    local options = { profile = job.context.faction, waterWalking = job.context.waterWalking }
+    local options = { profile = job.context.faction, waterWalking = job.context.waterWalking, swimFactor = job.context.swimFactor }
     for i = best, math.min(best + 4, #path) do
         local target = path[i]
         if target.indoors or target.floor or target.accessKey then break end
@@ -1857,13 +1858,13 @@ local function Run(job)
         and (not entry.data.portalCostPerYard or job.targets and #job.targets > 1) then
         local stored = entry and entry.originTree
         if stored and stored.faction == job.context.faction and stored.style == job.context.style
-            and stored.waterWalking == job.context.waterWalking then
+            and stored.waterWalking == job.context.waterWalking and stored.swimFactor == job.context.swimFactor then
             -- Lease exclusively. A suspended Dijkstra expansion must never be
             -- inspected or mutated by a concurrent request.
             job.originTree, entry.originTree = stored, nil
         else
             job.originTree = {faction = job.context.faction, style = job.context.style,
-                waterWalking = job.context.waterWalking}
+                waterWalking = job.context.waterWalking, swimFactor = job.context.swimFactor}
         end
     end
     if Position(from) and from.z == nil and job.context.walkingOriginCorridor then
@@ -1947,7 +1948,7 @@ local function NewJob(owner, from, to, targets, context)
         previewDeparture = context.previewDeparture == true,
         previewGroundedDeparture = context.previewGroundedDeparture == true,
         faction = context.faction, level = context.level, style = context.style,
-        waterWalking = context.waterWalking, danger = context.danger,
+        waterWalking = context.waterWalking, swimFactor = context.swimFactor, danger = context.danger,
         walkSpeed = context.walkSpeed,
         walkSpeedFor = context.walkSpeedFor, walkSpeedAt = context.walkSpeedAt, quick = context.quick,
         flight = owner.profile == "retail" and context.flight or nil, flightEntrances = context.flightEntrances }

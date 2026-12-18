@@ -1678,7 +1678,7 @@ function Engine:CreateSearch(request)
         walkingOrigin = request.start, walkingOriginCorridor = request.walkingOriginCorridor,
         faction = request.faction, level = request.level, serviceWalking = request.serviceWalking,
         serviceTargets = search.serviceTargets,
-        style = request.style, waterWalking = request.waterWalking, danger = request.danger,
+        style = request.style, waterWalking = request.waterWalking, swimFactor = request.swimFactor, danger = request.danger,
         walkSpeed = search.walkSpeed,
         walkSpeedFor = search.walkSpeedFor,
         walkSpeedAt = search.walkSpeedAt,

@@ -15,7 +15,8 @@ function runtime.Prices(request, swim)
     for class = 0, 31 do
         local penalty = enemy and math.floor(class / enemy) % 2 == 1 and hostileMultiplier or 1
         land[class] = (rates[class % 8 + 1] or 1) * penalty
-        water[class] = land[class] * (request.waterWalking and 1 or swim)
+        local waterMul = request.waterWalking and 1 or (type(request.swimFactor) == "number" and request.swimFactor >= 1 and request.swimFactor) or swim
+        water[class] = land[class] * waterMul
     end
     return land, water
 end

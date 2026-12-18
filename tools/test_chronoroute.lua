@@ -9323,12 +9323,13 @@ do
     _G.GetTime = savedGT
 end
 
-print("[Test 64] Gentle 1.5ms multi-frame route solving & TrackerDock circular calculating indicator")
+print("[Test 64] Gentle 1.5ms multi-frame route solving & Arrow circular calculating indicator")
 do
     local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
     local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
     local eb = assert(CR.EventBus, "EventBus required")
     local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local arr = assert(CR.Navigation.Arrow, "Arrow required")
     local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
     local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
     local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
@@ -9406,10 +9407,13 @@ do
         assertTrue(progSteps[i] >= progSteps[i - 1], "Solver progress must be monotonically non-decreasing")
     end
 
-    -- 3) EventBus staged MarkDirty pipeline + 4) TrackerDock circular calculating indicator (zero Relayout)
+    -- 3) EventBus staged MarkDirty pipeline + 4) Arrow circular calculating indicator (clears stale text & zero Relayout)
     local savedTDFrame = td.frame
     local savedTDRelayout = td.Relayout
     local savedTDSetCalc = td.SetCalculatingState
+    local savedArrFrame64 = arr.frame
+    local savedArrTarget64 = arr.target
+    local savedArrSetCalc64 = arr.SetCalculatingState
     local savedGetSnap = cap.GetCharacterSnapshot
     local savedGetGraph = eb.GetOrBuildGraph
     local savedDispatch = eb.DispatchPlan
@@ -9421,18 +9425,22 @@ do
     td.Relayout = function() relayoutCalls = relayoutCalls + 1 end
 
     local function MakeUIMock(kind, name, parent)
-        local o = { _kind = kind, _name = name, _parent = parent, _shown = false, _alpha = 1, _rot = 0, _scripts = {}, _pts = {} }
+        local o = { _kind = kind, _name = name, _parent = parent, _shown = false, _alpha = 1, _rot = 0, _text = "", _scripts = {}, _pts = {} }
         function o:SetSize(w, h) self._w, self._h = w, h end
         function o:SetHeight(h) self._h = h end
         function o:SetWidth(w) self._w = w end
         function o:EnableMouse() end
+        function o:RegisterForDrag() end
+        function o:SetMovable() end
         function o:SetClampedToScreen() end
         function o:SetPoint(...) self._pts[#self._pts + 1] = { ... } end
         function o:ClearAllPoints() self._pts = {} end
         function o:SetAllPoints() end
         function o:SetBackdrop() end
         function o:SetBackdropColor() end
+        function o:SetBackdropBorderColor() end
         function o:SetTexture(t) self._tex = t end
+        function o:SetTexCoord() end
         function o:SetColorTexture(r, g, b, a) self._color = { r, g, b, a } end
         function o:SetVertexColor(r, g, b, a) self._vc = { r, g, b, a } end
         function o:SetBlendMode(m) self._bm = m end
@@ -9442,11 +9450,14 @@ do
         function o:Hide() self._shown = false end
         function o:IsShown() return self._shown end
         function o:SetShown(v) self._shown = (v == true) end
-        function o:SetText(t) self._text = t end
+        function o:SetText(t) self._text = t or "" end
+        function o:GetText() return self._text end
         function o:SetTextColor() end
         function o:SetJustifyH() end
         function o:SetWordWrap() end
         function o:GetStringHeight() return 14 end
+        function o:GetFrameLevel() return 5 end
+        function o:SetFrameLevel() end
         function o:SetRotation(r) self._rot = r end
         function o:SetHideCountdownNumbers() end
         function o:SetDrawBling() end
@@ -9458,6 +9469,7 @@ do
         function o:SetCooldown(start, dur) self._cdStart, self._cdDur = start, dur; self._cdCalls = (self._cdCalls or 0) + 1 end
         function o:Pause() self._paused = true end
         function o:SetScript(ev, fn) self._scripts[ev] = fn end
+        function o:GetScript(ev) return self._scripts[ev] end
         function o:CreateTexture() return MakeUIMock("Texture", nil, self) end
         function o:CreateFontString() return MakeUIMock("FontString", nil, self) end
         function o:GetNormalTexture() return MakeUIMock("Texture", nil, self) end
@@ -9469,15 +9481,31 @@ do
     td._calcActive = false
     td._calcAnchorReturnShown = nil
     local dockF = td:EnsureFrame()
-    assertTrue(dockF.calcFrame ~= nil and dockF.calcFrame.cooldown ~= nil and dockF.calcFrame.spinner ~= nil,
-        "TrackerDock must pre-allocate calcFrame with cooldown ring and spinner")
-    assertEq(dockF.calcFrame._alpha, 0, "calcFrame must start hidden with alpha=0")
+    assertTrue(dockF.calcFrame ~= nil, "TrackerDock pre-allocated calcFrame must remain hidden")
+    assertEq(dockF.calcFrame._alpha, 0, "TrackerDock calcFrame must start hidden with alpha=0")
+
+    arr.frame = nil
+    arr._routeCalcActive = false
+    arr._lastDescText = nil
+    arr._lastDistText = nil
+    arr.target = {
+        pos = { x = 1200, y = -200, instanceID = 1, uiMapID = 1433 },
+        polyline = { { x = 1000, y = 0, instanceID = 1 }, { x = 1200, y = -200, instanceID = 1 } },
+        title = "Stale Objective Text",
+        subtitle = "Stale Subtitle",
+        travelMode = "walk",
+    }
+    local arrF = arr:EnsureFrame()
+    assertTrue(arrF.calcFrame ~= nil and arrF.calcFrame.cooldown ~= nil and arrF.calcFrame.spinner ~= nil,
+        "Arrow must pre-allocate calcFrame with cooldown ring and spinner")
+    arrF.descText:SetText("Stale Objective Text\nStale Subtitle")
+    arr._lastDescText = "Stale Objective Text\nStale Subtitle"
 
     local calcEvents = {}
-    local origSetCalc = td.SetCalculatingState
-    td.SetCalculatingState = function(selfTD, active, progress, stage)
+    local origSetCalc = arr.SetCalculatingState
+    arr.SetCalculatingState = function(selfArr, active, progress, stage)
         calcEvents[#calcEvents + 1] = { active = active, progress = progress, stage = stage }
-        origSetCalc(selfTD, active, progress, stage)
+        origSetCalc(selfArr, active, progress, stage)
     end
 
     local scheduledQueue = {}
@@ -9501,15 +9529,16 @@ do
         drainedFrames = drainedFrames + 1
         local fn = table.remove(scheduledQueue, 1)
         fn()
-        if td._calcActive then
-            if (td._calcProgress or 0) > maxActiveFrac then
-                maxActiveFrac = td._calcProgress
+        if arr._routeCalcActive then
+            if (arr._routeCalcProgress or 0) > maxActiveFrac then
+                maxActiveFrac = arr._routeCalcProgress
             end
-            assertEq(dockF.calcFrame._alpha, 1, "Active solve stage must show calcFrame at alpha=1")
-            if dockF.calcFrame._scripts.OnUpdate then
-                dockF.calcFrame._scripts.OnUpdate(dockF.calcFrame, 0.26)
-                sawSpinnerOnUpdate = true
-            end
+            assertEq(arrF.arrow._shown, false, "Arrow sprite must hide while route calculation spinner is active")
+            assertEq(arrF.calcFrame._shown, true, "Arrow calcFrame must show during active route calculation")
+            assertEq(arrF.descText._text, "", "Stale objective description under Arrow must be cleared while calculating")
+            assertEq(dockF.calcFrame._alpha, 0, "TrackerDock calcFrame must remain hidden when indicator lives on Arrow")
+            arr:RefreshNow(0.26)
+            sawSpinnerOnUpdate = true
         end
     end
 
@@ -9518,10 +9547,12 @@ do
     assertTrue(maxActiveFrac >= 0.34, "Progress ring must advance cleanly through solve stages")
     assertTrue(#calcEvents >= 4 and calcEvents[#calcEvents].active == false and calcEvents[#calcEvents].progress == 1.0,
         "Calculating indicator must finalize with active=false, progress=1.0")
-    assertEq(dockF.calcFrame._alpha, 0, "calcFrame must fade back to alpha=0 on solve completion")
-    assertEq(dockF.calcFrame._scripts.OnUpdate, nil, "calcFrame OnUpdate must detach completely when idle (zero idle CPU)")
-    assertTrue(sawSpinnerOnUpdate and dockF.calcFrame.spinner._rot ~= 0, "calcFrame spinner must animate smoothly during calculation")
-    assertTrue((dockF.calcFrame.cooldown._cdCalls or 0) >= 3, "Cooldown swipe ring must update progressively across stages")
+    assertEq(arr._routeCalcActive, false, "Arrow _routeCalcActive must clear on completion")
+    assertEq(arrF.calcFrame._shown, false, "Arrow calcFrame must hide on solve completion")
+    assertEq(dockF.calcFrame._alpha, 0, "TrackerDock calcFrame must stay at alpha=0 on completion")
+    assertEq(dockF.calcFrame._scripts.OnUpdate, nil, "TrackerDock calcFrame OnUpdate must stay detached when idle")
+    assertTrue(sawSpinnerOnUpdate and (arrF.calcFrame.spinner._rot or 0) ~= 0, "Arrow calcFrame spinner must animate smoothly during calculation")
+    assertTrue((arrF.calcFrame.cooldown._cdCalls or 0) >= 3, "Arrow cooldown swipe ring must update progressively across stages")
     assertEq(relayoutCalls, 0, "Calculating ring animation must NEVER call TrackerDock:Relayout")
 
     -- Restore
@@ -9534,6 +9565,12 @@ do
     td.SetCalculatingState = savedTDSetCalc
     td._calcActive = false
     td._calcAnchorReturnShown = nil
+    arr.frame = savedArrFrame64
+    arr.target = savedArrTarget64
+    arr.SetCalculatingState = savedArrSetCalc64
+    arr._routeCalcActive = false
+    arr._lastDescText = nil
+    arr._lastDistText = nil
     cap.GetCharacterSnapshot = savedGetSnap
     eb.GetOrBuildGraph = savedGetGraph
     eb.DispatchPlan = savedDispatch
@@ -21466,6 +21503,292 @@ do
     CR.Config.db, CR.Config.charDb = savedDb132, savedCharDb132
     _G.C_SpellBook, _G.IsPlayerSpell, _G.IsSpellKnown = savedCSpell132, savedIsPl132, savedIsKnown132
     _G.IsMounted, _G.GetUnitSpeed = savedIsMnt132, savedGetSpd132
+    to:ClearCache(true)
+end
+
+print("[Test 133] Water Walking & Aquatic Form routing, Elevation indicators (up/down), and Arrow calc spinner clearing stale info")
+do
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local to = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+    local arr = assert(CR.Navigation.Arrow, "Arrow required")
+    local tn = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+
+    -- Case 1: Water Walking (Shaman 546, DK 3714, reagent check) & Druid Aquatic Form (1066)
+    local savedCSpell133, savedIsPl133, savedIsKnown133 = _G.C_SpellBook, _G.IsPlayerSpell, _G.IsSpellKnown
+    local savedCSpellUsable133, savedIsUsable133 = _G.C_Spell, _G.IsUsableSpell
+    local known133, usable133 = {}, {}
+    _G.C_SpellBook, _G.IsPlayerSpell = nil, nil
+    _G.IsSpellKnown = function(id) return known133[id] == true end
+    _G.C_Spell = nil
+    _G.IsUsableSpell = function(id) return usable133[id] == true, false end
+
+    known133[546] = true
+    usable133[546] = false -- missing Fish Oil
+    local wwNoOil, aqNoOil, sfNoOil = cap:GetWaterTravelProfile("SHAMAN", "forever", 11.2)
+    assertEq(wwNoOil, false, "Case 1: Shaman Water Walking without Fish Oil usable must be false")
+    assertEq(aqNoOil, false, "Case 1: Shaman must not report Aquatic Form")
+    assertEq(sfNoOil, nil, "Case 1: swimFactor nil without usable water travel")
+
+    usable133[546] = true
+    local wwOk, _, sfOk = cap:GetWaterTravelProfile("SHAMAN", "forever", 11.2)
+    assertEq(wwOk, true, "Case 1: Shaman Water Walking when usable must be true")
+    assertEq(sfOk, 1.0, "Case 1: Water Walking sets swimFactor = 1.0")
+
+    known133 = { [3714] = true }
+    usable133 = { [3714] = true }
+    local dkWw, _, dkSf = cap:GetWaterTravelProfile("DEATHKNIGHT", "retail", 14.0)
+    assertEq(dkWw, true, "Case 1: DK Path of Frost (3714) enables waterWalking")
+    assertEq(dkSf, 1.0, "Case 1: Path of Frost sets swimFactor = 1.0")
+
+    known133 = { [1066] = true }
+    usable133 = {}
+    local drWw, drAq, drSf = cap:GetWaterTravelProfile("DRUID", "forever", 11.2)
+    assertEq(drWw, false, "Case 1: Druid Aquatic Form does not water-walk on surface")
+    assertEq(drAq, true, "Case 1: Druid Aquatic Form (1066) sets hasAquaticForm = true")
+    assertEq(drSf, 1.58, "Case 1: Druid Aquatic Form on 60% mount computes swimFactor = 1.58")
+
+    local _, _, drSfFoot = cap:GetWaterTravelProfile("DRUID", "forever", 7.0)
+    assertEq(drSfFoot, 1.0, "Case 1: Druid Aquatic Form on foot (7.0 vs 7.08) sets swimFactor = 1.0")
+
+    -- Verify LibAPRNavigation Costs.Runtime.Prices honors waterWalking / numeric swimFactor
+    local savedLibStub133 = _G.LibStub
+    local savedStrmatch133 = _G.strmatch
+    _G.strmatch = _G.strmatch or string.match
+    if not _G.LibStub then
+        LoadFile("Libs/LibStub/LibStub.lua")
+    end
+    local navLib = _G.LibStub("LibAPRNavigation-1.0", true)
+    if not navLib then
+        LoadFile("Libs/LibAPRNavigation-1.0/Core.lua")
+        navLib = _G.LibStub("LibAPRNavigation-1.0", true)
+    end
+    navLib._TerrainNamespace = navLib._TerrainNamespace or {}
+    if not navLib._TerrainNamespace.Prices then
+        LoadFile("Libs/LibAPRNavigation-1.0/Terrain/Costs.lua")
+    end
+    assertTrue(navLib and navLib._TerrainNamespace and navLib._TerrainNamespace.Prices, "Vendored Terrain _TerrainNamespace.Prices required")
+    local _, wNormal = navLib._TerrainNamespace.Prices({ style = "balanced", profile = "Alliance", waterWalking = false }, 4.0)
+    local _, wAq = navLib._TerrainNamespace.Prices({ style = "balanced", profile = "Alliance", waterWalking = false, swimFactor = 1.58 }, 4.0)
+    local _, wWalk = navLib._TerrainNamespace.Prices({ style = "balanced", profile = "Alliance", waterWalking = true }, 4.0)
+    assertTrue(wAq[0] < wNormal[0], "Case 1: Aquatic Form swimFactor (1.58) lowers water cost vs normal swim penalty (4.0)")
+    assertEq(wWalk[0], 1, "Case 1: waterWalking makes water cost 1 (equal to land)")
+
+    -- Verify TerrainPathfinder forwards waterWalking & swimFactor to engine.Route and DestKey
+    local capturedOpts133 = {}
+    local shamSnap133 = {
+        flavor = "forever", level = 58, faction = "Horde", classFile = "SHAMAN",
+        canWaterWalk = true, hasAquaticForm = false, waterSwimFactor = 1.0,
+    }
+    local druidSnap133 = {
+        flavor = "forever", level = 58, faction = "Alliance", classFile = "DRUID",
+        canWaterWalk = false, hasAquaticForm = true, waterSwimFactor = 1.58,
+    }
+    local dkSham = tp:ComputeDestKey({ x = 1000, y = 1000, instanceID = 1, uiMapID = 1444 }, nil, shamSnap133, { x = 900, y = 900, instanceID = 1, uiMapID = 1444 })
+    local dkDruid = tp:ComputeDestKey({ x = 1000, y = 1000, instanceID = 1, uiMapID = 1444 }, nil, druidSnap133, { x = 900, y = 900, instanceID = 1, uiMapID = 1444 })
+    assertTrue(dkSham:find(":ww", 1, true) ~= nil, "Case 1: Water Walking snapshot tags destKey with :ww")
+    assertTrue(dkDruid:find(":sw1.58", 1, true) ~= nil, "Case 1: Aquatic Form snapshot tags destKey with :sw1.58")
+
+    local mockEng = {
+        HasMap = function() return true end,
+        Route = function(inst, fArg, tArg, opts)
+            capturedOpts133[#capturedOpts133 + 1] = opts
+            return { state = "ready", path = { fArg, tArg }, yards = 150 }
+        end,
+    }
+    local savedInternalLib133 = CR._internalNavLib
+    local savedInternalEng133 = CR._internalForeverNav
+    CR._internalNavLib = { ForeverNavigation = mockEng }
+    CR._internalForeverNav = mockEng
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then return CR._internalNavLib end
+        return savedLibStub133 and savedLibStub133(name)
+    end
+    tp.activeJob, tp.activePath, tp.activeDestKey = nil, nil, nil
+    tp:RequestPath({ x = 900, y = 900, instanceID = 1, uiMapID = 1444 }, { x = 1000, y = 1000, instanceID = 1, uiMapID = 1444 }, druidSnap133)
+    tp:StepActiveJob(50)
+    assertTrue(#capturedOpts133 >= 1, "Case 1: Mock Terrain engine.Route must execute")
+    assertEq(capturedOpts133[1].waterWalking, false, "Case 1: Druid Aquatic Form keeps waterWalking=false")
+    assertEq(capturedOpts133[1].swimFactor, 1.58, "Case 1: Druid Aquatic Form passes swimFactor=1.58 to Terrain engine")
+
+    tp.activeJob, tp.activePath, tp.activeDestKey = nil, nil, nil
+    tp:RequestPath({ x = 910, y = 910, instanceID = 1, uiMapID = 1444 }, { x = 1010, y = 1010, instanceID = 1, uiMapID = 1444 }, shamSnap133)
+    tp:StepActiveJob(50)
+    assertEq(capturedOpts133[#capturedOpts133].waterWalking, true, "Case 1: Shaman Water Walking passes waterWalking=true to Terrain engine")
+
+    -- Verify TravelOracle Feathermoon strait ETA benefits from Water Walking and Aquatic Form
+    local fIsle = { uiMapID = 1444, instanceID = 1, x = -4370, y = 3330 }
+    local fShore = { uiMapID = 1444, instanceID = 1, x = -4450, y = 2700 }
+    local tNorm = to:EstimateJourneySeconds(fShore, fIsle, { flavor = "forever", faction = "Alliance", level = 45, knownFlightNodes = {} })
+    local tAq = to:EstimateJourneySeconds(fShore, fIsle, { flavor = "forever", faction = "Alliance", level = 45, hasAquaticForm = true, waterSwimFactor = 1.58, knownFlightNodes = {} })
+    local tWW = to:EstimateJourneySeconds(fShore, fIsle, { flavor = "forever", faction = "Alliance", level = 45, canWaterWalk = true, knownFlightNodes = {} })
+    assertTrue(tWW < tAq and tAq < tNorm, "Case 1: Feathermoon strait walk time order must be waterWalk < aquaticForm < normalSwim")
+
+    -- Case 2: Elevation indicators on TerrainPathfinder, MapLines (WorldMap + Minimap), and Crazy Arrow
+    local hFrom = { x = 2000, y = -1000, z = 100, instanceID = 1, uiMapID = 1441 }
+    local hUp = { x = 2080, y = -1000, z = 122, instanceID = 1, uiMapID = 1441 }
+    local hDown = { x = 2080, y = -1000, z = 82, instanceID = 1, uiMapID = 1441 }
+    local hFlat = { x = 2080, y = -1000, z = 103, instanceID = 1, uiMapID = 1441 }
+    local dirUp, dzUp = tp:ResolveElevationDelta(hFrom, hUp)
+    local dirDown, dzDown = tp:ResolveElevationDelta(hFrom, hDown)
+    local dirFlat = tp:ResolveElevationDelta(hFrom, hFlat)
+    assertEq(dirUp, "up", "Case 2: +22y elevation delta must return 'up'")
+    assertEq(dzUp, 22, "Case 2: dzUp must be +22")
+    assertEq(dirDown, "down", "Case 2: -18y elevation delta must return 'down'")
+    assertEq(dzDown, -18, "Case 2: dzDown must be -18")
+    assertEq(dirFlat, nil, "Case 2: +3y (<8y threshold) must return nil")
+
+    -- Height fallback via engine.Height when waypoints lack z
+    tp._heightCache = {}
+    mockEng.Height = function(_, p)
+        if math.abs(p.x - 3000) < 20 then return 50 end
+        if math.abs(p.x - 3120) < 20 then return 75 end
+        return nil
+    end
+    local dirEng = tp:ResolveElevationDelta({ x = 3000, y = -500, instanceID = 1 }, { x = 3120, y = -500, instanceID = 1 })
+    assertEq(dirEng, "up", "Case 2: ResolveElevationDelta falls back cleanly to engine.Height (+25y -> up)")
+
+    -- Verify MapLines renders elevArrow above/below on WorldMap and Minimap markers
+    local savedCF133, savedWM133, savedUI133, savedAPI133 = _G.CreateFrame, _G.WorldMapFrame, _G.UIParent, CR.Compat.CharacterAPI
+    local savedWLF133, savedWMrk133, savedMMMrk133 = ml.worldLineFrame, ml.worldMarker, ml.minimapMarker
+    local savedRawPts133, savedTargetMrk133, savedLastPPos133 = ml.rawPoints, ml.targetMarker, ml._lastRenderPlayerPos
+    local savedLastSnap133 = CR.lastSnapshot
+    local savedUnitPos133 = _G.UnitPosition
+    local function MakeMockTexObj()
+        local o = { _shown = false, _pts = {}, _rot = 0, _text = "" }
+        function o:SetSize(w, h) self._w, self._h = w, h end
+        function o:SetWidth(w) self._w = w end
+        function o:SetHeight(h) self._h = h end
+        function o:SetPoint(...) self._pts[#self._pts + 1] = { ... } end
+        function o:ClearAllPoints() self._pts = {} end
+        function o:SetAllPoints() end
+        function o:SetFrameLevel() end
+        function o:GetFrameLevel() return 100 end
+        function o:SetParent() end
+        function o:GetParent() return self._p end
+        function o:EnableMouse() end
+        function o:SetMovable() end
+        function o:RegisterForDrag() end
+        function o:SetClampedToScreen() end
+        function o:SetScript() end
+        function o:SetTexture(t) self._tex = t end
+        function o:SetTexCoord() end
+        function o:SetBlendMode() end
+        function o:SetAlpha(a) self._alpha = a end
+        function o:SetColorTexture() end
+        function o:SetVertexColor() end
+        function o:SetRotation(r) self._rot = r end
+        function o:SetText(t) self._text = t or "" end
+        function o:GetText() return self._text end
+        function o:SetTextColor() end
+        function o:SetJustifyH() end
+        function o:SetWordWrap() end
+        function o:SetHideCountdownNumbers() end
+        function o:SetDrawBling() end
+        function o:SetDrawEdge() end
+        function o:SetDrawSwipe() end
+        function o:SetReverse() end
+        function o:SetSwipeTexture() end
+        function o:SetSwipeColor() end
+        function o:SetCooldown(start, dur) self._cdArgs = { start, dur } end
+        function o:Show() self._shown = true end
+        function o:Hide() self._shown = false end
+        function o:IsShown() return self._shown end
+        function o:CreateTexture() return MakeMockTexObj() end
+        function o:CreateFontString() return MakeMockTexObj() end
+        return o
+    end
+    _G.UnitPosition = function() return hFrom.x, hFrom.y, hFrom.z, hFrom.instanceID end
+    _G.UIParent = MakeMockTexObj()
+    _G.CreateFrame = function() return MakeMockTexObj() end
+    ml.worldLineFrame, ml.worldMarker, ml.minimapMarker = MakeMockTexObj(), nil, nil
+    ml.rawPoints = { hFrom, hUp }
+    ml.targetMarker = { pos = hUp, title = "Cliff Objective", badge = "1" }
+    ml._lastRenderPlayerPos = hFrom
+    CR.lastSnapshot = { position = hFrom }
+    local mockWMap = {
+        _shown = true, IsShown = function() return true end,
+        GetMapID = function() return 1441 end,
+        GetCanvas = function() return { GetWidth = function() return 1000 end, GetHeight = function() return 668 end } end,
+        GetScale = function() return 1 end,
+    }
+    -- Compute normalized map pos via TravelNetwork mock or direct C_Map
+    local savedProj = tn.GetMapBounds
+    ml:UpdateMapMarker(mockWMap, "worldMarker", ml.worldLineFrame, 1441, 1000, 668, 1, 14)
+    if ml.worldMarker then
+        assertEq(ml.worldMarker._elevDir, "up", "Case 2: WorldMap marker must attach elevDir='up'")
+        assertTrue(ml.worldMarker.elevArrow and ml.worldMarker.elevArrow._shown == true, "Case 2: WorldMap elevArrow must show")
+        assertEq(ml.worldMarker.elevArrow._rot, 0, "Case 2: WorldMap 'up' elevArrow must rotate to 0")
+        assertEq(ml.worldMarker.elevArrow._pts[1] and ml.worldMarker.elevArrow._pts[1][1], "BOTTOM", "Case 2: WorldMap 'up' elevArrow anchors above marker (BOTTOM->TOP)")
+    end
+
+    -- Case 3: Arrow SetCalculatingState & SmartRoute calc clear stale descText
+    local savedArrF133, savedArrT133 = arr.frame, arr.target
+    local savedArrCalc133 = arr._routeCalcActive
+    arr.frame = nil
+    arr._routeCalcActive = false
+    arr._lastDescText = nil
+    arr._lastDistText = nil
+    arr:SetTarget({
+        pos = hUp, polyline = { hFrom, hUp },
+        title = "Elevated Cliff Quest", subtitle = "Should vanish during calc", travelMode = "walk",
+    })
+    local af133 = arr:EnsureFrame()
+    assertTrue(af133.elevArrow ~= nil, "Case 3: Arrow must create elevArrow")
+    arr:RefreshNow(0.2, { updateDist = true, updateArea = false })
+    assertEq(af133.elevArrow._shown, true, "Case 3: Walk Arrow shows elevArrow when target is +22y higher")
+    assertEq(af133.elevArrow._rot, 0, "Case 3: Higher Arrow target rotates elevArrow up (0)")
+
+    arr:SetTarget({
+        pos = hDown, polyline = { hFrom, hDown },
+        title = "Ravine Quest", travelMode = "walk",
+    })
+    arr:RefreshNow(0.2, { updateDist = true, updateArea = false })
+    assertEq(af133.elevArrow._shown, true, "Case 3: Lower Arrow target shows elevArrow")
+    assertTrue(math.abs((af133.elevArrow._rot or 0) - math.pi) < 1e-4, "Case 3: Lower Arrow target rotates elevArrow down (pi)")
+
+    arr:SetCalculatingState(true, 0.45, "solve")
+    assertEq(af133.arrow._shown, false, "Case 3: Calculating route hides linear arrow")
+    assertEq(af133.elevArrow._shown, false, "Case 3: Calculating route hides elevation chevron")
+    assertEq(af133.calcFrame._shown, true, "Case 3: Calculating route shows calcFrame at arrow position")
+    assertEq(af133.distText._text, "Calculating route (45%)...", "Case 3: Distance text reports route progress")
+    assertEq(af133.descText._text, "", "Case 3: Stale objective title under Arrow MUST be cleared while calculating route")
+
+    arr:SetCalculatingState(false, 1.0)
+    assertEq(af133.calcFrame._shown, false, "Case 3: Completing calculation hides calcFrame")
+    assertEq(af133.arrow._shown, true, "Case 3: Completing calculation restores Arrow")
+    assertEq(af133.descText._text, "Ravine Quest", "Case 3: New objective title renders once calculation finishes")
+
+    -- Case 3b: SmartRoute awaitingSmartPath calculation also clears stale descText under Arrow
+    tp.activeJob = { startedAt = (_G.GetTime and _G.GetTime()) or 100, steps = 1, co = coroutine.create(function() end) }
+    arr:SetTarget({
+        pos = hUp, polyline = { hFrom, hUp },
+        title = "Stale Linear Title", subtitle = "Stale Sub",
+        travelMode = "walk", isSmartPath = false, awaitingSmartPath = true,
+    })
+    assertEq(af133.calcFrame._shown, true, "Case 3b: SmartRoute calc shows calcFrame")
+    assertEq(af133.distText._text, "Calculating smart route...", "Case 3b: SmartRoute calc shows calculating distance label")
+    assertEq(af133.descText._text, "", "Case 3b: Stale descText under Arrow must be cleared during SmartRoute calc")
+    tp.activeJob = nil
+    arr:UpdatePolyline({ hFrom, hUp }, true)
+    assertEq(af133.descText._text, "Stale Linear Title\nStale Sub", "Case 3b: Label restores once smart path resolves")
+
+    -- Restore
+    arr.frame, arr.target = savedArrF133, savedArrT133
+    arr._routeCalcActive = savedArrCalc133
+    arr._lastDescText, arr._lastDistText = nil, nil
+    ml.worldLineFrame, ml.worldMarker, ml.minimapMarker = savedWLF133, savedWMrk133, savedMMMrk133
+    ml.rawPoints, ml.targetMarker, ml._lastRenderPlayerPos = savedRawPts133, savedTargetMrk133, savedLastPPos133
+    CR.lastSnapshot = savedLastSnap133
+    _G.CreateFrame, _G.WorldMapFrame, _G.UIParent = savedCF133, savedWM133, savedUI133
+    _G.UnitPosition = savedUnitPos133
+    CR._internalNavLib, CR._internalForeverNav = savedInternalLib133, savedInternalEng133
+    _G.LibStub = savedLibStub133
+    _G.strmatch = savedStrmatch133
+    tp.activeJob, tp.activePath, tp.activeDestKey = nil, nil, nil
+    _G.C_SpellBook, _G.IsPlayerSpell, _G.IsSpellKnown = savedCSpell133, savedIsPl133, savedIsKnown133
+    _G.C_Spell, _G.IsUsableSpell = savedCSpellUsable133, savedIsUsable133
     to:ClearCache(true)
 end
 

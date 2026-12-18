@@ -276,6 +276,17 @@ local function IsBlockedByHinterlandsWall(a, b)
         or (a.uiMapID == 1423 and (b.uiMapID == 1425 or b.uiMapID == 1417))
 end
 
+local function FeathermoonSwimMultiplier(snapshot)
+    if IsDeadOrGhost(snapshot) or (snapshot and snapshot.canWaterWalk == true) then
+        return 1.0
+    end
+    if snapshot and snapshot.hasAquaticForm == true then
+        local sf = snapshot.waterSwimFactor
+        return math.min(2.4, (type(sf) == "number" and sf >= 1) and sf or 1.58)
+    end
+    return 2.4
+end
+
 local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor)
     local cachedGeo = TravelOracle:LookupGeodesicWalkYards(a, b)
     if cachedGeo == false then
@@ -302,7 +313,7 @@ local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor)
         local tmBlocked = (type(rep576) == "number" and rep576 < 0) or false
         local preGeoYards = geoGraph:QueryDistance(a, b, tmBlocked)
         if type(preGeoYards) == "number" and preGeoYards > 0 then
-            local swimMul = (IsOnFeathermoonIsle(a) ~= IsOnFeathermoonIsle(b)) and 2.4 or 1.0
+            local swimMul = (IsOnFeathermoonIsle(a) ~= IsOnFeathermoonIsle(b)) and FeathermoonSwimMultiplier(snapshot) or 1.0
             return (preGeoYards * swimMul) / speed
         end
     end
@@ -312,7 +323,7 @@ local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor)
             return nil
         elseif type(geoYards) == "number" and geoYards > 0 then
             if crossZoneFactor then
-                local swimMul = (IsOnFeathermoonIsle(a) ~= IsOnFeathermoonIsle(b)) and 2.4 or 1.0
+                local swimMul = (IsOnFeathermoonIsle(a) ~= IsOnFeathermoonIsle(b)) and FeathermoonSwimMultiplier(snapshot) or 1.0
                 return (geoYards * swimMul) / speed
             end
             if (net.ISOLATED_ZONES and (net.ISOLATED_ZONES[a.uiMapID] or net.ISOLATED_ZONES[b.uiMapID]))
@@ -328,7 +339,7 @@ local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor)
         factor = math.max(factor, 2.3)
     end
     if IsOnFeathermoonIsle(a) ~= IsOnFeathermoonIsle(b) then
-        factor = math.max(factor, 2.4) -- Swimming across the Feathermoon strait is ~2.4x slower than mounted travel
+        factor = math.max(factor, FeathermoonSwimMultiplier(snapshot)) -- Swimming across the Feathermoon strait vs Water Walking / Aquatic Form
     end
     return (straightD * factor) / speed
 end
@@ -350,6 +361,8 @@ local function BuildTransitGraphKey(net, snapshot, speed)
     local capFb = (snapshot and snapshot.allowCapitalFlightFallback == true) and "C1" or "C0"
     local timbermaw = IsBlockedByTimbermaw({ uiMapID = 1448 }, { uiMapID = 1452 }, snapshot) and "T1" or "T0"
     local spBucket = math.floor((speed or 11.2) * 10 + 0.5)
+    local waterTok = (snapshot and snapshot.canWaterWalk) and "W"
+        or ((snapshot and snapshot.hasAquaticForm) and ("A" .. tostring(math.floor(((snapshot.waterSwimFactor or 1.58) * 10) + 0.5))) or "N")
     local rev = (net and net._graphRevision) or 0
     local n = 0
     if net and net.FLIGHT_NODES then
@@ -370,7 +383,7 @@ local function BuildTransitGraphKey(net, snapshot, speed)
     end
     local trCount = (net and net.TRANSPORTS and #net.TRANSPORTS) or 0
     return table.concat({
-        faction, race, isDruid, capFb, timbermaw,
+        faction, race, isDruid, capFb, timbermaw, waterTok,
         tostring(spBucket), tostring(rev), tostring(trCount), tostring(durCount), fpSig,
     }, "|")
 end

@@ -104,7 +104,9 @@ local function context(st, options, work)
         st = st, work = work, prices = prices, enemy = enemy,
         profileIndex = profile == "Alliance" and 3 or profile == "Horde" and 6 or 9,
         minimum = min(1, style[1]),
-        swim = options.waterWalking and 1 or st.data.swim, waterWalking = options.waterWalking,
+        swim = options.waterWalking and 1 or (type(options.swimFactor) == "number" and options.swimFactor >= 1 and options.swimFactor) or st.data.swim,
+        waterWalking = options.waterWalking,
+        swimFactor = options.swimFactor,
         danger = options.danger, allowLifts = options.allowLifts ~= false,
         style = options.style, batch = options.batch,
     }

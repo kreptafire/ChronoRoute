@@ -414,6 +414,42 @@ local function ApplyRingGeometry(btn, size, color)
     return true
 end
 
+local function UpdateMarkerElevation(marker, elevDir, elevDz, markerSize, color)
+    if not marker then return end
+    if elevDir ~= "up" and elevDir ~= "down" then
+        if marker.elevArrow and marker.elevArrow.Hide then
+            marker.elevArrow:Hide()
+        end
+        marker._elevDir = nil
+        marker._elevDz = nil
+        return
+    end
+    if not marker.elevArrow and marker.CreateTexture then
+        local ea = marker:CreateTexture(nil, "OVERLAY", nil, 3)
+        if ea and ea.SetTexture then
+            ea:SetTexture(MapLines.MINIMAP_CHEVRON_TEXTURE)
+        end
+        marker.elevArrow = ea
+    end
+    local ea = marker.elevArrow
+    if not ea then return end
+    local aSize = math.max(8, math.min(13, math.floor((markerSize or 14) * 0.58 + 0.5)))
+    if ea.SetSize then ea:SetSize(aSize, aSize) end
+    local mc = color or { 1.0, 0.90, 0.28, 1.0 }
+    if ea.SetVertexColor then ea:SetVertexColor(mc[1] or 1.0, mc[2] or 0.90, mc[3] or 0.28, 1.0) end
+    if ea.ClearAllPoints then ea:ClearAllPoints() end
+    if elevDir == "up" then
+        if ea.SetPoint then ea:SetPoint("BOTTOM", marker, "TOP", 0, 1) end
+        if ea.SetRotation then ea:SetRotation(0) end
+    else
+        if ea.SetPoint then ea:SetPoint("TOP", marker, "BOTTOM", 0, -1) end
+        if ea.SetRotation then ea:SetRotation(math.pi) end
+    end
+    if ea.Show then ea:Show() end
+    marker._elevDir = elevDir
+    marker._elevDz = elevDz
+end
+
 local function HideRingGeometry(btn)
     if btn and type(btn.ringSegs) == "table" then
         for i = 1, #btn.ringSegs do
@@ -451,6 +487,11 @@ local function EnsureMarkerFrame(existing, parent, size, level, badgeText, color
             _G.GameTooltip:SetText(selfBtn.markerTitle, 1.00, 0.84, 0.20)
             if selfBtn.markerSubtitle and selfBtn.markerSubtitle ~= "" then
                 _G.GameTooltip:AddLine(selfBtn.markerSubtitle, 1, 0.92, 0.72, true)
+            end
+            if selfBtn._elevDir == "up" and type(selfBtn._elevDz) == "number" then
+                _G.GameTooltip:AddLine(string.format("Elevation: %d yds above you", math.floor(math.abs(selfBtn._elevDz) + 0.5)), 0.65, 0.95, 1.0, true)
+            elseif selfBtn._elevDir == "down" and type(selfBtn._elevDz) == "number" then
+                _G.GameTooltip:AddLine(string.format("Elevation: %d yds below you", math.floor(math.abs(selfBtn._elevDz) + 0.5)), 0.65, 0.95, 1.0, true)
             end
             _G.GameTooltip:Show()
         end)
@@ -1262,6 +1303,14 @@ local function RenderSingleMapMarker(self, mapFrame, markerField, m, container, 
     self[markerField] = marker
     if marker then
         ConfigureMarkerButton(marker, m.title, m.subtitle)
+        local tp = CR.Navigation and CR.Navigation.TerrainPathfinder
+        local pPos = self._lastRenderPlayerPos or (CR.lastSnapshot and CR.lastSnapshot.position)
+        local pts = (m == self.overlayMarker) and self.overlayPoints or self.rawPoints
+        local elevDir, elevDz = nil, nil
+        if tp and tp.ResolveElevationDelta and pPos then
+            elevDir, elevDz = tp:ResolveElevationDelta(pPos, m.pos, pts)
+        end
+        UpdateMarkerElevation(marker, elevDir, elevDz, mSize, style.markerColor)
         marker:ClearAllPoints()
         marker:SetPoint("CENTER", container, "TOPLEFT", mx * width, -my * height)
         marker:Show()
@@ -1343,6 +1392,9 @@ local function RenderMapPolylineSegments(self, pool, container, mapID, w, h, sca
 end
 
 function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool, branchPool, markerField, baseThickness, baseMarkerSize, pts, suppressed, playerPos, overlayPool, overlayMarkerField)
+    if playerPos then
+        self._lastRenderPlayerPos = playerPos
+    end
     local marker = self[markerField]
     local overlayMarker = overlayMarkerField and self[overlayMarkerField] or nil
     if not mapFrame or not mapFrame.IsShown or not mapFrame:IsShown() then
@@ -1633,6 +1685,15 @@ local function UpdateSingleMinimapMarker(self, mm, markerField, m, wp, net, radi
             cur._edgeRotation = rot
         end
         ConfigureMarkerButton(cur, m.title, m.subtitle)
+        local elevDir, elevDz = nil, nil
+        if not isOutside then
+            local tp = CR.Navigation and CR.Navigation.TerrainPathfinder
+            local pts = (m == self.overlayMarker) and self.overlayPoints or self.rawPoints
+            if tp and tp.ResolveElevationDelta and wp then
+                elevDir, elevDz = tp:ResolveElevationDelta(wp, m.pos, pts)
+            end
+        end
+        UpdateMarkerElevation(cur, elevDir, elevDz, mSize, mStyle.markerColor)
         cur:ClearAllPoints()
         cur:SetPoint("CENTER", mm, "CENTER", mx * mmW, my * mmH)
         cur:Show()

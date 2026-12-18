@@ -649,6 +649,14 @@ function Arrow:EnsureFrame()
     end
     f.arrow = tex
 
+    local elevArrow = f:CreateTexture(nil, "OVERLAY")
+    if elevArrow then
+        if elevArrow.SetSize then elevArrow:SetSize(12, 12) end
+        if elevArrow.SetTexture then elevArrow:SetTexture("Interface\\AddOns\\ChronoRoute\\Assets\\MinimapChevron.tga") end
+        if elevArrow.Hide then elevArrow:Hide() end
+    end
+    f.elevArrow = elevArrow
+
     -- Pre-allocated circular progress indicator shown instead of linear arrow while SmartRoute computes
     local calcFrame = _G.CreateFrame("Frame", nil, f)
     if calcFrame then
@@ -751,6 +759,38 @@ local function HideCalcIndicator(self, f)
         f.calcFrame:Hide()
     end
     self._lastCalcPctQ = nil
+end
+
+local function UpdateArrowElevation(self, f, elevDir)
+    local ea = f and f.elevArrow
+    if not ea then return end
+    if elevDir == "up" and f.arrow then
+        if ea.ClearAllPoints then ea:ClearAllPoints() end
+        if ea.SetPoint then ea:SetPoint("BOTTOM", f.arrow, "TOP", 0, -2) end
+        if ea.SetRotation then ea:SetRotation(0) end
+        if ea.SetVertexColor then ea:SetVertexColor(1.0, 0.88, 0.25, 1.0) end
+        if ea.Show then ea:Show() end
+    elseif elevDir == "down" and f.arrow then
+        if ea.ClearAllPoints then ea:ClearAllPoints() end
+        if ea.SetPoint then ea:SetPoint("TOP", f.arrow, "BOTTOM", 0, 2) end
+        if ea.SetRotation then ea:SetRotation(math.pi) end
+        if ea.SetVertexColor then ea:SetVertexColor(1.0, 0.88, 0.25, 1.0) end
+        if ea.Show then ea:Show() end
+    else
+        if ea.Hide then ea:Hide() end
+    end
+end
+
+function Arrow:SetCalculatingState(active, progress, stageLabel)
+    self._routeCalcActive = (active == true)
+    self._routeCalcProgress = math.max(0, math.min(1, tonumber(progress) or 0))
+    self._routeCalcStage = stageLabel
+    if self._routeCalcActive then
+        self:EnsureFrame()
+        self:RefreshNow(0)
+    elseif self.frame then
+        self:RefreshNow(0)
+    end
 end
 
 function Arrow:SetTarget(target)
@@ -867,11 +907,57 @@ function Arrow:RefreshNow(elapsed, opts)
     if not f then return end
     if CR.Config and CR.Config.Get and CR.Config:Get("showArrow") == false then
         HideCalcIndicator(self, f)
+        UpdateArrowElevation(self, f, nil)
         if not f.IsShown or f:IsShown() then f:Hide() end
+        return
+    end
+    if self._routeCalcActive == true then
+        if f.arrow and f.arrow.Hide and (not f.arrow.IsShown or f.arrow:IsShown()) then f.arrow:Hide() end
+        UpdateArrowElevation(self, f, nil)
+        local dtCalc = IsSafeNumber(elapsed) and elapsed > 0 and elapsed or nil
+        local nowCalc = _G.GetTime and _G.GetTime()
+        if not dtCalc and IsSafeNumber(nowCalc) then
+            if IsSafeNumber(self._lastRefreshTime) and nowCalc > self._lastRefreshTime then
+                dtCalc = nowCalc - self._lastRefreshTime
+            end
+        end
+        if IsSafeNumber(nowCalc) then
+            self._lastRefreshTime = nowCalc
+        end
+        if f.calcFrame then
+            if f.calcFrame.Show and (not f.calcFrame.IsShown or not f.calcFrame:IsShown()) then
+                f.calcFrame:Show()
+            end
+            local frac = math.max(0.03, tonumber(self._routeCalcProgress) or 0)
+            local pct = math.floor((tonumber(self._routeCalcProgress) or 0) * 100 + 0.5)
+            local pctQ = math.floor(frac * 100 + 0.5)
+            if self._lastCalcPctQ ~= pctQ then
+                self._lastCalcPctQ = pctQ
+                if f.calcFrame.cooldown and type(f.calcFrame.cooldown.SetCooldown) == "function" then
+                    local startT = (IsSafeNumber(nowCalc) and nowCalc or 100) - frac * 100
+                    pcall(f.calcFrame.cooldown.SetCooldown, f.calcFrame.cooldown, startT, 100)
+                end
+            end
+            self._calcSpinAngle = ((self._calcSpinAngle or 0) + (dtCalc or 0.016) * 4.5) % FULL_TURN
+            if f.calcFrame.spinner and type(f.calcFrame.spinner.SetRotation) == "function" then
+                f.calcFrame.spinner:SetRotation(self._calcSpinAngle)
+            end
+        end
+        local pct = math.floor((tonumber(self._routeCalcProgress) or 0) * 100 + 0.5)
+        local calcLabel = (pct >= 5) and string.format("Calculating route (%d%%)...", pct) or "Calculating route..."
+        if f.distText and f.distText.SetText and self._lastDistText ~= calcLabel then
+            self._lastDistText = calcLabel
+            f.distText:SetText(calcLabel)
+        end
+        SetDescText(self, f, "")
+        self._lastCombinedTitle = nil
+        self._lastCombinedSub = nil
+        if not f.IsShown or not f:IsShown() then f:Show() end
         return
     end
     if not self.target or not self.target.pos then
         HideCalcIndicator(self, f)
+        UpdateArrowElevation(self, f, nil)
         if not self:IsLocked() then
             if f.arrow and f.arrow.Show and (not f.arrow.IsShown or not f.arrow:IsShown()) then f.arrow:Show() end
             if f.distText and f.distText.SetText and self._lastDistText ~= "Unlocked" then
@@ -933,6 +1019,7 @@ function Arrow:RefreshNow(elapsed, opts)
 
     if suppressed then
         HideCalcIndicator(self, f)
+        UpdateArrowElevation(self, f, nil)
         if not f.arrow.IsShown or f.arrow:IsShown() then f.arrow:Hide() end
         if self._lastDistText ~= "" then
             self._lastDistText = ""
@@ -949,6 +1036,7 @@ function Arrow:RefreshNow(elapsed, opts)
     local wt = self.target.worldPos or (net and net:ToWorldPos(self.target.pos)) or self.target.pos
     if not wp or not wt or not IsSafeNumber(wp.x) or not IsSafeNumber(wp.y) or not IsSafeNumber(wt.x) or not IsSafeNumber(wt.y) then
         HideCalcIndicator(self, f)
+        UpdateArrowElevation(self, f, nil)
         if not f.arrow.IsShown or not f.arrow:IsShown() then f.arrow:Show() end
         if self._lastDistText ~= "Location Unavailable" then
             self._lastDistText = "Location Unavailable"
@@ -961,6 +1049,7 @@ function Arrow:RefreshNow(elapsed, opts)
     end
     if (wp.instanceID or 1) ~= (wt.instanceID or 1) then
         HideCalcIndicator(self, f)
+        UpdateArrowElevation(self, f, nil)
         if not f.arrow.IsShown or not f.arrow:IsShown() then f.arrow:Show() end
         if self._lastDistText ~= "Cross-Continent" then
             self._lastDistText = "Cross-Continent"
@@ -988,6 +1077,7 @@ function Arrow:RefreshNow(elapsed, opts)
         and (tp ~= nil and type(tp.IsCalculating) == "function" and tp:IsCalculating() == true)
     if isSmartCalc and f.calcFrame then
         if not f.arrow.IsShown or f.arrow:IsShown() then f.arrow:Hide() end
+        UpdateArrowElevation(self, f, nil)
         if f.calcFrame.Show and (not f.calcFrame.IsShown or not f.calcFrame:IsShown()) then f.calcFrame:Show() end
         local progress = (tp.GetCalculatingProgress and tp:GetCalculatingProgress()) or 0.25
         local pctQ = math.floor(progress * 50 + 0.5)
@@ -1007,13 +1097,9 @@ function Arrow:RefreshNow(elapsed, opts)
             self._lastDistText = calcMsg
             f.distText:SetText(calcMsg)
         end
-        local title = self.target.title or ""
-        local sub = self.target.subtitle
-        if self._lastCombinedTitle ~= title or self._lastCombinedSub ~= sub or self._lastDescText == nil then
-            self._lastCombinedTitle = title
-            self._lastCombinedSub = sub
-            SetDescText(self, f, sub and (title .. "\n" .. sub) or title)
-        end
+        SetDescText(self, f, "")
+        self._lastCombinedTitle = nil
+        self._lastCombinedSub = nil
         if not f.IsShown or not f:IsShown() then f:Show() end
         return
     end
@@ -1064,6 +1150,11 @@ function Arrow:RefreshNow(elapsed, opts)
         local tm = self.target.travelMode
         local isTransportArc = (tm == "boat" or tm == "zeppelin" or tm == "tram" or tm == "portal" or tm == "spell" or tm == "item_teleport" or tm == "hearth")
             or (tm == "taxi" and not self.target.hasRealFlightPath)
+        local elevDir = nil
+        if (tm == nil or tm == "walk") and tp and tp.ResolveElevationDelta then
+            elevDir = tp:ResolveElevationDelta(wp, wt, self.target.worldPolyline or self.target.polyline)
+        end
+        UpdateArrowElevation(self, f, elevDir)
         local finalDist
         if not isTransportArc and aim and IsSafeNumber(aim.pathRemainingDist) then
             finalDist = aim.pathRemainingDist
@@ -1246,7 +1337,7 @@ if _G.CreateFrame then
                 end
             end
 
-            if Arrow.target then
+            if Arrow.target or Arrow._routeCalcActive then
                 local updateDist = (distAccum >= (Arrow.DIST_UPDATE_INTERVAL or 0.10))
                 if updateDist then distAccum = 0 end
                 local updateArea = (areaAccum >= (Arrow.AREA_CHECK_INTERVAL or 0.20))

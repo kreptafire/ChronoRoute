@@ -2429,75 +2429,20 @@ local function UpdateCalcIndicatorAnchor(self, f, cf)
 end
 
 function TrackerDock:SetCalculatingState(active, progress, stageLabel)
-    self._calcActive = (active == true)
-    local frac = math.max(0, math.min(1, tonumber(progress) or 0))
-    self._calcProgress = frac
-    self._calcStage = stageLabel
+    self._calcActive = false
+    self._calcProgress = 0
+    self._calcStage = nil
 
     local f = self.frame
-    if not f and not self._calcActive then
-        return
-    end
-    f = f or self:EnsureFrame()
     local cf = f and f.calcFrame
     if not cf then return end
-
-    if self._calcActive then
-        UpdateCalcIndicatorAnchor(self, f, cf)
-        local pct = math.floor(frac * 100 + 0.5)
-        self._calcPct = pct
-        if cf._crAlpha ~= 1 then
-            if cf.SetAlpha then cf:SetAlpha(1) end
-            cf._crAlpha = 1
-        end
-        if cf.cooldown and type(cf.cooldown.SetCooldown) == "function" then
-            local now = (_G.GetTime and _G.GetTime()) or 100
-            local swipeFrac = math.max(0.03, frac)
-            cf.cooldown:SetCooldown(now - swipeFrac * 100, 100)
-            if type(cf.cooldown.Pause) == "function" then
-                cf.cooldown:Pause()
-            end
-        end
-        local txt = FormatCalcLabelText(pct, self._calcDotStep or 3)
-        if cf.label and cf.label.SetText and cf._lastCalcTxt ~= txt then
-            cf._lastCalcTxt = txt
-            cf.label:SetText(txt)
-        end
-        if not cf._crSpinHooked and type(cf.SetScript) == "function" then
-            cf._crSpinHooked = true
-            local spinAngle = self._calcSpinAngle or 0
-            local dotAccum = 0
-            local dotStep = self._calcDotStep or 3
-            cf:SetScript("OnUpdate", function(_, dt)
-                if not TrackerDock._calcActive then return end
-                local step = dt or 0.016
-                spinAngle = (spinAngle - step * 5.0) % (2 * math.pi)
-                TrackerDock._calcSpinAngle = spinAngle
-                if cf.spinner and type(cf.spinner.SetRotation) == "function" then
-                    cf.spinner:SetRotation(spinAngle)
-                end
-                dotAccum = dotAccum + step
-                if dotAccum >= 0.25 then
-                    dotAccum = 0
-                    dotStep = (dotStep % 3) + 1
-                    TrackerDock._calcDotStep = dotStep
-                    local nextTxt = FormatCalcLabelText(TrackerDock._calcPct or 0, dotStep)
-                    if cf.label and cf.label.SetText and cf._lastCalcTxt ~= nextTxt then
-                        cf._lastCalcTxt = nextTxt
-                        cf.label:SetText(nextTxt)
-                    end
-                end
-            end)
-        end
-    else
-        if cf._crAlpha ~= 0 then
-            if cf.SetAlpha then cf:SetAlpha(0) end
-            cf._crAlpha = 0
-        end
-        if cf._crSpinHooked and type(cf.SetScript) == "function" then
-            cf:SetScript("OnUpdate", nil)
-            cf._crSpinHooked = false
-        end
+    if cf._crAlpha ~= 0 then
+        if cf.SetAlpha then cf:SetAlpha(0) end
+        cf._crAlpha = 0
+    end
+    if cf._crSpinHooked and type(cf.SetScript) == "function" then
+        cf:SetScript("OnUpdate", nil)
+        cf._crSpinHooked = false
     end
 end
 

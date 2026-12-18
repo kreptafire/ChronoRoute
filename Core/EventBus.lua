@@ -3293,9 +3293,13 @@ function CR:RunSolveNow(options)
 end
 
 local function NotifyCalculatingProgress(active, progress, stageLabel)
+    local arr = CR.Navigation and CR.Navigation.Arrow
+    if arr and type(arr.SetCalculatingState) == "function" then
+        arr:SetCalculatingState(active == true, progress, stageLabel)
+    end
     local td = CR.UI and CR.UI.TrackerDock
     if td and type(td.SetCalculatingState) == "function" then
-        td:SetCalculatingState(active == true, progress, stageLabel)
+        td:SetCalculatingState(false, 0)
     end
 end
 

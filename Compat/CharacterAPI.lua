@@ -221,11 +221,14 @@ function CharacterAPI:GetPosition()
         end
     end
 
-    local safeWy, safeWx, safeInst
+    local safeWy, safeWx, safeWz, safeInst
     if _G.UnitPosition then
-        local okPos, wy, wx, _, instanceID = pcall(_G.UnitPosition, "player")
+        local okPos, wy, wx, wz, instanceID = pcall(_G.UnitPosition, "player")
         if okPos and IsSafeNumber(wy) and IsSafeNumber(wx) then
             safeWy, safeWx = wy, wx
+            if IsSafeNumber(wz) and math.abs(wz) > 1e-4 then
+                safeWz = wz
+            end
             safeInst = IsSafeNumber(instanceID) and instanceID or 1
         elseif okPos and IsSafeNumber(instanceID) then
             safeInst = instanceID
@@ -238,6 +241,7 @@ function CharacterAPI:GetPosition()
             instanceID = safeInst or 1,
             x = safeWy,
             y = safeWx,
+            z = safeWz,
             mapX = mapX,
             mapY = mapY,
         }
@@ -390,6 +394,38 @@ function CharacterAPI:GetTravelSpeedYPS(level, classFile, flavor, skills)
         bestYps = math.max(bestYps, obsSpeed)
     end
     return bestYps
+end
+
+local function IsSpellUsableOrOOM(spellID)
+    local fn = (_G.C_Spell and type(_G.C_Spell.IsSpellUsable) == "function" and _G.C_Spell.IsSpellUsable)
+        or (type(_G.IsUsableSpell) == "function" and _G.IsUsableSpell)
+        or nil
+    if not fn then
+        return true
+    end
+    local ok, usable, nomana = pcall(fn, spellID)
+    if not ok then
+        return true
+    end
+    return (usable == true) or (nomana == true)
+end
+
+function CharacterAPI:GetWaterTravelProfile(classFile, flavor, travelSpeedYPS)
+    local canWaterWalk = (IsSpellKnownCompat(546) and IsSpellUsableOrOOM(546))
+        or (IsSpellKnownCompat(3714) and IsSpellUsableOrOOM(3714))
+        or false
+    local hasAquaticForm = IsSpellKnownCompat(1066)
+        or (classFile == "DRUID" and flavor == "retail" and IsSpellKnownCompat(783))
+        or false
+    local waterSwimFactor = nil
+    if canWaterWalk then
+        waterSwimFactor = 1.0
+    elseif hasAquaticForm then
+        local landSpeed = (type(travelSpeedYPS) == "number" and travelSpeedYPS > 1) and travelSpeedYPS or 11.2
+        local aquaticSpeed = (flavor == "retail") and 9.45 or 7.08
+        waterSwimFactor = math.max(1.0, math.floor((landSpeed / aquaticSpeed) * 100 + 0.5) / 100)
+    end
+    return canWaterWalk, hasAquaticForm, waterSwimFactor
 end
 
 function CharacterAPI:GetHearthstoneCooldown()
@@ -615,11 +651,15 @@ function CharacterAPI:GetCharacterSnapshot()
 
     local flavor = Flavor:GetProfile()
     local travelSpeedYPS = self:GetTravelSpeedYPS(level, classFile, flavor, skills)
+    local canWaterWalk, hasAquaticForm, waterSwimFactor = self:GetWaterTravelProfile(classFile, flavor, travelSpeedYPS)
 
     return {
         flavor = flavor,
         level = level,
         travelSpeedYPS = travelSpeedYPS,
+        canWaterWalk = canWaterWalk,
+        hasAquaticForm = hasAquaticForm,
+        waterSwimFactor = waterSwimFactor,
         xp = xp,
         xpMax = xpMax,
         xpPct = xpPct,
