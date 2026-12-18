@@ -189,13 +189,15 @@ end
 
 TravelOracle.CROSS_ZONE_WALK_FACTOR = 1.55 -- Roads and mountain passes add ~55% over straight-line Euclidean across zone borders
 
-local TIMBERMAW_WEST = { [1448] = true, [1450] = true }
+local TIMBERMAW_WEST = { [1448] = true }
 local TIMBERMAW_EAST = { [1452] = true }
 
 local function IsBlockedByTimbermaw(wFrom, wTo, snapshot)
     local m1, m2 = wFrom and wFrom.uiMapID, wTo and wTo.uiMapID
     if not m1 or not m2 or m1 == m2 then return false end
-    local crosses = (TIMBERMAW_WEST[m1] and TIMBERMAW_EAST[m2]) or (TIMBERMAW_EAST[m1] and TIMBERMAW_WEST[m2])
+    local crosses = (m1 == 1450 or m2 == 1450)
+        or (TIMBERMAW_WEST[m1] and TIMBERMAW_EAST[m2])
+        or (TIMBERMAW_EAST[m1] and TIMBERMAW_WEST[m2])
     if not crosses then return false end
     local rep = snapshot and snapshot.reputations and snapshot.reputations[576]
     return type(rep) == "number" and rep < 0

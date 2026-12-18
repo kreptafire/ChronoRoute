@@ -1863,7 +1863,7 @@ TravelNetwork.ZONE_CROSSINGS = {
     { c = 1, a = { map = 1440, x = 2843.3,   y = -3753.0 }, b = { map = 1447, x = 2796.6,   y = -3820.7 } }, -- Ashenvale <-> Azshara
     { c = 1, a = { map = 1440, x = 1357.7,   y = -2257.7 }, b = { map = 1413, x = 847.0,    y = -2285.7 } }, -- Ashenvale <-> Barrens
     { c = 1, a = { map = 1454, x = 1998.0,   y = -3610.0 }, b = { map = 1440, x = 2126.8,   y = -3581.1 } }, -- Orgrimmar <-> Ashenvale west
-    { c = 1, a = { map = 1448, x = 7091.2,   y = -2118.8 }, b = { map = 1450, x = 7380.1,   y = -2206.9 }, requiresTimbermaw = true }, -- Felwood <-> Moonglade
+    { c = 1, a = { map = 1448, x = 7091.2,   y = -2118.8 }, b = { map = 1450, x = 7380.1,   y = -2206.9 }, requiresTimbermaw = true, extraYards = 600 }, -- Felwood <-> Moonglade
     { c = 1, a = { map = 1448, x = 6953.2,   y = -2264.3 }, b = { map = 1452, x = 6897.5,   y = -2301.8 }, requiresTimbermaw = true }, -- Felwood <-> Winterspring
     { c = 1, a = { map = 1450, x = 7380.1,   y = -2206.9 }, b = { map = 1452, x = 6897.5,   y = -2301.8 }, requiresTimbermaw = true, extraYards = 2200 }, -- Moonglade <-> Winterspring
     { c = 1, a = { map = 1452, x = 4802.1,   y = -3967.8 }, b = { map = 2482, x = 4802.1,   y = -3965.5 }, extraYards = 2600 }, -- Winterspring <-> Mount Hyjal via Darkwhisper Gorge
@@ -2030,6 +2030,14 @@ function TravelNetwork:EstimateGeodesicWalkYards(fromPos, toPos, snapshot)
     local fromIdxs = graph and graph.byZone and graph.byZone[fromZone]
     local toIdxs = graph and graph.byZone and graph.byZone[toZone]
     if not fromIdxs or #fromIdxs == 0 or not toIdxs or #toIdxs == 0 then
+        if timbermawBlocked then
+            local openGraph = self:BuildCrossingGraph(instA, false)
+            local openFrom = openGraph and openGraph.byZone and openGraph.byZone[fromZone]
+            local openTo = openGraph and openGraph.byZone and openGraph.byZone[toZone]
+            if openFrom and #openFrom > 0 and openTo and #openTo > 0 then
+                return false
+            end
+        end
         return nil
     end
 

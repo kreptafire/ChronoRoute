@@ -322,6 +322,76 @@ local function IsSpellKnownCompat(spellID)
     return false
 end
 
+local APPRENTICE_RIDING_SPELLS = { 33388, 13819, 34769, 5784 }
+local JOURNEYMAN_RIDING_SPELLS = { 33391, 34090, 34091, 90265, 23214, 34767, 23161 }
+local CLASSIC_RIDING_SKILLS = {
+    "Horse Riding", "Ram Riding", "Tiger Riding", "Mechanostrider Piloting",
+    "Wolf Riding", "Raptor Riding", "Undead Horsemanship", "Kodo Riding",
+}
+
+function CharacterAPI:GetTravelSpeedYPS(level, classFile, flavor, skills)
+    local hasSpellAPI = (_G.C_SpellBook and type(_G.C_SpellBook.IsSpellKnown) == "function")
+        or type(_G.IsPlayerSpell) == "function"
+        or type(_G.IsSpellKnown) == "function"
+    local hasMountAPI = type(_G.IsMounted) == "function" and type(_G.GetUnitSpeed) == "function"
+    local hasSkillData = type(skills) == "table" and next(skills) ~= nil
+    local charDb = CR.Config and CR.Config.charDb
+    local obsSpeed = charDb and tonumber(charDb.observedMountSpeedYPS) or nil
+    if not hasSpellAPI and not hasMountAPI and not hasSkillData and not obsSpeed then
+        return nil
+    end
+
+    local bestYps = 7.0
+    if IsSpellKnownCompat(783) or IsSpellKnownCompat(2645) then
+        bestYps = math.max(bestYps, 9.8)
+    end
+    if IsSpellKnownCompat(5118) or IsSpellKnownCompat(13159) then
+        bestYps = math.max(bestYps, 9.1)
+    end
+
+    local ridingSkill = type(skills) == "table" and (tonumber(skills["Riding"]) or tonumber(skills[762]) or 0) or 0
+    if ridingSkill >= 75 then
+        bestYps = math.max(bestYps, 11.2)
+    end
+    if ridingSkill >= 150 then
+        bestYps = math.max(bestYps, 14.0)
+    end
+    if type(skills) == "table" then
+        for _, skName in ipairs(CLASSIC_RIDING_SKILLS) do
+            if (tonumber(skills[skName]) or 0) >= 1 then
+                bestYps = math.max(bestYps, 11.2)
+                break
+            end
+        end
+    end
+    for _, spID in ipairs(APPRENTICE_RIDING_SPELLS) do
+        if IsSpellKnownCompat(spID) then
+            bestYps = math.max(bestYps, 11.2)
+            break
+        end
+    end
+    for _, spID in ipairs(JOURNEYMAN_RIDING_SPELLS) do
+        if IsSpellKnownCompat(spID) then
+            bestYps = math.max(bestYps, 14.0)
+            break
+        end
+    end
+
+    if type(_G.IsMounted) == "function" and _G.IsMounted() == true and type(_G.GetUnitSpeed) == "function" then
+        local okSp, _, runSp = pcall(_G.GetUnitSpeed, "player")
+        if okSp and IsSafeNumber(runSp) and runSp >= 10.5 and runSp <= 18.0 then
+            if charDb then
+                charDb.observedMountSpeedYPS = math.max(tonumber(charDb.observedMountSpeedYPS) or 0, runSp)
+            end
+            bestYps = math.max(bestYps, runSp)
+        end
+    end
+    if obsSpeed and obsSpeed >= 10.5 and obsSpeed <= 18.0 then
+        bestYps = math.max(bestYps, obsSpeed)
+    end
+    return bestYps
+end
+
 function CharacterAPI:GetHearthstoneCooldown()
     local flavor = CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()
     local defaultDur = (flavor == "retail") and 1800 or 3600
@@ -543,9 +613,13 @@ function CharacterAPI:GetCharacterSnapshot()
         end
     end
 
+    local flavor = Flavor:GetProfile()
+    local travelSpeedYPS = self:GetTravelSpeedYPS(level, classFile, flavor, skills)
+
     return {
-        flavor = Flavor:GetProfile(),
+        flavor = flavor,
         level = level,
+        travelSpeedYPS = travelSpeedYPS,
         xp = xp,
         xpMax = xpMax,
         xpPct = xpPct,

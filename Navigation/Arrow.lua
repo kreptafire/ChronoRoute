@@ -61,14 +61,22 @@ end
 
 function Arrow:GetEffectiveSpeedYPS(mode)
     if mode == "taxi" then return 32 end
+    local snapSpeed = CR.lastSnapshot and CR.lastSnapshot.travelSpeedYPS
+    local indoors = (_G.IsIndoors and _G.IsIndoors() == true) or false
     if _G.GetUnitSpeed then
         local ok, cur, runSp, flySp, swimSp = pcall(_G.GetUnitSpeed, "player")
         if ok then
             if IsSafeNumber(cur) and cur > 0.5 then return cur end
             if _G.IsFlying and _G.IsFlying() and IsSafeNumber(flySp) and flySp > 0 then return flySp end
             if _G.IsSwimming and _G.IsSwimming() and IsSafeNumber(swimSp) and swimSp > 0 then return swimSp end
+            if not indoors and IsSafeNumber(snapSpeed) and snapSpeed > 0.5 then
+                return math.max(IsSafeNumber(runSp) and runSp or 0, snapSpeed)
+            end
             if IsSafeNumber(runSp) and runSp > 0 then return runSp end
         end
+    end
+    if not indoors and IsSafeNumber(snapSpeed) and snapSpeed > 0.5 then
+        return snapSpeed
     end
     return 11.2
 end

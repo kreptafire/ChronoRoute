@@ -21334,4 +21334,139 @@ do
     CR.currentPlan, CR.lastSnapshot = savedPlan131, savedSnap131
 end
 
+print("[Test 132] Moonglade-Felwood Timbermaw flight, pre-departure Stolen Power turn-in, and Riding Skill travelSpeedYPS")
+do
+    local to = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local tn = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+
+    local startMoon = { uiMapID = 1450, instanceID = 1, x = 40.57, y = 43.51, coordSpace = "map" }
+    local posStolen = { uiMapID = 1450, instanceID = 1, x = 56.21, y = 30.64, coordSpace = "map" }
+    local posToxic = { uiMapID = 1448, instanceID = 1, x = 49.72, y = 25.03, coordSpace = "map" }
+    local knownMoon = { [49] = true, [65] = true, [69] = true, [26] = true, [27] = true, [52] = true }
+
+    -- Case 1: Unfriendly Timbermaw (rep576=-500) -> EstimateGeodesicWalkYards returns false and PlanJourney flies 49->65
+    local snapUnfriendly = {
+        flavor = "forever", faction = "Alliance", level = 58, classFile = "DRUID",
+        position = startMoon,
+        reputations = { [576] = -500 },
+        knownFlightNodes = knownMoon,
+    }
+    local geoBlockYards = tn:EstimateGeodesicWalkYards(startMoon, posToxic, snapUnfriendly)
+    assertEq(geoBlockYards, false, "Case 1: Moonglade -> Felwood with Unfriendly Timbermaw must return false (blocked on foot)")
+    to:ClearActiveTaxiMapOrigin()
+    to._committedJourney = nil
+    to:ClearCache(true)
+    local jUnf = to:PlanJourney(startMoon, posToxic, snapUnfriendly)
+    assertEq(jUnf.mode, "taxi", "Case 1: Moonglade -> Felwood Toxic Horrors (Unfriendly) must choose taxi")
+    local has49to65 = false
+    for _, lg in ipairs(jUnf.legs or {}) do
+        if lg.kind == "taxi" and lg.originNode and lg.originNode.nodeID == 49 and lg.destNode and lg.destNode.nodeID == 65 then
+            has49to65 = true
+            break
+        end
+    end
+    assertEq(has49to65, true, "Case 1: Unfriendly Moonglade -> Felwood must fly Moonglade (49) -> Talonbranch Glade (65)")
+
+    -- Case 2: Neutral Timbermaw (rep576=0) -> Timbermaw Hold cave penalty still makes flying 49->65 faster than riding
+    local snapNeutral = {
+        flavor = "forever", faction = "Alliance", level = 58, classFile = "DRUID",
+        position = startMoon,
+        reputations = { [576] = 0 },
+        knownFlightNodes = knownMoon,
+    }
+    to:ClearCache(true)
+    local jNeu = to:PlanJourney(startMoon, posToxic, snapNeutral)
+    assertEq(jNeu.mode, "taxi", "Case 2: Moonglade -> Felwood Toxic Horrors (Neutral, cave penalty) must still choose taxi")
+
+    -- Case 3: Fresh solve & StabilizePlan both put Stolen Power turn-in (95006, 72s) BEFORE leaving Moonglade for Toxic Horrors (5086, ~280s)
+    local g132 = qg:New():BuildFromRecords({
+        [95006] = {
+            questID = 95006, name = "Stolen Power", minLevel = 54, questLevel = 58, rewardXP = 4500, zoneMapID = 1450,
+            starters = { startMoon }, finishers = { posStolen }, objectives = {},
+        },
+        [5086] = {
+            questID = 5086, name = "Toxic Horrors", minLevel = 52, questLevel = 56, rewardXP = 4350, zoneMapID = 1448,
+            starters = { posToxic }, finishers = { posToxic },
+            objectives = { { index = 1, kind = "loot", locations = { posToxic } } },
+        },
+    })
+    local snapRoute132 = {
+        flavor = "forever", faction = "Alliance", level = 58, classFile = "DRUID",
+        position = startMoon,
+        questLogCap = 40, questLogCount = 2, freeLogSlots = 38,
+        reputations = { [576] = -500 },
+        knownFlightNodes = knownMoon,
+        completedQuests = {},
+        activeQuests = {
+            [95006] = { questID = 95006, title = "Stolen Power", isComplete = true, objectives = {} },
+            [5086] = { questID = 5086, title = "Toxic Horrors", isComplete = false, objectives = { { text = "2/3 Toxic Horror Droplet", finished = false } } },
+        },
+    }
+    local cfg132 = { mode = "auto", autoPreset = "leveling", targetSubMode = "recommended" }
+    local modeSig132 = rs:ComputeModeSignature(cfg132)
+    local col132 = lc:Collapse(g132, snapRoute132, {})
+    local clu132 = sc:Build(col132, false)
+    local fresh132 = rs:CreateSolveJob(col132, clu132, snapRoute132, cfg132, to):RunToCompletion()
+    assertTrue(fresh132 and #fresh132.orderedNodes >= 2, "Case 3: Fresh solve must produce both turnin and objective steps")
+    assertEq(fresh132.orderedNodes[1].id, "turnin:95006", "Case 3: Fresh solve must put Moonglade turnin:95006 before Felwood obj:5086:1")
+    assertEq(fresh132.orderedNodes[2].id, "obj:5086:1", "Case 3: Felwood obj:5086:1 must follow turnin:95006")
+
+    local prevStale132 = {
+        mode = "auto", preset = "leveling", modeSignature = modeSig132, originInstanceID = 1,
+        graph = g132, activeQuestIDs = { 5086, 95006 },
+        orderedNodes = { g132.nodes["obj:5086:1"], g132.nodes["turnin:95006"] },
+    }
+    local stab132 = rs:StabilizePlan(prevStale132, fresh132, col132, snapRoute132, {
+        modeSignature = modeSig132, oracle = to, config = cfg132,
+    })
+    assertEq(stab132.orderedNodes[1].id, "turnin:95006", "Case 3: StabilizePlan must preempt stale Felwood departure for close Moonglade Stolen Power turn-in")
+
+    -- Case 4: CharacterAPI:GetTravelSpeedYPS detects riding skills, forms, and live mounted speed
+    local savedCSpell132, savedIsPl132, savedIsKnown132 = _G.C_SpellBook, _G.IsPlayerSpell, _G.IsSpellKnown
+    local savedIsMnt132, savedGetSpd132 = _G.IsMounted, _G.GetUnitSpeed
+    local savedDb132, savedCharDb132 = CR.Config.db, CR.Config.charDb
+    local savedLastSnap132 = CR.lastSnapshot
+
+    CR.Config.db = CR.Config.db or {}
+    CR.Config.charDb = {}
+    _G.C_SpellBook, _G.IsPlayerSpell, _G.IsSpellKnown = nil, nil, nil
+    _G.IsMounted, _G.GetUnitSpeed = nil, nil
+    assertEq(cap:GetTravelSpeedYPS(58, "DRUID", "forever", nil), nil, "Case 4: Headless env without APIs returns nil")
+
+    local knownMock = {}
+    _G.IsSpellKnown = function(id) return knownMock[id] == true end
+    assertEq(cap:GetTravelSpeedYPS(58, "DRUID", "forever", {}), 7.0, "Case 4: Unmounted without riding/forms returns 7.0 yps")
+    knownMock[783] = true
+    assertEq(cap:GetTravelSpeedYPS(58, "DRUID", "forever", {}), 9.8, "Case 4: Druid Travel Form (783) returns 9.8 yps")
+    knownMock[33388] = true
+    assertEq(cap:GetTravelSpeedYPS(58, "DRUID", "forever", {}), 11.2, "Case 4: Apprentice Riding (33388) returns 11.2 yps")
+    knownMock = {}
+    assertEq(cap:GetTravelSpeedYPS(58, "DRUID", "forever", { ["Tiger Riding"] = 1 }), 11.2, "Case 4: Classic Tiger Riding returns 11.2 yps")
+    assertEq(cap:GetTravelSpeedYPS(60, "DRUID", "forever", { ["Riding"] = 150 }), 14.0, "Case 4: Riding 150 returns 14.0 yps")
+    knownMock[33391] = true
+    assertEq(cap:GetTravelSpeedYPS(60, "DRUID", "forever", {}), 14.0, "Case 4: Journeyman Riding (33391) returns 14.0 yps")
+
+    knownMock = {}
+    _G.IsMounted = function() return true end
+    _G.GetUnitSpeed = function() return 0, 14.4, 14.4, 7.0 end
+    local obsYps = cap:GetTravelSpeedYPS(60, "DRUID", "forever", {})
+    assertEq(obsYps, 14.4, "Case 4: Live mounted GetUnitSpeed records 14.4 yps")
+    assertEq(CR.Config.charDb.observedMountSpeedYPS, 14.4, "Case 4: Observed mount speed persists into charDb")
+
+    local estSlow = to:EstimateJourneySeconds(startMoon, posStolen, { flavor = "forever", faction = "Alliance", level = 20, travelSpeedYPS = 7.0 })
+    local estEpic = to:EstimateJourneySeconds(startMoon, posStolen, { flavor = "forever", faction = "Alliance", level = 60, travelSpeedYPS = 14.0 })
+    assertTrue(estSlow > estEpic * 1.8, "Case 4: TravelOracle ETA scales inversely with snapshot.travelSpeedYPS (7.0 vs 14.0)")
+
+    CR.lastSnapshot = savedLastSnap132
+    CR.Config.db, CR.Config.charDb = savedDb132, savedCharDb132
+    _G.C_SpellBook, _G.IsPlayerSpell, _G.IsSpellKnown = savedCSpell132, savedIsPl132, savedIsKnown132
+    _G.IsMounted, _G.GetUnitSpeed = savedIsMnt132, savedGetSpd132
+    to:ClearCache(true)
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

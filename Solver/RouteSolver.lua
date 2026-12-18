@@ -19,6 +19,8 @@ RouteSolver.SOP_WINDOW_LIMIT = 14
 RouteSolver.EN_ROUTE_TURNIN_MAX_DETOUR_SEC = 30
 RouteSolver.PRE_DEPARTURE_TURNIN_MAX_LEG_SEC = 45
 RouteSolver.PRE_DEPARTURE_TURNIN_MAX_DETOUR_SEC = 90
+RouteSolver.ZONE_DEPARTURE_TURNIN_MAX_LEG_SEC = 90
+RouteSolver.ZONE_DEPARTURE_TURNIN_MAX_DETOUR_SEC = 135
 RouteSolver.EN_ROUTE_FP_MAX_DETOUR_SEC = 35
 RouteSolver.NEARBY_FP_MAX_WALK_SEC = 30
 RouteSolver.EN_ROUTE_FP_HORIZON_STEPS = 8
@@ -2137,7 +2139,7 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
     -- Pass A: Always turn in ready quests that are genuinely on the way or nearby before departing
     local turninMaxScan = 12
     local baseExtraYards = ((self.EN_ROUTE_TURNIN_MAX_DETOUR_SEC or 30) + 25) * 16
-    local departExtraYards = ((self.PRE_DEPARTURE_TURNIN_MAX_DETOUR_SEC or 90) + 25) * 16
+    local departExtraYards = (math.max(self.PRE_DEPARTURE_TURNIN_MAX_DETOUR_SEC or 90, self.ZONE_DEPARTURE_TURNIN_MAX_DETOUR_SEC or 135) + 25) * 16
     for _, tNode in ipairs(readyNodes) do
         if maybeYield then maybeYield() end
         local tRec = tNode.questID and graph.quests and graph.quests[tNode.questID]
@@ -2178,7 +2180,13 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                                         and legA <= (self.PRE_DEPARTURE_TURNIN_MAX_LEG_SEC or 45)
                                         and detour <= (self.PRE_DEPARTURE_TURNIN_MAX_DETOUR_SEC or 90)
                                         and legA <= (directSec * 0.65)
-                                    if standardOK or immediateOK or preDepartOK then
+                                    local zoneDepartOK = sameZoneIns
+                                        and isZoneDeparture
+                                        and directSec >= 120
+                                        and legA <= (self.ZONE_DEPARTURE_TURNIN_MAX_LEG_SEC or 90)
+                                        and detour <= (self.ZONE_DEPARTURE_TURNIN_MAX_DETOUR_SEC or 135)
+                                        and legA <= (directSec * 0.50)
+                                    if standardOK or immediateOK or preDepartOK or zoneDepartOK then
                                         local blockedBySibling = false
                                         if detour >= 5 and legA > 2.5 then
                                             local laterSlice = {}
@@ -3209,6 +3217,16 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
                     then
                         return freshPlan
                     end
+                end
+                if freshHead.kind == "turnin"
+                    and freshLoc.uiMapID and snapshot.position.uiMapID
+                    and freshLoc.uiMapID == snapshot.position.uiMapID
+                    and (not headLoc.uiMapID or headLoc.uiMapID ~= snapshot.position.uiMapID)
+                    and effHeadTravel >= 120
+                    and freshTravel <= (self.ZONE_DEPARTURE_TURNIN_MAX_LEG_SEC or 90)
+                    and freshTravel <= (effHeadTravel * 0.50)
+                then
+                    return freshPlan
                 end
                 local headGeoMeasured = oracle.LookupGeodesicWalkYards and oracle:LookupGeodesicWalkYards(snapshot.position, headLoc)
                 if type(headGeoMeasured) == "number" and headGeoMeasured > 0
