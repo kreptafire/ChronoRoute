@@ -12,20 +12,22 @@ local BackgroundScheduler = {
     _onUpdateActive = false,
     _skipStreak = {},
     _lastRunAt = {},
-    HEAVY_FRAME_MS = 20.0,
-    HEAVY_EMA_MS = 18.5,
+    HEAVY_FRAME_MS = 18.0,
+    HEAVY_EMA_MS = 16.8,
+    REL_SPIKE_RATIO = 1.35,
+    REL_SPIKE_MIN_MS = 9.5,
     MAX_CONSECUTIVE_SKIPS = 3,
-    NORMAL_MIN_INTERVAL = 0.004,
-    COMBAT_MIN_INTERVAL = 0.080,
+    NORMAL_MIN_INTERVAL = 0.016,
+    COMBAT_MIN_INTERVAL = 0.090,
     BUDGET_CAPS = {
-        solver = 1.25,
-        terrain = 1.15,
-        terrain_branch = 0.65,
+        solver = 0.65,
+        terrain = 0.55,
+        terrain_branch = 0.35,
     },
     COMBAT_BUDGET_CAPS = {
-        solver = 0.35,
-        terrain = 0.30,
-        terrain_branch = 0.20,
+        solver = 0.25,
+        terrain = 0.25,
+        terrain_branch = 0.15,
     },
 }
 CR.BackgroundScheduler = BackgroundScheduler
@@ -48,12 +50,18 @@ function BackgroundScheduler:OnFrame(dt)
     self.emaFrameMs = self.emaFrameMs * 0.85 + ms * 0.15
 end
 
+function BackgroundScheduler:IsFrameSpiking()
+    return (self.lastFrameMs > self.HEAVY_FRAME_MS)
+        or (self.emaFrameMs > self.HEAVY_EMA_MS)
+        or (self.lastFrameMs > math.max(self.REL_SPIKE_MIN_MS or 9.5, (self.emaFrameMs or 16.6) * (self.REL_SPIKE_RATIO or 1.35)))
+end
+
 function BackgroundScheduler:GetNextDelay()
     local inCombat = (_G.InCombatLockdown and _G.InCombatLockdown() == true) or false
     if inCombat then
         return self.COMBAT_MIN_INTERVAL
     end
-    if self._onUpdateActive and (self.lastFrameMs > self.HEAVY_FRAME_MS or self.emaFrameMs > self.HEAVY_EMA_MS) then
+    if self._onUpdateActive and self:IsFrameSpiking() then
         return 0.045
     end
     return self.NORMAL_MIN_INTERVAL
@@ -74,13 +82,13 @@ function BackgroundScheduler:AcquireSlice(kind, requestedBudgetMs, nowOverride)
     if self.usedFrameSeq == self.frameSeq then
         return false, 0
     end
-    if self.lastFrameMs > self.HEAVY_FRAME_MS or self.emaFrameMs > self.HEAVY_EMA_MS then
+    if self:IsFrameSpiking() then
         local sk = (self._skipStreak[kind] or 0) + 1
         if sk <= self.MAX_CONSECUTIVE_SKIPS then
             self._skipStreak[kind] = sk
             return false, 0
         end
-        effBudget = math.min(effBudget, 0.30)
+        effBudget = math.min(effBudget, 0.25)
     end
     local now = nowOverride or (_G.GetTime and _G.GetTime()) or 0
     local minGap = inCombat and self.COMBAT_MIN_INTERVAL or self.NORMAL_MIN_INTERVAL
@@ -523,12 +531,29 @@ function EventBus:SyncLiveAreaOverlap(pos, opts)
     local snap = CR.lastSnapshot
     local inTravel = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.isTravelPhase
     if pos and not inTravel and CR.Config and CR.Config.RevalidatePendingNearPosition and not self:IsInTransit(pos, snap) then
-        local cleared = CR.Config:RevalidatePendingNearPosition(pos, 160)
-        if #cleared > 0 then
-            for _, cqID in ipairs(cleared) do
-                ApplyQuestieRuntimeUnsuppress(cqID)
+        local shouldReval = (self._lastRevalidatePlan ~= plan) or (not self._lastRevalidatePos)
+        if not shouldReval then
+            local prevP = self._lastRevalidatePos
+            if prevP.uiMapID ~= pos.uiMapID or prevP.coordSpace ~= pos.coordSpace then
+                shouldReval = true
+            else
+                local dx = (pos.x or 0) - (prevP.x or 0)
+                local dy = (pos.y or 0) - (prevP.y or 0)
+                local dSq = dx * dx + dy * dy
+                local threshSq = (pos.coordSpace == "map" and math.abs(pos.x or 0) <= 100 and math.abs(pos.y or 0) <= 100) and 0.390625 or 625
+                shouldReval = (dSq >= threshSq)
             end
-            self:MarkDirty("recheck_nearby_npc", false, 0.25)
+        end
+        if shouldReval then
+            self._lastRevalidatePlan = plan
+            self._lastRevalidatePos = { x = pos.x, y = pos.y, uiMapID = pos.uiMapID, coordSpace = pos.coordSpace }
+            local cleared = CR.Config:RevalidatePendingNearPosition(pos, 160)
+            if #cleared > 0 then
+                for _, cqID in ipairs(cleared) do
+                    ApplyQuestieRuntimeUnsuppress(cqID)
+                end
+                self:MarkDirty("recheck_nearby_npc", false, 0.25)
+            end
         end
     end
     local first = plan and plan.orderedNodes and plan.orderedNodes[1]
@@ -538,11 +563,12 @@ function EventBus:SyncLiveAreaOverlap(pos, opts)
     if pos then
         snap.position = pos
     end
+    local liveAreas = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.objectiveAreas
     local areaRes = CR.lastAreaRes
     if first.kind == "objective" and CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
         and CR.Navigation.ObjectiveAreaGuidance.Evaluate and snap.position
     then
-        areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, snap.position, plan.graph)
+        areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, snap.position, plan.graph, liveAreas, snap)
         CR.lastAreaRes = areaRes
     end
     if self:TrySwitchToEnteredQuestArea(plan, snap, areaRes) then
@@ -552,7 +578,6 @@ function EventBus:SyncLiveAreaOverlap(pos, opts)
         return false
     end
     local newSig = ComputeOverlapGroupSignature(plan, snap, areaRes)
-    local liveAreas = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.objectiveAreas
     if not (areaRes and areaRes.suppress)
         and type(liveAreas) == "table" and #liveAreas >= 2
         and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.ReRankAreasForPlayer
@@ -3424,6 +3449,7 @@ function CR:RunSolveNow(options)
 end
 
 local function NotifyCalculatingProgress(active, progress, stageLabel)
+    EventBus._calcInFlight = (active == true)
     local p = 0
     if active == true then
         p = math.max(0, math.min(1, tonumber(progress) or 0))
@@ -3444,8 +3470,13 @@ local function NotifyCalculatingProgress(active, progress, stageLabel)
 end
 
 local function OnPumpTimer()
-    if EventBus.activeJob == EventBus._pumpJobRef then
+    if EventBus.activeJob ~= nil and EventBus.activeJob == EventBus._pumpJobRef then
         EventBus:PumpJob()
+    elseif EventBus.activeJob == nil then
+        EventBus._pumpJobRef = nil
+        if EventBus._calcInFlight and not EventBus._stageInFlight then
+            NotifyCalculatingProgress(false, 0)
+        end
     end
 end
 
@@ -3458,7 +3489,7 @@ function EventBus:PumpJob()
         return
     end
     local sched = CR.BackgroundScheduler
-    local reqBudget = CR.Config and CR.Config.Get and CR.Config:Get("solverBudgetMs") or 1.25
+    local reqBudget = CR.Config and CR.Config.Get and CR.Config:Get("solverBudgetMs") or 0.65
     local canRun, effBudget = true, reqBudget
     if sched and sched.AcquireSlice then
         canRun, effBudget = sched:AcquireSlice("solver", reqBudget)
@@ -3758,14 +3789,23 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
             if mySeq ~= EventBus._timerSeq then return end
             EventBus.timerPending = nil
             EventBus._pendingDelay = nil
-            if not EventBus.dirty then return end
+            if not EventBus.dirty then
+                if EventBus.activeJob == nil and not EventBus._stageInFlight and EventBus._calcInFlight then
+                    NotifyCalculatingProgress(false, 0)
+                end
+                return
+            end
             EventBus.dirty = nil
+            local wasSolveInFlight = (EventBus.activeJob ~= nil) or (EventBus._stageInFlight == true)
+            local inheritedForce = wasSolveInFlight and (EventBus._pendingForceReplanRun == true) or false
             EventBus.activeJob = nil
+            EventBus._pumpJobRef = nil
+            EventBus._stageInFlight = false
             EventBus._solvePipelineSeq = (EventBus._solvePipelineSeq or 0) + 1
             local pipeSeq = EventBus._solvePipelineSeq
 
             local reasonThisRun = EventBus.lastReason
-            local forceThisRun = EventBus._pendingForceReplan == true
+            local forceThisRun = (EventBus._pendingForceReplan == true) or inheritedForce
             EventBus._pendingForceReplan = nil
             if EventBus._pendingAcceptedQuests then
                 EventBus._runAcceptedQuests = EventBus._runAcceptedQuests or {}
@@ -3783,7 +3823,7 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
             end
 
             -- Parsimonious partial recalc fast path: zero spinner and zero full async solve when local repair suffices
-            if not forceThisRun and PARTIAL_RECALC_REASONS[reasonThisRun] and CR.currentPlan and EventBus._cachedGraph then
+            if not forceThisRun and not wasSolveInFlight and PARTIAL_RECALC_REASONS[reasonThisRun] and CR.currentPlan and EventBus._cachedGraph then
                 CR.Config:Init()
                 local pSnap = CR.Compat.CharacterAPI:GetCharacterSnapshot()
                 if CR.Navigation.TravelNetwork and pSnap.position and pSnap.position.uiMapID then
@@ -3793,12 +3833,16 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                 local pSQ, pSN, pSAQ = CR.Config:GetSkippedLookup(pSnap.activeQuests)
                 local pStatus = EventBus:TryExecutePartialRecalc(reasonThisRun, forceThisRun, pSnap, pSQ, pSN, pSAQ)
                 if pStatus ~= nil then
+                    if EventBus._calcInFlight then
+                        NotifyCalculatingProgress(false, 0)
+                    end
                     return
                 end
             end
 
             -- Stage 1: Lightweight character & quest log snapshot
             EventBus._lastCalcProgress = 0
+            EventBus._stageInFlight = true
             NotifyCalculatingProgress(true, 0.03, "Reading quests")
             CR.Config:Init()
             local snapshot = CR.Compat.CharacterAPI:GetCharacterSnapshot()
@@ -3809,7 +3853,12 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
             local skippedQuests, skippedNodes, skippedActiveQuests = CR.Config:GetSkippedLookup(snapshot.activeQuests)
 
             local function runStage3(graph)
-                if pipeSeq ~= EventBus._solvePipelineSeq then return end
+                if pipeSeq ~= EventBus._solvePipelineSeq then
+                    if EventBus.activeJob == nil and not EventBus._stageInFlight and EventBus._calcInFlight then
+                        NotifyCalculatingProgress(false, 0)
+                    end
+                    return
+                end
                 NotifyCalculatingProgress(true, 0.12, "Clustering")
                 local targets = CR.Config:GetTargetQuests()
                 local targetSet = {}
@@ -3863,6 +3912,7 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                 EventBus._pendingModeSig = modeSig
                 EventBus._pendingForceReplanRun = forceThisRun
                 local job = CR.Solver.RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, cfg, CR.Navigation.TravelOracle)
+                EventBus._stageInFlight = false
                 EventBus.activeJob = job
                 local sched = CR.BackgroundScheduler
                 local stageDelay = (sched and sched._onUpdateActive and sched.GetNextDelay and sched:GetNextDelay()) or 0
@@ -3878,7 +3928,12 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
             end
 
             local function runStage2()
-                if pipeSeq ~= EventBus._solvePipelineSeq then return end
+                if pipeSeq ~= EventBus._solvePipelineSeq then
+                    if EventBus.activeJob == nil and not EventBus._stageInFlight and EventBus._calcInFlight then
+                        NotifyCalculatingProgress(false, 0)
+                    end
+                    return
+                end
                 NotifyCalculatingProgress(true, 0.06, "Loading graph")
                 local graph = EventBus:GetOrBuildGraph(snapshot)
                 local sched = CR.BackgroundScheduler

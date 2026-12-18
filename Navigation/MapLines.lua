@@ -66,7 +66,7 @@ MapLines.AREA_FILL_SECONDARY_COLOR = { 0.96, 0.72, 0.06, 0.18 }
 MapLines.AREA_FILL_MINIMAP_PRIMARY_COLOR = { 1.00, 0.74, 0.04, 0.16 }
 MapLines.AREA_FILL_MINIMAP_SECONDARY_COLOR = { 0.96, 0.72, 0.06, 0.10 }
 MapLines.FILL_SCANLINES_WORLD = 32
-MapLines.FILL_SCANLINES_MINIMAP = 28
+MapLines.FILL_SCANLINES_MINIMAP = 16
 MapLines.AREA_BRANCH_COLOR = { 1.00, 0.82, 0.20, 0.65 }
 local _projX, _projY = {}, {}
 local _mmPtsX, _mmPtsY, _mmSimpX, _mmSimpY = {}, {}, {}, {}
@@ -318,15 +318,25 @@ function MapLines:EnsureMapLineFrame(mapFrame, fieldName, canvas)
         if frame.EnableMouse then frame:EnableMouse(false) end
     end
     if frame and frame.SetFrameLevel then
+        local curMapID = (mapFrame and mapFrame.GetMapID and mapFrame:GetMapID()) or 0
         local canvasLevel = canvas.GetFrameLevel and canvas:GetFrameLevel()
-        local level = (IsSafeNumber(canvasLevel) and canvasLevel or 1) + 20
-        local pHighlight = QueryPinLevelStart(mapFrame, "PIN_FRAME_LEVEL_MAP_HIGHLIGHT")
-        local pPoi = QueryPinLevelStart(mapFrame, "PIN_FRAME_LEVEL_AREA_POI")
-        local pActive = QueryPinLevelStart(mapFrame, "PIN_FRAME_LEVEL_ACTIVE_QUEST")
-        if pHighlight and pHighlight > level then level = pHighlight end
-        if pPoi and pPoi > level then level = pPoi end
-        if pActive and pActive > level then level = pActive end
-        level = math.max(level, 2020)
+        local cLvl = IsSafeNumber(canvasLevel) and canvasLevel or 1
+        local level
+        if frame._pinLevelMapID == curMapID and frame._pinCanvasLevel == cLvl and frame._pinResolvedLevel then
+            level = frame._pinResolvedLevel
+        else
+            level = cLvl + 20
+            local pHighlight = QueryPinLevelStart(mapFrame, "PIN_FRAME_LEVEL_MAP_HIGHLIGHT")
+            local pPoi = QueryPinLevelStart(mapFrame, "PIN_FRAME_LEVEL_AREA_POI")
+            local pActive = QueryPinLevelStart(mapFrame, "PIN_FRAME_LEVEL_ACTIVE_QUEST")
+            if pHighlight and pHighlight > level then level = pHighlight end
+            if pPoi and pPoi > level then level = pPoi end
+            if pActive and pActive > level then level = pActive end
+            level = math.max(level, 2020)
+            frame._pinLevelMapID = curMapID
+            frame._pinCanvasLevel = cLvl
+            frame._pinResolvedLevel = level
+        end
         local curLevel = frame.GetFrameLevel and frame:GetFrameLevel()
         if curLevel ~= level then
             frame:SetFrameLevel(level)
@@ -360,7 +370,8 @@ function MapLines:EnsureMinimapLineFrame(mm)
     end
     if frame and frame.SetFrameStrata and mm.GetFrameStrata then
         local mmStrata = mm:GetFrameStrata()
-        if type(mmStrata) == "string" and mmStrata ~= "" then
+        if type(mmStrata) == "string" and mmStrata ~= "" and frame._lastStrata ~= mmStrata then
+            frame._lastStrata = mmStrata
             pcall(frame.SetFrameStrata, frame, mmStrata)
         end
     end
@@ -381,9 +392,78 @@ local function ConfigureMarkerButton(btn, title, subtitle)
     btn.markerSubtitle = subtitle
 end
 
+local function SetSinglePointFast(obj, point, relTo, relPoint, x, y)
+    if not obj or not obj.SetPoint then return end
+    local qx = math.floor((x or 0) * 4 + 0.5)
+    local qy = math.floor((y or 0) * 4 + 0.5)
+    if obj._crAnchorInit == true
+        and obj._crPt == point and obj._crRel == relTo and obj._crRelPt == relPoint
+        and obj._crQX == qx and obj._crQY == qy
+    then
+        return
+    end
+    if obj._crAnchorInit == true and (obj._crPt ~= point or obj._crRel ~= relTo or obj._crRelPt ~= relPoint) then
+        if obj.ClearAllPoints then obj:ClearAllPoints() end
+    end
+    obj._crAnchorInit = true
+    obj._crPt = point
+    obj._crRel = relTo
+    obj._crRelPt = relPoint
+    obj._crQX = qx
+    obj._crQY = qy
+    obj:SetPoint(point, relTo, relPoint, x, y)
+end
+
+local function SetSizeFast(obj, w, h)
+    if not obj or not obj.SetSize then return end
+    local qw = math.floor((w or 0) * 4 + 0.5)
+    local qh = math.floor((h or 0) * 4 + 0.5)
+    if obj._crQW == qw and obj._crQH == qh then return end
+    obj._crQW = qw
+    obj._crQH = qh
+    obj:SetSize(w, h)
+end
+
+local function SetThicknessFast(line, t)
+    if not line or not line.SetThickness then return end
+    local qt = math.floor((t or 0) * 20 + 0.5)
+    if line._crQT == qt then return end
+    line._crQT = qt
+    line:SetThickness(t)
+end
+
+local function SetLineEndpointsFast(line, point, relTo, sx, sy, ex, ey)
+    if not line then return end
+    local qsx = math.floor((sx or 0) * 4 + 0.5)
+    local qsy = math.floor((sy or 0) * 4 + 0.5)
+    local qex = math.floor((ex or 0) * 4 + 0.5)
+    local qey = math.floor((ey or 0) * 4 + 0.5)
+    local baseChanged = (line._crPt ~= point or line._crRel ~= relTo)
+    if baseChanged or line._crQSX ~= qsx or line._crQSY ~= qsy then
+        line._crQSX = qsx
+        line._crQSY = qsy
+        if line.SetStartPoint then line:SetStartPoint(point, relTo, sx, sy) end
+    end
+    if baseChanged or line._crQEX ~= qex or line._crQEY ~= qey then
+        line._crQEX = qex
+        line._crQEY = qey
+        if line.SetEndPoint then line:SetEndPoint(point, relTo, ex, ey) end
+    end
+    line._crPt = point
+    line._crRel = relTo
+end
+
 local RING_SEGMENTS = 16
 local function ApplyRingGeometry(btn, size, color)
     if not btn or not btn.CreateLine then return false end
+    local sizeQ = math.floor((size or 0) * 20 + 0.5)
+    local c1, c2, c3, c4 = color[1], color[2], color[3], color[4] or 1.0
+    if btn._ringShown == true and btn._ringSizeQ == sizeQ
+        and btn._ringR == c1 and btn._ringG == c2 and btn._ringB == c3 and btn._ringA == c4
+        and btn.ringSegs and #btn.ringSegs >= RING_SEGMENTS
+    then
+        return true
+    end
     if not btn.ringSegs then
         btn.ringSegs = {}
         for i = 1, RING_SEGMENTS do
@@ -401,16 +481,18 @@ local function ApplyRingGeometry(btn, size, color)
         local a0 = (i - 1) * step
         local a1 = i * step
         local line = btn.ringSegs[i]
-        line:SetThickness(thick)
+        SetThicknessFast(line, thick)
         if line.SetColorTexture then
-            line:SetColorTexture(color[1], color[2], color[3], color[4] or 1.0)
+            line:SetColorTexture(c1, c2, c3, c4)
         elseif line.SetVertexColor then
-            line:SetVertexColor(color[1], color[2], color[3], color[4] or 1.0)
+            line:SetVertexColor(c1, c2, c3, c4)
         end
-        line:SetStartPoint("CENTER", btn, math.cos(a0) * rad, math.sin(a0) * rad)
-        line:SetEndPoint("CENTER", btn, math.cos(a1) * rad, math.sin(a1) * rad)
+        SetLineEndpointsFast(line, "CENTER", btn, math.cos(a0) * rad, math.sin(a0) * rad, math.cos(a1) * rad, math.sin(a1) * rad)
         line:Show()
     end
+    btn._ringShown = true
+    btn._ringSizeQ = sizeQ
+    btn._ringR, btn._ringG, btn._ringB, btn._ringA = c1, c2, c3, c4
     return true
 end
 
@@ -434,16 +516,15 @@ local function UpdateMarkerElevation(marker, elevDir, elevDz, markerSize, color)
     local ea = marker.elevArrow
     if not ea then return end
     local aSize = math.max(8, math.min(13, math.floor((markerSize or 14) * 0.58 + 0.5)))
-    if ea.SetSize then ea:SetSize(aSize, aSize) end
+    SetSizeFast(ea, aSize, aSize)
     local mc = color or { 1.0, 0.90, 0.28, 1.0 }
     if ea.SetVertexColor then ea:SetVertexColor(mc[1] or 1.0, mc[2] or 0.90, mc[3] or 0.28, 1.0) end
-    if ea.ClearAllPoints then ea:ClearAllPoints() end
     if elevDir == "up" then
-        if ea.SetPoint then ea:SetPoint("BOTTOM", marker, "TOP", 0, 1) end
-        if ea.SetRotation then ea:SetRotation(0) end
+        SetSinglePointFast(ea, "BOTTOM", marker, "TOP", 0, 1)
+        if ea.SetRotation and ea._crRot ~= 0 then ea._crRot = 0; ea:SetRotation(0) end
     else
-        if ea.SetPoint then ea:SetPoint("TOP", marker, "BOTTOM", 0, -1) end
-        if ea.SetRotation then ea:SetRotation(math.pi) end
+        SetSinglePointFast(ea, "TOP", marker, "BOTTOM", 0, -1)
+        if ea.SetRotation and ea._crRot ~= math.pi then ea._crRot = math.pi; ea:SetRotation(math.pi) end
     end
     if ea.Show then ea:Show() end
     marker._elevDir = elevDir
@@ -451,10 +532,13 @@ local function UpdateMarkerElevation(marker, elevDir, elevDz, markerSize, color)
 end
 
 local function HideRingGeometry(btn)
-    if btn and type(btn.ringSegs) == "table" then
-        for i = 1, #btn.ringSegs do
-            if btn.ringSegs[i] and btn.ringSegs[i].Hide then
-                btn.ringSegs[i]:Hide()
+    if btn then
+        btn._ringShown = false
+        if type(btn.ringSegs) == "table" then
+            for i = 1, #btn.ringSegs do
+                if btn.ringSegs[i] and btn.ringSegs[i].Hide then
+                    btn.ringSegs[i]:Hide()
+                end
             end
         end
     end
@@ -512,9 +596,12 @@ local function EnsureMarkerFrame(existing, parent, size, level, badgeText, color
             existing:SetParent(parent)
         end
         if level and existing.SetFrameLevel then
-            existing:SetFrameLevel(level)
+            local curLvl = existing.GetFrameLevel and existing:GetFrameLevel()
+            if curLvl ~= level then
+                existing:SetFrameLevel(level)
+            end
         end
-        existing:SetSize(size, size)
+        SetSizeFast(existing, size, size)
         if existing.EnableMouse then
             existing:EnableMouse(not ringOnly)
         end
@@ -590,11 +677,11 @@ local function AcquireWorldSegment(pool, parent, idx, thickness, color)
         seg._crHidden = false
         if seg.line then
             ApplySegmentColor(seg.line, c)
-            if seg.line.SetThickness then seg.line:SetThickness(thickness) end
+            SetThicknessFast(seg.line, thickness)
         end
         if seg.cap then
             ApplySegmentColor(seg.cap, c)
-            if seg.cap.SetSize then seg.cap:SetSize(thickness, thickness) end
+            SetSizeFast(seg.cap, thickness, thickness)
         end
     end
     return seg
@@ -624,14 +711,14 @@ local function AcquireMinimapLine(pool, parent, idx, thickness, color)
         seg._crHidden = false
         if seg.line then
             ApplySegmentColor(seg.line, c)
-            if seg.line.SetThickness then seg.line:SetThickness(thickness) end
+            SetThicknessFast(seg.line, thickness)
         elseif seg.SetColorTexture or seg.SetVertexColor then
             ApplySegmentColor(seg, c)
-            if seg.SetThickness then seg:SetThickness(thickness) end
+            SetThicknessFast(seg, thickness)
         end
         if seg.cap then
             ApplySegmentColor(seg.cap, c)
-            if seg.cap.SetSize then seg.cap:SetSize(thickness, thickness) end
+            SetSizeFast(seg.cap, thickness, thickness)
         end
     end
     return seg
@@ -710,9 +797,8 @@ local function FillPolygonRect(pool, container, usedFill, projX, projY, n, w, h,
                     usedFill = usedFill + 1
                     local tex = AcquireFillTexture(pool, container, usedFill, color)
                     if tex then
-                        if tex.ClearAllPoints then tex:ClearAllPoints() end
-                        if tex.SetPoint then tex:SetPoint("TOPLEFT", container, "TOPLEFT", x1 * w, -yTopPx) end
-                        if tex.SetSize then tex:SetSize((x2 - x1) * w, stripPx) end
+                        SetSinglePointFast(tex, "TOPLEFT", container, "TOPLEFT", x1 * w, -yTopPx)
+                        SetSizeFast(tex, (x2 - x1) * w, stripPx)
                         if tex.Show then tex:Show() end
                     end
                 end
@@ -765,9 +851,8 @@ local function FillPolygonCircle(pool, mm, usedFill, projX, projY, n, mmW, mmH, 
                         usedFill = usedFill + 1
                         local tex = AcquireFillTexture(pool, mm, usedFill, color, layer, subLevel)
                         if tex then
-                            if tex.ClearAllPoints then tex:ClearAllPoints() end
-                            if tex.SetPoint then tex:SetPoint("LEFT", mm, "CENTER", x1 * mmW, yMid * mmH) end
-                            if tex.SetSize then tex:SetSize((x2 - x1) * mmW, stripPx) end
+                            SetSinglePointFast(tex, "LEFT", mm, "CENTER", x1 * mmW, yMid * mmH)
+                            SetSizeFast(tex, (x2 - x1) * mmW, stripPx)
                             if tex.Show then tex:Show() end
                         end
                     end
@@ -1177,37 +1262,65 @@ function MapLines:GetSecondaryBranchPoints(area, playerPos)
         self._branchLivePtsScratch = self._branchLivePtsScratch or {}
         self._branchOriginPt = self._branchOriginPt or {}
         local liveBranch = self:BuildLivePoints(area._smartBranchPath, playerPos, self._branchLivePtsScratch, self._branchOriginPt)
-        return self:TrimPolylineAtArea(liveBranch, area)
+        self._trimBranchScratch = self._trimBranchScratch or {}
+        self._trimBranchPt = self._trimBranchPt or {}
+        return self:TrimPolylineAtArea(liveBranch, area, self._trimBranchScratch, self._trimBranchPt)
+    end
+    local rev = self._revision or 0
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local wp = ResolvePos2D(playerPos, net)
+    local isMap = wp and (wp.coordSpace == "map" and math.abs(wp.x or 0) <= 100 and math.abs(wp.y or 0) <= 100)
+    local bx = wp and (isMap and math.floor((wp.x or 0) * 10 + 0.5) or math.floor((wp.x or 0) / 4 + 0.5)) or nil
+    local by = wp and (isMap and math.floor((wp.y or 0) * 10 + 0.5) or math.floor((wp.y or 0) / 4 + 0.5)) or nil
+    if area._cachedBranchPts and area._cachedBranchRev == rev and bx ~= nil and area._cachedBranchBX == bx and area._cachedBranchBY == by then
+        return area._cachedBranchPts
     end
     local edgePt = self:FindClosestOutlinePoint(area, playerPos)
-    return self:BuildBranchPolyline(playerPos, edgePt)
+    local pts = self:BuildBranchPolyline(playerPos, edgePt)
+    if bx ~= nil then
+        area._cachedBranchPts = pts
+        area._cachedBranchRev = rev
+        area._cachedBranchBX = bx
+        area._cachedBranchBY = by
+    end
+    return pts
 end
 
-function MapLines:TrimPolylineAtArea(pts, primaryArea)
+function MapLines:TrimPolylineAtArea(pts, primaryArea, outScratch, ptScratch)
     if type(pts) ~= "table" or #pts < 2 or not primaryArea or type(primaryArea.outline) ~= "table" or #primaryArea.outline < 3 then
         return pts
     end
     local net = CR.Navigation.TravelNetwork
-    local verts = {}
-    for i, v in ipairs(primaryArea.outline) do
-        local wv = ResolvePos2D(v, net)
-        if not wv then return pts end
-        verts[i] = wv
+    local verts = primaryArea._worldOutline
+    if not verts or #verts ~= #primaryArea.outline then
+        verts = {}
+        for i, v in ipairs(primaryArea.outline) do
+            local wv = ResolvePos2D(v, net)
+            if not wv then return pts end
+            verts[i] = wv
+        end
+        primaryArea._worldOutline = verts
     end
 
     local firstW = ResolvePos2D(pts[1], net)
     if not firstW then return pts end
     if IsPointInsidePolygon(firstW.x, firstW.y, verts) then
+        if outScratch then
+            for k = 1, #outScratch do outScratch[k] = nil end
+            return outScratch
+        end
         return {}
     end
 
-    local centerW = primaryArea.center and ResolvePos2D(primaryArea.center, net)
+    local centerW = primaryArea._worldCenter or (primaryArea.center and ResolvePos2D(primaryArea.center, net))
     local fallbackRadius = (primaryArea.radiusYards or 80) * 0.85
     if (firstW.coordSpace == "map" or math.abs(firstW.x) <= 100) and verts[1] and math.abs(verts[1].x) <= 100 then
         fallbackRadius = fallbackRadius / 40
     end
 
-    local out = { pts[1] }
+    local out = outScratch or {}
+    local outN = 1
+    out[1] = pts[1]
     local vn = #verts
     for i = 1, #pts - 1 do
         local a = pts[i]
@@ -1215,7 +1328,8 @@ function MapLines:TrimPolylineAtArea(pts, primaryArea)
         local wa = ResolvePos2D(a, net)
         local wb = ResolvePos2D(b, net)
         if not wa or not wb then
-            out[#out + 1] = b
+            outN = outN + 1
+            out[outN] = b
         else
             local bestT = nil
             for k = 1, vn do
@@ -1231,8 +1345,10 @@ function MapLines:TrimPolylineAtArea(pts, primaryArea)
                 if (dx * dx + dy * dy) <= (fallbackRadius * fallbackRadius) then
                     local edgePt = self:FindClosestOutlinePoint(primaryArea, a)
                     if edgePt then
-                        out[#out + 1] = edgePt
+                        outN = outN + 1
+                        out[outN] = edgePt
                     end
+                    for k = outN + 1, #out do out[k] = nil end
                     return out
                 end
             end
@@ -1241,20 +1357,24 @@ function MapLines:TrimPolylineAtArea(pts, primaryArea)
                 local iy = wa.y + bestT * (wb.y - wa.y)
                 local imx = (a.mapX and b.mapX) and (a.mapX + bestT * (b.mapX - a.mapX)) or nil
                 local imy = (a.mapY and b.mapY) and (a.mapY + bestT * (b.mapY - a.mapY)) or nil
-                out[#out + 1] = {
-                    x = ix,
-                    y = iy,
-                    mapX = imx,
-                    mapY = imy,
-                    uiMapID = a.uiMapID or b.uiMapID or primaryArea.uiMapID,
-                    instanceID = wa.instanceID or primaryArea.instanceID or 1,
-                    coordSpace = a.coordSpace,
-                }
+                local ip = ptScratch or {}
+                ip.x = ix
+                ip.y = iy
+                ip.mapX = imx
+                ip.mapY = imy
+                ip.uiMapID = a.uiMapID or b.uiMapID or primaryArea.uiMapID
+                ip.instanceID = wa.instanceID or primaryArea.instanceID or 1
+                ip.coordSpace = a.coordSpace
+                outN = outN + 1
+                out[outN] = ip
+                for k = outN + 1, #out do out[k] = nil end
                 return out
             end
-            out[#out + 1] = b
+            outN = outN + 1
+            out[outN] = b
         end
     end
+    for k = outN + 1, #out do out[k] = nil end
     return out
 end
 
@@ -1289,7 +1409,14 @@ local function RenderSingleMapMarker(self, mapFrame, markerField, m, container, 
     my = math.max(0, math.min(1, my))
     local baseLevel = container.GetFrameLevel and container:GetFrameLevel()
     local level = (IsSafeNumber(baseLevel) and baseLevel or 2020) + 30
-    local superStart = QueryPinLevelStart(mapFrame, "PIN_FRAME_LEVEL_SUPER_TRACKED_QUEST")
+    local superStart
+    if container._cachedSuperMapID == mapID then
+        superStart = container._cachedSuperLevel
+    else
+        superStart = QueryPinLevelStart(mapFrame, "PIN_FRAME_LEVEL_SUPER_TRACKED_QUEST")
+        container._cachedSuperMapID = mapID
+        container._cachedSuperLevel = superStart
+    end
     if superStart and (superStart + 5) > level then
         level = superStart + 5
     end
@@ -1311,8 +1438,7 @@ local function RenderSingleMapMarker(self, mapFrame, markerField, m, container, 
             elevDir, elevDz = tp:ResolveElevationDelta(pPos, m.pos, pts)
         end
         UpdateMarkerElevation(marker, elevDir, elevDz, mSize, style.markerColor)
-        marker:ClearAllPoints()
-        marker:SetPoint("CENTER", container, "TOPLEFT", mx * width, -my * height)
+        SetSinglePointFast(marker, "CENTER", container, "TOPLEFT", mx * width, -my * height)
         marker:Show()
     end
 end
@@ -1358,8 +1484,7 @@ local function RenderMapPolylineSegments(self, pool, container, mapID, w, h, sca
                         used = used + 1
                         local seg = AcquireWorldSegment(pool, container, used, thickness, color)
                         if seg and seg.line then
-                            seg.line:SetStartPoint("TOPLEFT", container, axPx + dxPx * t0, ayPx + dyPx * t0)
-                            seg.line:SetEndPoint("TOPLEFT", container, axPx + dxPx * t1, ayPx + dyPx * t1)
+                            SetLineEndpointsFast(seg.line, "TOPLEFT", container, axPx + dxPx * t0, ayPx + dyPx * t0, axPx + dxPx * t1, ayPx + dyPx * t1)
                             seg.line:Show()
                             if seg.cap and seg.cap.Hide then seg.cap:Hide() end
                         end
@@ -1368,12 +1493,10 @@ local function RenderMapPolylineSegments(self, pool, container, mapID, w, h, sca
                     used = used + 1
                     local seg = AcquireWorldSegment(pool, container, used, thickness, color)
                     if seg and seg.line then
-                        seg.line:SetStartPoint("TOPLEFT", container, axPx, ayPx)
-                        seg.line:SetEndPoint("TOPLEFT", container, bxPx, byPx)
+                        SetLineEndpointsFast(seg.line, "TOPLEFT", container, axPx, ayPx, bxPx, byPx)
                         seg.line:Show()
                         if seg.cap then
-                            seg.cap:ClearAllPoints()
-                            seg.cap:SetPoint("CENTER", container, "TOPLEFT", bxPx, byPx)
+                            SetSinglePointFast(seg.cap, "CENTER", container, "TOPLEFT", bxPx, byPx)
                             seg.cap:Show()
                         end
                     end
@@ -1476,8 +1599,7 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
                                 usedArea = usedArea + 1
                                 local seg = AcquireWorldSegment(areaPool, container, usedArea, glowThick, glowColor)
                                 if seg and seg.line then
-                                    seg.line:SetStartPoint("TOPLEFT", container, cax * w, -cay * h)
-                                    seg.line:SetEndPoint("TOPLEFT", container, cbx * w, -cby * h)
+                                    SetLineEndpointsFast(seg.line, "TOPLEFT", container, cax * w, -cay * h, cbx * w, -cby * h)
                                     seg.line:Show()
                                     if seg.cap and seg.cap.Hide then seg.cap:Hide() end
                                 end
@@ -1497,8 +1619,7 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
                                 usedArea = usedArea + 1
                                 local seg = AcquireWorldSegment(areaPool, container, usedArea, coreThick, coreColor)
                                 if seg and seg.line then
-                                    seg.line:SetStartPoint("TOPLEFT", container, cax * w, -cay * h)
-                                    seg.line:SetEndPoint("TOPLEFT", container, cbx * w, -cby * h)
+                                    SetLineEndpointsFast(seg.line, "TOPLEFT", container, cax * w, -cay * h, cbx * w, -cby * h)
                                     seg.line:Show()
                                     if seg.cap and seg.cap.Hide then seg.cap:Hide() end
                                 end
@@ -1552,8 +1673,7 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
                                             usedBranch = usedBranch + 1
                                             local seg = AcquireWorldSegment(branchPool, container, usedBranch, branchThick, self.AREA_BRANCH_COLOR)
                                             if seg and seg.line then
-                                                seg.line:SetStartPoint("TOPLEFT", container, axPx + dxPx * t0, ayPx + dyPx * t0)
-                                                seg.line:SetEndPoint("TOPLEFT", container, axPx + dxPx * t1, ayPx + dyPx * t1)
+                                                SetLineEndpointsFast(seg.line, "TOPLEFT", container, axPx + dxPx * t0, ayPx + dyPx * t0, axPx + dxPx * t1, ayPx + dyPx * t1)
                                                 seg.line:Show()
                                                 if seg.cap and seg.cap.Hide then seg.cap:Hide() end
                                             end
@@ -1600,7 +1720,9 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
     end
 
     if hasAreas and self.objectiveAreas[1] and pts and #pts >= 2 then
-        pts = self:TrimPolylineAtArea(pts, self.objectiveAreas[1])
+        self._trimMainScratch = self._trimMainScratch or {}
+        self._trimMainPt = self._trimMainPt or {}
+        pts = self:TrimPolylineAtArea(pts, self.objectiveAreas[1], self._trimMainScratch, self._trimMainPt)
     end
 
     if suppressed or not pts or #pts < 2 then
@@ -1694,8 +1816,7 @@ local function UpdateSingleMinimapMarker(self, mm, markerField, m, wp, net, radi
             end
         end
         UpdateMarkerElevation(cur, elevDir, elevDz, mSize, mStyle.markerColor)
-        cur:ClearAllPoints()
-        cur:SetPoint("CENTER", mm, "CENTER", mx * mmW, my * mmH)
+        SetSinglePointFast(cur, "CENTER", mm, "CENTER", mx * mmW, my * mmH)
         cur:Show()
     end
 end
@@ -1726,8 +1847,7 @@ local function RenderMinimapPolyline(self, pool, mmCanvas, wp, net, radius, rota
                         local seg = AcquireMinimapLine(pool, mmCanvas, used, thickness, color)
                         local line = seg and seg.line
                         if line then
-                            line:SetStartPoint("CENTER", mmCanvas, axPx + dxPx * t0, ayPx + dyPx * t0)
-                            line:SetEndPoint("CENTER", mmCanvas, axPx + dxPx * t1, ayPx + dyPx * t1)
+                            SetLineEndpointsFast(line, "CENTER", mmCanvas, axPx + dxPx * t0, ayPx + dyPx * t0, axPx + dxPx * t1, ayPx + dyPx * t1)
                             line:Show()
                             if seg.cap and seg.cap.Hide then seg.cap:Hide() end
                         end
@@ -1788,12 +1908,10 @@ local function RenderMinimapPolyline(self, pool, mmCanvas, wp, net, radius, rota
                     local seg = AcquireMinimapLine(pool, mmCanvas, used, thickness, color)
                     local line = seg and seg.line
                     if line then
-                        line:SetStartPoint("CENTER", mmCanvas, axPx, ayPx)
-                        line:SetEndPoint("CENTER", mmCanvas, bxPx, byPx)
+                        SetLineEndpointsFast(line, "CENTER", mmCanvas, axPx, ayPx, bxPx, byPx)
                         line:Show()
                         if seg.cap then
-                            seg.cap:ClearAllPoints()
-                            seg.cap:SetPoint("CENTER", mmCanvas, "CENTER", bxPx, byPx)
+                            SetSinglePointFast(seg.cap, "CENTER", mmCanvas, "CENTER", bxPx, byPx)
                             seg.cap:Show()
                         end
                     end
@@ -1906,12 +2024,10 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
                                 local line = seg and seg.line
                                 if line then
                                     local bxPx, byPx = cbx * mmW, cby * mmH
-                                    line:SetStartPoint("CENTER", mmCanvas, cax * mmW, cay * mmH)
-                                    line:SetEndPoint("CENTER", mmCanvas, bxPx, byPx)
+                                    SetLineEndpointsFast(line, "CENTER", mmCanvas, cax * mmW, cay * mmH, bxPx, byPx)
                                     line:Show()
                                     if seg.cap then
-                                        seg.cap:ClearAllPoints()
-                                        seg.cap:SetPoint("CENTER", mmCanvas, "CENTER", bxPx, byPx)
+                                        SetSinglePointFast(seg.cap, "CENTER", mmCanvas, "CENTER", bxPx, byPx)
                                         seg.cap:Show()
                                     end
                                 end
@@ -1944,8 +2060,7 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
                                             local seg = AcquireMinimapLine(self.minimapBranchPool, mmCanvas, usedBranch, self.MINIMAP_THICKNESS * 0.72, self.AREA_BRANCH_COLOR)
                                             local line = seg and seg.line
                                             if line then
-                                                line:SetStartPoint("CENTER", mmCanvas, axPx + dxPx * t0, ayPx + dyPx * t0)
-                                                line:SetEndPoint("CENTER", mmCanvas, axPx + dxPx * t1, ayPx + dyPx * t1)
+                                                SetLineEndpointsFast(line, "CENTER", mmCanvas, axPx + dxPx * t0, ayPx + dyPx * t0, axPx + dxPx * t1, ayPx + dyPx * t1)
                                                 line:Show()
                                                 if seg.cap and seg.cap.Hide then seg.cap:Hide() end
                                             end
@@ -1987,7 +2102,9 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
     end
 
     if primaryArea and pts and #pts >= 2 then
-        pts = self:TrimPolylineAtArea(pts, primaryArea)
+        self._trimMainScratch = self._trimMainScratch or {}
+        self._trimMainPt = self._trimMainPt or {}
+        pts = self:TrimPolylineAtArea(pts, primaryArea, self._trimMainScratch, self._trimMainPt)
     end
 
     if suppressed or not pts or #pts < 2 then
@@ -2150,8 +2267,8 @@ function MapLines:RefreshNow()
         if okF and IsSafeNumber(rf) then facing = math.floor(rf * 50 + 0.5) end
     end
     local rev = self._revision or 0
-    local pxKey = pos and IsSafeNumber(pos.x) and math.floor(pos.x / 1.5 + 0.5) or 0
-    local pyKey = pos and IsSafeNumber(pos.y) and math.floor(pos.y / 1.5 + 0.5) or 0
+    local pxKey = pos and IsSafeNumber(pos.x) and math.floor(pos.x / 2.0 + 0.5) or 0
+    local pyKey = pos and IsSafeNumber(pos.y) and math.floor(pos.y / 2.0 + 0.5) or 0
     if self._lastRefreshKey == true
         and self._lkRev == rev and self._lkPx == pxKey and self._lkPy == pyKey and self._lkFacing == facing
         and self._lkWmShown == wmShown and self._lkWmMap == wmMap and self._lkWmScaleQ == wmScaleQ
@@ -2176,7 +2293,8 @@ function MapLines:RefreshNow()
         if first and pos and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.Evaluate then
             local evalDx = self._lastAreaEvalX and IsSafeNumber(pos.x) and (pos.x - self._lastAreaEvalX) or 999
             local evalDy = self._lastAreaEvalY and IsSafeNumber(pos.y) and (pos.y - self._lastAreaEvalY) or 999
-            if self._lastAreaEvalRev ~= rev or self._lastAreaSuppressed == nil or (evalDx * evalDx + evalDy * evalDy) >= 4 then
+            local evalThreshSq = (pos.coordSpace == "map" and math.abs(pos.x or 0) <= 100 and math.abs(pos.y or 0) <= 100) and 0.0225 or 36
+            if self._lastAreaEvalRev ~= rev or self._lastAreaSuppressed == nil or (evalDx * evalDx + evalDy * evalDy) >= evalThreshSq then
                 local areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, pos, CR.currentPlan.graph, self.objectiveAreas)
                 if areaRes and areaRes.suppress ~= nil then
                     self._lastAreaSuppressed = (areaRes.suppress == true)

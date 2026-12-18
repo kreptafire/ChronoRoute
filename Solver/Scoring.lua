@@ -413,8 +413,11 @@ function Scoring:RankClusters(clusters, fromPos, snapshot, config, oracle, colla
     local entries = {}
     local byCluster = {}
     local lockedRepReasonSet = nil
-    if collapsed and collapsed.lockedNodes and collapsed.nodeStates then
-        for _, lockedNode in ipairs(collapsed.lockedNodes) do
+    if collapsed and collapsed._hasLockedRepCompiled then
+        lockedRepReasonSet = collapsed.lockedRepFactions
+    elseif collapsed and collapsed.lockedNodes and collapsed.nodeStates then
+        for idx, lockedNode in ipairs(collapsed.lockedNodes) do
+            if maybeYield and (idx % 256 == 0) then maybeYield() end
             local st = collapsed.nodeStates[lockedNode.id]
             local r = st and st.reason
             if type(r) == "string" and r:sub(1, 8) == "min_rep:" then

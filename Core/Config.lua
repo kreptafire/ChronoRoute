@@ -11,7 +11,7 @@ Config.DEFAULTS = {
     selectedDungeonID = nil,
     reputationFactionID = nil,
     detourRatio = 0.25,
-    solverBudgetMs = 1.25,
+    solverBudgetMs = 0.65,
     solverPolicy = "neural",        -- "neural" | "classic"
     autoVendorRouting = true,
     vendorRoutingMode = "notify",   -- "notify" | "auto"
@@ -167,6 +167,13 @@ function Config:Init()
             _G.ChronoRouteDB.solverBudgetMs = 1.25
         end
         _G.ChronoRouteDB._migratedSolverBudgetV7 = true
+    end
+    if not _G.ChronoRouteDB._migratedSolverBudgetV8 then
+        local b = _G.ChronoRouteDB.solverBudgetMs
+        if b == 1.25 or b == 1.5 or b == 2.0 or b == 2.5 or b == 4.0 or b == 4.5 or b == 5 or b == 6.5 then
+            _G.ChronoRouteDB.solverBudgetMs = 0.65
+        end
+        _G.ChronoRouteDB._migratedSolverBudgetV8 = true
     end
     if not _G.ChronoRouteDB._migratedXPBuffLeadV2 then
         if _G.ChronoRouteDB.xpBuffRefreshLeadSeconds == 300 then

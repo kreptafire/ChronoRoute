@@ -5,12 +5,14 @@ CR = CR or _G.ChronoRoute
 local TerrainPathfinder = {}
 CR.Navigation.TerrainPathfinder = TerrainPathfinder
 
-TerrainPathfinder.BUDGET_MS = 1.25
+TerrainPathfinder.BUDGET_MS = 0.65
 TerrainPathfinder.OFF_PATH_YARDS = 45
+TerrainPathfinder.OFF_PATH_REPLAN_COOLDOWN = 2.5
+TerrainPathfinder.OFF_PATH_MIN_MOVE_YARDS = 18
 TerrainPathfinder.START_BUCKET_YARDS = 16
 TerrainPathfinder.CACHE_MAX = 40
 TerrainPathfinder.CHECK_INTERVAL = 0.5
-TerrainPathfinder.BRANCH_BUDGET_MS = 0.75
+TerrainPathfinder.BRANCH_BUDGET_MS = 0.35
 TerrainPathfinder.SYNC_FIRST_SLICE_MS = 1.05
 TerrainPathfinder.ELEVATION_THRESHOLD_YARDS = 8
 TerrainPathfinder.ELEVATION_MAX_DIST_YARDS = 600
@@ -239,6 +241,10 @@ function TerrainPathfinder:Cancel()
     self._failedAt = nil
     self._failedFrom = nil
     self._failedCount = nil
+    self._lastOffPathDestKey = nil
+    self._lastOffPathAt = nil
+    self._lastOffPathFrom = nil
+    self._offPathStreak = nil
     self.branchQueue = {}
     self.activeBranchJob = nil
     ClearArrowAwaitingSmartPath()
@@ -370,8 +376,13 @@ function TerrainPathfinder:ComputeMobAvoidanceProfile(inst, fromPos, toPos, snap
         end
     else
         if maxMobDiff >= 0 or hasRelevantElites then
-            style = "roads"
-            threatTier = (typicalDiff >= 3 or maxEliteDiff >= 3) and "high" or "moderate_elite"
+            if opts and opts.preferBalancedOffRoad == true and typicalDiff < 3 and maxEliteDiff < 3 then
+                style = "balanced"
+                threatTier = "moderate_elite"
+            else
+                style = "roads"
+                threatTier = (typicalDiff >= 3 or maxEliteDiff >= 3) and "high" or "moderate_elite"
+            end
         elseif maxMobDiff >= -6 then
             style = "balanced"
             threatTier = "normal"
@@ -461,13 +472,17 @@ local function IsUsableRouteResult(res)
         and #res.path >= 2
 end
 
-local function CopyRouteOpts(routeOpts, goalPos, originPos)
+local function CopyRouteOpts(routeOpts, goalPos, originPos, fastProbe)
     local copy = {}
     for k, v in pairs(routeOpts) do
         copy[k] = v
     end
     if goalPos then copy.walkingGoal = goalPos end
     if originPos then copy.walkingOrigin = originPos end
+    if fastProbe == true then
+        copy.quick = true
+        copy.preview = nil
+    end
     return copy
 end
 
@@ -603,8 +618,7 @@ function TerrainPathfinder:AvoidHostileHubs(rawPath, fromPos, toPos, inst, facti
 
     local fromArg = { instanceID = inst, x = fromPos.x, y = fromPos.y, z = fromPos.z }
     local toArg = { instanceID = inst, x = toPos.x, y = toPos.y, z = toPos.z }
-    local subOpts = CopyRouteOpts(routeOpts or {})
-    subOpts.preview = nil
+    local subOpts = CopyRouteOpts(routeOpts or {}, nil, nil, true)
 
     local hasHeight = type(engine.Height) == "function"
     local function snapPoint(wx, wy, ox, oy)
@@ -832,6 +846,10 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
         self.activePath = nil
         self.activeDestKey = nil
         self._pendingCombatRetry = nil
+        self._lastOffPathDestKey = nil
+        self._lastOffPathAt = nil
+        self._lastOffPathFrom = nil
+        self._offPathStreak = nil
     end
 
     -- Never cancel/restart an in-flight A* job for the SAME destination just because player crossed a 16y bucket
@@ -879,6 +897,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
             coroutine.yield()
         end
     end
+    local lastPreviewAt, lastPreviewCount = 0, 0
 
     local waterWalking, swimFactor = ResolveWaterOptions(snapshot, isGhost)
     local routeOpts = {
@@ -890,6 +909,15 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
         preview = function(previewArg)
             local raw = (type(previewArg) == "table" and previewArg.path) or previewArg
             if type(raw) == "table" and #raw >= 2 and TerrainPathfinder.activeJob == job then
+                local nowP = (_G.GetTime and _G.GetTime()) or 0
+                if nowP > 0 and lastPreviewAt > 0 and (nowP - lastPreviewAt) < 0.25 then
+                    return
+                end
+                if lastPreviewCount > 0 and math.abs(#raw - lastPreviewCount) < 3 then
+                    return
+                end
+                lastPreviewAt = nowP
+                lastPreviewCount = #raw
                 local norm = TerrainPathfinder:NormalizePath(raw, inst, wFrom, wTo)
                 if #norm >= 2 then
                     TerrainPathfinder.activeDestKey = destKey
@@ -900,6 +928,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
                     if type(job.onReady) == "function" then
                         job.onReady(norm, false)
                     end
+                    work()
                 end
             end
         end,
@@ -919,7 +948,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
             if IsUsableRouteResult(res) then
                 return res
             end
-            if type(res) == "table" and res.state == "unavailable" and res.reason == "data" then
+            if type(res) == "table" and res.state == "unavailable" and (res.reason == "data" or res.reason == "unreachable") then
                 return res
             end
 
@@ -935,6 +964,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
             local len = math.sqrt(dx * dx + dy * dy)
             local ux = (len > 0.001) and (dx / len) or 1
             local uy = (len > 0.001) and (dy / len) or 0
+            local goalHasSurface = hasSurface(toArg)
 
             -- Origin-ledge/graveyard recovery when player spawned onto an off-mesh archway, ledge, or tomb
             local workFrom = fromArg
@@ -959,10 +989,13 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
                             workFrom = probeFrom
                             workFromPicked = true
                         end
-                        local probeRes = engine.Route(inst, probeFrom, toArg, CopyRouteOpts(routeOpts, toArg, probeFrom), work)
+                        local probeRes = engine.Route(inst, probeFrom, toArg, CopyRouteOpts(routeOpts, toArg, probeFrom, true), work)
                         if IsUsableRouteResult(probeRes) then
                             probeRes._usedApproach = true
                             return probeRes
+                        end
+                        if (not goalHasSurface) or (type(probeRes) == "table" and probeRes.state == "no_path") then
+                            break
                         end
                     end
                 end
@@ -979,7 +1012,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
                         y = wFb.y,
                         z = opts.fallbackGoal.z or wFb.z,
                     }
-                    local fbRes = engine.Route(inst, workFrom, fbTo, CopyRouteOpts(routeOpts, fbTo, workFrom), work)
+                    local fbRes = engine.Route(inst, workFrom, fbTo, CopyRouteOpts(routeOpts, fbTo, workFrom, true), work)
                     if IsUsableRouteResult(fbRes) then
                         fbRes._usedApproach = true
                         return fbRes
@@ -987,7 +1020,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
                     if fbTo.z ~= nil then
                         work()
                         local fbZless = { instanceID = inst, x = fbTo.x, y = fbTo.y }
-                        local fbZlessRes = engine.Route(inst, workFrom, fbZless, CopyRouteOpts(routeOpts, fbZless, workFrom), work)
+                        local fbZlessRes = engine.Route(inst, workFrom, fbZless, CopyRouteOpts(routeOpts, fbZless, workFrom, true), work)
                         if IsUsableRouteResult(fbZlessRes) then
                             fbZlessRes._usedApproach = true
                             return fbZlessRes
@@ -1000,7 +1033,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
             if toArg.z ~= nil then
                 work()
                 local probeTo = { instanceID = inst, x = toArg.x, y = toArg.y }
-                local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(routeOpts, probeTo, workFrom), work)
+                local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(routeOpts, probeTo, workFrom, true), work)
                 if IsUsableRouteResult(probeRes) then
                     probeRes._usedApproach = true
                     return probeRes
@@ -1019,11 +1052,19 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
             for _, off in ipairs(offsets) do
                 work()
                 local probeTo = { instanceID = inst, x = toArg.x + off[1], y = toArg.y + off[2] }
-                local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(routeOpts, probeTo, workFrom), work)
-                if IsUsableRouteResult(probeRes) then
-                    probeRes._usedApproach = true
-                    return probeRes
+                if hasSurface(probeTo) then
+                    local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(routeOpts, probeTo, workFrom, true), work)
+                    if IsUsableRouteResult(probeRes) then
+                        probeRes._usedApproach = true
+                        return probeRes
+                    end
                 end
+            end
+
+            -- Only probe wide Ring 2/3 cave approaches when goal itself is off-mesh or player is a ghost
+            local goalOffMesh = (not hasHeightFn) or (not goalHasSurface) or isGhost
+            if not goalOffMesh then
+                return res
             end
 
             -- Ring 2: wider cave/temple entrance approach probes (e.g. Ancient Egg inside Jintha'Alor cave)
@@ -1041,7 +1082,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
                 work()
                 local probeTo = { instanceID = inst, x = toArg.x + off[1], y = toArg.y + off[2] }
                 if hasSurface(probeTo) then
-                    local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(routeOpts, probeTo, workFrom), work)
+                    local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(routeOpts, probeTo, workFrom, true), work)
                     if IsUsableRouteResult(probeRes) then
                         probeRes._usedApproach = true
                         return probeRes
@@ -1060,7 +1101,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
                 work()
                 local probeTo = { instanceID = inst, x = toArg.x + off[1], y = toArg.y + off[2] }
                 if hasSurface(probeTo) then
-                    local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(routeOpts, probeTo, workFrom), work)
+                    local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(routeOpts, probeTo, workFrom, true), work)
                     if IsUsableRouteResult(probeRes) then
                         probeRes._usedApproach = true
                         return probeRes
@@ -1096,8 +1137,16 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
 
     self.activeJob = job
     self.activeOnReady = onReady
-    -- Cap synchronous initial slice so heavy A* yields to background ticker cleanly
-    self:StepActiveJob(math.min(self.BUDGET_MS, self.SYNC_FIRST_SLICE_MS or self.BUDGET_MS))
+    -- Cap synchronous initial slice and honor live BackgroundScheduler pacing
+    local sched = CR.BackgroundScheduler
+    if sched and sched._onUpdateActive and sched.AcquireSlice then
+        local canSync, syncBudget = sched:AcquireSlice("terrain", math.min(0.35, self.BUDGET_MS))
+        if canSync then
+            self:StepActiveJob(syncBudget)
+        end
+    else
+        self:StepActiveJob(self.SYNC_FIRST_SLICE_MS or self.BUDGET_MS)
+    end
     return true
 end
 
@@ -1431,7 +1480,15 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
     end
 
     if #self.branchQueue > 0 and not self.activeJob then
-        self:StepBranchJob(math.min(self.BRANCH_BUDGET_MS, self.SYNC_FIRST_SLICE_MS or self.BRANCH_BUDGET_MS))
+        local sched = CR.BackgroundScheduler
+        if sched and sched._onUpdateActive and sched.AcquireSlice then
+            local canSync, syncBudget = sched:AcquireSlice("terrain_branch", math.min(0.25, self.BRANCH_BUDGET_MS))
+            if canSync then
+                self:StepBranchJob(syncBudget)
+            end
+        else
+            self:StepBranchJob(self.SYNC_FIRST_SLICE_MS or self.BRANCH_BUDGET_MS)
+        end
     end
     return true
 end
@@ -1484,7 +1541,15 @@ function TerrainPathfinder:RequestOverlayPath(fromPos, toPos, snapshot, onReady)
             end,
         }
         if not self.activeJob then
-            self:StepBranchJob(math.min(self.BRANCH_BUDGET_MS, self.SYNC_FIRST_SLICE_MS or self.BRANCH_BUDGET_MS))
+            local sched = CR.BackgroundScheduler
+            if sched and sched._onUpdateActive and sched.AcquireSlice then
+                local canSync, syncBudget = sched:AcquireSlice("terrain_branch", math.min(0.25, self.BRANCH_BUDGET_MS))
+                if canSync then
+                    self:StepBranchJob(syncBudget)
+                end
+            else
+                self:StepBranchJob(self.SYNC_FIRST_SLICE_MS or self.BRANCH_BUDGET_MS)
+            end
         end
     end
     return true
@@ -1499,8 +1564,41 @@ function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
         if (wPlayer.instanceID or 1) ~= (self.activeTo.instanceID or 1) then return false end
         local dist = self:DistanceToPolyline(wPlayer, self.activePath)
         if dist > self.OFF_PATH_YARDS then
+            local now = (_G.GetTime and _G.GetTime()) or 0
+            local cooldown = self.OFF_PATH_REPLAN_COOLDOWN or 2.5
+            local minMove = self.OFF_PATH_MIN_MOVE_YARDS or 18
+            if self.activeDestKey and self._lastOffPathDestKey == self.activeDestKey
+                and now > 0 and self._lastOffPathAt and (now - self._lastOffPathAt) < cooldown
+                and dist <= (self.OFF_PATH_YARDS * 2.2)
+                and (not self._lastOffPathFrom or Dist2D(wPlayer, self._lastOffPathFrom) < minMove)
+            then
+                return false
+            end
+            local prevDestKey = self.activeDestKey
+            local nextStreak = (self._lastOffPathDestKey == prevDestKey) and ((self._offPathStreak or 0) + 1) or 1
+            self._lastOffPathDestKey = prevDestKey
+            self._lastOffPathAt = now
+            self._lastOffPathFrom = { x = wPlayer.x, y = wPlayer.y, instanceID = wPlayer.instanceID }
+            self._offPathStreak = nextStreak
+            local reqOpts = self.activeOpts
+            if nextStreak >= 2 then
+                local copy = {}
+                if type(reqOpts) == "table" then
+                    for k, v in pairs(reqOpts) do copy[k] = v end
+                end
+                copy.preferBalancedOffRoad = true
+                reqOpts = copy
+            end
             local cb = onReady or self.activeOnReady
-            return self:RequestPath(wPlayer, self.activeTo, snapshot, self.activeOpts, cb)
+            local started = self:RequestPath(wPlayer, self.activeTo, snapshot, reqOpts, cb)
+            if started then
+                -- Keep streak tracking attached across relaxed off-road replan
+                self._lastOffPathDestKey = (self.activeJob and self.activeJob.destKey) or self.activeDestKey or prevDestKey
+                self._lastOffPathAt = now
+                self._lastOffPathFrom = { x = wPlayer.x, y = wPlayer.y, instanceID = wPlayer.instanceID }
+                self._offPathStreak = nextStreak
+            end
+            return started
         end
         return false
     end
@@ -1518,8 +1616,8 @@ function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
             if self._failedDestKey and self._failedDestKey == curDestKey and (self._failedCount or 0) >= 2 then
                 local now = (_G.GetTime and _G.GetTime()) or 0
                 local elapsed = now - (self._failedAt or 0)
-                local farMoved = (not self._failedFrom) or Dist2D(wPlayer, self._failedFrom) >= 60
-                if elapsed < 12.0 or not farMoved then
+                local farMoved = (not self._failedFrom) or Dist2D(wPlayer, self._failedFrom) >= 90
+                if elapsed < 25.0 or not farMoved then
                     return false
                 end
             end

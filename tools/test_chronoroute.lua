@@ -9338,36 +9338,40 @@ do
     local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
     local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
 
-    -- 1) Gentle frame budgets & migration of legacy solverBudgetMs 5/1.5/2.0/2.5/4.0/4.5/6.5 -> 1.25 (V7)
-    assertEq(CR.Config.DEFAULTS.solverBudgetMs, 1.25, "Default solverBudgetMs must be 1.25ms for hiccup-free route calculation")
-    assertEq(tp.BUDGET_MS, 1.25, "TerrainPathfinder BUDGET_MS must be 1.25ms")
-    assertEq(tp.BRANCH_BUDGET_MS, 0.75, "TerrainPathfinder BRANCH_BUDGET_MS must be 0.75ms")
+    -- 1) Gentle frame budgets & migration of legacy solverBudgetMs 5/1.5/2.0/2.5/4.0/4.5/6.5/1.25 -> 0.65 (V8)
+    assertEq(CR.Config.DEFAULTS.solverBudgetMs, 0.65, "Default solverBudgetMs must be 0.65ms for hiccup-free route calculation")
+    assertEq(tp.BUDGET_MS, 0.65, "TerrainPathfinder BUDGET_MS must be 0.65ms")
+    assertEq(tp.BRANCH_BUDGET_MS, 0.35, "TerrainPathfinder BRANCH_BUDGET_MS must be 0.35ms")
     local savedLegacyDB = _G.ChronoRouteDB
     _G.ChronoRouteDB = { solverBudgetMs = 5 }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 1.25, "Config:Init must migrate legacy solverBudgetMs=5 to 1.25ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 0.65, "Config:Init must migrate legacy solverBudgetMs=5 to 0.65ms")
     assertEq(_G.ChronoRouteDB._migratedSmoothSolverBudget, true, "Migration flag must be recorded")
     _G.ChronoRouteDB = { solverBudgetMs = 1.5, _migratedSmoothSolverBudget = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 1.25, "Config:Init must migrate solverBudgetMs=1.5 to 1.25ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 0.65, "Config:Init must migrate solverBudgetMs=1.5 to 0.65ms")
     assertEq(_G.ChronoRouteDB._migratedSmartRouterBudgetV2, true, "V2 smart router budget migration flag must be recorded")
     _G.ChronoRouteDB = { solverBudgetMs = 2.0, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 1.25, "Config:Init must migrate solverBudgetMs=2.0 to 1.25ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 0.65, "Config:Init must migrate solverBudgetMs=2.0 to 0.65ms")
     assertEq(_G.ChronoRouteDB._migratedSolverBudgetV3, true, "V3 solver budget migration flag must be recorded")
     _G.ChronoRouteDB = { solverBudgetMs = 4.0, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true, _migratedSolverBudgetV3 = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 1.25, "Config:Init must migrate solverBudgetMs=4.0 to 1.25ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 0.65, "Config:Init must migrate solverBudgetMs=4.0 to 0.65ms")
     assertEq(_G.ChronoRouteDB._migratedSolverBudgetV4, true, "V4 solver budget migration flag must be recorded")
     assertEq(_G.ChronoRouteDB._migratedSolverBudgetV5, true, "V5 solver budget migration flag must be recorded")
     assertEq(_G.ChronoRouteDB._migratedSolverBudgetV6, true, "V6 solver budget migration flag must be recorded")
     assertEq(_G.ChronoRouteDB._migratedSolverBudgetV7, true, "V7 solver budget migration flag must be recorded")
+    assertEq(_G.ChronoRouteDB._migratedSolverBudgetV8, true, "V8 solver budget migration flag must be recorded")
     _G.ChronoRouteDB = { solverBudgetMs = 6.5, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true, _migratedSolverBudgetV3 = true, _migratedSolverBudgetV4 = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 1.25, "Config:Init must migrate 6.5ms to 1.25ms under V7")
+    assertEq(CR.Config:Get("solverBudgetMs"), 0.65, "Config:Init must migrate 6.5ms to 0.65ms under V8")
     _G.ChronoRouteDB = { solverBudgetMs = 2.5, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true, _migratedSolverBudgetV3 = true, _migratedSolverBudgetV4 = true, _migratedSolverBudgetV5 = true, _migratedSolverBudgetV6 = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 1.25, "Config:Init must migrate 2.5ms to 1.25ms under V7")
+    assertEq(CR.Config:Get("solverBudgetMs"), 0.65, "Config:Init must migrate 2.5ms to 0.65ms under V8")
+    _G.ChronoRouteDB = { solverBudgetMs = 1.25, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true, _migratedSolverBudgetV3 = true, _migratedSolverBudgetV4 = true, _migratedSolverBudgetV5 = true, _migratedSolverBudgetV6 = true, _migratedSolverBudgetV7 = true }
+    CR.Config:Init()
+    assertEq(CR.Config:Get("solverBudgetMs"), 0.65, "Config:Init must migrate 1.25ms to 0.65ms under V8")
     _G.ChronoRouteDB = savedLegacyDB
     CR.Config:Init()
 
@@ -13354,7 +13358,7 @@ do
     sched:OnFrame(0.040)
     local okForced, bForced = sched:AcquireSlice("solver", 1.5, fakeNow)
     assertEq(okForced, true, "Frame after MAX_CONSECUTIVE_SKIPS must grant anti-starvation slice")
-    assertTrue(bForced <= 0.30 + 1e-6, "Anti-starvation heavy-frame slice must cap at <= 0.30ms")
+    assertTrue(bForced <= 0.25 + 1e-6, "Anti-starvation heavy-frame slice must cap at <= 0.25ms")
 
     -- Combat lockdown throttle
     sched:Reset()
@@ -13363,7 +13367,7 @@ do
     sched:OnFrame(0.016)
     local okC1, bC1 = sched:AcquireSlice("solver", 1.5, fakeNow)
     assertEq(okC1, true, "First combat slice must succeed")
-    assertTrue(bC1 <= sched.COMBAT_BUDGET_CAPS.solver + 1e-6, "Combat solver budget must cap at <= 0.35ms")
+    assertTrue(bC1 <= sched.COMBAT_BUDGET_CAPS.solver + 1e-6, "Combat solver budget must cap at <= 0.25ms")
     fakeNow = fakeNow + 0.040 -- < 0.080 COMBAT_MIN_INTERVAL
     sched:OnFrame(0.016)
     local okC2 = sched:AcquireSlice("solver", 1.5, fakeNow)
@@ -13747,26 +13751,26 @@ do
     arrow.SetTarget = savedArrSet
     CR.currentPlan, CR.lastSnapshot = savedPlan88, savedSnap88
 
-    -- 3) Tuned BackgroundScheduler priority (1.25ms OOC solver cap, 4ms interval, same-frame lock & combat cap intact)
+    -- 3) Tuned BackgroundScheduler priority (0.65ms OOC solver cap, 16ms interval, same-frame lock & combat cap intact)
     local savedInCombat88 = _G.InCombatLockdown
     _G.InCombatLockdown = function() return false end
     sched:Reset()
     sched:OnFrame(0.016)
     local ok88a, b88a = sched:AcquireSlice("solver", 4.0, 200.0)
     assertEq(ok88a, true, "First tuned solver slice must succeed")
-    assertEq(b88a, 1.25, "Tuned out-of-combat solver cap must grant 1.25ms")
+    assertEq(b88a, 0.65, "Tuned out-of-combat solver cap must grant 0.65ms")
     local ok88same = sched:AcquireSlice("terrain", 2.5, 200.0)
     assertEq(ok88same, false, "Same-frame mutex must remain enforced")
     sched:OnFrame(0.016)
-    local ok88b, b88b = sched:AcquireSlice("solver", 4.0, 200.005)
-    assertEq(ok88b, true, "Next frame after 4ms interval must grant solver slice")
-    assertEq(b88b, 1.25, "Follow-up tuned solver slice must grant 1.25ms")
+    local ok88b, b88b = sched:AcquireSlice("solver", 4.0, 200.020)
+    assertEq(ok88b, true, "Next frame after 16ms interval must grant solver slice")
+    assertEq(b88b, 0.65, "Follow-up tuned solver slice must grant 0.65ms")
 
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)
     local ok88c, b88c = sched:AcquireSlice("solver", 4.0, 201.0)
     assertEq(ok88c, true, "Combat slice must still run after interval")
-    assertTrue(b88c <= 0.35 + 1e-6, "Combat solver cap must stay strict <= 0.35ms")
+    assertTrue(b88c <= 0.25 + 1e-6, "Combat solver cap must stay strict <= 0.25ms")
     sched:Reset()
     _G.InCombatLockdown = savedInCombat88
 end
@@ -14087,30 +14091,30 @@ do
     if gg91 then gg91._enabled = savedGeo91 end
     oracle:ClearCache()
 
-    -- 4) V7 hiccup-free OOC budget caps while preserving same-frame mutex and combat caps
-    assertEq(tp.BUDGET_MS, 1.25, "TerrainPathfinder BUDGET_MS tuned to 1.25ms")
-    assertEq(tp.BRANCH_BUDGET_MS, 0.75, "TerrainPathfinder BRANCH_BUDGET_MS tuned to 0.75ms")
-    assertEq(sched.NORMAL_MIN_INTERVAL, 0.004, "BackgroundScheduler NORMAL_MIN_INTERVAL set to 0.004s")
-    assertEq(sched.BUDGET_CAPS.terrain, 1.15, "BackgroundScheduler OOC terrain cap tuned to 1.15ms")
-    assertEq(sched.BUDGET_CAPS.terrain_branch, 0.65, "BackgroundScheduler OOC branch cap tuned to 0.65ms")
-    assertEq(sched.BUDGET_CAPS.solver, 1.25, "BackgroundScheduler OOC solver cap tuned to 1.25ms")
+    -- 4) V8 hiccup-free OOC budget caps while preserving same-frame mutex and combat caps
+    assertEq(tp.BUDGET_MS, 0.65, "TerrainPathfinder BUDGET_MS tuned to 0.65ms")
+    assertEq(tp.BRANCH_BUDGET_MS, 0.35, "TerrainPathfinder BRANCH_BUDGET_MS tuned to 0.35ms")
+    assertEq(sched.NORMAL_MIN_INTERVAL, 0.016, "BackgroundScheduler NORMAL_MIN_INTERVAL set to 0.016s")
+    assertEq(sched.BUDGET_CAPS.terrain, 0.55, "BackgroundScheduler OOC terrain cap tuned to 0.55ms")
+    assertEq(sched.BUDGET_CAPS.terrain_branch, 0.35, "BackgroundScheduler OOC branch cap tuned to 0.35ms")
+    assertEq(sched.BUDGET_CAPS.solver, 0.65, "BackgroundScheduler OOC solver cap tuned to 0.65ms")
 
     local savedCombat91 = _G.InCombatLockdown
     sched:Reset()
     _G.InCombatLockdown = function() return false end
     sched:OnFrame(0.016)
     local okT91, bT91 = sched:AcquireSlice("terrain", tp.BUDGET_MS, 300.0)
-    assertTrue(okT91 and math.abs(bT91 - 1.15) < 1e-6, "OOC terrain slice must cap at 1.15ms")
+    assertTrue(okT91 and math.abs(bT91 - 0.55) < 1e-6, "OOC terrain slice must cap at 0.55ms")
     local okS91, _ = sched:AcquireSlice("solver", 4.5, 300.0)
     assertEq(okS91, false, "Same-frame mutex must still block second slice on same frame")
     sched:OnFrame(0.016)
     local okBr91, bBr91 = sched:AcquireSlice("terrain_branch", tp.BRANCH_BUDGET_MS, 300.005)
-    assertTrue(okBr91 and math.abs(bBr91 - 0.65) < 1e-6, "OOC terrain_branch slice must cap at 0.65ms after 5ms")
+    assertTrue(okBr91 and math.abs(bBr91 - 0.35) < 1e-6, "OOC terrain_branch slice must cap at 0.35ms")
 
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)
     local okCT91, bCT91 = sched:AcquireSlice("terrain", tp.BUDGET_MS, 301.0)
-    assertTrue(okCT91 and bCT91 <= 0.30 + 1e-6, "Combat terrain budget must stay capped <= 0.30ms")
+    assertTrue(okCT91 and bCT91 <= 0.25 + 1e-6, "Combat terrain budget must stay capped <= 0.25ms")
     sched:Reset()
     _G.InCombatLockdown = savedCombat91
 
@@ -14213,6 +14217,7 @@ do
     tp:RequestPath(pWplA, pWplB, { faction = "Alliance", level = 55 }, {}, function(p, final)
         if final then pathLiving = p end
     end)
+    while tp.activeJob do tp:StepActiveJob(5) end
     assertTrue(pathLiving ~= nil and #pathLiving >= 3, "Lv 55 RequestPath across Hearthglen must return detour path")
     assertEq(capturedOpts92.style, "roads", "RequestPath in WPL at Lv 55 must pass style='roads' to engine")
     assertTrue(capturedOpts92.dangerOverrides ~= nil and (capturedOpts92.dangerOverrides[1423] or 0) >= 4.5,
@@ -14956,7 +14961,7 @@ do
         _migratedSolverBudgetV4 = true,
     }
     cfg:Init()
-    assertEq(cfg:Get("solverBudgetMs"), 1.25, "V7 migration must lower 6.5ms to 1.25ms")
+    assertEq(cfg:Get("solverBudgetMs"), 0.65, "V8 migration must lower 6.5ms to 0.65ms")
     _G.ChronoRouteDB = {
         solverBudgetMs = 2.5,
         _migratedSmoothSolverBudget = true,
@@ -14967,7 +14972,7 @@ do
         _migratedSolverBudgetV6 = true,
     }
     cfg:Init()
-    assertEq(cfg:Get("solverBudgetMs"), 1.25, "V7 migration must lower 2.5ms to 1.25ms")
+    assertEq(cfg:Get("solverBudgetMs"), 0.65, "V8 migration must lower 2.5ms to 0.65ms")
     _G.ChronoRouteDB = savedDB
     cfg:Init()
 
@@ -14976,11 +14981,11 @@ do
     _G.InCombatLockdown = function() return false end
     sched:OnFrame(0.016)
     local okS97, bS97 = sched:AcquireSlice("solver", 10.0, 500.0)
-    assertTrue(okS97 and math.abs(bS97 - 1.25) < 1e-6, "OOC solver slice must cap at 1.25ms")
+    assertTrue(okS97 and math.abs(bS97 - 0.65) < 1e-6, "OOC solver slice must cap at 0.65ms")
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)
     local okCS97, bCS97 = sched:AcquireSlice("solver", 10.0, 501.0)
-    assertTrue(okCS97 and bCS97 <= 0.35 + 1e-6, "Combat solver slice must stay capped <= 0.35ms")
+    assertTrue(okCS97 and bCS97 <= 0.25 + 1e-6, "Combat solver slice must stay capped <= 0.25ms")
     sched:Reset()
     _G.InCombatLockdown = savedCombat97
 
@@ -17704,11 +17709,11 @@ do
     assertEq(CR.activeJourney and CR.activeJourney.mode, "walk", "Inside live objective area must produce walk journey, not hearth")
     assertEq(ml.isTravelPhase, false, "Inside live objective area must keep isTravelPhase=false")
 
-    -- Verify V7 CPU budget caps & synchronous slice limit
+    -- Verify V8 CPU budget caps & synchronous slice limit
     assertEq(tp.SYNC_FIRST_SLICE_MS, 1.05, "TerrainPathfinder SYNC_FIRST_SLICE_MS must be 1.05ms")
-    assertEq(sched.BUDGET_CAPS.solver, 1.25, "BackgroundScheduler solver OOC cap must be 1.25ms")
-    assertEq(sched.BUDGET_CAPS.terrain, 1.15, "BackgroundScheduler terrain OOC cap must be 1.15ms")
-    assertEq(sched.BUDGET_CAPS.terrain_branch, 0.65, "BackgroundScheduler terrain_branch OOC cap must be 0.65ms")
+    assertEq(sched.BUDGET_CAPS.solver, 0.65, "BackgroundScheduler solver OOC cap must be 0.65ms")
+    assertEq(sched.BUDGET_CAPS.terrain, 0.55, "BackgroundScheduler terrain OOC cap must be 0.55ms")
+    assertEq(sched.BUDGET_CAPS.terrain_branch, 0.35, "BackgroundScheduler terrain_branch OOC cap must be 0.35ms")
 
     -- Restore globals & caches
     oracle:ClearGeodesicCache()
@@ -23664,6 +23669,346 @@ do
     CR.currentPlan = savedPlan142
     CR.lastSnapshot = savedSnap142
     eb.frame = savedFrame142
+end
+
+print("[Test 143] Stuck 35% Spinner Fix, High-FPS Spike Backoff, Zero-Churn MapLines & TerrainPathfinder Cooldown")
+do
+    local eb = CR.EventBus
+    local sched = CR.BackgroundScheduler
+    local td = CR.UI.TrackerDock
+    local ml = CR.Navigation.MapLines
+    local tp = CR.Navigation.TerrainPathfinder
+
+    -- Case 1: Orphaned 35% spinner guard when MarkDirty supersedes an active solve with a partial-recalc reason
+    local savedTimer143 = _G.C_Timer
+    local savedTryPartial143 = eb.TryExecutePartialRecalc
+    local savedPlan143 = CR.currentPlan
+    local savedGraph143 = eb._cachedGraph
+    local savedActiveJob143 = eb.activeJob
+    local savedPumpRef143 = eb._pumpJobRef
+    local savedStageInFlight143 = eb._stageInFlight
+    local savedCalcInFlight143 = eb._calcInFlight
+    local savedForceRun143 = eb._pendingForceReplanRun
+    local savedTDSetCalc143 = td.SetCalculatingState
+    local savedArrSetCalc143 = CR.Navigation.Arrow and CR.Navigation.Arrow.SetCalculatingState
+    local savedCreateJob143 = CR.Solver.RouteSolver.CreateSolveJob
+    local savedGetCharSnap143 = CR.Compat.CharacterAPI.GetCharacterSnapshot
+    local savedGetOrBuild143 = eb.GetOrBuildGraph
+    local savedCollapse143 = CR.Graph.LiveCollapse.Collapse
+    local savedBuildCl143 = CR.Graph.SpatialCluster.Build
+    local savedPrune143 = CR.Config.PruneResolvedSkips
+    local savedTDActive143 = td._calcActive
+
+    local pendingTimers = {}
+    _G.C_Timer = { After = function(_, fn) pendingTimers[#pendingTimers + 1] = fn end }
+    local tdStates = {}
+    td.SetCalculatingState = function(selfTD, act, p, lbl)
+        selfTD._calcActive = (act == true)
+        selfTD._calcProgress = p
+        tdStates[#tdStates + 1] = { active = act == true, progress = p, label = lbl }
+    end
+    if CR.Navigation.Arrow then
+        CR.Navigation.Arrow.SetCalculatingState = function() end
+    end
+    CR.currentPlan = { mode = "auto", preset = "leveling", orderedNodes = { { id = "pickup:1", kind = "pickup", questID = 1 } } }
+    eb._cachedGraph = { quests = {}, nodes = {} }
+    eb.dirty = nil
+    eb.timerPending = nil
+    eb._pendingDelay = nil
+    eb._pendingForceReplan = nil
+    eb._stageInFlight = false
+
+    -- 1a) Active solve at 35% interrupted by QUEST_LOG_UPDATE (partial recalc reason)
+    local partialCalls = 0
+    eb.TryExecutePartialRecalc = function()
+        partialCalls = partialCalls + 1
+        return "consistent_noop"
+    end
+    local mockJob = { status = "running", progress = 0.35, Step = function() return "running" end }
+    eb.activeJob = mockJob
+    eb._pumpJobRef = mockJob
+    eb._calcInFlight = true
+    eb._pendingForceReplanRun = true
+    td._calcActive = true
+    CR.Compat.CharacterAPI.GetCharacterSnapshot = function() return { activeQuests = {}, completedQuests = {} } end
+    CR.Config.PruneResolvedSkips = function() end
+    eb.GetOrBuildGraph = function() return eb._cachedGraph end
+    CR.Graph.LiveCollapse.Collapse = function() return { graph = eb._cachedGraph, readyNodes = {}, lockedNodes = {}, nodeStates = {} } end
+    CR.Graph.SpatialCluster.Build = function() return {} end
+    local jobCreatedWithForce = nil
+    CR.Solver.RouteSolver.CreateSolveJob = function(_, _, _, _, cfgArg)
+        jobCreatedWithForce = cfgArg and cfgArg.stabilize and cfgArg.stabilize.forceReplan
+        return {
+            status = "running",
+            progress = 0.0,
+            Step = function(selfJ)
+                selfJ.status = "done"
+                return "done", nil
+            end,
+        }
+    end
+
+    eb:MarkDirty("QUEST_LOG_UPDATE", true, 0)
+    -- Drain MarkDirty callback + runStage2 + runStage3 (bounded loop)
+    local t1 = table.remove(pendingTimers, 1)
+    if t1 then t1() end
+    assertEq(partialCalls, 0, "Case 1a: Partial recalc must NOT abort an in-flight full solve")
+    local maxDrain = 0
+    while #pendingTimers > 0 and maxDrain < 10 do
+        maxDrain = maxDrain + 1
+        local fn = table.remove(pendingTimers, 1)
+        fn()
+    end
+    assertEq(jobCreatedWithForce, true, "Case 1a: Superseded in-flight forceReplan must be inherited")
+    assertEq(td._calcActive, false, "Case 1a: Finished/cancelled solve must clear _calcActive spinner")
+
+    -- 1b) When no solve is in-flight and partial recalc short-circuits while _calcInFlight is stale true, spinner clears
+    eb.activeJob = nil
+    eb._pumpJobRef = nil
+    eb._stageInFlight = false
+    eb._calcInFlight = true
+    eb._pendingForceReplanRun = nil
+    td._calcActive = true
+    eb:MarkDirty("QUEST_LOG_UPDATE", true, 0)
+    local t2 = table.remove(pendingTimers, 1)
+    if t2 then t2() end
+    assertEq(partialCalls, 1, "Case 1b: Partial recalc runs when no full solve is in-flight")
+    assertEq(td._calcActive, false, "Case 1b: Partial recalc fast path must clear stale _calcActive spinner")
+    assertEq(eb._calcInFlight, false, "Case 1b: Partial recalc fast path must clear _calcInFlight")
+
+    _G.C_Timer = savedTimer143
+    eb.TryExecutePartialRecalc = savedTryPartial143
+    CR.currentPlan = savedPlan143
+    eb._cachedGraph = savedGraph143
+    eb.activeJob = savedActiveJob143
+    eb._pumpJobRef = savedPumpRef143
+    eb._stageInFlight = savedStageInFlight143
+    eb._calcInFlight = savedCalcInFlight143
+    eb._pendingForceReplanRun = savedForceRun143
+    td.SetCalculatingState = savedTDSetCalc143
+    td._calcActive = savedTDActive143
+    if CR.Navigation.Arrow then CR.Navigation.Arrow.SetCalculatingState = savedArrSetCalc143 end
+    CR.Solver.RouteSolver.CreateSolveJob = savedCreateJob143
+    CR.Compat.CharacterAPI.GetCharacterSnapshot = savedGetCharSnap143
+    eb.GetOrBuildGraph = savedGetOrBuild143
+    CR.Graph.LiveCollapse.Collapse = savedCollapse143
+    CR.Graph.SpatialCluster.Build = savedBuildCl143
+    CR.Config.PruneResolvedSkips = savedPrune143
+
+    -- Case 2: High-FPS (144 Hz -> 6.9ms baseline) relative frame-spike backoff
+    local savedCombat143 = _G.InCombatLockdown
+    _G.InCombatLockdown = function() return false end
+    sched:Reset()
+    for _ = 1, 20 do
+        sched:OnFrame(0.0069)
+    end
+    assertEq(sched:IsFrameSpiking(), false, "Case 2: Steady 144 FPS frames must not trigger spike backoff")
+    local okBase = sched:AcquireSlice("solver", 0.65, 100.0)
+    assertEq(okBase, true, "Case 2: Steady 144 FPS frame must allow slice")
+    sched:OnFrame(0.012) -- 12ms spike (> ema * 1.35, still < 18ms absolute)
+    assertEq(sched:IsFrameSpiking(), true, "Case 2: 12ms spike on 144 FPS baseline must trigger relative spike detection")
+    local okSpike = sched:AcquireSlice("solver", 0.65, 100.05)
+    assertEq(okSpike, false, "Case 2: AcquireSlice must yield during relative high-FPS frame spike")
+    sched:OnFrame(0.0069)
+    local okRecov = sched:AcquireSlice("solver", 0.65, 100.10)
+    assertEq(okRecov, true, "Case 2: AcquireSlice must resume once frame returns to 6.9ms")
+    sched:Reset()
+    _G.InCombatLockdown = savedCombat143
+
+    -- Case 3: MapLines zero-ClearAllPoints & zero-redundant ring/downstream re-anchor on movement
+    local savedMM143, savedBFM143, savedWM143 = _G.Minimap, _G.BattlefieldMapFrame, _G.WorldMapFrame
+    local savedGetPos143 = CR.Compat.CharacterAPI.GetPosition
+    local savedCMap143 = _G.C_Map
+    local savedCVec143 = _G.CreateVector2D
+    local savedMLPools143 = {
+        ml.battlefieldPool, ml.battlefieldAreaPool, ml.battlefieldFillPool, ml.battlefieldBranchPool, ml.battlefieldOverlayPool,
+        ml.minimapPool, ml.minimapAreaPool, ml.minimapFillPool, ml.minimapBranchPool, ml.minimapOverlayPool,
+        ml.worldLineFrame, ml.battlefieldLineFrame, ml.minimapLineFrame,
+        ml.battlefieldMarker, ml.minimapMarker, ml.targetMarker, ml.objectiveAreas, ml.rawPoints, ml.smoothPoints, ml.smoothWorldPoints,
+    }
+    local clearCalls, ringThickCalls, segEndpointCalls = 0, 0, 0
+    local countingMovement = false
+    local function MakeWidget143(isRing)
+        local w = { _shown = false, _lvl = 10, _strata = "LOW", _isRing = isRing }
+        function w:IsShown() return self._shown end
+        function w:Show() self._shown = true end
+        function w:Hide() self._shown = false end
+        function w:GetWidth() return 200 end
+        function w:GetHeight() return 200 end
+        function w:GetZoom() return 0 end
+        function w:GetMapID() return 2482 end
+        function w:GetCanvasScale() return 1 end
+        function w:GetEffectiveScale() return 1 end
+        function w:GetFrameLevel() return self._lvl end
+        function w:SetFrameLevel(l) self._lvl = l end
+        function w:GetFrameStrata() return self._strata end
+        function w:SetFrameStrata(s) self._strata = s end
+        function w:GetParent() return self._parent end
+        function w:SetParent(p) self._parent = p end
+        function w:EnableMouse() end
+        function w:SetAllPoints() end
+        function w:ClearAllPoints()
+            if countingMovement then clearCalls = clearCalls + 1 end
+        end
+        function w:SetPoint() end
+        function w:SetSize() end
+        function w:SetTexture() end
+        function w:SetColorTexture() end
+        function w:SetVertexColor() end
+        function w:SetSnapToPixelGrid() end
+        function w:SetTexelSnappingBias() end
+        function w:SetThickness()
+            if countingMovement and self._isRing then ringThickCalls = ringThickCalls + 1 end
+        end
+        function w:SetStartPoint()
+            if countingMovement and self._trackDownstream then segEndpointCalls = segEndpointCalls + 1 end
+        end
+        function w:SetEndPoint()
+            if countingMovement and self._trackDownstream then segEndpointCalls = segEndpointCalls + 1 end
+        end
+        function w:CreateTexture() return MakeWidget143(false) end
+        function w:CreateLine() return MakeWidget143(self._isRing) end
+        function w:CreateFontString() return MakeWidget143(false) end
+        function w:SetText() end
+        function w:SetTextColor() end
+        function w:SetScript() end
+        return w
+    end
+    local savedCF143 = _G.CreateFrame
+    _G.CreateFrame = function()
+        local f = MakeWidget143(false)
+        f.GetCanvas = function() return f end
+        return f
+    end
+    local mm143 = MakeWidget143(false)
+    local bfm143 = MakeWidget143(false)
+    local bfmCanvas143 = MakeWidget143(false)
+    bfm143.GetCanvas = function() return bfmCanvas143 end
+    bfm143:Show()
+    mm143:Show()
+    _G.Minimap = mm143
+    _G.BattlefieldMapFrame = bfm143
+    _G.WorldMapFrame = nil
+    _G.CreateVector2D = function(x, y) return { GetXY = function() return x, y end } end
+    _G.C_Map = {
+        GetWorldPosFromMapPos = function(_, vec)
+            local px, py = vec.GetXY()
+            return 1, { GetXY = function() return 6000 - py * 4000, -1000 - px * 4000 end }
+        end,
+    }
+    ml.battlefieldPool, ml.battlefieldAreaPool, ml.battlefieldFillPool, ml.battlefieldBranchPool, ml.battlefieldOverlayPool = {}, {}, {}, {}, {}
+    ml.minimapPool, ml.minimapAreaPool, ml.minimapFillPool, ml.minimapBranchPool, ml.minimapOverlayPool = {}, {}, {}, {}, {}
+    ml.worldLineFrame, ml.battlefieldLineFrame, ml.minimapLineFrame = nil, nil, nil
+    ml.battlefieldMarker, ml.minimapMarker = nil, nil
+    local livePos143 = { uiMapID = 2482, instanceID = 1, x = 5000, y = -2000, _isWorld = true }
+    CR.Compat.CharacterAPI.GetPosition = function() return livePos143 end
+    local route143 = {
+        { uiMapID = 2482, instanceID = 1, x = 5000, y = -2000, _isWorld = true },
+        { uiMapID = 2482, instanceID = 1, x = 5100, y = -2000, _isWorld = true },
+        { uiMapID = 2482, instanceID = 1, x = 5200, y = -2100, _isWorld = true },
+        { uiMapID = 2482, instanceID = 1, x = 5300, y = -2200, _isWorld = true },
+        { uiMapID = 2482, instanceID = 1, x = 5400, y = -2300, _isWorld = true },
+    }
+    ml:SetObjectiveAreas(nil, true)
+    ml:SetTargetMarker({ pos = route143[5], title = "Ring Goal", kind = "pickup", badge = "!", ringOnly = true })
+    ml:SetRoute(route143, false, false, "walk")
+    -- Mark last BattlefieldMapFrame segment as downstream & marker ring segments as ring
+    if ml.battlefieldMarker and ml.battlefieldMarker.ringSegs then
+        for _, rsLine in ipairs(ml.battlefieldMarker.ringSegs) do rsLine._isRing = true end
+    end
+    local lastBFMSeg = ml.battlefieldPool[#ml.battlefieldPool]
+    if lastBFMSeg and lastBFMSeg.line then lastBFMSeg.line._trackDownstream = true end
+    -- Move +4y along first segment and redraw
+    countingMovement = true
+    livePos143 = { uiMapID = 2482, instanceID = 1, x = 5004, y = -2000, _isWorld = true }
+    ml:RefreshNow()
+    countingMovement = false
+    assertEq(clearCalls, 0, "Case 3: Moving along route must make 0 ClearAllPoints calls on MapLines regions")
+    assertEq(ringThickCalls, 0, "Case 3: Unchanged ring marker must skip ApplyRingGeometry SetThickness rebuilds")
+    assertEq(segEndpointCalls, 0, "Case 3: Stationary downstream BattlefieldMapFrame segment must skip SetStartPoint/SetEndPoint")
+
+    _G.CreateFrame = savedCF143
+    _G.Minimap, _G.BattlefieldMapFrame, _G.WorldMapFrame = savedMM143, savedBFM143, savedWM143
+    CR.Compat.CharacterAPI.GetPosition = savedGetPos143
+    _G.C_Map, _G.CreateVector2D = savedCMap143, savedCVec143
+    ml.battlefieldPool, ml.battlefieldAreaPool, ml.battlefieldFillPool, ml.battlefieldBranchPool, ml.battlefieldOverlayPool,
+    ml.minimapPool, ml.minimapAreaPool, ml.minimapFillPool, ml.minimapBranchPool, ml.minimapOverlayPool,
+    ml.worldLineFrame, ml.battlefieldLineFrame, ml.minimapLineFrame,
+    ml.battlefieldMarker, ml.minimapMarker, ml.targetMarker, ml.objectiveAreas, ml.rawPoints, ml.smoothPoints, ml.smoothWorldPoints =
+        savedMLPools143[1], savedMLPools143[2], savedMLPools143[3], savedMLPools143[4], savedMLPools143[5],
+        savedMLPools143[6], savedMLPools143[7], savedMLPools143[8], savedMLPools143[9], savedMLPools143[10],
+        savedMLPools143[11], savedMLPools143[12], savedMLPools143[13],
+        savedMLPools143[14], savedMLPools143[15], savedMLPools143[16], savedMLPools143[17], savedMLPools143[18], savedMLPools143[19], savedMLPools143[20]
+
+    -- Case 4: TerrainPathfinder:CheckOffPath cooldown, off-road relaxation, and Ring 2/3 gate on surface goal
+    local savedLib143 = _G.LibStub
+    local savedGT143 = _G.GetTime
+    local fakeT143 = 500.0
+    _G.GetTime = function() return fakeT143 end
+    local routeCalls143 = {}
+    local forceNoPath143 = false
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then
+            return {
+                ForeverNavigation = {
+                    HasMap = function(inst) return inst == 1 end,
+                    Height = function() return 100 end, -- goal HAS a walkable surface
+                    Route = function(_, from, to, opts)
+                        routeCalls143[#routeCalls143 + 1] = { from = from, to = to, opts = opts }
+                        if forceNoPath143 then return { state = "no_path" } end
+                        return {
+                            state = "ready",
+                            path = {
+                                { x = from.x, y = from.y, z = 100 },
+                                { x = (from.x + to.x) * 0.5, y = from.y, z = 100 },
+                                { x = to.x, y = to.y, z = 100 },
+                            },
+                        }
+                    end,
+                },
+            }
+        end
+        return savedLib143 and savedLib143(name)
+    end
+    tp:Cancel()
+    tp:ClearCache()
+    -- Seed active road path along y = 0 in a zone where level 58 gets "roads" (threatTier = moderate_elite)
+    local snap143 = { faction = "Alliance", level = 58 }
+    tp:RequestPath({ instanceID = 1, x = 5000, y = 0 }, { instanceID = 1, x = 5500, y = 0 }, snap143, {}, function() end)
+    while tp.activeJob do tp:StepActiveJob(5) end
+    -- First drift > 45y triggers replan immediately
+    local r1 = tp:CheckOffPath({ instanceID = 1, x = 5000, y = 60 }, snap143, function() end)
+    while tp.activeJob do tp:StepActiveJob(5) end
+    assertEq(r1, true, "Case 4: First > 45y off-path drift must replan immediately")
+    -- Re-seed original active path at y = 0 and move < 18y within cooldown: must throttle
+    tp.activePath = {
+        { instanceID = 1, x = 5000, y = 0 },
+        { instanceID = 1, x = 5500, y = 0 },
+    }
+    fakeT143 = fakeT143 + 0.5
+    local r2 = tp:CheckOffPath({ instanceID = 1, x = 5005, y = 65 }, snap143, function() end)
+    assertEq(r2, false, "Case 4: Repeat off-path drift within 2.5s cooldown & < 18y move must be throttled")
+    -- After cooldown + >= 18y move, replan runs with preferBalancedOffRoad = true
+    fakeT143 = fakeT143 + 3.0
+    local r3 = tp:CheckOffPath({ instanceID = 1, x = 5025, y = 65 }, snap143, function() end)
+    while tp.activeJob do tp:StepActiveJob(5) end
+    assertEq(r3, true, "Case 4: Off-path drift after cooldown & >= 18y move must replan")
+    assertEq(tp.activeOpts and tp.activeOpts.preferBalancedOffRoad, true, "Case 4: Sustained off-path replan must set preferBalancedOffRoad = true")
+
+    -- Verify surface-present no_path goal stops after Ring 1 (does NOT run Ring 2/3)
+    tp:Cancel()
+    tp:ClearCache()
+    routeCalls143 = {}
+    forceNoPath143 = true
+    tp:RequestPath({ instanceID = 1, x = 5000, y = 0 }, { instanceID = 1, x = 5400, y = 0 }, snap143, {}, function() end)
+    while tp.activeJob do tp:StepActiveJob(5) end
+    -- 1 initial + 6 Ring 1 = 7 (no Ring 2/3 12 extra probes!)
+    assertTrue(#routeCalls143 <= 8, "Case 4: Surface-present no_path goal must skip Ring 2/3 probes (got " .. tostring(#routeCalls143) .. " calls)")
+
+    tp:Cancel()
+    tp:ClearCache()
+    _G.LibStub = savedLib143
+    _G.GetTime = savedGT143
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

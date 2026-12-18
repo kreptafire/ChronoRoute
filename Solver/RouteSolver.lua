@@ -845,8 +845,21 @@ function RouteSolver:ShouldTriggerPriorityFlipReplan(plan, pos, snapshot, oracle
         return false
     end
 
+    local startedBatch = false
+    if oracle.BeginSolveBatch then
+        oracle:BeginSolveBatch(evalSnap)
+        startedBatch = true
+    end
+    local function finishBatch()
+        if startedBatch and oracle.EndSolveBatch then
+            startedBatch = false
+            oracle:EndSolveBatch()
+        end
+    end
+
     local tHead = oracle:EstimateTravelSeconds(pos, headLoc, evalSnap)
     if type(tHead) ~= "number" or tHead < 60 then
+        finishBatch()
         return false
     end
 
@@ -885,6 +898,7 @@ function RouteSolver:ShouldTriggerPriorityFlipReplan(plan, pos, snapshot, oracle
                             and tCand <= (tHead - 35)
                             and ((tHead + tHeadToCand) - (tCand + tCandToHead)) >= 60
                         then
+                            finishBatch()
                             return true, i, cand.id
                         end
                     end
@@ -892,6 +906,7 @@ function RouteSolver:ShouldTriggerPriorityFlipReplan(plan, pos, snapshot, oracle
             end
         end
     end
+    finishBatch()
     return false
 end
 
@@ -4016,7 +4031,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                 end
             end
             if self.ExpandLookaheadHorizon then
-                self:ExpandLookaheadHorizon(candidateNodes, seenNode, nodeMacroBonus, collapsed, snapshot, initialPos, strictOutdoor, skippedQuests, skippedNodes, config)
+                self:ExpandLookaheadHorizon(candidateNodes, seenNode, nodeMacroBonus, collapsed, snapshot, initialPos, strictOutdoor, skippedQuests, skippedNodes, config, maybeYield)
             end
         end
 
@@ -5495,7 +5510,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
 end
 
 --- Bounded 2-hop Quest DAG lookahead: expands top local pickups and follow-up chains into solver candidates.
-function RouteSolver:ExpandLookaheadHorizon(candidateNodes, seenNode, nodeMacroBonus, collapsed, snapshot, initialPos, strictOutdoor, skippedQuests, skippedNodes, config)
+function RouteSolver:ExpandLookaheadHorizon(candidateNodes, seenNode, nodeMacroBonus, collapsed, snapshot, initialPos, strictOutdoor, skippedQuests, skippedNodes, config, maybeYield)
     local graph = collapsed and collapsed.graph
     local nodeStates = collapsed and collapsed.nodeStates
     if not graph or not graph.nodes or not graph.quests or not nodeStates then return 0 end
@@ -5582,6 +5597,7 @@ function RouteSolver:ExpandLookaheadHorizon(candidateNodes, seenNode, nodeMacroB
         return a.qID < b.qID
     end)
     for i = 1, math.min(#localPickups, maxPickups) do
+        if maybeYield then maybeYield() end
         if extraAdded >= maxExtra then break end
         local lp = localPickups[i]
         local rec = graph.quests[lp.qID]

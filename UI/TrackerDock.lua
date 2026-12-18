@@ -1516,14 +1516,17 @@ function TrackerDock:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
     local playerPos = snapshot and snapshot.position
     local skipRev = (CR.Config and CR.Config._skipRevision) or 0
     local nowT = _G.GetTime and _G.GetTime() or 0
+    local isMapPos = playerPos and (playerPos.coordSpace == "map" and math.abs(playerPos.x or 0) <= 100 and math.abs(playerPos.y or 0) <= 100)
+    local pxB = playerPos and (isMapPos and math.floor((playerPos.x or 0) * 5 + 0.5) or math.floor((playerPos.x or 0) / 8 + 0.5)) or -1
+    local pyB = playerPos and (isMapPos and math.floor((playerPos.y or 0) * 5 + 0.5) or math.floor((playerPos.y or 0) / 8 + 0.5)) or -1
+    local qLogCount = (snapshot and snapshot.questLogCount) or 0
     if nowT > 0 and self._overlapCache then
         local oc = self._overlapCache
-        local pxB = playerPos and math.floor((playerPos.x or 0) * 10 + 0.5) or -1
-        local pyB = playerPos and math.floor((playerPos.y or 0) * 10 + 0.5) or -1
-        if (nowT - (oc.at or 0)) <= 0.35
+        if (nowT - (oc.at or 0)) <= 2.0
             and oc.plan == plan
             and oc.firstId == first.id
             and oc.skipRev == skipRev
+            and oc.qLogCount == qLogCount
             and oc.pxB == pxB and oc.pyB == pyB
         then
             return oc.result
@@ -1686,8 +1689,9 @@ function TrackerDock:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
             plan = plan,
             firstId = first.id,
             skipRev = skipRev,
-            pxB = playerPos and math.floor((playerPos.x or 0) * 10 + 0.5) or -1,
-            pyB = playerPos and math.floor((playerPos.y or 0) * 10 + 0.5) or -1,
+            qLogCount = qLogCount,
+            pxB = pxB,
+            pyB = pyB,
             result = res,
         }
     end

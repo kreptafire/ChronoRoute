@@ -1794,7 +1794,19 @@ function Guidance:FindActiveQuestAtPosition(pos, plan, snapshot, excludeQuestID)
                     end
                 end
                 if candNode then
-                    local d = self:MinDistanceToQuestSpawns(pos, qID, { candNode }, graph, pos.uiMapID, snapshot)
+                    local skipOffZone = false
+                    if qRec and type(qRec.zoneMapID) == "number" and qRec.zoneMapID > 0 and qRec.zoneMapID ~= pos.uiMapID
+                        and type(candNode.locations) == "table" and #candNode.locations > 0
+                    then
+                        skipOffZone = true
+                        for _, loc in ipairs(candNode.locations) do
+                            if not loc.uiMapID or loc.uiMapID == pos.uiMapID then
+                                skipOffZone = false
+                                break
+                            end
+                        end
+                    end
+                    local d = skipOffZone and math.huge or self:MinDistanceToQuestSpawns(pos, qID, { candNode }, graph, pos.uiMapID, snapshot)
                     if d <= radius then
                         local better = (d < bestDist - 1e-6)
                             or (math.abs(d - bestDist) <= 1e-6 and (candIdx < bestIdx or (candIdx == bestIdx and qID < (bestQID or math.huge))))

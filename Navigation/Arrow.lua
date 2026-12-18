@@ -931,6 +931,7 @@ local function ReadLiveWorldPosFast(self)
             s.x = wy
             s.y = wx
             s.instanceID = IsSafeNumber(inst) and inst or 1
+            s.uiMapID = (CR.lastSnapshot and CR.lastSnapshot.position and CR.lastSnapshot.position.uiMapID) or nil
             return s
         end
     end
@@ -1029,7 +1030,8 @@ function Arrow:RefreshNow(elapsed, opts)
                     local rev = (ml and ml._revision) or 0
                     local evalDx = self._lastAreaEvalX and IsSafeNumber(areaPos.x) and (areaPos.x - self._lastAreaEvalX) or 999
                     local evalDy = self._lastAreaEvalY and IsSafeNumber(areaPos.y) and (areaPos.y - self._lastAreaEvalY) or 999
-                    if self._lastAreaEvalRev ~= rev or self._lastAreaSuppressed == nil or (evalDx * evalDx + evalDy * evalDy) >= 4 then
+                    local evalThreshSq = (areaPos.coordSpace == "map" and math.abs(areaPos.x or 0) <= 100 and math.abs(areaPos.y or 0) <= 100) and 0.0225 or 36
+                    if self._lastAreaEvalRev ~= rev or self._lastAreaSuppressed == nil or (evalDx * evalDx + evalDy * evalDy) >= evalThreshSq then
                         local liveAreas = ml and ml.objectiveAreas
                         local areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, areaPos, CR.currentPlan.graph, liveAreas)
                         if areaRes and areaRes.suppress ~= nil then
@@ -1291,10 +1293,21 @@ if _G.CreateFrame then
                         or (scaleSq >= 144)
                     if moved then
                         local now = _G.GetTime and _G.GetTime() or 0
-                        if (now - (Arrow._lastOverlapCheckAt or 0)) >= 1.5
+                        local odx = px - (Arrow._lastOverlapX or 0)
+                        local ody = py - (Arrow._lastOverlapY or 0)
+                        local odSq = odx * odx + ody * ody
+                        local overlapScaleSq = (math.abs(px) <= 100 and math.abs(py) <= 100 and pMap > 0) and (odSq * 1600) or odSq
+                        local overlapMoved = (Arrow._lastOverlapPlan ~= CR.currentPlan)
+                            or (Arrow._lastOverlapMap ~= pMap)
+                            or (overlapScaleSq >= 225)
+                        if overlapMoved and (now - (Arrow._lastOverlapCheckAt or 0)) >= 2.0
                             and CR.EventBus and CR.EventBus.SyncLiveAreaOverlap
                         then
                             Arrow._lastOverlapCheckAt = now
+                            Arrow._lastOverlapX = px
+                            Arrow._lastOverlapY = py
+                            Arrow._lastOverlapMap = pMap
+                            Arrow._lastOverlapPlan = CR.currentPlan
                             CR.EventBus:SyncLiveAreaOverlap(pos)
                         end
                         if (now - (Arrow._lastProxTrigger or 0)) >= 3.0 then
@@ -1338,15 +1351,29 @@ if _G.CreateFrame then
                             elseif #CR.currentPlan.orderedNodes >= 2
                                 and CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.ShouldTriggerPriorityFlipReplan
                                 and CR.lastSnapshot and CR.EventBus and CR.EventBus.MarkDirty
-                                and CR.Solver.RouteSolver:ShouldTriggerPriorityFlipReplan(CR.currentPlan, pos, CR.lastSnapshot, CR.Navigation and CR.Navigation.TravelOracle)
                             then
-                                local flipSig = tostring(CR.currentPlan.orderedNodes[1] and CR.currentPlan.orderedNodes[1].id)
-                                    .. ">" .. tostring(CR.currentPlan.orderedNodes[2] and CR.currentPlan.orderedNodes[2].id)
-                                if Arrow._lastFlipSig ~= flipSig or (now - (Arrow._lastFlipAt or 0)) >= 15.0 then
-                                    Arrow._lastProxTrigger = now
-                                    Arrow._lastFlipSig = flipSig
-                                    Arrow._lastFlipAt = now
-                                    CR.EventBus:MarkDirty("priority_flip", false, 0.25)
+                                local fdx = px - (Arrow._lastFlipEvalX or 0)
+                                local fdy = py - (Arrow._lastFlipEvalY or 0)
+                                local fdSq = fdx * fdx + fdy * fdy
+                                local flipScaleSq = (math.abs(px) <= 100 and math.abs(py) <= 100 and pMap > 0) and (fdSq * 1600) or fdSq
+                                local flipMoved = (Arrow._lastFlipEvalPlan ~= CR.currentPlan)
+                                    or (Arrow._lastFlipEvalMap ~= pMap)
+                                    or (flipScaleSq >= 2025)
+                                if flipMoved then
+                                    Arrow._lastFlipEvalX = px
+                                    Arrow._lastFlipEvalY = py
+                                    Arrow._lastFlipEvalMap = pMap
+                                    Arrow._lastFlipEvalPlan = CR.currentPlan
+                                    if CR.Solver.RouteSolver:ShouldTriggerPriorityFlipReplan(CR.currentPlan, pos, CR.lastSnapshot, CR.Navigation and CR.Navigation.TravelOracle) then
+                                        local flipSig = tostring(CR.currentPlan.orderedNodes[1] and CR.currentPlan.orderedNodes[1].id)
+                                            .. ">" .. tostring(CR.currentPlan.orderedNodes[2] and CR.currentPlan.orderedNodes[2].id)
+                                        if Arrow._lastFlipSig ~= flipSig or (now - (Arrow._lastFlipAt or 0)) >= 15.0 then
+                                            Arrow._lastProxTrigger = now
+                                            Arrow._lastFlipSig = flipSig
+                                            Arrow._lastFlipAt = now
+                                            CR.EventBus:MarkDirty("priority_flip", false, 0.25)
+                                        end
+                                    end
                                 end
                             end
                         end

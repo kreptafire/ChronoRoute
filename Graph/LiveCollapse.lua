@@ -554,6 +554,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
     local nodeStates = {}
     local readyNodes = {}
     local lockedNodes = {}
+    local lockedRepFactions = nil
 
     for _, node in ipairs(graph.nodeList) do
         local qID = node.questID
@@ -735,6 +736,13 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                         else
                             state.status = "locked"
                             state.reason = prereqReason
+                            if type(prereqReason) == "string" and prereqReason:sub(1, 8) == "min_rep:" then
+                                local fid = tonumber(prereqReason:sub(9))
+                                if fid then
+                                    lockedRepFactions = lockedRepFactions or {}
+                                    lockedRepFactions[fid] = true
+                                end
+                            end
                             lockedNodes[#lockedNodes + 1] = node
                         end
                     end
@@ -826,6 +834,8 @@ function LiveCollapse:Collapse(graph, snapshot, options)
         nodeStates = nodeStates,
         readyNodes = readyNodes,
         lockedNodes = lockedNodes,
+        lockedRepFactions = lockedRepFactions,
+        _hasLockedRepCompiled = true,
         unlockByFaction = unlockByFaction,
         questRepGate = questRepGate,
         questProgress = questProgress,
