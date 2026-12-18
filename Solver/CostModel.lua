@@ -584,7 +584,8 @@ function CostModel:EvaluateMicroNode(node, travelSec, collapsed, snapshot, confi
     if node.kind == "turnin" then
         kindWeight = -14 + slot.microTurninBonusSec
     elseif node.kind == "pickup" then
-        kindWeight = -4 + slot.microPickupPenaltySec
+        local pickupBase = ((travelSec or 0) <= 12 or (contBonus or 0) < 0) and -4 or 0
+        kindWeight = pickupBase + slot.microPickupPenaltySec
     end
 
     local decayBonus = 0

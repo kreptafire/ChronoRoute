@@ -18666,4 +18666,837 @@ do
     guid._questSpawnCache = savedSpawnCache
 end
 
+do
+    print("[Test 117] Blizzard dynamic Quest POI guidance & live waypoint progression (Slime -> Alchemy -> Disease)")
+
+    local CR = _G.ChronoRoute
+    local pbg = assert(CR.Providers.PrebuiltGraph, "PrebuiltGraph required")
+    local nat = assert(CR.Providers.NativeAPI, "NativeAPI provider required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local guid = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local arr = assert(CR.Navigation.Arrow, "Arrow required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local rqt = assert(CR.Automation.RouteQuestTracker, "RouteQuestTracker required")
+    local qapi = assert(CR.Compat.QuestAPI, "QuestAPI required")
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+
+    local savedCQL = _G.C_QuestLog
+    local savedQuestieFn = _G.QuestPOIGetIconInfo
+    local savedSpawnCache = guid._questSpawnCache
+    local savedQMapOvr = guid._questieMapOverride
+    local savedSpawnOvr = guid._spawnQueryOverride
+    local savedTimer = _G.C_Timer
+    local savedQApiActive = qapi.GetActiveQuests
+    local savedCapPos = cap.GetPosition
+    local savedReqPath, savedCancel = tp.RequestPath, tp.Cancel
+    local savedMLSetAreas, savedMLSetRoute, savedMLSetTgt = ml.SetObjectiveAreas, ml.SetRoute, ml.SetTargetMarker
+    local savedArrSet, savedRqtOn, savedRqtHi, savedTDRef = arr.SetTarget, rqt.OnPlanUpdated, rqt.UpdateActiveHighlights, td.Refresh
+    local savedPlan, savedSnap, savedAreaRes = CR.currentPlan, CR.lastSnapshot, CR.lastAreaRes
+    local savedAreasKey, savedAreasRes, savedPoiSig = eb._lastAreasKey, eb._lastAreasResult, eb._lastActiveNativePOISig
+
+    guid._questSpawnCache = {}
+    local activeWpX, activeWpY = 0.435, 0.712 -- Slime Workstation
+    _G.C_QuestLog = {
+        GetNextWaypointForMap = function(qID, mID)
+            if qID == 95316 and mID == 2482 and activeWpX then
+                return activeWpX, activeWpY
+            end
+            return nil
+        end,
+        GetNextWaypoint = function(qID)
+            if qID == 95316 and activeWpX then
+                return 2482, activeWpX, activeWpY
+            end
+            return nil
+        end,
+        GetQuestsOnMap = function(mID)
+            if mID == 2482 and activeWpX then
+                return { { questID = 95316, x = activeWpX, y = activeWpY } }
+            end
+            return {}
+        end,
+    }
+    _G.QuestPOIGetIconInfo = nil
+    _G.C_Timer = nil
+    tp.RequestPath = function() end
+    tp.Cancel = function() end
+    ml.SetObjectiveAreas = function(s, areas) s.objectiveAreas = areas end
+    ml.SetRoute = function() end
+    ml.SetTargetMarker = function() end
+    arr.SetTarget = function() end
+    rqt.OnPlanUpdated = function() end
+    rqt.UpdateActiveHighlights = function() end
+    td.Refresh = function() end
+
+    -- Case 1: Slime Workstation -> Alchemy Workstation transition on 95316
+    local pPos1 = { uiMapID = 2482, instanceID = 1, x = 43.4, y = 71.1, mapX = 43.4, mapY = 71.1, coordSpace = "map" }
+    local initActive = {
+        [95316] = {
+            questID = 95316, title = "The Experimental Method", level = 57, isComplete = false,
+            objectives = {
+                { text = "0/1 Vessel Workstation disrupted", finished = false },
+                { text = "0/1 Disease Workstation disrupted", finished = false },
+                { text = "0/1 Alchemy Workstation disrupted", finished = false },
+                { text = "0/1 Slime Workstation disrupted", finished = false },
+            },
+        },
+    }
+    local snapInit = { flavor = "forever", level = 57, faction = "Alliance", position = pPos1, activeQuests = initActive }
+    local natRecs = nat:CollectQuests(snapInit)
+    local r95316 = pbg:GetQuestRecord(95316, "forever")
+    assertTrue(natRecs[95316].objectives[1].locations[1].isNativePOI == true, "NativeAPI must tag native POI locs with isNativePOI = true")
+    r95316.objectives = natRecs[95316].objectives
+    local g117 = qg:New():BuildFromRecords({ [95316] = r95316 })
+    local mergedNode = {
+        id = "obj:95316:1", kind = "objective", questID = 95316,
+        objectiveIndex = 1, objectiveIndices = { 1, 2, 3, 4 },
+        locations = natRecs[95316].objectives[1].locations,
+    }
+    local plan117 = { mode = "auto", preset = "leveling", graph = g117, orderedNodes = { mergedNode } }
+    CR.currentPlan = plan117
+    CR.lastSnapshot = snapInit
+    eb._lastAreasKey = nil
+    eb._lastAreasResult = nil
+    eb._lastActiveNativePOISig = {}
+    ml.objectiveAreas = nil
+    eb:DispatchPlan(plan117, snapInit)
+
+    -- Now Slime (obj 4) finishes & Blizzard POI moves ~75y away to Alchemy Workstation (45.2, 72.8)
+    activeWpX, activeWpY = 0.452, 0.728
+    local nextActive = {
+        [95316] = {
+            questID = 95316, title = "The Experimental Method", level = 57, isComplete = false,
+            objectives = {
+                { text = "0/1 Vessel Workstation disrupted", finished = false },
+                { text = "0/1 Disease Workstation disrupted", finished = false },
+                { text = "0/1 Alchemy Workstation disrupted", finished = false },
+                { text = "1/1 Slime Workstation disrupted", finished = true },
+            },
+        },
+    }
+    qapi.GetActiveQuests = function() return nextActive end
+    cap.GetPosition = function() return pPos1 end
+    local resProg = eb:HandleQuestProgressUpdate("QUEST_LOG_UPDATE")
+    assertEq(resProg, "objective_progress", "Sub-objective completion on merged 95316 must return objective_progress")
+    assertTrue(ml.objectiveAreas and ml.objectiveAreas[1] and math.abs(ml.objectiveAreas[1].center.mapX - 45.2) < 0.05,
+        "After Slime finishes, ObjectiveAreaGuidance must advance area center to Alchemy POI (45.2, 72.8)")
+    assertTrue(CR.lastAreaRes and CR.lastAreaRes.mode ~= "in_area",
+        "Tight 45y NATIVE_POI_SINGLE_RADIUS_YARDS must NOT suppress navigation to Alchemy POI ~75y away (got mode=" .. tostring(CR.lastAreaRes and CR.lastAreaRes.mode) .. ")")
+
+    -- Case 2: Delayed QUEST_POI_UPDATE moves to Disease Workstation (47.0, 74.0); duplicate call is noop
+    activeWpX, activeWpY = 0.470, 0.740
+    local resPoi1 = eb:HandleQuestPOIUpdate("QUEST_POI_UPDATE")
+    assertEq(resPoi1, "poi_moved", "Shifted Blizzard POI must trigger HandleQuestPOIUpdate -> poi_moved")
+    assertTrue(ml.objectiveAreas and ml.objectiveAreas[1] and math.abs(ml.objectiveAreas[1].center.mapX - 47.0) < 0.05,
+        "QUEST_POI_UPDATE must move MapLines target area to Disease POI (47.0, 74.0)")
+    local resPoi2 = eb:HandleQuestPOIUpdate("QUEST_POI_UPDATE")
+    assertEq(resPoi2, "noop", "Unchanged Blizzard POI on repeat event must return noop")
+
+    -- Case 3: Hybrid Questie clusters (A at 40,50 near player vs B at 55,50): Blizzard POI picks B & ReRank keeps B
+    guid._questSpawnCache = {}
+    local clusterA = { { uiMapID = 2482, instanceID = 1, x = 40.0, y = 50.0, mapX = 40.0, mapY = 50.0, coordSpace = "map" } }
+    local clusterB = { { uiMapID = 2482, instanceID = 1, x = 55.0, y = 50.0, mapX = 55.0, mapY = 50.0, coordSpace = "map" } }
+    guid._questieMapOverride = function(qid)
+        if qid == 999117 then
+            return { clusterA[1], clusterB[1] }
+        end
+        return {}
+    end
+    local recHybrid = {
+        questID = 999117, name = "Hybrid Phase Quest", zoneMapID = 2482,
+        objectives = { { index = 1, kind = "kill", locations = { clusterA[1], clusterB[1] } } },
+    }
+    local gHyb = qg:New():BuildFromRecords({ [999117] = recHybrid })
+    local snapHyb = {
+        flavor = "forever", level = 57, faction = "Alliance",
+        position = { uiMapID = 2482, instanceID = 1, x = 40.2, y = 50.0, mapX = 40.2, mapY = 50.0, coordSpace = "map" },
+        activeQuests = { [999117] = { questID = 999117, isComplete = false, objectives = { { text = "0/1", finished = false } } } },
+    }
+    _G.C_QuestLog.GetNextWaypointForMap = function(qID, mID)
+        if qID == 999117 and mID == 2482 then return 0.552, 0.501 end
+        return nil
+    end
+    _G.C_QuestLog.GetNextWaypoint = function() return nil end
+    _G.C_QuestLog.GetQuestsOnMap = function() return {} end
+    local areasHyb = guid:BuildObjectiveAreas(gHyb.nodes["obj:999117:1"], { graph = gHyb, orderedNodes = { gHyb.nodes["obj:999117:1"] } }, snapHyb.position, snapHyb)
+    assertTrue(areasHyb and #areasHyb == 2 and math.abs(areasHyb[1].center.mapX - 55.0) < 0.5 and areasHyb[1].nativePOILocked == true,
+        "Blizzard POI at (55.2, 50.1) must select Cluster B as primary even when player stands on Cluster A")
+    local reranked = guid:ReRankAreasForPlayer(areasHyb, snapHyb.position)
+    assertEq(reranked, false, "ReRankAreasForPlayer must keep Blizzard nativePOILocked Cluster B as primary")
+    assertTrue(math.abs(areasHyb[1].center.mapX - 55.0) < 0.5, "Primary area must remain Cluster B after ReRankAreasForPlayer")
+
+    -- Case 4: Hybrid disjoint phase (Questie dots at 40,50 only; Blizzard POI moved > 220y away to 60,50)
+    guid._questSpawnCache = {}
+    guid._questieMapOverride = function(qid)
+        if qid == 999118 then return { clusterA[1] } end
+        return {}
+    end
+    _G.C_QuestLog.GetNextWaypointForMap = function(qID, mID)
+        if qID == 999118 and mID == 2482 then return 0.600, 0.500 end
+        return nil
+    end
+    local recDisj = {
+        questID = 999118, name = "Disjoint Phase Quest", zoneMapID = 2482,
+        objectives = { { index = 1, kind = "kill", locations = { clusterA[1] } } },
+    }
+    local gDisj = qg:New():BuildFromRecords({ [999118] = recDisj })
+    local snapDisj = {
+        flavor = "forever", level = 57, faction = "Alliance", position = snapHyb.position,
+        activeQuests = { [999118] = { questID = 999118, isComplete = false, objectives = { { text = "0/1", finished = false } } } },
+    }
+    local areasDisj = guid:BuildObjectiveAreas(gDisj.nodes["obj:999118:1"], { graph = gDisj, orderedNodes = { gDisj.nodes["obj:999118:1"] } }, snapDisj.position, snapDisj)
+    assertTrue(areasDisj and #areasDisj == 2 and areasDisj[1].fromNativePOI == true and math.abs(areasDisj[1].center.mapX - 60.0) < 0.5,
+        "When Blizzard POI is > 220y from Questie markers, BuildObjectiveAreas must prepend Blizzard POI area at (60, 50) as primary")
+
+    -- Case 5: No Blizzard POI -> graceful Questie fallback ranks Cluster A primary by player distance
+    guid._questSpawnCache = {}
+    guid._questieMapOverride = function(qid)
+        if qid == 999117 then return { clusterA[1], clusterB[1] } end
+        return {}
+    end
+    _G.C_QuestLog.GetNextWaypointForMap = function() return nil end
+    local areasNoPoi = guid:BuildObjectiveAreas(gHyb.nodes["obj:999117:1"], { graph = gHyb, orderedNodes = { gHyb.nodes["obj:999117:1"] } }, snapHyb.position, snapHyb)
+    assertTrue(areasNoPoi and math.abs(areasNoPoi[1].center.mapX - 40.0) < 0.5 and areasNoPoi[1].nativePOILocked == nil,
+        "Without Blizzard POI, BuildObjectiveAreas must rank closer Cluster A (40, 50) first without nativePOILocked")
+
+    -- Restore globals & caches cleanly
+    _G.C_QuestLog = savedCQL
+    _G.QuestPOIGetIconInfo = savedQuestieFn
+    _G.C_Timer = savedTimer
+    guid._questSpawnCache = savedSpawnCache
+    guid._questieMapOverride = savedQMapOvr
+    guid._spawnQueryOverride = savedSpawnOvr
+    qapi.GetActiveQuests = savedQApiActive
+    cap.GetPosition = savedCapPos
+    tp.RequestPath, tp.Cancel = savedReqPath, savedCancel
+    ml.SetObjectiveAreas, ml.SetRoute, ml.SetTargetMarker = savedMLSetAreas, savedMLSetRoute, savedMLSetTgt
+    arr.SetTarget, rqt.OnPlanUpdated, rqt.UpdateActiveHighlights, td.Refresh = savedArrSet, savedRqtOn, savedRqtHi, savedTDRef
+    CR.currentPlan, CR.lastSnapshot, CR.lastAreaRes = savedPlan, savedSnap, savedAreaRes
+    eb._lastAreasKey, eb._lastAreasResult, eb._lastActiveNativePOISig = savedAreasKey, savedAreasRes, savedPoiSig
+    ml.objectiveAreas = nil
+end
+
+do
+    print("[Test 118] Unified Local-Work-First Routing (zero pickup-first flicker, live spawn edge, Tier-0/2 priority)")
+
+    local CR = _G.ChronoRoute
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local guid = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local cfg = { mode = "auto", autoPreset = "leveling" }
+    local modeSig = rs:ComputeModeSignature(cfg)
+
+    -- Case 1: Nearby active quest (200y) beats 2 unrelated closer pickups (180y) on VERY FIRST solve; FindMediumTermPickup shows pickup after
+    local p118 = { uiMapID = 2482, instanceID = 1, x = 50.0, y = 50.0, mapX = 50.0, mapY = 50.0, coordSpace = "map" }
+    local actLoc = { uiMapID = 2482, instanceID = 1, x = 55.0, y = 50.0, npcID = 66101, coordSpace = "map" }  -- 200y east
+    local pickHub = { uiMapID = 2482, instanceID = 1, x = 45.5, y = 50.0, npcID = 66201, coordSpace = "map" } -- 180y west
+    local farCampA = { uiMapID = 2482, instanceID = 1, x = 30.0, y = 50.0, npcID = 66301, coordSpace = "map" }
+    local farCampB = { uiMapID = 2482, instanceID = 1, x = 28.0, y = 50.0, npcID = 66302, coordSpace = "map" }
+    local g1 = qg:New():BuildFromRecords({
+        [998001] = { questID = 998001, name = "Local Active Hunt", minLevel = 54, questLevel = 57, rewardXP = 6000, zoneMapID = 2482, starters = { actLoc }, finishers = { actLoc }, objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 40, locations = { actLoc } } } },
+        [998002] = { questID = 998002, name = "Unrelated Pickup One", minLevel = 54, questLevel = 57, rewardXP = 6000, zoneMapID = 2482, starters = { pickHub }, finishers = { pickHub }, objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 50, locations = { farCampA } } } },
+        [998003] = { questID = 998003, name = "Unrelated Pickup Two", minLevel = 54, questLevel = 57, rewardXP = 6000, zoneMapID = 2482, starters = { pickHub }, finishers = { pickHub }, objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 50, locations = { farCampB } } } },
+    })
+    local snap1 = {
+        flavor = "forever", level = 57, faction = "Alliance", position = p118,
+        questLogCap = 40, questLogCount = 15, freeLogSlots = 25,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        activeQuests = {
+            [998001] = { questID = 998001, isComplete = false, objectives = { { text = "0/10", finished = false } } },
+        },
+    }
+    oracle:ClearCache()
+    local col1 = lc:Collapse(g1, snap1, {})
+    local plan1 = rs:CreateSolveJob(col1, sc:Build(col1, false), snap1, cfg, oracle):RunToCompletion()
+    assertEq(plan1.orderedNodes[1].id, "obj:998001:1",
+        "First solve must prioritize nearby active quest ahead of closer 2-pickup hub (got " .. tostring(plan1.orderedNodes[1] and plan1.orderedNodes[1].id) .. ")")
+    local mtp1 = td:FindMediumTermPickup(plan1, snap1)
+    assertTrue(mtp1 ~= nil and mtp1.kind == "pickup" and (mtp1.questID == 998002 or mtp1.questID == 998003),
+        "Unrelated pickup must appear as mid-goal corridor via FindMediumTermPickup")
+
+    -- Case 2: Nearby ready turn-in (160y) without same-hub sibling beats unrelated pickup (160y)
+    local turnLoc = { uiMapID = 2482, instanceID = 1, x = 54.0, y = 50.0, npcID = 66102, coordSpace = "map" }
+    local pickLoc2 = { uiMapID = 2482, instanceID = 1, x = 46.0, y = 50.0, npcID = 66202, coordSpace = "map" }
+    local g2 = qg:New():BuildFromRecords({
+        [998011] = { questID = 998011, name = "Ready Turnin Nearby", minLevel = 54, questLevel = 57, rewardXP = 6000, zoneMapID = 2482, starters = { turnLoc }, finishers = { turnLoc }, objectives = {} },
+        [998012] = { questID = 998012, name = "Unrelated Pickup Side", minLevel = 54, questLevel = 57, rewardXP = 6000, zoneMapID = 2482, starters = { pickLoc2 }, finishers = { pickLoc2 }, objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 50, locations = { farCampA } } } },
+    })
+    local snap2 = {
+        flavor = "forever", level = 57, faction = "Alliance", position = p118,
+        questLogCap = 40, questLogCount = 15, freeLogSlots = 25,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        activeQuests = { [998011] = { questID = 998011, isComplete = true, objectives = {} } },
+    }
+    oracle:ClearCache()
+    local col2 = lc:Collapse(g2, snap2, {})
+    local plan2 = rs:CreateSolveJob(col2, sc:Build(col2, false), snap2, cfg, oracle):RunToCompletion()
+    assertEq(plan2.orderedNodes[1].id, "turnin:998011",
+        "Nearby ready turn-in must beat equidistant unrelated pickup (got " .. tostring(plan2.orderedNodes[1] and plan2.orderedNodes[1].id) .. ")")
+
+    -- Case 3: Synergistic pickup (same mob ID as active quest) STILL beats active quest so you don't double-farm
+    local g3 = qg:New():BuildFromRecords({
+        [998001] = g1.quests[998001],
+        [998021] = { questID = 998021, name = "Synergy Same-Mob Pickup", minLevel = 54, questLevel = 57, rewardXP = 6000, zoneMapID = 2482, starters = { pickLoc2 }, finishers = { pickLoc2 }, objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 55, locations = { actLoc } } } },
+    })
+    oracle:ClearCache()
+    local col3 = lc:Collapse(g3, snap1, {})
+    local plan3 = rs:CreateSolveJob(col3, sc:Build(col3, false), snap1, cfg, oracle):RunToCompletion()
+    assertEq(plan3.orderedNodes[1].id, "pickup:998021",
+        "Synergistic same-mob pickup must STILL win ahead of active quest (got " .. tostring(plan3.orderedNodes[1] and plan3.orderedNodes[1].id) .. ")")
+
+    -- Case 4: Active quest centroid 220y away, live Questie spawn dot 80y away vs unrelated pickup 150y away -> active quest wins upfront
+    local savedQMap118, savedCache118 = guid._questieMapOverride, guid._questSpawnCache
+    guid._questSpawnCache = {}
+    guid._questieMapOverride = function(qid)
+        if qid == 998031 then
+            return { { uiMapID = 2482, instanceID = 1, x = 52.0, y = 50.0, mapX = 52.0, mapY = 50.0, coordSpace = "map" } } -- 80y from 50,50
+        end
+        return {}
+    end
+    local farObjLoc = { uiMapID = 2482, instanceID = 1, x = 55.5, y = 50.0, npcID = 66401, coordSpace = "map" }   -- 220y from 50,50
+    local nearPickLoc = { uiMapID = 2482, instanceID = 1, x = 46.25, y = 50.0, npcID = 66402, coordSpace = "map" } -- 150y from 50,50
+    local g4 = qg:New():BuildFromRecords({
+        [998031] = { questID = 998031, name = "Wide Spread Camp", minLevel = 54, questLevel = 57, rewardXP = 6000, zoneMapID = 2482, starters = { farObjLoc }, finishers = { farObjLoc }, objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 50, locations = { farObjLoc } } } },
+        [998032] = { questID = 998032, name = "Side Pickup", minLevel = 54, questLevel = 57, rewardXP = 6000, zoneMapID = 2482, starters = { nearPickLoc }, finishers = { nearPickLoc }, objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 50, locations = { farCampA } } } },
+    })
+    local snap4 = {
+        flavor = "forever", level = 57, faction = "Alliance", position = p118,
+        questLogCap = 40, questLogCount = 15, freeLogSlots = 25,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        activeQuests = { [998031] = { questID = 998031, isComplete = false, objectives = { { text = "0/10", finished = false } } } },
+    }
+    oracle:ClearCache()
+    local col4 = lc:Collapse(g4, snap4, {})
+    local plan4 = rs:CreateSolveJob(col4, sc:Build(col4, false), snap4, cfg, oracle):RunToCompletion()
+    assertEq(plan4.orderedNodes[1].id, "obj:998031:1",
+        "Upfront live-spawn edge check must keep active quest ahead of unrelated pickup (got " .. tostring(plan4.orderedNodes[1] and plan4.orderedNodes[1].id) .. ")")
+    guid._questieMapOverride, guid._questSpawnCache = savedQMap118, savedCache118
+
+    -- Case 5: Tier 0 guarantees local active quest & nearby ready turn-in enter candidates even with >25 high-XP clusters
+    local recs5 = {
+        [998001] = g1.quests[998001],
+        [998011] = g2.quests[998011],
+    }
+    for ci = 1, 28 do
+        local cPos = { uiMapID = 2482, instanceID = 1, x = 10 + (ci % 7) * 5, y = 10 + math.floor(ci / 7) * 5, npcID = 67000 + ci, coordSpace = "map" }
+        recs5[998100 + ci] = {
+            questID = 998100 + ci, name = "HighXP Filler " .. ci, minLevel = 54, questLevel = 57, rewardXP = 25000, zoneMapID = 2482,
+            starters = { cPos }, finishers = { cPos },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 15, locations = { cPos } } },
+        }
+    end
+    local g5 = qg:New():BuildFromRecords(recs5)
+    local snap5 = {
+        flavor = "forever", level = 57, faction = "Alliance", position = p118,
+        questLogCap = 40, questLogCount = 15, freeLogSlots = 25,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        activeQuests = {
+            [998001] = { questID = 998001, isComplete = false, objectives = { { text = "0/10", finished = false } } },
+            [998011] = { questID = 998011, isComplete = true, objectives = {} },
+        },
+    }
+    oracle:ClearCache()
+    local col5 = lc:Collapse(g5, snap5, {})
+    local plan5 = rs:CreateSolveJob(col5, sc:Build(col5, false), snap5, cfg, oracle):RunToCompletion()
+    assertTrue(plan5.orderedNodes[1].questID == 998001 or plan5.orderedNodes[1].questID == 998011,
+        "Tier 0 must guarantee local active quest & nearby ready turn-in win ahead of 28 filler high-XP clusters (got " .. tostring(plan5.orderedNodes[1] and plan5.orderedNodes[1].id) .. ")")
+
+    -- Case 6: Geodesic head probes prioritize active quest & ready turn-in ahead of 12 unrelated straight-line pickups
+    local recs6 = {
+        [998001] = g1.quests[998001],
+        [998011] = g2.quests[998011],
+    }
+    for pi = 1, 12 do
+        local pLoc6 = { uiMapID = 2482, instanceID = 1, x = 47.0 + pi * 0.12, y = 47.0 + pi * 0.12, npcID = 68000 + pi, coordSpace = "map" }
+        recs6[998200 + pi] = {
+            questID = 998200 + pi, name = "Probe Filler " .. pi, minLevel = 54, questLevel = 57, rewardXP = 6000, zoneMapID = 2482,
+            starters = { pLoc6 }, finishers = { pLoc6 },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 40, locations = { farCampA } } },
+        }
+    end
+    local g6 = qg:New():BuildFromRecords(recs6)
+    local savedTpAvail, savedTpMeas = tp.IsAvailable, tp.MeasureGeodesicWalkYards
+    tp.IsAvailable = function() return true end
+    local net118 = CR.Navigation.TravelNetwork
+    local wAct6 = net118:ToWorldPos(actLoc)
+    local wTurn6 = net118:ToWorldPos(turnLoc)
+    local probedAct, probedTurn = false, false
+    tp.MeasureGeodesicWalkYards = function(_, wFrom, wTo)
+        if ((wTo.x - wAct6.x) ^ 2 + (wTo.y - wAct6.y) ^ 2) < 900 then probedAct = true end
+        if ((wTo.x - wTurn6.x) ^ 2 + (wTo.y - wTurn6.y) ^ 2) < 900 then probedTurn = true end
+        local d = math.sqrt((wTo.x - wFrom.x) ^ 2 + (wTo.y - wFrom.y) ^ 2)
+        oracle:RecordGeodesicWalkYards(wFrom, wTo, d)
+        return d, true
+    end
+    oracle:ClearCache()
+    local col6 = lc:Collapse(g6, snap5, {})
+    rs:CreateSolveJob(col6, sc:Build(col6, false), snap5, cfg, oracle):RunToCompletion()
+    tp.IsAvailable, tp.MeasureGeodesicWalkYards = savedTpAvail, savedTpMeas
+    assertTrue(probedAct and probedTurn, "Tier 2 geodesic head probe must probe local active quest and ready turn-in despite 12 closer pickups")
+
+    -- Case 7: StabilizePlan drops stale unrelated pickup head (25s) immediately for fresh local active objective (12s) or ready turn-in (12s)
+    local stabPos = { uiMapID = 2482, instanceID = 1, x = 52.7, y = 50.0, mapX = 52.7, mapY = 50.0, coordSpace = "map" }
+    local stalePick = { uiMapID = 2482, instanceID = 1, x = 45.7, y = 50.0, npcID = 69001, coordSpace = "map" } -- ~280y (~25s)
+    local g7 = qg:New():BuildFromRecords({
+        [998001] = g1.quests[998001], -- 55,50 (~92y, ~8.2s)
+        [998042] = { questID = 998042, name = "Stale Unrelated Pickup", minLevel = 54, questLevel = 57, rewardXP = 6000, zoneMapID = 2482, starters = { stalePick }, finishers = { stalePick }, objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 50, locations = { farCampA } } } },
+    })
+    local snap7 = {
+        flavor = "forever", level = 57, faction = "Alliance", position = stabPos,
+        questLogCap = 40, questLogCount = 15, freeLogSlots = 25,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        activeQuests = { [998001] = { questID = 998001, isComplete = false, objectives = { { text = "0/10", finished = false } } } },
+    }
+    oracle:ClearCache()
+    local col7 = lc:Collapse(g7, snap7, {})
+    local freshPlan7 = rs:CreateSolveJob(col7, sc:Build(col7, false), snap7, cfg, oracle):RunToCompletion()
+    local prevPlan7 = {
+        mode = "auto", preset = "leveling", modeSignature = modeSig, originInstanceID = 1,
+        graph = g7, activeQuestIDs = { 998001 },
+        orderedNodes = { g7.nodes["pickup:998042"], g7.nodes["obj:998001:1"] },
+    }
+    local stab7 = rs:StabilizePlan(prevPlan7, freshPlan7, col7, snap7, { forceReplan = false, modeSignature = modeSig, oracle = oracle })
+    assertEq(stab7.orderedNodes[1].id, "obj:998001:1",
+        "StabilizePlan must drop stale unrelated pickup head for closer local active quest (got " .. tostring(stab7.orderedNodes[1] and stab7.orderedNodes[1].id) .. ")")
+    oracle:ClearCache()
+end
+
+do
+    print("[Test 119] Blizzard POI discrepancy defaults over Questie (new zones & NPC/POI pins)")
+
+    local CR = _G.ChronoRoute
+    local reg = assert(CR.Providers and CR.Providers.Registry, "ProviderRegistry required")
+    local guid = assert(CR.Navigation and CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local qg = assert(CR.Graph and CR.Graph.QuestGraph, "QuestGraph required")
+    local tp = assert(CR.Navigation and CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+    local arr = assert(CR.Navigation.Arrow, "Arrow required")
+    local rqt = assert(CR.Automation.RouteQuestTracker, "RouteQuestTracker required")
+    local td = assert(CR.UI and CR.UI.TrackerDock, "TrackerDock required")
+
+    local savedCQL = _G.C_QuestLog
+    local savedCQuestLine = _G.C_QuestLine
+    local savedPoiFn = _G.QuestPOIGetIconInfo
+    local savedSpawnCache = guid._questSpawnCache
+    local savedQMapOvr = guid._questieMapOverride
+    local savedReqPath, savedCancel = tp.RequestPath, tp.Cancel
+    local savedMLSetAreas, savedMLSetRoute, savedMLSetTgt = ml.SetObjectiveAreas, ml.SetRoute, ml.SetTargetMarker
+    local savedArrSet, savedRqtOn, savedRqtHi, savedTDRef = arr.SetTarget, rqt.OnPlanUpdated, rqt.UpdateActiveHighlights, td.Refresh
+    local savedPlan, savedSnap, savedAreaRes = CR.currentPlan, CR.lastSnapshot, CR.lastAreaRes
+    local savedAreasKey, savedAreasRes, savedPoiSig = eb._lastAreasKey, eb._lastAreasResult, eb._lastActiveNativePOISig
+
+    -- Case 1 & 2: Temporary high-priority Questie-like dummy provider overridden by NativeAPI Blizzard pins
+    local qTurnID, qPickID = 999119, 999120
+    local dummyProv = {
+        name = "_TestDummy119",
+        priority = 200,
+        IsAvailable = function() return true end,
+        CollectQuests = function()
+            return {
+                [qTurnID] = {
+                    questID = qTurnID, name = "Hyjal Stale Turnin", zoneMapID = 2482, minLevel = 54, questLevel = 57,
+                    starters = { { uiMapID = 2482, instanceID = 1, x = 30.0, y = 30.0, npcID = 77101, coordSpace = "map" } },
+                    finishers = { { uiMapID = 2482, instanceID = 1, x = 30.0, y = 30.0, npcID = 77101, coordSpace = "map" } },
+                    objectives = {},
+                },
+                [qPickID] = {
+                    questID = qPickID, name = "Hyjal Stale Pickup", zoneMapID = 2482, minLevel = 54, questLevel = 57,
+                    starters = { { uiMapID = 2482, instanceID = 1, x = 35.0, y = 35.0, npcID = 77102, coordSpace = "map" } },
+                    finishers = { { uiMapID = 2482, instanceID = 1, x = 60.0, y = 60.0, npcID = 77103, coordSpace = "map" } },
+                    objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 2482, instanceID = 1, x = 55.0, y = 55.0, coordSpace = "map" } } } },
+                },
+            }
+        end,
+    }
+    reg:Register(dummyProv)
+
+    _G.C_QuestLog = {
+        GetNextWaypoint = function(qID)
+            if qID == qTurnID then return 2482, 0.485, 0.735 end
+            return nil
+        end,
+        GetNextWaypointForMap = function() return nil end,
+        GetQuestsOnMap = function() return {} end,
+    }
+    _G.C_QuestLine = {
+        GetAvailableQuestLines = function(mapID)
+            if mapID == 2482 then
+                return { { questID = qPickID, questName = "Hyjal Stale Pickup", x = 0.482, y = 0.857 } }
+            end
+            return {}
+        end,
+    }
+    _G.QuestPOIGetIconInfo = nil
+
+    local snap119 = {
+        flavor = "forever", level = 57, faction = "Alliance",
+        position = { uiMapID = 2482, instanceID = 1, x = 45.0, y = 70.0, mapX = 45.0, mapY = 70.0, coordSpace = "map" },
+        activeQuests = {
+            [qTurnID] = { questID = qTurnID, title = "Hyjal Stale Turnin", level = 57, isComplete = true, objectives = {} },
+        },
+    }
+    local recs119 = reg:CollectQuests(snap119)
+    local recTurn = recs119[qTurnID]
+    assertTrue(recTurn and recTurn.finishers and recTurn.finishers[1]
+        and recTurn.finishers[1].isNativePOI == true
+        and math.abs(recTurn.finishers[1].x - 48.5) < 0.05
+        and math.abs(recTurn.finishers[1].y - 73.5) < 0.05,
+        "Case 1: Registry merge must default ready turn-in finisher to Blizzard POI (48.5, 73.5) in new zone 2482")
+
+    local capturedTgt = nil
+    tp.RequestPath = function(_, _, toPos) capturedTgt = toPos end
+    tp.Cancel = function() end
+    ml.SetObjectiveAreas = function(s, areas) s.objectiveAreas = areas end
+    ml.SetRoute = function() end
+    ml.SetTargetMarker = function(_, tgt) capturedTgt = tgt or capturedTgt end
+    arr.SetTarget = function(_, tgt) capturedTgt = tgt or capturedTgt end
+    rqt.OnPlanUpdated = function() end
+    rqt.UpdateActiveHighlights = function() end
+    td.Refresh = function() end
+
+    local gTurnStale = qg:New():BuildFromRecords({
+        [qTurnID] = {
+            questID = qTurnID, name = "Hyjal Stale Turnin", zoneMapID = 2482,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 30.0, y = 30.0, coordSpace = "map" } },
+            finishers = { { uiMapID = 2482, instanceID = 1, x = 30.0, y = 30.0, coordSpace = "map" } },
+            objectives = {},
+        },
+    })
+    local staleTurnPlan = {
+        mode = "auto", preset = "leveling", graph = gTurnStale,
+        orderedNodes = { gTurnStale.nodes["turnin:" .. qTurnID] },
+    }
+    eb._lastAreasKey = nil
+    eb._lastAreasResult = nil
+    eb._lastActiveNativePOISig = {}
+    eb:DispatchPlan(staleTurnPlan, snap119)
+    assertTrue(capturedTgt and capturedTgt.isNativePOI == true
+        and math.abs((capturedTgt.mapX or capturedTgt.x) - 48.5) < 0.05
+        and math.abs((capturedTgt.mapY or capturedTgt.y) - 73.5) < 0.05,
+        "Case 1b: EventBus PrimaryLoc must route ready turn-in to Blizzard ? POI (48.5, 73.5) over stale Questie node")
+
+    local recPick = recs119[qPickID]
+    assertTrue(recPick and recPick.starters and recPick.starters[1]
+        and recPick.starters[1].isNativePOI == true
+        and math.abs(recPick.starters[1].x - 48.2) < 0.05
+        and math.abs(recPick.starters[1].y - 85.7) < 0.05,
+        "Case 2a: C_QuestLine available pin must normalize 0..1->0..100 & override Questie starter to (48.2, 85.7)")
+    assertTrue(recPick and recPick.finishers and recPick.finishers[1]
+        and math.abs(recPick.finishers[1].x - 60.0) < 0.05,
+        "Case 2b: C_QuestLine available pin must NOT overwrite Questie finisher (60.0, 60.0)")
+
+    -- Remove temporary dummy provider cleanly
+    for i = #reg.providers, 1, -1 do
+        if reg.providers[i] and reg.providers[i].name == "_TestDummy119" then
+            table.remove(reg.providers, i)
+        end
+    end
+
+    -- Case 3: Single-pin Questie objective discrepancy in new zone 2482 (100y apart -> > 40y -> Blizzard POI wins)
+    guid._questSpawnCache = {}
+    guid._questieMapOverride = function(qid)
+        if qid == 999121 then
+            return { { uiMapID = 2482, instanceID = 1, x = 40.0, y = 50.0, mapX = 40.0, mapY = 50.0, coordSpace = "map" } }
+        end
+        return {}
+    end
+    _G.C_QuestLog.GetNextWaypoint = function(qid)
+        if qid == 999121 then return 2482, 0.425, 0.500 end
+        return nil
+    end
+    _G.C_QuestLog.GetNextWaypointForMap = function(qid, mID)
+        if qid == 999121 and mID == 2482 then return 0.425, 0.500 end
+        return nil
+    end
+    local gSingle = qg:New():BuildFromRecords({
+        [999121] = {
+            questID = 999121, name = "Single Pin Discrepancy", zoneMapID = 2482,
+            objectives = { { index = 1, kind = "object", locations = { { uiMapID = 2482, instanceID = 1, x = 40.0, y = 50.0, coordSpace = "map" } } } },
+        },
+    })
+    local snapSingle = {
+        flavor = "forever", level = 57, faction = "Alliance",
+        position = { uiMapID = 2482, instanceID = 1, x = 40.1, y = 50.0, mapX = 40.1, mapY = 50.0, coordSpace = "map" },
+        activeQuests = { [999121] = { questID = 999121, isComplete = false, objectives = { { text = "0/1", finished = false } } } },
+    }
+    local areasSingle = guid:BuildObjectiveAreas(gSingle.nodes["obj:999121:1"], { graph = gSingle, orderedNodes = { gSingle.nodes["obj:999121:1"] } }, snapSingle.position, snapSingle)
+    assertTrue(areasSingle and areasSingle[1] and areasSingle[1].fromNativePOI == true
+        and areasSingle[1].isPrimary == true and areasSingle[1].nativePOILocked == true
+        and math.abs(areasSingle[1].center.mapX - 42.5) < 0.1,
+        string.format("Case 3: Single Questie pin 100y off in zone 2482 must default primary area to Blizzard POI (42.5, 50.0) [got n=%s fromNat=%s pri=%s lock=%s mx=%s]",
+            tostring(areasSingle and #areasSingle),
+            tostring(areasSingle and areasSingle[1] and areasSingle[1].fromNativePOI),
+            tostring(areasSingle and areasSingle[1] and areasSingle[1].isPrimary),
+            tostring(areasSingle and areasSingle[1] and areasSingle[1].nativePOILocked),
+            tostring(areasSingle and areasSingle[1] and areasSingle[1].center and areasSingle[1].center.mapX)))
+
+    -- Case 4: Multi-spawn mob cloud agreement (<= 140y) preserves golden Questie hunting polygon
+    guid._questSpawnCache = {}
+    local cloudLocs = {
+        { uiMapID = 2482, instanceID = 1, x = 49.5, y = 49.5, mapX = 49.5, mapY = 49.5, coordSpace = "map" },
+        { uiMapID = 2482, instanceID = 1, x = 50.5, y = 49.5, mapX = 50.5, mapY = 49.5, coordSpace = "map" },
+        { uiMapID = 2482, instanceID = 1, x = 49.5, y = 50.5, mapX = 49.5, mapY = 50.5, coordSpace = "map" },
+        { uiMapID = 2482, instanceID = 1, x = 50.5, y = 50.5, mapX = 50.5, mapY = 50.5, coordSpace = "map" },
+    }
+    guid._questieMapOverride = function(qid)
+        if qid == 999122 then return cloudLocs end
+        return {}
+    end
+    _G.C_QuestLog.GetNextWaypoint = function(qid)
+        if qid == 999122 then return 2482, 0.510, 0.500 end
+        return nil
+    end
+    _G.C_QuestLog.GetNextWaypointForMap = function(qid, mID)
+        if qid == 999122 and mID == 2482 then return 0.510, 0.500 end
+        return nil
+    end
+    local gCloud = qg:New():BuildFromRecords({
+        [999122] = {
+            questID = 999122, name = "Mob Cloud Quest", zoneMapID = 2482,
+            objectives = { { index = 1, kind = "kill", locations = cloudLocs } },
+        },
+    })
+    local areasCloud = guid:BuildObjectiveAreas(gCloud.nodes["obj:999122:1"], { graph = gCloud, orderedNodes = { gCloud.nodes["obj:999122:1"] } }, snapSingle.position, snapSingle)
+    assertTrue(areasCloud and areasCloud[1] and areasCloud[1].fromNativePOI ~= true
+        and areasCloud[1].nativePOILocked == true and areasCloud[1].spawnCount == 4,
+        "Case 4: Multi-spawn mob cloud with agreeing Blizzard POI must preserve 4-mob golden polygon")
+
+    -- Case 5: Cross-zone guard prevents GetNextWaypointForMap from leaking zone-exit portal
+    _G.C_QuestLog.GetNextWaypoint = function(qid)
+        if qid == 999123 then return 1448, 0.50, 0.50 end
+        return nil
+    end
+    _G.C_QuestLog.GetNextWaypointForMap = function(qid, mID)
+        if qid == 999123 and mID == 2482 then return 0.12, 0.85 end
+        return nil
+    end
+    _G.C_QuestLog.GetQuestsOnMap = function(mID)
+        if mID == 2482 then return { { questID = 999123, x = 0.12, y = 0.85 } } end
+        return {}
+    end
+    local xZonePOIs = guid:QueryNativeQuestPOI(999123, 2482)
+    assertEq(#xZonePOIs, 0, "Case 5: QueryNativeQuestPOI(qID, 2482) must NOT leak zone-exit portal when GetNextWaypoint says map 1448")
+
+    -- Restore globals & caches cleanly
+    _G.C_QuestLog = savedCQL
+    _G.C_QuestLine = savedCQuestLine
+    _G.QuestPOIGetIconInfo = savedPoiFn
+    guid._questSpawnCache = savedSpawnCache
+    guid._questieMapOverride = savedQMapOvr
+    tp.RequestPath, tp.Cancel = savedReqPath, savedCancel
+    ml.SetObjectiveAreas, ml.SetRoute, ml.SetTargetMarker = savedMLSetAreas, savedMLSetRoute, savedMLSetTgt
+    arr.SetTarget, rqt.OnPlanUpdated, rqt.UpdateActiveHighlights, td.Refresh = savedArrSet, savedRqtOn, savedRqtHi, savedTDRef
+    CR.currentPlan, CR.lastSnapshot, CR.lastAreaRes = savedPlan, savedSnap, savedAreaRes
+    eb._lastAreasKey, eb._lastAreasResult, eb._lastActiveNativePOISig = savedAreasKey, savedAreasRes, savedPoiSig
+    ml.objectiveAreas = nil
+end
+
+do
+    print("[Test 120] Simultaneous geodesic comparison across mountain cliffs (Hyjal Windswept Wards vs Oldstone/south turn-ins)")
+
+    local CR = _G.ChronoRoute
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local net = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local cfg = { mode = "auto", autoPreset = "leveling" }
+    local modeSig = rs:ComputeModeSignature(cfg)
+
+    local savedTpAvail, savedTpMeas = tp.IsAvailable, tp.MeasureGeodesicWalkYards
+    local savedLibStub = _G.LibStub
+
+    -- Case 1: 14 closer straight-line unrelated pickups + Windswept Wards (455y straight, 3400y cliff geodesic)
+    -- vs Oldstone (96131, 980y geodesic) & south-ridge turn-in (999201, 1050y geodesic) -> probes >12 and picks turn-in
+    local pHyjal = { uiMapID = 2482, instanceID = 1, x = 61.7, y = 61.6, mapX = 61.7, mapY = 61.6, coordSpace = "map" }
+    local locWindswept = { uiMapID = 2482, instanceID = 1, x = 50.84, y = 58.22, mapX = 50.84, mapY = 58.22, npcID = 249220, coordSpace = "map" }
+    local locOldstone = { uiMapID = 2482, instanceID = 1, x = 73.34, y = 81.88, mapX = 73.34, mapY = 81.88, npcID = 256222, coordSpace = "map" }
+    local locSouthTurn = { uiMapID = 2482, instanceID = 1, x = 53.0, y = 81.0, mapX = 53.0, mapY = 81.0, npcID = 77901, coordSpace = "map" }
+
+    local recs1 = {
+        [93827] = {
+            questID = 93827, name = "Windswept Wards", minLevel = 54, questLevel = 58, rewardXP = 8000, zoneMapID = 2482,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 18.52, y = 78.6, coordSpace = "map" } },
+            finishers = { { uiMapID = 2482, instanceID = 1, x = 18.52, y = 78.6, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "loot", estimatedWorkSeconds = 50, locations = { locWindswept } } },
+        },
+        [96131] = {
+            questID = 96131, name = "An Oldstone But An Old Friend", minLevel = 54, questLevel = 58, rewardXP = 6000, zoneMapID = 2482,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 48.26, y = 85.72, coordSpace = "map" } },
+            finishers = { locOldstone },
+            objectives = {},
+        },
+        [999201] = {
+            questID = 999201, name = "South Ridge Turnin", minLevel = 54, questLevel = 58, rewardXP = 6000, zoneMapID = 2482,
+            starters = { locSouthTurn },
+            finishers = { locSouthTurn },
+            objectives = {},
+        },
+    }
+    -- 14 closer straight-line pickups arranged on a 130-750y grid around (61.7, 61.6) so all fall in distinct 40y buckets
+    for i = 1, 14 do
+        local ang = (i / 14) * math.pi * 2
+        local r = 3.2 + (i % 4) * 2.2 -- ~128y to 392y straight-line
+        local px = 61.7 + math.cos(ang) * r
+        local py = 61.6 + math.sin(ang) * r
+        local pLoc = { uiMapID = 2482, instanceID = 1, x = px, y = py, mapX = px, mapY = py, npcID = 78000 + i, coordSpace = "map" }
+        recs1[999300 + i] = {
+            questID = 999300 + i, name = "Nearby Distractor Pickup " .. i, minLevel = 54, questLevel = 57, rewardXP = 5000, zoneMapID = 2482,
+            starters = { pLoc }, finishers = { pLoc },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 40, locations = { { uiMapID = 2482, instanceID = 1, x = 20.0, y = 20.0, coordSpace = "map" } } } },
+        }
+    end
+
+    local g1 = qg:New():BuildFromRecords(recs1)
+    local snap1 = {
+        flavor = "forever", level = 58, faction = "Alliance", position = pHyjal,
+        questLogCap = 40, questLogCount = 15, freeLogSlots = 25,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        activeQuests = {
+            [93827] = { questID = 93827, isComplete = false, objectives = { { text = "0/16", finished = false } } },
+            [96131] = { questID = 96131, isComplete = true, objectives = {} },
+            [999201] = { questID = 999201, isComplete = true, objectives = {} },
+        },
+    }
+
+    local wWindswept = net:ToWorldPos(locWindswept)
+    local wOldstone = net:ToWorldPos(locOldstone)
+    local wSouth = net:ToWorldPos(locSouthTurn)
+    local probeCount1 = 0
+    local probedOldstone, probedSouth = false, false
+
+    tp.IsAvailable = function() return true end
+    tp.MeasureGeodesicWalkYards = function(_, wFrom, wTo)
+        probeCount1 = probeCount1 + 1
+        local d
+        if ((wTo.x - wWindswept.x) ^ 2 + (wTo.y - wWindswept.y) ^ 2) < 900 then
+            d = 3400 -- ~303s switchback around mountain
+        elseif ((wTo.x - wOldstone.x) ^ 2 + (wTo.y - wOldstone.y) ^ 2) < 900 then
+            probedOldstone = true
+            d = 980 -- ~87s
+        elseif ((wTo.x - wSouth.x) ^ 2 + (wTo.y - wSouth.y) ^ 2) < 900 then
+            probedSouth = true
+            d = 1050 -- ~93s
+        else
+            d = 2200 -- distractors separated by terrain
+        end
+        oracle:RecordGeodesicWalkYards(wFrom, wTo, d)
+        return d, true
+    end
+
+    oracle:ClearCache()
+    local col1 = lc:Collapse(g1, snap1, {})
+    local plan1 = rs:CreateSolveJob(col1, sc:Build(col1, false), snap1, cfg, oracle):RunToCompletion()
+    assertTrue(probeCount1 > 12, "Case 1: Must run >12 simultaneous head probes across candidates (got " .. tostring(probeCount1) .. ")")
+    assertTrue(probedOldstone and probedSouth, "Case 1: Must probe both Oldstone (96131) and South Turnin (999201)")
+    assertTrue(plan1.orderedNodes[1].questID == 96131 or plan1.orderedNodes[1].questID == 999201,
+        "Case 1: Must pick closer geodesic turn-in ahead of mountain-blocked Windswept Wards (got " .. tostring(plan1.orderedNodes[1] and plan1.orderedNodes[1].id) .. ")")
+
+    -- Case 2: areaFocusBonus cliff guard (300y straight-line active quest with 2600y geodesic vs 900y turn-in)
+    local cliffObjLoc = { uiMapID = 2482, instanceID = 1, x = 54.2, y = 61.6, mapX = 54.2, mapY = 61.6, npcID = 77902, coordSpace = "map" } -- 300y straight
+    local wCliffObj = net:ToWorldPos(cliffObjLoc)
+    local recs2 = {
+        [999202] = {
+            questID = 999202, name = "Across Sheer Cliff Active", minLevel = 54, questLevel = 58, rewardXP = 8000, zoneMapID = 2482,
+            starters = { cliffObjLoc }, finishers = { cliffObjLoc },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 50, locations = { cliffObjLoc } } },
+        },
+        [999203] = {
+            questID = 999203, name = "Walkable Ready Turnin", minLevel = 54, questLevel = 58, rewardXP = 6000, zoneMapID = 2482,
+            starters = { locOldstone }, finishers = { locOldstone }, objectives = {},
+        },
+    }
+    local g2 = qg:New():BuildFromRecords(recs2)
+    local snap2 = {
+        flavor = "forever", level = 58, faction = "Alliance", position = pHyjal,
+        questLogCap = 40, questLogCount = 15, freeLogSlots = 25,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        activeQuests = {
+            [999202] = { questID = 999202, isComplete = false, objectives = { { text = "0/10", finished = false } } },
+            [999203] = { questID = 999203, isComplete = true, objectives = {} },
+        },
+    }
+    tp.MeasureGeodesicWalkYards = function(_, wFrom, wTo)
+        local d = (((wTo.x - wCliffObj.x) ^ 2 + (wTo.y - wCliffObj.y) ^ 2) < 900) and 2600 or 900
+        oracle:RecordGeodesicWalkYards(wFrom, wTo, d)
+        return d, true
+    end
+    oracle:ClearCache()
+    local col2 = lc:Collapse(g2, snap2, {})
+    local plan2 = rs:CreateSolveJob(col2, sc:Build(col2, false), snap2, cfg, oracle):RunToCompletion()
+    assertEq(plan2.orderedNodes[1].id, "turnin:999203",
+        "Case 2: Cliff guard must prevent straight-line areaFocusBonus from beating 900y walkable turn-in (got " .. tostring(plan2.orderedNodes[1] and plan2.orderedNodes[1].id) .. ")")
+
+    -- Case 3: StabilizePlan same-zone geodesic escape hatch immediately drops committed Windswept Wards (3400y) for Oldstone (980y)
+    tp.IsAvailable = function() return false end
+    oracle:ClearCache()
+    oracle:RecordGeodesicWalkYards(pHyjal, locWindswept, 3400)
+    oracle:RecordGeodesicWalkYards(pHyjal, locOldstone, 980)
+    local g3 = qg:New():BuildFromRecords({
+        [93827] = recs1[93827],
+        [96131] = recs1[96131],
+    })
+    local snap3 = {
+        flavor = "forever", level = 58, faction = "Alliance", position = pHyjal,
+        questLogCap = 40, questLogCount = 15, freeLogSlots = 25,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        activeQuests = {
+            [93827] = { questID = 93827, isComplete = false, objectives = { { text = "0/16", finished = false } } },
+            [96131] = { questID = 96131, isComplete = true, objectives = {} },
+        },
+    }
+    local col3 = lc:Collapse(g3, snap3, {})
+    local freshPlan3 = rs:CreateSolveJob(col3, sc:Build(col3, false), snap3, cfg, oracle):RunToCompletion()
+    assertEq(freshPlan3.orderedNodes[1].id, "turnin:96131", "Case 3 setup: fresh plan must lead with turnin:96131")
+    local prevPlan3 = {
+        mode = "auto", preset = "leveling", modeSignature = modeSig, originInstanceID = 1,
+        graph = g3, activeQuestIDs = { 93827, 96131 },
+        orderedNodes = { g3.nodes["obj:93827:1"], g3.nodes["turnin:96131"] },
+    }
+    local stab3 = rs:StabilizePlan(prevPlan3, freshPlan3, col3, snap3, { forceReplan = false, modeSignature = modeSig, oracle = oracle })
+    assertEq(stab3.orderedNodes[1].id, "turnin:96131",
+        "Case 3: StabilizePlan geodesic escape hatch must drop committed 3400y cliff route for 980y turnin:96131 (got " .. tostring(stab3.orderedNodes[1] and stab3.orderedNodes[1].id) .. ")")
+
+    -- Case 4: Shared batchCache enforces uniform style="fastest" and danger=false for MeasureGeodesicWalkYards
+    tp.IsAvailable, tp.MeasureGeodesicWalkYards = savedTpAvail, savedTpMeas
+    oracle:ClearCache()
+    local capturedOpts = nil
+    local batchTok = {}
+    local fakeEngine = {
+        HasMap = function(inst) return inst == 1 end,
+        Route = function(inst, fromA, toA, opts)
+            capturedOpts = opts
+            return { state = "ready", yards = 980, path = { fromA, toA } }
+        end,
+    }
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then
+            return { ForeverNavigation = fakeEngine }
+        end
+        if type(savedLibStub) == "function" then
+            return savedLibStub(name)
+        end
+        return nil
+    end
+    local yards4, fresh4 = tp:MeasureGeodesicWalkYards(pHyjal, locOldstone, snap3, nil, batchTok)
+    assertTrue(fresh4 == true and yards4 == 980, "Case 4: MeasureGeodesicWalkYards must return probed yards")
+    assertTrue(capturedOpts and capturedOpts.style == "fastest" and capturedOpts.danger == false and capturedOpts.batch == batchTok,
+        "Case 4: Batch probe must use uniform style='fastest', danger=false, and pass shared batch token")
+
+    _G.LibStub = savedLibStub
+    tp.IsAvailable, tp.MeasureGeodesicWalkYards = savedTpAvail, savedTpMeas
+    oracle:ClearCache()
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

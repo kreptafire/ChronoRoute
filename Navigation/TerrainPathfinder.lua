@@ -1116,7 +1116,8 @@ function TerrainPathfinder:MeasureGeodesicWalkYards(fromPos, toPos, snapshot, yi
     local isGhost = IsGhostSnapshot(snapshot)
     local rawLevel = (snapshot and type(snapshot.level) == "number" and snapshot.level > 0) and snapshot.level or nil
     local faction = (snapshot and snapshot.faction) or "Alliance"
-    local avoidProfile = self:ComputeMobAvoidanceProfile(inst, wFrom, wTo, snapshot, nil, engine)
+    local isBatchProbe = (batchCache ~= nil)
+    local avoidProfile = (not isBatchProbe) and self:ComputeMobAvoidanceProfile(inst, wFrom, wTo, snapshot, nil, engine) or nil
     local fromArg = {
         instanceID = inst,
         x = wFrom.x,
@@ -1130,19 +1131,23 @@ function TerrainPathfinder:MeasureGeodesicWalkYards(fromPos, toPos, snapshot, yi
         z = toPos.z or wTo.z,
     }
     local probeOpts = {
-        style = avoidProfile.style,
+        style = isBatchProbe and "fastest" or avoidProfile.style,
         waterWalking = (isGhost == true),
         walkingOrigin = fromArg,
         walkingGoal = toArg,
         quick = true,
         batch = batchCache,
     }
-    if isGhost then
+    if isGhost or isBatchProbe then
         probeOpts.danger = false
+        if not isGhost then
+            probeOpts.profile = faction
+            probeOpts.level = rawLevel or 1
+        end
     else
         probeOpts.profile = faction
         probeOpts.level = rawLevel or 1
-        if avoidProfile.dangerOverrides then
+        if avoidProfile and avoidProfile.dangerOverrides then
             probeOpts.dangerOverrides = avoidProfile.dangerOverrides
         end
     end

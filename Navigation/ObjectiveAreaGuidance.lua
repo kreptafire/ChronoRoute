@@ -13,6 +13,7 @@ Guidance.RETARGET_HYSTERESIS = 35
 Guidance.AREA_CLUSTER_LINK_YARDS = 230
 Guidance.CONTOUR_RADIUS_YARDS = 85
 Guidance.SINGLE_POINT_RADIUS_YARDS = 95
+Guidance.NATIVE_POI_SINGLE_RADIUS_YARDS = 45
 Guidance.MIN_AREA_RADIUS_YARDS = 70
 Guidance.MAX_OBJECTIVE_AREAS = 6
 Guidance.ENTERED_AREA_RADIUS = 155
@@ -254,9 +255,37 @@ function Guidance:Evaluate(activeNode, playerPos, graph, objectiveAreas, snapsho
                 }
             end
         end
+        if objectiveAreas[1] and objectiveAreas[1].fromNativePOI == true then
+            local tgt = objectiveAreas[1].steerTarget or objectiveAreas[1].center
+            if tgt then
+                return {
+                    mode = "move_to_area",
+                    suppress = false,
+                    target = tgt,
+                    questName = qName,
+                    label = "Go to: " .. qName,
+                }
+            end
+        end
     end
 
     local locs = activeNode.locations or {}
+    local needsLiveNativePOI = (#locs == 0)
+    if not needsLiveNativePOI then
+        needsLiveNativePOI = true
+        for _, loc in ipairs(locs) do
+            if not (loc and loc.isNativePOI == true) then
+                needsLiveNativePOI = false
+                break
+            end
+        end
+    end
+    if needsLiveNativePOI and qID and self.QueryNativeQuestPOI then
+        local livePOIs = self:QueryNativeQuestPOI(qID, targetMap)
+        if type(livePOIs) == "table" and #livePOIs > 0 then
+            locs = livePOIs
+        end
+    end
 
     if #locs == 0 then
         return { mode = "normal", suppress = false }
@@ -590,6 +619,14 @@ function Guidance:GetQuestSpawnPoints(questID, nodes, graph, uiMapID, snapshot)
         end
     end
 
+    local nativePOIs = (uiMapID and self.QueryNativeQuestPOI) and self:QueryNativeQuestPOI(questID, uiMapID) or {}
+    local hasLiveNativePOI = #nativePOIs > 0
+    if hasLiveNativePOI then
+        for _, pt in ipairs(nativePOIs) do
+            pushPt(pt)
+        end
+    end
+
     for _, pt in ipairs(self:QueryQuestieMapObjectiveDots(questID, uiMapID)) do
         pushPt(pt)
     end
@@ -600,8 +637,10 @@ function Guidance:GetQuestSpawnPoints(questID, nodes, graph, uiMapID, snapshot)
 
     local function collectLoc(loc, defaultKind)
         if not loc then return end
-        if not uiMapID or not loc.uiMapID or loc.uiMapID == uiMapID then
-            pushPt(loc)
+        if not (hasLiveNativePOI and loc.isNativePOI == true) then
+            if not uiMapID or not loc.uiMapID or loc.uiMapID == uiMapID then
+                pushPt(loc)
+            end
         end
         local prefKind = (defaultKind == "interact" or defaultKind == "object") and "object" or "npc"
         if loc.objID and not seenEntities["obj:" .. tostring(loc.objID)] then
@@ -662,19 +701,22 @@ function Guidance:GetQuestSpawnPoints(questID, nodes, graph, uiMapID, snapshot)
 end
 
 function Guidance:QueryNativeQuestPOI(questID, uiMapID)
-    if type(questID) ~= "number" or questID <= 0 or type(uiMapID) ~= "number" or uiMapID <= 0 then
+    if type(questID) ~= "number" or questID <= 0 then
         return {}
     end
     local cql = _G.C_QuestLog
-    if type(cql) ~= "table" then
+    local hasPoiFn = type(_G.QuestPOIGetIconInfo) == "function"
+    if type(cql) ~= "table" and not hasPoiFn then
         return {}
     end
     local out = {}
     local seen = {}
-    local instID = InferInstanceID(uiMapID)
 
-    local function pushNorm(wx, wy, m)
-        if type(wx) ~= "number" or type(wy) ~= "number" or type(m) ~= "number" or m ~= uiMapID then
+    local function pushNorm(wx, wy, m, isNextWp)
+        if type(wx) ~= "number" or type(wy) ~= "number" or type(m) ~= "number" or m <= 0 then
+            return
+        end
+        if uiMapID and m ~= uiMapID then
             return
         end
         local sx = (wx >= 0 and wx <= 1 and wy >= 0 and wy <= 1) and (wx * 100) or wx
@@ -687,40 +729,59 @@ function Guidance:QueryNativeQuestPOI(questID, uiMapID)
             seen[key] = true
             out[#out + 1] = {
                 uiMapID = m,
-                instanceID = instID,
+                instanceID = InferInstanceID(m),
                 x = sx,
                 y = sy,
                 mapX = sx,
                 mapY = sy,
                 coordSpace = "map",
+                isNativePOI = true,
+                isNextWaypoint = isNextWp or nil,
             }
         end
     end
 
-    if type(cql.GetNextWaypointForMap) == "function" then
-        local okWM, wx, wy = pcall(cql.GetNextWaypointForMap, questID, uiMapID)
-        if okWM then
-            pushNorm(wx, wy, uiMapID)
-        end
-    end
-    if type(cql.GetNextWaypoint) == "function" then
+    local knownOtherMap = false
+    if type(cql) == "table" and type(cql.GetNextWaypoint) == "function" then
         local okW, r1, r2, r3 = pcall(cql.GetNextWaypoint, questID)
         if okW then
             if type(r3) == "number" then
-                pushNorm(r2, r3, r1)
-            elseif type(r1) == "number" and type(r2) == "number" then
-                pushNorm(r1, r2, uiMapID)
+                if type(r1) == "number" and r1 > 0 then
+                    if uiMapID and r1 ~= uiMapID then
+                        knownOtherMap = true
+                    else
+                        pushNorm(r2, r3, r1, true)
+                    end
+                end
+            elseif uiMapID and type(r1) == "number" and type(r2) == "number" then
+                pushNorm(r1, r2, uiMapID, true)
             end
         end
     end
-    if type(cql.GetQuestsOnMap) == "function" then
-        local okM, mapQuests = pcall(cql.GetQuestsOnMap, uiMapID)
+    if knownOtherMap then
+        return {}
+    end
+    if type(cql) == "table" and uiMapID and type(cql.GetNextWaypointForMap) == "function" then
+        local okWM, wx, wy = pcall(cql.GetNextWaypointForMap, questID, uiMapID)
+        if okWM then
+            pushNorm(wx, wy, uiMapID, true)
+        end
+    end
+    local effMap = uiMapID or (out[1] and out[1].uiMapID)
+    if type(cql) == "table" and effMap and type(cql.GetQuestsOnMap) == "function" then
+        local okM, mapQuests = pcall(cql.GetQuestsOnMap, effMap)
         if okM and type(mapQuests) == "table" then
             for _, info in ipairs(mapQuests) do
                 if type(info) == "table" and info.questID == questID then
-                    pushNorm(info.x, info.y, uiMapID)
+                    pushNorm(info.x, info.y, effMap, false)
                 end
             end
+        end
+    end
+    if hasPoiFn and effMap then
+        local okP, _, px, py = pcall(_G.QuestPOIGetIconInfo, questID)
+        if okP and type(px) == "number" and type(py) == "number" then
+            pushNorm(px, py, effMap, false)
         end
     end
     return out
@@ -1055,6 +1116,12 @@ function Guidance:ReRankAreasForPlayer(areas, playerPos)
     if type(areas) ~= "table" or #areas < 2 or not playerPos then
         return false
     end
+    if areas[1] and areas[1].nativePOILocked == true then
+        local _, pt = self:DistanceToArea(playerPos, areas[1])
+        areas[1].isPrimary = true
+        areas[1].steerTarget = pt or areas[1].center
+        return false
+    end
     local dists = {}
     local closests = {}
     local bestIdx = 1
@@ -1169,6 +1236,12 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
 
     local rawPoints = {}
     local fromQuestiePins = false
+    local fromNativePOI = false
+    local nativePOIs = (qID and self.QueryNativeQuestPOI) and self:QueryNativeQuestPOI(qID, targetUiMapID) or {}
+    if not targetUiMapID and nativePOIs[1] and nativePOIs[1].uiMapID then
+        targetUiMapID = nativePOIs[1].uiMapID
+        targetInstID = nativePOIs[1].instanceID or InferInstanceID(targetUiMapID)
+    end
     local reqStep = qID and self:ResolveMissingSourceItemStep(qID, rec, snapshot, targetUiMapID) or nil
     if reqStep and type(reqStep.spawns) == "table" and #reqStep.spawns > 0 then
         rawPoints = reqStep.spawns
@@ -1177,10 +1250,20 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
             targetInstID = InferInstanceID(targetUiMapID)
         end
     else
+        local hasStaticNonNativeLocs = false
+        for _, item in ipairs(collected) do
+            if not (item.loc and item.loc.isNativePOI == true) then
+                hasStaticNonNativeLocs = true
+                break
+            end
+        end
         local questieDots = qID and self:QueryQuestieMapObjectiveDots(qID, targetUiMapID) or {}
         if #questieDots > 0 then
             rawPoints = questieDots
             fromQuestiePins = true
+        elseif not hasStaticNonNativeLocs and #nativePOIs > 0 then
+            rawPoints = nativePOIs
+            fromNativePOI = true
         else
             if #collected == 0 then
                 return nil
@@ -1189,8 +1272,10 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
             local seenEntities = {}
             for _, item in ipairs(collected) do
                 local loc = item.loc
-                if not targetUiMapID or not loc.uiMapID or loc.uiMapID == targetUiMapID then
-                    rawPoints[#rawPoints + 1] = loc
+                if not (loc.isNativePOI == true and #nativePOIs > 0) then
+                    if not targetUiMapID or not loc.uiMapID or loc.uiMapID == targetUiMapID then
+                        rawPoints[#rawPoints + 1] = loc
+                    end
                 end
                 local prefKind = (item.kind == "interact" or item.kind == "object") and "object" or "npc"
                 if loc.objID and not seenEntities["obj:" .. tostring(loc.objID)] then
@@ -1205,6 +1290,12 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
                         rawPoints[#rawPoints + 1] = sp
                     end
                 end
+            end
+            if #rawPoints == 0 and #nativePOIs > 0 then
+                for _, pt in ipairs(nativePOIs) do
+                    rawPoints[#rawPoints + 1] = pt
+                end
+                fromNativePOI = true
             end
         end
     end
@@ -1285,8 +1376,15 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
     end
 
     local isInteract = (activeNode.objectiveKind == "interact" or activeNode.objectiveKind == "object")
-    if isInteract and not reqStep and #deduped <= 1 then
-        return nil
+    if isInteract and not reqStep and not fromNativePOI and #deduped <= 1 then
+        local interactDisagreesNative = false
+        if nativePOIs and nativePOIs[1] and deduped[1] then
+            local interactAgree = ((targetUiMapID or 0) >= 2000) and 40 or 60
+            interactDisagreesNative = (PlanarDist(nativePOIs[1], deduped[1]) > interactAgree)
+        end
+        if not interactDisagreesNative then
+            return nil
+        end
     end
 
     -- Cluster spawn points into distinct blue quest areas
@@ -1333,10 +1431,11 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
             if d > maxR then maxR = d end
         end
 
+        local singleRadYards = fromNativePOI and self.NATIVE_POI_SINGLE_RADIUS_YARDS or self.SINGLE_POINT_RADIUS_YARDS
         local contourRadius = self.CONTOUR_RADIUS_YARDS * scaleToUnit
         local rawOutline
         if #cluster == 1 then
-            rawOutline = BuildCirclePolygon(cx, cy, self.SINGLE_POINT_RADIUS_YARDS * scaleToUnit, 24)
+            rawOutline = BuildCirclePolygon(cx, cy, singleRadYards * scaleToUnit, 24)
         else
             rawOutline = BuildMarchingSquaresContour(cluster, contourRadius)
             if not rawOutline or #rawOutline < 6 then
@@ -1372,7 +1471,19 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
 
         local cMapX, cMapY = nil, nil
         if useWorld then
-            cMapX, cMapY = DeriveMapPctFromWorld(cx, cy, targetUiMapID, anchors)
+            local sumMX, sumMY, cntM = 0, 0, 0
+            for _, p in ipairs(cluster) do
+                if type(p.mapX) == "number" and type(p.mapY) == "number" then
+                    sumMX = sumMX + p.mapX
+                    sumMY = sumMY + p.mapY
+                    cntM = cntM + 1
+                end
+            end
+            if cntM > 0 then
+                cMapX, cMapY = sumMX / cntM, sumMY / cntM
+            else
+                cMapX, cMapY = DeriveMapPctFromWorld(cx, cy, targetUiMapID, anchors)
+            end
         else
             cMapX, cMapY = cx, cy
         end
@@ -1393,7 +1504,7 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
             coordSpace = "map",
         }
 
-        local radiusYards = (#cluster == 1) and self.SINGLE_POINT_RADIUS_YARDS
+        local radiusYards = (#cluster == 1) and singleRadYards
             or math.max(self.MIN_AREA_RADIUS_YARDS, (maxR / scaleToUnit) + self.CONTOUR_RADIUS_YARDS)
 
         areas[#areas + 1] = {
@@ -1403,6 +1514,8 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
             radiusYards = radiusYards,
             spawnCount = #cluster,
             fromQuestiePins = fromQuestiePins,
+            fromNativePOI = fromNativePOI or nil,
+            nativePOILocked = fromNativePOI or nil,
             questID = qID,
             uiMapID = targetUiMapID,
             instanceID = targetInstID,
@@ -1424,10 +1537,10 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
     local refTarget = usePlayerPos and playerPos or (steerPos or playerPos)
     local primaryIdx = 1
     local bestClosestPt = areas[1].center
+    local dists = {}
+    local closests = {}
     if refTarget then
         local bestD = math.huge
-        local dists = {}
-        local closests = {}
         for i, a in ipairs(areas) do
             local d, cpt = self:DistanceToArea(refTarget, a)
             dists[i] = d
@@ -1451,17 +1564,119 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
         end
     end
 
-    local ordered = { areas[primaryIdx] }
-    ordered[1].isPrimary = true
-    ordered[1].steerTarget = bestClosestPt or ordered[1].center
+    -- Blizzard dynamic POI overrides naive player-distance / stale prevPrimaryCenter for hybrid quests
+    local prependedPoiArea = nil
+    local primaryNativePOI = (not fromNativePOI and not reqStep and opts.forceSteerPos ~= true) and nativePOIs and nativePOIs[1] or nil
+    if primaryNativePOI then
+        local bestPoiIdx, bestPoiDist, bestPoiClosest = nil, math.huge, nil
+        for i, a in ipairs(areas) do
+            local d, cpt
+            if (a.spawnCount or 1) <= 2 then
+                d = math.huge
+                cpt = a.center
+                if type(a.spawns) == "table" and #a.spawns > 0 then
+                    for _, sp in ipairs(a.spawns) do
+                        local sd = PlanarDist(primaryNativePOI, sp)
+                        if sd < d then
+                            d = sd
+                        end
+                    end
+                else
+                    d = PlanarDist(primaryNativePOI, a.center)
+                end
+            else
+                d, cpt = self:DistanceToArea(primaryNativePOI, a)
+            end
+            if d < bestPoiDist then
+                bestPoiDist = d
+                bestPoiIdx = i
+                bestPoiClosest = cpt
+            end
+        end
+        local bestArea = bestPoiIdx and areas[bestPoiIdx] or nil
+        local isNewZone = (targetUiMapID or 0) >= 2000
+        local agreeRadius
+        if bestArea and (bestArea.spawnCount or 1) <= 2 then
+            agreeRadius = isNewZone and 40 or 60
+        else
+            agreeRadius = 140
+        end
+        if bestPoiIdx and bestPoiDist <= agreeRadius then
+            primaryIdx = bestPoiIdx
+            bestClosestPt = closests[bestPoiIdx] or bestPoiClosest or areas[bestPoiIdx].center
+            areas[bestPoiIdx].nativePOILocked = true
+            areas[bestPoiIdx].nativePOITarget = primaryNativePOI
+        elseif bestPoiDist > agreeRadius then
+            local poiCoord = primaryNativePOI
+            if useWorld and net and type(net.ToWorldPos) == "function" then
+                local wp = net:ToWorldPos(primaryNativePOI)
+                if wp and type(wp.x) == "number" and type(wp.y) == "number" then
+                    poiCoord = {
+                        x = wp.x,
+                        y = wp.y,
+                        mapX = primaryNativePOI.mapX or primaryNativePOI.x,
+                        mapY = primaryNativePOI.mapY or primaryNativePOI.y,
+                        uiMapID = primaryNativePOI.uiMapID or targetUiMapID,
+                        instanceID = (wp.instanceID ~= nil) and wp.instanceID or targetInstID,
+                    }
+                end
+            end
+            local poiRawOutline = BuildCirclePolygon(poiCoord.x, poiCoord.y, self.NATIVE_POI_SINGLE_RADIUS_YARDS * scaleToUnit, 24)
+            local poiOutline = {}
+            for _, v in ipairs(poiRawOutline) do
+                if useWorld then
+                    local pmx, pmy = DeriveMapPctFromWorld(v.x, v.y, targetUiMapID, anchors)
+                    poiOutline[#poiOutline + 1] = {
+                        x = v.x, y = v.y, mapX = pmx, mapY = pmy,
+                        uiMapID = targetUiMapID, instanceID = targetInstID,
+                    }
+                else
+                    poiOutline[#poiOutline + 1] = {
+                        x = v.x, y = v.y, mapX = v.x, mapY = v.y,
+                        uiMapID = targetUiMapID, instanceID = targetInstID, coordSpace = "map",
+                    }
+                end
+            end
+            prependedPoiArea = {
+                center = poiCoord,
+                outline = poiOutline,
+                spawns = { poiCoord },
+                radiusYards = self.NATIVE_POI_SINGLE_RADIUS_YARDS,
+                spawnCount = 1,
+                fromNativePOI = true,
+                nativePOILocked = true,
+                nativePOITarget = primaryNativePOI,
+                questID = qID,
+                uiMapID = targetUiMapID,
+                instanceID = targetInstID,
+                isPrimary = true,
+                steerTarget = poiCoord,
+            }
+        end
+    end
+
+    local ordered
     local rest = {}
     local rankTarget = usePlayerPos and playerPos or (playerPos or steerPos)
-    for i, a in ipairs(areas) do
-        if i ~= primaryIdx then
+    if prependedPoiArea then
+        ordered = { prependedPoiArea }
+        for _, a in ipairs(areas) do
             a.isPrimary = false
             a.steerTarget = nil
             a._distPlayer = rankTarget and (self:DistanceToArea(rankTarget, a)) or 0
             rest[#rest + 1] = a
+        end
+    else
+        ordered = { areas[primaryIdx] }
+        ordered[1].isPrimary = true
+        ordered[1].steerTarget = bestClosestPt or ordered[1].center
+        for i, a in ipairs(areas) do
+            if i ~= primaryIdx then
+                a.isPrimary = false
+                a.steerTarget = nil
+                a._distPlayer = rankTarget and (self:DistanceToArea(rankTarget, a)) or 0
+                rest[#rest + 1] = a
+            end
         end
     end
     table.sort(rest, CompareByDistPlayer)

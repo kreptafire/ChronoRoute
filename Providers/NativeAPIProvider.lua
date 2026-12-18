@@ -29,7 +29,75 @@ local function NormalizeNativeMapLoc(wx, wy, uiMapID, instanceID)
         mapX = sx,
         mapY = sy,
         coordSpace = "map",
+        isNativePOI = true,
     }
+end
+
+local function ShallowCopyLocs(locs)
+    if type(locs) ~= "table" or #locs == 0 then
+        return {}
+    end
+    local out = {}
+    for i, loc in ipairs(locs) do
+        out[i] = loc
+    end
+    return out
+end
+
+local function CollectQuestLivePOIs(qID, mapID, instID, cql, poiByQuest)
+    local locs = {}
+    local seenLoc = {}
+    local function pushLoc(loc)
+        if not loc then return end
+        local key = string.format("%d:%.2f:%.2f", loc.uiMapID, loc.x, loc.y)
+        if not seenLoc[key] then
+            seenLoc[key] = true
+            locs[#locs + 1] = loc
+        end
+    end
+
+    local knownOtherMap = false
+    if cql and type(cql.GetNextWaypoint) == "function" then
+        local okW, r1, r2, r3 = pcall(cql.GetNextWaypoint, qID)
+        if okW then
+            if type(r3) == "number" then
+                if type(r1) == "number" and r1 > 0 then
+                    local navNet = CR.Navigation and CR.Navigation.TravelNetwork
+                    local wpInst = (r1 == mapID) and instID
+                        or (navNet and navNet.GetInstanceForMap and navNet:GetInstanceForMap(r1))
+                        or instID
+                    pushLoc(NormalizeNativeMapLoc(r2, r3, r1, wpInst))
+                    if mapID and r1 ~= mapID then
+                        knownOtherMap = true
+                    end
+                end
+            elseif mapID and type(r1) == "number" and type(r2) == "number" then
+                pushLoc(NormalizeNativeMapLoc(r1, r2, mapID, instID))
+            end
+        end
+    end
+
+    if not knownOtherMap then
+        if mapID and cql and type(cql.GetNextWaypointForMap) == "function" then
+            local okWM, wx, wy = pcall(cql.GetNextWaypointForMap, qID, mapID)
+            if okWM then
+                pushLoc(NormalizeNativeMapLoc(wx, wy, mapID, instID))
+            end
+        end
+        if #locs == 0 and poiByQuest[qID] then
+            for _, pt in ipairs(poiByQuest[qID]) do
+                pushLoc(pt)
+            end
+        end
+        if #locs == 0 and mapID and type(_G.QuestPOIGetIconInfo) == "function" then
+            local okP, _, px, py = pcall(_G.QuestPOIGetIconInfo, qID)
+            if okP then
+                pushLoc(NormalizeNativeMapLoc(px, py, mapID, instID))
+            end
+        end
+    end
+
+    return locs
 end
 
 function Provider:CollectQuests(snapshot)
@@ -64,50 +132,19 @@ function Provider:CollectQuests(snapshot)
     -- 1. Live active Quest Log entries (exact objectives + XP on all WoW versions)
     for qID, info in pairs(activeQuests) do
         local xp = QuestAPI and QuestAPI:GetQuestRewardXP(qID) or 0
+        local livePOIs = CollectQuestLivePOIs(qID, mapID, instID, cql, poiByQuest)
         local objs = {}
         for idx, obj in ipairs(info.objectives or {}) do
             if not obj.finished then
-                local locs = {}
-                local seenLoc = {}
-                local function pushLoc(loc)
-                    if not loc then return end
-                    local key = string.format("%d:%.2f:%.2f", loc.uiMapID, loc.x, loc.y)
-                    if not seenLoc[key] then
-                        seenLoc[key] = true
-                        locs[#locs + 1] = loc
-                    end
-                end
-                if mapID and cql and type(cql.GetNextWaypointForMap) == "function" then
-                    local okWM, wx, wy = pcall(cql.GetNextWaypointForMap, qID, mapID)
-                    if okWM then
-                        pushLoc(NormalizeNativeMapLoc(wx, wy, mapID, instID))
-                    end
-                end
-                if cql and type(cql.GetNextWaypoint) == "function" then
-                    local okW, r1, r2, r3 = pcall(cql.GetNextWaypoint, qID)
-                    if okW then
-                        if type(r3) == "number" then
-                            if type(r1) == "number" and r1 > 0 and (not mapID or r1 == mapID) then
-                                pushLoc(NormalizeNativeMapLoc(r2, r3, r1, instID))
-                            end
-                        elseif mapID and type(r1) == "number" and type(r2) == "number" then
-                            pushLoc(NormalizeNativeMapLoc(r1, r2, mapID, instID))
-                        end
-                    end
-                end
-                if #locs == 0 and poiByQuest[qID] then
-                    for _, pt in ipairs(poiByQuest[qID]) do
-                        pushLoc(pt)
-                    end
-                end
                 objs[#objs + 1] = {
                     index = idx,
                     kind = obj.type or "objective",
                     text = obj.text,
-                    locations = locs,
+                    locations = ShallowCopyLocs(livePOIs),
                 }
             end
         end
+        local finishers = (info.isComplete == true and #livePOIs > 0) and ShallowCopyLocs(livePOIs) or {}
         records[qID] = {
             questID = qID,
             name = info.title or ("Quest " .. qID),
@@ -123,7 +160,7 @@ function Provider:CollectQuests(snapshot)
             blockedAfter = {},
             rewardRep = {},
             starters = {},
-            finishers = {},
+            finishers = finishers,
             objectives = objs,
         }
     end
@@ -134,9 +171,8 @@ function Provider:CollectQuests(snapshot)
         if ok and type(lines) == "table" then
             for _, line in ipairs(lines) do
                 if type(line.questID) == "number" and line.questID > 0 and not records[line.questID] then
-                    local pt = (type(line.x) == "number" and type(line.y) == "number")
-                        and { { uiMapID = mapID, instanceID = curPos.instanceID or 1, x = line.x, y = line.y } }
-                        or {}
+                    local normPt = NormalizeNativeMapLoc(line.x, line.y, mapID, instID)
+                    local pt = normPt and { normPt } or {}
                     records[line.questID] = {
                         questID = line.questID,
                         name = line.questName or ("Quest " .. line.questID),
@@ -151,7 +187,7 @@ function Provider:CollectQuests(snapshot)
                         blockedAfter = {},
                         rewardRep = {},
                         starters = pt,
-                        finishers = pt,
+                        finishers = {},
                         objectives = {},
                     }
                 end

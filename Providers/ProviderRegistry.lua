@@ -39,6 +39,53 @@ local function MergeListUnique(dst, src, immutable)
     return dst
 end
 
+local function LocDistanceYards(a, b)
+    if not a or not b then return math.huge end
+    if a.uiMapID and b.uiMapID and a.uiMapID ~= b.uiMapID then
+        return math.huge
+    end
+    if a.uiMapID and b.uiMapID and a.uiMapID == b.uiMapID then
+        local ax = a.mapX or ((a.coordSpace == "map" or ((a.x or 999) <= 100 and (a.y or 999) <= 100)) and a.x)
+        local ay = a.mapY or ((a.coordSpace == "map" or ((a.x or 999) <= 100 and (a.y or 999) <= 100)) and a.y)
+        local bx = b.mapX or ((b.coordSpace == "map" or ((b.x or 999) <= 100 and (b.y or 999) <= 100)) and b.x)
+        local by = b.mapY or ((b.coordSpace == "map" or ((b.x or 999) <= 100 and (b.y or 999) <= 100)) and b.y)
+        if ax and ay and bx and by then
+            return math.sqrt((ax - bx) ^ 2 + (ay - by) ^ 2) * 40
+        end
+    end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if net and net.PlanarDistance then
+        return net:PlanarDistance(a, b)
+    end
+    if (a.instanceID or 1) ~= (b.instanceID or 1) then return math.huge end
+    local dx = (a.x or 0) - (b.x or 0)
+    local dy = (a.y or 0) - (b.y or 0)
+    return math.sqrt(dx * dx + dy * dy)
+end
+
+local function ShouldPreferNativeLoc(existingLocs, incomingLocs)
+    if type(incomingLocs) ~= "table" or not incomingLocs[1] or incomingLocs[1].isNativePOI ~= true then
+        return false
+    end
+    if type(existingLocs) ~= "table" or #existingLocs == 0 then
+        return true
+    end
+    if existingLocs[1].isDungeonEntrance == true then
+        return false
+    end
+    local nativePt = incomingLocs[1]
+    local minDist = math.huge
+    for _, exPt in ipairs(existingLocs) do
+        local d = LocDistanceYards(exPt, nativePt)
+        if d < minDist then
+            minDist = d
+        end
+    end
+    local isNewZone = ((nativePt.uiMapID or 0) >= 2000) or ((existingLocs[1].uiMapID or 0) >= 2000)
+    local threshold = isNewZone and 40 or 60
+    return minDist > threshold
+end
+
 local function MergeRecord(existing, incoming)
     if not existing then return incoming end
     local wasImmutable = existing._immutable == true
@@ -95,18 +142,23 @@ local function MergeRecord(existing, incoming)
     if (not existing.rewardRep or #existing.rewardRep == 0) and incoming.rewardRep then
         existing.rewardRep = incoming.rewardRep
     end
-    if (not existing.starters or #existing.starters == 0) and incoming.starters and #incoming.starters > 0 then
-        existing.starters = incoming.starters
+    if incoming.starters and #incoming.starters > 0 then
+        if (not existing.starters or #existing.starters == 0) or ShouldPreferNativeLoc(existing.starters, incoming.starters) then
+            existing.starters = incoming.starters
+        end
     end
-    if (not existing.finishers or #existing.finishers == 0) and incoming.finishers and #incoming.finishers > 0 then
-        existing.finishers = incoming.finishers
-        if not incoming.finishers[1].isDungeonEntrance then
-            existing.hasMissingFinisher = false
+    if incoming.finishers and #incoming.finishers > 0 then
+        if (not existing.finishers or #existing.finishers == 0) or ShouldPreferNativeLoc(existing.finishers, incoming.finishers) then
+            existing.finishers = incoming.finishers
+            if not incoming.finishers[1].isDungeonEntrance then
+                existing.hasMissingFinisher = false
+            end
         end
     end
     if (not existing.objectives or #existing.objectives == 0) and incoming.objectives and #incoming.objectives > 0 then
         existing.objectives = incoming.objectives
     elseif existing.objectives and incoming.objectives and #incoming.objectives > 0 then
+        local singleNativeObj = (#incoming.objectives == 1)
         for idx, incObj in ipairs(incoming.objectives) do
             local objIdx = incObj.index or idx
             local exObj = existing.objectives[objIdx] or existing.objectives[idx]
@@ -114,8 +166,11 @@ local function MergeRecord(existing, incoming)
                 if (not exObj.text or exObj.text == "") and incObj.text then
                     exObj.text = incObj.text
                 end
-                if (not exObj.locations or #exObj.locations == 0) and incObj.locations and #incObj.locations > 0 then
-                    exObj.locations = incObj.locations
+                if incObj.locations and #incObj.locations > 0 then
+                    if (not exObj.locations or #exObj.locations == 0)
+                        or (singleNativeObj and #exObj.locations <= 2 and ShouldPreferNativeLoc(exObj.locations, incObj.locations)) then
+                        exObj.locations = incObj.locations
+                    end
                 end
             else
                 existing.objectives[#existing.objectives + 1] = incObj

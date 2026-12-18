@@ -175,11 +175,90 @@ EventBus.EVENTS = {
     "QUEST_PROGRESS",
     "BANKFRAME_OPENED",
     "UI_ERROR_MESSAGE",
+    "QUEST_POI_UPDATE",
+    "WAYPOINT_UPDATE",
 }
 
 local ApplyQuestieRuntimeUnsuppress
 
-local function PrimaryLoc(node, plan)
+local function NodeLocationsOnlyNativeOrEmpty(node)
+    local locs = node and node.locations
+    if type(locs) ~= "table" or #locs == 0 then
+        return true
+    end
+    for _, l in ipairs(locs) do
+        if not (type(l) == "table" and l.isNativePOI == true) then
+            return false
+        end
+    end
+    return true
+end
+
+local function ComputeNativePOISig(qID, mapID)
+    if type(qID) ~= "number" or qID <= 0 then
+        return "", nil
+    end
+    local guid = CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
+    if not guid or type(guid.QueryNativeQuestPOI) ~= "function" then
+        return "", nil
+    end
+    local pts = guid:QueryNativeQuestPOI(qID, mapID)
+    local pt = pts and pts[1]
+    if not pt then
+        return "", nil
+    end
+    local mx = pt.mapX or pt.x or 0
+    local my = pt.mapY or pt.y or 0
+    local m = pt.uiMapID or mapID or 0
+    return string.format("%d:%.1f:%.1f", m, mx, my), pt
+end
+
+local function PrimaryLoc(node, plan, snapshot)
+    if node and node.kind == "objective" and node.questID and NodeLocationsOnlyNativeOrEmpty(node) then
+        local existingMap = node.locations and node.locations[1] and node.locations[1].uiMapID
+        local targetMap = existingMap or (snapshot and snapshot.position and snapshot.position.uiMapID)
+        local _, livePt = ComputeNativePOISig(node.questID, targetMap)
+        if livePt then
+            return livePt
+        end
+    elseif node and node.kind == "turnin" and node.questID then
+        local activeInfo = snapshot and snapshot.activeQuests and snapshot.activeQuests[node.questID]
+        if activeInfo and activeInfo.isComplete == true then
+            local existingLoc = node.locations and node.locations[1]
+            if not (existingLoc and existingLoc.isDungeonEntrance == true) then
+                local _, livePt = ComputeNativePOISig(node.questID, nil)
+                if not livePt then
+                    local targetMap = (existingLoc and existingLoc.uiMapID) or (snapshot and snapshot.position and snapshot.position.uiMapID)
+                    _, livePt = ComputeNativePOISig(node.questID, targetMap)
+                end
+                if livePt then
+                    if not existingLoc then
+                        return livePt
+                    end
+                    local d
+                    if livePt.uiMapID and existingLoc.uiMapID and livePt.uiMapID ~= existingLoc.uiMapID then
+                        d = math.huge
+                    elseif livePt.uiMapID and existingLoc.uiMapID and livePt.uiMapID == existingLoc.uiMapID then
+                        local ex = existingLoc.mapX or ((existingLoc.coordSpace == "map" or ((existingLoc.x or 999) <= 100 and (existingLoc.y or 999) <= 100)) and existingLoc.x)
+                        local ey = existingLoc.mapY or ((existingLoc.coordSpace == "map" or ((existingLoc.x or 999) <= 100 and (existingLoc.y or 999) <= 100)) and existingLoc.y)
+                        local lx = livePt.mapX or ((livePt.coordSpace == "map" or ((livePt.x or 999) <= 100 and (livePt.y or 999) <= 100)) and livePt.x)
+                        local ly = livePt.mapY or ((livePt.coordSpace == "map" or ((livePt.x or 999) <= 100 and (livePt.y or 999) <= 100)) and livePt.y)
+                        if ex and ey and lx and ly then
+                            d = math.sqrt((ex - lx) ^ 2 + (ey - ly) ^ 2) * 40
+                        end
+                    end
+                    if d == nil then
+                        local net = CR.Navigation and CR.Navigation.TravelNetwork
+                        d = (net and net.PlanarDistance and net:PlanarDistance(existingLoc, livePt)) or 0
+                    end
+                    local threshold = ((livePt.uiMapID or 0) >= 2000 or (existingLoc.uiMapID or 0) >= 2000) and 40 or 60
+                    if d > threshold then
+                        return livePt
+                    end
+                end
+            end
+        end
+    end
     if node and node.locations and node.locations[1] then
         return node.locations[1]
     end
@@ -517,7 +596,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
     end
 
     local first = plan and plan.orderedNodes and plan.orderedNodes[1]
-    local targetLoc = PrimaryLoc(first, plan)
+    local targetLoc = PrimaryLoc(first, plan, snapshot)
     local areaRes = nil
     if CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.Evaluate and first then
         areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, snapshot and snapshot.position, plan and plan.graph, nil, snapshot)
@@ -545,12 +624,19 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                     finParts[oi] = isDone and "1" or "0"
                 end
             end
-            local areasKey = string.format("%s:%s:%s:%s:%s",
+            local poiMapID = (locForKey and locForKey.uiMapID) or (snapshot.position and snapshot.position.uiMapID)
+            local poiSig = ComputeNativePOISig(first.questID, poiMapID)
+            self._lastActiveNativePOISig = self._lastActiveNativePOISig or {}
+            if first.questID then
+                self._lastActiveNativePOISig[first.questID] = poiSig
+            end
+            local areasKey = string.format("%s:%s:%s:%s:%s:%s",
                 tostring(first.id),
                 tostring(first.questID or 0),
-                tostring((locForKey and locForKey.uiMapID) or (snapshot.position and snapshot.position.uiMapID) or 0),
+                tostring(poiMapID or 0),
                 table.concat(finParts, ","),
-                tostring((areaRes and areaRes.prereqItemID) or 0)
+                tostring((areaRes and areaRes.prereqItemID) or 0),
+                poiSig
             )
             local areas
             if self._lastAreasKey == areasKey and self._lastAreasResult ~= nil then
@@ -863,6 +949,15 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                             if pathLen and pathLen > 0 then
                                 if isFinal ~= false and not inQuestArea and CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.RecordGeodesicWalkYards then
                                     CR.Navigation.TravelOracle:RecordGeodesicWalkYards(snapshot.position, steerPos, pathLen)
+                                    local pNodeLoc = first and PrimaryLoc(first, plan, snapshot) or nil
+                                    if pNodeLoc and net and net.PlanarDistance then
+                                        local wNode = net.ToWorldPos and net:ToWorldPos(pNodeLoc) or pNodeLoc
+                                        local pInst = (wNode and wNode.instanceID) or pNodeLoc.instanceID or curInst
+                                        local dSteerNode = net:PlanarDistance(steerPos, pNodeLoc)
+                                        if pInst == curInst and dSteerNode and dSteerNode <= 350 then
+                                            CR.Navigation.TravelOracle:RecordGeodesicWalkYards(snapshot.position, pNodeLoc, pathLen)
+                                        end
+                                    end
                                 end
                                 local sp = (snapshot and snapshot.travelSpeedYPS)
                                     or (CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.GROUND_SPEED_YPS)
@@ -874,7 +969,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                 local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
                                 local isPinnedStep = (pinnedID ~= nil) and (first ~= nil) and (first.questID == pinnedID)
                                 local fpDetour = (curLeg.flightNode ~= nil) and newSec >= 300 and type(prevSec) == "number" and (newSec - prevSec) >= 180
-                                local walkDetour = (not inQuestArea) and (not isPinnedStep) and type(prevSec) == "number" and newSec >= 120 and (newSec - prevSec) >= 60 and newSec >= (prevSec * 1.8)
+                                local walkDetour = (not inQuestArea) and (not isPinnedStep) and type(prevSec) == "number" and newSec >= 90 and (newSec - prevSec) >= 45 and newSec >= (prevSec * 1.45)
                                 if EventBus._geodesicReplanKey == nil then
                                     EventBus._geodesicReplanSeen = {}
                                     EventBus._lastGeodesicReplanAt = nil
@@ -2110,6 +2205,24 @@ function EventBus:HandleQuestProgressUpdate(event)
         self._lastQuestObjFinSig = finSig
         self:RefreshArrowProgressOnly(plan, prevSnap)
         if step1ObjSubcompleted then
+            local first = plan and plan.orderedNodes and plan.orderedNodes[1]
+            local tMap = (first and first.locations and first.locations[1] and first.locations[1].uiMapID)
+                or (prevSnap.position and prevSnap.position.uiMapID)
+            if first and first.kind == "objective" and first.questID then
+                local poiSig, poiPt = ComputeNativePOISig(first.questID, tMap)
+                self._lastActiveNativePOISig = self._lastActiveNativePOISig or {}
+                if poiSig ~= "" and NodeLocationsOnlyNativeOrEmpty(first) and poiPt then
+                    first.locations = { poiPt }
+                    self._lastActiveNativePOISig[first.questID] = poiSig
+                end
+                if CR.Navigation and CR.Navigation.MapLines
+                    and type(CR.Navigation.MapLines.objectiveAreas) == "table"
+                    and CR.Navigation.MapLines.objectiveAreas[1]
+                    and CR.Navigation.MapLines.objectiveAreas[1].questID == first.questID
+                then
+                    CR.Navigation.MapLines.objectiveAreas = nil
+                end
+            end
             self._lastAreasKey = nil
             self._lastAreasResult = nil
             if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.InvalidateCache then
@@ -2117,12 +2230,19 @@ function EventBus:HandleQuestProgressUpdate(event)
             end
             if _G.C_Timer and _G.C_Timer.After then
                 local snapRef, planRef = prevSnap, plan
+                self._poiSubcheckSeq = (self._poiSubcheckSeq or 0) + 1
+                local subSeq = self._poiSubcheckSeq
                 _G.C_Timer.After(0, function()
                     if CR.currentPlan == planRef then
                         local capNow = CR.Compat and CR.Compat.CharacterAPI
                         local curPos = (capNow and capNow.GetPosition and capNow:GetPosition()) or nil
                         if curPos then snapRef.position = curPos end
                         EventBus:DispatchPlan(planRef, snapRef, { skipWatchSync = true })
+                    end
+                end)
+                _G.C_Timer.After(0.30, function()
+                    if subSeq == EventBus._poiSubcheckSeq and CR.currentPlan == planRef then
+                        EventBus:HandleQuestPOIUpdate("subcomplete_poi_check", true)
                     end
                 end)
             else
@@ -2151,6 +2271,52 @@ function EventBus:HandleQuestProgressUpdate(event)
         prof:RecordEvent(event or "QUEST_LOG_UPDATE", "noop", ms, kb)
     end
     return "noop"
+end
+
+function EventBus:HandleQuestPOIUpdate(event, forceCheck)
+    local plan = CR.currentPlan
+    local snap = CR.lastSnapshot
+    local first = plan and plan.orderedNodes and plan.orderedNodes[1]
+    if not first or first.kind ~= "objective" or not first.questID then
+        return "noop"
+    end
+    local cap = CR.Compat and CR.Compat.CharacterAPI
+    local livePos = (cap and cap.GetPosition and cap:GetPosition()) or (snap and snap.position)
+    local targetMap = (first.locations and first.locations[1] and first.locations[1].uiMapID)
+        or (livePos and livePos.uiMapID)
+    local poiSig, poiPt = ComputeNativePOISig(first.questID, targetMap)
+    self._lastActiveNativePOISig = self._lastActiveNativePOISig or {}
+    local prevSig = self._lastActiveNativePOISig[first.questID]
+    if poiSig == "" or (poiSig == prevSig and not forceCheck) then
+        return "noop"
+    end
+    if poiSig == prevSig then
+        return "noop"
+    end
+
+    self._lastActiveNativePOISig[first.questID] = poiSig
+    if poiPt and NodeLocationsOnlyNativeOrEmpty(first) then
+        first.locations = { poiPt }
+    end
+    if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.InvalidateCache then
+        CR.Navigation.ObjectiveAreaGuidance:InvalidateCache()
+    end
+    if CR.Navigation and CR.Navigation.MapLines
+        and type(CR.Navigation.MapLines.objectiveAreas) == "table"
+        and CR.Navigation.MapLines.objectiveAreas[1]
+        and CR.Navigation.MapLines.objectiveAreas[1].questID == first.questID
+    then
+        CR.Navigation.MapLines.objectiveAreas = nil
+    end
+    self._lastAreasKey = nil
+    self._lastAreasResult = nil
+    if snap and livePos then
+        snap.position = livePos
+    end
+    if plan and snap then
+        self:DispatchPlan(plan, snap, { skipWatchSync = true })
+    end
+    return "poi_moved"
 end
 
 local function HandleZoneExhaustion(self, plan, config)
@@ -3440,6 +3606,11 @@ local function OnQuestDebounceTimer()
     EventBus:HandleQuestProgressUpdate(EventBus._questProgEvent)
 end
 
+local function OnQuestPOIDebounceTimer()
+    EventBus._questPoiPending = nil
+    EventBus:HandleQuestPOIUpdate(EventBus._questPoiEvent)
+end
+
 local function OnBuffCooldownTimer()
     EventBus._buffCheckPending = nil
     local xpChanged = CR.UI.XPBuffBar and CR.UI.XPBuffBar.RefreshIfChanged
@@ -3951,6 +4122,15 @@ function EventBus:EnsureEventFrame()
                 _G.C_Timer.After(0.15, OnQuestDebounceTimer)
             elseif not (_G.C_Timer and _G.C_Timer.After) then
                 EventBus:HandleQuestProgressUpdate(event)
+            end
+            return
+        elseif event == "QUEST_POI_UPDATE" or event == "WAYPOINT_UPDATE" then
+            EventBus._questPoiEvent = event
+            if not EventBus._questPoiPending and _G.C_Timer and _G.C_Timer.After then
+                EventBus._questPoiPending = true
+                _G.C_Timer.After(0.15, OnQuestPOIDebounceTimer)
+            elseif not (_G.C_Timer and _G.C_Timer.After) then
+                EventBus:HandleQuestPOIUpdate(event)
             end
             return
         end
