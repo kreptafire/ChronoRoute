@@ -1864,14 +1864,18 @@ function EventBus:TryIncrementalPlanAdvance(event, questID, liveActive)
     end
     local head = plan.orderedNodes[1]
     local nextNode = plan.orderedNodes[2]
-    if not head or not nextNode or nextNode.questID == head.questID then
+    if not head or not nextNode or head.id == nextNode.id then
         return false
     end
     local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    local solver = CR.Solver and CR.Solver.RouteSolver
 
-    -- Case A: Consecutive same-hub turn-in or pickup
+    -- Case A: Quest turned in or accepted at Step #1 when next step is already known and executable
     if event == "QUEST_TURNED_IN" or event == "QUEST_ACCEPTED" then
         if type(questID) ~= "number" or questID <= 0 or (pinnedID and head.questID == pinnedID) then
+            return false
+        end
+        if event == "QUEST_TURNED_IN" and nextNode.questID == head.questID then
             return false
         end
         local matchedHead = (event == "QUEST_TURNED_IN" and head.kind == "turnin" and head.questID == questID)
@@ -1879,50 +1883,77 @@ function EventBus:TryIncrementalPlanAdvance(event, questID, liveActive)
         if not matchedHead then
             return false
         end
-        if nextNode.kind ~= "turnin" and nextNode.kind ~= "pickup" then
-            return false
-        end
-        if NodePairMinDistYards(head, nextNode) > 80 then
-            return false
-        end
         snap.activeQuests = snap.activeQuests or {}
         snap.completedQuests = snap.completedQuests or {}
+        local evalSnap = {}
+        for k, v in pairs(snap) do evalSnap[k] = v end
+        local evalActive = {}
+        for k, v in pairs(snap.activeQuests) do evalActive[k] = v end
+        local evalComp = {}
+        for k, v in pairs(snap.completedQuests) do evalComp[k] = v end
+        evalSnap.activeQuests = evalActive
+        evalSnap.completedQuests = evalComp
+
         if event == "QUEST_TURNED_IN" then
-            if snap.activeQuests[questID] then
-                snap.activeQuests[questID] = nil
-                if type(snap.questLogCount) == "number" and snap.questLogCount > 0 then
-                    snap.questLogCount = snap.questLogCount - 1
+            if evalActive[questID] then
+                evalActive[questID] = nil
+                if type(evalSnap.questLogCount) == "number" and evalSnap.questLogCount > 0 then
+                    evalSnap.questLogCount = evalSnap.questLogCount - 1
                 end
-                if type(snap.freeLogSlots) == "number" then
-                    snap.freeLogSlots = snap.freeLogSlots + 1
+                if type(evalSnap.freeLogSlots) == "number" then
+                    evalSnap.freeLogSlots = evalSnap.freeLogSlots + 1
                 end
             end
-            snap.completedQuests[questID] = true
+            evalComp[questID] = true
         else
-            if not snap.activeQuests[questID] then
-                snap.activeQuests[questID] = { questID = questID, isComplete = false, objectives = {} }
-                if type(snap.questLogCount) == "number" then
-                    snap.questLogCount = snap.questLogCount + 1
+            if not evalActive[questID] then
+                evalActive[questID] = { questID = questID, isComplete = false, objectives = {} }
+                if type(evalSnap.questLogCount) == "number" then
+                    evalSnap.questLogCount = evalSnap.questLogCount + 1
                 end
-                if type(snap.freeLogSlots) == "number" and snap.freeLogSlots > 0 then
-                    snap.freeLogSlots = snap.freeLogSlots - 1
+                if type(evalSnap.freeLogSlots) == "number" and evalSnap.freeLogSlots > 0 then
+                    evalSnap.freeLogSlots = evalSnap.freeLogSlots - 1
                 end
             end
         end
-        if nextNode.kind == "turnin" then
-            local nAct = nextNode.questID and snap.activeQuests[nextNode.questID]
-            if not (nAct and nAct.isComplete == true) then
+
+        local presentQuestSet = {}
+        for i = 2, #plan.orderedNodes do
+            local n = plan.orderedNodes[i]
+            if n and n.questID then presentQuestSet[n.questID] = true end
+        end
+
+        if event == "QUEST_TURNED_IN" and solver and solver.HasUnmodeledTurninUnlocks then
+            if solver:HasUnmodeledTurninUnlocks(questID, presentQuestSet, plan.graph, evalSnap, plan.collapsed) then
                 return false
             end
-        elseif nextNode.kind == "pickup" then
-            if not nextNode.questID or snap.activeQuests[nextNode.questID] or snap.completedQuests[nextNode.questID] then
-                return false
-            end
-            if type(snap.freeLogSlots) == "number" and snap.freeLogSlots <= 0 then
+        elseif event == "QUEST_ACCEPTED" and not presentQuestSet[questID] then
+            -- If accepted quest's work isn't modeled ahead yet, only defer when continuing another <85y hub pickup/turnin
+            if (nextNode.kind ~= "pickup" and nextNode.kind ~= "turnin") or NodePairMinDistYards(head, nextNode) > 85 then
                 return false
             end
         end
 
+        if solver and solver.IsNodeExecutableNow then
+            if not solver:IsNodeExecutableNow(nextNode, plan.graph, evalSnap, plan.collapsed) then
+                return false
+            end
+        else
+            if nextNode.kind == "turnin" then
+                local nAct = nextNode.questID and evalActive[nextNode.questID]
+                if not (nAct and nAct.isComplete == true) then return false end
+            elseif nextNode.kind == "pickup" then
+                if not nextNode.questID or evalActive[nextNode.questID] or evalComp[nextNode.questID] then return false end
+                if type(evalSnap.freeLogSlots) == "number" and evalSnap.freeLogSlots <= 0 then return false end
+            else
+                return false
+            end
+        end
+
+        snap.activeQuests = evalActive
+        snap.completedQuests = evalComp
+        snap.questLogCount = evalSnap.questLogCount
+        snap.freeLogSlots = evalSnap.freeLogSlots
         table.remove(plan.orderedNodes, 1)
         self._lastAreasKey = nil
         self._lastAreasResult = nil
@@ -1938,29 +1969,47 @@ function EventBus:TryIncrementalPlanAdvance(event, questID, liveActive)
         return true
     end
 
-    -- Case B: Concurrent active area quest completed -> advance to next nearby objective
-    if type(liveActive) == "table" and head.kind == "objective" and head.questID and nextNode.kind == "objective" and nextNode.questID then
+    -- Case B: Completed Step #1 objective advances directly to pre-planned Step #2 (turnin or next area objective)
+    if type(liveActive) == "table" and head.kind == "objective" and head.questID then
         if pinnedID and head.questID == pinnedID then
             return false
         end
         local headLive = liveActive[head.questID]
-        local nextLive = liveActive[nextNode.questID]
-        if not (headLive and headLive.isComplete == true and nextLive and nextLive.isComplete ~= true) then
+        local headDone = (headLive and headLive.isComplete == true)
+        if not headDone and headLive and CR.Graph and CR.Graph.LiveCollapse and CR.Graph.LiveCollapse.IsQuestObjectiveFinished then
+            local rec = plan.graph and plan.graph.quests and plan.graph.quests[head.questID]
+            headDone = CR.Graph.LiveCollapse:IsQuestObjectiveFinished(head, nil, headLive, rec)
+        end
+        if not headDone then
             return false
         end
-        if NodePairMinDistYards(head, nextNode) > 260 then
+
+        local evalSnap = {}
+        for k, v in pairs(snap) do evalSnap[k] = v end
+        evalSnap.activeQuests = liveActive
+        if solver and solver.IsNodeExecutableNow then
+            if not solver:IsNodeExecutableNow(nextNode, plan.graph, evalSnap, plan.collapsed) then
+                return false
+            end
+        elseif nextNode.kind ~= "objective" then
             return false
         end
-        local turninNode = plan.graph and plan.graph.nodes and plan.graph.nodes["turnin:" .. tostring(head.questID)]
-        if turninNode and snap.position then
-            local tDummy = { locations = { snap.position } }
-            local distToTurnin = NodePairMinDistYards(turninNode, tDummy)
-            if distToTurnin <= 160 then
-                local nextTurnin = plan.graph.nodes["turnin:" .. tostring(nextNode.questID)]
-                local sameHubSibling = nextTurnin ~= nil and NodesCloseEnough(turninNode, nextTurnin, 85)
-                local hasUnlockSynergy = TurninUnlocksSynergisticPickup(turninNode, nextNode, plan.graph, snap)
-                if distToTurnin <= 30 or not sameHubSibling or hasUnlockSynergy then
-                    return false
+
+        if nextNode.kind == "objective" then
+            if NodePairMinDistYards(head, nextNode) > 260 then
+                return false
+            end
+            local turninNode = plan.graph and plan.graph.nodes and plan.graph.nodes["turnin:" .. tostring(head.questID)]
+            if turninNode and snap.position then
+                local tDummy = { locations = { snap.position } }
+                local distToTurnin = NodePairMinDistYards(turninNode, tDummy)
+                if distToTurnin <= 160 then
+                    local nextTurnin = plan.graph.nodes["turnin:" .. tostring(nextNode.questID)]
+                    local sameHubSibling = nextTurnin ~= nil and NodesCloseEnough(turninNode, nextTurnin, 85)
+                    local hasUnlockSynergy = TurninUnlocksSynergisticPickup(turninNode, nextNode, plan.graph, snap)
+                    if distToTurnin <= 30 or not sameHubSibling or hasUnlockSynergy then
+                        return false
+                    end
                 end
             end
         end
@@ -3205,6 +3254,9 @@ local function FinalizeSolvedPlan(self, plan, snapshot, skippedNodes, config)
     if auto and auto.DeathRouting and auto.DeathRouting.InjectDeathStep then
         plan = auto.DeathRouting:InjectDeathStep(plan, snapshot, oracle)
     end
+    if type(plan) == "table" and plan._partialChainCount == nil then
+        plan._partialChainCount = 0
+    end
     local bagSig, objSig, finSig = ComputeQuestBagSignature(plan, snapshot)
     EventBus._lastQuestSigPlan = plan
     EventBus._lastQuestBagSig = bagSig
@@ -3537,6 +3589,60 @@ function EventBus:OnTransitEnded(pos)
     return false
 end
 
+local PARTIAL_RECALC_REASONS = {
+    hub_batch_consistency = true,
+    area_step_consistency = true,
+    QUEST_TURNED_IN = true,
+    QUEST_ACCEPTED = true,
+    QUEST_LOG_UPDATE = true,
+    QUEST_WATCH_UPDATE = true,
+    UNIT_QUEST_LOG_CHANGED = true,
+}
+
+function EventBus:TryExecutePartialRecalc(reason, forceThisRun, snapshot, skippedQuests, skippedNodes)
+    if forceThisRun or not PARTIAL_RECALC_REASONS[reason] then return nil end
+    local prevPlan = CR.currentPlan
+    local graph = self._cachedGraph
+    local rs = CR.Solver and CR.Solver.RouteSolver
+    if not prevPlan or not graph or not rs or type(rs.TryPartialRecalculate) ~= "function" then
+        return nil
+    end
+    local cfg = {
+        mode = CR.Config:Get("mode"),
+        autoPreset = CR.Config:Get("autoPreset"),
+        targetSubMode = CR.Config:Get("targetSubMode"),
+        selectedDungeonID = CR.Config:Get("selectedDungeonID"),
+        reputationFactionID = CR.Config:Get("reputationFactionID"),
+        preferredStartZoneID = (CR.Config.GetPreferredStartZone and CR.Config:GetPreferredStartZone()) or nil,
+        targetQuests = CR.Config:GetTargetQuests(),
+        detourRatio = CR.Config:Get("detourRatio"),
+        solverBudgetMs = CR.Config:Get("solverBudgetMs"),
+    }
+    local repaired, status = rs:TryPartialRecalculate(prevPlan, graph, snapshot, cfg, CR.Navigation and CR.Navigation.TravelOracle, {
+        forceReplan = false,
+        acceptedQuests = self._runAcceptedQuests,
+        turnedInQuests = self._runTurnedInQuests,
+        skippedQuests = skippedQuests,
+        skippedNodes = skippedNodes,
+    })
+    if status == "consistent_noop" and repaired then
+        self._runAcceptedQuests = nil
+        self._runTurnedInQuests = nil
+        self._inFlightStructSig = nil
+        CR.lastSnapshot = snapshot
+        return "consistent_noop", repaired
+    elseif status == "partial_repaired" and repaired then
+        self._runAcceptedQuests = nil
+        self._runTurnedInQuests = nil
+        self._inFlightStructSig = nil
+        repaired = FinalizeSolvedPlan(self, repaired, snapshot, skippedNodes, cfg)
+        self:SyncQuestieEligibilitySuppressions(repaired.collapsed, snapshot)
+        self:DispatchPlan(repaired, snapshot)
+        return "partial_repaired", repaired
+    end
+    return nil
+end
+
 function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
     if CR.currentPlan ~= nil and not IsUserInitiatedReason(reason) and self:IsInTransit() then
         self._wasInTransit = true
@@ -3571,6 +3677,7 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
             EventBus._solvePipelineSeq = (EventBus._solvePipelineSeq or 0) + 1
             local pipeSeq = EventBus._solvePipelineSeq
 
+            local reasonThisRun = EventBus.lastReason
             local forceThisRun = EventBus._pendingForceReplan == true
             EventBus._pendingForceReplan = nil
             if EventBus._pendingAcceptedQuests then
@@ -3586,6 +3693,21 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                     EventBus._runTurnedInQuests[qID] = true
                 end
                 EventBus._pendingTurnedInQuests = nil
+            end
+
+            -- Parsimonious partial recalc fast path: zero spinner and zero full async solve when local repair suffices
+            if not forceThisRun and PARTIAL_RECALC_REASONS[reasonThisRun] and CR.currentPlan and EventBus._cachedGraph then
+                CR.Config:Init()
+                local pSnap = CR.Compat.CharacterAPI:GetCharacterSnapshot()
+                if CR.Navigation.TravelNetwork and pSnap.position and pSnap.position.uiMapID then
+                    CR.Navigation.TravelNetwork:HydrateFromClient(pSnap.position.uiMapID)
+                end
+                CR.Config:PruneResolvedSkips(pSnap)
+                local pSQ, pSN = CR.Config:GetSkippedLookup(pSnap.activeQuests)
+                local pStatus = EventBus:TryExecutePartialRecalc(reasonThisRun, forceThisRun, pSnap, pSQ, pSN)
+                if pStatus ~= nil then
+                    return
+                end
             end
 
             -- Stage 1: Lightweight character & quest log snapshot

@@ -4853,7 +4853,8 @@ do
         forceReplan = false, modeSignature = modeSig, oracle = oracle,
     })
     assertEq(stabFA.orderedNodes[1].id, "obj:91512:1", "Accepted follow-up objective near hub must become Step #1 ahead of East steps")
-    assertEq(stabFA.orderedNodes[2].id, "obj:91513:1", "East committed step follows accepted follow-up objective cleanly")
+    assertEq(stabFA.orderedNodes[2].id, "turnin:91512", "Follow-up turnin at (31,45) must be planned ahead before riding 1240y East")
+    assertEq(stabFA.orderedNodes[3].id, "obj:91513:1", "East committed step follows planned follow-up turnin cleanly")
 
     -- Complete follow-up 91512 objective -> turnin:91512 becomes Step #1 ahead of East steps
     local snapFollowDone = {
@@ -22255,6 +22256,368 @@ do
     td._lastModeRightOff, td._calcAnchorReturnShown = nil, nil
     _G.CreateFrame, _G.UIParent = savedCF, savedUI
     _G.GetTime, _G.UnitPosition, _G.GetPlayerFacing = savedGetTime, savedUnitPos, savedFacing
+end
+
+-- =====================================================================
+-- Test 136: Bounded 2-Hop DAG Lookahead, Parsimonious Partial Recalculation & Elderwild Hub Pickup Sweep
+-- =====================================================================
+print("[Test 136] 2-hop DAG lookahead, parsimonious O(1)/splice partial recalc & Elderwild hub pickup sweep")
+do
+    local rs = CR.Solver.RouteSolver
+    local qg = CR.Graph.QuestGraph
+    local lc = CR.Graph.LiveCollapse
+    local sc = CR.Graph.SpatialCluster
+    local eb = CR.EventBus
+    local td = CR.UI.TrackerDock
+    local qapi = CR.Compat.QuestAPI
+    local cap = CR.Compat.CharacterAPI
+    local oracle = CR.Navigation.TravelOracle
+
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedGraph = eb._cachedGraph
+    local savedGraphKey = eb._cachedGraphKey
+    local savedGraphBaseKey = eb._cachedGraphBaseKey
+    local savedDirty = eb.dirty
+    local savedTimer = eb.timerPending
+    local savedReason = eb.lastReason
+    local savedForce = eb._pendingForceReplan
+    local savedAcc = eb._pendingAcceptedQuests
+    local savedTurn = eb._pendingTurnedInQuests
+    local savedRunAcc = eb._runAcceptedQuests
+    local savedRunTurn = eb._runTurnedInQuests
+    local savedStruct = eb._inFlightStructSig
+    local savedAreasK = eb._lastAreasKey
+    local savedAreasR = eb._lastAreasResult
+    local savedMarkDirty = eb.MarkDirty
+    local savedDispatch = eb.DispatchPlan
+    local savedNotifyCalc = eb.NotifyCalculatingProgress
+    local savedCreateSolve = rs.CreateSolveJob
+    local savedIsComp = qapi.IsQuestCompleted
+    local savedGetAct = qapi.GetActiveQuests
+    local savedGetSnap = cap.GetCharacterSnapshot
+    local savedPinned = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    local savedMode = CR.Config and CR.Config:Get("mode")
+    local savedPreset = CR.Config and CR.Config:Get("autoPreset")
+    local savedSubMode = CR.Config and CR.Config:Get("targetSubMode")
+    local savedDunID = CR.Config and CR.Config:Get("selectedDungeonID")
+    local savedRepID = CR.Config and CR.Config:Get("reputationFactionID")
+    local savedPrefZone = CR.Config and CR.Config.charDb and CR.Config.charDb.preferredStartZoneID
+    local savedTargetQuests = CR.Config and CR.Config:GetTargetQuests()
+
+    if CR.Config and CR.Config.charDb then
+        CR.Config.charDb.manualPinnedQuestID = nil
+        CR.Config.charDb.preferredStartZoneID = nil
+        CR.Config.charDb.targetQuests = {}
+    end
+    if CR.Config and CR.Config.Set then
+        CR.Config:Set("mode", "auto")
+        CR.Config:Set("autoPreset", "leveling")
+        CR.Config:Set("targetSubMode", "recommended")
+        CR.Config:Set("selectedDungeonID", nil)
+        CR.Config:Set("reputationFactionID", nil)
+    end
+
+    -- Case 1: Bounded 2-hop DAG lookahead + UI suppression of chain-locked pickups
+    local locHub136 = { uiMapID = 2482, instanceID = 1, x = 31.0, y = 50.0, mapX = 31.0, mapY = 50.0, coordSpace = "map" }
+    local locObj1 = { uiMapID = 2482, instanceID = 1, x = 30.0, y = 50.0, mapX = 30.0, mapY = 50.0, coordSpace = "map" }
+    local locObj2 = { uiMapID = 2482, instanceID = 1, x = 34.0, y = 52.0, mapX = 34.0, mapY = 52.0, coordSpace = "map" }
+    local locObj3 = { uiMapID = 2482, instanceID = 1, x = 35.0, y = 53.0, mapX = 35.0, mapY = 53.0, coordSpace = "map" }
+    local locObj4 = { uiMapID = 2482, instanceID = 1, x = 36.0, y = 54.0, mapX = 36.0, mapY = 54.0, coordSpace = "map" }
+    local locSide5 = { uiMapID = 2482, instanceID = 1, x = 39.0, y = 56.0, mapX = 39.0, mapY = 56.0, coordSpace = "map" }
+
+    local gChain = qg:New():BuildFromRecords({
+        [98701] = {
+            questID = 98701, name = "Chain Part 1", minLevel = 54, questLevel = 58, rewardXP = 8000, zoneMapID = 2482,
+            starters = { locHub136 }, finishers = { locHub136 },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 20, locations = { locObj1 } } },
+        },
+        [98702] = {
+            questID = 98702, name = "Chain Part 2", minLevel = 54, questLevel = 58, rewardXP = 8000, zoneMapID = 2482,
+            prereqAll = { 98701 },
+            starters = { locHub136 }, finishers = { locHub136 },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 20, locations = { locObj2 } } },
+        },
+        [98703] = {
+            questID = 98703, name = "Chain Part 3", minLevel = 54, questLevel = 58, rewardXP = 8000, zoneMapID = 2482,
+            prereqAll = { 98702 },
+            starters = { locHub136 }, finishers = { locHub136 },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 20, locations = { locObj3 } } },
+        },
+        [98704] = {
+            questID = 98704, name = "Chain Part 4 (Hop 3)", minLevel = 54, questLevel = 58, rewardXP = 8000, zoneMapID = 2482,
+            prereqAll = { 98703 },
+            starters = { locHub136 }, finishers = { locHub136 },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 20, locations = { locObj4 } } },
+        },
+        [98705] = {
+            questID = 98705, name = "Side Field Work", minLevel = 54, questLevel = 58, rewardXP = 8000, zoneMapID = 2482,
+            starters = { locSide5 }, finishers = { locSide5 },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 25, locations = { locSide5 } } },
+        },
+    })
+    local snapChain = {
+        flavor = "forever", level = 58, faction = "Alliance",
+        position = locObj1,
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        hearthReady = false, knownFlightNodes = {},
+        completedQuests = {}, reputations = {},
+        activeQuests = {
+            [98701] = { questID = 98701, isComplete = false, objectives = { { numFulfilled = 0, numRequired = 5, finished = false } } },
+            [98705] = { questID = 98705, isComplete = false, objectives = { { numFulfilled = 0, numRequired = 5, finished = false } } },
+        },
+    }
+    oracle:ClearCache()
+    local colChain = lc:Collapse(gChain, snapChain, { allowRepeatable = false })
+    local cfg136 = { mode = "auto", autoPreset = "leveling" }
+    local planChain = rs:CreateSolveJob(colChain, sc:Build(colChain, false), snapChain, cfg136, oracle):RunToCompletion()
+    planChain.modeSignature = rs:ComputeModeSignature(cfg136)
+
+    local idxOf136 = {}
+    for idx, n in ipairs(planChain.orderedNodes or {}) do
+        idxOf136[n.id] = idx
+    end
+    assertTrue(idxOf136["obj:98701:1"] ~= nil and idxOf136["turnin:98701"] ~= nil, "Case 1: Active quest objective and pending turnin must be planned upfront")
+    assertTrue(idxOf136["pickup:98702"] ~= nil and idxOf136["turnin:98702"] ~= nil, "Case 1: 1-hop locked follow-up must be pre-planned")
+    assertTrue(idxOf136["pickup:98703"] ~= nil, "Case 1: 2-hop locked follow-up pickup must be pre-planned")
+    assertTrue(idxOf136["obj:98701:1"] < idxOf136["turnin:98701"], "Case 1: obj:98701:1 must precede turnin:98701")
+    assertTrue(idxOf136["turnin:98701"] < idxOf136["pickup:98702"], "Case 1: turnin:98701 must precede pickup:98702")
+    assertTrue(idxOf136["pickup:98702"] < idxOf136["obj:98702:1"] and idxOf136["obj:98702:1"] < idxOf136["turnin:98702"], "Case 1: 98702 lifecycle must stay in topological order")
+    assertTrue(idxOf136["turnin:98702"] < idxOf136["pickup:98703"], "Case 1: turnin:98702 must precede pickup:98703")
+
+    -- UI guards must hide locked lookahead follow-ups while 98701 is still incomplete
+    local nearUI = td:CollectNearbyAreaPickups(planChain, snapChain) or {}
+    for _, np in ipairs(nearUI) do
+        assertTrue(np.questID ~= 98702 and np.questID ~= 98703, "Case 1: Locked lookahead follow-ups must not appear as nearby UI pickups")
+    end
+    local medUI = td:FindMediumTermPickup(planChain, snapChain)
+    if medUI then
+        assertTrue(medUI.questID ~= 98702 and medUI.questID ~= 98703, "Case 1: Locked lookahead follow-ups must not become blue dotted destination before unlock")
+    end
+
+    -- Case 2: Parsimonious O(1) prefix advance & sub-ms TryPartialRecalculate (zero full solves / zero spinner)
+    local fullSolveCalls = 0
+    local calcShowCalls = 0
+    rs.CreateSolveJob = function(...)
+        fullSolveCalls = fullSolveCalls + 1
+        return savedCreateSolve(...)
+    end
+    eb.NotifyCalculatingProgress = function(_, active, pct, label)
+        if active then
+            calcShowCalls = calcShowCalls + 1
+        end
+    end
+    eb.DispatchPlan = function() end
+    local queuedMarks = {}
+    eb.MarkDirty = function(_, reason, imm, delay, push)
+        queuedMarks[#queuedMarks + 1] = { reason = reason, imm = imm, delay = delay, push = push }
+    end
+
+    CR.currentPlan = planChain
+    CR.lastSnapshot = snapChain
+    eb._cachedGraph = gChain
+    eb._cachedGraphKey = "k136"
+    eb._cachedGraphBaseKey = "bk136"
+
+    -- 2a: Completing obj:98701:1 advances in O(1) directly to turnin:98701
+    local compMap = {}
+    local actMap = {
+        [98701] = { questID = 98701, isComplete = true, objectives = { { numFulfilled = 5, numRequired = 5, finished = true } } },
+        [98705] = snapChain.activeQuests[98705],
+    }
+    qapi.IsQuestCompleted = function(_, qid) return compMap[qid] == true end
+    qapi.GetActiveQuests = function() return actMap end
+    local progRes = eb:HandleQuestProgressUpdate("QUEST_LOG_UPDATE")
+    assertEq(progRes, "incremental_advance", "Case 2a: Completing Step #1 objective must advance in-place")
+    assertEq(CR.currentPlan.orderedNodes[1].id, "turnin:98701", "Case 2a: Step #1 must advance directly to pre-planned turnin:98701")
+    assertEq(fullSolveCalls, 0, "Case 2a: Incremental advance must NOT invoke full CreateSolveJob")
+    assertEq(calcShowCalls, 0, "Case 2a: Incremental advance must NOT activate calculating spinner")
+
+    -- 2b: Turning in 98701 advances in O(1) directly to pickup:98702 + partial recalc reports consistent_noop
+    compMap[98701] = true
+    actMap[98701] = nil
+    local advTurn = eb:TryIncrementalPlanAdvance("QUEST_TURNED_IN", 98701)
+    assertEq(advTurn, true, "Case 2b: Turning in 98701 must incrementally advance to pre-planned pickup:98702")
+    assertEq(CR.currentPlan.orderedNodes[1].id, "pickup:98702", "Case 2b: Step #1 must now be pickup:98702")
+
+    local snapAfterQ1 = {
+        flavor = "forever", level = 58, faction = "Alliance",
+        position = locHub136,
+        questLogCap = 40, questLogCount = 9, freeLogSlots = 31,
+        hearthReady = false, knownFlightNodes = {},
+        completedQuests = { [98701] = true }, reputations = {},
+        activeQuests = actMap,
+    }
+    local _, dbgPartialReason = rs:TryPartialRecalculate(CR.currentPlan, eb._cachedGraph, snapAfterQ1, {
+        mode = CR.Config:Get("mode"),
+        autoPreset = CR.Config:Get("autoPreset"),
+        targetSubMode = CR.Config:Get("targetSubMode"),
+        selectedDungeonID = CR.Config:Get("selectedDungeonID"),
+        reputationFactionID = CR.Config:Get("reputationFactionID"),
+        preferredStartZoneID = (CR.Config.GetPreferredStartZone and CR.Config:GetPreferredStartZone()) or nil,
+        targetQuests = CR.Config:GetTargetQuests(),
+    }, oracle, {})
+    local noopStatus = eb:TryExecutePartialRecalc("hub_batch_consistency", false, snapAfterQ1, {}, {})
+    assertEq(noopStatus, "consistent_noop", "Case 2b: Delayed consistency check must verify consistent_noop without full solve (reason=" .. tostring(dbgPartialReason) .. ")")
+    assertEq(fullSolveCalls, 0, "Case 2b: Consistent noop must trigger 0 full solves")
+    assertEq(calcShowCalls, 0, "Case 2b: Consistent noop must trigger 0 calculating spinners")
+
+    -- 2c: Turning in 98703 unlocks unmodeled 3rd-hop Q4 (98704); TryPartialRecalculate splices it synchronously
+    local planBeforeHop3 = {
+        mode = "auto", preset = "leveling", modeSignature = rs:ComputeModeSignature(cfg136),
+        graph = gChain, _partialChainCount = 0,
+        orderedNodes = {
+            gChain.nodes["turnin:98703"],
+            gChain.nodes["obj:98705:1"],
+            gChain.nodes["turnin:98705"],
+        },
+    }
+    local snapAfterQ3 = {
+        flavor = "forever", level = 58, faction = "Alliance",
+        position = locHub136,
+        questLogCap = 40, questLogCount = 9, freeLogSlots = 31,
+        hearthReady = false, knownFlightNodes = {},
+        completedQuests = { [98701] = true, [98702] = true, [98703] = true }, reputations = {},
+        activeQuests = { [98705] = snapChain.activeQuests[98705] },
+    }
+    local repairedPlan, repairStatus = rs:TryPartialRecalculate(planBeforeHop3, gChain, snapAfterQ3, cfg136, oracle, {
+        turnedInQuests = { [98703] = true },
+    })
+    assertEq(repairStatus, "partial_repaired", "Case 2c: Unmodeled newly unlocked 98704 must repair via partial splice")
+    assertEq(repairedPlan._partialChainCount, 1, "Case 2c: _partialChainCount must increment to 1")
+    assertEq(repairedPlan.orderedNodes[1].id, "pickup:98704", "Case 2c: Newly unlocked pickup:98704 at current hub must splice at Step #1")
+    assertEq(fullSolveCalls, 0, "Case 2c: Partial splice must NOT invoke CreateSolveJob")
+
+    -- 2d: Drift cap escalation to full solve after MAX_CONSECUTIVE_PARTIAL_RECALCS
+    repairedPlan._partialChainCount = rs.MAX_CONSECUTIVE_PARTIAL_RECALCS or 8
+    local capPlan, capReason = rs:TryPartialRecalculate(repairedPlan, gChain, snapAfterQ3, cfg136, oracle, {
+        turnedInQuests = { [98703] = true },
+    })
+    assertEq(capPlan, nil, "Case 2d: Reaching partial chain cap must escalate out of partial recalc")
+    assertEq(capReason, "partial_chain_cap", "Case 2d: Escalation reason must be partial_chain_cap")
+
+    -- Case 3: Elderwild (Mount Hyjal uiMapID=2482) shortest-path local hub pickup sweep & pass-by '!' weaving
+    rs.CreateSolveJob = savedCreateSolve
+    local ewLanding = { uiMapID = 2482, instanceID = 1, x = 15.7, y = 54.7, mapX = 15.7, mapY = 54.7, coordSpace = "map" }
+    local ewP1 = { uiMapID = 2482, instanceID = 1, x = 15.2, y = 54.4, mapX = 15.2, mapY = 54.4, coordSpace = "map" }
+    local ewP2 = { uiMapID = 2482, instanceID = 1, x = 13.8, y = 54.8, mapX = 13.8, mapY = 54.8, coordSpace = "map" }
+    local ewP3 = { uiMapID = 2482, instanceID = 1, x = 13.8, y = 53.1, mapX = 13.8, mapY = 53.1, coordSpace = "map" }
+    local ewP4 = { uiMapID = 2482, instanceID = 1, x = 15.6, y = 50.0, mapX = 15.6, mapY = 50.0, coordSpace = "map" }
+    local ewOutskirts = { uiMapID = 2482, instanceID = 1, x = 20.4, y = 59.3, mapX = 20.4, mapY = 59.3, coordSpace = "map" }
+    local ewPassBy = { uiMapID = 2482, instanceID = 1, x = 19.6, y = 49.2, mapX = 19.6, mapY = 49.2, coordSpace = "map" }
+    local ewFieldBlight = { uiMapID = 2482, instanceID = 1, x = 24.5, y = 55.5, mapX = 24.5, mapY = 55.5, coordSpace = "map" }
+    local ewFieldNorth = { uiMapID = 2482, instanceID = 1, x = 22.5, y = 48.6, mapX = 22.5, mapY = 48.6, coordSpace = "map" }
+
+    local gElderwild = qg:New():BuildFromRecords({
+        [92449] = {
+            questID = 92449, name = "Blight No More", minLevel = 56, questLevel = 58, rewardXP = 8500, zoneMapID = 2482,
+            starters = { ewLanding }, finishers = { ewLanding },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 50, locations = { ewFieldBlight } } },
+        },
+        [98801] = {
+            questID = 98801, name = "Elderwild Inner South", minLevel = 56, questLevel = 58, rewardXP = 8000, zoneMapID = 2482,
+            starters = { ewP1 }, finishers = { ewLanding },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 35, locations = { { uiMapID = 2482, instanceID = 1, x = 25.0, y = 56.0, coordSpace = "map" } } } },
+        },
+        [98802] = {
+            questID = 98802, name = "Elderwild West", minLevel = 56, questLevel = 58, rewardXP = 8000, zoneMapID = 2482,
+            starters = { ewP2 }, finishers = { ewLanding },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 35, locations = { { uiMapID = 2482, instanceID = 1, x = 26.0, y = 54.0, coordSpace = "map" } } } },
+        },
+        [98803] = {
+            questID = 98803, name = "Elderwild Northwest", minLevel = 56, questLevel = 58, rewardXP = 8000, zoneMapID = 2482,
+            starters = { ewP3 }, finishers = { ewLanding },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 35, locations = { ewFieldNorth } } },
+        },
+        [98804] = {
+            questID = 98804, name = "Elderwild North", minLevel = 56, questLevel = 58, rewardXP = 8000, zoneMapID = 2482,
+            starters = { ewP4 }, finishers = { ewLanding },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 35, locations = { ewFieldNorth } } },
+        },
+        [92100] = {
+            questID = 92100, name = "Anywhere But Here", minLevel = 56, questLevel = 58, rewardXP = 8200, zoneMapID = 2482,
+            starters = { ewOutskirts }, finishers = { ewOutskirts },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 45, locations = { { uiMapID = 2482, instanceID = 1, x = 24.6, y = 55.6, coordSpace = "map" } } } },
+        },
+        [98805] = {
+            questID = 98805, name = "Roadside Trail Pickup", minLevel = 56, questLevel = 58, rewardXP = 8000, zoneMapID = 2482,
+            starters = { ewPassBy }, finishers = { ewLanding },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 35, locations = { { uiMapID = 2482, instanceID = 1, x = 30.0, y = 48.0, coordSpace = "map" } } } },
+        },
+    })
+    local snapEW = {
+        flavor = "forever", level = 58, faction = "Alliance",
+        position = ewLanding,
+        questLogCap = 40, questLogCount = 12, freeLogSlots = 28,
+        hearthReady = false, knownFlightNodes = {},
+        completedQuests = {}, reputations = {},
+        activeQuests = {
+            [92449] = { questID = 92449, isComplete = false, objectives = { { numFulfilled = 0, numRequired = 12, finished = false } } },
+        },
+    }
+    oracle:ClearCache()
+    local colEW = lc:Collapse(gElderwild, snapEW, { allowRepeatable = false })
+    local planEW = rs:CreateSolveJob(colEW, sc:Build(colEW, false), snapEW, cfg136, oracle):RunToCompletion()
+
+    local ewPos = {}
+    for idx, n in ipairs(planEW.orderedNodes or {}) do
+        ewPos[n.id] = idx
+    end
+    local leaveIdx = ewPos["pickup:92100"] or math.huge
+    for _, n in ipairs(planEW.orderedNodes or {}) do
+        if n.kind == "objective" then
+            if (ewPos[n.id] or math.huge) < leaveIdx then
+                leaveIdx = ewPos[n.id]
+            end
+        end
+    end
+    for _, hubQID in ipairs({ 98801, 98802, 98803, 98804 }) do
+        local pIdx = ewPos["pickup:" .. tostring(hubQID)]
+        assertTrue(pIdx ~= nil and pIdx < leaveIdx,
+            "Case 3: Elderwild village pickup " .. hubQID .. " must occur BEFORE leaving town for outskirts/field work (idx=" .. tostring(pIdx) .. ", leaveIdx=" .. tostring(leaveIdx) .. ")")
+    end
+    assertTrue(ewPos["pickup:98801"] == 1, "Case 3: Closest Elderwild village pickup 98801 must be first (got " .. tostring(planEW.orderedNodes[1] and planEW.orderedNodes[1].id) .. ")")
+    assertTrue(ewPos["pickup:98801"] < ewPos["pickup:98802"] and ewPos["pickup:98802"] < ewPos["pickup:98803"] and ewPos["pickup:98803"] < ewPos["pickup:98804"],
+        "Case 3: Elderwild village sweep must follow clean perimeter shortest path without crisscrossing")
+    assertTrue(ewPos["pickup:98805"] ~= nil and ewPos["pickup:98805"] > ewPos["pickup:98804"] and ewPos["pickup:98805"] < ewPos["obj:98803:1"],
+        "Case 3: Pass-by roadside pickup 98805 must be woven after the village sweep on route to field work")
+
+    -- Restore globals & state
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    eb._cachedGraph = savedGraph
+    eb._cachedGraphKey = savedGraphKey
+    eb._cachedGraphBaseKey = savedGraphBaseKey
+    eb.dirty = savedDirty
+    eb.timerPending = savedTimer
+    eb.lastReason = savedReason
+    eb._pendingForceReplan = savedForce
+    eb._pendingAcceptedQuests = savedAcc
+    eb._pendingTurnedInQuests = savedTurn
+    eb._runAcceptedQuests = savedRunAcc
+    eb._runTurnedInQuests = savedRunTurn
+    eb._inFlightStructSig = savedStruct
+    eb._lastAreasKey = savedAreasK
+    eb._lastAreasResult = savedAreasR
+    eb.MarkDirty = savedMarkDirty
+    eb.DispatchPlan = savedDispatch
+    eb.NotifyCalculatingProgress = savedNotifyCalc
+    rs.CreateSolveJob = savedCreateSolve
+    qapi.IsQuestCompleted = savedIsComp
+    qapi.GetActiveQuests = savedGetAct
+    cap.GetCharacterSnapshot = savedGetSnap
+    if CR.Config and CR.Config.charDb then
+        CR.Config.charDb.manualPinnedQuestID = savedPinned
+        CR.Config.charDb.preferredStartZoneID = savedPrefZone
+        CR.Config.charDb.targetQuests = savedTargetQuests
+    end
+    if CR.Config and CR.Config.Set then
+        if savedMode ~= nil then CR.Config:Set("mode", savedMode) end
+        if savedPreset ~= nil then CR.Config:Set("autoPreset", savedPreset) end
+        if savedSubMode ~= nil then CR.Config:Set("targetSubMode", savedSubMode) end
+        CR.Config:Set("selectedDungeonID", savedDunID)
+        CR.Config:Set("reputationFactionID", savedRepID)
+    end
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

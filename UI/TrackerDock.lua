@@ -1719,6 +1719,38 @@ local function BuildWalkOnlySnapshot(snapshot)
     return copy
 end
 
+local function IsPickupReadyForDisplay(node, qID, rec, collapsed, snapshot)
+    if collapsed and collapsed.nodeStates and node and node.id then
+        local st = collapsed.nodeStates[node.id]
+        if st and st.status == "locked" then
+            return false
+        end
+    end
+    if rec then
+        local comp = snapshot and snapshot.completedQuests
+        local act = snapshot and snapshot.activeQuests
+        local isComp = CR.IsQuestCompleted
+        local function doneQ(id)
+            return (comp and comp[id] == true) or (isComp and isComp(id, snapshot) == true) or false
+        end
+        for _, preID in ipairs(rec.prereqAll or {}) do
+            if not doneQ(preID) then return false end
+        end
+        local anyList = rec.prereqAny or {}
+        if #anyList > 0 then
+            local anyOk = false
+            for _, preID in ipairs(anyList) do
+                if doneQ(preID) then anyOk = true; break end
+            end
+            if not anyOk then return false end
+        end
+        if rec.parentQuestID and not (act and act[rec.parentQuestID]) then
+            return false
+        end
+    end
+    return true
+end
+
 function TrackerDock:CollectNearbyAreaPickups(plan, snapshot, areaRes, objectiveAreas)
     local nodes = plan and plan.orderedNodes
     local first = nodes and nodes[1]
@@ -1759,6 +1791,8 @@ function TrackerDock:CollectNearbyAreaPickups(plan, snapshot, areaRes, objective
         if activeQuests and activeQuests[qID] ~= nil then return end
         if completedQuests and completedQuests[qID] == true then return end
         if skippedQuests and skippedQuests[qID] == true then return end
+        local rec = graph and graph.quests and graph.quests[qID]
+        if not IsPickupReadyForDisplay(node, qID, rec, collapsed, snapshot) then return end
         local loc = node.locations and node.locations[1]
         if not loc then return end
         local candInst = loc.instanceID or 1
@@ -2007,6 +2041,7 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
                 and (not activeQuests or activeQuests[qID] == nil)
                 and (not completedQuests or completedQuests[qID] ~= true)
                 and (not skippedQuests or skippedQuests[qID] ~= true)
+                and IsPickupReadyForDisplay(cand, qID, rec, plan.collapsed, snapshot)
         elseif cand.kind == "turnin" then
             eligible = (not skippedQuests or skippedQuests[qID] ~= true)
                 and (not completedQuests or completedQuests[qID] ~= true)
@@ -2070,10 +2105,27 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
         end
     end
 
+    local actionableRank = 1
     for i = 2, #nodes do
         local cand = nodes[i]
-        if cand and (cand.kind == "turnin" or i <= maxScan) then
-            considerCandidate(cand, i)
+        local isActionable = false
+        if cand and cand.questID then
+            if cand.kind == "objective" then
+                isActionable = (activeQuests and activeQuests[cand.questID] ~= nil) or false
+            elseif cand.kind == "turnin" then
+                isActionable = IsTurninReadyForCorridor(cand, cand.questID, graph and graph.quests and graph.quests[cand.questID], activeQuests, plan.collapsed, snapshot)
+            elseif cand.kind == "pickup" then
+                local cRec = graph and graph.quests and graph.quests[cand.questID]
+                isActionable = (not activeQuests or activeQuests[cand.questID] == nil)
+                    and (not completedQuests or completedQuests[cand.questID] ~= true)
+                    and IsPickupReadyForDisplay(cand, cand.questID, cRec, plan.collapsed, snapshot)
+            end
+        end
+        if isActionable then
+            actionableRank = actionableRank + 1
+            if cand.kind == "turnin" or actionableRank <= maxScan then
+                considerCandidate(cand, actionableRank)
+            end
         end
     end
     if nextPlannedObj and nextObjLoc and tPlayerToNextObj and tPlayerToNextObj > 15 and tPlayerToNextObj <= 240
