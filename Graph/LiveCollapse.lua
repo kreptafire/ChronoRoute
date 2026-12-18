@@ -49,6 +49,10 @@ LiveCollapse.DIRECT_TURNIN_QUEST_COUNTS = {
     [93925] = 8,  -- Beads for Brerufa (Deadwood Tribal Beads)
 }
 
+LiveCollapse.NON_ROUTABLE_REPEATABLE_ITEMS = {
+    [11516] = true, -- Cenarion Plant Salve (Felwood Corrupted Songflower / Windblossom / Whipper Root / Night Dragon world-object cleansing)
+}
+
 function LiveCollapse:GetBagItemCount(itemID, snapshot)
     if type(itemID) ~= "number" or itemID <= 0 then return 0 end
     if snapshot and snapshot.bagItems and snapshot.bagItems[itemID] ~= nil then
@@ -459,9 +463,33 @@ function LiveCollapse:Collapse(graph, snapshot, options)
         return res
     end
 
+    local function UsesNonRoutableRepeatableItem(rec)
+        if not rec or not rec.isRepeatable then return false end
+        local blocked = LiveCollapse.NON_ROUTABLE_REPEATABLE_ITEMS
+        if not blocked then return false end
+        for _, o in ipairs(rec.objectives or {}) do
+            if o and o.itemID and blocked[o.itemID] then
+                return true
+            end
+        end
+        return false
+    end
+
     local function hasLocalDirectTurninBagProgress(rec)
         if not rec or not rec.isDirectTurnin or #(rec.objectives or {}) == 0 then
             return false
+        end
+        if UsesNonRoutableRepeatableItem(rec) then
+            return false
+        end
+        local isExplicitCount = (type(rec.questID) == "number"
+            and self.DIRECT_TURNIN_QUEST_COUNTS
+            and self.DIRECT_TURNIN_QUEST_COUNTS[rec.questID] ~= nil)
+        if rec.isRepeatable == true then
+            local hasRep = type(rec.rewardRep) == "table" and #rec.rewardRep > 0
+            if not hasRep and not isExplicitCount then
+                return false
+            end
         end
         local pMap = snapshot and snapshot.position and snapshot.position.uiMapID
         if pMap then
@@ -485,6 +513,8 @@ function LiveCollapse:Collapse(graph, snapshot, options)
             local need = self:GetRequiredItemCount(o, rec)
             if not (o and o.itemID and have >= need) then
                 allReady = false
+            elseif rec.isRepeatable == true and not isExplicitCount and #(o.locations or {}) == 0 then
+                allReady = false
             end
             if o and o.itemID and have > 0 and #(o.locations or {}) > 0 then
                 anyLocatedBagProg = true
@@ -500,6 +530,9 @@ function LiveCollapse:Collapse(graph, snapshot, options)
         local hidden, hiddenReason = IsQuestHidden(qID, rec, options)
         if hidden and not isExplicitTarget then
             return false, hiddenReason, false
+        end
+        if UsesNonRoutableRepeatableItem(rec) and not isExplicitTarget then
+            return false, "utility_repeatable_skipped", false
         end
         local bagProg = hasLocalDirectTurninBagProgress(rec)
         if rec.isRepeatable and not options.allowRepeatable and not isExplicitTarget and not UnlocksGatedFaction(qID, rec) and not bagProg then

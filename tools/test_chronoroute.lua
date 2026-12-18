@@ -21792,4 +21792,211 @@ do
     to:ClearCache(true)
 end
 
+-- =========================================================================
+-- Test 134: Utility repeatable suppression (Corrupted Songflower / zero-rep repeatables) & TomTom bouncing downward arrival arrow
+-- =========================================================================
+print("[Test 134] Utility repeatable direct-turnin suppression (Felwood Corrupted plants) & Arrow bouncing downward arrival animation")
+do
+    local lc = CR.Graph.LiveCollapse
+    local arr = CR.Navigation.Arrow
+    local qdb = CR.Providers.QuestieDB
+    assertTrue(lc ~= nil and arr ~= nil and CR.Providers.Registry ~= nil, "LiveCollapse, Registry and Arrow required")
+
+    -- Case 1: Felwood Corrupted Songflower / Windblossom / Whipper Root / Night Dragon (Cenarion Plant Salve 11516)
+    -- must stay locked as utility_repeatable_skipped even when the player has 10x item 11516 in bags in Felwood (1448),
+    -- in both Auto: Leveling (allowRepeatable=false) and Reputation (allowRepeatable=true), unless explicitly targeted.
+    local corrIDs = { 4114, 4115, 4117, 4119 }
+    local savedHiddenFn = qdb.IsQuestHiddenByQuestie
+    qdb.IsQuestHiddenByQuestie = function() return true, false, nil end
+    local snap134 = {
+        flavor = "forever",
+        level = 58, faction = "Alliance", raceID = 4, raceFile = "NightElf", classFile = "DRUID",
+        position = { uiMapID = 1448, x = 62.82, y = 21.82, mapX = 62.82, mapY = 21.82, instanceID = 1 },
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = {}, completedQuests = { [8460] = true },
+        bagItems = { [11516] = 10, [159] = 10, [11188] = 10, [11315] = 15, [21377] = 5 },
+        skills = {}, reputations = { [576] = -1000 },
+    }
+    local recs134 = CR.Providers.Registry:CollectQuests(snap134, {
+        fullGraph = false,
+        questIDs = { 4114, 4115, 4117, 4119, 16, 4381, 5150, 8466 },
+    })
+    local miniGraph = CR.Graph.QuestGraph:New():BuildFromRecords(recs134)
+
+    local colLvl = lc:Collapse(miniGraph, snap134, { allowRepeatable = false })
+    for _, cid in ipairs(corrIDs) do
+        assertEq(colLvl.nodeStates["turnin:" .. cid].status, "locked",
+            "Corrupted Felwood turnin " .. cid .. " must be locked in Leveling mode")
+        assertEq(colLvl.nodeStates["turnin:" .. cid].reason, "utility_repeatable_skipped",
+            "Corrupted Felwood turnin " .. cid .. " must report utility_repeatable_skipped")
+        assertEq(colLvl.nodeStates["obj:" .. cid .. ":1"].status, "locked",
+            "Corrupted Felwood objective " .. cid .. " must be locked")
+    end
+    assertEq(colLvl.nodeStates["turnin:16"].reason, "repeatable_skipped",
+        "Zero-rep repeatable Give Gerard a Drink (16) stays locked in Leveling mode")
+    assertEq(colLvl.nodeStates["turnin:4381"].reason, "repeatable_skipped",
+        "Zero-rep repeatable Crystal Restore (4381) stays locked in Leveling mode")
+    assertEq(colLvl.nodeStates["turnin:8466"].status, "ready",
+        "Rep-rewarding repeatable Feathers for Grazle (8466) stays ready with 5/5 feathers")
+
+    -- Even when standing inside Un'Goro Crater (1449) with Power Crystals in bags, zero-rep Crystal Restore (4381) must NOT hijack Leveling mode,
+    -- while explicit-count repeatable Dadanga is Hungry! (5150) IS ready with 15/15 sprouts in-zone.
+    local snapUngoro134 = {
+        flavor = "forever",
+        level = 58, faction = "Alliance", raceID = 4, raceFile = "NightElf", classFile = "DRUID",
+        position = { uiMapID = 1449, x = 50.0, y = 50.0, mapX = 50.0, mapY = 50.0, instanceID = 1 },
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        activeQuests = {}, completedQuests = { [8460] = true },
+        bagItems = { [11188] = 10, [11315] = 15 },
+        skills = {}, reputations = {},
+    }
+    local colUngoro = lc:Collapse(miniGraph, snapUngoro134, { allowRepeatable = false })
+    assertEq(colUngoro.nodeStates["turnin:4381"].reason, "repeatable_skipped",
+        "Zero-rep repeatable Crystal Restore (4381) stays locked even in-zone with items")
+    assertEq(colUngoro.nodeStates["turnin:5150"].status, "ready",
+        "Explicit-count repeatable Dadanga is Hungry! (5150) stays ready in-zone with 15/15 sprouts")
+
+    local colRep = lc:Collapse(miniGraph, snap134, { allowRepeatable = true })
+    for _, cid in ipairs(corrIDs) do
+        assertEq(colRep.nodeStates["turnin:" .. cid].status, "locked",
+            "Corrupted Felwood turnin " .. cid .. " must stay locked even in Reputation mode")
+        assertEq(colRep.nodeStates["turnin:" .. cid].reason, "utility_repeatable_skipped")
+    end
+
+    local colExplicit = lc:Collapse(miniGraph, snap134, {
+        allowRepeatable = false,
+        targetSet = { [4114] = true },
+    })
+    assertEq(colExplicit.nodeStates["turnin:4114"].status, "ready",
+        "Explicitly targeted Corrupted Songflower (4114) remains allowed")
+    qdb.IsQuestHiddenByQuestie = savedHiddenFn
+
+    -- Case 2: TomTom-style bouncing downward arrival arrow when standing on target
+    local savedArrF134, savedArrT134 = arr.frame, arr.target
+    local savedArrCalc134 = arr._routeCalcActive
+    local savedCF134, savedUI134 = _G.CreateFrame, _G.UIParent
+    local savedUnitPos134, savedFacing134 = _G.UnitPosition, _G.GetPlayerFacing
+    local savedGetTime134 = _G.GetTime
+
+    local function MakeMockTexObj134()
+        local o = { _shown = true, _w = 0, _h = 0, _tex = nil, _tc = nil, _vc = nil }
+        function o:SetPoint() end
+        function o:ClearAllPoints() end
+        function o:SetAllPoints() end
+        function o:SetSize(w, h) self._w = w; self._h = h end
+        function o:SetWidth(w) self._w = w end
+        function o:SetHeight(h) self._h = h end
+        function o:SetTexture(t) self._tex = t end
+        function o:SetColorTexture() end
+        function o:SetTexCoord(l, r, t, b) self._tc = { l, r, t, b } end
+        function o:SetVertexColor(r, g, b, a) self._vc = { r, g, b, a } end
+        function o:SetRotation() end
+        function o:SetBlendMode() end
+        function o:SetAlpha() end
+        function o:SetJustifyH() end
+        function o:SetTextColor() end
+        function o:SetText(txt) self._text = txt end
+        function o:GetStringHeight() return 14 end
+        function o:Show() self._shown = true end
+        function o:Hide() self._shown = false end
+        function o:IsShown() return self._shown end
+        return o
+    end
+    local af134 = {
+        arrow = MakeMockTexObj134(),
+        elevArrow = MakeMockTexObj134(),
+        distText = MakeMockTexObj134(),
+        descText = MakeMockTexObj134(),
+        calcFrame = MakeMockTexObj134(),
+    }
+    af134.arrow._tex = arr.TEXTURE_PATH
+    af134.arrow._w = arr.CELL_WIDTH
+    af134.arrow._h = arr.CELL_HEIGHT
+    function af134:SetSize(w, h) self._w = w; self._h = h end
+    function af134:Show() self._shown = true end
+    function af134:Hide() self._shown = false end
+    function af134:IsShown() return self._shown end
+
+    local pWorld134 = { x = 1030, y = 1000, instanceID = 1, _isWorld = true }
+    local tWorld134 = { x = 1000, y = 1000, instanceID = 1, _isWorld = true }
+    local fakeTime134 = 100.0
+    _G.UnitPosition = function() return pWorld134.x, pWorld134.y, 10, 1 end
+    _G.GetPlayerFacing = function() return 0 end
+    _G.GetTime = function() return fakeTime134 end
+
+    arr.frame = af134
+    arr._routeCalcActive = false
+    arr._isArrivalArrow = false
+    arr._lastDescText, arr._lastDistText = nil, nil
+    arr._lastCell, arr._lastColorKey = nil, nil
+
+    arr:SetTarget({
+        pos = tWorld134,
+        polyline = { pWorld134, tWorld134 },
+        title = "NPC Turn-in",
+        travelMode = "walk",
+    })
+    assertEq(arr._isArrivalArrow, false, "Case 2: 30y away uses rotating directional arrow")
+    assertEq(af134.arrow._tex, arr.TEXTURE_PATH, "Case 2: 30y away uses Arrow.blp")
+    assertEq(af134.arrow._w, arr.CELL_WIDTH, "Case 2: Directional arrow width = 56")
+    assertEq(af134.arrow._h, arr.CELL_HEIGHT, "Case 2: Directional arrow height = 42")
+
+    -- Move to 10 yards away (within 15y arrival threshold)
+    pWorld134.x = 1010
+    fakeTime134 = fakeTime134 + 0.016
+    arr:RefreshNow(0.016, { updateDist = true, updateArea = false })
+    assertEq(arr._isArrivalArrow, true, "Case 2: 10y away switches to bouncing downward arrival arrow")
+    assertEq(af134.arrow._tex, arr.ARRIVAL_TEXTURE_PATH, "Case 2: Arrival arrow uses Arrow-UP.blp")
+    assertEq(af134.arrow._w, arr.ARRIVAL_DISPLAY_WIDTH, "Case 2: Arrival arrow width = 46")
+    assertEq(af134.arrow._h, arr.ARRIVAL_DISPLAY_HEIGHT, "Case 2: Arrival arrow height = 60")
+    assertTrue(af134.arrow._vc and af134.arrow._vc[2] == 1.0, "Case 2: Arrival arrow uses green highlight color")
+    local firstCell134 = arr._arrivalFrame
+
+    -- Advance animation multiple frames and verify wrapping across all 54 cells (9x6, 53x70 / 512)
+    arr:RefreshNow(0.080, { updateDist = false, updateArea = false })
+    assertTrue(arr._arrivalFrame > firstCell134, "Case 2: Arrival animation advances frames over elapsed time")
+    assertTrue(af134.arrow._tc ~= nil, "Case 2: Arrival animation updates SetTexCoord")
+    local l, r, t, b = af134.arrow._tc[1], af134.arrow._tc[2], af134.arrow._tc[3], af134.arrow._tc[4]
+    assertTrue(math.abs((r - l) - (53 / 512)) < 1e-6 and math.abs((b - t) - (70 / 512)) < 1e-6,
+        "Case 2: Arrival SetTexCoord uses exact 53x70 cells in 512x512 sheet")
+
+    -- Step enough frames to wrap modulo 54
+    for _ = 1, 15 do
+        arr:RefreshNow(0.064, { updateDist = false, updateArea = false })
+    end
+    assertTrue(arr._arrivalFrame >= 0 and arr._arrivalFrame < 54,
+        "Case 2: Arrival frame wraps cleanly modulo 54")
+
+    -- Hysteresis at 16y (between 15 and 17) keeps arrival arrow active
+    pWorld134.x = 1016
+    arr:RefreshNow(0.016, { updateDist = true, updateArea = false })
+    assertEq(arr._isArrivalArrow, true, "Case 2: 16y hysteresis keeps arrival arrow active")
+
+    -- Stepping past 17y (20y away) restores directional arrow
+    pWorld134.x = 1020
+    arr:RefreshNow(0.016, { updateDist = true, updateArea = false })
+    assertEq(arr._isArrivalArrow, false, "Case 2: 20y restores directional arrow")
+    assertEq(af134.arrow._tex, arr.TEXTURE_PATH, "Case 2: Restored directional arrow uses Arrow.blp")
+    assertEq(af134.arrow._w, arr.CELL_WIDTH, "Case 2: Restored directional arrow width = 56")
+
+    -- Clear while in arrival mode resets sprite cleanly
+    pWorld134.x = 1005
+    arr:RefreshNow(0.016, { updateDist = true, updateArea = false })
+    assertEq(arr._isArrivalArrow, true)
+    arr:Clear()
+    assertEq(arr._isArrivalArrow, false, "Case 2: Arrow:Clear() resets _isArrivalArrow")
+    assertEq(af134.arrow._tex, arr.TEXTURE_PATH, "Case 2: Arrow:Clear() restores Arrow.blp texture")
+
+    -- Restore globals/state
+    arr.frame, arr.target = savedArrF134, savedArrT134
+    arr._routeCalcActive = savedArrCalc134
+    arr._isArrivalArrow = false
+    arr._arrivalFrame, arr._arrivalElapsed, arr._lastArrivalCell = nil, nil, nil
+    arr._lastDescText, arr._lastDistText = nil, nil
+    arr._lastCell, arr._lastColorKey = nil, nil
+    _G.CreateFrame, _G.UIParent = savedCF134, savedUI134
+    _G.UnitPosition, _G.GetPlayerFacing = savedUnitPos134, savedFacing134
+    _G.GetTime = savedGetTime134
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

@@ -12,6 +12,18 @@ Arrow.TEXTURE_COLUMNS = 9
 Arrow.TEXTURE_ROWS = 12
 Arrow.CELL_WIDTH = 56
 Arrow.CELL_HEIGHT = 42
+Arrow.ARRIVAL_TEXTURE_PATH = "Interface\\AddOns\\ChronoRoute\\Assets\\Arrow-UP.blp"
+Arrow.ARRIVAL_TEXTURE_COLUMNS = 9
+Arrow.ARRIVAL_TEXTURE_ROWS = 6
+Arrow.ARRIVAL_TOTAL_CELLS = 54
+Arrow.ARRIVAL_CELL_WIDTH = 53
+Arrow.ARRIVAL_CELL_HEIGHT = 70
+Arrow.ARRIVAL_DISPLAY_WIDTH = 46
+Arrow.ARRIVAL_DISPLAY_HEIGHT = 60
+Arrow.ARRIVAL_DISTANCE_YARDS = 15
+Arrow.ARRIVAL_EXIT_DISTANCE_YARDS = 17
+Arrow.ARRIVAL_FRAME_TIME = 0.016
+Arrow.ARRIVAL_COLOR = { 0.15, 1.0, 0.25 }
 Arrow.LOOKAHEAD_YARDS = 25
 Arrow.LOOKAHEAD_TIME_SEC = 2.6
 Arrow.MIN_LOOKAHEAD_YARDS = 24
@@ -381,7 +393,8 @@ function Arrow:UpdateFrameHitbox()
     local distH = (f.distText and f.distText.GetStringHeight and f.distText:GetStringHeight()) or 12
     local descH = (f.descText and f.descText.GetStringHeight and f.descText:GetStringHeight()) or 18
     local hintH = (not locked) and 18 or 0
-    local arrowH = (f.arrow and f.arrow.IsShown and f.arrow:IsShown() == false) and 10 or (self.CELL_HEIGHT or 42)
+    local arrowH = (f.arrow and f.arrow.IsShown and f.arrow:IsShown() == false) and 10
+        or (self._isArrivalArrow and (self.ARRIVAL_DISPLAY_HEIGHT or 60) or (self.CELL_HEIGHT or 42))
     local h = math.max(96, math.ceil(arrowH + distH + descH + hintH + 18))
     local w = (not locked) and 260 or 240
     f:SetSize(w, h)
@@ -761,6 +774,70 @@ local function HideCalcIndicator(self, f)
     self._lastCalcPctQ = nil
 end
 
+local function SwitchToNavigationSprite(self, f)
+    if not self._isArrivalArrow then return end
+    self._isArrivalArrow = false
+    self._arrivalFrame = 0
+    self._arrivalElapsed = 0
+    self._lastArrivalCell = nil
+    self._lastCell = nil
+    self._lastColorKey = nil
+    if f and f.arrow then
+        if f.arrow.SetTexture then f.arrow:SetTexture(self.TEXTURE_PATH) end
+        if f.arrow.SetSize then f.arrow:SetSize(self.CELL_WIDTH, self.CELL_HEIGHT) end
+        if self.UpdateFrameHitbox then self:UpdateFrameHitbox() end
+    end
+end
+
+local function SwitchToArrivalSprite(self, f)
+    if self._isArrivalArrow then return end
+    self._isArrivalArrow = true
+    self._arrivalFrame = 0
+    self._arrivalElapsed = 0
+    self._lastArrivalCell = nil
+    self._lastCell = nil
+    self._lastColorKey = nil
+    if f and f.arrow then
+        if f.arrow.SetTexture then f.arrow:SetTexture(self.ARRIVAL_TEXTURE_PATH) end
+        if f.arrow.SetSize then
+            f.arrow:SetSize(self.ARRIVAL_DISPLAY_WIDTH or 46, self.ARRIVAL_DISPLAY_HEIGHT or 60)
+        end
+        local c = self.ARRIVAL_COLOR or { 0.15, 1.0, 0.25 }
+        if f.arrow.SetVertexColor then f.arrow:SetVertexColor(c[1], c[2], c[3]) end
+        if self.UpdateFrameHitbox then self:UpdateFrameHitbox() end
+    end
+end
+
+function Arrow:StepArrivalAnimation(f, dt)
+    if not f or not f.arrow or type(f.arrow.SetTexCoord) ~= "function" then return end
+    local frameTime = self.ARRIVAL_FRAME_TIME or 0.016
+    local total = self.ARRIVAL_TOTAL_CELLS or 54
+    local cols = self.ARRIVAL_TEXTURE_COLUMNS or 9
+    local cw = self.ARRIVAL_CELL_WIDTH or 53
+    local ch = self.ARRIVAL_CELL_HEIGHT or 70
+    local clampedDt = math.min(0.25, math.max(0, IsSafeNumber(dt) and dt or 0))
+    self._arrivalElapsed = (self._arrivalElapsed or 0) + clampedDt
+    local iters = math.floor(self._arrivalElapsed / frameTime)
+    if iters > 0 or self._lastArrivalCell == nil then
+        if iters > 0 then
+            self._arrivalElapsed = self._arrivalElapsed - iters * frameTime
+        end
+        local cell = ((self._arrivalFrame or 0) + iters) % total
+        self._arrivalFrame = cell
+        if self._lastArrivalCell ~= cell then
+            local col = cell % cols
+            local row = math.floor(cell / cols)
+            f.arrow:SetTexCoord(
+                (col * cw) / 512,
+                ((col + 1) * cw) / 512,
+                (row * ch) / 512,
+                ((row + 1) * ch) / 512
+            )
+            self._lastArrivalCell = cell
+        end
+    end
+end
+
 local function UpdateArrowElevation(self, f, elevDir)
     local ea = f and f.elevArrow
     if not ea then return end
@@ -872,6 +949,7 @@ function Arrow:Clear()
     self._calcSpinAngle = nil
     if self.frame then
         HideCalcIndicator(self, self.frame)
+        SwitchToNavigationSprite(self, self.frame)
         if not self:IsLocked() then
             if self.frame.arrow and self.frame.arrow.Show then self.frame.arrow:Show() end
             if self.frame.distText and self.frame.distText.SetText then self.frame.distText:SetText("Unlocked") end
@@ -907,11 +985,13 @@ function Arrow:RefreshNow(elapsed, opts)
     if not f then return end
     if CR.Config and CR.Config.Get and CR.Config:Get("showArrow") == false then
         HideCalcIndicator(self, f)
+        SwitchToNavigationSprite(self, f)
         UpdateArrowElevation(self, f, nil)
         if not f.IsShown or f:IsShown() then f:Hide() end
         return
     end
     if self._routeCalcActive == true then
+        SwitchToNavigationSprite(self, f)
         if f.arrow and f.arrow.Hide and (not f.arrow.IsShown or f.arrow:IsShown()) then f.arrow:Hide() end
         UpdateArrowElevation(self, f, nil)
         local dtCalc = IsSafeNumber(elapsed) and elapsed > 0 and elapsed or nil
@@ -957,6 +1037,7 @@ function Arrow:RefreshNow(elapsed, opts)
     end
     if not self.target or not self.target.pos then
         HideCalcIndicator(self, f)
+        SwitchToNavigationSprite(self, f)
         UpdateArrowElevation(self, f, nil)
         if not self:IsLocked() then
             if f.arrow and f.arrow.Show and (not f.arrow.IsShown or not f.arrow:IsShown()) then f.arrow:Show() end
@@ -1019,6 +1100,7 @@ function Arrow:RefreshNow(elapsed, opts)
 
     if suppressed then
         HideCalcIndicator(self, f)
+        SwitchToNavigationSprite(self, f)
         UpdateArrowElevation(self, f, nil)
         if not f.arrow.IsShown or f.arrow:IsShown() then f.arrow:Hide() end
         if self._lastDistText ~= "" then
@@ -1036,6 +1118,7 @@ function Arrow:RefreshNow(elapsed, opts)
     local wt = self.target.worldPos or (net and net:ToWorldPos(self.target.pos)) or self.target.pos
     if not wp or not wt or not IsSafeNumber(wp.x) or not IsSafeNumber(wp.y) or not IsSafeNumber(wt.x) or not IsSafeNumber(wt.y) then
         HideCalcIndicator(self, f)
+        SwitchToNavigationSprite(self, f)
         UpdateArrowElevation(self, f, nil)
         if not f.arrow.IsShown or not f.arrow:IsShown() then f.arrow:Show() end
         if self._lastDistText ~= "Location Unavailable" then
@@ -1049,6 +1132,7 @@ function Arrow:RefreshNow(elapsed, opts)
     end
     if (wp.instanceID or 1) ~= (wt.instanceID or 1) then
         HideCalcIndicator(self, f)
+        SwitchToNavigationSprite(self, f)
         UpdateArrowElevation(self, f, nil)
         if not f.arrow.IsShown or not f.arrow:IsShown() then f.arrow:Show() end
         if self._lastDistText ~= "Cross-Continent" then
@@ -1076,6 +1160,7 @@ function Arrow:RefreshNow(elapsed, opts)
         and (self.target.awaitingSmartPath == true)
         and (tp ~= nil and type(tp.IsCalculating) == "function" and tp:IsCalculating() == true)
     if isSmartCalc and f.calcFrame then
+        SwitchToNavigationSprite(self, f)
         if not f.arrow.IsShown or f.arrow:IsShown() then f.arrow:Hide() end
         UpdateArrowElevation(self, f, nil)
         if f.calcFrame.Show and (not f.calcFrame.IsShown or not f.calcFrame:IsShown()) then f.calcFrame:Show() end
@@ -1107,47 +1192,61 @@ function Arrow:RefreshNow(elapsed, opts)
     HideCalcIndicator(self, f)
     if not f.arrow.IsShown or not f.arrow:IsShown() then f.arrow:Show() end
 
-    local facing = 0
-    if _G.GetPlayerFacing then
-        local okF, rawFacing = pcall(_G.GetPlayerFacing)
-        if okF and IsSafeNumber(rawFacing) then
-            facing = rawFacing
+    local tm = self.target.travelMode
+    local speed = self:GetEffectiveSpeedYPS(tm)
+    local directDist = math.sqrt((wt.x - wp.x) ^ 2 + (wt.y - wp.y) ^ 2)
+    local isTeleportMode = (tm == "hearth" or tm == "spell" or tm == "item_teleport")
+    local enterDist = self.ARRIVAL_DISTANCE_YARDS or 15
+    local exitDist = self.ARRIVAL_EXIT_DISTANCE_YARDS or 17
+    local shouldArrive = (not isTeleportMode)
+        and ((self._isArrivalArrow and directDist <= exitDist) or (directDist <= enterDist))
+
+    local aim = nil
+    if shouldArrive then
+        SwitchToArrivalSprite(self, f)
+        self:StepArrivalAnimation(f, dt or 0.016)
+    else
+        SwitchToNavigationSprite(self, f)
+        local facing = 0
+        if _G.GetPlayerFacing then
+            local okF, rawFacing = pcall(_G.GetPlayerFacing)
+            if okF and IsSafeNumber(rawFacing) then
+                facing = rawFacing
+            end
         end
-    end
-    local speed = self:GetEffectiveSpeedYPS(self.target.travelMode)
-    self._steerScratch = self._steerScratch or {}
-    local aim = self:ComputeSteeringTarget(self.target.worldPolyline or self.target.polyline, wp, speed, facing, self.target.travelMode, self.target.polylineCumRem, self._steerScratch) or wt
+        self._steerScratch = self._steerScratch or {}
+        aim = self:ComputeSteeringTarget(self.target.worldPolyline or self.target.polyline, wp, speed, facing, tm, self.target.polylineCumRem, self._steerScratch) or wt
 
-    -- Bearing in WoW UnitPosition axes: x=North, y=West
-    local westDelta = aim.y - wp.y
-    local northDelta = aim.x - wp.x
-    local rawBearing = math.atan2(westDelta, northDelta)
+        -- Bearing in WoW UnitPosition axes: x=North, y=West
+        local westDelta = aim.y - wp.y
+        local northDelta = aim.x - wp.x
+        local rawBearing = math.atan2(westDelta, northDelta)
 
-    local smoothBearing = self:SmoothWorldBearing(rawBearing, dt or 0.016)
-    local displayAngle = NormalizeAngle(smoothBearing - facing)
+        local smoothBearing = self:SmoothWorldBearing(rawBearing, dt or 0.016)
+        local displayAngle = NormalizeAngle(smoothBearing - facing)
 
-    local r, g, b = ColorForAngle(math.abs(displayAngle))
-    local cKey = math.floor(r * 200 + 0.5) * 65536 + math.floor(g * 200 + 0.5) * 256 + math.floor(b * 200 + 0.5)
-    if self._lastColorKey ~= cKey then
-        self._lastColorKey = cKey
-        f.arrow:SetVertexColor(r, g, b)
-    end
+        local r, g, b = ColorForAngle(math.abs(displayAngle))
+        local cKey = math.floor(r * 200 + 0.5) * 65536 + math.floor(g * 200 + 0.5) * 256 + math.floor(b * 200 + 0.5)
+        if self._lastColorKey ~= cKey then
+            self._lastColorKey = cKey
+            f.arrow:SetVertexColor(r, g, b)
+        end
 
-    local cell = self:SelectSpriteCell(displayAngle)
-    if self._lastCell ~= cell then
-        local col = cell % self.TEXTURE_COLUMNS
-        local row = math.floor(cell / self.TEXTURE_COLUMNS)
-        f.arrow:SetTexCoord(
-            (col * self.CELL_WIDTH) / 512,
-            ((col + 1) * self.CELL_WIDTH) / 512,
-            (row * self.CELL_HEIGHT) / 512,
-            ((row + 1) * self.CELL_HEIGHT) / 512
-        )
-        self._lastCell = cell
+        local cell = self:SelectSpriteCell(displayAngle)
+        if self._lastCell ~= cell then
+            local col = cell % self.TEXTURE_COLUMNS
+            local row = math.floor(cell / self.TEXTURE_COLUMNS)
+            f.arrow:SetTexCoord(
+                (col * self.CELL_WIDTH) / 512,
+                ((col + 1) * self.CELL_WIDTH) / 512,
+                (row * self.CELL_HEIGHT) / 512,
+                ((row + 1) * self.CELL_HEIGHT) / 512
+            )
+            self._lastCell = cell
+        end
     end
 
     if doDistUpdate then
-        local tm = self.target.travelMode
         local isTransportArc = (tm == "boat" or tm == "zeppelin" or tm == "tram" or tm == "portal" or tm == "spell" or tm == "item_teleport" or tm == "hearth")
             or (tm == "taxi" and not self.target.hasRealFlightPath)
         local elevDir = nil
