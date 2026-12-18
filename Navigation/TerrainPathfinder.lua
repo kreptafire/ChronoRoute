@@ -202,6 +202,10 @@ local function ClearArrowAwaitingSmartPath()
             arr:RefreshNow()
         end
     end
+    local td = CR.UI and CR.UI.TrackerDock
+    if td and type(td.SetSmartCalculatingState) == "function" then
+        td:SetSmartCalculatingState(false, 0)
+    end
 end
 
 function TerrainPathfinder:IsCalculating()

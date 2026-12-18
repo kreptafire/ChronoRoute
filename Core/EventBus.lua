@@ -3293,13 +3293,22 @@ function CR:RunSolveNow(options)
 end
 
 local function NotifyCalculatingProgress(active, progress, stageLabel)
-    local arr = CR.Navigation and CR.Navigation.Arrow
-    if arr and type(arr.SetCalculatingState) == "function" then
-        arr:SetCalculatingState(active == true, progress, stageLabel)
+    local p = 0
+    if active == true then
+        p = math.max(0, math.min(1, tonumber(progress) or 0))
+        p = math.max(EventBus._lastCalcProgress or 0, p)
+        EventBus._lastCalcProgress = p
+    else
+        EventBus._lastCalcProgress = 0
+        p = math.max(0, math.min(1, tonumber(progress) or 0))
     end
     local td = CR.UI and CR.UI.TrackerDock
     if td and type(td.SetCalculatingState) == "function" then
-        td:SetCalculatingState(false, 0)
+        td:SetCalculatingState(active == true, p, stageLabel)
+    end
+    local arr = CR.Navigation and CR.Navigation.Arrow
+    if arr and type(arr.SetCalculatingState) == "function" then
+        arr:SetCalculatingState(active == true, p, stageLabel)
     end
 end
 
@@ -3334,7 +3343,7 @@ function EventBus:PumpJob()
     local prof = CR.Profiler
     local status, plan = job:Step(effBudget)
     if status == "ready" then
-        NotifyCalculatingProgress(true, 0.96, "Finalizing")
+        NotifyCalculatingProgress(true, 0.97, "Finalizing")
         self.activeJob = nil
         self._pumpJobRef = nil
         local active = self._pendingSnapshot and self._pendingSnapshot.activeQuests
@@ -3376,7 +3385,7 @@ function EventBus:PumpJob()
         NotifyCalculatingProgress(false, 1.0)
         CR:Debug("Solve complete. Steps:", plan and #plan.orderedNodes or 0)
     elseif status == "running" and _G.C_Timer and _G.C_Timer.After then
-        local pct = 0.35 + 0.55 * math.max(0, math.min(1, tonumber(job.progress) or 0))
+        local pct = 0.12 + 0.83 * math.max(0, math.min(1, tonumber(job.progress) or 0))
         NotifyCalculatingProgress(true, pct, "Calculating")
         self._pumpJobRef = job
         local nextDelay = (sched and sched._onUpdateActive and sched.GetNextDelay and sched:GetNextDelay()) or 0
@@ -3580,7 +3589,8 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
             end
 
             -- Stage 1: Lightweight character & quest log snapshot
-            NotifyCalculatingProgress(true, 0.08, "Reading quests")
+            EventBus._lastCalcProgress = 0
+            NotifyCalculatingProgress(true, 0.03, "Reading quests")
             CR.Config:Init()
             local snapshot = CR.Compat.CharacterAPI:GetCharacterSnapshot()
             if CR.Navigation.TravelNetwork and snapshot.position and snapshot.position.uiMapID then
@@ -3591,7 +3601,7 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
 
             local function runStage3(graph)
                 if pipeSeq ~= EventBus._solvePipelineSeq then return end
-                NotifyCalculatingProgress(true, 0.34, "Clustering")
+                NotifyCalculatingProgress(true, 0.12, "Clustering")
                 local targets = CR.Config:GetTargetQuests()
                 local targetSet = {}
                 for _, qID in ipairs(targets) do targetSet[qID] = true end
@@ -3656,7 +3666,7 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
 
             local function runStage2()
                 if pipeSeq ~= EventBus._solvePipelineSeq then return end
-                NotifyCalculatingProgress(true, 0.22, "Loading graph")
+                NotifyCalculatingProgress(true, 0.06, "Loading graph")
                 local graph = EventBus:GetOrBuildGraph(snapshot)
                 local sched = CR.BackgroundScheduler
                 local stageDelay = (sched and sched._onUpdateActive and sched.GetNextDelay and sched:GetNextDelay()) or 0

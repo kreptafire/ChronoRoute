@@ -3493,8 +3493,13 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         local curMode = (config and config.mode) or "auto"
         local curPreset = (config and config.autoPreset) or "leveling"
         local isTurninAll = (curMode == "auto" and curPreset == "turnins")
+        local function setProgress(p)
+            if p and p > (job.progress or 0) then
+                job.progress = math.min(0.99, p)
+            end
+        end
 
-        job.progress = 0.05
+        setProgress(0.03)
         job.stage = "macro"
         local orderedClusters, closureSet, dungeonSpec, macroClusterBonus, prefZoneStatus
         local isPostDungeonTurnin = false
@@ -3510,7 +3515,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         else
             orderedClusters = {}
         end
-        job.progress = 0.18
+        setProgress(0.12)
         job.stage = "candidates"
 
         -- Collect candidate nodes from ordered clusters (and closure dependencies in Target / Dungeon Prep modes)
@@ -3792,10 +3797,18 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             local probeLocalDone = 0
             local maxProbeCpuMs = self.MAX_GEODESIC_HEAD_CPU_MS or 85
             local minLocalProbes = self.GEODESIC_PROBE_MIN_LOCAL or 6
+            local probePhase = "pre"
+            local curProbeIdx = 0
+            local curProbeLimit = 1
             local function probeYield()
                 if profFn then
                     local nowMs = profFn()
                     probeCpuMs = probeCpuMs + math.max(0, nowMs - probeSliceAt)
+                    if probePhase == "live" then
+                        local idxFrac = (curProbeIdx - 1) / math.max(1, curProbeLimit)
+                        local cpuFrac = probeCpuMs / math.max(1, maxProbeCpuMs)
+                        setProgress(0.26 + 0.18 * math.min(1, math.max(idxFrac, cpuFrac)))
+                    end
                     if (nowMs - sliceStart) >= activeBudgetMs then
                         coroutine.yield()
                         nowMs = profFn()
@@ -3807,10 +3820,13 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             if hasPrebuiltGeo and #probeCands > 0 then
                 local rep576 = snapshot and snapshot.reputations and snapshot.reputations[576]
                 local tmBlocked = (type(rep576) == "number" and rep576 < 0) or false
+                local anchorChecks = 0
                 local verifyAnchorFn = hasLiveGeo and function(fromW, anchorW, straightD)
                     if straightD <= 40 then
                         return straightD
                     elseif straightD <= 350 then
+                        anchorChecks = anchorChecks + 1
+                        setProgress(0.12 + 0.14 * (1 - math.exp(-anchorChecks / 4)))
                         local y = tp:MeasureGeodesicWalkYards(fromW, anchorW, initSnap, probeYield, batchCache)
                         if y == false then return false end
                         return y
@@ -3833,9 +3849,13 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                     end
                 end
             end
+            setProgress(0.26)
+            probePhase = "live"
             local limit = math.min(#probeCands, self.MAX_GEODESIC_HEAD_PROBES or 18)
+            curProbeLimit = math.max(1, limit)
             for pi = 1, limit do
-                job.progress = 0.18 + 0.12 * ((pi - 1) / math.max(1, limit))
+                curProbeIdx = pi
+                setProgress(0.26 + 0.18 * ((pi - 1) / math.max(1, limit)))
                 local cand = probeCands[pi]
                 if not cand.preResolved and hasLiveGeo then
                     if probeCpuMs >= maxProbeCpuMs and (not cand.isLocalPriority or probeLocalDone >= minLocalProbes) then
@@ -3868,13 +3888,15 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                 oracle:ClearCache(true, true)
             end
         end
-        job.progress = 0.30
+        setProgress(0.44)
 
         local totalRollout = math.max(1, #candidateNodes)
         local interStepProbes = 0
         local maxInterStepProbes = self.MAX_INTERSTEP_GEODESIC_PROBES or 6
         local interStepBatchCache = {}
-        local function runRollout(deferHearth)
+        local function runRollout(deferHearth, pStart, pEnd)
+            pStart = pStart or 0.44
+            pEnd = pEnd or 0.76
             local seq = {}
             local doneNodes = {}
             local remaining = {}
@@ -4259,7 +4281,9 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
 
             while #remaining > 0 and safety < 256 do
                 safety = safety + 1
-                job.progress = 0.30 + 0.48 * (math.min(safety, totalRollout) / totalRollout)
+                local remFrac = (#remaining / totalRollout)
+                local workFrac = math.max(0, math.min(1, 1 - remFrac * remFrac))
+                setProgress(pStart + (pEnd - pStart) * workFrac)
                 local evalSnap = snapshot
                 if rolloutHearthCtx then
                     rolloutHearthCtx.stepSnap.hearthReady = (not rolloutHearthUsed) and (rolloutElapsed >= rolloutReadyAt)
@@ -4361,7 +4385,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         end
 
         job.stage = "rollout"
-        local seq1, hearthIdx1 = runRollout(false)
+        local seq1, hearthIdx1 = runRollout(false, 0.44, 0.76)
         local orderedNodes = seq1
 
         -- Deferred-Hearth Candidate Rollout (Out-and-Back Spiral): when Pass 1 burned Hearthstone early while
@@ -4390,7 +4414,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                 end
             end
             if hasLaterFieldWork then
-                local seq2 = runRollout(true)
+                local seq2 = runRollout(true, 0.76, 0.84)
                 if #seq2 == #seq1 then
                     local evalCtx = BuildHearthSimContext(snapshot)
                     local function evalTourWithHearth(seq)
@@ -4451,7 +4475,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             end
         end
 
-        job.progress = 0.80
+        setProgress(0.84)
         job.stage = "polish"
         if isTurninAll then
             orderedNodes = self:PolishOrderWithSOP(orderedNodes, initialPos, collapsed, snapshot, oracle, maybeYield, {
@@ -4459,6 +4483,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                 windowLimit = 18,
                 allowHeadDisplacement = true,
             })
+            setProgress(0.88)
         elseif prefZoneStatus == "active" then
             local prefZone = config and config.preferredStartZoneID
             local prefNodes, otherNodes = {}, {}
@@ -4482,13 +4507,16 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             for _, n in ipairs(prefNodes) do combined[#combined + 1] = n end
             for _, n in ipairs(otherNodes) do combined[#combined + 1] = n end
             orderedNodes = combined
+            setProgress(0.88)
         else
             orderedNodes = self:PolishOrderWith2Opt(orderedNodes, initialPos, collapsed, snapshot, oracle, maybeYield)
+            setProgress(0.88)
             orderedNodes = self:WeaveEnRouteTurninsAndPickups(orderedNodes, initialPos, collapsed, snapshot, config, oracle, {
                 isStabilize = false,
                 maybeYield = maybeYield,
                 closureSet = closureSet,
             })
+            setProgress(0.90)
         end
         if oracle and initialPos and #orderedNodes >= 1 then
             orderedNodes = self:WeaveNearbyFlightDiscoveries(orderedNodes, initialPos, snapshot, oracle, {
@@ -4496,7 +4524,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                 skippedNodes = nil,
             })
         end
-        job.progress = 0.86
+        setProgress(0.92)
         job.stage = "finalize"
 
         local totalSeconds = 0
@@ -4505,6 +4533,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         local finalHearthUsed = false
         local finalReadyAt = finalHearthCtx and finalHearthCtx.initReadyAt or nil
         for i, node in ipairs(orderedNodes) do
+            setProgress(0.92 + 0.03 * (i / math.max(1, #orderedNodes)))
             if maybeYield then maybeYield() end
             local nextHint = orderedNodes[i + 1] and NodeLocation(orderedNodes[i + 1]) or nil
             local evalSnap = snapshot
@@ -4562,7 +4591,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
 
         local stab = config and config.stabilize
         if type(stab) == "table" then
-            job.progress = 0.88
+            setProgress(0.95)
             job.stage = "stabilize"
             maybeYield()
             if type(stab.filterSkippedFn) == "function" then
@@ -4582,7 +4611,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             if type(plan) == "table" then
                 plan._stabilizedByJob = true
             end
-            job.progress = 0.96
+            setProgress(0.99)
             if _G.debugprofilestop then
                 coroutine.yield()
                 sliceStart = _G.debugprofilestop()

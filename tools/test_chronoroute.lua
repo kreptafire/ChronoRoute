@@ -9479,9 +9479,13 @@ do
     _G.CreateFrame = function(kind, name, parent) return MakeUIMock(kind, name, parent) end
     td.frame = nil
     td._calcActive = false
+    td._smartCalcActive = false
+    td._lastModeRightOff = nil
     td._calcAnchorReturnShown = nil
     local dockF = td:EnsureFrame()
-    assertTrue(dockF.calcFrame ~= nil, "TrackerDock pre-allocated calcFrame must remain hidden")
+    assertTrue(dockF.calcFrame ~= nil and dockF.calcFrame.track ~= nil and dockF.calcFrame.spinner ~= nil,
+        "TrackerDock must pre-allocate Windows-11 gold donut calcFrame with track & spinner")
+    assertEq(dockF.calcFrame.cooldown, nil, "TrackerDock calcFrame uses clean gold donut, not Cooldown swipe")
     assertEq(dockF.calcFrame._alpha, 0, "TrackerDock calcFrame must start hidden with alpha=0")
 
     arr.frame = nil
@@ -9496,8 +9500,8 @@ do
         travelMode = "walk",
     }
     local arrF = arr:EnsureFrame()
-    assertTrue(arrF.calcFrame ~= nil and arrF.calcFrame.cooldown ~= nil and arrF.calcFrame.spinner ~= nil,
-        "Arrow must pre-allocate calcFrame with cooldown ring and spinner")
+    assertTrue(arrF.calcFrame ~= nil and arrF.calcFrame.track ~= nil and arrF.calcFrame.spinner ~= nil,
+        "Arrow must pre-allocate Windows-11 gold donut calcFrame with track and spinner")
     arrF.descText:SetText("Stale Objective Text\nStale Subtitle")
     arr._lastDescText = "Stale Objective Text\nStale Subtitle"
 
@@ -9523,36 +9527,43 @@ do
     eb:MarkDirty("test64_paced", true)
 
     local drainedFrames = 0
-    local maxActiveFrac = 0
-    local sawSpinnerOnUpdate = false
+    local sawDockSpinnerUpdate = false
     while #scheduledQueue > 0 and drainedFrames < 30 do
         drainedFrames = drainedFrames + 1
         local fn = table.remove(scheduledQueue, 1)
         fn()
         if arr._routeCalcActive then
-            if (arr._routeCalcProgress or 0) > maxActiveFrac then
-                maxActiveFrac = arr._routeCalcProgress
-            end
-            assertEq(arrF.arrow._shown, false, "Arrow sprite must hide while route calculation spinner is active")
-            assertEq(arrF.calcFrame._shown, true, "Arrow calcFrame must show during active route calculation")
-            assertEq(arrF.descText._text, "", "Stale objective description under Arrow must be cleared while calculating")
-            assertEq(dockF.calcFrame._alpha, 0, "TrackerDock calcFrame must remain hidden when indicator lives on Arrow")
-            arr:RefreshNow(0.26)
-            sawSpinnerOnUpdate = true
+            -- Route target already exists: Arrow stays visible, TrackerDock shows compact gold donut
+            assertEq(arrF.arrow._shown, true, "Arrow sprite must stay visible when a route target exists")
+            assertEq(arrF.calcFrame._shown, false, "Arrow calcFrame must stay hidden when a route target exists")
+            assertEq(dockF.calcFrame._alpha, 1, "TrackerDock top-right gold donut must show during active route calc")
+            assertTrue(dockF.calcFrame._scripts.OnUpdate ~= nil, "TrackerDock donut OnUpdate must run while calculating")
+            dockF.calcFrame._scripts.OnUpdate(dockF.calcFrame, 0.04)
+            sawDockSpinnerUpdate = true
         end
     end
 
+    local maxActiveFrac = 0
+    local prevProg = -1
+    for _, ev in ipairs(calcEvents) do
+        if ev.active then
+            assertTrue((ev.progress or 0) >= prevProg - 1e-9, "Calculating progress must be monotonically non-decreasing")
+            prevProg = ev.progress or 0
+            if prevProg > maxActiveFrac then
+                maxActiveFrac = prevProg
+            end
+        end
+    end
     assertTrue(drainedFrames >= 4, "Multi-stage EventBus pipeline must spread solve work across >=4 frames (got " .. drainedFrames .. ")")
     assertEq(dispatchedCount, 1, "Paced EventBus pipeline must complete and dispatch final plan once")
-    assertTrue(maxActiveFrac >= 0.34, "Progress ring must advance cleanly through solve stages")
+    assertTrue(maxActiveFrac >= 0.90, "Accurate stage weights must carry progress >= 90% before finalizing (got " .. tostring(maxActiveFrac) .. ")")
     assertTrue(#calcEvents >= 4 and calcEvents[#calcEvents].active == false and calcEvents[#calcEvents].progress == 1.0,
         "Calculating indicator must finalize with active=false, progress=1.0")
     assertEq(arr._routeCalcActive, false, "Arrow _routeCalcActive must clear on completion")
     assertEq(arrF.calcFrame._shown, false, "Arrow calcFrame must hide on solve completion")
-    assertEq(dockF.calcFrame._alpha, 0, "TrackerDock calcFrame must stay at alpha=0 on completion")
-    assertEq(dockF.calcFrame._scripts.OnUpdate, nil, "TrackerDock calcFrame OnUpdate must stay detached when idle")
-    assertTrue(sawSpinnerOnUpdate and (arrF.calcFrame.spinner._rot or 0) ~= 0, "Arrow calcFrame spinner must animate smoothly during calculation")
-    assertTrue((arrF.calcFrame.cooldown._cdCalls or 0) >= 3, "Arrow cooldown swipe ring must update progressively across stages")
+    assertEq(dockF.calcFrame._alpha, 0, "TrackerDock calcFrame must return to alpha=0 on completion")
+    assertEq(dockF.calcFrame._scripts.OnUpdate, nil, "TrackerDock calcFrame OnUpdate must detach when idle")
+    assertTrue(sawDockSpinnerUpdate and (dockF.calcFrame.spinner._rot or 0) < 0, "TrackerDock gold donut spinner must rotate clockwise")
     assertEq(relayoutCalls, 0, "Calculating ring animation must NEVER call TrackerDock:Relayout")
 
     -- Restore
@@ -9564,6 +9575,8 @@ do
     td.Relayout = savedTDRelayout
     td.SetCalculatingState = savedTDSetCalc
     td._calcActive = false
+    td._smartCalcActive = false
+    td._lastModeRightOff = nil
     td._calcAnchorReturnShown = nil
     arr.frame = savedArrFrame64
     arr.target = savedArrTarget64
@@ -15087,10 +15100,12 @@ do
     local savedActiveJob97 = tp.activeJob
     local simNow = 1000.0
     local function MakeArrowMock()
-        local obj = { _shown = true, _rot = 0, _cdArgs = nil }
+        local obj = { _shown = true, _rot = 0, _cdArgs = nil, _alpha = 1 }
         function obj:Show() s_ = self; self._shown = true end
         function obj:Hide() self._shown = false end
         function obj:IsShown() return self._shown end
+        function obj:SetShown(v) self._shown = (v == true) end
+        function obj:GetAlpha() return self._alpha end
         function obj:SetSize() end
         function obj:SetPoint() end
         function obj:ClearAllPoints() end
@@ -15099,16 +15114,28 @@ do
         function obj:SetMovable() end
         function obj:EnableMouse() end
         function obj:RegisterForDrag() end
+        function obj:RegisterForClicks() end
+        function obj:SetFrameStrata() end
+        function obj:GetFrameLevel() return 5 end
+        function obj:SetFrameLevel() end
+        function obj:GetNormalTexture() return MakeArrowMock() end
+        function obj:SetBackdrop() end
+        function obj:SetBackdropColor() end
+        function obj:SetBackdropBorderColor() end
         function obj:SetScript() end
         function obj:SetColorTexture() end
         function obj:SetTexture() end
         function obj:SetVertexColor() end
         function obj:SetTexCoord() end
         function obj:SetBlendMode() end
-        function obj:SetAlpha() end
-        function obj:SetWidth() end
-        function obj:SetHeight() end
+        function obj:SetAlpha(a) self._alpha = a end
+        function obj:SetWidth(w) self._w = w end
+        function obj:GetWidth() return self._w or 240 end
+        function obj:SetHeight(h) self._h = h end
+        function obj:GetHeight() return self._h or 200 end
+        function obj:GetStringHeight() return 12 end
         function obj:SetJustifyH() end
+        function obj:SetWordWrap() end
         function obj:SetTextColor() end
         function obj:SetText(t) self._text = t end
         function obj:GetText() return self._text end
@@ -15129,10 +15156,21 @@ do
     _G.CreateFrame = function() return MakeArrowMock() end
     _G.GetTime = function() return simNow end
     _G.UnitPosition = function() return 4500, -2800, 0, 1 end
+    local td97 = CR.UI and CR.UI.TrackerDock
+    local savedTDF97 = td97 and td97.frame
+    local savedTDSmart97 = td97 and td97._smartCalcActive
+    if td97 then
+        td97.frame = nil
+        td97._calcActive = false
+        td97._smartCalcActive = false
+        td97._lastModeRightOff = nil
+        td97._calcAnchorReturnShown = nil
+        td97:EnsureFrame()
+    end
     arr.frame = nil
     local af = arr:EnsureFrame()
-    assertTrue(af.calcFrame ~= nil and af.calcFrame.cooldown ~= nil and af.calcFrame.spinner ~= nil,
-        "Arrow must pre-allocate calcFrame with cooldown ring and spinner")
+    assertTrue(af.calcFrame ~= nil and af.calcFrame.track ~= nil and af.calcFrame.spinner ~= nil,
+        "Arrow must pre-allocate gold donut calcFrame with track and spinner")
     assertEq(af.calcFrame._shown, false, "Arrow calcFrame must start hidden")
 
     tp.activeJob = { startedAt = 999.0, steps = 2, co = coroutine.create(function() end) }
@@ -15144,27 +15182,36 @@ do
         isSmartPath = false,
         awaitingSmartPath = true,
     })
-    assertEq(af.arrow._shown, false, "Linear arrow must hide while SmartRoute is actively calculating")
-    assertEq(af.calcFrame._shown, true, "Circular progress indicator must show in place of arrow while calculating")
-    assertEq(af.distText._text, "Calculating smart route...", "Distance text must indicate calculating smart route")
-    assertTrue(af.calcFrame.cooldown._cdArgs ~= nil, "Calculating cooldown swipe must be updated")
-    local rotBefore = af.calcFrame.spinner._rot or 0
-    simNow = 1000.2
-    arr:RefreshNow(0.2)
-    assertTrue((af.calcFrame.spinner._rot or 0) > rotBefore, "Arrow calcFrame spinner must animate on tick")
+    assertEq(af.arrow._shown, true, "Crazy Arrow must stay visible while SmartRoute calculates over linear route")
+    assertEq(af.calcFrame._shown, false, "Arrow calcFrame must NOT replace arrow when route target exists")
+    if td97 then
+        assertEq(td97._smartCalcActive, true, "TrackerDock top-right indicator tracks SmartRoute calculation")
+        assertEq(td97.frame.calcFrame._alpha, 1, "TrackerDock gold donut shows during SmartRoute calculation")
+    end
 
     tp.activeJob = nil
     arr:UpdatePolyline({ { x = 4500, y = -2800, instanceID = 1 }, { x = 4450, y = -2850, instanceID = 1 }, { x = 4400, y = -2900, instanceID = 1 } }, true)
-    assertEq(af.calcFrame._shown, false, "Arrow calcFrame must hide once smart path finishes")
-    assertEq(af.arrow._shown, true, "Smart arrow must reappear immediately after UpdatePolyline(smartPts, true)")
+    assertEq(af.calcFrame._shown, false, "Arrow calcFrame remains hidden once smart path finishes")
+    assertEq(af.arrow._shown, true, "Smart arrow stays visible after UpdatePolyline(smartPts, true)")
+    if td97 then
+        assertEq(td97._smartCalcActive, false, "TrackerDock smart calc state clears once smart path finishes")
+        assertEq(td97.frame.calcFrame._alpha, 0, "TrackerDock gold donut hides once smart path finishes")
+    end
 
-    -- Also verify Cancel() restores linear arrow if SmartRoute could not finish
+    -- Also verify Cancel() clears smart calc state on TrackerDock cleanly
     tp.activeJob = { startedAt = 1000.0, steps = 1, co = coroutine.create(function() end) }
     arr:SetSmartPathState(false, true)
-    assertEq(af.calcFrame._shown, true, "calcFrame active again when awaitingSmartPath restarts")
+    if td97 then assertEq(td97._smartCalcActive, true, "Smart calc active again on TrackerDock") end
     tp:Cancel()
-    assertEq(af.calcFrame._shown, false, "TerrainPathfinder:Cancel() must clear awaitingSmartPath so arrow never sticks on spinner")
-    assertEq(af.arrow._shown, true, "Arrow must return on Cancel() fallback")
+    assertEq(af.calcFrame._shown, false, "TerrainPathfinder:Cancel() keeps arrow visible")
+    assertEq(af.arrow._shown, true, "Arrow remains visible on Cancel() fallback")
+    if td97 then
+        assertEq(td97._smartCalcActive, false, "TerrainPathfinder:Cancel() clears TrackerDock smart calc state")
+        td97.frame = savedTDF97
+        td97._smartCalcActive = savedTDSmart97
+        td97._lastModeRightOff = nil
+        td97._calcAnchorReturnShown = nil
+    end
 
     tp.activeJob = savedActiveJob97
     arr.frame = savedArrFrame
@@ -21656,15 +21703,25 @@ do
     local savedLastSnap133 = CR.lastSnapshot
     local savedUnitPos133 = _G.UnitPosition
     local function MakeMockTexObj()
-        local o = { _shown = false, _pts = {}, _rot = 0, _text = "" }
+        local o = { _shown = false, _alpha = 1, _pts = {}, _rot = 0, _text = "" }
         function o:SetSize(w, h) self._w, self._h = w, h end
         function o:SetWidth(w) self._w = w end
+        function o:GetWidth() return self._w or 240 end
         function o:SetHeight(h) self._h = h end
+        function o:GetHeight() return self._h or 200 end
         function o:SetPoint(...) self._pts[#self._pts + 1] = { ... } end
         function o:ClearAllPoints() self._pts = {} end
         function o:SetAllPoints() end
+        function o:SetFrameStrata() end
         function o:SetFrameLevel() end
         function o:GetFrameLevel() return 100 end
+        function o:SetBackdrop() end
+        function o:SetBackdropColor() end
+        function o:SetBackdropBorderColor() end
+        function o:SetShown(v) self._shown = (v == true) end
+        function o:GetAlpha() return self._alpha end
+        function o:RegisterForClicks() end
+        function o:GetNormalTexture() return MakeMockTexObj() end
         function o:SetParent() end
         function o:GetParent() return self._p end
         function o:EnableMouse() end
@@ -21723,60 +21780,70 @@ do
         assertEq(ml.worldMarker.elevArrow._pts[1] and ml.worldMarker.elevArrow._pts[1][1], "BOTTOM", "Case 2: WorldMap 'up' elevArrow anchors above marker (BOTTOM->TOP)")
     end
 
-    -- Case 3: Arrow SetCalculatingState & SmartRoute calc clear stale descText
+    -- Case 3: Arrow has NO elevation indicator, stays visible when target exists, and clears stale text only when no target exists
     local savedArrF133, savedArrT133 = arr.frame, arr.target
     local savedArrCalc133 = arr._routeCalcActive
+    local td133 = CR.UI and CR.UI.TrackerDock
+    local savedTDF133 = td133 and td133.frame
+    local savedTDCalc133, savedTDSmart133 = td133 and td133._calcActive, td133 and td133._smartCalcActive
+    if td133 then
+        td133.frame = nil
+        td133._calcActive = false
+        td133._smartCalcActive = false
+        td133._lastModeRightOff = nil
+        td133._calcAnchorReturnShown = nil
+    end
     arr.frame = nil
     arr._routeCalcActive = false
     arr._lastDescText = nil
     arr._lastDistText = nil
     arr:SetTarget({
         pos = hUp, polyline = { hFrom, hUp },
-        title = "Elevated Cliff Quest", subtitle = "Should vanish during calc", travelMode = "walk",
+        title = "Elevated Cliff Quest", subtitle = "Should stay visible during calc", travelMode = "walk",
     })
     local af133 = arr:EnsureFrame()
-    assertTrue(af133.elevArrow ~= nil, "Case 3: Arrow must create elevArrow")
+    assertEq(af133.elevArrow, nil, "Case 3: Crazy Arrow must NOT have elevation chevron")
     arr:RefreshNow(0.2, { updateDist = true, updateArea = false })
-    assertEq(af133.elevArrow._shown, true, "Case 3: Walk Arrow shows elevArrow when target is +22y higher")
-    assertEq(af133.elevArrow._rot, 0, "Case 3: Higher Arrow target rotates elevArrow up (0)")
-
-    arr:SetTarget({
-        pos = hDown, polyline = { hFrom, hDown },
-        title = "Ravine Quest", travelMode = "walk",
-    })
-    arr:RefreshNow(0.2, { updateDist = true, updateArea = false })
-    assertEq(af133.elevArrow._shown, true, "Case 3: Lower Arrow target shows elevArrow")
-    assertTrue(math.abs((af133.elevArrow._rot or 0) - math.pi) < 1e-4, "Case 3: Lower Arrow target rotates elevArrow down (pi)")
 
     arr:SetCalculatingState(true, 0.45, "solve")
-    assertEq(af133.arrow._shown, false, "Case 3: Calculating route hides linear arrow")
-    assertEq(af133.elevArrow._shown, false, "Case 3: Calculating route hides elevation chevron")
-    assertEq(af133.calcFrame._shown, true, "Case 3: Calculating route shows calcFrame at arrow position")
+    assertEq(af133.arrow._shown, true, "Case 3: Crazy Arrow stays visible during calc when target exists")
+    assertEq(af133.calcFrame._shown, false, "Case 3: Arrow calcFrame stays hidden when route target exists")
+
+    -- Without a target, Arrow shows gold donut spinner and clears stale description
+    arr.target = nil
+    arr:RefreshNow(0.05)
+    assertEq(af133.arrow._shown, false, "Case 3: No-target route calculation replaces Arrow with gold donut")
+    assertEq(af133.calcFrame._shown, true, "Case 3: No-target route calculation shows gold donut spinner")
     assertEq(af133.distText._text, "Calculating route (45%)...", "Case 3: Distance text reports route progress")
-    assertEq(af133.descText._text, "", "Case 3: Stale objective title under Arrow MUST be cleared while calculating route")
+    assertEq(af133.descText._text, "", "Case 3: Stale objective title under Arrow cleared when no target exists")
 
     arr:SetCalculatingState(false, 1.0)
     assertEq(af133.calcFrame._shown, false, "Case 3: Completing calculation hides calcFrame")
-    assertEq(af133.arrow._shown, true, "Case 3: Completing calculation restores Arrow")
-    assertEq(af133.descText._text, "Ravine Quest", "Case 3: New objective title renders once calculation finishes")
 
-    -- Case 3b: SmartRoute awaitingSmartPath calculation also clears stale descText under Arrow
+    -- Case 3b: SmartRoute awaitingSmartPath keeps Arrow & title visible instead of hiding Arrow
     tp.activeJob = { startedAt = (_G.GetTime and _G.GetTime()) or 100, steps = 1, co = coroutine.create(function() end) }
     arr:SetTarget({
         pos = hUp, polyline = { hFrom, hUp },
-        title = "Stale Linear Title", subtitle = "Stale Sub",
+        title = "Linear Route Title", subtitle = "Keep Showing",
         travelMode = "walk", isSmartPath = false, awaitingSmartPath = true,
     })
-    assertEq(af133.calcFrame._shown, true, "Case 3b: SmartRoute calc shows calcFrame")
-    assertEq(af133.distText._text, "Calculating smart route...", "Case 3b: SmartRoute calc shows calculating distance label")
-    assertEq(af133.descText._text, "", "Case 3b: Stale descText under Arrow must be cleared during SmartRoute calc")
+    assertEq(af133.arrow._shown, true, "Case 3b: Arrow stays visible during SmartRoute calculation")
+    assertEq(af133.calcFrame._shown, false, "Case 3b: Arrow calcFrame stays hidden during SmartRoute calculation")
+    assertEq(af133.descText._text, "Linear Route Title\nKeep Showing", "Case 3b: Active route title remains visible")
     tp.activeJob = nil
     arr:UpdatePolyline({ hFrom, hUp }, true)
-    assertEq(af133.descText._text, "Stale Linear Title\nStale Sub", "Case 3b: Label restores once smart path resolves")
+    assertEq(af133.arrow._shown, true, "Case 3b: Smart arrow stays visible after completion")
 
     -- Restore
     arr.frame, arr.target = savedArrF133, savedArrT133
     arr._routeCalcActive = savedArrCalc133
+    if td133 then
+        td133.frame = savedTDF133
+        td133._calcActive = savedTDCalc133
+        td133._smartCalcActive = savedTDSmart133
+        td133._lastModeRightOff = nil
+        td133._calcAnchorReturnShown = nil
+    end
     arr._lastDescText, arr._lastDistText = nil, nil
     ml.worldLineFrame, ml.worldMarker, ml.minimapMarker = savedWLF133, savedWMrk133, savedMMMrk133
     ml.rawPoints, ml.targetMarker, ml._lastRenderPlayerPos = savedRawPts133, savedTargetMrk133, savedLastPPos133
@@ -21997,6 +22064,197 @@ do
     _G.CreateFrame, _G.UIParent = savedCF134, savedUI134
     _G.UnitPosition, _G.GetPlayerFacing = savedUnitPos134, savedFacing134
     _G.GetTime = savedGetTime134
+end
+
+-- =========================================================================
+-- Test 135: Gold donut spinner assets, Arrow kept visible with target, TrackerDock top-right indicator & monotonic progress
+-- =========================================================================
+print("[Test 135] Windows-11 gold donut spinner, Arrow visible with active route, TrackerDock top-right calc UI & monotonic progress")
+do
+    -- Case 1: SpinnerTrack.tga & SpinnerArc.tga valid 128x128 32-bit uncompressed TGA files (65554 bytes)
+    local function verifyTGA135(relPath)
+        local f = assert(io.open(relPath, "rb"), "Missing asset: " .. relPath)
+        local bytes = f:read("*all")
+        f:close()
+        assertEq(#bytes, 18 + 128 * 128 * 4, relPath .. " must be 65554 bytes")
+        assertEq(bytes:byte(3), 2, relPath .. " must be uncompressed true-color TGA (type 2)")
+        local w = bytes:byte(13) + bytes:byte(14) * 256
+        local h = bytes:byte(15) + bytes:byte(16) * 256
+        assertEq(w, 128, relPath .. " width must be 128")
+        assertEq(h, 128, relPath .. " height must be 128")
+        assertEq(bytes:byte(17), 32, relPath .. " bpp must be 32")
+    end
+    verifyTGA135("Assets/SpinnerTrack.tga")
+    verifyTGA135("Assets/SpinnerArc.tga")
+
+    -- Case 2: Arrow & TrackerDock gold donut indicator behavior + layout spacing
+    local arr = CR.Navigation.Arrow
+    local td = CR.UI.TrackerDock
+    local rs = CR.Solver.RouteSolver
+    local savedArrF, savedArrT = arr.frame, arr.target
+    local savedArrCalc = arr._routeCalcActive
+    local savedTDF, savedTDCalc, savedTDSmart = td.frame, td._calcActive, td._smartCalcActive
+    local savedCF, savedUI = _G.CreateFrame, _G.UIParent
+    local savedGetTime, savedUnitPos, savedFacing = _G.GetTime, _G.UnitPosition, _G.GetPlayerFacing
+
+    local function MakeMockFrame135()
+        local o = { _shown = true, _alpha = 1, _pts = {}, _scripts = {}, _text = "" }
+        function o:SetSize(w, h) self._w = w; self._h = h end
+        function o:GetWidth() return self._w or 240 end
+        function o:SetHeight(h) self._h = h end
+        function o:SetWidth(w) self._w = w end
+        function o:SetAlpha(a) self._alpha = a end
+        function o:GetAlpha() return self._alpha end
+        function o:Show() self._shown = true end
+        function o:Hide() self._shown = false end
+        function o:IsShown() return self._shown end
+        function o:SetShown(v) self._shown = (v == true) end
+        function o:EnableMouse() end
+        function o:SetClampedToScreen() end
+        function o:SetMovable() end
+        function o:RegisterForDrag() end
+        function o:RegisterForClicks() end
+        function o:SetFrameStrata() end
+        function o:GetFrameLevel() return 5 end
+        function o:SetFrameLevel() end
+        function o:SetBackdrop() end
+        function o:SetBackdropColor() end
+        function o:SetBackdropBorderColor() end
+        function o:GetNormalTexture() return MakeMockFrame135() end
+        function o:ClearAllPoints() self._pts = {} end
+        function o:SetPoint(...) self._pts[#self._pts + 1] = { ... } end
+        function o:SetAllPoints() end
+        function o:SetScript(ev, fn) self._scripts[ev] = fn end
+        function o:SetTexture(t) self._tex = t end
+        function o:SetColorTexture() end
+        function o:SetVertexColor(r, g, b, a) self._vc = { r, g, b, a } end
+        function o:SetRotation(rot) self._rot = rot end
+        function o:SetTexCoord() end
+        function o:SetBlendMode() end
+        function o:SetJustifyH() end
+        function o:SetWordWrap() end
+        function o:SetTextColor() end
+        function o:SetText(txt) self._text = txt end
+        function o:GetStringHeight() return 12 end
+        function o:CreateTexture() return MakeMockFrame135() end
+        function o:CreateFontString() return MakeMockFrame135() end
+        return o
+    end
+    _G.UIParent = MakeMockFrame135()
+    _G.CreateFrame = function() return MakeMockFrame135() end
+    _G.GetTime = function() return 500 end
+    _G.UnitPosition = function() return 1000, 1000, 10, 1 end
+    _G.GetPlayerFacing = function() return 0 end
+
+    arr.frame = nil
+    arr.target = nil
+    arr._routeCalcActive = false
+    arr._calcSpinPhase, arr._calcSpinAngle = nil, nil
+    arr._lastDescText, arr._lastDistText = nil, nil
+    local af = arr:EnsureFrame()
+    assertEq(af.elevArrow, nil, "Case 2: Arrow must NOT allocate elevArrow")
+    assertEq(af.calcFrame.track._tex, arr.SPINNER_TRACK_PATH, "Case 2: Arrow donut uses SpinnerTrack.tga")
+    assertEq(af.calcFrame.spinner._tex, arr.SPINNER_ARC_PATH, "Case 2: Arrow donut uses SpinnerArc.tga")
+    assertEq(af.calcFrame.cooldown, nil, "Case 2: Arrow donut no longer uses CooldownFrameTemplate")
+
+    -- Initial route calc with NO target replaces arrow and rotates gold donut clockwise
+    arr:SetCalculatingState(true, 0.25, "Searching")
+    assertEq(af.arrow._shown, false, "Case 2: No-target route calc hides arrow")
+    assertEq(af.calcFrame._shown, true, "Case 2: No-target route calc shows gold donut on Arrow")
+    assertEq(af.distText._text, "Calculating route (25%)...")
+    assertEq(af.descText._text, "")
+    local rot0 = af.calcFrame.spinner._rot or 0
+    arr:RefreshNow(0.03)
+    assertTrue((af.calcFrame.spinner._rot or 0) < rot0, "Case 2: Arrow gold donut rotates clockwise (negative SetRotation)")
+
+    -- Once a route target exists, Arrow stays visible even if recalculating
+    arr:SetTarget({
+        pos = { x = 1100, y = 1000, instanceID = 1, _isWorld = true },
+        polyline = { { x = 1000, y = 1000, instanceID = 1, _isWorld = true }, { x = 1100, y = 1000, instanceID = 1, _isWorld = true } },
+        title = "Toxic Horrors",
+        travelMode = "walk",
+    })
+    assertEq(af.arrow._shown, true, "Case 2: With active route target, Crazy Arrow stays visible during calc")
+    assertEq(af.calcFrame._shown, false, "Case 2: With active route target, Arrow calcFrame stays hidden")
+
+    -- TrackerDock top-right Windows-11 gold donut indicator & modeText inset
+    td.frame = nil
+    td._calcActive = false
+    td._smartCalcActive = false
+    td._lastModeRightOff = nil
+    td._calcAnchorReturnShown = nil
+    local df = td:EnsureFrame()
+    df.returnBtn:Hide()
+    assertEq(df.calcFrame.track._tex, td.SPINNER_TRACK_PATH, "Case 2: Dock donut uses SpinnerTrack.tga")
+    assertEq(df.calcFrame.spinner._tex, td.SPINNER_ARC_PATH, "Case 2: Dock donut uses SpinnerArc.tga")
+    td:SetCalculatingState(true, 0.42, "Calculating")
+    assertEq(df.calcFrame._alpha, 1, "Case 2: Dock calcFrame shows top-right")
+    assertEq(df.calcFrame.label._text, "42%", "Case 2: Dock calcFrame displays rounded percent")
+    assertEq(td._lastModeRightOff, -72, "Case 2: modeText clears room for top-right calc indicator")
+    df.calcFrame._scripts.OnUpdate(df.calcFrame, 0.03)
+    assertTrue((df.calcFrame.spinner._rot or 0) < 0, "Case 2: Dock gold donut spins clockwise")
+
+    df.returnBtn:Show()
+    td._lastModeRightOff = nil
+    td:SetCalculatingState(true, 0.75, "Calculating")
+    assertEq(td._lastModeRightOff, -122, "Case 2: modeText reserves extra room when both returnBtn and calc indicator show")
+
+    td:SetCalculatingState(false, 1.0)
+    assertEq(df.calcFrame._alpha, 0, "Case 2: Dock calcFrame hides on completion")
+    assertEq(df.calcFrame._scripts.OnUpdate, nil, "Case 2: Dock calcFrame OnUpdate detached when idle")
+
+    -- Case 3: RouteSolver job.progress is strictly monotonic through Pass 1 + Pass 2 + Polish + Stabilize
+    local ds135 = CR.PrebuiltGraphs and CR.PrebuiltGraphs.forever
+    local snap135 = {
+        flavor = "forever",
+        level = 58, faction = "Horde", raceID = 6, raceFile = "Tauren", classFile = "DRUID",
+        position = { uiMapID = 1448, x = 45, y = 80, mapX = 45, mapY = 80, instanceID = 1 },
+        questLogCap = 40, questLogCount = 12, freeLogSlots = 28,
+        hearthBindPos = { uiMapID = 1448, x = 45, y = 80, mapX = 45, mapY = 80, instanceID = 1 },
+        hearthReady = true, hearthCooldownRemaining = 0, hearthCooldownDuration = 3600,
+        activeQuests = {}, completedQuests = {}, bagItems = {}, skills = {}, reputations = {},
+    }
+    local g135 = CR.Graph.QuestGraph:New():BuildFromRecords(
+        CR.Providers.Registry:CollectQuests(snap135, { fullGraph = false, zones = { 1448 } })
+    )
+    local col135 = CR.Graph.LiveCollapse:Collapse(g135, snap135, { allowRepeatable = false })
+    local clu135 = CR.Graph.SpatialCluster:Build(col135, false)
+    local job135 = rs:CreateSolveJob(col135, clu135, snap135, {
+        mode = "auto", autoPreset = "leveling",
+        solverBudgetMs = 0.25,
+        stabilize = {
+            forceReplan = true,
+            modeSignature = "auto:leveling",
+        },
+    }, CR.Navigation.TravelOracle)
+    local lastP = -1
+    local steps135 = 0
+    local maxPreDone = 0
+    while job135.status == "running" and steps135 < 200 do
+        steps135 = steps135 + 1
+        local st = job135:Step(0.25)
+        local p = job135.progress or 0
+        assertTrue(p >= lastP - 1e-9, "Case 3: RouteSolver progress must NEVER decrease (" .. lastP .. " -> " .. p .. ")")
+        lastP = p
+        if st == "running" and p > maxPreDone then
+            maxPreDone = p
+        end
+    end
+    assertEq(job135.status, "ready", "Case 3: Solver completes cleanly")
+    assertEq(job135.progress, 1, "Case 3: Solver ends at progress = 1")
+    if steps135 > 1 then
+        assertTrue(maxPreDone > 0.12, "Case 3: Solver reports smooth mid-solve progress across yields")
+    end
+
+    -- Restore
+    arr.frame, arr.target = savedArrF, savedArrT
+    arr._routeCalcActive = savedArrCalc
+    arr._calcSpinPhase, arr._calcSpinAngle = nil, nil
+    arr._lastDescText, arr._lastDistText = nil, nil
+    td.frame, td._calcActive, td._smartCalcActive = savedTDF, savedTDCalc, savedTDSmart
+    td._lastModeRightOff, td._calcAnchorReturnShown = nil, nil
+    _G.CreateFrame, _G.UIParent = savedCF, savedUI
+    _G.GetTime, _G.UnitPosition, _G.GetPlayerFacing = savedGetTime, savedUnitPos, savedFacing
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

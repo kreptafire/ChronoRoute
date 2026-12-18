@@ -18,6 +18,8 @@ TrackerDock.NEARBY_PICKUP_RELATED_MAX_YARDS = 450
 TrackerDock.MAX_NEARBY_AREA_PICKUPS = 2
 TrackerDock.MEDIUM_TERM_PICKUP_MAX_YARDS = 2200
 TrackerDock.MEDIUM_TERM_PICKUP_MAX_SCAN = 10
+TrackerDock.SPINNER_TRACK_PATH = "Interface\\AddOns\\ChronoRoute\\Assets\\SpinnerTrack.tga"
+TrackerDock.SPINNER_ARC_PATH = "Interface\\AddOns\\ChronoRoute\\Assets\\SpinnerArc.tga"
 
 local function LocDistYards(a, b)
     if not a or not b then return math.huge end
@@ -1076,55 +1078,28 @@ function TrackerDock:EnsureFrame()
 
     local calcFrame = _G.CreateFrame("Frame", "ChronoRouteCalcIndicator", body)
     if calcFrame then
-        if calcFrame.SetSize then calcFrame:SetSize(104, 18) end
-        if calcFrame.SetPoint then calcFrame:SetPoint("TOPRIGHT", body, "TOPRIGHT", -6, -3) end
+        if calcFrame.SetSize then calcFrame:SetSize(62, 18) end
+        if calcFrame.SetPoint then calcFrame:SetPoint("TOPRIGHT", body, "TOPRIGHT", -6, -4) end
         if calcFrame.EnableMouse then calcFrame:EnableMouse(false) end
 
         local ringFrame = _G.CreateFrame("Frame", nil, calcFrame)
         if ringFrame then
-            if ringFrame.SetSize then ringFrame:SetSize(16, 16) end
+            if ringFrame.SetSize then ringFrame:SetSize(15, 15) end
             if ringFrame.SetPoint then ringFrame:SetPoint("RIGHT", calcFrame, "RIGHT", 0, 0) end
 
-            local bgRing = ringFrame.CreateTexture and ringFrame:CreateTexture(nil, "BACKGROUND") or nil
-            if bgRing then
-                if bgRing.SetAllPoints then bgRing:SetAllPoints(ringFrame) end
-                if bgRing.SetTexture then bgRing:SetTexture("Interface\\COMMON\\Indicator-Gray") end
-                if bgRing.SetVertexColor then bgRing:SetVertexColor(0.30, 0.24, 0.10, 0.55) end
-                ringFrame.bg = bgRing
+            local track = ringFrame.CreateTexture and ringFrame:CreateTexture(nil, "BACKGROUND") or nil
+            if track then
+                if track.SetAllPoints then track:SetAllPoints(ringFrame) end
+                if track.SetTexture then track:SetTexture(self.SPINNER_TRACK_PATH) end
+                if track.SetVertexColor then track:SetVertexColor(1.0, 0.82, 0.18, 0.22) end
+                ringFrame.track = track
             end
 
-            local okCd, cd = pcall(_G.CreateFrame, "Cooldown", nil, ringFrame, "CooldownFrameTemplate")
-            if not okCd or not cd then
-                okCd, cd = pcall(_G.CreateFrame, "Cooldown", nil, ringFrame)
-            end
-            if okCd and cd then
-                if cd.SetAllPoints then cd:SetAllPoints(ringFrame) end
-                if cd.SetHideCountdownNumbers then cd:SetHideCountdownNumbers(true) end
-                if cd.SetDrawBling then cd:SetDrawBling(false) end
-                if cd.SetDrawEdge then cd:SetDrawEdge(true) end
-                if cd.SetDrawSwipe then cd:SetDrawSwipe(true) end
-                if cd.SetReverse then cd:SetReverse(true) end
-                if cd.SetSwipeTexture then cd:SetSwipeTexture("Interface\\CHARACTERFRAME\\TempPortraitAlphaMask") end
-                if cd.SetSwipeColor then cd:SetSwipeColor(1.0, 0.84, 0.18, 0.95) end
-                ringFrame.cooldown = cd
-            end
-
-            local hole = ringFrame.CreateTexture and ringFrame:CreateTexture(nil, "OVERLAY", nil, 2) or nil
-            if hole then
-                if hole.SetSize then hole:SetSize(9, 9) end
-                if hole.SetPoint then hole:SetPoint("CENTER", ringFrame, "CENTER", 0, 0) end
-                if hole.SetTexture then hole:SetTexture("Interface\\COMMON\\Indicator-Gray") end
-                if hole.SetVertexColor then hole:SetVertexColor(0.06, 0.05, 0.02, 0.92) end
-                ringFrame.hole = hole
-            end
-
-            local spinner = ringFrame.CreateTexture and ringFrame:CreateTexture(nil, "OVERLAY", nil, 3) or nil
+            local spinner = ringFrame.CreateTexture and ringFrame:CreateTexture(nil, "OVERLAY") or nil
             if spinner then
-                if spinner.SetSize then spinner:SetSize(16, 16) end
-                if spinner.SetPoint then spinner:SetPoint("CENTER", ringFrame, "CENTER", 0, 0) end
-                if spinner.SetTexture then spinner:SetTexture("Interface\\COMMON\\Indicator-Yellow") end
-                if spinner.SetBlendMode then spinner:SetBlendMode("ADD") end
-                if spinner.SetAlpha then spinner:SetAlpha(0.75) end
+                if spinner.SetAllPoints then spinner:SetAllPoints(ringFrame) end
+                if spinner.SetTexture then spinner:SetTexture(self.SPINNER_ARC_PATH) end
+                if spinner.SetVertexColor then spinner:SetVertexColor(1.0, 0.82, 0.18, 1.0) end
                 ringFrame.spinner = spinner
             end
         end
@@ -1134,12 +1109,12 @@ function TrackerDock:EnsureFrame()
             if calcLabel.SetPoint and ringFrame then calcLabel:SetPoint("RIGHT", ringFrame, "LEFT", -4, 0) end
             if calcLabel.SetJustifyH then calcLabel:SetJustifyH("RIGHT") end
             if calcLabel.SetWordWrap then calcLabel:SetWordWrap(false) end
-            if calcLabel.SetTextColor then calcLabel:SetTextColor(1.0, 0.86, 0.32) end
-            if calcLabel.SetText then calcLabel:SetText("Calc...") end
+            if calcLabel.SetTextColor then calcLabel:SetTextColor(1.0, 0.86, 0.30) end
+            if calcLabel.SetText then calcLabel:SetText("") end
         end
 
         calcFrame.ring = ringFrame
-        calcFrame.cooldown = ringFrame and ringFrame.cooldown or nil
+        calcFrame.track = ringFrame and ringFrame.track or nil
         calcFrame.spinner = ringFrame and ringFrame.spinner or nil
         calcFrame.label = calcLabel
         if calcFrame.Show then calcFrame:Show() end
@@ -2405,12 +2380,32 @@ local function SetButtonEnabledState(btn, enabled)
     end
 end
 
-local function FormatCalcLabelText(pct, dotCount)
-    local dots = dotCount == 1 and "." or (dotCount == 2 and ".." or "...")
-    if pct >= 5 then
-        return string.format("Calc %d%%%s", pct, dots)
+local function FormatCalcLabelText(pct)
+    if pct >= 1 then
+        return string.format("%d%%", pct)
     end
-    return "Calc" .. dots
+    return "..."
+end
+
+local function UpdateModeTextRightAnchor(self, f)
+    if not f or not f.body or not f.modeText or not f.modeText.ClearAllPoints or not f.modeText.SetPoint then
+        return
+    end
+    local showReturn = (f.returnBtn and f.returnBtn.IsShown and f.returnBtn:IsShown() == true) and true or false
+    local showCalc = (self._calcActive == true) or (self._smartCalcActive == true)
+    local rightOff = -10
+    if showReturn and showCalc then
+        rightOff = -122
+    elseif showCalc then
+        rightOff = -72
+    elseif showReturn then
+        rightOff = -58
+    end
+    if self._lastModeRightOff == rightOff then return end
+    self._lastModeRightOff = rightOff
+    f.modeText:ClearAllPoints()
+    f.modeText:SetPoint("TOPLEFT", f.body, "TOPLEFT", 10, -6)
+    f.modeText:SetPoint("TOPRIGHT", f.body, "TOPRIGHT", rightOff, -6)
 end
 
 local function UpdateCalcIndicatorAnchor(self, f, cf)
@@ -2423,27 +2418,85 @@ local function UpdateCalcIndicatorAnchor(self, f, cf)
         if returnShown and f.returnBtn then
             cf:SetPoint("RIGHT", f.returnBtn, "LEFT", -4, 0)
         else
-            cf:SetPoint("TOPRIGHT", f.body, "TOPRIGHT", -6, -3)
+            cf:SetPoint("TOPRIGHT", f.body, "TOPRIGHT", -6, -4)
+        end
+    end
+end
+
+local CALC_TWO_PI = 2 * math.pi
+
+local function OnCalcSpinnerUpdate(cf, elapsed)
+    local dt = math.min(0.05, math.max(0.001, tonumber(elapsed) or 0.016))
+    cf._spinPhase = ((cf._spinPhase or 0) + dt * 3.1) % CALC_TWO_PI
+    local vel = 4.6 + 1.6 * math.sin(cf._spinPhase)
+    cf._spinAngle = ((cf._spinAngle or 0) + dt * vel) % CALC_TWO_PI
+    if cf.spinner and type(cf.spinner.SetRotation) == "function" then
+        cf.spinner:SetRotation(-cf._spinAngle)
+    end
+end
+
+local function RefreshCalcIndicator(self)
+    local f = self.frame
+    if not f then return end
+    local cf = f.calcFrame
+    local isActive = (self._calcActive == true) or (self._smartCalcActive == true)
+    UpdateModeTextRightAnchor(self, f)
+    if not cf then return end
+    if isActive then
+        UpdateCalcIndicatorAnchor(self, f, cf)
+        if cf._crAlpha ~= 1 then
+            if cf.SetAlpha then cf:SetAlpha(1) end
+            cf._crAlpha = 1
+        end
+        local prog = self._calcActive and (self._calcProgress or 0) or (self._smartCalcProgress or 0)
+        local pct = math.max(0, math.min(100, math.floor(prog * 100 + 0.5)))
+        local txt = FormatCalcLabelText(pct)
+        if cf.label and cf.label.SetText and cf._lastLabelText ~= txt then
+            cf._lastLabelText = txt
+            cf.label:SetText(txt)
+        end
+        if not cf._crSpinHooked and type(cf.SetScript) == "function" then
+            cf:SetScript("OnUpdate", OnCalcSpinnerUpdate)
+            cf._crSpinHooked = true
+        end
+    else
+        if cf._crAlpha ~= 0 then
+            if cf.SetAlpha then cf:SetAlpha(0) end
+            cf._crAlpha = 0
+        end
+        cf._lastLabelText = nil
+        if cf.label and cf.label.SetText then
+            cf.label:SetText("")
+        end
+        if cf._crSpinHooked and type(cf.SetScript) == "function" then
+            cf:SetScript("OnUpdate", nil)
+            cf._crSpinHooked = false
         end
     end
 end
 
 function TrackerDock:SetCalculatingState(active, progress, stageLabel)
-    self._calcActive = false
-    self._calcProgress = 0
-    self._calcStage = nil
+    self._calcActive = (active == true)
+    self._calcProgress = math.max(0, math.min(1, tonumber(progress) or 0))
+    self._calcStage = stageLabel
+    if active == true then
+        self:EnsureFrame()
+    end
+    RefreshCalcIndicator(self)
+end
 
-    local f = self.frame
-    local cf = f and f.calcFrame
-    if not cf then return end
-    if cf._crAlpha ~= 0 then
-        if cf.SetAlpha then cf:SetAlpha(0) end
-        cf._crAlpha = 0
+function TrackerDock:SetSmartCalculatingState(active, progress)
+    local nextActive = (active == true)
+    local nextProg = math.max(0, math.min(1, tonumber(progress) or 0))
+    if self._smartCalcActive == nextActive and (not nextActive or math.abs((self._smartCalcProgress or 0) - nextProg) < 0.01) then
+        return
     end
-    if cf._crSpinHooked and type(cf.SetScript) == "function" then
-        cf:SetScript("OnUpdate", nil)
-        cf._crSpinHooked = false
+    self._smartCalcActive = nextActive
+    self._smartCalcProgress = nextProg
+    if nextActive then
+        self:EnsureFrame()
     end
+    RefreshCalcIndicator(self)
 end
 
 local function ComputeDockBodyHeight(f, dirStr, tipStr, plan)
@@ -2598,14 +2651,12 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
             f.returnBtn:SetText("Auto")
         end
         f.returnBtn:SetShown(showReturn)
-        if f.calcFrame and self._calcActive then
+        if f.calcFrame and (self._calcActive or self._smartCalcActive) then
             UpdateCalcIndicatorAnchor(self, f, f.calcFrame)
         end
-        if f.body then
-            f.modeText:ClearAllPoints()
-            f.modeText:SetPoint("TOPLEFT", f.body, "TOPLEFT", 10, -6)
-            f.modeText:SetPoint("TOPRIGHT", f.body, "TOPRIGHT", showReturn and -58 or -10, -6)
-        end
+        UpdateModeTextRightAnchor(self, f)
+    else
+        UpdateModeTextRightAnchor(self, f)
     end
     if f.collapseBtn then
         if type(f.collapseBtn.SetCollapsed) == "function" then

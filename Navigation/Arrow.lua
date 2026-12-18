@@ -24,6 +24,9 @@ Arrow.ARRIVAL_DISTANCE_YARDS = 15
 Arrow.ARRIVAL_EXIT_DISTANCE_YARDS = 17
 Arrow.ARRIVAL_FRAME_TIME = 0.016
 Arrow.ARRIVAL_COLOR = { 0.15, 1.0, 0.25 }
+Arrow.SPINNER_TRACK_PATH = "Interface\\AddOns\\ChronoRoute\\Assets\\SpinnerTrack.tga"
+Arrow.SPINNER_ARC_PATH = "Interface\\AddOns\\ChronoRoute\\Assets\\SpinnerArc.tga"
+Arrow.SPINNER_GOLD_COLOR = { 1.0, 0.82, 0.18 }
 Arrow.LOOKAHEAD_YARDS = 25
 Arrow.LOOKAHEAD_TIME_SEC = 2.6
 Arrow.MIN_LOOKAHEAD_YARDS = 24
@@ -662,61 +665,26 @@ function Arrow:EnsureFrame()
     end
     f.arrow = tex
 
-    local elevArrow = f:CreateTexture(nil, "OVERLAY")
-    if elevArrow then
-        if elevArrow.SetSize then elevArrow:SetSize(12, 12) end
-        if elevArrow.SetTexture then elevArrow:SetTexture("Interface\\AddOns\\ChronoRoute\\Assets\\MinimapChevron.tga") end
-        if elevArrow.Hide then elevArrow:Hide() end
-    end
-    f.elevArrow = elevArrow
-
-    -- Pre-allocated circular progress indicator shown instead of linear arrow while SmartRoute computes
+    -- Pre-allocated Windows-11 gold donut progress indicator shown only when no route target exists yet
     local calcFrame = _G.CreateFrame("Frame", nil, f)
     if calcFrame then
-        if calcFrame.SetSize then calcFrame:SetSize(36, 36) end
+        if calcFrame.SetSize then calcFrame:SetSize(34, 34) end
         if calcFrame.SetPoint and tex then calcFrame:SetPoint("CENTER", tex, "CENTER", 0, 0) end
 
-        local cBg = calcFrame.CreateTexture and calcFrame:CreateTexture(nil, "BACKGROUND") or nil
-        if cBg then
-            if cBg.SetSize then cBg:SetSize(34, 34) end
-            if cBg.SetPoint then cBg:SetPoint("CENTER", calcFrame, "CENTER", 0, 0) end
-            if cBg.SetTexture then cBg:SetTexture("Interface\\COMMON\\Indicator-Gray") end
-            if cBg.SetVertexColor then cBg:SetVertexColor(0.08, 0.06, 0.02, 0.78) end
-            calcFrame.bg = cBg
+        local gold = self.SPINNER_GOLD_COLOR or { 1.0, 0.82, 0.18 }
+        local cTrack = calcFrame.CreateTexture and calcFrame:CreateTexture(nil, "BACKGROUND") or nil
+        if cTrack then
+            if cTrack.SetAllPoints then cTrack:SetAllPoints(calcFrame) end
+            if cTrack.SetTexture then cTrack:SetTexture(self.SPINNER_TRACK_PATH) end
+            if cTrack.SetVertexColor then cTrack:SetVertexColor(gold[1], gold[2], gold[3], 0.22) end
+            calcFrame.track = cTrack
         end
 
-        local okCd, cd = pcall(_G.CreateFrame, "Cooldown", nil, calcFrame, "CooldownFrameTemplate")
-        if not okCd or not cd then
-            okCd, cd = pcall(_G.CreateFrame, "Cooldown", nil, calcFrame)
-        end
-        if okCd and cd then
-            if cd.SetAllPoints then cd:SetAllPoints(calcFrame) end
-            if cd.SetHideCountdownNumbers then cd:SetHideCountdownNumbers(true) end
-            if cd.SetDrawBling then cd:SetDrawBling(false) end
-            if cd.SetDrawEdge then cd:SetDrawEdge(true) end
-            if cd.SetDrawSwipe then cd:SetDrawSwipe(true) end
-            if cd.SetReverse then cd:SetReverse(true) end
-            if cd.SetSwipeTexture then cd:SetSwipeTexture("Interface\\CHARACTERFRAME\\TempPortraitAlphaMask") end
-            if cd.SetSwipeColor then cd:SetSwipeColor(1.0, 0.84, 0.18, 0.95) end
-            calcFrame.cooldown = cd
-        end
-
-        local cHole = calcFrame.CreateTexture and calcFrame:CreateTexture(nil, "OVERLAY", nil, 2) or nil
-        if cHole then
-            if cHole.SetSize then cHole:SetSize(22, 22) end
-            if cHole.SetPoint then cHole:SetPoint("CENTER", calcFrame, "CENTER", 0, 0) end
-            if cHole.SetTexture then cHole:SetTexture("Interface\\COMMON\\Indicator-Gray") end
-            if cHole.SetVertexColor then cHole:SetVertexColor(0.06, 0.05, 0.02, 0.94) end
-            calcFrame.hole = cHole
-        end
-
-        local cSpin = calcFrame.CreateTexture and calcFrame:CreateTexture(nil, "OVERLAY", nil, 3) or nil
+        local cSpin = calcFrame.CreateTexture and calcFrame:CreateTexture(nil, "OVERLAY") or nil
         if cSpin then
-            if cSpin.SetSize then cSpin:SetSize(34, 34) end
-            if cSpin.SetPoint then cSpin:SetPoint("CENTER", calcFrame, "CENTER", 0, 0) end
-            if cSpin.SetTexture then cSpin:SetTexture("Interface\\COMMON\\Indicator-Yellow") end
-            if cSpin.SetBlendMode then cSpin:SetBlendMode("ADD") end
-            if cSpin.SetAlpha then cSpin:SetAlpha(0.70) end
+            if cSpin.SetAllPoints then cSpin:SetAllPoints(calcFrame) end
+            if cSpin.SetTexture then cSpin:SetTexture(self.SPINNER_ARC_PATH) end
+            if cSpin.SetVertexColor then cSpin:SetVertexColor(gold[1], gold[2], gold[3], 1.0) end
             calcFrame.spinner = cSpin
         end
 
@@ -838,23 +806,10 @@ function Arrow:StepArrivalAnimation(f, dt)
     end
 end
 
-local function UpdateArrowElevation(self, f, elevDir)
-    local ea = f and f.elevArrow
-    if not ea then return end
-    if elevDir == "up" and f.arrow then
-        if ea.ClearAllPoints then ea:ClearAllPoints() end
-        if ea.SetPoint then ea:SetPoint("BOTTOM", f.arrow, "TOP", 0, -2) end
-        if ea.SetRotation then ea:SetRotation(0) end
-        if ea.SetVertexColor then ea:SetVertexColor(1.0, 0.88, 0.25, 1.0) end
-        if ea.Show then ea:Show() end
-    elseif elevDir == "down" and f.arrow then
-        if ea.ClearAllPoints then ea:ClearAllPoints() end
-        if ea.SetPoint then ea:SetPoint("TOP", f.arrow, "BOTTOM", 0, 2) end
-        if ea.SetRotation then ea:SetRotation(math.pi) end
-        if ea.SetVertexColor then ea:SetVertexColor(1.0, 0.88, 0.25, 1.0) end
-        if ea.Show then ea:Show() end
-    else
-        if ea.Hide then ea:Hide() end
+local function NotifyDockSmartCalc(active, progress)
+    local td = CR.UI and CR.UI.TrackerDock
+    if td and type(td.SetSmartCalculatingState) == "function" then
+        td:SetSmartCalculatingState(active == true, progress)
     end
 end
 
@@ -947,6 +902,8 @@ function Arrow:Clear()
     self._lastDescText = nil
     self._lastCalcPctQ = nil
     self._calcSpinAngle = nil
+    self._calcSpinPhase = nil
+    NotifyDockSmartCalc(false, 0)
     if self.frame then
         HideCalcIndicator(self, self.frame)
         SwitchToNavigationSprite(self, self.frame)
@@ -986,14 +943,15 @@ function Arrow:RefreshNow(elapsed, opts)
     if CR.Config and CR.Config.Get and CR.Config:Get("showArrow") == false then
         HideCalcIndicator(self, f)
         SwitchToNavigationSprite(self, f)
-        UpdateArrowElevation(self, f, nil)
+        NotifyDockSmartCalc(false, 0)
         if not f.IsShown or f:IsShown() then f:Hide() end
         return
     end
-    if self._routeCalcActive == true then
+    local hasRouteTarget = (self.target ~= nil and self.target.pos ~= nil)
+    if self._routeCalcActive == true and not hasRouteTarget then
         SwitchToNavigationSprite(self, f)
+        NotifyDockSmartCalc(false, 0)
         if f.arrow and f.arrow.Hide and (not f.arrow.IsShown or f.arrow:IsShown()) then f.arrow:Hide() end
-        UpdateArrowElevation(self, f, nil)
         local dtCalc = IsSafeNumber(elapsed) and elapsed > 0 and elapsed or nil
         local nowCalc = _G.GetTime and _G.GetTime()
         if not dtCalc and IsSafeNumber(nowCalc) then
@@ -1008,23 +966,16 @@ function Arrow:RefreshNow(elapsed, opts)
             if f.calcFrame.Show and (not f.calcFrame.IsShown or not f.calcFrame:IsShown()) then
                 f.calcFrame:Show()
             end
-            local frac = math.max(0.03, tonumber(self._routeCalcProgress) or 0)
-            local pct = math.floor((tonumber(self._routeCalcProgress) or 0) * 100 + 0.5)
-            local pctQ = math.floor(frac * 100 + 0.5)
-            if self._lastCalcPctQ ~= pctQ then
-                self._lastCalcPctQ = pctQ
-                if f.calcFrame.cooldown and type(f.calcFrame.cooldown.SetCooldown) == "function" then
-                    local startT = (IsSafeNumber(nowCalc) and nowCalc or 100) - frac * 100
-                    pcall(f.calcFrame.cooldown.SetCooldown, f.calcFrame.cooldown, startT, 100)
-                end
-            end
-            self._calcSpinAngle = ((self._calcSpinAngle or 0) + (dtCalc or 0.016) * 4.5) % FULL_TURN
+            local stepDt = math.min(0.05, math.max(0.001, dtCalc or 0.016))
+            self._calcSpinPhase = ((self._calcSpinPhase or 0) + stepDt * 3.1) % FULL_TURN
+            local vel = 4.6 + 1.6 * math.sin(self._calcSpinPhase)
+            self._calcSpinAngle = ((self._calcSpinAngle or 0) + stepDt * vel) % FULL_TURN
             if f.calcFrame.spinner and type(f.calcFrame.spinner.SetRotation) == "function" then
-                f.calcFrame.spinner:SetRotation(self._calcSpinAngle)
+                f.calcFrame.spinner:SetRotation(-self._calcSpinAngle)
             end
         end
         local pct = math.floor((tonumber(self._routeCalcProgress) or 0) * 100 + 0.5)
-        local calcLabel = (pct >= 5) and string.format("Calculating route (%d%%)...", pct) or "Calculating route..."
+        local calcLabel = (pct >= 1) and string.format("Calculating route (%d%%)...", pct) or "Calculating route..."
         if f.distText and f.distText.SetText and self._lastDistText ~= calcLabel then
             self._lastDistText = calcLabel
             f.distText:SetText(calcLabel)
@@ -1035,10 +986,10 @@ function Arrow:RefreshNow(elapsed, opts)
         if not f.IsShown or not f:IsShown() then f:Show() end
         return
     end
-    if not self.target or not self.target.pos then
+    if not hasRouteTarget then
         HideCalcIndicator(self, f)
         SwitchToNavigationSprite(self, f)
-        UpdateArrowElevation(self, f, nil)
+        NotifyDockSmartCalc(false, 0)
         if not self:IsLocked() then
             if f.arrow and f.arrow.Show and (not f.arrow.IsShown or not f.arrow:IsShown()) then f.arrow:Show() end
             if f.distText and f.distText.SetText and self._lastDistText ~= "Unlocked" then
@@ -1101,7 +1052,7 @@ function Arrow:RefreshNow(elapsed, opts)
     if suppressed then
         HideCalcIndicator(self, f)
         SwitchToNavigationSprite(self, f)
-        UpdateArrowElevation(self, f, nil)
+        NotifyDockSmartCalc(false, 0)
         if not f.arrow.IsShown or f.arrow:IsShown() then f.arrow:Hide() end
         if self._lastDistText ~= "" then
             self._lastDistText = ""
@@ -1119,7 +1070,7 @@ function Arrow:RefreshNow(elapsed, opts)
     if not wp or not wt or not IsSafeNumber(wp.x) or not IsSafeNumber(wp.y) or not IsSafeNumber(wt.x) or not IsSafeNumber(wt.y) then
         HideCalcIndicator(self, f)
         SwitchToNavigationSprite(self, f)
-        UpdateArrowElevation(self, f, nil)
+        NotifyDockSmartCalc(false, 0)
         if not f.arrow.IsShown or not f.arrow:IsShown() then f.arrow:Show() end
         if self._lastDistText ~= "Location Unavailable" then
             self._lastDistText = "Location Unavailable"
@@ -1133,7 +1084,7 @@ function Arrow:RefreshNow(elapsed, opts)
     if (wp.instanceID or 1) ~= (wt.instanceID or 1) then
         HideCalcIndicator(self, f)
         SwitchToNavigationSprite(self, f)
-        UpdateArrowElevation(self, f, nil)
+        NotifyDockSmartCalc(false, 0)
         if not f.arrow.IsShown or not f.arrow:IsShown() then f.arrow:Show() end
         if self._lastDistText ~= "Cross-Continent" then
             self._lastDistText = "Cross-Continent"
@@ -1159,35 +1110,7 @@ function Arrow:RefreshNow(elapsed, opts)
     local isSmartCalc = (self.target.isSmartPath ~= true)
         and (self.target.awaitingSmartPath == true)
         and (tp ~= nil and type(tp.IsCalculating) == "function" and tp:IsCalculating() == true)
-    if isSmartCalc and f.calcFrame then
-        SwitchToNavigationSprite(self, f)
-        if not f.arrow.IsShown or f.arrow:IsShown() then f.arrow:Hide() end
-        UpdateArrowElevation(self, f, nil)
-        if f.calcFrame.Show and (not f.calcFrame.IsShown or not f.calcFrame:IsShown()) then f.calcFrame:Show() end
-        local progress = (tp.GetCalculatingProgress and tp:GetCalculatingProgress()) or 0.25
-        local pctQ = math.floor(progress * 50 + 0.5)
-        if self._lastCalcPctQ ~= pctQ then
-            self._lastCalcPctQ = pctQ
-            if f.calcFrame.cooldown and type(f.calcFrame.cooldown.SetCooldown) == "function" then
-                local startT = (IsSafeNumber(now) and now or 100) - progress * 10
-                pcall(f.calcFrame.cooldown.SetCooldown, f.calcFrame.cooldown, startT, 10)
-            end
-        end
-        self._calcSpinAngle = ((self._calcSpinAngle or 0) + (dt or 0.016) * 4.5) % FULL_TURN
-        if f.calcFrame.spinner and type(f.calcFrame.spinner.SetRotation) == "function" then
-            f.calcFrame.spinner:SetRotation(self._calcSpinAngle)
-        end
-        local calcMsg = "Calculating smart route..."
-        if self._lastDistText ~= calcMsg then
-            self._lastDistText = calcMsg
-            f.distText:SetText(calcMsg)
-        end
-        SetDescText(self, f, "")
-        self._lastCombinedTitle = nil
-        self._lastCombinedSub = nil
-        if not f.IsShown or not f:IsShown() then f:Show() end
-        return
-    end
+    NotifyDockSmartCalc(isSmartCalc, isSmartCalc and tp.GetCalculatingProgress and tp:GetCalculatingProgress() or 0)
 
     HideCalcIndicator(self, f)
     if not f.arrow.IsShown or not f.arrow:IsShown() then f.arrow:Show() end
@@ -1249,11 +1172,6 @@ function Arrow:RefreshNow(elapsed, opts)
     if doDistUpdate then
         local isTransportArc = (tm == "boat" or tm == "zeppelin" or tm == "tram" or tm == "portal" or tm == "spell" or tm == "item_teleport" or tm == "hearth")
             or (tm == "taxi" and not self.target.hasRealFlightPath)
-        local elevDir = nil
-        if (tm == nil or tm == "walk") and tp and tp.ResolveElevationDelta then
-            elevDir = tp:ResolveElevationDelta(wp, wt, self.target.worldPolyline or self.target.polyline)
-        end
-        UpdateArrowElevation(self, f, elevDir)
         local finalDist
         if not isTransportArc and aim and IsSafeNumber(aim.pathRemainingDist) then
             finalDist = aim.pathRemainingDist
