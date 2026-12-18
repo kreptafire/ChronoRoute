@@ -37,7 +37,7 @@ Config.DEFAULTS = {
     routeSortQuestLog = false,
     autoTrackRouteQuests = true,
     showXPBuffs = true,
-    xpBuffRefreshLeadSeconds = 300,
+    xpBuffRefreshLeadSeconds = 600,
     showDungeonBanner = true,
     showVendorBanner = true,
     showAHBagMarkers = true,
@@ -141,6 +141,12 @@ function Config:Init()
             _G.ChronoRouteDB.solverBudgetMs = 4.5
         end
         _G.ChronoRouteDB._migratedSolverBudgetV5 = true
+    end
+    if not _G.ChronoRouteDB._migratedXPBuffLeadV2 then
+        if _G.ChronoRouteDB.xpBuffRefreshLeadSeconds == 300 then
+            _G.ChronoRouteDB.xpBuffRefreshLeadSeconds = 600
+        end
+        _G.ChronoRouteDB._migratedXPBuffLeadV2 = true
     end
     self.db = _G.ChronoRouteDB
     self.charDb = _G.ChronoRouteCharDB

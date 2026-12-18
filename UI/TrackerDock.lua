@@ -1498,6 +1498,28 @@ local function IsLocInOrNearObjectiveAreas(loc, objectiveAreas, guidance, ml, ma
     return false, bestDist
 end
 
+local function BuildWalkOnlySnapshot(snapshot)
+    if type(snapshot) ~= "table" then
+        return snapshot
+    end
+    if not snapshot.hearthReady
+        and not snapshot.readyTeleportItems
+        and not (snapshot.knownFlightNodes and next(snapshot.knownFlightNodes) ~= nil)
+        and snapshot.classFile == nil
+    then
+        return snapshot
+    end
+    local copy = {}
+    for k, v in pairs(snapshot) do
+        copy[k] = v
+    end
+    copy.hearthReady = false
+    copy.readyTeleportItems = nil
+    copy.knownFlightNodes = {}
+    copy.classFile = nil
+    return copy
+end
+
 function TrackerDock:CollectNearbyAreaPickups(plan, snapshot, areaRes, objectiveAreas)
     local nodes = plan and plan.orderedNodes
     local first = nodes and nodes[1]
@@ -1570,6 +1592,7 @@ function TrackerDock:CollectNearbyAreaPickups(plan, snapshot, areaRes, objective
         or (playerPos ~= nil and IsLocInOrNearObjectiveAreas(playerPos, objectiveAreas, guidance, ml, 60))
 
     local oracle = CR.Navigation and CR.Navigation.TravelOracle
+    local walkSnap = BuildWalkOnlySnapshot(snapshot)
     local matches = {}
     for _, cand in ipairs(candNodes) do
         local loc = cand.locations[1]
@@ -1614,7 +1637,7 @@ function TrackerDock:CollectNearbyAreaPickups(plan, snapshot, areaRes, objective
 
         if inArea or isRelated then
             local estSec = (playerPos and oracle and oracle.EstimateTravelSeconds)
-                and oracle:EstimateTravelSeconds(playerPos, loc, snapshot)
+                and oracle:EstimateTravelSeconds(playerPos, loc, walkSnap)
                 or nil
             if type(estSec) ~= "number" or estSec <= 120 then
                 local sortDist = (playerPos and LocDistYards(playerPos, loc)) or MinLocToListDist(loc, first.locations)
@@ -1717,8 +1740,53 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
     local completedQuests = snapshot and snapshot.completedQuests
     local skippedQuests = CR.Config and CR.Config.charDb and CR.Config.charDb.skippedQuests
     local oracle = CR.Navigation and CR.Navigation.TravelOracle
+    local walkSnap = BuildWalkOnlySnapshot(snapshot)
+    local guidance = CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
     local maxScan = math.min(#nodes, self.MEDIUM_TERM_PICKUP_MAX_SCAN or 10)
     local maxDist = self.MEDIUM_TERM_PICKUP_MAX_YARDS or 2200
+
+    local nextPlannedObj, nextPlannedObjIdx, nextObjLoc, tPlayerToNextObj = nil, nil, nil, nil
+    if playerPos then
+        local scanObjLim = math.min(#nodes, 6)
+        for i = 2, scanObjLim do
+            local n = nodes[i]
+            if n and n.kind == "objective" and type(n.questID) == "number" and n.questID > 0
+                and n.questID ~= first.questID
+                and activeQuests and activeQuests[n.questID] ~= nil
+                and activeQuests[n.questID].isComplete ~= true
+                and (not skippedQuests or skippedQuests[n.questID] ~= true)
+                and (not completedQuests or completedQuests[n.questID] ~= true)
+            then
+                local nLoc = n.locations and n.locations[1]
+                if nLoc and (not firstInst or (nLoc.instanceID or 1) == firstInst)
+                    and (not firstMapID or not nLoc.uiMapID or nLoc.uiMapID == firstMapID)
+                then
+                    if guidance and guidance.FindNearestLiveSpawn and playerPos.uiMapID then
+                        local liveLoc, liveDist = guidance:FindNearestLiveSpawn(playerPos, n, graph, snapshot)
+                        if liveLoc and type(liveDist) == "number" and liveDist < math.huge then
+                            local baseDist = LocDistYards(playerPos, nLoc)
+                            if liveDist + 15 < baseDist then
+                                nLoc = liveLoc
+                            end
+                        end
+                    end
+                    local dNext = LocDistYards(playerPos, nLoc)
+                    if dNext <= maxDist then
+                        local estNext = (oracle and oracle.EstimateTravelSeconds)
+                            and oracle:EstimateTravelSeconds(playerPos, nLoc, walkSnap)
+                            or nil
+                        if not estNext or estNext <= 240 then
+                            nextPlannedObj = n
+                            nextPlannedObjIdx = i
+                            nextObjLoc = nLoc
+                            tPlayerToNextObj = estNext or (dNext / 11.2)
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
 
     local seenCand = {}
     local bestCandidate, bestScore = nil, math.huge
@@ -1759,16 +1827,34 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
         if dMin > maxDist then return end
 
         local estSec = (oracle and playerPos and oracle.EstimateTravelSeconds)
-            and oracle:EstimateTravelSeconds(playerPos, loc, snapshot)
+            and oracle:EstimateTravelSeconds(playerPos, loc, walkSnap)
             or nil
         if estSec and estSec > 240 then return end
 
         local baseSec = estSec or (((playerPos and dPlayer < math.huge) and dPlayer or dMin) / 11.2)
+        local corridorPen = 0
+        if nextPlannedObj and nextObjLoc and tPlayerToNextObj and tPlayerToNextObj > 15
+            and cand.kind == "pickup" and orderIdx > nextPlannedObjIdx
+        then
+            local tNextToCand = (oracle and oracle.EstimateTravelSeconds)
+                and oracle:EstimateTravelSeconds(nextObjLoc, loc, walkSnap)
+                or (LocDistYards(nextObjLoc, loc) / 11.2)
+            local tCandToNext = (oracle and oracle.EstimateTravelSeconds)
+                and oracle:EstimateTravelSeconds(loc, nextObjLoc, walkSnap)
+                or (LocDistYards(loc, nextObjLoc) / 11.2)
+            local detourBefore = math.max(0, (baseSec + tCandToNext) - tPlayerToNextObj)
+            local detourAfter = math.max(0, (tPlayerToNextObj + tNextToCand) - baseSec)
+            corridorPen = 0.65 * math.min(detourBefore, detourAfter)
+            if baseSec > 110 and tPlayerToNextObj < (baseSec - 20) then
+                corridorPen = corridorPen + 25
+            end
+        end
+
         local score
         if cand.kind == "turnin" then
             score = baseSec + math.min(math.max(0, orderIdx - 2), 4) * 2 - 8
         else
-            score = baseSec + math.max(0, orderIdx - 2) * 3
+            score = baseSec + math.max(0, orderIdx - 2) * 3 + corridorPen
         end
         if score < bestScore then
             bestScore = score
@@ -1790,6 +1876,21 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
         if cand and (cand.kind == "turnin" or i <= maxScan) then
             considerCandidate(cand, i)
         end
+    end
+    if nextPlannedObj and nextObjLoc and tPlayerToNextObj and tPlayerToNextObj > 15 and tPlayerToNextObj <= 240
+        and (not bestCandidate or tPlayerToNextObj < (bestScore - 15))
+    then
+        local nextRec = graph and graph.quests and nextPlannedObj.questID and graph.quests[nextPlannedObj.questID]
+        return {
+            questID = nextPlannedObj.questID,
+            kind = "objective",
+            badge = "•",
+            node = nextPlannedObj,
+            name = (nextRec and nextRec.name) or ("Quest " .. tostring(nextPlannedObj.questID)),
+            loc = nextObjLoc,
+            dist = LocDistYards(playerPos, nextObjLoc),
+            isCorridorGoal = true,
+        }
     end
     return bestCandidate
 end
@@ -1858,7 +1959,8 @@ local function FormatPickupCueLines(nearbyPickups, mediumTermPickup, colored)
             end
         end
     elseif mediumTermPickup and mediumTermPickup.name then
-        local sym = (mediumTermPickup.kind == "turnin") and "?" or "!"
+        local sym = (mediumTermPickup.kind == "turnin") and "?"
+            or ((mediumTermPickup.kind == "objective") and "•" or "!")
         out[#out + 1] = colored
             and ("|cff66ddffOn way to " .. sym .. ":|r " .. tostring(mediumTermPickup.name))
             or ("On way to " .. sym .. ": " .. tostring(mediumTermPickup.name))

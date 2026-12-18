@@ -772,15 +772,25 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 ringOnly = markerRingOnly,
             })
         end
+        local function formatOverlayPrefix(tgt)
+            if not tgt or not tgt.isCorridorGoal then
+                return "Pickup: "
+            end
+            if tgt.kind == "turnin" then
+                return "Next Turn-in: "
+            elseif tgt.kind == "objective" then
+                return "Next Objective: "
+            end
+            return "Next Pickup: "
+        end
+
         local overlayTarget = (not isTravelPhase) and ((nearbyPickups and nearbyPickups.primary) or mediumTermPickup) or nil
         if CR.Navigation.MapLines then
             if overlayTarget and overlayTarget.loc then
                 local overlayPts = CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.GetGroundPolyline
                     and CR.Navigation.TravelOracle:GetGroundPolyline(snapshot.position, overlayTarget.loc, snapshot)
                     or { snapshot.position, overlayTarget.loc }
-                local prefix = overlayTarget.isCorridorGoal
-                    and ((overlayTarget.kind == "turnin") and "Next Turn-in: " or "Next Pickup: ")
-                    or "Pickup: "
+                local prefix = formatOverlayPrefix(overlayTarget)
                 local ovBadge = overlayTarget.badge or ((overlayTarget.kind == "turnin") and "?" or "!")
                 local overlayMarker = {
                     pos = overlayTarget.loc,
@@ -924,11 +934,9 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 end
                 local function requestOverlay(target, depth)
                     if not target or not target.loc or depth > 2 then return end
-                    local prefix = target.isCorridorGoal
-                        and ((target.kind == "turnin") and "Next Turn-in: " or "Next Pickup: ")
-                        or "Pickup: "
+                    local overlayPrefix = formatOverlayPrefix(target)
                     local overlayBadge = target.badge or ((target.kind == "turnin") and "?" or "!")
-                    local overlayTitle = prefix .. tostring(target.name or ("Quest " .. tostring(target.questID)))
+                    local overlayTitle = overlayPrefix .. tostring(target.name or ("Quest " .. tostring(target.questID)))
                     local overlayDest = target.loc
                     CR.Navigation.TerrainPathfinder:RequestOverlayPath(
                         snapshot.position,
@@ -940,6 +948,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                             end
                             local tpOver = CR.Navigation and CR.Navigation.TerrainPathfinder
                             local oraOver = CR.Navigation and CR.Navigation.TravelOracle
+                            local netOver = CR.Navigation and CR.Navigation.TravelNetwork
                             local overlayLen = tpOver and tpOver.ComputePolylineLength and tpOver:ComputePolylineLength(smartOverlay)
                             if overlayLen and overlayLen > 0 and oraOver then
                                 if oraOver.RecordGeodesicWalkYards then
@@ -947,10 +956,14 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                 end
                                 local sp = (snapshot and snapshot.travelSpeedYPS) or oraOver.GROUND_SPEED_YPS or 11.2
                                 local overlaySec = overlayLen / math.max(1, sp)
+                                local straightYards = (netOver and netOver.PlanarDistance and netOver:PlanarDistance(snapshot.position, overlayDest)) or 0
+                                local straightSec = straightYards / math.max(1, sp)
                                 local tdOver = CR.UI and CR.UI.TrackerDock
                                 local exceedLimit = (target.isCorridorGoal and overlaySec > 240)
                                     or (not target.isCorridorGoal and overlaySec > 120)
-                                if exceedLimit and depth < 2 and tdOver and tdOver.FindMediumTermPickup then
+                                local severeDetour = target.isCorridorGoal and straightSec > 0
+                                    and overlaySec > 75 and overlaySec > (straightSec * 1.35)
+                                if (exceedLimit or severeDetour) and depth < 2 and tdOver and tdOver.FindMediumTermPickup then
                                     EventBus._overlayRecheckCount = (EventBus._overlayRecheckCount or 0) + 1
                                     if oraOver.ClearCache then
                                         oraOver:ClearCache(true, true)
@@ -988,9 +1001,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                         tdOver:RefreshObjectiveDetailsOnly(plan, snapshot)
                                     end
                                     if nextTarget and nextTarget.loc and nextTarget.questID ~= target.questID then
-                                        local nextPrefix = nextTarget.isCorridorGoal
-                                            and ((nextTarget.kind == "turnin") and "Next Turn-in: " or "Next Pickup: ")
-                                            or "Pickup: "
+                                        local nextPrefix = formatOverlayPrefix(nextTarget)
                                         local nextBadge = nextTarget.badge or ((nextTarget.kind == "turnin") and "?" or "!")
                                         local nextTitle = nextPrefix .. tostring(nextTarget.name or ("Quest " .. tostring(nextTarget.questID)))
                                         local nextPts = (oraOver.GetGroundPolyline and oraOver:GetGroundPolyline(snapshot.position, nextTarget.loc, snapshot))

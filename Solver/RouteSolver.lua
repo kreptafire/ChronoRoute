@@ -2830,6 +2830,9 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         end
 
         local totalRollout = math.max(1, #candidateNodes)
+        local interStepProbes = 0
+        local maxInterStepProbes = self.MAX_INTERSTEP_GEODESIC_PROBES or 6
+        local interStepBatchCache = {}
         local function runRollout(deferHearth)
             local seq = {}
             local doneNodes = {}
@@ -2849,6 +2852,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
 
             local simLogCount = simLogCountInit
             local rCurPos = initialPos
+            local lastProbedPos = initialPos
             local rolloutElapsed = 0
             local rolloutHearthUsed = (deferHearth == true)
             local rolloutReadyAt = rolloutHearthCtx and rolloutHearthCtx.initReadyAt or nil
@@ -3083,35 +3087,47 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                             -- Intra-zone Hearthstone opportunity cost while active non-hub field objectives or ready turn-ins remain
                             if mode == "hearth" and loc and rCurPos and loc.uiMapID ~= nil and rCurPos.uiMapID == loc.uiMapID then
                                 local hubGuard = math.max(self.HUB_BATCH_RADIUS_YARDS or 85, 260)
+                                local hasSameZoneReadyTurnin = false
+                                local hasSameZoneActiveObj = false
                                 for _, other in ipairs(remaining) do
                                     if other ~= node and other.questID and IsNodeSatisfied(other, doneNodes, collapsed.graph, snapshot, collapsed) then
-                                        local otherEligible = false
+                                        local isReadyTurnin = false
+                                        local isActiveObj = false
                                         if other.kind == "objective" then
-                                            otherEligible = snapshot and snapshot.activeQuests and snapshot.activeQuests[other.questID] ~= nil
+                                            isActiveObj = snapshot and snapshot.activeQuests and snapshot.activeQuests[other.questID] ~= nil
                                         elseif other.kind == "turnin" then
                                             local aq = snapshot and snapshot.activeQuests and snapshot.activeQuests[other.questID]
                                             if aq ~= nil then
-                                                otherEligible = (aq.isComplete == true)
-                                                if not otherEligible and type(aq.objectives) == "table" and #aq.objectives > 0 then
-                                                    otherEligible = true
+                                                isReadyTurnin = (aq.isComplete == true)
+                                                if not isReadyTurnin and type(aq.objectives) == "table" and #aq.objectives > 0 then
+                                                    isReadyTurnin = true
                                                     for _, ob in ipairs(aq.objectives) do
                                                         local obDone = ob and (ob.finished == true or (type(ob.numRequired) == "number" and ob.numRequired > 0 and (ob.numFulfilled or 0) >= ob.numRequired))
                                                         if not obDone then
-                                                            otherEligible = false
+                                                            isReadyTurnin = false
                                                             break
                                                         end
                                                     end
                                                 end
                                             end
                                         end
-                                        if otherEligible then
+                                        if isReadyTurnin or isActiveObj then
                                             local oLoc = BestNodeLocation(other, rCurPos, nil, oracle, evalSnap, collapsed.graph)
                                             if oLoc and oLoc.uiMapID == loc.uiMapID and LocationPairDistance(oLoc, loc) > hubGuard then
-                                                cost = cost + ((snapshot and snapshot.flavor == "retail") and 25 or 45)
-                                                break
+                                                if isReadyTurnin then
+                                                    hasSameZoneReadyTurnin = true
+                                                    break
+                                                else
+                                                    hasSameZoneActiveObj = true
+                                                end
                                             end
                                         end
                                     end
+                                end
+                                if hasSameZoneReadyTurnin then
+                                    cost = cost + ((snapshot and snapshot.flavor == "retail") and 50 or 95)
+                                elseif hasSameZoneActiveObj then
+                                    cost = cost + ((snapshot and snapshot.flavor == "retail") and 25 or 45)
                                 end
                             end
                         end
@@ -3162,6 +3178,58 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                 end
                 local chosenLoc = bestLoc or BestNodeLocation(chosen, rCurPos, nil, oracle, evalSnap, collapsed.graph)
                 if chosenLoc then rCurPos = chosenLoc end
+                if not (snapshot and snapshot.onTaxi)
+                    and tp and tp.MeasureGeodesicWalkYards and tp.IsAvailable and tp:IsAvailable(curInst)
+                    and oracle and oracle.RecordGeodesicWalkYards
+                    and #seq <= 3 and interStepProbes < maxInterStepProbes and #remaining > 0
+                    and rCurPos and initialPos and initialPos.uiMapID ~= nil and rCurPos.uiMapID == initialPos.uiMapID
+                    and LocationPairDistance(lastProbedPos, rCurPos) >= 350
+                then
+                    lastProbedPos = rCurPos
+                    local wFromStep = (net and net.ToWorldPos and net:ToWorldPos(rCurPos)) or rCurPos
+                    local stepCands = {}
+                    local stepBucket = {}
+                    for _, remNode in ipairs(remaining) do
+                        if IsNodeSatisfied(remNode, doneNodes, collapsed.graph, snapshot, collapsed) then
+                            local candLoc = BestNodeLocation(remNode, rCurPos, nil, oracle, noHearthSnap, collapsed.graph)
+                            if candLoc then
+                                local wCand = (net and net.ToWorldPos and net:ToWorldPos(candLoc)) or candLoc
+                                local cInst = (wCand and wCand.instanceID) or curInst
+                                local dCand = LocationPairDistance(rCurPos, candLoc)
+                                if cInst == curInst and dCand <= self.GEODESIC_PROBE_MAX_YARDS
+                                    and oracle:LookupGeodesicWalkYards(wFromStep, wCand) == nil
+                                then
+                                    local estSec = oracle:EstimateTravelSeconds(rCurPos, candLoc, noHearthSnap) or math.huge
+                                    local bKey = string.format("%d:%d:%d", cInst, math.floor((wCand.x or 0) / 40), math.floor((wCand.y or 0) / 40))
+                                    local prevIdx = stepBucket[bKey]
+                                    if not prevIdx then
+                                        local idx = #stepCands + 1
+                                        stepBucket[bKey] = idx
+                                        stepCands[idx] = { wLoc = wCand, estSec = estSec }
+                                    elseif estSec < stepCands[prevIdx].estSec then
+                                        stepCands[prevIdx] = { wLoc = wCand, estSec = estSec }
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    if #stepCands > 1 then
+                        table.sort(stepCands, CompareProbeByEstSec)
+                    end
+                    local anyFreshStep = false
+                    local stepLimit = math.min(#stepCands, 3, maxInterStepProbes - interStepProbes)
+                    for si = 1, stepLimit do
+                        local _, fresh = tp:MeasureGeodesicWalkYards(wFromStep, stepCands[si].wLoc, noHearthSnap, maybeYield, interStepBatchCache)
+                        if fresh then
+                            anyFreshStep = true
+                            interStepProbes = interStepProbes + 1
+                        end
+                        maybeYield()
+                    end
+                    if anyFreshStep and oracle.ClearCache then
+                        oracle:ClearCache(true, true)
+                    end
+                end
             end
             return seq, firstHearthIdx
         end

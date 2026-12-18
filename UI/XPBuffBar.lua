@@ -5,11 +5,12 @@ CR = CR or _G.ChronoRoute
 local XPBuffBar = {}
 CR.UI.XPBuffBar = XPBuffBar
 
-XPBuffBar.REFRESH_THRESHOLD_SECONDS = 300
+XPBuffBar.REFRESH_THRESHOLD_SECONDS = 600
 
 XPBuffBar.ITEMS = {
-    { key = "sleeping_bag", name = "Cozy Sleeping Bag",   itemID = 211527, auras = { 429959 },        maxLevel = 59 },
-    { key = "herb_egg",     name = "Herb Baked Egg",      itemID = 6888,   auras = { 1243969 },       maxLevel = 59 },
+    { key = "sleeping_bag", name = "Cozy Sleeping Bag",   itemID = 211527, auras = { 429959 }, auraNames = { "Cozy Rest", "Well-Rested", "Cozy Sleeping Bag" }, maxLevel = 59 },
+    { key = "herb_egg",     name = "Herb Baked Egg",      itemID = 6888,   auras = { 1243969 }, isFood = true, maxLevel = 59 },
+    { key = "sweetpaw_jam", name = "Sweetpaw Jam",        itemID = 267341, auras = { 1243969 }, isFood = true, maxLevel = 59 },
     { key = "mysterious",   name = "Mysterious Wisdom",   itemID = 239142, auras = { 1221184 },       maxLevel = 80 },
     { key = "darkmoon_hat", name = "Darkmoon Top Hat",    itemID = 93730,  auras = { 136583, 46668 }, maxLevel = 80 },
     { key = "dmf_hat_alt",  name = "Darkmoon Top Hat",    itemID = 171364, auras = { 136583, 46668 }, maxLevel = 80 },
@@ -22,24 +23,74 @@ local function IsSafeNum(v)
     return type(v) == "number" and not (_G.issecretvalue and _G.issecretvalue(v)) and v == v
 end
 
-local function GetAuraRemaining(auraIDs)
-    if not auraIDs then return false, 0 end
+local function ReadTooltipLowerText(tip)
+    if type(tip) ~= "table" or type(tip.lines) ~= "table" then
+        return ""
+    end
+    local parts = {}
+    for _, ln in ipairs(tip.lines) do
+        if type(ln) == "table" then
+            if type(ln.leftText) == "string" and ln.leftText ~= "" then
+                parts[#parts + 1] = ln.leftText
+            end
+            if type(ln.rightText) == "string" and ln.rightText ~= "" then
+                parts[#parts + 1] = ln.rightText
+            end
+        end
+    end
+    return table.concat(parts, "\n"):lower()
+end
+
+local function AuraRemainingFromData(aura, now)
+    local exp = type(aura) == "table" and aura.expirationTime
+    if IsSafeNum(exp) and exp > 0 then
+        return true, math.max(0, exp - now)
+    end
+    return true, math.huge
+end
+
+local function GetAuraRemaining(auraIDs, auraNames)
     local now = (_G.GetTime and _G.GetTime()) or 0
     if not IsSafeNum(now) then now = 0 end
-    for _, spellID in ipairs(auraIDs) do
-        if _G.C_UnitAuras and type(_G.C_UnitAuras.GetPlayerAuraBySpellID) == "function" then
-            local ok, aura = pcall(_G.C_UnitAuras.GetPlayerAuraBySpellID, spellID)
-            if ok and aura ~= nil then
-                local exp = type(aura) == "table" and aura.expirationTime
-                if IsSafeNum(exp) and exp > 0 then
-                    return true, math.max(0, exp - now)
+    if auraIDs then
+        for _, spellID in ipairs(auraIDs) do
+            if _G.C_UnitAuras and type(_G.C_UnitAuras.GetPlayerAuraBySpellID) == "function" then
+                local ok, aura = pcall(_G.C_UnitAuras.GetPlayerAuraBySpellID, spellID)
+                if ok and aura ~= nil then
+                    return AuraRemainingFromData(aura, now)
                 end
-                return true, math.huge
+            elseif _G.AuraUtil and type(_G.AuraUtil.FindAuraByName) == "function" and _G.GetSpellInfo then
+                local okN, name = pcall(_G.GetSpellInfo, spellID)
+                if okN and name then
+                    local okA, foundName, _, _, _, _, exp = pcall(_G.AuraUtil.FindAuraByName, name, "player", "HELPFUL")
+                    if okA and foundName ~= nil then
+                        if IsSafeNum(exp) and exp > 0 then
+                            return true, math.max(0, exp - now)
+                        end
+                        return true, math.huge
+                    end
+                end
             end
-        elseif _G.AuraUtil and type(_G.AuraUtil.FindAuraByName) == "function" and _G.GetSpellInfo then
-            local okN, name = pcall(_G.GetSpellInfo, spellID)
-            if okN and name then
-                local okA, foundName, _, _, _, _, exp = pcall(_G.AuraUtil.FindAuraByName, name, "player", "HELPFUL")
+        end
+    end
+    if type(auraNames) == "table" and #auraNames > 0 then
+        local wanted = {}
+        for _, n in ipairs(auraNames) do
+            if type(n) == "string" and n ~= "" then
+                wanted[n:lower()] = n
+            end
+        end
+        if _G.C_UnitAuras and type(_G.C_UnitAuras.GetAuraDataByIndex) == "function" then
+            for idx = 1, 40 do
+                local ok, aura = pcall(_G.C_UnitAuras.GetAuraDataByIndex, "player", idx, "HELPFUL")
+                if not ok or not aura then break end
+                if type(aura.name) == "string" and wanted[aura.name:lower()] then
+                    return AuraRemainingFromData(aura, now)
+                end
+            end
+        elseif _G.AuraUtil and type(_G.AuraUtil.FindAuraByName) == "function" then
+            for _, origName in ipairs(auraNames) do
+                local okA, foundName, _, _, _, _, exp = pcall(_G.AuraUtil.FindAuraByName, origName, "player", "HELPFUL")
                 if okA and foundName ~= nil then
                     if IsSafeNum(exp) and exp > 0 then
                         return true, math.max(0, exp - now)
@@ -50,6 +101,129 @@ local function GetAuraRemaining(auraIDs)
         end
     end
     return false, 0
+end
+
+local function IsXPFoodBuffData(aura)
+    if type(aura) ~= "table" then return false end
+    local sid = aura.spellId
+    if sid == 1243969 then return true end
+    local cache = XPBuffBar._auraXPCache
+    if type(sid) == "number" and cache and cache[sid] ~= nil then
+        return cache[sid] == true
+    end
+    local tipFn = _G.C_TooltipInfo and _G.C_TooltipInfo.GetUnitBuffByAuraInstanceID
+    if type(tipFn) == "function" and aura.auraInstanceID ~= nil then
+        local ok, tip = pcall(tipFn, "player", aura.auraInstanceID)
+        if ok and type(tip) == "table" then
+            local txt = ReadTooltipLowerText(tip)
+            local hasXP = (txt:find("experience", 1, true) ~= nil or txt:find("xp", 1, true) ~= nil)
+                and (txt:find("%", 1, true) ~= nil or txt:find("bonus", 1, true) ~= nil or txt:find("increase", 1, true) ~= nil)
+            local isFood = (type(aura.name) == "string" and aura.name:lower() == "well fed")
+                or txt:find("well fed", 1, true) ~= nil
+                or txt:find("food", 1, true) ~= nil
+                or txt:find("eat", 1, true) ~= nil
+            local res = hasXP and isFood
+            if type(sid) == "number" then
+                XPBuffBar._auraXPCache = XPBuffBar._auraXPCache or {}
+                XPBuffBar._auraXPCache[sid] = res
+            end
+            return res
+        end
+    end
+    return false
+end
+
+local function GetActiveXPFoodAuraRemaining(auraIDs, auraNames)
+    local hasAura, auraRem = GetAuraRemaining(auraIDs or { 1243969 }, auraNames)
+    if hasAura then
+        return true, auraRem
+    end
+    if _G.C_UnitAuras and type(_G.C_UnitAuras.GetAuraDataByIndex) == "function" then
+        local now = (_G.GetTime and _G.GetTime()) or 0
+        if not IsSafeNum(now) then now = 0 end
+        for idx = 1, 40 do
+            local ok, aura = pcall(_G.C_UnitAuras.GetAuraDataByIndex, "player", idx, "HELPFUL")
+            if not ok or not aura then break end
+            if IsXPFoodBuffData(aura) then
+                return AuraRemainingFromData(aura, now)
+            end
+        end
+    end
+    return false, 0
+end
+
+local function ClassifyTooltipXPConsumable(itemID)
+    local cache = XPBuffBar._itemXPCache
+    if cache and cache[itemID] ~= nil then
+        local cached = cache[itemID]
+        return (cached ~= false) and cached or nil
+    end
+    local tipFn = _G.C_TooltipInfo and _G.C_TooltipInfo.GetItemByID
+    if type(tipFn) ~= "function" then return nil end
+    local ok, tip = pcall(tipFn, itemID)
+    if not ok or type(tip) ~= "table" or type(tip.lines) ~= "table" or #tip.lines == 0 then
+        return nil
+    end
+    local txt = ReadTooltipLowerText(tip)
+    local isExcluded = txt:find("quest item", 1, true) ~= nil
+        or txt:find("waylaid crate", 1, true) ~= nil
+        or txt:find("sealed ", 1, true) ~= nil
+    local hasXP = (txt:find("experience", 1, true) ~= nil or txt:find("xp", 1, true) ~= nil)
+        and (txt:find("%", 1, true) ~= nil or txt:find("bonus", 1, true) ~= nil or txt:find("increase", 1, true) ~= nil)
+    local isUsable = txt:find("use:", 1, true) ~= nil
+        or txt:find("eat", 1, true) ~= nil
+        or txt:find("well fed", 1, true) ~= nil
+        or txt:find("drink", 1, true) ~= nil
+        or txt:find("while seated", 1, true) ~= nil
+    local result = false
+    if (not isExcluded) and hasXP and isUsable then
+        local itemName = (_G.C_Item and _G.C_Item.GetItemNameByID and _G.C_Item.GetItemNameByID(itemID))
+            or (_G.GetItemInfo and _G.GetItemInfo(itemID))
+            or (type(tip.lines[1]) == "table" and tip.lines[1].leftText)
+            or ("Item " .. tostring(itemID))
+        local isFood = txt:find("well fed", 1, true) ~= nil
+            or txt:find("eating", 1, true) ~= nil
+            or txt:find("while seated", 1, true) ~= nil
+        result = {
+            key = "bag_xp_" .. tostring(itemID),
+            name = itemName,
+            itemID = itemID,
+            auras = isFood and { 1243969 } or nil,
+            isFood = isFood,
+            maxLevel = 80,
+        }
+    end
+    XPBuffBar._itemXPCache = XPBuffBar._itemXPCache or {}
+    XPBuffBar._itemXPCache[itemID] = result
+    return (result ~= false) and result or nil
+end
+
+local function ScanBagXPConsumables(knownIDSet)
+    local getNumSlots = (_G.C_Container and _G.C_Container.GetContainerNumSlots) or _G.GetContainerNumSlots
+    local getItemID = (_G.C_Container and _G.C_Container.GetContainerItemID) or _G.GetContainerItemID
+    if type(getNumSlots) ~= "function" or type(getItemID) ~= "function"
+        or not (_G.C_TooltipInfo and type(_G.C_TooltipInfo.GetItemByID) == "function")
+    then
+        return {}
+    end
+    local discovered = {}
+    local seen = {}
+    for bag = 0, 4 do
+        local okN, numSlots = pcall(getNumSlots, bag)
+        if okN and type(numSlots) == "number" and numSlots > 0 then
+            for slot = 1, numSlots do
+                local okI, itemID = pcall(getItemID, bag, slot)
+                if okI and type(itemID) == "number" and itemID > 0 and not knownIDSet[itemID] and not seen[itemID] then
+                    seen[itemID] = true
+                    local entry = ClassifyTooltipXPConsumable(itemID)
+                    if entry then
+                        discovered[#discovered + 1] = entry
+                    end
+                end
+            end
+        end
+    end
+    return discovered
 end
 
 local function GetItemCountCompat(itemID)
@@ -91,7 +265,7 @@ function XPBuffBar:GetActionableBonuses()
 
     local leadSec = (CR.Config and CR.Config.Get and CR.Config:Get("xpBuffRefreshLeadSeconds"))
         or self.REFRESH_THRESHOLD_SECONDS
-        or 300
+        or 600
     local actionable = {}
     local minWakeSec = nil
     local function noteWake(sec)
@@ -100,9 +274,25 @@ function XPBuffBar:GetActionableBonuses()
         end
     end
 
+    local candidates = {}
+    local knownIDSet = {}
     for _, def in ipairs(self.ITEMS) do
-        if level <= (def.maxLevel or 80) and GetItemCountCompat(def.itemID) > 0 then
-            local hasAura, auraRem = GetAuraRemaining(def.auras)
+        candidates[#candidates + 1] = def
+        if def.itemID then knownIDSet[def.itemID] = true end
+    end
+    for _, dyn in ipairs(ScanBagXPConsumables(knownIDSet)) do
+        candidates[#candidates + 1] = dyn
+    end
+
+    local foodEmitted = false
+    for _, def in ipairs(candidates) do
+        if level <= (def.maxLevel or 80) and (not def.isFood or not foodEmitted) and GetItemCountCompat(def.itemID) > 0 then
+            local hasAura, auraRem
+            if def.isFood then
+                hasAura, auraRem = GetActiveXPFoodAuraRemaining(def.auras, def.auraNames)
+            else
+                hasAura, auraRem = GetAuraRemaining(def.auras, def.auraNames)
+            end
             if hasAura and auraRem > leadSec then
                 if auraRem < math.huge then
                     noteWake(auraRem - leadSec)
@@ -112,6 +302,9 @@ function XPBuffBar:GetActionableBonuses()
                 if cdRem > 0 then
                     noteWake(cdRem)
                 else
+                    if def.isFood then
+                        foodEmitted = true
+                    end
                     local icon = (_G.C_Item and _G.C_Item.GetItemIconByID and _G.C_Item.GetItemIconByID(def.itemID)) or 134400
                     local label
                     if hasAura then

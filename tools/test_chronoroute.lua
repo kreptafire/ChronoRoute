@@ -7467,10 +7467,10 @@ do
     assertEq(arr._smoothedRelAngle, nil, "Arrow:Clear must reset _smoothedRelAngle")
 end
 
-print("[Test 55] XPBuffBar 5-Minute Pre-Expiration Refresh Reminder & Wakeup Scheduling")
+print("[Test 55] XPBuffBar 10-Minute Pre-Expiration Refresh Reminder & Wakeup Scheduling")
 do
     local xp = assert(CR.UI.XPBuffBar, "XPBuffBar must exist")
-    assertEq(CR.Config:Get("xpBuffRefreshLeadSeconds"), 300, "Default xpBuffRefreshLeadSeconds must be 300 (5m)")
+    assertEq(CR.Config:Get("xpBuffRefreshLeadSeconds"), 600, "Default xpBuffRefreshLeadSeconds must be 600 (10m)")
 
     local savedUL = _G.UnitLevel
     local savedMax = _G.GetMaxPlayerLevel
@@ -7522,7 +7522,7 @@ do
     xp._nextWakeAt = nil
     local b20m, w20m = xp:GetActionableBonuses()
     assertEq(#b20m, 0, "With 20m remaining on XP buff, no immediate reminder should appear")
-    assertEq(w20m, 900, "With 20m remaining and 300s lead, wakeup must schedule for 900s")
+    assertEq(w20m, 600, "With 20m remaining and 600s lead, wakeup must schedule for 600s")
 
     -- Verify RefreshIfChanged arms C_Timer.After even when #bonuses == 0
     local mockFrame = {
@@ -7540,14 +7540,14 @@ do
     xp._lastSignature = ""
     mockFrame._shown = false
     xp:RefreshIfChanged(nil)
-    assertEq(#timerDelays, 1, "RefreshIfChanged must schedule 5-minute threshold wakeup even when buff is healthy")
-    assertEq(timerDelays[1].delay, 900.5, "Scheduled wakeup delay must target the 5m pre-expiry mark (900 + 0.5s)")
+    assertEq(#timerDelays, 1, "RefreshIfChanged must schedule 10-minute threshold wakeup even when buff is healthy")
+    assertEq(timerDelays[1].delay, 600.5, "Scheduled wakeup delay must target the 10m pre-expiry mark (600 + 0.5s)")
 
-    -- 2. Buff drops to 4 minutes (240s <= 300s) remaining, item off cooldown -> Refresh reminder appears!
+    -- 2. Buff drops to 4 minutes (240s <= 600s) remaining, item off cooldown -> Refresh reminder appears!
     auraExp = now + 240
     cdStart, cdDur = 0, 0
     local b4m, w4m = xp:GetActionableBonuses()
-    assertEq(#b4m, 1, "With 4m left (<= 5m threshold) and off cooldown, XPBuffBar must remind to refresh")
+    assertEq(#b4m, 1, "With 4m left (<= 10m threshold) and off cooldown, XPBuffBar must remind to refresh")
     assertEq(b4m[1].itemID, 211527, "Reminder must reference Cozy Sleeping Bag (211527)")
     assertEq(b4m[1].isExpiring, true, "Pre-expiry reminder must flag isExpiring=true")
     assertEq(b4m[1].label, "Refresh Cozy Sleeping Bag (4m left)", "Label must clearly show 'Refresh ... (4m left)'")
@@ -15624,13 +15624,19 @@ do
     }
     local savedAvail100, savedMeasure100 = tp.IsAvailable, tp.MeasureGeodesicWalkYards
     tp.IsAvailable = function() return true end
+    local wHead100 = net:ToWorldPos(pPos100)
     local wHubA = net:ToWorldPos(locHubA)
     local wHubB = net:ToWorldPos(locHubB)
     local wHubC = net:ToWorldPos(locHubC)
     local probeCalls = 0
+    local headProbeCalls = 0
     local probedB = false
     tp.MeasureGeodesicWalkYards = function(_, wFrom, wTo)
         probeCalls = probeCalls + 1
+        local dxH, dyH = (wFrom.x - wHead100.x), (wFrom.y - wHead100.y)
+        if (dxH * dxH + dyH * dyH) < 2500 then
+            headProbeCalls = headProbeCalls + 1
+        end
         local dxB, dyB = (wTo.x - wHubB.x), (wTo.y - wHubB.y)
         local dxA, dyA = (wTo.x - wHubA.x), (wTo.y - wHubA.y)
         local dxC, dyC = (wTo.x - wHubC.x), (wTo.y - wHubC.y)
@@ -15657,7 +15663,8 @@ do
     end
     tp.IsAvailable, tp.MeasureGeodesicWalkYards = savedAvail100, savedMeasure100
     assertTrue(probedB == true, "Deduplicated probes must reach Hub B even behind 4 co-located Hub A pickups")
-    assertTrue(probeCalls <= 4, "Co-located Hub A/B/C locations must deduplicate to <= 4 probes (got " .. tostring(probeCalls) .. ")")
+    assertTrue(headProbeCalls <= 4, "Co-located Hub A/B/C head locations must deduplicate to <= 4 probes (got " .. tostring(headProbeCalls) .. ")")
+    assertTrue(probeCalls <= 10, "Head + bounded inter-step probes must stay <= 10 (got " .. tostring(probeCalls) .. ")")
     assertTrue(jobProbe.plan and jobProbe.plan.orderedNodes[1].questID == 301 or jobProbe.plan.orderedNodes[1].questID == 302,
         "After geodesic cliff probe, closer active Hub C objective must rank ahead of cliff-blocked pickups")
 
@@ -17986,6 +17993,307 @@ do
     guid._questieMapOverride = savedQuestieMapOvr
     guid._questSpawnCache = {}
     oracle:ClearCache()
+end
+
+do
+    print("[Test 113] Walk-only corridor scoring (Crystalline Collection / Notation vs Elderwild HS), corridor detour & Oldstone sweep")
+
+    local CR = _G.ChronoRoute
+    local pbg = assert(CR.Providers.PrebuiltGraph, "PrebuiltGraph required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+    local arr = assert(CR.Navigation.Arrow, "Arrow required")
+    local guid = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+    local rqt = assert(CR.Automation.RouteQuestTracker, "RouteQuestTracker required")
+
+    local recs113 = {
+        [95027] = pbg:GetQuestRecord(95027, "forever"), -- Feathers in Flight (finishes Elderwild 15.64, 49.99)
+        [95318] = pbg:GetQuestRecord(95318, "forever"), -- Taste of Ash (46.51, 73.08; turns in 48.58, 73.54)
+        [95319] = pbg:GetQuestRecord(95319, "forever"), -- Crystalline Collection (turns in 48.58, 73.54)
+        [95317] = pbg:GetQuestRecord(95317, "forever"), -- Notation, Notation, Notation (46.51, 73.08; turns in 48.26, 85.72)
+        [96252] = pbg:GetQuestRecord(96252, "forever"), -- Tarnished Treasures (pickup 54.48, 63.91)
+        [92594] = pbg:GetQuestRecord(92594, "forever"), -- Kindling, Kinda (turns in 60.10, 61.18)
+        [96131] = pbg:GetQuestRecord(96131, "forever"), -- An Oldstone But An Old Friend (turns in 73.34, 81.88)
+        [92433] = pbg:GetQuestRecord(92433, "forever"), -- Now We're Cooking (Elderwild 15.64, 49.99)
+        [92591] = pbg:GetQuestRecord(92591, "forever"), -- Final Death (Elderwild 15.67, 54.66)
+        [92449] = pbg:GetQuestRecord(92449, "forever"), -- Prereq completed for Elderwild pickups
+    }
+    local g113 = qg:New():BuildFromRecords(recs113)
+    local bindElderwild = { uiMapID = 2482, instanceID = 1, x = 15.64, y = 49.99, mapX = 15.64, mapY = 49.99, coordSpace = "map" }
+
+    -- Case 1a (Screenshot 2): At Felblood Scar (46.4, 74.1) on Crystalline Collection, ready Notation (48.26, 85.72) beats Elderwild HS turn-in (95027)
+    local snap1a = {
+        flavor = "forever", level = 57, faction = "Alliance",
+        position = { uiMapID = 2482, instanceID = 1, x = 46.4, y = 74.1, mapX = 46.4, mapY = 74.1, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 28, freeLogSlots = 12,
+        hearthReady = true, hearthCooldownRemaining = 0, hearthCooldownDuration = 3600,
+        hearthBindLocation = "Elderwild", hearthBindMapID = 2482, hearthBindPos = bindElderwild,
+        completedQuests = { [95318] = true, [92449] = true }, reputations = {}, bagItems = {}, knownFlightNodes = {},
+        activeQuests = {
+            [95319] = { questID = 95319, isComplete = false, objectives = { { text = "3/8 Fel-Slime Crystal", numFulfilled = 3, numRequired = 8, finished = false } } },
+            [95027] = { questID = 95027, isComplete = true, objectives = {} },
+            [95317] = { questID = 95317, isComplete = true, objectives = {} },
+        },
+    }
+    oracle:ClearCache()
+    local plan1a = {
+        mode = "auto", preset = "leveling", graph = g113,
+        orderedNodes = { g113.nodes["obj:95319:1"], g113.nodes["turnin:95027"], g113.nodes["turnin:95317"] },
+    }
+    local mtp1a = td:FindMediumTermPickup(plan1a, snap1a)
+    assertTrue(mtp1a ~= nil and mtp1a.questID == 95317 and mtp1a.kind == "turnin" and mtp1a.badge == "?",
+        "At Felblood Scar on Crystalline Collection, closer Notation turn-in must beat Elderwild HS turn-in (got " .. tostring(mtp1a and mtp1a.questID) .. ")")
+
+    -- Case 1b (Screenshot 3): Working at southern Felblood Scar (48.0, 85.0), ready Crystalline Collection (48.58, 73.54) beats Elderwild HS turn-in (95027)
+    local snap1b = {
+        flavor = "forever", level = 57, faction = "Alliance",
+        position = { uiMapID = 2482, instanceID = 1, x = 48.0, y = 85.0, mapX = 48.0, mapY = 85.0, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 28, freeLogSlots = 12,
+        hearthReady = true, hearthCooldownRemaining = 0, hearthCooldownDuration = 3600,
+        hearthBindLocation = "Elderwild", hearthBindMapID = 2482, hearthBindPos = bindElderwild,
+        completedQuests = { [95318] = true, [95317] = true, [92449] = true }, reputations = {}, bagItems = {}, knownFlightNodes = {},
+        activeQuests = {
+            [92594] = { questID = 92594, isComplete = false, objectives = { { text = "1/5", numFulfilled = 1, numRequired = 5, finished = false } } },
+            [95027] = { questID = 95027, isComplete = true, objectives = {} },
+            [95319] = { questID = 95319, isComplete = true, objectives = {} },
+        },
+    }
+    oracle:ClearCache()
+    local plan1b = {
+        mode = "auto", preset = "leveling", graph = g113,
+        orderedNodes = { g113.nodes["obj:92594:1"], g113.nodes["turnin:95027"], g113.nodes["turnin:95319"] },
+    }
+    local mtp1b = td:FindMediumTermPickup(plan1b, snap1b)
+    assertTrue(mtp1b ~= nil and mtp1b.questID == 95319 and mtp1b.kind == "turnin" and mtp1b.badge == "?",
+        "Working south of Felblood Scar, closer Crystalline Collection turn-in must beat Elderwild HS turn-in (got " .. tostring(mtp1b and mtp1b.questID) .. ")")
+
+    -- Case 2 (Screenshot 1): At (20.7, 71.3) on Feathers (8/9), Taste of Ash corridor beats mountain-detour Tarnished Treasures
+    local posStart2 = { uiMapID = 2482, instanceID = 1, x = 20.7, y = 71.3, mapX = 20.7, mapY = 71.3, coordSpace = "map" }
+    local locTarnished = g113.nodes["pickup:96252"].locations[1]
+    local snap2 = {
+        flavor = "forever", level = 57, faction = "Alliance", position = posStart2,
+        questLogCap = 40, questLogCount = 28, freeLogSlots = 12,
+        hearthReady = true, hearthCooldownRemaining = 0, hearthCooldownDuration = 3600,
+        hearthBindLocation = "Elderwild", hearthBindMapID = 2482, hearthBindPos = bindElderwild,
+        completedQuests = { [92449] = true }, reputations = {}, bagItems = {}, knownFlightNodes = {},
+        activeQuests = {
+            [95027] = { questID = 95027, isComplete = false, objectives = { { text = "8/9 Hyjal Owl Feather", numFulfilled = 8, numRequired = 9, finished = false } } },
+            [95318] = { questID = 95318, isComplete = false, objectives = { { text = "11/12 Ashen Acolyte", numFulfilled = 11, numRequired = 12, finished = false } } },
+            [95317] = { questID = 95317, isComplete = false, objectives = { { text = "6/12 Fel Ash Notes", numFulfilled = 6, numRequired = 12, finished = false } } },
+        },
+    }
+    oracle:ClearCache()
+    oracle:RecordGeodesicWalkYards(posStart2, locTarnished, 2300)
+    local plan2 = {
+        mode = "auto", preset = "leveling", graph = g113,
+        orderedNodes = { g113.nodes["obj:95027:1"], g113.nodes["obj:95318:1"], g113.nodes["obj:95317:1"], g113.nodes["pickup:96252"] },
+    }
+    local mtp2 = td:FindMediumTermPickup(plan2, snap2)
+    assertTrue(mtp2 ~= nil and mtp2.questID == 95318 and mtp2.kind == "objective",
+        "FindMediumTermPickup must advance along active sweep (Taste of Ash) instead of detouring to Tarnished Treasures (got " .. tostring(mtp2 and mtp2.questID) .. ")")
+
+    -- Case 3: EventBus severeDetour recheck switches overlay when RequestOverlayPath reveals >1.35x detour under 240s
+    oracle:ClearCache()
+    local savedReqPath113, savedReqOver113, savedCompLen113, savedMark113 = tp.RequestPath, tp.RequestOverlayPath, tp.ComputePolylineLength, eb.MarkDirty
+    local savedArrSet113, savedMLSetT113, savedMLAreas113, savedMLLines113 = arr.SetTarget, ml.SetTargetMarker, ml.SetObjectiveAreas, ml.SetRoute
+    local savedMLOv113, savedMLClr113, savedTDRef113, savedRqtOn113 = ml.SetOverlayRoute, ml.ClearOverlayRoute, td.Refresh, rqt.OnPlanUpdated
+    local savedEval113, savedBuild113 = guid.Evaluate, guid.BuildObjectiveAreas
+    local savedPlan113, savedSnap113, savedLastArea113 = CR.currentPlan, CR.lastSnapshot, CR.lastAreaRes
+
+    local capturedOvCB113 = nil
+    local recordedOverlayMarkers = {}
+    tp.RequestPath = function() end
+    tp.RequestOverlayPath = function(_, _, _, _, cb) capturedOvCB113 = cb end
+    tp.ComputePolylineLength = function(_, pts)
+        if type(pts) == "table" and pts._fakeLen then return pts._fakeLen end
+        return 500
+    end
+    eb.MarkDirty = function() end
+    arr.SetTarget = function() end
+    ml.SetTargetMarker = function() end
+    ml.SetObjectiveAreas = function() end
+    ml.SetRoute = function() end
+    ml.SetOverlayRoute = function(_, _, marker) recordedOverlayMarkers[#recordedOverlayMarkers + 1] = marker end
+    ml.ClearOverlayRoute = function() end
+    td.Refresh = function() end
+    rqt.OnPlanUpdated = function() end
+    guid.BuildObjectiveAreas = function() return { { questID = 95027, instanceID = 1, center = posStart2, steerTarget = posStart2 } } end
+    guid.Evaluate = function() return { mode = "in_area", suppress = true, target = posStart2, label = "In Owl Area" } end
+
+    local snap3eb = {
+        flavor = "forever", level = 57, faction = "Alliance", position = posStart2,
+        questLogCap = 40, questLogCount = 28, freeLogSlots = 12,
+        hearthReady = false, knownFlightNodes = {},
+        activeQuests = {
+            [95027] = snap2.activeQuests[95027],
+            [92594] = { questID = 92594, isComplete = true, objectives = {} },
+        },
+    }
+    local plan3eb = {
+        mode = "auto", preset = "leveling", graph = g113,
+        orderedNodes = { g113.nodes["obj:95027:1"], g113.nodes["pickup:96252"], g113.nodes["turnin:92594"] },
+    }
+    eb:DispatchPlan(plan3eb, snap3eb)
+    assertTrue(type(capturedOvCB113) == "function", "DispatchPlan must request overlay path for pickup:96252")
+    capturedOvCB113({ posStart2, locTarnished, _fakeLen = 2250 }) -- 201s < 240s, but > 1.35 * 123s
+    assertTrue(CR.lastMediumTermPickup ~= nil and CR.lastMediumTermPickup.questID == 92594,
+        "EventBus severeDetour recheck must switch overlay from Tarnished Treasures (201s detour) to Kindling turn-in (got " .. tostring(CR.lastMediumTermPickup and CR.lastMediumTermPickup.questID) .. ")")
+
+    oracle:ClearCache()
+    tp.RequestPath, tp.RequestOverlayPath, tp.ComputePolylineLength, eb.MarkDirty =
+        savedReqPath113, savedReqOver113, savedCompLen113, savedMark113
+    arr.SetTarget, ml.SetTargetMarker, ml.SetObjectiveAreas, ml.SetRoute =
+        savedArrSet113, savedMLSetT113, savedMLAreas113, savedMLLines113
+    ml.SetOverlayRoute, ml.ClearOverlayRoute, td.Refresh, rqt.OnPlanUpdated =
+        savedMLOv113, savedMLClr113, savedTDRef113, savedRqtOn113
+    guid.Evaluate, guid.BuildObjectiveAreas = savedEval113, savedBuild113
+    CR.currentPlan, CR.lastSnapshot, CR.lastAreaRes = savedPlan113, savedSnap113, savedLastArea113
+    eb._lastAreasKey, eb._lastAreasResult = nil, nil
+
+    -- Case 4: RouteSolver from Kindling (60.1, 61.2) visits ready Oldstone (73.34, 81.88) BEFORE Elderwild Hearthstone
+    local snap4 = {
+        flavor = "forever", level = 57, faction = "Alliance",
+        position = { uiMapID = 2482, instanceID = 1, x = 60.10, y = 61.18, mapX = 60.10, mapY = 61.18, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 28, freeLogSlots = 12,
+        hearthReady = true, hearthCooldownRemaining = 0, hearthCooldownDuration = 3600,
+        hearthBindLocation = "Elderwild", hearthBindMapID = 2482, hearthBindPos = bindElderwild,
+        completedQuests = { [92449] = true, [95318] = true, [95319] = true, [95317] = true, [92594] = true, [96252] = true },
+        reputations = {}, bagItems = {}, knownFlightNodes = {},
+        activeQuests = {
+            [95027] = { questID = 95027, isComplete = true, objectives = {} },
+            [96131] = { questID = 96131, isComplete = true, objectives = {} },
+        },
+    }
+    oracle:ClearCache()
+    local col4 = lc:Collapse(g113, snap4, {})
+    local clu4 = sc:Build(col4, false)
+    local plan4 = rs:CreateSolveJob(col4, clu4, snap4, { mode = "auto", autoPreset = "leveling" }, oracle):RunToCompletion()
+    assertEq(plan4.orderedNodes[1].id, "turnin:96131",
+        "From Kindling, RouteSolver must turn in ready Oldstone before hearthing back to Elderwild (got " .. tostring(plan4.orderedNodes[1] and plan4.orderedNodes[1].id) .. ")")
+    oracle:ClearCache()
+end
+
+do
+    print("[Test 114] XPBuffBar 10m refresh threshold, Cozy Sleeping Bag 7m alert, Sweetpaw Jam & dynamic XP food discovery")
+
+    local CR = _G.ChronoRoute
+    local xp = assert(CR.UI.XPBuffBar, "XPBuffBar required")
+    local cfg = assert(CR.Config, "Config required")
+
+    -- 1) Default & v2 migration for xpBuffRefreshLeadSeconds = 600
+    assertEq(cfg.DEFAULTS.xpBuffRefreshLeadSeconds, 600, "Default xpBuffRefreshLeadSeconds must be 600 (10 min)")
+    local savedDB114, savedCfgDb114 = _G.ChronoRouteDB, cfg.db
+    local savedCharDB114, savedCfgChar114 = _G.ChronoRouteCharDB, cfg.charDb
+    _G.ChronoRouteDB = { xpBuffRefreshLeadSeconds = 300, _migratedSolverBudgetV2 = true, _migratedSmartRouterBudgetV2 = true, _migratedSolverBudgetV3 = true, _migratedSolverBudgetV4 = true, _migratedSolverBudgetV5 = true }
+    _G.ChronoRouteCharDB = {}
+    cfg.db = nil
+    cfg.charDb = nil
+    cfg:Init()
+    assertEq(cfg:Get("xpBuffRefreshLeadSeconds"), 600, "_migratedXPBuffLeadV2 must upgrade legacy 300s threshold to 600s")
+
+    local savedUL = _G.UnitLevel
+    local savedMaxCap = _G.GetMaxPlayerLevel
+    local savedGT = _G.GetTime
+    local savedCItem = _G.C_Item
+    local savedCCont = _G.C_Container
+    local savedCUA = _G.C_UnitAuras
+    local savedCTip = _G.C_TooltipInfo
+    local savedCPvP = _G.C_PvP
+    local savedGIC = _G.GetItemCount
+    local savedItemCache, savedAuraCache = xp._itemXPCache, xp._auraXPCache
+    xp._itemXPCache, xp._auraXPCache = {}, {}
+
+    _G.UnitLevel = function() return 57 end
+    _G.GetMaxPlayerLevel = function() return 60 end
+    _G.GetTime = function() return 1000 end
+    _G.C_PvP = nil
+
+    -- 2) Cozy Sleeping Bag (211527) at 7m remaining (420s <= 600s) MUST show refresh alert + Sweetpaw Jam (267341) in bags shows 'Use Sweetpaw Jam'
+    local auraBagRem, auraFoodRem, auraFoodSpell = 420, nil, nil
+    local bagItems114 = { [211527] = 1, [267341] = 3 }
+    local containerSlots = { [0] = { 211527, 267341 } }
+    _G.C_Item = {
+        GetItemCount = function(id) return bagItems114[id] or 0 end,
+        GetItemIconByID = function() return 134400 end,
+        GetItemNameByID = function(id)
+            if id == 299999 then return "Moonberry Tart" end
+            return nil
+        end,
+    }
+    _G.GetItemCount = _G.C_Item.GetItemCount
+    _G.C_Container = {
+        GetItemCooldown = function() return 0, 0 end,
+        GetContainerNumSlots = function(b) return containerSlots[b] and #containerSlots[b] or 0 end,
+        GetContainerItemID = function(b, s) return containerSlots[b] and containerSlots[b][s] end,
+    }
+    _G.C_UnitAuras = {
+        GetPlayerAuraBySpellID = function(sid)
+            if sid == 429959 and auraBagRem then return { expirationTime = 1000 + auraBagRem, spellId = 429959, name = "Cozy Rest" } end
+            if sid == 1243969 and auraFoodSpell == 1243969 and auraFoodRem then return { expirationTime = 1000 + auraFoodRem, spellId = 1243969, name = "Well Fed" } end
+            return nil
+        end,
+        GetAuraDataByIndex = function(_, idx)
+            if idx == 1 and auraFoodRem then
+                return { auraInstanceID = 9001, spellId = auraFoodSpell or 991243, name = "Well Fed", expirationTime = 1000 + auraFoodRem }
+            end
+            return nil
+        end,
+    }
+    _G.C_TooltipInfo = {
+        GetUnitBuffByAuraInstanceID = function(_, iid)
+            if iid == 9001 then
+                return { lines = { { leftText = "Well Fed" }, { leftText = "Gain 5% additional experience from all sources." } } }
+            end
+            return nil
+        end,
+        GetItemByID = function(id)
+            if id == 299999 then
+                return { lines = { { leftText = "Moonberry Tart" }, { leftText = "Use: If you spend at least 10 seconds eating you will become Well Fed and gain 10% bonus experience." } } }
+            end
+            return nil
+        end,
+    }
+
+    local b1 = xp:GetActionableBonuses()
+    assertEq(#b1, 2, "Expected Sleeping Bag refresh + Use Sweetpaw Jam (got " .. tostring(#b1) .. ")")
+    assertEq(b1[1].label, "Refresh Cozy Sleeping Bag (7m left)", "Sleeping bag at 7m left must prompt refresh")
+    assertEq(b1[2].label, "Use Sweetpaw Jam", "Sweetpaw Jam without XP food aura must prompt Use")
+
+    -- 3) Active XP food buff (detected via tooltip fallback spellId 991243) hides Sweetpaw Jam above 600s, prompts Refresh at 420s
+    auraBagRem = 1200 -- sleeping bag > 600s (hidden)
+    auraFoodRem = 1800 -- food > 600s (hidden)
+    auraFoodSpell = 991243
+    local b2 = xp:GetActionableBonuses()
+    assertEq(#b2, 0, "Above 600s remaining on both buffs, XPBuffBar must stay hidden")
+
+    auraFoodRem = 420
+    local b3 = xp:GetActionableBonuses()
+    assertEq(#b3, 1, "At 7m remaining on Well Fed XP aura, Sweetpaw Jam must show refresh")
+    assertEq(b3[1].label, "Refresh Sweetpaw Jam (7m left)", "Unexpected food refresh label: " .. tostring(b3[1] and b3[1].label))
+
+    -- 4) Unknown XP food in bags (299999) is dynamically discovered via C_TooltipInfo.GetItemByID
+    bagItems114 = { [299999] = 2 }
+    containerSlots = { [0] = { 299999 } }
+    auraFoodRem = nil
+    local b4 = xp:GetActionableBonuses()
+    assertEq(#b4, 1, "Dynamic bag XP food (299999) must be discovered by XPBuffBar")
+    assertEq(b4[1].label, "Use Moonberry Tart", "Expected dynamic XP food label Use Moonberry Tart, got " .. tostring(b4[1] and b4[1].label))
+
+    -- Restore globals cleanly
+    xp._itemXPCache, xp._auraXPCache = savedItemCache, savedAuraCache
+    _G.UnitLevel, _G.GetMaxPlayerLevel, _G.GetTime = savedUL, savedMaxCap, savedGT
+    _G.C_Item, _G.GetItemCount, _G.C_Container = savedCItem, savedGIC, savedCCont
+    _G.C_UnitAuras, _G.C_TooltipInfo, _G.C_PvP = savedCUA, savedCTip, savedCPvP
+    _G.ChronoRouteDB, cfg.db = savedDB114, savedCfgDb114
+    _G.ChronoRouteCharDB, cfg.charDb = savedCharDB114, savedCfgChar114
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")
