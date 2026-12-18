@@ -220,6 +220,9 @@ local function BuildClusterOrder(clusters, fromPos, snapshot, config, oracle, co
     if mode == "dungeon_prep" and CR.Solver.DungeonPrep then
         local dungeonID = config.selectedDungeonID or (CR.Config and CR.Config:Get("selectedDungeonID"))
         local spec = CR.Solver.DungeonPrep:BuildPlanSpec(collapsed.graph, collapsed, dungeonID, snapshot)
+        if spec and spec.postDungeonTurnin == true then
+            return {}, nil, spec
+        end
         -- Stay strictly focused on dungeon pickups and outside prerequisites (ready on-route turn-ins weave in Pass A)
         local allowed = {}
         for _, c in ipairs(clusters) do
@@ -2638,6 +2641,7 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
     end
 
     local isTurninAll = (freshPlan.mode == "auto" and freshPlan.preset == "turnins")
+        or (freshPlan.mode == "dungeon_prep" and freshPlan.postDungeonTurnin == true)
     local followUpQuests = {}
     if not isTurninAll and next(newlyTurnedInQuests) ~= nil and type(graph.quests) == "table" then
         local turnedInFactions = {}
@@ -3240,9 +3244,14 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         job.progress = 0.05
         job.stage = "macro"
         local orderedClusters, closureSet, dungeonSpec, macroClusterBonus, prefZoneStatus
+        local isPostDungeonTurnin = false
         if not isTurninAll then
             orderedClusters, closureSet, dungeonSpec, macroClusterBonus, prefZoneStatus = BuildClusterOrder(clusters, curPos, snapshot, config, oracle, collapsed, maybeYield)
             maybeYield()
+            isPostDungeonTurnin = (dungeonSpec and dungeonSpec.postDungeonTurnin == true) == true
+            if isPostDungeonTurnin then
+                isTurninAll = true
+            end
         else
             orderedClusters = {}
         end
@@ -3362,7 +3371,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             end
         end
 
-        if dungeonSpec then
+        if dungeonSpec and not isPostDungeonTurnin then
             -- Pickup-only for missing dungeon quests
             for _, qID in ipairs(SortedNumericKeys(dungeonSpec.dungeonPickupOnlySet)) do
                 local nid = "pickup:" .. qID
@@ -4276,6 +4285,8 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             preferredStartZoneExhausted = (prefZoneStatus == "exhausted"),
             dungeonID = dungeonSpec and dungeonSpec.dungeonID or nil,
             dungeonName = dungeonSpec and dungeonSpec.dungeonName or nil,
+            postDungeonTurnin = isPostDungeonTurnin,
+            completedDungeonTurninSet = dungeonSpec and dungeonSpec.completedDungeonTurninSet or nil,
             dungeonPickupOnlySet = dungeonSpec and dungeonSpec.dungeonPickupOnlySet or nil,
             outsidePrereqSet = dungeonSpec and dungeonSpec.outsidePrereqSet or nil,
             logWarning = dungeonSpec and dungeonSpec.logWarning or nil,

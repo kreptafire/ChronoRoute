@@ -403,8 +403,52 @@ function DungeonPrep:GetDungeonBreakdown(dungeonID, snapshot, graph, options)
     }
 end
 
+local DUNGEON_NAME_ALIASES = {
+    ["sunken temple"] = "temple of atalhakkar",
+    ["temple of atalhakkar"] = "sunken temple",
+}
+
+local function NormalizeDungeonName(s)
+    if type(s) ~= "string" or s == "" then return "" end
+    local norm = s:lower()
+    norm = norm:gsub("'", ""):gsub("[%p]", " ")
+    norm = norm:gsub("^%s*the%s+", "")
+    norm = norm:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+    return norm
+end
+
+local function DungeonNamesMatch(a, b)
+    local na = NormalizeDungeonName(a)
+    local nb = NormalizeDungeonName(b)
+    if na == "" or nb == "" then return false end
+    if na == nb or DUNGEON_NAME_ALIASES[na] == nb then
+        return true
+    end
+    local shorter = (#na <= #nb) and na or nb
+    if #shorter >= 5 and (na:find(nb, 1, true) ~= nil or nb:find(na, 1, true) ~= nil) then
+        return true
+    end
+    local alt = DUNGEON_NAME_ALIASES[na]
+    if alt and #alt >= 5 and (alt:find(nb, 1, true) ~= nil or nb:find(alt, 1, true) ~= nil) then
+        return true
+    end
+    return false
+end
+
+function DungeonPrep:DoesInstanceMatchDungeon(instanceName, dungeonID, snapshot)
+    if type(instanceName) ~= "string" or instanceName == "" or not dungeonID then
+        return false
+    end
+    local catalog = self:GetCatalog(snapshot)
+    local dMeta = catalog and catalog[dungeonID] or nil
+    if not dMeta or not dMeta.n then
+        return false
+    end
+    return DungeonNamesMatch(instanceName, dMeta.n)
+end
+
 --- Builds pickup-only nodes for missing dungeon quests plus full pickup->obj->turnin chains for outside prereqs,
---- ending with a synthetic "Enter <Dungeon>" entrance node.
+--- ending with a synthetic "Enter <Dungeon>" entrance node (or switches to outdoor turn-in tour after exiting).
 function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot, options)
     snapshot = snapshot or {}
     local activeQuests = snapshot.activeQuests or {}
@@ -412,6 +456,68 @@ function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot, option
     local skippedQuests, skippedNodes = GetSkippedSets(snapshot, collapsed, options)
     local catalog = self:GetCatalog(snapshot)
     local dMeta = dungeonID and catalog[dungeonID] or nil
+    local graphQuests = (graph and graph.quests) or {}
+    local graphNodes = (graph and graph.nodes) or {}
+
+    local function isOutdoorTurninReady(qID, aq)
+        if not aq or aq.isComplete ~= true then return false end
+        local tNode = graphNodes["turnin:" .. tostring(qID)]
+        local rec = graphQuests[qID] or eligible[qID]
+        if tNode then
+            if tNode.isInteriorFinisher or tNode.isMissingFinisher then return false end
+            if rec and (rec.hasInteriorFinisher or rec.hasMissingFinisher) then return false end
+            return #(tNode.locations or {}) > 0
+        elseif rec then
+            if rec.hasInteriorFinisher or rec.hasMissingFinisher then return false end
+            return #(rec.finishers or {}) > 0
+        end
+        return false
+    end
+
+    local dungeonQuestIDs = {}
+    if dMeta and type(dMeta.q) == "table" then
+        for _, qID in ipairs(dMeta.q) do
+            dungeonQuestIDs[qID] = true
+        end
+    end
+    if dMeta and dMeta.n and catalog then
+        for altID, altMeta in pairs(catalog) do
+            if altID ~= dungeonID and altMeta and altMeta.n and DungeonNamesMatch(altMeta.n, dMeta.n) then
+                for _, qID in ipairs(altMeta.q or {}) do
+                    dungeonQuestIDs[qID] = true
+                end
+            end
+        end
+    end
+
+    local completedDungeonTurnins = {}
+    local completedDungeonTurninSet = {}
+    local incompleteDungeonCount = 0
+    local hasAnyCompletedOutdoor = false
+    for qID, aq in pairs(activeQuests) do
+        if type(qID) == "number" and qID > 0 and type(aq) == "table" then
+            local rec = graphQuests[qID] or eligible[qID]
+            local belongsToDungeon = dungeonQuestIDs[qID] == true
+                or (rec and rec.isDungeon == true and (rec.dungeonID == dungeonID
+                    or (not dMeta and (rec.instanceID == dungeonID or rec.zoneMapID == dungeonID))))
+                or (dMeta and dMeta.n and aq.header and DungeonNamesMatch(aq.header, dMeta.n))
+            local outdoorReady = isOutdoorTurninReady(qID, aq)
+            if outdoorReady then
+                hasAnyCompletedOutdoor = true
+            end
+            if belongsToDungeon then
+                if aq.isComplete == true then
+                    if outdoorReady then
+                        completedDungeonTurnins[#completedDungeonTurnins + 1] = qID
+                        completedDungeonTurninSet[qID] = true
+                    end
+                else
+                    incompleteDungeonCount = incompleteDungeonCount + 1
+                end
+            end
+        end
+    end
+    table.sort(completedDungeonTurnins)
 
     local missingDungeonQuests = {}
     local dungeonPickupOnlySet = {}
@@ -450,6 +556,34 @@ function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot, option
 
     table.sort(missingDungeonQuests)
 
+    local inDungeon = (snapshot.inDungeonInstance == true)
+    local exitedThisDungeon = (snapshot.exitedDungeonID == dungeonID)
+        or (CR.Config and CR.Config.charDb and CR.Config.charDb.exitedDungeonID == dungeonID)
+    local postDungeonTurnin = (not inDungeon) and exitedThisDungeon
+        and (#completedDungeonTurnins > 0 or (incompleteDungeonCount == 0 and hasAnyCompletedOutdoor))
+
+    local cap = snapshot.questLogCap or 25
+    local count = snapshot.questLogCount or 0
+    local freeSlots = snapshot.freeLogSlots ~= nil and snapshot.freeLogSlots or math.max(0, cap - count)
+
+    if postDungeonTurnin then
+        return {
+            dungeonID = dungeonID,
+            dungeonName = (dMeta and dMeta.n) or ("Dungeon " .. tostring(dungeonID or "")),
+            postDungeonTurnin = true,
+            completedDungeonTurnins = completedDungeonTurnins,
+            completedDungeonTurninSet = completedDungeonTurninSet,
+            missingDungeonQuests = {},
+            skippedDungeonCount = skippedDungeonCount,
+            dungeonPickupOnlySet = {},
+            outsidePrereqSet = {},
+            closure = {},
+            entranceNode = nil,
+            freeSlots = freeSlots,
+            logWarning = nil,
+        }
+    end
+
     local closure = {}
     if CR.Solver.TargetSlicer and CR.Solver.TargetSlicer.ComputePrerequisiteClosure then
         closure = CR.Solver.TargetSlicer:ComputePrerequisiteClosure(graph, collapsed, missingDungeonQuests, snapshot)
@@ -481,9 +615,6 @@ function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot, option
         requiredPickups = dungeonPickupOnlySet,
     }
 
-    local cap = snapshot.questLogCap or 25
-    local count = snapshot.questLogCount or 0
-    local freeSlots = snapshot.freeLogSlots ~= nil and snapshot.freeLogSlots or math.max(0, cap - count)
     local logWarning
     if #missingDungeonQuests > freeSlots then
         logWarning = string.format(
@@ -495,6 +626,9 @@ function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot, option
     return {
         dungeonID = dungeonID,
         dungeonName = (dMeta and dMeta.n) or ("Dungeon " .. tostring(dungeonID or "")),
+        postDungeonTurnin = false,
+        completedDungeonTurnins = completedDungeonTurnins,
+        completedDungeonTurninSet = completedDungeonTurninSet,
         missingDungeonQuests = missingDungeonQuests,
         skippedDungeonCount = skippedDungeonCount,
         dungeonPickupOnlySet = dungeonPickupOnlySet,

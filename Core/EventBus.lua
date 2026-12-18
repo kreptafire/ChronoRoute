@@ -586,6 +586,12 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
     self._inFlightStructSig = nil
     CR.currentPlan = plan
     CR.lastSnapshot = snapshot
+    if plan and plan.mode == "dungeon_prep" and plan.postDungeonTurnin ~= true
+        and CR.Config and CR.Config.charDb and CR.Config.charDb.exitedDungeonID == plan.dungeonID
+        and not (snapshot and snapshot.inDungeonInstance)
+    then
+        CR.Config.charDb.exitedDungeonID = nil
+    end
 
     local skipWatchSync = type(opts) == "table" and opts.skipWatchSync == true
     if not skipWatchSync and CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.OnPlanUpdated then
@@ -3635,6 +3641,71 @@ local function OnBuffCooldownTimer()
     end
 end
 
+--- Detects party/raid instance enter/exit transitions, persisting activeDungeonInstanceName across reloads and setting exitedDungeonID on exit.
+function EventBus:HandleDungeonInstanceTransition()
+    local inInst, instType = nil, nil
+    if type(_G.IsInInstance) == "function" then
+        local okI, a, b = pcall(_G.IsInInstance)
+        if okI then inInst, instType = a, b end
+    end
+    local curInDungeon = (inInst == true and (instType == "party" or instType == "raid")) == true
+    local charDb = CR.Config and CR.Config.charDb
+    local prevInDungeon = (CR.lastSnapshot and CR.lastSnapshot.inDungeonInstance == true)
+        or (charDb ~= nil and charDb.activeDungeonInstanceName ~= nil)
+        or false
+    local prevInstName = (CR.lastSnapshot and CR.lastSnapshot.instanceName)
+        or (charDb and charDb.activeDungeonInstanceName)
+        or nil
+
+    local curInstName = nil
+    if curInDungeon then
+        if type(_G.GetInstanceInfo) == "function" then
+            local okN, n = pcall(_G.GetInstanceInfo)
+            if okN and type(n) == "string" and n ~= "" then curInstName = n end
+        end
+        if not curInstName and type(_G.GetRealZoneText) == "function" then
+            local okZ, zn = pcall(_G.GetRealZoneText)
+            if okZ and type(zn) == "string" and zn ~= "" then curInstName = zn end
+        end
+        if not curInstName and type(_G.GetZoneText) == "function" then
+            local okZ, zn = pcall(_G.GetZoneText)
+            if okZ and type(zn) == "string" and zn ~= "" then curInstName = zn end
+        end
+    end
+
+    if charDb then
+        if curInDungeon then
+            charDb.activeDungeonInstanceName = curInstName or true
+            charDb.exitedDungeonID = nil
+        elseif prevInDungeon then
+            charDb.activeDungeonInstanceName = nil
+            local curMode = CR.Config.Get and CR.Config:Get("mode")
+            local selID = (curMode == "dungeon_prep") and CR.Config:Get("selectedDungeonID") or nil
+            local dp = CR.Solver and CR.Solver.DungeonPrep
+            if selID and (type(prevInstName) ~= "string" or not dp or not dp.DoesInstanceMatchDungeon
+                or dp:DoesInstanceMatchDungeon(prevInstName, selID, CR.lastSnapshot))
+            then
+                charDb.exitedDungeonID = selID
+                if CR.Config.ClearCommittedPlan then
+                    CR.Config:ClearCommittedPlan()
+                end
+            end
+        end
+    end
+
+    if curInDungeon ~= prevInDungeon then
+        if CR.lastSnapshot then
+            CR.lastSnapshot.inDungeonInstance = curInDungeon
+            CR.lastSnapshot.instanceName = curInstName
+            if CR.currentPlan and CR.Automation and CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.OnPlanUpdated then
+                CR.Automation.RouteQuestTracker:OnPlanUpdated(CR.currentPlan, CR.lastSnapshot)
+            end
+        end
+        return true
+    end
+    return false
+end
+
 function EventBus:EnsureEventFrame()
     if self.frame or not _G.CreateFrame then
         return self.frame
@@ -3647,6 +3718,7 @@ function EventBus:EnsureEventFrame()
     frame:SetScript("OnEvent", function(_, event, arg1, arg2)
         if event == "PLAYER_ENTERING_WORLD" then
             CR.Config:Init()
+            EventBus:HandleDungeonInstanceTransition()
             EventBus._wasInTransit = nil
             EventBus._deferredTransitReason = nil
             EventBus._activeFlightStart = nil
@@ -4111,32 +4183,7 @@ function EventBus:EnsureEventFrame()
                 EventBus._deferredTransitReason = "ZONE_CHANGED_NEW_AREA"
                 return
             end
-            local inInst, instType = nil, nil
-            if type(_G.IsInInstance) == "function" then
-                local okI, a, b = pcall(_G.IsInInstance)
-                if okI then inInst, instType = a, b end
-            end
-            local curInDungeon = (inInst == true and (instType == "party" or instType == "raid")) == true
-            local prevInDungeon = (CR.lastSnapshot and CR.lastSnapshot.inDungeonInstance == true) or false
-            if curInDungeon ~= prevInDungeon then
-                if CR.lastSnapshot then
-                    CR.lastSnapshot.inDungeonInstance = curInDungeon
-                    local iName = nil
-                    if curInDungeon then
-                        if type(_G.GetInstanceInfo) == "function" then
-                            local okN, n = pcall(_G.GetInstanceInfo)
-                            if okN and type(n) == "string" and n ~= "" then iName = n end
-                        end
-                        if not iName and type(_G.GetRealZoneText) == "function" then
-                            local okZ, zn = pcall(_G.GetRealZoneText)
-                            if okZ and type(zn) == "string" and zn ~= "" then iName = zn end
-                        end
-                    end
-                    CR.lastSnapshot.instanceName = iName
-                    if CR.currentPlan and CR.Automation and CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.OnPlanUpdated then
-                        CR.Automation.RouteQuestTracker:OnPlanUpdated(CR.currentPlan, CR.lastSnapshot)
-                    end
-                end
+            if EventBus:HandleDungeonInstanceTransition() then
                 EventBus:MarkDirty("ZONE_CHANGED_NEW_AREA", false, 0.5)
                 return
             end

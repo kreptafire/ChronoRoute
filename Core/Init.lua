@@ -229,6 +229,9 @@ function CR:SelectDungeonPrep(dungeonID, dungeonName, reason)
     if self.Config.ClearCommittedPlan then
         self.Config:ClearCommittedPlan()
     end
+    if self.Config.charDb then
+        self.Config.charDb.exitedDungeonID = nil
+    end
     self.Config:Set("selectedDungeonID", dungeonID)
     self.Config:Set("mode", "dungeon_prep")
     if CR.UI and CR.UI.DungeonRecommendBar then
@@ -258,6 +261,9 @@ function CR:ReturnToAutoMode()
     end
     if self.Config.ClearCommittedPlan then
         self.Config:ClearCommittedPlan()
+    end
+    if self.Config.charDb then
+        self.Config.charDb.exitedDungeonID = nil
     end
     self.Config:Set("mode", "auto")
     if curMode == "auto" and curPreset == "turnins" then

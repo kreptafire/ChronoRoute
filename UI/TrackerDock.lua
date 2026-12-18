@@ -157,6 +157,9 @@ local function FormatModeLabel()
     if mode == "dungeon_prep" then
         local plan = CR.currentPlan
         local dName = (plan and plan.dungeonName) or "Dungeon"
+        if plan and plan.postDungeonTurnin then
+            return "Dungeon Turn-Ins: " .. dName
+        end
         return string.format("Dungeon (%s): %s", sub == "focused" and "Focused" or "Rec", dName)
     elseif mode == "target" then
         return "Target (" .. (sub == "focused" and "Focused" or "Recommended") .. ")"
@@ -485,6 +488,14 @@ function TrackerDock:GetDungeonPrepRole(node, rec, plan)
     end
     local qID = node.questID
     if type(qID) ~= "number" or qID <= 0 then
+        return nil
+    end
+    if activePlan.postDungeonTurnin == true then
+        if (activePlan.completedDungeonTurninSet and activePlan.completedDungeonTurninSet[qID])
+            or (rec and rec.isDungeon)
+        then
+            return "dungeon"
+        end
         return nil
     end
     if (activePlan.dungeonPickupOnlySet and activePlan.dungeonPickupOnlySet[qID])

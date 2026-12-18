@@ -710,7 +710,7 @@ local DUNGEON_NAME_ALIASES = {
 local function NormalizeDungeonName(s)
     if type(s) ~= "string" or s == "" then return "" end
     local norm = s:lower()
-    norm = norm:gsub("[%p]", " ")
+    norm = norm:gsub("'", ""):gsub("[%p]", " ")
     norm = norm:gsub("^%s*the%s+", "")
     norm = norm:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
     return norm

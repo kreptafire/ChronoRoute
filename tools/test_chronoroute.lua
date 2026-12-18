@@ -20319,4 +20319,163 @@ do
     _G.CampaignQuestObjectiveTracker = savedCQOT
 end
 
+print("[Test 125] Focus Dungeon post-dungeon exit turn-in tour (completed dungeon + outdoor quests)")
+do
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local dp = assert(CR.Solver.DungeonPrep, "DungeonPrep required")
+    local td = assert(CR.UI and CR.UI.TrackerDock, "TrackerDock required")
+    local oracle = CR.Navigation.TravelOracle
+
+    local g125 = qg:New():BuildFromRecords({
+        [992501] = {
+            questID = 992501, name = "Temple Tablets Done", minLevel = 47, questLevel = 52, zoneMapID = 1435,
+            isDungeon = true, dungeonID = 1477, dungeonName = "The Temple of Atal'Hakkar",
+            starters = { { uiMapID = 1435, instanceID = 0, x = 40, y = 50, npcID = 12501, coordSpace = "map" } },
+            finishers = { { uiMapID = 1453, instanceID = 0, x = -8520, y = 620, mapX = 69.4, mapY = 40.4, npcID = 12511 } },
+            objectives = { { index = 1, kind = "item", locations = {} } },
+        },
+        [992502] = {
+            questID = 992502, name = "Atal'Hakkar Essence Done", minLevel = 48, questLevel = 53, zoneMapID = 1435,
+            isDungeon = true, dungeonID = 1477, dungeonName = "The Temple of Atal'Hakkar",
+            starters = { { uiMapID = 1435, instanceID = 0, x = 45, y = 52, npcID = 12502, coordSpace = "map" } },
+            finishers = { { uiMapID = 1435, instanceID = 0, x = 46, y = 55, npcID = 12502, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = {} } },
+        },
+        [992503] = {
+            questID = 992503, name = "Outdoor Ready Turnin", minLevel = 50, questLevel = 53, zoneMapID = 1435,
+            isDungeon = false,
+            starters = { { uiMapID = 1435, instanceID = 0, x = 50, y = 52, npcID = 12503, coordSpace = "map" } },
+            finishers = { { uiMapID = 1435, instanceID = 0, x = 51, y = 53, npcID = 12503, coordSpace = "map" } },
+            objectives = {},
+        },
+        [992504] = {
+            questID = 992504, name = "Skipped Optional Dungeon Quest", minLevel = 48, questLevel = 52, zoneMapID = 1435,
+            isDungeon = true, dungeonID = 1477, dungeonName = "The Temple of Atal'Hakkar",
+            starters = { { uiMapID = 1435, instanceID = 0, x = 35, y = 45, npcID = 12504, coordSpace = "map" } },
+            finishers = { { uiMapID = 1435, instanceID = 0, x = 35, y = 45, npcID = 12504, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = {} } },
+        },
+        [992505] = {
+            questID = 992505, name = "Outdoor Incomplete Quest", minLevel = 50, questLevel = 53, zoneMapID = 1435,
+            isDungeon = false,
+            starters = { { uiMapID = 1435, instanceID = 0, x = 30, y = 40, npcID = 12505, coordSpace = "map" } },
+            finishers = { { uiMapID = 1435, instanceID = 0, x = 30, y = 40, npcID = 12505, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1435, instanceID = 0, x = 32, y = 42, coordSpace = "map" } } } },
+        },
+    })
+
+    local basePos = { uiMapID = 1435, instanceID = 0, x = 69.9, y = 53.5, coordSpace = "map" }
+    local prepCfg = { mode = "dungeon_prep", selectedDungeonID = 1477, targetSubMode = "focused" }
+
+    -- Case 1: Still inside dungeon -> waits until exited (postDungeonTurnin == false)
+    local snapInside = {
+        flavor = "forever", level = 54, faction = "Alliance", position = basePos,
+        questLogCap = 40, questLogCount = 4, freeLogSlots = 36,
+        inDungeonInstance = true, instanceName = "The Temple of Atal'Hakkar",
+        completedQuests = {}, reputations = {}, knownFlightNodes = { [45] = true, [2] = true },
+        activeQuests = {
+            [992501] = { questID = 992501, isComplete = true, isDungeon = true, objectives = {} },
+            [992502] = { questID = 992502, isComplete = true, isDungeon = true, objectives = {} },
+            [992503] = { questID = 992503, isComplete = true, isDungeon = false, objectives = {} },
+            [992505] = { questID = 992505, isComplete = false, isDungeon = false, objectives = { { finished = false } } },
+        },
+    }
+    local colInside = lc:Collapse(g125, snapInside, {})
+    local specInside = dp:BuildPlanSpec(g125, colInside, 1477, snapInside)
+    assertEq(specInside.postDungeonTurnin, false, "Case 1: Inside dungeon must NOT switch to postDungeonTurnin yet")
+
+    -- Case 2: Exited dungeon -> drops Enter Dungeon, skips unpicked 992504 & incomplete 992505, routes ALL 3 completed turn-ins
+    local snapExited = {
+        flavor = "forever", level = 54, faction = "Alliance", position = basePos,
+        questLogCap = 40, questLogCount = 4, freeLogSlots = 36,
+        inDungeonInstance = false, exitedDungeonID = 1477,
+        completedQuests = {}, reputations = {}, knownFlightNodes = { [45] = true, [2] = true },
+        activeQuests = snapInside.activeQuests,
+    }
+    local colExited = lc:Collapse(g125, snapExited, {})
+    local cluExited = sc:Build(colExited, true)
+    local planExited = rs:CreateSolveJob(colExited, cluExited, snapExited, prepCfg, oracle):RunToCompletion()
+    assertEq(planExited.postDungeonTurnin, true, "Case 2: Exited dungeon must activate postDungeonTurnin tour")
+    assertNotContainsNode(planExited.orderedNodes, "dungeon:1477", "Case 2: Post-dungeon turnin tour must omit Enter Dungeon node")
+    assertNotContainsNode(planExited.orderedNodes, "pickup:992504", "Case 2: Post-dungeon turnin tour must omit unpicked missing dungeon quest")
+    assertNotContainsNode(planExited.orderedNodes, "obj:992505:1", "Case 2: Post-dungeon turnin tour must omit incomplete outdoor objective")
+    assertContainsNode(planExited.orderedNodes, "turnin:992501", "Case 2: Post-dungeon tour must include completed Stormwind dungeon turnin 992501")
+    assertContainsNode(planExited.orderedNodes, "turnin:992502", "Case 2: Post-dungeon tour must include completed SoS dungeon turnin 992502")
+    assertContainsNode(planExited.orderedNodes, "turnin:992503", "Case 2: Post-dungeon tour must include ready outdoor turnin 992503")
+
+    -- Case 3: StabilizePlan replaces stale pre-exit { dungeon:1477 } plan with post-dungeon turnin tour
+    local staleEnter = {
+        mode = "dungeon_prep", dungeonID = 1477, postDungeonTurnin = false,
+        modeSignature = rs:ComputeModeSignature(prepCfg),
+        originInstanceID = 0,
+        orderedNodes = { { id = "dungeon:1477", kind = "dungeon", dungeonID = 1477, locations = { basePos } } },
+    }
+    local stabExited = rs:StabilizePlan(staleEnter, planExited, colExited, snapExited, {
+        modeSignature = staleEnter.modeSignature, oracle = oracle, config = prepCfg,
+    })
+    assertNotContainsNode(stabExited.orderedNodes, "dungeon:1477", "Case 3: StabilizePlan must drop stale dungeon entrance after exiting")
+    assertContainsNode(stabExited.orderedNodes, "turnin:992501", "Case 3: Stabilized post-dungeon tour must preserve dungeon turnin 992501")
+    assertContainsNode(stabExited.orderedNodes, "turnin:992502", "Case 3: Stabilized post-dungeon tour must preserve dungeon turnin 992502")
+    assertContainsNode(stabExited.orderedNodes, "turnin:992503", "Case 3: Stabilized post-dungeon tour must preserve outdoor turnin 992503")
+
+    -- Case 4: Exited with 2 completed dungeon quests AND 1 incomplete dungeon quest -> still routes turn-ins if exitedDungeonID==1477, stays prep before exit
+    local activeMixed = {
+        [992501] = snapInside.activeQuests[992501],
+        [992502] = snapInside.activeQuests[992502],
+        [992504] = { questID = 992504, isComplete = false, isDungeon = true, objectives = { { finished = false } } },
+    }
+    local snapBeforeExitMixed = {
+        flavor = "forever", level = 54, faction = "Alliance", position = basePos,
+        questLogCap = 40, questLogCount = 3, freeLogSlots = 37,
+        inDungeonInstance = false, exitedDungeonID = nil,
+        completedQuests = {}, reputations = {}, activeQuests = activeMixed,
+    }
+    local specBeforeMixed = dp:BuildPlanSpec(g125, lc:Collapse(g125, snapBeforeExitMixed, {}), 1477, snapBeforeExitMixed)
+    assertEq(specBeforeMixed.postDungeonTurnin, false, "Case 4: Before exiting with an incomplete active dungeon quest, stay in prep mode")
+
+    snapBeforeExitMixed.exitedDungeonID = 1477
+    local specAfterMixed = dp:BuildPlanSpec(g125, lc:Collapse(g125, snapBeforeExitMixed, {}), 1477, snapBeforeExitMixed)
+    assertEq(specAfterMixed.postDungeonTurnin, true, "Case 4: After exiting with exitedDungeonID=1477 and completed dungeon quests, switch to turn-in tour")
+
+    -- Case 5: TrackerDock role tags during postDungeonTurnin
+    assertEq(td:GetDungeonPrepRole(g125.nodes["turnin:992502"], g125.quests[992502], planExited), "dungeon",
+        "Case 5: Completed dungeon turnin must carry 'dungeon' role tag in postDungeonTurnin mode")
+    assertEq(td:GetDungeonPrepRole(g125.nodes["turnin:992503"], g125.quests[992503], planExited), nil,
+        "Case 5: Non-dungeon completed turnin must have nil role (not '[Optional]') in postDungeonTurnin mode")
+    assertEq(dp:DoesInstanceMatchDungeon("Sunken Temple", 1477, snapExited), true,
+        "Case 5: Alias matching must link Sunken Temple <-> The Temple of Atal'Hakkar")
+
+    -- Case 6: EventBus:HandleDungeonInstanceTransition records exitedDungeonID across reload/exit transitions
+    local eb = assert(CR.EventBus, "EventBus required")
+    local savedInInst, savedGetInstInfo = _G.IsInInstance, _G.GetInstanceInfo
+    local savedCfgGet125, savedCharDb125 = CR.Config.Get, CR.Config.charDb
+    local savedLastSnap125, savedCurPlan125 = CR.lastSnapshot, CR.currentPlan
+    CR.Config.charDb = {}
+    CR.Config.Get = function(self, k)
+        if k == "mode" then return "dungeon_prep" end
+        if k == "selectedDungeonID" then return 1477 end
+        return savedCfgGet125(self, k)
+    end
+    CR.lastSnapshot = { flavor = "forever", level = 54, faction = "Alliance", inDungeonInstance = false }
+    CR.currentPlan = nil
+    local mockInInst, mockInstType, mockInstName = true, "party", "Sunken Temple"
+    _G.IsInInstance = function() return mockInInst, mockInstType end
+    _G.GetInstanceInfo = function() return mockInstName end
+    local tEnter = eb:HandleDungeonInstanceTransition()
+    assertEq(tEnter, true, "Case 6: Entering Sunken Temple must report instance transition")
+    assertEq(CR.Config.charDb.activeDungeonInstanceName, "Sunken Temple", "Case 6: Entering dungeon must persist activeDungeonInstanceName")
+    assertEq(CR.Config.charDb.exitedDungeonID, nil, "Case 6: Entering dungeon must clear stale exitedDungeonID")
+    mockInInst, mockInstType, mockInstName = false, "none", "Swamp of Sorrows"
+    local tExit = eb:HandleDungeonInstanceTransition()
+    assertEq(tExit, true, "Case 6: Exiting Sunken Temple must report instance transition")
+    assertEq(CR.Config.charDb.activeDungeonInstanceName, nil, "Case 6: Exiting dungeon must clear activeDungeonInstanceName")
+    assertEq(CR.Config.charDb.exitedDungeonID, 1477, "Case 6: Exiting Sunken Temple in dungeon_prep must record exitedDungeonID = 1477")
+    _G.IsInInstance, _G.GetInstanceInfo = savedInInst, savedGetInstInfo
+    CR.Config.Get, CR.Config.charDb = savedCfgGet125, savedCharDb125
+    CR.lastSnapshot, CR.currentPlan = savedLastSnap125, savedCurPlan125
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
