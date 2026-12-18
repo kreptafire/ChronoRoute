@@ -421,6 +421,17 @@ function TravelNetwork:IsTransitSubInstance(instanceID, uiMapID)
     return false
 end
 
+function TravelNetwork:GetTransitSubInstanceTransport(instanceID, uiMapID)
+    for _, tr in ipairs(self.TRANSPORTS or {}) do
+        if (instanceID ~= nil and tr.transitInstanceIDs and tr.transitInstanceIDs[instanceID])
+            or (uiMapID ~= nil and tr.transitMapIDs and tr.transitMapIDs[uiMapID])
+        then
+            return tr
+        end
+    end
+    return nil
+end
+
 TravelNetwork.TRANSPORTS = {
     -- Alliance Boats (Auberdine <-> Stormwind; One-way 3-stop loop: Auberdine -> Menethil -> Southshore -> Auberdine; Menethil <-> Theramore)
     {

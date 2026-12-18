@@ -20619,4 +20619,210 @@ do
     _G.SlashCmdList, _G.SLASH_CHRONOROUTE1 = savedSlashCmd126, savedSlash126
 end
 
+print("[Test 127] Flight-abandonment replan, priority-flip detection, StabilizePlan pure-reorder switch & en-route ground corridor promotion")
+do
+    local net = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    oracle:ClearCache()
+
+    local posSteam = net:ToWorldPos({ uiMapID = 1446, x = 64.7, y = 23.9, coordSpace = "map" })
+    local posRamp = net:ToWorldPos({ uiMapID = 1446, x = 31.0, y = 54.0, coordSpace = "map" })
+    local locHaze = { uiMapID = 1449, x = 42.94, y = 9.64, npcID = 9119 }
+    local locIng = { uiMapID = 1449, x = 71.64, y = 75.96, npcID = 9619 }
+    local wHaze = net:ToWorldPos(locHaze)
+    local wIng = net:ToWorldPos(locIng)
+
+    local nHaze = { id = "turnin:4143", kind = "turnin", questID = 4143, title = "Haze of Evil", locations = { locHaze } }
+    local nIng = { id = "turnin:9053", kind = "turnin", questID = 9053, title = "A Better Ingredient", locations = { locIng } }
+    local nFar = { id = "turnin:999901", kind = "turnin", questID = 999901, title = "Distant Orgrimmar Turn-in", locations = { { uiMapID = 1452, x = 61.3, y = 38.9, npcID = 1 } } }
+
+    local snap127 = {
+        flavor = "forever",
+        faction = "Alliance",
+        level = 58,
+        classFile = "DRUID",
+        mountSpeed = 1.6,
+        travelSpeedYPS = 11.2,
+        position = posSteam,
+        knownFlightNodes = { [39] = true, [79] = true },
+        completedQuests = {},
+        reputations = {},
+        activeQuests = {
+            [4143] = { isComplete = true, objectives = {} },
+            [9053] = { isComplete = true, objectives = {} },
+            [999901] = { isComplete = true, objectives = {} },
+        },
+    }
+
+    -- Case 1: ShouldReplanJourney detects moving away from committed Gadgetzan [39] FP into Un'Goro where direct walk beats backtracking
+    local jSteam = oracle:PlanJourney(posSteam, wHaze, snap127)
+    assertEq(jSteam.mode, "taxi", "Case 1: From Steamwheedle Port with Gadgetzan+Marshals known, Haze of Evil must commit to taxi")
+    assertEq(oracle:ShouldReplanJourney(jSteam, 1, posSteam, snap127), false,
+        "Case 1: ShouldReplanJourney must stay false at Steamwheedle Port")
+    local snapRamp = {}
+    for k, v in pairs(snap127) do snapRamp[k] = v end
+    snapRamp.position = posRamp
+    local posInUngoro = net:ToWorldPos({ uiMapID = 1449, x = 70.0, y = 70.0, coordSpace = "map" })
+    local snapInUngoro = {}
+    for k, v in pairs(snap127) do snapInUngoro[k] = v end
+    snapInUngoro.position = posInUngoro
+    assertEq(oracle:ShouldReplanJourney(jSteam, 1, posInUngoro, snapInUngoro), true,
+        "Case 1: ShouldReplanJourney must return true after running away from Gadgetzan into Un'Goro where walk beats backtracking")
+
+    -- Case 2: ShouldTriggerPriorityFlipReplan detects 2-step order flip after running away from Gadgetzan into Un'Goro while honoring pins
+    local mockGraph = { quests = {}, nodes = { ["turnin:4143"] = nHaze, ["turnin:9053"] = nIng }, nodeList = { nHaze, nIng }, edges = {}, outEdges = {}, inEdges = {} }
+    local planCommitted = {
+        mode = "dungeon_prep",
+        postDungeonTurnin = true,
+        graph = mockGraph,
+        orderedNodes = { nHaze, nIng },
+    }
+    assertEq(rs:ShouldTriggerPriorityFlipReplan(planCommitted, posSteam, snap127, oracle), false,
+        "Case 2: At Steamwheedle Port, flying Haze -> Ingredient stays optimal (no flip)")
+    assertEq(rs:ShouldTriggerPriorityFlipReplan(planCommitted, posRamp, snapRamp, oracle), false,
+        "Case 2: At Tanaris west road (before crossover), Haze -> Ingredient via Gadgetzan is still optimal")
+    assertTrue(rs:ShouldTriggerPriorityFlipReplan(planCommitted, posInUngoro, snapInUngoro, oracle) == true,
+        "Case 2: Moving away from Gadgetzan into Un'Goro must trigger priority flip toward A Better Ingredient")
+
+    local savedCfgCharDb127 = CR.Config.charDb
+    CR.Config.charDb = { manualPinnedQuestID = 4143 }
+    assertEq(rs:ShouldTriggerPriorityFlipReplan(planCommitted, posInUngoro, snapInUngoro, oracle), false,
+        "Case 2: Manual pin on Haze of Evil must suppress priority flip")
+    CR.Config.charDb = savedCfgCharDb127
+
+    -- Case 3: StabilizePlan accepts pure-reorder Tier-1 switch when moving away from FP, while holding at Steamwheedle
+    local collapsed127 = {
+        graph = mockGraph,
+        nodeStates = {
+            ["turnin:4143"] = { status = "ready" },
+            ["turnin:9053"] = { status = "ready" },
+        },
+    }
+    local prevPlan127 = {
+        mode = "dungeon_prep",
+        preset = "leveling",
+        subMode = "recommended",
+        modeSignature = rs:ComputeModeSignature({ mode = "dungeon_prep", autoPreset = "leveling", targetSubMode = "recommended" }),
+        originInstanceID = 1,
+        activeQuestIDs = { 4143, 9053 },
+        orderedNodes = { nHaze, nIng },
+    }
+    local function makeFreshFlipped()
+        return {
+            mode = "dungeon_prep",
+            preset = "leveling",
+            subMode = "recommended",
+            modeSignature = prevPlan127.modeSignature,
+            originInstanceID = 1,
+            activeQuestIDs = { 4143, 9053 },
+            orderedNodes = { nIng, nHaze },
+            graph = mockGraph,
+        }
+    end
+    local stabSteam = rs:StabilizePlan(prevPlan127, makeFreshFlipped(), collapsed127, snap127, { oracle = oracle })
+    assertEq(stabSteam.orderedNodes[1].id, "turnin:4143",
+        "Case 3: At Steamwheedle Port, StabilizePlan must preserve committed Haze of Evil head")
+    local stabUngoro = rs:StabilizePlan(prevPlan127, makeFreshFlipped(), collapsed127, snapInUngoro, { oracle = oracle })
+    assertEq(stabUngoro.orderedNodes[1].id, "turnin:9053",
+        "Case 3: In Un'Goro away from Gadgetzan FP, StabilizePlan must allow pure-reorder Tier-1 switch to A Better Ingredient")
+
+    -- Case 4: FindGroundPathEnRouteIndex promotes an en-route ready turn-in along a ground polyline (>= 500y)
+    local waypointMid = net:ToWorldPos({ uiMapID = 1446, x = 27.5, y = 57.5, coordSpace = "map" })
+    local smartPts = {
+        { x = posSteam.x, y = posSteam.y, instanceID = 1 },
+        { x = posRamp.x, y = posRamp.y, instanceID = 1 },
+        { x = waypointMid.x, y = waypointMid.y, instanceID = 1 },
+        { x = wIng.x + 60, y = wIng.y, instanceID = 1 }, -- within 220y corridor of A Better Ingredient
+        { x = wHaze.x, y = wHaze.y, instanceID = 1 },     -- destination at Marshal's Refuge
+    }
+    assertEq(rs:FindGroundPathEnRouteIndex({ nHaze, nIng }, smartPts, snap127, planCommitted), 2,
+        "Case 4: Ground polyline passing within 60y of A Better Ingredient must promote index 2")
+    assertEq(rs:FindGroundPathEnRouteIndex({ nHaze, nFar }, smartPts, snap127, planCommitted), nil,
+        "Case 4: Far off-corridor turn-in must not be promoted")
+    local nearEndPts = {
+        { x = posSteam.x, y = posSteam.y, instanceID = 1 },
+        { x = wIng.x, y = wIng.y, instanceID = 1 },
+        { x = wHaze.x, y = wHaze.y, instanceID = 1 },
+    }
+    local nAtHaze = { id = "turnin:999902", kind = "turnin", questID = 999902, title = "Co-located at Marshals", locations = { { uiMapID = 1449, x = 43.2, y = 9.8, npcID = 9118 } } }
+    snap127.activeQuests[999902] = { isComplete = true, objectives = {} }
+    assertEq(rs:FindGroundPathEnRouteIndex({ nHaze, nAtHaze }, nearEndPts, snap127, planCommitted), nil,
+        "Case 4: Turn-in <250y from destination end must not be falsely promoted ahead of destination")
+    -- Also verify prereq order: never promote turnin:9053 ahead of obj:9053:1
+    local objIng = { id = "obj:9053:1", kind = "objective", questID = 9053, title = "Loot Venom", locations = { locIng } }
+    assertEq(rs:FindGroundPathEnRouteIndex({ nHaze, objIng, nIng }, smartPts, snap127, planCommitted), nil,
+        "Case 4: Must never promote a quest's turn-in ahead of its own earlier objective step")
+
+    CR.Config.charDb = { manualPinnedQuestID = 4143 }
+    assertEq(rs:FindGroundPathEnRouteIndex({ nHaze, nIng }, smartPts, snap127, planCommitted), nil,
+        "Case 4: Manual pin on Step #1 must block FindGroundPathEnRouteIndex promotion")
+    CR.Config.charDb = savedCfgCharDb127
+    oracle:ClearCache()
+end
+
+print("[Test 128] Deeprun Tram /reload guidance continues tram exit instead of Teleport: Moonglade or Hearthstone")
+do
+    local net = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    oracle:ClearCache()
+
+    local posTram = { instanceID = 369, uiMapID = 2257, x = 0, y = 0 }
+    local posIFTarget = net:ToWorldPos({ uiMapID = 1455, x = 40.0, y = 55.0, coordSpace = "map" })
+    local posSWTarget = net:ToWorldPos({ uiMapID = 1453, x = 60.0, y = 70.0, coordSpace = "map" })
+    local posKalimdorTarget = net:ToWorldPos({ uiMapID = 1449, x = 42.94, y = 9.64, coordSpace = "map" })
+
+    local snapTram = {
+        flavor = "forever",
+        faction = "Alliance",
+        level = 58,
+        classFile = "DRUID",
+        mountSpeed = 1.6,
+        travelSpeedYPS = 11.2,
+        position = posTram,
+        knownSpells = { [18960] = true }, -- Teleport: Moonglade
+        hearthReady = true,
+        hearthBindPos = { instanceID = 1, uiMapID = 2482, x = 5135.9, y = -1466.7 },
+        hearthBindLocation = "Elderwild",
+        knownFlightNodes = { [2] = true, [6] = true, [19] = true, [27] = true, [49] = true, [79] = true },
+        completedQuests = {},
+        reputations = {},
+    }
+
+    local function assertNoTeleportOrHearth(j, label)
+        for _, lg in ipairs(j.legs or {}) do
+            assertTrue(lg.kind ~= "spell" and lg.kind ~= "hearth",
+                label .. ": must not suggest Teleport or Hearthstone inside Deeprun Tram, got " .. tostring(lg.kind) .. " (" .. tostring(lg.label) .. ")")
+        end
+    end
+
+    -- Case 1: Target in Ironforge -> continues tram toward Ironforge (fw)
+    local jIF = oracle:PlanJourney(posTram, posIFTarget, snapTram)
+    assertEq(jIF.mode, "tram", "Case 1: Target in Ironforge from Deeprun Tram must use tram mode")
+    assertTrue(jIF.legs and jIF.legs[1] and jIF.legs[1].kind == "tram", "Case 1: First leg must be tram")
+    assertEq(jIF.legs[1].direction, "fw", "Case 1: Ironforge destination must take fw (Stormwind -> Ironforge) tram exit")
+    assertNoTeleportOrHearth(jIF, "Case 1")
+
+    -- Case 2: Target in Stormwind -> continues tram toward Stormwind (bw)
+    local jSW = oracle:PlanJourney(posTram, posSWTarget, snapTram)
+    assertEq(jSW.mode, "tram", "Case 2: Target in Stormwind from Deeprun Tram must use tram mode")
+    assertTrue(jSW.legs and jSW.legs[1] and jSW.legs[1].kind == "tram", "Case 2: First leg must be tram")
+    assertEq(jSW.legs[1].direction, "bw", "Case 2: Stormwind destination must take bw (Ironforge -> Stormwind) tram exit")
+    assertNoTeleportOrHearth(jSW, "Case 2")
+
+    -- Case 3: Target on Kalimdor while still inside Deeprun Tram -> exits tram cleanly first (never teleports/hearths out of tram)
+    local jKal = oracle:PlanJourney(posTram, posKalimdorTarget, snapTram)
+    assertTrue(jKal.legs and jKal.legs[1] and jKal.legs[1].kind == "tram",
+        "Case 3: Kalimdor destination from inside Deeprun Tram must still exit tram first instead of Moonglade teleport")
+    assertNoTeleportOrHearth({ jKal.legs[1] }, "Case 3")
+
+    -- Case 4: EstimateTravelSeconds inside Deeprun Tram reports tram, not spell
+    local estSec, estMode = oracle:EstimateTravelSeconds(posTram, posIFTarget, snapTram)
+    assertEq(estMode, "tram", "Case 4: EstimateTravelSeconds inside Deeprun Tram must report mode=tram")
+    assertTrue(type(estSec) == "number" and estSec < 150,
+        "Case 4: EstimateTravelSeconds to Ironforge from Deeprun Tram must be < 150s, got " .. tostring(estSec))
+
+    oracle:ClearCache()
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

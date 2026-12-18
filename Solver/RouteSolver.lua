@@ -587,6 +587,33 @@ local function IsCandidateNodeReady(node, collapsed, snapshot)
     return false
 end
 
+local function IsTurninHeldBackForHeadObjective(solver, cand, candLoc, head, pos, graph, snapshot, oracle, travelSec, travelMode, collapsed)
+    if not cand or cand.kind ~= "turnin" or not head or head.kind ~= "objective"
+        or not head.questID or head.questID == cand.questID or not (graph and graph.nodes)
+    then
+        return false
+    end
+    local headTurnin = graph.nodes["turnin:" .. tostring(head.questID)]
+    local headTurnLoc = headTurnin and (BestNodeLocation(headTurnin, candLoc or pos, nil, oracle, snapshot, graph) or NodeLocation(headTurnin))
+    if not headTurnin or not headTurnLoc then
+        return false
+    end
+    local sameHub = false
+    local candNpc = candLoc and type(candLoc.npcID) == "number" and candLoc.npcID > 0 and candLoc.npcID
+    local headNpc = type(headTurnLoc.npcID) == "number" and headTurnLoc.npcID > 0 and headTurnLoc.npcID
+    if (candNpc and headNpc and candNpc == headNpc)
+        or LocationPairDistance(candLoc, headTurnLoc) <= (solver.HUB_BATCH_RADIUS_YARDS or 85)
+    then
+        sameHub = true
+    end
+    if not sameHub then
+        return false
+    end
+    local syn = solver.EvaluateTurninUnlockSynergy
+        and solver:EvaluateTurninUnlockSynergy(cand, candLoc, { head }, pos, graph, nil, snapshot, collapsed, oracle, snapshot, nil, travelSec or 0, travelMode or "walk")
+    return not (syn and syn.hasSynergy)
+end
+
 --- Finds an executable Step #2/#3 right under the player when Step #1 is far away.
 function RouteSolver:FindProximityPromotedIndex(orderedNodes, collapsed, snapshot)
     if type(orderedNodes) ~= "table" or #orderedNodes < 2 or not snapshot or not snapshot.position or snapshot.onTaxi then
@@ -687,29 +714,10 @@ function RouteSolver:FindProximityPromotedIndex(orderedNodes, collapsed, snapsho
                                 crossZoneBlocked = true
                             end
                         end
-                        if not crossZoneBlocked and cand.kind == "turnin" and d > 35
-                            and head and head.kind == "objective" and head.questID and head.questID ~= cand.questID
-                            and graph and graph.nodes
+                        if not crossZoneBlocked and d > 35
+                            and IsTurninHeldBackForHeadObjective(self, cand, candLoc, head, pos, graph, snapshot, oracle, d / 11.2, "walk", collapsed)
                         then
-                            local headTurnin = graph.nodes["turnin:" .. tostring(head.questID)]
-                            local headTurnLoc = headTurnin and NodeLocation(headTurnin)
-                            if headTurnin and headTurnLoc then
-                                local sameHub = false
-                                local candNpc = candLoc and type(candLoc.npcID) == "number" and candLoc.npcID > 0 and candLoc.npcID
-                                local headNpc = type(headTurnLoc.npcID) == "number" and headTurnLoc.npcID > 0 and headTurnLoc.npcID
-                                if (candNpc and headNpc and candNpc == headNpc)
-                                    or LocationPairDistance(candLoc, headTurnLoc) <= (self.HUB_BATCH_RADIUS_YARDS or 85)
-                                then
-                                    sameHub = true
-                                end
-                                if sameHub then
-                                    local syn = self.EvaluateTurninUnlockSynergy
-                                        and self:EvaluateTurninUnlockSynergy(cand, candLoc, { head }, pos, graph, nil, snapshot, collapsed, oracle, snapshot, nil, d / 11.2, "walk")
-                                    if not (syn and syn.hasSynergy) then
-                                        crossZoneBlocked = true
-                                    end
-                                end
-                            end
+                            crossZoneBlocked = true
                         end
                         if not crossZoneBlocked then
                             bestDist = d
@@ -741,6 +749,202 @@ function RouteSolver:ShouldTriggerProximityPromotion(plan, pos, snapshot)
         activeQuests = snapshot and snapshot.activeQuests or nil,
     }
     return self:FindProximityPromotedIndex(plan.orderedNodes, nil, evalSnap) ~= nil
+end
+
+--- Checks whether moving away from a planned hub flipped two-step travel cost so Step #2+ now saves >= 60s ahead of Step #1.
+function RouteSolver:ShouldTriggerPriorityFlipReplan(plan, pos, snapshot, oracle)
+    if type(plan) ~= "table" or type(plan.orderedNodes) ~= "table" or #plan.orderedNodes < 2 or not pos or (snapshot and snapshot.onTaxi) then
+        return false
+    end
+    local head = plan.orderedNodes[1]
+    if not head then
+        return false
+    end
+    local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    if pinnedID and head.questID == pinnedID then
+        return false
+    end
+    if CR.lastAreaRes and CR.lastAreaRes.mode == "in_area" and head.kind == "objective" then
+        return false
+    end
+
+    oracle = oracle or (CR.Navigation and CR.Navigation.TravelOracle)
+    if not oracle or type(oracle.EstimateTravelSeconds) ~= "function" then
+        return false
+    end
+
+    local evalSnap = {}
+    if type(snapshot) == "table" then
+        for k, v in pairs(snapshot) do
+            evalSnap[k] = v
+        end
+    end
+    evalSnap.position = pos
+
+    local graph = plan.graph
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local wPos = (net and net.ToWorldPos and net:ToWorldPos(pos)) or pos
+    local posInst = (wPos and wPos.instanceID) or (pos.instanceID ~= nil and pos.instanceID or 1)
+
+    local headLoc = BestNodeLocation(head, pos, nil, oracle, evalSnap, graph) or NodeLocation(head)
+    if not headLoc then
+        return false
+    end
+    local wHead = (net and net.ToWorldPos and net:ToWorldPos(headLoc)) or headLoc
+    local headInst = (wHead and wHead.instanceID) or (headLoc.instanceID ~= nil and headLoc.instanceID or 1)
+    if headInst ~= posInst then
+        return false
+    end
+
+    local tHead = oracle:EstimateTravelSeconds(pos, headLoc, evalSnap)
+    if type(tHead) ~= "number" or tHead < 60 then
+        return false
+    end
+
+    local maxScan = math.min(5, #plan.orderedNodes)
+    for i = 2, maxScan do
+        local cand = plan.orderedNodes[i]
+        if cand and IsCandidateNodeReady(cand, nil, evalSnap) then
+            local earlierSameQuest = false
+            if cand.questID then
+                for j = 1, i - 1 do
+                    if plan.orderedNodes[j] and plan.orderedNodes[j].questID == cand.questID then
+                        earlierSameQuest = true
+                        break
+                    end
+                end
+            end
+            local overlapBlocked = false
+            if not earlierSameQuest and cand.kind == "objective" and head.kind == "pickup" and graph and head.questID then
+                local hRec = graph.quests and graph.quests[head.questID]
+                if hRec and self:ComputePickupObjectiveOverlap(hRec, cand, graph) ~= nil then
+                    overlapBlocked = true
+                end
+            end
+            if not earlierSameQuest and not overlapBlocked then
+                local candLoc = BestNodeLocation(cand, pos, nil, oracle, evalSnap, graph) or NodeLocation(cand)
+                if candLoc then
+                    local wCand = (net and net.ToWorldPos and net:ToWorldPos(candLoc)) or candLoc
+                    local candInst = (wCand and wCand.instanceID) or (candLoc.instanceID ~= nil and candLoc.instanceID or 1)
+                    if candInst == posInst
+                        and not IsTurninHeldBackForHeadObjective(self, cand, candLoc, head, pos, graph, evalSnap, oracle, tHead, "walk")
+                    then
+                        local tCand = oracle:EstimateTravelSeconds(pos, candLoc, evalSnap)
+                        local tHeadToCand = oracle:EstimateTravelSeconds(headLoc, candLoc, evalSnap)
+                        local tCandToHead = oracle:EstimateTravelSeconds(candLoc, headLoc, evalSnap)
+                        if type(tCand) == "number" and type(tHeadToCand) == "number" and type(tCandToHead) == "number"
+                            and tCand <= (tHead - 35)
+                            and ((tHead + tHeadToCand) - (tCand + tCandToHead)) >= 60
+                        then
+                            return true, i, cand.id
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+--- Finds an earlier-along-path ready turn-in within a 220y corridor of an active ground polyline (>= 500y long).
+function RouteSolver:FindGroundPathEnRouteIndex(orderedNodes, smartPoints, snapshot, plan)
+    if type(orderedNodes) ~= "table" or #orderedNodes < 2 or type(smartPoints) ~= "table" or #smartPoints < 2
+        or (snapshot and snapshot.onTaxi)
+    then
+        return nil
+    end
+    local head = orderedNodes[1]
+    if not head then
+        return nil
+    end
+    local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    if pinnedID and head.questID == pinnedID then
+        return nil
+    end
+
+    local p1 = smartPoints[1]
+    if not p1 or type(p1.x) ~= "number" or type(p1.y) ~= "number" then
+        return nil
+    end
+    local pathInst = p1.instanceID or 1
+    local cumLen = { 0 }
+    for k = 2, #smartPoints do
+        local pk = smartPoints[k]
+        local pp = smartPoints[k - 1]
+        if not pk or type(pk.x) ~= "number" or type(pk.y) ~= "number" or (pk.instanceID or pathInst) ~= pathInst then
+            return nil
+        end
+        local segLen = math.sqrt((pk.x - pp.x) ^ 2 + (pk.y - pp.y) ^ 2)
+        cumLen[k] = cumLen[k - 1] + segLen
+    end
+    local totalLen = cumLen[#smartPoints]
+    if totalLen < 500 then
+        return nil
+    end
+    local endPt = smartPoints[#smartPoints]
+    local graph = plan and plan.graph
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local oracle = CR.Navigation and CR.Navigation.TravelOracle
+
+    local bestIdx, bestArc, bestPerp = nil, math.huge, math.huge
+    local maxScan = math.min(8, #orderedNodes)
+    for i = 2, maxScan do
+        local cand = orderedNodes[i]
+        if cand and cand.kind == "turnin" and not cand.isInteriorFinisher and not cand.isMissingFinisher
+            and IsCandidateNodeReady(cand, nil, snapshot)
+        then
+            local earlierSameQuest = false
+            if cand.questID then
+                for j = 1, i - 1 do
+                    if orderedNodes[j] and orderedNodes[j].questID == cand.questID then
+                        earlierSameQuest = true
+                        break
+                    end
+                end
+            end
+            if not earlierSameQuest then
+                local candLoc = NodeLocation(cand)
+                local wCand = candLoc and ((net and net.ToWorldPos and net:ToWorldPos(candLoc)) or candLoc) or nil
+                if wCand and type(wCand.x) == "number" and type(wCand.y) == "number"
+                    and (wCand.instanceID or 1) == pathInst
+                    and not IsTurninHeldBackForHeadObjective(self, cand, candLoc, head, smartPoints[1], graph, snapshot, oracle)
+                then
+                    local distToEnd = math.sqrt((wCand.x - endPt.x) ^ 2 + (wCand.y - endPt.y) ^ 2)
+                    if distToEnd >= 250 then
+                        local minDistSq = math.huge
+                        local minArc = math.huge
+                        for k = 1, #smartPoints - 1 do
+                            local a = smartPoints[k]
+                            local b = smartPoints[k + 1]
+                            local vx = b.x - a.x
+                            local vy = b.y - a.y
+                            local segSq = vx * vx + vy * vy
+                            if segSq > 1e-6 then
+                                local t = ((wCand.x - a.x) * vx + (wCand.y - a.y) * vy) / segSq
+                                if t < 0 then t = 0 elseif t > 1 then t = 1 end
+                                local px = a.x + t * vx
+                                local py = a.y + t * vy
+                                local dSq = (wCand.x - px) ^ 2 + (wCand.y - py) ^ 2
+                                if dSq < minDistSq then
+                                    minDistSq = dSq
+                                    minArc = cumLen[k] + t * math.sqrt(segSq)
+                                end
+                            end
+                        end
+                        local minDist = math.sqrt(minDistSq)
+                        if minDist <= 220 and minArc <= (totalLen - 350) then
+                            if minArc < bestArc - 1e-6 or (math.abs(minArc - bestArc) <= 1e-6 and minDist < bestPerp) then
+                                bestIdx = i
+                                bestArc = minArc
+                                bestPerp = minDist
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return bestIdx
 end
 
 -- Builds reusable one-shot Hearthstone cooldown simulation state (nil when unbound/untracked)
@@ -3012,10 +3216,39 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
                 then
                     return freshPlan
                 end
-                if freshTravel <= (effHeadTravel - 45) then
+                if freshTravel <= (effHeadTravel - 35) then
                     local evalSwitch = self:EvaluatePlanSwitch(kept, freshNodes, snapshot, oracle)
-                    if evalSwitch and evalSwitch.tier >= 2 and evalSwitch.shouldSwitch then
-                        return freshPlan
+                    if evalSwitch then
+                        if evalSwitch.tier >= 2 and evalSwitch.shouldSwitch then
+                            return freshPlan
+                        end
+                        -- Pure reorder of already-committed turn-ins (e.g. [Haze of Evil, A Better Ingredient] ->
+                        -- [A Better Ingredient, Haze of Evil]) or abandoning a committed taxi leg for a faster local walk:
+                        -- allow Tier-1 switch when total prefix savings >= 60s without breaking general Tier-1 stability (Test 28).
+                        local bothTurnins = (head.kind == "turnin" and freshHead.kind == "turnin")
+                        local abandonedTaxi = (headMode == "taxi" and freshMode ~= "taxi")
+                        if bothTurnins or abandonedTaxi then
+                            local freshInKept = false
+                            for k = 2, math.min(6, #kept) do
+                                if kept[k] and kept[k].id == freshHead.id then
+                                    freshInKept = true
+                                    break
+                                end
+                            end
+                            local headInFresh = false
+                            if freshInKept then
+                                for k = 2, math.min(6, #freshNodes) do
+                                    if freshNodes[k] and freshNodes[k].id == head.id then
+                                        headInFresh = true
+                                        break
+                                    end
+                                end
+                            end
+                            local reorderThresh = self.SWITCH_COST_SAME_ZONE_SEC or 60
+                            if freshInKept and headInFresh and (evalSwitch.gainSec or 0) >= reorderThresh then
+                                return freshPlan
+                            end
+                        end
                     end
                 end
             end

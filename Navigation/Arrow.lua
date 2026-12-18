@@ -1215,6 +1215,23 @@ if _G.CreateFrame then
                                 CR.lastSnapshot.position = pos
                                 CR.lastSnapshot.onTaxi = onTaxi
                                 CR.EventBus:DispatchPlan(CR.currentPlan, CR.lastSnapshot)
+                                if #CR.currentPlan.orderedNodes >= 2 and (now - (Arrow._lastJourneyFlipAt or 0)) >= 12.0 then
+                                    Arrow._lastJourneyFlipAt = now
+                                    CR.EventBus:MarkDirty("journey_priority_flip", false, 0.25)
+                                end
+                            elseif #CR.currentPlan.orderedNodes >= 2
+                                and CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.ShouldTriggerPriorityFlipReplan
+                                and CR.lastSnapshot and CR.EventBus and CR.EventBus.MarkDirty
+                                and CR.Solver.RouteSolver:ShouldTriggerPriorityFlipReplan(CR.currentPlan, pos, CR.lastSnapshot, CR.Navigation and CR.Navigation.TravelOracle)
+                            then
+                                local flipSig = tostring(CR.currentPlan.orderedNodes[1] and CR.currentPlan.orderedNodes[1].id)
+                                    .. ">" .. tostring(CR.currentPlan.orderedNodes[2] and CR.currentPlan.orderedNodes[2].id)
+                                if Arrow._lastFlipSig ~= flipSig or (now - (Arrow._lastFlipAt or 0)) >= 15.0 then
+                                    Arrow._lastProxTrigger = now
+                                    Arrow._lastFlipSig = flipSig
+                                    Arrow._lastFlipAt = now
+                                    CR.EventBus:MarkDirty("priority_flip", false, 0.25)
+                                end
                             end
                         end
                     end

@@ -1019,6 +1019,31 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                             end
                         end
                     end
+                    if isFinal ~= false and not isTravelPhase and not isTransportLeg and not inQuestArea
+                        and plan and type(plan.orderedNodes) == "table" and #plan.orderedNodes >= 2
+                        and CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.FindGroundPathEnRouteIndex
+                    then
+                        local enIdx = CR.Solver.RouteSolver:FindGroundPathEnRouteIndex(plan.orderedNodes, smartPoints, snapshot, plan)
+                        if enIdx and enIdx >= 2 and plan.orderedNodes[enIdx] then
+                            local enSig = tostring(plan.orderedNodes[1] and plan.orderedNodes[1].id)
+                                .. ">" .. tostring(plan.orderedNodes[enIdx].id)
+                            local nowEn = (_G.GetTime and _G.GetTime()) or 0
+                            if EventBus._lastEnRoutePromoteSig ~= enSig
+                                or (nowEn > 0 and (nowEn - (EventBus._lastEnRoutePromoteAt or -999)) >= 15.0)
+                            then
+                                EventBus._lastEnRoutePromoteSig = enSig
+                                EventBus._lastEnRoutePromoteAt = nowEn
+                                local promoted = table.remove(plan.orderedNodes, enIdx)
+                                table.insert(plan.orderedNodes, 1, promoted)
+                                plan.proximityPromoted = true
+                                if CR.Navigation.TravelOracle then
+                                    CR.Navigation.TravelOracle._committedJourney = nil
+                                end
+                                EventBus:DispatchPlan(plan, snapshot)
+                                return
+                            end
+                        end
+                    end
                     if CR.Navigation.MapLines and CR.Navigation.MapLines.SetRoute then
                         CR.Navigation.MapLines:SetRoute(smartPoints, suppress, isTravelPhase, legKind)
                     end

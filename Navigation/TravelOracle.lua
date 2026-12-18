@@ -1012,6 +1012,71 @@ end
 
 local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates, committedTokenSet)
     local net = Net()
+    local subTr = net and net.GetTransitSubInstanceTransport and net:GetTransitSubInstanceTransport(wFrom.instanceID, wFrom.uiMapID)
+    if subTr and subTr.from and subTr.to then
+        local exitSec = math.max(15, math.floor((subTr.seconds or 95) * 0.5))
+        local wA = net:ToWorldPos(subTr.from) or subTr.from
+        local wB = net:ToWorldPos(subTr.to) or subTr.to
+        local exits = {
+            {
+                exitPos = wB,
+                fromPos = wA,
+                direction = "fw",
+                label = subTr.forwardLabel or subTr.label or "Ride Deeprun Tram",
+            },
+            {
+                exitPos = wA,
+                fromPos = wB,
+                direction = "bw",
+                label = subTr.backwardLabel or subTr.label or "Ride Deeprun Tram",
+            },
+        }
+        local subCandidates = collectCandidates and {} or nil
+        local bestSub = nil
+        for _, ex in ipairs(exits) do
+            if ex.exitPos and not (net.IsTransitSubInstance and net:IsTransitSubInstance(ex.exitPos.instanceID, ex.exitPos.uiMapID)) then
+                local onward = SolveTransitQuery(ex.exitPos, wTo, snapshot, speed, collectCandidates, nil)
+                local atDest = (ex.exitPos.instanceID or 0) == (wTo.instanceID or 0) and DistYards(ex.exitPos, wTo) <= 120
+                if onward or atDest then
+                    local totalSec = exitSec + (onward and onward.seconds or 0)
+                    local effSec = exitSec + (onward and (onward.effectiveSeconds or onward.seconds) or 0)
+                    local cand = {
+                        seconds = totalSec,
+                        effectiveSeconds = effSec,
+                        mode = subTr.kind or "tram",
+                    }
+                    if collectCandidates then
+                        local legs = {
+                            {
+                                kind = subTr.kind or "tram",
+                                transportId = subTr.id,
+                                direction = ex.direction,
+                                label = ex.label,
+                                from = ex.fromPos,
+                                to = ex.exitPos,
+                                seconds = exitSec,
+                            },
+                        }
+                        if onward and onward.legs then
+                            AppendLegs(legs, onward.legs)
+                        end
+                        cand.legs = legs
+                        subCandidates[#subCandidates + 1] = cand
+                    end
+                    if not bestSub or cand.effectiveSeconds < bestSub.effectiveSeconds - 1e-6 then
+                        bestSub = cand
+                    end
+                end
+            end
+        end
+        if bestSub then
+            if collectCandidates then
+                return bestSub, subCandidates
+            end
+            return { seconds = bestSub.seconds, effectiveSeconds = bestSub.effectiveSeconds, mode = bestSub.mode }, nil
+        end
+    end
+
     local sameInst = (wFrom.instanceID == wTo.instanceID)
     local directDist = sameInst and DistYards(wFrom, wTo) or math.huge
     local walkSecDirect = sameInst and DirectWalkSeconds(wFrom, wTo, speed, snapshot) or nil
@@ -1669,8 +1734,10 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
     local bestNonHearth, candidates = SolveTransitQuery(wFrom, wTo, snapshot, speed, true, committedTokenSet)
     candidates = candidates or {}
 
+    local inTransitSub = net and net.IsTransitSubInstance and net:IsTransitSubInstance(wFrom.instanceID, wFrom.uiMapID)
+
     -- Strategic Hearthstone / Astral Recall (chaining into APSP multi-modal graph onward)
-    if snapshot and snapshot.hearthReady then
+    if snapshot and snapshot.hearthReady and not inTransitSub then
         local bindPos = snapshot.hearthBindPos
         if not bindPos and snapshot.hearthBindMapID and wTo.uiMapID and snapshot.hearthBindMapID == wTo.uiMapID then
             bindPos = { uiMapID = snapshot.hearthBindMapID, instanceID = wTo.instanceID, x = wTo.x, y = wTo.y }
@@ -1848,7 +1915,8 @@ function TravelOracle:EstimateJourneySeconds(fromPos, toPos, snapshot)
     local bestMode = best and best.mode or nil
     local bestNonHearthSec = bestSec
 
-    if snapshot and snapshot.hearthReady then
+    local inTransitSub = net and net.IsTransitSubInstance and net:IsTransitSubInstance(wFrom.instanceID, wFrom.uiMapID)
+    if snapshot and snapshot.hearthReady and not inTransitSub then
         local bindPos = snapshot.hearthBindPos
         if not bindPos and snapshot.hearthBindMapID and wTo.uiMapID and snapshot.hearthBindMapID == wTo.uiMapID then
             bindPos = { uiMapID = snapshot.hearthBindMapID, instanceID = wTo.instanceID, x = wTo.x, y = wTo.y }
@@ -2000,7 +2068,24 @@ function TravelOracle:ShouldReplanJourney(journey, activeLegIdx, playerPos, snap
         end
     end
     if not foundCloser then
-        return false
+        local destPos = journey.legs[#journey.legs] and journey.legs[#journey.legs].to
+        local wOrigFrom = leg.from and (net:ToWorldPos(leg.from) or leg.from) or nil
+        local wDest = destPos and (net:ToWorldPos(destPos) or destPos) or nil
+        local movedAwayFromFP = false
+        if wOrigFrom and (wOrigFrom.instanceID or 1) == (wFrom.instanceID or 1) and dCur > (DistYards(wOrigFrom, leg.to) + 180) then
+            movedAwayFromFP = true
+        elseif self._committedJourney and self._committedJourney.initialHubDist and dCur > (self._committedJourney.initialHubDist + 180) then
+            movedAwayFromFP = true
+        elseif dCur >= 400 and wOrigFrom and wDest
+            and (wOrigFrom.instanceID or 1) == (wFrom.instanceID or 1)
+            and (wDest.instanceID or 1) == (wFrom.instanceID or 1)
+            and (DistYards(wFrom, wDest) + 180) < DistYards(wOrigFrom, wDest)
+        then
+            movedAwayFromFP = true
+        end
+        if not movedAwayFromFP then
+            return false
+        end
     end
 
     local destPos = journey.legs[#journey.legs] and journey.legs[#journey.legs].to
