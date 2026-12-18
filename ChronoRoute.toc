@@ -41,6 +41,7 @@ Solver\CostModel.lua
 Data\ModelWeights.lua
 Solver\NeuralScorer.lua
 Solver\Scoring.lua
+Solver\HorizonOrchestrator.lua
 Solver\TargetSlicer.lua
 Solver\DungeonPrep.lua
 Solver\RouteSolver.lua

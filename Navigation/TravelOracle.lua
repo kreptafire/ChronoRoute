@@ -661,6 +661,9 @@ local function BuildTransitGraph(net, snapshot, speed)
 
     -- 3B. Flight edges between known FPs on the same continent
     for uIdx = 1, N do
+        if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
+            TravelOracle._activeYieldFn()
+        end
         local u = nodes[uIdx]
         if u.kind == "fp" then
             local uNode = u.node
@@ -717,26 +720,36 @@ local function BuildTransitGraph(net, snapshot, speed)
     end
 
     -- 3C. Walk transfer edges bridging FPs and transport endpoints on the same continent (up to 600s)
-    for instID, instIdxs in pairs(nodesByInst) do
+    local maxWalkYards = 600 * math.max(1, speed)
+    for _, instIdxs in pairs(nodesByInst) do
         local m = #instIdxs
         for a = 1, m do
+            if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
+                TravelOracle._activeYieldFn()
+            end
             local uIdx = instIdxs[a]
             local u = nodes[uIdx]
             if not u.druidOnly then
                 for b = 1, m do
+                    if (b % 4 == 0) and TravelOracle._activeYieldFn and coroutine.running() ~= nil then
+                        TravelOracle._activeYieldFn()
+                    end
                     if a ~= b then
                         local vIdx = instIdxs[b]
                         local v = nodes[vIdx]
-                        if not v.druidOnly and not IsBlockedByTeldrassilCliff(u.pos, v.pos) then
-                            local wSec = DirectWalkSeconds(u.pos, v.pos, speed, snapshot)
-                            if wSec and wSec <= 600 then
-                                addDirectEdge(uIdx, vIdx, wSec, {
-                                    kind = "walk",
-                                    from = u.pos,
-                                    to = v.pos,
-                                    seconds = wSec,
-                                    distYards = DistYards(u.pos, v.pos),
-                                })
+                        if not v.druidOnly then
+                            local dAB = DistYards(u.pos, v.pos)
+                            if dAB <= maxWalkYards and not IsBlockedByTeldrassilCliff(u.pos, v.pos) then
+                                local wSec = DirectWalkSeconds(u.pos, v.pos, speed, snapshot)
+                                if wSec and wSec <= 600 then
+                                    addDirectEdge(uIdx, vIdx, wSec, {
+                                        kind = "walk",
+                                        from = u.pos,
+                                        to = v.pos,
+                                        seconds = wSec,
+                                        distYards = dAB,
+                                    })
+                                end
                             end
                         end
                     end
@@ -747,7 +760,7 @@ local function BuildTransitGraph(net, snapshot, speed)
 
     -- 4. Floyd-Warshall APSP across the full multi-modal graph
     for k = 1, N do
-        if (k % 4 == 0) and TravelOracle._activeYieldFn and coroutine.running() ~= nil then
+        if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
             TravelOracle._activeYieldFn()
         end
         if not nodes[k].druidOnly then
@@ -907,6 +920,14 @@ local function IsTokenSuffix(candidateTokens, committedTokens)
         end
     end
     return true
+end
+
+function TravelOracle:GetJourneyTransportTokens(journey)
+    return JourneyTransportTokens(journey)
+end
+
+function TravelOracle:IsTokenSuffix(candidateTokens, committedTokens)
+    return IsTokenSuffix(candidateTokens, committedTokens)
 end
 
 local function MatchCommittedEdgeToken(graph, entry, firstEdge, committedTokenSet)
@@ -1195,6 +1216,7 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
 
         -- Collect exit vertices on destination continent
         local exits = {}
+        local otherExitFPs = nil
         local destIdxs = graph.nodesByInst[wTo.instanceID] or {}
         for i = 1, #destIdxs do
             local vIdx = destIdxs[i]
@@ -1202,14 +1224,42 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
             if v and not v.druidOnly and not IsBlockedByTeldrassilCliff(v.pos, wTo) then
                 local dExit = DistYards(v.pos, wTo)
                 if not walkSecDirect or (dExit / speed) < (walkSecDirect + 30) then
-                    local eSec = DirectWalkSeconds(v.pos, wTo, speed, snapshot)
-                    if eSec then
-                        exits[#exits + 1] = {
-                            vIdx = vIdx,
-                            exitSec = eSec,
-                            exitDist = dExit,
-                        }
+                    local isImmediateExit = collectCandidates
+                        or (wTo.uiMapID and v.pos and v.pos.uiMapID == wTo.uiMapID)
+                        or (v.kind ~= "fp" and dExit <= 1200)
+                    if isImmediateExit then
+                        local eSec = DirectWalkSeconds(v.pos, wTo, speed, snapshot)
+                        if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
+                            TravelOracle._activeYieldFn()
+                        end
+                        if eSec then
+                            exits[#exits + 1] = {
+                                vIdx = vIdx,
+                                exitSec = eSec,
+                                exitDist = dExit,
+                            }
+                        end
+                    elseif not IsBlockedByTimbermaw(v.pos, wTo, snapshot) then
+                        otherExitFPs = otherExitFPs or {}
+                        otherExitFPs[#otherExitFPs + 1] = { vIdx = vIdx, pos = v.pos, d = dExit }
                     end
+                end
+            end
+        end
+        if otherExitFPs then
+            table.sort(otherExitFPs, function(a, b) return a.d < b.d end)
+            for i = 1, math.min(4, #otherExitFPs) do
+                local cand = otherExitFPs[i]
+                local eSec = DirectWalkSeconds(cand.pos, wTo, speed, snapshot)
+                if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
+                    TravelOracle._activeYieldFn()
+                end
+                if eSec then
+                    exits[#exits + 1] = {
+                        vIdx = cand.vIdx,
+                        exitSec = eSec,
+                        exitDist = cand.d,
+                    }
                 end
             end
         end
@@ -1217,6 +1267,7 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
         if #exits > 0 then
             -- Collect entry options into graph
             local entries = {}
+            local otherEntryFPs = nil
             local fromIdxs = graph.nodesByInst[wFrom.instanceID] or {}
             for i = 1, #fromIdxs do
                 local uIdx = fromIdxs[i]
@@ -1224,17 +1275,48 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                 if u and not IsBlockedByTeldrassilCliff(wFrom, u.pos) then
                     local dEntry = DistYards(wFrom, u.pos)
                     if not walkSecDirect or (dEntry / speed) < (walkSecDirect + 90) then
-                        local eSec = (u.kind == "fp") and HubWalkSeconds(wFrom, u.pos, speed, snapshot) or DirectWalkSeconds(wFrom, u.pos, speed, snapshot)
-                        if eSec then
-                            entries[#entries + 1] = {
-                                uIdx = uIdx,
-                                entryKind = "walk",
-                                entrySec = eSec,
-                                entryDist = dEntry,
-                                bonus = 0,
-                                bucketKey = "walk:" .. tostring(uIdx),
-                            }
+                        local isImmediateEntry = collectCandidates
+                            or (wFrom.uiMapID and u.pos and u.pos.uiMapID == wFrom.uiMapID)
+                            or (u.kind ~= "fp" and dEntry <= 1200)
+                        if isImmediateEntry then
+                            local eSec = (u.kind == "fp") and HubWalkSeconds(wFrom, u.pos, speed, snapshot) or DirectWalkSeconds(wFrom, u.pos, speed, snapshot)
+                            if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
+                                TravelOracle._activeYieldFn()
+                            end
+                            if eSec then
+                                entries[#entries + 1] = {
+                                    uIdx = uIdx,
+                                    entryKind = "walk",
+                                    entrySec = eSec,
+                                    entryDist = dEntry,
+                                    bonus = 0,
+                                    bucketKey = "walk:" .. tostring(uIdx),
+                                }
+                            end
+                        elseif not IsBlockedByTimbermaw(wFrom, u.pos, snapshot) then
+                            otherEntryFPs = otherEntryFPs or {}
+                            otherEntryFPs[#otherEntryFPs + 1] = { uIdx = uIdx, pos = u.pos, d = dEntry, kind = u.kind }
                         end
+                    end
+                end
+            end
+            if otherEntryFPs then
+                table.sort(otherEntryFPs, function(a, b) return a.d < b.d end)
+                for i = 1, math.min(4, #otherEntryFPs) do
+                    local cand = otherEntryFPs[i]
+                    local eSec = (cand.kind == "fp") and HubWalkSeconds(wFrom, cand.pos, speed, snapshot) or DirectWalkSeconds(wFrom, cand.pos, speed, snapshot)
+                    if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
+                        TravelOracle._activeYieldFn()
+                    end
+                    if eSec then
+                        entries[#entries + 1] = {
+                            uIdx = cand.uIdx,
+                            entryKind = "walk",
+                            entrySec = eSec,
+                            entryDist = cand.d,
+                            bonus = 0,
+                            bucketKey = "walk:" .. tostring(cand.uIdx),
+                        }
                     end
                 end
             end
@@ -1315,22 +1397,59 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                         end
                     end
                     local tpIdxs = graph.nodesByInst[wTp.instanceID] or {}
+                    local otherTpHubs = nil
                     for i = 1, #tpIdxs do
                         local uIdx = tpIdxs[i]
                         local u = nodes[uIdx]
                         if u and not IsBlockedByTeldrassilCliff(wTp, u.pos) then
-                            local tpWalk = (u.kind == "fp") and HubWalkSeconds(wTp, u.pos, speed, snapshot) or DirectWalkSeconds(wTp, u.pos, speed, snapshot)
+                            local dTp = DistYards(wTp, u.pos)
+                            local isImmediateTp = collectCandidates
+                                or u.druidOnly
+                                or (wTp.uiMapID and u.pos and u.pos.uiMapID == wTp.uiMapID)
+                                or (dTp <= 1200)
+                            if isImmediateTp then
+                                local tpWalk = (u.kind == "fp") and HubWalkSeconds(wTp, u.pos, speed, snapshot) or DirectWalkSeconds(wTp, u.pos, speed, snapshot)
+                                if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
+                                    TravelOracle._activeYieldFn()
+                                end
+                                if tpWalk then
+                                    entries[#entries + 1] = {
+                                        uIdx = uIdx,
+                                        entryKind = tp.kind,
+                                        entrySec = tp.castSeconds + tpWalk,
+                                        tpWalkSec = tpWalk,
+                                        tpWalkDist = dTp,
+                                        wTp = wTp,
+                                        teleport = tp,
+                                        bonus = 0,
+                                        bucketKey = tostring(tp.kind) .. ":" .. tostring(tp.spellID or tp.itemID or tp.name) .. ":" .. tostring(uIdx),
+                                    }
+                                end
+                            elseif not IsBlockedByTimbermaw(wTp, u.pos, snapshot) then
+                                otherTpHubs = otherTpHubs or {}
+                                otherTpHubs[#otherTpHubs + 1] = { uIdx = uIdx, pos = u.pos, kind = u.kind, d = dTp }
+                            end
+                        end
+                    end
+                    if otherTpHubs then
+                        table.sort(otherTpHubs, function(a, b) return a.d < b.d end)
+                        for i = 1, math.min(3, #otherTpHubs) do
+                            local cand = otherTpHubs[i]
+                            local tpWalk = (cand.kind == "fp") and HubWalkSeconds(wTp, cand.pos, speed, snapshot) or DirectWalkSeconds(wTp, cand.pos, speed, snapshot)
+                            if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
+                                TravelOracle._activeYieldFn()
+                            end
                             if tpWalk then
                                 entries[#entries + 1] = {
-                                    uIdx = uIdx,
+                                    uIdx = cand.uIdx,
                                     entryKind = tp.kind,
                                     entrySec = tp.castSeconds + tpWalk,
                                     tpWalkSec = tpWalk,
-                                    tpWalkDist = DistYards(wTp, u.pos),
+                                    tpWalkDist = cand.d,
                                     wTp = wTp,
                                     teleport = tp,
                                     bonus = 0,
-                                    bucketKey = tostring(tp.kind) .. ":" .. tostring(tp.spellID or tp.itemID or tp.name) .. ":" .. tostring(uIdx),
+                                    bucketKey = tostring(tp.kind) .. ":" .. tostring(tp.spellID or tp.itemID or tp.name) .. ":" .. tostring(cand.uIdx),
                                 }
                             end
                         end
@@ -1771,7 +1890,26 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
     if not (snapshot and snapshot.onTaxi) and self._committedJourney and self._committedJourney.lastFromPos then
         local lfp = self._committedJourney.lastFromPos
         if (lfp.instanceID or 1) ~= (wFrom.instanceID or 1) or DistYards(wFrom, lfp) >= 1500 then
-            self._committedJourney = nil
+            local keepLongArc = false
+            if self._committedJourney.targetKey == targetKey and type(self._committedJourney.tokens) == "table" then
+                for _, tok in ipairs(self._committedJourney.tokens) do
+                    if type(tok) == "string" and (
+                        tok:sub(1, 6) == "spell:"
+                        or tok:sub(1, 14) == "item_teleport:"
+                        or tok:sub(1, 5) == "boat:"
+                        or tok:sub(1, 9) == "zeppelin:"
+                        or tok:sub(1, 5) == "tram:"
+                        or tok:sub(1, 7) == "portal:"
+                        or tok:sub(1, 5) == "taxi:"
+                    ) then
+                        keepLongArc = true
+                        break
+                    end
+                end
+            end
+            if not keepLongArc then
+                self._committedJourney = nil
+            end
         end
     end
 
@@ -1779,7 +1917,6 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
     if not (snapshot and snapshot.onTaxi)
         and self._committedJourney
         and self._committedJourney.targetKey == targetKey
-        and self._committedJourney.instanceID == wFrom.instanceID
         and type(self._committedJourney.tokens) == "table"
         and #self._committedJourney.tokens > 0
     then
@@ -1864,7 +2001,6 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
     if bestPlan and not activeTaxiOrigID and not (snapshot and snapshot.onTaxi)
         and self._committedJourney
         and self._committedJourney.targetKey == targetKey
-        and self._committedJourney.instanceID == wFrom.instanceID
         and type(self._committedJourney.tokens) == "table"
         and #self._committedJourney.tokens > 0
     then

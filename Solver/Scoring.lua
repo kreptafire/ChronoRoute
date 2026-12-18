@@ -326,6 +326,21 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
         denom = newDenom
     end
 
+    -- Multi-segment / cross-continent initiation overhead (HorizonOrchestrator)
+    local ho = CR.Solver and CR.Solver.HorizonOrchestrator
+    if ho and ho.GetInitiationOverhead then
+        local initOverhead = ho:GetInitiationOverhead(
+            fromPos, cluster, travelMode, curZoneClusterCount,
+            hasCriticalClass, hasMajorProf, collapsed and collapsed.logPressure,
+            turninCount, mode, preset
+        )
+        if initOverhead and initOverhead > 0 then
+            local newDenom = denom + initOverhead
+            score = score * (denom / newDenom)
+            denom = newDenom
+        end
+    end
+
     -- Whole-World Macro Cluster Neural modulation (multi-mode v4 authority vs legacy v3)
     local ns = CR.Solver and CR.Solver.NeuralScorer
     local multiModeOk = (preset == "leveling" or preset == "gold" or preset == "dungeons" or preset == "completionist" or preset == "reputation")

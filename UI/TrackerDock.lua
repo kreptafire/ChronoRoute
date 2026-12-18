@@ -1514,6 +1514,21 @@ function TrackerDock:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
         return nil
     end
     local playerPos = snapshot and snapshot.position
+    local skipRev = (CR.Config and CR.Config._skipRevision) or 0
+    local nowT = _G.GetTime and _G.GetTime() or 0
+    if nowT > 0 and self._overlapCache then
+        local oc = self._overlapCache
+        local pxB = playerPos and math.floor((playerPos.x or 0) * 10 + 0.5) or -1
+        local pyB = playerPos and math.floor((playerPos.y or 0) * 10 + 0.5) or -1
+        if (nowT - (oc.at or 0)) <= 0.35
+            and oc.plan == plan
+            and oc.firstId == first.id
+            and oc.skipRev == skipRev
+            and oc.pxB == pxB and oc.pyB == pyB
+        then
+            return oc.result
+        end
+    end
     local firstMapID = first.locations and first.locations[1] and first.locations[1].uiMapID
     local guidance = CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
     local graph = plan and plan.graph
@@ -1622,11 +1637,15 @@ function TrackerDock:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
             end
             return false
         end
-        local skippedQuests = CR.Config and CR.Config.charDb and CR.Config.charDb.skippedQuests
+        local sq, sn, saq
+        if CR.Config and CR.Config.GetSkippedLookup then
+            sq, sn, saq = CR.Config:GetSkippedLookup(activeQuests)
+        end
         local activeIDs = {}
         for qID, aq in pairs(activeQuests) do
             if type(qID) == "number" and qID > 0 and not byQuest[qID] and type(aq) == "table" and aq.isComplete ~= true
-                and (not skippedQuests or skippedQuests[qID] ~= true)
+                and not (sq and sq[qID] == true)
+                and not (saq and saq[qID] == true)
                 and (inPlanLater[qID] == true or not hasStaticObjLocs(qID))
             then
                 activeIDs[#activeIDs + 1] = qID
@@ -1656,14 +1675,23 @@ function TrackerDock:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
         end
     end
 
-    if #groups < 2 then
-        return nil
-    end
-    return {
+    local res = (#groups >= 2) and {
         quests = groups,
         questSet = questSet,
         nodeSet = nodeSet,
-    }
+    } or nil
+    if nowT > 0 then
+        self._overlapCache = {
+            at = nowT,
+            plan = plan,
+            firstId = first.id,
+            skipRev = skipRev,
+            pxB = playerPos and math.floor((playerPos.x or 0) * 10 + 0.5) or -1,
+            pyB = playerPos and math.floor((playerPos.y or 0) * 10 + 0.5) or -1,
+            result = res,
+        }
+    end
+    return res
 end
 
 local function IsLocInOrNearObjectiveAreas(loc, objectiveAreas, guidance, ml, marginYards)
@@ -1773,7 +1801,10 @@ function TrackerDock:CollectNearbyAreaPickups(plan, snapshot, areaRes, objective
     local ml = CR.Navigation and CR.Navigation.MapLines
     local activeQuests = snapshot and snapshot.activeQuests
     local completedQuests = snapshot and snapshot.completedQuests
-    local skippedQuests = CR.Config and CR.Config.charDb and CR.Config.charDb.skippedQuests
+    local sq, sn, saq
+    if CR.Config and CR.Config.GetSkippedLookup then
+        sq, sn, saq = CR.Config:GetSkippedLookup(activeQuests)
+    end
 
     local allowCollapsedScan = (plan.mode ~= "dungeon_prep")
         and not (plan.mode == "target" and plan.subMode == "focused")
@@ -1790,7 +1821,7 @@ function TrackerDock:CollectNearbyAreaPickups(plan, snapshot, areaRes, objective
         if qID == first.questID then return end
         if activeQuests and activeQuests[qID] ~= nil then return end
         if completedQuests and completedQuests[qID] == true then return end
-        if skippedQuests and skippedQuests[qID] == true then return end
+        if (sq and sq[qID] == true) or (saq and saq[qID] == true) or (sn and node.id and sn[node.id] == true) then return end
         local rec = graph and graph.quests and graph.quests[qID]
         if not IsPickupReadyForDisplay(node, qID, rec, collapsed, snapshot) then return end
         local loc = node.locations and node.locations[1]
@@ -1971,7 +2002,10 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
     local firstInst = (firstLoc and firstLoc.instanceID) or (playerPos and playerPos.instanceID) or 1
     local activeQuests = snapshot and snapshot.activeQuests
     local completedQuests = snapshot and snapshot.completedQuests
-    local skippedQuests = CR.Config and CR.Config.charDb and CR.Config.charDb.skippedQuests
+    local sq, sn, saq
+    if CR.Config and CR.Config.GetSkippedLookup then
+        sq, sn, saq = CR.Config:GetSkippedLookup(activeQuests)
+    end
     local oracle = CR.Navigation and CR.Navigation.TravelOracle
     local walkSnap = BuildWalkOnlySnapshot(snapshot)
     local guidance = CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
@@ -1987,7 +2021,9 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
                 and n.questID ~= first.questID
                 and activeQuests and activeQuests[n.questID] ~= nil
                 and activeQuests[n.questID].isComplete ~= true
-                and (not skippedQuests or skippedQuests[n.questID] ~= true)
+                and not (sq and sq[n.questID] == true)
+                and not (saq and saq[n.questID] == true)
+                and not (sn and n.id and sn[n.id] == true)
                 and (not completedQuests or completedQuests[n.questID] ~= true)
             then
                 local nLoc = n.locations and n.locations[1]
@@ -2040,10 +2076,14 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
             eligible = (not logFull)
                 and (not activeQuests or activeQuests[qID] == nil)
                 and (not completedQuests or completedQuests[qID] ~= true)
-                and (not skippedQuests or skippedQuests[qID] ~= true)
+                and not (sq and sq[qID] == true)
+                and not (saq and saq[qID] == true)
+                and not (sn and cand.id and sn[cand.id] == true)
                 and IsPickupReadyForDisplay(cand, qID, rec, plan.collapsed, snapshot)
         elseif cand.kind == "turnin" then
-            eligible = (not skippedQuests or skippedQuests[qID] ~= true)
+            eligible = not (sq and sq[qID] == true)
+                and not (saq and saq[qID] == true)
+                and not (sn and cand.id and sn[cand.id] == true)
                 and (not completedQuests or completedQuests[qID] ~= true)
                 and IsTurninReadyForCorridor(cand, qID, rec, activeQuests, plan.collapsed, snapshot)
         end

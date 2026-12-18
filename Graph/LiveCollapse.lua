@@ -401,6 +401,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
     local activeQuests = snapshot.activeQuests or {}
     local skippedQuests = options.skippedQuests
     local skippedNodes = options.skippedNodes
+    local skippedActiveQuests = options.skippedActiveQuests
 
     local eligibleQuests = {}
     local prunedReasons = {}
@@ -557,7 +558,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
     for _, node in ipairs(graph.nodeList) do
         local qID = node.questID
         local rec = qID and eligibleQuests[qID]
-        if rec and skippedNodes and skippedNodes[node.id] then
+        if rec and ((skippedNodes and skippedNodes[node.id]) or (skippedActiveQuests and skippedActiveQuests[qID])) then
             nodeStates[node.id] = {
                 node = node,
                 quest = rec,

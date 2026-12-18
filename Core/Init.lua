@@ -379,6 +379,20 @@ function CR:SkipCurrentStep()
     if self.EventBus then
         self.EventBus.activeJob = nil
         self.EventBus._lastSteerKey = nil
+        self.EventBus._lastAreasKey = nil
+        self.EventBus._lastAreasResult = nil
+        self.EventBus._lastOverlapPlan = nil
+        self.EventBus._lastOverlapGroupSig = nil
+    end
+    if self.Navigation and self.Navigation.ObjectiveAreaGuidance then
+        if self.Navigation.ObjectiveAreaGuidance.InvalidateCache then
+            self.Navigation.ObjectiveAreaGuidance:InvalidateCache()
+        end
+        self.Navigation.ObjectiveAreaGuidance._lastTargetKey = nil
+        self.Navigation.ObjectiveAreaGuidance._lastQuestID = nil
+    end
+    if self.UI and self.UI.TrackerDock then
+        self.UI.TrackerDock._overlapCache = nil
     end
     if self.Navigation and self.Navigation.TerrainPathfinder and self.Navigation.TerrainPathfinder.Cancel then
         self.Navigation.TerrainPathfinder:Cancel()
@@ -387,6 +401,18 @@ function CR:SkipCurrentStep()
     if self.Config.charDb and self.Config.charDb.manualPinnedQuestID and first.questID == self.Config.charDb.manualPinnedQuestID then
         self.Config:ClearTargets()
         self.Config:Set("mode", "auto")
+    end
+
+    local jc = plan.activeJourneyCommitment
+    if jc and (jc.targetNodeID == first.id or (first.questID and jc.targetQuestID == first.questID)) then
+        local ho = self.Solver and self.Solver.HorizonOrchestrator
+        local oracle = self.Navigation and self.Navigation.TravelOracle
+        if ho and ho.ReleaseArc then
+            ho:ReleaseArc(plan, oracle)
+        else
+            plan.activeJourneyCommitment = nil
+            if oracle then oracle._committedJourney = nil end
+        end
     end
 
     local removeSet = {}
@@ -400,7 +426,7 @@ function CR:SkipCurrentStep()
         local remaining = {}
         for _, node in ipairs(plan.orderedNodes) do
             local drop = removeSet[node.id] == true
-                or (entry.kind == "quest" and entry.questID and node.questID == entry.questID)
+                or (entry.questID and node.questID == entry.questID)
             if not drop then
                 remaining[#remaining + 1] = node
             end
@@ -446,6 +472,13 @@ function CR:UnskipLastStep()
     if self.EventBus then
         self.EventBus.activeJob = nil
         self.EventBus._lastSteerKey = nil
+        self.EventBus._lastAreasKey = nil
+        self.EventBus._lastAreasResult = nil
+        self.EventBus._lastOverlapPlan = nil
+        self.EventBus._lastOverlapGroupSig = nil
+    end
+    if self.UI and self.UI.TrackerDock then
+        self.UI.TrackerDock._overlapCache = nil
     end
     if self.Navigation and self.Navigation.TerrainPathfinder and self.Navigation.TerrainPathfinder.Cancel then
         self.Navigation.TerrainPathfinder:Cancel()
@@ -466,6 +499,13 @@ function CR:ClearSkippedSteps()
     if self.EventBus then
         self.EventBus.activeJob = nil
         self.EventBus._lastSteerKey = nil
+        self.EventBus._lastAreasKey = nil
+        self.EventBus._lastAreasResult = nil
+        self.EventBus._lastOverlapPlan = nil
+        self.EventBus._lastOverlapGroupSig = nil
+    end
+    if self.UI and self.UI.TrackerDock then
+        self.UI.TrackerDock._overlapCache = nil
     end
     if self.Navigation and self.Navigation.TerrainPathfinder and self.Navigation.TerrainPathfinder.Cancel then
         self.Navigation.TerrainPathfinder:Cancel()

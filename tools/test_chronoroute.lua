@@ -9337,31 +9337,32 @@ do
     local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
     local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
 
-    -- 1) Gentle frame budgets & migration of legacy solverBudgetMs 5/1.5/2.0/4.0/6.5 -> 4.5
-    assertEq(CR.Config.DEFAULTS.solverBudgetMs, 4.5, "Default solverBudgetMs must be 4.5ms for hiccup-free route calculation")
+    -- 1) Gentle frame budgets & migration of legacy solverBudgetMs 5/1.5/2.0/4.0/4.5/6.5 -> 2.5 (V6)
+    assertEq(CR.Config.DEFAULTS.solverBudgetMs, 2.5, "Default solverBudgetMs must be 2.5ms for hiccup-free route calculation")
     assertEq(tp.BUDGET_MS, 2.75, "TerrainPathfinder BUDGET_MS must be 2.75ms")
     assertEq(tp.BRANCH_BUDGET_MS, 1.50, "TerrainPathfinder BRANCH_BUDGET_MS must be 1.50ms")
     local savedLegacyDB = _G.ChronoRouteDB
     _G.ChronoRouteDB = { solverBudgetMs = 5 }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 4.5, "Config:Init must migrate legacy solverBudgetMs=5 to 4.5ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 2.5, "Config:Init must migrate legacy solverBudgetMs=5 to 2.5ms")
     assertEq(_G.ChronoRouteDB._migratedSmoothSolverBudget, true, "Migration flag must be recorded")
     _G.ChronoRouteDB = { solverBudgetMs = 1.5, _migratedSmoothSolverBudget = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 4.5, "Config:Init must migrate solverBudgetMs=1.5 to 4.5ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 2.5, "Config:Init must migrate solverBudgetMs=1.5 to 2.5ms")
     assertEq(_G.ChronoRouteDB._migratedSmartRouterBudgetV2, true, "V2 smart router budget migration flag must be recorded")
     _G.ChronoRouteDB = { solverBudgetMs = 2.0, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 4.5, "Config:Init must migrate solverBudgetMs=2.0 to 4.5ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 2.5, "Config:Init must migrate solverBudgetMs=2.0 to 2.5ms")
     assertEq(_G.ChronoRouteDB._migratedSolverBudgetV3, true, "V3 solver budget migration flag must be recorded")
     _G.ChronoRouteDB = { solverBudgetMs = 4.0, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true, _migratedSolverBudgetV3 = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 4.5, "Config:Init must migrate solverBudgetMs=4.0 to 4.5ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 2.5, "Config:Init must migrate solverBudgetMs=4.0 to 2.5ms")
     assertEq(_G.ChronoRouteDB._migratedSolverBudgetV4, true, "V4 solver budget migration flag must be recorded")
     assertEq(_G.ChronoRouteDB._migratedSolverBudgetV5, true, "V5 solver budget migration flag must be recorded")
+    assertEq(_G.ChronoRouteDB._migratedSolverBudgetV6, true, "V6 solver budget migration flag must be recorded")
     _G.ChronoRouteDB = { solverBudgetMs = 6.5, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true, _migratedSolverBudgetV3 = true, _migratedSolverBudgetV4 = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 4.5, "Config:Init must migrate 6.5ms to 4.5ms under V5")
+    assertEq(CR.Config:Get("solverBudgetMs"), 2.5, "Config:Init must migrate 6.5ms to 2.5ms under V6")
     _G.ChronoRouteDB = savedLegacyDB
     CR.Config:Init()
 
@@ -9394,7 +9395,7 @@ do
     local job = rs:CreateSolveJob(col64, clu64, snap64, { mode = "auto", autoPreset = "leveling", solverBudgetMs = 1.5 }, oracle)
     assertEq(job.progress, 0, "Fresh solve job must start at progress=0")
     local progSteps, safety = {}, 0
-    while job.status == "running" and safety < 40 do
+    while job.status == "running" and safety < 200 do
         safety = safety + 1
         job:Step()
         progSteps[#progSteps + 1] = job.progress
@@ -13739,20 +13740,20 @@ do
     arrow.SetTarget = savedArrSet
     CR.currentPlan, CR.lastSnapshot = savedPlan88, savedSnap88
 
-    -- 3) Tuned BackgroundScheduler priority (4.00ms OOC solver cap, 4ms interval, same-frame lock & combat cap intact)
+    -- 3) Tuned BackgroundScheduler priority (2.50ms OOC solver cap, 4ms interval, same-frame lock & combat cap intact)
     local savedInCombat88 = _G.InCombatLockdown
     _G.InCombatLockdown = function() return false end
     sched:Reset()
     sched:OnFrame(0.016)
     local ok88a, b88a = sched:AcquireSlice("solver", 4.0, 200.0)
     assertEq(ok88a, true, "First tuned solver slice must succeed")
-    assertEq(b88a, 4.00, "Tuned out-of-combat solver cap must grant 4.00ms")
+    assertEq(b88a, 2.50, "Tuned out-of-combat solver cap must grant 2.50ms")
     local ok88same = sched:AcquireSlice("terrain", 2.5, 200.0)
     assertEq(ok88same, false, "Same-frame mutex must remain enforced")
     sched:OnFrame(0.016)
     local ok88b, b88b = sched:AcquireSlice("solver", 4.0, 200.005)
     assertEq(ok88b, true, "Next frame after 4ms interval must grant solver slice")
-    assertEq(b88b, 4.00, "Follow-up tuned solver slice must grant 4.00ms")
+    assertEq(b88b, 2.50, "Follow-up tuned solver slice must grant 2.50ms")
 
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)
@@ -14079,25 +14080,25 @@ do
     if gg91 then gg91._enabled = savedGeo91 end
     oracle:ClearCache()
 
-    -- 4) V5 hiccup-free OOC budget caps while preserving same-frame mutex and combat caps
+    -- 4) V6 hiccup-free OOC budget caps while preserving same-frame mutex and combat caps
     assertEq(tp.BUDGET_MS, 2.75, "TerrainPathfinder BUDGET_MS tuned to 2.75ms")
     assertEq(tp.BRANCH_BUDGET_MS, 1.50, "TerrainPathfinder BRANCH_BUDGET_MS tuned to 1.50ms")
     assertEq(sched.NORMAL_MIN_INTERVAL, 0.004, "BackgroundScheduler NORMAL_MIN_INTERVAL set to 0.004s")
-    assertEq(sched.BUDGET_CAPS.terrain, 2.75, "BackgroundScheduler OOC terrain cap tuned to 2.75ms")
-    assertEq(sched.BUDGET_CAPS.terrain_branch, 1.50, "BackgroundScheduler OOC branch cap tuned to 1.50ms")
-    assertEq(sched.BUDGET_CAPS.solver, 4.50, "BackgroundScheduler OOC solver cap tuned to 4.50ms")
+    assertEq(sched.BUDGET_CAPS.terrain, 1.75, "BackgroundScheduler OOC terrain cap tuned to 1.75ms")
+    assertEq(sched.BUDGET_CAPS.terrain_branch, 1.00, "BackgroundScheduler OOC branch cap tuned to 1.00ms")
+    assertEq(sched.BUDGET_CAPS.solver, 2.50, "BackgroundScheduler OOC solver cap tuned to 2.50ms")
 
     local savedCombat91 = _G.InCombatLockdown
     sched:Reset()
     _G.InCombatLockdown = function() return false end
     sched:OnFrame(0.016)
     local okT91, bT91 = sched:AcquireSlice("terrain", tp.BUDGET_MS, 300.0)
-    assertTrue(okT91 and math.abs(bT91 - 2.75) < 1e-6, "OOC terrain slice must grant 2.75ms")
+    assertTrue(okT91 and math.abs(bT91 - 1.75) < 1e-6, "OOC terrain slice must cap at 1.75ms")
     local okS91, _ = sched:AcquireSlice("solver", 4.5, 300.0)
     assertEq(okS91, false, "Same-frame mutex must still block second slice on same frame")
     sched:OnFrame(0.016)
     local okBr91, bBr91 = sched:AcquireSlice("terrain_branch", tp.BRANCH_BUDGET_MS, 300.005)
-    assertTrue(okBr91 and math.abs(bBr91 - 1.50) < 1e-6, "OOC terrain_branch slice must grant 1.50ms after 5ms")
+    assertTrue(okBr91 and math.abs(bBr91 - 1.00) < 1e-6, "OOC terrain_branch slice must cap at 1.00ms after 5ms")
 
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)
@@ -14948,7 +14949,7 @@ do
         _migratedSolverBudgetV4 = true,
     }
     cfg:Init()
-    assertEq(cfg:Get("solverBudgetMs"), 4.5, "V5 migration must lower 6.5ms to 4.5ms")
+    assertEq(cfg:Get("solverBudgetMs"), 2.5, "V6 migration must lower 6.5ms to 2.5ms")
     _G.ChronoRouteDB = savedDB
     cfg:Init()
 
@@ -14957,7 +14958,7 @@ do
     _G.InCombatLockdown = function() return false end
     sched:OnFrame(0.016)
     local okS97, bS97 = sched:AcquireSlice("solver", 10.0, 500.0)
-    assertTrue(okS97 and math.abs(bS97 - 4.50) < 1e-6, "OOC solver slice must cap at 4.50ms")
+    assertTrue(okS97 and math.abs(bS97 - 2.50) < 1e-6, "OOC solver slice must cap at 2.50ms")
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)
     local okCS97, bCS97 = sched:AcquireSlice("solver", 10.0, 501.0)
@@ -17685,11 +17686,11 @@ do
     assertEq(CR.activeJourney and CR.activeJourney.mode, "walk", "Inside live objective area must produce walk journey, not hearth")
     assertEq(ml.isTravelPhase, false, "Inside live objective area must keep isTravelPhase=false")
 
-    -- Verify V5 CPU budget caps & synchronous slice limit
+    -- Verify V6 CPU budget caps & synchronous slice limit
     assertEq(tp.SYNC_FIRST_SLICE_MS, 1.25, "TerrainPathfinder SYNC_FIRST_SLICE_MS must be 1.25ms")
-    assertEq(sched.BUDGET_CAPS.solver, 4.50, "BackgroundScheduler solver OOC cap must be 4.50ms")
-    assertEq(sched.BUDGET_CAPS.terrain, 2.75, "BackgroundScheduler terrain OOC cap must be 2.75ms")
-    assertEq(sched.BUDGET_CAPS.terrain_branch, 1.50, "BackgroundScheduler terrain_branch OOC cap must be 1.50ms")
+    assertEq(sched.BUDGET_CAPS.solver, 2.50, "BackgroundScheduler solver OOC cap must be 2.50ms")
+    assertEq(sched.BUDGET_CAPS.terrain, 1.75, "BackgroundScheduler terrain OOC cap must be 1.75ms")
+    assertEq(sched.BUDGET_CAPS.terrain_branch, 1.00, "BackgroundScheduler terrain_branch OOC cap must be 1.00ms")
 
     -- Restore globals & caches
     oracle:ClearGeodesicCache()
@@ -22988,6 +22989,378 @@ do
     CR.currentPlan = savedPlan
     CR.lastSnapshot = savedSnap
     CR.Config:Set("solverPolicy", savedPolicy)
+end
+
+-- [Test 139] Session-wide Skip Protection Near Active Quests & 50-Node/35-FP Solver Slice Stutter Prevention
+do
+    print("[Test 139] Verifying session-wide skip persistence near active quests & low-stutter 50-node solver slicing...")
+    local CR = _G.ChronoRoute
+    local qg = assert(CR.Graph.QuestGraph)
+    local lc = assert(CR.Graph.LiveCollapse)
+    local sc = assert(CR.Graph.SpatialCluster)
+    local rs = assert(CR.Solver.RouteSolver)
+    local eb = assert(CR.EventBus)
+    local guid = assert(CR.Navigation.ObjectiveAreaGuidance)
+    local oracle = assert(CR.Navigation.TravelOracle)
+    local td = assert(CR.UI.TrackerDock)
+    local cfg = CR.Config
+
+    local savedPlan139 = CR.currentPlan
+    local savedSnap139 = CR.lastSnapshot
+    local savedPrint139 = CR.Print
+    local savedDebugProf = _G.debugprofilestop
+    local savedGetTime139 = _G.GetTime
+    CR.Print = function() end
+    cfg:ClearSkippedSteps()
+
+    -- Case 1: Skip active quest Q1 while standing right inside Q1's objective area (<20y)
+    local p139 = { uiMapID = 2482, instanceID = 1, x = 40.0, y = 40.0, mapX = 40.0, mapY = 40.0, coordSpace = "map" }
+    local q1Loc1 = { uiMapID = 2482, instanceID = 1, x = 40.4, y = 40.2, npcID = 77101, coordSpace = "map" } -- ~20y
+    local q1Loc2 = { uiMapID = 2482, instanceID = 1, x = 41.0, y = 40.5, npcID = 77102, coordSpace = "map" } -- ~50y
+    local q1Turn = { uiMapID = 2482, instanceID = 1, x = 39.5, y = 39.5, npcID = 77103, coordSpace = "map" }
+    local q2Loc1 = { uiMapID = 2482, instanceID = 1, x = 50.0, y = 40.0, npcID = 77201, coordSpace = "map" } -- ~400y away
+    local q3Pick = { uiMapID = 2482, instanceID = 1, x = 42.5, y = 40.0, npcID = 77301, coordSpace = "map" } -- nearby side pickup (~100y east)
+
+    local g139 = qg:New():BuildFromRecords({
+        [999101] = {
+            questID = 999101, name = "Nearby Active To Skip", minLevel = 54, questLevel = 58, rewardXP = 8000, zoneMapID = 2482,
+            starters = { q1Turn }, finishers = { q1Turn },
+            objectives = {
+                { index = 1, kind = "kill", estimatedWorkSeconds = 40, locations = { q1Loc1 } },
+                { index = 2, kind = "kill", estimatedWorkSeconds = 40, locations = { q1Loc2 } },
+            },
+        },
+        [999102] = {
+            questID = 999102, name = "Next Active Destination", minLevel = 54, questLevel = 58, rewardXP = 8000, zoneMapID = 2482,
+            starters = { q2Loc1 }, finishers = { q2Loc1 },
+            objectives = {
+                { index = 1, kind = "kill", estimatedWorkSeconds = 40, locations = { q2Loc1 } },
+            },
+        },
+        [999103] = {
+            questID = 999103, name = "Side Nearby Pickup", minLevel = 54, questLevel = 58, rewardXP = 5000, zoneMapID = 2482,
+            starters = { q3Pick }, finishers = { q3Pick },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 40, locations = { q2Loc1 } } },
+        },
+    })
+    local snap139 = {
+        flavor = "forever", level = 58, faction = "Alliance", position = p139,
+        questLogCap = 40, questLogCount = 12, freeLogSlots = 28,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        activeQuests = {
+            [999101] = { questID = 999101, title = "Nearby Active To Skip", isComplete = false, objectives = { { text = "0/5", finished = false }, { text = "0/5", finished = false } } },
+            [999102] = { questID = 999102, title = "Next Active Destination", isComplete = false, objectives = { { text = "0/5", finished = false } } },
+        },
+    }
+    local colInit = lc:Collapse(g139, snap139, {})
+    local planInit = rs:CreateSolveJob(colInit, sc:Build(colInit, false), snap139, { mode = "auto", autoPreset = "leveling" }, oracle):RunToCompletion()
+    assertEq(planInit.orderedNodes[1] and planInit.orderedNodes[1].questID, 999101, "Case 1: Nearby Q1 must initially be first")
+    CR.currentPlan = planInit
+    CR.lastSnapshot = snap139
+
+    -- Player clicks Next/Skip while inside Q1 area
+    local okSkip = CR:SkipCurrentStep()
+    assertEq(okSkip, true, "Case 1: SkipCurrentStep must succeed")
+    assertTrue(CR.currentPlan.orderedNodes[1] and CR.currentPlan.orderedNodes[1].questID ~= 999101,
+        "Case 1: Skipped quest Q1 must immediately leave step 1")
+
+    -- Area guidance & SyncLiveAreaOverlap MUST NOT resurrect Q1 even though player is <20y from Q1 spawns
+    local enteredRes = guid:FindActiveQuestAtPosition(p139, CR.currentPlan, snap139, CR.currentPlan.orderedNodes[1].questID)
+    assertTrue(enteredRes == nil or enteredRes.questID ~= 999101, "Case 1: FindActiveQuestAtPosition must NOT return skipped active quest Q1")
+    eb._lastAreaSwitchAt = nil
+    eb:SyncLiveAreaOverlap(p139)
+    assertTrue(CR.currentPlan.orderedNodes[1].questID ~= 999101, "Case 1: SyncLiveAreaOverlap must NOT re-promote Q1 while standing inside its area")
+
+    -- Full re-collapse & re-solve with GetSkippedLookup MUST keep Q1 (all 2 objectives + turnin) out of the active plan
+    local sq139, sn139, saq139 = cfg:GetSkippedLookup(snap139.activeQuests)
+    assertEq(saq139[999101], true, "Case 1: GetSkippedLookup must mark skipped active quest in skippedActiveQuests")
+    local colSkip = lc:Collapse(g139, snap139, { skippedQuests = sq139, skippedNodes = sn139, skippedActiveQuests = saq139 })
+    local planAfter = rs:CreateSolveJob(colSkip, sc:Build(colSkip, false), snap139, {
+        mode = "auto", autoPreset = "leveling",
+        stabilize = { prevPlan = CR.currentPlan, forceReplan = true, skippedQuests = sq139, skippedNodes = sn139, skippedActiveQuests = saq139 },
+    }, oracle):RunToCompletion()
+    for _, n in ipairs(planAfter.orderedNodes or {}) do
+        assertTrue(n.questID ~= 999101, "Case 1: Re-solve must NOT resurface any node of skipped active quest 999101 (got " .. tostring(n.id) .. ")")
+    end
+    assertEq(rs:IsNodeExecutableNow(g139.nodes["obj:999101:2"], g139, snap139, colSkip), false,
+        "Case 1: RouteSolver:IsNodeExecutableNow must honor skippedActiveQuests via GetSkippedLookup")
+
+    -- Case 2: AddSkippedStep suppresses side pickup Q3 across TrackerDock nearby pickup helper
+    cfg:AddSkippedStep("pickup:999103", 999103, "Side Nearby Pickup")
+    local nearPickups = td:CollectNearbyAreaPickups(planAfter, snap139)
+    for _, p in ipairs(nearPickups or {}) do
+        assertTrue(p.questID ~= 999103 and p.questID ~= 999101, "Case 2: CollectNearbyAreaPickups must exclude skipped pickup 999103 and active 999101")
+    end
+
+    -- Unskipping restores Q1 cleanly
+    cfg:PopSkippedStep() -- pop 999103
+    cfg:PopSkippedStep() -- pop 999101
+    local sqU, snU, saqU = cfg:GetSkippedLookup(snap139.activeQuests)
+    assertEq(saqU[999101], nil, "Case 1: PopSkippedStep must restore skipped active quest Q1")
+
+    -- Case 3: Heavy 50+ node / 35-FP slice-budget & max single-frame stutter benchmark
+    local pb = CR.PrebuiltGraphs and CR.PrebuiltGraphs.forever
+    assertTrue(pb and type(pb.quests) == "table", "Case 3: PrebuiltGraphs.forever required")
+    local knownFPs35 = {}
+    for _, fn in pairs((CR.Navigation and CR.Navigation.TravelNetwork and CR.Navigation.TravelNetwork.FLIGHT_NODES) or {}) do
+        if fn and fn.instanceID == 1 and (fn.faction == "Alliance" or fn.faction == "Neutral") and fn.nodeID then
+            knownFPs35[fn.nodeID] = true
+        end
+    end
+    local sHeavy = {
+        flavor = "forever", level = 58, faction = "Alliance", raceFile = "NightElf", classFile = "DRUID",
+        position = { uiMapID = 2482, instanceID = 1, x = 44.0, y = 70.0, mapX = 44.0, mapY = 70.0, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 12, freeLogSlots = 28,
+        hearthReady = true, hearthBindPos = { uiMapID = 2482, instanceID = 1, x = 19.0, y = 41.0, coordSpace = "map" },
+        knownFlightNodes = knownFPs35, completedQuests = {}, activeQuests = {}, reputations = { [576] = -2160, [2747] = -950 },
+    }
+    local heavyRecords = CR.Providers.Registry:CollectQuests(sHeavy, { zones = { 2482, 1448, 1452, 1451 } })
+    local gHeavy = qg:New():BuildFromRecords(heavyRecords)
+    oracle:ClearCache()
+    local colHeavy = lc:Collapse(gHeavy, sHeavy, { allowRepeatable = false })
+    local clsHeavy = sc:Build(colHeavy, false)
+    _G.debugprofilestop = function() return os.clock() * 1000.0 end
+    local jobHeavy = rs:CreateSolveJob(colHeavy, clsHeavy, sHeavy, { mode = "auto", autoPreset = "leveling", solverPolicy = "neural", solverBudgetMs = 2.5 }, oracle)
+    local slices, maxSliceMs, sumSliceMs = 0, 0, 0
+    local sliceTimes = {}
+    local th0 = os.clock()
+    while jobHeavy.status == "running" do
+        local ts0 = os.clock()
+        jobHeavy:Step(2.5)
+        local dtMs = (os.clock() - ts0) * 1000.0
+        slices = slices + 1
+        sumSliceMs = sumSliceMs + dtMs
+        sliceTimes[slices] = dtMs
+        if dtMs > maxSliceMs then maxSliceMs = dtMs end
+        if slices > 4000 then error("Case 3: Heavy solve exceeded 4000 slices") end
+    end
+    local totalHeavyMs = (os.clock() - th0) * 1000.0
+    table.sort(sliceTimes)
+    local avgSliceMs = (slices > 0) and (sumSliceMs / slices) or 0
+    local p95Idx = math.max(1, math.min(slices, math.ceil(slices * 0.95)))
+    local p95SliceMs = sliceTimes[p95Idx] or maxSliceMs
+    assertTrue(jobHeavy.plan and jobHeavy.plan.orderedNodes and #jobHeavy.plan.orderedNodes >= 20, "Case 3: Heavy solve must produce >= 20 nodes")
+    print(string.format("[Benchmark 139] Heavy_%dNodes: total=%.2fms slices=%d avg=%.2fms p95=%.2fms maxSlice=%.2fms",
+        #jobHeavy.plan.orderedNodes, totalHeavyMs, slices, avgSliceMs, p95SliceMs, maxSliceMs))
+    assertTrue(avgSliceMs < 5.0, string.format("Case 3: Average solver slice must stay < 5.0 ms (got %.2f ms)", avgSliceMs))
+    assertTrue(p95SliceMs < 8.0, string.format("Case 3: 95th percentile solver slice must stay < 8.0 ms (got %.2f ms)", p95SliceMs))
+    assertTrue(maxSliceMs < 35.0, string.format("Case 3: Single solver slice must stay < 35.0 ms to prevent frame stutter (got %.2f ms)", maxSliceMs))
+
+    cfg:ClearSkippedSteps()
+    _G.debugprofilestop = savedDebugProf
+    _G.GetTime = savedGetTime139
+    CR.Print = savedPrint139
+    CR.currentPlan = savedPlan139
+    CR.lastSnapshot = savedSnap139
+end
+
+print("[Test 140] Verifying HorizonOrchestrator: Long-Range Multi-Segment Arc Commitment & En-Route Weaving...")
+do
+    local qg = CR.Graph.QuestGraph
+    local lc = CR.Graph.LiveCollapse
+    local sc = CR.Graph.SpatialCluster
+    local rs = CR.Solver.RouteSolver
+    local ho = CR.Solver.HorizonOrchestrator
+    local oracle = CR.Navigation.TravelOracle
+    local eb = CR.EventBus
+    local cfg = CR.Config
+    local net = CR.Navigation.TravelNetwork
+
+    assertTrue(ho ~= nil, "HorizonOrchestrator module must be loaded")
+
+    local savedPlan140 = CR.currentPlan
+    local savedSnap140 = CR.lastSnapshot
+    local savedPrint140 = CR.Print
+    CR.Print = function() end
+    cfg:Init()
+    cfg:ClearSkippedSteps()
+    cfg:ClearCommittedPlan()
+    oracle:ClearCache()
+    oracle._committedJourney = nil
+
+    -- Scenario: Alliance Druid at Mount Hyjal (2482, instance 1) bound to Elderwild Inn (2482: 19, 41)
+    -- Step #1 is a Stormwind (1453, instance 0) turn-in Q 999201 reachable via Teleport: Moonglade -> Nighthaven Druid FP -> Rut'theran -> Auberdine -> Boat to Stormwind.
+    -- Once player teleports to Moonglade (1450, instance 1), Hearthstone to Elderwild becomes 10s away with local work,
+    -- whereas Stormwind still takes ~240s. Router must stay committed to Stormwind and NEVER reverse via Hearth!
+    local mockRecs140 = {
+        [999201] = {
+            questID = 999201, name = "Stormwind Courier Report", minLevel = 55, questLevel = 58, zoneMapID = 1453,
+            starters = { { uiMapID = 1453, instanceID = 0, x = 63.16, y = 74.41, coordSpace = "map", npcID = 99201 } },
+            finishers = { { uiMapID = 1453, instanceID = 0, x = 63.16, y = 74.41, coordSpace = "map", npcID = 99201 } },
+            rewardXP = 6000,
+        },
+        [999202] = {
+            questID = 999202, name = "Elderwild Report", minLevel = 55, questLevel = 57, zoneMapID = 2482,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 19.2, y = 41.2, coordSpace = "map", npcID = 99202 } },
+            finishers = { { uiMapID = 2482, instanceID = 1, x = 19.2, y = 41.2, coordSpace = "map", npcID = 99202 } },
+            rewardXP = 5500,
+        },
+        [999203] = {
+            questID = 999203, name = "Elderwild Patrol", minLevel = 55, questLevel = 57, zoneMapID = 2482,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 19.5, y = 41.5, coordSpace = "map", npcID = 99203 } },
+            finishers = { { uiMapID = 2482, instanceID = 1, x = 19.5, y = 41.5, coordSpace = "map", npcID = 99203 } },
+            objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 2482, instanceID = 1, x = 22.0, y = 44.0, coordSpace = "map", npcID = 99204 } } } },
+            rewardXP = 5500,
+        },
+        [999204] = {
+            questID = 999204, name = "Nighthaven Supply Check", minLevel = 55, questLevel = 58, zoneMapID = 1450,
+            starters = { { uiMapID = 1450, instanceID = 1, x = 44.3, y = 45.4, coordSpace = "map", npcID = 99205 } },
+            finishers = { { uiMapID = 1450, instanceID = 1, x = 44.3, y = 45.4, coordSpace = "map", npcID = 99205 } },
+            rewardXP = 3200,
+        },
+    }
+    local g140 = qg:New():BuildFromRecords(mockRecs140)
+    local knownFPs140 = { [2] = true, [26] = true, [27] = true }
+
+    -- Case 1: Initial plan committed to Stormwind turn-in; player teleports from Hyjal -> Moonglade
+    local snapHyjal = {
+        flavor = "forever", level = 58, faction = "Alliance", raceFile = "NightElf", class = "DRUID", classFile = "DRUID",
+        position = { uiMapID = 2482, instanceID = 1, x = 58.0, y = 60.0, mapX = 58.0, mapY = 60.0, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        hearthReady = true, hearthBindPos = { uiMapID = 2482, instanceID = 1, x = 19.0, y = 41.0, coordSpace = "map" },
+        hearthBindLocation = "Elderwild",
+        knownSpells = { [18960] = true },
+        knownFlightNodes = knownFPs140,
+        completedQuests = {},
+        activeQuests = {
+            [999201] = { questID = 999201, title = "Stormwind Courier Report", isComplete = true, objectives = {} },
+            [999202] = { questID = 999202, title = "Elderwild Report", isComplete = true, objectives = {} },
+            [999203] = { questID = 999203, title = "Elderwild Patrol", isComplete = false, objectives = { { finished = false, numFulfilled = 0, numRequired = 8 } } },
+        },
+    }
+    local colHyjal = lc:Collapse(g140, snapHyjal, { allowRepeatable = false })
+    local initSW = {
+        mode = "auto", preset = "leveling", subMode = "recommended",
+        modeSignature = rs:ComputeModeSignature({ mode = "auto", autoPreset = "leveling" }),
+        originInstanceID = 1,
+        graph = g140, collapsed = colHyjal,
+        orderedNodes = { g140.nodes["turnin:999201"], g140.nodes["turnin:999202"], g140.nodes["obj:999203:1"] },
+    }
+    eb:DispatchPlan(initSW, snapHyjal, { skipWatchSync = true })
+    assertTrue(initSW.activeJourneyCommitment ~= nil and initSW.activeJourneyCommitment.targetNodeID == "turnin:999201",
+        "Case 1: Multi-segment Stormwind journey must stamp activeJourneyCommitment")
+    assertTrue(initSW.activeJourneyCommitment.waypointMaps and initSW.activeJourneyCommitment.waypointMaps[1450] == true,
+        "Case 1: Stormwind journey via Teleport: Moonglade must record Moonglade (1450) as a waypoint map")
+
+    -- Player completes Teleport: Moonglade and arrives in Nighthaven (1450: 40, 44)
+    local snapMoonglade = {
+        flavor = "forever", level = 58, faction = "Alliance", raceFile = "NightElf", class = "DRUID", classFile = "DRUID",
+        position = { uiMapID = 1450, instanceID = 1, x = 40.0, y = 44.0, mapX = 40.0, mapY = 44.0, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        hearthReady = true, hearthBindPos = { uiMapID = 2482, instanceID = 1, x = 19.0, y = 41.0, coordSpace = "map" },
+        hearthBindLocation = "Elderwild",
+        knownSpells = { [18960] = true },
+        knownFlightNodes = knownFPs140,
+        completedQuests = {},
+        activeQuests = snapHyjal.activeQuests,
+    }
+    -- TravelOracle._committedJourney must survive the >1500y Teleport: Moonglade jump to Stormwind
+    local swLoc = net:ToWorldPos(g140.nodes["turnin:999201"].locations[1])
+    local moongladePlan = oracle:PlanJourney(snapMoonglade.position, swLoc, snapMoonglade)
+    assertTrue(moongladePlan ~= nil and moongladePlan.mode ~= "hearth",
+        "Case 1: PlanJourney must preserve Stormwind transit leg progression instead of reversing via Elderwild Hearth")
+
+    -- Simulate fresh solve preferring Elderwild Hearth (10s vs ~240s boat/taxi remaining); StabilizePlan must refuse reversal!
+    local colMoonglade = lc:Collapse(g140, snapMoonglade, { allowRepeatable = false })
+    local freshReversal = {
+        mode = "auto", preset = "leveling", subMode = "recommended",
+        modeSignature = initSW.modeSignature, originInstanceID = 1,
+        graph = g140, collapsed = colMoonglade,
+        orderedNodes = { g140.nodes["turnin:999202"], g140.nodes["obj:999203:1"], g140.nodes["turnin:999201"] },
+    }
+    local stabilized1 = rs:StabilizePlan(initSW, freshReversal, colMoonglade, snapMoonglade, {
+        forceReplan = false, modeSignature = initSW.modeSignature, oracle = oracle,
+    })
+    assertEq(stabilized1.orderedNodes[1].id, "turnin:999201",
+        "Case 1: Mid-journey in Moonglade must NOT flip back to Elderwild Hearth (turnin:999202)")
+    assertTrue(stabilized1.activeJourneyCommitment ~= nil and stabilized1.activeJourneyCommitment.transitEngaged == true,
+        "Case 1: Active journey commitment must mark transitEngaged = true upon entering Moonglade waypoint")
+
+    -- Also verify EvalPlanSwitch directly rejects Hearth reversal when committedJourneyEngaged = true
+    local swEval = rs:EvaluatePlanSwitch(initSW.orderedNodes, freshReversal.orderedNodes, snapMoonglade, oracle, {
+        committedJourneyActive = true, committedJourneyEngaged = true, sunkSec = 240,
+    })
+    assertEq(swEval.shouldSwitch, false, "Case 1: EvaluatePlanSwitch must reject abandonment while transit arc is engaged")
+
+    -- Case 2: Strictly en-route Moonglade turn-in right next to Nighthaven FP weaves ahead of Stormwind while preserving commitment
+    snapMoonglade.activeQuests[999204] = { questID = 999204, title = "Nighthaven Supply Check", isComplete = true, objectives = {} }
+    local colEnRoute = lc:Collapse(g140, snapMoonglade, { allowRepeatable = false })
+    local freshWithEnRoute = {
+        mode = "auto", preset = "leveling", subMode = "recommended",
+        modeSignature = initSW.modeSignature, originInstanceID = 1,
+        graph = g140, collapsed = colEnRoute,
+        orderedNodes = { g140.nodes["turnin:999202"], g140.nodes["obj:999203:1"], g140.nodes["turnin:999201"] },
+    }
+    local stabilized2 = rs:StabilizePlan(stabilized1, freshWithEnRoute, colEnRoute, snapMoonglade, {
+        forceReplan = false, modeSignature = initSW.modeSignature, oracle = oracle,
+    })
+    assertEq(stabilized2.orderedNodes[1].id, "turnin:999204",
+        "Case 2: Strictly en-route Nighthaven turn-in near FP must weave ahead of Stormwind")
+    assertEq(stabilized2.orderedNodes[2].id, "turnin:999201",
+        "Case 2: Committed Stormwind target must stay anchored immediately at Step #2")
+    assertTrue(stabilized2.activeJourneyCommitment ~= nil and stabilized2.activeJourneyCommitment.targetNodeID == "turnin:999201",
+        "Case 2: En-route stop must preserve activeJourneyCommitment for Stormwind")
+
+    -- After turning in Nighthaven Supply Check, router resumes Stormwind immediately without Elderwild Hearth flip
+    snapMoonglade.activeQuests[999204] = nil
+    snapMoonglade.completedQuests[999204] = true
+    local colAfterEnRoute = lc:Collapse(g140, snapMoonglade, { allowRepeatable = false })
+    local freshAfterEnRoute = {
+        mode = "auto", preset = "leveling", subMode = "recommended",
+        modeSignature = initSW.modeSignature, originInstanceID = 1,
+        graph = g140, collapsed = colAfterEnRoute,
+        orderedNodes = { g140.nodes["turnin:999202"], g140.nodes["obj:999203:1"], g140.nodes["turnin:999201"] },
+    }
+    local stabilized3 = rs:StabilizePlan(stabilized2, freshAfterEnRoute, colAfterEnRoute, snapMoonglade, {
+        forceReplan = false, modeSignature = initSW.modeSignature, oracle = oracle,
+    })
+    assertEq(stabilized3.orderedNodes[1].id, "turnin:999201",
+        "Case 2: Completing en-route Moonglade turn-in must immediately resume Stormwind journey")
+
+    -- Case 3: Explicit SkipCurrentStep releases committed transit arc cleanly
+    CR.currentPlan = stabilized3
+    CR.lastSnapshot = snapMoonglade
+    cfg:SaveCommittedPlan(stabilized3)
+    local persisted = cfg:GetCommittedPlan()
+    assertTrue(persisted and persisted.activeJourneyCommitment and persisted.activeJourneyCommitment.targetNodeID == "turnin:999201",
+        "Case 3: SaveCommittedPlan must persist activeJourneyCommitment across reload")
+    local prevSwTargetKey = oracle._committedJourney and oracle._committedJourney.targetKey
+    local skippedOk = CR:SkipCurrentStep()
+    assertEq(skippedOk, true, "Case 3: SkipCurrentStep must succeed on committed Stormwind step")
+    assertEq(CR.currentPlan.activeJourneyCommitment, nil, "Case 3: SkipCurrentStep must release activeJourneyCommitment")
+    assertTrue(CR.currentPlan.orderedNodes[1] == nil or CR.currentPlan.orderedNodes[1].id ~= "turnin:999201",
+        "Case 3: SkipCurrentStep must advance past skipped Stormwind target")
+    assertTrue(oracle._committedJourney == nil or oracle._committedJourney.targetKey ~= prevSwTargetKey,
+        "Case 3: TravelOracle must no longer be committed to skipped Stormwind target")
+
+    -- Case 4: Multi-segment initiation overhead & Tier-1 chapter continuity
+    local ovCross = ho:GetInitiationOverhead(
+        { uiMapID = 1448, instanceID = 1 }, { uiMapID = 1453, instanceID = 0 },
+        "boat", 1, false, false, false, 1, "auto", "leveling"
+    )
+    assertEq(ovCross, ho.CROSS_CONTINENT_INITIATION_SEC, "Case 4: Cross-continent cluster must incur initiation overhead when local clusters exist")
+    local cLocal = { id = "z1448", uiMapID = 1448, instanceID = 1, nodes = {} }
+    local cRemote = { id = "z1452", uiMapID = 1452, instanceID = 1, nodes = {} }
+    local prevChPlan = { activeChapter = { uiMapID = 1448, instanceID = 1, bestScore = 100, clusterCount = 2 } }
+    local actCh, _, retained = ho:BuildHorizonChapters({
+        { cluster = cRemote, score = 115 },
+        { cluster = cLocal, score = 100 },
+    }, prevChPlan, { uiMapID = 1448, instanceID = 1 }, snapHyjal, { mode = "auto" }, nil, {})
+    assertEq(retained, true, "Case 4: Tier-1 HorizonOrchestrator must retain active chapter under minor competitor lead (1.15x < 1.35x)")
+    assertEq(actCh.uiMapID, 1448, "Case 4: Active chapter must remain uiMapID 1448")
+    local actCh2, _, retained2 = ho:BuildHorizonChapters({
+        { cluster = cRemote, score = 145 },
+        { cluster = cLocal, score = 100 },
+    }, prevChPlan, { uiMapID = 1448, instanceID = 1 }, snapHyjal, { mode = "auto" }, nil, {})
+    assertEq(retained2, false, "Case 4: Tier-1 HorizonOrchestrator must switch chapter when competitor beats 1.35x margin")
+    assertEq(actCh2.uiMapID, 1452, "Case 4: Active chapter must transition to uiMapID 1452")
+
+    cfg:ClearSkippedSteps()
+    cfg:ClearCommittedPlan()
+    oracle._committedJourney = nil
+    CR.Print = savedPrint140
+    CR.currentPlan = savedPlan140
+    CR.lastSnapshot = savedSnap140
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

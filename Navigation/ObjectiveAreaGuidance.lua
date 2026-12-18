@@ -1748,10 +1748,15 @@ function Guidance:FindActiveQuestAtPosition(pos, plan, snapshot, excludeQuestID)
         return nil
     end
     local graph = plan.graph
-    local skippedQuests = CR.Config and CR.Config.charDb and CR.Config.charDb.skippedQuests
+    local sq, sn, saq
+    if CR.Config and CR.Config.GetSkippedLookup then
+        sq, sn, saq = CR.Config:GetSkippedLookup(snapshot.activeQuests)
+    end
     local nodeByQuest = {}
     for i, n in ipairs(plan.orderedNodes or {}) do
-        if n and n.kind == "objective" and type(n.questID) == "number" and not nodeByQuest[n.questID] then
+        if n and n.kind == "objective" and type(n.questID) == "number" and not nodeByQuest[n.questID]
+            and not (sn and n.id and sn[n.id])
+        then
             nodeByQuest[n.questID] = { node = n, idx = i }
         end
     end
@@ -1762,7 +1767,8 @@ function Guidance:FindActiveQuestAtPosition(pos, plan, snapshot, excludeQuestID)
     for qID, qState in pairs(snapshot.activeQuests) do
         if type(qID) == "number" and qID > 0 and qID ~= excludeQuestID
             and qState and qState.isComplete ~= true
-            and (not skippedQuests or not skippedQuests[qID])
+            and not (sq and sq[qID])
+            and not (saq and saq[qID])
         then
             local qRec = graph.quests and graph.quests[qID]
             local skipDungeon = (plan.mode == "auto" and plan.preset == "leveling" and qRec and qRec.isDungeon == true)
@@ -1774,8 +1780,9 @@ function Guidance:FindActiveQuestAtPosition(pos, plan, snapshot, excludeQuestID)
                     local liveObjs = type(qState.objectives) == "table" and qState.objectives or nil
                     local maxScanIdx = liveObjs and math.max(#liveObjs, 8) or 8
                     for idx = 1, maxScanIdx do
-                        local gNode = graph.nodes["obj:" .. tostring(qID) .. ":" .. tostring(idx)]
-                        if gNode and gNode.kind == "objective" then
+                        local nid = "obj:" .. tostring(qID) .. ":" .. tostring(idx)
+                        local gNode = graph.nodes[nid]
+                        if gNode and gNode.kind == "objective" and not (sn and sn[nid]) then
                             local obDone = liveObjs and liveObjs[idx] and (liveObjs[idx].finished == true
                                 or (type(liveObjs[idx].numRequired) == "number" and liveObjs[idx].numRequired > 0
                                     and (liveObjs[idx].numFulfilled or 0) >= liveObjs[idx].numRequired))

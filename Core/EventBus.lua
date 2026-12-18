@@ -18,9 +18,9 @@ local BackgroundScheduler = {
     NORMAL_MIN_INTERVAL = 0.004,
     COMBAT_MIN_INTERVAL = 0.080,
     BUDGET_CAPS = {
-        solver = 4.50,
-        terrain = 2.75,
-        terrain_branch = 1.50,
+        solver = 2.50,
+        terrain = 1.75,
+        terrain_branch = 1.00,
     },
     COMBAT_BUDGET_CAPS = {
         solver = 0.35,
@@ -105,6 +105,7 @@ local FORCE_REPLAN_REASONS = {
     manual_target = true,
     return_to_auto = true,
     route_picker_select = true,
+    skip_step = true,
     unskip_step = true,
     clear_skips = true,
     dungeon_banner = true,
@@ -301,6 +302,12 @@ end
 
 function EventBus:RecordRecentQuestProgress(questID, pos)
     if type(questID) ~= "number" or questID <= 0 then return end
+    if CR.Config and CR.Config.IsQuestOrNodeSkipped and CR.Config:IsQuestOrNodeSkipped(questID, nil) then
+        return
+    end
+    if CR.UI and CR.UI.TrackerDock then
+        CR.UI.TrackerDock._overlapCache = nil
+    end
     self._recentActiveProgress = self._recentActiveProgress or {}
     local now = (_G.GetTime and _G.GetTime()) or 0
     local posCopy = nil
@@ -584,6 +591,9 @@ end
 function EventBus:DispatchPlan(plan, snapshot, opts)
     local prof = CR.Profiler
     local dt0, dm0 = prof and prof:Begin("EventBus:DispatchPlan")
+    if CR.UI and CR.UI.TrackerDock then
+        CR.UI.TrackerDock._overlapCache = nil
+    end
     self._inFlightStructSig = nil
     CR.currentPlan = plan
     CR.lastSnapshot = snapshot
@@ -1047,7 +1057,10 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                         and CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.FindGroundPathEnRouteIndex
                     then
                         local enIdx = CR.Solver.RouteSolver:FindGroundPathEnRouteIndex(plan.orderedNodes, smartPoints, snapshot, plan)
-                        if enIdx and enIdx >= 2 and plan.orderedNodes[enIdx] then
+                        local enCand = enIdx and plan.orderedNodes[enIdx]
+                        local enSkipped = enCand and CR.Config and CR.Config.IsQuestOrNodeSkipped
+                            and CR.Config:IsQuestOrNodeSkipped(enCand.questID, enCand.id, snapshot and snapshot.activeQuests)
+                        if enIdx and enIdx >= 2 and enCand and not enSkipped then
                             local enSig = tostring(plan.orderedNodes[1] and plan.orderedNodes[1].id)
                                 .. ">" .. tostring(plan.orderedNodes[enIdx].id)
                             local nowEn = (_G.GetTime and _G.GetTime()) or 0
@@ -1229,6 +1242,11 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         CR.Automation.RouteQuestTracker:UpdateActiveHighlights(plan, snapshot)
     end
 
+    if first and journey and CR.Solver and CR.Solver.HorizonOrchestrator and CR.Solver.HorizonOrchestrator.UpdateTransitArc then
+        CR.Solver.HorizonOrchestrator:UpdateTransitArc(plan, first, targetLoc, snapshot, journey, CR.Navigation and CR.Navigation.TravelOracle)
+    elseif type(plan) == "table" and not first then
+        plan.activeJourneyCommitment = nil
+    end
     CR.activeJourney = journey
     CR.activeLegIdx = activeLegIdx
     if CR.Config and CR.Config.SaveCommittedPlan and plan and plan.modeSignature and not plan.noDungeonSelected then
@@ -1264,19 +1282,21 @@ function EventBus:RefreshArrowProgressOnly(plan, snapshot)
     end
 end
 
-local function FilterSkippedPlanNodes(plan, skippedNodes, skippedQuests)
+local function FilterSkippedPlanNodes(plan, skippedNodes, skippedQuests, skippedActiveQuests)
     if not plan or type(plan.orderedNodes) ~= "table" then
         return plan
     end
     local hasNodes = skippedNodes and next(skippedNodes) ~= nil
     local hasQuests = skippedQuests and next(skippedQuests) ~= nil
-    if not hasNodes and not hasQuests then
+    local hasActiveQuests = skippedActiveQuests and next(skippedActiveQuests) ~= nil
+    if not hasNodes and not hasQuests and not hasActiveQuests then
         return plan
     end
     local filtered = {}
     for _, node in ipairs(plan.orderedNodes) do
         local dropNode = hasNodes and skippedNodes[node.id]
-        local dropQuest = hasQuests and node.questID and skippedQuests[node.questID]
+        local dropQuest = (hasQuests and node.questID and skippedQuests[node.questID])
+            or (hasActiveQuests and node.questID and skippedActiveQuests[node.questID])
         if node and not dropNode and not dropQuest then
             filtered[#filtered + 1] = node
         end
@@ -2236,7 +2256,9 @@ function EventBus:HandleQuestProgressUpdate(event)
             local promoted = false
             for qID in pairs(progressedQuestIDs) do
                 local lq = liveActive[qID]
-                if lq and lq.isComplete ~= true and qID ~= first.questID then
+                local isSkippedQ = CR.Config and CR.Config.IsQuestOrNodeSkipped
+                    and CR.Config:IsQuestOrNodeSkipped(qID, nil, liveActive)
+                if lq and lq.isComplete ~= true and qID ~= first.questID and not isSkippedQ then
                     local objNode, objIdx = nil, nil
                     for idx = 2, #(plan.orderedNodes or {}) do
                         local n = plan.orderedNodes[idx]
@@ -3275,7 +3297,7 @@ function CR:RunSolveNow(options)
         self.Navigation.TravelNetwork:HydrateFromClient(snapshot.position.uiMapID)
     end
     self.Config:PruneResolvedSkips(snapshot)
-    local skippedQuests, skippedNodes = self.Config:GetSkippedLookup(snapshot.activeQuests)
+    local skippedQuests, skippedNodes, skippedActiveQuests = self.Config:GetSkippedLookup(snapshot.activeQuests)
     local gt0, gm0 = prof and prof:Begin("EventBus:GetOrBuildGraph")
     local graph = EventBus:GetOrBuildGraph(snapshot, options)
     if prof and gt0 then prof:End("EventBus:GetOrBuildGraph", gt0, gm0) end
@@ -3296,6 +3318,7 @@ function CR:RunSolveNow(options)
         allowRepeatable = (mode == "auto" and preset == "reputation"),
         skippedQuests = skippedQuests,
         skippedNodes = skippedNodes,
+        skippedActiveQuests = skippedActiveQuests,
     })
     if prof and ct0 then prof:End("LiveCollapse:Collapse", ct0, cm0) end
     local includeAll = mode == "target" or mode == "dungeon_prep"
@@ -3316,7 +3339,7 @@ function CR:RunSolveNow(options)
     local job = self.Solver.RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, self.Navigation.TravelOracle)
     self.currentJob = job
     local plan = job:RunToCompletion()
-    FilterSkippedPlanNodes(plan, skippedNodes, skippedQuests)
+    FilterSkippedPlanNodes(plan, skippedNodes, skippedQuests, skippedActiveQuests)
     local modeSig = self.Solver.RouteSolver.ComputeModeSignature and self.Solver.RouteSolver:ComputeModeSignature(config) or nil
     local acceptedQuests = (options and options.acceptedQuests) or EventBus._pendingAcceptedQuests
     local turnedInQuests = (options and options.turnedInQuests) or EventBus._pendingTurnedInQuests
@@ -3332,6 +3355,7 @@ function CR:RunSolveNow(options)
             modeSignature = modeSig,
             skippedNodes = skippedNodes,
             skippedQuests = skippedQuests,
+            skippedActiveQuests = skippedActiveQuests,
             acceptedQuests = acceptedQuests,
             turnedInQuests = turnedInQuests,
             oracle = self.Navigation and self.Navigation.TravelOracle,
@@ -3379,7 +3403,7 @@ function EventBus:PumpJob()
         return
     end
     local sched = CR.BackgroundScheduler
-    local reqBudget = CR.Config and CR.Config.Get and CR.Config:Get("solverBudgetMs") or 4.5
+    local reqBudget = CR.Config and CR.Config.Get and CR.Config:Get("solverBudgetMs") or 2.5
     local canRun, effBudget = true, reqBudget
     if sched and sched.AcquireSlice then
         canRun, effBudget = sched:AcquireSlice("solver", reqBudget)
@@ -3399,10 +3423,14 @@ function EventBus:PumpJob()
         self.activeJob = nil
         self._pumpJobRef = nil
         local active = self._pendingSnapshot and self._pendingSnapshot.activeQuests
-        local sq, sn = CR.Config and CR.Config.GetSkippedLookup and CR.Config:GetSkippedLookup(active)
+        local sq, sn, saq
+        if CR.Config and CR.Config.GetSkippedLookup then
+            sq, sn, saq = CR.Config:GetSkippedLookup(active)
+        end
         local finalSkippedNodes = sn or self._pendingSkippedNodes
+        local finalSkippedActiveQuests = saq or self._pendingSkippedActiveQuests
         if not (plan and plan._stabilizedByJob == true) then
-            FilterSkippedPlanNodes(plan, finalSkippedNodes, sq)
+            FilterSkippedPlanNodes(plan, finalSkippedNodes, sq, finalSkippedActiveQuests)
             if CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.StabilizePlan then
                 local sz0, szm0 = prof and prof:Begin("RouteSolver:StabilizePlan")
                 local prevCommitted = CR.currentPlan or (CR.Config and CR.Config.GetCommittedPlan and CR.Config:GetCommittedPlan())
@@ -3411,6 +3439,7 @@ function EventBus:PumpJob()
                     modeSignature = self._pendingModeSig,
                     skippedNodes = finalSkippedNodes,
                     skippedQuests = sq,
+                    skippedActiveQuests = finalSkippedActiveQuests,
                     acceptedQuests = self._runAcceptedQuests,
                     turnedInQuests = self._runTurnedInQuests,
                     oracle = CR.Navigation and CR.Navigation.TravelOracle,
@@ -3429,6 +3458,7 @@ function EventBus:PumpJob()
             end
         end
         self._pendingSkippedNodes = nil
+        self._pendingSkippedActiveQuests = nil
         self._pendingCollapsed = nil
         self._pendingForceReplanRun = nil
         self._runAcceptedQuests = nil
@@ -3599,7 +3629,7 @@ local PARTIAL_RECALC_REASONS = {
     UNIT_QUEST_LOG_CHANGED = true,
 }
 
-function EventBus:TryExecutePartialRecalc(reason, forceThisRun, snapshot, skippedQuests, skippedNodes)
+function EventBus:TryExecutePartialRecalc(reason, forceThisRun, snapshot, skippedQuests, skippedNodes, skippedActiveQuests)
     if forceThisRun or not PARTIAL_RECALC_REASONS[reason] then return nil end
     local prevPlan = CR.currentPlan
     local graph = self._cachedGraph
@@ -3625,6 +3655,7 @@ function EventBus:TryExecutePartialRecalc(reason, forceThisRun, snapshot, skippe
         turnedInQuests = self._runTurnedInQuests,
         skippedQuests = skippedQuests,
         skippedNodes = skippedNodes,
+        skippedActiveQuests = skippedActiveQuests,
     })
     if status == "consistent_noop" and repaired then
         self._runAcceptedQuests = nil
@@ -3704,8 +3735,8 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                     CR.Navigation.TravelNetwork:HydrateFromClient(pSnap.position.uiMapID)
                 end
                 CR.Config:PruneResolvedSkips(pSnap)
-                local pSQ, pSN = CR.Config:GetSkippedLookup(pSnap.activeQuests)
-                local pStatus = EventBus:TryExecutePartialRecalc(reasonThisRun, forceThisRun, pSnap, pSQ, pSN)
+                local pSQ, pSN, pSAQ = CR.Config:GetSkippedLookup(pSnap.activeQuests)
+                local pStatus = EventBus:TryExecutePartialRecalc(reasonThisRun, forceThisRun, pSnap, pSQ, pSN, pSAQ)
                 if pStatus ~= nil then
                     return
                 end
@@ -3720,7 +3751,7 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                 CR.Navigation.TravelNetwork:HydrateFromClient(snapshot.position.uiMapID)
             end
             CR.Config:PruneResolvedSkips(snapshot)
-            local skippedQuests, skippedNodes = CR.Config:GetSkippedLookup(snapshot.activeQuests)
+            local skippedQuests, skippedNodes, skippedActiveQuests = CR.Config:GetSkippedLookup(snapshot.activeQuests)
 
             local function runStage3(graph)
                 if pipeSeq ~= EventBus._solvePipelineSeq then return end
@@ -3740,6 +3771,7 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                     allowRepeatable = (mode == "auto" and preset == "reputation"),
                     skippedQuests = skippedQuests,
                     skippedNodes = skippedNodes,
+                    skippedActiveQuests = skippedActiveQuests,
                 })
                 local clusters = CR.Graph.SpatialCluster:Build(collapsed, mode == "target" or mode == "dungeon_prep")
                 local cfg = {
@@ -3761,14 +3793,16 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                     modeSignature = modeSig,
                     skippedNodes = skippedNodes,
                     skippedQuests = skippedQuests,
+                    skippedActiveQuests = skippedActiveQuests,
                     acceptedQuests = EventBus._runAcceptedQuests,
                     turnedInQuests = EventBus._runTurnedInQuests,
                     filterSkippedFn = function(p)
-                        FilterSkippedPlanNodes(p, skippedNodes, skippedQuests)
+                        FilterSkippedPlanNodes(p, skippedNodes, skippedQuests, skippedActiveQuests)
                     end,
                 }
                 EventBus._pendingSnapshot = snapshot
                 EventBus._pendingSkippedNodes = skippedNodes
+                EventBus._pendingSkippedActiveQuests = skippedActiveQuests
                 EventBus._pendingCollapsed = collapsed
                 EventBus._pendingModeSig = modeSig
                 EventBus._pendingForceReplanRun = forceThisRun

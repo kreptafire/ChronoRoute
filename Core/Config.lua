@@ -11,7 +11,7 @@ Config.DEFAULTS = {
     selectedDungeonID = nil,
     reputationFactionID = nil,
     detourRatio = 0.25,
-    solverBudgetMs = 4.5,
+    solverBudgetMs = 2.5,
     solverPolicy = "neural",        -- "neural" | "classic"
     autoVendorRouting = true,
     vendorRoutingMode = "notify",   -- "notify" | "auto"
@@ -143,6 +143,18 @@ function Config:Init()
         end
         _G.ChronoRouteDB._migratedSolverBudgetV5 = true
     end
+    if not _G.ChronoRouteDB._migratedSolverBudgetV6 then
+        if _G.ChronoRouteDB.solverBudgetMs == 1.5
+            or _G.ChronoRouteDB.solverBudgetMs == 2.0
+            or _G.ChronoRouteDB.solverBudgetMs == 4.0
+            or _G.ChronoRouteDB.solverBudgetMs == 4.5
+            or _G.ChronoRouteDB.solverBudgetMs == 5
+            or _G.ChronoRouteDB.solverBudgetMs == 6.5
+        then
+            _G.ChronoRouteDB.solverBudgetMs = 2.5
+        end
+        _G.ChronoRouteDB._migratedSolverBudgetV6 = true
+    end
     if not _G.ChronoRouteDB._migratedXPBuffLeadV2 then
         if _G.ChronoRouteDB.xpBuffRefreshLeadSeconds == 300 then
             _G.ChronoRouteDB.xpBuffRefreshLeadSeconds = 600
@@ -252,33 +264,53 @@ function Config:PushSkippedStep(entry)
         nodeIds = copyIds,
         label = entry.label,
     }
+    self._skipRevision = (self._skipRevision or 0) + 1
     return #list
+end
+
+function Config:AddSkippedStep(nodeId, questID, label)
+    local isPickup = type(nodeId) == "string" and nodeId:sub(1, 7) == "pickup:"
+    return self:PushSkippedStep({
+        kind = isPickup and "quest" or "node",
+        questID = questID,
+        nodeId = nodeId,
+        nodeIds = nodeId and { nodeId } or nil,
+        label = label,
+    })
 end
 
 function Config:PopSkippedStep()
     local list = self:GetSkippedSteps()
     if #list == 0 then return nil end
+    self._skipRevision = (self._skipRevision or 0) + 1
     return table.remove(list)
 end
 
 function Config:ClearSkippedSteps()
     if not self.charDb then self:Init() end
     self.charDb.skippedSteps = {}
+    self._skipRevision = (self._skipRevision or 0) + 1
 end
 
 function Config:RemoveSkippedForQuest(questID)
     if type(questID) ~= "number" or questID <= 0 then return end
     local list = self:GetSkippedSteps()
+    local removed = false
     for i = #list, 1, -1 do
         if list[i] and list[i].questID == questID then
             table.remove(list, i)
+            removed = true
         end
+    end
+    if removed then
+        self._skipRevision = (self._skipRevision or 0) + 1
     end
 end
 
 function Config:GetSkippedLookup(activeQuests)
     local skippedQuests = {}
     local skippedNodes = {}
+    local skippedActiveQuests = {}
     local list = self:GetSkippedSteps()
     for _, entry in ipairs(list) do
         if entry.kind == "quest" and entry.questID then
@@ -294,9 +326,27 @@ function Config:GetSkippedLookup(activeQuests)
                     skippedNodes[nid] = true
                 end
             end
+            if type(entry.questID) == "number" and entry.questID > 0 then
+                skippedActiveQuests[entry.questID] = true
+            end
         end
     end
-    return skippedQuests, skippedNodes
+    return skippedQuests, skippedNodes, skippedActiveQuests
+end
+
+function Config:IsQuestOrNodeSkipped(questID, nodeId, activeQuests)
+    local act = activeQuests
+    if act == nil and CR.lastSnapshot then
+        act = CR.lastSnapshot.activeQuests
+    end
+    local sq, sn, saq = self:GetSkippedLookup(act)
+    if nodeId and sn[nodeId] then
+        return true
+    end
+    if type(questID) == "number" and questID > 0 and (sq[questID] or saq[questID]) then
+        return true
+    end
+    return false
 end
 
 function Config:PruneResolvedSkips(snapshot)
@@ -305,6 +355,7 @@ function Config:PruneResolvedSkips(snapshot)
     local activeQuests = snapshot and snapshot.activeQuests or {}
     local completedQuests = snapshot and snapshot.completedQuests
     local questAPI = CR.Compat and CR.Compat.QuestAPI
+    local changed = false
     for i = #list, 1, -1 do
         local entry = list[i]
         local qID = entry and entry.questID
@@ -318,9 +369,14 @@ function Config:PruneResolvedSkips(snapshot)
         end
         if isDone then
             table.remove(list, i)
+            changed = true
         elseif entry and entry.kind == "quest" and qID and activeQuests[qID] then
             table.remove(list, i)
+            changed = true
         end
+    end
+    if changed then
+        self._skipRevision = (self._skipRevision or 0) + 1
     end
 end
 
@@ -375,6 +431,25 @@ function Config:SaveCommittedPlan(plan)
         end
     end
     if #nodes == 0 then return end
+    local ho = CR.Solver and CR.Solver.HorizonOrchestrator
+    local arcCopy = (ho and ho.CloneTransitArc and plan.activeJourneyCommitment)
+        and ho:CloneTransitArc(plan.activeJourneyCommitment) or nil
+    local chapCopy = (ho and ho.CloneChapter and plan.activeChapter)
+        and ho:CloneChapter(plan.activeChapter) or nil
+    if arcCopy then
+        digestParts[#digestParts + 1] = string.format("jc:%s:%s:%d:%d",
+            tostring(arcCopy.targetNodeID),
+            tostring(arcCopy.transitEngaged == true),
+            arcCopy.legsCompleted or 0,
+            type(arcCopy.transportTokens) == "table" and #arcCopy.transportTokens or 0
+        )
+    end
+    if chapCopy then
+        digestParts[#digestParts + 1] = string.format("ch:%s:%s",
+            tostring(chapCopy.uiMapID),
+            tostring(chapCopy.instanceID or 1)
+        )
+    end
     local digest = table.concat(digestParts, "|")
     if self._lastCommittedDigest == digest and self.charDb.committedPlan then
         return
@@ -385,6 +460,8 @@ function Config:SaveCommittedPlan(plan)
         originInstanceID = plan.originInstanceID,
         orderedNodes = nodes,
         activeQuestIDs = activeCopy,
+        activeJourneyCommitment = arcCopy,
+        activeChapter = chapCopy,
     }
 end
 

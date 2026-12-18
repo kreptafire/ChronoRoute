@@ -52,6 +52,9 @@ RouteSolver.SWITCH_COST_CROSS_ZONE_SEC = 150
 RouteSolver.SWITCH_COST_CROSS_CONTINENT_SEC = 270
 RouteSolver.SWITCH_COST_EDIT_WEIGHT_SEC = 90
 RouteSolver.SWITCH_COST_PREFIX_HORIZON = 5
+RouteSolver.HEARTH_REVERSAL_SWITCH_PENALTY_SEC = 300
+RouteSolver.COMMITTED_JOURNEY_EN_ROUTE_MAX_DETOUR_SEC = 30
+RouteSolver.COMMITTED_JOURNEY_EN_ROUTE_MAX_LEG_SEC = 45
 RouteSolver.MAX_GEODESIC_HEAD_PROBES = 18
 RouteSolver.MAX_GEODESIC_HEAD_CPU_MS = 85
 RouteSolver.GEODESIC_PROBE_MIN_LOCAL = 6
@@ -277,6 +280,32 @@ local function BuildClusterOrder(clusters, fromPos, snapshot, config, oracle, co
         end)
     end
 
+    local activeChapter, horizonChapters = nil, nil
+    local ho = CR.Solver and CR.Solver.HorizonOrchestrator
+    if ho and ho.BuildHorizonChapters then
+        local stabOpts = config and config.stabilize
+        local retainedCh = false
+        activeChapter, horizonChapters, retainedCh = ho:BuildHorizonChapters(
+            scored, stabOpts and stabOpts.prevPlan, fromPos, snapshot, config, collapsed, stabOpts
+        )
+        if retainedCh and activeChapter and activeChapter.uiMapID ~= nil then
+            local cMult = ho.CHAPTER_COMMIT_BONUS_MULT or 1.22
+            local actInst = activeChapter.instanceID or (fromPos and fromPos.instanceID) or 1
+            for _, entry in ipairs(scored) do
+                if entry.cluster and entry.cluster.uiMapID == activeChapter.uiMapID
+                    and (entry.cluster.instanceID or actInst) == actInst
+                then
+                    entry.score = (entry.score or 0) * cMult
+                end
+            end
+            table.sort(scored, function(a, b)
+                if math.abs(a.score - b.score) > 1e-6 then return a.score > b.score end
+                if math.abs(a.travelSec - b.travelSec) > 1e-6 then return a.travelSec < b.travelSec end
+                return CompareIDs(a.cluster.id, b.cluster.id)
+            end)
+        end
+    end
+
     local ordered = {}
     local macroBonus = {}
     local maxMacro = scored[1] and scored[1].score or 0
@@ -310,7 +339,7 @@ local function BuildClusterOrder(clusters, fromPos, snapshot, config, oracle, co
                 ordered[#ordered + 1] = c
                 macroBonus[c] = (macroSpan > 1e-6) and (-12 * ((entry.score - minMacro) / macroSpan)) or 0
             end
-            return ordered, nil, nil, macroBonus, prefStatus
+            return ordered, nil, nil, macroBonus, prefStatus, activeChapter, horizonChapters
         else
             prefStatus = "exhausted"
         end
@@ -325,7 +354,7 @@ local function BuildClusterOrder(clusters, fromPos, snapshot, config, oracle, co
             macroBonus[c] = 0
         end
     end
-    return ordered, nil, nil, macroBonus, prefStatus
+    return ordered, nil, nil, macroBonus, prefStatus, activeChapter, horizonChapters
 end
 
 local function AreQuestPrereqsSatisfied(rec, doneNodes, snapshot, collapsed)
@@ -1208,7 +1237,10 @@ function RouteSolver:GetImmediateTurninUnlocks(turninQuestID, turninLoc, graph, 
     local results = {}
     local act = snapshot and snapshot.activeQuests
     local comp = snapshot and snapshot.completedQuests
-    local skippedQuests = CR.Config and CR.Config.charDb and CR.Config.charDb.skippedQuests
+    local sqLook, snLook, saqLook
+    if CR.Config and CR.Config.GetSkippedLookup then
+        sqLook, snLook, saqLook = CR.Config:GetSkippedLookup(act)
+    end
     local reps = snapshot and snapshot.reputations
 
     local queue = { { qID = turninQuestID, loc = turninLoc, hops = 0 } }
@@ -1278,7 +1310,9 @@ function RouteSolver:GetImmediateTurninUnlocks(turninQuestID, turninLoc, graph, 
                 and not (act and act[childQID] ~= nil)
                 and not (comp and comp[childQID] == true)
                 and not (doneNodes and (doneNodes["pickup:" .. tostring(childQID)] or doneNodes["turnin:" .. tostring(childQID)]))
-                and not (skippedQuests and skippedQuests[childQID] == true)
+                and not (sqLook and sqLook[childQID] == true)
+                and not (saqLook and saqLook[childQID] == true)
+                and not (snLook and snLook["pickup:" .. tostring(childQID)] == true)
             then
                 local childRec = graph.quests[childQID]
                 local stateOK = true
@@ -1839,6 +1873,7 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
                         if #cand == limit and isPrefixPrecedenceValid(cand) then
                             local candCost, candDF = evaluatePrefixCost(cand)
                             sopEvalCount = sopEvalCount + 1
+                            if maybeYield and (sopEvalCount % 2 == 0) then maybeYield() end
                             if candCost < (bestCost - effectiveMinSave(cand)) and preservesLocalHead(cand, candCost, candDF) then
                                 for k = 1, limit do
                                     orderedNodes[k] = cand[k]
@@ -1847,10 +1882,8 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
                                 bestDoubleFarm = candDF
                                 improved = true
                                 restartBlock = true
-                                if maybeYield and (sopEvalCount % 8 == 0) then maybeYield() end
                                 break
                             end
-                            if maybeYield and (sopEvalCount % 8 == 0) then maybeYield() end
                         else
                             sopSkipCount = sopSkipCount + 1
                             if maybeYield and (sopSkipCount % 128 == 0) then maybeYield() end
@@ -1884,7 +1917,7 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
                             bestDoubleFarm = candDF
                             improved = true
                         end
-                        if maybeYield and (sopEvalCount % 8 == 0) then maybeYield() end
+                        if maybeYield and (sopEvalCount % 2 == 0) then maybeYield() end
                     else
                         sopSkipCount = sopSkipCount + 1
                         if maybeYield and (sopSkipCount % 128 == 0) then maybeYield() end
@@ -2153,6 +2186,7 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
     local maybeYield = opts.maybeYield
     local skippedNodes = opts.skippedNodes or {}
     local skippedQuests = opts.skippedQuests or {}
+    local skippedActiveQuests = opts.skippedActiveQuests or {}
     local mode = (config and config.mode) or "auto"
     local preset = (config and config.autoPreset) or "leveling"
     if mode == "auto" and preset == "turnins" then
@@ -2166,11 +2200,13 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
 
     local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
     local minFloor = (pinnedID and orderedNodes[1] and orderedNodes[1].questID == pinnedID) and 2 or 1
+    local hoW = CR.Solver and CR.Solver.HorizonOrchestrator
+    local committedJourneyActive = (opts.committedJourneyActive == true)
 
     local function isBlockedNode(node, allowNonClosure)
         if not node or not node.id then return true end
         if skippedNodes[node.id] then return true end
-        if node.questID and skippedQuests[node.questID] then return true end
+        if node.questID and (skippedQuests[node.questID] or skippedActiveQuests[node.questID]) then return true end
         if not allowNonClosure and focusedOnly and node.questID and not closureSet[node.questID] then return true end
         return false
     end
@@ -2234,23 +2270,39 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                                 local doneBefore = buildDoneBefore(pos)
                                 if IsNodeSatisfied(tNode, doneBefore, graph, snapshot, collapsed) then
                                     local directSec = oracle:EstimateTravelSeconds(prevLoc, nextLoc, snapshot)
-                                    local legA = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot)
+                                    local legA, legAMode = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot)
                                     local legB = oracle:EstimateTravelSeconds(insLoc, nextLoc, snapshot)
                                     local detour = (legA + legB) - directSec
-                                    local standardOK = detour <= (self.EN_ROUTE_TURNIN_MAX_DETOUR_SEC or 30) and legA <= (directSec + 15)
-                                    local immediateOK = (pos == minFloor) and legA <= 15 and directSec >= 35 and detour <= 45
-                                    local preDepartOK = sameZoneIns
-                                        and (isZoneDeparture or directSec >= 75)
-                                        and legA <= (self.PRE_DEPARTURE_TURNIN_MAX_LEG_SEC or 45)
-                                        and detour <= (self.PRE_DEPARTURE_TURNIN_MAX_DETOUR_SEC or 90)
-                                        and legA <= (directSec * 0.65)
-                                    local zoneDepartOK = sameZoneIns
-                                        and isZoneDeparture
-                                        and directSec >= 120
-                                        and legA <= (self.ZONE_DEPARTURE_TURNIN_MAX_LEG_SEC or 90)
-                                        and detour <= (self.ZONE_DEPARTURE_TURNIN_MAX_DETOUR_SEC or 135)
-                                        and legA <= (directSec * 0.50)
-                                    if standardOK or immediateOK or preDepartOK or zoneDepartOK then
+                                    local badLegMode = (hoW and hoW.IsLongTransportMode and hoW:IsLongTransportMode(legAMode))
+                                        or (legAMode == "taxi")
+                                    local weaveOK = false
+                                    if not badLegMode then
+                                        if committedJourneyActive and pos == minFloor then
+                                            if hoW and hoW.CanInterruptWithEnRoute then
+                                                weaveOK = hoW:CanInterruptWithEnRoute(insLoc, legA, legAMode, detour, snapshot)
+                                            else
+                                                weaveOK = sameZoneIns
+                                                    and legA <= (self.COMMITTED_JOURNEY_EN_ROUTE_MAX_LEG_SEC or 45)
+                                                    and detour <= (self.COMMITTED_JOURNEY_EN_ROUTE_MAX_DETOUR_SEC or 30)
+                                            end
+                                        else
+                                            local standardOK = detour <= (self.EN_ROUTE_TURNIN_MAX_DETOUR_SEC or 30) and legA <= (directSec + 15)
+                                            local immediateOK = (pos == minFloor) and legA <= 15 and directSec >= 35 and detour <= 45
+                                            local preDepartOK = sameZoneIns
+                                                and (isZoneDeparture or directSec >= 75)
+                                                and legA <= (self.PRE_DEPARTURE_TURNIN_MAX_LEG_SEC or 45)
+                                                and detour <= (self.PRE_DEPARTURE_TURNIN_MAX_DETOUR_SEC or 90)
+                                                and legA <= (directSec * 0.65)
+                                            local zoneDepartOK = sameZoneIns
+                                                and isZoneDeparture
+                                                and directSec >= 120
+                                                and legA <= (self.ZONE_DEPARTURE_TURNIN_MAX_LEG_SEC or 90)
+                                                and detour <= (self.ZONE_DEPARTURE_TURNIN_MAX_DETOUR_SEC or 135)
+                                                and legA <= (directSec * 0.50)
+                                            weaveOK = standardOK or immediateOK or preDepartOK or zoneDepartOK
+                                        end
+                                    end
+                                    if weaveOK then
                                         local blockedBySibling = false
                                         if detour >= 5 and legA > 2.5 then
                                             local laterSlice = {}
@@ -2457,10 +2509,14 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                                             local doneBefore = buildDoneBefore(pos)
                                             if IsNodeSatisfied(pNode, doneBefore, graph, snapshot, collapsed) then
                                                 local directSec = oracle:EstimateTravelSeconds(prevLoc, nextLoc, snapshot)
-                                                local legA = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot)
+                                                local legA, legAMode = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot)
                                                 local legB = oracle:EstimateTravelSeconds(insLoc, nextLoc, snapshot)
                                                 local detour = (legA + legB) - directSec
-                                                if detour <= maxDetourSec and (detour <= baseDetour or legA <= maxLegSec) then
+                                                local badLegMode = (hoW and hoW.IsLongTransportMode and hoW:IsLongTransportMode(legAMode))
+                                                    or (legAMode == "taxi")
+                                                local committedOK = not (committedJourneyActive and pos == minFloor)
+                                                    or (hoW and hoW.CanInterruptWithEnRoute and hoW:CanInterruptWithEnRoute(insLoc, legA, legAMode, detour, snapshot))
+                                                if not badLegMode and committedOK and detour <= maxDetourSec and (detour <= baseDetour or legA <= maxLegSec) then
                                                     if not bestPos or detour < (bestDetour - betterMargin) then
                                                         bestDetour = detour
                                                         bestPos = pos
@@ -2552,12 +2608,23 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                                         local dB = LocationPairDistance(insLoc, nextLoc)
                                         if dDirect == math.huge or (dDirect >= 90 and (dA == math.huge or dB == math.huge or (dA + dB - dDirect) <= passYardsMax)) then
                                             local directSec = oracle:EstimateTravelSeconds(prevLoc, nextLoc, snapshot)
-                                            local legA = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot)
+                                            local legA, legAMode = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot)
                                             local legB = oracle:EstimateTravelSeconds(insLoc, nextLoc, snapshot)
                                             detour = (legA + legB) - directSec
+                                            if (hoW and hoW.IsLongTransportMode and hoW:IsLongTransportMode(legAMode))
+                                                or legAMode == "taxi"
+                                                or (committedJourneyActive and pos == minFloor and hoW and not hoW:CanInterruptWithEnRoute(insLoc, legA, legAMode, detour, snapshot))
+                                            then
+                                                detour = nil
+                                            end
                                         end
                                     elseif pos == 1 and dA <= 115 then
-                                        detour = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot)
+                                        local legA, legAMode = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot)
+                                        if not ((hoW and hoW.IsLongTransportMode and hoW:IsLongTransportMode(legAMode)) or legAMode == "taxi")
+                                            and (not committedJourneyActive or not hoW or hoW:CanInterruptWithEnRoute(insLoc, legA, legAMode, legA, snapshot))
+                                        then
+                                            detour = legA
+                                        end
                                     end
                                     if detour and detour <= passDetourMax and (not bestPassPos or detour < (bestPassDetour - 1.5)) then
                                         bestPassDetour = detour
@@ -2689,6 +2756,8 @@ function RouteSolver:WeaveNearbyFlightDiscoveries(orderedNodes, startPos, snapsh
 
     local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
     local minFloor = (pinnedID and orderedNodes[1] and orderedNodes[1].questID == pinnedID) and 2 or 1
+    local hoW = CR.Solver and CR.Solver.HorizonOrchestrator
+    local committedJourneyActive = (opts.committedJourneyActive == true)
 
     local existing = {}
     for _, n in ipairs(orderedNodes) do
@@ -2863,11 +2932,24 @@ function RouteSolver:ComputePrefixEditDistance(oldNodes, newNodes, horizon)
     return raw, raw / maxLen
 end
 
-function RouteSolver:EvaluatePlanSwitch(keptNodes, freshNodes, snapshot, oracle)
+function RouteSolver:EvaluatePlanSwitch(keptNodes, freshNodes, snapshot, oracle, opts)
     local oldHead = keptNodes and keptNodes[1]
     local newHead = freshNodes and freshNodes[1]
     if not oldHead or not newHead or not oracle or not snapshot or not snapshot.position then
         return { shouldSwitch = false, gainSec = 0, activationEnergy = math.huge, tier = 3, editDist = 0, editRatio = 0 }
+    end
+
+    local ho = CR.Solver and CR.Solver.HorizonOrchestrator
+    if opts and opts.committedJourneyEngaged == true then
+        local rawEdit, editRatio = self:ComputePrefixEditDistance(keptNodes, freshNodes, self.SWITCH_COST_PREFIX_HORIZON)
+        return {
+            shouldSwitch = false,
+            gainSec = 0,
+            activationEnergy = math.huge,
+            tier = 3,
+            editDist = rawEdit,
+            editRatio = editRatio,
+        }
     end
 
     local hCount = math.min(4, math.max(#keptNodes, #freshNodes))
@@ -2886,10 +2968,18 @@ function RouteSolver:EvaluatePlanSwitch(keptNodes, freshNodes, snapshot, oracle)
 
     local oldSec = prefixTravel(keptNodes)
     local newSec = prefixTravel(freshNodes)
-    local gainSec = oldSec - newSec
 
     local oldLoc = NodeLocation(oldHead)
     local newLoc = NodeLocation(newHead)
+    local oldHeadTravel, oldHeadMode = 0, "walk"
+    if oldLoc then
+        oldHeadTravel, oldHeadMode = oracle:EstimateTravelSeconds(snapshot.position, oldLoc, snapshot)
+    end
+    local newHeadTravel, newHeadMode = 0, "walk"
+    if newLoc then
+        newHeadTravel, newHeadMode = oracle:EstimateTravelSeconds(snapshot.position, newLoc, snapshot)
+    end
+
     local tier, baseEnergy = 3, self.SWITCH_COST_CROSS_CONTINENT_SEC or 270
     if oldLoc and newLoc then
         local oInst = oldLoc.instanceID or 1
@@ -2908,6 +2998,24 @@ function RouteSolver:EvaluatePlanSwitch(keptNodes, freshNodes, snapshot, oracle)
 
     local rawEdit, editRatio = self:ComputePrefixEditDistance(keptNodes, freshNodes, self.SWITCH_COST_PREFIX_HORIZON)
     local activationEnergy = baseEnergy + (self.SWITCH_COST_EDIT_WEIGHT_SEC or 90) * editRatio
+    local isLongOld = (ho and ho.IsLongTransportMode and ho:IsLongTransportMode(oldHeadMode)) == true
+    local crossContHead = oldLoc and newLoc and ((oldLoc.instanceID or 1) ~= (newLoc.instanceID or 1))
+    if newHeadMode == "hearth" and (crossContHead or isLongOld or (opts and opts.committedJourneyActive)) then
+        local revPen = (ho and ho.HEARTH_REVERSAL_SWITCH_PENALTY_SEC) or self.HEARTH_REVERSAL_SWITCH_PENALTY_SEC or 300
+        activationEnergy = activationEnergy + revPen + ((opts and opts.sunkSec) or 0)
+        local oldInFreshPrefix = false
+        for i = 1, math.min(hCount, #freshNodes) do
+            if freshNodes[i] and freshNodes[i].id == oldHead.id then
+                oldInFreshPrefix = true
+                break
+            end
+        end
+        if not oldInFreshPrefix then
+            newSec = newSec + math.min(180, oldHeadTravel or 0)
+        end
+    end
+
+    local gainSec = oldSec - newSec
     return {
         shouldSwitch = (gainSec > activationEnergy),
         gainSec = gainSec,
@@ -3036,6 +3144,8 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
 
     local skippedNodes = opts.skippedNodes or {}
     local skippedQuests = opts.skippedQuests or {}
+    local skippedActiveQuests = opts.skippedActiveQuests or {}
+    local stabYield = opts.maybeYield
     local graph = collapsed.graph
     local nodeStates = collapsed.nodeStates
     local oracle = opts.oracle or (CR.Navigation and CR.Navigation.TravelOracle)
@@ -3198,11 +3308,12 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
 
     local function isSkipped(id, qID)
         if id and skippedNodes[id] then return true end
-        if qID and skippedQuests[qID] then return true end
+        if qID and (skippedQuests[qID] or skippedActiveQuests[qID]) then return true end
         return false
     end
 
-    for _, prevNode in ipairs(prevPlan.orderedNodes) do
+    for pIdx, prevNode in ipairs(prevPlan.orderedNodes) do
+        if stabYield and (pIdx % 6 == 0) then stabYield() end
         local k = prevNode and prevNode.kind
         local isEphemeral = (k == "vendor" or k == "auction" or k == "bind_hearth" or k == "dead_release" or k == "corpse_run" or k == "spirit_healer" or k == "prof_trainer" or k == "prof_recipe")
         local dropNewlyAccepted = prevNode and prevNode.questID
@@ -3301,12 +3412,29 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
         freshPlan.originInstanceID = prevPlan.originInstanceID
     end
 
+    local hoS = CR.Solver and CR.Solver.HorizonOrchestrator
+    local headLocCached, freshHeadCached, freshLocCached = nil, freshNodes[1], nil
+    local headTravelCached, headModeCached = nil, nil
+    if oracle and snapshot and snapshot.position then
+        headLocCached = BestNodeLocation(head, snapshot.position, nil, oracle, snapshot, graph) or NodeLocation(head)
+        freshLocCached = freshHeadCached and (BestNodeLocation(freshHeadCached, snapshot.position, nil, oracle, snapshot, graph) or NodeLocation(freshHeadCached))
+        if headLocCached then
+            headTravelCached, headModeCached = oracle:EstimateTravelSeconds(snapshot.position, headLocCached, snapshot)
+        end
+    end
+    local committedActive, committedEngaged, committedSunkSec, updatedArc = false, false, 0, nil
+    if hoS and hoS.EvaluateCommittedArc and snapshot and snapshot.position then
+        committedActive, committedEngaged, committedSunkSec, updatedArc = hoS:EvaluateCommittedArc(
+            prevPlan, head, headLocCached, headTravelCached, headModeCached, freshLocCached, snapshot
+        )
+    end
+
     -- Continent-abandonment escape hatch: if player manually hearthed/teleported away from prev continent
-    if not inTransitSub and not (snapshot and snapshot.onTaxi) and prevPlan.originInstanceID then
-        local headLoc = NodeLocation(head)
+    if not committedActive and not inTransitSub and not (snapshot and snapshot.onTaxi) and prevPlan.originInstanceID then
+        local headLoc = headLocCached or NodeLocation(head)
         local headInst = headLoc and headLoc.instanceID
-        local freshHead = freshNodes[1]
-        local freshLoc = NodeLocation(freshHead)
+        local freshHead = freshHeadCached
+        local freshLoc = freshLocCached or NodeLocation(freshHead)
         local freshInst = freshLoc and freshLoc.instanceID
         if headInst and prevPlan.originInstanceID == headInst and curInst ~= headInst and freshInst == curInst then
             return freshPlan
@@ -3316,11 +3444,14 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
     -- Local-opportunity escape hatches: never keep a stale far-away head locked when much closer
     -- newly accepted / follow-up quests or local work exists in the current area.
     if not inTransitSub and not (snapshot and snapshot.onTaxi) and oracle and snapshot and snapshot.position and head.questID ~= pinnedID then
-        local headLoc = BestNodeLocation(head, snapshot.position, nil, oracle, snapshot, graph) or NodeLocation(head)
-        local freshHead = freshNodes[1]
-        local freshLoc = freshHead and (BestNodeLocation(freshHead, snapshot.position, nil, oracle, snapshot, graph) or NodeLocation(freshHead))
+        local headLoc = headLocCached or BestNodeLocation(head, snapshot.position, nil, oracle, snapshot, graph) or NodeLocation(head)
+        local freshHead = freshHeadCached
+        local freshLoc = freshLocCached or (freshHead and (BestNodeLocation(freshHead, snapshot.position, nil, oracle, snapshot, graph) or NodeLocation(freshHead)))
         if headLoc and freshLoc and freshHead.id ~= head.id then
-            local headTravel, headMode = oracle:EstimateTravelSeconds(snapshot.position, headLoc, snapshot)
+            local headTravel, headMode = headTravelCached, headModeCached
+            if not headTravel then
+                headTravel, headMode = oracle:EstimateTravelSeconds(snapshot.position, headLoc, snapshot)
+            end
             local freshTravel, freshMode = oracle:EstimateTravelSeconds(snapshot.position, freshLoc, snapshot)
             if headTravel and freshTravel then
                 if headMode == "hearth" and freshMode ~= "hearth"
@@ -3329,6 +3460,11 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
                 then
                     return freshPlan
                 end
+                local isFreshLongTransport = (hoS and hoS.IsLongTransportMode and hoS:IsLongTransportMode(freshMode)) == true
+                local freshSameZone = (freshLoc.uiMapID ~= nil and snapshot.position.uiMapID ~= nil
+                    and freshLoc.uiMapID == snapshot.position.uiMapID
+                    and (freshLoc.instanceID or 1) == (snapshot.position.instanceID or 1))
+                local blockEscapeHatches = committedActive and (committedEngaged or isFreshLongTransport or not freshSameZone)
                 local effHeadTravel = headTravel
                 if headMode == "hearth" then
                     local noHsSnap = {}
@@ -3341,117 +3477,120 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
                         effHeadTravel = headWalkTravel
                     end
                 end
-                if (next(newlyAcceptedQuests) ~= nil or next(followUpQuests) ~= nil)
-                    and freshTravel <= 40 and effHeadTravel >= 50 and freshTravel <= (effHeadTravel - 25)
-                then
-                    return freshPlan
-                end
-                if head.kind ~= "turnin" and freshHead.kind == "pickup" and freshLoc and freshLoc.uiMapID and snapshot.position.uiMapID
-                    and freshLoc.uiMapID == snapshot.position.uiMapID
-                then
-                    local hubR = self.HUB_SWEEP_RADIUS_YARDS or 195
-                    local dFreshHub = LocationPairDistance(snapshot.position, freshLoc)
-                    local dHeadHub = LocationPairDistance(snapshot.position, headLoc)
-                    if freshTravel <= 18 and dFreshHub <= hubR and effHeadTravel >= 32 and dHeadHub >= 240 then
-                        return freshPlan
-                    end
-                end
-                if head.kind == "pickup" and effHeadTravel >= 55
-                    and freshLoc.uiMapID and snapshot.position.uiMapID and freshLoc.uiMapID == snapshot.position.uiMapID
-                    and freshTravel <= 35 and freshTravel <= (effHeadTravel - 35)
-                then
-                    return freshPlan
-                end
-                if head.kind == "pickup" and freshHead.kind == "objective"
-                    and freshLoc.uiMapID and snapshot.position.uiMapID and freshLoc.uiMapID == snapshot.position.uiMapID
-                    and freshTravel <= 35 and effHeadTravel > (freshTravel + 5)
-                then
-                    local hRec = head.questID and graph.quests and graph.quests[head.questID]
-                    local hasOverlap = (hRec ~= nil) and (self:ComputePickupObjectiveOverlap(hRec, freshHead, graph) ~= nil)
-                    if not hasOverlap or effHeadTravel > (self.SYNERGY_MAX_PICKUP_TRAVEL_SEC or 120) then
-                        return freshPlan
-                    end
-                end
-                if freshHead.kind == "objective" and head.kind == "turnin"
-                    and freshHead.questID and freshHead.questID ~= head.questID
-                    and graph and graph.nodes and headTravel > 2.5
-                then
-                    local headTurnin = graph.nodes["turnin:" .. tostring(freshHead.questID)]
-                    local headTurnLoc = headTurnin and (BestNodeLocation(headTurnin, headLoc, nil, oracle, snapshot, graph) or NodeLocation(headTurnin))
-                    if headTurnin and NodesShareHubOrNPC(head, headLoc, headTurnin, headTurnLoc, self.HUB_BATCH_RADIUS_YARDS or 85) then
-                        local syn = self:EvaluateTurninUnlockSynergy(
-                            head, headLoc, { freshHead }, snapshot.position, graph, nil,
-                            snapshot, collapsed, oracle, snapshot, nil, headTravel, headMode
-                        )
-                        if not (syn and syn.hasSynergy) then
-                            return freshPlan
-                        end
-                    end
-                end
-                if freshHead.kind == "turnin" and freshTravel <= 45 then
-                    if head.kind ~= "turnin"
-                        and ((head.kind == "pickup" and freshLoc.uiMapID and snapshot.position.uiMapID and freshLoc.uiMapID == snapshot.position.uiMapID and freshTravel <= 35 and effHeadTravel >= (freshTravel + 10))
-                            or (effHeadTravel >= 60 and freshTravel <= (effHeadTravel - 30)))
+                if not blockEscapeHatches then
+                    if not isFreshLongTransport
+                        and (next(newlyAcceptedQuests) ~= nil or next(followUpQuests) ~= nil)
+                        and freshTravel <= 40 and effHeadTravel >= 50 and freshTravel <= (effHeadTravel - 25)
                     then
                         return freshPlan
                     end
-                    if head.kind == "turnin"
-                        and freshLoc.uiMapID and snapshot.position.uiMapID and freshLoc.uiMapID == snapshot.position.uiMapID
-                        and (not headLoc.uiMapID or headLoc.uiMapID ~= snapshot.position.uiMapID or effHeadTravel >= 90)
-                        and freshTravel <= (effHeadTravel - 35)
+                    if head.kind ~= "turnin" and freshHead.kind == "pickup" and freshSameZone then
+                        local hubR = self.HUB_SWEEP_RADIUS_YARDS or 195
+                        local dFreshHub = LocationPairDistance(snapshot.position, freshLoc)
+                        local dHeadHub = LocationPairDistance(snapshot.position, headLoc)
+                        if freshTravel <= 18 and dFreshHub <= hubR and effHeadTravel >= 32 and dHeadHub >= 240 then
+                            return freshPlan
+                        end
+                    end
+                    if head.kind == "pickup" and effHeadTravel >= 55
+                        and freshSameZone
+                        and freshTravel <= 35 and freshTravel <= (effHeadTravel - 35)
                     then
                         return freshPlan
                     end
-                end
-                if freshHead.kind == "turnin"
-                    and freshLoc.uiMapID and snapshot.position.uiMapID
-                    and freshLoc.uiMapID == snapshot.position.uiMapID
-                    and (not headLoc.uiMapID or headLoc.uiMapID ~= snapshot.position.uiMapID)
-                    and effHeadTravel >= 120
-                    and freshTravel <= (self.ZONE_DEPARTURE_TURNIN_MAX_LEG_SEC or 90)
-                    and freshTravel <= (effHeadTravel * 0.50)
-                then
-                    return freshPlan
-                end
-                local headGeoMeasured = oracle.LookupGeodesicWalkYards and oracle:LookupGeodesicWalkYards(snapshot.position, headLoc)
-                if type(headGeoMeasured) == "number" and headGeoMeasured > 0
-                    and effHeadTravel >= 110
-                    and freshTravel <= (effHeadTravel - 55)
-                    and freshTravel <= (effHeadTravel * 0.65)
-                then
-                    return freshPlan
-                end
-                if freshTravel <= (effHeadTravel - 35) then
-                    local evalSwitch = self:EvaluatePlanSwitch(kept, freshNodes, snapshot, oracle)
-                    if evalSwitch then
-                        if evalSwitch.tier >= 2 and evalSwitch.shouldSwitch then
+                    if head.kind == "pickup" and freshHead.kind == "objective"
+                        and freshSameZone
+                        and freshTravel <= 35 and effHeadTravel > (freshTravel + 5)
+                    then
+                        local hRec = head.questID and graph.quests and graph.quests[head.questID]
+                        local hasOverlap = (hRec ~= nil) and (self:ComputePickupObjectiveOverlap(hRec, freshHead, graph) ~= nil)
+                        if not hasOverlap or effHeadTravel > (self.SYNERGY_MAX_PICKUP_TRAVEL_SEC or 120) then
                             return freshPlan
                         end
-                        -- Pure reorder of already-committed turn-ins (e.g. [Haze of Evil, A Better Ingredient] ->
-                        -- [A Better Ingredient, Haze of Evil]) or abandoning a committed taxi leg for a faster local walk:
-                        -- allow Tier-1 switch when total prefix savings >= 60s without breaking general Tier-1 stability (Test 28).
-                        local bothTurnins = (head.kind == "turnin" and freshHead.kind == "turnin")
-                        local abandonedTaxi = (headMode == "taxi" and freshMode ~= "taxi")
-                        if bothTurnins or abandonedTaxi then
-                            local freshInKept = false
-                            for k = 2, math.min(6, #kept) do
-                                if kept[k] and kept[k].id == freshHead.id then
-                                    freshInKept = true
-                                    break
-                                end
+                    end
+                    if freshHead.kind == "objective" and head.kind == "turnin"
+                        and freshHead.questID and freshHead.questID ~= head.questID
+                        and graph and graph.nodes and headTravel > 2.5
+                    then
+                        local headTurnin = graph.nodes["turnin:" .. tostring(freshHead.questID)]
+                        local headTurnLoc = headTurnin and (BestNodeLocation(headTurnin, headLoc, nil, oracle, snapshot, graph) or NodeLocation(headTurnin))
+                        if headTurnin and NodesShareHubOrNPC(head, headLoc, headTurnin, headTurnLoc, self.HUB_BATCH_RADIUS_YARDS or 85) then
+                            local syn = self:EvaluateTurninUnlockSynergy(
+                                head, headLoc, { freshHead }, snapshot.position, graph, nil,
+                                snapshot, collapsed, oracle, snapshot, nil, headTravel, headMode
+                            )
+                            if not (syn and syn.hasSynergy) then
+                                return freshPlan
                             end
-                            local headInFresh = false
-                            if freshInKept then
-                                for k = 2, math.min(6, #freshNodes) do
-                                    if freshNodes[k] and freshNodes[k].id == head.id then
-                                        headInFresh = true
+                        end
+                    end
+                    if not isFreshLongTransport and freshSameZone and freshHead.kind == "turnin" and freshTravel <= 45 then
+                        if head.kind ~= "turnin"
+                            and ((head.kind == "pickup" and freshTravel <= 35 and effHeadTravel >= (freshTravel + 10))
+                                or (effHeadTravel >= 60 and freshTravel <= (effHeadTravel - 30)))
+                        then
+                            return freshPlan
+                        end
+                        if head.kind == "turnin"
+                            and (not headLoc.uiMapID or headLoc.uiMapID ~= snapshot.position.uiMapID or effHeadTravel >= 90)
+                            and freshTravel <= (effHeadTravel - 35)
+                        then
+                            return freshPlan
+                        end
+                    end
+                    if freshHead.kind == "turnin"
+                        and freshSameZone
+                        and (not headLoc.uiMapID or headLoc.uiMapID ~= snapshot.position.uiMapID)
+                        and effHeadTravel >= 120
+                        and freshTravel <= (self.ZONE_DEPARTURE_TURNIN_MAX_LEG_SEC or 90)
+                        and freshTravel <= (effHeadTravel * 0.50)
+                    then
+                        return freshPlan
+                    end
+                    local headGeoMeasured = oracle.LookupGeodesicWalkYards and oracle:LookupGeodesicWalkYards(snapshot.position, headLoc)
+                    if not isFreshLongTransport and type(headGeoMeasured) == "number" and headGeoMeasured > 0
+                        and effHeadTravel >= 110
+                        and freshTravel <= (effHeadTravel - 55)
+                        and freshTravel <= (effHeadTravel * 0.65)
+                    then
+                        return freshPlan
+                    end
+                    if freshTravel <= (effHeadTravel - 35) then
+                        local evalSwitch = self:EvaluatePlanSwitch(kept, freshNodes, snapshot, oracle, {
+                            committedJourneyActive = committedActive,
+                            committedJourneyEngaged = committedEngaged,
+                            sunkSec = committedSunkSec,
+                        })
+                        if evalSwitch then
+                            if evalSwitch.tier >= 2 and evalSwitch.shouldSwitch then
+                                return freshPlan
+                            end
+                            -- Pure reorder of already-committed turn-ins (e.g. [Haze of Evil, A Better Ingredient] ->
+                            -- [A Better Ingredient, Haze of Evil]) or abandoning a committed taxi leg for a faster local walk:
+                            -- allow Tier-1 switch when total prefix savings >= 60s without breaking general Tier-1 stability (Test 28).
+                            local bothTurnins = (head.kind == "turnin" and freshHead.kind == "turnin")
+                            local abandonedTaxi = (headMode == "taxi" and freshMode ~= "taxi")
+                            if (bothTurnins or abandonedTaxi) and not isFreshLongTransport then
+                                local freshInKept = false
+                                for k = 2, math.min(6, #kept) do
+                                    if kept[k] and kept[k].id == freshHead.id then
+                                        freshInKept = true
                                         break
                                     end
                                 end
-                            end
-                            local reorderThresh = self.SWITCH_COST_SAME_ZONE_SEC or 60
-                            if freshInKept and headInFresh and (evalSwitch.gainSec or 0) >= reorderThresh then
-                                return freshPlan
+                                local headInFresh = false
+                                if freshInKept then
+                                    for k = 2, math.min(6, #freshNodes) do
+                                        if freshNodes[k] and freshNodes[k].id == head.id then
+                                            headInFresh = true
+                                            break
+                                        end
+                                    end
+                                end
+                                local reorderThresh = self.SWITCH_COST_SAME_ZONE_SEC or 60
+                                if freshInKept and headInFresh and (evalSwitch.gainSec or 0) >= reorderThresh then
+                                    return freshPlan
+                                end
                             end
                         end
                     end
@@ -3548,12 +3687,26 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
                             local nextLoc = nextNode and (BestNodeLocation(nextNode, prevLoc, nil, oracle, snapshot) or NodeLocation(nextNode))
                             local insLoc = BestNodeLocation(fNode, prevLoc, nextLoc, oracle, snapshot) or fLoc
                             local detour
+                            local legASec, legAMode
                             if prevLoc and nextLoc then
-                                detour = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot)
+                                local legA, mA = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot)
+                                legASec, legAMode = legA, mA
+                                detour = legA
                                     + oracle:EstimateTravelSeconds(insLoc, nextLoc, snapshot)
                                     - oracle:EstimateTravelSeconds(prevLoc, nextLoc, snapshot)
                             elseif prevLoc then
-                                detour = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot)
+                                local legA, mA = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot)
+                                legASec, legAMode = legA, mA
+                                detour = legA
+                            end
+                            if detour and pos == 1 then
+                                if hoS and hoS.IsLongTransportMode and hoS:IsLongTransportMode(legAMode) then
+                                    detour = nil
+                                elseif committedActive then
+                                    if not (hoS and hoS.CanInterruptWithEnRoute and hoS:CanInterruptWithEnRoute(insLoc, legASec, legAMode, detour, snapshot)) then
+                                        detour = nil
+                                    end
+                                end
                             end
                             if detour and isFrontEligible then
                                 if pos == 1 and prevLoc and oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot) <= 6 then
@@ -3619,9 +3772,11 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
     if not isTurninAll and oracle and snapshot and snapshot.position and #kept >= 1 then
         kept = self:WeaveEnRouteTurninsAndPickups(kept, snapshot.position, collapsed, snapshot, freshPlan, oracle, {
             isStabilize = true,
+            committedJourneyActive = committedActive,
             maybeYield = maybeYield,
             skippedNodes = skippedNodes,
             skippedQuests = skippedQuests,
+            skippedActiveQuests = skippedActiveQuests,
             closureSet = freshPlan.closureSet,
         })
     end
@@ -3640,6 +3795,14 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
             local pLoc = NodeLocation(kept[promIdx])
             allowPromo = (pLoc and pLoc.uiMapID == freshPlan.preferredStartZoneID) == true
         end
+        if allowPromo and committedActive then
+            local pLoc = NodeLocation(kept[promIdx])
+            local pTravel, pMode = nil, nil
+            if oracle and pLoc and snapshot and snapshot.position then
+                pTravel, pMode = oracle:EstimateTravelSeconds(snapshot.position, pLoc, snapshot)
+            end
+            allowPromo = (hoS and hoS.CanInterruptWithEnRoute and hoS:CanInterruptWithEnRoute(pLoc, pTravel, pMode, pTravel, snapshot)) == true
+        end
         if allowPromo then
             local promoted = table.remove(kept, promIdx)
             table.insert(kept, 1, promoted)
@@ -3650,6 +3813,21 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
     freshPlan.orderedNodes = kept
     freshPlan.originInstanceID = prevPlan.originInstanceID or freshPlan.originInstanceID
     freshPlan.committedPreserved = true
+    if not freshPlan.activeChapter and prevPlan.activeChapter then
+        freshPlan.activeChapter = (hoS and hoS.CloneChapter) and hoS:CloneChapter(prevPlan.activeChapter) or prevPlan.activeChapter
+    end
+    if committedActive and updatedArc then
+        local targetInHeadWindow = false
+        for i = 1, math.min(3, #kept) do
+            if kept[i] and kept[i].id == updatedArc.targetNodeID then
+                targetInHeadWindow = true
+                break
+            end
+        end
+        if targetInHeadWindow then
+            freshPlan.activeJourneyCommitment = updatedArc
+        end
+    end
     return freshPlan
 end
 
@@ -3658,7 +3836,14 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
     if oracle and oracle.ClearCache then oracle:ClearCache(true, true) end
     local budgetMs = (config and config.solverBudgetMs) or 6.5
     local activeBudgetMs = budgetMs
-    local curYieldFn = nil
+    local sliceStart = (_G.debugprofilestop and _G.debugprofilestop()) or 0
+    local function maybeYield()
+        if _G.debugprofilestop and (_G.debugprofilestop() - sliceStart) >= activeBudgetMs then
+            coroutine.yield()
+            sliceStart = _G.debugprofilestop()
+        end
+    end
+    local curYieldFn = maybeYield
     local job = {
         status = "running",
         progress = 0,
@@ -3667,14 +3852,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
     }
 
     local co = coroutine.create(function()
-        local sliceStart = (_G.debugprofilestop and _G.debugprofilestop()) or 0
-        local function maybeYield()
-            if _G.debugprofilestop and (_G.debugprofilestop() - sliceStart) >= activeBudgetMs then
-                coroutine.yield()
-                sliceStart = _G.debugprofilestop()
-            end
-        end
-        curYieldFn = maybeYield
+        sliceStart = (_G.debugprofilestop and _G.debugprofilestop()) or 0
 
         local initialPos = (snapshot and snapshot.position) or { uiMapID = 1448, instanceID = 1, x = 0, y = 0 }
         local curPos = initialPos
@@ -3689,11 +3867,11 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
 
         setProgress(0.03)
         job.stage = "macro"
-        local orderedClusters, closureSet, dungeonSpec, macroClusterBonus, prefZoneStatus
+        local orderedClusters, closureSet, dungeonSpec, macroClusterBonus, prefZoneStatus, activeChapter, horizonChapters
         local isPostDungeonTurnin = false
         local isDungeonDoneOrUnselected = false
         if not isTurninAll then
-            orderedClusters, closureSet, dungeonSpec, macroClusterBonus, prefZoneStatus = BuildClusterOrder(clusters, curPos, snapshot, config, oracle, collapsed, maybeYield)
+            orderedClusters, closureSet, dungeonSpec, macroClusterBonus, prefZoneStatus, activeChapter, horizonChapters = BuildClusterOrder(clusters, curPos, snapshot, config, oracle, collapsed, maybeYield)
             maybeYield()
             isPostDungeonTurnin = (dungeonSpec and dungeonSpec.postDungeonTurnin == true) == true
             isDungeonDoneOrUnselected = (dungeonSpec and (dungeonSpec.dungeonCompleted == true or dungeonSpec.noDungeonSelected == true)) == true
@@ -3762,12 +3940,18 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         -- Tier 0: Guarantee local active quest objectives and same-zone ready turn-ins enter candidates even beyond top-25 clusters
         if not isTurninAll and not isDungeonDoneOrUnselected and not dungeonSpec and not focusedClosureOnly then
             local activeQ = snapshot and snapshot.activeQuests
-            local skippedQuests = CR.Config and CR.Config.charDb and CR.Config.charDb.skippedQuests
-            local skippedNodes = config and config.stabilize and config.stabilize.skippedNodes
+            local sqLook, snLook, saqLook
+            if CR.Config and CR.Config.GetSkippedLookup then
+                sqLook, snLook, saqLook = CR.Config:GetSkippedLookup(activeQ)
+            end
+            local stabCfg = config and config.stabilize
+            local skippedQuests = (stabCfg and stabCfg.skippedQuests) or sqLook
+            local skippedNodes = (stabCfg and stabCfg.skippedNodes) or snLook
+            local skippedActiveQuests = (stabCfg and stabCfg.skippedActiveQuests) or saqLook
             local function tryAddGuaranteedNode(node, allowPendingTurnin)
                 if not node or not node.id or seenNode[node.id] then return end
                 if skippedNodes and skippedNodes[node.id] then return end
-                if node.questID and skippedQuests and skippedQuests[node.questID] then return end
+                if node.questID and ((skippedQuests and skippedQuests[node.questID]) or (skippedActiveQuests and skippedActiveQuests[node.questID])) then return end
                 local st = collapsed.nodeStates and collapsed.nodeStates[node.id]
                 local stOk = st and not st.suppressed
                     and (st.status == "ready" or (allowPendingTurnin and node.kind == "turnin" and st.status == "pending" and st.reason == "objectives_incomplete"))
@@ -4162,9 +4346,23 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                     and (not initialPos.uiMapID or not rCurPos.uiMapID or initialPos.uiMapID == rCurPos.uiMapID)
                     and LocationPairDistance(initialPos, rCurPos) <= (hubSweepRadius + 65)
                 local guidLive = CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
+                local stepEval = {}
+                local satSet = (not isTurninAll and rCurPos) and {} or nil
+                local satHubNodes = useNeuralPolicy and {} or nil
+                local hsReadyEval = evalSnap and evalSnap.hearthReady == true
+                local preScanCount = 0
                 if not isTurninAll and rCurPos then
                     for _, cand in ipairs(remaining) do
-                        if cand and cand.questID and IsNodeSatisfied(cand, doneNodes, collapsed.graph, snapshot, collapsed) then
+                        if cand and IsNodeSatisfied(cand, doneNodes, collapsed.graph, snapshot, collapsed) then
+                            satSet[cand] = true
+                            if cand.questID then
+                                preScanCount = preScanCount + 1
+                                if satHubNodes and (cand.kind == "pickup" or cand.kind == "turnin") then
+                                satHubNodes[#satHubNodes + 1] = {
+                                    node = cand,
+                                    loc = (#(cand.locations or {}) == 1 and cand.locations[1]) or BestNodeLocation(cand, rCurPos, nil, oracle, evalSnap, collapsed.graph),
+                                }
+                            end
                             local isActObj = cand.kind == "objective" and snapshot and snapshot.activeQuests and snapshot.activeQuests[cand.questID] ~= nil
                             if (not hasLocalActiveWorkInZone or useNeuralPolicy) and (isActObj or cand.kind == "turnin") then
                                 local cloc = BestNodeLocation(cand, rCurPos, nil, oracle, evalSnap, collapsed.graph)
@@ -4179,8 +4377,11 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                         end
                                     end
                                     local tCand, mCand = nil, nil
-                                    if useNeuralPolicy or dCand <= 450 then
+                                    local needEst = (dCand <= 450)
+                                        or (useNeuralPolicy and (minExecTravelSec == math.huge or hsReadyEval or (dCand / 12.5) <= (minExecTravelSec + 25)))
+                                    if needEst then
                                         tCand, mCand = oracle:EstimateTravelSeconds(rCurPos, cloc, evalSnap)
+                                        stepEval[cand] = { loc = cloc, t = tCand, mode = mCand }
                                         if tCand and tCand < minExecTravelSec then
                                             minExecTravelSec = tCand
                                         end
@@ -4206,9 +4407,12 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                     local ploc = BestNodeLocation(cand, rCurPos, nil, oracle, evalSnap, collapsed.graph)
                                     if ploc and (not rCurPos.uiMapID or not ploc.uiMapID or ploc.uiMapID == rCurPos.uiMapID) then
                                         local dPick = LocationPairDistance(rCurPos, ploc)
-                                        local tPick = nil
-                                        if useNeuralPolicy or (dPick <= hubSweepRadius and dPick < minLocalHubPickupDist) then
-                                            tPick = oracle:EstimateTravelSeconds(rCurPos, ploc, evalSnap)
+                                        local tPick, mPick = nil, nil
+                                        local needEst = (dPick <= hubSweepRadius and dPick < minLocalHubPickupDist)
+                                            or (useNeuralPolicy and (minExecTravelSec == math.huge or hsReadyEval or (dPick / 12.5) <= (minExecTravelSec + 25)))
+                                        if needEst then
+                                            tPick, mPick = oracle:EstimateTravelSeconds(rCurPos, ploc, evalSnap)
+                                            stepEval[cand] = { loc = ploc, t = tPick, mode = mPick }
                                             if tPick and tPick < minExecTravelSec then
                                                 minExecTravelSec = tPick
                                             end
@@ -4217,7 +4421,10 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                             end
                                         end
                                         if nearInitHub and LocationPairDistance(initialPos, ploc) <= hubSweepRadius then
-                                            tPick = tPick or oracle:EstimateTravelSeconds(rCurPos, ploc, evalSnap)
+                                            if not tPick then
+                                                tPick, mPick = oracle:EstimateTravelSeconds(rCurPos, ploc, evalSnap)
+                                                stepEval[cand] = { loc = ploc, t = tPick, mode = mPick }
+                                            end
                                             if tPick and tPick <= 24 then
                                                 hasRemainingInitHubPickup = true
                                                 remInitHubCount = remInitHubCount + 1
@@ -4228,34 +4435,34 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                             elseif useNeuralPolicy and cand.kind == "objective" then
                                 local oloc = BestNodeLocation(cand, rCurPos, nil, oracle, evalSnap, collapsed.graph)
                                 if oloc then
-                                    local tO = oracle:EstimateTravelSeconds(rCurPos, oloc, evalSnap)
-                                    if tO and tO < minExecTravelSec then minExecTravelSec = tO end
+                                    local sameMapO = (not rCurPos.uiMapID or not oloc.uiMapID or oloc.uiMapID == rCurPos.uiMapID)
+                                    local dObj = sameMapO and LocationPairDistance(rCurPos, oloc) or 0
+                                    if minExecTravelSec == math.huge or hsReadyEval or not sameMapO or (dObj / 12.5) <= (minExecTravelSec + 25) then
+                                        local tO, mO = oracle:EstimateTravelSeconds(rCurPos, oloc, evalSnap)
+                                        stepEval[cand] = { loc = oloc, t = tO, mode = mO }
+                                        if tO and tO < minExecTravelSec then minExecTravelSec = tO end
+                                    end
                                 end
                             end
+                            if maybeYield and (preScanCount % 2 == 0) then maybeYield() end
+                        end
                         end
                     end
                 end
                 if minExecTravelSec == math.huge then minExecTravelSec = 0 end
-                local satHubNodes = nil
-                if useNeuralPolicy then
-                    satHubNodes = {}
-                    for _, cand in ipairs(remaining) do
-                        if cand and cand.questID and (cand.kind == "pickup" or cand.kind == "turnin")
-                            and IsNodeSatisfied(cand, doneNodes, collapsed.graph, snapshot, collapsed)
-                        then
-                            satHubNodes[#satHubNodes + 1] = {
-                                node = cand,
-                                loc = (#(cand.locations or {}) == 1 and cand.locations[1]) or BestNodeLocation(cand, rCurPos, nil, oracle, evalSnap, collapsed.graph),
-                            }
-                        end
-                    end
-                end
                 for i, node in ipairs(remaining) do
                     local qDelta = QuestLogDelta(node, collapsed.graph, snapshot)
                     local capBlocked = enforceCapGate and qDelta > 0 and (simLogCount + qDelta) > logCap
-                    if not capBlocked and IsNodeSatisfied(node, doneNodes, collapsed.graph, snapshot, collapsed) then
-                        local loc = BestNodeLocation(node, rCurPos, nil, oracle, evalSnap, collapsed.graph) or rCurPos
-                        local t, mode = oracle:EstimateTravelSeconds(rCurPos, loc, evalSnap)
+                    local isSat = (not capBlocked) and ((satSet and satSet[node] == true) or (satSet == nil and IsNodeSatisfied(node, doneNodes, collapsed.graph, snapshot, collapsed)))
+                    if isSat then
+                        local se = stepEval[node]
+                        local loc = (se and se.loc) or BestNodeLocation(node, rCurPos, nil, oracle, evalSnap, collapsed.graph) or rCurPos
+                        local t, mode
+                        if se and se.t ~= nil then
+                            t, mode = se.t, se.mode
+                        else
+                            t, mode = oracle:EstimateTravelSeconds(rCurPos, loc, evalSnap)
+                        end
                         local cost
                         if isTurninAll then
                             local hubBonus = (loc and LocationPairDistance(rCurPos, loc) <= self.HUB_BATCH_RADIUS_YARDS) and -1.5 or 0
@@ -4680,7 +4887,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                             secondIdx, secondCost = i, cost
                         end
                         rolloutEvalCount = rolloutEvalCount + 1
-                        if (rolloutEvalCount % 6 == 0) then maybeYield() end
+                        if maybeYield and (rolloutEvalCount % 2 == 0) then maybeYield() end
                     end
                 end
                 if #seq == 0 and not forcedFirstId and useNeuralPolicy and bestIdx and secondIdx
@@ -4779,6 +4986,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                         if type(preYards) == "number" and preYards > 0 then
                             oracle:RecordGeodesicWalkYards(wFromStep, stepCands[si].wLoc, preYards)
                             anyFreshStep = true
+                            if maybeYield and (si % 2 == 0) then maybeYield() end
                         elseif hasLiveGeo and (not (useNeuralFastPath and stepPrebuiltGeo)) and liveStepUsed < stepBudget then
                             local _, fresh = tp:MeasureGeodesicWalkYards(wFromStep, stepCands[si].wLoc, noHearthSnap, maybeYield, interStepBatchCache)
                             if fresh then
@@ -4786,6 +4994,8 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                 interStepProbes = interStepProbes + 1
                             end
                             liveStepUsed = liveStepUsed + 1
+                            maybeYield()
+                        elseif maybeYield and (si % 2 == 0) then
                             maybeYield()
                         end
                     end
@@ -5042,6 +5252,8 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             activeQuestIDs = activeQuestIDs,
             hearthReservation = hearthReservation,
             totalSeconds = totalSeconds,
+            activeChapter = activeChapter,
+            horizonChapters = horizonChapters,
         }
 
         local stab = config and config.stabilize
@@ -5057,6 +5269,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                 modeSignature = stab.modeSignature,
                 skippedNodes = stab.skippedNodes,
                 skippedQuests = stab.skippedQuests,
+                skippedActiveQuests = stab.skippedActiveQuests,
                 acceptedQuests = stab.acceptedQuests,
                 turnedInQuests = stab.turnedInQuests,
                 oracle = oracle,
@@ -5084,6 +5297,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         local prof = CR.Profiler
         local stageName = self.stage or "step"
         local st0, sm0 = prof and prof:Begin("RouteSolver:Step", true)
+        sliceStart = (_G.debugprofilestop and _G.debugprofilestop()) or 0
         if oracle then oracle._activeYieldFn = curYieldFn end
         local ok, res = coroutine.resume(co)
         if oracle and oracle._activeYieldFn == curYieldFn then oracle._activeYieldFn = nil end
@@ -5292,9 +5506,11 @@ function RouteSolver:IsNodeExecutableNow(node, graph, snapshot, collapsed)
     local isComp = (compQ and compQ[qID] == true)
         or (CR.Compat and CR.Compat.QuestAPI and CR.Compat.QuestAPI.IsQuestCompleted and CR.Compat.QuestAPI:IsQuestCompleted(qID) == true)
     if isComp then return false end
-    local skippedNodes = CR.Config and CR.Config.charDb and CR.Config.charDb.skippedNodes
-    local skippedQuests = CR.Config and CR.Config.charDb and CR.Config.charDb.skippedQuests
-    if (skippedNodes and skippedNodes[node.id]) or (skippedQuests and skippedQuests[qID]) then
+    local sqLook, snLook, saqLook
+    if CR.Config and CR.Config.GetSkippedLookup then
+        sqLook, snLook, saqLook = CR.Config:GetSkippedLookup(activeQ)
+    end
+    if (snLook and snLook[node.id]) or (sqLook and sqLook[qID]) or (saqLook and saqLook[qID]) then
         return false
     end
 
@@ -5361,12 +5577,17 @@ function RouteSolver:HasUnmodeledTurninUnlocks(questID, presentQuestSet, graph, 
     end
     local activeQ = snapshot and snapshot.activeQuests
     local compQ = snapshot and snapshot.completedQuests
-    local skippedQuests = CR.Config and CR.Config.charDb and CR.Config.charDb.skippedQuests
+    local sqLook, snLook, saqLook
+    if CR.Config and CR.Config.GetSkippedLookup then
+        sqLook, snLook, saqLook = CR.Config:GetSkippedLookup(activeQ)
+    end
     for _, cid in ipairs(SortedNumericKeys(candSet)) do
         if not (presentQuestSet and presentQuestSet[cid])
             and not (activeQ and activeQ[cid] ~= nil)
             and not (compQ and compQ[cid] == true)
-            and not (skippedQuests and skippedQuests[cid] == true)
+            and not (sqLook and sqLook[cid] == true)
+            and not (saqLook and saqLook[cid] == true)
+            and not (snLook and snLook["pickup:" .. tostring(cid)] == true)
         then
             local cRec = graph.quests[cid]
             if cRec and IsQuestNewlyUnlockedByTurnin(cRec, questID, {}, snapshot, questID, tRec) then
@@ -5415,12 +5636,19 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
 
     local lc = CR.Graph and CR.Graph.LiveCollapse
     if not lc then return nil, "no_live_collapse" end
-    local skippedQuests = opts.skippedQuests or (CR.Config and CR.Config.charDb and CR.Config.charDb.skippedQuests) or {}
-    local skippedNodes = opts.skippedNodes or (CR.Config and CR.Config.charDb and CR.Config.charDb.skippedNodes) or {}
+    local actQ = snapshot and snapshot.activeQuests
+    local cfgSQ, cfgSN, cfgSAQ = nil, nil, nil
+    if CR.Config and CR.Config.GetSkippedLookup then
+        cfgSQ, cfgSN, cfgSAQ = CR.Config:GetSkippedLookup(actQ)
+    end
+    local skippedQuests = opts.skippedQuests or cfgSQ or {}
+    local skippedNodes = opts.skippedNodes or cfgSN or {}
+    local skippedActiveQuests = opts.skippedActiveQuests or cfgSAQ or {}
     local collapsed = lc:Collapse(graph, snapshot, {
         allowRepeatable = (preset == "reputation"),
         skippedQuests = skippedQuests,
         skippedNodes = skippedNodes,
+        skippedActiveQuests = skippedActiveQuests,
     })
     local nodeStates = collapsed.nodeStates or {}
     local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
@@ -5434,7 +5662,7 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
     local presentIDs = {}
     local presentQuestSet = {}
     local function isSkipped(id, qID)
-        return (id and skippedNodes[id] == true) or (qID and skippedQuests[qID] == true)
+        return (id and skippedNodes[id] == true) or (qID and (skippedQuests[qID] == true or skippedActiveQuests[qID] == true))
     end
     for _, prevNode in ipairs(prevPlan.orderedNodes) do
         local k = prevNode and prevNode.kind
@@ -5613,8 +5841,10 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
         if oracle and curPos and #kept >= 1 then
             kept = self:WeaveEnRouteTurninsAndPickups(kept, curPos, collapsed, snapshot, prevPlan, oracle, {
                 isStabilize = true,
+                committedJourneyActive = (prevPlan.activeJourneyCommitment ~= nil),
                 skippedNodes = skippedNodes,
                 skippedQuests = skippedQuests,
+                skippedActiveQuests = skippedActiveQuests,
                 closureSet = prevPlan.closureSet,
             })
         end
@@ -5739,5 +5969,18 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
     repaired.activeQuestIDs = ExtractActiveQuestIDs(snapshot)
     repaired.modeSignature = modeSig
     repaired._partialChainCount = partialCount + 1
+    local hoP = CR.Solver and CR.Solver.HorizonOrchestrator
+    if prevPlan.activeJourneyCommitment then
+        local targetInHeadWindow = false
+        for i = 1, math.min(3, #kept) do
+            if kept[i] and kept[i].id == prevPlan.activeJourneyCommitment.targetNodeID then
+                targetInHeadWindow = true
+                break
+            end
+        end
+        repaired.activeJourneyCommitment = targetInHeadWindow
+            and ((hoP and hoP.CloneTransitArc) and hoP:CloneTransitArc(prevPlan.activeJourneyCommitment) or prevPlan.activeJourneyCommitment)
+            or nil
+    end
     return repaired, "partial_repaired"
 end
