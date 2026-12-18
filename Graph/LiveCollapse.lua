@@ -42,6 +42,13 @@ LiveCollapse.DIRECT_TURNIN_COUNTS = {
     [22529] = 30, -- Savage Frond
 }
 
+LiveCollapse.DIRECT_TURNIN_QUEST_COUNTS = {
+    [4144]  = 3,  -- Bloodpetal Sprouts (Alliance, Muigin)
+    [4148]  = 3,  -- Bloodpetal Zapper (Horde, Larion)
+    [5150]  = 15, -- Dadanga is Hungry! (Repeatable, Spraggle Frock)
+    [93925] = 8,  -- Beads for Brerufa (Deadwood Tribal Beads)
+}
+
 function LiveCollapse:GetBagItemCount(itemID, snapshot)
     if type(itemID) ~= "number" or itemID <= 0 then return 0 end
     if snapshot and snapshot.bagItems and snapshot.bagItems[itemID] ~= nil then
@@ -66,6 +73,12 @@ function LiveCollapse:GetRequiredItemCount(objOrNode, rec)
         itemID = objOrNode.itemID
     elseif type(objOrNode) == "number" then
         itemID = objOrNode
+    end
+    local qID = (type(rec) == "table" and rec.questID)
+        or (type(objOrNode) == "table" and objOrNode.questID)
+        or nil
+    if type(qID) == "number" and self.DIRECT_TURNIN_QUEST_COUNTS and self.DIRECT_TURNIN_QUEST_COUNTS[qID] then
+        return self.DIRECT_TURNIN_QUEST_COUNTS[qID]
     end
     if type(itemID) == "number" and self.DIRECT_TURNIN_COUNTS[itemID] then
         return self.DIRECT_TURNIN_COUNTS[itemID]

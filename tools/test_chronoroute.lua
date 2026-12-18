@@ -20825,4 +20825,148 @@ do
     oracle:ClearCache()
 end
 
+print("[Test 129] Direct-turn-in quests (Bloodpetal Sprouts 4144 & Dadanga is Hungry! 5150): 11/15 item counts, no false NPC suppression & stale cleanup")
+do
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+
+    -- Case 1: Per-quest turn-in item counts
+    assertEq(lc:GetRequiredItemCount({ itemID = 11315 }, { questID = 4144, isDirectTurnin = true }), 3,
+        "Case 1: Bloodpetal Sprouts (4144) must require 3 Bloodpetal Sprouts (11315)")
+    assertEq(lc:GetRequiredItemCount({ itemID = 11315 }, { questID = 5150, isDirectTurnin = true, isRepeatable = true }), 15,
+        "Case 1: Dadanga is Hungry! (5150) must require 15 Bloodpetal Sprouts (11315)")
+
+    -- Case 2: Dadanga is Hungry! (5150) 11/15 -> 15/15 bag progression in Un'Goro (uiMapID = 1449)
+    local sproutLocs = {
+        { uiMapID = 1449, instanceID = 1, x = 41.02, y = 27.49, npcID = 6498 },
+        { uiMapID = 1449, instanceID = 1, x = 57.29, y = 61.75, npcID = 6499 },
+    }
+    local recs129 = {
+        [4144] = {
+            questID = 4144,
+            name = "Bloodpetal Sprouts",
+            minLevel = 47,
+            questLevel = 53,
+            zoneMapID = 1449,
+            xp = 3950,
+            isDirectTurnin = true,
+            starters = { { uiMapID = 1449, instanceID = 1, x = 42.94, y = 9.64, npcID = 9119 } },
+            finishers = { { uiMapID = 1449, instanceID = 1, x = 42.94, y = 9.64, npcID = 9119 } },
+            objectives = { { index = 1, kind = "loot", itemID = 11315, locations = sproutLocs } },
+        },
+        [5150] = {
+            questID = 5150,
+            name = "Dadanga is Hungry!",
+            minLevel = 47,
+            questLevel = 55,
+            zoneMapID = 1449,
+            isRepeatable = true,
+            isDirectTurnin = true,
+            starters = { { uiMapID = 1449, instanceID = 1, x = 43.63, y = 7.17, npcID = 9274 } },
+            finishers = { { uiMapID = 1449, instanceID = 1, x = 43.63, y = 7.17, npcID = 9274 } },
+            objectives = { { index = 1, kind = "loot", itemID = 11315, locations = sproutLocs } },
+        },
+    }
+    local g129 = qg:New():BuildFromRecords(recs129)
+    local snapPartial = {
+        flavor = "forever",
+        level = 58,
+        faction = "Alliance",
+        position = { uiMapID = 1449, instanceID = 1, x = 43.6, y = 7.5 },
+        activeQuests = {},
+        completedQuests = { [4144] = true },
+        reputations = {},
+        bagItems = { [11315] = 11 },
+    }
+    local colPartial = lc:Collapse(g129, snapPartial, {})
+    local stObjPartial = colPartial.nodeStates["obj:5150:1"]
+    local stTurnPartial = colPartial.nodeStates["turnin:5150"]
+    assertEq(stObjPartial and stObjPartial.status, "ready", "Case 2: obj:5150:1 at 11/15 sprouts must be ready (gather)")
+    assertEq(stObjPartial and stObjPartial.hasBagProgress, true, "Case 2: obj:5150:1 at 11/15 must flag hasBagProgress")
+    assertTrue(stObjPartial and stObjPartial.progress > 0.72 and stObjPartial.progress < 0.75,
+        "Case 2: obj:5150:1 progress at 11/15 must be ~0.733, got " .. tostring(stObjPartial and stObjPartial.progress))
+    assertEq(stTurnPartial and stTurnPartial.status, "pending", "Case 2: turnin:5150 at 11/15 must stay pending until 15/15")
+
+    local snapFull = {}
+    for k, v in pairs(snapPartial) do snapFull[k] = v end
+    snapFull.bagItems = { [11315] = 15 }
+    local colFull = lc:Collapse(g129, snapFull, {})
+    assertEq(colFull.nodeStates["obj:5150:1"] and colFull.nodeStates["obj:5150:1"].status, "done",
+        "Case 2: obj:5150:1 at 15/15 sprouts must be done (bag_items_ready)")
+    assertEq(colFull.nodeStates["turnin:5150"] and colFull.nodeStates["turnin:5150"].status, "ready",
+        "Case 2: turnin:5150 at 15/15 sprouts must become ready")
+
+    -- Case 3: Never suppress isDirectTurnin quests in VerifyNpcQuestEligibility or silent-NPC check
+    local savedUnitGUID129 = _G.UnitGUID
+    local savedGetQuestID129 = _G.GetQuestID
+    local savedGetTitleText129 = _G.GetTitleText
+    local savedGossip129 = _G.C_GossipInfo
+    local savedPlan129, savedSnap129 = CR.currentPlan, CR.lastSnapshot
+    local savedCachedG129, savedLastCol129 = eb._cachedGraph, eb._lastCollapsed
+    local savedDb129, savedCharDb129 = CR.Config.db, CR.Config.charDb
+    local savedGlobalDb129, savedGlobalCharDb129 = _G.ChronoRouteDB, _G.ChronoRouteCharDB
+
+    _G.ChronoRouteDB = { recordedIneligibleQuests = {} }
+    _G.ChronoRouteCharDB = { ineligibleQuests = {}, questHistory = {} }
+    CR.Config.db, CR.Config.charDb = nil, nil
+    CR.Config:Init()
+
+    local snapNpc = {
+        flavor = "forever",
+        level = 58,
+        faction = "Alliance",
+        position = { uiMapID = 1449, instanceID = 1, x = 43.0, y = 9.0 },
+        activeQuests = {},
+        completedQuests = {},
+        reputations = {},
+    }
+    local colReady = lc:Collapse(g129, snapNpc, {})
+    CR.currentPlan = { graph = g129, orderedNodes = { g129.nodes["turnin:4144"], g129.nodes["turnin:5150"] } }
+    CR.lastSnapshot = snapNpc
+    eb._cachedGraph = g129
+    eb._lastCollapsed = colReady
+    eb._lastNpcMenuNpcID, eb._lastNpcMenuAt = nil, nil
+
+    local mockGuid = "Creature-0-1-1-1-9274-0000000001"
+    _G.UnitGUID = function() return mockGuid end
+    _G.GetQuestID = function() return 5150 end
+    _G.GetTitleText = function() return "Dadanga is Hungry!" end
+    local supProg, _ = eb:VerifyNpcQuestEligibility("QUEST_PROGRESS")
+    assertEq(supProg, 0, "Case 3: QUEST_PROGRESS on Dadanga is Hungry! (5150) must not suppress")
+    assertEq(CR.Config:GetCharIneligibleQuests()[5150], nil, "Case 3: 5150 must not enter charInelig")
+
+    mockGuid = "Creature-0-1-1-1-9119-0000000002"
+    _G.C_GossipInfo = { GetAvailableQuests = function() return {} end, GetActiveQuests = function() return {} end }
+    local supGos, _ = eb:VerifyNpcQuestEligibility("GOSSIP_SHOW")
+    assertEq(supGos, 0, "Case 3: GOSSIP_SHOW with empty available list on Muigin (4144 direct turn-in) must not suppress")
+    assertEq(CR.Config:GetCharIneligibleQuests()[4144], nil, "Case 3: 4144 must not enter charInelig")
+
+    mockGuid = "Creature-0-1-1-1-9274-0000000003"
+    assertEq(eb:NpcHasExpectedAvailableQuest(9274, 35), false,
+        "Case 3: NpcHasExpectedAvailableQuest must ignore direct-turn-in quest 5150")
+    eb:OnSilentNpcRightClick(mockGuid, 9274, { immediate = true })
+    assertEq(CR.Config:GetCharIneligibleQuests()[5150], nil,
+        "Case 3: Silent NPC click on 9274 must not suppress direct-turn-in quest 5150")
+
+    -- Case 4: SyncQuestieEligibilitySuppressions auto-prunes stale npc_not_offered suppressions for isDirectTurnin quests
+    CR.Config:GetCharIneligibleQuests()[4144] = { reason = "npc_not_offered", name = "Bloodpetal Sprouts" }
+    CR.Config:GetCharIneligibleQuests()[5150] = { reason = "npc_not_offered", name = "Dadanga is Hungry!" }
+    CR.Config.db.recordedIneligibleQuests[5150] = { reason = "npc_not_offered", name = "Dadanga is Hungry!" }
+    local _, cleanedCount = eb:SyncQuestieEligibilitySuppressions(colReady, snapNpc)
+    assertEq(cleanedCount, 2, "Case 4: SyncQuestieEligibilitySuppressions must auto-prune both stale direct-turn-in suppressions")
+    assertEq(CR.Config:GetCharIneligibleQuests()[4144], nil, "Case 4: Stale 4144 suppression must be cleared")
+    assertEq(CR.Config:GetCharIneligibleQuests()[5150], nil, "Case 4: Stale 5150 suppression must be cleared")
+    assertEq(CR.Config.db.recordedIneligibleQuests[5150], nil, "Case 4: Stale 5150 recordedIneligibleQuests entry must be cleared")
+
+    _G.UnitGUID = savedUnitGUID129
+    _G.GetQuestID = savedGetQuestID129
+    _G.GetTitleText = savedGetTitleText129
+    _G.C_GossipInfo = savedGossip129
+    CR.currentPlan, CR.lastSnapshot = savedPlan129, savedSnap129
+    eb._cachedGraph, eb._lastCollapsed = savedCachedG129, savedLastCol129
+    _G.ChronoRouteDB, _G.ChronoRouteCharDB = savedGlobalDb129, savedGlobalCharDb129
+    CR.Config.db, CR.Config.charDb = savedDb129, savedCharDb129
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

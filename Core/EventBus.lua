@@ -2622,7 +2622,7 @@ function EventBus:NpcHasExpectedAvailableQuest(npcID, maxDistYards)
                 end
             end
         end
-        if startsAtNpc and not CR.IsQuestCompleted(qID, snap) and not activeQuests[qID] and not charInelig[qID] then
+        if startsAtNpc and not rec.isDirectTurnin and not CR.IsQuestCompleted(qID, snap) and not activeQuests[qID] and not charInelig[qID] then
             local st = lastCollapsed and lastCollapsed.nodeStates and lastCollapsed.nodeStates["pickup:" .. tostring(qID)]
             if (st ~= nil and st.status == "ready") or planPickups[qID] == true or QuestieHasAvailablePin(qID) then
                 return true
@@ -2701,7 +2701,7 @@ function EventBus:OnSilentNpcRightClick(clickedGuid, npcID, opts)
                     break
                 end
             end
-            if starterLoc and not CR.IsQuestCompleted(qID, snap) and not liveAct[qID] and not charInelig[qID] then
+            if starterLoc and not rec.isDirectTurnin and not CR.IsQuestCompleted(qID, snap) and not liveAct[qID] and not charInelig[qID] then
                 local st = lastCollapsed and lastCollapsed.nodeStates and lastCollapsed.nodeStates["pickup:" .. tostring(qID)]
                 if (st ~= nil and st.status == "ready") or planPickups[qID] == true or QuestieHasAvailablePin(qID) then
                     if not activeZoneQuests then
@@ -2916,6 +2916,25 @@ function EventBus:VerifyNpcQuestEligibility(event)
                 end
             end
         end
+        if _G.C_GossipInfo and type(_G.C_GossipInfo.GetActiveQuests) == "function" then
+            local okA, listA = pcall(_G.C_GossipInfo.GetActiveQuests)
+            if okA and type(listA) == "table" then
+                for _, entry in ipairs(listA) do
+                    if type(entry) == "table" then
+                        addOffered(entry.questID or entry.questId, entry.title)
+                    end
+                end
+            end
+        elseif type(_G.GetGossipActiveQuests) == "function" then
+            local okA, resA = pcall(function() return { _G.GetGossipActiveQuests() } end)
+            if okA and type(resA) == "table" then
+                for i = 1, #resA do
+                    if type(resA[i]) == "string" and i % 6 == 1 then
+                        addOffered(nil, resA[i])
+                    end
+                end
+            end
+        end
     elseif event == "QUEST_GREETING" then
         local num = (type(_G.GetNumAvailableQuests) == "function" and _G.GetNumAvailableQuests()) or 0
         for i = 1, num do
@@ -2927,12 +2946,18 @@ function EventBus:VerifyNpcQuestEligibility(event)
             end
             addOffered(qid, title)
         end
-    elseif event == "QUEST_DETAIL" then
+        local numAct = (type(_G.GetNumActiveQuests) == "function" and _G.GetNumActiveQuests()) or 0
+        for i = 1, numAct do
+            local title = _G.GetActiveTitle and _G.GetActiveTitle(i)
+            local qid = (type(_G.GetActiveQuestID) == "function" and _G.GetActiveQuestID(i)) or nil
+            addOffered(qid, title)
+        end
+    elseif event == "QUEST_DETAIL" or event == "QUEST_PROGRESS" then
         local qid = _G.GetQuestID and _G.GetQuestID()
         local title = _G.GetTitleText and _G.GetTitleText()
         addOffered(qid, title)
     end
-    -- QUEST_PROGRESS, MERCHANT_SHOW, TRAINER_SHOW, TAXIMAP_OPENED, BANKFRAME_OPENED opened directly
+    -- MERCHANT_SHOW, TRAINER_SHOW, TAXIMAP_OPENED, BANKFRAME_OPENED opened directly
     -- (not via GOSSIP_SHOW) mean the NPC currently offers zero available quests (empty offeredByID).
 
     local graph = (CR.currentPlan and CR.currentPlan.graph) or self._cachedGraph
@@ -2978,7 +3003,7 @@ function EventBus:VerifyNpcQuestEligibility(event)
                     ApplyQuestieRuntimeUnsuppress(qID)
                     unsuppressedCount = unsuppressedCount + 1
                 end
-            elseif not logFull and not charInelig[qID] then
+            elseif not logFull and not charInelig[qID] and not rec.isDirectTurnin then
                 local st = lastCollapsed and lastCollapsed.nodeStates and lastCollapsed.nodeStates["pickup:" .. tostring(qID)]
                 local crThoughtEligible = (st ~= nil and st.status == "ready") or (planPickups[qID] == true)
                 if crThoughtEligible or QuestieHasAvailablePin(qID) then
@@ -3034,12 +3059,38 @@ end
 
 function EventBus:SyncQuestieEligibilitySuppressions(collapsed, snapshot)
     self._lastCollapsed = collapsed
-    if not _G.QuestieLoader or type(_G.QuestieLoader.ImportModule) ~= "function" then
-        return 0, 0
-    end
     CR.Config:Init()
     local charInelig = CR.Config.GetCharIneligibleQuests and CR.Config:GetCharIneligibleQuests() or {}
+    local quests = (collapsed and collapsed.graph and collapsed.graph.quests) or {}
     local suppressedCount, unsuppressedCount = 0, 0
+
+    local staleDirectIDs = {}
+    for qID, entry in pairs(charInelig) do
+        local qRec = type(qID) == "number" and quests[qID] or nil
+        local rsn = type(entry) == "table" and entry.reason or entry
+        if qRec and qRec.isDirectTurnin == true and (rsn == "npc_not_offered" or rsn == "npc_silent_no_quests") then
+            staleDirectIDs[#staleDirectIDs + 1] = qID
+        end
+    end
+    for _, qID in ipairs(staleDirectIDs) do
+        if CR.Config.ClearIneligibleQuestForChar then
+            CR.Config:ClearIneligibleQuestForChar(qID, { reason = "direct_turnin_cleanup" })
+        else
+            charInelig[qID] = nil
+        end
+        local recDb = CR.Config.db and CR.Config.db.recordedIneligibleQuests
+        if type(recDb) == "table" and type(recDb[qID]) == "table"
+            and (recDb[qID].reason == "npc_not_offered" or recDb[qID].reason == "npc_silent_no_quests")
+        then
+            recDb[qID] = nil
+        end
+        ApplyQuestieRuntimeUnsuppress(qID)
+        unsuppressedCount = unsuppressedCount + 1
+    end
+
+    if not _G.QuestieLoader or type(_G.QuestieLoader.ImportModule) ~= "function" then
+        return 0, unsuppressedCount
+    end
 
     for qID, entry in pairs(charInelig) do
         if type(qID) == "number" and ApplyQuestieRuntimeSuppress(qID, type(entry) == "table" and entry.reason or "npc_not_offered") then
@@ -3049,7 +3100,6 @@ function EventBus:SyncQuestieEligibilitySuppressions(collapsed, snapshot)
 
     local okM, qMap = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieMap")
     local nodeStates = collapsed and collapsed.nodeStates
-    local quests = (collapsed and collapsed.graph and collapsed.graph.quests) or {}
     if okM and type(qMap) == "table" and type(qMap.questIdFrames) == "table" and type(nodeStates) == "table" then
         local toSuppress = {}
         for qID, frames in pairs(qMap.questIdFrames) do
