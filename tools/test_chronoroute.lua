@@ -22776,14 +22776,18 @@ do
     local rs = CR.Solver.RouteSolver
     local oracle = CR.Navigation.TravelOracle
 
-    -- Case 1: Whole-world ModelWeights schema & multi-modal feature activation
-    assertTrue(type(mw) == "table" and (mw.version or 0) >= 2, "Case 1: ModelWeights.version must be >= 2")
+    -- Case 1: Whole-world v3 ModelWeights schema & multi-modal feature activation
+    assertTrue(type(mw) == "table" and (mw.version or 0) >= 3, "Case 1: ModelWeights.version must be >= 3")
     assertTrue(type(mw.worldCoverage) == "table" and (mw.worldCoverage.zones or 0) >= 45 and (mw.worldCoverage.quests or 0) >= 3000,
         "Case 1: worldCoverage must cover >= 45 zones and >= 3000 quests")
     assertTrue(type(mw.macro) == "table" and mw.macro.nFeatures == 16 and type(mw.macro.wLin) == "table" and type(mw.macro.W1) == "table",
         "Case 1: ModelWeights.macro must expose 16-feature network")
     assertTrue(math.abs(mw.wLin[7] or 0) > 1e-4 or math.abs(mw.wLin[26] or 0) > 1e-4,
         "Case 1: Multi-modal hearth/hearth_blocked weights must be actively trained (non-zero)")
+    assertTrue(math.abs(mw.wLin[8] or 0) > 1e-4,
+        "Case 1: Micro is_transport weight (wLin[8]) must be actively trained (non-zero)")
+    assertTrue(math.abs(mw.macro.wLin[12] or 0) > 1e-4 and math.abs(mw.macro.wLin[10] or 0) > 1e-4,
+        "Case 1: Macro discovers_new_fp (wLin[12]) and uses_transport_or_flight (wLin[10]) weights must be actively trained (non-zero)")
 
     -- Compare clean hearth shortcut vs premature intra-zone hearth trap
     local hearthClean = ns:ScoreCandidate({

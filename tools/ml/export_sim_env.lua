@@ -116,14 +116,17 @@ end
 local function ProjectLoc(loc, fallbackZoneID)
     if type(loc) ~= "table" then return nil end
     local uiMapID = loc.uiMapID or fallbackZoneID
+    local isWorldInput = (loc.coordSpace == "world")
+        or (loc.coordSpace == nil and loc.x and loc.y and (math.abs(loc.x) > 100 or math.abs(loc.y) > 100))
     local copy = {
         uiMapID = uiMapID,
         instanceID = loc.instanceID or (uiMapID and net and net.GetInstanceForMap and net:GetInstanceForMap(uiMapID)) or 1,
         x = loc.x,
         y = loc.y,
-        mapX = loc.mapX or (loc.coordSpace == "map" and loc.x) or nil,
-        mapY = loc.mapY or (loc.coordSpace == "map" and loc.y) or nil,
-        coordSpace = loc.coordSpace or "map",
+        mapX = loc.mapX or (not isWorldInput and loc.x) or nil,
+        mapY = loc.mapY or (not isWorldInput and loc.y) or nil,
+        coordSpace = isWorldInput and "world" or (loc.coordSpace or "map"),
+        _isWorld = isWorldInput and true or nil,
     }
     local w = (net and net.ToWorldPos and net:ToWorldPos(copy)) or copy
     if not w or not IsFiniteNum(w.x) or not IsFiniteNum(w.y) then
@@ -267,6 +270,7 @@ for _, qID in ipairs(SortedKeys(graph.quests)) do
                     name = rec.name or ("Quest " .. qID),
                     zoneMapID = zMap,
                     faction = faction,
+                    raceMask = tonumber(rec.reqRaceMask) or 0,
                     classMask = rec.reqClassMask or 0,
                     minLevel = rec.minLevel or 1,
                     questLevel = rec.questLevel or rec.minLevel or 1,
@@ -277,6 +281,8 @@ for _, qID in ipairs(SortedKeys(graph.quests)) do
                     isDirectTurnin = rec.isDirectTurnin == true,
                     prereqAll = rec.prereqAll or {},
                     prereqAny = rec.prereqAny or {},
+                    exclusiveWith = rec.exclusiveWith or {},
+                    blockedAfter = rec.blockedAfter or {},
                     unlocks = (graph.unlocks and graph.unlocks[qID]) or {},
                     pickupLoc = pLoc,
                     turninLoc = tLoc,
@@ -290,15 +296,19 @@ for _, qID in ipairs(SortedKeys(graph.quests)) do
     end
 end
 
--- Filter prereqs/unlocks to validQSet
+-- Filter prereqs/unlocks/exclusives to validQSet
 for _, q in ipairs(exportedQuests) do
-    local pa, po, ul = {}, {}, {}
+    local pa, po, ul, ex, ba = {}, {}, {}, {}, {}
     for _, pid in ipairs(q.prereqAll) do if validQSet[pid] then pa[#pa + 1] = pid end end
     for _, pid in ipairs(q.prereqAny) do if validQSet[pid] then po[#po + 1] = pid end end
     for _, cid in ipairs(q.unlocks) do if validQSet[cid] then ul[#ul + 1] = cid end end
+    for _, eid in ipairs(q.exclusiveWith) do if validQSet[eid] then ex[#ex + 1] = eid end end
+    for _, bid in ipairs(q.blockedAfter) do if validQSet[bid] then ba[#ba + 1] = bid end end
     q.prereqAll = pa
     q.prereqAny = po
     q.unlocks = ul
+    q.exclusiveWith = ex
+    q.blockedAfter = ba
     q.downstreamCount = math.max(q.downstreamCount, #ul)
 end
 
@@ -468,7 +478,15 @@ for zi, z in ipairs(exportedZones) do
     w(string.format('  {"uiMapID":%d,"name":%s,"instanceID":%d,"minLevel":%d,"maxLevel":%d,"questCount":%d,"allianceQuests":%d,"hordeQuests":%d,"hearthA":%s,"hearthH":%s}',
         z.uiMapID, JsonEscape(z.name), z.instanceID, z.minLevel, z.maxLevel, z.questCount, z.allianceQuests, z.hordeQuests, encLoc(z.hearthA), encLoc(z.hearthH)))
 end
-w('\n],\n')
+w('\n],\n"zoneMobLevels":{')
+local zmlKeys = SortedKeys(net and net.ZONE_MOB_LEVELS or {})
+for zi, zID in ipairs(zmlKeys) do
+    local zm = net.ZONE_MOB_LEVELS[zID]
+    if zi > 1 then w(",") end
+    w(string.format('"%d":{"min":%d,"max":%d,"elite":%d,"i":%d}',
+        zID, zm.min or 1, zm.max or 60, zm.eliteLevel or 0, zm.instanceID or 1))
+end
+w('},\n')
 
 -- Travel Network (flightNodes, flightEdges, transports, teleports, geodesic)
 w('"travel":{\n  "flightNodes":[\n')
@@ -512,8 +530,8 @@ for ti, tr in ipairs(net.TRANSPORTS or {}) do
     if ti > 1 then w(",\n") end
     local fLoc = ProjectLoc(tr.from, tr.from and tr.from.uiMapID)
     local tLoc = ProjectLoc(tr.to, tr.to and tr.to.uiMapID)
-    w(string.format('    {"id":%s,"kind":%s,"faction":%s,"bidirectional":%s,"seconds":%.1f,"from":%s,"to":%s}',
-        JsonEscape(tr.id), JsonEscape(tr.kind), JsonEscape(tr.faction or "Neutral"),
+    w(string.format('    {"id":%s,"kind":%s,"faction":%s,"race":%s,"bidirectional":%s,"seconds":%.1f,"from":%s,"to":%s}',
+        JsonEscape(tr.id), JsonEscape(tr.kind), JsonEscape(tr.faction or "Neutral"), JsonEscape(tr.race or ""),
         tr.bidirectional and "true" or "false", tr.seconds or 180, encLoc(fLoc), encLoc(tLoc)))
 end
 w('\n  ],\n  "teleports":[\n')
@@ -547,12 +565,12 @@ w('\n  }\n},\n')
 w('"quests":[\n')
 for qi, q in ipairs(exportedQuests) do
     if qi > 1 then w(",\n") end
-    w(string.format('  {"qID":%d,"name":%s,"z":%d,"f":%s,"cm":%d,"ml":%d,"ql":%d,"xp":%d,"dx":%d,"dc":%d,"el":%s,"dt":%s,"pw":%.1f,"tw":%.1f,"p":%s,"t":%s,"pa":%s,"po":%s,"ul":%s,"ob":[',
-        q.qID, JsonEscape(q.name), q.zoneMapID, JsonEscape(q.faction), q.classMask,
+    w(string.format('  {"qID":%d,"name":%s,"z":%d,"f":%s,"rm":"%.0f","cm":%d,"ml":%d,"ql":%d,"xp":%d,"dx":%d,"dc":%d,"el":%s,"dt":%s,"pw":%.1f,"tw":%.1f,"p":%s,"t":%s,"pa":%s,"po":%s,"ul":%s,"ex":%s,"ba":%s,"ob":[',
+        q.qID, JsonEscape(q.name), q.zoneMapID, JsonEscape(q.faction), q.raceMask or 0, q.classMask,
         q.minLevel, q.questLevel, q.rewardXP, q.downstreamXP, q.downstreamCount,
         q.isElite and "true" or "false", q.isDirectTurnin and "true" or "false",
         q.pickupWorkSec, q.turninWorkSec, encLoc(q.pickupLoc), encLoc(q.turninLoc),
-        encNumArr(q.prereqAll), encNumArr(q.prereqAny), encNumArr(q.unlocks)))
+        encNumArr(q.prereqAll), encNumArr(q.prereqAny), encNumArr(q.unlocks), encNumArr(q.exclusiveWith), encNumArr(q.blockedAfter)))
     for oi, ob in ipairs(q.objectives) do
         if oi > 1 then w(",") end
         w(string.format('{"id":%s,"k":%s,"w":%.1f,"item":%d,"tids":%s,"l":%s}',
