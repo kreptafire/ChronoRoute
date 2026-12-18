@@ -59,6 +59,44 @@ local FOREVER_MIN_REP_FIXES = {
     [96666] = { 2747, 0 },
 }
 
+local FOREVER_DUNGEON_ENTRANCE_FIXES = {
+    [2557] = { m = 1444, x = 60.3, y = 30.2 },             -- Dire Maul (Leatrix West/Main courtyard entrance vs 59.2,45.1)
+    [2017] = { m = 1423, x = 27.8, y = 11.6, serviceEnt = { m = 1423, x = 43.6, y = 19.5 } }, -- Stratholme Main + Service Gate
+    [3456] = { m = 1423, x = 33.7, y = 20.7, z = 1423 },   -- Naxxramas
+}
+
+local FOREVER_EXTRA_DUNGEONS = {
+    [3606] = { n = "Hyjal Summit",     ml = 60, xl = 60, z = 2482, ent = { m = 2482, x = 89.8, y = 32.7 }, isRaid = true, q = {} },
+    [16998] = { n = "The Barrow Deeps", ml = 60, xl = 60, z = 2482, ent = { m = 2482, x = 68.9, y = 62.5 }, isRaid = true, q = {} },
+}
+
+local function ApplyForeverDungeonFixes(ds, flavor)
+    if type(ds) ~= "table" or ds._dungeonFixesApplied or flavor == "retail" then return end
+    ds._dungeonFixesApplied = true
+    ds.dungeons = ds.dungeons or {}
+    for did, fix in pairs(FOREVER_DUNGEON_ENTRANCE_FIXES) do
+        local meta = ds.dungeons[did]
+        if meta then
+            meta.ent = { m = fix.m, x = fix.x, y = fix.y }
+            if fix.z then meta.z = fix.z end
+            if fix.serviceEnt then meta.serviceEnt = { m = fix.serviceEnt.m, x = fix.serviceEnt.x, y = fix.serviceEnt.y } end
+        end
+    end
+    for did, extra in pairs(FOREVER_EXTRA_DUNGEONS) do
+        if not ds.dungeons[did] then
+            ds.dungeons[did] = {
+                n = extra.n,
+                ml = extra.ml,
+                xl = extra.xl,
+                z = extra.z,
+                ent = { m = extra.ent.m, x = extra.ent.x, y = extra.ent.y },
+                isRaid = extra.isRaid,
+                q = extra.q,
+            }
+        end
+    end
+end
+
 local FOREVER_DIRECT_TURNIN_FIXES = {
     -- Beads for Brerufa (QuestieDB missing turn-in item 263439 Deadwood Tribal Beads x8)
     [93925] = {
@@ -104,19 +142,22 @@ local function ExpandQuest(qID, raw, ds, flavor)
         finishers = ExpandLocations(raw.fn)
     elseif raw.d == true then
         hasInteriorFinisher = true
+        ApplyForeverDungeonFixes(ds, flavor)
         local dMeta = ds and ds.dungeons and raw.di and ds.dungeons[raw.di]
         dungeonName = dMeta and dMeta.n or nil
-        if dMeta and dMeta.ent then
+        local entFix = (not isRetail) and raw.di and FOREVER_DUNGEON_ENTRANCE_FIXES[raw.di] or nil
+        local ent = entFix or (dMeta and dMeta.ent) or nil
+        if ent then
             finishers = {
                 {
-                    uiMapID = dMeta.ent.m,
-                    instanceID = InferInstanceID(dMeta.ent.m),
-                    x = dMeta.ent.x,
-                    y = dMeta.ent.y,
+                    uiMapID = ent.m,
+                    instanceID = InferInstanceID(ent.m),
+                    x = ent.x,
+                    y = ent.y,
                     coordSpace = "map",
                     isDungeonEntrance = true,
                     dungeonID = raw.di,
-                    dungeonName = dMeta.n,
+                    dungeonName = dMeta and dMeta.n or nil,
                 },
             }
         else
@@ -231,7 +272,11 @@ function Provider:GetDataset(flavor)
 end
 
 function Provider:GetDungeonCatalog(flavor)
-    local ds = self:GetDataset(flavor or (CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever")
+    local effFlavor = flavor or (CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever"
+    local ds = self:GetDataset(effFlavor)
+    if ds then
+        ApplyForeverDungeonFixes(ds, effFlavor)
+    end
     return (ds and ds.dungeons) or {}
 end
 

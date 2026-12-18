@@ -54,7 +54,22 @@ local function SpeedFor(snapshot)
     return TravelOracle.GROUND_SPEED_YPS
 end
 
+local COMPACT_CITY_MAPS = {
+    [1453] = true, [1454] = true, [1455] = true,
+    [1456] = true, [1457] = true, [1458] = true,
+}
+
 local function DistYards(a, b)
+    if a and b and (a.instanceID or 1) == (b.instanceID or 1)
+        and (COMPACT_CITY_MAPS[a.uiMapID] or COMPACT_CITY_MAPS[b.uiMapID])
+        and a.coordSpace ~= "map" and b.coordSpace ~= "map"
+        and type(a.x) == "number" and type(a.y) == "number"
+        and type(b.x) == "number" and type(b.y) == "number"
+        and (math.abs(a.x) > 105 or math.abs(a.y) > 105)
+        and (math.abs(b.x) > 105 or math.abs(b.y) > 105)
+    then
+        return math.sqrt((a.x - b.x) ^ 2 + (a.y - b.y) ^ 2)
+    end
     local net = Net()
     if net and net.PlanarDistance then
         -- When both points share the exact same uiMapID and carry local map percentages, keep tight 40y/pct planar scale
@@ -265,6 +280,20 @@ local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor)
     end
     local net = Net()
     local crossZone = IsCrossZoneWalk(a, b)
+    local straightD = DistYards(a, b)
+    local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
+    if not crossZone and straightD <= 2500
+        and not (a and a.uiMapID and COMPACT_CITY_MAPS[a.uiMapID] and straightD < 500)
+        and geoGraph and geoGraph.QueryDistance
+    then
+        local rep576 = snapshot and snapshot.reputations and snapshot.reputations[576]
+        local tmBlocked = (type(rep576) == "number" and rep576 < 0) or false
+        local preGeoYards = geoGraph:QueryDistance(a, b, tmBlocked)
+        if type(preGeoYards) == "number" and preGeoYards > 0 then
+            local swimMul = (IsOnFeathermoonIsle(a) ~= IsOnFeathermoonIsle(b)) and 2.4 or 1.0
+            return (preGeoYards * swimMul) / speed
+        end
+    end
     if crossZone and net and type(net.EstimateGeodesicWalkYards) == "function" then
         local geoYards = net:EstimateGeodesicWalkYards(a, b, snapshot)
         if geoYards == false then
@@ -274,16 +303,14 @@ local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor)
                 local swimMul = (IsOnFeathermoonIsle(a) ~= IsOnFeathermoonIsle(b)) and 2.4 or 1.0
                 return (geoYards * swimMul) / speed
             end
-            local dist = DistYards(a, b)
             if (net.ISOLATED_ZONES and (net.ISOLATED_ZONES[a.uiMapID] or net.ISOLATED_ZONES[b.uiMapID]))
-                or (dist > 0 and geoYards > dist * 2.5)
+                or (straightD > 0 and geoYards > straightD * 2.5)
             then
                 return geoYards / speed
             end
         end
     end
-    local dist = DistYards(a, b)
-    if dist == math.huge then return nil end
+    if straightD == math.huge then return nil end
     local factor = (crossZone and crossZoneFactor) or 1.0
     if IsBlockedByHinterlandsWall(a, b) then
         factor = math.max(factor, 2.3)
@@ -291,7 +318,7 @@ local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor)
     if IsOnFeathermoonIsle(a) ~= IsOnFeathermoonIsle(b) then
         factor = math.max(factor, 2.4) -- Swimming across the Feathermoon strait is ~2.4x slower than mounted travel
     end
-    return (dist * factor) / speed
+    return (straightD * factor) / speed
 end
 
 local function DirectWalkSeconds(wFrom, wTo, speed, snapshot)
@@ -306,6 +333,7 @@ local _knownIDBuf = {}
 
 local function BuildTransitGraphKey(net, snapshot, speed)
     local faction = (snapshot and snapshot.faction) or "Alliance"
+    local race = (snapshot and (snapshot.raceFile or snapshot.race)) or ""
     local isDruid = (snapshot and snapshot.classFile == "DRUID" and (snapshot.level or 1) >= 10) and "D1" or "D0"
     local capFb = (snapshot and snapshot.allowCapitalFlightFallback == true) and "C1" or "C0"
     local timbermaw = IsBlockedByTimbermaw({ uiMapID = 1448 }, { uiMapID = 1452 }, snapshot) and "T1" or "T0"
@@ -330,7 +358,7 @@ local function BuildTransitGraphKey(net, snapshot, speed)
     end
     local trCount = (net and net.TRANSPORTS and #net.TRANSPORTS) or 0
     return table.concat({
-        faction, isDruid, capFb, timbermaw,
+        faction, race, isDruid, capFb, timbermaw,
         tostring(spBucket), tostring(rev), tostring(trCount), tostring(durCount), fpSig,
     }, "|")
 end
@@ -368,7 +396,9 @@ local function ReconstructGraphLegs(graph, startIdx, endIdx, outLegs)
         if edge.kind == "walk" then
             if (edge.distYards or 0) > 15 then
                 local lbl = "Travel to waypoint"
-                if peekNext and peekNext.kind == "portal" and peekNext.approachLabel then
+                if peekNext and peekNext.approachLabel
+                    and (peekNext.kind == "portal" or peekNext.kind == "boat" or peekNext.kind == "zeppelin" or peekNext.kind == "tram")
+                then
                     lbl = peekNext.approachLabel
                 elseif peekNext and peekNext.kind == "taxi" and peekNext.originNode then
                     lbl = "Go to Flight Master: " .. tostring(peekNext.originNode.name)
@@ -493,8 +523,11 @@ local function BuildTransitGraph(net, snapshot, speed)
     -- 2. Transport endpoints (boats, zeppelins, skyships, ferries, tram, portals)
     local activeTransports = {}
     if net and net.TRANSPORTS then
+        local playerRace = snapshot and (snapshot.raceFile or snapshot.race)
+        local playerRaceLower = type(playerRace) == "string" and playerRace:lower() or nil
         for _, tr in ipairs(net.TRANSPORTS) do
-            if tr and tr.from and tr.to and net:IsFactionMatch(tr.faction, faction) then
+            local raceOk = (not tr.race) or (playerRaceLower ~= nil and tr.race:lower() == playerRaceLower)
+            if tr and tr.from and tr.to and raceOk and net:IsFactionMatch(tr.faction, faction) then
                 local wA = net:ToWorldPos(tr.from) or tr.from
                 local wB = net:ToWorldPos(tr.to) or tr.to
                 local fromIdx = addVertex({
@@ -879,7 +912,9 @@ local function BuildCandidateFromPair(graph, wFrom, wTo, entry, exit)
         if (entry.entryDist or 0) > 15 then
             local lbl = "Travel to waypoint"
             if firstEdge then
-                if firstEdge.kind == "portal" and firstEdge.approachLabel then
+                if firstEdge.approachLabel
+                    and (firstEdge.kind == "portal" or firstEdge.kind == "boat" or firstEdge.kind == "zeppelin" or firstEdge.kind == "tram")
+                then
                     lbl = firstEdge.approachLabel
                 elseif firstEdge.kind == "taxi" and firstEdge.originNode then
                     lbl = "Go to Flight Master: " .. tostring(firstEdge.originNode.name)
@@ -932,7 +967,9 @@ local function BuildCandidateFromPair(graph, wFrom, wTo, entry, exit)
         if (entry.tpWalkDist or 0) > 15 then
             local lbl = "Travel to waypoint"
             if firstEdge then
-                if firstEdge.kind == "portal" and firstEdge.approachLabel then
+                if firstEdge.approachLabel
+                    and (firstEdge.kind == "portal" or firstEdge.kind == "boat" or firstEdge.kind == "zeppelin" or firstEdge.kind == "tram")
+                then
                     lbl = firstEdge.approachLabel
                 elseif firstEdge.kind == "taxi" and firstEdge.originNode then
                     lbl = "Go to Flight Master: " .. tostring(firstEdge.originNode.name)
@@ -1073,13 +1110,16 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
             local vIdx = destIdxs[i]
             local v = nodes[vIdx]
             if v and not v.druidOnly and not IsBlockedByTeldrassilCliff(v.pos, wTo) then
-                local eSec = DirectWalkSeconds(v.pos, wTo, speed, snapshot)
-                if eSec then
-                    exits[#exits + 1] = {
-                        vIdx = vIdx,
-                        exitSec = eSec,
-                        exitDist = DistYards(v.pos, wTo),
-                    }
+                local dExit = DistYards(v.pos, wTo)
+                if not walkSecDirect or (dExit / speed) < (walkSecDirect + 30) then
+                    local eSec = DirectWalkSeconds(v.pos, wTo, speed, snapshot)
+                    if eSec then
+                        exits[#exits + 1] = {
+                            vIdx = vIdx,
+                            exitSec = eSec,
+                            exitDist = dExit,
+                        }
+                    end
                 end
             end
         end
@@ -1092,16 +1132,19 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                 local uIdx = fromIdxs[i]
                 local u = nodes[uIdx]
                 if u and not IsBlockedByTeldrassilCliff(wFrom, u.pos) then
-                    local eSec = (u.kind == "fp") and HubWalkSeconds(wFrom, u.pos, speed, snapshot) or DirectWalkSeconds(wFrom, u.pos, speed, snapshot)
-                    if eSec then
-                        entries[#entries + 1] = {
-                            uIdx = uIdx,
-                            entryKind = "walk",
-                            entrySec = eSec,
-                            entryDist = DistYards(wFrom, u.pos),
-                            bonus = 0,
-                            bucketKey = "walk:" .. tostring(uIdx),
-                        }
+                    local dEntry = DistYards(wFrom, u.pos)
+                    if not walkSecDirect or (dEntry / speed) < (walkSecDirect + 90) then
+                        local eSec = (u.kind == "fp") and HubWalkSeconds(wFrom, u.pos, speed, snapshot) or DirectWalkSeconds(wFrom, u.pos, speed, snapshot)
+                        if eSec then
+                            entries[#entries + 1] = {
+                                uIdx = uIdx,
+                                entryKind = "walk",
+                                entrySec = eSec,
+                                entryDist = dEntry,
+                                bonus = 0,
+                                bucketKey = "walk:" .. tostring(uIdx),
+                            }
+                        end
                     end
                 end
             end

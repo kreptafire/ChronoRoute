@@ -25,7 +25,9 @@ Providers\NativeAPIProvider.lua
 Graph\LiveCollapse.lua
 Graph\SpatialCluster.lua
 Data\FlightPaths_Forever.lua
+Data\GeodesicGraph_Forever.lua
 Navigation\TravelNetwork.lua
+Navigation\GeodesicGraph.lua
 Navigation\TravelOracle.lua
 Navigation\TerrainPathfinder.lua
 Navigation\ObjectiveAreaGuidance.lua

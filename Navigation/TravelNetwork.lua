@@ -93,8 +93,8 @@ TravelNetwork.FLIGHT_NODES = {
     [77]   = Node(77,   "Camp Taurajo, The Barrens",        "Horde",    1413, 1, -2387.20, -1886.42, 44.5, 59.1),
     [79]   = Node(79,   "Marshal's Refuge, Un'Goro Crater", "Neutral",  1449, 1, -6114.67, -1142.77, 45.3,  6.0),
     [80]   = Node(80,   "Ratchet, The Barrens",             "Neutral",  1413, 1,  -894.07, -3771.22, 63.1, 37.1),
-    [559]  = Node(559,  "Summit of Eternity, Mount Hyjal",  "Neutral",  2482, 1,  5620.00, -3250.00, 68.7, 44.1),
-    [3242] = Node(3242, "Tainted Foothills, Mount Hyjal",   "Neutral",  2482, 1,  4510.00, -2800.00, 55.1, 82.55),
+    [559]  = Node(559,  "Summit of Eternity, Mount Hyjal",  "Neutral",  2482, 1,  5620.00, -3250.00, 68.6, 44.1),
+    [3242] = Node(3242, "Tainted Foothills, Mount Hyjal",   "Neutral",  2482, 1,  4510.00, -2800.00, 55.1, 82.5),
 
     -- Special Druid-only Nighthaven flight master (only flies to Rut'theran [27] or Thunder Bluff [22])
     ["druid_moonglade_alliance"] = Node("druid_moonglade_alliance", "Nighthaven, Moonglade (Druid FP)", "Alliance", 1450, 1, 7795.8, -2399.2, 44.1, 45.2, {
@@ -429,10 +429,12 @@ TravelNetwork.TRANSPORTS = {
         label = "Boat: Stormwind Harbor <-> Auberdine",
         forwardLabel = "Boat: Stormwind Harbor -> Auberdine",
         backwardLabel = "Boat: Auberdine -> Stormwind Harbor",
+        forwardApproachLabel = "Go to Stormwind Harbor Pier (Auberdine Boat)",
+        backwardApproachLabel = "Go to Auberdine West Pier (Stormwind Boat)",
         faction = "Alliance",
         bidirectional = true,
-        from = { uiMapID = 1453, instanceID = 0, x = -8300, y = 1400, mapX = 22.55, mapY = 56.13 },
-        to   = { uiMapID = 1439, instanceID = 1, x = 6440,  y = 660,  mapX = 30.77, mapY = 41.01 },
+        from = { uiMapID = 1453, instanceID = 0, x = -8646.0, y = 1331.1, z = 6, mapX = 22.55, mapY = 56.13 },
+        to   = { uiMapID = 1439, instanceID = 1, x = 6542.6,  y = 926.2,  z = 6, mapX = 30.77, mapY = 41.01 },
         seconds = 180,
     },
     {
@@ -440,10 +442,11 @@ TravelNetwork.TRANSPORTS = {
         kind = "boat",
         label = "Boat: Auberdine -> Menethil Harbor",
         forwardLabel = "Boat: Auberdine -> Menethil Harbor",
+        forwardApproachLabel = "Go to Auberdine South Pier (Menethil/Southshore Boat)",
         faction = "Alliance",
         bidirectional = false,
-        from = { uiMapID = 1439, instanceID = 1, x = 6400,  y = 610,  mapX = 32.37, mapY = 43.81 },
-        to   = { uiMapID = 1437, instanceID = 0, x = -3720, y = -640, mapX = 4.64,  mapY = 57.16 },
+        from = { uiMapID = 1439, instanceID = 1, x = 6420.3,  y = 821.4,  z = 6, mapX = 32.37, mapY = 43.81 },
+        to   = { uiMapID = 1437, instanceID = 0, x = -3723.4, y = -581.5, z = 5, mapX = 4.64,  mapY = 57.16 },
         seconds = 290,
     },
     {
@@ -451,10 +454,11 @@ TravelNetwork.TRANSPORTS = {
         kind = "boat",
         label = "Boat: Menethil Harbor -> Southshore",
         forwardLabel = "Boat: Menethil Harbor -> Southshore",
+        forwardApproachLabel = "Go to Menethil North Pier (Southshore/Auberdine Boat)",
         faction = "Alliance",
         bidirectional = false,
-        from = { uiMapID = 1437, instanceID = 0, x = -3720, y = -640, mapX = 4.64,  mapY = 57.16 },
-        to   = { uiMapID = 1424, instanceID = 0, x = -1010, y = -615, mapX = 52.5,  mapY = 64.0 },
+        from = { uiMapID = 1437, instanceID = 0, x = -3723.4, y = -581.5, z = 5, mapX = 4.64,  mapY = 57.16 },
+        to   = { uiMapID = 1424, instanceID = 0, x = -1088.0, y = -550.3, z = 6, mapX = 50.53, mapY = 69.75 },
         seconds = 160,
     },
     {
@@ -462,10 +466,11 @@ TravelNetwork.TRANSPORTS = {
         kind = "boat",
         label = "Boat: Southshore -> Auberdine",
         forwardLabel = "Boat: Southshore -> Auberdine",
+        forwardApproachLabel = "Go to Southshore Pier (Auberdine Boat)",
         faction = "Alliance",
         bidirectional = false,
-        from = { uiMapID = 1424, instanceID = 0, x = -1010, y = -615, mapX = 52.5,  mapY = 64.0 },
-        to   = { uiMapID = 1439, instanceID = 1, x = 6400,  y = 610,  mapX = 32.37, mapY = 43.81 },
+        from = { uiMapID = 1424, instanceID = 0, x = -1088.0, y = -550.3, z = 6, mapX = 50.53, mapY = 69.75 },
+        to   = { uiMapID = 1439, instanceID = 1, x = 6420.3,  y = 821.4,  z = 6, mapX = 32.37, mapY = 43.81 },
         seconds = 300,
     },
     {
@@ -473,10 +478,11 @@ TravelNetwork.TRANSPORTS = {
         kind = "boat",
         label = "Boat: Auberdine -> Southshore (via Menethil)",
         forwardLabel = "Boat: Auberdine -> Southshore (via Menethil)",
+        forwardApproachLabel = "Go to Auberdine South Pier (Menethil/Southshore Boat)",
         faction = "Alliance",
         bidirectional = false,
-        from = { uiMapID = 1439, instanceID = 1, x = 6400,  y = 610,  mapX = 32.37, mapY = 43.81 },
-        to   = { uiMapID = 1424, instanceID = 0, x = -1010, y = -615, mapX = 52.5,  mapY = 64.0 },
+        from = { uiMapID = 1439, instanceID = 1, x = 6420.3,  y = 821.4,  z = 6, mapX = 32.37, mapY = 43.81 },
+        to   = { uiMapID = 1424, instanceID = 0, x = -1088.0, y = -550.3, z = 6, mapX = 50.53, mapY = 69.75 },
         seconds = 450,
     },
     {
@@ -484,10 +490,11 @@ TravelNetwork.TRANSPORTS = {
         kind = "boat",
         label = "Boat: Menethil Harbor -> Auberdine (via Southshore)",
         forwardLabel = "Boat: Menethil Harbor -> Auberdine (via Southshore)",
+        forwardApproachLabel = "Go to Menethil North Pier (Southshore/Auberdine Boat)",
         faction = "Alliance",
         bidirectional = false,
-        from = { uiMapID = 1437, instanceID = 0, x = -3720, y = -640, mapX = 4.64,  mapY = 57.16 },
-        to   = { uiMapID = 1439, instanceID = 1, x = 6400,  y = 610,  mapX = 32.37, mapY = 43.81 },
+        from = { uiMapID = 1437, instanceID = 0, x = -3723.4, y = -581.5, z = 5, mapX = 4.64,  mapY = 57.16 },
+        to   = { uiMapID = 1439, instanceID = 1, x = 6420.3,  y = 821.4,  z = 6, mapX = 32.37, mapY = 43.81 },
         seconds = 460,
     },
     {
@@ -496,10 +503,12 @@ TravelNetwork.TRANSPORTS = {
         label = "Boat: Menethil Harbor <-> Theramore",
         forwardLabel = "Boat: Menethil Harbor -> Theramore",
         backwardLabel = "Boat: Theramore -> Menethil Harbor",
+        forwardApproachLabel = "Go to Menethil South Pier (Theramore Boat)",
+        backwardApproachLabel = "Go to Theramore Pier (Menethil Boat)",
         faction = "Alliance",
         bidirectional = true,
-        from = { uiMapID = 1437, instanceID = 0, x = -3895, y = -610, mapX = 5.09,  mapY = 63.51 },
-        to   = { uiMapID = 1445, instanceID = 1, x = -4010, y = -4710, mapX = 71.50, mapY = 56.35 },
+        from = { uiMapID = 1437, instanceID = 0, x = -3898.4, y = -600.1,  z = 5, mapX = 5.09,  mapY = 63.51 },
+        to   = { uiMapID = 1445, instanceID = 1, x = -4005.6, y = -4728.8, z = 5, mapX = 71.50, mapY = 56.35 },
         seconds = 370,
     },
     {
@@ -508,10 +517,12 @@ TravelNetwork.TRANSPORTS = {
         label = "Boat: Auberdine <-> Rut'theran Village",
         forwardLabel = "Boat: Auberdine -> Rut'theran Village",
         backwardLabel = "Boat: Rut'theran Village -> Auberdine",
+        forwardApproachLabel = "Go to Auberdine North Pier (Rut'theran Boat)",
+        backwardApproachLabel = "Go to Rut'theran Pier (Auberdine Boat)",
         faction = "Alliance",
         bidirectional = true,
-        from = { uiMapID = 1439, instanceID = 1, x = 6560,  y = 580,  mapX = 33.18, mapY = 40.13 },
-        to   = { uiMapID = 1438, instanceID = 1, x = 8600,  y = 820,  mapX = 54.88, mapY = 96.71 },
+        from = { uiMapID = 1439, instanceID = 1, x = 6581.0,  y = 768.4,  z = 6, mapX = 33.18, mapY = 40.13 },
+        to   = { uiMapID = 1438, instanceID = 1, x = 8549.2,  y = 1020.3, z = 6, mapX = 54.88, mapY = 96.71 },
         seconds = 190,
     },
     -- Teldrassil Portal Tree (Rut'theran Village <-> Darnassus)
@@ -525,9 +536,22 @@ TravelNetwork.TRANSPORTS = {
         backwardApproachLabel = "Go to Portal Tree (Darnassus)",
         faction = nil,
         bidirectional = true,
-        from = { uiMapID = 1438, instanceID = 1, x = 8785.0, y = 967.0,  mapX = 55.9, mapY = 89.8 },
-        to   = { uiMapID = 1457, instanceID = 1, x = 9946.0, y = 2613.0, mapX = 30.5, mapY = 41.4 },
+        from = { uiMapID = 1438, instanceID = 1, x = 8799.4, y = 969.8,  z = 30.2,   mapX = 55.9, mapY = 89.8 },
+        to   = { uiMapID = 1457, instanceID = 1, x = 9946.3, y = 2613.0, z = 1316.5, mapX = 30.5, mapY = 41.4 },
         seconds = 6,
+    },
+    {
+        id = "portal_dalaran_stormwind",
+        kind = "portal",
+        label = "Portal: Dalaran -> Stormwind",
+        forwardLabel = "Take Portal to Stormwind",
+        forwardApproachLabel = "Go to Stormwind Portal (Dalaran)",
+        faction = "Alliance",
+        race = "Skyborne",
+        bidirectional = false,
+        from = { uiMapID = 1416, instanceID = 0, x = 450.8,   y = 446.2, mapX = 12.04, mapY = 56.21 },
+        to   = { uiMapID = 1453, instanceID = 0, x = -9000.0, y = 856.4, mapX = 49.87, mapY = 86.67 },
+        seconds = 10,
     },
     -- Neutral Boats & Forever Ferries / Skyships
     {
@@ -536,10 +560,12 @@ TravelNetwork.TRANSPORTS = {
         label = "Boat: Booty Bay <-> Ratchet",
         forwardLabel = "Boat: Booty Bay -> Ratchet",
         backwardLabel = "Boat: Ratchet -> Booty Bay",
+        forwardApproachLabel = "Go to Booty Bay Pier (Ratchet Boat)",
+        backwardApproachLabel = "Go to Ratchet Pier (Booty Bay Boat)",
         faction = nil,
         bidirectional = true,
-        from = { uiMapID = 1434, instanceID = 0, x = -14280, y = 550,  mapX = 25.95, mapY = 73.16 },
-        to   = { uiMapID = 1413, instanceID = 1, x = -990,   y = -3820, mapX = 63.62, mapY = 38.63 },
+        from = { uiMapID = 1434, instanceID = 0, x = -14281.1, y = 564.9,   z = 7, mapX = 25.95, mapY = 73.16 },
+        to   = { uiMapID = 1413, instanceID = 1, x = -997.4,   y = -3823.9, z = 6, mapX = 63.62, mapY = 38.63 },
         seconds = 250,
     },
     {
@@ -548,10 +574,12 @@ TravelNetwork.TRANSPORTS = {
         label = "Boat: Steamwheedle Port <-> Powderfuse Port",
         forwardLabel = "Boat: Steamwheedle Port -> Powderfuse Port",
         backwardLabel = "Boat: Powderfuse Port -> Steamwheedle Port",
+        forwardApproachLabel = "Go to Steamwheedle Pier (Powderfuse Boat)",
+        backwardApproachLabel = "Go to Powderfuse Pier (Steamwheedle Boat)",
         faction = nil,
         bidirectional = true,
-        from = { uiMapID = 1446, instanceID = 1, x = -6912, y = -4788, mapX = 68.58, mapY = 22.99 },
-        to   = { uiMapID = 2548, instanceID = 0, x = -8225, y = -5445, mapX = 80.60, mapY = 54.61 },
+        from = { uiMapID = 1446, instanceID = 1, x = -6932.5, y = -4950.8, mapX = 68.58, mapY = 22.99 },
+        to   = { uiMapID = 2548, instanceID = 0, x = -8232.4, y = -5800.8, mapX = 80.60, mapY = 54.61 },
         seconds = 90,
     },
     {
@@ -560,10 +588,12 @@ TravelNetwork.TRANSPORTS = {
         label = "Ferry: Feathermoon Isle <-> Feralas Mainland",
         forwardLabel = "Ferry: Feathermoon Isle -> Feralas Mainland",
         backwardLabel = "Ferry: Feralas Mainland -> Feathermoon Isle",
+        forwardApproachLabel = "Go to Feathermoon Pier (Mainland Boat)",
+        backwardApproachLabel = "Go to Feralas Pier (Feathermoon Boat)",
         faction = "Alliance",
         bidirectional = true,
-        from = { uiMapID = 1444, instanceID = 1, x = -4390, y = 3290, mapX = 31.0, mapY = 43.5 },
-        to   = { uiMapID = 1444, instanceID = 1, x = -4345, y = 2420, mapX = 43.3, mapY = 42.8 },
+        from = { uiMapID = 1444, instanceID = 1, x = -4197.3, y = 3286.5, mapX = 31.01, mapY = 39.51 },
+        to   = { uiMapID = 1444, instanceID = 1, x = -4347.9, y = 2444.1, mapX = 43.13, mapY = 42.76 },
         seconds = 75,
     },
     {
@@ -572,10 +602,12 @@ TravelNetwork.TRANSPORTS = {
         label = "Skyship: Valanaar Skydocks <-> Dalaran",
         forwardLabel = "Skyship: Valanaar Skydocks -> Dalaran",
         backwardLabel = "Skyship: Dalaran -> Valanaar Skydocks",
+        forwardApproachLabel = "Go to Zephras Dock (Alterac Boat)",
+        backwardApproachLabel = "Go to Alterac Dock (Zephras Boat)",
         faction = "Alliance",
         bidirectional = true,
-        from = { uiMapID = 2521, instanceID = 2521, x = 66.63, y = 79.94, mapX = 66.63, mapY = 79.94, coordSpace = "map" },
-        to   = { uiMapID = 1416, instanceID = 0, x = 510, y = 210, mapX = 12.3, mapY = 56.3 },
+        from = { uiMapID = 2521, instanceID = 2521, x = 65.81, y = 83.41, z = 644, mapX = 65.81, mapY = 83.41, coordSpace = "map" },
+        to   = { uiMapID = 1416, instanceID = 0, x = 528.8, y = 429.9, z = 110, mapX = 12.62, mapY = 52.03 },
         seconds = 180,
     },
     {
@@ -584,10 +616,12 @@ TravelNetwork.TRANSPORTS = {
         label = "Skyship: Valanaar Skydocks <-> Skywatcher Plateau",
         forwardLabel = "Skyship: Valanaar Skydocks -> Skywatcher Plateau",
         backwardLabel = "Skyship: Skywatcher Plateau -> Valanaar Skydocks",
+        forwardApproachLabel = "Go to Zephras Zeppelin Tower (Mulgore)",
+        backwardApproachLabel = "Go to Mulgore Zeppelin Tower (Zephras)",
         faction = "Horde",
         bidirectional = true,
-        from = { uiMapID = 2521, instanceID = 2521, x = 66.63, y = 79.94, mapX = 66.63, mapY = 79.94, coordSpace = "map" },
-        to   = { uiMapID = 1412, instanceID = 1, x = -650, y = 680, mapX = 31.5, mapY = 32.5 },
+        from = { uiMapID = 2521, instanceID = 2521, x = 57.91, y = 80.78, z = 663, mapX = 57.91, mapY = 80.78, coordSpace = "map" },
+        to   = { uiMapID = 1412, instanceID = 1, x = -790.0, y = 368.3, z = 190, mapX = 34.30, mapY = 25.76 },
         seconds = 180,
     },
     -- Horde Zeppelins
@@ -597,10 +631,12 @@ TravelNetwork.TRANSPORTS = {
         label = "Zeppelin: Undercity <-> Orgrimmar",
         forwardLabel = "Zeppelin: Undercity -> Orgrimmar",
         backwardLabel = "Zeppelin: Orgrimmar -> Undercity",
+        forwardApproachLabel = "Go to Undercity Zeppelin Tower (Orgrimmar)",
+        backwardApproachLabel = "Go to Orgrimmar Zeppelin Tower (Undercity)",
         faction = "Horde",
         bidirectional = true,
-        from = { uiMapID = 1420, instanceID = 0, x = 2089, y = 281,   mapX = 60.6, mapY = 58.7 },
-        to   = { uiMapID = 1411, instanceID = 1, x = 1333, y = -4624, mapX = 50.8, mapY = 13.8 },
+        from = { uiMapID = 1420, instanceID = 0, x = 2089.6, y = 281.3,   z = 58, mapX = 60.6, mapY = 58.9 },
+        to   = { uiMapID = 1411, instanceID = 1, x = 1333.0, y = -4624.0, z = 24, mapX = 51.0, mapY = 13.9 },
         seconds = 300,
     },
     {
@@ -609,10 +645,12 @@ TravelNetwork.TRANSPORTS = {
         label = "Zeppelin: Orgrimmar <-> Grom'gol",
         forwardLabel = "Zeppelin: Orgrimmar -> Grom'gol",
         backwardLabel = "Zeppelin: Grom'gol -> Orgrimmar",
+        forwardApproachLabel = "Go to Orgrimmar Zeppelin Tower (Grom'gol)",
+        backwardApproachLabel = "Go to Grom'gol Zeppelin Tower (Orgrimmar)",
         faction = "Horde",
         bidirectional = true,
-        from = { uiMapID = 1411, instanceID = 1, x = 1350,   y = -4640, mapX = 50.7, mapY = 12.8 },
-        to   = { uiMapID = 1434, instanceID = 0, x = -12415, y = 220,   mapX = 31.3, mapY = 30.1 },
+        from = { uiMapID = 1411, instanceID = 1, x = 1357.1,   y = -4643.3, z = 54, mapX = 50.7, mapY = 12.8 },
+        to   = { uiMapID = 1434, instanceID = 0, x = -12449.3, y = 223.5,   z = 32, mapX = 31.3, mapY = 30.1 },
         seconds = 250,
     },
     {
@@ -621,10 +659,12 @@ TravelNetwork.TRANSPORTS = {
         label = "Zeppelin: Undercity <-> Grom'gol",
         forwardLabel = "Zeppelin: Undercity -> Grom'gol",
         backwardLabel = "Zeppelin: Grom'gol -> Undercity",
+        forwardApproachLabel = "Go to Undercity Zeppelin Tower (Grom'gol)",
+        backwardApproachLabel = "Go to Grom'gol Zeppelin Tower (Undercity)",
         faction = "Horde",
         bidirectional = true,
-        from = { uiMapID = 1420, instanceID = 0, x = 2060,   y = 240, mapX = 61.9, mapY = 59.1 },
-        to   = { uiMapID = 1434, instanceID = 0, x = -12400, y = 200, mapX = 31.6, mapY = 29.2 },
+        from = { uiMapID = 1420, instanceID = 0, x = 2057.1,   y = 236.2, z = 52.1, mapX = 61.9, mapY = 59.1 },
+        to   = { uiMapID = 1434, instanceID = 0, x = -12411.0, y = 204.4, z = 32,   mapX = 31.6, mapY = 29.2 },
         seconds = 240,
     },
     -- Deeprun Tram (Stormwind <-> Ironforge)
@@ -634,12 +674,14 @@ TravelNetwork.TRANSPORTS = {
         label = "Deeprun Tram: Stormwind <-> Ironforge",
         forwardLabel = "Deeprun Tram: Stormwind -> Ironforge",
         backwardLabel = "Deeprun Tram: Ironforge -> Stormwind",
+        forwardApproachLabel = "Go to Deeprun Tram Entrance (Dwarven District)",
+        backwardApproachLabel = "Go to Deeprun Tram Entrance (Tinker Town)",
         faction = "Alliance",
         bidirectional = true,
         transitInstanceIDs = { [369] = true },
         transitMapIDs = { [2257] = true },
-        from = { uiMapID = 1453, instanceID = 0, x = -8360.0, y = 520.0,  mapX = 66.0, mapY = 34.0 },
-        to   = { uiMapID = 1455, instanceID = 0, x = -4835.0, y = -1320.0, mapX = 76.0, mapY = 51.0 },
+        from = { uiMapID = 1453, instanceID = 0, x = -8397.8, y = 565.7,   mapX = 66.6, mapY = 34.7 },
+        to   = { uiMapID = 1455, instanceID = 0, x = -4834.1, y = -1290.7, mapX = 73.0, mapY = 50.2 },
         seconds = 95,
     },
 }
@@ -698,6 +740,69 @@ ZONE_ANCHORS[2521] = ZONE_ANCHORS[2521] or {
     mapY = 50,
     pctScale = 30,
 }
+
+-- Exact zone-to-world bounding rects (matches LibAPRNavigation Geography.lua) for accurate map->world projection offline and without C_Map jitter.
+TravelNetwork.ZONE_BOUNDS = {
+    [1411] = { c = 1, top = 1808.333, bottom = -1716.667, left = -1962.5, right = -7250 },
+    [1412] = { c = 1, top = 266.666, bottom = -3835.416, left = 2479.167, right = -3675 },
+    [1413] = { c = 1, top = 1612.5, bottom = -5143.75, left = 2622.917, right = -7510.417 },
+    [1416] = { c = 0, top = 1500, bottom = -366.667, left = 783.333, right = -2016.667 },
+    [1417] = { c = 0, top = -133.333, bottom = -2533.333, left = -866.667, right = -4466.667 },
+    [1418] = { c = 0, top = -5889.583, bottom = -7547.917, left = -2079.167, right = -4566.667 },
+    [1419] = { c = 0, top = -10566.666, bottom = -12800, left = -1241.667, right = -4591.667 },
+    [1420] = { c = 0, top = 3837.5, bottom = 825, left = 3033.333, right = -1485.417 },
+    [1421] = { c = 0, top = 1666.667, bottom = -1133.333, left = 3450, right = -750 },
+    [1422] = { c = 0, top = 3366.667, bottom = 500, left = 416.667, right = -3883.333 },
+    [1423] = { c = 0, top = 3691.667, bottom = 825, left = -2256.25, right = -6558.334 },
+    [1424] = { c = 0, top = 400, bottom = -1733.333, left = 1066.667, right = -2133.333 },
+    [1425] = { c = 0, top = 1466.667, bottom = -1100, left = -1575, right = -5425 },
+    [1426] = { c = 0, top = -3877.083, bottom = -7160.417, left = 1802.083, right = -3122.917 },
+    [1427] = { c = 0, top = -6100, bottom = -7587.5, left = -322.917, right = -2554.167 },
+    [1428] = { c = 0, top = -7031.25, bottom = -8983.333, left = -266.667, right = -3195.833 },
+    [1429] = { c = 0, top = -7939.583, bottom = -10254.166, left = 1535.417, right = -1935.417 },
+    [1430] = { c = 0, top = -9866.666, bottom = -11533.333, left = -833.333, right = -3333.333 },
+    [1431] = { c = 0, top = -9716.666, bottom = -11516.666, left = 833.333, right = -1866.667 },
+    [1432] = { c = 0, top = -4487.5, bottom = -6327.083, left = -1993.75, right = -4752.083 },
+    [1433] = { c = 0, top = -8575, bottom = -10022.916, left = -1681.25, right = -3852.084 },
+    [1434] = { c = 0, top = -11168.75, bottom = -15422.916, left = 2220.833, right = -4160.417 },
+    [1435] = { c = 0, top = -9620.833, bottom = -11150, left = -2222.917, right = -4516.667 },
+    [1436] = { c = 0, top = -9400, bottom = -11733.333, left = 3016.667, right = -483.333 },
+    [1437] = { c = 0, top = -2147.917, bottom = -4904.167, left = -389.583, right = -4525 },
+    [1438] = { c = 1, top = 11831.25, bottom = 8437.5, left = 3814.583, right = -1277.083 },
+    [1439] = { c = 1, top = 8333.333, bottom = 3966.667, left = 2941.667, right = -3608.333 },
+    [1440] = { c = 1, top = 4672.917, bottom = 829.167, left = 1700, right = -4066.667 },
+    [1441] = { c = 1, top = -3966.667, bottom = -6900, left = -433.333, right = -4833.333 },
+    [1442] = { c = 1, top = 2916.667, bottom = -339.583, left = 3245.833, right = -1637.5 },
+    [1443] = { c = 1, top = 452.083, bottom = -2545.833, left = 4233.333, right = -262.5 },
+    [1444] = { c = 1, top = -2366.667, bottom = -7000, left = 5441.667, right = -1508.333 },
+    [1445] = { c = 1, top = -2033.333, bottom = -5533.333, left = -975, right = -6225 },
+    [1446] = { c = 1, top = -5875, bottom = -10475, left = -218.75, right = -7118.75 },
+    [1447] = { c = 1, top = 5341.667, bottom = 1960.417, left = -3277.083, right = -8347.916 },
+    [1448] = { c = 1, top = 7133.333, bottom = 3300, left = 1641.667, right = -4108.333 },
+    [1449] = { c = 1, top = -5966.667, bottom = -8433.333, left = 533.333, right = -3166.667 },
+    [1450] = { c = 1, top = 8491.666, bottom = 6952.083, left = -1381.25, right = -3689.583 },
+    [1451] = { c = 1, top = -5958.334, bottom = -8281.25, left = 2537.5, right = -945.834 },
+    [1452] = { c = 1, top = 8533.333, bottom = 3800, left = -316.667, right = -7416.667 },
+    [1453] = { c = 0, top = -7995.83, bottom = -9154.17, left = 1722.92, right = -14.584 },
+    [1454] = { c = 1, top = 2273.877, bottom = 1338.461, left = -3680.601, right = -5083.206 },
+    [1455] = { c = 0, top = -4569.241, bottom = -5096.846, left = -713.591, right = -1504.216 },
+    [1456] = { c = 1, top = -850, bottom = -1545.833, left = 516.667, right = -527.083 },
+    [1457] = { c = 1, top = 10238.316, bottom = 9532.587, left = 2938.363, right = 1880.03 },
+    [1458] = { c = 0, top = 1877.945, bottom = 1237.841, left = 873.193, right = -86.182 },
+    [2521] = { c = 2991, top = 4956.25, bottom = 1247.917, left = 4231.25, right = -1331.25 },
+    [2548] = { c = 0, top = -6466.666, bottom = -9700, left = -1891.666, right = -6741.666 },
+}
+
+function TravelNetwork:ExactMapToWorld(uiMapID, mx, my, instanceID)
+    local bounds = self.ZONE_BOUNDS and uiMapID and self.ZONE_BOUNDS[uiMapID]
+    if not bounds or not IsSafeNumber(mx) or not IsSafeNumber(my) then
+        return nil
+    end
+    local wx = bounds.top + (bounds.bottom - bounds.top) * (my / 100)
+    local wy = bounds.left + (bounds.right - bounds.left) * (mx / 100)
+    local outInst = (uiMapID == 2521 and instanceID) or (uiMapID == 2521 and 2521) or bounds.c or instanceID or 1
+    return { instanceID = outInst, uiMapID = uiMapID, x = wx, y = wy, mapX = mx, mapY = my, _isWorld = true }
+end
 
 function TravelNetwork:GetInstanceForMap(uiMapID)
     if not IsSafeNumber(uiMapID) then return nil end
@@ -774,6 +879,11 @@ function TravelNetwork:ToWorldPos(pos)
             local wx = anchor.x - (my - anchor.mapY) * scale
             local wy = anchor.y - (mx - anchor.mapX) * scale
             return { instanceID = anchor.instanceID, uiMapID = uiMapID, x = wx, y = wy, z = pz, mapX = mx, mapY = my, _isWorld = true }
+        end
+        local exact = self:ExactMapToWorld(uiMapID, mx, my, instID)
+        if exact then
+            exact.z = pz
+            return exact
         end
     end
 
@@ -1920,7 +2030,59 @@ function TravelNetwork:EstimateGeodesicWalkYards(fromPos, toPos, snapshot)
     return best
 end
 
+function TravelNetwork:HydrateStaticCoords()
+    if self._staticCoordsHydrated then return false end
+    if not (_G.C_Map and type(_G.C_Map.GetWorldPosFromMapPos) == "function" and _G.CreateVector2D) then
+        return false
+    end
+    self._staticCoordsHydrated = true
+    local changed = false
+    local function resolveFromMap(p)
+        if not p or not IsSafeNumber(p.uiMapID) or not IsSafeNumber(p.mapX) or not IsSafeNumber(p.mapY) then
+            return nil
+        end
+        local ok, cInst, vec = pcall(_G.C_Map.GetWorldPosFromMapPos, p.uiMapID, _G.CreateVector2D(p.mapX / 100, p.mapY / 100))
+        if ok and IsSafeNumber(cInst) and vec and vec.GetXY then
+            local okXY, wy, wx = pcall(vec.GetXY, vec)
+            if okXY and IsSafeNumber(wy) and IsSafeNumber(wx) then
+                return cInst, wy, wx
+            end
+        end
+        return nil
+    end
+    for _, node in pairs(self.FLIGHT_NODES or {}) do
+        if type(node) == "table" and node.uiMapID and not (self.ZONE_BOUNDS and self.ZONE_BOUNDS[node.uiMapID]) then
+            local cInst, wx, wy = resolveFromMap(node)
+            if wx and wy and (math.abs((node.x or 0) - wx) > 5 or math.abs((node.y or 0) - wy) > 5) then
+                node.instanceID = cInst or node.instanceID
+                node.x = wx
+                node.y = wy
+                changed = true
+            end
+        end
+    end
+    for _, tr in ipairs(self.TRANSPORTS or {}) do
+        for _, key in ipairs({ "from", "to" }) do
+            local p = tr and tr[key]
+            if type(p) == "table" and p.coordSpace ~= "map" and p.uiMapID and p.mapX and p.mapY then
+                local cInst, wx, wy = resolveFromMap(p)
+                if wx and wy and (math.abs((p.x or 0) - wx) > 5 or math.abs((p.y or 0) - wy) > 5) then
+                    p.instanceID = cInst or p.instanceID
+                    p.x = wx
+                    p.y = wy
+                    changed = true
+                end
+            end
+        end
+    end
+    if changed then
+        self:BumpGraphRevision()
+    end
+    return changed
+end
+
 function TravelNetwork:HydrateContinents(currentMapID)
+    self:HydrateStaticCoords()
     if not self._continentsHydrated then
         self._continentsHydrated = true
         for _, mID in ipairs(self.CONTINENT_MAPS) do

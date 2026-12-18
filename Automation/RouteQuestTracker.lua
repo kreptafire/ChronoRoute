@@ -663,6 +663,83 @@ local function GetManualPriorityMap()
     return prio
 end
 
+local function BuildTurninPlanSet(plan)
+    local turninInPlan = {}
+    if plan and type(plan.orderedNodes) == "table" then
+        for _, node in ipairs(plan.orderedNodes) do
+            if node and node.kind == "turnin" and type(node.questID) == "number" and node.questID > 0 then
+                turninInPlan[node.questID] = true
+            end
+        end
+    end
+    return turninInPlan
+end
+
+local function GetCurrentPrebuiltDataset()
+    local pg = CR.Providers and CR.Providers.PrebuiltGraph
+    if not pg or type(pg.GetDataset) ~= "function" then return nil end
+    local flavor = (CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor.GetProfile and CR.Compat.Flavor:GetProfile()) or "forever"
+    return pg:GetDataset(flavor)
+end
+
+local function IsDungeonQuest(qID, activeQuests, plan, ds)
+    if type(qID) ~= "number" or qID <= 0 then return false end
+    local aq = activeQuests and activeQuests[qID]
+    if aq and aq.isDungeon == true then
+        return true
+    end
+    if plan and type(plan.orderedNodes) == "table" then
+        for _, node in ipairs(plan.orderedNodes) do
+            if node and node.questID == qID and node.isDungeon == true then
+                return true
+            end
+        end
+    end
+    local raw = ds and ds.quests and ds.quests[qID]
+    if raw and raw.d == true then
+        return true
+    end
+    return false
+end
+
+local function IsQuestInTargetedDungeon(qID, selDunID, ds, order)
+    if order and order[qID] then return true end
+    if not ds or not selDunID then return false end
+    local raw = ds.quests and ds.quests[qID]
+    if raw and raw.di == selDunID then
+        return true
+    end
+    local dMeta = ds.dungeons and ds.dungeons[selDunID]
+    if dMeta and type(dMeta.q) == "table" then
+        for _, dqID in ipairs(dMeta.q) do
+            if dqID == qID then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function ShouldAllowDungeonQuestInTracker(qID, activeQuests, manualPrio, order, turninInPlan, ds)
+    if manualPrio and manualPrio[qID] then
+        return true
+    end
+    local aq = activeQuests and activeQuests[qID]
+    local isTurninOnWay = (turninInPlan and turninInPlan[qID] == true) and (aq and aq.isComplete == true)
+    local mode = CR.Config and CR.Config.Get and CR.Config:Get("mode")
+    if mode == "dungeon_prep" then
+        local selDunID = CR.Config and CR.Config.Get and CR.Config:Get("selectedDungeonID")
+        if not selDunID then
+            return true
+        end
+        if IsQuestInTargetedDungeon(qID, selDunID, ds, order) then
+            return true
+        end
+        return isTurninOnWay == true
+    end
+    return isTurninOnWay == true
+end
+
 function RouteQuestTracker:SyncWatches(plan, snapshot)
     local prof = CR.Profiler
     local p0, pm0 = prof and prof:Begin("RouteQuestTracker:SyncWatches")
@@ -684,16 +761,25 @@ function RouteQuestTracker:SyncWatches(plan, snapshot)
     end
 
     local manualPrio = GetManualPriorityMap()
+    local turninInPlan = BuildTurninPlanSet(plan)
+    local prebuiltDS = GetCurrentPrebuiltDataset()
+    local function isAllowedWatch(qID)
+        if not IsDungeonQuest(qID, activeQuests, plan, prebuiltDS) then
+            return true
+        end
+        return ShouldAllowDungeonQuestInTracker(qID, activeQuests, manualPrio, order, turninInPlan, prebuiltDS)
+    end
+
     local trackList = {}
     local seenTrack = {}
     for qID, mRank in pairs(manualPrio) do
-        if activeQuests[qID] and not seenTrack[qID] then
+        if activeQuests[qID] and not seenTrack[qID] and isAllowedWatch(qID) then
             seenTrack[qID] = true
             trackList[#trackList + 1] = { questID = qID, rank = mRank }
         end
     end
     for qID, rank in pairs(order) do
-        if activeQuests[qID] and not seenTrack[qID] then
+        if activeQuests[qID] and not seenTrack[qID] and isAllowedWatch(qID) then
             seenTrack[qID] = true
             trackList[#trackList + 1] = { questID = qID, rank = rank }
         end
@@ -724,8 +810,11 @@ function RouteQuestTracker:SyncWatches(plan, snapshot)
             candidateList[#candidateList + 1] = item.questID
         end
     end
+    local excludedCurrentWatches = {}
     for _, qID in ipairs(currentWatches) do
-        if activeQuests[qID] and not candidateSet[qID] then
+        if activeQuests[qID] and not isAllowedWatch(qID) then
+            excludedCurrentWatches[#excludedCurrentWatches + 1] = qID
+        elseif activeQuests[qID] and not candidateSet[qID] then
             candidateSet[qID] = true
             candidateList[#candidateList + 1] = qID
         end
@@ -805,8 +894,25 @@ function RouteQuestTracker:SyncWatches(plan, snapshot)
                     tracked = tracked + 1
                 end
             end
+        elseif #excludedCurrentWatches > 0 and _G.C_QuestLog and type(_G.C_QuestLog.RemoveQuestWatch) == "function" then
+            self._syncingWatches = true
+            local now = (_G.GetTime and _G.GetTime()) or 0
+            self._ignoreWatchUpdateUntil = now + 0.5
+            for _, qID in ipairs(excludedCurrentWatches) do
+                qapi:UntrackQuest(qID)
+                untracked = untracked + 1
+            end
+            self._syncingWatches = false
+            if untracked > 0 then
+                if _G.QuestObjectiveTracker and type(_G.QuestObjectiveTracker.MarkDirty) == "function" then
+                    pcall(_G.QuestObjectiveTracker.MarkDirty, _G.QuestObjectiveTracker)
+                end
+                if _G.CampaignQuestObjectiveTracker and type(_G.CampaignQuestObjectiveTracker.MarkDirty) == "function" then
+                    pcall(_G.CampaignQuestObjectiveTracker.MarkDirty, _G.CampaignQuestObjectiveTracker)
+                end
+            end
         end
-        local superTrackID = firstActive
+        local superTrackID = (firstActive and isAllowedWatch(firstActive)) and firstActive or desiredList[1] or nil
         if CR.Config and CR.Config.Get and CR.Config:Get("mode") == "target" then
             local pinned = CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
             if not pinned and CR.Config.GetTargetQuests then

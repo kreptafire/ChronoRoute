@@ -4459,11 +4459,17 @@ do
         for qID in pairs(clu.quests or {}) do byQCluster[qID] = clu end
     end
     local cfgAuto = { mode = "auto", autoPreset = "leveling" }
+    -- Synthetic 1-hop vs 2-hop Bellman test assumes symmetric flat terrain between (40,20) and (40,60)
+    local savedGeoEn37 = CR.Navigation.GeodesicGraph._enabled
+    CR.Navigation.GeodesicGraph._enabled = false
+    oracle:ClearCache()
     local deadScore = scoring:ScoreCluster(byQCluster[91101], corrSnap.position, corrSnap, cfgAuto, oracle, corrCol)
     local entryScore = scoring:ScoreCluster(byQCluster[91102], corrSnap.position, corrSnap, cfgAuto, oracle, corrCol)
     assertTrue(deadScore > entryScore, "Myopic 1-hop ScoreCluster sees isolated 5200 XP pocket above 4900 XP entry")
     local ranked = scoring:RankClusters(corrClusters, corrSnap.position, corrSnap, cfgAuto, oracle, corrCol)
     assertTrue(ranked[1].cluster ~= byQCluster[91101], "2-hop Bellman corridor RankClusters must rank connected corridor above isolated dead-end")
+    CR.Navigation.GeodesicGraph._enabled = savedGeoEn37
+    oracle:ClearCache()
     -- Test equidistant horizon prioritization without reverse 1D TSP geometry:
     -- Corridor entry (40,60) + fillers occupy top 25 macro window while distant/weaker isolated pocket (10,20) drops behind corridor
     local horizonRecs = {}
@@ -5159,6 +5165,10 @@ do
     local modeSig = rs:ComputeModeSignature(cfg)
 
     -- 1) En-route Turn-In: player (20,50) -> obj:Main (60,50) passes right past ready turnin:OnWay (40,51)
+    local gg41 = CR.Navigation and CR.Navigation.GeodesicGraph
+    local savedGeo41 = gg41 and gg41._enabled
+    if gg41 then gg41._enabled = false end
+    oracle:ClearCache()
     local gTurn = qg:New():BuildFromRecords({
         [93001] = {
             questID = 93001, name = "Main Route Obj", minLevel = 50, questLevel = 54, rewardXP = 4000,
@@ -5273,6 +5283,8 @@ do
     assertEq(wovenBetter[1].id, "obj:93021:1", "Step 1 Midway Stop stays first rather than overshooting to grab Better-Time Pickup")
     assertEq(wovenBetter[2].id, "pickup:93023", "Better-Time Pickup is picked up on the direct 0s-detour leg after Step 1")
     assertEq(wovenBetter[3].id, "obj:93022:1", "Camp Stop follows cleanly after picking up 93023")
+    if gg41 then gg41._enabled = savedGeo41 end
+    oracle:ClearCache()
 end
 
 -- Test 42: Post-loot zero full-solve, TravelOracle scalar parity & solver speed, World Map Quest Log opt-out, MarkDirty preemption & XPBuffBar combat guard
@@ -13989,11 +14001,17 @@ do
     local expEplToCW = (net:PlanarDistance(posInEPL, pCW) * oracle.CROSS_ZONE_WALK_FACTOR) / oracle.GROUND_SPEED_YPS
     assertTrue(secEplToCW >= expEplToCW - 5.0, "Cross-zone geodesic walk from EPL to WPL must price the mountain pass detour (>= 1.55x)")
 
+    local gg91 = CR.Navigation and CR.Navigation.GeodesicGraph
+    local savedGeo91 = gg91 and gg91._enabled
+    if gg91 then gg91._enabled = false end
+    oracle:ClearCache()
     local posSW = { instanceID = 0, uiMapID = 1453, x = -8833, y = 626 }
     local posGS = { instanceID = 0, uiMapID = 1429, x = -9449, y = 64 }
     local secCityAdj = oracle:EstimateJourneySeconds(posSW, posGS, { faction = "Alliance", level = 56, knownFlightNodes = {} })
     local expCityAdj = net:PlanarDistance(posSW, posGS) / oracle.GROUND_SPEED_YPS
     assertTrue(math.abs(secCityAdj - expCityAdj) < 1.0, "CITY_ADJACENT_ZONES walk (Stormwind <-> Elwynn) must keep 1.0x factor")
+    if gg91 then gg91._enabled = savedGeo91 end
+    oracle:ClearCache()
 
     -- 4) V5 hiccup-free OOC budget caps while preserving same-frame mutex and combat caps
     assertEq(tp.BUDGET_MS, 2.75, "TerrainPathfinder BUDGET_MS tuned to 2.75ms")
@@ -19945,6 +19963,305 @@ do
     tp.IsAvailable, tp.MeasureGeodesicWalkYards = savedTpAvail, savedTpMeas
     _G.LibStub, _G.debugprofilestop = savedLibStub, savedDbgStop
     ora:ClearCache()
+end
+
+print("[Test 123] Leatrix Maps pier/transport/dungeon sync & prebuilt Geodesic Connected Graph")
+do
+    local net = CR.Navigation.TravelNetwork
+    local ora = CR.Navigation.TravelOracle
+    local geo = CR.Navigation.GeodesicGraph
+    local pg = CR.Providers.PrebuiltGraph
+    local solver = CR.Solver.RouteSolver
+    local tp = CR.Navigation.TerrainPathfinder
+
+    -- Re-attach forever prebuilt dataset if prior test swapped it
+    if not CR.PrebuiltGraphs.forever and CR._savedForeverPrebuilt then
+        CR.PrebuiltGraphs.forever = CR._savedForeverPrebuilt
+    end
+
+    -- Case 1: Distinct Auberdine piers (Stormwind West Pier vs Menethil South Pier vs Rut'theran North Pier)
+    local byId = {}
+    for _, tr in ipairs(net.TRANSPORTS or {}) do byId[tr.id] = tr end
+    local swAub = byId.boat_stormwind_auberdine
+    local aubMen = byId.boat_auberdine_menethil
+    local aubRut = byId.boat_auberdine_ruttheran
+    assertTrue(swAub and aubMen and aubRut, "Case 1: Core Auberdine boat definitions must exist")
+    assertEq(swAub.to.mapX, 30.77, "Case 1: Auberdine SW pier mapX must match Leatrix/navmesh pier tip")
+    assertEq(swAub.to.mapY, 41.01, "Case 1: Auberdine SW pier mapY must match Leatrix/navmesh pier tip")
+    assertEq(swAub.to.z, 6, "Case 1: Auberdine SW pier z=6 must be set for dock deck")
+    local distFromFP = math.sqrt((swAub.to.x - 6343.01) ^ 2 + (swAub.to.y - 561.40) ^ 2)
+    assertTrue(distFromFP > 350, "Case 1: Auberdine SW pier must be at end of pier (>350y from FP), got " .. tostring(distFromFP))
+    local sepSWMen = math.sqrt((swAub.to.x - aubMen.from.x) ^ 2 + (swAub.to.y - aubMen.from.y) ^ 2)
+    local sepSWRut = math.sqrt((swAub.to.x - aubRut.from.x) ^ 2 + (swAub.to.y - aubRut.from.y) ^ 2)
+    assertTrue(sepSWMen > 100 and sepSWRut > 130, "Case 1: Three Auberdine piers must sit at distinct coordinates")
+
+    -- Map->world ZONE_BOUNDS accuracy
+    local convAub = net:ExactMapToWorld(1439, 30.77, 41.01)
+    assertTrue(convAub and math.abs(convAub.x - swAub.to.x) < 2 and math.abs(convAub.y - swAub.to.y) < 2,
+        "Case 1: TravelNetwork.ZONE_BOUNDS must project (30.77, 41.01) to exact pier world coords")
+
+    -- PlanJourney Auberdine FP -> Stormwind City must emit pier-specific approach label & endpoint at pier tip
+    ora:ClearCache()
+    local aubFP = { uiMapID = 1439, instanceID = 1, x = 6343.01, y = 561.40 }
+    local swCity = { uiMapID = 1453, instanceID = 0, x = -8832.50, y = 484.20 }
+    local snapAlli = { flavor = "forever", faction = "Alliance", knownFlightNodes = {}, knownSpells = {}, hearthReady = false }
+    local jAubToSW = ora:PlanJourney(aubFP, swCity, snapAlli)
+    assertTrue(jAubToSW and jAubToSW.legs and #jAubToSW.legs >= 2, "Case 1: Auberdine -> Stormwind journey must have approach + boat legs")
+    assertEq(jAubToSW.legs[1].kind, "walk", "Case 1: First leg from Auberdine FP must be walk to pier")
+    assertEq(jAubToSW.legs[1].label, "Go to Auberdine West Pier (Stormwind Boat)",
+        "Case 1: Walk leg must identify Auberdine West Pier for Stormwind boat")
+    assertTrue(math.abs(jAubToSW.legs[1].to.x - swAub.to.x) < 5 and math.abs(jAubToSW.legs[1].to.y - swAub.to.y) < 5,
+        "Case 1: Walk leg destination must reach the actual SW boat pier tip, not dock entrance")
+
+    -- Case 2: Other Leatrix transports, Skyborne racial portal, and fixed Dungeon entrances
+    assertEq(byId.boat_southshore_auberdine.from.mapX, 50.53, "Case 2: Southshore pier mapX synced")
+    assertEq(byId.ferry_feathermoon.from.mapX, 31.01, "Case 2: Feathermoon pier mapX synced")
+    assertTrue(math.abs(byId.boat_steamwheedle_powderfuse.from.y - (-4950.8)) < 2,
+        "Case 2: Steamwheedle Port world Y synced")
+    assertTrue(math.abs(byId.boat_steamwheedle_powderfuse.to.y - (-5800.8)) < 2,
+        "Case 2: Powderfuse Port world Y synced")
+
+    ora:ClearCache()
+    local dalaranPos = { uiMapID = 1416, instanceID = 0, x = 450.8, y = 446.2, mapX = 12.04, mapY = 56.21 }
+    local skySnap = { flavor = "forever", faction = "Alliance", raceFile = "Skyborne", knownFlightNodes = {}, knownSpells = {}, hearthReady = false }
+    local humSnap = { flavor = "forever", faction = "Alliance", raceFile = "Human", knownFlightNodes = {}, knownSpells = {}, hearthReady = false }
+    local jSky = ora:PlanJourney(dalaranPos, swCity, skySnap)
+    local jHum = ora:PlanJourney(dalaranPos, swCity, humSnap)
+    local function FindPortalLabel(j)
+        for _, l in ipairs((j and j.legs) or {}) do
+            if l.kind == "portal" then return l.label end
+        end
+        return nil
+    end
+    assertEq(FindPortalLabel(jSky), "Take Portal to Stormwind", "Case 2: Skyborne character in Dalaran must use Portal to Stormwind")
+    assertEq(FindPortalLabel(jHum), nil, "Case 2: Non-Skyborne character must NOT route via Skyborne Dalaran->Stormwind portal")
+
+    local dCat = pg:GetDungeonCatalog("forever")
+    assertTrue(dCat and dCat[2557] and dCat[2017] and dCat[3456], "Case 2: Dungeon catalog must contain Dire Maul, Stratholme, Naxxramas")
+    assertEq(dCat[2557].ent.x, 60.3, "Case 2: Dire Maul entrance X fixed from Leatrix Maps")
+    assertEq(dCat[2557].ent.y, 30.2, "Case 2: Dire Maul entrance Y fixed from Leatrix Maps")
+    assertEq(dCat[2017].ent.x, 27.8, "Case 2: Stratholme Main Gate X synced from Leatrix Maps")
+    assertEq(dCat[2017].serviceEnt.x, 43.6, "Case 2: Stratholme Service Gate reference preserved")
+    assertEq(dCat[3456].ent.x, 33.7, "Case 2: Naxxramas entrance X synced from Leatrix Maps")
+    assertEq(dCat[3456].z, 1423, "Case 2: Naxxramas zone mapID fixed to 1423")
+    assertTrue(dCat[3606] and dCat[16998], "Case 2: Forever Hyjal Summit & Barrow Deeps added to catalog")
+
+    -- Case 3: Prebuilt Geodesic Connected Graph (TravelOracle + RouteSolver integration)
+    assertTrue(geo:IsAvailable(0) and geo:IsAvailable(1) and geo:IsAvailable(2991),
+        "Case 3: PrebuiltGeodesic must be available for EK, Kalimdor, and Zephras Isle")
+    local totalVerts = (CR.PrebuiltGeodesic[0].n or 0) + (CR.PrebuiltGeodesic[1].n or 0) + (CR.PrebuiltGeodesic[2991].n or 0)
+    assertTrue(totalVerts >= 1000, "Case 3: PrebuiltGeodesic must index >= 1000 vertices, got " .. tostring(totalVerts))
+
+    local geoAubSW = geo:QueryDistance(aubFP, swAub.to)
+    local straightAubSW = math.sqrt((aubFP.x - swAub.to.x) ^ 2 + (aubFP.y - swAub.to.y) ^ 2)
+    assertTrue(type(geoAubSW) == "number" and geoAubSW >= straightAubSW and geoAubSW <= 750,
+        "Case 3: Auberdine FP -> SW Pier prebuilt geodesic must be valid (>= straight <= 750y), got " .. tostring(geoAubSW))
+
+    local swFP = { uiMapID = 1453, instanceID = 0, x = -8832.50, y = 484.20 }
+    local geoSWHarbor = geo:QueryDistance(swFP, swAub.from)
+    local straightSWHarbor = math.sqrt((swFP.x - swAub.from.x) ^ 2 + (swFP.y - swAub.from.y) ^ 2)
+    assertTrue(type(geoSWHarbor) == "number" and geoSWHarbor > straightSWHarbor and geoSWHarbor <= 1650,
+        "Case 3: SW FP -> Harbor Pier geodesic must exceed straight-line wall distance (" .. tostring(straightSWHarbor) .. "), got " .. tostring(geoSWHarbor))
+
+    -- Single-source Dijkstra covers multiple targets without invoking live TerrainPathfinder
+    local ssRes = geo:ComputeSingleSource(aubFP, {
+        { wLoc = swAub.to },
+        { wLoc = aubMen.from },
+        { wLoc = aubRut.from },
+    }, 3500)
+    assertTrue(type(ssRes[1]) == "number" and type(ssRes[2]) == "number" and type(ssRes[3]) == "number",
+        "Case 3: ComputeSingleSource must resolve all 3 Auberdine piers in one pass")
+
+    -- Timbermaw gating in PrebuiltGeodesic
+    local felwoodN = { uiMapID = 1448, instanceID = 1, x = 6204.06, y = -1951.39 } -- Talonbranch Glade
+    local everlook = { uiMapID = 1452, instanceID = 1, x = 6800.51, y = -4742.38 } -- Everlook
+    local tmOpen = geo:QueryDistance(felwoodN, everlook, { timbermawBlocked = false })
+    local tmClosed = geo:QueryDistance(felwoodN, everlook, { timbermawBlocked = true })
+    assertTrue(type(tmOpen) == "number" and tmOpen > 2500,
+        "Case 3: Felwood -> Everlook must resolve through Timbermaw when Friendly/Neutral, got " .. tostring(tmOpen))
+    assertEq(tmClosed, nil, "Case 3: Felwood -> Everlook must block Timbermaw edges when timbermawBlocked=true")
+
+    -- Unmapped Mount Hyjal (2482) cleanly bypassed so live TerrainPathfinder handles it
+    assertEq(geo:IsAvailable(1, 2482), false, "Case 3: Unmapped Hyjal (2482) must report unavailable")
+    local hyjalFP = { uiMapID = 2482, instanceID = 1, x = 5620, y = -3250 }
+    assertEq(geo:QueryDistance(hyjalFP, everlook), nil, "Case 3: QueryDistance touching Hyjal (2482) must return nil")
+
+    -- RouteSolver head phase must resolve Darkshore POIs from GeodesicGraph with 0 live Engine.Route calls
+    local savedTpAvail, savedTpMeas = tp.IsAvailable, tp.MeasureGeodesicWalkYards
+    local liveProbeCalls = 0
+    tp.IsAvailable = function() return true end
+    tp.MeasureGeodesicWalkYards = function()
+        liveProbeCalls = liveProbeCalls + 1
+        return 400, true
+    end
+    local qg123 = CR.Graph.QuestGraph:New():BuildFromRecords({
+        [99001] = {
+            questID = 99001, name = "Pier Test 1", minLevel = 10, questLevel = 15, rewardXP = 1500, zoneMapID = 1439,
+            starters = { { uiMapID = 1439, instanceID = 1, x = swAub.to.x, y = swAub.to.y, coordSpace = "world" } },
+            finishers = { { uiMapID = 1439, instanceID = 1, x = swAub.to.x, y = swAub.to.y, coordSpace = "world" } },
+            objectives = {},
+        },
+        [99002] = {
+            questID = 99002, name = "Pier Test 2", minLevel = 10, questLevel = 15, rewardXP = 1500, zoneMapID = 1439,
+            starters = { { uiMapID = 1439, instanceID = 1, x = aubRut.from.x, y = aubRut.from.y, coordSpace = "world" } },
+            finishers = { { uiMapID = 1439, instanceID = 1, x = aubRut.from.x, y = aubRut.from.y, coordSpace = "world" } },
+            objectives = {},
+        },
+    })
+    local mockSnap = {
+        flavor = "forever", faction = "Alliance", level = 15,
+        questLogCap = 40, questLogCount = 5, freeLogSlots = 35,
+        position = aubFP,
+        knownFlightNodes = { [26] = true }, knownSpells = {}, hearthReady = false,
+        completedQuests = {}, reputations = {},
+        activeQuests = {
+            [99001] = { questID = 99001, isComplete = true, objectives = {} },
+            [99002] = { questID = 99002, isComplete = true, objectives = {} },
+        },
+    }
+    ora:ClearCache()
+    local col123 = CR.Graph.LiveCollapse:Collapse(qg123, mockSnap, {})
+    local clu123 = CR.Graph.SpatialCluster:Build(col123, false)
+    local solveRes = solver:CreateSolveJob(col123, clu123, mockSnap, { mode = "auto", autoPreset = "leveling", targetSubMode = "recommended" }, ora):RunToCompletion()
+    assertTrue(solveRes and solveRes.orderedNodes and #solveRes.orderedNodes == 2,
+        "Case 3: RouteSolver must solve Darkshore turn-ins cleanly")
+    assertEq(liveProbeCalls, 0,
+        "Case 3: RouteSolver must satisfy covered Darkshore nodes from PrebuiltGeodesic without live MeasureGeodesicWalkYards calls")
+
+    tp.IsAvailable, tp.MeasureGeodesicWalkYards = savedTpAvail, savedTpMeas
+    ora:ClearCache()
+end
+
+print("[Test 124] RouteQuestTracker dungeon quest filtering (targeted dungeon mode & turn-ins on the way)")
+do
+    local rqt = CR.Automation.RouteQuestTracker
+    local savedCfgGet = CR.Config.Get
+    local savedCharDb = CR.Config.charDb
+    local savedGetActive = CR.Compat.QuestAPI.GetActiveQuests
+    local savedTrack = CR.Compat.QuestAPI.TrackQuest
+    local savedUntrack = CR.Compat.QuestAPI.UntrackQuest
+    local savedSuper = CR.Compat.QuestAPI.SuperTrackQuest
+    local savedCQL = _G.C_QuestLog
+    local savedCST = _G.C_SuperTrack
+    local savedQOT = _G.QuestObjectiveTracker
+    local savedCQOT = _G.CampaignQuestObjectiveTracker
+
+    local curWatches = {}
+    local trackedCalls, untrackedCalls, superTrackedID = {}, {}, nil
+    local function setWatches(list)
+        curWatches = {}
+        for i, qID in ipairs(list) do curWatches[i] = qID end
+    end
+    local function containsWatch(list, qID)
+        for _, v in ipairs(list) do
+            if v == qID then return true end
+        end
+        return false
+    end
+
+    CR.Compat.QuestAPI.TrackQuest = function(_, qID)
+        trackedCalls[#trackedCalls + 1] = qID
+        if not containsWatch(curWatches, qID) then curWatches[#curWatches + 1] = qID end
+    end
+    CR.Compat.QuestAPI.UntrackQuest = function(_, qID)
+        untrackedCalls[#untrackedCalls + 1] = qID
+        for i = #curWatches, 1, -1 do
+            if curWatches[i] == qID then table.remove(curWatches, i) end
+        end
+    end
+    CR.Compat.QuestAPI.SuperTrackQuest = function(_, qID)
+        superTrackedID = qID
+    end
+    _G.C_QuestLog = {
+        GetNumQuestWatches = function() return #curWatches end,
+        GetQuestIDForQuestWatchIndex = function(i) return curWatches[i] end,
+        RemoveQuestWatch = function() end,
+    }
+    _G.C_SuperTrack = {
+        GetSuperTrackedQuestID = function() return superTrackedID end,
+    }
+    _G.QuestObjectiveTracker = { MarkDirty = function() end }
+    _G.CampaignQuestObjectiveTracker = { MarkDirty = function() end }
+
+    local modeVal, selDunVal = "auto", nil
+    CR.Config.Get = function(self, key)
+        if key == "mode" then return modeVal end
+        if key == "selectedDungeonID" then return selDunVal end
+        if key == "autoTrackRouteQuests" then return true end
+        return savedCfgGet(self, key)
+    end
+    CR.Config.charDb = CR.Config.charDb or {}
+    local savedPinned = CR.Config.charDb.manualPinnedQuestID
+    CR.Config.charDb.manualPinnedQuestID = nil
+
+    -- Quests:
+    -- 98001: regular world quest (incomplete)
+    -- 98002: incomplete dungeon quest (Uldaman 1337, tag isDungeon=true)
+    -- 98003: completed dungeon quest whose turn-in is IN the active plan ("on the way")
+    -- 98004: completed dungeon quest NOT in the active plan
+    -- 98005: incomplete dungeon quest from a DIFFERENT dungeon (ZF 1176)
+    local activeQ = {
+        [98001] = { questID = 98001, isComplete = false, isDungeon = false },
+        [98002] = { questID = 98002, isComplete = false, isDungeon = true },
+        [98003] = { questID = 98003, isComplete = true,  isDungeon = true },
+        [98004] = { questID = 98004, isComplete = true,  isDungeon = true },
+        [98005] = { questID = 98005, isComplete = false, isDungeon = true },
+    }
+    CR.Compat.QuestAPI.GetActiveQuests = function() return activeQ end
+
+    -- Case 1 & 2: auto mode — hide incomplete dungeon quests & out-of-route completed dungeon quests, KEEP dungeon turn-in on the way
+    setWatches({ 98001, 98002, 98003, 98004 })
+    local autoPlan = {
+        orderedNodes = {
+            { id = "obj:98001:1", kind = "objective", questID = 98001 },
+            { id = "turnin:98003", kind = "turnin", questID = 98003, isDungeon = true },
+            { id = "obj:98002:1", kind = "objective", questID = 98002, isDungeon = true }, -- e.g. if leaked into plan
+        },
+    }
+    rqt:SyncWatches(autoPlan, { activeQuests = activeQ })
+    assertTrue(containsWatch(curWatches, 98001), "Case 1: Normal active quest must remain tracked in auto mode")
+    assertTrue(not containsWatch(curWatches, 98002), "Case 1: Incomplete dungeon quest must NOT appear in Objective Tracker in auto mode")
+    assertTrue(containsWatch(curWatches, 98003), "Case 2: Completed dungeon quest turn-in in route must appear in Objective Tracker")
+    assertTrue(not containsWatch(curWatches, 98004), "Case 2: Completed dungeon quest NOT in route must be untracked in auto mode")
+
+    -- Case 1b: Even if plan has NO allowed quests (only an incomplete dungeon quest), pre-watched dungeon quest must be untracked
+    setWatches({ 98002 })
+    rqt:SyncWatches({ orderedNodes = { { id = "obj:98002:1", kind = "objective", questID = 98002, isDungeon = true } } }, { activeQuests = activeQ })
+    assertTrue(not containsWatch(curWatches, 98002), "Case 1b: Pre-watched incomplete dungeon quest must be untracked even when desiredList is empty")
+
+    -- Case 3: dungeon_prep targeted dungeon mode (selectedDungeonID = 1337 Uldaman)
+    modeVal, selDunVal = "dungeon_prep", 1337
+    setWatches({ 98005 })
+    local dunPlan = {
+        orderedNodes = {
+            { id = "obj:98002:1", kind = "objective", questID = 98002, isDungeon = true },
+            { id = "turnin:98003", kind = "turnin", questID = 98003, isDungeon = true },
+        },
+    }
+    rqt:SyncWatches(dunPlan, { activeQuests = activeQ })
+    assertTrue(containsWatch(curWatches, 98002), "Case 3: Targeted dungeon quest must be tracked in dungeon_prep mode")
+    assertTrue(containsWatch(curWatches, 98003), "Case 3: Targeted dungeon turn-in must be tracked in dungeon_prep mode")
+    assertTrue(not containsWatch(curWatches, 98005), "Case 3: Unrelated other-dungeon quest must stay untracked during dungeon_prep")
+
+    -- Case 4: Manually pinned dungeon quest in target mode overrides hide filter
+    modeVal, selDunVal = "target", nil
+    CR.Config.charDb.manualPinnedQuestID = 98002
+    setWatches({})
+    rqt:SyncWatches({ orderedNodes = { { id = "obj:98001:1", kind = "objective", questID = 98001 } } }, { activeQuests = activeQ })
+    assertTrue(containsWatch(curWatches, 98002), "Case 4: Explicitly manually pinned dungeon quest must remain tracked")
+
+    -- Restore mocks cleanly
+    CR.Config.charDb.manualPinnedQuestID = savedPinned
+    CR.Config.Get = savedCfgGet
+    CR.Config.charDb = savedCharDb
+    CR.Compat.QuestAPI.GetActiveQuests = savedGetActive
+    CR.Compat.QuestAPI.TrackQuest = savedTrack
+    CR.Compat.QuestAPI.UntrackQuest = savedUntrack
+    CR.Compat.QuestAPI.SuperTrackQuest = savedSuper
+    _G.C_QuestLog = savedCQL
+    _G.C_SuperTrack = savedCST
+    _G.QuestObjectiveTracker = savedQOT
+    _G.CampaignQuestObjectiveTracker = savedCQOT
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")
