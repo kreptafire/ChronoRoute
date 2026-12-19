@@ -20,24 +20,25 @@ jobs:
 
       - name: Stage clean ChronoRoute package
         run: |
-          rm -rf dist stage
-          mkdir -p dist stage/ChronoRoute
-          cp -a . stage/ChronoRoute/
+          rm -rf dist
+          mkdir -p dist
+          STAGE="${{ runner.temp }}/chronoroute-stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/ChronoRoute"
+          git archive --format=tar HEAD | tar -x -C "$STAGE/ChronoRoute"
           rm -rf \
-            stage/ChronoRoute/.git \
-            stage/ChronoRoute/.github \
-            stage/ChronoRoute/tools \
-            stage/ChronoRoute/dist \
-            stage/ChronoRoute/stage \
-            stage/ChronoRoute/.gitignore \
-            stage/ChronoRoute/.gitattributes \
-            stage/ChronoRoute/.DS_Store \
-            stage/ChronoRoute/Thumbs.db
-          find stage/ChronoRoute -name '*.bak' -delete
-          test -f stage/ChronoRoute/ChronoRoute.toc
-          test -f stage/ChronoRoute/ChronoRoute_Mainline.toc
-          test -f stage/ChronoRoute/Libs/LibAPRNavigation-1.0/LICENSE-GPL3
-          (cd stage && zip -r ../dist/ChronoRoute.zip ChronoRoute)
+            "$STAGE/ChronoRoute/.git" \
+            "$STAGE/ChronoRoute/.github" \
+            "$STAGE/ChronoRoute/tools" \
+            "$STAGE/ChronoRoute/.gitignore" \
+            "$STAGE/ChronoRoute/.gitattributes" \
+            "$STAGE/ChronoRoute/.DS_Store" \
+            "$STAGE/ChronoRoute/Thumbs.db"
+          find "$STAGE/ChronoRoute" -name '*.bak' -delete
+          test -f "$STAGE/ChronoRoute/ChronoRoute.toc"
+          test -f "$STAGE/ChronoRoute/ChronoRoute_Mainline.toc"
+          test -f "$STAGE/ChronoRoute/Libs/LibAPRNavigation-1.0/LICENSE-GPL3"
+          (cd "$STAGE" && zip -r "$GITHUB_WORKSPACE/dist/ChronoRoute.zip" ChronoRoute)
 
       - name: Publish GitHub Release
         env:
