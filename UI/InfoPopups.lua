@@ -15,6 +15,8 @@ InfoPopups._dungeonPage = 1
 InfoPopups._vendorPage = 1
 InfoPopups._vendorTab = "vendor" -- "vendor" | "ah"
 InfoPopups._routePage = 1
+InfoPopups._routeViewMode = "legs" -- "legs" | "queue"
+InfoPopups._routeRank = 1 -- 1 = Best (#1) | 2 = 2nd Best (#2)
 InfoPopups._skippedPage = 1
 
 local function FormatZoneName(uiMapID)
@@ -245,7 +247,7 @@ local function CreatePooledRows(parent, count, topY, rowH, stepY, withActionBtns
     return rows
 end
 
-local function SetRowTextAnchor(row, hasIcon)
+local function SetRowTextAnchor(row, hasIcon, rightOffset)
     if not row or not row.titleTxt or not row.titleTxt.ClearAllPoints then return end
     row.titleTxt:ClearAllPoints()
     if hasIcon and row.icon then
@@ -255,8 +257,13 @@ local function SetRowTextAnchor(row, hasIcon)
         if row.icon then row.icon:Hide() end
         row.titleTxt:SetPoint("TOPLEFT", row, "TOPLEFT", 8, -4)
     end
-    local rightOff = row.actBtn and -94 or -92
+    local rightOff = rightOffset or (row.actBtn and -94 or -92)
     row.titleTxt:SetPoint("RIGHT", row, "RIGHT", rightOff, 0)
+    if row.subTxt and row.subTxt.ClearAllPoints then
+        row.subTxt:ClearAllPoints()
+        row.subTxt:SetPoint("TOPLEFT", row.titleTxt, "BOTTOMLEFT", 0, -2)
+        row.subTxt:SetPoint("RIGHT", row, "RIGHT", rightOff, 0)
+    end
 end
 
 local function CreateFooterPager(f, onPrev, onNext, primaryLabel, onPrimary, onClose)
@@ -945,24 +952,205 @@ function InfoPopups:ToggleVendorPopup(initialTab)
 end
 
 -- ==========================================================================
--- 3. Full Route Overview Popup
+-- 3. Route Details Dropdown (Step-by-Step Legs + 2nd Best + Quest Queue)
 -- ==========================================================================
+
+local LEG_KIND_LABELS = {
+    walk = "Walk",
+    taxi = "Flight",
+    boat = "Boat",
+    zeppelin = "Zeppelin",
+    tram = "Tram",
+    portal = "Portal",
+    hearth = "Hearthstone",
+    spell = "Teleport",
+    item_teleport = "Item Teleport",
+    lift = "Lift",
+}
+
+local function FormatLegDuration(sec)
+    if type(sec) ~= "number" or sec < 0 or sec >= math.huge then return "--" end
+    if sec < 1 then return "<1s" end
+    local s = math.floor(sec + 0.5)
+    if s < 60 then
+        return string.format("%ds", s)
+    elseif s < 3600 then
+        return string.format("%dm %02ds", math.floor(s / 60), s % 60)
+    else
+        local h = math.floor(s / 3600)
+        local m = math.floor((s % 3600) / 60)
+        return string.format("%dh %02dm", h, m)
+    end
+end
+
+local function FormatDeltaDuration(deltaSec)
+    if type(deltaSec) ~= "number" or deltaSec ~= deltaSec then return "" end
+    if math.abs(deltaSec) < 1 then return "+0s" end
+    return (deltaSec >= 0 and "+" or "-") .. FormatLegDuration(math.abs(deltaSec))
+end
+
+local function FormatLegKindLabel(kind)
+    return LEG_KIND_LABELS[kind] or (type(kind) == "string" and kind ~= "" and kind) or "Travel"
+end
+
+local function FormatLegDistanceYards(leg)
+    if not leg or type(leg.from) ~= "table" or type(leg.to) ~= "table" then return nil end
+    local fx, fy = leg.from.x, leg.from.y
+    local tx, ty = leg.to.x, leg.to.y
+    if type(fx) ~= "number" or type(fy) ~= "number" or type(tx) ~= "number" or type(ty) ~= "number" then
+        return nil
+    end
+    local fi, ti = leg.from.instanceID, leg.to.instanceID
+    if fi ~= nil and ti ~= nil and fi ~= ti then
+        return nil
+    end
+    local dx, dy = tx - fx, ty - fy
+    local d = math.floor(math.sqrt(dx * dx + dy * dy) + 0.5)
+    if d <= 0 then return nil end
+    return string.format("%dy", d)
+end
+
+local function PositionRouteDropdown(f)
+    if not f or not f.ClearAllPoints or not f.SetPoint then return end
+    local dock = CR.UI and CR.UI.TrackerDock and CR.UI.TrackerDock.frame
+    if dock and dock.IsShown and dock:IsShown() then
+        local dockBottom = dock.GetBottom and dock:GetBottom()
+        f:ClearAllPoints()
+        if type(dockBottom) == "number" and dockBottom < 480 then
+            f:SetPoint("TOPRIGHT", dock, "TOPLEFT", -6, 0)
+        else
+            f:SetPoint("TOPRIGHT", dock, "BOTTOMRIGHT", 0, -4)
+        end
+    end
+end
+
+local function ResolveRouteJourneys()
+    local bestJourney = CR.activeJourney
+    local activeLegIdx = CR.activeLegIdx or 1
+    if (not bestJourney or bestJourney._altChecked ~= true)
+        and CR.Navigation and CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.PlanJourney
+        and CR.lastSnapshot and CR.lastSnapshot.pos
+        and CR.currentPlan and CR.currentPlan.orderedNodes and CR.currentPlan.orderedNodes[1]
+    then
+        local firstNode = CR.currentPlan.orderedNodes[1]
+        local loc = firstNode and firstNode.locations and firstNode.locations[1]
+        if loc then
+            local ok, queried = pcall(
+                CR.Navigation.TravelOracle.PlanJourney,
+                CR.Navigation.TravelOracle,
+                CR.lastSnapshot.pos,
+                loc,
+                CR.lastSnapshot,
+                { dryRun = true }
+            )
+            if ok and type(queried) == "table" then
+                if not bestJourney then
+                    bestJourney = queried
+                else
+                    bestJourney.alternativeJourney = queried.alternativeJourney
+                    bestJourney._altChecked = true
+                end
+            end
+        end
+    end
+    local altJourney = bestJourney and bestJourney.alternativeJourney or nil
+    return bestJourney, altJourney, activeLegIdx
+end
+
+local function SumJourneySeconds(journey)
+    if not journey then return nil end
+    if type(journey.seconds) == "number" and journey.seconds > 0 and journey.seconds < math.huge then
+        return journey.seconds
+    end
+    local sum = 0
+    local found = false
+    for _, lg in ipairs(journey.legs or {}) do
+        if lg and type(lg.seconds) == "number" and lg.seconds >= 0 and lg.seconds < math.huge then
+            sum = sum + lg.seconds
+            found = true
+        end
+    end
+    return found and sum or nil
+end
 
 function InfoPopups:EnsureRouteOverview()
     if self.routeFrame or not _G.CreateFrame or not _G.UIParent then
         return self.routeFrame
     end
-    local f = CreateShellFrame("ChronoRouteOverviewPopup", "ChronoRoute — Full Route Overview", 440, 444)
+    local f = CreateShellFrame("ChronoRouteOverviewPopup", "ChronoRoute — Route Details", 440, 472)
     if not f then return nil end
 
     local summaryTxt = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     summaryTxt:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -34)
-    summaryTxt:SetPoint("TOPRIGHT", f, "TOPRIGHT", -16, -34)
+    summaryTxt:SetPoint("TOPRIGHT", f, "TOPRIGHT", -104, -34)
     summaryTxt:SetJustifyH("LEFT")
     summaryTxt:SetTextColor(0.95, 0.85, 0.35)
     f.summaryTxt = summaryTxt
 
-    f.rows = CreatePooledRows(f, self.MAX_ROWS, -56, 32, 34, true)
+    local altRouteBtn = _G.CreateFrame("Button", "ChronoRouteOverviewAltRouteBtn", f, "UIPanelButtonTemplate")
+    altRouteBtn:SetSize(84, 20)
+    altRouteBtn:SetPoint("TOPRIGHT", f, "TOPRIGHT", -14, -30)
+    altRouteBtn:SetText("2nd Best")
+    altRouteBtn:SetScript("OnClick", function(btn)
+        if not btn._altJourney then return end
+        InfoPopups._routeRank = (InfoPopups._routeRank == 2) and 1 or 2
+        InfoPopups._routeViewMode = "legs"
+        InfoPopups._routePage = 1
+        InfoPopups:RefreshRouteOverview()
+    end)
+    altRouteBtn:SetScript("OnEnter", function(btn)
+        if not _G.GameTooltip then return end
+        _G.GameTooltip:SetOwner(btn, "ANCHOR_RIGHT")
+        local alt = btn._altJourney
+        local best = btn._bestJourney
+        if alt and best then
+            local altSec = SumJourneySeconds(alt) or 0
+            local bestSec = SumJourneySeconds(best) or 0
+            local delta = alt.deltaSeconds or (altSec - bestSec)
+            if InfoPopups._routeRank == 2 then
+                _G.GameTooltip:SetText("Switch to Best Route (#1)", 1.0, 0.85, 0.25)
+                _G.GameTooltip:AddLine(string.format("Fastest route: %s", FormatLegDuration(bestSec)), 1, 1, 1, true)
+            else
+                _G.GameTooltip:SetText("Compare 2nd Best Route (#2)", 0.45, 0.84, 1.0)
+                _G.GameTooltip:AddLine(
+                    string.format("Total: %s (%s vs Best)", FormatLegDuration(altSec), FormatDeltaDuration(delta)),
+                    1, 1, 1, true
+                )
+            end
+        else
+            _G.GameTooltip:SetText("No 2nd Route Available", 0.75, 0.75, 0.75)
+            _G.GameTooltip:AddLine("Only a single direct route exists for this destination.", 0.85, 0.85, 0.85, true)
+        end
+        _G.GameTooltip:Show()
+    end)
+    altRouteBtn:SetScript("OnLeave", function()
+        if _G.GameTooltip then _G.GameTooltip:Hide() end
+    end)
+    f.altRouteBtn = altRouteBtn
+
+    local legsTabBtn = _G.CreateFrame("Button", "ChronoRouteOverviewLegsTab", f, "UIPanelButtonTemplate")
+    legsTabBtn:SetSize(116, 18)
+    legsTabBtn:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -54)
+    legsTabBtn:SetText("Route Legs")
+    legsTabBtn:SetScript("OnClick", function()
+        InfoPopups._routeViewMode = "legs"
+        InfoPopups._routePage = 1
+        InfoPopups:RefreshRouteOverview()
+    end)
+    f.legsTabBtn = legsTabBtn
+
+    local queueTabBtn = _G.CreateFrame("Button", "ChronoRouteOverviewQueueTab", f, "UIPanelButtonTemplate")
+    queueTabBtn:SetSize(116, 18)
+    queueTabBtn:SetPoint("LEFT", legsTabBtn, "RIGHT", 6, 0)
+    queueTabBtn:SetText("Quest Queue")
+    queueTabBtn:SetScript("OnClick", function()
+        InfoPopups._routeViewMode = "queue"
+        InfoPopups._routePage = 1
+        InfoPopups:RefreshRouteOverview()
+    end)
+    f.queueTabBtn = queueTabBtn
+
+    f.rows = CreatePooledRows(f, self.MAX_ROWS, -78, 32, 34, true)
     CreateFooterPager(
         f,
         function()
@@ -977,7 +1165,7 @@ function InfoPopups:EnsureRouteOverview()
         function()
             if CR.ReturnToAutoMode then CR:ReturnToAutoMode() end
             InfoPopups._routePage = 1
-InfoPopups._skippedPage = 1
+            InfoPopups._skippedPage = 1
             InfoPopups:RefreshRouteOverview()
         end,
         function() f:Hide() end
@@ -996,6 +1184,150 @@ function InfoPopups:RefreshRouteOverview()
     local graph = plan and plan.graph
     local td = CR.UI and CR.UI.TrackerDock
 
+    local bestJourney, altJourney, activeLegIdx = ResolveRouteJourneys()
+    local hasLegs = (bestJourney and type(bestJourney.legs) == "table" and #bestJourney.legs > 0) == true
+    if self._routeRank == 2 and not altJourney then
+        self._routeRank = 1
+    end
+    local viewMode = self._routeViewMode or "legs"
+    if viewMode == "legs" and not hasLegs then
+        viewMode = "queue"
+    end
+
+    local shownJourney = (self._routeRank == 2 and altJourney) or bestJourney
+    local shownLegs = (shownJourney and type(shownJourney.legs) == "table" and shownJourney.legs) or {}
+
+    if f.altRouteBtn then
+        f.altRouteBtn._altJourney = altJourney
+        f.altRouteBtn._bestJourney = bestJourney
+        if altJourney then
+            if f.altRouteBtn.SetEnabled then f.altRouteBtn:SetEnabled(true) end
+            if f.altRouteBtn.Enable then f.altRouteBtn:Enable() end
+            if f.altRouteBtn.SetAlpha then f.altRouteBtn:SetAlpha(1.0) end
+            f.altRouteBtn:SetText((self._routeRank == 2) and "Best #1" or "2nd Best")
+        else
+            if f.altRouteBtn.SetEnabled then f.altRouteBtn:SetEnabled(false) end
+            if f.altRouteBtn.Disable then f.altRouteBtn:Disable() end
+            if f.altRouteBtn.SetAlpha then f.altRouteBtn:SetAlpha(0.55) end
+            f.altRouteBtn:SetText("No 2nd")
+        end
+    end
+
+    if f.legsTabBtn then
+        f.legsTabBtn:SetText(string.format("Route Legs (%d)", #shownLegs))
+        if f.legsTabBtn.SetAlpha then f.legsTabBtn:SetAlpha(viewMode == "legs" and 1.0 or 0.65) end
+    end
+    if f.queueTabBtn then
+        f.queueTabBtn:SetText(string.format("Quest Queue (%d)", #nodes))
+        if f.queueTabBtn.SetAlpha then f.queueTabBtn:SetAlpha(viewMode == "queue" and 1.0 or 0.65) end
+    end
+
+    if f.primaryBtn then
+        if plan and plan.mode and plan.mode ~= "auto" then
+            f.primaryBtn:Show()
+        else
+            f.primaryBtn:Hide()
+        end
+    end
+
+    if viewMode == "legs" then
+        local totalSec = SumJourneySeconds(shownJourney)
+        local bestSec = SumJourneySeconds(bestJourney) or totalSec or 0
+        if f.TitleText and f.TitleText.SetText then
+            f.TitleText:SetText(self._routeRank == 2 and "ChronoRoute — 2nd Best Route" or "ChronoRoute — Route Details")
+        end
+        if f.summaryTxt then
+            if self._routeRank == 2 and altJourney then
+                local delta = altJourney.deltaSeconds or ((totalSec or 0) - bestSec)
+                f.summaryTxt:SetText(string.format(
+                    "|cff66d4ff2nd Best (#2)|r · Total: %s (%s) · %d leg%s",
+                    FormatLegDuration(totalSec),
+                    FormatDeltaDuration(delta),
+                    #shownLegs,
+                    #shownLegs == 1 and "" or "s"
+                ))
+            else
+                f.summaryTxt:SetText(string.format(
+                    "Best Route (#1) · Total: %s · %d leg%s",
+                    FormatLegDuration(totalSec),
+                    #shownLegs,
+                    #shownLegs == 1 and "" or "s"
+                ))
+            end
+        end
+
+        local totalPages = math.max(1, math.ceil(#shownLegs / self.MAX_ROWS))
+        self._routePage = math.min(totalPages, math.max(1, self._routePage or 1))
+        local startIdx = (self._routePage - 1) * self.MAX_ROWS + 1
+        CR.UI.Shared.UpdatePagerButtons(f.pageTxt, f.prevPageBtn, f.nextPageBtn, self._routePage, totalPages)
+
+        local firstStepLine = nil
+        if nodes[1] and td and td.FormatNodeLine then
+            firstStepLine = td:FormatNodeLine(nodes[1], graph, snap, plan)
+        end
+
+        for i = 1, self.MAX_ROWS do
+            local row = f.rows[i]
+            local idx = startIdx + i - 1
+            local leg = shownLegs[idx]
+            if row and leg then
+                SetRowTextAnchor(row, false, -68)
+                local label = (type(leg.label) == "string" and leg.label ~= "") and leg.label or FormatLegKindLabel(leg.kind)
+                if label == "Travel to destination" and firstStepLine and firstStepLine ~= "" then
+                    label = firstStepLine
+                end
+                row.titleTxt:SetText(string.format("%d. %s", idx, label))
+
+                local metaParts = {}
+                if self._routeRank == 1 then
+                    if idx == activeLegIdx then
+                        metaParts[#metaParts + 1] = "|cff55ee66Current|r"
+                    elseif idx < activeLegIdx then
+                        metaParts[#metaParts + 1] = "|cff888888Done|r"
+                    end
+                end
+                metaParts[#metaParts + 1] = FormatLegKindLabel(leg.kind)
+                local fromZone = leg.from and FormatZoneName(leg.from.uiMapID) or nil
+                local toZone = leg.to and FormatZoneName(leg.to.uiMapID) or nil
+                if fromZone and toZone and fromZone ~= toZone then
+                    metaParts[#metaParts + 1] = fromZone .. " → " .. toZone
+                elseif toZone then
+                    metaParts[#metaParts + 1] = toZone
+                elseif fromZone then
+                    metaParts[#metaParts + 1] = fromZone
+                end
+                local distStr = FormatLegDistanceYards(leg)
+                if distStr then
+                    metaParts[#metaParts + 1] = distStr
+                end
+                row.subTxt:SetText(table.concat(metaParts, " · "))
+
+                if row.rightTxt then
+                    row.rightTxt:SetText(FormatLegDuration(leg.seconds))
+                    if row.rightTxt.SetTextColor then
+                        if self._routeRank == 1 and idx == activeLegIdx then
+                            row.rightTxt:SetTextColor(0.35, 0.95, 0.42)
+                        elseif self._routeRank == 2 then
+                            row.rightTxt:SetTextColor(0.55, 0.86, 1.0)
+                        else
+                            row.rightTxt:SetTextColor(1.0, 0.85, 0.30)
+                        end
+                    end
+                end
+                if row.actBtn then row.actBtn:Hide() end
+                if row.skipBtn then row.skipBtn:Hide() end
+                ApplyRowVisual(row, self._routeRank == 1 and idx == activeLegIdx)
+                row:Show()
+            elseif row then
+                row:Hide()
+            end
+        end
+        return
+    end
+
+    if f.TitleText and f.TitleText.SetText then
+        f.TitleText:SetText("ChronoRoute — Full Route Overview")
+    end
     local modeLabel = (td and td.FormatModeLabel and plan and td:FormatModeLabel(plan)) or "Auto"
     local skipped = CR.Config and CR.Config.GetSkippedSteps and CR.Config:GetSkippedSteps() or {}
     local zoneSet, zoneCount = {}, 0
@@ -1009,14 +1341,6 @@ function InfoPopups:RefreshRouteOverview()
     if f.summaryTxt then
         f.summaryTxt:SetText(string.format("%s · %d steps · %d zone%s · %d skipped",
             modeLabel, #nodes, zoneCount, zoneCount == 1 and "" or "s", #skipped))
-    end
-
-    if f.primaryBtn then
-        if plan and plan.mode and plan.mode ~= "auto" then
-            f.primaryBtn:Show()
-        else
-            f.primaryBtn:Hide()
-        end
     end
 
     local totalPages = math.max(1, math.ceil(#nodes / self.MAX_ROWS))
@@ -1038,9 +1362,7 @@ function InfoPopups:RefreshRouteOverview()
             local zName = loc and FormatZoneName(loc.uiMapID)
             row.titleTxt:SetText(string.format("%d. %s", idx, line))
             row.subTxt:SetText(zName or "")
-            if row.rightTxt then row.rightTxt:SetText("") end
-            ApplyRowVisual(row, idx == 1)
-
+            local showAct, showSkip = false, false
             if row.actBtn and row.skipBtn then
                 local qID = node.questID
                 local isQuestStep = type(qID) == "number" and qID > 0 and (node.kind == "pickup" or node.kind == "objective" or node.kind == "turnin")
@@ -1049,6 +1371,7 @@ function InfoPopups:RefreshRouteOverview()
                 if isQuestStep then
                     row.actBtn:SetText((pinnedID == qID) and "Auto" or "Route")
                     row.actBtn:Show()
+                    showAct = true
                 else
                     row.actBtn:Hide()
                 end
@@ -1059,10 +1382,20 @@ function InfoPopups:RefreshRouteOverview()
                 row.skipBtn._line = line
                 if isSkippable then
                     row.skipBtn:Show()
+                    showSkip = true
                 else
                     row.skipBtn:Hide()
                 end
             end
+            if row.rightTxt then
+                if idx == 1 and bestJourney and not showAct and not showSkip then
+                    row.rightTxt:SetText(FormatLegDuration(SumJourneySeconds(bestJourney)))
+                    if row.rightTxt.SetTextColor then row.rightTxt:SetTextColor(1.0, 0.85, 0.30) end
+                else
+                    row.rightTxt:SetText("")
+                end
+            end
+            ApplyRowVisual(row, idx == 1)
             row:Show()
         elseif row then
             row:Hide()
@@ -1074,6 +1407,10 @@ function InfoPopups:ShowRouteOverview()
     self:HideAllExcept("route")
     local f = self:EnsureRouteOverview()
     if not f then return false end
+    self._routeRank = 1
+    self._routePage = 1
+    self._routeViewMode = "legs"
+    PositionRouteDropdown(f)
     self:RefreshRouteOverview()
     if f.Show then f:Show() end
     return true

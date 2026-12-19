@@ -3,6 +3,7 @@ local _, CR = ...
 CR = CR or _G.ChronoRoute
 
 local EventBus = CR.EventBus
+local NotifyCalculatingProgress
 
 local BackgroundScheduler = {
     frameSeq = 0,
@@ -1631,6 +1632,9 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
     end
     self._lastOverlapPlan = plan
     self._lastOverlapGroupSig = ComputeOverlapGroupSignature(plan, snapshot, areaRes)
+    if self.activeJob == nil and not self._stageInFlight and not self._finishPlanPending and self._calcInFlight and NotifyCalculatingProgress then
+        NotifyCalculatingProgress(false, 1.0)
+    end
     if prof and dt0 then
         prof:End("EventBus:DispatchPlan", dt0, dm0, self.lastReason)
     end
@@ -4118,6 +4122,10 @@ function EventBus:EnterAutoOffIdle(snapshot)
     self._solvePipelineSeq = (self._solvePipelineSeq or 0) + 1
     self.activeJob = nil
     self._stageInFlight = false
+    self._finishPlanPending = nil
+    if NotifyCalculatingProgress then
+        NotifyCalculatingProgress(false, 0)
+    end
     self._lastSteerKey = nil
     self._lastSteerNodeID = nil
     if CR.Navigation then
@@ -4279,10 +4287,14 @@ function CR:RunSolveNow(options)
     plan = FinalizeSolvedPlan(self, plan, snapshot, skippedNodes, config)
     EventBus:SyncQuestieEligibilitySuppressions(collapsed, snapshot)
     EventBus:DispatchPlan(plan, snapshot)
+    EventBus._finishPlanPending = nil
+    if EventBus._calcInFlight and NotifyCalculatingProgress then
+        NotifyCalculatingProgress(false, 1.0)
+    end
     return plan, collapsed, clusters
 end
 
-local function NotifyCalculatingProgress(active, progress, stageLabel)
+NotifyCalculatingProgress = function(active, progress, stageLabel)
     EventBus._calcInFlight = (active == true)
     local p = 0
     if active == true then
@@ -4360,45 +4372,60 @@ function EventBus:PumpJob()
 
         local function finishReadyPlan()
             EventBus._finishPlanPending = nil
-            if readyPipeSeq ~= self._solvePipelineSeq then return end
-            local active = readySnap and readySnap.activeQuests
-            local sq, sn, saq
-            if CR.Config and CR.Config.GetSkippedLookup then
-                sq, sn, saq = CR.Config:GetSkippedLookup(active)
-            end
-            local finalSkippedNodes = sn or readySkippedNodes
-            local finalSkippedActiveQuests = saq or readySkippedActiveQuests
-            if not (plan and plan._stabilizedByJob == true) then
-                FilterSkippedPlanNodes(plan, finalSkippedNodes, sq, finalSkippedActiveQuests)
-                if CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.StabilizePlan then
-                    local sz0, szm0 = prof and prof:Begin("RouteSolver:StabilizePlan")
-                    local prevCommitted = CR.currentPlan or (CR.Config and CR.Config.GetCommittedPlan and CR.Config:GetCommittedPlan())
-                    plan = CR.Solver.RouteSolver:StabilizePlan(prevCommitted, plan, readyCollapsed, readySnap, {
-                        forceReplan = readyForceRun,
-                        modeSignature = readyModeSig,
-                        skippedNodes = finalSkippedNodes,
-                        skippedQuests = sq,
-                        skippedActiveQuests = finalSkippedActiveQuests,
-                        acceptedQuests = readyAccepted,
-                        turnedInQuests = readyTurnedIn,
-                        oracle = CR.Navigation and CR.Navigation.TravelOracle,
-                    })
-                    if prof and sz0 then prof:End("RouteSolver:StabilizePlan", sz0, szm0) end
+            if readyPipeSeq ~= self._solvePipelineSeq then
+                if self.activeJob == nil and not self._stageInFlight and not self._finishPlanPending and self._calcInFlight then
+                    NotifyCalculatingProgress(false, 0)
                 end
+                return
             end
-            plan = FinalizeSolvedPlan(self, plan, readySnap, finalSkippedNodes, nil)
-            self:SyncQuestieEligibilitySuppressions(readyCollapsed, readySnap)
-            local dispatchSnap = readySnap
-            local capNow = CR.Compat and CR.Compat.CharacterAPI
-            if dispatchSnap and capNow and capNow.GetPosition then
-                local curPos = capNow:GetPosition()
-                if curPos and (curPos.uiMapID or (curPos.x and curPos.x ~= 0) or (curPos.y and curPos.y ~= 0)) then
-                    dispatchSnap.position = curPos
+            local ok, err = pcall(function()
+                local active = readySnap and readySnap.activeQuests
+                local sq, sn, saq
+                if CR.Config and CR.Config.GetSkippedLookup then
+                    sq, sn, saq = CR.Config:GetSkippedLookup(active)
                 end
+                local finalSkippedNodes = sn or readySkippedNodes
+                local finalSkippedActiveQuests = saq or readySkippedActiveQuests
+                if not (plan and plan._stabilizedByJob == true) then
+                    FilterSkippedPlanNodes(plan, finalSkippedNodes, sq, finalSkippedActiveQuests)
+                    if CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.StabilizePlan then
+                        local sz0, szm0 = prof and prof:Begin("RouteSolver:StabilizePlan")
+                        local prevCommitted = CR.currentPlan or (CR.Config and CR.Config.GetCommittedPlan and CR.Config:GetCommittedPlan())
+                        plan = CR.Solver.RouteSolver:StabilizePlan(prevCommitted, plan, readyCollapsed, readySnap, {
+                            forceReplan = readyForceRun,
+                            modeSignature = readyModeSig,
+                            skippedNodes = finalSkippedNodes,
+                            skippedQuests = sq,
+                            skippedActiveQuests = finalSkippedActiveQuests,
+                            acceptedQuests = readyAccepted,
+                            turnedInQuests = readyTurnedIn,
+                            oracle = CR.Navigation and CR.Navigation.TravelOracle,
+                        })
+                        if prof and sz0 then prof:End("RouteSolver:StabilizePlan", sz0, szm0) end
+                    end
+                end
+                plan = FinalizeSolvedPlan(self, plan, readySnap, finalSkippedNodes, nil)
+                self:SyncQuestieEligibilitySuppressions(readyCollapsed, readySnap)
+                local dispatchSnap = readySnap
+                local capNow = CR.Compat and CR.Compat.CharacterAPI
+                if dispatchSnap and capNow and capNow.GetPosition then
+                    local curPos = capNow:GetPosition()
+                    if curPos and (curPos.uiMapID or (curPos.x and curPos.x ~= 0) or (curPos.y and curPos.y ~= 0)) then
+                        dispatchSnap.position = curPos
+                    end
+                end
+                self:DispatchPlan(plan, dispatchSnap)
+            end)
+            if self.activeJob == nil and not self._stageInFlight and not self._finishPlanPending then
+                NotifyCalculatingProgress(false, ok and 1.0 or 0)
             end
-            self:DispatchPlan(plan, dispatchSnap)
-            NotifyCalculatingProgress(false, 1.0)
-            CR:Debug("Solve complete. Steps:", plan and #plan.orderedNodes or 0)
+            if not ok then
+                if _G.geterrorhandler then
+                    _G.geterrorhandler()(err)
+                end
+            else
+                CR:Debug("Solve complete. Steps:", plan and #plan.orderedNodes or 0)
+            end
         end
 
         if sched and sched._onUpdateActive == true and _G.C_Timer and _G.C_Timer.After then

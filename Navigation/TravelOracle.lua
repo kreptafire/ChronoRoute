@@ -1115,6 +1115,81 @@ local function JourneyTransportTokens(plan)
     return tokens
 end
 
+local function JourneyRouteSignature(plan)
+    local tokens = JourneyTransportTokens(plan)
+    if #tokens == 0 then
+        return tostring((plan and plan.mode) or "walk")
+    end
+    return tostring((plan and plan.mode) or "transit") .. ":" .. table.concat(tokens, ">")
+end
+
+local function SelectAlternativeJourney(candidates, bestPlan, wFrom, wTo, speed, snapshot, extraCandidates)
+    if not bestPlan then return nil end
+    local bestSig = JourneyRouteSignature(bestPlan)
+    local bySig = {}
+    local function consider(c)
+        if type(c) ~= "table" then return end
+        if type(c.seconds) ~= "number" or c.seconds <= 0 or c.seconds >= math.huge then return end
+        if type(c.legs) ~= "table" or #c.legs == 0 then return end
+        local sig = JourneyRouteSignature(c)
+        if sig == bestSig then return end
+        local prev = bySig[sig]
+        if not prev or c.seconds < prev.seconds or (math.abs(c.seconds - prev.seconds) <= 1e-6 and #c.legs < #prev.legs) then
+            bySig[sig] = c
+        end
+    end
+    if type(candidates) == "table" then
+        for i = 1, #candidates do
+            consider(candidates[i])
+        end
+    end
+    if type(extraCandidates) == "table" then
+        for i = 1, #extraCandidates do
+            consider(extraCandidates[i])
+        end
+    end
+    if bestSig ~= "walk" and not bySig["walk"]
+        and wFrom and wTo
+        and (wFrom.instanceID or 1) == (wTo.instanceID or 1)
+        and not IsBlockedByTeldrassilCliff(wFrom, wTo)
+        and not IsBlockedByTimbermaw(wFrom, wTo, snapshot)
+        and not IsBlockedByHinterlandsWall(wFrom, wTo)
+    then
+        local directSec = DirectWalkSeconds(wFrom, wTo, speed, snapshot)
+        if type(directSec) == "number" and directSec > 0 and directSec < math.huge then
+            consider({
+                seconds = directSec,
+                effectiveSeconds = directSec,
+                mode = "walk",
+                legs = {
+                    {
+                        kind = "walk",
+                        label = "Walk / ride directly to destination",
+                        from = wFrom,
+                        to = wTo,
+                        seconds = directSec,
+                    },
+                },
+            })
+        end
+    end
+    local alt = nil
+    for _, c in pairs(bySig) do
+        if not alt or c.seconds < alt.seconds or (math.abs(c.seconds - alt.seconds) <= 1e-6 and #c.legs < #alt.legs) then
+            alt = c
+        end
+    end
+    if not alt then return nil end
+    return {
+        seconds = alt.seconds,
+        effectiveSeconds = alt.effectiveSeconds or alt.seconds,
+        mode = alt.mode or "walk",
+        legs = alt.legs,
+        savedSeconds = alt.savedSeconds,
+        deltaSeconds = (alt.seconds or 0) - (bestPlan.seconds or 0),
+    }
+end
+
 local function IsTokenSuffix(candidateTokens, committedTokens)
     local nc = type(candidateTokens) == "table" and #candidateTokens or 0
     local nm = type(committedTokens) == "table" and #committedTokens or 0
@@ -2271,6 +2346,7 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
             seconds = sec,
             effectiveSeconds = sec,
             mode = "walk",
+            _altChecked = true,
             legs = {
                 {
                     kind = "walk",
@@ -2294,6 +2370,10 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
         if toPos.isTransitWaypoint == true or not sameInst or diffMapWithHint or longDist then
             local rj = CR.Navigation.RetailNavBridge:PlanJourney(fromPos, toPos, snapshot, transitHint)
             if rj and type(rj.legs) == "table" and #rj.legs > 0 then
+                if rj.alternativeJourney == nil and sameInst and rj.mode ~= "walk" then
+                    rj.alternativeJourney = SelectAlternativeJourney({}, rj, wFrom, wTo, speed, snapshot)
+                end
+                rj._altChecked = true
                 return rj
             end
         end
@@ -2378,6 +2458,7 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
     local inTransitSub = net and net.IsTransitSubInstance and net:IsTransitSubInstance(wFrom.instanceID, wFrom.uiMapID)
 
     -- Strategic Hearthstone / Astral Recall (chaining into APSP multi-modal graph onward)
+    local hearthFallbackCand = nil
     if snapshot and snapshot.hearthReady and not inTransitSub then
         local bindPos = snapshot.hearthBindPos
         if not bindPos and snapshot.hearthBindMapID and wTo.uiMapID and snapshot.hearthBindMapID == wTo.uiMapID then
@@ -2398,36 +2479,41 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
                         and self.HEARTH_MIN_SAVINGS_RETAIL_SEC
                         or self.HEARTH_MIN_SAVINGS_SEC
                     local savedSec = bestNonHearth and (bestNonHearth.seconds - hsSec) or 600
-                    if not bestNonHearth or savedSec >= minSavings then
-                        local savedRounded = math.floor(math.max(0, savedSec) + 0.5)
-                        local bindName = tostring(snapshot.hearthBindLocation or "Inn")
-                        local saveTag
-                        if savedRounded >= 60 then
-                            saveTag = string.format("saves ~%dm", math.floor(savedRounded / 60 + 0.5))
-                        else
-                            saveTag = string.format("saves ~%ds", savedRounded)
-                        end
-                        local verb = (snapshot.hearthSourceKind == "spell") and "Cast Astral Recall" or "Use Hearthstone"
-                        local legs = {
-                            {
-                                kind = "hearth",
-                                itemID = snapshot.hearthSourceKind ~= "spell" and (snapshot.hearthSourceID or 6948) or nil,
-                                spellID = snapshot.hearthSourceKind == "spell" and (snapshot.hearthSourceID or 556) or nil,
-                                label = string.format("%s (%s — %s)", verb, bindName, saveTag),
-                                savedSeconds = savedRounded,
-                                from = wFrom,
-                                to = wBind,
-                                seconds = 10,
-                            },
-                        }
-                        if onward and onward.legs then AppendLegs(legs, onward.legs) end
-                        candidates[#candidates + 1] = {
-                            seconds = hsSec,
-                            effectiveSeconds = hsSec,
-                            mode = "hearth",
+                    local savedRounded = math.floor(math.max(0, savedSec) + 0.5)
+                    local bindName = tostring(snapshot.hearthBindLocation or "Inn")
+                    local saveTag
+                    if savedRounded >= 60 then
+                        saveTag = string.format("saves ~%dm", math.floor(savedRounded / 60 + 0.5))
+                    elseif savedSec >= 0 then
+                        saveTag = string.format("saves ~%ds", savedRounded)
+                    else
+                        saveTag = string.format("+%ds slower", math.floor((-savedSec) + 0.5))
+                    end
+                    local verb = (snapshot.hearthSourceKind == "spell") and "Cast Astral Recall" or "Use Hearthstone"
+                    local legs = {
+                        {
+                            kind = "hearth",
+                            itemID = snapshot.hearthSourceKind ~= "spell" and (snapshot.hearthSourceID or 6948) or nil,
+                            spellID = snapshot.hearthSourceKind == "spell" and (snapshot.hearthSourceID or 556) or nil,
+                            label = string.format("%s (%s — %s)", verb, bindName, saveTag),
                             savedSeconds = savedRounded,
-                            legs = legs,
-                        }
+                            from = wFrom,
+                            to = wBind,
+                            seconds = 10,
+                        },
+                    }
+                    if onward and onward.legs then AppendLegs(legs, onward.legs) end
+                    local hsCand = {
+                        seconds = hsSec,
+                        effectiveSeconds = hsSec,
+                        mode = "hearth",
+                        savedSeconds = savedRounded,
+                        legs = legs,
+                    }
+                    if not bestNonHearth or savedSec >= minSavings then
+                        candidates[#candidates + 1] = hsCand
+                    else
+                        hearthFallbackCand = hsCand
                     end
                 end
             end
@@ -2586,6 +2672,12 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
             },
         }
     end
+
+    bestPlan.alternativeJourney = SelectAlternativeJourney(
+        candidates, bestPlan, wFrom, wTo, speed, snapshot,
+        hearthFallbackCand and { hearthFallbackCand } or nil
+    )
+    bestPlan._altChecked = true
 
     if not dryRun then
         if snapshot and snapshot.onTaxi then

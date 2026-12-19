@@ -31928,4 +31928,337 @@ do
     cn.ClearCache()
 end
 
+-- [Test 192] Calculating spinner must never stick at 97% when finalization is interrupted or auto toggled off
+do
+    print("[Test 192] Calculating spinner 97% anti-stick regression tests")
+    local eb = CR.EventBus
+    local td = CR.UI and CR.UI.TrackerDock
+    local sched = CR.BackgroundScheduler
+    local savedTimer = _G.C_Timer
+    local savedOnUpdate = sched and sched._onUpdateActive
+    local savedPipe = eb._solvePipelineSeq
+    local savedActiveJob = eb.activeJob
+    local savedStage = eb._stageInFlight
+    local savedFinish = eb._finishPlanPending
+    local savedCalc = eb._calcInFlight
+    local savedLastProg = eb._lastCalcProgress
+    local savedTdCalc = td and td._calcActive
+    local savedTdProg = td and td._calcProgress
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+
+    local queued = {}
+    _G.C_Timer = {
+        After = function(_, fn)
+            queued[#queued + 1] = fn
+        end,
+    }
+    if sched then sched._onUpdateActive = true end
+
+    local function makeReadyJob()
+        return {
+            status = "running",
+            progress = 1.0,
+            Step = function(self)
+                self.status = "ready"
+                return "ready", { mode = "auto", orderedNodes = {}, _stabilizedByJob = true }
+            end,
+        }
+    end
+
+    -- Case A: PumpJob hits 97%, EnterAutoOffIdle runs before deferred finishReadyPlan fires
+    queued = {}
+    eb._solvePipelineSeq = 100
+    eb._stageInFlight = false
+    eb._finishPlanPending = nil
+    eb._pendingSnapshot = { activeQuests = {}, completedQuests = {}, position = { instanceID = 0, uiMapID = 1429, x = -9465, y = 62 } }
+    eb.activeJob = makeReadyJob()
+    eb:PumpJob()
+    assertEq(eb._calcInFlight, true, "192A: PumpJob ready must enter 97% finalizing state")
+    assertEq(eb._finishPlanPending, true, "192A: deferred finishReadyPlan must be pending")
+    assertEq(#queued, 1, "192A: expected 1 queued finishReadyPlan timer")
+    eb:EnterAutoOffIdle(eb._pendingSnapshot)
+    assertEq(eb._calcInFlight, false, "192A: EnterAutoOffIdle must clear _calcInFlight immediately")
+    assertEq(eb._finishPlanPending, nil, "192A: EnterAutoOffIdle must clear _finishPlanPending")
+    if td then assertEq(td._calcActive, false, "192A: TrackerDock spinner must be cleared") end
+    queued[1]() -- stale callback must stay cleared
+    assertEq(eb._calcInFlight, false, "192A: stale finishReadyPlan must leave spinner cleared")
+    if td then assertEq(td._calcActive, false, "192A: TrackerDock spinner must stay cleared after stale timer") end
+
+    -- Case B: PumpJob hits 97%, _solvePipelineSeq bumped with no new job running before timer fires
+    queued = {}
+    if sched then
+        sched.frameSeq = (sched.frameSeq or 0) + 1
+        sched._lastRunAt = {}
+    end
+    eb._solvePipelineSeq = 200
+    eb._stageInFlight = false
+    eb._finishPlanPending = nil
+    eb._pendingSnapshot = { activeQuests = {}, completedQuests = {}, position = { instanceID = 0, uiMapID = 1429, x = -9465, y = 62 } }
+    eb.activeJob = makeReadyJob()
+    eb:PumpJob()
+    assertEq(eb._calcInFlight, true, "192B: PumpJob ready must enter 97% finalizing state")
+    eb._solvePipelineSeq = 201
+    queued[1]()
+    assertEq(eb._calcInFlight, false, "192B: stale finishReadyPlan with no active job must clear spinner")
+    if td then assertEq(td._calcActive, false, "192B: TrackerDock spinner must clear when seq mismatches") end
+
+    -- Case C: DispatchPlan with stale _calcInFlight and no active job/stage clears spinner
+    eb.activeJob = nil
+    eb._stageInFlight = false
+    eb._finishPlanPending = nil
+    eb._calcInFlight = true
+    eb._lastCalcProgress = 0.97
+    if td then td:SetCalculatingState(true, 0.97, "Finalizing") end
+    eb:DispatchPlan({ mode = "auto", orderedNodes = {} }, { activeQuests = {}, completedQuests = {} }, { skipWatchSync = true })
+    assertEq(eb._calcInFlight, false, "192C: DispatchPlan must clear stale _calcInFlight")
+    if td then assertEq(td._calcActive, false, "192C: TrackerDock spinner must clear after DispatchPlan") end
+
+    -- Restore globals
+    _G.C_Timer = savedTimer
+    if sched then sched._onUpdateActive = savedOnUpdate end
+    eb._solvePipelineSeq = savedPipe
+    eb.activeJob = savedActiveJob
+    eb._stageInFlight = savedStage
+    eb._finishPlanPending = savedFinish
+    eb._calcInFlight = savedCalc
+    eb._lastCalcProgress = savedLastProg
+    if td then
+        td._calcActive = savedTdCalc
+        td._calcProgress = savedTdProg
+    end
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+end
+
+-- [Test 193] Step-by-Step Route Dropdown + Per-Leg ETA + 2nd Best Route Toggle
+do
+    print("[Test 193] Route details dropdown, per-leg ETA, and 2nd-best route toggle")
+    local oracle = CR.Navigation and CR.Navigation.TravelOracle
+    local ip = CR.UI and CR.UI.InfoPopups
+    local td = CR.UI and CR.UI.TrackerDock
+    assertTrue(oracle ~= nil and oracle.PlanJourney ~= nil, "193: TravelOracle:PlanJourney must exist")
+    assertTrue(ip ~= nil and ip.EnsureRouteOverview ~= nil, "193: InfoPopups must exist")
+    assertTrue(td ~= nil and td.EnsureFrame ~= nil, "193: TrackerDock must exist")
+
+    -- Case A: TravelOracle:PlanJourney attaches a distinct 2nd-best route (alternativeJourney)
+    -- Stormwind -> Ironforge (Alliance, both FPs known, mount speed 11.2, same continent so direct walk is valid alt)
+    local net = CR.Navigation.TravelNetwork
+    local swNode = net and net.FLIGHT_NODES and net.FLIGHT_NODES[2]
+    local ifNode = net and net.FLIGHT_NODES and net.FLIGHT_NODES[6]
+    assertTrue(swNode ~= nil and ifNode ~= nil, "193A: SW and IF flight nodes must exist")
+    local snapA = {
+        flavor = "forever",
+        faction = "Alliance",
+        level = 60,
+        mountSpeedFactor = 1.6,
+        knownFlightNodes = { [2] = true, [6] = true },
+        hearthReady = false,
+        activeQuests = {},
+        completedQuests = {},
+    }
+    local swPos = { instanceID = swNode.instanceID, uiMapID = swNode.uiMapID, x = swNode.x, y = swNode.y }
+    local ifPos = { instanceID = ifNode.instanceID, uiMapID = ifNode.uiMapID, x = ifNode.x, y = ifNode.y }
+    local bestA = oracle:PlanJourney(swPos, ifPos, snapA, { dryRun = true })
+    assertTrue(bestA ~= nil and type(bestA.legs) == "table" and #bestA.legs >= 1, "193A: bestA must have legs")
+    assertEq(bestA._altChecked, true, "193A: bestA must mark _altChecked = true")
+    local altA = bestA.alternativeJourney
+    assertTrue(altA ~= nil and type(altA.legs) == "table" and #altA.legs >= 1, "193A: bestA must attach alternativeJourney")
+    assertTrue(altA.mode ~= bestA.mode or #altA.legs ~= #bestA.legs or altA.legs[1].kind ~= bestA.legs[1].kind,
+        "193A: alternativeJourney must differ from bestA")
+    assertTrue(type(altA.seconds) == "number" and altA.seconds > 0, "193A: altA.seconds must be positive")
+    assertTrue(type(altA.deltaSeconds) == "number", "193A: altA.deltaSeconds must be numeric")
+    for li, lg in ipairs(bestA.legs) do
+        assertTrue(type(lg.seconds) == "number" and lg.seconds > 0, "193A: bestA leg " .. li .. " must have positive seconds")
+    end
+    for li, lg in ipairs(altA.legs) do
+        assertTrue(type(lg.seconds) == "number" and lg.seconds > 0, "193A: altA leg " .. li .. " must have positive seconds")
+    end
+
+    -- Case B/C/D: UI dropdown via TrackerDock bodyClickBtn, per-leg ETAs, 2nd Best toggle, Quest Queue tab, No 2nd state
+    local savedCF = _G.CreateFrame
+    local savedUIParent = _G.UIParent
+    local savedSpecial = _G.UISpecialFrames
+    local savedTooltip = _G.GameTooltip
+    local savedRouteFrame = ip.routeFrame
+    local savedTdFrame = td.frame
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedJourney = CR.activeJourney
+    local savedLegIdx = CR.activeLegIdx
+    local savedViewMode = ip._routeViewMode
+    local savedRank = ip._routeRank
+    local savedPage = ip._routePage
+
+    local function MakeMockWidget()
+        local w = { _shown = true, _scripts = {}, _text = "", _alpha = 1, _level = 1, _enabled = true }
+        function w:SetSize(x, y) self._w, self._h = x, y end
+        function w:SetWidth(x) self._w = x end
+        function w:SetHeight(y) self._h = y end
+        function w:GetWidth() return self._w or 240 end
+        function w:GetHeight() return self._h or 120 end
+        function w:GetBottom() return 700 end
+        function w:SetPoint() end
+        function w:ClearAllPoints() end
+        function w:SetAllPoints() end
+        function w:EnableMouse() end
+        function w:RegisterForClicks() end
+        function w:RegisterForDrag() end
+        function w:SetFrameStrata() end
+        function w:SetFrameLevel(l) self._level = l end
+        function w:GetFrameLevel() return self._level or 1 end
+        function w:SetClampedToScreen() end
+        function w:SetMovable() end
+        function w:Show() self._shown = true end
+        function w:Hide() self._shown = false end
+        function w:IsShown() return self._shown == true end
+        function w:SetBackdrop() end
+        function w:SetBackdropColor() end
+        function w:SetBackdropBorderColor() end
+        function w:SetTexture(t) self._tex = t end
+        function w:SetColorTexture() end
+        function w:SetTexCoord() end
+        function w:SetVertexColor() end
+        function w:SetBlendMode() end
+        function w:SetAlpha(a) self._alpha = a end
+        function w:SetText(t) self._text = t end
+        function w:GetText() return self._text end
+        function w:SetTextColor() end
+        function w:SetJustifyH() end
+        function w:SetWordWrap() end
+        function w:SetEnabled(v) self._enabled = (v ~= false) end
+        function w:Enable() self._enabled = true end
+        function w:Disable() self._enabled = false end
+        function w:IsEnabled() return self._enabled ~= false end
+        function w:SetHighlightTexture() return MakeMockWidget() end
+        function w:CreateTexture() return MakeMockWidget() end
+        function w:CreateFontString() return MakeMockWidget() end
+        function w:SetScript(ev, fn) self._scripts[ev] = fn end
+        function w:GetScript(ev) return self._scripts[ev] end
+        function w:Click() if self._scripts.OnClick then self._scripts.OnClick(self) end end
+        return w
+    end
+
+    _G.UIParent = MakeMockWidget()
+    _G.UISpecialFrames = {}
+    _G.GameTooltip = MakeMockWidget()
+    function _G.GameTooltip:SetOwner() end
+    function _G.GameTooltip:AddLine() end
+    _G.CreateFrame = function(_, _, _, template)
+        local f = MakeMockWidget()
+        if template == "BasicFrameTemplateWithInset" then
+            f.TitleText = MakeMockWidget()
+            f.CloseButton = MakeMockWidget()
+        end
+        return f
+    end
+
+    CR.currentPlan = {
+        mode = "auto",
+        orderedNodes = {
+            {
+                id = "turnin:999301",
+                questID = 999301,
+                kind = "turnin",
+                locations = { { uiMapID = 1455, x = 0.5, y = 0.5 } },
+            },
+        },
+        graph = {
+            quests = { [999301] = { questID = 999301, name = "Dropdown Test Quest", questLevel = 60 } },
+        },
+    }
+    CR.lastSnapshot = snapA
+    CR.activeJourney = {
+        mode = "taxi",
+        seconds = 240,
+        _altChecked = true,
+        legs = {
+            { kind = "walk", label = "Walk to Flight Master", from = { instanceID = 0, uiMapID = 1453, x = -8800, y = 600 }, to = { instanceID = 0, uiMapID = 1453, x = -8835, y = 490 }, seconds = 15 },
+            { kind = "taxi", label = "Fly: Stormwind → Ironforge", from = { instanceID = 0, uiMapID = 1453, x = -8835, y = 490 }, to = { instanceID = 0, uiMapID = 1455, x = -4820, y = -1152 }, seconds = 210 },
+            { kind = "walk", label = "Walk to Turn-in NPC", from = { instanceID = 0, uiMapID = 1455, x = -4820, y = -1152 }, to = { instanceID = 0, uiMapID = 1455, x = -4920, y = -1100 }, seconds = 15 },
+        },
+        alternativeJourney = {
+            mode = "walk",
+            seconds = 620,
+            deltaSeconds = 380,
+            legs = {
+                { kind = "walk", label = "Walk / ride directly to destination", from = { instanceID = 0, uiMapID = 1453, x = -8800, y = 600 }, to = { instanceID = 0, uiMapID = 1455, x = -4920, y = -1100 }, seconds = 620 },
+            },
+        },
+    }
+    CR.activeLegIdx = 2
+
+    ip.routeFrame = nil
+    td.frame = nil
+    local fTd = td:EnsureFrame()
+    fTd:Show()
+    fTd.bodyClickBtn:Click()
+
+    assertTrue(ip.routeFrame ~= nil and ip.routeFrame:IsShown(), "193B: Clicking TrackerDock must open route details dropdown")
+    assertEq(ip._routeViewMode, "legs", "193B: Dropdown must default to step-by-step legs view")
+    assertEq(ip._routeRank, 1, "193B: Dropdown must default to Best Route (#1)")
+    assertTrue(ip.routeFrame.rows[1]:IsShown() and ip.routeFrame.rows[2]:IsShown() and ip.routeFrame.rows[3]:IsShown(),
+        "193B: All 3 travel legs must be shown")
+    assertEq(ip.routeFrame.rows[1].rightTxt:GetText(), "15s", "193B: Leg 1 ETA must be formatted")
+    assertEq(ip.routeFrame.rows[2].rightTxt:GetText(), "3m 30s", "193B: Leg 2 ETA must be formatted")
+    assertEq(ip.routeFrame.rows[3].rightTxt:GetText(), "15s", "193B: Leg 3 ETA must be formatted")
+    assertTrue(string.find(ip.routeFrame.rows[2].subTxt:GetText() or "", "Current", 1, true) ~= nil,
+        "193B: Active leg (#2) must be marked Current")
+    assertTrue(ip.routeFrame.altRouteBtn ~= nil and ip.routeFrame.altRouteBtn:GetText() == "2nd Best",
+        "193B: Small 2nd Best button must be shown and labeled '2nd Best'")
+    assertTrue(ip.routeFrame.altRouteBtn:IsEnabled(), "193B: 2nd Best button must be enabled when alt exists")
+
+    -- Case C: Toggle to 2nd Best route and back
+    ip.routeFrame.altRouteBtn:Click()
+    assertEq(ip._routeRank, 2, "193C: Clicking 2nd Best must switch to rank 2")
+    assertEq(ip.routeFrame.altRouteBtn:GetText(), "Best #1", "193C: Button must switch label to 'Best #1'")
+    assertTrue(string.find(ip.routeFrame.summaryTxt:GetText() or "", "2nd Best", 1, true) ~= nil,
+        "193C: Summary must show '2nd Best'")
+    assertTrue(string.find(ip.routeFrame.summaryTxt:GetText() or "", "+6m 20s", 1, true) ~= nil,
+        "193C: Summary must show +delta time vs best route")
+    assertTrue(string.find(ip.routeFrame.rows[1].titleTxt:GetText() or "", "Walk / ride directly", 1, true) ~= nil,
+        "193C: Row 1 must show 2nd-best leg title")
+    assertEq(ip.routeFrame.rows[1].rightTxt:GetText(), "10m 20s", "193C: Row 1 must show 2nd-best leg ETA")
+    assertTrue(not ip.routeFrame.rows[2]:IsShown(), "193C: Unused rows must be hidden on 1-leg 2nd best")
+
+    ip.routeFrame.altRouteBtn:Click()
+    assertEq(ip._routeRank, 1, "193C: Clicking Best #1 must return to rank 1")
+    assertEq(ip.routeFrame.altRouteBtn:GetText(), "2nd Best", "193C: Button must switch back to '2nd Best'")
+
+    -- Case D: Quest Queue tab & graceful No 2nd state
+    ip.routeFrame.queueTabBtn:Click()
+    assertEq(ip._routeViewMode, "queue", "193D: Clicking Quest Queue tab must switch view mode")
+    assertTrue(ip.routeFrame.rows[1].actBtn:IsShown(), "193D: Queue view must show Route button on quest row")
+
+    CR.activeJourney = {
+        mode = "walk",
+        seconds = 20,
+        _altChecked = true,
+        legs = {
+            { kind = "walk", label = "Walk to Innkeeper Vizzie", seconds = 20 },
+        },
+        alternativeJourney = nil,
+    }
+    ip._routeViewMode = "legs"
+    ip:RefreshRouteOverview()
+    assertEq(ip.routeFrame.altRouteBtn:GetText(), "No 2nd", "193D: Single-route trip must display 'No 2nd'")
+    assertTrue(not ip.routeFrame.altRouteBtn:IsEnabled(), "193D: 'No 2nd' button must be disabled")
+
+    -- Restore globals and state
+    ip:HideAll()
+    _G.CreateFrame = savedCF
+    _G.UIParent = savedUIParent
+    _G.UISpecialFrames = savedSpecial
+    _G.GameTooltip = savedTooltip
+    ip.routeFrame = savedRouteFrame
+    td.frame = savedTdFrame
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    CR.activeJourney = savedJourney
+    CR.activeLegIdx = savedLegIdx
+    ip._routeViewMode = savedViewMode
+    ip._routeRank = savedRank
+    ip._routePage = savedPage
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

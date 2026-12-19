@@ -1156,8 +1156,8 @@ function TrackerDock:EnsureFrame()
                     1, 1, 1, true
                 )
             else
-                _G.GameTooltip:SetText("ChronoRoute — Full Route Overview", 1.0, 0.85, 0.25)
-                _G.GameTooltip:AddLine("Click anywhere on this window to view the full route overview.", 1, 1, 1, true)
+                _G.GameTooltip:SetText("ChronoRoute — Route Details", 1.0, 0.85, 0.25)
+                _G.GameTooltip:AddLine("Click to open the step-by-step route dropdown with expected leg times and 2nd-best route comparison.", 1, 1, 1, true)
             end
             _G.GameTooltip:Show()
         end
@@ -3085,6 +3085,11 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
     self._lastCollapsedState = (collapsed == true)
     f:SetHeight(newH)
     f:Show()
+    if CR.UI and CR.UI.InfoPopups and CR.UI.InfoPopups.routeFrame
+        and CR.UI.InfoPopups.routeFrame.IsShown and CR.UI.InfoPopups.routeFrame:IsShown()
+    then
+        CR.UI.InfoPopups:RefreshRouteOverview()
+    end
     self:Relayout()
     if prof and t0 then prof:End("TrackerDock:Refresh", t0, m0) end
 end
