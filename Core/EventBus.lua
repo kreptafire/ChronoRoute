@@ -214,6 +214,7 @@ EventBus.EVENTS = {
     "QUEST_GREETING",
     "QUEST_DETAIL",
     "QUEST_PROGRESS",
+    "QUEST_COMPLETE",
     "BANKFRAME_OPENED",
     "BANKFRAME_CLOSED",
     "UI_ERROR_MESSAGE",
@@ -1875,11 +1876,16 @@ local function ComputeQuestBagSignature(plan, snapshot, collectLiveObjs)
         end
         local zoneList = byMap[pMap]
         if zoneList then
+            local allowRepWatch = (CR.Config and CR.Config.Get and CR.Config:Get("autoPreset") == "reputation")
             for i = 1, #zoneList do
                 local qID = zoneList[i]
                 if not seenQuests[qID] and not (activeQuests and activeQuests[qID]) then
                     local rec = plan.graph.quests[qID]
-                    if rec then
+                    local skipDoneRep = rec and rec.isRepeatable == true
+                        and not allowRepWatch
+                        and CR.Config and CR.Config.IsRepeatableCompleted
+                        and CR.Config:IsRepeatableCompleted(qID) == true
+                    if rec and not skipDoneRep then
                         seenQuests[qID] = true
                         recordDirectTurninItems(rec)
                     end
@@ -4867,6 +4873,28 @@ function EventBus:HandleDungeonInstanceTransition()
     return false
 end
 
+function EventBus:DetectCompletedRepeatableOnNpc()
+    local qID = _G.GetQuestID and _G.GetQuestID()
+    if type(qID) ~= "number" or qID <= 0 then return false end
+    local g = (CR.currentPlan and CR.currentPlan.graph) or self._cachedGraph
+    local qRec = g and g.quests and g.quests[qID]
+    local isRep = (qRec and qRec.isRepeatable == true)
+    if not isRep and CR.PrebuiltGraphs then
+        local profName = CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor.GetProfile and CR.Compat.Flavor:GetProfile()
+        local ds = profName and CR.PrebuiltGraphs[profName]
+        local raw = ds and ds.quests and ds.quests[qID]
+        isRep = (raw and raw.rp == true) or false
+    end
+    if isRep and type(_G.GetRewardXP) == "function" then
+        local ok, xp = pcall(_G.GetRewardXP)
+        if ok and type(xp) == "number" and xp == 0 and CR.Config and CR.Config.MarkRepeatableCompleted then
+            CR.Config:MarkRepeatableCompleted(qID)
+            return true
+        end
+    end
+    return false
+end
+
 function EventBus:EnsureEventFrame()
     if self.frame or not _G.CreateFrame then
         return self.frame
@@ -5258,7 +5286,13 @@ function EventBus:EnsureEventFrame()
         elseif event == "GOSSIP_SHOW" or event == "QUEST_GREETING" or event == "QUEST_DETAIL"
             or event == "QUEST_PROGRESS" or event == "BANKFRAME_OPENED"
         then
+            if event == "QUEST_DETAIL" or event == "QUEST_PROGRESS" then
+                EventBus:DetectCompletedRepeatableOnNpc()
+            end
             EventBus:VerifyNpcQuestEligibility(event)
+            return
+        elseif event == "QUEST_COMPLETE" then
+            EventBus:DetectCompletedRepeatableOnNpc()
             return
         elseif event == "QUEST_TURNED_IN" then
             if CR.Automation and CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.MarkPassiveSuperTrackWindow then
@@ -5268,6 +5302,18 @@ function EventBus:EnsureEventFrame()
             CR.Config:Init()
             if type(arg1) == "number" and arg1 > 0 then
                 EventBus._lastTurnedInQuestID = arg1
+                local gRep = (CR.currentPlan and CR.currentPlan.graph) or EventBus._cachedGraph
+                local qRecRep = gRep and gRep.quests and gRep.quests[arg1]
+                local isRepDone = (qRecRep and qRecRep.isRepeatable == true)
+                if not isRepDone and CR.PrebuiltGraphs then
+                    local profName = CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor.GetProfile and CR.Compat.Flavor:GetProfile()
+                    local ds = profName and CR.PrebuiltGraphs[profName]
+                    local raw = ds and ds.quests and ds.quests[arg1]
+                    isRepDone = (raw and raw.rp == true) or false
+                end
+                if isRepDone and CR.Config.MarkRepeatableCompleted then
+                    CR.Config:MarkRepeatableCompleted(arg1)
+                end
                 if CR.Compat.QuestAPI and CR.Compat.QuestAPI.MarkQuestCompleted then
                     CR.Compat.QuestAPI:MarkQuestCompleted(arg1)
                 end

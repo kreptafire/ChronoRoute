@@ -76,6 +76,7 @@ Config.CHAR_DEFAULTS = {
     committedPlan = nil,
     timedQuests = {},
     sessionState = nil,
+    completedRepeatableQuests = {},
 }
 
 Config.CHAR_SCOPED_KEYS = {
@@ -645,6 +646,31 @@ end
 function Config:GetSessionState()
     if not self.charDb then self:Init() end
     return self.charDb and self.charDb.sessionState or nil
+end
+
+function Config:MarkRepeatableCompleted(questID)
+    if type(questID) ~= "number" or questID <= 0 then return false end
+    if not self.charDb then self:Init() end
+    if type(self.charDb.completedRepeatableQuests) ~= "table" then
+        self.charDb.completedRepeatableQuests = {}
+    end
+    self.charDb.completedRepeatableQuests[questID] = true
+    return true
+end
+
+function Config:IsRepeatableCompleted(questID)
+    if type(questID) ~= "number" or questID <= 0 then return false end
+    local tbl = self.charDb and self.charDb.completedRepeatableQuests
+    return (type(tbl) == "table" and tbl[questID] == true) or false
+end
+
+function Config:ClearRepeatableCompleted(questID)
+    if not self.charDb then self:Init() end
+    if questID == nil then
+        self.charDb.completedRepeatableQuests = {}
+    elseif type(self.charDb.completedRepeatableQuests) == "table" then
+        self.charDb.completedRepeatableQuests[questID] = nil
+    end
 end
 
 function Config:GetCharIneligibleQuests()

@@ -26582,4 +26582,139 @@ do
     ora._activeTaxiOriginNodeID = savedTaxiOrig
 end
 
+print("[Test 158] Exclude already-completed repeatable quests (Beads for Brerufa 93925) unless explicitly targeted or reputation mode")
+do
+    local CR = _G.ChronoRoute
+    local eb = assert(CR.EventBus, "EventBus required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+    local qapi = assert(CR.Compat.QuestAPI, "QuestAPI required")
+
+    local savedRepDone = CR.Config.charDb.completedRepeatableQuests
+    local savedPreset = CR.Config:Get("autoPreset")
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedGetQuestID = _G.GetQuestID
+    local savedGetRewardXP = _G.GetRewardXP
+    local savedCItem = _G.C_Item
+    local savedGetPos = cap.GetPosition
+    local savedGetAct = qapi.GetActiveQuests
+    local savedMark = eb.MarkDirty
+    local savedEbFrame158 = eb.frame
+    local savedCF158 = _G.CreateFrame
+    if not eb.frame then
+        _G.CreateFrame = function()
+            local f = { _scripts = {} }
+            function f:RegisterEvent() end
+            function f:RegisterUnitEvent() end
+            function f:SetScript(k, v) self._scripts[k] = v end
+            function f:GetScript(k) return self._scripts[k] end
+            return f
+        end
+        if eb.EnsureEventFrame then eb:EnsureEventFrame() end
+    end
+
+    CR.Config:Set("autoPreset", "leveling")
+    CR.Config:ClearRepeatableCompleted()
+
+    local g158 = qg:New():BuildFromRecords({
+        [93925] = {
+            questID = 93925, name = "Beads for Brerufa", zoneMapID = 2482,
+            minLevel = 54, questLevel = 57, isRepeatable = true, isDirectTurnin = true,
+            rewardRep = { { factionID = 2747, amount = 150 } },
+            starters = { { uiMapID = 2482, instanceID = 1, mapX = 63.0, mapY = 44.0, x = 63.0, y = 44.0, coordSpace = "map" } },
+            finishers = { { uiMapID = 2482, instanceID = 1, mapX = 63.0, mapY = 44.0, x = 63.0, y = 44.0, coordSpace = "map" } },
+            objectives = {
+                {
+                    index = 1, kind = "item", itemID = 263439, itemCount = 8,
+                    locations = { { uiMapID = 2482, instanceID = 1, mapX = 30.5, mapY = 68.5, x = 30.5, y = 68.5, coordSpace = "map" } },
+                },
+            },
+        },
+        [99401] = {
+            questID = 99401, name = "Standard Repeatable", zoneMapID = 2482,
+            minLevel = 54, questLevel = 57, isRepeatable = true, isDirectTurnin = false,
+            rewardRep = { { factionID = 2747, amount = 150 } },
+            starters = { { uiMapID = 2482, instanceID = 1, mapX = 50.0, mapY = 50.0, x = 50.0, y = 50.0, coordSpace = "map" } },
+            finishers = { { uiMapID = 2482, instanceID = 1, mapX = 50.0, mapY = 50.0, x = 50.0, y = 50.0, coordSpace = "map" } },
+            objectives = {},
+        },
+    })
+
+    local posHyjal = { uiMapID = 2482, instanceID = 1, mapX = 47.8, mapY = 59.6, x = 47.8, y = 59.6, coordSpace = "map" }
+    local snap158 = {
+        flavor = "forever", level = 59, faction = "Alliance", position = posHyjal,
+        completedQuests = {}, reputations = { [2747] = 0 },
+        bagItems = { [263439] = 3 }, activeQuests = {},
+    }
+
+    -- 1) Before first completion: Beads for Brerufa IS routable with 3/8 beads in Hyjal
+    local colBefore = lc:Collapse(g158, snap158, {})
+    assertEq(colBefore.nodeStates["obj:93925:1"].status, "ready", "158a: First-time Beads for Brerufa must remain routable")
+
+    -- 2) Opening repeatable quest window showing 0 XP auto-marks completedRepeatableQuests[93925]
+    CR.currentPlan = { graph = g158, orderedNodes = {} }
+    _G.GetQuestID = function() return 93925 end
+    _G.GetRewardXP = function() return 0 end
+    assertEq(eb:DetectCompletedRepeatableOnNpc(), true, "158b: 0 XP repeatable quest window must detect prior completion")
+    assertEq(CR.Config:IsRepeatableCompleted(93925), true, "158b: 93925 must persist in completedRepeatableQuests")
+
+    -- Also verify QUEST_TURNED_IN marks standard repeatable 99401
+    local onEv = eb.frame and eb.frame:GetScript("OnEvent")
+    assertTrue(type(onEv) == "function", "158b: EventBus OnEvent handler required")
+    eb.MarkDirty = function() end
+    onEv(eb.frame, "QUEST_TURNED_IN", 99401)
+    assertEq(CR.Config:IsRepeatableCompleted(99401), true, "158b: QUEST_TURNED_IN must persist repeatable 99401")
+    -- Simulate >15s later / after /reload when Blizzard's IsQuestFlaggedCompleted stays false for repeatables
+    if qapi.ClearRecentlyCompleted then qapi:ClearRecentlyCompleted() end
+
+    -- 3) Once marked completed, Auto/Leveling mode locks BOTH direct-turnin (even with 3/8 or 8/8 beads) AND standard repeatables
+    local colAfter3 = lc:Collapse(g158, snap158, {})
+    assertEq(colAfter3.nodeStates["obj:93925:1"].status, "locked", "158c: Completed 93925 obj must lock with 3/8 beads")
+    assertEq(colAfter3.nodeStates["obj:93925:1"].reason, "repeatable_already_completed", "158c: Lock reason must be repeatable_already_completed")
+    assertEq(colAfter3.nodeStates["turnin:93925"].status, "locked", "158c: Completed 93925 turnin must lock with 3/8 beads")
+    assertEq(colAfter3.nodeStates["pickup:99401"].status, "locked", "158c: Completed standard repeatable pickup must lock")
+    assertEq(colAfter3.nodeStates["pickup:99401"].reason, "repeatable_already_completed", "158c: Standard repeatable lock reason must match")
+
+    snap158.bagItems[263439] = 8
+    local colAfter8 = lc:Collapse(g158, snap158, {})
+    assertEq(colAfter8.nodeStates["turnin:93925"].status, "locked", "158c: Completed 93925 must stay locked even at 8/8 beads in leveling mode")
+
+    -- 4) Explicitly targeting OR reputation preset (allowRepeatable=true) re-enables completed repeatables
+    local colTarget = lc:Collapse(g158, snap158, { targetSet = { [93925] = true, [99401] = true } })
+    assertEq(colTarget.nodeStates["turnin:93925"].status, "ready", "158d: Explicitly targeted completed repeatable must be ready")
+    assertEq(colTarget.nodeStates["pickup:99401"].status, "ready", "158d: Explicitly targeted standard repeatable must be ready")
+    local colRep = lc:Collapse(g158, snap158, { allowRepeatable = true })
+    assertEq(colRep.nodeStates["turnin:93925"].status, "ready", "158d: allowRepeatable (reputation mode) must re-enable completed repeatables")
+
+    -- 5) Looting more beads must NOT trigger full_solve in leveling mode once 93925 is marked completed
+    local liveBeads158 = 3
+    _G.C_Item = { GetItemCount = function(id) return id == 263439 and liveBeads158 or 0 end }
+    cap.GetPosition = function() return posHyjal end
+    qapi.GetActiveQuests = function() return {} end
+    CR.lastSnapshot = { flavor = "forever", level = 59, faction = "Alliance", position = posHyjal, activeQuests = {}, bagItems = { [263439] = 3 } }
+    CR.currentPlan = { graph = g158, orderedNodes = {} }
+    eb._lastQuestSigPlan, eb._lastQuestBagSig, eb._lastQuestObjSig, eb._lastQuestObjFinSig = nil, nil, nil, nil
+    assertEq(eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED"), "noop", "158e: Baseline bag signature")
+    liveBeads158 = 4
+    CR.lastSnapshot.bagItems[263439] = 4
+    assertEq(eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED"), "noop", "158e: Looting more beads for completed repeatable must NOT trigger full_solve")
+
+    -- Restore globals & SavedVariables
+    _G.GetQuestID = savedGetQuestID
+    _G.GetRewardXP = savedGetRewardXP
+    _G.C_Item = savedCItem
+    cap.GetPosition = savedGetPos
+    qapi.GetActiveQuests = savedGetAct
+    eb.MarkDirty = savedMark
+    eb.frame = savedEbFrame158
+    _G.CreateFrame = savedCF158
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    CR.Config:Set("autoPreset", savedPreset)
+    CR.Config.charDb.completedRepeatableQuests = savedRepDone
+    eb._lastQuestSigPlan, eb._lastQuestBagSig, eb._lastQuestObjSig, eb._lastQuestObjFinSig = nil, nil, nil, nil
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

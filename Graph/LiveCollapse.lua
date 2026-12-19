@@ -532,6 +532,16 @@ function LiveCollapse:Collapse(graph, snapshot, options)
         return allReady or anyLocatedBagProg
     end
 
+    local function IsRepeatableAlreadyDone(qID)
+        if snapshot and snapshot.completedRepeatableQuests and snapshot.completedRepeatableQuests[qID] == true then
+            return true
+        end
+        if CR.Config and CR.Config.IsRepeatableCompleted and CR.Config:IsRepeatableCompleted(qID) == true then
+            return true
+        end
+        return false
+    end
+
     local function checkDirectTurninGate(qID, rec, isExplicitTarget)
         if rec.isSeasonalEvent and not options.allowSeasonalEvents and not isExplicitTarget then
             return false, "seasonal_event", false
@@ -542,6 +552,9 @@ function LiveCollapse:Collapse(graph, snapshot, options)
         end
         if UsesNonRoutableRepeatableItem(rec) and not isExplicitTarget then
             return false, "utility_repeatable_skipped", false
+        end
+        if rec.isRepeatable and IsRepeatableAlreadyDone(qID) and not options.allowRepeatable and not isExplicitTarget then
+            return false, "repeatable_already_completed", false
         end
         local bagProg = hasLocalDirectTurninBagProgress(rec)
         if rec.isRepeatable and not options.allowRepeatable and not isExplicitTarget and not UnlocksGatedFaction(qID, rec) and not bagProg then
@@ -816,6 +829,10 @@ end
                     elseif hidden and not isExplicitTarget then
                         state.status = "locked"
                         state.reason = hiddenReason
+                        lockedNodes[#lockedNodes + 1] = node
+                    elseif rec.isRepeatable and IsRepeatableAlreadyDone(qID) and not options.allowRepeatable and not isExplicitTarget then
+                        state.status = "locked"
+                        state.reason = "repeatable_already_completed"
                         lockedNodes[#lockedNodes + 1] = node
                     elseif rec.isRepeatable and not options.allowRepeatable and not isExplicitTarget and not UnlocksGatedFaction(qID, rec) then
                         state.status = "locked"
