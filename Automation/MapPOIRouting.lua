@@ -769,6 +769,9 @@ function MapPOIRouting:SetTargetPOI(poi)
         CR:Print("Routing to: " .. tostring(poi.name or "POI") .. " (click again or Skip to cancel)")
     end
     self:ApplyPOIFastPath("map_poi_click")
+    if CR.UI and CR.UI.TrackerDock and CR.UI.TrackerDock.Relayout then
+        CR.UI.TrackerDock:Relayout()
+    end
     return true
 end
 
@@ -796,6 +799,9 @@ function MapPOIRouting:ClearTargetPOI(reason, silent)
         CR.EventBus:DispatchPlan(CR.currentPlan, CR.lastSnapshot, { skipWatchSync = true })
     elseif CR.EventBus and CR.EventBus.MarkDirty then
         CR.EventBus:MarkDirty(reason or "map_poi_clear", true)
+    end
+    if CR.UI and CR.UI.TrackerDock and CR.UI.TrackerDock.Relayout then
+        CR.UI.TrackerDock:Relayout()
     end
     return true
 end
@@ -868,6 +874,9 @@ function MapPOIRouting:CheckArrival(pos, serviceEvent, skipDispatch)
     end
     if not skipDispatch then
         self:ApplyPOIFastPath("poi_arrived")
+        if CR.UI and CR.UI.TrackerDock and CR.UI.TrackerDock.Relayout then
+            CR.UI.TrackerDock:Relayout()
+        end
     end
     return true
 end

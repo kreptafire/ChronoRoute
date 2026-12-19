@@ -27212,6 +27212,85 @@ do
     assertEq(mpr:GetActivePOI().name, "EBFM Nested Dungeon", "160e: Active POI must be EBFM Nested Dungeon")
     mpr:ClearTargetPOI("cleanup", true)
 
+    -- 160f: POIAlertBar pops up under ChronoRoute with details and yellow ON circle; clicking it off hides and resumes prior route
+    local pb = assert(CR.UI and CR.UI.POIAlertBar, "160f: POIAlertBar module required")
+    local savedCF160 = _G.CreateFrame
+    local savedUP160 = _G.UIParent
+    local savedPBFrame = pb.frame
+    local savedPBSig = pb._lastRenderSig
+    local savedPBVis = pb._lastVisible
+    local savedPBAnch = pb._lastAnchor
+    local savedRelayout = td.Relayout
+    local relayoutCalls = 0
+    td.Relayout = function() relayoutCalls = relayoutCalls + 1 end
+    local function mkUi()
+        local o = { _shown = false, _text = "", _tex = nil, _vc = nil, _scripts = {}, _w = 240, _h = 32 }
+        function o:Show() self._shown = true end
+        function o:Hide() self._shown = false end
+        function o:IsShown() return self._shown end
+        function o:SetSize(w, h) self._w, self._h = w, h end
+        function o:SetWidth(w) self._w = w end
+        function o:SetHeight(h) self._h = h end
+        function o:GetWidth() return self._w end
+        function o:GetHeight() return self._h end
+        function o:GetFrameLevel() return 10 end
+        function o:SetFrameLevel() end
+        function o:EnableMouse() end
+        function o:RegisterForClicks() end
+        function o:ClearAllPoints() end
+        function o:SetPoint() end
+        function o:SetAllPoints() end
+        function o:SetBackdrop() end
+        function o:SetBackdropColor() end
+        function o:SetJustifyH() end
+        function o:SetHighlightTexture() local h = mkUi(); return h end
+        function o:SetAlpha() end
+        function o:SetTexture(t) self._tex = t end
+        function o:SetTexCoord() end
+        function o:SetColorTexture() end
+        function o:SetVertexColor(r, g, b, a) self._vc = { r, g, b, a } end
+        function o:SetText(t) self._text = t end
+        function o:GetText() return self._text end
+        function o:SetTextColor() end
+        function o:SetScript(k, fn) self._scripts[k] = fn end
+        function o:GetScript(k) return self._scripts[k] end
+        function o:CreateTexture() return mkUi() end
+        function o:CreateFontString() return mkUi() end
+        return o
+    end
+    _G.CreateFrame = function(_, _, _, tmpl)
+        if tmpl == "ObjectiveTrackerContainerHeaderTemplate" then return nil end
+        return mkUi()
+    end
+    _G.UIParent = mkUi()
+    pb.frame, pb._lastRenderSig, pb._lastVisible, pb._lastAnchor = nil, nil, nil, nil
+    local anchor160 = mkUi()
+
+    assertEq(mpr:HandleMapClick(_G.WorldMapFrame, 1453, 0.55, 0.60, 1000, 700), true, "160f setup: click mailbox")
+    local hShown = pb:Refresh(anchor160, snap160, 240)
+    assertTrue(hShown > 0, "160f: POIAlertBar:Refresh must return > 0 when POI active")
+    assertEq(pb.frame:IsShown(), true, "160f: POIAlertBar must be shown when mailbox is clicked")
+    assertEq(pb.frame.header.Text:GetText(), "Mailbox", "160f: Header must read 'Mailbox'")
+    assertEq(pb.frame.button.titleTxt:GetText(), "Stormwind Mailbox", "160f: Title must show mailbox name")
+    assertTrue(pb.frame.button.infoTxt:GetText():find("Trade District", 1, true) ~= nil, "160f: Details must include subtitle")
+    assertEq(pb.frame.button.icon._tex, "Interface\\Minimap\\Tracking\\Mailbox", "160f: Row icon must use Mailbox tracking icon")
+    local vc = pb.frame.button.routeBtn.icon._vc
+    assertTrue(vc and math.abs(vc[1] - 1.0) < 1e-4 and math.abs(vc[2] - 0.84) < 1e-4 and math.abs(vc[3] - 0.16) < 1e-4,
+        "160f: Yellow circle route button must be in the ON position")
+
+    -- Click the yellow circle off -> clears POI, hides panel, resumes prior quest route
+    pb.frame.button.routeBtn:GetScript("OnClick")(pb.frame.button.routeBtn)
+    assertEq(mpr:HasActivePOI(), false, "160f: Clicking yellow circle off must clear active POI")
+    assertEq(pb.frame:IsShown(), false, "160f: Clicking yellow circle off must hide POIAlertBar")
+    assertEq(pb:Refresh(anchor160, snap160, 240), 0, "160f: Refresh after cancel must return 0")
+    assertEq(plan160.orderedNodes[1].id, "turnin:777", "160f: Prior quest route must resume after turning POI off")
+    assertTrue(relayoutCalls >= 1, "160f: Canceling POI must trigger TrackerDock:Relayout")
+
+    _G.CreateFrame = savedCF160
+    _G.UIParent = savedUP160
+    pb.frame, pb._lastRenderSig, pb._lastVisible, pb._lastAnchor = savedPBFrame, savedPBSig, savedPBVis, savedPBAnch
+    td.Relayout = savedRelayout
+
     -- Restore globals & state
     _G.QuestieLoader = savedQL
     _G.C_AreaPoiInfo = savedArea

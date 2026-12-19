@@ -1351,21 +1351,24 @@ local function IsBarShown(bar)
 end
 
 local function LayoutAlertBars(anchorFrame, width, anchorXPFirst)
+    local pb = CR.UI.POIAlertBar
+    local poiH = (pb and pb.Refresh and pb:Refresh(anchorFrame, CR.lastSnapshot, width)) or 0
+    local xpAnchor = (poiH > 0 and IsBarShown(pb)) and pb.frame or anchorFrame
     local xp = CR.UI.XPBuffBar
     local xpH = 0
     if xp then
         if xp.RefreshIfChanged then
-            if anchorXPFirst and xp.AnchorBelow then
-                xp:AnchorBelow(anchorFrame, width)
+            if (anchorXPFirst or poiH > 0) and xp.AnchorBelow then
+                xp:AnchorBelow(xpAnchor, width)
             end
-            xp:RefreshIfChanged(anchorFrame, width)
+            xp:RefreshIfChanged(xpAnchor, width)
             xpH = (xp.GetActiveHeight and xp:GetActiveHeight()) or 0
         elseif xp.Refresh then
-            if anchorXPFirst and xp.AnchorBelow then xp:AnchorBelow(anchorFrame, width) end
-            xpH = xp:Refresh(anchorFrame, nil, nil, width) or 0
+            if (anchorXPFirst or poiH > 0) and xp.AnchorBelow then xp:AnchorBelow(xpAnchor, width) end
+            xpH = xp:Refresh(xpAnchor, nil, nil, width) or 0
         end
     end
-    local dungeonAnchor = (xpH > 0 and IsBarShown(xp)) and xp.frame or anchorFrame
+    local dungeonAnchor = (xpH > 0 and IsBarShown(xp)) and xp.frame or xpAnchor
     local db = CR.UI.DungeonRecommendBar
     local dungeonH = (db and db.Refresh and db:Refresh(dungeonAnchor, CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph, width)) or 0
     local vendorAnchor = (dungeonH > 0 and IsBarShown(db)) and db.frame or dungeonAnchor
@@ -1374,7 +1377,7 @@ local function LayoutAlertBars(anchorFrame, width, anchorXPFirst)
     local trainerAnchor = (vendorH > 0 and IsBarShown(vb)) and vb.frame or vendorAnchor
     local tb = CR.UI.ClassTrainerAlertBar
     local trainerH = (tb and tb.Refresh and tb:Refresh(trainerAnchor, CR.lastSnapshot, CR.currentPlan, width)) or 0
-    return xpH + dungeonH + vendorH + trainerH
+    return poiH + xpH + dungeonH + vendorH + trainerH
 end
 
 function TrackerDock:Relayout()

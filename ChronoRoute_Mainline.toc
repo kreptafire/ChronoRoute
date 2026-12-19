@@ -56,6 +56,7 @@ UI\XPBuffBar.lua
 UI\DungeonRecommendBar.lua
 UI\VendorAlertBar.lua
 UI\ClassTrainerAlertBar.lua
+UI\POIAlertBar.lua
 UI\ModePanel.lua
 UI\RoutePickerPanel.lua
 UI\InfoPopups.lua
