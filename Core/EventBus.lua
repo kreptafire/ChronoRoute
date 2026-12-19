@@ -55,6 +55,12 @@ function BackgroundScheduler:OnFrame(dt)
             CR.Profiler:SampleSessionHealth("periodic")
         end
     end
+    if now > 0 and (now - (self._lastTimerCheckAt or 0)) >= 10.0 then
+        self._lastTimerCheckAt = now
+        if CR.EventBus and CR.EventBus.CheckTimedQuestUrgency then
+            CR.EventBus:CheckTimedQuestUrgency()
+        end
+    end
 end
 
 function BackgroundScheduler:IsFrameSpiking()
@@ -111,6 +117,7 @@ function BackgroundScheduler:AcquireSlice(kind, requestedBudgetMs, nowOverride)
 end
 
 local FORCE_REPLAN_REASONS = {
+    TIMED_QUEST_URGENT = true,
     slash_mode = true,
     slash_preset = true,
     slash_submode = true,
@@ -164,6 +171,7 @@ end
 
 EventBus.EVENTS = {
     "PLAYER_ENTERING_WORLD",
+    "PLAYER_LOGOUT",
     "QUEST_LOG_UPDATE",
     "QUEST_WATCH_UPDATE",
     "UNIT_QUEST_LOG_CHANGED",
@@ -1406,6 +1414,9 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
     CR.activeLegIdx = activeLegIdx
     if CR.Config and CR.Config.SaveCommittedPlan and plan and plan.modeSignature and not plan.noDungeonSelected then
         CR.Config:SaveCommittedPlan(plan)
+        if self.SaveSessionState then
+            self:SaveSessionState()
+        end
     end
     if CR.UI.TrackerDock and CR.UI.TrackerDock.Refresh then
         CR.UI.TrackerDock:Refresh(plan, journey, activeLegIdx)
@@ -1415,6 +1426,296 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
     if prof and dt0 then
         prof:End("EventBus:DispatchPlan", dt0, dm0, self.lastReason)
     end
+end
+
+local FinalizeSolvedPlan
+
+function EventBus:SaveSessionState()
+    if not CR.Config or not CR.Config.SaveSessionState then return end
+    CR.Config:Init()
+    local plan = CR.currentPlan
+    if plan and plan.modeSignature and not plan.noDungeonSelected and CR.Config.SaveCommittedPlan then
+        CR.Config:SaveCommittedPlan(plan)
+    end
+    local oracle = CR.Navigation and CR.Navigation.TravelOracle
+    local cj = oracle and oracle._committedJourney or nil
+    local cjCopy = nil
+    if type(cj) == "table" and cj.targetKey then
+        local tokCopy = nil
+        if type(cj.tokens) == "table" then
+            tokCopy = {}
+            for i, t in ipairs(cj.tokens) do
+                tokCopy[i] = t
+            end
+        end
+        local lfpCopy = nil
+        if type(cj.lastFromPos) == "table" then
+            lfpCopy = {
+                x = cj.lastFromPos.x,
+                y = cj.lastFromPos.y,
+                instanceID = cj.lastFromPos.instanceID,
+                uiMapID = cj.lastFromPos.uiMapID,
+            }
+        end
+        cjCopy = {
+            targetKey = cj.targetKey,
+            tokens = tokCopy,
+            initialHubDist = cj.initialHubDist,
+            lastFromPos = lfpCopy,
+        }
+    end
+    CR.Config:SaveSessionState({
+        savedAt = (_G.time and _G.time()) or 0,
+        modeSignature = plan and plan.modeSignature or nil,
+        originInstanceID = plan and plan.originInstanceID or nil,
+        committedJourney = cjCopy,
+        lastSteerNodeID = self._lastSteerNodeID,
+        lastQuestBagSig = self._lastQuestBagSig,
+        lastQuestObjSig = self._lastQuestObjSig,
+        lastQuestObjFinSig = self._lastQuestObjFinSig,
+        uiState = {
+            dungeonBannerDismissed = (CR.UI and CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar._dismissed == true) or false,
+            vendorBannerDismissed = (CR.UI and CR.UI.VendorAlertBar and CR.UI.VendorAlertBar._dismissed == true) or false,
+        },
+    })
+    if CR.Config.SyncTimedQuests and CR.lastSnapshot and CR.lastSnapshot.activeQuests then
+        CR.Config:SyncTimedQuests(CR.lastSnapshot.activeQuests)
+    end
+end
+
+function EventBus:TryRestoreSavedState(snapshot)
+    if not CR.Config or not CR.Config.GetCommittedPlan then return false end
+    CR.Config:Init()
+    local sess = CR.Config.GetSessionState and CR.Config:GetSessionState() or nil
+    local savedPlan = CR.Config:GetCommittedPlan()
+
+    -- Restore UI banner dismissals regardless of whether plan itself can be restored
+    if sess and type(sess.uiState) == "table" then
+        if CR.UI and CR.UI.DungeonRecommendBar and sess.uiState.dungeonBannerDismissed ~= nil then
+            CR.UI.DungeonRecommendBar._dismissed = sess.uiState.dungeonBannerDismissed == true
+        end
+        if CR.UI and CR.UI.VendorAlertBar and sess.uiState.vendorBannerDismissed ~= nil then
+            CR.UI.VendorAlertBar._dismissed = sess.uiState.vendorBannerDismissed == true
+        end
+    end
+
+    -- Hydrate persisted quest timers if live snapshot didn't carry them yet
+    local nowEpoch = (_G.time and _G.time()) or nil
+    local nowMono = (_G.GetTime and _G.GetTime()) or nil
+    local persistedTimers = CR.Config.charDb and CR.Config.charDb.timedQuests
+    if type(persistedTimers) == "table" and snapshot and type(snapshot.activeQuests) == "table" and nowEpoch then
+        for qID, tInfo in pairs(persistedTimers) do
+            local aq = snapshot.activeQuests[qID]
+            if aq and type(tInfo) == "table" and type(tInfo.deadlineEpoch) == "number" and tInfo.deadlineEpoch > nowEpoch then
+                if type(aq.deadlineEpoch) ~= "number" and type(aq.timeLeft) ~= "number" then
+                    local rem = math.max(0, tInfo.deadlineEpoch - nowEpoch)
+                    aq.timeLeft = rem
+                    aq.timeTotal = tInfo.totalSeconds
+                    aq.deadlineEpoch = tInfo.deadlineEpoch
+                    aq.deadlineMono = (type(nowMono) == "number") and (nowMono + rem) or nil
+                end
+            end
+        end
+    end
+
+    -- Restore committed travel journey if same continent instance
+    local posInst = (snapshot and snapshot.position and snapshot.position.instanceID) or 1
+    local oracle = CR.Navigation and CR.Navigation.TravelOracle
+    if sess and type(sess.committedJourney) == "table" and oracle and oracle._committedJourney == nil then
+        local cj = sess.committedJourney
+        local cjInst = cj.lastFromPos and cj.lastFromPos.instanceID
+        if cjInst == nil or cjInst == posInst then
+            oracle._committedJourney = cj
+        end
+    end
+
+    if not savedPlan or type(savedPlan.orderedNodes) ~= "table" or #savedPlan.orderedNodes == 0 then
+        return false
+    end
+    if snapshot and snapshot.isDeadOrGhost then
+        return false
+    end
+    if savedPlan.originInstanceID and savedPlan.originInstanceID ~= posInst then
+        return false
+    end
+    local rs = CR.Solver and CR.Solver.RouteSolver
+    if not rs or type(rs.ComputeModeSignature) ~= "function" then
+        return false
+    end
+    local pMode = CR.Config:Get("mode")
+    local pAutoID, pAutoKind = nil, nil
+    if pMode == "auto" and CR.Config.GetAutoPriorityQuestID then
+        pAutoID, pAutoKind = CR.Config:GetAutoPriorityQuestID(snapshot)
+    end
+    local cfg = {
+        mode = pMode,
+        autoPreset = CR.Config:Get("autoPreset"),
+        targetSubMode = CR.Config:Get("targetSubMode"),
+        selectedDungeonID = CR.Config:Get("selectedDungeonID"),
+        reputationFactionID = CR.Config:Get("reputationFactionID"),
+        preferredStartZoneID = (CR.Config.GetPreferredStartZone and CR.Config:GetPreferredStartZone()) or nil,
+        targetQuests = CR.Config:GetTargetQuests(),
+        autoPriorityQuestID = pAutoID,
+        autoPriorityKind = pAutoKind,
+        detourRatio = CR.Config:Get("detourRatio"),
+        solverBudgetMs = CR.Config:Get("solverBudgetMs"),
+        solverPolicy = CR.Config:Get("solverPolicy"),
+    }
+    local curModeSig = rs:ComputeModeSignature(cfg)
+    if savedPlan.modeSignature ~= curModeSig then
+        return false
+    end
+
+    -- Reject instant restore if player picked up a quest that wasn't in the saved activeQuestIDs
+    if type(savedPlan.activeQuestIDs) == "table" and snapshot and type(snapshot.activeQuests) == "table" then
+        local savedActSet = {}
+        for _, qID in ipairs(savedPlan.activeQuestIDs) do
+            if type(qID) == "number" then savedActSet[qID] = true end
+        end
+        for qID in pairs(snapshot.activeQuests) do
+            if type(qID) == "number" and qID > 0 and not savedActSet[qID] then
+                return false
+            end
+        end
+    end
+
+    local graph = self:GetOrBuildGraph(snapshot)
+    if not graph or type(graph.nodes) ~= "table" then
+        return false
+    end
+    local lc = CR.Graph and CR.Graph.LiveCollapse
+    if not lc then return false end
+    local skippedQuests, skippedNodes, skippedActiveQuests = CR.Config:GetSkippedLookup(snapshot and snapshot.activeQuests)
+    local collapsed = lc:Collapse(graph, snapshot, {
+        allowRepeatable = (pMode == "auto" and cfg.autoPreset == "reputation"),
+        skippedQuests = skippedQuests,
+        skippedNodes = skippedNodes,
+        skippedActiveQuests = skippedActiveQuests,
+    })
+    local nodeStates = collapsed and collapsed.nodeStates or {}
+    local function isSkipped(id, qID)
+        return (id and skippedNodes[id] == true)
+            or (qID and (skippedQuests[qID] == true or skippedActiveQuests[qID] == true))
+    end
+
+    local hydrated = {}
+    for _, sn in ipairs(savedPlan.orderedNodes) do
+        if sn and sn.id and not isSkipped(sn.id, sn.questID) then
+            if sn.kind == "objective" and type(sn.objectiveIndices) == "table" and #sn.objectiveIndices > 1 then
+                local remIndices = {}
+                local mergedLocs = {}
+                local seenLoc = {}
+                local baseNode = nil
+                for _, idx in ipairs(sn.objectiveIndices) do
+                    local nid = "obj:" .. tostring(sn.questID) .. ":" .. tostring(idx)
+                    local gn = graph.nodes[nid]
+                    local st = nodeStates[nid]
+                    if gn and not isSkipped(nid, sn.questID) and st and st.status ~= "done" and st.status ~= "skipped" then
+                        remIndices[#remIndices + 1] = idx
+                        if not baseNode then baseNode = gn end
+                        for _, loc in ipairs(gn.locations or {}) do
+                            local lk = tostring(loc.uiMapID or 0) .. ":" .. tostring(loc.x or 0) .. ":" .. tostring(loc.y or 0)
+                            if not seenLoc[lk] then
+                                seenLoc[lk] = true
+                                mergedLocs[#mergedLocs + 1] = loc
+                            end
+                        end
+                    end
+                end
+                if #remIndices > 0 and baseNode then
+                    local clone = {}
+                    for k, v in pairs(baseNode) do clone[k] = v end
+                    clone.objectiveIndices = remIndices
+                    clone.locations = mergedLocs
+                    clone.mergedCount = #remIndices
+                    hydrated[#hydrated + 1] = clone
+                end
+            else
+                local gn = graph.nodes[sn.id]
+                local st = nodeStates[sn.id]
+                if gn and st and st.status ~= "done" and st.status ~= "skipped" then
+                    hydrated[#hydrated + 1] = gn
+                end
+            end
+        end
+    end
+
+    if #hydrated == 0 then
+        return false
+    end
+
+    local timedAlert = nil
+    if rs.EnforceTimedQuestDeadlines then
+        hydrated, timedAlert = rs:EnforceTimedQuestDeadlines(hydrated, snapshot and snapshot.position, collapsed, snapshot, oracle, {
+            skippedQuests = skippedQuests,
+            skippedNodes = skippedNodes,
+            skippedActiveQuests = skippedActiveQuests,
+        })
+    end
+
+    local activeList = {}
+    if snapshot and type(snapshot.activeQuests) == "table" then
+        for qID in pairs(snapshot.activeQuests) do
+            if type(qID) == "number" and qID > 0 then activeList[#activeList + 1] = qID end
+        end
+        table.sort(activeList)
+    end
+    local ho = CR.Solver and CR.Solver.HorizonOrchestrator
+    local restoredPlan = {
+        mode = pMode,
+        preset = cfg.autoPreset,
+        subMode = cfg.targetSubMode,
+        modeSignature = curModeSig,
+        originInstanceID = savedPlan.originInstanceID or posInst,
+        graph = graph,
+        collapsed = collapsed,
+        orderedNodes = hydrated,
+        activeQuestIDs = activeList,
+        activeChapter = (ho and ho.CloneChapter and savedPlan.activeChapter) and ho:CloneChapter(savedPlan.activeChapter) or savedPlan.activeChapter,
+        activeJourneyCommitment = (ho and ho.CloneTransitArc and savedPlan.activeJourneyCommitment) and ho:CloneTransitArc(savedPlan.activeJourneyCommitment) or savedPlan.activeJourneyCommitment,
+        timedQuestAlert = timedAlert,
+        restoredFromSave = true,
+    }
+    restoredPlan = FinalizeSolvedPlan(self, restoredPlan, snapshot, skippedNodes, cfg)
+    self:SyncQuestieEligibilitySuppressions(restoredPlan.collapsed, snapshot)
+    self:DispatchPlan(restoredPlan, snapshot)
+    return true
+end
+
+function EventBus:CheckTimedQuestUrgency()
+    local plan = CR.currentPlan
+    local snap = CR.lastSnapshot
+    if not plan or not snap or type(snap.activeQuests) ~= "table" then return false end
+    if self.activeJob ~= nil then return false end
+    if _G.InCombatLockdown and _G.InCombatLockdown() == true then return false end
+    local qapi = CR.Compat and CR.Compat.QuestAPI
+    local anyTimed = false
+    for _, aq in pairs(snap.activeQuests) do
+        local rem = (qapi and qapi.GetRemainingQuestTime and qapi:GetRemainingQuestTime(aq)) or (type(aq) == "table" and aq.timeLeft)
+        if type(rem) == "number" and rem > 0 then
+            anyTimed = true
+            break
+        end
+    end
+    if not anyTimed then return false end
+    local rs = CR.Solver and CR.Solver.RouteSolver
+    local ordered = plan.orderedNodes or {}
+    local headQID = ordered[1] and ordered[1].questID
+    if rs and rs.EnforceTimedQuestDeadlines and plan.collapsed then
+        local oracle = CR.Navigation and CR.Navigation.TravelOracle
+        local checked, alert = rs:EnforceTimedQuestDeadlines(ordered, snap.position, plan.collapsed, snap, oracle, nil)
+        if alert and checked and checked[1] and checked[1].questID ~= headQID and checked[1].timedUrgent then
+            self:MarkDirty("TIMED_QUEST_URGENT", false, 0.25)
+            return true
+        end
+    end
+    if CR.UI and CR.UI.TrackerDock and CR.UI.TrackerDock.Refresh then
+        local f = CR.UI.TrackerDock.frame
+        if not f or not f.IsShown or f:IsShown() then
+            CR.UI.TrackerDock:Refresh(plan, CR.activeJourney, CR.activeLegIdx)
+        end
+    end
+    return false
 end
 
 function EventBus:RefreshArrowProgressOnly(plan, snapshot)
@@ -3514,7 +3815,7 @@ function EventBus:SyncQuestieEligibilitySuppressions(collapsed, snapshot)
     return suppressedCount, unsuppressedCount
 end
 
-local function FinalizeSolvedPlan(self, plan, snapshot, skippedNodes, config)
+FinalizeSolvedPlan = function(self, plan, snapshot, skippedNodes, config)
     HandleZoneExhaustion(self, plan, config)
     local auto = CR.Automation
     local oracle = CR.Navigation and CR.Navigation.TravelOracle
@@ -4278,6 +4579,16 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
             local skippedQuests, skippedNodes, skippedActiveQuests = CR.Config:GetSkippedLookup(snapshot.activeQuests)
             if prof and sn0 then prof:End("MarkDirty:Snapshot", sn0, snm0, tostring(reasonThisRun)) end
 
+            -- Instant restore on login/reload without triggering a full solve
+            if reasonThisRun == "PLAYER_ENTERING_WORLD" and not forceThisRun and CR.currentPlan == nil then
+                if EventBus:TryRestoreSavedState(snapshot) then
+                    if EventBus._calcInFlight then
+                        NotifyCalculatingProgress(false, 0)
+                    end
+                    return
+                end
+            end
+
             -- Parsimonious partial recalc fast path: zero spinner and zero full async solve when local repair suffices
             if not forceThisRun and not wasSolveInFlight and PARTIAL_RECALC_REASONS[reasonThisRun] and CR.currentPlan and EventBus._cachedGraph then
                 local pr0, prm0 = prof and prof:Begin("MarkDirty:PartialRecalc")
@@ -4619,6 +4930,9 @@ function EventBus:EnsureEventFrame()
             end
             -- Give Edit Mode a moment after login/reload to finish placing ObjectiveTrackerFrame
             EventBus:MarkDirty(event, false, 0.65)
+            return
+        elseif event == "PLAYER_LOGOUT" then
+            EventBus:SaveSessionState()
             return
         elseif event == "EDIT_MODE_LAYOUTS_UPDATED" then
             if CR.UI.TrackerDock then

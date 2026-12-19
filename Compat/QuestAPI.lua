@@ -139,9 +139,71 @@ function QuestAPI:IsEliteQuest(questID)
     return false
 end
 
+function QuestAPI:GetQuestTimeLeft(questID, logIndex, hasActiveTimers)
+    if type(questID) == "number" and questID > 0 and _G.C_QuestLog and type(_G.C_QuestLog.GetTimeAllowed) == "function" then
+        local ok, totalTime, elapsedTime = pcall(_G.C_QuestLog.GetTimeAllowed, questID)
+        if ok and type(totalTime) == "number" and totalTime > 0 then
+            local rem = math.max(0, totalTime - (tonumber(elapsedTime) or 0))
+            return rem, totalTime
+        end
+    end
+    if hasActiveTimers == true and type(logIndex) == "number"
+        and type(_G.GetQuestLogTimeLeft) == "function"
+        and type(_G.SelectQuestLogEntry) == "function"
+    then
+        local prevSel = (_G.GetQuestLogSelection and _G.GetQuestLogSelection()) or nil
+        pcall(_G.SelectQuestLogEntry, logIndex)
+        local okT, rem = pcall(_G.GetQuestLogTimeLeft)
+        if type(prevSel) == "number" and prevSel > 0 then
+            pcall(_G.SelectQuestLogEntry, prevSel)
+        end
+        if okT and type(rem) == "number" and rem > 0 then
+            return rem, nil
+        end
+    end
+    return nil, nil
+end
+
+function QuestAPI:GetRemainingQuestTime(activeInfo, nowMono, nowEpoch)
+    if type(activeInfo) ~= "table" then return nil end
+    if type(activeInfo.deadlineMono) == "number" then
+        local nm = nowMono or (_G.GetTime and _G.GetTime())
+        if type(nm) == "number" then
+            return math.max(0, activeInfo.deadlineMono - nm)
+        end
+    end
+    if type(activeInfo.deadlineEpoch) == "number" then
+        local ne = nowEpoch or (_G.time and _G.time())
+        if type(ne) == "number" then
+            return math.max(0, activeInfo.deadlineEpoch - ne)
+        end
+    end
+    if type(activeInfo.timeLeft) == "number" then
+        return math.max(0, activeInfo.timeLeft)
+    end
+    return nil
+end
+
 function QuestAPI:GetActiveQuests()
     local active = {}
     local count = 0
+    local hasActiveTimers = false
+    if type(_G.GetQuestTimers) == "function" then
+        local okGT, t1 = pcall(_G.GetQuestTimers)
+        hasActiveTimers = okGT and type(t1) == "number" and t1 > 0
+    end
+    local nowMono = (_G.GetTime and _G.GetTime()) or nil
+    local nowEpoch = (_G.time and _G.time()) or nil
+
+    local function attachTimer(entry, qID, logIndex)
+        local rem, totalT = self:GetQuestTimeLeft(qID, logIndex, hasActiveTimers)
+        if type(rem) == "number" and rem > 0 then
+            entry.timeLeft = rem
+            entry.timeTotal = totalT
+            entry.deadlineMono = (type(nowMono) == "number") and (nowMono + rem) or nil
+            entry.deadlineEpoch = (type(nowEpoch) == "number") and (nowEpoch + rem) or nil
+        end
+    end
 
     if _G.C_QuestLog and type(_G.C_QuestLog.GetNumQuestLogEntries) == "function"
         and type(_G.C_QuestLog.GetInfo) == "function"
@@ -157,7 +219,7 @@ function QuestAPI:GetActiveQuests()
                     or info.isComplete == true
                 local isDung = IsDungeonTagCompat(info.questID)
                 local objs = self:GetQuestObjectives(info.questID)
-                active[info.questID] = {
+                local entry = {
                     questID = info.questID,
                     title = info.title,
                     header = currentHeader,
@@ -167,8 +229,13 @@ function QuestAPI:GetActiveQuests()
                     isElite = IsEliteTagCompat(info.questID, nil, info.suggestedGroup, isDung, info.title),
                     objectives = objs,
                 }
+                attachTimer(entry, info.questID, i)
+                active[info.questID] = entry
                 count = count + 1
             end
+        end
+        if CR.Config and CR.Config.SyncTimedQuests then
+            CR.Config:SyncTimedQuests(active, nowEpoch)
         end
         return active, count
     end
@@ -183,7 +250,7 @@ function QuestAPI:GetActiveQuests()
             elseif type(questID) == "number" and questID > 0 then
                 local isDung = (questTag == "Dungeon" or questTag == "Raid") or IsDungeonTagCompat(questID)
                 local objs = self:GetQuestObjectives(questID)
-                active[questID] = {
+                local entry = {
                     questID = questID,
                     title = title,
                     header = currentHeader,
@@ -193,8 +260,13 @@ function QuestAPI:GetActiveQuests()
                     isElite = IsEliteTagCompat(questID, questTag, nil, isDung, title),
                     objectives = objs,
                 }
+                attachTimer(entry, questID, i)
+                active[questID] = entry
                 count = count + 1
             end
+        end
+        if CR.Config and CR.Config.SyncTimedQuests then
+            CR.Config:SyncTimedQuests(active, nowEpoch)
         end
     end
 

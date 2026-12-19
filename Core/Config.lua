@@ -74,6 +74,8 @@ Config.CHAR_DEFAULTS = {
     lastTrainedLevel = nil,
     dismissedTrainLevel = nil,
     committedPlan = nil,
+    timedQuests = {},
+    sessionState = nil,
 }
 
 Config.CHAR_SCOPED_KEYS = {
@@ -553,6 +555,96 @@ function Config:ClearCommittedPlan()
     if not self.charDb then self:Init() end
     self.charDb.committedPlan = nil
     self._lastCommittedDigest = nil
+end
+
+function Config:SyncTimedQuests(activeQuests, nowEpoch)
+    if not self.charDb then self:Init() end
+    if type(self.charDb.timedQuests) ~= "table" then
+        self.charDb.timedQuests = {}
+    end
+    local store = self.charDb.timedQuests
+    if type(activeQuests) ~= "table" then
+        return store
+    end
+    local ne = nowEpoch or (_G.time and _G.time()) or nil
+    for qID in pairs(store) do
+        local aq = activeQuests[qID]
+        if not aq then
+            store[qID] = nil
+        elseif ne and type(store[qID].deadlineEpoch) == "number" and store[qID].deadlineEpoch <= ne then
+            store[qID] = nil
+        end
+    end
+    for qID, aq in pairs(activeQuests) do
+        if type(qID) == "number" and qID > 0 and type(aq) == "table" and type(aq.deadlineEpoch) == "number" then
+            if not ne or aq.deadlineEpoch > ne then
+                store[qID] = {
+                    deadlineEpoch = aq.deadlineEpoch,
+                    totalSeconds = aq.timeTotal,
+                }
+            else
+                store[qID] = nil
+            end
+        end
+    end
+    return store
+end
+
+function Config:SaveSessionState(state)
+    if not self.charDb then self:Init() end
+    if type(state) ~= "table" then
+        self.charDb.sessionState = nil
+        return
+    end
+    local cjCopy = nil
+    if type(state.committedJourney) == "table" then
+        local cj = state.committedJourney
+        local tokCopy = nil
+        if type(cj.tokens) == "table" then
+            tokCopy = {}
+            for i, t in ipairs(cj.tokens) do
+                tokCopy[i] = t
+            end
+        end
+        local lfpCopy = nil
+        if type(cj.lastFromPos) == "table" then
+            lfpCopy = {
+                x = cj.lastFromPos.x,
+                y = cj.lastFromPos.y,
+                instanceID = cj.lastFromPos.instanceID,
+                uiMapID = cj.lastFromPos.uiMapID,
+            }
+        end
+        cjCopy = {
+            targetKey = cj.targetKey,
+            tokens = tokCopy,
+            initialHubDist = cj.initialHubDist,
+            lastFromPos = lfpCopy,
+        }
+    end
+    local uiCopy = nil
+    if type(state.uiState) == "table" then
+        uiCopy = {
+            dungeonBannerDismissed = state.uiState.dungeonBannerDismissed == true,
+            vendorBannerDismissed = state.uiState.vendorBannerDismissed == true,
+        }
+    end
+    self.charDb.sessionState = {
+        savedAt = state.savedAt or (_G.time and _G.time()) or 0,
+        modeSignature = state.modeSignature,
+        originInstanceID = state.originInstanceID,
+        committedJourney = cjCopy,
+        lastSteerNodeID = state.lastSteerNodeID,
+        lastQuestBagSig = state.lastQuestBagSig,
+        lastQuestObjSig = state.lastQuestObjSig,
+        lastQuestObjFinSig = state.lastQuestObjFinSig,
+        uiState = uiCopy,
+    }
+end
+
+function Config:GetSessionState()
+    if not self.charDb then self:Init() end
+    return self.charDb and self.charDb.sessionState or nil
 end
 
 function Config:GetCharIneligibleQuests()

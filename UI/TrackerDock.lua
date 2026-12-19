@@ -531,6 +531,44 @@ local function GetDungeonPrepTag(node, rec, plan, plain)
     return ""
 end
 
+local function FormatTimerCompact(sec)
+    local s = math.max(0, math.floor((tonumber(sec) or 0) + 0.5))
+    if s >= 3600 then
+        local h = math.floor(s / 3600)
+        local m = math.floor((s % 3600) / 60)
+        return string.format("%dh %dm", h, m)
+    elseif s >= 600 then
+        return string.format("%dm", math.floor(s / 60 + 0.5))
+    elseif s >= 60 then
+        return string.format("%dm %ds", math.floor(s / 60), s % 60)
+    end
+    return string.format("%ds", s)
+end
+
+local function FormatQuestTimerSuffix(node, activeInfo)
+    local qapi = CR.Compat and CR.Compat.QuestAPI
+    local rem = nil
+    if activeInfo and qapi and type(qapi.GetRemainingQuestTime) == "function" then
+        rem = qapi:GetRemainingQuestTime(activeInfo)
+    elseif activeInfo and type(activeInfo.timeLeft) == "number" then
+        rem = math.max(0, activeInfo.timeLeft)
+    elseif node and type(node.timeLeftSeconds) == "number" then
+        rem = math.max(0, node.timeLeftSeconds)
+    end
+    if type(rem) ~= "number" or rem <= 0 then
+        return ""
+    end
+    local color
+    if (node and node.timedUrgent) or rem <= 300 then
+        color = "|cffff5555"
+    elseif rem <= 900 then
+        color = "|cffffaa33"
+    else
+        color = "|cffaaaaaa"
+    end
+    return " " .. color .. "[" .. FormatTimerCompact(rem) .. "]|r"
+end
+
 function TrackerDock:FormatNodeLine(node, graph, snapshot, plan)
     if not node then return "All route objectives complete" end
     if node.kind == "dungeon" then
@@ -607,20 +645,22 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot, plan)
     if node.kind == "pickup" then
         return "|cffffd200Pick up:|r " .. qName
     elseif node.kind == "turnin" then
+        snapshot = snapshot or CR.lastSnapshot
+        local active = snapshot and snapshot.activeQuests and node.questID and snapshot.activeQuests[node.questID]
+        local tSuffix = FormatQuestTimerSuffix(node, active)
         if node.isInteriorFinisher or (rec and rec.hasInteriorFinisher) then
-            return "|cffffd200Dungeon:|r " .. qName
+            return "|cffffd200Dungeon:|r " .. qName .. tSuffix
         end
         if rec and rec.isDirectTurnin then
-            snapshot = snapshot or CR.lastSnapshot
-            local active = snapshot and snapshot.activeQuests and node.questID and snapshot.activeQuests[node.questID]
             if not active then
                 return "|cffffd200Deliver:|r " .. qName
             end
         end
-        return "|cffffd200Turn in:|r " .. qName
+        return "|cffffd200Turn in:|r " .. qName .. tSuffix
     elseif node.kind == "objective" then
         snapshot = snapshot or CR.lastSnapshot
         local active = snapshot and snapshot.activeQuests and node.questID and snapshot.activeQuests[node.questID]
+        local tSuffix = FormatQuestTimerSuffix(node, active)
         if rec and rec.isDirectTurnin and not active and node.itemID then
             local lc = CR.Graph and CR.Graph.LiveCollapse
             local have = lc and lc.GetBagItemCount and lc:GetBagItemCount(node.itemID, snapshot) or 0
@@ -631,7 +671,7 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot, plan)
             end
             return string.format("|cffffd200Collect for %s:|r (%d/%d)", qName, have, need)
         end
-        return "|cffffd200Objective:|r " .. qName
+        return "|cffffd200Objective:|r " .. qName .. tSuffix
     end
     return qName
 end
@@ -2633,13 +2673,19 @@ function TrackerDock:SetSmartCalculatingState(active, progress)
 end
 
 local function GetCombinedWarningText(plan)
-    local lw = plan and plan.logWarning
-    local ew = plan and plan.eliteWarning
-    if lw and lw ~= "" and ew and ew ~= "" then
-        return lw .. "\n" .. ew
+    local parts = {}
+    if plan and plan.timedQuestAlert and plan.timedQuestAlert ~= "" then
+        parts[#parts + 1] = plan.timedQuestAlert
     end
-    if lw and lw ~= "" then return lw end
-    if ew and ew ~= "" then return ew end
+    if plan and plan.logWarning and plan.logWarning ~= "" then
+        parts[#parts + 1] = plan.logWarning
+    end
+    if plan and plan.eliteWarning and plan.eliteWarning ~= "" then
+        parts[#parts + 1] = plan.eliteWarning
+    end
+    if #parts > 0 then
+        return table.concat(parts, "\n")
+    end
     return nil
 end
 

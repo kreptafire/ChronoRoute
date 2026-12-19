@@ -26153,4 +26153,382 @@ do
     ora:ClearCache(true, true)
 end
 
+print("[Test 155] Timed quest detection, live tracking, smart deadline-aware routing, and countdown UI")
+do
+    local CR = _G.ChronoRoute
+    local savedQApiTbl155 = CR.Compat.QuestAPI
+    LoadFile("Compat/QuestAPI.lua")
+    local qapi = assert(CR.Compat.QuestAPI, "QuestAPI required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+
+    -- Save globals
+    local savedCql = _G.C_QuestLog
+    local savedGetNum = _G.GetNumQuestLogEntries
+    local savedGetTitle = _G.GetQuestLogTitle
+    local savedGetTimers = _G.GetQuestTimers
+    local savedGetTimeLeft = _G.GetQuestLogTimeLeft
+    local savedSelect = _G.SelectQuestLogEntry
+    local savedGetSel = _G.GetQuestLogSelection
+    local savedGetTime = _G.GetTime
+    local savedTime = _G.time
+    local savedTimedDb = CR.Config.charDb.timedQuests
+
+    local fakeMono = 1000
+    local fakeEpoch = 1700000000
+    _G.GetTime = function() return fakeMono end
+    _G.time = function() return fakeEpoch end
+
+    -- Part 1a: Modern C_QuestLog.GetTimeAllowed
+    _G.C_QuestLog = {
+        GetNumQuestLogEntries = function() return 1 end,
+        GetInfo = function(i)
+            if i == 1 then return { questID = 99101, title = "Crate Run", level = 56, isHeader = false } end
+        end,
+        IsComplete = function() return true end,
+        GetQuestObjectives = function() return {} end,
+        GetTimeAllowed = function(qID)
+            if qID == 99101 then return 3600, 600 end -- 3000s remaining
+        end,
+    }
+    _G.GetQuestTimers = function() return nil end
+    local actMod = qapi:GetActiveQuests()
+    assertTrue(actMod[99101] ~= nil, "155a: Quest 99101 must be returned")
+    assertEq(actMod[99101].timeLeft, 3000, "155a: Remaining time must be 3600 - 600 = 3000s")
+    assertEq(actMod[99101].timeTotal, 3600, "155a: Total allowed time must be captured")
+    assertEq(actMod[99101].deadlineMono, 4000, "155a: Monotonic deadline must be set")
+    assertEq(actMod[99101].deadlineEpoch, 1700003000, "155a: Epoch deadline must be set")
+    assertEq(CR.Config.charDb.timedQuests[99101].deadlineEpoch, 1700003000, "155a: Timer must persist in charDb.timedQuests")
+
+    -- Verify GetRemainingQuestTime counts down accurately
+    fakeMono = 1120
+    assertEq(qapi:GetRemainingQuestTime(actMod[99101]), 2880, "155a: Countdown must tick down via GetTime()")
+
+    -- Part 1b: Classic GetQuestTimers + GetQuestLogTimeLeft with selection save/restore
+    local currentSel = 5
+    _G.C_QuestLog = nil
+    _G.GetNumQuestLogEntries = function() return 2 end
+    _G.GetQuestLogTitle = function(i)
+        if i == 1 then return "Normal Quest", 55, nil, false, false, 1, false, 99102 end
+        if i == 2 then return "Timed Classic", 56, nil, false, false, 1, false, 99103 end
+    end
+    _G.GetQuestTimers = function() return 420 end
+    _G.GetQuestLogSelection = function() return currentSel end
+    _G.SelectQuestLogEntry = function(idx) currentSel = idx end
+    _G.GetQuestLogTimeLeft = function()
+        if currentSel == 2 then return 420 end
+        return nil
+    end
+    fakeMono = 2000
+    local actCls = qapi:GetActiveQuests()
+    assertEq(currentSel, 5, "155b: Classic timer query must restore previous quest log selection")
+    assertEq(actCls[99102].timeLeft, nil, "155b: Non-timed quest must have nil timeLeft")
+    assertEq(actCls[99103].timeLeft, 420, "155b: Timed Classic quest must read 420s")
+
+    -- Restore API globals
+    _G.C_QuestLog = savedCql
+    _G.GetNumQuestLogEntries = savedGetNum
+    _G.GetQuestLogTitle = savedGetTitle
+    _G.GetQuestTimers = savedGetTimers
+    _G.GetQuestLogTimeLeft = savedGetTimeLeft
+    _G.SelectQuestLogEntry = savedSelect
+    _G.GetQuestLogSelection = savedGetSel
+
+    -- Part 2: Smart deadline-aware scheduling (slack preserved vs tight promotion vs EDF)
+    local timedG = qg:New():BuildFromRecords({
+        [99201] = { questID = 99201, name = "Long Filler A", minLevel = 50, questLevel = 55, finishers = { { uiMapID = 1452, instanceID = 1, x = 5000, y = -4000, _isWorld = true } }, objectives = {} },
+        [99202] = { questID = 99202, name = "Long Filler B", minLevel = 50, questLevel = 55, finishers = { { uiMapID = 1452, instanceID = 1, x = 5200, y = -4000, _isWorld = true } }, objectives = {} },
+        [99203] = { questID = 99203, name = "Urgent Crate", minLevel = 50, questLevel = 56, finishers = { { uiMapID = 1452, instanceID = 1, x = 5800, y = -4000, _isWorld = true } }, objectives = {} },
+        [99204] = { questID = 99204, name = "Even More Urgent", minLevel = 50, questLevel = 56, finishers = { { uiMapID = 1452, instanceID = 1, x = 6000, y = -4000, _isWorld = true } }, objectives = {} },
+    })
+    local mockOracle = {
+        EstimateTravelSeconds = function(_, a, b)
+            if not a or not b then return 0 end
+            return math.sqrt(((a.x or 0) - (b.x or 0)) ^ 2 + ((a.y or 0) - (b.y or 0)) ^ 2) / 5
+        end,
+    }
+    local startPos = { uiMapID = 1452, instanceID = 1, x = 4800, y = -4000, _isWorld = true }
+    local baseOrder = {
+        timedG.nodes["turnin:99201"],
+        timedG.nodes["turnin:99202"],
+        timedG.nodes["turnin:99203"],
+    }
+
+    -- 2a: Plenty of slack (7200s) -> order unchanged, no alert
+    local snapPlenty = {
+        faction = "Alliance", level = 58, position = startPos, completedQuests = {}, reputations = {},
+        activeQuests = {
+            [99201] = { isComplete = true, title = "Long Filler A" },
+            [99202] = { isComplete = true, title = "Long Filler B" },
+            [99203] = { isComplete = true, title = "Urgent Crate", timeLeft = 7200, timeTotal = 7200 },
+        },
+    }
+    local colPlenty = lc:Collapse(timedG, snapPlenty, {})
+    local outPlenty, alertPlenty = rs:EnforceTimedQuestDeadlines(baseOrder, startPos, colPlenty, snapPlenty, mockOracle, {})
+    assertEq(outPlenty[1].questID, 99201, "155c: Plenty of slack must keep original XP/hr route order")
+    assertEq(alertPlenty, nil, "155c: Plenty of slack must not emit urgent alert")
+
+    -- 2b: Tight deadline (390s left vs ~200s direct travel + buffer) -> promoted to #1 with alert
+    local snapTight = {
+        faction = "Alliance", level = 58, position = startPos, completedQuests = {}, reputations = {},
+        activeQuests = {
+            [99201] = { isComplete = true, title = "Long Filler A" },
+            [99202] = { isComplete = true, title = "Long Filler B" },
+            [99203] = { isComplete = true, title = "Urgent Crate", timeLeft = 390, timeTotal = 3600 },
+        },
+    }
+    local colTight = lc:Collapse(timedG, snapTight, {})
+    local outTight, alertTight = rs:EnforceTimedQuestDeadlines(baseOrder, startPos, colTight, snapTight, mockOracle, {})
+    assertEq(outTight[1].questID, 99203, "155d: Tight deadline must promote timed quest to #1")
+    assertEq(outTight[1].timedUrgent, true, "155d: Promoted node must carry timedUrgent=true")
+    assertTrue(type(alertTight) == "string" and alertTight:find("Urgent Crate", 1, true) ~= nil, "155d: timedQuestAlert must name the urgent quest")
+
+    -- 2c: Two urgent timed quests -> ordered by EDF / tightest slack
+    local baseTwo = {
+        timedG.nodes["turnin:99201"],
+        timedG.nodes["turnin:99203"],
+        timedG.nodes["turnin:99204"],
+    }
+    local snapTwo = {
+        faction = "Alliance", level = 58, position = startPos, completedQuests = {}, reputations = {},
+        activeQuests = {
+            [99201] = { isComplete = true, title = "Long Filler A" },
+            [99203] = { isComplete = true, title = "Urgent Crate", timeLeft = 385, timeTotal = 3600 },
+            [99204] = { isComplete = true, title = "Even More Urgent", timeLeft = 320, timeTotal = 3600 },
+        },
+    }
+    local colTwo = lc:Collapse(timedG, snapTwo, {})
+    local outTwo = rs:EnforceTimedQuestDeadlines(baseTwo, startPos, colTwo, snapTwo, mockOracle, {})
+    assertEq(outTwo[1].questID, 99204, "155e: Tighter-slack timed quest 99204 must run before 99203 (EDF)")
+    assertEq(outTwo[2].questID, 99203, "155e: Second urgent timed quest 99203 must follow immediately")
+
+    -- Part 3: TrackerDock countdown badge formatting
+    local lineUrgent = td:FormatNodeLine(outTight[1], timedG, snapTight, { orderedNodes = outTight, timedQuestAlert = alertTight })
+    assertTrue(lineUrgent:find("[6m 30s]", 1, true) ~= nil or lineUrgent:find("cffff5555", 1, true) ~= nil,
+        "155f: FormatNodeLine must display red countdown tag on urgent timed quest, got " .. tostring(lineUrgent))
+
+    _G.GetTime = savedGetTime
+    _G.time = savedTime
+    CR.Config.charDb.timedQuests = savedTimedDb
+    CR.Compat.QuestAPI = savedQApiTbl155
+end
+
+print("[Test 156] General save/load state across /reload + Riverglades/Shen'dralas overlapping-zone connectedness")
+do
+    local CR = _G.ChronoRoute
+    local eb = assert(CR.EventBus, "EventBus required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local net = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local ora = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local gg = assert(CR.Navigation.GeodesicGraph, "GeodesicGraph required")
+
+    -- Part 1: SaveSessionState -> simulate /reload -> TryRestoreSavedState restores WITHOUT calling CreateSolveJob
+    local savedPlanPrev = CR.currentPlan
+    local savedSnapPrev = CR.lastSnapshot
+    local savedComm = CR.Config.charDb.committedPlan
+    local savedSess = CR.Config.charDb.sessionState
+    local savedSkips = CR.Config.charDb.skippedSteps
+    local savedTimers = CR.Config.charDb.timedQuests
+    local savedDigest = CR.Config._lastCommittedDigest
+    local savedCJ = ora._committedJourney
+    local savedGetGraph = eb.GetOrBuildGraph
+    local savedCreateJob = rs.CreateSolveJob
+    local savedDispatch = eb.DispatchPlan
+    local savedTime = _G.time
+    local savedGetTime = _G.GetTime
+    local savedDungDismiss = CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar._dismissed
+    local savedVendDismiss = CR.UI.VendorAlertBar and CR.UI.VendorAlertBar._dismissed
+    local savedKnown = CR.Config.charDb.knownFlightNodes
+    local savedTopo = CR.Config.db.observedFlightTopology
+    local savedLib = _G.LibStub
+    local savedGeoEnabled = gg._enabled
+
+    local fakeEp = 1700001000
+    _G.time = function() return fakeEp end
+    _G.GetTime = function() return 500 end
+
+    local g156 = qg:New():BuildFromRecords({
+        [99301] = { questID = 99301, name = "Reload Quest A", minLevel = 50, questLevel = 55, finishers = { { uiMapID = 1452, instanceID = 1, x = 6800, y = -4700, _isWorld = true } }, objectives = {} },
+        [99302] = { questID = 99302, name = "Reload Quest B", minLevel = 50, questLevel = 55, finishers = { { uiMapID = 1452, instanceID = 1, x = 6700, y = -4650, _isWorld = true } }, objectives = {} },
+        [99303] = { questID = 99303, name = "Skipped Reload Q", minLevel = 50, questLevel = 55, starters = { { uiMapID = 1452, instanceID = 1, x = 6650, y = -4600, _isWorld = true } }, objectives = {} },
+    })
+    local savedMode156 = CR.Config:Get("mode")
+    local savedPreset156 = CR.Config:Get("autoPreset")
+    local savedSub156 = CR.Config:Get("targetSubMode")
+    local savedDung156 = CR.Config:Get("selectedDungeonID")
+    local savedRep156 = CR.Config:Get("reputationFactionID")
+    local savedPrefZ156 = CR.Config.charDb.preferredStartZoneID
+    local savedPin156 = CR.Config.charDb.manualPinnedQuestID
+    local savedAutoPrio156 = CR.Config.charDb.autoPriorityQuestID
+    local savedTargetQ156 = CR.Config.charDb.targetQuests
+
+    CR.Config:Set("mode", "auto")
+    CR.Config:Set("autoPreset", "leveling")
+    CR.Config:Set("targetSubMode", "recommended")
+    CR.Config:Set("selectedDungeonID", nil)
+    CR.Config:Set("reputationFactionID", nil)
+    CR.Config.charDb.preferredStartZoneID = nil
+    CR.Config.charDb.manualPinnedQuestID = nil
+    CR.Config.charDb.autoPriorityQuestID = nil
+    CR.Config.charDb.targetQuests = {}
+    local modeSig156 = rs:ComputeModeSignature({ mode = "auto", autoPreset = "leveling", targetSubMode = "recommended" })
+    CR.Config:ClearSkippedSteps()
+    CR.Config:AddSkippedStep("pickup:99303", 99303, "Skipped Reload Q")
+
+    local snap156 = {
+        faction = "Alliance", level = 58,
+        position = { uiMapID = 1452, instanceID = 1, x = 6800, y = -4700, _isWorld = true },
+        activeQuests = {
+            [99301] = { isComplete = true, title = "Reload Quest A", deadlineEpoch = fakeEp + 1800, timeTotal = 3600, timeLeft = 1800 },
+            [99302] = { isComplete = true, title = "Reload Quest B" },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    CR.currentPlan = {
+        mode = "auto", preset = "leveling", subMode = "recommended",
+        modeSignature = modeSig156,
+        originInstanceID = 1,
+        graph = g156,
+        orderedNodes = { g156.nodes["turnin:99301"], g156.nodes["turnin:99302"] },
+        activeQuestIDs = { 99301, 99302 },
+    }
+    CR.lastSnapshot = snap156
+    ora._committedJourney = {
+        targetKey = "1:6800:-4700",
+        tokens = { "taxi:52->559" },
+        initialHubDist = 50,
+        lastFromPos = { x = 6800, y = -4700, instanceID = 1, uiMapID = 1452 },
+    }
+    if CR.UI.DungeonRecommendBar then CR.UI.DungeonRecommendBar._dismissed = true end
+    if CR.UI.VendorAlertBar then CR.UI.VendorAlertBar._dismissed = true end
+
+    CR.Config:SyncTimedQuests(snap156.activeQuests, fakeEp)
+    eb:SaveSessionState()
+
+    -- Simulate /reload: clear all runtime state while keeping SavedVariables (CR.Config.charDb)
+    CR.currentPlan = nil
+    CR.lastSnapshot = nil
+    ora._committedJourney = nil
+    if CR.UI.DungeonRecommendBar then CR.UI.DungeonRecommendBar._dismissed = false end
+    if CR.UI.VendorAlertBar then CR.UI.VendorAlertBar._dismissed = false end
+
+    local solveCalled = false
+    eb.GetOrBuildGraph = function() return g156 end
+    rs.CreateSolveJob = function() solveCalled = true; error("Should NOT invoke full solve on valid /reload restore") end
+    local dispatchedPlan = nil
+    eb.DispatchPlan = function(_, p) dispatchedPlan = p; CR.currentPlan = p end
+
+    -- Advance clock by 60s across reload and strip live timer to verify persisted hydration
+    fakeEp = fakeEp + 60
+    local reloadSnap = {
+        faction = "Alliance", level = 58,
+        position = { uiMapID = 1452, instanceID = 1, x = 6800, y = -4700, _isWorld = true },
+        activeQuests = {
+            [99301] = { isComplete = true, title = "Reload Quest A" },
+            [99302] = { isComplete = true, title = "Reload Quest B" },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    local restored = eb:TryRestoreSavedState(reloadSnap)
+    assertEq(restored, true, "156a: TryRestoreSavedState must succeed on matching /reload state")
+    assertEq(solveCalled, false, "156a: TryRestoreSavedState must NOT trigger a full solve")
+    assertTrue(dispatchedPlan ~= nil and dispatchedPlan.restoredFromSave == true, "156a: Dispatched plan must be restoredFromSave")
+    assertEq(dispatchedPlan.orderedNodes[1].id, "turnin:99301", "156a: Restored route order must be preserved")
+    assertTrue(ora._committedJourney ~= nil and ora._committedJourney.tokens[1] == "taxi:52->559", "156a: Committed travel journey must restore")
+    assertEq(reloadSnap.activeQuests[99301].timeLeft, 1740, "156a: Persisted quest timer must hydrate with elapsed reload time subtracted")
+    assertEq(CR.Config:IsQuestOrNodeSkipped(99303, "pickup:99303", reloadSnap.activeQuests), true, "156a: Skipped quest must persist across reload")
+    if CR.UI.DungeonRecommendBar then
+        assertEq(CR.UI.DungeonRecommendBar._dismissed, true, "156a: UI dismissal flag must restore")
+    end
+
+    -- Reject restore if player has a newly accepted quest missing from saved activeQuestIDs
+    local newQuestSnap = {
+        faction = "Alliance", level = 58,
+        position = { uiMapID = 1452, instanceID = 1, x = 6800, y = -4700, _isWorld = true },
+        activeQuests = {
+            [99301] = { isComplete = true, title = "Reload Quest A" },
+            [99302] = { isComplete = true, title = "Reload Quest B" },
+            [99399] = { isComplete = false, title = "Brand New Quest" },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    assertEq(eb:TryRestoreSavedState(newQuestSnap), false, "156b: Restore must return false when a new active quest is present")
+
+    -- Part 2: Riverglades (2548) & Shen'dralas (2652) connectedness under overlapping base map IDs
+    _G.LibStub = function() return nil end
+    gg._enabled = true
+    gg:ClearCache()
+    local allFPs156 = {}
+    for id in pairs(net.FLIGHT_NODES) do if type(id) == "number" then allFPs156[id] = true end end
+    CR.Config.charDb.knownFlightNodes = allFPs156
+    net:BumpGraphRevision()
+
+    local fpRed = net.FLIGHT_NODES[5]
+    local fpFar = net.FLIGHT_NODES[3276]
+    local estRG = net:EstimateGeodesicWalkYards(fpRed, { uiMapID = 1433, instanceID = 0, x = fpFar.x, y = fpFar.y, _isWorld = true }, { faction = "Alliance" })
+    assertTrue(type(estRG) == "number" and estRG > 2000,
+        "156c: Riverglades Farholde Keep (2548) under overlapping Redridge (1433) must resolve real cross-zone walk distance, got " .. tostring(estRG))
+    local planRG = ora:PlanJourney(fpRed, { uiMapID = 1433, instanceID = 0, x = fpFar.x, y = fpFar.y, _isWorld = true }, { faction = "Alliance", level = 42, knownFlightNodes = allFPs156, travelSpeedYPS = 11.2 }, { dryRun = true })
+    assertEq(planRG.mode, "taxi", "156c: Lakeshire -> Farholde Keep must still pick flight even under overlapping 1433 map ID")
+
+    local fpMul = net.FLIGHT_NODES[22]
+    local pShen = net:ToWorldPos({ uiMapID = 2652, mapX = 50, mapY = 50 })
+    local dShenClean = gg:QueryDistance(fpMul, pShen, false)
+    local dShenOv = gg:QueryDistance(fpMul, { uiMapID = 1412, instanceID = 1, x = pShen.x, y = pShen.y, _isWorld = true }, false)
+    assertTrue(type(dShenClean) == "number" and dShenClean > 1500, "156d: Mulgore -> Shen'dralas (2652) must be connected in GeodesicGraph")
+    assertTrue(type(dShenOv) == "number" and dShenOv > 1500, "156d: Mulgore -> Shen'dralas under overlapping Mulgore (1412) must remain connected")
+
+    -- Part 3: Taxi-map-open guard prevents proximity/priority-flip promotion from yanking the route while Flight Master UI is open
+    local savedTaxiOrig156 = ora._activeTaxiOriginNodeID
+    local mockPlan156 = {
+        orderedNodes = {
+            { id = "turnin:99301", kind = "turnin", questID = 99301, locations = { { uiMapID = 2482, instanceID = 1, x = 5283.4, y = -3305.3, _isWorld = true } } },
+            { id = "turnin:99302", kind = "turnin", questID = 99302, locations = { { uiMapID = 2482, instanceID = 1, x = 4400.0, y = -2840.0, _isWorld = true } } },
+        },
+    }
+    local nearTainted = { uiMapID = 2482, instanceID = 1, x = 4395.0, y = -2836.5, _isWorld = true }
+    ora._activeTaxiOriginNodeID = 3242
+    assertEq(rs:ShouldTriggerProximityPromotion(mockPlan156, nearTainted, { position = nearTainted, activeQuests = {} }), false,
+        "156e: Proximity promotion must NOT yank route while Flight Master UI is open")
+    assertEq(rs:ShouldTriggerPriorityFlipReplan(mockPlan156, nearTainted, { position = nearTainted, activeQuests = {} }, ora), false,
+        "156e: Priority-flip replan must NOT yank route while Flight Master UI is open")
+    ora._activeTaxiOriginNodeID = savedTaxiOrig156
+
+    -- Restore globals & caches
+    _G.LibStub = savedLib
+    gg._enabled = savedGeoEnabled
+    gg:ClearCache()
+    _G.time = savedTime
+    _G.GetTime = savedGetTime
+    eb.GetOrBuildGraph = savedGetGraph
+    rs.CreateSolveJob = savedCreateJob
+    eb.DispatchPlan = savedDispatch
+    CR.currentPlan = savedPlanPrev
+    CR.lastSnapshot = savedSnapPrev
+    CR.Config.charDb.committedPlan = savedComm
+    CR.Config.charDb.sessionState = savedSess
+    CR.Config.charDb.skippedSteps = savedSkips
+    CR.Config.charDb.timedQuests = savedTimers
+    CR.Config._lastCommittedDigest = savedDigest
+    CR.Config.charDb.knownFlightNodes = savedKnown
+    CR.Config.db.observedFlightTopology = savedTopo
+    CR.Config:Set("mode", savedMode156)
+    CR.Config:Set("autoPreset", savedPreset156)
+    CR.Config:Set("targetSubMode", savedSub156)
+    CR.Config:Set("selectedDungeonID", savedDung156)
+    CR.Config:Set("reputationFactionID", savedRep156)
+    CR.Config.charDb.preferredStartZoneID = savedPrefZ156
+    CR.Config.charDb.manualPinnedQuestID = savedPin156
+    CR.Config.charDb.autoPriorityQuestID = savedAutoPrio156
+    CR.Config.charDb.targetQuests = savedTargetQ156
+    ora._committedJourney = savedCJ
+    if CR.UI.DungeonRecommendBar then CR.UI.DungeonRecommendBar._dismissed = savedDungDismiss end
+    if CR.UI.VendorAlertBar then CR.UI.VendorAlertBar._dismissed = savedVendDismiss end
+    net:BumpGraphRevision()
+    ora:ClearCache(true, true)
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

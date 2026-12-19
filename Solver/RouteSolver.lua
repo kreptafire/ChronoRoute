@@ -58,6 +58,10 @@ RouteSolver.COMMITTED_JOURNEY_EN_ROUTE_MAX_LEG_SEC = 45
 RouteSolver.MAX_GEODESIC_HEAD_PROBES = 18
 RouteSolver.MAX_GEODESIC_HEAD_CPU_MS = 85
 RouteSolver.GEODESIC_PROBE_MIN_LOCAL = 6
+RouteSolver.TIMED_MIN_BUFFER_SEC = 180
+RouteSolver.TIMED_TRAVEL_BUFFER_RATIO = 0.35
+RouteSolver.TIMED_FIXED_BUFFER_SEC = 90
+RouteSolver.TIMED_MAX_BUFFER_SEC = 900
 RouteSolver.GEODESIC_PROBE_MAX_YARDS = 3500
 
 local function CompareIDs(a, b)
@@ -832,6 +836,9 @@ function RouteSolver:ShouldTriggerProximityPromotion(plan, pos, snapshot)
     if type(plan) ~= "table" or type(plan.orderedNodes) ~= "table" or #plan.orderedNodes < 2 or not pos then
         return false
     end
+    if CR.Navigation and CR.Navigation.TravelOracle and CR.Navigation.TravelOracle._activeTaxiOriginNodeID ~= nil then
+        return false
+    end
     if plan.proximityPromoted == true then
         return false
     end
@@ -853,6 +860,10 @@ end
 --- Checks whether moving away from a planned hub flipped two-step travel cost so Step #2+ now saves >= 60s ahead of Step #1.
 function RouteSolver:ShouldTriggerPriorityFlipReplan(plan, pos, snapshot, oracle)
     if type(plan) ~= "table" or type(plan.orderedNodes) ~= "table" or #plan.orderedNodes < 2 or not pos or (snapshot and snapshot.onTaxi) then
+        return false
+    end
+    local effOra = oracle or (CR.Navigation and CR.Navigation.TravelOracle)
+    if effOra and effOra._activeTaxiOriginNodeID ~= nil then
         return false
     end
     if IsGhostRecoveryLocked(plan, plan.orderedNodes, snapshot) then
@@ -3897,6 +3908,22 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
     end
 
     freshPlan.orderedNodes = kept
+    if self.EnforceTimedQuestDeadlines then
+        local timedStab, timedAlert = self:EnforceTimedQuestDeadlines(
+            freshPlan.orderedNodes,
+            snapshot and snapshot.position,
+            collapsed,
+            snapshot,
+            oracle,
+            {
+                skippedQuests = skippedQuests,
+                skippedNodes = skippedNodes,
+                skippedActiveQuests = skippedActiveQuests,
+            }
+        )
+        freshPlan.orderedNodes = timedStab
+        freshPlan.timedQuestAlert = timedAlert
+    end
     freshPlan.originInstanceID = prevPlan.originInstanceID or freshPlan.originInstanceID
     freshPlan.committedPreserved = true
     if not freshPlan.activeChapter and prevPlan.activeChapter then
@@ -4109,6 +4136,51 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             end
             if self.ExpandLookaheadHorizon then
                 self:ExpandLookaheadHorizon(candidateNodes, seenNode, nodeMacroBonus, collapsed, snapshot, initialPos, strictOutdoor, skippedQuests, skippedNodes, config, maybeYield)
+            end
+        end
+
+        -- Guarantee active timed quests enter candidates even in turninAll or outside top-25 macro window
+        if not isDungeonDoneOrUnselected and not dungeonSpec and not focusedClosureOnly
+            and snapshot and type(snapshot.activeQuests) == "table" and collapsed and collapsed.graph and collapsed.graph.nodes
+        then
+            local qapiT = CR.Compat and CR.Compat.QuestAPI
+            local sqT, snT, saqT
+            if CR.Config and CR.Config.GetSkippedLookup then
+                sqT, snT, saqT = CR.Config:GetSkippedLookup(snapshot.activeQuests)
+            end
+            local stabT = config and config.stabilize
+            local skQ = (stabT and stabT.skippedQuests) or sqT or {}
+            local skN = (stabT and stabT.skippedNodes) or snT or {}
+            local skAQ = (stabT and stabT.skippedActiveQuests) or saqT or {}
+            for _, qID in ipairs(SortedNumericKeys(snapshot.activeQuests)) do
+                local aq = snapshot.activeQuests[qID]
+                local rem = aq and ((qapiT and qapiT.GetRemainingQuestTime and qapiT:GetRemainingQuestTime(aq)) or aq.timeLeft)
+                if type(rem) == "number" and rem > 0 and not skQ[qID] and not skAQ[qID] then
+                    local rec = collapsed.graph.quests and collapsed.graph.quests[qID]
+                    if rec then
+                        if aq.isComplete ~= true and type(rec.objectives) == "table" then
+                            for idx, ob in ipairs(rec.objectives) do
+                                local nid = "obj:" .. tostring(qID) .. ":" .. tostring(ob.index or idx)
+                                local gn = collapsed.graph.nodes[nid]
+                                local st = collapsed.nodeStates and collapsed.nodeStates[nid]
+                                if gn and not seenNode[nid] and not skN[nid] and st and not st.suppressed and st.status ~= "done" and st.status ~= "skipped" then
+                                    seenNode[nid] = true
+                                    candidateNodes[#candidateNodes + 1] = gn
+                                end
+                            end
+                        end
+                        local tid = "turnin:" .. tostring(qID)
+                        local tn = collapsed.graph.nodes[tid]
+                        local tst = collapsed.nodeStates and collapsed.nodeStates[tid]
+                        if tn and not seenNode[tid] and not skN[tid] and tst and not tst.suppressed and tst.status ~= "done" and tst.status ~= "skipped"
+                            and not (tn.isInteriorFinisher or tn.isMissingFinisher or rec.hasInteriorFinisher or rec.hasMissingFinisher)
+                            and NodeLocation(tn) ~= nil
+                        then
+                            seenNode[tid] = true
+                            candidateNodes[#candidateNodes + 1] = tn
+                        end
+                    end
+                end
             end
         end
 
@@ -5516,6 +5588,27 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
 
         orderedNodes = self:MergeColocatedObjectives(orderedNodes)
 
+        local timedQuestAlert = nil
+        if self.EnforceTimedQuestDeadlines then
+            local stabCfgT = config and config.stabilize
+            local sqLookT, snLookT, saqLookT = nil, nil, nil
+            if CR.Config and CR.Config.GetSkippedLookup then
+                sqLookT, snLookT, saqLookT = CR.Config:GetSkippedLookup(snapshot and snapshot.activeQuests)
+            end
+            orderedNodes, timedQuestAlert = self:EnforceTimedQuestDeadlines(
+                orderedNodes,
+                initialPos,
+                collapsed,
+                snapshot,
+                oracle,
+                {
+                    skippedQuests = (stabCfgT and stabCfgT.skippedQuests) or sqLookT,
+                    skippedNodes = (stabCfgT and stabCfgT.skippedNodes) or snLookT,
+                    skippedActiveQuests = (stabCfgT and stabCfgT.skippedActiveQuests) or saqLookT,
+                }
+            )
+        end
+
         local hearthReservation = CR.Solver.CostModel and CR.Solver.CostModel.SelectOptimalHearthStep
             and CR.Solver.CostModel:SelectOptimalHearthStep(orderedNodes, initialPos, snapshot, oracle, config)
             or nil
@@ -5570,6 +5663,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             outsidePrereqSet = dungeonSpec and dungeonSpec.outsidePrereqSet or nil,
             logWarning = dungeonSpec and dungeonSpec.logWarning or nil,
             eliteWarning = eliteWarning,
+            timedQuestAlert = timedQuestAlert,
             graph = collapsed.graph,
             collapsed = collapsed,
             clusters = orderedClusters,
@@ -5933,6 +6027,254 @@ function RouteSolver:HasUnmodeledTurninUnlocks(questID, presentQuestSet, graph, 
     return false
 end
 
+--- Computes a smart safety buffer (seconds) before a timed quest's deadline.
+function RouteSolver:ComputeTimedQuestBuffer(directSec, totalTimeSec)
+    local buf = math.max(
+        self.TIMED_MIN_BUFFER_SEC or 180,
+        (directSec or 0) * (self.TIMED_TRAVEL_BUFFER_RATIO or 0.35) + (self.TIMED_FIXED_BUFFER_SEC or 90)
+    )
+    buf = math.min(buf, self.TIMED_MAX_BUFFER_SEC or 900)
+    if type(totalTimeSec) == "number" and totalTimeSec > 0 then
+        buf = math.min(buf, math.max(60, totalTimeSec * 0.45))
+    end
+    return buf
+end
+
+local function FormatTimedAlertDuration(sec)
+    local s = math.max(0, math.floor((tonumber(sec) or 0) + 0.5))
+    if s >= 3600 then
+        return string.format("%dh %dm", math.floor(s / 3600), math.floor((s % 3600) / 60))
+    elseif s >= 60 then
+        return string.format("%dm", math.floor(s / 60 + 0.5))
+    end
+    return string.format("%ds", s)
+end
+
+--- Ensures active timed quests are scheduled early enough to finish before expiry using EDF + safety buffer.
+function RouteSolver:EnforceTimedQuestDeadlines(orderedNodes, startPos, collapsed, snapshot, oracle, opts)
+    if type(orderedNodes) ~= "table" then return orderedNodes, nil end
+    local activeQ = snapshot and snapshot.activeQuests
+    if type(activeQ) ~= "table" or next(activeQ) == nil then
+        return orderedNodes, nil
+    end
+    local graph = collapsed and collapsed.graph
+    local nodeStates = collapsed and collapsed.nodeStates
+    if not graph or type(graph.nodes) ~= "table" then
+        return orderedNodes, nil
+    end
+
+    opts = opts or {}
+    local sqLook, snLook, saqLook = nil, nil, nil
+    if (not opts.skippedQuests or not opts.skippedNodes or not opts.skippedActiveQuests) and CR.Config and CR.Config.GetSkippedLookup then
+        sqLook, snLook, saqLook = CR.Config:GetSkippedLookup(activeQ)
+    end
+    local skippedQuests = opts.skippedQuests or sqLook or {}
+    local skippedNodes = opts.skippedNodes or snLook or {}
+    local skippedActiveQuests = opts.skippedActiveQuests or saqLook or {}
+    local qapi = CR.Compat and CR.Compat.QuestAPI
+
+    local function getRem(aq)
+        if not aq then return nil end
+        if qapi and type(qapi.GetRemainingQuestTime) == "function" then
+            return qapi:GetRemainingQuestTime(aq)
+        end
+        return (type(aq.timeLeft) == "number") and math.max(0, aq.timeLeft) or nil
+    end
+
+    local function estTravel(a, b)
+        if not oracle or not a or not b then return 0 end
+        local t = oracle:EstimateTravelSeconds(a, b, snapshot)
+        return (type(t) == "number" and t < math.huge) and t or 0
+    end
+
+    local function nodeWork(node)
+        return EffectiveNodeWorkSeconds(node, collapsed, snapshot) or 0
+    end
+
+    local function simulateChainSeconds(fromP, nodesList, upToNodeID)
+        local cur = fromP
+        local total = 0
+        for _, n in ipairs(nodesList or {}) do
+            if n then
+                local loc = BestNodeLocation(n, cur, nil, oracle, snapshot, graph) or NodeLocation(n)
+                total = total + estTravel(cur, loc) + nodeWork(n)
+                if loc then cur = loc end
+                if n.id == upToNodeID then
+                    return total
+                end
+            end
+        end
+        return math.huge
+    end
+
+    local existingByID = {}
+    local existingObjByQuest = {}
+    for _, n in ipairs(orderedNodes) do
+        if n and n.id then
+            existingByID[n.id] = n
+            if n.kind == "objective" and n.questID then
+                existingObjByQuest[n.questID] = existingObjByQuest[n.questID] or {}
+                existingObjByQuest[n.questID][#existingObjByQuest[n.questID] + 1] = n
+            end
+        end
+    end
+
+    local atRisk = {}
+    for _, qID in ipairs(SortedNumericKeys(activeQ)) do
+        local aq = activeQ[qID]
+        local remSec = getRem(aq)
+        if type(remSec) == "number" and remSec > 0 and not skippedQuests[qID] and not skippedActiveQuests[qID] then
+            local rec = graph.quests and graph.quests[qID]
+            local qChain = {}
+            local seenChainID = {}
+            if aq.isComplete ~= true then
+                if existingObjByQuest[qID] then
+                    for _, en in ipairs(existingObjByQuest[qID]) do
+                        if en and en.id and not skippedNodes[en.id] and not seenChainID[en.id] then
+                            seenChainID[en.id] = true
+                            qChain[#qChain + 1] = en
+                        end
+                    end
+                elseif rec and type(rec.objectives) == "table" then
+                    for idx, ob in ipairs(rec.objectives) do
+                        local nid = "obj:" .. tostring(qID) .. ":" .. tostring(ob.index or idx)
+                        local gn = graph.nodes[nid]
+                        local st = nodeStates and nodeStates[nid]
+                        if gn and not skippedNodes[nid] and not seenChainID[nid]
+                            and st and not st.suppressed and st.status ~= "done" and st.status ~= "skipped"
+                        then
+                            seenChainID[nid] = true
+                            qChain[#qChain + 1] = gn
+                        end
+                    end
+                end
+            end
+            local turninID = "turnin:" .. tostring(qID)
+            local tn = existingByID[turninID] or graph.nodes[turninID]
+            local tst = nodeStates and nodeStates[turninID]
+            if tn and not skippedNodes[turninID] and not seenChainID[turninID]
+                and (not tst or (not tst.suppressed and tst.status ~= "done" and tst.status ~= "skipped"))
+                and not (tn.isInteriorFinisher or tn.isMissingFinisher or (rec and (rec.hasInteriorFinisher or rec.hasMissingFinisher)))
+                and NodeLocation(tn) ~= nil
+            then
+                seenChainID[turninID] = true
+                qChain[#qChain + 1] = tn
+            end
+
+            if #qChain > 0 then
+                for _, cn in ipairs(qChain) do
+                    cn.timeLeftSeconds = remSec
+                end
+                local targetNodeID = qChain[#qChain].id
+                local directSec = simulateChainSeconds(startPos, qChain, targetNodeID)
+                local bufSec = self:ComputeTimedQuestBuffer(directSec, aq.timeTotal)
+                local plannedSec = simulateChainSeconds(startPos, orderedNodes, targetNodeID)
+                if plannedSec + bufSec >= remSec then
+                    atRisk[#atRisk + 1] = {
+                        qID = qID,
+                        qName = (rec and rec.name) or aq.title or ("Quest " .. tostring(qID)),
+                        chain = qChain,
+                        chainIDSet = seenChainID,
+                        remSec = remSec,
+                        directSec = directSec,
+                        bufSec = bufSec,
+                        directSlack = remSec - (directSec + bufSec),
+                    }
+                end
+            end
+        end
+    end
+
+    if #atRisk == 0 then
+        return orderedNodes, nil
+    end
+
+    table.sort(atRisk, function(a, b)
+        if math.abs(a.directSlack - b.directSlack) > 1e-6 then
+            return a.directSlack < b.directSlack
+        end
+        if math.abs(a.remSec - b.remSec) > 1e-6 then
+            return a.remSec < b.remSec
+        end
+        return a.qID < b.qID
+    end)
+
+    local dropIDs = {}
+    for _, item in ipairs(atRisk) do
+        for nid in pairs(item.chainIDSet) do
+            dropIDs[nid] = true
+        end
+    end
+
+    local result = {}
+    for _, n in ipairs(orderedNodes) do
+        if n and not dropIDs[n.id] then
+            result[#result + 1] = n
+        end
+    end
+
+    local minInsertIdx = 1
+    while minInsertIdx <= #result do
+        local k = result[minInsertIdx] and result[minInsertIdx].kind
+        if k == "dead_release" or k == "corpse_run" or k == "spirit_healer" then
+            minInsertIdx = minInsertIdx + 1
+        else
+            break
+        end
+    end
+
+    for _, item in ipairs(atRisk) do
+        local bestIdx = minInsertIdx
+        if item.directSlack > 60 then
+            local maxPrefixSec = math.max(0, item.remSec - item.directSec - item.bufSec)
+            local prefixPos = startPos
+            local prefixSec = 0
+            local chainHeadLoc = BestNodeLocation(item.chain[1], startPos, nil, oracle, snapshot, graph) or NodeLocation(item.chain[1])
+            local chainTailWork = 0
+            local chainCursor = chainHeadLoc
+            for ci, cn in ipairs(item.chain) do
+                local cLoc = BestNodeLocation(cn, chainCursor, nil, oracle, snapshot, graph) or NodeLocation(cn)
+                if ci > 1 then
+                    chainTailWork = chainTailWork + estTravel(chainCursor, cLoc)
+                end
+                chainTailWork = chainTailWork + nodeWork(cn)
+                if cLoc then chainCursor = cLoc end
+            end
+            for idx = minInsertIdx, #result + 1 do
+                if idx > minInsertIdx then
+                    local prevN = result[idx - 1]
+                    local prevLoc = BestNodeLocation(prevN, prefixPos, nil, oracle, snapshot, graph) or NodeLocation(prevN)
+                    prefixSec = prefixSec + estTravel(prefixPos, prevLoc) + nodeWork(prevN)
+                    if prevLoc then prefixPos = prevLoc end
+                end
+                if prefixSec > maxPrefixSec then
+                    break
+                end
+                local toChain = estTravel(prefixPos, chainHeadLoc)
+                if (prefixSec + toChain + chainTailWork + item.bufSec) < item.remSec then
+                    bestIdx = idx
+                end
+            end
+        end
+        for ci, cn in ipairs(item.chain) do
+            cn.timedUrgent = true
+            cn.timeLeftSeconds = item.remSec
+            table.insert(result, bestIdx + ci - 1, cn)
+        end
+        if bestIdx == minInsertIdx then
+            minInsertIdx = minInsertIdx + #item.chain
+        end
+    end
+
+    local top = atRisk[1]
+    local alert = string.format("|cffff8822Timed Quest Priority:|r %s (%s left — est. %s)",
+        tostring(top.qName),
+        FormatTimedAlertDuration(top.remSec),
+        FormatTimedAlertDuration(top.directSec)
+    )
+    return result, alert
+end
+
 --- Parsimonious O(1)-window partial recalculation over an existing plan without re-solving all world clusters.
 function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, oracle, opts)
     opts = opts or {}
@@ -6291,6 +6633,15 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
         end
     end
 
+    local timedAlert = nil
+    if self.EnforceTimedQuestDeadlines then
+        kept, timedAlert = self:EnforceTimedQuestDeadlines(kept, curPos, collapsed, snapshot, oracle, {
+            skippedQuests = skippedQuests,
+            skippedNodes = skippedNodes,
+            skippedActiveQuests = skippedActiveQuests,
+        })
+    end
+
     local repaired = {}
     for k, v in pairs(prevPlan) do
         repaired[k] = v
@@ -6298,6 +6649,7 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
     repaired.graph = graph
     repaired.collapsed = collapsed
     repaired.orderedNodes = kept
+    repaired.timedQuestAlert = timedAlert
     repaired.activeQuestIDs = ExtractActiveQuestIDs(snapshot)
     repaired.modeSignature = modeSig
     repaired._partialChainCount = partialCount + 1
