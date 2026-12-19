@@ -137,10 +137,14 @@ function CostModel:ComputeEffectiveQuestXP(quest, playerLevel, snapshot, profile
     local qLevel = ResolveQuestLevel(quest, pLevel)
     local delta = qLevel - pLevel
     local rawXP = EstimateRawXP(quest, pLevel)
+    local greyThreshold = self:GetGreyDeltaThreshold(pLevel)
+    local isGrey = (delta <= -greyThreshold)
     if rawXP <= 0 then
         return 0, {
             rawXP = 0,
             delta = delta,
+            isGrey = isGrey,
+            greyThreshold = greyThreshold,
             decayFactor = 0,
             levelEfficiency = 0,
             urgencyMult = 1.0,
@@ -162,9 +166,6 @@ function CostModel:ComputeEffectiveQuestXP(quest, playerLevel, snapshot, profile
     else
         decayFactor = 0.10
     end
-
-    local greyThreshold = self:GetGreyDeltaThreshold(pLevel)
-    local isGrey = (delta <= -greyThreshold)
 
     -- 2. Optimal-level bell curve (sweet spot is qLevel - 2 .. qLevel + 1)
     local rawBell

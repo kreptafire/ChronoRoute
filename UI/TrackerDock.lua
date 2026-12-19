@@ -170,6 +170,12 @@ local function FormatModeLabel()
         end
         return string.format("Dungeon (%s): %s", sub == "focused" and "Focused" or "Rec", dName)
     elseif mode == "target" then
+        local cLabel = CR.Config and CR.Config.charDb and CR.Config.charDb.activeCampaignLabel
+        if type(cLabel) == "string" and cLabel ~= "" then
+            local cMeta = CR.Config.charDb.activeCampaignMeta
+            local prefix = (cMeta and cMeta.kind == "category") and "Zone: " or "Campaign: "
+            return prefix .. cLabel
+        end
         return "Target (" .. (sub == "focused" and "Focused" or "Recommended") .. ")"
     end
     local preset = CR.Config and CR.Config:Get("autoPreset") or "leveling"
@@ -205,6 +211,10 @@ local function FormatModeLabel()
         turnins = "Auto: Turn In All",
     }
     return labels[preset] or ("Auto: " .. tostring(preset))
+end
+
+function TrackerDock:GetModeLabel()
+    return FormatModeLabel()
 end
 
 local function AcquireQuestieDB()
@@ -658,6 +668,7 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot, plan)
             class_trainer = "|cff66ccffClass Trainer:|r ",
             prof_trainer = "|cff66ee99Trainer:|r ",
             spirit_healer = "|cffffd200Spirit Healer:|r ",
+            quest_pickup = "|cffffd200Pick up:|r ",
             map_poi = "|cffffd200POI:|r ",
         }
         local plain = {
@@ -665,7 +676,7 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot, plan)
             innkeeper = "innkeeper", vendor = "vendor", taxi = "flight master",
             boat = "boat", zeppelin = "zeppelin", tram = "tram",
             portal = "portal", dungeon = "dungeon", class_trainer = "class trainer",
-            prof_trainer = "trainer", spirit_healer = "spirit healer", map_poi = "map poi",
+            prof_trainer = "trainer", spirit_healer = "spirit healer", quest_pickup = "quest pickup", map_poi = "map poi",
         }
         local pfx = prefixes[cat] or prefixes.map_poi
         if pName:lower() == (plain[cat] or "") then
@@ -957,144 +968,9 @@ function TrackerDock:EnsureFrame()
     returnBtn:Hide()
     f.returnBtn = returnBtn
 
-    local quickBar = _G.CreateFrame("Frame", "ChronoRouteQuickActionBar", body)
-    if quickBar then
-        if quickBar.SetHeight then quickBar:SetHeight(20) end
-        if quickBar.SetPoint then
-            quickBar:SetPoint("BOTTOMLEFT", body, "BOTTOMLEFT", 4, 3)
-            quickBar:SetPoint("BOTTOMRIGHT", body, "BOTTOMRIGHT", -4, 3)
-        end
-        if quickBar.SetFrameLevel then quickBar:SetFrameLevel((body:GetFrameLevel() or 1) + 5) end
-        f.quickBar = quickBar
-
-        local function createQuickServiceBtn(globalName, iconTex, defaultLabel)
-            local btn = _G.CreateFrame("Button", globalName, quickBar, "BackdropTemplate")
-            if btn.SetHeight then btn:SetHeight(18) end
-            if btn.SetBackdrop then
-                btn:SetBackdrop({
-                    bgFile = "Interface\\Buttons\\WHITE8X8",
-                    edgeFile = "Interface\\Buttons\\WHITE8X8",
-                    edgeSize = 1,
-                })
-                if btn.SetBackdropColor then btn:SetBackdropColor(0.10, 0.08, 0.04, 0.72) end
-                if btn.SetBackdropBorderColor then btn:SetBackdropBorderColor(0.58, 0.46, 0.20, 0.55) end
-            end
-            if btn.EnableMouse then btn:EnableMouse(true) end
-            if btn.RegisterForClicks then btn:RegisterForClicks("LeftButtonUp", "RightButtonUp") end
-            if btn.SetHighlightTexture then
-                local hl = btn:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD")
-                if hl and hl.SetAlpha then hl:SetAlpha(0.24) end
-            end
-            local ico = btn.CreateTexture and btn:CreateTexture(nil, "ARTWORK") or nil
-            if ico then
-                if ico.SetSize then ico:SetSize(13, 13) end
-                if ico.SetPoint then ico:SetPoint("LEFT", btn, "LEFT", 5, 0) end
-                if ico.SetTexture then ico:SetTexture(iconTex) end
-                if ico.SetTexCoord then ico:SetTexCoord(0.08, 0.92, 0.08, 0.92) end
-                btn.icon = ico
-            end
-            local lbl = btn.CreateFontString and btn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall") or nil
-            if lbl then
-                if lbl.SetPoint then
-                    lbl:SetPoint("LEFT", ico or btn, ico and "RIGHT" or "LEFT", ico and 4 or 6, 0)
-                    lbl:SetPoint("RIGHT", btn, "RIGHT", -4, 0)
-                end
-                if lbl.SetJustifyH then lbl:SetJustifyH("CENTER") end
-                if lbl.SetWordWrap then lbl:SetWordWrap(false) end
-                if lbl.SetTextColor then lbl:SetTextColor(0.96, 0.85, 0.42) end
-                if lbl.SetText then lbl:SetText(defaultLabel) end
-                btn.label = lbl
-            end
-            btn._defaultLabel = defaultLabel
-            return btn
-        end
-
-        local repairQuickBtn = createQuickServiceBtn("ChronoRouteQuickRepairBtn", "Interface\\Icons\\Trade_BlackSmithing", "Repair")
-        if repairQuickBtn then
-            if repairQuickBtn.SetPoint then repairQuickBtn:SetPoint("LEFT", quickBar, "LEFT", 0, 0) end
-            if repairQuickBtn.SetWidth then repairQuickBtn:SetWidth(114) end
-            repairQuickBtn:SetScript("OnClick", function(_, mouseButton)
-                if mouseButton == "RightButton" then
-                    if CR.UI.InfoPopups and CR.UI.InfoPopups.ToggleVendorPopup then
-                        CR.UI.InfoPopups:ToggleVendorPopup("vendor")
-                    end
-                    return
-                end
-                local vr = CR.Automation and CR.Automation.VendorRouting
-                if not vr then return end
-                if vr.IsDetourActive and vr:IsDetourActive() and vr.CancelVendorDetour then
-                    vr:CancelVendorDetour()
-                elseif vr.RequestVendorDetour then
-                    vr:RequestVendorDetour()
-                end
-            end)
-            repairQuickBtn:SetScript("OnEnter", function(selfBtn)
-                if not _G.GameTooltip then return end
-                local vr = CR.Automation and CR.Automation.VendorRouting
-                local active = vr and vr.IsDetourActive and vr:IsDetourActive()
-                local snap = CR.lastSnapshot or (CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetCharacterSnapshot())
-                local vendor, dist = nil, math.huge
-                if vr and vr.FindNearestVendor and snap and snap.position then
-                    vendor, dist = vr:FindNearestVendor(snap.position, snap.faction, snap.flavor, true)
-                end
-                _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
-                _G.GameTooltip:SetText(active and "Cancel Repair Route" or "Route to Repair & Sell", 1.0, 0.85, 0.25)
-                if vendor then
-                    local dTxt = (type(dist) == "number" and dist < math.huge) and string.format(" (~%dy)", math.floor(dist + 0.5)) or ""
-                    local zTxt = vendor.mapName and (" (" .. tostring(vendor.mapName) .. ")") or ""
-                    _G.GameTooltip:AddLine("Nearest: " .. tostring(vendor.name) .. zTxt .. dTxt, 0.55, 0.92, 0.65, true)
-                end
-                _G.GameTooltip:AddLine("Left-click: Route to nearest repair vendor (resumes quests after).\nRight-click: Repair & Trash item breakdown.", 1, 1, 1, true)
-                _G.GameTooltip:Show()
-            end)
-            repairQuickBtn:SetScript("OnLeave", function() if _G.GameTooltip then _G.GameTooltip:Hide() end end)
-            f.repairQuickBtn = repairQuickBtn
-        end
-
-        local bankQuickBtn = createQuickServiceBtn("ChronoRouteQuickBankBtn", "Interface\\Icons\\INV_Misc_Bag_10", "Bank")
-        if bankQuickBtn then
-            if bankQuickBtn.SetPoint then bankQuickBtn:SetPoint("RIGHT", quickBar, "RIGHT", 0, 0) end
-            if bankQuickBtn.SetWidth then bankQuickBtn:SetWidth(114) end
-            bankQuickBtn:SetScript("OnClick", function()
-                local vr = CR.Automation and CR.Automation.VendorRouting
-                if not vr then return end
-                if vr.IsBankDetourActive and vr:IsBankDetourActive() and vr.CancelBankDetour then
-                    vr:CancelBankDetour()
-                elseif vr.RequestBankDetour then
-                    vr:RequestBankDetour()
-                end
-            end)
-            bankQuickBtn:SetScript("OnEnter", function(selfBtn)
-                if not _G.GameTooltip then return end
-                local vr = CR.Automation and CR.Automation.VendorRouting
-                local active = vr and vr.IsBankDetourActive and vr:IsBankDetourActive()
-                local snap = CR.lastSnapshot or (CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetCharacterSnapshot())
-                local banker, dist = nil, math.huge
-                if vr and vr.FindNearestBanker and snap and snap.position then
-                    banker, dist = vr:FindNearestBanker(snap.position, snap.faction, snap.flavor)
-                end
-                _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
-                _G.GameTooltip:SetText(active and "Cancel Bank Route" or "Route to Bank", 0.45, 0.85, 1.0)
-                if banker then
-                    local dTxt = (type(dist) == "number" and dist < math.huge) and string.format(" (~%dy)", math.floor(dist + 0.5)) or ""
-                    local zTxt = banker.mapName and (" (" .. tostring(banker.mapName) .. ")") or ""
-                    _G.GameTooltip:AddLine("Nearest: " .. tostring(banker.name) .. zTxt .. dTxt, 0.70, 0.90, 1.0, true)
-                end
-                _G.GameTooltip:AddLine("Left-click: Route to nearest bank and resume quests when bank closes.", 1, 1, 1, true)
-                _G.GameTooltip:Show()
-            end)
-            bankQuickBtn:SetScript("OnLeave", function() if _G.GameTooltip then _G.GameTooltip:Hide() end end)
-            f.bankQuickBtn = bankQuickBtn
-        end
-    end
-
     local bodyClickBtn = _G.CreateFrame("Button", "ChronoRouteTrackerBodyClickBtn", body)
     bodyClickBtn:SetPoint("TOPLEFT", body, "TOPLEFT", 2, -2)
-    if quickBar and quickBar.SetPoint then
-        bodyClickBtn:SetPoint("BOTTOMRIGHT", quickBar, "TOPRIGHT", 2, 2)
-    else
-        bodyClickBtn:SetPoint("BOTTOMRIGHT", body, "BOTTOMRIGHT", -2, 2)
-    end
+    bodyClickBtn:SetPoint("BOTTOMRIGHT", body, "BOTTOMRIGHT", -2, 2)
     if bodyClickBtn.EnableMouse then bodyClickBtn:EnableMouse(true) end
     if bodyClickBtn.RegisterForClicks then bodyClickBtn:RegisterForClicks("LeftButtonUp") end
     if bodyClickBtn.SetFrameLevel then bodyClickBtn:SetFrameLevel((body:GetFrameLevel() or 1) + 1) end
@@ -2757,54 +2633,7 @@ local function ComputeDockBodyHeight(f, dirStr, tipStr, plan)
         + (tipStr and tipStr ~= "" and (((f.tipText and f.tipText.GetStringHeight and f.tipText:GetStringHeight()) or 12) + 4) or 0)
         + ((f.subText and f.subText.GetStringHeight and f.subText:GetStringHeight()) or 14) + 8
         + (warnStr and (((f.warnText and f.warnText.GetStringHeight and f.warnText:GetStringHeight()) or 14) + 6) or 0)
-        + (f.quickBar and 24 or 0)
     return math.max(80, math.ceil(h))
-end
-
-local function RefreshQuickActionButtons(f, collapsed)
-    if not f or not f.quickBar then return end
-    if collapsed then
-        if f.quickBar.Hide then f.quickBar:Hide() end
-        return
-    end
-    if f.quickBar.Show then f.quickBar:Show() end
-    local dockW = (f.GetWidth and f:GetWidth()) or 240
-    local halfW = math.max(88, math.floor((dockW - 12) / 2))
-    local vr = CR.Automation and CR.Automation.VendorRouting
-    local repActive = (vr and vr.IsDetourActive and vr:IsDetourActive()) == true
-    local bankActive = (vr and vr.IsBankDetourActive and vr:IsBankDetourActive()) == true
-
-    local function styleQuickBtn(btn, active, activeText, defaultText, activeRgb)
-        if not btn then return end
-        if btn.SetWidth then btn:SetWidth(halfW) end
-        if btn.label and btn.label.SetText then
-            btn.label:SetText(active and activeText or defaultText)
-        end
-        if btn.label and btn.label.SetTextColor then
-            if active then
-                btn.label:SetTextColor(activeRgb[1], activeRgb[2], activeRgb[3])
-            else
-                btn.label:SetTextColor(0.96, 0.85, 0.42)
-            end
-        end
-        if btn.SetBackdropColor then
-            if active then
-                btn:SetBackdropColor(activeRgb[1] * 0.25, activeRgb[2] * 0.25, activeRgb[3] * 0.25, 0.88)
-            else
-                btn:SetBackdropColor(0.10, 0.08, 0.04, 0.72)
-            end
-        end
-        if btn.SetBackdropBorderColor then
-            if active then
-                btn:SetBackdropBorderColor(activeRgb[1], activeRgb[2], activeRgb[3], 0.90)
-            else
-                btn:SetBackdropBorderColor(0.58, 0.46, 0.20, 0.55)
-            end
-        end
-    end
-
-    styleQuickBtn(f.repairQuickBtn, repActive, "Cancel Repair", "Repair", { 1.0, 0.84, 0.25 })
-    styleQuickBtn(f.bankQuickBtn, bankActive, "Cancel Bank", "Bank", { 0.45, 0.85, 1.00 })
 end
 
 function TrackerDock:RefreshObjectiveDetailsOnly(plan, snapshot)
@@ -2918,7 +2747,6 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
 
     if collapsed then
         if f.body then f.body:Hide() end
-        RefreshQuickActionButtons(f, true)
         f.stepText:Hide()
         if f.dirText then f.dirText:Hide() end
         if f.tipText then f.tipText:Hide() end
@@ -2932,7 +2760,6 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
     end
 
     if f.body then f.body:Show() end
-    RefreshQuickActionButtons(f, false)
     f.stepText:Show()
     f.subText:Show()
 

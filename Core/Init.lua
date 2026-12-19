@@ -211,8 +211,18 @@ function CR:SelectStartZone(uiMapID, zoneName)
     if type(uiMapID) ~= "number" or uiMapID <= 0 then return false end
     self.Config:Init()
     self.Config:ClearTargets()
+    if self.Config.charDb then
+        self.Config.charDb.repFarmGoal = nil
+        self.Config.charDb.activeCampaignLabel = nil
+        self.Config.charDb.activeCampaignMeta = nil
+    end
+    self.Config:Set("reputationFactionID", nil)
+    if self.Automation and self.Automation.MapPOIRouting and self.Automation.MapPOIRouting.HasActivePOI and self.Automation.MapPOIRouting:HasActivePOI() then
+        self.Automation.MapPOIRouting:ClearTargetPOI("route_picker_select", true)
+    end
     self.Config:Set("mode", "auto")
-    if self.Config:Get("autoPreset") == "turnins" then
+    local curPreset = self.Config:Get("autoPreset")
+    if curPreset == "turnins" or curPreset == "reputation" then
         self.Config:Set("autoPreset", "leveling")
     end
     self.Config:SetPreferredStartZone(uiMapID, zoneName)
@@ -226,6 +236,63 @@ function CR:SelectStartZone(uiMapID, zoneName)
     self:Debug("Selected starting zone route:", tostring(zoneName or uiMapID))
     if self.EventBus and self.EventBus.MarkDirty then
         self.EventBus:MarkDirty("route_picker_select", true)
+    end
+    return true
+end
+
+function CR:SelectCampaignRoute(questIDs, label, meta)
+    if type(questIDs) ~= "table" then return false end
+    self.Config:Init()
+    local snap = self.lastSnapshot
+        or (self.Compat and self.Compat.CharacterAPI and self.Compat.CharacterAPI.GetCharacterSnapshot and self.Compat.CharacterAPI:GetCharacterSnapshot())
+        or {}
+    local seen = {}
+    local remaining = {}
+    for _, rawID in ipairs(questIDs) do
+        local qID = tonumber(rawID)
+        if qID and qID > 0 and not seen[qID] then
+            seen[qID] = true
+            local isDone = self.IsQuestCompleted and self.IsQuestCompleted(qID, snap)
+            if not isDone then
+                remaining[#remaining + 1] = qID
+            end
+        end
+    end
+    local displayLabel = (type(label) == "string" and label ~= "") and label or "Campaign"
+    if #remaining == 0 then
+        self:Print(string.format("All quests in %s are already completed.", displayLabel))
+        return false
+    end
+    if self.Config.ClearAutoPriorityQuestID then
+        self.Config:ClearAutoPriorityQuestID()
+    end
+    if self.Config.ClearPreferredStartZone then
+        self.Config:ClearPreferredStartZone()
+    end
+    if self.Config.ClearCommittedPlan then
+        self.Config:ClearCommittedPlan()
+    end
+    if self.Automation and self.Automation.MapPOIRouting and self.Automation.MapPOIRouting.HasActivePOI and self.Automation.MapPOIRouting:HasActivePOI() then
+        self.Automation.MapPOIRouting:ClearTargetPOI("btwquests_campaign", true)
+    end
+    self.Config:Set("reputationFactionID", nil)
+    if self.Config:Get("autoPreset") == "reputation" then
+        self.Config:Set("autoPreset", "leveling")
+    end
+    self.Config.charDb.repFarmGoal = nil
+    self.Config.charDb.targetQuests = remaining
+    self.Config.charDb.manualPinnedQuestID = (#remaining == 1 and remaining[1] or nil)
+    self.Config.charDb.activeCampaignLabel = displayLabel
+    self.Config.charDb.activeCampaignMeta = meta
+    self.Config:Set("mode", "target")
+    if self.EventBus then
+        self.EventBus.activeJob = nil
+        self.EventBus._lastSteerKey = nil
+    end
+    local kindWord = (meta and meta.kind == "category") and "zone" or "campaign"
+    self:Print(string.format("Routing %s: %s (%d remaining quest%s)", kindWord, displayLabel, #remaining, #remaining == 1 and "" or "s"))
+    if self.EventBus and self.EventBus.MarkDirty then
+        self.EventBus:MarkDirty("btwquests_campaign", true)
     end
     return true
 end

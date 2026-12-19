@@ -62,6 +62,8 @@ Config.CHAR_DEFAULTS = {
     autoPriorityKind = nil,
     preferredStartZoneID = nil,
     preferredStartZoneName = nil,
+    activeCampaignLabel = nil,
+    activeCampaignMeta = nil,
     knownFlightNodes = {},
     observedFlightContinents = {},
     observedFlightDurations = {},
@@ -264,6 +266,8 @@ function Config:ClearTargets()
     self.charDb.manualPinnedQuestID = nil
     self.charDb.autoPriorityQuestID = nil
     self.charDb.autoPriorityKind = nil
+    self.charDb.activeCampaignLabel = nil
+    self.charDb.activeCampaignMeta = nil
 end
 
 function Config:GetAutoPriorityQuestID(snapshot)

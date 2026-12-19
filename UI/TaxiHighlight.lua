@@ -14,8 +14,11 @@ TaxiHighlight._hookedTaxiFrame = false
 TaxiHighlight._hookedFlightMap = false
 
 local RING_SEGMENTS = 20
-local RING_SHADOW_COLOR = { 0.10, 0.05, 0.00, 0.82 }
-local RING_GOLD_COLOR = { 1.00, 0.84, 0.16, 1.00 }
+local FILL_GOLD_COLOR = { 1.00, 0.84, 0.18, 0.94 }
+local RING_SHADOW_COLOR = { 0.10, 0.05, 0.00, 0.85 }
+local RING_GOLD_COLOR = { 1.00, 0.84, 0.18, 1.00 }
+local DISC_TEXTURE = "Interface\\AddOns\\ChronoRoute\\Assets\\Icon.tga"
+local FLIGHT_ICON_TEXTURE = "Interface\\Minimap\\Tracking\\FlightMaster"
 
 function TaxiHighlight:GetRecommendedFlightNode(originNodeID)
     local journey = CR.activeJourney
@@ -92,7 +95,42 @@ local function ApplyBorderRing(f, radius)
     if not f then return false end
     local rad = math.max(11, math.min(20, radius or 13))
     local dia = math.floor(rad * 2 + 8 + 0.5)
+    local discDia = math.floor(rad * 2 + 0.5)
+    local iconSize = math.max(14, math.floor(rad * 1.45 + 0.5))
     if f.SetSize then f:SetSize(dia, dia) end
+
+    if f.CreateTexture then
+        if not f.fillDisc then
+            local disc = f:CreateTexture(nil, "ARTWORK", nil, 0)
+            if disc then
+                if disc.SetTexture then disc:SetTexture(DISC_TEXTURE) end
+                if disc.SetBlendMode then disc:SetBlendMode("BLEND") end
+                if disc.SetVertexColor then
+                    disc:SetVertexColor(FILL_GOLD_COLOR[1], FILL_GOLD_COLOR[2], FILL_GOLD_COLOR[3], FILL_GOLD_COLOR[4])
+                end
+                if disc.SetPoint then disc:SetPoint("CENTER", f, "CENTER", 0, 0) end
+                f.fillDisc = disc
+            end
+        end
+        if f.fillDisc then
+            if f.fillDisc.SetSize then f.fillDisc:SetSize(discDia, discDia) end
+            if f.fillDisc.Show then f.fillDisc:Show() end
+        end
+
+        if not f.badgeIcon then
+            local badge = f:CreateTexture(nil, "OVERLAY", nil, 2)
+            if badge then
+                if badge.SetTexture then badge:SetTexture(FLIGHT_ICON_TEXTURE) end
+                if badge.SetTexCoord then badge:SetTexCoord(0, 1, 0, 1) end
+                if badge.SetPoint then badge:SetPoint("CENTER", f, "CENTER", 0, 0) end
+                f.badgeIcon = badge
+            end
+        end
+        if f.badgeIcon then
+            if f.badgeIcon.SetSize then f.badgeIcon:SetSize(iconSize, iconSize) end
+            if f.badgeIcon.Show then f.badgeIcon:Show() end
+        end
+    end
 
     if f.CreateLine then
         if not f.ringShadowSegs then
@@ -105,7 +143,7 @@ local function ApplyBorderRing(f, radius)
         if not f.ringSegs then
             f.ringSegs = {}
             for i = 1, RING_SEGMENTS do
-                local gLine = f:CreateLine(nil, "OVERLAY")
+                local gLine = f:CreateLine(nil, "OVERLAY", nil, 1)
                 if gLine then f.ringSegs[i] = gLine end
             end
         end
@@ -155,7 +193,7 @@ local function ApplyBorderRing(f, radius)
 
     if f.CreateTexture then
         if not f.borderRing then
-            local ring = f:CreateTexture(nil, "OVERLAY")
+            local ring = f:CreateTexture(nil, "OVERLAY", nil, 1)
             if ring then
                 if ring.SetTexture then ring:SetTexture("Interface\\AddOns\\ChronoRoute\\Assets\\SpinnerTrack.tga") end
                 if ring.SetBlendMode then ring:SetBlendMode("BLEND") end
@@ -173,7 +211,7 @@ local function ApplyBorderRing(f, radius)
             return true
         end
     end
-    return false
+    return f.fillDisc ~= nil
 end
 
 function TaxiHighlight:EnsureHighlightFrame(parent)

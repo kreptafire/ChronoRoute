@@ -488,6 +488,45 @@ local function EnsureSkillIndex(ds)
     return idx
 end
 
+local function EnsureBreadcrumbsByTargetZone(ds)
+    if type(ds) ~= "table" then return {} end
+    if ds._breadcrumbsByTarget then return ds._breadcrumbsByTarget end
+    local idx = {}
+    for qID, raw in pairs(ds.quests or {}) do
+        if type(qID) == "number" and type(raw) == "table"
+            and not raw.d and not raw.rp and not raw.hd and not raw.ev
+            and (type(raw.ob) ~= "table" or #raw.ob == 0)
+            and type(raw.st) == "table" and raw.st[1]
+            and type(raw.fn) == "table" and raw.fn[1]
+        then
+            local sm = raw.st[1].m
+            local fm = raw.fn[1].m
+            if type(sm) == "number" and sm > 0 and type(fm) == "number" and fm > 0 and sm ~= fm then
+                local bucket = idx[fm]
+                if not bucket then
+                    bucket = {}
+                    idx[fm] = bucket
+                end
+                bucket[#bucket + 1] = qID
+            end
+        end
+    end
+    for _, bucket in pairs(idx) do
+        table.sort(bucket)
+    end
+    ds._breadcrumbsByTarget = idx
+    return idx
+end
+
+function Provider:GetBreadcrumbQuestsForZone(targetMapID, flavor)
+    if type(targetMapID) ~= "number" or targetMapID <= 0 then return {} end
+    local f = flavor or (CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever"
+    local ds = self:GetDataset(f)
+    if not ds then return {} end
+    local idx = EnsureBreadcrumbsByTargetZone(ds)
+    return idx[targetMapID] or {}
+end
+
 function Provider:CollectQuests(snapshot, options)
     options = options or {}
     local flavor = snapshot and snapshot.flavor or "forever"
@@ -539,6 +578,16 @@ function Provider:CollectQuests(snapshot, options)
             for _, z in ipairs(options.zones) do zones[z] = true end
         elseif snapshot and snapshot.position and snapshot.position.uiMapID then
             zones[snapshot.position.uiMapID] = true
+        end
+        local prefZoneID = options.preferredStartZoneID
+            or (CR.Config and CR.Config.GetPreferredStartZone and CR.Config:GetPreferredStartZone())
+            or nil
+        if type(prefZoneID) == "number" and prefZoneID > 0 then
+            zones[prefZoneID] = true
+            local bcIdx = EnsureBreadcrumbsByTargetZone(ds)
+            for _, bcID in ipairs(bcIdx[prefZoneID] or {}) do
+                addQuestWithPrereqs(bcID, 0)
+            end
         end
         for z in pairs(zones) do
             for _, qID in ipairs((ds.byZone and ds.byZone[z]) or {}) do

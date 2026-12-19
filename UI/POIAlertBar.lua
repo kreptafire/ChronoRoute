@@ -22,6 +22,7 @@ local CATEGORY_HEADERS = {
     class_trainer = "Class Trainer",
     prof_trainer  = "Profession Trainer",
     spirit_healer = "Spirit Healer",
+    quest_pickup  = "Quest Pickup",
     map_poi       = "Selected POI",
 }
 
@@ -175,9 +176,11 @@ function POIAlertBar:Refresh(anchorFrame, snapshot, explicitWidth)
 
     local ml = CR.Navigation and CR.Navigation.MapLines
     local style = (ml and ml.GetRouteStyle and ml:GetRouteStyle(cat)) or nil
-    local iconTex = (style and style.iconTexture) or poi.iconTexture or "Interface\\Icons\\INV_Misc_Map_01"
+    local iconTex = (style and style.iconTexture) or poi.iconTexture or (cat == "quest_pickup" and "Interface\\GossipFrame\\AvailableQuestIcon") or "Interface\\Icons\\INV_Misc_Map_01"
     local iconCrop = false
-    if style and style.iconTexture then
+    if cat == "quest_pickup" then
+        iconCrop = false
+    elseif style and style.iconTexture then
         iconCrop = (style.iconCrop == true)
     elseif poi.iconTexture then
         iconCrop = (type(poi.iconTexture) == "string" and poi.iconTexture:lower():find("\\icons\\", 1, true) ~= nil)

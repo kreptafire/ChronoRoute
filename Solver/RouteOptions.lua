@@ -148,6 +148,62 @@ local function QueryLiveQuestRewardCopper(questID)
     return nil
 end
 
+function RouteOptions:GetOrBuildWorldContext(snapshot, skippedQuests, skippedNodes)
+    local flavor = (snapshot and snapshot.flavor)
+        or (CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor:GetProfile())
+        or "forever"
+    local activeIDs = {}
+    for qID in pairs((snapshot and snapshot.activeQuests) or {}) do
+        if type(qID) == "number" then activeIDs[#activeIDs + 1] = qID end
+    end
+    table.sort(activeIDs)
+    local compCount = 0
+    for _, v in pairs((snapshot and snapshot.completedQuests) or {}) do
+        if v then compCount = compCount + 1 end
+    end
+    local skipCount = 0
+    for _, v in pairs(skippedQuests or {}) do if v then skipCount = skipCount + 1 end end
+    for _, v in pairs(skippedNodes or {}) do if v then skipCount = skipCount + 1 end end
+    local key = table.concat({
+        tostring(flavor),
+        tostring(snapshot and snapshot.level or 1),
+        tostring(snapshot and snapshot.faction or ""),
+        tostring(snapshot and snapshot.raceFile or ""),
+        tostring(snapshot and snapshot.classFile or ""),
+        table.concat(activeIDs, ","),
+        tostring(compCount),
+        tostring(skipCount),
+    }, "|")
+
+    local wc = self._worldCache
+    if wc and wc.key == key and wc.graph and wc.collapsed and wc.clusters then
+        return wc.graph, wc.collapsed, wc.clusters
+    end
+    local pbg = CR.Providers and CR.Providers.PrebuiltGraph
+    local graph = nil
+    if pbg and pbg.IsAvailable and pbg:IsAvailable(snapshot) then
+        local records = pbg:CollectQuests(snapshot, { fullGraph = true })
+        graph = CR.Graph.QuestGraph:New():BuildFromRecords(records)
+    elseif CR.EventBus and CR.EventBus.GetOrBuildGraph then
+        graph = CR.EventBus:GetOrBuildGraph(snapshot, { fullGraph = true })
+    end
+    if not graph then return nil, nil, nil end
+    local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapshot, {
+        targetSet = {},
+        allowRepeatable = false,
+        skippedQuests = skippedQuests,
+        skippedNodes = skippedNodes,
+    })
+    local clusters = CR.Graph.SpatialCluster:Build(collapsed, false)
+    self._worldCache = {
+        key = key,
+        graph = graph,
+        collapsed = collapsed,
+        clusters = clusters,
+    }
+    return graph, collapsed, clusters
+end
+
 function RouteOptions:BuildZoneOptions(snapshot, graph, collapsed, clusters, oracle, opts)
     opts = opts or {}
     if not snapshot and CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.GetCharacterSnapshot then
@@ -159,6 +215,9 @@ function RouteOptions:BuildZoneOptions(snapshot, graph, collapsed, clusters, ora
     local skippedQuests, skippedNodes = {}, {}
     if CR.Config and CR.Config.GetSkippedLookup then
         skippedQuests, skippedNodes = CR.Config:GetSkippedLookup(snapshot.activeQuests)
+    end
+    if not graph and not clusters then
+        graph, collapsed, clusters = self:GetOrBuildWorldContext(snapshot, skippedQuests, skippedNodes)
     end
     if not graph and CR.EventBus and CR.EventBus.GetOrBuildGraph then
         graph = CR.EventBus:GetOrBuildGraph(snapshot, { fullGraph = true })
@@ -347,6 +406,39 @@ function RouteOptions:BuildZoneOptions(snapshot, graph, collapsed, clusters, ora
                 recScore = recScore * (1.12 + math.min(0.35, bucket.activeCount * 0.06))
             end
 
+            local pbg = CR.Providers and CR.Providers.PrebuiltGraph
+            local flavor = (snapshot and snapshot.flavor)
+                or (CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor:GetProfile())
+                or "forever"
+            local bestBC, bestBCSec = nil, math.huge
+            if pbg and pbg.GetBreadcrumbQuestsForZone and graph and graph.quests and collapsed and collapsed.nodeStates then
+                local nodeStates = collapsed.nodeStates
+                for _, bcID in ipairs(pbg:GetBreadcrumbQuestsForZone(zID, flavor)) do
+                    local bcRec = graph.quests[bcID]
+                    local st = nodeStates["pickup:" .. tostring(bcID)]
+                    if bcRec and st and st.status == "ready"
+                        and not (activeQuests and activeQuests[bcID])
+                        and not (CR.IsQuestCompleted and CR.IsQuestCompleted(bcID, snapshot))
+                        and bcRec.starters and bcRec.starters[1]
+                    then
+                        local bcLoc = bcRec.starters[1]
+                        local bcT = 0
+                        if playerPos and oracle and oracle.EstimateTravelSeconds then
+                            local est = oracle:EstimateTravelSeconds(playerPos, bcLoc, snapshot)
+                            if type(est) == "number" then bcT = est end
+                        end
+                        if bcT < bestBCSec then
+                            bestBCSec = bcT
+                            bestBC = {
+                                questID = bcID,
+                                name = bcRec.name or ("Quest " .. tostring(bcID)),
+                                fromMapID = bcLoc.uiMapID,
+                            }
+                        end
+                    end
+                end
+            end
+
             options[#options + 1] = {
                 uiMapID = zID,
                 zoneName = bucket.zoneName,
@@ -363,7 +455,13 @@ function RouteOptions:BuildZoneOptions(snapshot, graph, collapsed, clusters, ora
                 totalCopper = totalCopper,
                 xpPerHour = xpPerHour,
                 copperPerHour = copperPerHour,
+                avgLevel = math.floor(avgLevel + 0.5),
                 isCurrentZone = (playerMapID == zID),
+                isUnvisited = (bucket.activeCount == 0 and playerMapID ~= zID),
+                hasBreadcrumb = (bestBC ~= nil),
+                breadcrumbQuestID = bestBC and bestBC.questID or nil,
+                breadcrumbName = bestBC and bestBC.name or nil,
+                breadcrumbFromZone = (bestBC and bestBC.fromMapID) and self:ResolveZoneName(bestBC.fromMapID, snapshot) or nil,
                 isSelected = (prefZoneID == zID),
                 sampleQuests = samples,
                 recScore = recScore,
@@ -416,8 +514,8 @@ function RouteOptions:BuildZoneOptions(snapshot, graph, collapsed, clusters, ora
         return a.uiMapID < b.uiMapID
     end)
 
-    local maxOpts = opts.maxOptions or 8
-    if #options > maxOpts then
+    local maxOpts = opts.maxOptions
+    if type(maxOpts) == "number" and maxOpts > 0 and #options > maxOpts then
         for i = #options, maxOpts + 1, -1 do
             options[i] = nil
         end

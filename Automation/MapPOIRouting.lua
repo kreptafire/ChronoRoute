@@ -157,6 +157,7 @@ function MapPOIRouting:BuildPOIRecord(spec)
             prof_trainer = "Profession Trainer",
             vendor = "Vendor",
             spirit_healer = "Spirit Healer",
+            quest_pickup = "Quest Pickup",
             map_poi = "Map POI",
         }
         cleanName = fallbacks[category] or "Map POI"
@@ -172,6 +173,7 @@ function MapPOIRouting:BuildPOIRecord(spec)
         name = cleanName,
         subtitle = (cleanSub ~= "") and cleanSub or nil,
         category = category,
+        questID = (type(spec.questID) == "number" and spec.questID > 0) and spec.questID or nil,
         iconTexture = (type(spec.iconTexture) == "string" and spec.iconTexture ~= "") and spec.iconTexture or nil,
         npcID = spec.npcID,
         source = spec.source or "map",
@@ -225,14 +227,139 @@ local function IsChronoRouteMarker(pin)
         or pin == ml.worldOverlayMarker or pin == ml.battlefieldOverlayMarker
 end
 
+local function IsPlayerOnOrDoneQuest(questID)
+    if type(questID) ~= "number" or questID <= 0 then return false end
+    local snap = CR.lastSnapshot
+    if snap then
+        if type(snap.activeQuests) == "table" and snap.activeQuests[questID] ~= nil then
+            return true
+        end
+        if type(snap.completedQuests) == "table" and snap.completedQuests[questID] == true then
+            return true
+        end
+    end
+    if _G.C_QuestLog then
+        if type(_G.C_QuestLog.IsOnQuest) == "function" then
+            local ok, onQ = pcall(_G.C_QuestLog.IsOnQuest, questID)
+            if ok and onQ == true then return true end
+        end
+        if type(_G.C_QuestLog.IsQuestFlaggedCompleted) == "function" then
+            local ok, done = pcall(_G.C_QuestLog.IsQuestFlaggedCompleted, questID)
+            if ok and done == true then return true end
+        end
+    end
+    return false
+end
+
+local function ResolveQuestTitle(questID, fallbackName)
+    if type(questID) == "number" and questID > 0 then
+        if _G.C_QuestLog and type(_G.C_QuestLog.GetTitleForQuestID) == "function" then
+            local ok, t = pcall(_G.C_QuestLog.GetTitleForQuestID, questID)
+            if ok and type(t) == "string" and t ~= "" then
+                return t
+            end
+        end
+        local qRec = CR.currentPlan and CR.currentPlan.graph and CR.currentPlan.graph.quests and CR.currentPlan.graph.quests[questID]
+        if qRec and type(qRec.name) == "string" and qRec.name ~= "" then
+            return qRec.name
+        end
+        local prov = CR.Providers and CR.Providers.PrebuiltGraph
+        if prov and type(prov.GetDataset) == "function" then
+            local flavor = (CR.lastSnapshot and CR.lastSnapshot.flavor) or (CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever"
+            local okD, ds = pcall(prov.GetDataset, prov, flavor)
+            local raw = okD and ds and ds.quests and ds.quests[questID] or nil
+            if raw and type(raw.n) == "string" and raw.n ~= "" then
+                return raw.n
+            end
+        end
+    end
+    if type(fallbackName) == "string" and fallbackName ~= "" then
+        return fallbackName
+    end
+    if type(questID) == "number" and questID > 0 then
+        return "Quest #" .. tostring(questID)
+    end
+    return nil
+end
+
+local function IsBlizzQuestOfferPin(pin)
+    if not pin or IsChronoRouteMarker(pin) then return false end
+    local tmpl = (type(pin.pinTemplate) == "string" and pin.pinTemplate)
+        or (type(pin.GetPinTemplate) == "function" and select(2, pcall(pin.GetPinTemplate, pin)))
+        or nil
+    local isOfferTemplate = (type(tmpl) == "string") and (tmpl:find("QuestOffer", 1, true) ~= nil or tmpl:find("AvailableQuest", 1, true) ~= nil)
+    local hasOfferObj = (pin.questOffer ~= nil)
+    local qID = (type(pin.questID) == "number" and pin.questID > 0 and pin.questID)
+        or (type(pin.pinData) == "table" and type(pin.pinData.questID) == "number" and pin.pinData.questID > 0 and pin.pinData.questID)
+        or (type(pin.questOffer) == "table" and type(pin.questOffer.questID) == "number" and pin.questOffer.questID > 0 and pin.questOffer.questID)
+        or nil
+    local isBlizzQuestPin = (type(tmpl) == "string") and (tmpl:find("Quest", 1, true) ~= nil) and (tmpl:find("Questie", 1, true) == nil)
+    local qualifies = isOfferTemplate or hasOfferObj or (qID ~= nil and isBlizzQuestPin and not IsPlayerOnOrDoneQuest(qID))
+    if not qualifies then
+        return false
+    end
+    if qID and IsPlayerOnOrDoneQuest(qID) then
+        return false
+    end
+    local qTitle = (type(pin.questTitle) == "string" and pin.questTitle ~= "" and pin.questTitle)
+        or (type(pin.pinData) == "table" and type(pin.pinData.title) == "string" and pin.pinData.title ~= "" and pin.pinData.title)
+        or (type(pin.pinData) == "table" and type(pin.pinData.questName) == "string" and pin.pinData.questName ~= "" and pin.pinData.questName)
+        or (type(pin.questOffer) == "table" and type(pin.questOffer.questName) == "string" and pin.questOffer.questName ~= "" and pin.questOffer.questName)
+        or (type(pin.name) == "string" and pin.name ~= "" and pin.name)
+        or ResolveQuestTitle(qID)
+        or "Quest Pickup"
+    local qSub = (type(pin.description) == "string" and pin.description ~= "" and pin.description)
+        or (type(pin.pinData) == "table" and type(pin.pinData.description) == "string" and pin.pinData.description ~= "" and pin.pinData.description)
+        or nil
+    return true, qID, qTitle, qSub
+end
+
+local function ExtractQuestieAvailableSpec(icon, mapID)
+    if not icon or icon.UiMapID ~= mapID or icon.miniMapIcon == true then return nil end
+    local data = icon.data
+    if type(data) ~= "table" or data.Type ~= "available" then return nil end
+    if not IsSafeNumber(icon.x) or not IsSafeNumber(icon.y) then return nil end
+    local qID = (type(data.Id) == "number" and data.Id > 0 and data.Id)
+        or (type(data.QuestData) == "table" and type(data.QuestData.Id) == "number" and data.QuestData.Id > 0 and data.QuestData.Id)
+        or nil
+    if qID and IsPlayerOnOrDoneQuest(qID) then
+        return nil
+    end
+    local qTitle = (type(data.QuestData) == "table" and type(data.QuestData.name) == "string" and data.QuestData.name ~= "" and data.QuestData.name) or nil
+    local starterName = (type(data.Name) == "string" and data.Name ~= "" and data.Name) or nil
+    if not qTitle and qID then
+        local resolved = ResolveQuestTitle(qID, nil)
+        if resolved and resolved ~= ("Quest #" .. tostring(qID)) then
+            qTitle = resolved
+        end
+    end
+    local name = qTitle or starterName or (qID and ("Quest #" .. tostring(qID))) or "Quest Pickup"
+    local subtitle = (qTitle and starterName and starterName ~= qTitle) and starterName or nil
+    return {
+        id = qID and ("quest_pickup:" .. tostring(qID)) or nil,
+        mapID = mapID,
+        nx = icon.x / 100,
+        ny = icon.y / 100,
+        name = name,
+        subtitle = subtitle,
+        category = "quest_pickup",
+        questID = qID,
+        iconTexture = "Interface\\GossipFrame\\AvailableQuestIcon",
+        source = "questie_available",
+    }
+end
+
 local function IsQuestPinObject(pin)
     if not pin or IsChronoRouteMarker(pin) then return false end
+    if IsBlizzQuestOfferPin(pin) then
+        return false
+    end
     if pin.questID ~= nil and type(pin.questID) == "number" and pin.questID > 0 then
         return true
     end
     if pin.sourceIcon then
         local si = pin.sourceIcon
-        if not si.isManualIcon and si.data and si.data.Type ~= "manual" then
+        if not si.isManualIcon and si.data and si.data.Type ~= "manual" and si.data.Type ~= "available" then
             return true
         end
     end
@@ -276,10 +403,11 @@ function MapPOIRouting:IsQuestPinUnderCursor(mapFrame, mapID, nx, ny, w, h, ques
         end
         if okI and type(iter) == "function" then
             for icon in iter, s, v do
-                if icon and icon.UiMapID == mapID and (not isWorld or IsFrameVisibleSafe(icon)) then
+                if icon and icon.UiMapID == mapID and not icon.miniMapIcon and (not isWorld or IsFrameVisibleSafe(icon)) then
                     local data = icon.data
                     local isManual = (icon.isManualIcon == true) or (type(data) == "table" and data.Type == "manual")
-                    if not isManual and type(data) == "table" and IsSafeNumber(icon.x) and IsSafeNumber(icon.y) then
+                    local isAvailable = (type(data) == "table" and data.Type == "available")
+                    if not isManual and not isAvailable and type(data) == "table" and IsSafeNumber(icon.x) and IsSafeNumber(icon.y) then
                         local px, py = icon.x / 100, icon.y / 100
                         if PixelDistSq(nx, ny, px, py, w, h) <= rSq then
                             return true
@@ -410,6 +538,20 @@ function MapPOIRouting:CollectMapPOIs(mapFrame, mapID)
             end
         end
     end
+    if questieMap and type(questieMap.questIdFrames) == "table" then
+        for _, frameList in pairs(questieMap.questIdFrames) do
+            if type(frameList) == "table" then
+                for _, entry in pairs(frameList) do
+                    local icon = (type(entry) == "string" and _G[entry]) or (type(entry) == "table" and entry) or nil
+                    if icon and not seenQuestieIcons[icon] and not icon.miniMapIcon and (not isWorld or IsFrameVisibleSafe(icon)) then
+                        seenQuestieIcons[icon] = true
+                        local spec = ExtractQuestieAvailableSpec(icon, mapID)
+                        if spec then pushSpec(spec) end
+                    end
+                end
+            end
+        end
+    end
     if hbdPins and type(hbdPins.EnumerateWorldMapIcons) == "function" then
         local okI, iter, s, v = pcall(hbdPins.EnumerateWorldMapIcons, hbdPins)
         if not okI then
@@ -419,7 +561,7 @@ function MapPOIRouting:CollectMapPOIs(mapFrame, mapID)
             for icon in iter, s, v do
                 if icon and not seenQuestieIcons[icon] and (not isWorld or IsFrameVisibleSafe(icon)) then
                     seenQuestieIcons[icon] = true
-                    local spec = ExtractQuestieManualSpec(icon, mapID)
+                    local spec = ExtractQuestieManualSpec(icon, mapID) or ExtractQuestieAvailableSpec(icon, mapID)
                     if spec then pushSpec(spec) end
                 end
             end
@@ -453,13 +595,42 @@ function MapPOIRouting:CollectMapPOIs(mapFrame, mapID)
         end
     end
 
-    -- 3. Blizzard / Addon non-quest pins via mapFrame:EnumerateAllPins()
+    -- 3. Blizzard / Addon non-quest & undiscovered quest-offer (!) pins via mapFrame:EnumerateAllPins()
     if mapFrame and type(mapFrame.EnumerateAllPins) == "function" then
         local okE, iter, s, v = pcall(mapFrame.EnumerateAllPins, mapFrame)
         if okE and type(iter) == "function" then
             for pin in iter, s, v do
-                if IsFrameVisibleSafe(pin) and not IsChronoRouteMarker(pin) and not IsQuestPinObject(pin) then
+                if IsFrameVisibleSafe(pin) and not IsChronoRouteMarker(pin) then
                     local px, py = ExtractPinNormXY(pin)
+                    local handledOffer = false
+                    if pin.sourceIcon and type(pin.sourceIcon.data) == "table" and pin.sourceIcon.data.Type == "available" then
+                        local spec = ExtractQuestieAvailableSpec(pin.sourceIcon, mapID)
+                        if spec then
+                            spec.nx = px or spec.nx
+                            spec.ny = py or spec.ny
+                            spec.source = "ebfm_questie_available"
+                            pushSpec(spec)
+                        end
+                        handledOffer = true
+                    else
+                        local isOffer, qID, qTitle, qSub = IsBlizzQuestOfferPin(pin)
+                        if isOffer and px and py then
+                            pushSpec({
+                                id = qID and ("quest_pickup:" .. tostring(qID)) or nil,
+                                mapID = mapID,
+                                nx = px,
+                                ny = py,
+                                name = qTitle,
+                                subtitle = qSub,
+                                category = "quest_pickup",
+                                questID = qID,
+                                iconTexture = "Interface\\GossipFrame\\AvailableQuestIcon",
+                                source = "blizz_quest_offer",
+                            })
+                            handledOffer = true
+                        end
+                    end
+                    if not handledOffer and not IsQuestPinObject(pin) then
                     if pin.sourceIcon then
                         local spec = ExtractQuestieManualSpec(pin.sourceIcon, mapID)
                         if spec then
@@ -531,6 +702,33 @@ function MapPOIRouting:CollectMapPOIs(mapFrame, mapID)
                             })
                         end
                     end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 3b. Retail Blizzard C_QuestLine available quest lines (!)
+    if _G.C_QuestLine and type(_G.C_QuestLine.GetAvailableQuestLines) == "function" then
+        local okQL, qlList = pcall(_G.C_QuestLine.GetAvailableQuestLines, mapID)
+        if okQL and type(qlList) == "table" then
+            for _, entry in ipairs(qlList) do
+                if type(entry) == "table" and not entry.isHidden
+                    and type(entry.questID) == "number" and entry.questID > 0
+                    and IsSafeNumber(entry.x) and IsSafeNumber(entry.y)
+                    and not IsPlayerOnOrDoneQuest(entry.questID)
+                then
+                    pushSpec({
+                        id = "quest_pickup:" .. tostring(entry.questID),
+                        mapID = mapID,
+                        nx = entry.x,
+                        ny = entry.y,
+                        name = (type(entry.questName) == "string" and entry.questName ~= "" and entry.questName) or ResolveQuestTitle(entry.questID) or ("Quest #" .. tostring(entry.questID)),
+                        category = "quest_pickup",
+                        questID = entry.questID,
+                        iconTexture = "Interface\\GossipFrame\\AvailableQuestIcon",
+                        source = "blizz_questline",
+                    })
                 end
             end
         end
@@ -727,6 +925,7 @@ local function BuildPOINode(poi)
         poiCategory = poi.category or "map_poi",
         poiName = poi.name or "Map POI",
         poiSubtitle = poi.subtitle,
+        questID = (type(poi.questID) == "number" and poi.questID > 0) and poi.questID or nil,
         iconTexture = poi.iconTexture,
         npcID = poi.npcID,
         locations = { poi.loc },
@@ -841,6 +1040,9 @@ local SERVICE_EVENT_CATEGORIES = {
 function MapPOIRouting:CheckArrival(pos, serviceEvent, skipDispatch)
     local poi = self._activePOI
     if not poi or not poi.loc or not pos then return false end
+    if poi.category == "quest_pickup" then
+        return false
+    end
     if (_G.UnitOnTaxi and _G.UnitOnTaxi("player") == true) or (CR.lastSnapshot and CR.lastSnapshot.onTaxi == true) then
         return false
     end
@@ -881,6 +1083,37 @@ function MapPOIRouting:CheckArrival(pos, serviceEvent, skipDispatch)
     return true
 end
 
+function MapPOIRouting:OnQuestAccepted(questID)
+    local poi = self._activePOI
+    if not poi or poi.category ~= "quest_pickup" or type(questID) ~= "number" or poi.questID ~= questID then
+        return false
+    end
+    local name = tostring(poi.name or ("Quest #" .. tostring(questID)))
+    self._activePOI = nil
+    if CR.Config and CR.Config.charDb then
+        CR.Config.charDb.activeMapPOI = nil
+    end
+    if CR.Config and CR.Config.RemoveSkippedForQuest then
+        CR.Config:RemoveSkippedForQuest(questID)
+    end
+    if CR.currentPlan then
+        StripPOINodes(CR.currentPlan)
+    end
+    if CR.Navigation and CR.Navigation.TravelOracle then
+        CR.Navigation.TravelOracle._committedJourney = nil
+    end
+    if CR.EventBus then
+        CR.EventBus._lastSteerKey = nil
+    end
+    if CR.Print then
+        CR:Print("Accepted " .. name .. " — resuming route.")
+    end
+    if CR.UI and CR.UI.TrackerDock and CR.UI.TrackerDock.Relayout then
+        CR.UI.TrackerDock:Relayout()
+    end
+    return true
+end
+
 function MapPOIRouting:InjectPOIStep(plan, snapshot)
     if type(plan) ~= "table" or type(plan.orderedNodes) ~= "table" then
         return plan
@@ -889,6 +1122,17 @@ function MapPOIRouting:InjectPOIStep(plan, snapshot)
     local poi = self._activePOI
     if not poi or not poi.loc then
         return plan
+    end
+    if poi.category == "quest_pickup" and type(poi.questID) == "number" and poi.questID > 0 and snapshot then
+        local onQ = type(snapshot.activeQuests) == "table" and snapshot.activeQuests[poi.questID] ~= nil
+        local doneQ = type(snapshot.completedQuests) == "table" and snapshot.completedQuests[poi.questID] == true
+        if onQ or doneQ then
+            self._activePOI = nil
+            if CR.Config and CR.Config.charDb then
+                CR.Config.charDb.activeMapPOI = nil
+            end
+            return plan
+        end
     end
     local dr = CR.Automation and CR.Automation.DeathRouting
     if dr and dr.IsPlayerDeadOrGhost and dr:IsPlayerDeadOrGhost(snapshot) then
@@ -956,6 +1200,10 @@ function MapPOIRouting:InstallHooks()
         if event == "GLOBAL_MOUSE_DOWN" then
             downShift = false
             downShiftPOI = nil
+            if _G.ChatEdit_GetActiveWindow and _G.ChatEdit_GetActiveWindow() then
+                downX, downY, downAt = nil, nil, nil
+                return
+            end
             if IsFrameVisibleSafe(_G.WorldMapFrame) or IsFrameVisibleSafe(_G.BattlefieldMapFrame) then
                 if (_G.IsControlKeyDown and _G.IsControlKeyDown())
                     or (_G.IsAltKeyDown and _G.IsAltKeyDown())
@@ -987,6 +1235,9 @@ function MapPOIRouting:InstallHooks()
             local sx, sy, st, wasShift, capturedPOI = downX, downY, downAt, downShift, downShiftPOI
             downX, downY, downAt, downShift, downShiftPOI = nil, nil, nil, false, nil
             if not sx or not sy then return end
+            if _G.ChatEdit_GetActiveWindow and _G.ChatEdit_GetActiveWindow() then
+                return
+            end
             if (_G.IsControlKeyDown and _G.IsControlKeyDown())
                 or (_G.IsAltKeyDown and _G.IsAltKeyDown())
             then

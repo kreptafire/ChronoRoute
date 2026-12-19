@@ -20085,19 +20085,27 @@ do
     _G.CreateFrame = function(kind, name, parent) return MakeDockWidget(kind, name, parent) end
     td.frame = nil
     local f6 = td:EnsureFrame()
-    assertTrue(f6 and f6.quickBar and f6.repairQuickBtn and f6.bankQuickBtn,
-        "Case 6: TrackerDock must create quickBar with always-available repairQuickBtn and bankQuickBtn")
-    f6.bankQuickBtn:Click("LeftButton")
-    assertEq(vr:IsBankDetourActive(), true, "Case 6: Clicking bankQuickBtn must activate Bank route")
-    td:Refresh(dispatchedPlan)
-    assertEq(f6.bankQuickBtn.label:GetText(), "Cancel Bank", "Case 6: Active Bank button must label 'Cancel Bank'")
-    f6.repairQuickBtn:Click("LeftButton")
-    assertEq(vr:IsDetourActive(), true, "Case 6: Clicking repairQuickBtn must activate Repair route & clear Bank")
+    assertTrue(f6 ~= nil and f6.quickBar == nil and f6.repairQuickBtn == nil and f6.bankQuickBtn == nil,
+        "Case 6: TrackerDock must NOT create legacy quickBar/repairQuickBtn/bankQuickBtn")
+    local vab6 = CR.UI.VendorAlertBar
+    local savedVab6Frame, savedVab6Sig = vab6.frame, vab6._lastRenderSig
+    local savedVab6Dismiss = vab6._dismissed
+    vab6.frame = nil
+    vab6._dismissed = false
+    vab6._lastRenderSig = nil
+    local h6 = vab6:Refresh(f6, CR.lastSnapshot, dispatchedPlan, 240)
+    assertTrue(h6 > 0 and vab6.frame and vab6.frame.vendorBtn and vab6.frame.bankBtn,
+        "Case 6: VendorAlertBar must provide always-available vendorBtn and bankBtn")
+    vab6.frame.bankBtn:Click("LeftButton")
+    assertEq(vr:IsBankDetourActive(), true, "Case 6: Clicking VendorAlertBar bankBtn must activate Bank route")
+    vab6.frame.vendorBtn.routeBtn:Click("LeftButton")
+    assertEq(vr:IsDetourActive(), true, "Case 6: Clicking VendorAlertBar vendor routeBtn must activate Repair route & clear Bank")
     assertEq(vr:IsBankDetourActive(), false, "Case 6: Switching to Repair must clear Bank detour")
-    td:Refresh(dispatchedPlan)
-    assertEq(f6.repairQuickBtn.label:GetText(), "Cancel Repair", "Case 6: Active Repair button must label 'Cancel Repair'")
-    f6.repairQuickBtn:Click("LeftButton")
-    assertEq(vr:IsDetourActive(), false, "Case 6: Second click on repairQuickBtn must cancel Repair route")
+    vab6.frame.vendorBtn.routeBtn:Click("LeftButton")
+    assertEq(vr:IsDetourActive(), false, "Case 6: Second click on vendor routeBtn must cancel Repair route")
+    vab6.frame = savedVab6Frame
+    vab6._lastRenderSig = savedVab6Sig
+    vab6._dismissed = savedVab6Dismiss
 
     td.frame = savedTDFrame
     _G.CreateFrame, _G.UIParent = savedCF, savedUI
@@ -27036,7 +27044,7 @@ do
     local qQuestIcon = {
         UiMapID = 1453, x = 40.0, y = 40.0, isManualIcon = false,
         IsShown = function() return true end,
-        data = { Type = "available", Id = 12345, Name = "Quest Giver" },
+        data = { Type = "complete", Id = 12345, Name = "Quest Giver" },
     }
     _G.QuestieLoader = {
         ImportModule = function(_, name)
@@ -27435,6 +27443,8 @@ do
     assertEq(th._frame.glow, nil, "161a: Highlight frame must NOT create a square glow texture")
     local hasGoldBorder = (th._frame.ringSegs and #th._frame.ringSegs >= 16) or (th._frame.borderRing ~= nil)
     assertTrue(hasGoldBorder == true, "161a: Highlight frame must render a golden circular border")
+    assertTrue(th._frame.fillDisc ~= nil, "161a: Highlight frame must render a solid golden circle disc matching minimap theme")
+    assertTrue(th._frame.badgeIcon ~= nil, "161a: Highlight frame must render the FlightMaster icon inside the solid golden circle")
     -- Hide on TaxiFrame OnHide
     _G.TaxiFrame:GetScript("OnHide")(_G.TaxiFrame)
     assertEq(th._frame:IsShown(), false, "161a: TaxiFrame OnHide must hide TaxiHighlight")
@@ -27802,6 +27812,845 @@ do
     if CR.Config.charDb then CR.Config.charDb.repFarmGoal = savedRepGoal end
     CR.lastSnapshot = savedSnap
     CR.currentPlan = savedPlan
+end
+
+-- [Test 163] All Level-Relevant Zones in Routes Picker & Breadcrumb-In Routing
+print("[Test 163] All level-relevant zones in Routes picker (Searing Gorge, Burning Steppes) & breadcrumb-in routing...")
+do
+    local ro = assert(CR.Solver and CR.Solver.RouteOptions, "163: RouteOptions required")
+    local rpp = assert(CR.UI and CR.UI.RoutePickerPanel, "163: RoutePickerPanel required")
+    local pbg = assert(CR.Providers and CR.Providers.PrebuiltGraph, "163: PrebuiltGraph required")
+    local rs = assert(CR.Solver and CR.Solver.RouteSolver, "163: RouteSolver required")
+    local eb = assert(CR.EventBus, "163: EventBus required")
+
+    local savedCharDb = CR.Config.charDb
+    local savedSnap = CR.lastSnapshot
+    local savedPlan = CR.currentPlan
+    local savedCF = _G.CreateFrame
+    local savedRPFrame = rpp.frame
+    local savedRPView = rpp._view
+    local savedRPPage = rpp._zonePage
+    local savedRPSort = rpp._sortBy
+    local savedWorldCache = ro._worldCache
+    local savedGraphCache = eb._cachedGraph
+    local savedGraphKey = eb._cachedGraphKey
+    local savedGraphBaseKey = eb._cachedGraphBaseKey
+
+    CR.Config.charDb = {}
+    CR.Config:Init()
+    CR.Config:Set("mode", "auto")
+    CR.Config:Set("autoPreset", "leveling")
+    CR.Config:ClearPreferredStartZone()
+    ro._worldCache = nil
+
+    -- 163a: Lvl 59 Alliance in Kalimdor (Azshara) still sees >8 zones including Searing Gorge (1427) & Burning Steppes (1428)
+    local snap163 = {
+        flavor = "forever",
+        level = 59,
+        faction = "Alliance",
+        raceID = 4,
+        raceFile = "NightElf",
+        classFile = "DRUID",
+        questLogCount = 5,
+        questLogCap = 40,
+        freeLogSlots = 35,
+        position = { uiMapID = 1447, instanceID = 1, x = 2726, y = -3913, mapX = 12.0, mapY = 76.3 },
+        reputations = { [576] = -3000 },
+        completedQuests = { [3368] = true },
+        activeQuests = {},
+        bagItems = {},
+    }
+    local allOpts, allMeta = ro:BuildZoneOptions(snap163, nil, nil, nil, CR.Navigation.TravelOracle, { maxOptions = 0 })
+    assertTrue(#allOpts > 8, "163a: Full-world BuildZoneOptions must return >8 level-appropriate zones (got " .. tostring(#allOpts) .. ")")
+    local byZ = {}
+    for _, o in ipairs(allOpts) do byZ[o.uiMapID] = o end
+    assertTrue(byZ[1427] ~= nil, "163a: Searing Gorge (1427) must be included in Routes options")
+    assertTrue(byZ[1428] ~= nil, "163a: Burning Steppes (1428) must be included in Routes options")
+    assertEq(byZ[1427].isUnvisited, true, "163a: Searing Gorge must be marked unvisited")
+    assertEq(byZ[1427].hasBreadcrumb, true, "163a: Searing Gorge must detect breadcrumb quest (3371 Dwarven Justice)")
+    assertEq(byZ[1427].breadcrumbQuestID, 3371, "163a: Searing Gorge breadcrumb must be 3371")
+
+    -- 163b: RoutePickerPanel paginates Zones across multiple pages
+    local function makePickerWidget()
+        local w = { _shown = false, _text = "", _scripts = {}, _enabled = true }
+        function w:SetSize() end
+        function w:SetWidth() end
+        function w:SetHeight() end
+        function w:SetPoint() end
+        function w:ClearAllPoints() end
+        function w:SetAllPoints() end
+        function w:SetColorTexture() end
+        function w:SetTextColor() end
+        function w:SetText(t) w._text = tostring(t or "") end
+        function w:GetText() return w._text end
+        function w:SetJustifyH() end
+        function w:SetWordWrap() end
+        function w:SetHighlightTexture() end
+        function w:EnableMouse() end
+        function w:SetMovable() end
+        function w:RegisterForDrag() end
+        function w:RegisterForClicks() end
+        function w:SetClampedToScreen() end
+        function w:SetFrameStrata() end
+        function w:SetFrameLevel() end
+        function w:GetFrameLevel() return 10 end
+        function w:Show() w._shown = true end
+        function w:Hide() w._shown = false end
+        function w:SetShown(v) w._shown = v == true end
+        function w:IsShown() return w._shown end
+        function w:Enable() w._enabled = true end
+        function w:Disable() w._enabled = false end
+        function w:SetEnabled(v) w._enabled = v == true end
+        function w:SetScript(ev, fn) w._scripts[ev] = fn end
+        function w:GetScript(ev) return w._scripts[ev] end
+        function w:HookScript() end
+        function w:CreateTexture() return makePickerWidget() end
+        function w:CreateFontString() return makePickerWidget() end
+        function w:SetBackdrop() end
+        function w:SetBackdropColor() end
+        function w:SetBackdropBorderColor() end
+        return w
+    end
+    _G.CreateFrame = function() return makePickerWidget() end
+    _G.UIParent = _G.UIParent or makePickerWidget()
+    rpp.frame = nil
+    rpp._view = "zones"
+    rpp._zonePage = 1
+    CR.lastSnapshot = snap163
+    local shownOpts = rpp:Refresh(snap163, nil)
+    assertTrue(#shownOpts > 8, "163b: RoutePickerPanel Zones view must load all >8 level zones")
+    assertEq(rpp.frame.prevPageBtn:IsShown(), true, "163b: Zones view must show pagination prev button")
+    assertEq(rpp.frame.nextPageBtn:IsShown(), true, "163b: Zones view must show pagination next button")
+    assertTrue(rpp.frame.pageTxt:GetText():find("^1/") ~= nil, "163b: Zones page indicator must start on page 1")
+    rpp.frame.nextPageBtn:GetScript("OnClick")(rpp.frame.nextPageBtn)
+    assertEq(rpp._zonePage, 2, "163b: Clicking next page must advance _zonePage to 2")
+    assertTrue(rpp.frame.pageTxt:GetText():find("^2/") ~= nil, "163b: Zones page indicator must update to page 2")
+
+    -- 163c: Selecting Searing Gorge from Ironforge pulls zone + breadcrumb 3371 and routes pickup:3371 -> turnin:3371
+    local snapIF = {
+        flavor = "forever",
+        level = 55,
+        faction = "Alliance",
+        raceID = 4,
+        raceFile = "NightElf",
+        classFile = "DRUID",
+        questLogCount = 2,
+        questLogCap = 40,
+        freeLogSlots = 38,
+        position = { uiMapID = 1455, instanceID = 0, x = -4820, y = -1150, mapX = 50.0, mapY = 50.0 },
+        reputations = {},
+        completedQuests = { [3368] = true },
+        activeQuests = {},
+        bagItems = {},
+        knownFlightNodes = { [6] = true, [7] = true },
+    }
+    CR.lastSnapshot = snapIF
+    eb._cachedGraph, eb._cachedGraphKey, eb._cachedGraphBaseKey = nil, nil, nil
+    assertEq(CR:SelectStartZone(1427, "Searing Gorge"), true, "163c: SelectStartZone(1427) must succeed")
+    local sgGraph = eb:GetOrBuildGraph(snapIF)
+    assertTrue(sgGraph.quests[3371] ~= nil, "163c: Graph for preferredStartZone=1427 must include breadcrumb 3371")
+    local sgCol = CR.Graph.LiveCollapse:Collapse(sgGraph, snapIF, {})
+    local sgClu = CR.Graph.SpatialCluster:Build(sgCol, true)
+    local sgPlan = rs:CreateSolveJob(sgCol, sgClu, snapIF, {
+        mode = "auto",
+        autoPreset = "leveling",
+        preferredStartZoneID = 1427,
+    }):RunToCompletion()
+    assertTrue(sgPlan and sgPlan.orderedNodes and #sgPlan.orderedNodes >= 2, "163c: Searing Gorge plan must be non-empty")
+    local idxPick, idxTurn = nil, nil
+    for i, nd in ipairs(sgPlan.orderedNodes) do
+        if nd.id == "pickup:3371" then idxPick = i end
+        if nd.id == "turnin:3371" then idxTurn = i end
+    end
+    assertTrue(idxPick ~= nil and idxTurn ~= nil and idxPick < idxTurn,
+        "163c: Plan must breadcrumb player from Ironforge (pickup:3371) into Searing Gorge (turnin:3371)")
+
+    -- Restore
+    _G.CreateFrame = savedCF
+    rpp.frame = savedRPFrame
+    rpp._view = savedRPView
+    rpp._zonePage = savedRPPage
+    rpp._sortBy = savedRPSort
+    ro._worldCache = savedWorldCache
+    eb._cachedGraph = savedGraphCache
+    eb._cachedGraphKey = savedGraphKey
+    eb._cachedGraphBaseKey = savedGraphBaseKey
+    CR.Config.charDb = savedCharDb
+    CR.lastSnapshot = savedSnap
+    CR.currentPlan = savedPlan
+end
+
+-- [Test 164] BtWQuests Hierarchical Routing Integration (Zone / Campaign / Quest)
+print("[Test 164] BtWQuests hierarchical routing buttons (zone, campaign/chain, quest) & auto-completion...")
+do
+    local br = assert(CR.Automation and CR.Automation.BtWQuestsBridge, "164: BtWQuestsBridge required")
+    local td = assert(CR.UI and CR.UI.TrackerDock, "164: TrackerDock required")
+
+    local savedCharDb = CR.Config.charDb
+    local savedSnap = CR.lastSnapshot
+    local savedCF = _G.CreateFrame
+    local savedShift = _G.IsShiftKeyDown
+    local savedHSF = _G.hooksecurefunc
+    local savedBtwFrame = _G.BtWQuestsFrame
+    local savedBtwDB = _G.BtWQuestsDatabase
+    local savedBtwChars = _G.BtWQuestsCharacters
+    local savedCatMixin = _G.BtWQuestsCategoryItemMixin
+    local savedCatListMixin = _G.BtWQuestsCategoryListItemMixin
+    local savedChainMixin = _G.BtWQuestsChainItemMixin
+    local savedHookState = { br._hooked, br._hookedFrame, br._hookedMixins }
+
+    CR.Config.charDb = {}
+    CR.Config:Init()
+    local snap164 = {
+        flavor = "forever",
+        level = 55,
+        faction = "Alliance",
+        completedQuests = { [50001] = true },
+        activeQuests = {},
+        position = { uiMapID = 1427, instanceID = 0, x = -6500, y = -1200 },
+    }
+    CR.lastSnapshot = snap164
+
+    local function makeBtwWidget()
+        local w = { _shown = false, _text = "", _scripts = {}, _alpha = 1 }
+        function w:SetSize() end
+        function w:SetPoint() end
+        function w:ClearAllPoints() end
+        function w:SetAllPoints() end
+        function w:SetTexture() end
+        function w:SetAlpha(a) w._alpha = a end
+        function w:SetText(t) w._text = tostring(t or "") end
+        function w:GetText() return w._text end
+        function w:SetHighlightTexture() end
+        function w:RegisterForClicks() end
+        function w:SetFrameLevel() end
+        function w:GetFrameLevel() return 10 end
+        function w:Show() w._shown = true end
+        function w:Hide() w._shown = false end
+        function w:SetShown(v) w._shown = v == true end
+        function w:IsShown() return w._shown end
+        function w:SetScript(ev, fn) w._scripts[ev] = fn end
+        function w:GetScript(ev) return w._scripts[ev] end
+        function w:HookScript() end
+        function w:CreateTexture() return makeBtwWidget() end
+        function w:CreateFontString() return makeBtwWidget() end
+        return w
+    end
+
+    local function makeQuestItem(qID, name, nextItems)
+        local obj = { _id = qID, _name = name, _next = nextItems or {} }
+        function obj:GetType() return "quest" end
+        function obj:GetID() return self._id end
+        function obj:GetName() return self._name end
+        function obj:IsValidForCharacter() return true end
+        function obj:Visible() return true end
+        function obj:GetNumConnections() return #self._next end
+        function obj:GetConnection(i) return self._next[i] end
+        return obj
+    end
+
+    local q3 = makeQuestItem(50004, "Finale", {})
+    local q2 = makeQuestItem(50003, "Middle", { q3 })
+    local q1 = makeQuestItem(50002, "Start", { q2 })
+    local qDone = makeQuestItem(50001, "Already Done", { q1 })
+
+    local mockChain = {
+        _id = 700,
+        _name = "Thorium Brotherhood",
+        _items = { qDone, q1, q2, q3 },
+    }
+    function mockChain:GetID() return self._id end
+    function mockChain:GetType() return "chain" end
+    function mockChain:GetName() return self._name end
+    function mockChain:IsValidForCharacter() return true end
+    function mockChain:IsCompleted() return false end
+    function mockChain:GetNumItems() return #self._items end
+    function mockChain:GetItem(i) return self._items[i] end
+
+    local mockZoneCat = { _id = 10, _name = "Searing Gorge", mapID = 1427 }
+    function mockZoneCat:GetID() return self._id end
+    function mockZoneCat:GetType() return "category" end
+    function mockZoneCat:GetName() return self._name end
+    function mockZoneCat:GetItemList() return { mockChain } end
+
+    local mockMetaCat = { _id = 20, _name = "Eastern Kingdoms Arc", mapID = nil }
+    function mockMetaCat:GetID() return self._id end
+    function mockMetaCat:GetType() return "category" end
+    function mockMetaCat:GetName() return self._name end
+    function mockMetaCat:GetItemList() return { mockChain } end
+
+    local mockChar = {
+        IsQuestCompleted = function(_, id) return snap164.completedQuests[id] == true end,
+        IsCategoryIgnored = function() return false end,
+        IsChainIgnored = function() return false end,
+    }
+
+    _G.BtWQuestsDatabase = {
+        GetCategoryByID = function(_, id)
+            if id == 10 then return mockZoneCat end
+            if id == 20 then return mockMetaCat end
+            return nil
+        end,
+        GetChainByID = function(_, id)
+            if id == 700 then return mockChain end
+            return nil
+        end,
+    }
+    _G.BtWQuestsCharacters = { GetPlayer = function() return mockChar end }
+    _G.CreateFrame = function() return makeBtwWidget() end
+    _G.IsShiftKeyDown = function() return false end
+    _G.hooksecurefunc = function(tbl, key, fn)
+        local orig = tbl[key]
+        tbl[key] = function(...)
+            local a, b = orig(...)
+            fn(...)
+            return a, b
+        end
+    end
+
+    local mockFrame = makeBtwWidget()
+    mockFrame.SearchBox = makeBtwWidget()
+    mockFrame._cat = nil
+    mockFrame._chain = nil
+    function mockFrame:GetCategory() return self._cat end
+    function mockFrame:GetChain() return self._chain end
+    function mockFrame:GetCharacter() return mockChar end
+    function mockFrame:DisplayExpansionList() self._cat = nil; self._chain = nil end
+    function mockFrame:DisplayCurrentCategory() end
+    function mockFrame:DisplayCurrentChain() end
+    function mockFrame:UpdateAPRButton() end
+    _G.BtWQuestsFrame = mockFrame
+
+    _G.BtWQuestsCategoryItemMixin = { Set = function(b, it) b.item = it; b.character = mockChar end }
+    _G.BtWQuestsCategoryListItemMixin = { Set = function(b, it) b.item = it; b.character = mockChar end }
+    _G.BtWQuestsChainItemMixin = {
+        Set = function(b, it) b.item = it; b.character = mockChar; b.status = (it:GetID() == 50001) and "complete" or nil end,
+        Update = function(b, it) b.item = it; b.character = mockChar end,
+    }
+
+    br._hooked, br._hookedFrame, br._hookedMixins = false, false, {}
+    assertEq(br:TryHook(), true, "164a: BtWQuestsBridge:TryHook must hook BtWQuestsFrame and mixins")
+    assertTrue(mockFrame.CRButton ~= nil, "164a: BtWQuestsFrame.CRButton must be created")
+    mockFrame:DisplayExpansionList()
+    assertEq(mockFrame.CRButton:IsShown(), false, "164a: CRButton must hide on Expansion List")
+
+    -- 164b: Category (Zone) click routes Searing Gorge via SelectStartZone; cross-zone meta routes campaign
+    mockFrame._cat = 10
+    mockFrame._chain = nil
+    mockFrame:DisplayCurrentCategory()
+    assertEq(mockFrame.CRButton:IsShown(), true, "164b: CRButton must show when viewing a Category/Zone")
+    mockFrame.CRButton:GetScript("OnClick")(mockFrame.CRButton)
+    assertEq(CR.Config:Get("mode"), "auto", "164b: Zone category click must activate auto+preferredStartZone")
+    assertEq(CR.Config:GetPreferredStartZone(), 1427, "164b: Zone category click must select Searing Gorge (1427)")
+
+    -- Cross-zone meta category -> SelectCampaignRoute
+    mockFrame._cat = 20
+    mockFrame:DisplayCurrentCategory()
+    mockFrame.CRButton:GetScript("OnClick")(mockFrame.CRButton)
+    assertEq(CR.Config:Get("mode"), "target", "164b: Cross-zone meta category must switch to target campaign mode")
+    assertEq(CR.Config.charDb.activeCampaignLabel, "Eastern Kingdoms Arc", "164b: Meta category label must be stored")
+    assertEq(td:GetModeLabel(), "Zone: Eastern Kingdoms Arc", "164b: TrackerDock must show 'Zone: <Category>'")
+
+    -- 164c: Campaign/Chain header click routes uncompleted quests (excludes completed 50001)
+    mockFrame._chain = 700
+    mockFrame:DisplayCurrentChain()
+    mockFrame.CRButton:GetScript("OnClick")(mockFrame.CRButton)
+    assertEq(CR.Config:Get("mode"), "target", "164c: Chain click must set target mode")
+    assertEq(#CR.Config:GetTargetQuests(), 3, "164c: Chain route must include 3 uncompleted quests (50002, 50003, 50004)")
+    assertEq(CR.Config.charDb.activeCampaignLabel, "Thorium Brotherhood", "164c: Campaign label must match chain name")
+    assertEq(td:GetModeLabel(), "Campaign: Thorium Brotherhood", "164c: TrackerDock must show 'Campaign: Thorium Brotherhood'")
+
+    -- 164d: Quest node button Left-click targets single quest; Shift+Left-click routes from quest through end of chain; completed hides button
+    local nodeDone = makeBtwWidget(); nodeDone.Name = makeBtwWidget(); nodeDone.Name:Show()
+    nodeDone.GetChainView = function() return mockFrame end
+    _G.BtWQuestsChainItemMixin.Set(nodeDone, qDone)
+    assertEq(nodeDone.CRButton:IsShown(), false, "164d: Completed quest node must hide CRButton")
+
+    local nodeMid = makeBtwWidget(); nodeMid.Name = makeBtwWidget(); nodeMid.Name:Show()
+    nodeMid.GetChainView = function() return mockFrame end
+    _G.BtWQuestsChainItemMixin.Set(nodeMid, q2)
+    assertEq(nodeMid.CRButton:IsShown(), true, "164d: Uncompleted quest node must show CRButton")
+    nodeMid.CRButton:GetScript("OnClick")(nodeMid.CRButton)
+    assertEq(CR.Config:Get("mode"), "target", "164d: Quest node click must set target mode")
+    assertEq(CR.Config.charDb.manualPinnedQuestID, 50003, "164d: Quest node Left-click must pin quest 50003")
+
+    _G.IsShiftKeyDown = function() return true end
+    nodeMid.CRButton:GetScript("OnClick")(nodeMid.CRButton)
+    assertEq(#CR.Config:GetTargetQuests(), 2, "164d: Quest node Shift+Left-click must route from 50003 through 50004 (2 quests)")
+    assertEq(CR.Config:GetTargetQuests()[1], 50003, "164d: First quest must be 50003")
+    assertEq(CR.Config:GetTargetQuests()[2], 50004, "164d: Second quest must be 50004")
+
+    -- 164e: Completing the final quest in active campaign returns to Auto
+    snap164.completedQuests[50003] = true
+    snap164.completedQuests[50004] = true
+    local savedEbFrame164 = CR.EventBus.frame
+    if not CR.EventBus.frame then CR.EventBus:EnsureEventFrame() end
+    local onEvt164 = assert(CR.EventBus.frame and CR.EventBus.frame:GetScript("OnEvent"), "164e: EventBus OnEvent required")
+    onEvt164(CR.EventBus.frame, "QUEST_TURNED_IN", 50004)
+    CR.EventBus.frame = savedEbFrame164
+    assertEq(CR.Config:Get("mode"), "auto", "164e: Turning in final campaign quest must return to auto mode")
+    assertEq(CR.Config.charDb.activeCampaignLabel, nil, "164e: activeCampaignLabel must clear on completion")
+    assertEq(#CR.Config:GetTargetQuests(), 0, "164e: targetQuests must clear on completion")
+
+    -- Restore globals
+    _G.CreateFrame = savedCF
+    _G.IsShiftKeyDown = savedShift
+    _G.hooksecurefunc = savedHSF
+    _G.BtWQuestsFrame = savedBtwFrame
+    _G.BtWQuestsDatabase = savedBtwDB
+    _G.BtWQuestsCharacters = savedBtwChars
+    _G.BtWQuestsCategoryItemMixin = savedCatMixin
+    _G.BtWQuestsCategoryListItemMixin = savedCatListMixin
+    _G.BtWQuestsChainItemMixin = savedChainMixin
+    br._hooked, br._hookedFrame, br._hookedMixins = savedHookState[1], savedHookState[2], savedHookState[3]
+    CR.Config.charDb = savedCharDb
+    CR.lastSnapshot = savedSnap
+end
+
+-- [Test 165] Remove TrackerDock quick buttons & always-on VendorAlertBar with Bank row
+print("[Test 165] TrackerDock quick buttons removed & always-on VendorAlertBar with Bank row...")
+do
+    local td = CR.UI.TrackerDock
+    local vab = CR.UI.VendorAlertBar
+    local vr = CR.Automation.VendorRouting
+
+    local savedDockFrame = td.frame
+    local savedVabFrame = vab.frame
+    local savedVabDismissed = vab._dismissed
+    local savedVabRenderSig = vab._lastRenderSig
+    local savedVabLastFrame = vab._lastFrame
+    local savedVabLastVisible = vab._lastVisible
+    local savedVabLastHeight = vab._lastHeight
+    local savedCF = _G.CreateFrame
+    local savedGetBanner = vr.GetBannerRecommendation
+    local savedGetAH = vr.GetAHBannerRecommendation
+    local savedFindVendor = vr.FindNearestVendor
+    local savedFindBanker = vr.FindNearestBanker
+    local savedIsBankActive = vr.IsBankDetourActive
+    local savedReqBank = vr.RequestBankDetour
+    local savedCancelBank = vr.CancelBankDetour
+    local savedShowBannerCfg = CR.Config:Get("showVendorBanner")
+
+    local function makeMock165()
+        local w = { _shown = true, _h = 0, _w = 240, _text = "", _scripts = {}, _children = {} }
+        function w:SetSize(x, y) self._w, self._h = x, y end
+        function w:SetWidth(x) self._w = x end
+        function w:SetHeight(y) self._h = y end
+        function w:GetWidth() return self._w end
+        function w:GetHeight() return self._h end
+        function w:SetPoint() end
+        function w:ClearAllPoints() end
+        function w:SetAllPoints() end
+        function w:SetParent(p) self._parent = p end
+        function w:GetParent() return self._parent end
+        function w:SetFrameLevel(l) self._level = l end
+        function w:GetFrameLevel() return self._level or 1 end
+        function w:SetFrameStrata() end
+        function w:EnableMouse(b) self._mouse = b end
+        function w:RegisterForClicks() end
+        function w:SetBackdrop() end
+        function w:SetBackdropColor() end
+        function w:SetBackdropBorderColor() end
+        function w:SetHighlightTexture() return makeMock165() end
+        function w:SetNormalTexture() end
+        function w:SetPushedTexture() end
+        function w:GetNormalTexture() return makeMock165() end
+        function w:GetPushedTexture() return makeMock165() end
+        function w:SetTexture() end
+        function w:SetTexCoord() end
+        function w:SetVertexColor() end
+        function w:SetColorTexture() end
+        function w:SetBlendMode() end
+        function w:SetAlpha() end
+        function w:SetFont() end
+        function w:SetFontObject() end
+        function w:SetJustifyH() end
+        function w:SetJustifyV() end
+        function w:SetWordWrap() end
+        function w:SetNonSpaceWrap() end
+        function w:SetMaxLines() end
+        function w:SetSpacing() end
+        function w:SetShadowOffset() end
+        function w:SetShadowColor() end
+        function w:SetMovable() end
+        function w:SetClampedToScreen() end
+        function w:RegisterForDrag() end
+        function w:SetScript(ev, fn) self._scripts[ev] = fn end
+        function w:GetScript(ev) return self._scripts[ev] end
+        function w:HookScript(ev, fn)
+            local prev = self._scripts[ev]
+            self._scripts[ev] = function(...) if prev then prev(...) end; fn(...) end
+        end
+        function w:Show() self._shown = true end
+        function w:Hide() self._shown = false end
+        function w:IsShown() return self._shown end
+        function w:SetText(t) self._text = tostring(t or "") end
+        function w:GetText() return self._text end
+        function w:SetTextColor() end
+        function w:GetStringHeight() return 14 end
+        function w:CreateTexture() return makeMock165() end
+        function w:CreateFontString() return makeMock165() end
+        function w:CreateLine() return makeMock165() end
+        function w:SetShown(b) self._shown = (b == true) end
+        function w:SetEnabled() end
+        function w:SetNormalFontObject() end
+        function w:SetTextInsets() end
+        function w:SetRotation() end
+        function w:SetAtlas() end
+        function w:SetDrawLayer() end
+        return w
+    end
+
+    _G.CreateFrame = function(kind, name, parent, tmpl)
+        if tmpl == "ObjectiveTrackerContainerHeaderTemplate" and name == "ChronoRouteVendorAlertHeader" then return nil end
+        return makeMock165()
+    end
+    td.frame = nil
+    local dockF = td:EnsureFrame()
+    assertEq(dockF.quickBar, nil, "165a: TrackerDock must NOT create quickBar")
+    assertEq(dockF.repairQuickBtn, nil, "165a: TrackerDock must NOT create repairQuickBtn")
+    assertEq(dockF.bankQuickBtn, nil, "165a: TrackerDock must NOT create bankQuickBtn")
+
+    -- VendorAlertBar always-on with Vendor + Bank (no repair/trash/AH)
+    local bankActive = false
+    local bankReqCalls, bankCancelCalls = 0, 0
+    vr.GetBannerRecommendation = function() return nil, nil, false end
+    vr.GetAHBannerRecommendation = function() return nil, nil, false end
+    vr.FindNearestVendor = function() return { name = "Aisarra Nightmeadow", mapName = "Mount Hyjal" }, 42 end
+    vr.FindNearestBanker = function() return { name = "Vaultkeeper Rona", mapName = "Stormwind City" }, 180 end
+    vr.IsBankDetourActive = function() return bankActive end
+    vr.RequestBankDetour = function() bankReqCalls = bankReqCalls + 1; bankActive = true end
+    vr.CancelBankDetour = function() bankCancelCalls = bankCancelCalls + 1; bankActive = false end
+    CR.Config:Set("showVendorBanner", true)
+
+    vab.frame = nil
+    vab._dismissed = false
+    vab._lastRenderSig = nil
+    vab._lastFrame = nil
+    local snap165 = { flavor = "forever", faction = "Alliance", position = { uiMapID = 1453, x = 0, y = 0 } }
+    local h2 = vab:Refresh(dockF, snap165, nil, 240)
+    assertEq(vab.frame:IsShown(), true, "165b: VendorAlertBar must stay visible even with 100% gear and 0 trash")
+    assertTrue(vab.frame.bankBtn ~= nil and vab.frame.bankBtn:IsShown(), "165b: VendorAlertBar must show bankBtn")
+    assertEq(vab.frame.header.Text:GetText(), "Vendor & Bank", "165b: 2-row header must be 'Vendor & Bank'")
+    assertEq(h2, 101, "165b: 2-row Vendor & Bank height must return 101")
+    assertTrue(vab.frame.bankBtn.titleTxt:GetText():find("Vaultkeeper Rona", 1, true) ~= nil, "165b: Bank row must display nearest banker name")
+
+    -- Toggle bank detour via bankBtn click
+    vab.frame.bankBtn:GetScript("OnClick")(vab.frame.bankBtn)
+    assertEq(bankReqCalls, 1, "165c: Clicking bankBtn must call RequestBankDetour")
+    assertEq(bankActive, true, "165c: Bank detour must be active")
+    vab.frame.bankBtn:GetScript("OnClick")(vab.frame.bankBtn)
+    assertEq(bankCancelCalls, 1, "165c: Clicking bankBtn again must call CancelBankDetour")
+    assertEq(bankActive, false, "165c: Bank detour must be cancelled")
+
+    -- 3-row mode with Auction House
+    vr.GetAHBannerRecommendation = function()
+        return { auctioneerName = "Auctioneer Fitch", itemCount = 3, totalGainCopper = 15000, distanceYards = 95 }, "ah:sig", false
+    end
+    local h3 = vab:Refresh(dockF, snap165, nil, 240)
+    assertEq(vab.frame.header.Text:GetText(), "Vendor, Bank & AH", "165d: 3-row header must be 'Vendor, Bank & AH'")
+    assertEq(h3, 137, "165d: 3-row Vendor, Bank & AH height must return 137")
+    assertEq(vab.frame.ahBtn:IsShown(), true, "165d: AH row must be shown in 3-row mode")
+
+    -- Close X sets _dismissed = true and hides bar when no alerts remain
+    vr.GetAHBannerRecommendation = function() return nil, nil, false end
+    vab.frame.closeBtn:GetScript("OnClick")(vab.frame.closeBtn)
+    assertEq(vab._dismissed, true, "165e: Clicking X must set _dismissed = true")
+    assertEq(vab.frame:IsShown(), false, "165e: Clicking X must hide VendorAlertBar")
+    local hDismissed = vab:Refresh(dockF, snap165, nil, 240)
+    assertEq(hDismissed, 0, "165e: Dismissed bar stays hidden when no urgent alerts exist")
+
+    -- Restore
+    _G.CreateFrame = savedCF
+    td.frame = savedDockFrame
+    vab.frame = savedVabFrame
+    vab._dismissed = savedVabDismissed
+    vab._lastRenderSig = savedVabRenderSig
+    vab._lastFrame = savedVabLastFrame
+    vab._lastVisible = savedVabLastVisible
+    vab._lastHeight = savedVabLastHeight
+    vr.GetBannerRecommendation = savedGetBanner
+    vr.GetAHBannerRecommendation = savedGetAH
+    vr.FindNearestVendor = savedFindVendor
+    vr.FindNearestBanker = savedFindBanker
+    vr.IsBankDetourActive = savedIsBankActive
+    vr.RequestBankDetour = savedReqBank
+    vr.CancelBankDetour = savedCancelBank
+    CR.Config:Set("showVendorBanner", savedShowBannerCfg)
+end
+
+-- [Test 166] Clickable Questie & Blizzard undiscovered quest pickup (!) indicators
+print("[Test 166] Clickable Questie & Blizzard undiscovered quest pickup (!) indicators...")
+do
+    local mpr = assert(CR.Automation and CR.Automation.MapPOIRouting, "166: MapPOIRouting module required")
+    local pab = CR.UI.POIAlertBar
+    local td = CR.UI.TrackerDock
+    local eb = CR.EventBus
+
+    local savedQL = _G.QuestieLoader
+    local savedQuestLine = _G.C_QuestLine
+    local savedWM = _G.WorldMapFrame
+    local savedBFM = _G.BattlefieldMapFrame
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedActivePOI = mpr._activePOI
+    local savedCharPOI = CR.Config.charDb and CR.Config.charDb.activeMapPOI
+    local savedDispatch = eb.DispatchPlan
+    local savedExtra = mpr._extraPOISources
+    local savedArea = _G.C_AreaPoiInfo
+    local savedUnitOnTaxi = _G.UnitOnTaxi
+
+    _G.UnitOnTaxi = function() return false end
+    _G.C_AreaPoiInfo = nil
+    mpr._extraPOISources = nil
+    mpr._activePOI = nil
+    CR.Config.charDb.activeMapPOI = nil
+
+    local playerPos = { uiMapID = 1453, instanceID = 0, x = -8800, y = 600, _isWorld = true }
+    local origNode = { id = "turnin:777", kind = "turnin", questID = 777, locations = { playerPos } }
+    local plan166 = { mode = "auto", preset = "leveling", graph = { quests = { [777] = { name = "Existing Quest" } }, nodes = {} }, orderedNodes = { origNode } }
+    local snap166 = { flavor = "forever", faction = "Alliance", level = 50, position = playerPos, activeQuests = {}, completedQuests = {} }
+    CR.currentPlan = plan166
+    CR.lastSnapshot = snap166
+    eb.DispatchPlan = function() end
+
+    -- Questie available quest (!) icon + Blizzard QuestOfferPinTemplate + C_QuestLine
+    local qAvailIcon = {
+        UiMapID = 1453, x = 42.0, y = 38.0, isManualIcon = false,
+        IsShown = function() return true end,
+        data = { Type = "available", Id = 88001, Name = "Captain Grayson", QuestData = { Id = 88001, name = "The Defias Threat" } },
+    }
+    local ebfmAvailPin = {
+        normalizedX = 0.62, normalizedY = 0.44,
+        IsShown = function() return true end,
+        sourceIcon = {
+            UiMapID = 1453, x = 62.0, y = 44.0, isManualIcon = false,
+            data = { Type = "available", Id = 88002, Name = "Scout Galiaan", QuestData = { Id = 88002, name = "Lost Shipment" } },
+        },
+    }
+    local blizzOfferPin = {
+        normalizedX = 0.30, normalizedY = 0.70,
+        pinTemplate = "QuestOfferPinTemplate",
+        questID = 88003,
+        questTitle = "Call to Arms",
+        IsShown = function() return true end,
+    }
+    _G.QuestieLoader = {
+        ImportModule = function(_, name)
+            if name == "QuestieMap" then
+                return { questIdFrames = { [88001] = { qAvailIcon } } }
+            elseif name == "HBDPins" then
+                return {
+                    EnumerateWorldMapIcons = function()
+                        local list = { qAvailIcon }
+                        local i = 0
+                        return function() i = i + 1; return list[i] end
+                    end,
+                }
+            end
+            return nil
+        end,
+    }
+    _G.C_QuestLine = {
+        GetAvailableQuestLines = function(mapID)
+            if mapID == 1453 then
+                return { { questID = 88004, questName = "Harbor Watch", x = 0.22, y = 0.55, isHidden = false } }
+            end
+            return {}
+        end,
+    }
+    local function makeMap166(pins)
+        return {
+            IsShown = function() return true end,
+            GetMapID = function() return 1453 end,
+            GetCanvas = function() return { GetChildren = function() end } end,
+            EnumerateAllPins = function()
+                local i = 0
+                return function() i = i + 1; return pins[i] end
+            end,
+        }
+    end
+    _G.WorldMapFrame = makeMap166({ blizzOfferPin })
+    _G.BattlefieldMapFrame = makeMap166({ ebfmAvailPin })
+
+    -- 166a: Clicking Questie available (!) icon on WorldMapFrame routes as quest_pickup
+    local okQ, statusQ, poiQ = mpr:HandleMapClick(_G.WorldMapFrame, 1453, 0.42, 0.38, 1000, 700)
+    assertEq(okQ, true, "166a: Clicking Questie available (!) must handle click")
+    assertEq(statusQ, "set", "166a: First click must activate quest_pickup POI")
+    assertEq(poiQ.category, "quest_pickup", "166a: Category must be quest_pickup")
+    assertEq(poiQ.questID, 88001, "166a: questID must be 88001")
+    assertEq(poiQ.name, "The Defias Threat", "166a: Name must be quest title")
+    assertEq(plan166.orderedNodes[1].kind, "map_poi", "166a: map_poi must be injected at Step 1")
+    assertEq(plan166.orderedNodes[1].poiCategory, "quest_pickup", "166a: Injected poiCategory must be quest_pickup")
+    local fmtQ = td:FormatNodeLine(plan166.orderedNodes[1], plan166.graph, snap166)
+    assertTrue(fmtQ:find("Pick up:", 1, true) ~= nil and fmtQ:find("The Defias Threat", 1, true) ~= nil, "166a: TrackerDock format must say Pick up: <quest>")
+
+    -- Shift+click does NOT trigger quest_pickup (preserves Questie Shift+click hide-quest)
+    local okShift, reasonShift = mpr:HandleMapClick(_G.WorldMapFrame, 1453, 0.42, 0.38, 1000, 700, { shiftDown = true })
+    assertEq(okShift, false, "166a: Shift+click on Questie available (!) must NOT steal click")
+
+    -- Proximity alone must NOT clear quest_pickup
+    assertEq(mpr:CheckArrival(poiQ.loc, nil, true), false, "166a: Proximity must NOT prematurely clear quest_pickup")
+    assertEq(mpr:HasActivePOI(), true, "166a: quest_pickup must stay active at NPC until accepted")
+
+    -- POIAlertBar shows Quest Pickup header & golden ! icon
+    if pab and pab.Refresh then
+        local hPab = pab:Refresh(nil, snap166, 240)
+        assertTrue(hPab > 0, "166a: POIAlertBar must be visible for quest_pickup")
+        if pab.frame and pab.frame.header and pab.frame.header.Text and pab.frame.header.Text.GetText then
+            assertEq(pab.frame.header.Text:GetText(), "Quest Pickup", "166a: POIAlertBar header must be 'Quest Pickup'")
+        elseif pab.frame and pab.frame.header and pab.frame.header.Text and pab.frame.header.Text.text ~= nil then
+            assertEq(pab.frame.header.Text.text, "Quest Pickup", "166a: POIAlertBar header must be 'Quest Pickup'")
+        end
+    end
+
+    -- 166b: OnQuestAccepted auto-clears quest_pickup and resumes prior route
+    assertEq(mpr:OnQuestAccepted(88001), true, "166b: OnQuestAccepted(88001) must clear active quest_pickup")
+    assertEq(mpr:HasActivePOI(), false, "166b: _activePOI must be nil after OnQuestAccepted")
+    assertEq(plan166.orderedNodes[1].id, "turnin:777", "166b: Prior route must resume after OnQuestAccepted")
+
+    -- 166c: EBFM available quest pin on Shift+M BattlefieldMapFrame toggles on & off
+    local okE, stE, poiE = mpr:HandleMapClick(_G.BattlefieldMapFrame, 1453, 0.62, 0.44, 1000, 700)
+    assertEq(okE, true, "166c: Clicking EBFM available quest pin on BattlefieldMapFrame must route")
+    assertEq(stE, "set", "166c: First click activates")
+    assertEq(poiE.questID, 88002, "166c: EBFM pin questID must be 88002")
+    local okE2, stE2 = mpr:HandleMapClick(_G.BattlefieldMapFrame, 1453, 0.62, 0.44, 1000, 700)
+    assertEq(okE2 and stE2 == "cleared", true, "166c: Second click toggles off")
+
+    -- 166d: Blizzard QuestOfferPinTemplate + C_QuestLine.GetAvailableQuestLines
+    local okB, stB, poiB = mpr:HandleMapClick(_G.WorldMapFrame, 1453, 0.30, 0.70, 1000, 700)
+    assertEq(okB and stB == "set" and poiB.questID == 88003 and poiB.name == "Call to Arms", true,
+        "166d: Clicking Blizzard QuestOfferPinTemplate must route to quest 88003")
+    -- InjectPOIStep auto-clears if quest becomes active in snapshot
+    snap166.activeQuests[88003] = { questID = 88003, isComplete = false }
+    mpr:InjectPOIStep(plan166, snap166)
+    assertEq(mpr:HasActivePOI(), false, "166d: InjectPOIStep must auto-clear quest_pickup once active in snapshot")
+
+    local okQL, stQL, poiQL = mpr:HandleMapClick(_G.WorldMapFrame, 1453, 0.22, 0.55, 1000, 700)
+    assertEq(okQL and stQL == "set" and poiQL.questID == 88004 and poiQL.name == "Harbor Watch", true,
+        "166d: Clicking C_QuestLine available quest must route to quest 88004")
+
+    -- Restore
+    _G.QuestieLoader = savedQL
+    _G.C_QuestLine = savedQuestLine
+    _G.C_AreaPoiInfo = savedArea
+    _G.WorldMapFrame = savedWM
+    _G.BattlefieldMapFrame = savedBFM
+    _G.UnitOnTaxi = savedUnitOnTaxi
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    mpr._activePOI = savedActivePOI
+    CR.Config.charDb.activeMapPOI = savedCharPOI
+    eb.DispatchPlan = savedDispatch
+    mpr._extraPOISources = savedExtra
+end
+
+-- [Test 167] Timbermaw Hold -> Winterfall Runners must walk out south, NOT teleport to Moonglade
+print("[Test 167] Timbermaw Hold -> Winterfall Runners must walk out (no Moonglade teleport loop)...")
+do
+    local net = CR.Navigation.TravelNetwork
+    local oracle = CR.Navigation.TravelOracle
+    local p1414 = net:ToWorldPos({ uiMapID = 1414, mapX = 52.29, mapY = 22.34, coordSpace = "map" })
+    local dest5087 = net:ToWorldPos({ uiMapID = 1448, mapX = 60.23, mapY = 5.75, coordSpace = "map" })
+
+    for _, rep in ipairs({ 0, -3000 }) do
+        local snap167 = {
+            flavor = "forever",
+            faction = "Alliance",
+            classFile = "DRUID",
+            level = 59,
+            reputations = { [576] = rep },
+            knownSpells = { [18960] = true },
+            knownFlightNodes = { [49] = true, [52] = true, [65] = true, [62] = true },
+        }
+        local est = net:EstimateGeodesicWalkYards(p1414, dest5087, snap167)
+        assertTrue(type(est) == "number" and est > 0 and est < 2500,
+            string.format("167 (rep=%d): Timbermaw Hold -> northern Felwood walk estimate must be finite (got %s)", rep, tostring(est)))
+        local j = oracle:PlanJourney(p1414, dest5087, snap167)
+        assertTrue(j ~= nil and j.mode ~= "teleport_moonglade",
+            string.format("167 (rep=%d): Inside Timbermaw Hold must NOT teleport to Moonglade (got mode=%s)", rep, tostring(j and j.mode)))
+        assertEq(j.mode, "walk",
+            string.format("167 (rep=%d): Inside Timbermaw Hold -> Winterfall Runners must walk directly (got %s)", rep, tostring(j.mode)))
+        assertEq(j.legs[1].kind, "walk", "167: First leg must be walk")
+    end
+
+    -- Verify outside Timbermaw Hold in Felwood with Unfriendly rep remains blocked to Winterspring
+    local pFelOutside = net:ToWorldPos({ uiMapID = 1448, mapX = 60.23, mapY = 5.75, coordSpace = "map" })
+    local pWsOutside = net:ToWorldPos({ uiMapID = 1452, mapX = 62.3, mapY = 36.6, coordSpace = "map" })
+    local snapUnfriendly = {
+        flavor = "forever",
+        faction = "Alliance",
+        classFile = "DRUID",
+        level = 59,
+        reputations = { [576] = -3000 },
+    }
+    assertEq(net:EstimateGeodesicWalkYards(pFelOutside, pWsOutside, snapUnfriendly), false,
+        "167: Outside Timbermaw Hold, Felwood -> Winterspring with rep[576]=-3000 must stay blocked")
+end
+
+-- [Test 168] Gray non-prereq quests (Delicate Instruments / Stolen Enchanting Supplies) excluded for lvl 22
+print("[Test 168] Gray non-prereq Goldshire quests excluded in Auto leveling mode at lvl 22...")
+do
+    local cm = CR.Solver.CostModel
+    local solver = CR.Solver.RouteSolver
+    local qg = CR.Graph.QuestGraph
+    local lc = CR.Graph.LiveCollapse
+
+    local snap168 = {
+        flavor = "forever",
+        faction = "Alliance",
+        level = 22,
+        xpPct = 0.25,
+        position = { uiMapID = 1429, instanceID = 0, x = -9464, y = 62, mapX = 42.1, mapY = 65.9, _isWorld = true },
+        activeQuests = {},
+        completedQuests = {},
+    }
+    local recs = {
+        {
+            questID = 91723, name = "Delicate Instruments", minLevel = 6, questLevel = 8, rewardXP = 0,
+            starters = { { uiMapID = 1429, instanceID = 0, mapX = 42.1, mapY = 65.9, x = -9464, y = 62, _isWorld = true } },
+            finishers = { { uiMapID = 1429, instanceID = 0, mapX = 42.1, mapY = 65.9, x = -9464, y = 62, _isWorld = true } },
+            objectives = { { index = 1, kind = "item", count = 5, locations = { { uiMapID = 1429, instanceID = 0, mapX = 43.0, mapY = 67.0, x = -9500, y = 40, _isWorld = true } } } },
+        },
+        {
+            questID = 91724, name = "Delicate Instruments", minLevel = 7, questLevel = 10, rewardXP = 0,
+            prereqsOneOf = { 91723 },
+            starters = { { uiMapID = 1429, instanceID = 0, mapX = 42.1, mapY = 65.9, x = -9464, y = 62, _isWorld = true } },
+            finishers = { { uiMapID = 1429, instanceID = 0, mapX = 42.1, mapY = 65.9, x = -9464, y = 62, _isWorld = true } },
+            objectives = { { index = 1, kind = "item", count = 1, locations = { { uiMapID = 1429, instanceID = 0, mapX = 44.0, mapY = 68.0, x = -9520, y = 20, _isWorld = true } } } },
+        },
+        {
+            questID = 91725, name = "Stolen Enchanting Supplies", minLevel = 7, questLevel = 10, rewardXP = 0,
+            starters = { { uiMapID = 1429, instanceID = 0, mapX = 42.2, mapY = 66.0, x = -9466, y = 60, _isWorld = true } },
+            finishers = { { uiMapID = 1429, instanceID = 0, mapX = 42.2, mapY = 66.0, x = -9466, y = 60, _isWorld = true } },
+            objectives = { { index = 1, kind = "item", count = 4, locations = { { uiMapID = 1429, instanceID = 0, mapX = 43.2, mapY = 67.2, x = -9505, y = 35, _isWorld = true } } } },
+        },
+        {
+            questID = 99921, name = "Elwynn Level 21 Task", minLevel = 19, questLevel = 21, rewardXP = 1650,
+            starters = { { uiMapID = 1429, instanceID = 0, mapX = 42.3, mapY = 66.1, x = -9468, y = 58, _isWorld = true } },
+            finishers = { { uiMapID = 1429, instanceID = 0, mapX = 42.3, mapY = 66.1, x = -9468, y = 58, _isWorld = true } },
+            objectives = { { index = 1, kind = "kill", count = 6, locations = { { uiMapID = 1429, instanceID = 0, mapX = 44.5, mapY = 68.5, x = -9530, y = 10, _isWorld = true } } } },
+        },
+    }
+    local xp1, meta1 = cm:ComputeEffectiveQuestXP(recs[1], 22, snap168, nil, false)
+    local xp3, meta3 = cm:ComputeEffectiveQuestXP(recs[3], 22, snap168, nil, false)
+    assertEq(xp1, 0, "168a: Delicate Instruments XP must be 0 at lvl 22")
+    assertEq(meta1.isGrey, true, "168a: Delicate Instruments meta.isGrey must be true even when rawXP == 0")
+    assertEq(xp3, 0, "168a: Stolen Enchanting Supplies XP must be 0 at lvl 22")
+    assertEq(meta3.isGrey, true, "168a: Stolen Enchanting Supplies meta.isGrey must be true even when rawXP == 0")
+
+    local graph168 = qg:New():BuildFromRecords(recs)
+    local collapsed168 = lc:Collapse(graph168, snap168, nil, nil, {})
+    local clusters168 = CR.Graph.SpatialCluster:Build(collapsed168, false)
+    local plan168 = solver:CreateSolveJob(collapsed168, clusters168, snap168, { mode = "auto", autoPreset = "leveling" }, CR.Navigation.TravelOracle):RunToCompletion()
+    local routed = {}
+    for _, n in ipairs(plan168.orderedNodes or {}) do
+        routed[n.questID] = true
+    end
+    assertEq(routed[99921], true, "168b: Level 21 quest must be routed")
+    assertEq(routed[91723], nil, "168b: Gray non-prereq 91723 Delicate Instruments must NOT be routed at lvl 22")
+    assertEq(routed[91724], nil, "168b: Gray followup 91724 Delicate Instruments must NOT be routed at lvl 22")
+    assertEq(routed[91725], nil, "168b: Gray non-prereq 91725 Stolen Enchanting Supplies must NOT be routed at lvl 22")
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

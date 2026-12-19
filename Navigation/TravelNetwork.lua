@@ -2220,6 +2220,20 @@ function TravelNetwork:BuildCrossingGraph(instanceID, timbermawBlocked)
     return built
 end
 
+local TIMBERMAW_EXITS = {
+    [1448] = { x = 7091.2, y = -2118.8 }, -- Felwood
+    [1450] = { x = 7380.1, y = -2206.9 }, -- Moonglade
+    [1452] = { x = 6897.5, y = -2301.8 }, -- Winterspring
+}
+
+local function IsInsideTimbermawTunnel(wPos)
+    if not wPos or (wPos.instanceID or 1) ~= 1 then return false end
+    local x, y = wPos.x, wPos.y
+    if type(x) ~= "number" or type(y) ~= "number" then return false end
+    return (wPos.uiMapID == 1414 or wPos.uiMapID == nil)
+        and x >= 6860 and x <= 7420 and y >= -2360 and y <= -2060
+end
+
 --- Estimates cross-zone walking distance (yards) through valid zone-border crossings.
 -- Returns yards (number), false (disconnected on foot / blocked by rep/cliff), or nil (fall back to Euclidean).
 function TravelNetwork:EstimateGeodesicWalkYards(fromPos, toPos, snapshot)
@@ -2240,6 +2254,47 @@ function TravelNetwork:EstimateGeodesicWalkYards(fromPos, toPos, snapshot)
     local graph = self:BuildCrossingGraph(instA, timbermawBlocked)
 
     local geo = CR.Navigation and CR.Navigation.GeodesicGraph
+    if IsInsideTimbermawTunnel(wFrom) then
+        if geo and type(geo.InferZoneForWorldPos) == "function" and (not toZone or not (graph and graph.byZone and graph.byZone[toZone])) then
+            toZone = geo:InferZoneForWorldPos(instA, wTo.x, wTo.y, 450) or toZone
+        end
+        local directExit = toZone and TIMBERMAW_EXITS[toZone] or nil
+        if directExit then
+            return CrossingEuclidean(wFrom.x, wFrom.y, directExit.x, directExit.y) * 1.15
+                + CrossingEuclidean(directExit.x, directExit.y, wTo.x, wTo.y) * 1.12
+        end
+        local toIdxsTm = toZone and graph and graph.byZone and graph.byZone[toZone] or nil
+        if toIdxsTm and #toIdxsTm > 0 then
+            local verts, distM = graph.verts, graph.dist
+            local bestTm = math.huge
+            for exitMap, ex in pairs(TIMBERMAW_EXITS) do
+                local exIdxs = graph.byZone and graph.byZone[exitMap] or nil
+                if exIdxs and #exIdxs > 0 then
+                    local dToExit = CrossingEuclidean(wFrom.x, wFrom.y, ex.x, ex.y) * 1.15
+                    for i = 1, #exIdxs do
+                        local si = exIdxs[i]
+                        local vs = verts[si]
+                        local dStart = dToExit + CrossingEuclidean(ex.x, ex.y, vs.x, vs.y) * 1.08
+                        if dStart < bestTm then
+                            local row = distM[si]
+                            for j = 1, #toIdxsTm do
+                                local ei = toIdxsTm[j]
+                                local mid = row[ei]
+                                if mid < math.huge then
+                                    local ve = verts[ei]
+                                    local cand = dStart + mid + CrossingEuclidean(ve.x, ve.y, wTo.x, wTo.y) * 1.08
+                                    if cand < bestTm then bestTm = cand end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            if bestTm < math.huge then
+                return bestTm
+            end
+        end
+    end
     if geo and type(geo.InferZoneForWorldPos) == "function" then
         if not fromZone or not (graph and graph.byZone and graph.byZone[fromZone]) then
             fromZone = geo:InferZoneForWorldPos(instA, wFrom.x, wFrom.y, 450) or fromZone

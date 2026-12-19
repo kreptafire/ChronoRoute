@@ -10,6 +10,7 @@ RoutePickerPanel._sortBy = "recommended"
 RoutePickerPanel._view = "zones"
 RoutePickerPanel._showAllDungeons = false
 RoutePickerPanel._dungeonPage = 1
+RoutePickerPanel._zonePage = 1
 
 local SORT_SPECS = {
     { id = "recommended", label = "Rec" },
@@ -51,7 +52,7 @@ end
 function RoutePickerPanel:EnsureFrame()
     if self.frame or not _G.CreateFrame or not _G.UIParent then return self.frame end
 
-    local f = CR.UI.Shared.CreateStandardWindow("ChronoRoutePickerPanel", "ChronoRoute — Routes & Dungeons", 424, 478, {
+    local f = CR.UI.Shared.CreateStandardWindow("ChronoRoutePickerPanel", "ChronoRoute — Routes & Dungeons", 424, 504, {
         bgAlpha = 0.95,
         titleX = 14,
         titleY = -10,
@@ -128,7 +129,8 @@ function RoutePickerPanel:EnsureFrame()
         sb:SetText(spec.label)
         sb:SetScript("OnClick", function()
             RoutePickerPanel._sortBy = spec.id
-            RoutePickerPanel:Refresh(CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph)
+            RoutePickerPanel._zonePage = 1
+            RoutePickerPanel:Refresh(CR.lastSnapshot, nil)
         end)
         f.sortBtns[spec.id] = sb
     end
@@ -147,33 +149,38 @@ function RoutePickerPanel:EnsureFrame()
     f.allDungeonsBtn = allDungeonsBtn
 
     local prevPageBtn = _G.CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    prevPageBtn:SetSize(24, 18)
-    prevPageBtn:SetPoint("LEFT", allDungeonsBtn, "RIGHT", 18, 0)
+    prevPageBtn:SetSize(28, 20)
+    prevPageBtn:SetPoint("BOTTOM", f, "BOTTOM", -44, 10)
     prevPageBtn:SetText("<")
     prevPageBtn:SetScript("OnClick", function()
-        RoutePickerPanel._dungeonPage = math.max(1, (RoutePickerPanel._dungeonPage or 1) - 1)
-        RoutePickerPanel:Refresh(CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph)
+        if RoutePickerPanel._view == "dungeons" then
+            RoutePickerPanel._dungeonPage = math.max(1, (RoutePickerPanel._dungeonPage or 1) - 1)
+        else
+            RoutePickerPanel._zonePage = math.max(1, (RoutePickerPanel._zonePage or 1) - 1)
+        end
+        RoutePickerPanel:Refresh(CR.lastSnapshot, nil)
     end)
-    prevPageBtn:Hide()
     f.prevPageBtn = prevPageBtn
 
     local pageTxt = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    pageTxt:SetPoint("LEFT", prevPageBtn, "RIGHT", 4, 0)
-    pageTxt:SetWidth(38)
+    pageTxt:SetPoint("LEFT", prevPageBtn, "RIGHT", 6, 0)
+    pageTxt:SetWidth(48)
     pageTxt:SetJustifyH("CENTER")
     pageTxt:SetText("1/1")
-    pageTxt:Hide()
     f.pageTxt = pageTxt
 
     local nextPageBtn = _G.CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    nextPageBtn:SetSize(24, 18)
-    nextPageBtn:SetPoint("LEFT", pageTxt, "RIGHT", 4, 0)
+    nextPageBtn:SetSize(28, 20)
+    nextPageBtn:SetPoint("LEFT", pageTxt, "RIGHT", 6, 0)
     nextPageBtn:SetText(">")
     nextPageBtn:SetScript("OnClick", function()
-        RoutePickerPanel._dungeonPage = (RoutePickerPanel._dungeonPage or 1) + 1
-        RoutePickerPanel:Refresh(CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph)
+        if RoutePickerPanel._view == "dungeons" then
+            RoutePickerPanel._dungeonPage = (RoutePickerPanel._dungeonPage or 1) + 1
+        else
+            RoutePickerPanel._zonePage = (RoutePickerPanel._zonePage or 1) + 1
+        end
+        RoutePickerPanel:Refresh(CR.lastSnapshot, nil)
     end)
-    nextPageBtn:Hide()
     f.nextPageBtn = nextPageBtn
 
     local statusTxt = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
@@ -282,6 +289,11 @@ function RoutePickerPanel:EnsureFrame()
                     _G.GameTooltip:AddLine(prefix .. tostring(sq.name), 1, 1, 1, true)
                 end
             end
+            if opt.isUnvisited and opt.hasBreadcrumb and opt.breadcrumbName then
+                _G.GameTooltip:AddLine(" ")
+                _G.GameTooltip:AddLine(string.format("Breadcrumb: %s (%s)",
+                    tostring(opt.breadcrumbName), tostring(opt.breadcrumbFromZone or "nearby")), 0.45, 0.85, 1.0, true)
+            end
             _G.GameTooltip:AddLine(" ")
             _G.GameTooltip:AddLine("Click to start here (resumes full Auto when finished).", 0.75, 0.75, 0.75, true)
             _G.GameTooltip:Show()
@@ -311,7 +323,6 @@ function RoutePickerPanel:Refresh(snapshot, graph, collapsed, clusters)
     snapshot = snapshot or CR.lastSnapshot
         or (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetCharacterSnapshot())
         or {}
-    graph = graph or (CR.currentPlan and CR.currentPlan.graph) or nil
 
     local prefID, prefName = nil, nil
     if CR.Config and CR.Config.GetPreferredStartZone then
@@ -322,6 +333,7 @@ function RoutePickerPanel:Refresh(snapshot, graph, collapsed, clusters)
     local selectedDungeonID = CR.Config and CR.Config.Get and CR.Config:Get("selectedDungeonID") or nil
 
     local isDungeons = (self._view == "dungeons")
+    local evalGraph = isDungeons and (graph or (CR.currentPlan and CR.currentPlan.graph)) or graph
     if f.zonesTabBtn and f.zonesTabBtn.SetEnabled then f.zonesTabBtn:SetEnabled(isDungeons) end
     if f.dungeonsTabBtn and f.dungeonsTabBtn.SetEnabled then f.dungeonsTabBtn:SetEnabled(not isDungeons) end
     for id, sb in pairs(f.sortBtns or {}) do
@@ -334,19 +346,19 @@ function RoutePickerPanel:Refresh(snapshot, graph, collapsed, clusters)
             f.allDungeonsBtn:SetText(self._showAllDungeons and "Show: All" or "Show All")
         end
     end
-    if f.prevPageBtn and f.prevPageBtn.SetShown then f.prevPageBtn:SetShown(isDungeons) end
-    if f.pageTxt and f.pageTxt.SetShown then f.pageTxt:SetShown(isDungeons) end
-    if f.nextPageBtn and f.nextPageBtn.SetShown then f.nextPageBtn:SetShown(isDungeons) end
+    if f.prevPageBtn and f.prevPageBtn.SetShown then f.prevPageBtn:SetShown(true) end
+    if f.pageTxt and f.pageTxt.SetShown then f.pageTxt:SetShown(true) end
+    if f.nextPageBtn and f.nextPageBtn.SetShown then f.nextPageBtn:SetShown(true) end
 
+    local zoneOptions, zoneMeta = nil, nil
+    if ro and ro.BuildZoneOptions then
+        zoneOptions, zoneMeta = ro:BuildZoneOptions(snapshot, graph, collapsed, clusters, CR.Navigation and CR.Navigation.TravelOracle, {
+            sortBy = self._sortBy,
+            maxOptions = 0,
+        })
+    end
     if f.turninsBtn and f.turninsBtn.SetText then
-        local rc = 0
-        if ro and ro.BuildZoneOptions then
-            local _, meta = ro:BuildZoneOptions(snapshot, graph, collapsed, clusters, CR.Navigation and CR.Navigation.TravelOracle, {
-                sortBy = self._sortBy,
-                maxOptions = self.MAX_ROWS,
-            })
-            rc = (meta and meta.readyTurninCount) or 0
-        end
+        local rc = (zoneMeta and zoneMeta.readyTurninCount) or 0
         f.turninsBtn:SetText(rc > 0 and string.format("Turn In All (%d)", rc) or "Turn In All")
     end
 
@@ -368,12 +380,12 @@ function RoutePickerPanel:Refresh(snapshot, graph, collapsed, clusters)
         elseif isDungeons then
             f.statusTxt:SetText("Current: Best Overall (Full Auto) — Pick a dungeon to prep:")
         else
-            f.statusTxt:SetText("Current: Best Overall (Full Auto) — Pick a zone to start there:")
+            f.statusTxt:SetText(string.format("All Level Zones (%d) — Pick a zone to start there:", #(zoneOptions or {})))
         end
     end
 
     if isDungeons then
-        local list = dp:ListDungeons(snapshot, graph, { includeAll = self._showAllDungeons == true })
+        local list = dp:ListDungeons(snapshot, evalGraph, { includeAll = self._showAllDungeons == true })
         self._lastDungeons = list
         local perPage = self.MAX_ROWS
         local totalPages = math.max(1, math.ceil(#list / perPage))
@@ -416,15 +428,20 @@ function RoutePickerPanel:Refresh(snapshot, graph, collapsed, clusters)
         return list
     end
 
-    local options, _ = ro:BuildZoneOptions(snapshot, graph, collapsed, clusters, CR.Navigation and CR.Navigation.TravelOracle, {
-        sortBy = self._sortBy,
-        maxOptions = self.MAX_ROWS,
-    })
+    local options = zoneOptions or {}
     self._lastOptions = options
+    local perPage = self.MAX_ROWS
+    local totalPages = math.max(1, math.ceil(#options / perPage))
+    local page = math.max(1, math.min(totalPages, self._zonePage or 1))
+    self._zonePage = page
+    if CR.UI.Shared and CR.UI.Shared.UpdatePagerButtons then
+        CR.UI.Shared.UpdatePagerButtons(f.pageTxt, f.prevPageBtn, f.nextPageBtn, page, totalPages)
+    end
 
+    local startIdx = (page - 1) * perPage
     for i = 1, self.MAX_ROWS do
         local row = f.rows[i]
-        local opt = options[i]
+        local opt = options[startIdx + i]
         if row then
             row._dungeon = nil
             if opt then
@@ -433,7 +450,8 @@ function RoutePickerPanel:Refresh(snapshot, graph, collapsed, clusters)
                 row.titleTxt:SetText(tostring(opt.zoneName or ("Zone " .. tostring(opt.uiMapID))) .. tagStr)
                 row.rateTxt:SetText(string.format("%s · %s", ro:FormatXPPerHour(opt.xpPerHour), ro:FormatGoldPerHour(opt.copperPerHour)))
                 local travelStr = (opt.travelToStartSec or 0) <= 15 and "Here" or (ro:FormatDuration(opt.travelToStartSec) .. " travel")
-                row.infoTxt:SetText(string.format("%s · %s · %s zone total", FormatQuestBreakdown(opt), travelStr, ro:FormatDuration(opt.durationSec)))
+                local bcSuffix = (opt.isUnvisited and opt.hasBreadcrumb) and " · Breadcrumb" or ""
+                row.infoTxt:SetText(string.format("%s · %s · %s total%s", FormatQuestBreakdown(opt), travelStr, ro:FormatDuration(opt.durationSec), bcSuffix))
                 ApplyRowStyle(row, opt.isSelected == true)
                 row:Show()
             else

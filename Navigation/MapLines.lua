@@ -24,6 +24,7 @@ MapLines.UPDATE_INTERVAL = 0.066 -- ~15 Hz for smooth, low-overhead real-time gu
 MapLines.ROUTE_STYLES = {
     walk           = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "1", iconTexture = "Interface\\Icons\\INV_Boots_05", iconCrop = true },
     pickup         = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "!", ringOnly = true },
+    quest_pickup   = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "!", ringOnly = true },
     turnin         = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "?", ringOnly = true },
     objective      = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "",  ringOnly = true },
     pickup_overlay = { color = { 0.32, 0.92, 1.00, 0.95 }, markerColor = { 0.32, 0.92, 1.00, 1.0 }, dashed = true,  dashPx = 10, badge = "!", ringOnly = true },

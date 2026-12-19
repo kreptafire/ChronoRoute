@@ -52,6 +52,7 @@ Automation\ClassTrainerRouting.lua
 Automation\HearthstoneRouting.lua
 Automation\DeathRouting.lua
 Automation\MapPOIRouting.lua
+Automation\BtWQuestsBridge.lua
 UI\SharedUI.lua
 UI\XPBuffBar.lua
 UI\DungeonRecommendBar.lua

@@ -1635,7 +1635,14 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                 if not tpCache then tpCache = {}; graph._scalarTpCache = tpCache; graph._scalarTpCount = 0 end
                 for _, tp in ipairs(CollectAvailableTeleports(net, snapshot)) do
                     local wTp = net:ToWorldPos(tp.to)
-                    local sameZoneTp = wFrom.uiMapID and tp.to.uiMapID and wFrom.uiMapID == tp.to.uiMapID and DistYards(wFrom, wTp) < 1200
+                    local sameZoneTp = wTp and wFrom.instanceID == wTp.instanceID
+                        and DistYards(wFrom, wTp) < 1200
+                        and (
+                            (wFrom.uiMapID and tp.to.uiMapID and wFrom.uiMapID == tp.to.uiMapID)
+                            or wFrom.uiMapID == 1414
+                            or wFrom.uiMapID == 1415
+                            or wFrom.uiMapID == nil
+                        )
                     if wTp and not sameZoneTp then
                         if wTp.instanceID == wTo.instanceID and not IsBlockedByTeldrassilCliff(wTp, wTo) then
                             local directOnward = DirectWalkSeconds(wTp, wTo, speed, snapshot)
@@ -1781,7 +1788,14 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
 
                 for _, tp in ipairs(CollectAvailableTeleports(net, snapshot)) do
                     local wTp = net:ToWorldPos(tp.to)
-                    local sameZoneTp = wFrom.uiMapID and tp.to.uiMapID and wFrom.uiMapID == tp.to.uiMapID and DistYards(wFrom, wTp) < 1200
+                    local sameZoneTp = wTp and wFrom.instanceID == wTp.instanceID
+                        and DistYards(wFrom, wTp) < 1200
+                        and (
+                            (wFrom.uiMapID and tp.to.uiMapID and wFrom.uiMapID == tp.to.uiMapID)
+                            or wFrom.uiMapID == 1414
+                            or wFrom.uiMapID == 1415
+                            or wFrom.uiMapID == nil
+                        )
                     if wTp and not sameZoneTp then
                         if wTp.instanceID == wTo.instanceID and not IsBlockedByTeldrassilCliff(wTp, wTo) then
                             local directOnward = DirectWalkSeconds(wTp, wTo, speed, snapshot)

@@ -336,6 +336,59 @@ local function BuildClusterOrder(clusters, fromPos, snapshot, config, oracle, co
         end
         if #prefScored > 0 then
             prefStatus = "active"
+            local hasActiveInPref = false
+            local activeQuests = snapshot and snapshot.activeQuests or {}
+            local prefEntryCluster = prefScored[1].cluster
+            for _, entry in ipairs(prefScored) do
+                for qID in pairs((entry.cluster and entry.cluster.quests) or {}) do
+                    if activeQuests[qID] then
+                        hasActiveInPref = true
+                        break
+                    end
+                end
+                if hasActiveInPref then break end
+            end
+            local playerMapID = fromPos and fromPos.uiMapID or nil
+            local bestBC = nil
+            if (not hasActiveInPref or playerMapID ~= prefZone) and fromPos and oracle and oracle.EstimateTravelSeconds then
+                local tDirectToPref = oracle:EstimateTravelSeconds(fromPos, prefEntryCluster, snapshot) or 0
+                local bestBCScore = math.huge
+                for _, entry in ipairs(otherScored) do
+                    local c = entry.cluster
+                    local hasBreadcrumb = false
+                    for _, node in ipairs((c and c.nodes) or {}) do
+                        if node and node.kind == "pickup" and node.questID then
+                            local qRec = (c.quests and c.quests[node.questID]) or (collapsed and collapsed.graph and collapsed.graph.quests and collapsed.graph.quests[node.questID])
+                            local st = collapsed and collapsed.nodeStates and collapsed.nodeStates[node.id]
+                            if qRec and not qRec.isDungeon and not qRec.isRepeatable and not qRec.isSeasonalEvent
+                                and #(qRec.objectives or {}) == 0
+                                and qRec.starters and qRec.starters[1] and qRec.starters[1].uiMapID ~= prefZone
+                                and qRec.finishers and qRec.finishers[1] and qRec.finishers[1].uiMapID == prefZone
+                                and (not st or st.status == "ready")
+                                and not activeQuests[node.questID]
+                                and not (CR.IsQuestCompleted and CR.IsQuestCompleted(node.questID, snapshot))
+                            then
+                                hasBreadcrumb = true
+                                break
+                            end
+                        end
+                    end
+                    if hasBreadcrumb then
+                        local tToBC = oracle:EstimateTravelSeconds(fromPos, c, snapshot) or math.huge
+                        local tBCToPref = oracle:EstimateTravelSeconds(c, prefEntryCluster, snapshot) or math.huge
+                        local totalBC = tToBC + tBCToPref
+                        local sameZone = (c.uiMapID ~= nil and c.uiMapID == playerMapID)
+                        if (totalBC <= (tDirectToPref + 240) or sameZone) and totalBC < bestBCScore then
+                            bestBCScore = totalBC
+                            bestBC = c
+                        end
+                    end
+                end
+                if bestBC then
+                    ordered[#ordered + 1] = bestBC
+                    macroBonus[bestBC] = -26000
+                end
+            end
             for _, entry in ipairs(prefScored) do
                 if #ordered >= 25 then break end
                 local c = entry.cluster
@@ -346,8 +399,10 @@ local function BuildClusterOrder(clusters, fromPos, snapshot, config, oracle, co
             for _, entry in ipairs(otherScored) do
                 if #ordered >= 25 then break end
                 local c = entry.cluster
-                ordered[#ordered + 1] = c
-                macroBonus[c] = (macroSpan > 1e-6) and (-12 * ((entry.score - minMacro) / macroSpan)) or 0
+                if c ~= bestBC then
+                    ordered[#ordered + 1] = c
+                    macroBonus[c] = (macroSpan > 1e-6) and (-12 * ((entry.score - minMacro) / macroSpan)) or 0
+                end
             end
             return ordered, nil, nil, macroBonus, prefStatus, activeChapter, horizonChapters
         else
@@ -2656,7 +2711,7 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                     -- Pass-by '!' weaving: if the player will ride right past an eligible level-appropriate pickup (already planned later or whose work lies in the upcoming <=1200y corridor), grab it on the way
                     local pLvlPass = (snapshot and snapshot.level) or 1
                     local qLvlPass = rec.questLevel or rec.minLevel or pLvlPass
-                    local isOkPassLevel = (qLvlPass - pLvlPass) <= 3 and not (strictOutdoor and rec.isElite == true and not (snapshot and snapshot.inGroup))
+                    local isOkPassLevel = (not isSkippedGrey) and (qLvlPass - pLvlPass) <= 3 and not (strictOutdoor and rec.isElite == true and not (snapshot and snapshot.inGroup))
                     local existingPassIdx = findIndexByID(pNode.id)
                     local withinCorridorWork = existingPassIdx ~= nil
                     if not withinCorridorWork and #orderedNodes >= 1 then
@@ -4061,6 +4116,11 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                 end
             end
         else
+            local activeQCand = snapshot and snapshot.activeQuests
+            local cmCand = CR.Solver and CR.Solver.CostModel
+            local cqpCand = CR.Solver and CR.Solver.ClassQuestPlanner
+            local cqpOnCand = cqpCand and cqpCand:IsEnabled(config)
+            local pLvlCand = (snapshot and snapshot.level) or 1
             for _, c in ipairs(orderedClusters) do
                 for _, node in ipairs(c.nodes or {}) do
                     local qRec = node.questID and collapsed.graph.quests[node.questID]
@@ -4068,6 +4128,22 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                         (qRec and qRec.isDungeon and (node.kind ~= "turnin" or node.isInteriorFinisher or qRec.hasInteriorFinisher))
                         or ((node.kind == "objective" or node.kind == "turnin") and #(node.locations or {}) == 0)
                     )
+                    if not skipOutdoor and strictOutdoor and node.kind == "pickup" and qRec
+                        and not (activeQCand and activeQCand[node.questID])
+                        and node.questID ~= autoPrioID
+                        and cmCand and cmCand.ComputeEffectiveQuestXP
+                    then
+                        local _, xpMeta = cmCand:ComputeEffectiveQuestXP(qRec, pLvlCand, snapshot, nil, false)
+                        if xpMeta and xpMeta.isGrey then
+                            local isCritClass = cqpOnCand
+                                and cqpCand:EvaluateTiming(qRec, pLvlCand, false, node.questID) == "active_critical"
+                            local isBridge = cmCand.IsWorthwhileGreyBridge
+                                and cmCand:IsWorthwhileGreyBridge(qRec, pLvlCand, snapshot, nil, collapsed.graph, 120)
+                            if not isCritClass and not isBridge and not qRec.unlocksGate then
+                                skipOutdoor = true
+                            end
+                        end
+                    end
                     local skipNonClosure = focusedClosureOnly and node.questID and not closureSet[node.questID]
                     if not skipOutdoor and not skipNonClosure and not seenNode[node.id] and not isForbiddenInsideDungeonNode(node) then
                         seenNode[node.id] = true

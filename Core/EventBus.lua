@@ -2097,11 +2097,13 @@ function EventBus:GetOrBuildGraph(snapshot, options)
             end
             table.sort(profParts)
         end
+        local prefZoneID = (CR.Config and CR.Config.GetPreferredStartZone and CR.Config:GetPreferredStartZone()) or ""
         local baseKey = table.concat({
             tostring(snapshot and snapshot.flavor or "forever"),
             tostring(mode),
             tostring(preset),
             tostring(dungeonID),
+            tostring(prefZoneID),
             mapPart,
             tostring(snapshot and snapshot.level or 1),
             tostring(snapshot and snapshot.classFile or ""),
@@ -5638,6 +5640,24 @@ function EventBus:EnsureEventFrame()
             if CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID and arg1 == CR.Config.charDb.manualPinnedQuestID then
                 CR.Config:ClearTargets()
                 CR.Config:Set("mode", "auto")
+            elseif CR.Config.Get and CR.Config:Get("mode") == "target"
+                and CR.Config.charDb and CR.Config.charDb.activeCampaignLabel
+                and type(CR.Config.charDb.targetQuests) == "table" and #CR.Config.charDb.targetQuests > 0
+            then
+                local campSnap = CR.lastSnapshot or {}
+                local allDone = true
+                for _, tqID in ipairs(CR.Config.charDb.targetQuests) do
+                    if tqID ~= arg1 and not (CR.IsQuestCompleted and CR.IsQuestCompleted(tqID, campSnap)) then
+                        allDone = false
+                        break
+                    end
+                end
+                if allDone then
+                    local cLabel = CR.Config.charDb.activeCampaignLabel
+                    CR:Print("Completed " .. tostring(cLabel) .. " — returning to Auto.")
+                    CR.Config:ClearTargets()
+                    CR.Config:Set("mode", "auto")
+                end
             end
             if CR.Config.charDb and CR.Config.charDb.autoPriorityQuestID and arg1 == CR.Config.charDb.autoPriorityQuestID and CR.Config.ClearAutoPriorityQuestID then
                 CR.Config:ClearAutoPriorityQuestID()
@@ -5656,6 +5676,9 @@ function EventBus:EnsureEventFrame()
                 or (type(arg1) == "number" and arg1 > 0 and arg1)
                 or nil
             if acceptedID then
+                if CR.Automation and CR.Automation.MapPOIRouting and CR.Automation.MapPOIRouting.OnQuestAccepted then
+                    CR.Automation.MapPOIRouting:OnQuestAccepted(acceptedID)
+                end
                 EventBus._pendingAcceptedQuests = EventBus._pendingAcceptedQuests or {}
                 EventBus._pendingAcceptedQuests[acceptedID] = true
                 if CR.Config and CR.Config.RemoveSkippedForQuest then
