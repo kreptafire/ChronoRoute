@@ -247,6 +247,13 @@ local function ComputeNativePOISig(qID, mapID)
     return string.format("%d:%.1f:%.1f", m, mx, my), pt
 end
 
+local CONTINENT_OR_WORLD_MAPS = {
+    [946] = true,  -- Cosmic / World
+    [947] = true,  -- Azeroth
+    [1414] = true, -- Kalimdor
+    [1415] = true, -- Eastern Kingdoms
+}
+
 local function PrimaryLoc(node, plan, snapshot)
     if node and node.kind == "objective" and node.questID and NodeLocationsOnlyNativeOrEmpty(node) then
         local existingMap = node.locations and node.locations[1] and node.locations[1].uiMapID
@@ -260,18 +267,43 @@ local function PrimaryLoc(node, plan, snapshot)
         if activeInfo and activeInfo.isComplete == true then
             local existingLoc = node.locations and node.locations[1]
             if not (existingLoc and existingLoc.isDungeonEntrance == true) then
-                local _, livePt = ComputeNativePOISig(node.questID, nil)
+                local existingMap = existingLoc and existingLoc.uiMapID
+                local _, livePt = nil, nil
+                if existingMap and not CONTINENT_OR_WORLD_MAPS[existingMap] then
+                    _, livePt = ComputeNativePOISig(node.questID, existingMap)
+                end
                 if not livePt then
-                    local targetMap = (existingLoc and existingLoc.uiMapID) or (snapshot and snapshot.position and snapshot.position.uiMapID)
+                    _, livePt = ComputeNativePOISig(node.questID, nil)
+                end
+                if not livePt then
+                    local targetMap = existingMap or (snapshot and snapshot.position and snapshot.position.uiMapID)
                     _, livePt = ComputeNativePOISig(node.questID, targetMap)
                 end
                 if livePt then
-                    if not existingLoc then
+                    if existingLoc and livePt.uiMapID and CONTINENT_OR_WORLD_MAPS[livePt.uiMapID] then
+                        livePt = nil
+                    elseif not existingLoc then
+                        if livePt.uiMapID and CONTINENT_OR_WORLD_MAPS[livePt.uiMapID]
+                            and CR.Navigation and CR.Navigation.GeodesicGraph
+                            and CR.Navigation.GeodesicGraph.InferZoneForWorldPos
+                        then
+                            local net = CR.Navigation and CR.Navigation.TravelNetwork
+                            local wLive = net and net.ToWorldPos and net:ToWorldPos(livePt) or livePt
+                            if wLive and type(wLive.x) == "number" and type(wLive.y) == "number" then
+                                local inferredMap = CR.Navigation.GeodesicGraph:InferZoneForWorldPos(wLive.instanceID or 1, wLive.x, wLive.y, 450)
+                                if inferredMap then
+                                    livePt.uiMapID = inferredMap
+                                end
+                            end
+                        end
                         return livePt
                     end
+                end
+                if livePt and existingLoc then
                     local d
                     if livePt.uiMapID and existingLoc.uiMapID and livePt.uiMapID ~= existingLoc.uiMapID then
-                        d = math.huge
+                        local net = CR.Navigation and CR.Navigation.TravelNetwork
+                        d = (net and net.PlanarDistance and net:PlanarDistance(existingLoc, livePt)) or math.huge
                     elseif livePt.uiMapID and existingLoc.uiMapID and livePt.uiMapID == existingLoc.uiMapID then
                         local ex = existingLoc.mapX or ((existingLoc.coordSpace == "map" or ((existingLoc.x or 999) <= 100 and (existingLoc.y or 999) <= 100)) and existingLoc.x)
                         local ey = existingLoc.mapY or ((existingLoc.coordSpace == "map" or ((existingLoc.x or 999) <= 100 and (existingLoc.y or 999) <= 100)) and existingLoc.y)
@@ -986,7 +1018,14 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         end
         local suppress = (not isTravelPhase) and (areaRes and areaRes.suppress == true)
         local markerKind = legKind
-        if not isTravelPhase then
+        if isTravelPhase and legKind == "walk" then
+            local nextLeg = journey and journey.legs and journey.legs[(activeLegIdx or 1) + 1]
+            if (activeLeg and activeLeg.flightNode ~= nil) or (nextLeg and nextLeg.kind == "taxi") then
+                markerKind = "taxi"
+            elseif nextLeg and (nextLeg.kind == "boat" or nextLeg.kind == "zeppelin" or nextLeg.kind == "tram" or nextLeg.kind == "portal") then
+                markerKind = nextLeg.kind
+            end
+        elseif not isTravelPhase then
             if first.kind == "bind_hearth" or first.kind == "corpse_run" or first.kind == "spirit_healer"
                 or first.kind == "dead_release" or first.kind == "vendor" or first.kind == "auction" or first.kind == "bank"
                 or first.kind == "prof_trainer" or first.kind == "prof_recipe" or first.kind == "class_trainer"

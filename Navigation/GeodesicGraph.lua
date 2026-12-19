@@ -63,6 +63,19 @@ local CITY_ADJACENT_ZONES = {
     [1456] = 1412, [1412] = 1456, -- Thunder Bluff <-> Mulgore
 }
 
+local CONTINENT_MAPS = {
+    [946] = true,  -- Cosmic / World
+    [947] = true,  -- Azeroth
+    [1414] = true, -- Kalimdor
+    [1415] = true, -- Eastern Kingdoms
+}
+
+local OVERLAPPING_CUSTOM_ZONES = {
+    [2482] = true, -- Mount Hyjal (nested inside Winterspring/Felwood/Ashenvale)
+    [2548] = true, -- Riverglades (nested inside EK border zones)
+    [2652] = true, -- Shen'dralas (nested inside Desolace/Mulgore)
+}
+
 local function EnsureSpatialIndex(instID)
     local pg = CR.PrebuiltGeodesic and CR.PrebuiltGeodesic[instID]
     if type(pg) ~= "table" or not pg.n or pg.n <= 0 then
@@ -209,35 +222,44 @@ local function ScanNearest3(sIdx, instID, x, y, r, uiMapID, outIdx, outD)
     local adjMap = checkMap and CITY_ADJACENT_ZONES[uiMapID] or nil
     local i1, d1, i2, d2, i3, d3 = 0, math.huge, 0, math.huge, 0, math.huge
 
-    for dx = -span, span do
-        local baseKey = (cx0 + dx) * 10000 + cy0
-        for dy = -span, span do
-            local bucket = cells[baseKey + dy]
-            if bucket then
-                for bi = 1, #bucket do
-                    local vi = bucket[bi]
-                    local vx, vy, vm = nx[vi], ny[vi], nm[vi]
-                    if (not checkMap or vm == uiMapID or vm == adjMap or vm == nil)
-                        and (not checkReg or RegionKey(instID, vm, vx, vy) == regPos)
-                    then
-                        local ox, oy = vx - x, vy - y
-                        local dist2 = ox * ox + oy * oy
-                        if dist2 <= r2 then
-                            if dist2 < d1 then
-                                i3, d3 = i2, d2
-                                i2, d2 = i1, d1
-                                i1, d1 = vi, dist2
-                            elseif dist2 < d2 then
-                                i3, d3 = i2, d2
-                                i2, d2 = vi, dist2
-                            elseif dist2 < d3 then
-                                i3, d3 = vi, dist2
+    local function scanPass(filterMap, maxR2, onlyCustomOverlap)
+        local lim2 = maxR2 or r2
+        for dx = -span, span do
+            local baseKey = (cx0 + dx) * 10000 + cy0
+            for dy = -span, span do
+                local bucket = cells[baseKey + dy]
+                if bucket then
+                    for bi = 1, #bucket do
+                        local vi = bucket[bi]
+                        local vx, vy, vm = nx[vi], ny[vi], nm[vi]
+                        if (not filterMap or vm == uiMapID or vm == adjMap or vm == nil)
+                            and (not onlyCustomOverlap or OVERLAPPING_CUSTOM_ZONES[vm] == true)
+                            and (not checkReg or RegionKey(instID, vm, vx, vy) == regPos)
+                        then
+                            local ox, oy = vx - x, vy - y
+                            local dist2 = ox * ox + oy * oy
+                            if dist2 <= lim2 then
+                                if dist2 < d1 then
+                                    i3, d3 = i2, d2
+                                    i2, d2 = i1, d1
+                                    i1, d1 = vi, dist2
+                                elseif dist2 < d2 then
+                                    i3, d3 = i2, d2
+                                    i2, d2 = vi, dist2
+                                elseif dist2 < d3 then
+                                    i3, d3 = vi, dist2
+                                end
                             end
                         end
                     end
                 end
             end
         end
+    end
+
+    scanPass(checkMap, r2, false)
+    if i1 == 0 and checkMap then
+        scanPass(false, math.min(r2, 80 * 80), true)
     end
 
     if i1 == 0 then return 0 end
@@ -354,6 +376,23 @@ function GeodesicGraph:QueryFlightNodeDistance(fpNodeID, targetPos, tmBlocked)
     return nil
 end
 
+function GeodesicGraph:InferZoneForWorldPos(instanceID, x, y, maxRadius)
+    if self._enabled == false or type(x) ~= "number" or type(y) ~= "number" then
+        return nil
+    end
+    local gInst = ResolveGraphInst(instanceID or 1, nil)
+    if type(gInst) ~= "number" then return nil end
+    local sIdx = EnsureSpatialIndex(gInst)
+    if not sIdx or not sIdx.pg or not sIdx.pg.nm then
+        return nil
+    end
+    local nFound = ScanNearest3(sIdx, gInst, x, y, maxRadius or 400, nil, ancIdx, ancD)
+    if nFound > 0 then
+        return sIdx.pg.nm[ancIdx[1]], ancD[1]
+    end
+    return nil, nil
+end
+
 function GeodesicGraph:IsAvailable(instanceID, uiMapID)
     if self._enabled == false then return false end
     if IsCustomTerrainMockActive(uiMapID) then return false end
@@ -448,10 +487,11 @@ function GeodesicGraph:QueryDistance(fromPos, toPos, opts)
     if d2 < minYards * minYards then
         return nil
     end
-    local maxYards = (hasOpts and opts.maxYards) or 10000
-    if d2 > maxYards * maxYards then
+    local maxStraightYards = (hasOpts and opts.maxYards) or 10000
+    if d2 > maxStraightYards * maxStraightYards then
         return nil
     end
+    local maxPathYards = (hasOpts and opts.maxPathYards) or math.max(maxStraightYards * 2, 18000)
 
     local mapA = wA.uiMapID or (fromPos and fromPos.uiMapID)
     local mapB = wB.uiMapID or (toPos and toPos.uiMapID)
@@ -465,8 +505,8 @@ function GeodesicGraph:QueryDistance(fromPos, toPos, opts)
     if not sIdx then
         return nil
     end
-    if (type(mapA) == "number" and not sIdx.zones[mapA])
-        or (type(mapB) == "number" and not sIdx.zones[mapB])
+    if (type(mapA) == "number" and not CONTINENT_MAPS[mapA] and not sIdx.zones[mapA])
+        or (type(mapB) == "number" and not CONTINENT_MAPS[mapB] and not sIdx.zones[mapB])
     then
         return nil
     end
@@ -517,7 +557,7 @@ function GeodesicGraph:QueryDistance(fromPos, toPos, opts)
         return nil
     end
 
-    local nx, ny, adj = sIdx.pg.nx, sIdx.pg.ny, sIdx.pg.adj
+    local nx, ny, nm, adj = sIdx.pg.nx, sIdx.pg.ny, sIdx.pg.nm, sIdx.pg.adj
     local gx, gy = wB.x, wB.y
     astarGoalGen = astarGoalGen + 1
     local gGen = astarGoalGen
@@ -530,20 +570,24 @@ function GeodesicGraph:QueryDistance(fromPos, toPos, opts)
     astarGen = astarGen + 1
     local sGen = astarGen
     local best = math.huge
+    local bestGoalVert = nil
     local heapN = 0
     for ai = 1, nAnc do
         local aIdx = ancIdx[ai]
         local aDist = ancD[ai]
         if astarGoalMark[aIdx] == gGen then
             local cand = aDist + astarGoalSlack[aIdx]
-            if cand < best then best = cand end
+            if cand < best then
+                best = cand
+                bestGoalVert = aIdx
+            end
         end
         if astarSeen[aIdx] ~= sGen or aDist < astarDist[aIdx] then
             astarSeen[aIdx] = sGen
             astarDist[aIdx] = aDist
             local vx, vy = nx[aIdx], ny[aIdx]
             local h = math.sqrt((vx - gx) ^ 2 + (vy - gy) ^ 2)
-            if (aDist + h) < best and aDist <= maxYards then
+            if (aDist + h) < best and aDist <= maxPathYards then
                 heapN = AStarHeapPush(heapN, aIdx, aDist, aDist + h)
             end
         end
@@ -555,7 +599,7 @@ function GeodesicGraph:QueryDistance(fromPos, toPos, opts)
     while heapN > 0 do
         local u, du, fu
         heapN, u, du, fu = AStarHeapPop(heapN)
-        if fu >= best or du > maxYards then
+        if fu >= best or du > maxPathYards then
             break
         end
         if astarSeen[u] == sGen and du <= astarDist[u] + 1e-6 then
@@ -563,6 +607,7 @@ function GeodesicGraph:QueryDistance(fromPos, toPos, opts)
                 local total = du + astarGoalSlack[u]
                 if total < best then
                     best = total
+                    bestGoalVert = u
                 end
             end
             expansions = expansions + 1
@@ -577,7 +622,7 @@ function GeodesicGraph:QueryDistance(fromPos, toPos, opts)
                     if not (tmBlocked and rawW < 0) then
                         local w = rawW < 0 and -rawW or rawW
                         local nd = du + w
-                        if nd <= maxYards and (astarSeen[v] ~= sGen or nd < astarDist[v]) then
+                        if nd <= maxPathYards and (astarSeen[v] ~= sGen or nd < astarDist[v]) then
                             local vx, vy = nx[v], ny[v]
                             local nf = nd + math.sqrt((vx - gx) ^ 2 + (vy - gy) ^ 2)
                             if nf < best then
@@ -593,7 +638,9 @@ function GeodesicGraph:QueryDistance(fromPos, toPos, opts)
     end
 
     if best < math.huge then
-        if mapA ~= nil and mapA == mapB and best > math.max(2400, straight * 5.5) then
+        local startVertMap = nm and ancIdx[1] and nm[ancIdx[1]]
+        local goalVertMap = nm and bestGoalVert and nm[bestGoalVert]
+        if startVertMap ~= nil and startVertMap == goalVertMap and best > math.max(2400, straight * 5.5) then
             MemoPut(mKey, false)
             if CR.Profiler and CR.Profiler.IncCounter then CR.Profiler:IncCounter("geodesic.miss") end
             return nil

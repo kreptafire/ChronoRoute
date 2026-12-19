@@ -1010,7 +1010,19 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
     self.lastRequestedOnReady = onReady
     self.lastAttemptFrom = wFrom
 
-    if (self.activeDestKey and self.activeDestKey ~= destKey) or (self.activeJob and self.activeJob.destKey ~= destKey) then
+    local faction = (snapshot and snapshot.faction) or "Alliance"
+    local isGhost = IsGhostSnapshot(snapshot)
+    local waterWalking, swimFactor, waterTag = ResolveWaterOptions(snapshot, isGhost)
+    local coordKey = string.format("%d:%.1f:%.1f:%s:%s%s", inst, wTo.x, wTo.y, tostring(faction), tostring(isGhost), tostring(waterTag))
+
+    -- Never cancel/restart an in-flight A* job for the SAME destination coordinates just because avoidance style flipped
+    if self.activeJob and (self.activeJob.coordKey == coordKey or self.activeJob.destKey == destKey) then
+        self.activeJob.onReady = onReady
+        self.activeOnReady = onReady
+        return true
+    end
+
+    if (self.activeDestKey and self.activeDestKey ~= destKey) or self.activeJob then
         self.activeJob = nil
         self.activePath = nil
         self.activeDestKey = nil
@@ -1021,13 +1033,6 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
         self._offPathStreak = nil
     end
 
-    -- Never cancel/restart an in-flight A* job for the SAME destination just because player crossed a 16y bucket
-    if self.activeJob and self.activeJob.destKey == destKey then
-        self.activeJob.onReady = onReady
-        self.activeOnReady = onReady
-        return true
-    end
-
     local reusable = self:GetReusablePath(wFrom, wTo, snapshot, opts)
     if reusable then
         self.activeOnReady = onReady
@@ -1035,10 +1040,8 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
         return true
     end
 
-    local faction = (snapshot and snapshot.faction) or "Alliance"
     local rawLevel = (snapshot and type(snapshot.level) == "number" and snapshot.level > 0) and snapshot.level or nil
     local level = rawLevel or 1
-    local isGhost = IsGhostSnapshot(snapshot)
     local bx = math.floor((wFrom.x or 0) / self.START_BUCKET_YARDS)
     local by = math.floor((wFrom.y or 0) / self.START_BUCKET_YARDS)
     local cacheKey = BuildPathCacheKey(bx, by, destKey)
@@ -1068,7 +1071,6 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
     end
     local lastPreviewAt, lastPreviewCount = 0, 0
 
-    local waterWalking, swimFactor = ResolveWaterOptions(snapshot, isGhost)
     local routeOpts = {
         style = style,
         waterWalking = waterWalking,
@@ -1286,6 +1288,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
     job = {
         instanceID = inst,
         destKey = destKey,
+        coordKey = coordKey,
         cacheKey = cacheKey,
         style = style,
         opts = opts,

@@ -25959,4 +25959,198 @@ do
         "153c: ForeverBase refine must not gate previewPrefix on attachedStart")
 end
 
+print("[Test 154] Hyjal/cross-zone ground & flight connectedness, PrimaryLoc POI protection, FP approach icon, and style-jitter stability")
+do
+    local CR = _G.ChronoRoute
+    local eb = assert(CR.EventBus, "EventBus required")
+    local net = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local ora = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local gg = assert(CR.Navigation.GeodesicGraph, "GeodesicGraph required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+
+    local savedKnown = CR.Config.charDb.knownFlightNodes
+    local savedTopo = CR.Config.db.observedFlightTopology
+    local savedCql = _G.C_QuestLog
+    local savedRoute = ml.rawPoints
+    local savedMarker = ml.targetMarker
+    local savedRouteKind = ml.routeKind
+    local savedLastSteer = eb._lastSteerKey
+    local savedLastNode = eb._lastSteerNodeID
+    local savedActiveJob = tp.activeJob
+    local savedActivePath = tp.activePath
+    local savedActiveDest = tp.activeDestKey
+    local savedLib = _G.LibStub
+    local savedGeoEnabled = gg._enabled
+    local savedOrigMeasure = tp._origMeasureFn
+    local savedMeasure = tp.MeasureGeodesicWalkYards
+    local savedOrigOverlay = tp._origRequestOverlayFn
+    local savedOverlay = tp.RequestOverlayPath
+
+    -- Restore real GeodesicGraph availability if prior tests mocked LibStub or TerrainPathfinder
+    _G.LibStub = function() return nil end
+    tp._origMeasureFn = nil
+    tp._origRequestOverlayFn = nil
+    gg._enabled = true
+    gg:ClearCache()
+
+    CR.Config.charDb.knownFlightNodes = {
+        [28] = true, [49] = true, [52] = true, [64] = true, [65] = true, [559] = true, [3242] = true,
+    }
+    CR.Config.db.observedFlightTopology = {
+        ["52->3242"] = { s = 125, l = 3003, i = 1 },
+        ["3242->52"] = { s = 125, l = 3003, i = 1 },
+        ["559->3242"] = { s = 50, l = 1198, i = 1 },
+        ["3242->559"] = { s = 50, l = 1198, i = 1 },
+    }
+    net:BumpGraphRevision()
+
+    local pWint = net:ToWorldPos({ uiMapID = 1452, mapX = 52.9, mapY = 40.4 })
+    local wDH   = net:ToWorldPos({ uiMapID = 2482, mapX = 63.32, mapY = 25.82 })
+    local pAsh  = net:ToWorldPos({ uiMapID = 1440, mapX = 85.1, mapY = 45.3 })
+    local wPact = net:ToWorldPos({ uiMapID = 2482, mapX = 73.34, mapY = 81.88 })
+
+    local snap154 = {
+        faction = "Alliance",
+        classFile = "DRUID",
+        level = 59,
+        flavor = "forever",
+        travelSpeedYPS = 11.2,
+        position = pWint,
+        knownFlightNodes = CR.Config.charDb.knownFlightNodes,
+        hearthReady = false,
+        reputations = { [576] = 3000 },
+        activeQuests = {
+            [91877] = { isComplete = true, level = 55, title = "Demon Hunter's Hunter" },
+        },
+    }
+
+    -- Part 1: GeodesicGraph ground connectedness for Winterspring -> Hyjal across clean/overlapping/continent/nil uiMapID
+    for _, case in ipairs({
+        { name = "uiMapID=2482", to = { uiMapID = 2482, instanceID = 1, x = wDH.x, y = wDH.y, _isWorld = true } },
+        { name = "uiMapID=1452", to = { uiMapID = 1452, instanceID = 1, x = wDH.x, y = wDH.y, _isWorld = true } },
+        { name = "uiMapID=1414", to = { uiMapID = 1414, instanceID = 1, x = wDH.x, y = wDH.y, _isWorld = true } },
+        { name = "uiMapID=nil",  to = { instanceID = 1, x = wDH.x, y = wDH.y, _isWorld = true } },
+    }) do
+        gg:ClearCache()
+        local d = gg:QueryDistance(pWint, case.to, false)
+        assertTrue(type(d) == "number" and d > 6000,
+            "154a: GeodesicGraph Winterspring->Hyjal (" .. case.name .. ") must return >6000y road distance, got " .. tostring(d))
+    end
+
+    -- Part 2: TravelOracle:PlanJourney routes via flight/teleport even with overlapping/continent/nil uiMapID
+    for _, case in ipairs({
+        { name = "Wint->DH 2482", from = pWint, to = { uiMapID = 2482, instanceID = 1, x = wDH.x, y = wDH.y, _isWorld = true }, expectMode = "taxi" },
+        { name = "Wint->DH 1452", from = pWint, to = { uiMapID = 1452, instanceID = 1, x = wDH.x, y = wDH.y, _isWorld = true }, expectMode = "taxi" },
+        { name = "Wint->DH 1414", from = pWint, to = { uiMapID = 1414, instanceID = 1, x = wDH.x, y = wDH.y, _isWorld = true }, expectMode = "taxi" },
+        { name = "Wint->DH nil",  from = pWint, to = { instanceID = 1, x = wDH.x, y = wDH.y, _isWorld = true }, expectMode = "taxi" },
+        { name = "Ash->Pact 2482", from = pAsh, to = { uiMapID = 2482, instanceID = 1, x = wPact.x, y = wPact.y, _isWorld = true }, notMode = "walk" },
+        { name = "Ash->Pact 1440", from = pAsh, to = { uiMapID = 1440, instanceID = 1, x = wPact.x, y = wPact.y, _isWorld = true }, notMode = "walk" },
+        { name = "Ash->Pact 1414", from = pAsh, to = { uiMapID = 1414, instanceID = 1, x = wPact.x, y = wPact.y, _isWorld = true }, notMode = "walk" },
+        { name = "Ash->Pact nil",  from = pAsh, to = { instanceID = 1, x = wPact.x, y = wPact.y, _isWorld = true }, notMode = "walk" },
+    }) do
+        ora:ClearCache(true, true)
+        local p = ora:PlanJourney(case.from, case.to, snap154, { dryRun = true })
+        if case.expectMode then
+            assertEq(p.mode, case.expectMode, "154b: " .. case.name .. " must choose " .. case.expectMode)
+        end
+        if case.notMode then
+            assertTrue(p.mode ~= case.notMode, "154b: " .. case.name .. " must NOT choose " .. case.notMode .. " (got " .. tostring(p.mode) .. ")")
+        end
+    end
+
+    -- Part 3: PrimaryLoc protects existing Hyjal (2482) turn-in from overlapping 1452 or continent 1414 native POIs
+    --         AND DispatchPlan sets Flight Master winged-boot icon on walk leg approaching Everlook FP (52)
+    local w00 = net:ToWorldPos({ uiMapID = 1452, mapX = 0, mapY = 0, x = 0, y = 0, coordSpace = "map" })
+    local w11 = net:ToWorldPos({ uiMapID = 1452, mapX = 100, mapY = 100, x = 100, y = 100, coordSpace = "map" })
+    local mx1452 = (wDH.y - w00.y) / (w11.y - w00.y)
+    local my1452 = (wDH.x - w00.x) / (w11.x - w00.x)
+    local mockPoiModes = {
+        { name = "Winterspring 1452 projection", fn = function(qID)
+            if qID == 91877 then return 1452, mx1452, my1452 end
+        end },
+        { name = "Kalimdor 1414 continent map", fn = function(qID)
+            if qID == 91877 then return 1414, 0.5, 0.5 end
+        end },
+    }
+    for _, pm in ipairs(mockPoiModes) do
+        _G.C_QuestLog = {
+            GetNextWaypoint = pm.fn,
+            GetQuestsOnMap = function() return {} end,
+        }
+        ora:ClearCache(true, true)
+        gg:ClearCache()
+        local plan154 = {
+            mode = "auto",
+            orderedNodes = {
+                {
+                    id = "turnin:91877",
+                    kind = "turnin",
+                    questID = 91877,
+                    locations = { { uiMapID = 2482, instanceID = 1, mapX = 63.32, mapY = 25.82, x = 63.32, y = 25.82, coordSpace = "map" } },
+                },
+            },
+            graph = { quests = { [91877] = { id = 91877, name = "Demon Hunter's Hunter", level = 55 } } },
+        }
+        eb:DispatchPlan(plan154, snap154, { skipWatchSync = true })
+        assertEq(CR.activeJourney and CR.activeJourney.mode, "taxi",
+            "154c: DispatchPlan with " .. pm.name .. " must route via Everlook->Hyjal taxi")
+        assertEq(ml.routeKind, "walk",
+            "154c: Approach leg polyline kind must remain solid walk line")
+        assertEq(ml.targetMarker and ml.targetMarker.kind, "taxi",
+            "154c: Target marker heading to Everlook FP must use taxi (winged boot) style, not plain boot")
+        assertEq(ml:GetRouteStyle(ml.targetMarker.kind).iconTexture, "Interface\\Minimap\\Tracking\\FlightMaster",
+            "154c: Flight Master approach icon must be FlightMaster winged boot")
+    end
+
+    -- Part 4: TerrainPathfinder must NOT cancel an in-flight activeJob when only avoidance style flips for same destination coords
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then
+            return { ForeverNavigation = {
+                HasMap = function() return true end,
+                Height = function() return 100 end,
+                Route = function(_, a, b)
+                    coroutine.yield()
+                    return { state = "ready", path = { { x = a.x, y = a.y, instanceID = 1 }, { x = b.x, y = b.y, instanceID = 1 } } }
+                end,
+            } }
+        end
+        return nil
+    end
+    tp:ClearCache()
+    tp.activeJob = nil
+    tp.activePath = nil
+    tp.activeDestKey = nil
+    local from154 = { uiMapID = 1452, instanceID = 1, x = pWint.x, y = pWint.y, _isWorld = true }
+    local to154 = { uiMapID = 2482, instanceID = 1, x = wDH.x, y = wDH.y, _isWorld = true }
+    tp:RequestPath(from154, to154, { faction = "Alliance", level = 59 }, { inQuestArea = false }, function() end)
+    local job1 = assert(tp.activeJob, "154d: Initial activeJob must be created")
+    local origDestKey = job1.destKey
+    tp:RequestPath(from154, to154, { faction = "Alliance", level = 59 }, { inQuestArea = true }, function() end)
+    assertTrue(tp.activeJob == job1, "154d: Style flip for same destination coordinates must NOT cancel activeJob")
+    assertEq(tp.activeJob.destKey, origDestKey, "154d: Preserved activeJob keeps its destKey")
+
+    -- Restore globals & caches
+    tp.activeJob = savedActiveJob
+    tp.activePath = savedActivePath
+    tp.activeDestKey = savedActiveDest
+    tp._origMeasureFn = savedOrigMeasure
+    tp.MeasureGeodesicWalkYards = savedMeasure
+    tp._origRequestOverlayFn = savedOrigOverlay
+    tp.RequestOverlayPath = savedOverlay
+    gg._enabled = savedGeoEnabled
+    gg:ClearCache()
+    _G.LibStub = savedLib
+    _G.C_QuestLog = savedCql
+    ml.rawPoints = savedRoute
+    ml.targetMarker = savedMarker
+    ml.routeKind = savedRouteKind
+    eb._lastSteerKey = savedLastSteer
+    eb._lastSteerNodeID = savedLastNode
+    CR.Config.charDb.knownFlightNodes = savedKnown
+    CR.Config.db.observedFlightTopology = savedTopo
+    net:BumpGraphRevision()
+    ora:ClearCache(true, true)
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

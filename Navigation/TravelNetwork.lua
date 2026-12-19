@@ -2168,13 +2168,47 @@ function TravelNetwork:EstimateGeodesicWalkYards(fromPos, toPos, snapshot)
     if instA ~= instB then return nil end
     local fromZone = wFrom.uiMapID or fromPos.uiMapID
     local toZone = wTo.uiMapID or toPos.uiMapID
-    if not fromZone or not toZone or fromZone == toZone then
-        return nil
-    end
 
     local rep = snapshot and snapshot.reputations and snapshot.reputations[576]
     local timbermawBlocked = (type(rep) == "number" and rep < 0) or false
     local graph = self:BuildCrossingGraph(instA, timbermawBlocked)
+
+    local geo = CR.Navigation and CR.Navigation.GeodesicGraph
+    if geo and type(geo.InferZoneForWorldPos) == "function" then
+        if not fromZone or not (graph and graph.byZone and graph.byZone[fromZone]) then
+            fromZone = geo:InferZoneForWorldPos(instA, wFrom.x, wFrom.y, 450) or fromZone
+        end
+        if not toZone or not (graph and graph.byZone and graph.byZone[toZone]) then
+            toZone = geo:InferZoneForWorldPos(instA, wTo.x, wTo.y, 450) or toZone
+        end
+        if fromZone and toZone then
+            local straightD = CrossingEuclidean(wFrom.x, wFrom.y, wTo.x, wTo.y)
+            if straightD >= 600 then
+                local overlapCustom = {
+                    [2482] = true,
+                    [2548] = true,
+                    [2652] = true,
+                }
+                if not overlapCustom[fromZone] then
+                    local infA = geo:InferZoneForWorldPos(instA, wFrom.x, wFrom.y, 80)
+                    if infA and infA ~= fromZone and overlapCustom[infA] then
+                        fromZone = infA
+                    end
+                end
+                if not overlapCustom[toZone] then
+                    local infB = geo:InferZoneForWorldPos(instA, wTo.x, wTo.y, 80)
+                    if infB and infB ~= toZone and overlapCustom[infB] then
+                        toZone = infB
+                    end
+                end
+            end
+        end
+    end
+
+    if not fromZone or not toZone or fromZone == toZone then
+        return nil
+    end
+
     local fromIdxs = graph and graph.byZone and graph.byZone[fromZone]
     local toIdxs = graph and graph.byZone and graph.byZone[toZone]
     if not fromIdxs or #fromIdxs == 0 or not toIdxs or #toIdxs == 0 then

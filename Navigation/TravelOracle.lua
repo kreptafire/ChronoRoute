@@ -460,7 +460,11 @@ local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor)
             return (preGeoYards * swimMul) / speed
         end
     end
-    if crossZone and net and type(net.EstimateGeodesicWalkYards) == "function" then
+    local mayBeCrossZone = crossZone
+        or not (a and a.uiMapID) or not (b and b.uiMapID)
+        or (a.uiMapID == 1414 or b.uiMapID == 1414 or a.uiMapID == 1415 or b.uiMapID == 1415)
+        or (a.uiMapID == b.uiMapID and straightD >= 600)
+    if mayBeCrossZone and net and type(net.EstimateGeodesicWalkYards) == "function" then
         local geoYards = net:EstimateGeodesicWalkYards(a, b, snapshot)
         if geoYards == false then
             return nil
