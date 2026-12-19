@@ -280,6 +280,9 @@ function CR:ReturnToAutoMode()
         self.Config.charDb.lastCompletedDungeonID = nil
         self.Config.charDb.lastCompletedDungeonName = nil
     end
+    if self.Automation and self.Automation.MapPOIRouting and self.Automation.MapPOIRouting.HasActivePOI and self.Automation.MapPOIRouting:HasActivePOI() then
+        self.Automation.MapPOIRouting:ClearTargetPOI("return_to_auto", true)
+    end
     self.Config:Set("mode", "auto")
     if curMode == "auto" and curPreset == "turnins" then
         self.Config:Set("autoPreset", "leveling")
@@ -309,6 +312,9 @@ function CR:SetAutoPriorityQuest(questID, targetKind)
     end
     if self.Config.RemoveSkippedForQuest then
         self.Config:RemoveSkippedForQuest(questID)
+    end
+    if self.Automation and self.Automation.MapPOIRouting and self.Automation.MapPOIRouting.HasActivePOI and self.Automation.MapPOIRouting:HasActivePOI() then
+        self.Automation.MapPOIRouting:ClearTargetPOI("quest_priority", true)
     end
     if self.Config.SetAutoPriorityQuestID then
         self.Config:SetAutoPriorityQuestID(questID, targetKind)
@@ -349,6 +355,10 @@ function CR:SkipCurrentStep()
         if ctr.DismissLevel then ctr:DismissLevel(first.dueLevel) end
         if ctr.CancelTrainerDetour then ctr:CancelTrainerDetour() end
         return true, { kind = "node", nodeId = first.id, label = "Class Trainer" }
+    end
+    if first.kind == "map_poi" and self.Automation and self.Automation.MapPOIRouting then
+        self.Automation.MapPOIRouting:ClearTargetPOI("skip")
+        return true, { kind = "node", nodeId = first.id, label = first.poiName or "POI" }
     end
 
     local rawLabel = (self.UI and self.UI.TrackerDock and self.UI.TrackerDock.FormatNodeLine

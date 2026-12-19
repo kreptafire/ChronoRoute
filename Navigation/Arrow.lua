@@ -1293,6 +1293,11 @@ if _G.CreateFrame then
                     if snap then snap.onTaxi = onTaxi end
                     CR.Navigation.TerrainPathfinder:CheckOffPath(pos, snap)
                 end
+                if not inTransit and not onTaxi and pos and CR.Automation and CR.Automation.MapPOIRouting
+                    and CR.Automation.MapPOIRouting.HasActivePOI and CR.Automation.MapPOIRouting:HasActivePOI()
+                then
+                    CR.Automation.MapPOIRouting:CheckArrival(pos)
+                end
             end
 
             if needsProx then

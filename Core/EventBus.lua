@@ -217,6 +217,8 @@ EventBus.EVENTS = {
     "QUEST_COMPLETE",
     "BANKFRAME_OPENED",
     "BANKFRAME_CLOSED",
+    "MAIL_SHOW",
+    "MAIL_CLOSED",
     "UI_ERROR_MESSAGE",
     "QUEST_POI_UPDATE",
     "WAYPOINT_UPDATE",
@@ -1123,10 +1125,29 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 or first.kind == "discover_fp" or first.kind == "pickup" or first.kind == "turnin" or first.kind == "objective"
             then
                 markerKind = first.kind
+            elseif first.kind == "map_poi" then
+                markerKind = first.poiCategory or "map_poi"
             end
         end
-        local badge = (CR.Navigation.MapLines and CR.Navigation.MapLines.GetRouteStyle and CR.Navigation.MapLines:GetRouteStyle(markerKind).badge) or "1"
+        local mStyle = (CR.Navigation.MapLines and CR.Navigation.MapLines.GetRouteStyle and CR.Navigation.MapLines:GetRouteStyle(markerKind)) or nil
+        local badge = (mStyle and mStyle.badge) or "1"
         local markerRingOnly = (markerKind == "pickup" or markerKind == "turnin" or markerKind == "objective")
+        local markerPos = steerPos
+        if isTravelPhase and (legKind == "boat" or legKind == "zeppelin" or legKind == "tram" or legKind == "portal") and activeLeg and activeLeg.from then
+            local wFromLeg = (net and net.ToWorldPos and net:ToWorldPos(activeLeg.from)) or activeLeg.from
+            local wToLeg = (net and net.ToWorldPos and activeLeg.to and net:ToWorldPos(activeLeg.to)) or activeLeg.to
+            local fromInst = (wFromLeg and wFromLeg.instanceID) or posInst
+            local toInst = (wToLeg and wToLeg.instanceID) or fromInst
+            if fromInst == posInst and toInst ~= posInst then
+                markerPos = activeLeg.from
+            end
+        end
+        local markerIconTex = nil
+        if (not isTravelPhase) and first.kind == "map_poi" and first.iconTexture then
+            if markerKind == "map_poi" or not (mStyle and mStyle.iconTexture) then
+                markerIconTex = first.iconTexture
+            end
+        end
         local mlBatch = CR.Navigation.MapLines
         if mlBatch and mlBatch.BeginBatch then mlBatch:BeginBatch() end
         if CR.Navigation.MapLines and CR.Navigation.MapLines.SetObjectiveAreas then
@@ -1137,12 +1158,13 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         end
         if CR.Navigation.MapLines and CR.Navigation.MapLines.SetTargetMarker then
             CR.Navigation.MapLines:SetTargetMarker({
-                pos = steerPos,
+                pos = markerPos,
                 title = cleanTitle,
                 subtitle = subtitle,
                 kind = markerKind,
                 badge = badge,
                 ringOnly = markerRingOnly,
+                iconTexture = markerIconTex,
             })
         end
         local function formatOverlayPrefix(tgt)
@@ -1512,6 +1534,13 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
     end
     if CR.UI.TrackerDock and CR.UI.TrackerDock.Refresh then
         CR.UI.TrackerDock:Refresh(plan, journey, activeLegIdx)
+    end
+    if CR.UI and CR.UI.TaxiHighlight and CR.UI.TaxiHighlight.Refresh then
+        local taxiShown = (_G.TaxiFrame and _G.TaxiFrame.IsShown and _G.TaxiFrame:IsShown() == true)
+        local fmShown = (_G.FlightMapFrame and _G.FlightMapFrame.IsShown and _G.FlightMapFrame:IsShown() == true)
+        if taxiShown or fmShown then
+            CR.UI.TaxiHighlight:Refresh()
+        end
     end
     self._lastOverlapPlan = plan
     self._lastOverlapGroupSig = ComputeOverlapGroupSignature(plan, snapshot, areaRes)
@@ -3928,6 +3957,9 @@ FinalizeSolvedPlan = function(self, plan, snapshot, skippedNodes, config)
     if CR.Solver and CR.Solver.ProfessionPlanner and CR.Solver.ProfessionPlanner.InjectOpportunisticStep then
         plan = CR.Solver.ProfessionPlanner:InjectOpportunisticStep(plan, snapshot, skippedNodes)
     end
+    if auto and auto.MapPOIRouting and auto.MapPOIRouting.InjectPOIStep then
+        plan = auto.MapPOIRouting:InjectPOIStep(plan, snapshot)
+    end
     if auto and auto.DeathRouting and auto.DeathRouting.InjectDeathStep then
         plan = auto.DeathRouting:InjectDeathStep(plan, snapshot, oracle)
     end
@@ -5157,6 +5189,10 @@ function EventBus:EnsureEventFrame()
                 CR.Automation.VendorRouting:InitBagMarkers()
             end
             EventBus:InstallWorldInteractHook()
+            if CR.Automation.MapPOIRouting then
+                if CR.Automation.MapPOIRouting.InstallHooks then CR.Automation.MapPOIRouting:InstallHooks() end
+                if CR.Automation.MapPOIRouting.RestorePersistedPOI then CR.Automation.MapPOIRouting:RestorePersistedPOI() end
+            end
             if _G.C_Timer and _G.C_Timer.After then
                 _G.C_Timer.After(1.0, function()
                     EventBus:PrewarmUI()
@@ -5271,9 +5307,26 @@ function EventBus:EnsureEventFrame()
                     EventBus:MarkDirty("fp_discovered")
                 end
             end
+            if CR.Automation and CR.Automation.MapPOIRouting and CR.Automation.MapPOIRouting.CheckArrival then
+                CR.Automation.MapPOIRouting:CheckArrival(pos, "TAXIMAP_OPENED")
+            end
             EventBus:VerifyNpcQuestEligibility("TAXIMAP_OPENED")
+            if CR.UI and CR.UI.TaxiHighlight and CR.UI.TaxiHighlight.Refresh then
+                CR.UI.TaxiHighlight:Refresh(curNodeID)
+                if _G.C_Timer and _G.C_Timer.After then
+                    local hlOrig = curNodeID
+                    _G.C_Timer.After(0, function()
+                        if CR.UI and CR.UI.TaxiHighlight and CR.UI.TaxiHighlight.Refresh then
+                            CR.UI.TaxiHighlight:Refresh(hlOrig)
+                        end
+                    end)
+                end
+            end
             return
         elseif event == "TAXIMAP_CLOSED" then
+            if CR.UI and CR.UI.TaxiHighlight and CR.UI.TaxiHighlight.Hide then
+                CR.UI.TaxiHighlight:Hide()
+            end
             local oracle = CR.Navigation and CR.Navigation.TravelOracle
             if oracle and oracle.ClearActiveTaxiMapOrigin then
                 oracle:ClearActiveTaxiMapOrigin()
@@ -5303,7 +5356,28 @@ function EventBus:EnsureEventFrame()
             if CR.Automation.VendorRouting and CR.Automation.VendorRouting.OnMerchantShow then
                 CR.Automation.VendorRouting:OnMerchantShow()
             end
+            if CR.Automation.MapPOIRouting and CR.Automation.MapPOIRouting.CheckArrival then
+                local pos = (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.GetPosition and CR.Compat.CharacterAPI:GetPosition())
+                    or (CR.lastSnapshot and CR.lastSnapshot.position)
+                CR.Automation.MapPOIRouting:CheckArrival(pos, "MERCHANT_SHOW")
+            end
             EventBus:VerifyNpcQuestEligibility("MERCHANT_SHOW")
+            return
+        elseif event == "AUCTION_HOUSE_SHOW" then
+            if CR.Automation.MapPOIRouting and CR.Automation.MapPOIRouting.CheckArrival then
+                local pos = (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.GetPosition and CR.Compat.CharacterAPI:GetPosition())
+                    or (CR.lastSnapshot and CR.lastSnapshot.position)
+                CR.Automation.MapPOIRouting:CheckArrival(pos, "AUCTION_HOUSE_SHOW")
+            end
+            return
+        elseif event == "MAIL_SHOW" then
+            if CR.Automation.MapPOIRouting and CR.Automation.MapPOIRouting.CheckArrival then
+                local pos = (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.GetPosition and CR.Compat.CharacterAPI:GetPosition())
+                    or (CR.lastSnapshot and CR.lastSnapshot.position)
+                CR.Automation.MapPOIRouting:CheckArrival(pos, "MAIL_SHOW")
+            end
+            return
+        elseif event == "MAIL_CLOSED" then
             return
         elseif event == "MERCHANT_CLOSED" then
             if CR.Automation.VendorRouting and CR.Automation.VendorRouting.OnMerchantClosed then
@@ -5323,6 +5397,11 @@ function EventBus:EnsureEventFrame()
         elseif event == "TRAINER_SHOW" then
             if CR.Automation.ClassTrainerRouting and CR.Automation.ClassTrainerRouting.OnTrainerShow then
                 CR.Automation.ClassTrainerRouting:OnTrainerShow()
+            end
+            if CR.Automation.MapPOIRouting and CR.Automation.MapPOIRouting.CheckArrival then
+                local pos = (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.GetPosition and CR.Compat.CharacterAPI:GetPosition())
+                    or (CR.lastSnapshot and CR.lastSnapshot.position)
+                CR.Automation.MapPOIRouting:CheckArrival(pos, "TRAINER_SHOW")
             end
             EventBus:VerifyNpcQuestEligibility("TRAINER_SHOW")
             return
@@ -5502,6 +5581,11 @@ function EventBus:EnsureEventFrame()
         then
             if event == "QUEST_DETAIL" or event == "QUEST_PROGRESS" then
                 EventBus:DetectCompletedRepeatableOnNpc()
+            end
+            if (event == "GOSSIP_SHOW" or event == "BANKFRAME_OPENED") and CR.Automation.MapPOIRouting and CR.Automation.MapPOIRouting.CheckArrival then
+                local pos = (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.GetPosition and CR.Compat.CharacterAPI:GetPosition())
+                    or (CR.lastSnapshot and CR.lastSnapshot.position)
+                CR.Automation.MapPOIRouting:CheckArrival(pos, event)
             end
             EventBus:VerifyNpcQuestEligibility(event)
             return

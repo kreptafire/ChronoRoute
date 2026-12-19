@@ -51,6 +51,7 @@ Automation\VendorRouting.lua
 Automation\ClassTrainerRouting.lua
 Automation\HearthstoneRouting.lua
 Automation\DeathRouting.lua
+Automation\MapPOIRouting.lua
 UI\SharedUI.lua
 UI\XPBuffBar.lua
 UI\DungeonRecommendBar.lua
@@ -59,5 +60,6 @@ UI\ClassTrainerAlertBar.lua
 UI\ModePanel.lua
 UI\RoutePickerPanel.lua
 UI\InfoPopups.lua
+UI\TaxiHighlight.lua
 UI\TrackerDock.lua
 Core\EventBus.lua

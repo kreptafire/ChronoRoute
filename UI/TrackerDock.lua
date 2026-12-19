@@ -410,6 +410,16 @@ function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
         return placePart and (line1 .. "\nAt: " .. placePart) or line1
     elseif node.kind == "bank" then
         return placePart and ("At: " .. placePart) or "Deposit or withdraw items"
+    elseif node.kind == "map_poi" then
+        local sub = (type(node.poiSubtitle) == "string" and node.poiSubtitle ~= "") and node.poiSubtitle or nil
+        if sub and placePart then
+            return sub .. "\nAt: " .. placePart
+        elseif placePart then
+            return "At: " .. placePart
+        elseif sub then
+            return sub
+        end
+        return "Click POI again or Skip to cancel"
     elseif node.kind == "discover_fp" then
         return placePart and ("At: " .. placePart) or nil
     end
@@ -616,6 +626,38 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot, plan)
             tostring(node.auctioneerName or "Auctioneer"), node.itemCount or 0, gainStr)
     elseif node.kind == "bank" then
         return "|cff70d8ffBank:|r " .. tostring(node.bankerName or "Banker")
+    elseif node.kind == "map_poi" then
+        local cat = node.poiCategory or "map_poi"
+        local pName = tostring(node.poiName or "Map POI")
+        local prefixes = {
+            mailbox = "|cffffd200Mailbox:|r ",
+            bank = "|cff70d8ffBank:|r ",
+            auction = "|cffffd200Auction House:|r ",
+            innkeeper = "|cff33ccffInnkeeper:|r ",
+            vendor = "|cffffd200Vendor:|r ",
+            taxi = "|cff40ccffFlight Master:|r ",
+            boat = "|cff1ae0eaBoat:|r ",
+            zeppelin = "|cffffad33Zeppelin:|r ",
+            tram = "|cff59dbf2Tram:|r ",
+            portal = "|cffc77affPortal:|r ",
+            dungeon = "|cff73d1ffDungeon:|r ",
+            class_trainer = "|cff66ccffClass Trainer:|r ",
+            prof_trainer = "|cff66ee99Trainer:|r ",
+            spirit_healer = "|cffffd200Spirit Healer:|r ",
+            map_poi = "|cffffd200POI:|r ",
+        }
+        local plain = {
+            mailbox = "mailbox", bank = "bank", auction = "auction house",
+            innkeeper = "innkeeper", vendor = "vendor", taxi = "flight master",
+            boat = "boat", zeppelin = "zeppelin", tram = "tram",
+            portal = "portal", dungeon = "dungeon", class_trainer = "class trainer",
+            prof_trainer = "trainer", spirit_healer = "spirit healer", map_poi = "map poi",
+        }
+        local pfx = prefixes[cat] or prefixes.map_poi
+        if pName:lower() == (plain[cat] or "") then
+            return (pfx:gsub(":|r $", "|r"))
+        end
+        return pfx .. pName
     elseif node.kind == "discover_fp" then
         return "|cffffd200Discover Flight Point:|r " .. tostring(node.fpName or (node.flightNode and node.flightNode.name) or "Flight Master")
     end

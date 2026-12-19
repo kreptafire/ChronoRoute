@@ -39,7 +39,11 @@ MapLines.ROUTE_STYLES = {
     spirit_healer  = { color = { 0.85, 0.92, 1.00, 0.92 }, markerColor = { 0.95, 0.85, 0.45, 1.0 }, dashed = false, badge = "GY", iconTexture = "Interface\\Icons\\Spell_Holy_Resurrection", iconCrop = true },
     dead_release   = { color = { 0.85, 0.40, 0.40, 0.90 }, markerColor = { 0.95, 0.35, 0.35, 1.0 }, dashed = false, badge = "RIP", iconTexture = "Interface\\Icons\\INV_Misc_Bone_HumanSkull_01", iconCrop = true },
     taxi           = { color = { 0.25, 0.80, 1.00, 0.92 }, markerColor = { 0.25, 0.80, 1.00, 1.0 }, dashed = true,  dashPx = 12, badge = "FP", iconTexture = "Interface\\Minimap\\Tracking\\FlightMaster" },
-    boat           = { color = { 0.10, 0.88, 0.92, 0.92 }, markerColor = { 0.10, 0.88, 0.92, 1.0 }, dashed = true,  dashPx = 12, badge = "B", iconTexture = "Interface\\Icons\\INV_Misc_Spyglass_02", iconCrop = true },
+    boat           = { color = { 0.10, 0.88, 0.92, 0.92 }, markerColor = { 0.10, 0.88, 0.92, 1.0 }, dashed = true,  dashPx = 12, badge = "B", iconTexture = "Interface\\AddOns\\ChronoRoute\\Assets\\BoatIcon.tga", iconCrop = false, minimapIcon = true },
+    mailbox        = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "M",  iconTexture = "Interface\\Minimap\\Tracking\\Mailbox" },
+    innkeeper      = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "IN", iconTexture = "Interface\\Minimap\\Tracking\\Innkeeper" },
+    dungeon        = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 0.45, 0.82, 1.00, 1.0 }, dashed = false, badge = "D",  iconTexture = "Interface\\Icons\\INV_Misc_Key_14", iconCrop = true },
+    map_poi        = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "P",  iconTexture = "Interface\\Icons\\INV_Misc_Map_01", iconCrop = true },
     zeppelin       = { color = { 1.00, 0.68, 0.20, 0.92 }, markerColor = { 1.00, 0.68, 0.20, 1.0 }, dashed = true,  dashPx = 12, badge = "Z", iconTexture = "Interface\\Icons\\Trade_Engineering", iconCrop = true },
     tram           = { color = { 0.35, 0.86, 0.95, 0.92 }, markerColor = { 0.35, 0.86, 0.95, 1.0 }, dashed = true,  dashPx = 12, badge = "T", iconTexture = "Interface\\Icons\\Trade_Engineering", iconCrop = true },
     spell          = { color = { 0.78, 0.48, 1.00, 0.92 }, markerColor = { 0.78, 0.48, 1.00, 1.0 }, dashed = true,  dashPx = 10, badge = "TP", iconTexture = "Interface\\Icons\\Spell_Arcane_PortalStormWind", iconCrop = true },
@@ -2067,9 +2071,12 @@ local function UpdateSingleMinimapMarker(self, mm, markerField, m, wp, net, radi
         mx = (mx / r) * 0.94
         my = (my / r) * 0.94
     end
-    local mSize = isOutside and 16 or 14
+    local useMinimapIcon = (not isOutside) and (m.minimapIcon == true or mStyle.minimapIcon == true)
+    local iconTex = useMinimapIcon and (m.iconTexture or mStyle.iconTexture) or nil
+    local iconCrop = useMinimapIcon and ((m.iconCrop ~= nil) and (m.iconCrop == true) or (mStyle.iconCrop == true)) or false
+    local mSize = (isOutside or useMinimapIcon) and 16 or 14
     local mLevel = ((mm.GetFrameLevel and mm:GetFrameLevel()) or 5) + 15
-    cur = EnsureMarkerFrame(cur, mm, mSize, mLevel, nil, mStyle.markerColor)
+    cur = EnsureMarkerFrame(cur, mm, mSize, mLevel, nil, mStyle.markerColor, false, iconTex, iconCrop)
     self[markerField] = cur
     if cur then
         if cur.icon then

@@ -26987,4 +26987,424 @@ do
     ora:ClearCache(true)
 end
 
+-- [Test 160] Clickable non-quest POIs on WorldMapFrame & Shift+M BattlefieldMapFrame
+print("[Test 160] Clickable non-quest POIs (mailbox/bank/dungeon/boat), quest-pin guard, toggle & auto-arrival...")
+do
+    local mpr = assert(CR.Automation and CR.Automation.MapPOIRouting, "160: MapPOIRouting module required")
+    local td = CR.UI.TrackerDock
+    local ml = CR.Navigation.MapLines
+    local eb = CR.EventBus
+    local cap = CR.Compat.CharacterAPI
+
+    local savedQL = _G.QuestieLoader
+    local savedArea = _G.C_AreaPoiInfo
+    local savedWM = _G.WorldMapFrame
+    local savedBFM = _G.BattlefieldMapFrame
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedActivePOI = mpr._activePOI
+    local savedCharPOI = CR.Config.charDb and CR.Config.charDb.activeMapPOI
+    local savedMode = CR.Config:Get("mode")
+    local savedAutoPrio = CR.Config.charDb and CR.Config.charDb.autoPriorityQuestID
+    local savedGetPos = cap.GetPosition
+    local savedMarkDirty = eb.MarkDirty
+    local savedDispatch = eb.DispatchPlan
+    local savedUnitOnTaxi = _G.UnitOnTaxi
+    local savedExtra = mpr._extraPOISources
+
+    _G.UnitOnTaxi = function() return false end
+    mpr._activePOI = nil
+    CR.Config.charDb.activeMapPOI = nil
+    CR.Config:Set("mode", "auto")
+    CR.Config.charDb.autoPriorityQuestID = nil
+    mpr._extraPOISources = nil
+
+    -- 160a: Category classification
+    assertEq(mpr:ClassifyPOICategory("Mailbox", "Mailbox", nil), "mailbox", "160a: Mailbox classification")
+    assertEq(mpr:ClassifyPOICategory("", "Auction House", "Bank"), "bank", "160a: Bank keyword classification")
+    assertEq(mpr:ClassifyPOICategory("Innkeeper", "Innkeeper Allison", nil), "innkeeper", "160a: Innkeeper must classify before vendor")
+    assertEq(mpr:ClassifyPOICategory("TravelA", "Boat to Auberdine", nil), "boat", "160a: Leatrix TravelA classifies as boat")
+    assertEq(mpr:ClassifyPOICategory("Dungeon", "The Deadmines", nil), "dungeon", "160a: Dungeon classification")
+    assertEq(mpr:ClassifyPOICategory("FlightA", "Astranaar, Ashenvale", nil), "taxi", "160a: Leatrix FlightA classifies as taxi")
+
+    -- 160a: Multi-source discovery (Questie mailbox + Blizzard C_AreaPoiInfo bank + Leatrix dungeon/boat + quest pin)
+    local qMailbox = {
+        UiMapID = 1453, x = 55.0, y = 60.0, isManualIcon = true, manualType = "Mailbox",
+        IsShown = function() return true end,
+        data = { Type = "manual", Name = "Mailbox", Icon = "Interface\\Minimap\\Tracking\\Mailbox", ManualTooltipData = { Title = "Stormwind Mailbox", Body = { "Trade District" } } },
+    }
+    local qQuestIcon = {
+        UiMapID = 1453, x = 40.0, y = 40.0, isManualIcon = false,
+        IsShown = function() return true end,
+        data = { Type = "available", Id = 12345, Name = "Quest Giver" },
+    }
+    _G.QuestieLoader = {
+        ImportModule = function(_, name)
+            if name == "QuestieMap" then
+                return { manualFrames = { Mailbox = { [1] = { qMailbox } } } }
+            elseif name == "HBDPins" then
+                return {
+                    EnumerateWorldMapIcons = function()
+                        local list = { qMailbox, qQuestIcon }
+                        local i = 0
+                        return function() i = i + 1; return list[i] end
+                    end,
+                }
+            end
+            return nil
+        end,
+    }
+    _G.C_AreaPoiInfo = {
+        GetAreaPOIForMap = function(mapID) return mapID == 1453 and { 901 } or {} end,
+        GetAreaPOIInfo = function(_, poiID)
+            if poiID == 901 then
+                return { name = "Stormwind Bank", description = "Vault", atlasName = "Banker", position = { GetXY = function() return 0.64, 0.72 end } }
+            end
+        end,
+    }
+    local leaDungeon = {
+        isLeaMapsPin = true,
+        IsShown = function() return true end,
+        data = { "Dungeon", 70.0, 30.0, "The Stockade", "Dungeon" },
+    }
+    local leaBoat = {
+        isLeaMapsPin = true,
+        IsShown = function() return true end,
+        data = { "TravelA", 22.0, 56.0, "Boat to Auberdine", "Stormwind Harbor" },
+    }
+    local mockCanvas = {
+        GetChildren = function() return leaDungeon, leaBoat end,
+    }
+    local function makeMockMap(mapID)
+        return {
+            IsShown = function() return true end,
+            GetMapID = function() return mapID end,
+            GetCanvas = function() return mockCanvas end,
+            EnumerateAllPins = function()
+                local pins = {}
+                local i = 0
+                return function() i = i + 1; return pins[i] end
+            end,
+        }
+    end
+    _G.WorldMapFrame = makeMockMap(1453)
+    _G.BattlefieldMapFrame = makeMockMap(1453)
+
+    local pois = mpr:CollectMapPOIs(_G.WorldMapFrame, 1453)
+    local foundCat = {}
+    for _, p in ipairs(pois) do foundCat[p.category] = p end
+    assertTrue(foundCat.mailbox ~= nil and foundCat.mailbox.name == "Stormwind Mailbox", "160a: Must discover Questie mailbox")
+    assertTrue(foundCat.bank ~= nil and foundCat.bank.name == "Stormwind Bank", "160a: Must discover C_AreaPoiInfo bank")
+    assertTrue(foundCat.dungeon ~= nil and foundCat.dungeon.name == "The Stockade", "160a: Must discover Leatrix dungeon")
+    assertTrue(foundCat.boat ~= nil and foundCat.boat.name == "Boat to Auberdine", "160a: Must discover Leatrix boat")
+
+    -- 160b: Quest-pin exclusion guard
+    local qHit, qReason = mpr:FindPOIAtCursor(_G.WorldMapFrame, 1453, 0.40, 0.40, 1000, 700)
+    assertEq(qHit, nil, "160b: Clicking on a quest pin must NOT return a POI")
+    assertEq(qReason, "quest_pin", "160b: Exclusion reason must be quest_pin")
+
+    -- 160c: Click mailbox on WorldMapFrame -> injects map_poi at Step 1, formats nicely, click again toggles off
+    local playerPos = { uiMapID = 1453, instanceID = 0, x = -8800, y = 600, _isWorld = true }
+    local origNode = { id = "turnin:777", kind = "turnin", questID = 777, locations = { playerPos } }
+    local plan160 = { mode = "auto", preset = "leveling", graph = { quests = { [777] = { name = "Test Quest" } }, nodes = {} }, orderedNodes = { origNode } }
+    local snap160 = { flavor = "forever", faction = "Alliance", level = 50, position = playerPos, activeQuests = {} }
+    CR.currentPlan = plan160
+    CR.lastSnapshot = snap160
+    cap.GetPosition = function() return playerPos end
+
+    local dispatchedMarkerKind = nil
+    eb.DispatchPlan = function(_, p)
+        local f = p and p.orderedNodes and p.orderedNodes[1]
+        dispatchedMarkerKind = f and (f.kind == "map_poi" and f.poiCategory or f.kind) or nil
+    end
+
+    local okClick, statusClick = mpr:HandleMapClick(_G.WorldMapFrame, 1453, 0.55, 0.60, 1000, 700)
+    assertEq(okClick, true, "160c: Clicking Questie mailbox must handle click")
+    assertEq(statusClick, "set", "160c: First click must activate POI routing")
+    assertEq(plan160.orderedNodes[1].kind, "map_poi", "160c: map_poi must be injected at index 1")
+    assertEq(dispatchedMarkerKind, "mailbox", "160c: Active POI marker kind must be mailbox")
+    assertTrue(CR.Config.charDb.activeMapPOI ~= nil and CR.Config.charDb.activeMapPOI.name == "Stormwind Mailbox",
+        "160c: Active POI must persist in charDb")
+    local fmt = td:FormatNodeLine(plan160.orderedNodes[1], plan160.graph, snap160)
+    assertTrue(fmt:find("Mailbox:", 1, true) ~= nil and fmt:find("Stormwind Mailbox", 1, true) ~= nil,
+        "160c: TrackerDock:FormatNodeLine must format map_poi cleanly (got " .. tostring(fmt) .. ")")
+    assertEq(ml:GetRouteStyle("mailbox").iconTexture, "Interface\\Minimap\\Tracking\\Mailbox", "160c: Mailbox style icon required")
+
+    -- Shift+M BattlefieldMap click toggles off the active mailbox
+    local okTog, statusTog = mpr:HandleMapClick(_G.BattlefieldMapFrame, 1453, 0.55, 0.60, 1000, 700)
+    assertEq(okTog, true, "160c: BattlefieldMap click must match active mailbox")
+    assertEq(statusTog, "cleared", "160c: Clicking active POI again must cancel it")
+    assertEq(mpr:HasActivePOI(), false, "160c: _activePOI must be cleared after toggle off")
+    assertEq(plan160.orderedNodes[1].id, "turnin:777", "160c: Original quest route must resume after toggle off")
+
+    -- 160d: SkipCurrentStep cancels map_poi; SetAutoPriorityQuest preempts; MAIL_SHOW arrival clears
+    mpr:HandleMapClick(_G.WorldMapFrame, 1453, 0.55, 0.60, 1000, 700)
+    assertEq(mpr:HasActivePOI(), true, "160d setup: POI active before Skip")
+    local skipped, skipEntry = CR:SkipCurrentStep()
+    assertEq(skipped, true, "160d: SkipCurrentStep must succeed on map_poi")
+    assertEq(mpr:HasActivePOI(), false, "160d: SkipCurrentStep must clear active map_poi")
+    assertEq(skipEntry and skipEntry.label, "Stormwind Mailbox", "160d: Skip entry label must use POI name")
+
+    mpr:HandleMapClick(_G.WorldMapFrame, 1453, 0.55, 0.60, 1000, 700)
+    eb.MarkDirty = function() end
+    CR:SetAutoPriorityQuest(777, "turnin")
+    assertEq(mpr:HasActivePOI(), false, "160d: SetAutoPriorityQuest must clear active map_poi")
+
+    -- Arrival via MAIL_SHOW within 35y
+    local mbWorld = mpr:BuildPOIRecord({ mapID = 1453, nx = 0.55, ny = 0.60, name = "Mailbox", rawType = "Mailbox" })
+    mpr:SetTargetPOI(mbWorld)
+    local nearPos = { x = mbWorld.loc.x + 25, y = mbWorld.loc.y, instanceID = mbWorld.loc.instanceID or 0, uiMapID = 1453, _isWorld = true }
+    assertEq(mpr:CheckArrival(nearPos, "MAIL_SHOW"), true, "160d: MAIL_SHOW within 35y must auto-complete mailbox POI")
+    assertEq(mpr:HasActivePOI(), false, "160d: Mailbox POI must clear after MAIL_SHOW arrival")
+
+    -- Arrival by direct proximity (<= 14y)
+    mpr:SetTargetPOI(mbWorld)
+    local onTopPos = { x = mbWorld.loc.x + 5, y = mbWorld.loc.y, instanceID = mbWorld.loc.instanceID or 0, uiMapID = 1453, _isWorld = true }
+    assertEq(mpr:CheckArrival(onTopPos), true, "160d: Direct proximity <= 14y must auto-complete POI")
+    assertEq(mpr:HasActivePOI(), false, "160d: POI must clear after proximity arrival")
+
+    -- Restore globals & state
+    _G.QuestieLoader = savedQL
+    _G.C_AreaPoiInfo = savedArea
+    _G.WorldMapFrame = savedWM
+    _G.BattlefieldMapFrame = savedBFM
+    _G.UnitOnTaxi = savedUnitOnTaxi
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    mpr._activePOI = savedActivePOI
+    CR.Config.charDb.activeMapPOI = savedCharPOI
+    CR.Config:Set("mode", savedMode)
+    CR.Config.charDb.autoPriorityQuestID = savedAutoPrio
+    mpr._extraPOISources = savedExtra
+    cap.GetPosition = savedGetPos
+    eb.MarkDirty = savedMarkDirty
+    eb.DispatchPlan = savedDispatch
+end
+
+-- [Test 161] Recommended Flight Point UI Highlight (Classic TaxiFrame + Retail FlightMapFrame) & Boat Icons
+print("[Test 161] Recommended Flight Point highlight on TaxiFrame/FlightMapFrame & Boat icon on Minimap/WorldMap/Shift+M...")
+do
+    local th = assert(CR.UI and CR.UI.TaxiHighlight, "161: TaxiHighlight module required")
+    local ml = CR.Navigation.MapLines
+    local net = CR.Navigation.TravelNetwork
+    local eb = CR.EventBus
+
+    -- Save globals & state
+    local savedCF = _G.CreateFrame
+    local savedJourney = CR.activeJourney
+    local savedLegIdx = CR.activeLegIdx
+    local savedNumTaxi = _G.NumTaxiNodes
+    local savedTaxiName = _G.TaxiNodeName
+    local savedTaxiType = _G.TaxiNodeGetType
+    local savedTaxiFrame = _G.TaxiFrame
+    local savedFM = _G.FlightMapFrame
+    local savedBtn1 = _G.TaxiButton1
+    local savedBtn2 = _G.TaxiButton2
+    local savedBtn3 = _G.TaxiButton3
+    local savedSlotMap = net._lastTaxiSlotNodeID
+    local savedTHFrame = th._frame
+    local savedTHHook1 = th._hookedTaxiFrame
+    local savedTHHook2 = th._hookedFlightMap
+    local savedWM = _G.WorldMapFrame
+    local savedBFM = _G.BattlefieldMapFrame
+    local savedMM = _G.Minimap
+    local savedMlRefs = {
+        ml.worldLineFrame, ml.battlefieldLineFrame, ml.minimapLineFrame,
+        ml.worldMarker, ml.battlefieldMarker, ml.minimapMarker,
+        ml.worldPool, ml.battlefieldPool, ml.minimapPool,
+        ml.targetMarker, ml.routeKind, ml.isTravelPhase,
+    }
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+
+    local function makeMockWidget()
+        local w = { _shown = false, _w = 20, _h = 20, _lvl = 10, _points = {}, _scripts = {}, _text = "", _tex = nil, _tc = nil, _rot = 0 }
+        function w:Show() self._shown = true end
+        function w:Hide() self._shown = false end
+        function w:IsShown() return self._shown end
+        function w:SetSize(a, b) self._w, self._h = a, b end
+        function w:GetWidth() return self._w end
+        function w:GetHeight() return self._h end
+        function w:SetWidth(a) self._w = a end
+        function w:SetHeight(a) self._h = a end
+        function w:GetTop() return 500 end
+        function w:GetLeft() return 0 end
+        function w:GetParent() return self._parent end
+        function w:SetParent(p) self._parent = p end
+        function w:SetFrameLevel(l) self._lvl = l end
+        function w:GetFrameLevel() return self._lvl end
+        function w:EnableMouse(v) self._mouse = v end
+        function w:ClearAllPoints() self._points = {} end
+        function w:SetPoint(...) self._points[#self._points + 1] = { ... } end
+        function w:SetAllPoints() end
+        function w:SetScript(k, fn) self._scripts[k] = fn end
+        function w:HookScript(k, fn)
+            local prev = self._scripts[k]
+            self._scripts[k] = function(...) if prev then prev(...) end; fn(...) end
+        end
+        function w:GetScript(k) return self._scripts[k] end
+        function w:SetTexture(t) self._tex = t end
+        function w:GetTexture() return self._tex end
+        function w:SetColorTexture(r, g, b, a) self._color = { r, g, b, a } end
+        function w:SetVertexColor(r, g, b, a) self._vc = { r, g, b, a } end
+        function w:SetBlendMode(m) self._blend = m end
+        function w:SetTexCoord(...) self._tc = { ... } end
+        function w:SetRotation(r) self._rot = r end
+        function w:SetText(t) self._text = t end
+        function w:GetText() return self._text end
+        function w:SetTextColor() end
+        function w:GetStringWidth() return #tostring(self._text) * 6 end
+        function w:SetThickness() end
+        function w:SetStartPoint() end
+        function w:SetEndPoint() end
+        function w:CreateTexture() return makeMockWidget() end
+        function w:CreateFontString() return makeMockWidget() end
+        function w:CreateLine() return makeMockWidget() end
+        function w:CreateAnimationGroup()
+            return {
+                SetLooping = function() end,
+                CreateAnimation = function()
+                    return { SetScale = function() end, SetDuration = function() end, SetOrder = function() end, SetSmoothing = function() end, SetFromAlpha = function() end, SetToAlpha = function() end }
+                end,
+                Play = function(s) s._playing = true end,
+                Stop = function(s) s._playing = false end,
+            }
+        end
+        return w
+    end
+
+    _G.CreateFrame = function() return makeMockWidget() end
+    th._frame = nil
+    th._hookedTaxiFrame = false
+    th._hookedFlightMap = false
+
+    -- 161a: Classic TaxiFrame highlight matches REACHABLE destination & skips CURRENT/DISTANT
+    local n52 = net.FLIGHT_NODES[52]
+    local n559 = net.FLIGHT_NODES[559]
+    CR.activeJourney = {
+        mode = "taxi",
+        seconds = 120,
+        legs = {
+            { kind = "taxi", label = "Fly to Summit of Eternity", originNode = n52, destNode = n559, seconds = 120 },
+        },
+    }
+    CR.activeLegIdx = 1
+    _G.TaxiFrame = makeMockWidget(); _G.TaxiFrame:Show()
+    _G.TaxiButton1 = makeMockWidget()
+    _G.TaxiButton2 = makeMockWidget()
+    _G.TaxiButton3 = makeMockWidget()
+    net._lastTaxiSlotNodeID = { [1] = 52, [2] = 3242, [3] = 559 }
+    _G.NumTaxiNodes = function() return 3 end
+    _G.TaxiNodeName = function(i) return ({ [1] = n52.name, [2] = "Tainted Foothills", [3] = n559.name })[i] end
+    _G.TaxiNodeGetType = function(i) return ({ [1] = "CURRENT", [2] = "DISTANT", [3] = "REACHABLE" })[i] end
+
+    assertEq(th:Refresh(52), true, "161a: TaxiHighlight:Refresh must find recommended TaxiButton3")
+    assertEq(th._activeSlot, 3, "161a: Active highlight slot must be 3 (Summit of Eternity)")
+    assertEq(th._activeButton, _G.TaxiButton3, "161a: Highlight must anchor to TaxiButton3")
+    assertEq(th._frame._mouse, false, "161a: Highlight overlay must have EnableMouse(false)")
+    assertEq(th._frame:IsShown(), true, "161a: Highlight frame must be shown")
+    assertTrue(th._frame.pill.label:GetText():find("Fly Here", 1, true) ~= nil, "161a: Pill must display 'Fly Here'")
+    -- Hide on TaxiFrame OnHide
+    _G.TaxiFrame:GetScript("OnHide")(_G.TaxiFrame)
+    assertEq(th._frame:IsShown(), false, "161a: TaxiFrame OnHide must hide TaxiHighlight")
+
+    -- 161b: Retail FlightMapFrame pin highlight matches by taxiNodeData.nodeID
+    _G.TaxiFrame:Hide()
+    _G.NumTaxiNodes = nil
+    local fmPin = makeMockWidget()
+    fmPin.taxiNodeData = { nodeID = 559, name = n559.name, state = 1 }
+    _G.FlightMapFrame = makeMockWidget(); _G.FlightMapFrame:Show()
+    _G.FlightMapFrame.EnumeratePinsByTemplate = function(_, tmpl)
+        local list = (tmpl == "FlightMap_FlightPointPinTemplate") and { fmPin } or {}
+        local i = 0
+        return function() i = i + 1; return list[i] end
+    end
+    assertEq(th:Refresh(52), true, "161b: TaxiHighlight must highlight Retail FlightMapFrame pin")
+    assertEq(th._activeButton, fmPin, "161b: Highlight must anchor to matching FlightMapFrame pin")
+    th:Hide()
+
+    -- 161c: Boat icon file validity + renders on WorldMap, Shift+M BattlefieldMap, AND Minimap
+    local boatFile = assert(io.open("Assets/BoatIcon.tga", "rb"), "161c: Assets/BoatIcon.tga must exist")
+    local hdr = boatFile:read(18)
+    boatFile:seek("end")
+    local fSize = boatFile:seek()
+    boatFile:close()
+    assertEq(#hdr, 18, "161c: BoatIcon.tga header must be 18 bytes")
+    assertEq(hdr:byte(3), 2, "161c: BoatIcon.tga must be uncompressed true-color TGA (type 2)")
+    assertEq(hdr:byte(17), 32, "161c: BoatIcon.tga must be 32-bit BGRA")
+    assertEq(fSize, 16402, "161c: 64x64 32-bit TGA must be 16402 bytes")
+
+    assertEq(ml:GetRouteStyle("boat").iconTexture, "Interface\\AddOns\\ChronoRoute\\Assets\\BoatIcon.tga",
+        "161c: boat style must use BoatIcon.tga")
+    assertEq(ml:GetRouteStyle("boat").minimapIcon, true, "161c: boat style must set minimapIcon = true")
+
+    local p161 = { uiMapID = 1437, instanceID = 0, x = -3725, y = -805, _isWorld = true }
+    local function makeMapSurface(mapID)
+        local canvas = makeMockWidget(); canvas._w, canvas._h = 1000, 666
+        local mf = makeMockWidget(); mf:Show()
+        mf.GetMapID = function() return mapID end
+        mf.GetCanvas = function() return canvas end
+        mf.GetCanvasScale = function() return 1 end
+        return mf
+    end
+    _G.WorldMapFrame = makeMapSurface(1437)
+    _G.BattlefieldMapFrame = makeMapSurface(1437)
+    _G.Minimap = makeMockWidget(); _G.Minimap:Show(); _G.Minimap._w, _G.Minimap._h = 140, 140
+    _G.Minimap.GetZoom = function() return 0 end
+    ml.worldLineFrame, ml.battlefieldLineFrame, ml.minimapLineFrame = nil, nil, nil
+    ml.worldMarker, ml.battlefieldMarker, ml.minimapMarker = nil, nil, nil
+    ml.worldPool, ml.battlefieldPool, ml.minimapPool = {}, {}, {}
+
+    ml:SetTargetMarker({ pos = p161, title = "Boat to Auberdine", kind = "boat", badge = "B", ringOnly = false })
+    ml:UpdateWorldMap(nil, false, p161)
+    ml:UpdateBattlefieldMap(nil, false, p161)
+    ml:UpdateMinimap(nil, p161, false)
+    for _, fld in ipairs({ "worldMarker", "battlefieldMarker", "minimapMarker" }) do
+        local mk = ml[fld]
+        assertTrue(mk ~= nil and mk.badgeIcon ~= nil and mk.badgeIcon:IsShown(),
+            "161c: " .. fld .. " must display BoatIcon.tga")
+        assertEq(mk.badgeIcon._tex, "Interface\\AddOns\\ChronoRoute\\Assets\\BoatIcon.tga",
+            "161c: " .. fld .. " must use BoatIcon.tga")
+        assertTrue((not mk.text) or not mk.text:IsShown(), "161c: " .. fld .. " must hide 'B' text")
+    end
+
+    -- Outside-minimap boat marker reverts to edge chevron (no badgeIcon)
+    local farBoat = { uiMapID = 1437, instanceID = 0, x = -3725 + 600, y = -805, _isWorld = true }
+    ml:SetTargetMarker({ pos = farBoat, title = "Boat to Auberdine", kind = "boat", badge = "B", ringOnly = false })
+    ml:UpdateMinimap(nil, p161, false)
+    assertEq(ml.minimapMarker._isEdgeChevron, true, "161c: Far boat marker must use minimap edge chevron")
+    assertEq(ml.minimapMarker.badgeIcon:IsShown(), false, "161c: Edge chevron must hide badgeIcon")
+
+    -- Taxi marker on minimap stays unchanged (no badgeIcon)
+    ml:SetTargetMarker({ pos = p161, title = "Flight Master", kind = "taxi", badge = "FP", ringOnly = false })
+    ml:UpdateMinimap(nil, p161, false)
+    assertEq(ml.minimapMarker.badgeIcon:IsShown(), false, "161c: Taxi minimap marker must NOT show badgeIcon")
+
+    -- Restore globals & state
+    _G.CreateFrame = savedCF
+    CR.activeJourney = savedJourney
+    CR.activeLegIdx = savedLegIdx
+    _G.NumTaxiNodes = savedNumTaxi
+    _G.TaxiNodeName = savedTaxiName
+    _G.TaxiNodeGetType = savedTaxiType
+    _G.TaxiFrame = savedTaxiFrame
+    _G.FlightMapFrame = savedFM
+    _G.TaxiButton1 = savedBtn1
+    _G.TaxiButton2 = savedBtn2
+    _G.TaxiButton3 = savedBtn3
+    net._lastTaxiSlotNodeID = savedSlotMap
+    th._frame = savedTHFrame
+    th._hookedTaxiFrame = savedTHHook1
+    th._hookedFlightMap = savedTHHook2
+    _G.WorldMapFrame = savedWM
+    _G.BattlefieldMapFrame = savedBFM
+    _G.Minimap = savedMM
+    ml.worldLineFrame, ml.battlefieldLineFrame, ml.minimapLineFrame = savedMlRefs[1], savedMlRefs[2], savedMlRefs[3]
+    ml.worldMarker, ml.battlefieldMarker, ml.minimapMarker = savedMlRefs[4], savedMlRefs[5], savedMlRefs[6]
+    ml.worldPool, ml.battlefieldPool, ml.minimapPool = savedMlRefs[7], savedMlRefs[8], savedMlRefs[9]
+    ml.targetMarker, ml.routeKind, ml.isTravelPhase = savedMlRefs[10], savedMlRefs[11], savedMlRefs[12]
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
