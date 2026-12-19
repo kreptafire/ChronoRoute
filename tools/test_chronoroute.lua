@@ -24223,4 +24223,181 @@ do
     assertTrue(#printed144 >= 8, "144d: /cr perf subcommands must emit telemetry cleanly")
 end
 
+do
+    print("[Test 145] MapLines continuous dash cap (<= 96), _crHidden trailing hide skip & BattlefieldMap movement cadence")
+    local CR = _G.ChronoRoute
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+    local savedWM, savedBFM, savedMM = _G.WorldMapFrame, _G.BattlefieldMapFrame, _G.Minimap
+    local savedGetPos, savedUnitPos = cap.GetPosition, _G.UnitPosition
+    local savedLastSnap = CR.lastSnapshot
+    local savedWP, savedWOP = ml.worldPool, ml.worldOverlayPool
+    local savedBP, savedBOP = ml.battlefieldPool, ml.battlefieldOverlayPool
+    local savedWLF, savedBLF = ml.worldLineFrame, ml.battlefieldLineFrame
+    local savedWAP, savedWFP, savedWBP = ml.worldAreaPool, ml.worldFillPool, ml.worldBranchPool
+    local savedBAP, savedBFP, savedBBP = ml.battlefieldAreaPool, ml.battlefieldFillPool, ml.battlefieldBranchPool
+    local savedUpdWM, savedUpdBFM, savedUpdMM = ml.UpdateWorldMap, ml.UpdateBattlefieldMap, ml.UpdateMinimap
+    local savedOvPts, savedOvKind, savedOvMarker = ml.overlayPoints, ml.overlayKind, ml.overlayMarker
+    local savedTgtMarker, savedWMkr, savedBMkr = ml.targetMarker, ml.worldMarker, ml.battlefieldMarker
+    local savedSmoothPts, savedSmoothWPts, savedRawPts = ml.smoothPoints, ml.smoothWorldPoints, ml.rawPoints
+    local savedAreas, savedSup, savedRk = ml.objectiveAreas, ml.suppressed, ml.routeKind
+    local savedLastKey, savedWmState, savedBfmState = ml._lastRefreshKey, ml._wmRenderState, ml._bfmRenderState
+    local savedHookW, savedHookB = ml._worldHooked, ml._bfmHooked
+    local savedCfgGet = CR.Config and CR.Config.Get
+    if CR.Config then CR.Config.Get = function(_, k) if k == "showMapLines" then return true end return savedCfgGet and savedCfgGet(CR.Config, k) end end
+
+    local hideCalls = 0
+    local function makeMockCanvas(w, h)
+        local c = {
+            GetWidth = function() return w end,
+            GetHeight = function() return h end,
+            GetFrameLevel = function() return 10 end,
+            GetEffectiveScale = function() return 1 end,
+            SetFrameLevel = function() end,
+            SetAllPoints = function() end,
+            EnableMouse = function() end,
+            CreateFrame = function() return makeMockCanvas(w, h) end,
+            CreateLine = function()
+                local l = { shown = false }
+                function l:SetColorTexture() end
+                function l:SetThickness() end
+                function l:SetSnapToPixelGrid() end
+                function l:SetTexelSnappingBias() end
+                function l:SetStartPoint() end
+                function l:SetEndPoint() end
+                function l:Show() self.shown = true end
+                function l:Hide()
+                    hideCalls = hideCalls + 1
+                    self.shown = false
+                end
+                function l:IsShown() return self.shown end
+                return l
+            end,
+            CreateTexture = function()
+                local t = { shown = false }
+                function t:SetTexture() end
+                function t:SetColorTexture() end
+                function t:SetVertexColor() end
+                function t:SetSnapToPixelGrid() end
+                function t:SetTexelSnappingBias() end
+                function t:SetSize() end
+                function t:SetPoint() end
+                function t:ClearAllPoints() end
+                function t:Show() self.shown = true end
+                function t:Hide()
+                    hideCalls = hideCalls + 1
+                    self.shown = false
+                end
+                function t:IsShown() return self.shown end
+                return t
+            end,
+        }
+        return c
+    end
+    local function makeMapFrame(mapID, w, h)
+        local canvas = makeMockCanvas(w, h)
+        return {
+            IsShown = function() return true end,
+            GetMapID = function() return mapID end,
+            GetCanvas = function() return canvas end,
+            GetCanvasScale = function() return 1 end,
+            GetPinFrameLevelsManager = function() return nil end,
+        }
+    end
+
+    local origCreateFrame = _G.CreateFrame
+    _G.CreateFrame = function() return makeMockCanvas(800, 600) end
+    _G.WorldMapFrame = makeMapFrame(2482, 900, 600)
+    _G.BattlefieldMapFrame = makeMapFrame(2482, 220, 150)
+    _G.Minimap = nil
+    ml._worldHooked, ml._bfmHooked = true, true
+    ml.worldPool, ml.worldOverlayPool, ml.worldAreaPool, ml.worldFillPool, ml.worldBranchPool = {}, {}, {}, {}, {}
+    ml.battlefieldPool, ml.battlefieldOverlayPool, ml.battlefieldAreaPool, ml.battlefieldFillPool, ml.battlefieldBranchPool = {}, {}, {}, {}, {}
+    ml.worldLineFrame, ml.battlefieldLineFrame = nil, nil
+    ml.objectiveAreas, ml.suppressed, ml.routeKind, ml.targetMarker = nil, false, "walk", nil
+    ml.worldMarker, ml.battlefieldMarker = nil, nil
+    ml.rawPoints, ml.smoothPoints, ml.smoothWorldPoints = {}, {}, {}
+
+    -- 1) 60-vertex curved dashed overlay polyline on WorldMap + BattlefieldMap creates <= 96 pooled segments
+    local curved60 = {}
+    for i = 1, 60 do
+        local t = (i - 1) / 59
+        curved60[i] = {
+            uiMapID = 2482,
+            instanceID = 1,
+            x = 4400 + t * 800,
+            y = -2900 + math.sin(t * math.pi * 3) * 140,
+            _isWorld = true,
+        }
+    end
+    ml.overlayPoints = curved60
+    ml.overlayKind = "pickup_overlay"
+    ml.overlayMarker = nil
+    ml:UpdateWorldMap(nil, false, curved60[1])
+    ml:UpdateBattlefieldMap(nil, false, curved60[1])
+    assertTrue(#ml.worldOverlayPool >= 2 and #ml.worldOverlayPool <= 96,
+        "145a: WorldMap 60-vertex dashed overlay must stay <= 96 pooled segments (got " .. tostring(#ml.worldOverlayPool) .. ")")
+    assertTrue(#ml.battlefieldOverlayPool >= 2 and #ml.battlefieldOverlayPool <= 96,
+        "145a: BattlefieldMap 60-vertex dashed overlay must stay <= 96 pooled segments (got " .. tostring(#ml.battlefieldOverlayPool) .. ")")
+
+    -- 2) Shrinking route and redrawing twice calls Hide() 0 times on already-hidden trailing segments
+    ml.overlayPoints = { curved60[1], curved60[3] }
+    ml:UpdateBattlefieldMap(nil, false, curved60[1])
+    local hidesAfterFirstShrink = hideCalls
+    hideCalls = 0
+    ml:UpdateBattlefieldMap(nil, false, curved60[1])
+    assertTrue(hidesAfterFirstShrink > 0, "145b: First shrink must hide unused trailing segments")
+    assertEq(hideCalls, 0, "145b: Second redraw must call Hide() 0 times on already-hidden trailing segments")
+
+    -- 3) RefreshNow skips BattlefieldMapFrame on 3-yard move while still updating Minimap, redraws on >= 15y move or rev bump
+    local curPos = { x = 4400, y = -2900, z = 0, instanceID = 1 }
+    _G.UnitPosition = function() return curPos.x, curPos.y, curPos.z, curPos.instanceID end
+    cap.GetPosition = function() return { x = curPos.x, y = curPos.y, instanceID = 1, uiMapID = 2482, _isWorld = true } end
+    CR.lastSnapshot = { position = { x = curPos.x, y = curPos.y, instanceID = 1, uiMapID = 2482, _isWorld = true } }
+    local wmCalls, bfmCalls, mmCalls = 0, 0, 0
+    ml.UpdateWorldMap = function() wmCalls = wmCalls + 1 end
+    ml.UpdateBattlefieldMap = function() bfmCalls = bfmCalls + 1 end
+    ml.UpdateMinimap = function() mmCalls = mmCalls + 1 end
+    ml._revision = (ml._revision or 0) + 1
+    ml._lastRefreshKey, ml._wmRenderState, ml._bfmRenderState = nil, nil, nil
+    ml:RefreshNow()
+    assertEq(bfmCalls, 1, "145c: Initial RefreshNow must draw BattlefieldMapFrame")
+    assertEq(mmCalls, 1, "145c: Initial RefreshNow must draw Minimap")
+
+    -- Move 3 yards (< 14y BFM threshold, >= 2y RefreshNow threshold)
+    curPos.x = 4403
+    ml:RefreshNow()
+    assertEq(mmCalls, 2, "145c: 3y move must still update Minimap")
+    assertEq(bfmCalls, 1, "145c: 3y move must skip BattlefieldMapFrame redraw (< 14y threshold)")
+    assertEq(wmCalls, 1, "145c: 3y move must skip WorldMapFrame redraw (< 8y threshold)")
+
+    -- Move 15 more yards (total 18y >= 14y) -> both redraw
+    curPos.x = 4418
+    ml:RefreshNow()
+    assertEq(bfmCalls, 2, "145c: 18y move must redraw BattlefieldMapFrame")
+    assertEq(wmCalls, 2, "145c: 18y move must redraw WorldMapFrame")
+
+    -- Revision bump at same position -> immediate redraw
+    ml._revision = (ml._revision or 0) + 1
+    ml:RefreshNow()
+    assertEq(bfmCalls, 3, "145c: Route revision change must immediately redraw BattlefieldMapFrame")
+
+    -- Restore globals cleanly
+    _G.CreateFrame = origCreateFrame
+    _G.WorldMapFrame, _G.BattlefieldMapFrame, _G.Minimap = savedWM, savedBFM, savedMM
+    cap.GetPosition, _G.UnitPosition = savedGetPos, savedUnitPos
+    CR.lastSnapshot = savedLastSnap
+    if CR.Config then CR.Config.Get = savedCfgGet end
+    ml.worldPool, ml.worldOverlayPool, ml.worldAreaPool, ml.worldFillPool, ml.worldBranchPool = savedWP, savedWOP, savedWAP, savedWFP, savedWBP
+    ml.battlefieldPool, ml.battlefieldOverlayPool, ml.battlefieldAreaPool, ml.battlefieldFillPool, ml.battlefieldBranchPool = savedBP, savedBOP, savedBAP, savedBFP, savedBBP
+    ml.worldLineFrame, ml.battlefieldLineFrame = savedWLF, savedBLF
+    ml.UpdateWorldMap, ml.UpdateBattlefieldMap, ml.UpdateMinimap = savedUpdWM, savedUpdBFM, savedUpdMM
+    ml.overlayPoints, ml.overlayKind, ml.overlayMarker = savedOvPts, savedOvKind, savedOvMarker
+    ml.targetMarker, ml.worldMarker, ml.battlefieldMarker = savedTgtMarker, savedWMkr, savedBMkr
+    ml.smoothPoints, ml.smoothWorldPoints, ml.rawPoints = savedSmoothPts, savedSmoothWPts, savedRawPts
+    ml.objectiveAreas, ml.suppressed, ml.routeKind = savedAreas, savedSup, savedRk
+    ml._lastRefreshKey, ml._wmRenderState, ml._bfmRenderState = savedLastKey, savedWmState, savedBfmState
+    ml._worldHooked, ml._bfmHooked = savedHookW, savedHookB
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

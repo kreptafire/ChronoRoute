@@ -69,7 +69,11 @@ MapLines.FILL_SCANLINES_WORLD = 32
 MapLines.FILL_SCANLINES_MINIMAP = 16
 MapLines.AREA_BRANCH_COLOR = { 1.00, 0.82, 0.20, 0.65 }
 local _projX, _projY = {}, {}
+local _mapPtsX, _mapPtsY, _mapSimpX, _mapSimpY = {}, {}, {}, {}
 local _mmPtsX, _mmPtsY, _mmSimpX, _mmSimpY = {}, {}, {}, {}
+local _clipAX, _clipAY, _clipBX, _clipBY = {}, {}, {}, {}
+local MAX_MAP_DASHES = 96
+local MAX_MINIMAP_DASHES = 64
 MapLines.worldPool = {}
 MapLines.worldAreaPool = {}
 MapLines.worldFillPool = {}
@@ -177,7 +181,7 @@ function MapLines:SetRoute(points, suppressed, isTravelPhase, routeKind)
     self.routeKind = routeKind or "walk"
     local n = #self.rawPoints
     local isDashed = self:GetRouteStyle(self.routeKind).dashed == true
-    local sub = (isDashed or n >= 60) and 1 or (n >= 15 and 2 or 4)
+    local sub = (isDashed or n >= 24) and 1 or (n >= 12 and 2 or 4)
     self.smoothPoints = self:SmoothPolyline(self.rawPoints, sub)
     self.smoothWorldPoints = PreResolveWorldList(self.smoothPoints)
     self.suppressed = suppressed == true
@@ -211,6 +215,8 @@ function MapLines:SetObjectiveAreas(areas, skipRefresh)
     end
     self._revision = (self._revision or 0) + 1
     self._lastRefreshKey = nil
+    self._wmRenderState = nil
+    self._bfmRenderState = nil
     self._staticAreaKeys = {}
     if not skipRefresh then
         self:RefreshNow()
@@ -274,6 +280,8 @@ function MapLines:Clear()
     self.targetMarker = nil
     self.objectiveAreas = nil
     self._lastRefreshKey = nil
+    self._wmRenderState = nil
+    self._bfmRenderState = nil
     self._staticAreaKeys = {}
     self._lastStaticAreaRedraw = nil
     self._lastAreaSuppressed = nil
@@ -303,6 +311,9 @@ function MapLines:HidePool(pool)
             if entry.cap and entry.cap.Hide then entry.cap:Hide() end
             if entry.Hide then entry:Hide() end
             entry._crHidden = true
+            entry._crLineShown = false
+            entry._crCapShown = false
+            entry._crTexShown = false
         end
     end
 end
@@ -668,6 +679,49 @@ local function HideSegment(seg)
     if seg.cap and seg.cap.Hide then seg.cap:Hide() end
     if seg.Hide then seg:Hide() end
     seg._crHidden = true
+    seg._crLineShown = false
+    seg._crCapShown = false
+end
+
+local function ShowSegmentLine(seg)
+    if not seg then return end
+    seg._crHidden = false
+    if seg.line and seg._crLineShown ~= true and seg.line.Show then
+        seg.line:Show()
+        seg._crLineShown = true
+    end
+end
+
+local function ShowSegmentCap(seg)
+    if not seg then return end
+    if seg.cap and seg._crCapShown ~= true and seg.cap.Show then
+        seg.cap:Show()
+        seg._crCapShown = true
+    end
+end
+
+local function HideSegmentCap(seg)
+    if not seg then return end
+    if seg.cap and seg._crCapShown ~= false and seg.cap.Hide then
+        seg.cap:Hide()
+        seg._crCapShown = false
+    end
+end
+
+local function HideFillTexture(tex)
+    if not tex or tex._crHidden == true then return end
+    if tex.Hide then tex:Hide() end
+    tex._crHidden = true
+    tex._crTexShown = false
+end
+
+local function ShowFillTexture(tex)
+    if not tex then return end
+    tex._crHidden = false
+    if tex._crTexShown ~= true and tex.Show then
+        tex:Show()
+        tex._crTexShown = true
+    end
 end
 
 local function AcquireWorldSegment(pool, parent, idx, thickness, color)
@@ -816,7 +870,7 @@ local function FillPolygonRect(pool, container, usedFill, projX, projY, n, w, h,
                     if tex then
                         SetSinglePointFast(tex, "TOPLEFT", container, "TOPLEFT", x1 * w, -yTopPx)
                         SetSizeFast(tex, (x2 - x1) * w, stripPx)
-                        if tex.Show then tex:Show() end
+                        ShowFillTexture(tex)
                     end
                 end
             end
@@ -870,7 +924,7 @@ local function FillPolygonCircle(pool, mm, usedFill, projX, projY, n, mmW, mmH, 
                         if tex then
                             SetSinglePointFast(tex, "LEFT", mm, "CENTER", x1 * mmW, yMid * mmH)
                             SetSizeFast(tex, (x2 - x1) * mmW, stripPx)
-                            if tex.Show then tex:Show() end
+                            ShowFillTexture(tex)
                         end
                     end
                 end
@@ -1490,6 +1544,61 @@ local function HideSurface(self, pool, areaPool, fillPool, branchPool, lineField
     if overlayMarker and overlayMarker.Hide then overlayMarker:Hide() end
 end
 
+local function EmitContinuousDashes(clipCount, acquireFn, pool, container, anchorPt, used, thickness, color, baseDashStep, maxDashes)
+    if clipCount == 0 then return used end
+    local totalLen = 0
+    for i = 1, clipCount do
+        local dx = _clipBX[i] - _clipAX[i]
+        local dy = _clipBY[i] - _clipAY[i]
+        totalLen = totalLen + math.sqrt(dx * dx + dy * dy)
+    end
+    if totalLen < 1e-3 then return used end
+    local dashStep = math.max(6, baseDashStep or 12)
+    if totalLen > maxDashes * dashStep then
+        dashStep = totalLen / maxDashes
+    end
+    local dashOn = dashStep * 0.55
+    local phase = 0
+    local emitted = 0
+    for i = 1, clipCount do
+        if emitted >= maxDashes then break end
+        local ax, ay = _clipAX[i], _clipAY[i]
+        local dx = _clipBX[i] - ax
+        local dy = _clipBY[i] - ay
+        local segLen = math.sqrt(dx * dx + dy * dy)
+        if segLen > 0.25 then
+            local s = 0
+            while s < segLen and emitted < maxDashes do
+                if phase < dashOn then
+                    local run = math.min(dashOn - phase, segLen - s)
+                    if run >= 0.5 or emitted == 0 then
+                        local t0 = s / segLen
+                        local t1 = (s + run) / segLen
+                        used = used + 1
+                        emitted = emitted + 1
+                        local seg = acquireFn(pool, container, used, thickness, color)
+                        if seg and seg.line then
+                            SetLineEndpointsFast(seg.line, anchorPt, container, ax + dx * t0, ay + dy * t0, ax + dx * t1, ay + dy * t1)
+                            ShowSegmentLine(seg)
+                            HideSegmentCap(seg)
+                        end
+                    end
+                    s = s + run
+                    phase = phase + run
+                else
+                    local skip = math.min(dashStep - phase, segLen - s)
+                    s = s + skip
+                    phase = phase + skip
+                end
+                if phase >= dashStep - 1e-4 then
+                    phase = 0
+                end
+            end
+        end
+    end
+    return used
+end
+
 local function RenderMapPolylineSegments(self, pool, container, mapID, w, h, scale, pts, thickness, style)
     local used = 0
     if not pool or not pts or #pts < 2 then
@@ -1497,52 +1606,76 @@ local function RenderMapPolylineSegments(self, pool, container, mapID, w, h, sca
         return
     end
     local color = style.color
-    local prevX, prevY = ProjectToWorldMapNormalized(pts[1], mapID)
-    for i = 2, #pts do
+    local pCount = 0
+    for i = 1, #pts do
         local nx, ny = ProjectToWorldMapNormalized(pts[i], mapID)
-        if prevX and prevY and nx and ny then
-            local cax, cay, cbx, cby = self:ClipSegmentRect(prevX, prevY, nx, ny)
-            if cax then
-                local axPx, ayPx = cax * w, -cay * h
-                local bxPx, byPx = cbx * w, -cby * h
-                if style.dashed then
-                    local dxPx, dyPx = bxPx - axPx, byPx - ayPx
-                    local segLen = math.sqrt(dxPx * dxPx + dyPx * dyPx)
-                    local dashStep = (style.dashPx or 12) / math.max(0.25, scale)
-                    local count = math.min(24, math.max(1, math.ceil(segLen / math.max(1, dashStep))))
-                    for d = 0, count - 1 do
-                        local t0 = d / count
-                        local t1 = (d + 0.55) / count
-                        used = used + 1
-                        local seg = AcquireWorldSegment(pool, container, used, thickness, color)
-                        if seg and seg.line then
-                            SetLineEndpointsFast(seg.line, "TOPLEFT", container, axPx + dxPx * t0, ayPx + dyPx * t0, axPx + dxPx * t1, ayPx + dyPx * t1)
-                            seg.line:Show()
-                            if seg.cap and seg.cap.Hide then seg.cap:Hide() end
-                        end
-                    end
-                else
+        if nx and ny then
+            pCount = pCount + 1
+            _mapPtsX[pCount] = nx
+            _mapPtsY[pCount] = ny
+        end
+    end
+    if pCount >= 2 then
+        -- Coalesce sub-pixel micro-segments (< 3.5px) so curved prebuilt routes stay lean
+        local simpCount = 1
+        _mapSimpX[1] = _mapPtsX[1]
+        _mapSimpY[1] = _mapPtsY[1]
+        local lastX, lastY = _mapPtsX[1], _mapPtsY[1]
+        for i = 2, pCount - 1 do
+            local cx, cy = _mapPtsX[i], _mapPtsY[i]
+            local dxPx = (cx - lastX) * w
+            local dyPx = (cy - lastY) * h
+            if (dxPx * dxPx + dyPx * dyPx) >= 12.25 then
+                simpCount = simpCount + 1
+                _mapSimpX[simpCount] = cx
+                _mapSimpY[simpCount] = cy
+                lastX, lastY = cx, cy
+            end
+        end
+        local endX, endY = _mapPtsX[pCount], _mapPtsY[pCount]
+        local endDx = (endX - lastX) * w
+        local endDy = (endY - lastY) * h
+        if simpCount == 1 or (endDx * endDx + endDy * endDy) > 0.25 then
+            simpCount = simpCount + 1
+        end
+        _mapSimpX[simpCount] = endX
+        _mapSimpY[simpCount] = endY
+
+        if style.dashed then
+            local clipCount = 0
+            for i = 1, simpCount - 1 do
+                local cax, cay, cbx, cby = self:ClipSegmentRect(_mapSimpX[i], _mapSimpY[i], _mapSimpX[i + 1], _mapSimpY[i + 1])
+                if cax then
+                    clipCount = clipCount + 1
+                    _clipAX[clipCount] = cax * w
+                    _clipAY[clipCount] = -cay * h
+                    _clipBX[clipCount] = cbx * w
+                    _clipBY[clipCount] = -cby * h
+                end
+            end
+            local dashStep = math.max(6, (style.dashPx or 12) / math.max(0.25, scale))
+            used = EmitContinuousDashes(clipCount, AcquireWorldSegment, pool, container, "TOPLEFT", used, thickness, color, dashStep, MAX_MAP_DASHES)
+        else
+            for i = 1, simpCount - 1 do
+                local cax, cay, cbx, cby = self:ClipSegmentRect(_mapSimpX[i], _mapSimpY[i], _mapSimpX[i + 1], _mapSimpY[i + 1])
+                if cax then
+                    local bxPx, byPx = cbx * w, -cby * h
                     used = used + 1
                     local seg = AcquireWorldSegment(pool, container, used, thickness, color)
                     if seg and seg.line then
-                        SetLineEndpointsFast(seg.line, "TOPLEFT", container, axPx, ayPx, bxPx, byPx)
-                        seg.line:Show()
+                        SetLineEndpointsFast(seg.line, "TOPLEFT", container, cax * w, -cay * h, bxPx, byPx)
+                        ShowSegmentLine(seg)
                         if seg.cap then
                             SetSinglePointFast(seg.cap, "CENTER", container, "TOPLEFT", bxPx, byPx)
-                            seg.cap:Show()
+                            ShowSegmentCap(seg)
                         end
                     end
                 end
             end
         end
-        prevX, prevY = nx, ny
     end
     for i = used + 1, #pool do
-        local seg = pool[i]
-        if seg then
-            if seg.line and seg.line.Hide then seg.line:Hide() end
-            if seg.cap and seg.cap.Hide then seg.cap:Hide() end
-        end
+        HideSegment(pool[i])
     end
 end
 
@@ -1632,8 +1765,8 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
                                 local seg = AcquireWorldSegment(areaPool, container, usedArea, glowThick, glowColor)
                                 if seg and seg.line then
                                     SetLineEndpointsFast(seg.line, "TOPLEFT", container, cax * w, -cay * h, cbx * w, -cby * h)
-                                    seg.line:Show()
-                                    if seg.cap and seg.cap.Hide then seg.cap:Hide() end
+                                    ShowSegmentLine(seg)
+                                    HideSegmentCap(seg)
                                 end
                             end
                         end
@@ -1652,8 +1785,8 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
                                 local seg = AcquireWorldSegment(areaPool, container, usedArea, coreThick, coreColor)
                                 if seg and seg.line then
                                     SetLineEndpointsFast(seg.line, "TOPLEFT", container, cax * w, -cay * h, cbx * w, -cby * h)
-                                    seg.line:Show()
-                                    if seg.cap and seg.cap.Hide then seg.cap:Hide() end
+                                    ShowSegmentLine(seg)
+                                    HideSegmentCap(seg)
                                 end
                             end
                         end
@@ -1661,15 +1794,11 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
                 end
             end
             for i = usedArea + 1, #areaPool do
-                local seg = areaPool[i]
-                if seg then
-                    if seg.line and seg.line.Hide then seg.line:Hide() end
-                    if seg.cap and seg.cap.Hide then seg.cap:Hide() end
-                end
+                HideSegment(areaPool[i])
             end
             if fillPool then
                 for i = usedFill + 1, #fillPool do
-                    if fillPool[i] and fillPool[i].Hide then fillPool[i]:Hide() end
+                    HideFillTexture(fillPool[i])
                 end
             end
         else
@@ -1680,6 +1809,7 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
         local usedBranch = 0
         if branchPool and not suppressed and playerPos then
             local branchThick = baseThickness * 0.72 * invScale
+            local dashStep = math.max(6, 9 * invScale)
             local guid = CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
             for _, area in ipairs(self.objectiveAreas) do
                 if not area.isPrimary and area.center and type(area.outline) == "table" and #area.outline >= 3 then
@@ -1687,32 +1817,51 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
                     if not insideArea then
                         local branchPts = self:GetSecondaryBranchPoints(area, playerPos)
                         if branchPts and #branchPts >= 2 then
-                            local prevBX, prevBY = ProjectToWorldMapNormalized(branchPts[1], mapID)
-                            for bi = 2, #branchPts do
+                            local pCount = 0
+                            for bi = 1, #branchPts do
                                 local nbx, nby = ProjectToWorldMapNormalized(branchPts[bi], mapID)
-                                if prevBX and prevBY and nbx and nby then
-                                    local cax, cay, cbx, cby = self:ClipSegmentRect(prevBX, prevBY, nbx, nby)
-                                    if cax then
-                                        local axPx, ayPx = cax * w, -cay * h
-                                        local bxPx, byPx = cbx * w, -cby * h
-                                        local dxPx, dyPx = bxPx - axPx, byPx - ayPx
-                                        local segLen = math.sqrt(dxPx * dxPx + dyPx * dyPx)
-                                        local dashStep = 9 * invScale
-                                        local count = math.min(16, math.max(1, math.ceil(segLen / math.max(1, dashStep))))
-                                        for d = 0, count - 1 do
-                                            local t0 = d / count
-                                            local t1 = (d + 0.55) / count
-                                            usedBranch = usedBranch + 1
-                                            local seg = AcquireWorldSegment(branchPool, container, usedBranch, branchThick, self.AREA_BRANCH_COLOR)
-                                            if seg and seg.line then
-                                                SetLineEndpointsFast(seg.line, "TOPLEFT", container, axPx + dxPx * t0, ayPx + dyPx * t0, axPx + dxPx * t1, ayPx + dyPx * t1)
-                                                seg.line:Show()
-                                                if seg.cap and seg.cap.Hide then seg.cap:Hide() end
-                                            end
-                                        end
+                                if nbx and nby then
+                                    pCount = pCount + 1
+                                    _mapPtsX[pCount] = nbx
+                                    _mapPtsY[pCount] = nby
+                                end
+                            end
+                            if pCount >= 2 then
+                                local simpCount = 1
+                                _mapSimpX[1] = _mapPtsX[1]
+                                _mapSimpY[1] = _mapPtsY[1]
+                                local lastX, lastY = _mapPtsX[1], _mapPtsY[1]
+                                for bi = 2, pCount - 1 do
+                                    local cx, cy = _mapPtsX[bi], _mapPtsY[bi]
+                                    local dxPx = (cx - lastX) * w
+                                    local dyPx = (cy - lastY) * h
+                                    if (dxPx * dxPx + dyPx * dyPx) >= 12.25 then
+                                        simpCount = simpCount + 1
+                                        _mapSimpX[simpCount] = cx
+                                        _mapSimpY[simpCount] = cy
+                                        lastX, lastY = cx, cy
                                     end
                                 end
-                                prevBX, prevBY = nbx, nby
+                                local endX, endY = _mapPtsX[pCount], _mapPtsY[pCount]
+                                local endDx = (endX - lastX) * w
+                                local endDy = (endY - lastY) * h
+                                if simpCount == 1 or (endDx * endDx + endDy * endDy) > 0.25 then
+                                    simpCount = simpCount + 1
+                                end
+                                _mapSimpX[simpCount] = endX
+                                _mapSimpY[simpCount] = endY
+                                local clipCount = 0
+                                for bi = 1, simpCount - 1 do
+                                    local cax, cay, cbx, cby = self:ClipSegmentRect(_mapSimpX[bi], _mapSimpY[bi], _mapSimpX[bi + 1], _mapSimpY[bi + 1])
+                                    if cax then
+                                        clipCount = clipCount + 1
+                                        _clipAX[clipCount] = cax * w
+                                        _clipAY[clipCount] = -cay * h
+                                        _clipBX[clipCount] = cbx * w
+                                        _clipBY[clipCount] = -cby * h
+                                    end
+                                end
+                                usedBranch = EmitContinuousDashes(clipCount, AcquireWorldSegment, branchPool, container, "TOPLEFT", usedBranch, branchThick, self.AREA_BRANCH_COLOR, dashStep, MAX_MAP_DASHES)
                             end
                         end
                     end
@@ -1721,11 +1870,7 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
         end
         if branchPool then
             for i = usedBranch + 1, #branchPool do
-                local seg = branchPool[i]
-                if seg then
-                    if seg.line and seg.line.Hide then seg.line:Hide() end
-                    if seg.cap and seg.cap.Hide then seg.cap:Hide() end
-                end
+                HideSegment(branchPool[i])
             end
         end
     else
@@ -1860,77 +2005,59 @@ local function RenderMinimapPolyline(self, pool, mmCanvas, wp, net, radius, rota
         self:HidePool(pool)
         return
     end
-    if style.dashed then
-        local px, py = ProjectMinimapNormalized(pts[1], wp, net, radius, rotate, sinF, cosF)
-        for i = 2, #pts do
-            local nx, ny = ProjectMinimapNormalized(pts[i], wp, net, radius, rotate, sinF, cosF)
-            if px and py and nx and ny then
-                local cax, cay, cbx, cby = self:ClipSegmentCircle(px, py, nx, ny, 0.94)
-                if cax then
-                    local axPx, ayPx = cax * mmW, cay * mmH
-                    local bxPx, byPx = cbx * mmW, cby * mmH
-                    local dxPx, dyPx = bxPx - axPx, byPx - ayPx
-                    local segLen = math.sqrt(dxPx * dxPx + dyPx * dyPx)
-                    local count = math.min(16, math.max(1, math.ceil(segLen / 10)))
-                    for d = 0, count - 1 do
-                        local t0 = d / count
-                        local t1 = (d + 0.55) / count
-                        used = used + 1
-                        local seg = AcquireMinimapLine(pool, mmCanvas, used, thickness, color)
-                        local line = seg and seg.line
-                        if line then
-                            SetLineEndpointsFast(line, "CENTER", mmCanvas, axPx + dxPx * t0, ayPx + dyPx * t0, axPx + dxPx * t1, ayPx + dyPx * t1)
-                            line:Show()
-                            if seg.cap and seg.cap.Hide then seg.cap:Hide() end
-                        end
-                    end
-                end
-            end
-            px, py = nx, ny
+    -- Project all valid same-instance points without breaking the chain on isolated nil vertices
+    local pCount = 0
+    for i = 1, #pts do
+        local nx, ny = ProjectMinimapNormalized(pts[i], wp, net, radius, rotate, sinF, cosF)
+        if nx and ny then
+            pCount = pCount + 1
+            _mmPtsX[pCount] = nx
+            _mmPtsY[pCount] = ny
         end
-    else
-        -- Project all valid same-instance points without breaking the chain on isolated nil vertices
-        local pCount = 0
-        for i = 1, #pts do
-            local nx, ny = ProjectMinimapNormalized(pts[i], wp, net, radius, rotate, sinF, cosF)
-            if nx and ny then
-                pCount = pCount + 1
-                _mmPtsX[pCount] = nx
-                _mmPtsY[pCount] = ny
-            end
-        end
-        if pCount >= 2 then
-            -- Coalesce sub-pixel curved micro-segments (< 3px) so WoW Line shaders never drop segments on Minimap
-            local simpCount = 1
-            _mmSimpX[1] = _mmPtsX[1]
-            _mmSimpY[1] = _mmPtsY[1]
-            local lastX, lastY = _mmPtsX[1], _mmPtsY[1]
-            local lastInside = (lastX * lastX + lastY * lastY) <= 0.8836 -- 0.94^2
-            for i = 2, pCount - 1 do
-                local cx, cy = _mmPtsX[i], _mmPtsY[i]
-                local curInside = (cx * cx + cy * cy) <= 0.8836
-                local dxPx = (cx - lastX) * mmW
-                local dyPx = (cy - lastY) * mmH
-                if (dxPx * dxPx + dyPx * dyPx) >= 9.0 or curInside ~= lastInside then
-                    simpCount = simpCount + 1
-                    _mmSimpX[simpCount] = cx
-                    _mmSimpY[simpCount] = cy
-                    lastX, lastY = cx, cy
-                    lastInside = curInside
-                end
-            end
-            local endX, endY = _mmPtsX[pCount], _mmPtsY[pCount]
-            local endDx = (endX - lastX) * mmW
-            local endDy = (endY - lastY) * mmH
-            if simpCount == 1 or (endDx * endDx + endDy * endDy) > 0.25 then
+    end
+    if pCount >= 2 then
+        -- Coalesce sub-pixel curved micro-segments (< 3px) so WoW Line shaders never drop segments on Minimap
+        local simpCount = 1
+        _mmSimpX[1] = _mmPtsX[1]
+        _mmSimpY[1] = _mmPtsY[1]
+        local lastX, lastY = _mmPtsX[1], _mmPtsY[1]
+        local lastInside = (lastX * lastX + lastY * lastY) <= 0.8836 -- 0.94^2
+        for i = 2, pCount - 1 do
+            local cx, cy = _mmPtsX[i], _mmPtsY[i]
+            local curInside = (cx * cx + cy * cy) <= 0.8836
+            local dxPx = (cx - lastX) * mmW
+            local dyPx = (cy - lastY) * mmH
+            if (dxPx * dxPx + dyPx * dyPx) >= 9.0 or curInside ~= lastInside then
                 simpCount = simpCount + 1
-                _mmSimpX[simpCount] = endX
-                _mmSimpY[simpCount] = endY
-            else
-                _mmSimpX[simpCount] = endX
-                _mmSimpY[simpCount] = endY
+                _mmSimpX[simpCount] = cx
+                _mmSimpY[simpCount] = cy
+                lastX, lastY = cx, cy
+                lastInside = curInside
             end
+        end
+        local endX, endY = _mmPtsX[pCount], _mmPtsY[pCount]
+        local endDx = (endX - lastX) * mmW
+        local endDy = (endY - lastY) * mmH
+        if simpCount == 1 or (endDx * endDx + endDy * endDy) > 0.25 then
+            simpCount = simpCount + 1
+        end
+        _mmSimpX[simpCount] = endX
+        _mmSimpY[simpCount] = endY
 
+        if style.dashed then
+            local clipCount = 0
+            for i = 1, simpCount - 1 do
+                local cax, cay, cbx, cby = self:ClipSegmentCircle(_mmSimpX[i], _mmSimpY[i], _mmSimpX[i + 1], _mmSimpY[i + 1], 0.94)
+                if cax then
+                    clipCount = clipCount + 1
+                    _clipAX[clipCount] = cax * mmW
+                    _clipAY[clipCount] = cay * mmH
+                    _clipBX[clipCount] = cbx * mmW
+                    _clipBY[clipCount] = cby * mmH
+                end
+            end
+            used = EmitContinuousDashes(clipCount, AcquireMinimapLine, pool, mmCanvas, "CENTER", used, thickness, color, 10, MAX_MINIMAP_DASHES)
+        else
             for i = 1, simpCount - 1 do
                 local cax, cay, cbx, cby = self:ClipSegmentCircle(_mmSimpX[i], _mmSimpY[i], _mmSimpX[i + 1], _mmSimpY[i + 1], 0.94)
                 if cax then
@@ -1941,10 +2068,10 @@ local function RenderMinimapPolyline(self, pool, mmCanvas, wp, net, radius, rota
                     local line = seg and seg.line
                     if line then
                         SetLineEndpointsFast(line, "CENTER", mmCanvas, axPx, ayPx, bxPx, byPx)
-                        line:Show()
+                        ShowSegmentLine(seg)
                         if seg.cap then
                             SetSinglePointFast(seg.cap, "CENTER", mmCanvas, "CENTER", bxPx, byPx)
-                            seg.cap:Show()
+                            ShowSegmentCap(seg)
                         end
                     end
                 end
@@ -2057,10 +2184,10 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
                                 if line then
                                     local bxPx, byPx = cbx * mmW, cby * mmH
                                     SetLineEndpointsFast(line, "CENTER", mmCanvas, cax * mmW, cay * mmH, bxPx, byPx)
-                                    line:Show()
+                                    ShowSegmentLine(seg)
                                     if seg.cap then
                                         SetSinglePointFast(seg.cap, "CENTER", mmCanvas, "CENTER", bxPx, byPx)
-                                        seg.cap:Show()
+                                        ShowSegmentCap(seg)
                                     end
                                 end
                             end
@@ -2074,32 +2201,54 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
                     if not insideArea then
                         local branchPts = self:GetSecondaryBranchPoints(area, playerPos)
                         if branchPts and #branchPts >= 2 then
-                            local bpx, bpy = ProjectMinimapNormalized(branchPts[1], wp, net, radius, rotate, sinF, cosF)
-                            for bi = 2, #branchPts do
+                            local pCount = 0
+                            for bi = 1, #branchPts do
                                 local nbx, nby = ProjectMinimapNormalized(branchPts[bi], wp, net, radius, rotate, sinF, cosF)
-                                if bpx and bpy and nbx and nby then
-                                    local cax, cay, cbx, cby = self:ClipSegmentCircle(bpx, bpy, nbx, nby, 0.94)
-                                    if cax then
-                                        local axPx, ayPx = cax * mmW, cay * mmH
-                                        local bxPx, byPx = cbx * mmW, cby * mmH
-                                        local dxPx, dyPx = bxPx - axPx, byPx - ayPx
-                                        local segLen = math.sqrt(dxPx * dxPx + dyPx * dyPx)
-                                        local count = math.min(12, math.max(1, math.ceil(segLen / 8)))
-                                        for d = 0, count - 1 do
-                                            local t0 = d / count
-                                            local t1 = (d + 0.55) / count
-                                            usedBranch = usedBranch + 1
-                                            local seg = AcquireMinimapLine(self.minimapBranchPool, mmCanvas, usedBranch, self.MINIMAP_THICKNESS * 0.72, self.AREA_BRANCH_COLOR)
-                                            local line = seg and seg.line
-                                            if line then
-                                                SetLineEndpointsFast(line, "CENTER", mmCanvas, axPx + dxPx * t0, ayPx + dyPx * t0, axPx + dxPx * t1, ayPx + dyPx * t1)
-                                                line:Show()
-                                                if seg.cap and seg.cap.Hide then seg.cap:Hide() end
-                                            end
-                                        end
+                                if nbx and nby then
+                                    pCount = pCount + 1
+                                    _mmPtsX[pCount] = nbx
+                                    _mmPtsY[pCount] = nby
+                                end
+                            end
+                            if pCount >= 2 then
+                                local simpCount = 1
+                                _mmSimpX[1] = _mmPtsX[1]
+                                _mmSimpY[1] = _mmPtsY[1]
+                                local lastX, lastY = _mmPtsX[1], _mmPtsY[1]
+                                local lastInside = (lastX * lastX + lastY * lastY) <= 0.8836
+                                for bi = 2, pCount - 1 do
+                                    local cx, cy = _mmPtsX[bi], _mmPtsY[bi]
+                                    local curInside = (cx * cx + cy * cy) <= 0.8836
+                                    local dxPx = (cx - lastX) * mmW
+                                    local dyPx = (cy - lastY) * mmH
+                                    if (dxPx * dxPx + dyPx * dyPx) >= 9.0 or curInside ~= lastInside then
+                                        simpCount = simpCount + 1
+                                        _mmSimpX[simpCount] = cx
+                                        _mmSimpY[simpCount] = cy
+                                        lastX, lastY = cx, cy
+                                        lastInside = curInside
                                     end
                                 end
-                                bpx, bpy = nbx, nby
+                                local endX, endY = _mmPtsX[pCount], _mmPtsY[pCount]
+                                local endDx = (endX - lastX) * mmW
+                                local endDy = (endY - lastY) * mmH
+                                if simpCount == 1 or (endDx * endDx + endDy * endDy) > 0.25 then
+                                    simpCount = simpCount + 1
+                                end
+                                _mmSimpX[simpCount] = endX
+                                _mmSimpY[simpCount] = endY
+                                local clipCount = 0
+                                for bi = 1, simpCount - 1 do
+                                    local cax, cay, cbx, cby = self:ClipSegmentCircle(_mmSimpX[bi], _mmSimpY[bi], _mmSimpX[bi + 1], _mmSimpY[bi + 1], 0.94)
+                                    if cax then
+                                        clipCount = clipCount + 1
+                                        _clipAX[clipCount] = cax * mmW
+                                        _clipAY[clipCount] = cay * mmH
+                                        _clipBX[clipCount] = cbx * mmW
+                                        _clipBY[clipCount] = cby * mmH
+                                    end
+                                end
+                                usedBranch = EmitContinuousDashes(clipCount, AcquireMinimapLine, self.minimapBranchPool, mmCanvas, "CENTER", usedBranch, self.MINIMAP_THICKNESS * 0.72, self.AREA_BRANCH_COLOR, 8, MAX_MINIMAP_DASHES)
                             end
                         end
                     end
@@ -2110,7 +2259,7 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
             HideSegment(self.minimapAreaPool[i])
         end
         for i = usedFill + 1, #self.minimapFillPool do
-            self.minimapFillPool[i]:Hide()
+            HideFillTexture(self.minimapFillPool[i])
         end
         for i = usedBranch + 1, #self.minimapBranchPool do
             HideSegment(self.minimapBranchPool[i])
@@ -2152,6 +2301,8 @@ local function HookSingleMapFrame(mapFrame)
     if type(mapFrame.OnCanvasScaleChanged) == "function" then
         _G.hooksecurefunc(mapFrame, "OnCanvasScaleChanged", function()
             MapLines._lastRefreshKey = nil
+            MapLines._wmRenderState = nil
+            MapLines._bfmRenderState = nil
             MapLines._staticAreaKeys = {}
             MapLines:RefreshNow()
         end)
@@ -2159,6 +2310,8 @@ local function HookSingleMapFrame(mapFrame)
     if type(mapFrame.SetMapID) == "function" then
         _G.hooksecurefunc(mapFrame, "SetMapID", function()
             MapLines._lastRefreshKey = nil
+            MapLines._wmRenderState = nil
+            MapLines._bfmRenderState = nil
             MapLines._staticAreaKeys = {}
             MapLines:RefreshNow()
         end)
@@ -2166,6 +2319,8 @@ local function HookSingleMapFrame(mapFrame)
     if type(mapFrame.HookScript) == "function" then
         pcall(mapFrame.HookScript, mapFrame, "OnShow", function()
             MapLines._lastRefreshKey = nil
+            MapLines._wmRenderState = nil
+            MapLines._bfmRenderState = nil
             MapLines._staticAreaKeys = {}
             MapLines:RefreshNow()
         end)
@@ -2297,7 +2452,7 @@ function MapLines:RefreshNow()
     local bfmMap = (bfmShown and bfm.GetMapID and bfm:GetMapID()) or 0
     local pos = nil
     local lastSnapPos = CR.lastSnapshot and CR.lastSnapshot.position
-    if not wmShown and not bfmShown and type(_G.UnitPosition) == "function" and lastSnapPos and lastSnapPos.uiMapID then
+    if type(_G.UnitPosition) == "function" and lastSnapPos and lastSnapPos.uiMapID then
         local okU, wy, wx, _, instID = pcall(_G.UnitPosition, "player")
         if okU and IsSafeNumber(wy) and IsSafeNumber(wx) and (wy ~= 0 or wx ~= 0)
             and (not lastSnapPos.instanceID or instID == lastSnapPos.instanceID)
@@ -2339,6 +2494,10 @@ function MapLines:RefreshNow()
         end
         return
     end
+    if self._lastRefreshKey == nil then
+        self._wmRenderState = nil
+        self._bfmRenderState = nil
+    end
     self._lastRefreshKey = true
     self._lkRev, self._lkPx, self._lkPy, self._lkFacing = rev, pxKey, pyKey, facing
     self._lkWmShown, self._lkWmMap, self._lkWmScaleQ = wmShown, wmMap, wmScaleQ
@@ -2376,8 +2535,51 @@ function MapLines:RefreshNow()
     end
     local pts = self.smoothPoints
     local livePts = (pts and #pts >= 2) and self:BuildLivePoints(pts, pos) or EMPTY_PTS
-    self:UpdateWorldMap(livePts, suppressed, pos)
-    self:UpdateBattlefieldMap(livePts, suppressed, pos)
+    local posX = (pos and IsSafeNumber(pos.x)) and pos.x or nil
+    local posY = (pos and IsSafeNumber(pos.y)) and pos.y or nil
+    local isMapPct = pos and (pos.coordSpace == "map" and posX and posY and math.abs(posX) <= 100 and math.abs(posY) <= 100)
+    local wmState = self._wmRenderState
+    local wmMoved = true
+    if wmState and wmState.shown == wmShown and wmState.rev == rev and wmState.mapID == wmMap
+        and wmState.scaleQ == wmScaleQ and wmState.sup == suppressed
+    then
+        if not wmShown then
+            wmMoved = false
+        elseif posX and posY and wmState.px and wmState.py and wmState.isMapPct == isMapPct then
+            local dx, dy = posX - wmState.px, posY - wmState.py
+            local threshSq = isMapPct and (0.25 * 0.25) or 64
+            wmMoved = (dx * dx + dy * dy) >= threshSq
+        end
+    end
+    if wmMoved then
+        self:UpdateWorldMap(livePts, suppressed, pos)
+        if not wmState then wmState = {}; self._wmRenderState = wmState end
+        wmState.shown, wmState.rev, wmState.mapID, wmState.scaleQ, wmState.sup = wmShown, rev, wmMap, wmScaleQ, suppressed
+        wmState.px, wmState.py, wmState.isMapPct = posX, posY, isMapPct
+    end
+
+    local bfmState = self._bfmRenderState
+    local bfmMoved = true
+    if bfmState and bfmState.shown == bfmShown and bfmState.rev == rev and bfmState.mapID == bfmMap
+        and bfmState.sup == suppressed
+    then
+        if not bfmShown then
+            bfmMoved = false
+        elseif posX and posY and bfmState.px and bfmState.py and bfmState.isMapPct == isMapPct then
+            local dx, dy = posX - bfmState.px, posY - bfmState.py
+            local threshSq = isMapPct and (0.4 * 0.4) or 196
+            bfmMoved = (dx * dx + dy * dy) >= threshSq
+            if not bfmMoved and prof and prof.IncCounter then
+                prof:IncCounter("maplines.bfmMoveSkip")
+            end
+        end
+    end
+    if bfmMoved then
+        self:UpdateBattlefieldMap(livePts, suppressed, pos)
+        if not bfmState then bfmState = {}; self._bfmRenderState = bfmState end
+        bfmState.shown, bfmState.rev, bfmState.mapID, bfmState.sup = bfmShown, rev, bfmMap, suppressed
+        bfmState.px, bfmState.py, bfmState.isMapPct = posX, posY, isMapPct
+    end
     self:UpdateMinimap(livePts, pos, suppressed)
     if prof and t0 then prof:End("MapLines:RefreshNow", t0, m0) end
 end
