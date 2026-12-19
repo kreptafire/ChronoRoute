@@ -296,17 +296,15 @@ function Guidance:Evaluate(activeNode, playerPos, graph, objectiveAreas, snapsho
                 }
             end
         end
-        if objectiveAreas[1] and objectiveAreas[1].fromNativePOI == true then
-            local tgt = objectiveAreas[1].steerTarget or objectiveAreas[1].center
-            if tgt then
-                return {
-                    mode = "move_to_area",
-                    suppress = false,
-                    target = tgt,
-                    questName = qName,
-                    label = "Go to: " .. qName,
-                }
-            end
+        local tgt = objectiveAreas[1] and (objectiveAreas[1].steerTarget or objectiveAreas[1].center)
+        if tgt and (objectiveAreas[1].fromNativePOI == true or not isInteract) then
+            return {
+                mode = "move_to_area",
+                suppress = false,
+                target = tgt,
+                questName = qName,
+                label = "Go to: " .. qName,
+            }
         end
     end
 

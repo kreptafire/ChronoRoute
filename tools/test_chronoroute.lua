@@ -3919,8 +3919,8 @@ do
     local dockDetails = td:BuildTrackerObjectiveDetails(CR.currentPlan.orderedNodes[1], CR.currentPlan, CR.lastSnapshot)
     assertTrue(type(dockDetails) == "string" and dockDetails:find("3/5 Atal'ai Haze", 1, true) ~= nil,
         "TrackerDock details must show live 3/5 item progress, got: " .. tostring(dockDetails))
-    assertEq(arr.target and arr.target.subtitle, nil,
-        "Arrow target subtitle must stay minimal (nil), got: " .. tostring(arr.target and arr.target.subtitle))
+    assertTrue(arr.target and arr.target.subtitle and arr.target.subtitle:find("3/5 Atal'ai Haze", 1, true) ~= nil,
+        "Arrow target subtitle must include primary quest completion detail '3/5 Atal'ai Haze', got: " .. tostring(arr.target and arr.target.subtitle))
 
     -- Complete 5/5 quest items -> marks dirty for full solve to turn-in
     liveObjs = {
@@ -4378,7 +4378,8 @@ do
     mockObjs = { { text = "3/8 Winterfall Shaman slain", numFulfilled = 3, numRequired = 8, finished = false } }
     assertEq(eb:HandleQuestProgressUpdate("QUEST_LOG_UPDATE"), "objective_progress", "Partial progress 2/8 -> 3/8 must update details without full solve or TrackerDock relayout")
     assertEq(arr.target.title, "Objective: Winterfall Activity", "Arrow title must stay clean quest header")
-    assertEq(arr.target.subtitle, nil, "Arrow subtitle must stay minimal (nil)")
+    assertTrue(arr.target.subtitle and arr.target.subtitle:find("3/8 Winterfall Shaman slain", 1, true) ~= nil,
+        "Arrow subtitle must show primary quest completion detail '3/8 Winterfall Shaman slain', got: " .. tostring(arr.target.subtitle))
     local det36 = CR.UI.TrackerDock:BuildTrackerObjectiveDetails(CR.currentPlan.orderedNodes[1], CR.currentPlan, CR.lastSnapshot)
     assertTrue(type(det36) == "string" and det36:find("3/8 Winterfall Shaman slain", 1, true) ~= nil,
         "TrackerDock details must reflect updated 3/8 progress, got: " .. tostring(det36))
@@ -8483,8 +8484,10 @@ do
 
     local sTitle, sSub, sInArea = td:BuildArrowObjectiveText(singlePlan.orderedNodes[1], singlePlan, snap60, nil)
     assertEq(sTitle, "Objective: Securing the Supply Lines", "Single quest Arrow title must show quest objective header")
-    assertEq(sSub, nil, "Single quest Arrow subtitle must stay minimal (nil)")
-    assertEq(sInArea, sTitle, "Single quest Arrow in-area text must stay minimal 1 line")
+    assertTrue(sSub ~= nil and sSub:find("3/15 Dredge Striker slain", 1, true) ~= nil,
+        "Single quest Arrow subtitle must include primary quest completion details")
+    assertTrue(sInArea ~= nil and sInArea:find("3/15 Dredge Striker slain", 1, true) ~= nil,
+        "Single quest Arrow in-area text must include primary quest completion details")
     local sDockDetails = td:BuildTrackerObjectiveDetails(singlePlan.orderedNodes[1], singlePlan, snap60, nil)
     assertTrue(sDockDetails and sDockDetails:find("3/15 Dredge Striker slain", 1, true) ~= nil,
         "TrackerDock single-quest details must include live progress count")
@@ -8493,8 +8496,14 @@ do
 
     local oTitle, oSub, oInArea = td:BuildArrowObjectiveText(overlapPlan.orderedNodes[1], overlapPlan, snap60, { mode = "in_area", suppress = true })
     assertEq(oTitle, "Area Objectives (2 quests)", "Overlapping quests Arrow title must show Area Objectives (2 quests)")
-    assertEq(oSub, "|cffffd200Securing the Supply Lines|r", "Overlapping quests Arrow subtitle must show primary focal quest name")
-    assertEq(oInArea, "Area Objectives (2 quests)\n|cffffd200Securing the Supply Lines|r", "Overlapping Arrow inAreaText must show primary focal quest name without counters")
+    assertTrue(oSub ~= nil and oSub:find("|cffffd200Securing the Supply Lines|r", 1, true) ~= nil
+        and oSub:find("3/15 Dredge Striker slain", 1, true) ~= nil
+        and oSub:find("2/8 Scorpid Stinger", 1, true) == nil,
+        "Overlapping quests Arrow subtitle must show primary quest name + completion details only (got: " .. tostring(oSub) .. ")")
+    assertTrue(oInArea ~= nil and oInArea:find("Securing the Supply Lines", 1, true) ~= nil
+        and oInArea:find("3/15 Dredge Striker slain", 1, true) ~= nil
+        and oInArea:find("2/8 Scorpid Stinger", 1, true) == nil,
+        "Overlapping Arrow inAreaText must show primary quest completion details only (got: " .. tostring(oInArea) .. ")")
     local grpDisp60 = td:BuildAreaGroupDisplay(overlapPlan, snap60, { mode = "in_area", suppress = true })
     assertTrue(grpDisp60 and grpDisp60.details:find("3/15 Dredge Striker slain", 1, true) ~= nil
         and grpDisp60.details:find("2/8 Scorpid Stinger", 1, true) ~= nil,
@@ -8553,8 +8562,8 @@ do
     assertEq(dockCalls, 0, "Live progress update must trigger ZERO full TrackerDock Refresh/Relayout calls when height unchanged")
     assertTrue(latestDockDirTxt and latestDockDirTxt:find("4/15 Dredge Striker slain", 1, true) ~= nil,
         "TrackerDock dirText must update immediately in-place to 4/15, got: " .. tostring(latestDockDirTxt))
-    assertEq(latestArrowTxt, "Area Objectives (2 quests)\n|cffffd200Securing the Supply Lines|r",
-        "Arrow descText must show Area Objectives header + primary focal quest name, got: " .. tostring(latestArrowTxt))
+    assertEq(latestArrowTxt, "Area Objectives (2 quests)\n|cffffd200Securing the Supply Lines|r\n|cffdddddd- 4/15 Dredge Striker slain|r",
+        "Arrow descText must show Area Objectives header + primary focal quest name + live progress, got: " .. tostring(latestArrowTxt))
 
     -- 2. Movable / Lockable Crazy Arrow with right-click context menu & golden drag box
     arr.frame = savedArrFrame
@@ -10270,7 +10279,9 @@ do
     assertEq(resSub, "objective_progress", "Completing one sub-objective while sibling stays unfinished must avoid full solve")
     assertEq(dirtyCalls, 0, "Sub-objective completion must trigger 0 MarkDirty full solves")
     assertEq(#arrowUpdates, 1, "Sub-objective completion must refresh Arrow labels immediately")
-    assertEq(arrowUpdates[1].sub, nil, "Arrow subtitle must stay minimal (nil)")
+    assertTrue(arrowUpdates[1].sub and arrowUpdates[1].sub:find("Fang", 1, true) ~= nil
+        and arrowUpdates[1].sub:find("Stinger", 1, true) == nil,
+        "Arrow subtitle must show remaining sub-objective and omit completed one, got: " .. tostring(arrowUpdates[1].sub))
     local detSub = CR.UI.TrackerDock:BuildTrackerObjectiveDetails(objNode, CR.currentPlan, CR.lastSnapshot)
     assertEq(detSub:find("Stinger", 1, true), nil, "Completed sub-objective must vanish from TrackerDock details")
     assertTrue(detSub:find("Fang", 1, true) ~= nil, "Remaining sub-objective must stay visible in TrackerDock details")
@@ -15327,23 +15338,23 @@ do
         "CollectNearbyAreaPickups must surface nearby related pickup Q[92594] (Kindling, Kinda) while in active zone")
     assertTrue(nearby.questSet[99998] == nil, "Distant unrelated quest must not appear in nearby pickups")
 
-    -- Single-quest & grouped Crazy Arrow include concise blue-dotted pickup cue without objective counts
+    -- Single-quest & grouped Crazy Arrow include primary quest completion details + blue-dotted pickup cue
     local cTitle, cSub, cInArea = td:BuildArrowObjectiveText(plan98.orderedNodes[1], plan98, snap98, { mode = "in_area", suppress = true }, nearby)
-    assertTrue(cSub ~= nil and cSub:find("! Pickup: Kindling, Kinda", 1, true) ~= nil and cSub:find("0/5", 1, true) == nil,
-        "Crazy Arrow subtitle must show '! Pickup: Kindling, Kinda' without objective counts")
+    assertTrue(cSub ~= nil and cSub:find("! Pickup: Kindling, Kinda", 1, true) ~= nil and cSub:find("Verdant Leaves: 1/12", 1, true) ~= nil,
+        "Crazy Arrow subtitle must show primary quest completion detail and '! Pickup: Kindling, Kinda' (got: " .. tostring(cSub) .. ")")
     assertTrue(cInArea ~= nil and cInArea:find("! Pickup: Kindling, Kinda", 1, true) ~= nil,
         "Crazy Arrow suppressed in-area text must keep '! Pickup: Kindling, Kinda'")
     local cDockDetails = td:BuildTrackerObjectiveDetails(plan98.orderedNodes[1], plan98, snap98, { mode = "in_area", suppress = true }, nearby)
     assertTrue(cDockDetails ~= nil and cDockDetails:find("Kindling, Kinda", 1, true) ~= nil and cDockDetails:find("Pickup:", 1, true) ~= nil,
         "TrackerDock objective details must show nearby/related pickup under objective details")
 
-    -- Grouped Area Objectives Arrow & TrackerDock block both include pickup line; counts stay in TrackerDock only
+    -- Grouped Area Objectives Arrow & TrackerDock block both include pickup line; Arrow shows primary quest count only
     plan98.orderedNodes[2] = graph98.nodes["obj:91756:1"]
     snap98.activeQuests[91756] = { questID = 91756, title = "Overlapping Herb Quest", objectives = { { text = "Herbs: 0/5", finished = false } } }
     local gTitle, gSub, gInArea = td:BuildArrowObjectiveText(plan98.orderedNodes[1], plan98, snap98, { mode = "in_area", suppress = true }, nearby)
     assertTrue(gTitle and gTitle:find("Area Objectives", 1, true) ~= nil, "Grouped area title preserved")
-    assertTrue(gSub ~= nil and gSub:find("! Pickup: Kindling, Kinda", 1, true) ~= nil and gSub:find("0/5", 1, true) == nil,
-        "Grouped Arrow subtitle must show '! Pickup: Kindling, Kinda' without objective counts")
+    assertTrue(gSub ~= nil and gSub:find("! Pickup: Kindling, Kinda", 1, true) ~= nil and gSub:find("Herbs: 0/5", 1, true) == nil,
+        "Grouped Arrow subtitle must show primary quest details + '! Pickup: Kindling, Kinda' without secondary quest counts")
     assertTrue(gInArea ~= nil and gInArea:find("! Pickup: Kindling, Kinda", 1, true) ~= nil,
         "Grouped Arrow inAreaText must show '! Pickup: Kindling, Kinda'")
     local grpDisp98 = td:BuildAreaGroupDisplay(plan98, snap98, { mode = "in_area", suppress = true }, nearby)
@@ -17079,7 +17090,8 @@ do
     _G.C_Item = savedCItem105
     assertEq(aTitle, "Collect: Beads for Brerufa",
         "Crazy Arrow title must stay minimal 'Collect: Beads for Brerufa' (got: " .. tostring(aTitle) .. ")")
-    assertEq(aSub, nil, "Crazy Arrow subtitle must stay minimal (nil)")
+    assertTrue(aSub and aSub:find("Deadwood Tribal Beads (7/8)", 1, true) ~= nil,
+        "Crazy Arrow subtitle must show primary direct-turnin progress 'Deadwood Tribal Beads (7/8)', got: " .. tostring(aSub))
     assertTrue(type(dockLineBeads) == "string" and dockLineBeads:find("(7/8)", 1, true) ~= nil,
         "TrackerDock header must show live bag count '(7/8)' (got: " .. tostring(dockLineBeads) .. ")")
     assertTrue(type(dockDetBeads) == "string" and dockDetBeads:find("For: Beads for Brerufa", 1, true) ~= nil
@@ -24682,6 +24694,307 @@ do
     local evRegion = guid:Evaluate(q146.nodes["obj:99610:1"], snap146.position, q146, areas146)
     assertTrue(evRegion.suppress == true and evRegion.mode == "in_area",
         "146d: Entering multi-spawn region yellow border must still suppress immediately")
+end
+
+-- [Test 147] Auto-Mode Manual Yellow Quest Priority, Overlay Smart Terrain Routing, Border Extension, Arrow Details & Standing-Still Stability
+do
+    print("[Test 147] Verifying auto-priority yellow quest, smart overlay routing, border extension, arrow details & standing-still stability...")
+    local cfg = CR.Config
+    local rqt = CR.Automation.RouteQuestTracker
+    local eb = CR.EventBus
+    local rs = CR.Solver.RouteSolver
+    local qg = CR.Graph.QuestGraph
+    local lc = CR.Graph.LiveCollapse
+    local sc = CR.Graph.SpatialCluster
+    local ora = CR.Navigation.TravelOracle
+    local tp = CR.Navigation.TerrainPathfinder
+    local ml = CR.Navigation.MapLines
+    local guid = CR.Navigation.ObjectiveAreaGuidance
+    local net = CR.Navigation.TravelNetwork
+    local td = CR.UI.TrackerDock
+    local qapi = CR.Compat.QuestAPI
+
+    -- Save globals/state
+    local savedMode = cfg:Get("mode")
+    local savedPreset = cfg:Get("autoPreset")
+    local savedAutoQ, savedAutoK = cfg.charDb.autoPriorityQuestID, cfg.charDb.autoPriorityKind
+    local savedPin = cfg.charDb.manualPinnedQuestID
+    local savedTargets = cfg.charDb.targetQuests
+    local savedPlan, savedSnap = CR.currentPlan, CR.lastSnapshot
+    local savedGetAct = qapi.GetActiveQuests
+    local savedCSuper = _G.C_SuperTrack
+    local savedGT = _G.GetTime
+    local savedMarkDirty = eb.MarkDirty
+    local savedHasInit = rqt._hasCompletedInitialPlan
+    local savedLastSuper = rqt._lastAutoSuperTrackID
+    local savedPassiveUntil = rqt._passiveSuperTrackUntil
+
+    -- 147a: Manual yellow quest selection prioritizes quest in Auto mode without leaving Auto mode
+    cfg:Init()
+    cfg:Set("mode", "auto")
+    cfg:Set("autoPreset", "leveling")
+    cfg:ClearTargets()
+    local now147 = 20000
+    local superID147 = 99701
+    _G.GetTime = function() return now147 end
+    _G.C_SuperTrack = {
+        GetSuperTrackedQuestID = function() return superID147 end,
+        SetSuperTrackedQuestID = function(qID) superID147 = qID end,
+    }
+    local pNear = { uiMapID = 2482, instanceID = 1, x = 50.0, y = 50.0, mapX = 50.0, mapY = 50.0, coordSpace = "map" }
+    local pFar = { uiMapID = 2482, instanceID = 1, x = 70.0, y = 50.0, mapX = 70.0, mapY = 50.0, coordSpace = "map" }
+    local active147 = {
+        [99701] = { questID = 99701, title = "Close Quest", level = 58, isComplete = false, objectives = { { text = "0/5 Close", numFulfilled = 0, numRequired = 5, finished = false } } },
+        [99702] = { questID = 99702, title = "Selected Far Quest", level = 58, isComplete = false, objectives = { { text = "1/6 Far", numFulfilled = 1, numRequired = 6, finished = false } } },
+    }
+    qapi.GetActiveQuests = function() return active147, 2 end
+    local dirtyLog147 = {}
+    eb.MarkDirty = function(_, r) dirtyLog147[#dirtyLog147 + 1] = r end
+
+    local g147 = qg:New():BuildFromRecords({
+        [99701] = { questID = 99701, name = "Close Quest", minLevel = 56, questLevel = 58, rewardXP = 8000, zoneMapID = 2482,
+            starters = { pNear }, finishers = { pNear }, objectives = { { index = 1, kind = "kill", locations = { pNear } } } },
+        [99702] = { questID = 99702, name = "Selected Far Quest", minLevel = 56, questLevel = 58, rewardXP = 8000, zoneMapID = 2482,
+            starters = { pFar }, finishers = { pFar }, objectives = { { index = 1, kind = "kill", locations = { pFar } } } },
+    })
+    local snap147 = {
+        flavor = "forever", level = 58, faction = "Alliance", position = pNear,
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30, hearthReady = false,
+        knownFlightNodes = {}, completedQuests = {}, activeQuests = active147, reputations = {},
+    }
+    CR.lastSnapshot = snap147
+    CR.currentPlan = { mode = "auto", preset = "leveling", graph = g147, orderedNodes = { g147.nodes["obj:99701:1"], g147.nodes["obj:99702:1"] } }
+    rqt._hasCompletedInitialPlan = true
+    rqt._lastAutoSuperTrackID = 99701
+    rqt._passiveSuperTrackUntil = 0
+
+    -- Passive window blocks auto-switch
+    rqt:MarkPassiveSuperTrackWindow(0.6)
+    superID147 = 99702
+    assertEq(rqt:OnSuperTrackingChanged(), false, "147a: Passive super-track window must ignore automatic changes")
+    assertEq(cfg.charDb.autoPriorityQuestID, nil, "147a: autoPriorityQuestID must stay nil during passive window")
+
+    -- Redundant same-quest event is ignored
+    now147 = 20005
+    superID147 = 99701
+    assertEq(rqt:OnSuperTrackingChanged(), false, "147a: Same-quest super-track change must be ignored")
+
+    -- User selects quest 99702 (yellow quest) -> prioritized in Auto mode!
+    superID147 = 99702
+    assertEq(rqt:OnSuperTrackingChanged(), true, "147a: Manual yellow selection of 99702 must succeed")
+    assertEq(cfg:Get("mode"), "auto", "147a: Manual yellow selection must stay in Auto mode")
+    assertEq(cfg.charDb.autoPriorityQuestID, 99702, "147a: autoPriorityQuestID must be set to 99702")
+    assertEq(cfg.charDb.autoPriorityKind, "objective", "147a: autoPriorityKind must be objective")
+    assertEq(dirtyLog147[#dirtyLog147], "manual_yellow_priority", "147a: Must trigger manual_yellow_priority replan")
+
+    -- Solve with autoPriorityQuestID=99702: 99702 must be Step #1, 99701 still routed after
+    ora:ClearCache()
+    local col147 = lc:Collapse(g147, snap147, { targetSet = { [99702] = true } })
+    local plan147 = rs:CreateSolveJob(col147, sc:Build(col147, false), snap147, {
+        mode = "auto", autoPreset = "leveling", autoPriorityQuestID = 99702, autoPriorityKind = "objective",
+    }, ora):RunToCompletion()
+    assertTrue(plan147 and #plan147.orderedNodes >= 2, "147a: Auto plan must keep multiple quests")
+    assertEq(plan147.orderedNodes[1].questID, 99702, "147a: Selected yellow quest 99702 must be Step #1 in Auto route")
+    assertEq(rs:ShouldTriggerPriorityFlipReplan(plan147, pNear, snap147, ora), false, "147a: Priority flip must not override manual yellow quest")
+    assertEq(rs:ShouldTriggerProximityPromotion(plan147, pNear, snap147), false, "147a: Proximity promotion must not override manual yellow quest")
+
+    -- Completing the prioritized objective clears autoPriorityQuestID automatically
+    active147[99702].isComplete = true
+    assertEq(cfg:GetAutoPriorityQuestID(snap147), nil, "147a: Completing prioritized objective must auto-clear autoPriorityQuestID")
+
+    -- Restore Step 147a mocks
+    cfg:Set("mode", savedMode)
+    cfg:Set("autoPreset", savedPreset)
+    cfg.charDb.autoPriorityQuestID, cfg.charDb.autoPriorityKind = savedAutoQ, savedAutoK
+    cfg.charDb.manualPinnedQuestID = savedPin
+    cfg.charDb.targetQuests = savedTargets
+    CR.currentPlan, CR.lastSnapshot = savedPlan, savedSnap
+    qapi.GetActiveQuests = savedGetAct
+    _G.C_SuperTrack = savedCSuper
+    _G.GetTime = savedGT
+    eb.MarkDirty = savedMarkDirty
+    rqt._hasCompletedInitialPlan = savedHasInit
+    rqt._lastAutoSuperTrackID = savedLastSuper
+    rqt._passiveSuperTrackUntil = savedPassiveUntil
+
+    -- 147b: RequestOverlayPath queues real LibAPRNavigation branchQueue job even with PrebuiltGeodesic coverage
+    local savedLib147 = _G.LibStub
+    local savedBQ = tp.branchQueue
+    local savedActiveJob = tp.activeJob
+    local savedStepBranch = tp.StepBranchJob
+    tp.branchQueue = {}
+    tp.activeJob = nil
+    local steppedBranch = 0
+    tp.StepBranchJob = function() steppedBranch = steppedBranch + 1 end
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then
+            return { ForeverNavigation = { HasMap = function() return true end, Route = function() end } }
+        end
+        return nil
+    end
+    local fp3242 = net.FLIGHT_NODES[3242]
+    local fp559 = net.FLIGHT_NODES[559]
+    local ovCbFired = false
+    local okOv = tp:RequestOverlayPath(fp3242, fp559, { faction = "Alliance", level = 58 }, function() ovCbFired = true end)
+    assertEq(okOv, true, "147b: RequestOverlayPath must succeed")
+    assertEq(#tp.branchQueue, 1, "147b: RequestOverlayPath must queue real LibAPRNavigation branch job instead of early-returning prebuilt road")
+    assertEq(ovCbFired, false, "147b: Must not short-circuit with coarse prebuilt path before smart terrain job runs")
+    assertTrue(steppedBranch >= 1, "147b: Must kick off StepBranchJob for smart overlay pathing")
+    tp.branchQueue, tp.activeJob, tp.StepBranchJob, _G.LibStub = savedBQ, savedActiveJob, savedStepBranch, savedLib147
+
+    -- 147c: Terrain lines reach golden border at a minimum (both Evaluate and TrimPolylineAtArea)
+    local wA = { uiMapID = 2482, instanceID = 1, x = 5000, y = -2000, _isWorld = true }
+    local squareArea = {
+        questID = 99710, isPrimary = true, uiMapID = 2482, instanceID = 1, radiusYards = 80,
+        center = { x = 5000, y = -2000, instanceID = 1, uiMapID = 2482, _isWorld = true },
+        steerTarget = { x = 5000, y = -2000, instanceID = 1, uiMapID = 2482, _isWorld = true },
+        outline = {
+            { x = 4960, y = -2040, instanceID = 1, uiMapID = 2482, _isWorld = true },
+            { x = 5040, y = -2040, instanceID = 1, uiMapID = 2482, _isWorld = true },
+            { x = 5040, y = -1960, instanceID = 1, uiMapID = 2482, _isWorld = true },
+            { x = 4960, y = -1960, instanceID = 1, uiMapID = 2482, _isWorld = true },
+        },
+    }
+    local pOutsideNear = { uiMapID = 2482, instanceID = 1, x = 5075, y = -2000, _isWorld = true }
+    local nodeObj147 = { id = "obj:99710:1", kind = "objective", questID = 99710, locations = { wA } }
+    local evOut = guid:Evaluate(nodeObj147, pOutsideNear, { quests = { [99710] = { name = "Border Test" } } }, { squareArea })
+    assertEq(evOut.suppress, false, "147c: Player outside golden border (even within AREA_SPAWN_RADIUS) must keep terrain routing active")
+    assertEq(evOut.mode, "move_to_area", "147c: Outside golden border must return move_to_area")
+
+    local shortPoly = {
+        { x = 5200, y = -2000, instanceID = 1, uiMapID = 2482, _isWorld = true },
+        { x = 5090, y = -2000, instanceID = 1, uiMapID = 2482, _isWorld = true },
+    }
+    local extPoly = ml:TrimPolylineAtArea(shortPoly, squareArea)
+    assertEq(#extPoly, 3, "147c: TrimPolylineAtArea must extend short polyline to reach golden border edge")
+    assertTrue(math.abs(extPoly[3].x - 5040) <= 1.0, "147c: Extended endpoint must land on the golden border edge (got x=" .. tostring(extPoly[3].x) .. ")")
+
+    -- 147d: Primary quest completion details under Crazy Arrow (single + grouped)
+    local dTitle, dSub, dInArea = td:BuildArrowObjectiveText(
+        { id = "obj:99702:1", kind = "objective", questID = 99702, locations = { pNear } },
+        { graph = g147, orderedNodes = { g147.nodes["obj:99702:1"], g147.nodes["obj:99701:1"] } },
+        { position = pNear, activeQuests = {
+            [99701] = { questID = 99701, title = "Close Quest", isComplete = false, objectives = { { text = "0/5 Close", finished = false } } },
+            [99702] = { questID = 99702, title = "Selected Far Quest", isComplete = false, objectives = { { text = "1/6 Far", finished = false } } },
+        } },
+        { mode = "in_area", suppress = true },
+        false
+    )
+    assertEq(dTitle, "Area Objectives (2 quests)", "147d: Grouped title preserved")
+    assertTrue(dSub and dSub:find("Selected Far Quest", 1, true) ~= nil and dSub:find("1/6 Far", 1, true) ~= nil,
+        "147d: Grouped arrow subtitle must include primary quest name and completion details")
+    assertTrue(dSub and dSub:find("0/5 Close", 1, true) == nil,
+        "147d: Grouped arrow subtitle must exclude secondary quest completion details")
+    assertTrue(dInArea and dInArea:find("1/6 Far", 1, true) ~= nil, "147d: inAreaText includes primary completion detail")
+
+    -- 147e: Standing-still solve-abort guard (_stageInFlight / _finishPlanPending)
+    local savedStage = eb._stageInFlight
+    local savedFin = eb._finishPlanPending
+    local savedSig = eb._inFlightStructSig
+    local savedActiveJobEB = eb.activeJob
+    local savedTimerPending = eb.timerPending
+    local savedPlanEB, savedSnapEB = CR.currentPlan, CR.lastSnapshot
+    local savedGetActEB = qapi.GetActiveQuests
+    local savedMarkEB = eb.MarkDirty
+    local markCallsEB = 0
+    eb.MarkDirty = function() markCallsEB = markCallsEB + 1 end
+    local actEB1 = { [99701] = { questID = 99701, isComplete = false, objectives = { { numFulfilled = 0, numRequired = 5, finished = false } } } }
+    local actEB2 = { [99701] = { questID = 99701, isComplete = true, objectives = { { numFulfilled = 5, numRequired = 5, finished = true } } } }
+    CR.currentPlan = { graph = g147, orderedNodes = { g147.nodes["obj:99701:1"] } }
+    CR.lastSnapshot = { activeQuests = actEB1, position = pNear }
+    qapi.GetActiveQuests = function() return actEB2, 1 end
+    eb._inFlightStructSig = "99701:1:1"
+    eb.timerPending = nil
+    eb.activeJob = nil
+    eb._stageInFlight = true
+    eb._finishPlanPending = nil
+    local resStage = eb:HandleQuestProgressUpdate("QUEST_LOG_UPDATE")
+    assertEq(resStage, "noop", "147e: Duplicate QUEST_LOG_UPDATE during _stageInFlight must coalesce as noop")
+    eb._stageInFlight = false
+    eb._finishPlanPending = true
+    local resFin = eb:HandleQuestProgressUpdate("QUEST_LOG_UPDATE")
+    assertEq(resFin, "noop", "147e: Duplicate QUEST_LOG_UPDATE during _finishPlanPending must coalesce as noop")
+    assertEq(markCallsEB, 0, "147e: Coalesced duplicate events must NOT abort/restart active solve")
+    eb._stageInFlight, eb._finishPlanPending, eb._inFlightStructSig = savedStage, savedFin, savedSig
+    eb.activeJob, eb.timerPending = savedActiveJobEB, savedTimerPending
+    CR.currentPlan, CR.lastSnapshot = savedPlanEB, savedSnapEB
+    qapi.GetActiveQuests, eb.MarkDirty = savedGetActEB, savedMarkEB
+
+    -- 147f: Nothing supersedes ghost/corpse recovery unless on a ghost-required quest
+    local dr = CR.Automation.DeathRouting
+    local pGhostStart = { uiMapID = 1446, instanceID = 1, x = 5000, y = -3000, _isWorld = true }
+    local pGhostCorpse = { uiMapID = 1446, instanceID = 1, x = 5600, y = -3000, _isWorld = true }
+    local pNearbyTurnin = { uiMapID = 1446, instanceID = 1, x = 5100, y = -3020, _isWorld = true }
+    local ghostSnap = {
+        flavor = "forever", level = 50, faction = "Alliance",
+        isDeadOrGhost = true, isGhost = true, isDead = false,
+        position = pGhostStart, corpsePos = pGhostCorpse,
+        completedQuests = {}, activeQuests = {
+            [99720] = { questID = 99720, title = "Ready Turnin On Path", isComplete = true, objectives = {} },
+        },
+        reputations = {},
+    }
+    local gGhost = qg:New():BuildFromRecords({
+        [99720] = { questID = 99720, name = "Ready Turnin On Path", minLevel = 45, questLevel = 48, zoneMapID = 1446,
+            starters = { pNearbyTurnin }, finishers = { pNearbyTurnin }, objectives = {} },
+        [3912] = { questID = 3912, name = "Meet at the Grave", minLevel = 45, questLevel = 48, zoneMapID = 1446,
+            starters = { pNearbyTurnin }, finishers = { { uiMapID = 1446, instanceID = 1, x = 5100, y = -3020, npcID = 9299, _isWorld = true } }, objectives = {} },
+    })
+    local deathNode147 = { id = "death:corpse_run", kind = "corpse_run", locations = { pGhostCorpse } }
+    local turninNode147 = gGhost.nodes["turnin:99720"]
+    local ghostPlan = { mode = "auto", preset = "leveling", graph = gGhost, orderedNodes = { deathNode147, turninNode147 } }
+    assertEq(dr:IsGhostRecoveryLocked(ghostPlan, ghostSnap), true, "147f: Ghost corpse run must be locked")
+    local ghostLine = { pGhostStart, { x = 5325, y = -3000, instanceID = 1, uiMapID = 1446, _isWorld = true }, pGhostCorpse }
+    assertEq(rs:FindGroundPathEnRouteIndex(ghostPlan.orderedNodes, ghostLine, ghostSnap, ghostPlan), nil,
+        "147f: FindGroundPathEnRouteIndex must never splice a turn-in ahead of corpse run")
+    assertEq(rs:FindProximityPromotedIndex(ghostPlan.orderedNodes, nil, ghostSnap), nil,
+        "147f: FindProximityPromotedIndex must never supersede corpse run")
+    assertEq(rs:ShouldTriggerProximityPromotion(ghostPlan, pGhostStart, ghostSnap), false,
+        "147f: ShouldTriggerProximityPromotion must return false while ghost")
+    assertEq(rs:ShouldTriggerPriorityFlipReplan(ghostPlan, pGhostStart, ghostSnap, ora), false,
+        "147f: ShouldTriggerPriorityFlipReplan must return false while ghost")
+
+    -- Manual yellow selection of a normal quest while ghost must be rejected
+    local savedActG = qapi.GetActiveQuests
+    local savedCSuperG, savedGTg = _G.C_SuperTrack, _G.GetTime
+    local savedPlanG, savedSnapG, savedHasInitG, savedLastSG, savedPassG = CR.currentPlan, CR.lastSnapshot, rqt._hasCompletedInitialPlan, rqt._lastAutoSuperTrackID, rqt._passiveSuperTrackUntil
+    local savedModeG = cfg:Get("mode")
+    cfg:Set("mode", "auto")
+    CR.currentPlan, CR.lastSnapshot = ghostPlan, ghostSnap
+    qapi.GetActiveQuests = function() return ghostSnap.activeQuests, 1 end
+    _G.GetTime = function() return 30000 end
+    _G.C_SuperTrack = { GetSuperTrackedQuestID = function() return 99720 end, SetSuperTrackedQuestID = function() end }
+    rqt._hasCompletedInitialPlan, rqt._lastAutoSuperTrackID, rqt._passiveSuperTrackUntil = true, 0, 0
+    assertEq(rqt:OnSuperTrackingChanged(), false, "147f: Selecting normal quest while ghost must NOT override corpse recovery")
+    qapi.GetActiveQuests, _G.C_SuperTrack, _G.GetTime = savedActG, savedCSuperG, savedGTg
+    rqt._hasCompletedInitialPlan, rqt._lastAutoSuperTrackID, rqt._passiveSuperTrackUntil = savedHasInitG, savedLastSG, savedPassG
+    cfg:Set("mode", savedModeG)
+
+    -- Hard DispatchPlan invariant re-injects death:corpse_run if any non-ghost quest sneaks to Step #1
+    local badGhostPlan = { mode = "auto", preset = "leveling", graph = gGhost, orderedNodes = { turninNode147 } }
+    eb:DispatchPlan(badGhostPlan, ghostSnap)
+    assertEq(CR.currentPlan.orderedNodes[1].kind, "corpse_run",
+        "147f: DispatchPlan must enforce corpse_run at Step #1 while player is ghost")
+
+    -- Exception: ghost-required quest (Meet at the Grave 3912 -> Gaeriyan 9299) IS allowed while ghost
+    local gaeriyanNode = gGhost.nodes["turnin:3912"]
+    local ghostQuestSnap = {
+        flavor = "forever", level = 50, faction = "Alliance",
+        isDeadOrGhost = true, isGhost = true, isDead = false,
+        position = pGhostStart, corpsePos = pGhostCorpse,
+        completedQuests = {}, activeQuests = {
+            [3912] = { questID = 3912, title = "Meet at the Grave", isComplete = true, objectives = {} },
+        },
+        reputations = {},
+    }
+    local ghostQuestPlan = { mode = "auto", preset = "leveling", ghostQuestActive = true, graph = gGhost, orderedNodes = { gaeriyanNode } }
+    assertEq(dr:IsGhostRecoveryLocked(ghostQuestPlan, ghostQuestSnap), false,
+        "147f: Ghost-required quest (3912) must NOT be locked out by corpse recovery")
+    eb:DispatchPlan(ghostQuestPlan, ghostQuestSnap)
+    assertEq(CR.currentPlan.orderedNodes[1].questID, 3912,
+        "147f: DispatchPlan must keep ghost-required quest 3912 at Step #1 while ghost")
+
+    CR.currentPlan, CR.lastSnapshot = savedPlanG, savedSnapG
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

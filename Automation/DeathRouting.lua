@@ -225,9 +225,55 @@ function DeathRouting:FindPendingGhostStep(plan, snapshot)
     return nil
 end
 
+function DeathRouting:IsPlayerDeadOrGhost(snapshot)
+    if type(snapshot) == "table" and (snapshot.isDeadOrGhost == true or snapshot.isDead == true or snapshot.isGhost == true) then
+        return true
+    end
+    if (_G.UnitIsDeadOrGhost and _G.UnitIsDeadOrGhost("player") == true)
+        or (_G.UnitIsGhost and _G.UnitIsGhost("player") == true)
+        or (_G.UnitIsDead and _G.UnitIsDead("player") == true)
+    then
+        return true
+    end
+    return false
+end
+
+function DeathRouting:IsDeathNode(node)
+    local k = type(node) == "table" and node.kind or nil
+    return k == "dead_release" or k == "corpse_run" or k == "spirit_healer"
+end
+
+function DeathRouting:IsGhostRecoveryLocked(plan, snapshot)
+    local head = plan and plan.orderedNodes and plan.orderedNodes[1]
+    local isDead = self:IsPlayerDeadOrGhost(snapshot)
+    if not isDead and not self:IsDeathNode(head) then
+        return false
+    end
+    if plan and plan.ghostQuestActive == true and self:IsGhostRequiredNode(head) then
+        return false
+    end
+    if plan and self:FindPendingGhostStep(plan, snapshot) ~= nil then
+        return false
+    end
+    return true
+end
+
 function DeathRouting:EvaluateDeath(snapshot, plan, oracle)
-    if not snapshot or not (snapshot.isDeadOrGhost or snapshot.isDead or snapshot.isGhost) then
+    if not snapshot or not self:IsPlayerDeadOrGhost(snapshot) then
         return nil, nil
+    end
+    if not (snapshot.isDeadOrGhost or snapshot.isDead or snapshot.isGhost) then
+        local liveGhost = (_G.UnitIsGhost and _G.UnitIsGhost("player") == true) == true
+        local liveDead = (_G.UnitIsDead and _G.UnitIsDead("player") == true) == true
+        local copy = {}
+        for k, v in pairs(snapshot) do copy[k] = v end
+        copy.isDeadOrGhost = true
+        copy.isGhost = liveGhost
+        copy.isDead = liveDead and not liveGhost
+        if not copy.corpsePos and CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI._lastDeathPos then
+            copy.corpsePos = CR.Compat.CharacterAPI._lastDeathPos
+        end
+        snapshot = copy
     end
 
     if snapshot.isDead and not snapshot.isGhost then

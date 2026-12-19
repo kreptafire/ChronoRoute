@@ -541,6 +541,26 @@ local function QuestLogDelta(node, graph, snapshot)
     return 0
 end
 
+local function ResolvePinnedQuestID(snapshot, config)
+    if config and config.mode == "auto" and config.autoPriorityQuestID then
+        return config.autoPriorityQuestID
+    end
+    if CR.Config and CR.Config.GetEffectivePinnedQuestID then
+        return CR.Config:GetEffectivePinnedQuestID(snapshot)
+    end
+    return CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+end
+
+local function IsAutoPriorityTargetNode(node, autoPrioID, autoPrioKind)
+    if not autoPrioID or not node or node.questID ~= autoPrioID then
+        return false
+    end
+    if autoPrioKind == "turnin" then
+        return node.kind == "turnin"
+    end
+    return node.kind == "objective"
+end
+
 function RouteSolver:ComputeModeSignature(config)
     config = config or {}
     local mode = config.mode or "auto"
@@ -551,6 +571,12 @@ function RouteSolver:ComputeModeSignature(config)
     local pinned = ""
     if mode == "target" and CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID then
         pinned = tostring(CR.Config.charDb.manualPinnedQuestID)
+    elseif mode == "auto" then
+        local autoPrio = config.autoPriorityQuestID
+            or (CR.Config and CR.Config.GetAutoPriorityQuestID and select(1, CR.Config:GetAutoPriorityQuestID()))
+        if autoPrio then
+            pinned = "auto:" .. tostring(autoPrio)
+        end
     end
     return table.concat({
         tostring(mode),
@@ -663,9 +689,30 @@ local function IsTurninHeldBackForHeadObjective(solver, cand, candLoc, head, pos
     return not (syn and syn.hasSynergy)
 end
 
+local function IsGhostRecoveryLocked(plan, orderedNodes, snapshot)
+    local dr = CR.Automation and CR.Automation.DeathRouting
+    if dr and dr.IsGhostRecoveryLocked then
+        local evalPlan = plan
+        if (not evalPlan or evalPlan.orderedNodes ~= orderedNodes) and orderedNodes then
+            evalPlan = { orderedNodes = orderedNodes, graph = plan and plan.graph, ghostQuestActive = plan and plan.ghostQuestActive }
+        end
+        if dr:IsGhostRecoveryLocked(evalPlan, snapshot) then
+            return true
+        end
+    end
+    local head = orderedNodes and orderedNodes[1]
+    if head and (head.kind == "dead_release" or head.kind == "corpse_run" or head.kind == "spirit_healer") then
+        return true
+    end
+    return false
+end
+
 --- Finds an executable Step #2/#3 right under the player when Step #1 is far away.
 function RouteSolver:FindProximityPromotedIndex(orderedNodes, collapsed, snapshot)
     if type(orderedNodes) ~= "table" or #orderedNodes < 2 or not snapshot or not snapshot.position or snapshot.onTaxi then
+        return nil
+    end
+    if IsGhostRecoveryLocked(CR.currentPlan, orderedNodes, snapshot) then
         return nil
     end
     local pos = snapshot.position
@@ -705,7 +752,7 @@ function RouteSolver:FindProximityPromotedIndex(orderedNodes, collapsed, snapsho
         return nil
     end
 
-    local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    local pinnedID = ResolvePinnedQuestID(snapshot, nil)
     local maxScan = math.min(12, #orderedNodes)
     local bestIdx = nil
     local bestDist = math.huge
@@ -788,7 +835,10 @@ function RouteSolver:ShouldTriggerProximityPromotion(plan, pos, snapshot)
     if plan.proximityPromoted == true then
         return false
     end
-    local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    if IsGhostRecoveryLocked(plan, plan.orderedNodes, snapshot) then
+        return false
+    end
+    local pinnedID = ResolvePinnedQuestID(snapshot, nil)
     if pinnedID and plan.orderedNodes[1] and plan.orderedNodes[1].questID == pinnedID then
         return false
     end
@@ -805,11 +855,14 @@ function RouteSolver:ShouldTriggerPriorityFlipReplan(plan, pos, snapshot, oracle
     if type(plan) ~= "table" or type(plan.orderedNodes) ~= "table" or #plan.orderedNodes < 2 or not pos or (snapshot and snapshot.onTaxi) then
         return false
     end
+    if IsGhostRecoveryLocked(plan, plan.orderedNodes, snapshot) then
+        return false
+    end
     local head = plan.orderedNodes[1]
     if not head then
         return false
     end
-    local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    local pinnedID = ResolvePinnedQuestID(snapshot, nil)
     if pinnedID and head.questID == pinnedID then
         return false
     end
@@ -917,11 +970,14 @@ function RouteSolver:FindGroundPathEnRouteIndex(orderedNodes, smartPoints, snaps
     then
         return nil
     end
+    if IsGhostRecoveryLocked(plan, orderedNodes, snapshot) then
+        return nil
+    end
     local head = orderedNodes[1]
     if not head then
         return nil
     end
-    local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    local pinnedID = ResolvePinnedQuestID(snapshot, nil)
     if pinnedID and head.questID == pinnedID then
         return nil
     end
@@ -1837,9 +1893,15 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
     local maxPasses = (opts and opts.maxPasses) or 2
     local allowHeadDisp = opts and opts.allowHeadDisplacement == true
 
+    local lockHeadQuestID = opts and opts.lockHeadQuestID or nil
     local function preservesLocalHead(cand, candCost, candDoubleFarm)
         if allowHeadDisp or not startPos or cand[1] == orderedNodes[1] then
             return true
+        end
+        if lockHeadQuestID and orderedNodes[1] and orderedNodes[1].questID == lockHeadQuestID
+            and (not cand[1] or cand[1].questID ~= lockHeadQuestID)
+        then
+            return false
         end
         if (candDoubleFarm or 0) < (bestDoubleFarm or 0) then
             return true
@@ -2222,7 +2284,7 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
     local strictOutdoor = (mode == "auto" and preset == "leveling")
     local playerLevel = (snapshot and snapshot.level) or 1
 
-    local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    local pinnedID = ResolvePinnedQuestID(snapshot, config)
     local minFloor = (pinnedID and orderedNodes[1] and orderedNodes[1].questID == pinnedID) and 2 or 1
     local hoW = CR.Solver and CR.Solver.HorizonOrchestrator
     local committedJourneyActive = (opts.committedJourneyActive == true)
@@ -2778,7 +2840,7 @@ function RouteSolver:WeaveNearbyFlightDiscoveries(orderedNodes, startPos, snapsh
     local horizon = self.EN_ROUTE_FP_HORIZON_STEPS or 8
     local maxInsert = self.EN_ROUTE_FP_MAX_INSERT or 2
 
-    local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    local pinnedID = ResolvePinnedQuestID(snapshot, nil)
     local minFloor = (pinnedID and orderedNodes[1] and orderedNodes[1].questID == pinnedID) and 2 or 1
     local hoW = CR.Solver and CR.Solver.HorizonOrchestrator
     local committedJourneyActive = (opts.committedJourneyActive == true)
@@ -3321,7 +3383,7 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
         end
     end
 
-    local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    local pinnedID = ResolvePinnedQuestID(snapshot, opts and opts.config)
     local cqpCfg = (opts and opts.config) or (CR.Config and CR.Config.GetAll and CR.Config:GetAll())
     local function isAllowedInPlan(node, qRec)
         return IsNodeAllowedForPlanMode(freshPlan.mode, freshPlan.preset, pinnedID, graph, nodeStates, snapshot, freshPlan, node, qRec, cqpCfg)
@@ -3884,6 +3946,21 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         local curMode = (config and config.mode) or "auto"
         local curPreset = (config and config.autoPreset) or "leveling"
         local isTurninAll = (curMode == "auto" and curPreset == "turnins")
+        local autoPrioID, autoPrioKind = nil, nil
+        if curMode == "auto" then
+            if config and config.autoPriorityQuestID then
+                autoPrioID = config.autoPriorityQuestID
+                autoPrioKind = config.autoPriorityKind or "objective"
+            elseif CR.Config and CR.Config.GetAutoPriorityQuestID then
+                autoPrioID, autoPrioKind = CR.Config:GetAutoPriorityQuestID(snapshot)
+            end
+            if autoPrioID and snapshot and type(snapshot.activeQuests) == "table" then
+                local aqPrio = snapshot.activeQuests[autoPrioID]
+                if not aqPrio or (autoPrioKind == "objective" and aqPrio.isComplete == true) then
+                    autoPrioID, autoPrioKind = nil, nil
+                end
+            end
+        end
         local function setProgress(p)
             if p and p > (job.progress or 0) then
                 job.progress = math.min(0.99, p)
@@ -4032,6 +4109,45 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             end
             if self.ExpandLookaheadHorizon then
                 self:ExpandLookaheadHorizon(candidateNodes, seenNode, nodeMacroBonus, collapsed, snapshot, initialPos, strictOutdoor, skippedQuests, skippedNodes, config, maybeYield)
+            end
+        end
+
+        -- Ensure manually selected yellow quest nodes enter candidateNodes in Auto mode
+        if autoPrioID and not isDungeonDoneOrUnselected and collapsed.graph and collapsed.graph.nodes then
+            local aqPrio = snapshot and snapshot.activeQuests and snapshot.activeQuests[autoPrioID]
+            local qRecPrio = collapsed.graph.quests and collapsed.graph.quests[autoPrioID]
+            if aqPrio then
+                local function addPrioNode(nid)
+                    local pn = collapsed.graph.nodes[nid]
+                    local pst = collapsed.nodeStates and collapsed.nodeStates[nid]
+                    if pn and not seenNode[nid] and pst and pst.status ~= "done" and pst.status ~= "skipped"
+                        and not pst.suppressed
+                    then
+                        if pn.kind == "turnin" and (pn.isInteriorFinisher or pn.isMissingFinisher or NodeLocation(pn) == nil) then
+                            return
+                        end
+                        if pn.kind == "objective" and #(pn.locations or {}) == 0 then
+                            local hasNative = false
+                            if initialPos and initialPos.uiMapID and CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
+                                and CR.Navigation.ObjectiveAreaGuidance.QueryNativeQuestPOI
+                            then
+                                local pois = CR.Navigation.ObjectiveAreaGuidance:QueryNativeQuestPOI(autoPrioID, initialPos.uiMapID)
+                                hasNative = (type(pois) == "table" and #pois > 0)
+                            end
+                            if not hasNative then return end
+                        end
+                        seenNode[nid] = true
+                        candidateNodes[#candidateNodes + 1] = pn
+                    end
+                end
+                if aqPrio.isComplete == true or autoPrioKind == "turnin" then
+                    addPrioNode("turnin:" .. tostring(autoPrioID))
+                elseif not isTurninAll and qRecPrio and type(qRecPrio.objectives) == "table" then
+                    for idx, ob in ipairs(qRecPrio.objectives) do
+                        addPrioNode("obj:" .. tostring(autoPrioID) .. ":" .. tostring(ob.index or idx))
+                    end
+                    addPrioNode("turnin:" .. tostring(autoPrioID))
+                end
             end
         end
 
@@ -5050,6 +5166,9 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                 cost = cost - 100000
                             end
                         end
+                        if IsAutoPriorityTargetNode(node, autoPrioID, autoPrioKind) then
+                            cost = cost - 1000000
+                        end
                         if cost < bestCost - 1e-6
                             or (math.abs(cost - bestCost) <= 1e-6 and bestIdx and CompareIDs(node.id, remaining[bestIdx].id))
                         then
@@ -5317,7 +5436,8 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             orderedNodes = self:PolishOrderWithSOP(orderedNodes, initialPos, collapsed, snapshot, oracle, maybeYield, {
                 minSavingsSec = 2,
                 windowLimit = 18,
-                allowHeadDisplacement = true,
+                allowHeadDisplacement = (autoPrioID == nil),
+                lockHeadQuestID = autoPrioID,
             })
             setProgress(0.88)
         elseif prefZoneStatus == "active" then
@@ -5332,7 +5452,8 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                     otherNodes[#otherNodes + 1] = node
                 end
             end
-            local polishOpts = useNeuralFastPath and { windowLimit = 6, maxBlock = 2, maxPasses = 1 } or nil
+            local polishOpts = useNeuralFastPath and { windowLimit = 6, maxBlock = 2, maxPasses = 1, lockHeadQuestID = autoPrioID }
+                or (autoPrioID and { lockHeadQuestID = autoPrioID } or nil)
             if #prefNodes > 1 then
                 prefNodes = self:PolishOrderWith2Opt(prefNodes, initialPos, collapsed, snapshot, oracle, maybeYield, polishOpts)
             end
@@ -5346,7 +5467,8 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             orderedNodes = combined
             setProgress(0.88)
         else
-            local polishOpts = useNeuralFastPath and { windowLimit = 6, maxBlock = 2, maxPasses = 1 } or nil
+            local polishOpts = useNeuralFastPath and { windowLimit = 6, maxBlock = 2, maxPasses = 1, lockHeadQuestID = autoPrioID }
+                or (autoPrioID and { lockHeadQuestID = autoPrioID } or nil)
             orderedNodes = self:PolishOrderWith2Opt(orderedNodes, initialPos, collapsed, snapshot, oracle, maybeYield, polishOpts)
             setProgress(0.88)
             orderedNodes = self:WeaveEnRouteTurninsAndPickups(orderedNodes, initialPos, collapsed, snapshot, config, oracle, {
@@ -5558,7 +5680,7 @@ function RouteSolver:ExpandLookaheadHorizon(candidateNodes, seenNode, nodeMacroB
         return IsNodeAllowedForPlanMode(
             (config and config.mode) or "auto",
             (config and config.autoPreset) or "leveling",
-            CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID,
+            ResolvePinnedQuestID(snapshot, config),
             graph, nodeStates, snapshot, nil,
             { id = "pickup:" .. tostring(qID), kind = "pickup", questID = qID, locations = rec.starters or {} },
             rec, config
@@ -5861,7 +5983,7 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
         skippedActiveQuests = skippedActiveQuests,
     })
     local nodeStates = collapsed.nodeStates or {}
-    local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    local pinnedID = ResolvePinnedQuestID(snapshot, config)
     local activeQ = (snapshot and snapshot.activeQuests) or {}
 
     local function cloneNodeLoc(orig)

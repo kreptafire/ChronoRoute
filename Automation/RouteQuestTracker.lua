@@ -659,6 +659,11 @@ local function GetManualPriorityMap()
         if type(pinned) == "number" and pinned > 0 then
             prio[pinned] = -1000
         end
+    elseif mode == "auto" and CR.Config.GetAutoPriorityQuestID then
+        local autoPrio = CR.Config:GetAutoPriorityQuestID()
+        if type(autoPrio) == "number" and autoPrio > 0 then
+            prio[autoPrio] = -900
+        end
     end
     return prio
 end
@@ -975,6 +980,13 @@ function RouteQuestTracker:SyncWatches(plan, snapshot)
         end
     end
 
+    local autoPrio = (CR.Config and CR.Config.Get and CR.Config:Get("mode") == "auto" and CR.Config.GetAutoPriorityQuestID)
+        and CR.Config:GetAutoPriorityQuestID(snapshot)
+        or nil
+    if autoPrio and activeQuests[autoPrio] and isAllowedWatch(autoPrio) and not candidateSet[autoPrio] then
+        candidateSet[autoPrio] = true
+        table.insert(candidateList, 1, autoPrio)
+    end
     local desiredList = (#trackList > 0) and ComputeDesiredWatchBudget(self, candidateList, activeQuests) or {}
     self._clipTrimAttempts = 0
 
@@ -1033,6 +1045,7 @@ function RouteQuestTracker:SyncWatches(plan, snapshot)
                         end
                         self._syncingWatches = false
                         if untracked > 0 or tracked > 0 then
+                            self:MarkPassiveSuperTrackWindow(0.35)
                             if _G.QuestObjectiveTracker and type(_G.QuestObjectiveTracker.MarkDirty) == "function" then
                                 pcall(_G.QuestObjectiveTracker.MarkDirty, _G.QuestObjectiveTracker)
                             end
@@ -1078,15 +1091,30 @@ function RouteQuestTracker:SyncWatches(plan, snapshot)
             if pinned and activeQuests[pinned] then
                 superTrackID = pinned
             end
+        elseif autoPrio and activeQuests[autoPrio] and isAllowedWatch(autoPrio) then
+            local inPlan = (firstActive == autoPrio)
+            if not inPlan and plan and type(plan.orderedNodes) == "table" then
+                for _, pn in ipairs(plan.orderedNodes) do
+                    if pn and pn.questID == autoPrio then
+                        inPlan = true
+                        break
+                    end
+                end
+            end
+            if inPlan then
+                superTrackID = autoPrio
+            end
         end
         if superTrackID then
             local curSuper = (_G.C_SuperTrack and type(_G.C_SuperTrack.GetSuperTrackedQuestID) == "function")
                 and _G.C_SuperTrack.GetSuperTrackedQuestID() or nil
+            self._lastAutoSuperTrackID = superTrackID
             if curSuper ~= superTrackID then
-                self._lastAutoSuperTrackID = superTrackID
                 local now = (_G.GetTime and _G.GetTime()) or 0
                 self._internalSuperTrackUntil = now + 1.5
+                self._callingSuperTrack = true
                 qapi:SuperTrackQuest(superTrackID)
+                self._callingSuperTrack = false
                 superChanged = true
             end
         end
@@ -1715,9 +1743,18 @@ function RouteQuestTracker:OnRouteButtonClicked(questID)
     return res and "pinned" or false
 end
 
+function RouteQuestTracker:MarkPassiveSuperTrackWindow(durationSec)
+    local now = (_G.GetTime and _G.GetTime()) or 0
+    local targetUntil = now + (tonumber(durationSec) or 0.6)
+    if targetUntil > (self._passiveSuperTrackUntil or 0) then
+        self._passiveSuperTrackUntil = targetUntil
+    end
+end
+
 function RouteQuestTracker:OnEnteringWorld()
     local now = (_G.GetTime and _G.GetTime()) or 0
     self._internalSuperTrackUntil = now + 3.0
+    self._passiveSuperTrackUntil = now + 3.0
     local curSuper = (_G.C_SuperTrack and type(_G.C_SuperTrack.GetSuperTrackedQuestID) == "function")
         and _G.C_SuperTrack.GetSuperTrackedQuestID() or nil
     if type(curSuper) == "number" and curSuper > 0 then
@@ -1732,7 +1769,64 @@ function RouteQuestTracker:OnEnteringWorld()
 end
 
 function RouteQuestTracker:OnSuperTrackingChanged()
-    -- Routing is controlled explicitly by ChronoRoute Route buttons, never by normal quest clicks or Blizzard super-tracking
+    if self._callingSuperTrack or self._syncingWatches then
+        return false
+    end
+    if not self._hasCompletedInitialPlan or not CR.currentPlan then
+        return false
+    end
+    if not CR.Config or not CR.Config.Get or CR.Config:Get("mode") ~= "auto" then
+        return false
+    end
+    if not _G.C_SuperTrack or type(_G.C_SuperTrack.GetSuperTrackedQuestID) ~= "function" then
+        return false
+    end
+    local curSuper = _G.C_SuperTrack.GetSuperTrackedQuestID()
+    if type(curSuper) ~= "number" or curSuper <= 0 then
+        return false
+    end
+    local now = (_G.GetTime and _G.GetTime()) or 0
+    if now > 0 and now <= (self._passiveSuperTrackUntil or 0) then
+        return false
+    end
+    if curSuper == self._lastAutoSuperTrackID then
+        return false
+    end
+    local firstNode = CR.currentPlan.orderedNodes and CR.currentPlan.orderedNodes[1]
+    if firstNode and firstNode.questID == curSuper then
+        self._lastAutoSuperTrackID = curSuper
+        return false
+    end
+    local existingPrio = CR.Config.GetAutoPriorityQuestID and CR.Config:GetAutoPriorityQuestID(CR.lastSnapshot) or nil
+    if existingPrio == curSuper then
+        self._lastAutoSuperTrackID = curSuper
+        return false
+    end
+    local activeQuests = (CR.Compat and CR.Compat.QuestAPI and CR.Compat.QuestAPI.GetActiveQuests and CR.Compat.QuestAPI:GetActiveQuests())
+        or (CR.lastSnapshot and CR.lastSnapshot.activeQuests)
+        or nil
+    local aq = activeQuests and activeQuests[curSuper]
+    if not aq then
+        return false
+    end
+    local dr = CR.Automation and CR.Automation.DeathRouting
+    if dr and dr.IsPlayerDeadOrGhost and dr:IsPlayerDeadOrGhost(CR.lastSnapshot) then
+        if not (dr.GHOST_REQUIRED_STEPS and dr.GHOST_REQUIRED_STEPS[curSuper]) then
+            return false
+        end
+    end
+    local preset = CR.Config:Get("autoPreset") or "leveling"
+    if preset == "leveling" and aq.isComplete ~= true then
+        local ds = GetCurrentPrebuiltDataset()
+        if IsDungeonQuest(curSuper, activeQuests, CR.currentPlan, ds) then
+            return false
+        end
+    elseif preset == "turnins" and aq.isComplete ~= true then
+        return false
+    end
+    if CR.SetAutoPriorityQuest then
+        return CR:SetAutoPriorityQuest(curSuper, aq.isComplete == true and "turnin" or "objective")
+    end
     return false
 end
 

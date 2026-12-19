@@ -183,6 +183,9 @@ function CR:SelectManualTargetQuest(questID)
             return true
         end
     end
+    if self.Config.ClearAutoPriorityQuestID then
+        self.Config:ClearAutoPriorityQuestID()
+    end
     self.Config.charDb.targetQuests = { questID }
     self.Config.charDb.manualPinnedQuestID = questID
     self.Config:Set("mode", "target")
@@ -291,11 +294,55 @@ function CR:ReturnToAutoMode()
     return true
 end
 
+function CR:SetAutoPriorityQuest(questID, targetKind)
+    if type(questID) ~= "number" or questID <= 0 then return false end
+    self.Config:Init()
+    if self.Config:Get("mode") ~= "auto" then
+        return false
+    end
+    if not targetKind then
+        local active = (self.Compat and self.Compat.QuestAPI and self.Compat.QuestAPI.GetActiveQuests and self.Compat.QuestAPI:GetActiveQuests())
+            or (self.lastSnapshot and self.lastSnapshot.activeQuests)
+            or nil
+        local aq = active and active[questID]
+        targetKind = (aq and aq.isComplete == true) and "turnin" or "objective"
+    end
+    if self.Config.RemoveSkippedForQuest then
+        self.Config:RemoveSkippedForQuest(questID)
+    end
+    if self.Config.SetAutoPriorityQuestID then
+        self.Config:SetAutoPriorityQuestID(questID, targetKind)
+    end
+    if self.Config.ClearCommittedPlan then
+        self.Config:ClearCommittedPlan()
+    end
+    if self.EventBus then
+        self.EventBus.activeJob = nil
+        self.EventBus._lastSteerKey = nil
+    end
+    if self.Automation and self.Automation.RouteQuestTracker then
+        local now = (_G.GetTime and _G.GetTime()) or 0
+        self.Automation.RouteQuestTracker._lastAutoSuperTrackID = questID
+        self.Automation.RouteQuestTracker._internalSuperTrackUntil = now + 1.5
+        if self.Automation.RouteQuestTracker.ScheduleSort then
+            self.Automation.RouteQuestTracker:ScheduleSort()
+        end
+    end
+    self:Debug("Prioritized manual yellow quest in Auto route:", questID, tostring(targetKind))
+    if self.EventBus and self.EventBus.MarkDirty then
+        self.EventBus:MarkDirty("manual_yellow_priority", true)
+    end
+    return true
+end
+
 function CR:SkipCurrentStep()
     self.Config:Init()
     local plan = self.currentPlan
     local first = plan and plan.orderedNodes and plan.orderedNodes[1]
     if not first then return false end
+    if first.questID and self.Config.charDb and self.Config.charDb.autoPriorityQuestID == first.questID and self.Config.ClearAutoPriorityQuestID then
+        self.Config:ClearAutoPriorityQuestID()
+    end
 
     if first.kind == "class_trainer" and self.Automation and self.Automation.ClassTrainerRouting then
         local ctr = self.Automation.ClassTrainerRouting

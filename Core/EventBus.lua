@@ -118,6 +118,7 @@ local FORCE_REPLAN_REASONS = {
     slash_target = true,
     slash_clear = true,
     manual_target = true,
+    manual_yellow_priority = true,
     return_to_auto = true,
     route_picker_select = true,
     skip_step = true,
@@ -465,8 +466,23 @@ local function TurninUnlocksSynergisticPickup(turninNode, enteredNode, graph, sn
     return false
 end
 
+local function IsGhostLocked(plan, snap)
+    local dr = CR.Automation and CR.Automation.DeathRouting
+    if dr and dr.IsGhostRecoveryLocked and dr:IsGhostRecoveryLocked(plan, snap) then
+        return true
+    end
+    local head = plan and plan.orderedNodes and plan.orderedNodes[1]
+    if head and (head.kind == "dead_release" or head.kind == "corpse_run" or head.kind == "spirit_healer") then
+        return true
+    end
+    return false
+end
+
 function EventBus:TrySwitchToEnteredQuestArea(plan, snap, areaRes)
     if not plan or not snap or not snap.position or snap.onTaxi or self:IsInTransit() then
+        return false
+    end
+    if IsGhostLocked(plan, snap) then
         return false
     end
     if plan.preset == "turnins" or plan.mode == "dungeon_prep" then
@@ -476,7 +492,8 @@ function EventBus:TrySwitchToEnteredQuestArea(plan, snap, areaRes)
     if not first or (first.kind ~= "objective" and first.kind ~= "pickup" and first.kind ~= "turnin") then
         return false
     end
-    local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    local pinnedID = (CR.Config and CR.Config.GetEffectivePinnedQuestID and CR.Config:GetEffectivePinnedQuestID(snap))
+        or (CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID)
     if pinnedID and first.questID == pinnedID then
         return false
     end
@@ -638,10 +655,39 @@ end
 function EventBus:DispatchPlan(plan, snapshot, opts)
     local prof = CR.Profiler
     local dt0, dm0 = prof and prof:Begin("EventBus:DispatchPlan")
+    local dr = CR.Automation and CR.Automation.DeathRouting
+    if dr and dr.IsPlayerDeadOrGhost and dr:IsPlayerDeadOrGhost(snapshot)
+        and type(plan) == "table" and type(plan.orderedNodes) == "table"
+    then
+        local head0 = plan.orderedNodes[1]
+        if not (dr.IsDeathNode and dr:IsDeathNode(head0))
+            and not (dr.IsGhostRequiredNode and dr:IsGhostRequiredNode(head0))
+        then
+            local evalSnap = snapshot
+            if not evalSnap or not (evalSnap.isDeadOrGhost or evalSnap.isDead or evalSnap.isGhost) then
+                local copy = {}
+                if type(snapshot) == "table" then
+                    for k, v in pairs(snapshot) do copy[k] = v end
+                end
+                local liveGhost = (_G.UnitIsGhost and _G.UnitIsGhost("player") == true) == true
+                local liveDead = (_G.UnitIsDead and _G.UnitIsDead("player") == true) == true
+                copy.isDeadOrGhost = true
+                copy.isGhost = liveGhost
+                copy.isDead = liveDead and not liveGhost
+                if not copy.corpsePos and CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI._lastDeathPos then
+                    copy.corpsePos = CR.Compat.CharacterAPI._lastDeathPos
+                end
+                evalSnap = copy
+            end
+            plan = dr:InjectDeathStep(plan, evalSnap, CR.Navigation and CR.Navigation.TravelOracle)
+        end
+    end
     if CR.UI and CR.UI.TrackerDock then
         CR.UI.TrackerDock._overlapCache = nil
     end
-    self._inFlightStructSig = nil
+    if not (opts and opts.skipWatchSync) and not self.activeJob and not self._stageInFlight and not self._finishPlanPending then
+        self._inFlightStructSig = nil
+    end
     local prevPlanRef = CR.currentPlan
     if prevPlanRef and prevPlanRef ~= plan and type(prevPlanRef) == "table" and prevPlanRef.collapsed ~= nil then
         prevPlanRef.collapsed = nil
@@ -1062,7 +1108,8 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                 local newSec = pathLen / math.max(1, sp)
                                 curLeg.pathLengthYards = pathLen
                                 curLeg.seconds = newSec
-                                local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+                                local pinnedID = (CR.Config and CR.Config.GetEffectivePinnedQuestID and CR.Config:GetEffectivePinnedQuestID(snapshot))
+                                    or (CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID)
                                 local isPinnedStep = (pinnedID ~= nil) and (first ~= nil) and (first.questID == pinnedID)
                                 local fpDetour = (curLeg.flightNode ~= nil) and newSec >= 300 and type(prevSec) == "number" and (newSec - prevSec) >= 180
                                 local walkDetour = (not inQuestArea) and (not isPinnedStep) and type(prevSec) == "number" and newSec >= 90 and (newSec - prevSec) >= 45 and newSec >= (prevSec * 1.45)
@@ -1080,6 +1127,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                 )
                                 local seenTbl = EventBus._geodesicReplanSeen
                                 if isFinal ~= false and (fpDetour or walkDetour)
+                                    and not IsGhostLocked(plan, snapshot)
                                     and EventBus._geodesicReplanKey ~= steerKey
                                     and not (seenTbl and seenTbl[replanCellKey])
                                     and (now <= 0 or (now - (EventBus._lastGeodesicReplanAt or -999)) >= 15.0)
@@ -1106,6 +1154,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                         end
                     end
                     if isFinal ~= false and not isTravelPhase and not isTransportLeg and not inQuestArea
+                        and not IsGhostLocked(plan, snapshot)
                         and plan and type(plan.orderedNodes) == "table" and #plan.orderedNodes >= 2
                         and CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.FindGroundPathEnRouteIndex
                     then
@@ -1365,7 +1414,9 @@ function EventBus:InvalidateGraphCache()
     self._cachedGraph = nil
     self._lastAreasKey = nil
     self._lastAreasResult = nil
-    self._inFlightStructSig = nil
+    if not (opts and opts.skipWatchSync) and not self.activeJob and not self._stageInFlight and not self._finishPlanPending then
+        self._inFlightStructSig = nil
+    end
 end
 
 local function ComputeProviderKey(snapshot, options)
@@ -2024,12 +2075,16 @@ function EventBus:TryIncrementalPlanAdvance(event, questID, liveActive)
     if not plan or not snap or type(plan.orderedNodes) ~= "table" or #plan.orderedNodes < 2 then
         return false
     end
+    if IsGhostLocked(plan, snap) then
+        return false
+    end
     local head = plan.orderedNodes[1]
     local nextNode = plan.orderedNodes[2]
     if not head or not nextNode or head.id == nextNode.id then
         return false
     end
-    local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    local pinnedID = (CR.Config and CR.Config.GetEffectivePinnedQuestID and CR.Config:GetEffectivePinnedQuestID(snap))
+        or (CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID)
     local solver = CR.Solver and CR.Solver.RouteSolver
 
     -- Case A: Quest turned in or accepted at Step #1 when next step is already known and executable
@@ -2119,7 +2174,9 @@ function EventBus:TryIncrementalPlanAdvance(event, questID, liveActive)
         table.remove(plan.orderedNodes, 1)
         self._lastAreasKey = nil
         self._lastAreasResult = nil
+        if not (opts and opts.skipWatchSync) and not self.activeJob and not self._stageInFlight and not self._finishPlanPending then
         self._inFlightStructSig = nil
+    end
         if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.InvalidateCache then
             CR.Navigation.ObjectiveAreaGuidance:InvalidateCache()
         end
@@ -2180,7 +2237,9 @@ function EventBus:TryIncrementalPlanAdvance(event, questID, liveActive)
         snap.activeQuests = liveActive
         self._lastAreasKey = nil
         self._lastAreasResult = nil
+        if not (opts and opts.skipWatchSync) and not self.activeJob and not self._stageInFlight and not self._finishPlanPending then
         self._inFlightStructSig = nil
+    end
         if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.InvalidateCache then
             CR.Navigation.ObjectiveAreaGuidance:InvalidateCache()
         end
@@ -2333,7 +2392,9 @@ function EventBus:HandleQuestProgressUpdate(event)
         self._lastQuestObjSig = objSig
         self._lastQuestObjFinSig = finSig
 
-        if structSig ~= "" and self._inFlightStructSig == structSig and (self.timerPending or self.activeJob) then
+        if structSig ~= "" and self._inFlightStructSig == structSig
+            and (self.timerPending or self._stageInFlight or self.activeJob or self._finishPlanPending)
+        then
             if prof and t0 then
                 local ms, kb = prof:End("HandleQuestProgressUpdate", t0, m0, "coalesced")
                 prof:RecordEvent(event or "QUEST_LOG_UPDATE", "noop", ms, kb)
@@ -2386,9 +2447,11 @@ function EventBus:HandleQuestProgressUpdate(event)
         -- while Step #1 is a distant unrelated pickup (> 160y), promote that active quest immediately
         -- so the golden boundary + cyan dotted corridor activate right away.
         local first = plan.orderedNodes and plan.orderedNodes[1]
-        local pinnedID = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+        local pinnedID = (CR.Config and CR.Config.GetEffectivePinnedQuestID and CR.Config:GetEffectivePinnedQuestID(prevSnap))
+            or (CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID)
         if first and first.kind == "pickup"
             and plan.preset ~= "turnins" and plan.mode ~= "dungeon_prep"
+            and not IsGhostLocked(plan, prevSnap)
             and not (pinnedID and first.questID == pinnedID)
             and livePos
             and MinPosToNodeLocations(livePos, first) > 160
@@ -3450,6 +3513,13 @@ function CR:RunSolveNow(options)
     local mode = self.Config:Get("mode")
     local preset = self.Config:Get("autoPreset")
     local pinnedID = self.Config.charDb and self.Config.charDb.manualPinnedQuestID
+    local autoPrioID, autoPrioKind = nil, nil
+    if mode == "auto" and self.Config.GetAutoPriorityQuestID then
+        autoPrioID, autoPrioKind = self.Config:GetAutoPriorityQuestID(snapshot)
+        if autoPrioID then
+            targetSet[autoPrioID] = true
+        end
+    end
     local subMode = self.Config:Get("targetSubMode")
     if mode == "target" and pinnedID and targets[1] == pinnedID then
         subMode = "focused"
@@ -3475,6 +3545,8 @@ function CR:RunSolveNow(options)
         reputationFactionID = self.Config:Get("reputationFactionID"),
         preferredStartZoneID = (self.Config.GetPreferredStartZone and self.Config:GetPreferredStartZone()) or nil,
         targetQuests = targets,
+        autoPriorityQuestID = autoPrioID,
+        autoPriorityKind = autoPrioKind,
         detourRatio = self.Config:Get("detourRatio"),
         solverBudgetMs = self.Config:Get("solverBudgetMs"),
     }
@@ -3587,6 +3659,7 @@ function EventBus:PumpJob()
         self._runTurnedInQuests = nil
 
         local function finishReadyPlan()
+            EventBus._finishPlanPending = nil
             if readyPipeSeq ~= self._solvePipelineSeq then return end
             local active = readySnap and readySnap.activeQuests
             local sq, sn, saq
@@ -3629,6 +3702,7 @@ function EventBus:PumpJob()
         end
 
         if sched and sched._onUpdateActive == true and _G.C_Timer and _G.C_Timer.After then
+            EventBus._finishPlanPending = true
             _G.C_Timer.After(0, finishReadyPlan)
         else
             finishReadyPlan()
@@ -3804,14 +3878,21 @@ function EventBus:TryExecutePartialRecalc(reason, forceThisRun, snapshot, skippe
     if not prevPlan or not graph or not rs or type(rs.TryPartialRecalculate) ~= "function" then
         return nil
     end
+    local pMode = CR.Config:Get("mode")
+    local pAutoID, pAutoKind = nil, nil
+    if pMode == "auto" and CR.Config.GetAutoPriorityQuestID then
+        pAutoID, pAutoKind = CR.Config:GetAutoPriorityQuestID(snapshot)
+    end
     local cfg = {
-        mode = CR.Config:Get("mode"),
+        mode = pMode,
         autoPreset = CR.Config:Get("autoPreset"),
         targetSubMode = CR.Config:Get("targetSubMode"),
         selectedDungeonID = CR.Config:Get("selectedDungeonID"),
         reputationFactionID = CR.Config:Get("reputationFactionID"),
         preferredStartZoneID = (CR.Config.GetPreferredStartZone and CR.Config:GetPreferredStartZone()) or nil,
         targetQuests = CR.Config:GetTargetQuests(),
+        autoPriorityQuestID = pAutoID,
+        autoPriorityKind = pAutoKind,
         detourRatio = CR.Config:Get("detourRatio"),
         solverBudgetMs = CR.Config:Get("solverBudgetMs"),
         solverPolicy = CR.Config:Get("solverPolicy"),
@@ -3827,13 +3908,17 @@ function EventBus:TryExecutePartialRecalc(reason, forceThisRun, snapshot, skippe
     if status == "consistent_noop" and repaired then
         self._runAcceptedQuests = nil
         self._runTurnedInQuests = nil
+        if not (opts and opts.skipWatchSync) and not self.activeJob and not self._stageInFlight and not self._finishPlanPending then
         self._inFlightStructSig = nil
+    end
         CR.lastSnapshot = snapshot
         return "consistent_noop", repaired
     elseif status == "partial_repaired" and repaired then
         self._runAcceptedQuests = nil
         self._runTurnedInQuests = nil
+        if not (opts and opts.skipWatchSync) and not self.activeJob and not self._stageInFlight and not self._finishPlanPending then
         self._inFlightStructSig = nil
+    end
         repaired = FinalizeSolvedPlan(self, repaired, snapshot, skippedNodes, cfg)
         self:SyncQuestieEligibilitySuppressions(repaired.collapsed, snapshot)
         self:DispatchPlan(repaired, snapshot)
@@ -3894,6 +3979,7 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
             EventBus.activeJob = nil
             EventBus._pumpJobRef = nil
             EventBus._stageInFlight = false
+            EventBus._finishPlanPending = nil
             EventBus._solvePipelineSeq = (EventBus._solvePipelineSeq or 0) + 1
             local pipeSeq = EventBus._solvePipelineSeq
 
@@ -3971,6 +4057,13 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                 local mode = CR.Config:Get("mode")
                 local preset = CR.Config:Get("autoPreset")
                 local pinnedID = CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+                local autoPrioID, autoPrioKind = nil, nil
+                if mode == "auto" and CR.Config.GetAutoPriorityQuestID then
+                    autoPrioID, autoPrioKind = CR.Config:GetAutoPriorityQuestID(snapshot)
+                    if autoPrioID then
+                        targetSet[autoPrioID] = true
+                    end
+                end
                 local subMode = CR.Config:Get("targetSubMode")
                 if mode == "target" and pinnedID and targets[1] == pinnedID then
                     subMode = "focused"
@@ -3995,6 +4088,8 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                     reputationFactionID = CR.Config:Get("reputationFactionID"),
                     preferredStartZoneID = (CR.Config.GetPreferredStartZone and CR.Config:GetPreferredStartZone()) or nil,
                     targetQuests = targets,
+                    autoPriorityQuestID = autoPrioID,
+                    autoPriorityKind = autoPrioKind,
                     detourRatio = CR.Config:Get("detourRatio"),
                     solverBudgetMs = CR.Config:Get("solverBudgetMs"),
                     solverPolicy = CR.Config:Get("solverPolicy"),
@@ -4590,6 +4685,9 @@ function EventBus:EnsureEventFrame()
             EventBus:VerifyNpcQuestEligibility(event)
             return
         elseif event == "QUEST_TURNED_IN" then
+            if CR.Automation and CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.MarkPassiveSuperTrackWindow then
+                CR.Automation.RouteQuestTracker:MarkPassiveSuperTrackWindow(0.6)
+            end
             EventBus:CancelPendingSilentNpcCheck()
             CR.Config:Init()
             if type(arg1) == "number" and arg1 > 0 then
@@ -4621,11 +4719,17 @@ function EventBus:EnsureEventFrame()
                 CR.Config:ClearTargets()
                 CR.Config:Set("mode", "auto")
             end
+            if CR.Config.charDb and CR.Config.charDb.autoPriorityQuestID and arg1 == CR.Config.charDb.autoPriorityQuestID and CR.Config.ClearAutoPriorityQuestID then
+                CR.Config:ClearAutoPriorityQuestID()
+            end
             if not EventBus:TryIncrementalPlanAdvance("QUEST_TURNED_IN", arg1) then
                 EventBus:MarkDirty(event, false, 0.05)
             end
             return
         elseif event == "QUEST_ACCEPTED" then
+            if CR.Automation and CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.MarkPassiveSuperTrackWindow then
+                CR.Automation.RouteQuestTracker:MarkPassiveSuperTrackWindow(0.6)
+            end
             EventBus:CancelPendingSilentNpcCheck()
             CR.Config:Init()
             local acceptedID = (type(arg2) == "number" and arg2 > 0 and arg2)
@@ -4662,6 +4766,12 @@ function EventBus:EnsureEventFrame()
             end
             return
         elseif event == "QUEST_REMOVED" then
+            if CR.Automation and CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.MarkPassiveSuperTrackWindow then
+                CR.Automation.RouteQuestTracker:MarkPassiveSuperTrackWindow(0.6)
+            end
+            if CR.Config and CR.Config.charDb and CR.Config.charDb.autoPriorityQuestID and arg1 == CR.Config.charDb.autoPriorityQuestID and CR.Config.ClearAutoPriorityQuestID then
+                CR.Config:ClearAutoPriorityQuestID()
+            end
             if not EventBus._cachedGraph then
                 EventBus:InvalidateGraphCache()
             else

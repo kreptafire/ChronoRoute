@@ -1464,6 +1464,23 @@ function MapLines:TrimPolylineAtArea(pts, primaryArea, outScratch, ptScratch)
             out[outN] = b
         end
     end
+    -- Guarantee terrain lines reach all the way to the golden border at a minimum when ending outside
+    local lastPt = out[outN]
+    local lastW = lastPt and ResolvePos2D(lastPt, net) or nil
+    if lastW and not IsPointInsidePolygon(lastW.x, lastW.y, verts) then
+        local edgePt = self:FindClosestOutlinePoint(primaryArea, lastPt)
+        local edgeW = edgePt and ResolvePos2D(edgePt, net) or nil
+        if edgeW then
+            local dx = edgeW.x - lastW.x
+            local dy = edgeW.y - lastW.y
+            local isMap = (lastW.coordSpace == "map" or math.abs(lastW.x) <= 100) and verts[1] and math.abs(verts[1].x) <= 100
+            local minGapSq = isMap and (0.02 * 0.02) or (1.0 * 1.0)
+            if (dx * dx + dy * dy) > minGapSq then
+                outN = outN + 1
+                out[outN] = edgePt
+            end
+        end
+    end
     for k = outN + 1, #out do out[k] = nil end
     return out
 end

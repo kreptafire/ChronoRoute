@@ -58,6 +58,8 @@ Config.DEFAULTS = {
 Config.CHAR_DEFAULTS = {
     targetQuests = {},
     manualPinnedQuestID = nil,
+    autoPriorityQuestID = nil,
+    autoPriorityKind = nil,
     preferredStartZoneID = nil,
     preferredStartZoneName = nil,
     knownFlightNodes = {},
@@ -250,6 +252,61 @@ function Config:ClearTargets()
     if not self.charDb then self:Init() end
     self.charDb.targetQuests = {}
     self.charDb.manualPinnedQuestID = nil
+    self.charDb.autoPriorityQuestID = nil
+    self.charDb.autoPriorityKind = nil
+end
+
+function Config:GetAutoPriorityQuestID(snapshot)
+    if not self.charDb then self:Init() end
+    if self:Get("mode") ~= "auto" then return nil, nil end
+    local qID = self.charDb.autoPriorityQuestID
+    local kind = self.charDb.autoPriorityKind
+    if type(qID) ~= "number" or qID <= 0 then
+        return nil, nil
+    end
+    if snapshot and type(snapshot.activeQuests) == "table" then
+        local aq = snapshot.activeQuests[qID]
+        if not aq then
+            self.charDb.autoPriorityQuestID = nil
+            self.charDb.autoPriorityKind = nil
+            return nil, nil
+        end
+        if kind == "objective" and aq.isComplete == true then
+            self.charDb.autoPriorityQuestID = nil
+            self.charDb.autoPriorityKind = nil
+            return nil, nil
+        end
+    end
+    return qID, kind or "objective"
+end
+
+function Config:SetAutoPriorityQuestID(questID, kind)
+    if not self.charDb then self:Init() end
+    if type(questID) ~= "number" or questID <= 0 then
+        self.charDb.autoPriorityQuestID = nil
+        self.charDb.autoPriorityKind = nil
+        return
+    end
+    self.charDb.autoPriorityQuestID = questID
+    self.charDb.autoPriorityKind = kind or "objective"
+end
+
+function Config:ClearAutoPriorityQuestID()
+    if not self.charDb then self:Init() end
+    self.charDb.autoPriorityQuestID = nil
+    self.charDb.autoPriorityKind = nil
+end
+
+function Config:GetEffectivePinnedQuestID(snapshot)
+    if not self.charDb then self:Init() end
+    local mode = self:Get("mode")
+    if mode == "target" then
+        return self.charDb.manualPinnedQuestID
+    elseif mode == "auto" then
+        local qID = self:GetAutoPriorityQuestID(snapshot)
+        return qID or self.charDb.manualPinnedQuestID
+    end
+    return self.charDb.manualPinnedQuestID
 end
 
 function Config:GetSkippedSteps()

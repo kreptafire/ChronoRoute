@@ -2388,23 +2388,41 @@ function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nea
     local cues = FormatPickupCueLines(nearbyPickups, mediumTermPickup, false)
     local overlayLine = cues[1] and ("|cff66ddff" .. cues[1] .. "|r") or nil
 
+    local detailLines = {}
+    local rec = graph and graph.quests and first.questID and graph.quests[first.questID]
+    local active = snapshot and snapshot.activeQuests and first.questID and snapshot.activeQuests[first.questID]
+    if rec and rec.isDirectTurnin and not active then
+        if first.itemID then
+            local lc = CR.Graph and CR.Graph.LiveCollapse
+            local have = lc and lc.GetBagItemCount and lc:GetBagItemCount(first.itemID, snapshot) or 0
+            local need = lc and lc.GetRequiredItemCount and lc:GetRequiredItemCount(first, rec) or 1
+            local itemName = QueryItemNameCompat(first.itemID) or ("Item #" .. tostring(first.itemID))
+            detailLines[#detailLines + 1] = string.format("|cffdddddd- %s (%d/%d)|r", itemName, have, need)
+        end
+    else
+        local objLines = self:ResolveGroupedObjectivesForQuest({ questID = first.questID, nodes = { first } }, graph, snapshot)
+        for k = 1, math.min(#objLines, 3) do
+            detailLines[#detailLines + 1] = "|cffdddddd- " .. objLines[k] .. "|r"
+        end
+        if #objLines > 3 then
+            detailLines[#detailLines + 1] = string.format("|cffaaaaaa+%d more|r", #objLines - 3)
+        end
+    end
+
     local grouped = self:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
     local cleanTitle
-    local subLine = overlayLine
+    local subParts = {}
     if grouped then
         cleanTitle = string.format("Area Objectives (%d quests)", #grouped.quests)
         local primaryQ = grouped.quests and grouped.quests[1]
         local primaryName = (primaryQ and primaryQ.name)
-            or (graph and graph.quests and first.questID and graph.quests[first.questID] and graph.quests[first.questID].name)
-            or (snapshot and snapshot.activeQuests and first.questID and snapshot.activeQuests[first.questID] and snapshot.activeQuests[first.questID].title)
+            or (rec and rec.name)
+            or (active and active.title)
             or nil
         if primaryName and primaryName ~= "" then
-            local focalLine = "|cffffd200" .. primaryName .. "|r"
-            subLine = overlayLine and (focalLine .. "\n" .. overlayLine) or focalLine
+            subParts[#subParts + 1] = "|cffffd200" .. primaryName .. "|r"
         end
     else
-        local rec = graph and graph.quests and first.questID and graph.quests[first.questID]
-        local active = snapshot and snapshot.activeQuests and first.questID and snapshot.activeQuests[first.questID]
         if rec and rec.isDirectTurnin and not active then
             cleanTitle = "Collect: " .. ((type(rec.name) == "string" and rec.name ~= "") and rec.name or ("Quest " .. tostring(first.questID)))
         else
@@ -2412,6 +2430,13 @@ function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nea
             cleanTitle = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
         end
     end
+    for _, dl in ipairs(detailLines) do
+        subParts[#subParts + 1] = dl
+    end
+    if overlayLine then
+        subParts[#subParts + 1] = overlayLine
+    end
+    local subLine = (#subParts > 0) and table.concat(subParts, "\n") or nil
     local inAreaText = subLine and (cleanTitle .. "\n" .. subLine) or cleanTitle
     return cleanTitle, subLine, inAreaText
 end

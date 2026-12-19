@@ -1619,21 +1619,6 @@ function TerrainPathfinder:RequestOverlayPath(fromPos, toPos, snapshot, onReady)
         return true
     end
 
-    local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
-    if geoGraph and geoGraph.QueryPath then
-        local rep576 = snapshot and snapshot.reputations and snapshot.reputations[576]
-        local tmBlocked = (type(rep576) == "number" and rep576 < 0) or false
-        local prePath = geoGraph:QueryPath(wFrom, wTo, { timbermawBlocked = tmBlocked, minYards = 55 })
-        if prePath and #prePath >= 2 then
-            CachePut(cacheKey, prePath)
-            if CR.Profiler and CR.Profiler.IncCounter then
-                CR.Profiler:IncCounter("terrain.overlayPrebuiltHit")
-            end
-            onReady(prePath)
-            return true
-        end
-    end
-
     if #self.branchQueue < 8 then
         self.branchQueue[#self.branchQueue + 1] = {
             area = nil,
