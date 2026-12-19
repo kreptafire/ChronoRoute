@@ -1762,7 +1762,7 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
             local usedArea = 0
             local usedFill = 0
             for _, area in ipairs(self.objectiveAreas) do
-                if type(area.outline) == "table" and #area.outline >= 3 then
+                if not area.isFocalPOI and type(area.outline) == "table" and #area.outline >= 3 then
                     local outlineSrc = area._worldOutline or area.outline
                     local n = #area.outline
                     for i = 1, n do
@@ -2179,7 +2179,7 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
     local usedBranch = 0
     if hasAreas then
         for _, area in ipairs(self.objectiveAreas) do
-            if type(area.outline) == "table" and #area.outline >= 3 then
+            if not area.isFocalPOI and type(area.outline) == "table" and #area.outline >= 3 then
                 local cDist = (area.center and net and net.PlanarDistance) and net:PlanarDistance(playerPos, area.center) or 0
                 local areaR = area.radiusYards or 95
                 if cDist <= (radius + areaR + 40) then

@@ -313,7 +313,36 @@ function TerrainPathfinder:Cancel()
     self._offPathStreak = nil
     self.branchQueue = {}
     self.activeBranchJob = nil
+    if self.ClearOverlayState then
+        self:ClearOverlayState()
+    end
     ClearArrowAwaitingSmartPath()
+end
+
+function TerrainPathfinder:ClearOverlayState()
+    self.activeOverlayTo = nil
+    self.activeOverlayFrom = nil
+    self.activeOverlayPath = nil
+    self.activeOverlayOnReady = nil
+    self.activeOverlayDestKey = nil
+    self._lastOverlayOffPathAt = nil
+    self._lastOverlayOffPathFrom = nil
+    self._overlayFailedCount = nil
+    self._overlayFailedAt = nil
+    self._overlayFailedFrom = nil
+    if type(self.branchQueue) == "table" and #self.branchQueue > 0 then
+        local kept = {}
+        for i = 1, #self.branchQueue do
+            local it = self.branchQueue[i]
+            if it and not it.isOverlay then
+                kept[#kept + 1] = it
+            end
+        end
+        self.branchQueue = kept
+    end
+    if self.activeBranchJob and self.activeBranchJob.isOverlay then
+        self.activeBranchJob = nil
+    end
 end
 
 local function IsGhostSnapshot(snapshot)
@@ -1412,17 +1441,20 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
                 coroutine.yield()
             end
         end
+        local isOverlay = (item.isOverlay == true)
+        local isGhost = (item.isGhost == true)
         local branchAvoid = TerrainPathfinder:ComputeMobAvoidanceProfile(inst, wFrom, wTo, { faction = item.faction, level = item.rawLevel }, nil, engine)
         local bOpts = {
             style = branchAvoid.style,
-            profile = item.faction,
-            level = item.level,
-            dangerOverrides = branchAvoid.dangerOverrides,
+            profile = (not isGhost) and item.faction or nil,
+            level = (not isGhost) and item.level or nil,
+            danger = (not isGhost) and nil or false,
+            dangerOverrides = (not isGhost) and branchAvoid.dangerOverrides or nil,
             waterWalking = (item.waterWalking == true),
             swimFactor = item.swimFactor,
             walkingOrigin = fromArg,
             walkingGoal = toArg,
-            quick = true,
+            quick = (not isOverlay),
         }
         bJob = {
             area = item.area,
@@ -1431,10 +1463,110 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
             fromPos = wFrom,
             toPos = wTo,
             onReady = item.onReady,
+            isOverlay = isOverlay,
             deadline = 0,
             co = coroutine.create(function()
                 local res = engine.Route(inst, fromArg, toArg, bOpts, work)
-                if not IsUsableRouteResult(res)
+                if isOverlay then
+                    if not IsUsableRouteResult(res)
+                        and not (type(res) == "table" and res.state == "unavailable" and (res.reason == "data" or res.reason == "unreachable"))
+                    then
+                        local hasHeightFn = type(engine.Height) == "function"
+                        local function hasSurface(pt)
+                            if not hasHeightFn then return true end
+                            local okH, h = pcall(engine.Height, inst, pt, nil, work)
+                            return okH and h ~= nil
+                        end
+                        local dx = (fromArg.x or 0) - (toArg.x or 0)
+                        local dy = (fromArg.y or 0) - (toArg.y or 0)
+                        local len = math.sqrt(dx * dx + dy * dy)
+                        local ux = (len > 0.001) and (dx / len) or 1
+                        local uy = (len > 0.001) and (dy / len) or 0
+                        local workFrom = fromArg
+                        if type(res) == "table" and res.state == "unavailable" and res.reason == "surface"
+                            and (not hasHeightFn or not hasSurface(fromArg))
+                        then
+                            local originOffsets = {
+                                { -ux * 6, -uy * 6 },
+                                { -ux * 14, -uy * 14 },
+                                { -ux * 24, -uy * 24 },
+                                { -uy * 8, ux * 8 },
+                                { uy * 8, -ux * 8 },
+                                { -uy * 18, ux * 18 },
+                                { uy * 18, -ux * 18 },
+                            }
+                            for _, off in ipairs(originOffsets) do
+                                work()
+                                local probeFrom = { instanceID = inst, x = fromArg.x + off[1], y = fromArg.y + off[2] }
+                                if hasSurface(probeFrom) then
+                                    workFrom = probeFrom
+                                    local probeRes = engine.Route(inst, probeFrom, toArg, CopyRouteOpts(bOpts, toArg, probeFrom, false), work)
+                                    if IsUsableRouteResult(probeRes) then
+                                        res = probeRes
+                                        break
+                                    end
+                                    if type(probeRes) == "table" and probeRes.state == "no_path" then
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                        if not IsUsableRouteResult(res) and toArg.z ~= nil then
+                            work()
+                            local probeTo = { instanceID = inst, x = toArg.x, y = toArg.y }
+                            local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(bOpts, probeTo, workFrom, false), work)
+                            if IsUsableRouteResult(probeRes) then
+                                res = probeRes
+                            end
+                        end
+                        if not IsUsableRouteResult(res) then
+                            local ring1 = {
+                                { ux * 6, uy * 6 },
+                                { ux * 12, uy * 12 },
+                                { -uy * 8, ux * 8 },
+                                { uy * 8, -ux * 8 },
+                                { -ux * 8, -uy * 8 },
+                                { (ux - uy) * 10, (uy + ux) * 10 },
+                            }
+                            for _, off in ipairs(ring1) do
+                                work()
+                                local probeTo = { instanceID = inst, x = toArg.x + off[1], y = toArg.y + off[2] }
+                                if hasSurface(probeTo) then
+                                    local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(bOpts, probeTo, workFrom, false), work)
+                                    if IsUsableRouteResult(probeRes) then
+                                        res = probeRes
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                        if not IsUsableRouteResult(res) then
+                            local ring2 = {
+                                { 18, 0 }, { -18, 0 }, { 0, 18 }, { 0, -18 },
+                                { 13, 13 }, { -13, 13 }, { 13, -13 }, { -13, -13 },
+                                { 32, 0 }, { -32, 0 }, { 0, 32 }, { 0, -32 },
+                                { 23, 23 }, { -23, 23 }, { 23, -23 }, { -23, -23 },
+                            }
+                            for _, off in ipairs(ring2) do
+                                work()
+                                local probeTo = { instanceID = inst, x = toArg.x + off[1], y = toArg.y + off[2] }
+                                if hasSurface(probeTo) then
+                                    local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(bOpts, probeTo, workFrom, false), work)
+                                    if IsUsableRouteResult(probeRes) then
+                                        res = probeRes
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    if IsUsableRouteResult(res) and not isGhost and self.AvoidHostileHubs then
+                        local avoided = self:AvoidHostileHubs(res.path, wFrom, wTo, inst, item.faction, false, engine, bOpts, work, item.rawLevel)
+                        if type(avoided) == "table" and #avoided >= 2 then
+                            res = { state = res.state, path = avoided, yards = res.yards }
+                        end
+                    end
+                elseif not IsUsableRouteResult(res)
                     and not (type(res) == "table" and res.state == "unavailable" and res.reason == "data")
                 then
                     local dx = (fromArg.x or 0) - (toArg.x or 0)
@@ -1475,10 +1607,19 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
     end
     if coroutine.status(job.co) == "dead" then
         self.activeBranchJob = nil
+        local handled = false
         if IsUsableRouteResult(res) then
             local norm = self:NormalizePath(res.path, job.instanceID, job.fromPos, job.toPos)
             if #norm >= 2 then
+                handled = true
                 CachePut(job.cacheKey, norm)
+                if job.isOverlay then
+                    self.activeOverlayPath = norm
+                    self.activeOverlayFrom = job.fromPos
+                    self._overlayFailedCount = nil
+                    self._overlayFailedAt = nil
+                    self._overlayFailedFrom = nil
+                end
                 local ora = CR.Navigation and CR.Navigation.TravelOracle
                 if ora and ora.RecordGeodesicWalkYards then
                     local polyLen = self:ComputePolylineLength(norm)
@@ -1490,6 +1631,11 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
                     job.onReady(job.area, norm)
                 end
             end
+        end
+        if not handled and job.isOverlay then
+            self._overlayFailedCount = (self._overlayFailedCount or 0) + 1
+            self._overlayFailedAt = (_G.GetTime and _G.GetTime()) or 0
+            self._overlayFailedFrom = job.fromPos
         end
         if prof and t0 then prof:End("TerrainPathfinder:StepBranchJob", t0, m0, "done") end
         return #self.branchQueue > 0
@@ -1606,22 +1752,51 @@ function TerrainPathfinder:RequestOverlayPath(fromPos, toPos, snapshot, onReady)
     local faction = (snapshot and snapshot.faction) or "Alliance"
     local rawLevel = (snapshot and type(snapshot.level) == "number" and snapshot.level > 0) and snapshot.level or nil
     local level = rawLevel or 1
-    local waterWalking, swimFactor, waterTag = ResolveWaterOptions(snapshot, IsGhostSnapshot(snapshot))
+    local isGhost = IsGhostSnapshot(snapshot)
+    local waterWalking, swimFactor, waterTag = ResolveWaterOptions(snapshot, isGhost)
     local bx = math.floor((wFrom.x or 0) / self.START_BUCKET_YARDS)
     local by = math.floor((wFrom.y or 0) / self.START_BUCKET_YARDS)
     local engine = GetEngine()
     local avoid = self:ComputeMobAvoidanceProfile(inst, wFrom, wTo, snapshot, nil, engine)
     local levelTag = rawLevel and (":L" .. tostring(math.floor(rawLevel))) or ""
     local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s%s%s:overlay", inst, bx, by, wTo.x, wTo.y, avoid.style, faction, levelTag, waterTag)
+    self.activeOverlayTo = wTo
+    self.activeOverlayFrom = wFrom
+    self.activeOverlayOnReady = onReady
+    self.activeOverlayDestKey = cacheKey
     local cached = pathCache[cacheKey]
     if cached and #cached >= 2 then
+        self.activeOverlayPath = cached
         onReady(cached)
         return true
     end
 
+    if self.activeBranchJob and self.activeBranchJob.isOverlay then
+        if self.activeBranchJob.cacheKey == cacheKey then
+            self.activeBranchJob.onReady = function(_, pathPts)
+                onReady(pathPts)
+            end
+            return true
+        end
+        self.activeBranchJob = nil
+    end
+
+    if type(self.branchQueue) == "table" and #self.branchQueue > 0 then
+        local kept = {}
+        for i = 1, #self.branchQueue do
+            local it = self.branchQueue[i]
+            if it and not it.isOverlay then
+                kept[#kept + 1] = it
+            end
+        end
+        self.branchQueue = kept
+    end
+
     if #self.branchQueue < 8 then
-        self.branchQueue[#self.branchQueue + 1] = {
+        table.insert(self.branchQueue, 1, {
             area = nil,
+            isOverlay = true,
+            isGhost = isGhost,
             instanceID = inst,
             fromPos = wFrom,
             toPos = wTo,
@@ -1634,20 +1809,65 @@ function TerrainPathfinder:RequestOverlayPath(fromPos, toPos, snapshot, onReady)
             onReady = function(_, pathPts)
                 onReady(pathPts)
             end,
-        }
+        })
         if not self.activeJob then
             local sched = CR.BackgroundScheduler
             if sched and sched._onUpdateActive and sched.AcquireSlice then
-                local canSync, syncBudget = sched:AcquireSlice("terrain_branch", math.min(0.25, self.BRANCH_BUDGET_MS))
+                local canSync, syncBudget = sched:AcquireSlice("terrain_branch", math.min(0.45, self.BUDGET_MS))
                 if canSync then
                     self:StepBranchJob(syncBudget)
                 end
             else
-                self:StepBranchJob(self.SYNC_FIRST_SLICE_MS or self.BRANCH_BUDGET_MS)
+                self:StepBranchJob(self.SYNC_FIRST_SLICE_MS or self.BUDGET_MS)
             end
         end
     end
     return true
+end
+
+function TerrainPathfinder:CheckOverlayOffPath(wPlayer, snapshot)
+    if not wPlayer or not self.activeOverlayTo or not self.activeOverlayOnReady
+        or (snapshot and snapshot.onTaxi)
+        or self.activeJob
+        or (self.activeBranchJob and self.activeBranchJob.isOverlay)
+        or (_G.InCombatLockdown and _G.InCombatLockdown())
+    then
+        return false
+    end
+    local inst = wPlayer.instanceID or 1
+    if inst ~= (self.activeOverlayTo.instanceID or 1) or not self:IsAvailable(inst) then
+        return false
+    end
+    local now = (_G.GetTime and _G.GetTime()) or 0
+    local needReplan = false
+    local dist = 0
+    if self.activeOverlayPath and #self.activeOverlayPath >= 3 then
+        dist = self:DistanceToPolyline(wPlayer, self.activeOverlayPath)
+        needReplan = (dist > self.OFF_PATH_YARDS)
+    else
+        if (self._overlayFailedCount or 0) >= 2 then
+            local elapsed = now - (self._overlayFailedAt or 0)
+            local farMoved = (not self._overlayFailedFrom) or Dist2D(wPlayer, self._overlayFailedFrom) >= 60
+            if elapsed < 15.0 and not farMoved then
+                return false
+            end
+        end
+        needReplan = (not self.activeOverlayFrom) or (Dist2D(wPlayer, self.activeOverlayFrom) >= 25)
+    end
+    if not needReplan then
+        return false
+    end
+    local cooldown = self.OFF_PATH_REPLAN_COOLDOWN or 2.5
+    local minMove = self.OFF_PATH_MIN_MOVE_YARDS or 18
+    if now > 0 and self._lastOverlayOffPathAt and (now - self._lastOverlayOffPathAt) < cooldown
+        and dist <= (self.OFF_PATH_YARDS * 2.2)
+        and (not self._lastOverlayOffPathFrom or Dist2D(wPlayer, self._lastOverlayOffPathFrom) < minMove)
+    then
+        return false
+    end
+    self._lastOverlayOffPathAt = now
+    self._lastOverlayOffPathFrom = { x = wPlayer.x, y = wPlayer.y, instanceID = wPlayer.instanceID }
+    return self:RequestOverlayPath(wPlayer, self.activeOverlayTo, snapshot, self.activeOverlayOnReady)
 end
 
 function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
@@ -1656,51 +1876,53 @@ function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
     local wPlayer = (net and net.ToWorldPos and net:ToWorldPos(playerPos)) or playerPos
     if not wPlayer or type(wPlayer.x) ~= "number" or type(wPlayer.y) ~= "number" then return false end
     if self.activeTo and self.activePath then
-        if (wPlayer.instanceID or 1) ~= (self.activeTo.instanceID or 1) then return false end
-        local dist = self:DistanceToPolyline(wPlayer, self.activePath)
-        if dist > self.OFF_PATH_YARDS then
-            local now = (_G.GetTime and _G.GetTime()) or 0
-            local cooldown = self.OFF_PATH_REPLAN_COOLDOWN or 2.5
-            local minMove = self.OFF_PATH_MIN_MOVE_YARDS or 18
-            if self.activeDestKey and self._lastOffPathDestKey == self.activeDestKey
-                and now > 0 and self._lastOffPathAt and (now - self._lastOffPathAt) < cooldown
-                and dist <= (self.OFF_PATH_YARDS * 2.2)
-                and (not self._lastOffPathFrom or Dist2D(wPlayer, self._lastOffPathFrom) < minMove)
-            then
-                return false
-            end
-            local prevDestKey = self.activeDestKey
-            local nextStreak = (self._lastOffPathDestKey == prevDestKey) and ((self._offPathStreak or 0) + 1) or 1
-            self._lastOffPathDestKey = prevDestKey
-            self._lastOffPathAt = now
-            self._lastOffPathFrom = { x = wPlayer.x, y = wPlayer.y, instanceID = wPlayer.instanceID }
-            self._offPathStreak = nextStreak
-            local reqOpts = self.activeOpts
-            if nextStreak >= 2 then
-                local copy = {}
-                if type(reqOpts) == "table" then
-                    for k, v in pairs(reqOpts) do copy[k] = v end
+        if (wPlayer.instanceID or 1) == (self.activeTo.instanceID or 1) then
+            local dist = self:DistanceToPolyline(wPlayer, self.activePath)
+            if dist > self.OFF_PATH_YARDS then
+                local now = (_G.GetTime and _G.GetTime()) or 0
+                local cooldown = self.OFF_PATH_REPLAN_COOLDOWN or 2.5
+                local minMove = self.OFF_PATH_MIN_MOVE_YARDS or 18
+                if not (self.activeDestKey and self._lastOffPathDestKey == self.activeDestKey
+                    and now > 0 and self._lastOffPathAt and (now - self._lastOffPathAt) < cooldown
+                    and dist <= (self.OFF_PATH_YARDS * 2.2)
+                    and (not self._lastOffPathFrom or Dist2D(wPlayer, self._lastOffPathFrom) < minMove))
+                then
+                    local prevDestKey = self.activeDestKey
+                    local nextStreak = (self._lastOffPathDestKey == prevDestKey) and ((self._offPathStreak or 0) + 1) or 1
+                    self._lastOffPathDestKey = prevDestKey
+                    self._lastOffPathAt = now
+                    self._lastOffPathFrom = { x = wPlayer.x, y = wPlayer.y, instanceID = wPlayer.instanceID }
+                    self._offPathStreak = nextStreak
+                    local reqOpts = self.activeOpts
+                    if nextStreak >= 2 then
+                        local copy = {}
+                        if type(reqOpts) == "table" then
+                            for k, v in pairs(reqOpts) do copy[k] = v end
+                        end
+                        copy.preferBalancedOffRoad = true
+                        reqOpts = copy
+                    end
+                    local cb = onReady or self.activeOnReady
+                    local started = self:RequestPath(wPlayer, self.activeTo, snapshot, reqOpts, cb)
+                    if started then
+                        -- Keep streak tracking attached across relaxed off-road replan
+                        self._lastOffPathDestKey = (self.activeJob and self.activeJob.destKey) or self.activeDestKey or prevDestKey
+                        self._lastOffPathAt = now
+                        self._lastOffPathFrom = { x = wPlayer.x, y = wPlayer.y, instanceID = wPlayer.instanceID }
+                        self._offPathStreak = nextStreak
+                        return true
+                    end
                 end
-                copy.preferBalancedOffRoad = true
-                reqOpts = copy
             end
-            local cb = onReady or self.activeOnReady
-            local started = self:RequestPath(wPlayer, self.activeTo, snapshot, reqOpts, cb)
-            if started then
-                -- Keep streak tracking attached across relaxed off-road replan
-                self._lastOffPathDestKey = (self.activeJob and self.activeJob.destKey) or self.activeDestKey or prevDestKey
-                self._lastOffPathAt = now
-                self._lastOffPathFrom = { x = wPlayer.x, y = wPlayer.y, instanceID = wPlayer.instanceID }
-                self._offPathStreak = nextStreak
-            end
-            return started
         end
-        return false
+        return self:CheckOverlayOffPath(wPlayer, snapshot)
     end
     if not self.activePath and self._pendingCombatRetry
         and not (_G.InCombatLockdown and _G.InCombatLockdown())
     then
-        return self:OnCombatEnd(wPlayer, snapshot)
+        if self:OnCombatEnd(wPlayer, snapshot) then
+            return true
+        end
     end
     if not self.activePath and self.lastRequestedTo and self.lastRequestedOnReady
         and not (_G.InCombatLockdown and _G.InCombatLockdown())
@@ -1708,21 +1930,24 @@ function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
         local inst = wPlayer.instanceID or 1
         if inst == (self.lastRequestedTo.instanceID or 1) and self:IsAvailable(inst) then
             local curDestKey = self:ComputeDestKey(self.lastRequestedTo, self.lastRequestedOpts, snapshot, wPlayer)
+            local blockedByFail = false
             if self._failedDestKey and self._failedDestKey == curDestKey and (self._failedCount or 0) >= 2 then
                 local now = (_G.GetTime and _G.GetTime()) or 0
                 local elapsed = now - (self._failedAt or 0)
                 local farMoved = (not self._failedFrom) or Dist2D(wPlayer, self._failedFrom) >= 90
                 if elapsed < 25.0 or not farMoved then
-                    return false
+                    blockedByFail = true
                 end
             end
             local moved = (self._failedCount == nil) or (not self.lastAttemptFrom) or Dist2D(wPlayer, self.lastAttemptFrom) >= 12
-            if moved then
-                return self:RequestPath(wPlayer, self.lastRequestedTo, snapshot, self.lastRequestedOpts, onReady or self.lastRequestedOnReady)
+            if not blockedByFail and moved then
+                if self:RequestPath(wPlayer, self.lastRequestedTo, snapshot, self.lastRequestedOpts, onReady or self.lastRequestedOnReady) then
+                    return true
+                end
             end
         end
     end
-    return false
+    return self:CheckOverlayOffPath(wPlayer, snapshot)
 end
 
 function TerrainPathfinder:ResolveTerrainHeight(pos, allowEngineLoad)
@@ -1853,9 +2078,12 @@ if _G.CreateFrame then
                     TerrainPathfinder:StepActiveJob(effBudget)
                 end
             elseif TerrainPathfinder.activeBranchJob or #TerrainPathfinder.branchQueue > 0 then
-                local canRun, effBudget = true, TerrainPathfinder.BRANCH_BUDGET_MS
+                local isOverlayNext = (TerrainPathfinder.activeBranchJob and TerrainPathfinder.activeBranchJob.isOverlay == true)
+                    or (TerrainPathfinder.branchQueue[1] and TerrainPathfinder.branchQueue[1].isOverlay == true)
+                local wantBudget = isOverlayNext and TerrainPathfinder.BUDGET_MS or TerrainPathfinder.BRANCH_BUDGET_MS
+                local canRun, effBudget = true, wantBudget
                 if sched and sched.AcquireSlice then
-                    canRun, effBudget = sched:AcquireSlice("terrain_branch", TerrainPathfinder.BRANCH_BUDGET_MS)
+                    canRun, effBudget = sched:AcquireSlice("terrain_branch", wantBudget)
                 end
                 if canRun then
                     TerrainPathfinder:StepBranchJob(effBudget)

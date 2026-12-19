@@ -1049,6 +1049,9 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 CR.Navigation.MapLines:ClearOverlayRoute()
             end
         end
+        if not (overlayTarget and overlayTarget.loc) and tpNav and tpNav.ClearOverlayState then
+            tpNav:ClearOverlayState()
+        end
         if CR.Navigation.Arrow and CR.Navigation.Arrow.SetTarget then
             local canSmartCalc = (not isTransportLeg) and (not suppress) and (not hasSmartPath)
                 and (tpNav ~= nil and tpNav.IsAvailable and tpNav:IsAvailable(curInst) == true)
@@ -1066,16 +1069,25 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
             })
         end
         if not isTransportLeg and CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.RequestPath then
-            local primaryEdge = (objectiveAreas and objectiveAreas[1]
-                and CR.Navigation.MapLines and CR.Navigation.MapLines.FindClosestOutlinePoint)
-                and CR.Navigation.MapLines:FindClosestOutlinePoint(objectiveAreas[1], snapshot.position)
-                or nil
-            CR.Navigation.TerrainPathfinder:RequestPath(
-                snapshot.position,
-                steerPos,
-                snapshot,
-                { inQuestArea = inQuestArea, fallbackGoal = primaryEdge },
-                function(smartPoints, isFinal)
+            if suppress then
+                -- Inside a suppressed multi-spawn quest area, clear main yellow A* job so the blue overlay runs immediately
+                if tpNav then
+                    tpNav.activeJob = nil
+                    tpNav.activePath = nil
+                    tpNav.activeTo = nil
+                end
+            else
+                local isPrimaryFocal = (objectiveAreas and objectiveAreas[1] and objectiveAreas[1].isFocalPOI == true) == true
+                local primaryEdge = (not isPrimaryFocal and objectiveAreas and objectiveAreas[1]
+                    and CR.Navigation.MapLines and CR.Navigation.MapLines.FindClosestOutlinePoint)
+                    and CR.Navigation.MapLines:FindClosestOutlinePoint(objectiveAreas[1], snapshot.position)
+                    or nil
+                CR.Navigation.TerrainPathfinder:RequestPath(
+                    snapshot.position,
+                    steerPos,
+                    snapshot,
+                    { inQuestArea = inQuestArea, fallbackGoal = primaryEdge, isFocalPOI = isPrimaryFocal },
+                    function(smartPoints, isFinal)
                     if EventBus._lastSteerKey ~= steerKey or type(smartPoints) ~= "table" or #smartPoints < 2 then
                         return
                     end
@@ -1189,7 +1201,8 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                         CR.Navigation.Arrow:UpdatePolyline(smartPoints, true)
                     end
                 end
-            )
+                )
+            end
             if CR.Navigation.Arrow and CR.Navigation.Arrow.SetSmartPathState then
                 local tpCalc = tpNav and tpNav.IsCalculating and tpNav:IsCalculating() == true or false
                 local tpHasSmart = hasSmartPath or (not tpCalc and tpNav and tpNav.activePath ~= nil)

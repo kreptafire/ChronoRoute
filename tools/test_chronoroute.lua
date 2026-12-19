@@ -25096,4 +25096,228 @@ do
     assertEq(#noJump, 2, "148c: TrimPolylineAtArea must NOT draw a >100y straight cliff jump across unwalkable terrain")
 end
 
+-- [Test 149] Full-Accuracy Overlay A*, Live Overlay Off-Path Replan, Suppressed-Area Overlay Fast Start & Direct Focal POI Routing
+do
+    print("[Test 149] Verifying full-accuracy overlay A*, live overlay off-path replan, suppressed-area fast start & direct focal POI routing...")
+    local tp = CR.Navigation.TerrainPathfinder
+    local eb = CR.EventBus
+    local ml = CR.Navigation.MapLines
+    local guid = CR.Navigation.ObjectiveAreaGuidance
+    local qg = CR.Graph.QuestGraph
+
+    -- 149a: RequestOverlayPath prioritizes overlay at front, runs quick=false with Ring-1 off-mesh recovery
+    local savedLib149 = _G.LibStub
+    local savedBQ149, savedABJ149, savedAJ149 = tp.branchQueue, tp.activeBranchJob, tp.activeJob
+    local savedAvoid149 = tp.AvoidHostileHubs
+    local savedGT149 = _G.GetTime
+    tp.ClearCache(tp)
+    tp.ClearOverlayState(tp)
+    tp.branchQueue = { { isOverlay = false, area = { name = "secondary" } } }
+    tp.activeBranchJob = nil
+    tp.activeJob = nil
+    tp.AvoidHostileHubs = function(_, p) return p end
+
+    local capturedOpts149 = nil
+    local routeCalls149 = 0
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then
+            return {
+                ForeverNavigation = {
+                    HasMap = function() return true end,
+                    Height = function() return 100 end,
+                    Route = function(_, _, toArg, opts)
+                        routeCalls149 = routeCalls149 + 1
+                        capturedOpts149 = opts
+                        if routeCalls149 == 1 then
+                            return { state = "unavailable", reason = "surface" }
+                        end
+                        return {
+                            state = "ready",
+                            path = {
+                                { x = 5000, y = -3000, z = 100 },
+                                { x = 5150, y = -3120, z = 102 },
+                                { x = toArg.x, y = toArg.y, z = 100 },
+                            },
+                        }
+                    end,
+                },
+            }
+        end
+        return nil
+    end
+
+    local pStart149 = { uiMapID = 2482, instanceID = 1, x = 5000, y = -3000, _isWorld = true }
+    local pGoal149 = { uiMapID = 2482, instanceID = 1, x = 5300, y = -3000, _isWorld = true }
+    local ovRes149 = nil
+    -- Queue with activeJob nil so StepBranchJob runs immediately (no scheduler)
+    local savedSched149 = CR.BackgroundScheduler
+    CR.BackgroundScheduler = nil
+    local ok149 = tp:RequestOverlayPath(pStart149, pGoal149, { faction = "Alliance", level = 60 }, function(pts) ovRes149 = pts end)
+    CR.BackgroundScheduler = savedSched149
+    assertEq(ok149, true, "149a: RequestOverlayPath must succeed")
+    assertEq(capturedOpts149 and capturedOpts149.quick, false, "149a: Overlay A* must run full accuracy (quick=false)")
+    assertTrue(routeCalls149 >= 2, "149a: Overlay A* must retry Ring-1 off-mesh recovery when exact goal is unavailable/surface")
+    assertTrue(type(ovRes149) == "table" and #ovRes149 >= 3, "149a: Overlay callback must receive full multi-point smart road path")
+    assertTrue(type(tp.activeOverlayPath) == "table" and #tp.activeOverlayPath >= 3, "149a: activeOverlayPath must be stored for live off-path checks")
+    assertEq(#tp.branchQueue, 1, "149a: Secondary branch job must stay queued behind overlay without being discarded")
+
+    -- 149b: CheckOffPath triggers live RequestOverlayPath when player moves >45y off activeOverlayPath inside quest area
+    local savedAP149, savedAT149 = tp.activePath, tp.activeTo
+    local savedLastReqTo149, savedLastReqCB149 = tp.lastRequestedTo, tp.lastRequestedOnReady
+    tp.activePath = nil
+    tp.activeTo = nil
+    tp.lastRequestedTo = nil
+    tp.lastRequestedOnReady = nil
+    tp._lastOverlayOffPathAt = nil
+    tp._lastOverlayOffPathFrom = nil
+    local now149 = 40000
+    _G.GetTime = function() return now149 end
+    local savedReqOv149 = tp.RequestOverlayPath
+    local ovReplanCalls149 = 0
+    tp.RequestOverlayPath = function()
+        ovReplanCalls149 = ovReplanCalls149 + 1
+        return true
+    end
+    -- Stationary near path -> no replan
+    assertEq(tp:CheckOffPath(pStart149, { faction = "Alliance", level = 60 }), false, "149b: Staying on overlay path must not replan")
+    assertEq(ovReplanCalls149, 0, "149b: No replan when on overlay path")
+    -- Strayed >45y away -> triggers overlay replan
+    local pOff149 = { uiMapID = 2482, instanceID = 1, x = 5150, y = -3250, _isWorld = true }
+    assertEq(tp:CheckOffPath(pOff149, { faction = "Alliance", level = 60 }), true, "149b: Straying >45y off overlay path must trigger live overlay replan")
+    assertEq(ovReplanCalls149, 1, "149b: Overlay replan must call RequestOverlayPath")
+    -- Cooldown suppresses immediate repeat within 2.5s for moderate drift
+    now149 = 40001
+    tp.activeOverlayPath = {
+        { x = 5150, y = -3250, instanceID = 1 },
+        { x = 5150, y = -3350, instanceID = 1 },
+        { x = 5300, y = -3000, instanceID = 1 },
+    }
+    -- Restore mocked state
+    tp.RequestOverlayPath = savedReqOv149
+    tp.activePath, tp.activeTo = savedAP149, savedAT149
+    tp.lastRequestedTo, tp.lastRequestedOnReady = savedLastReqTo149, savedLastReqCB149
+    tp.AvoidHostileHubs = savedAvoid149
+    tp.branchQueue, tp.activeBranchJob, tp.activeJob = savedBQ149, savedABJ149, savedAJ149
+    _G.LibStub = savedLib149
+    _G.GetTime = savedGT149
+    tp:ClearOverlayState()
+
+    -- 149c: Suppressed region area skips RequestPath so overlay starts immediately; Focal POI passes fallbackGoal=nil & draws no polygon blob
+    local savedReqPath149 = tp.RequestPath
+    local savedReqOv149c = tp.RequestOverlayPath
+    local savedEval149c = guid.Evaluate
+    local savedBuild149c = guid.BuildObjectiveAreas
+    local savedAreasKey149c, savedAreasRes149c = eb._lastAreasKey, eb._lastAreasResult
+    local savedCF149c, savedWM149c = _G.CreateFrame, _G.WorldMapFrame
+    local td = CR.UI.TrackerDock
+    local mainReqCalls149, mainReqOpts149, ovReqCalls149c = 0, nil, 0
+    tp.RequestPath = function(_, _, _, _, opts)
+        mainReqCalls149 = mainReqCalls149 + 1
+        mainReqOpts149 = opts
+        return true
+    end
+    tp.RequestOverlayPath = function()
+        ovReqCalls149c = ovReqCalls149c + 1
+        return true
+    end
+    local pRegion149 = { uiMapID = 2482, instanceID = 1, x = 77.7, y = 36.2, mapX = 77.7, mapY = 36.2, coordSpace = "map" }
+    local pObj149 = { uiMapID = 2482, instanceID = 1, x = 72.0, y = 36.0, mapX = 72.0, mapY = 36.0, coordSpace = "map" }
+    local g149 = qg:New():BuildFromRecords({
+        [99810] = { questID = 99810, name = "Region Test", minLevel = 58, questLevel = 60, zoneMapID = 2482,
+            starters = { pRegion149 }, finishers = { pRegion149 },
+            objectives = { { index = 1, kind = "kill", locations = { pObj149 } } } },
+    })
+    local plan149 = { mode = "auto", preset = "leveling", graph = g149, orderedNodes = { g149.nodes["obj:99810:1"] } }
+    local snap149 = { flavor = "forever", level = 60, faction = "Alliance", position = pRegion149, activeQuests = { [99810] = { questID = 99810, title = "Region Test", isComplete = false, objectives = { { text = "1/5", finished = false } } } }, completedQuests = {}, reputations = {} }
+
+    -- Case A: Suppressed inside multi-spawn region area -> main RequestPath skipped, overlay runs immediately
+    eb._lastAreasKey = nil
+    eb._lastAreasResult = nil
+    guid.BuildObjectiveAreas = function()
+        return { { questID = 99810, isPrimary = true, uiMapID = 2482, instanceID = 1, center = pObj149, outline = { pObj149, pRegion149, pObj149 } } }
+    end
+    guid.Evaluate = function() return { mode = "in_area", suppress = true, target = pObj149 } end
+    local savedColl149 = td.CollectNearbyAreaPickups
+    td.CollectNearbyAreaPickups = function()
+        return { primary = { questID = 99811, kind = "pickup", name = "Inside Area Obj", loc = pObj149, badge = "!" }, pickups = {} }
+    end
+    eb:DispatchPlan(plan149, snap149, { skipWatchSync = true })
+    assertEq(mainReqCalls149, 0, "149c: Suppressed region area must NOT launch hidden yellow RequestPath")
+    assertEq(ovReqCalls149c, 1, "149c: Suppressed region area must immediately launch RequestOverlayPath")
+
+    -- Case B: Focal POI -> RequestPath gets fallbackGoal=nil & isFocalPOI=true, MapLines draws 0 polygon fill/border segments
+    mainReqCalls149, mainReqOpts149 = 0, nil
+    eb._lastAreasKey = nil
+    eb._lastAreasResult = nil
+    guid.BuildObjectiveAreas = function()
+        return { { questID = 99810, isPrimary = true, isFocalPOI = true, uiMapID = 2482, instanceID = 1, center = pObj149, steerTarget = pObj149, outline = { pObj149, pRegion149, pObj149 } } }
+    end
+    guid.Evaluate = function() return { mode = "direct_object", suppress = false, isFocalPOI = true, target = pObj149 } end
+    td.CollectNearbyAreaPickups = function() return nil end
+    eb:DispatchPlan(plan149, snap149, { skipWatchSync = true })
+    assertEq(mainReqCalls149, 1, "149c: Focal POI must launch main RequestPath")
+    assertEq(mainReqOpts149 and mainReqOpts149.isFocalPOI, true, "149c: RequestPath opts must flag isFocalPOI=true")
+    assertEq(mainReqOpts149 and mainReqOpts149.fallbackGoal, nil, "149c: Focal POI must pass fallbackGoal=nil so path routes straight to POI")
+
+    local function MakeMockML149()
+        local obj = { _shown = false }
+        function obj:Show() self._shown = true end
+        function obj:Hide() self._shown = false end
+        function obj:IsShown() return self._shown == true end
+        function obj:SetColorTexture() end
+        function obj:SetVertexColor() end
+        function obj:SetTexture() end
+        function obj:SetSnapToPixelGrid() end
+        function obj:SetTexelSnappingBias() end
+        function obj:SetThickness() end
+        function obj:SetSize() end
+        function obj:ClearAllPoints() end
+        function obj:SetAllPoints() end
+        function obj:SetPoint() end
+        function obj:SetStartPoint() end
+        function obj:SetEndPoint() end
+        function obj:SetParent() end
+        function obj:EnableMouse() end
+        function obj:SetFrameLevel() end
+        function obj:GetFrameLevel() return 2020 end
+        function obj:SetScript() end
+        function obj:SetText() end
+        function obj:SetTextColor() end
+        function obj:CreateTexture() return MakeMockML149() end
+        function obj:CreateFontString() return MakeMockML149() end
+        function obj:CreateLine() return MakeMockML149() end
+        return obj
+    end
+    _G.CreateFrame = function() return MakeMockML149() end
+    local c149 = MakeMockML149()
+    c149.GetWidth = function() return 1000 end
+    c149.GetHeight = function() return 660 end
+    _G.WorldMapFrame = { IsShown = function() return true end, GetMapID = function() return 2482 end, GetCanvas = function() return c149 end, GetCanvasScale = function() return 1 end }
+    ml:Clear()
+    ml:SetObjectiveAreas({ {
+        questID = 99810, isPrimary = true, isFocalPOI = true, uiMapID = 2482, instanceID = 1, center = pObj149,
+        outline = {
+            { uiMapID = 2482, instanceID = 1, x = 70, y = 34, mapX = 70, mapY = 34, coordSpace = "map" },
+            { uiMapID = 2482, instanceID = 1, x = 74, y = 34, mapX = 74, mapY = 34, coordSpace = "map" },
+            { uiMapID = 2482, instanceID = 1, x = 74, y = 38, mapX = 74, mapY = 38, coordSpace = "map" },
+            { uiMapID = 2482, instanceID = 1, x = 70, y = 38, mapX = 70, mapY = 38, coordSpace = "map" },
+        },
+    } }, true)
+    ml:UpdateWorldMap({ pRegion149, pObj149 }, false, pRegion149)
+    local shownAreaSegs = 0
+    for _, seg in ipairs(ml.worldAreaPool or {}) do
+        if seg and seg.line and seg.line:IsShown() then shownAreaSegs = shownAreaSegs + 1 end
+    end
+    assertEq(shownAreaSegs, 0, "149c: Focal POI must not draw golden polygon border segments over the focal pin")
+
+    -- Restore 149c mocks
+    tp.RequestPath = savedReqPath149
+    tp.RequestOverlayPath = savedReqOv149c
+    guid.Evaluate = savedEval149c
+    guid.BuildObjectiveAreas = savedBuild149c
+    td.CollectNearbyAreaPickups = savedColl149
+    eb._lastAreasKey, eb._lastAreasResult = savedAreasKey149c, savedAreasRes149c
+    _G.CreateFrame, _G.WorldMapFrame = savedCF149c, savedWM149c
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
