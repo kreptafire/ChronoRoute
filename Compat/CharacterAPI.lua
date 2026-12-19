@@ -663,6 +663,33 @@ function CharacterAPI:GetCorpsePosition(uiMapID, playerPos)
     return nil
 end
 
+function CharacterAPI:GetMaxPlayerLevel(snapshot)
+    local flavor = (type(snapshot) == "table" and snapshot.flavor)
+        or (CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor:GetProfile())
+        or "forever"
+    if flavor == "forever" or flavor == "vanilla" then
+        return 60
+    end
+    if type(_G.GetMaxPlayerLevel) == "function" then
+        local ok, m = pcall(_G.GetMaxPlayerLevel)
+        if ok and type(m) == "number" and m > 0 then
+            return m
+        end
+    end
+    if flavor == "retail" then
+        return 80
+    end
+    return 90
+end
+
+function CharacterAPI:IsMaxLevel(snapshot)
+    local pLevel = (type(snapshot) == "table" and tonumber(snapshot.level))
+        or (CR.lastSnapshot and tonumber(CR.lastSnapshot.level))
+        or (type(_G.UnitLevel) == "function" and tonumber(_G.UnitLevel("player")))
+        or 1
+    return pLevel >= self:GetMaxPlayerLevel(snapshot)
+end
+
 function CharacterAPI:GetCharacterSnapshot()
     local QuestAPI = CR.Compat.QuestAPI
     local Flavor = CR.Compat.Flavor

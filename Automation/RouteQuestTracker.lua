@@ -1815,8 +1815,9 @@ function RouteQuestTracker:OnSuperTrackingChanged()
             return false
         end
     end
-    local preset = CR.Config:Get("autoPreset") or "leveling"
-    if preset == "leveling" and aq.isComplete ~= true then
+    local rawPreset = CR.Config:Get("autoPreset") or "leveling"
+    local preset = (CR.Config and CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(CR.lastSnapshot, rawPreset)) or rawPreset
+    if (preset == "leveling" or preset == "gold") and aq.isComplete ~= true then
         local ds = GetCurrentPrebuiltDataset()
         if IsDungeonQuest(curSuper, activeQuests, CR.currentPlan, ds) then
             return false

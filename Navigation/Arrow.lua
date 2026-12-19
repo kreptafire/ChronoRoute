@@ -665,6 +665,36 @@ function Arrow:EnsureFrame()
     end
     f.arrow = tex
 
+    -- Subtle gold border shown only around cropped square travel-action icons (Hearthstone, Portal, Zeppelin, Tram, etc.)
+    if _G.CreateFrame and tex then
+        local iconBorder = _G.CreateFrame("Frame", nil, f)
+        if iconBorder then
+            if iconBorder.SetPoint then
+                iconBorder:SetPoint("TOPLEFT", tex, "TOPLEFT", -1, 1)
+                iconBorder:SetPoint("BOTTOMRIGHT", tex, "BOTTOMRIGHT", 1, -1)
+            end
+            if iconBorder.CreateTexture then
+                local function makeEdge(p1, p2, w, h)
+                    local e = iconBorder:CreateTexture(nil, "OVERLAY")
+                    if not e then return end
+                    if e.SetPoint then
+                        e:SetPoint(p1, iconBorder, p1, 0, 0)
+                        e:SetPoint(p2, iconBorder, p2, 0, 0)
+                    end
+                    if w and e.SetWidth then e:SetWidth(w) end
+                    if h and e.SetHeight then e:SetHeight(h) end
+                    if e.SetColorTexture then e:SetColorTexture(1.0, 0.82, 0.18, 0.90) end
+                end
+                makeEdge("TOPLEFT", "TOPRIGHT", nil, 1)
+                makeEdge("BOTTOMLEFT", "BOTTOMRIGHT", nil, 1)
+                makeEdge("TOPLEFT", "BOTTOMLEFT", 1, nil)
+                makeEdge("TOPRIGHT", "BOTTOMRIGHT", 1, nil)
+            end
+            if iconBorder.Hide then iconBorder:Hide() end
+            f.iconBorder = iconBorder
+        end
+    end
+
     -- Pre-allocated Windows-11 gold donut progress indicator shown only when no route target exists yet
     local calcFrame = _G.CreateFrame("Frame", nil, f)
     if calcFrame then
@@ -742,14 +772,102 @@ local function HideCalcIndicator(self, f)
     self._lastCalcPctQ = nil
 end
 
-local function SwitchToNavigationSprite(self, f)
-    if not self._isArrivalArrow then return end
+Arrow.ACTION_ICONS = {
+    hearth        = { texture = "Interface\\Icons\\INV_Misc_Rune_01", crop = true, size = 42 },
+    taxi          = { texture = "Interface\\Minimap\\Tracking\\FlightMaster", crop = false, size = 44 },
+    boat          = { texture = "Interface\\AddOns\\ChronoRoute\\Assets\\BoatIcon.tga", crop = false, size = 44 },
+    zeppelin      = { texture = "Interface\\Icons\\Trade_Engineering", crop = true, size = 42 },
+    tram          = { texture = "Interface\\Icons\\Trade_Engineering", crop = true, size = 42 },
+    portal        = { texture = "Interface\\Icons\\Spell_Arcane_PortalStormWind", crop = true, size = 42 },
+    spell         = { texture = "Interface\\Icons\\Spell_Arcane_PortalStormWind", crop = true, size = 42 },
+    item_teleport = { texture = "Interface\\Icons\\Spell_Arcane_PortalStormWind", crop = true, size = 42 },
+    dead_release  = { texture = "Interface\\Icons\\INV_Misc_Bone_HumanSkull_01", crop = true, size = 42 },
+}
+
+function Arrow:ResolveActionIcon(target)
+    if type(target) ~= "table" then return nil end
+    local key = target.travelMode
+    if (key == nil or key == "walk") and target.nodeKind == "dead_release" then
+        key = "dead_release"
+    end
+    if not key or key == "walk" then return nil end
+    local base = self.ACTION_ICONS and self.ACTION_ICONS[key]
+    if not base then return nil end
+
+    local tex = base.texture
+    if key == "spell" and type(target.spellID) == "number" and target.spellID > 0 then
+        local liveTex = nil
+        if _G.C_Spell and type(_G.C_Spell.GetSpellTexture) == "function" then
+            local ok, t = pcall(_G.C_Spell.GetSpellTexture, target.spellID)
+            if ok and t then liveTex = t end
+        elseif type(_G.GetSpellTexture) == "function" then
+            local ok, t = pcall(_G.GetSpellTexture, target.spellID)
+            if ok and t then liveTex = t end
+        end
+        if liveTex then tex = liveTex end
+    elseif (key == "hearth" or key == "item_teleport") and type(target.itemID) == "number" and target.itemID > 0 then
+        local liveTex = nil
+        if _G.C_Item and type(_G.C_Item.GetItemIconByID) == "function" then
+            local ok, t = pcall(_G.C_Item.GetItemIconByID, target.itemID)
+            if ok and t then liveTex = t end
+        elseif type(_G.GetItemIcon) == "function" then
+            local ok, t = pcall(_G.GetItemIcon, target.itemID)
+            if ok and t then liveTex = t end
+        end
+        if liveTex then tex = liveTex end
+    end
+
+    return {
+        key = key .. ":" .. tostring(tex),
+        mode = key,
+        texture = tex,
+        crop = base.crop == true,
+        size = base.size or 42,
+    }
+end
+
+local function SwitchToActionIcon(self, f, iconSpec)
+    if not iconSpec then return end
+    if self._actionIconKey == iconSpec.key then return end
     self._isArrivalArrow = false
+    self._actionIconKey = iconSpec.key
     self._arrivalFrame = 0
     self._arrivalElapsed = 0
     self._lastArrivalCell = nil
     self._lastCell = nil
     self._lastColorKey = nil
+    if f and f.arrow then
+        if f.arrow.SetTexture then f.arrow:SetTexture(iconSpec.texture) end
+        if f.arrow.SetSize then f.arrow:SetSize(iconSpec.size, iconSpec.size) end
+        if f.arrow.SetTexCoord then
+            if iconSpec.crop then
+                f.arrow:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+            else
+                f.arrow:SetTexCoord(0, 1, 0, 1)
+            end
+        end
+        if f.arrow.SetVertexColor then f.arrow:SetVertexColor(1, 1, 1, 1) end
+    end
+    if f and f.iconBorder then
+        if iconSpec.crop then
+            if f.iconBorder.Show then f.iconBorder:Show() end
+        else
+            if f.iconBorder.Hide then f.iconBorder:Hide() end
+        end
+    end
+    if self.UpdateFrameHitbox then self:UpdateFrameHitbox() end
+end
+
+local function SwitchToNavigationSprite(self, f)
+    if not self._isArrivalArrow and not self._actionIconKey then return end
+    self._isArrivalArrow = false
+    self._actionIconKey = nil
+    self._arrivalFrame = 0
+    self._arrivalElapsed = 0
+    self._lastArrivalCell = nil
+    self._lastCell = nil
+    self._lastColorKey = nil
+    if f and f.iconBorder and f.iconBorder.Hide then f.iconBorder:Hide() end
     if f and f.arrow then
         if f.arrow.SetTexture then f.arrow:SetTexture(self.TEXTURE_PATH) end
         if f.arrow.SetSize then f.arrow:SetSize(self.CELL_WIDTH, self.CELL_HEIGHT) end
@@ -758,13 +876,15 @@ local function SwitchToNavigationSprite(self, f)
 end
 
 local function SwitchToArrivalSprite(self, f)
-    if self._isArrivalArrow then return end
+    if self._isArrivalArrow and not self._actionIconKey then return end
     self._isArrivalArrow = true
+    self._actionIconKey = nil
     self._arrivalFrame = 0
     self._arrivalElapsed = 0
     self._lastArrivalCell = nil
     self._lastCell = nil
     self._lastColorKey = nil
+    if f and f.iconBorder and f.iconBorder.Hide then f.iconBorder:Hide() end
     if f and f.arrow then
         if f.arrow.SetTexture then f.arrow:SetTexture(self.ARRIVAL_TEXTURE_PATH) end
         if f.arrow.SetSize then
@@ -1066,12 +1186,17 @@ function Arrow:RefreshNow(elapsed, opts)
         return
     end
 
+    local actionIcon = self:ResolveActionIcon(self.target)
     local net = CR.Navigation.TravelNetwork
     local wp = (livePos and livePos._isWorld and livePos) or (net and net:ToWorldPos(livePos)) or livePos
     local wt = self.target.worldPos or (net and net:ToWorldPos(self.target.pos)) or self.target.pos
     if not wp or not wt or not IsSafeNumber(wp.x) or not IsSafeNumber(wp.y) or not IsSafeNumber(wt.x) or not IsSafeNumber(wt.y) then
         HideCalcIndicator(self, f)
-        SwitchToNavigationSprite(self, f)
+        if actionIcon then
+            SwitchToActionIcon(self, f, actionIcon)
+        else
+            SwitchToNavigationSprite(self, f)
+        end
         NotifyDockSmartCalc(false, 0)
         if not f.arrow.IsShown or not f.arrow:IsShown() then f.arrow:Show() end
         if self._lastDistText ~= "Location Unavailable" then
@@ -1085,7 +1210,11 @@ function Arrow:RefreshNow(elapsed, opts)
     end
     if (wp.instanceID or 1) ~= (wt.instanceID or 1) then
         HideCalcIndicator(self, f)
-        SwitchToNavigationSprite(self, f)
+        if actionIcon then
+            SwitchToActionIcon(self, f, actionIcon)
+        else
+            SwitchToNavigationSprite(self, f)
+        end
         NotifyDockSmartCalc(false, 0)
         if not f.arrow.IsShown or not f.arrow:IsShown() then f.arrow:Show() end
         if self._lastDistText ~= "Cross-Continent" then
@@ -1127,7 +1256,9 @@ function Arrow:RefreshNow(elapsed, opts)
         and ((self._isArrivalArrow and directDist <= exitDist) or (directDist <= enterDist))
 
     local aim = nil
-    if shouldArrive then
+    if actionIcon then
+        SwitchToActionIcon(self, f, actionIcon)
+    elseif shouldArrive then
         SwitchToArrivalSprite(self, f)
         self:StepArrivalAnimation(f, dt or 0.016)
     else

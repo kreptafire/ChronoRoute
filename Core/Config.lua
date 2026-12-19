@@ -6,7 +6,7 @@ local Config = CR.Config
 Config.DEFAULTS = {
     enabled = true,
     mode = "auto",                  -- "auto" | "target" | "dungeon_prep"
-    autoPreset = "leveling",        -- "leveling" | "dungeons" | "completionist" | "reputation" | "turnins"
+    autoPreset = "leveling",        -- "leveling" | "gold" | "dungeons" | "completionist" | "reputation" | "turnins"
     targetSubMode = "recommended",  -- "focused" | "recommended"
     selectedDungeonID = nil,
     reputationFactionID = nil,
@@ -233,6 +233,43 @@ function Config:Set(key, value)
     if self.CHAR_SCOPED_KEYS[key] and self.charDb then
         self.charDb[key] = value
     end
+end
+
+function Config:IsMaxLevel(snapshot)
+    local cap = CR.Compat and CR.Compat.CharacterAPI
+    if cap and type(cap.IsMaxLevel) == "function" then
+        return cap:IsMaxLevel(snapshot) == true
+    end
+    local pLevel = (type(snapshot) == "table" and tonumber(snapshot.level))
+        or (CR.lastSnapshot and tonumber(CR.lastSnapshot.level))
+        or 1
+    return pLevel >= 60
+end
+
+function Config:GetDefaultAutoPreset(snapshot)
+    return self:IsMaxLevel(snapshot) and "gold" or "leveling"
+end
+
+function Config:GetEffectiveAutoPreset(snapshot, rawPreset)
+    local preset = rawPreset
+    if preset == nil then
+        preset = self:Get("autoPreset")
+    end
+    if type(preset) ~= "string" or preset == "" then
+        return self:GetDefaultAutoPreset(snapshot)
+    end
+    if preset == "leveling" and self:IsMaxLevel(snapshot) then
+        return "gold"
+    end
+    return preset
+end
+
+function Config:PromoteMaxLevelPreset(snapshot)
+    if self:IsMaxLevel(snapshot) and self:Get("autoPreset") == "leveling" then
+        self:Set("autoPreset", "gold")
+        return true
+    end
+    return false
 end
 
 function Config:GetPreferredStartZone()

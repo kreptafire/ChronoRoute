@@ -85,7 +85,10 @@ end
 
 function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collapsed, lockedRepReasonSet)
     local mode = (config and config.mode) or "auto"
-    local preset = (config and config.autoPreset) or "leveling"
+    local rawPreset = (config and config.autoPreset) or "leveling"
+    local cap = CR.Compat and CR.Compat.CharacterAPI
+    local isMaxLevel = (cap and type(cap.IsMaxLevel) == "function" and cap:IsMaxLevel(snapshot) == true) or false
+    local preset = (CR.Config and CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, rawPreset)) or rawPreset
     local playerLevel = (snapshot and snapshot.level) or 1
 
     local travelSec, travelMode = oracle:EstimateTravelSeconds(fromPos, cluster, snapshot)
@@ -97,6 +100,8 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
     local denom = math.max(5, travelSec + effWorkSec)
 
     local totalXP = 0
+    local totalCopper = 0
+    local downCopperSum = 0
     local totalRep = 0
     local questCount = 0
     local turninCount = 0
@@ -203,6 +208,22 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
             totalXP = totalXP + xp
         end
 
+        local copper, downCopper = 0, 0
+        if cm and cm.ComputeEffectiveQuestCopper then
+            copper = cm:ComputeEffectiveQuestCopper(quest, playerLevel, snapshot, profile, isActive or turninQuests[qID] == true)
+            if cm.ComputeEffectiveDownstreamCopper then
+                downCopper = cm:ComputeEffectiveDownstreamCopper(quest, playerLevel, snapshot, profile, collapsed and collapsed.graph)
+            end
+        elseif (quest.rewardCopper or 0) > 0 then
+            copper = quest.rewardCopper
+        end
+        if copper > 0 or downCopper > 0 then
+            local chainMult = quest.isChainBottleneck and 1.12 or 1.0
+            local chainFactor = (profile and profile.chainFactor) or 0.6
+            downCopperSum = downCopperSum + downCopper
+            totalCopper = totalCopper + (copper + chainFactor * downCopper) * chainMult
+        end
+
         if quest.isDungeon then
             dungeonCount = dungeonCount + 1
             if self:IsLevelRelevantDungeon(quest, playerLevel) then
@@ -242,6 +263,13 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
         end
     end
 
+    local ro = CR.Solver and CR.Solver.RouteOptions
+    if questCount > 0 and ro and ro.EstimateLootCopperPerSec then
+        local avgLvl = sumQuestLevel / questCount
+        totalCopper = totalCopper + ro:EstimateLootCopperPerSec(avgLvl) * effWorkSec
+    end
+
+    local useCopperScoring = (preset == "gold") or (isMaxLevel and (preset == "dungeons" or preset == "turnins"))
     local score = 0
     if mode == "auto" then
         if preset == "leveling" then
@@ -252,6 +280,14 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
                 return -1, travelSec
             end
             score = (totalXP + ((unlocksGate or hasDirectBagProgress) and 1500 or 0)) / denom
+        elseif preset == "gold" then
+            if dungeonNonTurninCount > 0 then return -1, travelSec end
+            if allUnlocatable and turninCount == 0 then return -1, travelSec end
+            if allRepeatable and not unlocksGate and not hasDirectBagProgress and turninCount == 0 then return -1, travelSec end
+            if ShouldExcludeDeferredOrGrey(cm, cqpEnabled, questCount, hasNonDeferredQuest, hasActiveWork, turninCount, hasGreyOnly, true, unlocksGate, hasCriticalClass, nonGreyDownstreamSum, totalXP, denom) then
+                return -1, travelSec
+            end
+            score = (totalCopper + ((unlocksGate or hasDirectBagProgress) and 15000 or 0)) / denom
         elseif preset == "dungeons" then
             if dungeonCount > 0 and relevantDungeonCount == 0 then
                 -- Exclude irrelevant low-level dungeons (e.g. Deadmines at level 55)
@@ -262,12 +298,20 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
                 return -1, travelSec
             end
             local dungeonBonus = relevantDungeonCount > 0 and 1.35 or 1.0
-            score = ((totalXP + (relevantDungeonCount * 1500)) * dungeonBonus) / denom
+            if isMaxLevel then
+                score = ((totalCopper + (relevantDungeonCount * 20000)) * dungeonBonus) / denom
+            else
+                score = ((totalXP + (relevantDungeonCount * 1500)) * dungeonBonus) / denom
+            end
         elseif preset == "completionist" then
             if allRepeatable and not hasDirectBagProgress and turninCount == 0 then return -1, travelSec end
             -- Completionist values ALL unfinished quests & lower-level dungeons
             local compWeight = questCount * 1000 + (dungeonCount * 1200)
-            score = (compWeight + totalXP * 0.25) / denom
+            if isMaxLevel then
+                score = (compWeight + totalCopper * 0.02) / denom
+            else
+                score = (compWeight + totalXP * 0.25) / denom
+            end
         elseif preset == "reputation" then
             if dungeonNonTurninCount > 0 then return -1, travelSec end
             if allUnlocatable and turninCount == 0 then return -1, travelSec end
@@ -282,10 +326,14 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
                 score = (totalRep * 10 + (unlocksGate and 500 or 0)) / denom
             end
         else
-            score = totalXP / denom
+            score = (isMaxLevel and totalCopper or totalXP) / denom
         end
     else
-        score = (totalXP + questCount * 500) / denom
+        if isMaxLevel then
+            score = (totalCopper + questCount * 5000) / denom
+        else
+            score = (totalXP + questCount * 500) / denom
+        end
     end
 
     if cm and mode == "auto" and preset ~= "turnins" then
@@ -313,15 +361,16 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
     if (cluster.localLoopCount or 0) > 0 then
         score = score * (1 + math.min(0.24, 0.08 * cluster.localLoopCount))
     end
-    if mode == "auto" and (preset == "leveling" or preset == "dungeons") then
+    if mode == "auto" and (preset == "leveling" or preset == "gold" or preset == "dungeons") then
+        local scale = useCopperScoring and 10 or 1
         if hasCriticalClass then
-            score = math.max(score, 25000 / denom) * 6.0
+            score = math.max(score, (25000 * scale) / denom) * 6.0
         elseif hasRecommendedClass then
-            score = (score + (4500 / denom)) * 1.65
+            score = (score + ((4500 * scale) / denom)) * 1.65
         elseif hasMajorProf then
-            score = (score + (4000 / denom)) * 1.50
+            score = (score + ((4000 * scale) / denom)) * 1.50
         elseif hasRecommendedProf then
-            score = (score + (1800 / denom)) * 1.25
+            score = (score + ((1800 * scale) / denom)) * 1.25
         end
     end
 
@@ -378,8 +427,13 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
         _macroCtx.travelSec = travelSec
         _macroCtx.travelMode = travelMode
         _macroCtx.workSec = effWorkSec
-        _macroCtx.rawXPS = (rawQuestXPSum + 0.55 * nonGreyDownstreamSum) / denom
-        _macroCtx.downstreamXP = nonGreyDownstreamSum
+        if isMaxLevel or preset == "gold" then
+            _macroCtx.rawXPS = totalCopper / (6 * denom)
+            _macroCtx.downstreamXP = downCopperSum / 6
+        else
+            _macroCtx.rawXPS = (rawQuestXPSum + 0.55 * nonGreyDownstreamSum) / denom
+            _macroCtx.downstreamXP = nonGreyDownstreamSum
+        end
         _macroCtx.questCount = math.max(1, questCount)
         _macroCtx.turninCount = turninCount
         _macroCtx.hasActiveWork = hasActiveWork
@@ -388,7 +442,7 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
         _macroCtx.discoversNewFP = discNewFP
         _macroCtx.bestNeighborXPS = 0
         _macroCtx.avgQuestLevel = questCount > 0 and (sumQuestLevel / questCount) or playerLevel
-        _macroCtx.decayUrgency = maxDecayUrgency
+        _macroCtx.decayUrgency = isMaxLevel and 0 or maxDecayUrgency
         _macroCtx.classOrTrainerUrgency = hasCriticalClass and 1.0 or (hasRecommendedClass and 0.72 or 0)
         _macroCtx.profOrMountEcon = hasMajorProf and 0.90 or (hasRecommendedProf and 0.55 or 0)
         _macroCtx.repOrDungeonSynergy = unlocksGate and 0.85 or ((dungeonCount or 0) > 0 and 0.65 or ((totalRep or 0) > 0 and 0.35 or 0))

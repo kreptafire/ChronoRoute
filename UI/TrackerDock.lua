@@ -178,7 +178,9 @@ local function FormatModeLabel()
         end
         return "Target (" .. (sub == "focused" and "Focused" or "Recommended") .. ")"
     end
-    local preset = CR.Config and CR.Config:Get("autoPreset") or "leveling"
+    local isMax = (CR.Config and CR.Config.IsMaxLevel and CR.Config:IsMaxLevel(CR.lastSnapshot) == true) or false
+    local rawPreset = CR.Config and CR.Config:Get("autoPreset") or (isMax and "gold" or "leveling")
+    local preset = (CR.Config and CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(CR.lastSnapshot, rawPreset)) or rawPreset
     if preset ~= "turnins" and CR.Config and CR.Config.GetPreferredStartZone then
         local prefZoneID, prefZoneName = CR.Config:GetPreferredStartZone()
         if prefZoneID then
@@ -204,8 +206,9 @@ local function FormatModeLabel()
         end
     end
     local labels = {
-        leveling = "Auto: Leveling",
-        dungeons = "Auto: Lvling+Dungeons",
+        leveling = isMax and "Auto: Gold/hr" or "Auto: Leveling",
+        gold = "Auto: Gold/hr",
+        dungeons = isMax and "Auto: Gold+Dungeons" or "Auto: Lvling+Dungeons",
         completionist = "Auto: Completionist",
         reputation = "Auto: Reputation",
         turnins = "Auto: Turn In All",
@@ -958,7 +961,12 @@ local function CreateTrackerHeader(parent, name, titleText, showOptions)
             if not _G.GameTooltip then return end
             _G.GameTooltip:SetOwner(btn, "ANCHOR_RIGHT")
             _G.GameTooltip:SetText("Choose Starting Route")
-            _G.GameTooltip:AddLine("Compare quest zones by XP/hr, Gold/hr, and travel time (/cr routes).", 1, 0.92, 0.72, true)
+            local isMax = (CR.Config and CR.Config.IsMaxLevel and CR.Config:IsMaxLevel(CR.lastSnapshot) == true) or false
+            _G.GameTooltip:AddLine(
+                isMax and "Compare quest zones by Gold/hr, quests, and travel time (/cr routes)."
+                    or "Compare quest zones by XP/hr, Gold/hr, and travel time (/cr routes).",
+                1, 0.92, 0.72, true
+            )
             _G.GameTooltip:Show()
         end)
         routesBtn:SetScript("OnLeave", function()
@@ -1106,7 +1114,12 @@ function TrackerDock:EnsureFrame()
             _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
             if TrackerDock._emptyDungeonState then
                 _G.GameTooltip:SetText("Select a New Dungeon", 1.0, 0.85, 0.25)
-                _G.GameTooltip:AddLine("Click to open the Dungeons picker and choose your next dungeon, or click 'Auto' to resume leveling.", 1, 1, 1, true)
+                local isMax = (CR.Config and CR.Config.IsMaxLevel and CR.Config:IsMaxLevel(CR.lastSnapshot) == true) or false
+                _G.GameTooltip:AddLine(
+                    isMax and "Click to open the Dungeons picker and choose your next dungeon, or click 'Auto' to resume Gold/hr routing."
+                        or "Click to open the Dungeons picker and choose your next dungeon, or click 'Auto' to resume leveling.",
+                    1, 1, 1, true
+                )
             else
                 _G.GameTooltip:SetText("ChronoRoute — Full Route Overview", 1.0, 0.85, 0.25)
                 _G.GameTooltip:AddLine("Click anywhere on this window to view the full route overview.", 1, 1, 1, true)

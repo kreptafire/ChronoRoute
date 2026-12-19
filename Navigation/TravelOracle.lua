@@ -785,6 +785,7 @@ local function BuildTransitGraph(net, snapshot, speed)
     local dist = {}
     local hops = {}
     local firstEdge = {}
+    local lastEdgeKind = {}
     local pathHasTaxi = {}
     local pathTransportKind = {}
 
@@ -809,6 +810,7 @@ local function BuildTransitGraph(net, snapshot, speed)
         dist[cell] = weight
         hops[cell] = 1
         firstEdge[cell] = edgeSpec
+        lastEdgeKind[cell] = edgeSpec.kind
         edges[#edges + 1] = { fromIdx = uIdx, toIdx = vIdx, kind = edgeSpec.kind, weight = weight }
         if edgeSpec.kind == "taxi" then
             pathHasTaxi[uIdx * N + vIdx] = true
@@ -964,11 +966,12 @@ local function BuildTransitGraph(net, snapshot, speed)
                 local dik = dist[iRow + k]
                 if dik < INF then
                     for j = 1, N do
-                        local sameContinentTaxiChain = nodes[i].kind == "fp" and nodes[k].kind == "fp" and nodes[j].kind == "fp"
+                        local feKJ = firstEdge[kRow + j]
+                        local sameContinentTaxiChain = nodes[k].kind == "fp"
                             and nodes[i].instanceID == nodes[k].instanceID and nodes[k].instanceID == nodes[j].instanceID
                             and not nodes[i].druidOnly
-                            and pathHasTaxi[iRow + k] and pathHasTaxi[kRow + j]
-                            and not pathTransportKind[iRow + k] and not pathTransportKind[kRow + j]
+                            and lastEdgeKind[iRow + k] == "taxi"
+                            and feKJ ~= nil and feKJ.kind == "taxi"
                         if not sameContinentTaxiChain then
                             local dkj = dist[kRow + j]
                             if dkj < INF then
@@ -980,6 +983,7 @@ local function BuildTransitGraph(net, snapshot, speed)
                                     dist[iRow + j] = alt
                                     hops[iRow + j] = altHops
                                     firstEdge[iRow + j] = firstEdge[iRow + k]
+                                    lastEdgeKind[iRow + j] = lastEdgeKind[kRow + j]
                                     pathHasTaxi[iRow + j] = pathHasTaxi[iRow + k] or pathHasTaxi[kRow + j]
                                     pathTransportKind[iRow + j] = pathTransportKind[iRow + k] or pathTransportKind[kRow + j]
                                 end

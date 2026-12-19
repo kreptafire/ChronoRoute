@@ -30251,4 +30251,377 @@ do
     eb._cleuRegistered = savedCLEUReg
 end
 
+print("[Test 181] Level-60 Gold/hr optimization, effective preset promotion, and zero-XP UI")
+do
+    local CR = _G.ChronoRoute
+    local cap = assert(CR.Compat and CR.Compat.CharacterAPI, "CharacterAPI required")
+    local cfg = assert(CR.Config, "Config required")
+    local cm = assert(CR.Solver and CR.Solver.CostModel, "CostModel required")
+    local sc = assert(CR.Solver and CR.Solver.Scoring, "Scoring required")
+    local ro = assert(CR.Solver and CR.Solver.RouteOptions, "RouteOptions required")
+    local td = assert(CR.UI and CR.UI.TrackerDock, "TrackerDock required")
+    local mp = assert(CR.UI and CR.UI.ModePanel, "ModePanel required")
+    local rp = assert(CR.UI and CR.UI.RoutePickerPanel, "RoutePickerPanel required")
+    local xb = assert(CR.UI and CR.UI.XPBuffBar, "XPBuffBar required")
+
+    -- Save globals & state
+    local savedSnap = CR.lastSnapshot
+    local savedPreset = cfg:Get("autoPreset")
+    local savedMode = cfg:Get("mode")
+    local savedUnitLevel = _G.UnitLevel
+    local savedGetMax = _G.GetMaxPlayerLevel
+    local savedCreateFrame = _G.CreateFrame
+    local savedUIParent = _G.UIParent
+    local savedMPFrame = mp.frame
+    local savedRPFrame = rp.frame
+    local savedRPSort = rp._sortBy
+    local savedRPView = rp._view
+    local savedXBFrame = xb.frame
+    local savedGetActionable = xb.GetActionableBonuses
+    local savedROBuild = ro.BuildZoneOptions
+    local savedPolicy = cfg:Get("solverPolicy")
+
+    -- 1. GetMaxPlayerLevel & IsMaxLevel
+    assertEq(cap:GetMaxPlayerLevel({ flavor = "forever", level = 59 }), 60, "181a: Forever cap must be 60")
+    assertEq(cap:IsMaxLevel({ flavor = "forever", level = 59 }), false, "181a: Forever 59 is not max")
+    assertEq(cap:IsMaxLevel({ flavor = "forever", level = 60 }), true, "181a: Forever 60 is max")
+    _G.GetMaxPlayerLevel = function() return 80 end
+    assertEq(cap:GetMaxPlayerLevel({ flavor = "retail", level = 79 }), 80, "181a: Retail cap must be 80")
+    assertEq(cap:IsMaxLevel({ flavor = "retail", level = 79 }), false, "181a: Retail 79 is not max")
+    assertEq(cap:IsMaxLevel({ flavor = "retail", level = 80 }), true, "181a: Retail 80 is max")
+
+    -- 2. Default / effective / promoted preset
+    local snap55 = { flavor = "forever", level = 55, faction = "Alliance", activeQuests = {}, completedQuests = {}, position = { uiMapID = 1449, instanceID = 1, x = 0, y = 0 } }
+    local snap60 = { flavor = "forever", level = 60, faction = "Alliance", activeQuests = {}, completedQuests = {}, position = { uiMapID = 1449, instanceID = 1, x = 0, y = 0 } }
+    assertEq(cfg:GetDefaultAutoPreset(snap55), "leveling", "181b: lvl 55 default preset must be leveling")
+    assertEq(cfg:GetDefaultAutoPreset(snap60), "gold", "181b: lvl 60 default preset must be gold")
+    assertEq(cfg:GetEffectiveAutoPreset(snap60, "leveling"), "gold", "181b: lvl 60 leveling resolves to gold")
+    assertEq(cfg:GetEffectiveAutoPreset(snap60, "completionist"), "completionist", "181b: completionist preserved at 60")
+    assertEq(cfg:GetEffectiveAutoPreset(snap60, "reputation"), "reputation", "181b: reputation preserved at 60")
+    assertEq(cfg:GetEffectiveAutoPreset(snap60, "dungeons"), "dungeons", "181b: dungeons preserved at 60")
+    assertEq(cfg:GetEffectiveAutoPreset(snap60, "turnins"), "turnins", "181b: turnins preserved at 60")
+    cfg:Set("autoPreset", "leveling")
+    assertEq(cfg:PromoteMaxLevelPreset(snap55), false, "181b: lvl 55 must not promote")
+    assertEq(cfg:PromoteMaxLevelPreset(snap60), true, "181b: lvl 60 must promote leveling -> gold")
+    assertEq(cfg:Get("autoPreset"), "gold", "181b: autoPreset stored as gold after promotion")
+
+    -- 3. CostModel copper, downstream copper, decay guard, and FormatPlanBreakdown
+    local qLow = { questID = 98001, name = "Low Coin", minLevel = 52, questLevel = 55, rewardXP = 2000, isRepeatable = false }
+    local qHigh = { questID = 98002, name = "High Coin", minLevel = 58, questLevel = 60, rewardXP = 6600, isRepeatable = false }
+    local qChainParent = { questID = 98003, name = "Chain Start", minLevel = 55, questLevel = 58, rewardXP = 3000, isRepeatable = false }
+    local qChainChild = { questID = 98004, name = "Chain Payoff", minLevel = 58, questLevel = 60, rewardXP = 9900, isRepeatable = false }
+    local cLow = cm:ComputeEffectiveQuestCopper(qLow, 60, snap60, cm:GetProfile("gold"), false)
+    local cHigh = cm:ComputeEffectiveQuestCopper(qHigh, 60, snap60, cm:GetProfile("gold"), false)
+    assertTrue(cHigh > cLow and cHigh > 40000, "181c: high-level lvl 60 quest must yield significantly more copper (" .. tostring(cHigh) .. " vs " .. tostring(cLow) .. ")")
+    local gChain = {
+        quests = { [98003] = qChainParent, [98004] = qChainChild },
+        unlocks = { [98003] = { 98004 } },
+    }
+    local dCopper = cm:ComputeEffectiveDownstreamCopper(qChainParent, 60, snap60, cm:GetProfile("gold"), gChain)
+    assertTrue(dCopper > 50000, "181c: downstream copper must value prerequisite chain payoff")
+
+    -- Scoring at level 60 ranks higher Gold/hr cluster higher
+    cfg:Set("solverPolicy", "classic")
+    local mockOracle = { EstimateTravelSeconds = function() return 20, "walk" end }
+    local clLow = { id = "cLow", uiMapID = 1449, estimatedWorkSeconds = 30, nodes = { { id = "pickup:98001", kind = "pickup", questID = 98001, locations = { { uiMapID = 1449, mapX = 50, mapY = 50 } } } }, quests = { [98001] = qLow } }
+    local clHigh = { id = "cHigh", uiMapID = 1449, estimatedWorkSeconds = 30, nodes = { { id = "pickup:98002", kind = "pickup", questID = 98002, locations = { { uiMapID = 1449, mapX = 50, mapY = 50 } } } }, quests = { [98002] = qHigh } }
+    local sLow = sc:ScoreCluster(clLow, snap60.position, snap60, { mode = "auto", autoPreset = "leveling", solverPolicy = "classic" }, mockOracle, { graph = gChain, lockedNodes = {} })
+    local sHigh = sc:ScoreCluster(clHigh, snap60.position, snap60, { mode = "auto", autoPreset = "leveling", solverPolicy = "classic" }, mockOracle, { graph = gChain, lockedNodes = {} })
+    assertTrue(sHigh > sLow, "181c: level-60 auto-promoted gold preset must rank higher Gold/hr cluster first")
+
+    -- EvaluateMicroNode suppresses XP-decay cliff urgency at 60
+    local nodeUrg = { id = "turnin:98001", kind = "turnin", questID = 98001, estimatedWorkSeconds = 5 }
+    local micro60 = cm:EvaluateMicroNode(nodeUrg, 20, { graph = gChain }, snap60, { mode = "auto", autoPreset = "gold" })
+    local micro60Lvl = cm:EvaluateMicroNode(nodeUrg, 20, { graph = gChain }, snap60, { mode = "auto", autoPreset = "leveling" })
+    assertEq(micro60, micro60Lvl, "181c: EvaluateMicroNode treats leveling and gold identically at 60 (no decay cliff)")
+
+    -- FormatPlanBreakdown uses effGold= and zero XP text at 60
+    local lines60 = cm:FormatPlanBreakdown({ preset = "gold", orderedNodes = clHigh.nodes, graph = { quests = { [98002] = qHigh } } }, snap60, mockOracle)
+    local joined60 = table.concat(lines60, "\n")
+    assertTrue(joined60:find("effGold=", 1, true) ~= nil, "181c: FormatPlanBreakdown at 60 must print effGold=")
+    assertTrue(not joined60:find("effXP=", 1, true), "181c: FormatPlanBreakdown at 60 must not contain effXP=")
+
+    -- 4. RouteOptions:BuildZoneOptions zeroes xpPerHour & isBestXP at 60 and tags Best Gold/hr
+    local optGraph = {
+        quests = { [98001] = qLow, [98002] = qHigh },
+        unlocks = {},
+    }
+    local clZ1 = { id = "z1", uiMapID = 1449, estimatedWorkSeconds = 40, nodes = { { id = "pickup:98001", kind = "pickup", questID = 98001, locations = { { uiMapID = 1449, mapX = 40, mapY = 40 } } } }, quests = { [98001] = qLow } }
+    local clZ2 = { id = "z2", uiMapID = 1452, estimatedWorkSeconds = 40, nodes = { { id = "pickup:98002", kind = "pickup", questID = 98002, locations = { { uiMapID = 1452, mapX = 40, mapY = 40 } } } }, quests = { [98002] = qHigh } }
+    local opts60, meta60 = ro:BuildZoneOptions(snap60, optGraph, { graph = optGraph, nodeStates = {} }, { clZ1, clZ2 }, mockOracle, { sortBy = "xp" })
+    assertEq(meta60.isMaxLevel, true, "181d: RouteOptions meta.isMaxLevel must be true at 60")
+    assertEq(#opts60, 2, "181d: RouteOptions must return both zones")
+    assertEq(opts60[1].uiMapID, 1452, "181d: sortBy=xp at 60 must sort by Gold/hr (Winterspring/qHigh first)")
+    assertEq(opts60[1].xpPerHour, 0, "181d: xpPerHour must be 0 at 60")
+    assertEq(opts60[1].isBestXP, false, "181d: isBestXP must be false at 60")
+    assertEq(opts60[1].tag, "Best Gold/hr", "181d: top zone tag must be Best Gold/hr at 60")
+
+    -- 5. UI zero-XP audit at level 60 + level 55 preservation
+    local function mkUI(kind, name, parent)
+        local w = { _shown = true, _text = "", _enabled = true, _checked = false, _scripts = {} }
+        function w:SetSize(...) end
+        function w:SetWidth(...) end
+        function w:SetHeight(...) end
+        function w:GetHeight() return 26 end
+        function w:SetPoint(...) end
+        function w:SetAllPoints(...) end
+        function w:ClearAllPoints() end
+        function w:Show() self._shown = true end
+        function w:Hide() self._shown = false end
+        function w:SetShown(v) self._shown = (v == true) end
+        function w:IsShown() return self._shown end
+        function w:SetText(t) self._text = t end
+        function w:GetText() return self._text end
+        function w:SetTextColor(...) end
+        function w:SetColorTexture(...) end
+        function w:SetTexture(...) end
+        function w:SetTexCoord(...) end
+        function w:SetJustifyH(...) end
+        function w:SetWordWrap(...) end
+        function w:SetBackdrop(...) end
+        function w:SetBackdropColor(...) end
+        function w:EnableMouse(...) end
+        function w:RegisterForClicks(...) end
+        function w:RegisterForDrag(...) end
+        function w:SetMovable(...) end
+        function w:SetClampedToScreen(...) end
+        function w:SetFrameStrata(...) end
+        function w:SetFrameLevel(...) end
+        function w:GetFrameLevel() return 1 end
+        function w:SetHighlightTexture(...) return mkUI("Texture") end
+        function w:SetScript(ev, fn) self._scripts[ev] = fn end
+        function w:SetScrollChild(...) end
+        function w:SetAttribute(...) end
+        function w:Enable() self._enabled = true end
+        function w:Disable() self._enabled = false end
+        function w:SetEnabled(v) self._enabled = (v == true) end
+        function w:SetChecked(v) self._checked = (v == true) end
+        function w:GetChecked() return self._checked end
+        function w:CreateTexture() return mkUI("Texture", nil, self) end
+        function w:CreateFontString() return mkUI("FontString", nil, self) end
+        return w
+    end
+    _G.UIParent = mkUI("Frame", "UIParent")
+    _G.CreateFrame = function(kind, name, parent)
+        local f = mkUI(kind, name, parent)
+        if kind == "CheckButton" or (name and name:find("Header")) then
+            f.Text = mkUI("FontString", nil, f)
+        end
+        return f
+    end
+
+    -- TrackerDock mode labels
+    CR.lastSnapshot = snap60
+    cfg:Set("mode", "auto")
+    cfg:Set("autoPreset", "leveling")
+    assertEq(td:GetModeLabel(), "Auto: Gold/hr", "181e: TrackerDock label at 60 default must be Auto: Gold/hr")
+    cfg:Set("autoPreset", "dungeons")
+    assertEq(td:GetModeLabel(), "Auto: Gold+Dungeons", "181e: TrackerDock dungeons label at 60 must be Auto: Gold+Dungeons")
+    CR.lastSnapshot = snap55
+    cfg:Set("autoPreset", "leveling")
+    assertEq(td:GetModeLabel(), "Auto: Leveling", "181f: TrackerDock label at 55 must stay Auto: Leveling")
+
+    -- ModePanel at 60 vs 55
+    mp.frame = nil
+    CR.lastSnapshot = snap60
+    cfg:Set("autoPreset", "gold")
+    mp:Refresh()
+    assertEq(mp.frame.autoPane.buttons["leveling"]:IsShown(), false, "181e: ModePanel hides leveling button at 60")
+    assertEq(mp.frame.autoPane.buttons["gold"]:IsShown(), true, "181e: ModePanel shows gold button at 60")
+    assertEq(mp.frame.autoPane.buttons["dungeons"]:GetText(), "Gold + Relevant Dungeons", "181e: ModePanel renames dungeons button at 60")
+    assertEq(mp.frame.checks["showXPBuffs"].Text:GetText(), "Buffs Bar", "181e: ModePanel renames XP Bonus Bar to Buffs Bar at 60")
+    CR.lastSnapshot = snap55
+    mp:Refresh()
+    assertEq(mp.frame.autoPane.buttons["leveling"]:IsShown(), true, "181f: ModePanel shows leveling button at 55")
+    assertEq(mp.frame.checks["showXPBuffs"].Text:GetText(), "XP Bonus Bar", "181f: ModePanel keeps XP Bonus Bar at 55")
+
+    -- RoutePickerPanel at 60
+    rp.frame = nil
+    rp._view = "zones"
+    rp._sortBy = "xp"
+    ro.BuildZoneOptions = function()
+        return { { uiMapID = 1452, zoneName = "Winterspring", xpPerHour = 0, copperPerHour = 185000, durationSec = 600, questCount = 3, activeCount = 1, travelToStartSec = 30 } },
+            { readyTurninCount = 0, isMaxLevel = true }
+    end
+    rp:Refresh(snap60, nil, nil, nil)
+    assertEq(rp._sortBy, "gold", "181e: RoutePickerPanel auto-converts xp sort to gold at 60")
+    assertEq(rp.frame.sortBtns["xp"]:IsShown(), false, "181e: RoutePickerPanel hides XP/hr sort pill at 60")
+    assertTrue(not rp.frame.rows[1].rateTxt:GetText():find("XP", 1, true), "181e: RoutePickerPanel row rateTxt must omit XP at 60")
+
+    -- XPBuffBar header at 60 with Ley Line prompt
+    xb.frame = nil
+    _G.UnitLevel = function() return 60 end
+    xb.GetActionableBonuses = function()
+        return { { key = "ley_line", kind = "ley_line", label = "Ley Line Buff", icon = "Interface\\Icons\\Spell_Arcane_Arcane04" } }, nil
+    end
+    xb:Refresh(_G.UIParent, nil, nil, 240)
+    assertEq(xb.frame.header.Text:GetText(), "Ley Line Buff", "181e: XPBuffBar header must read Ley Line Buff at 60")
+
+    -- Restore globals & state
+    CR.lastSnapshot = savedSnap
+    cfg:Set("autoPreset", savedPreset)
+    cfg:Set("mode", savedMode)
+    cfg:Set("solverPolicy", savedPolicy)
+    _G.UnitLevel = savedUnitLevel
+    _G.GetMaxPlayerLevel = savedGetMax
+    _G.CreateFrame = savedCreateFrame
+    _G.UIParent = savedUIParent
+    mp.frame = savedMPFrame
+    rp.frame = savedRPFrame
+    rp._sortBy = savedRPSort
+    rp._view = savedRPView
+    xb.frame = savedXBFrame
+    xb.GetActionableBonuses = savedGetActionable
+    ro.BuildZoneOptions = savedROBuild
+end
+
+print("[Test 182] Crazy Arrow representative travel icons (hearth, flight, boat, zeppelin, tram, portal, spell, item, release)")
+do
+    local CR = _G.ChronoRoute
+    local arr = assert(CR.Navigation and CR.Navigation.Arrow, "Arrow required")
+    local cap = assert(CR.Compat and CR.Compat.CharacterAPI, "CharacterAPI required")
+
+    local savedFrame = arr.frame
+    local savedTarget = arr.target
+    local savedActionKey = arr._actionIconKey
+    local savedIsArr = arr._isArrivalArrow
+    local savedCreateFrame = _G.CreateFrame
+    local savedUIParent = _G.UIParent
+    local savedGetPos = cap.GetPosition
+    local savedUnitPos = _G.UnitPosition
+    local savedFacing = _G.GetPlayerFacing
+    local savedGetSpellTex = _G.GetSpellTexture
+    local savedCSpell = _G.C_Spell
+    local savedGetItemIcon = _G.GetItemIcon
+    local savedCItem = _G.C_Item
+
+    local function mkArrWidget()
+        local w = { _shown = true, _tex = nil, _coords = nil, _color = nil, _w = 0, _h = 0, _text = "", _scripts = {} }
+        function w:SetSize(x, y) self._w = x; self._h = y end
+        function w:SetWidth(x) self._w = x end
+        function w:SetHeight(y) self._h = y end
+        function w:SetPoint(...) end
+        function w:SetAllPoints(...) end
+        function w:ClearAllPoints() end
+        function w:Show() self._shown = true end
+        function w:Hide() self._shown = false end
+        function w:IsShown() return self._shown end
+        function w:SetTexture(t) self._tex = t end
+        function w:SetTexCoord(a, b, c, d) self._coords = { a, b, c, d } end
+        function w:SetVertexColor(r, g, b, a) self._color = { r, g, b, a } end
+        function w:SetColorTexture(...) end
+        function w:SetText(t) self._text = t end
+        function w:SetTextColor(...) end
+        function w:SetJustifyH(...) end
+        function w:SetScript(ev, fn) self._scripts[ev] = fn end
+        function w:SetFrameStrata(...) end
+        function w:SetMovable(...) end
+        function w:SetClampedToScreen(...) end
+        function w:EnableMouse(...) end
+        function w:RegisterForDrag(...) end
+        function w:RegisterForClicks(...) end
+        function w:CreateTexture() return mkArrWidget() end
+        function w:CreateFontString() return mkArrWidget() end
+        return w
+    end
+
+    _G.UIParent = mkArrWidget()
+    _G.CreateFrame = function() return mkArrWidget() end
+    _G.GetPlayerFacing = function() return 0 end
+    _G.UnitPosition = function() return 0, 0, 0, 0 end
+    cap.GetPosition = function() return { x = 0, y = 0, instanceID = 0, _isWorld = true } end
+
+    arr.frame = nil
+    arr._actionIconKey = nil
+    arr._isArrivalArrow = false
+
+    -- Hearthstone (cross-continent)
+    arr:SetTarget({ pos = { x = 1000, y = 1000, instanceID = 1, _isWorld = true }, title = "Use Hearthstone", travelMode = "hearth" })
+    assertEq(arr.frame.arrow._tex, "Interface\\Icons\\INV_Misc_Rune_01", "182a: cross-continent hearth shows Hearthstone icon")
+    assertEq(arr.frame.iconBorder:IsShown(), true, "182a: cropped hearth icon shows border")
+    assertEq(arr.frame.arrow._color[1], 1, "182a: action icon keeps white vertex color")
+
+    -- Flight (taxi) within arrival distance (<15y) must still show FlightMaster icon, not arrival arrow
+    arr:SetTarget({ pos = { x = 5, y = 0, instanceID = 0, _isWorld = true }, title = "Fly to Ironforge", travelMode = "taxi" })
+    assertEq(arr.frame.arrow._tex, "Interface\\Minimap\\Tracking\\FlightMaster", "182b: taxi shows FlightMaster icon even <15y")
+    assertEq(arr.frame.iconBorder:IsShown(), false, "182b: uncropped FlightMaster icon hides border")
+
+    -- Boat (cross-continent)
+    arr:SetTarget({ pos = { x = 500, y = 500, instanceID = 1, _isWorld = true }, title = "Take Boat", travelMode = "boat" })
+    assertEq(arr.frame.arrow._tex, "Interface\\AddOns\\ChronoRoute\\Assets\\BoatIcon.tga", "182c: boat shows BoatIcon.tga")
+    assertEq(arr.frame.iconBorder:IsShown(), false, "182c: uncropped boat icon hides border")
+
+    -- Zeppelin, Tram, Portal, dead_release
+    arr:SetTarget({ pos = { x = 200, y = 0, instanceID = 0, _isWorld = true }, title = "Zeppelin", travelMode = "zeppelin" })
+    assertEq(arr.frame.arrow._tex, "Interface\\Icons\\Trade_Engineering", "182d: zeppelin icon")
+    arr:SetTarget({ pos = { x = 200, y = 0, instanceID = 0, _isWorld = true }, title = "Tram", travelMode = "tram" })
+    assertEq(arr.frame.arrow._tex, "Interface\\Icons\\Trade_Engineering", "182d: tram icon")
+    arr:SetTarget({ pos = { x = 200, y = 0, instanceID = 0, _isWorld = true }, title = "Portal", travelMode = "portal" })
+    assertEq(arr.frame.arrow._tex, "Interface\\Icons\\Spell_Arcane_PortalStormWind", "182d: portal icon")
+    arr:SetTarget({ pos = { x = 200, y = 0, instanceID = 0, _isWorld = true }, title = "Release Spirit", travelMode = "walk", nodeKind = "dead_release" })
+    assertEq(arr.frame.arrow._tex, "Interface\\Icons\\INV_Misc_Bone_HumanSkull_01", "182d: dead_release icon")
+
+    -- Live spell texture & item icon lookup
+    _G.C_Spell = { GetSpellTexture = function(id) return (id == 18960) and 135758 or nil end }
+    arr:SetTarget({ pos = { x = 200, y = 0, instanceID = 0, _isWorld = true }, title = "Teleport: Moonglade", travelMode = "spell", spellID = 18960 })
+    assertEq(arr.frame.arrow._tex, 135758, "182e: spell mode uses live GetSpellTexture")
+    _G.C_Item = { GetItemIconByID = function(id) return (id == 99999) and 134414 or nil end }
+    arr:SetTarget({ pos = { x = 200, y = 0, instanceID = 0, _isWorld = true }, title = "Use Ring", travelMode = "item_teleport", itemID = 99999 })
+    assertEq(arr.frame.arrow._tex, 134414, "182e: item_teleport uses live GetItemIconByID")
+
+    -- Switch back to walk -> restores Arrow.blp directional sprite
+    arr:SetTarget({ pos = { x = 200, y = 0, instanceID = 0, _isWorld = true }, title = "Walk", travelMode = "walk" })
+    assertEq(arr._actionIconKey, nil, "182f: walk clears _actionIconKey")
+    assertEq(arr.frame.arrow._tex, arr.TEXTURE_PATH, "182f: walk restores Arrow.blp")
+    assertEq(arr.frame.iconBorder:IsShown(), false, "182f: walk hides iconBorder")
+
+    -- Clear() also restores Arrow.blp
+    arr:SetTarget({ pos = { x = 200, y = 0, instanceID = 0, _isWorld = true }, title = "Hearth", travelMode = "hearth" })
+    arr:Clear()
+    assertEq(arr._actionIconKey, nil, "182f: Clear resets _actionIconKey")
+    assertEq(arr.frame.arrow._tex, arr.TEXTURE_PATH, "182f: Clear restores Arrow.blp")
+
+    -- Restore globals & state
+    arr.frame = savedFrame
+    arr.target = savedTarget
+    arr._actionIconKey = savedActionKey
+    arr._isArrivalArrow = savedIsArr
+    _G.CreateFrame = savedCreateFrame
+    _G.UIParent = savedUIParent
+    cap.GetPosition = savedGetPos
+    _G.UnitPosition = savedUnitPos
+    _G.GetPlayerFacing = savedFacing
+    _G.GetSpellTexture = savedGetSpellTex
+    _G.C_Spell = savedCSpell
+    _G.GetItemIcon = savedGetItemIcon
+    _G.C_Item = savedCItem
+end
+
+print("[Test 183] Southshore -> Stormwind must not stitch consecutive taxi layover via Menethil")
+do
+    local CR = _G.ChronoRoute
+    local ora = assert(CR.Navigation and CR.Navigation.TravelOracle, "TravelOracle required")
+    local net = assert(CR.Navigation and CR.Navigation.TravelNetwork, "TravelNetwork required")
+
+    if ora.ClearCache then ora:ClearCache() end
+    local snap = {
+        flavor = "forever",
+        level = 55,
+        faction = "Alliance",
+        hearthReady = false,
+        knownFlightNodes = { [2] = true, [6] = true, [7] = true, [14] = true },
+        position = net:ToWorldPos({ uiMapID = 1424, mapX = 49.4, mapY = 52.1 }) or { x = -715, y = -512, instanceID = 0, uiMapID = 1424 },
+    }
+    local dest = net:ToWorldPos({ uiMapID = 1453, mapX = 50.0, mapY = 50.0 }) or { x = -8860, y = 620, instanceID = 0, uiMapID = 1453 }
+    local journey = ora:PlanJourney(snap.position, dest, snap)
+    assertTrue(journey and type(journey.legs) == "table" and #journey.legs > 0, "183a: PlanJourney must return legs for Southshore -> Stormwind")
+
+    local prevKind = nil
+    for i, leg in ipairs(journey.legs) do
+        assertTrue(not (prevKind == "taxi" and leg.kind == "taxi"),
+            string.format("183b: Must not chain consecutive same-continent taxi legs (leg %d -> %d: %s)", i - 1, i, tostring(leg.label)))
+        prevKind = leg.kind
+    end
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

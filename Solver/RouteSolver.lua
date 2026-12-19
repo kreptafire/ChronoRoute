@@ -639,7 +639,7 @@ function RouteSolver:ComputeModeSignature(config)
     end
     return table.concat({
         tostring(mode),
-        tostring(config.autoPreset or "leveling"),
+        tostring((CR.Config and CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(CR.lastSnapshot, config.autoPreset)) or config.autoPreset or "leveling"),
         tostring(config.targetSubMode or "recommended"),
         tostring(config.selectedDungeonID or ""),
         tostring(config.reputationFactionID or ""),
@@ -2354,14 +2354,15 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
     local skippedQuests = opts.skippedQuests or {}
     local skippedActiveQuests = opts.skippedActiveQuests or {}
     local mode = (config and config.mode) or "auto"
-    local preset = (config and config.autoPreset) or "leveling"
+    local rawPreset = (config and config.autoPreset) or "leveling"
+    local preset = (CR.Config and CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, rawPreset)) or rawPreset
     if mode == "auto" and preset == "turnins" then
         return orderedNodes
     end
     local subMode = (config and (config.targetSubMode or config.subMode)) or "recommended"
     local closureSet = opts.closureSet or (config and config.closureSet) or nil
     local focusedOnly = (mode == "target" or mode == "dungeon_prep") and subMode == "focused" and closureSet ~= nil
-    local strictOutdoor = (mode == "auto" and preset == "leveling")
+    local strictOutdoor = (mode == "auto" and (preset == "leveling" or preset == "gold"))
     local playerLevel = (snapshot and snapshot.level) or 1
 
     local pinnedID = ResolvePinnedQuestID(snapshot, config)
@@ -3210,7 +3211,7 @@ local function IsNodeAllowedForPlanMode(planMode, planPreset, pinnedID, graph, n
     if node.kind == "pickup" and IsHardLockedPickupState(nodeStates and nodeStates[node.id]) then
         return false
     end
-    local strictOutdoor = (planMode == "auto" and planPreset == "leveling")
+    local strictOutdoor = (planMode == "auto" and (planPreset == "leveling" or planPreset == "gold"))
     local isTurninAll = (planMode == "auto" and planPreset == "turnins")
         or (planMode == "dungeon_prep" and planMeta and planMeta.postDungeonTurnin == true)
     local isDungeonPrep = (planMode == "dungeon_prep")
@@ -4049,7 +4050,8 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         local initialPos = (snapshot and snapshot.position) or { uiMapID = 1448, instanceID = 1, x = 0, y = 0 }
         local curPos = initialPos
         local curMode = (config and config.mode) or "auto"
-        local curPreset = (config and config.autoPreset) or "leveling"
+        local rawCurPreset = (config and config.autoPreset) or "leveling"
+        local curPreset = (CR.Config and CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, rawCurPreset)) or rawCurPreset
         local isTurninAll = (curMode == "auto" and curPreset == "turnins")
         local autoPrioID, autoPrioKind = nil, nil
         if curMode == "auto" then
@@ -4105,7 +4107,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             end
             return false
         end
-        local strictOutdoor = (curMode == "auto" and curPreset == "leveling")
+        local strictOutdoor = (curMode == "auto" and (curPreset == "leveling" or curPreset == "gold"))
         local focusedClosureOnly = ((curMode == "target" and config and config.targetSubMode == "focused") or curMode == "dungeon_prep") and closureSet ~= nil
         if isDungeonDoneOrUnselected then
             -- Active dungeon is complete or no dungeon selected: leave candidateNodes empty to stop routing
@@ -5790,7 +5792,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
 
         local plan = {
             mode = (config and config.mode) or "auto",
-            preset = (config and config.autoPreset) or "leveling",
+            preset = (CR.Config and CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, config and config.autoPreset)) or (config and config.autoPreset) or "leveling",
             subMode = (config and config.targetSubMode) or "recommended",
             closureSet = closureSet,
             preferredStartZoneID = (prefZoneStatus == "active") and (config and config.preferredStartZoneID) or nil,
@@ -5928,7 +5930,7 @@ function RouteSolver:ExpandLookaheadHorizon(candidateNodes, seenNode, nodeMacroB
         if rec.isInteriorFinisher or rec.hasInteriorFinisher or rec.hasMissingFinisher then return false end
         return IsNodeAllowedForPlanMode(
             (config and config.mode) or "auto",
-            (config and config.autoPreset) or "leveling",
+            (CR.Config and CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, config and config.autoPreset)) or (config and config.autoPreset) or "leveling",
             ResolvePinnedQuestID(snapshot, config),
             graph, nodeStates, snapshot, nil,
             { id = "pickup:" .. tostring(qID), kind = "pickup", questID = qID, locations = rec.starters or {} },
@@ -6443,7 +6445,8 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
         return nil, "dead_or_ghost"
     end
     local mode = (config and config.mode) or prevPlan.mode or "auto"
-    local preset = (config and config.autoPreset) or prevPlan.preset or "leveling"
+    local rawPreset = (config and config.autoPreset) or prevPlan.preset or "leveling"
+    local preset = (CR.Config and CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, rawPreset)) or rawPreset
     if mode ~= "auto" or preset == "turnins" then
         return nil, "unsupported_mode"
     end

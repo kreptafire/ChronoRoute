@@ -223,7 +223,7 @@ function CR:SelectStartZone(uiMapID, zoneName)
     self.Config:Set("mode", "auto")
     local curPreset = self.Config:Get("autoPreset")
     if curPreset == "turnins" or curPreset == "reputation" then
-        self.Config:Set("autoPreset", "leveling")
+        self.Config:Set("autoPreset", self.Config:GetDefaultAutoPreset(self.lastSnapshot))
     end
     self.Config:SetPreferredStartZone(uiMapID, zoneName)
     if self.Config.ClearCommittedPlan then
@@ -277,7 +277,7 @@ function CR:SelectCampaignRoute(questIDs, label, meta)
     end
     self.Config:Set("reputationFactionID", nil)
     if self.Config:Get("autoPreset") == "reputation" then
-        self.Config:Set("autoPreset", "leveling")
+        self.Config:Set("autoPreset", self.Config:GetDefaultAutoPreset(self.lastSnapshot))
     end
     self.Config.charDb.repFarmGoal = nil
     self.Config.charDb.targetQuests = remaining
@@ -315,7 +315,7 @@ function CR:SelectDungeonPrep(dungeonID, dungeonName, reason)
     end
     self.Config:Set("reputationFactionID", nil)
     if self.Config:Get("autoPreset") == "reputation" then
-        self.Config:Set("autoPreset", "leveling")
+        self.Config:Set("autoPreset", self.Config:GetDefaultAutoPreset(self.lastSnapshot))
     end
     self.Config:Set("selectedDungeonID", dungeonID)
     self.Config:Set("mode", "dungeon_prep")
@@ -359,7 +359,7 @@ function CR:ReturnToAutoMode()
     end
     self.Config:Set("mode", "auto")
     if curPreset == "reputation" or (curMode == "auto" and curPreset == "turnins") then
-        self.Config:Set("autoPreset", "leveling")
+        self.Config:Set("autoPreset", self.Config:GetDefaultAutoPreset(self.lastSnapshot))
     end
     if CR.UI and CR.UI.DungeonRecommendBar then
         CR.UI.DungeonRecommendBar._dismissed = false
@@ -423,7 +423,7 @@ function CR:StopFactionRepRoute(returnToDungeon)
     end
     self.Config:Set("mode", "auto")
     if self.Config:Get("autoPreset") == "reputation" then
-        self.Config:Set("autoPreset", "leveling")
+        self.Config:Set("autoPreset", self.Config:GetDefaultAutoPreset(self.lastSnapshot))
     end
     if self.Config.ClearCommittedPlan then
         self.Config:ClearCommittedPlan()
@@ -734,10 +734,16 @@ function CR:HandleSlashCommand(raw)
         self.Config:Set("mode", arg)
         self:Print("Mode set to:", arg)
         if self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_mode", true) end
-    elseif cmd == "preset" and (arg == "leveling" or arg == "dungeons" or arg == "completionist" or arg == "reputation" or arg == "turnins") then
-        self.Config:Set("autoPreset", arg)
-        self.Config:Set("mode", "auto")
-        self:Print("Auto preset set to:", arg)
+    elseif cmd == "preset" and (arg == "leveling" or arg == "gold" or arg == "dungeons" or arg == "completionist" or arg == "reputation" or arg == "turnins") then
+        if arg == "leveling" and self.Config:IsMaxLevel(self.lastSnapshot) then
+            self.Config:Set("autoPreset", "gold")
+            self.Config:Set("mode", "auto")
+            self:Print("At max level: auto preset set to gold (Gold/hr).")
+        else
+            self.Config:Set("autoPreset", arg)
+            self.Config:Set("mode", "auto")
+            self:Print("Auto preset set to:", arg)
+        end
         if self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_preset", true) end
     elseif cmd == "turnins" then
         self.Config:Set("autoPreset", "turnins")
@@ -1154,7 +1160,9 @@ function CR:HandleSlashCommand(raw)
         end
     else
         local mode = self.Config and self.Config:Get("mode") or "auto"
-        local preset = self.Config and self.Config:Get("autoPreset") or "leveling"
+        local isMax = self.Config and self.Config.IsMaxLevel and self.Config:IsMaxLevel(self.lastSnapshot) or false
+        local preset = (self.Config and self.Config.GetEffectiveAutoPreset and self.Config:GetEffectiveAutoPreset(self.lastSnapshot))
+            or (self.Config and self.Config:Get("autoPreset")) or (isMax and "gold" or "leveling")
         local subMode = self.Config and self.Config:Get("targetSubMode") or "recommended"
         local flavor = self.Compat.Flavor and self.Compat.Flavor:GetProfile() or "unknown"
         local logCap = self.Compat.QuestAPI and self.Compat.QuestAPI:GetMaxQuestLogCap() or "?"
@@ -1163,7 +1171,8 @@ function CR:HandleSlashCommand(raw)
             "v%s | flavor=%s | mode=%s (%s / %s) | logCap=%s | planSteps=%d",
             self.version, flavor, mode, preset, subMode, tostring(logCap), planCount
         ))
-        self:Print("Commands: /cr routes | mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation|turnins> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | skipped | back | unskip all | leyline [add|list|auto|off|clear] | ui | clear | solve | prof | train [done|auto|notify] | vendor | ah [go] | policy [neural|classic] | why | ineligible | unavailable [questID] | reset_ineligible | cost | debug | perf [summary|full|caches|mem|spikes|counters|live|reset|on|off]")
+        local presetHelp = isMax and "gold|dungeons|completionist|reputation|turnins" or "leveling|gold|dungeons|completionist|reputation|turnins"
+        self:Print("Commands: /cr routes | mode <auto|target|dungeon_prep> | preset <" .. presetHelp .. "> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | skipped | back | unskip all | leyline [add|list|auto|off|clear] | ui | clear | solve | prof | train [done|auto|notify] | vendor | ah [go] | policy [neural|classic] | why | ineligible | unavailable [questID] | reset_ineligible | cost | debug | perf [summary|full|caches|mem|spikes|counters|live|reset|on|off]")
     end
 end
 

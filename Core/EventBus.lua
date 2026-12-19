@@ -1224,6 +1224,9 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 inAreaText = inAreaText,
                 travelMode = legKind,
                 hasRealFlightPath = hasRealFlightPath,
+                spellID = activeLeg and activeLeg.spellID or nil,
+                itemID = activeLeg and activeLeg.itemID or nil,
+                nodeKind = (not isTravelPhase) and first and first.kind or nil,
                 suppressed = suppress,
                 isSmartPath = hasSmartPath,
                 awaitingSmartPath = canSmartCalc,
@@ -1475,6 +1478,9 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                             inAreaText = aInArea2,
                                             travelMode = legKind,
                                             hasRealFlightPath = hasRealFlightPath,
+                                            spellID = activeLeg and activeLeg.spellID or nil,
+                                            itemID = activeLeg and activeLeg.itemID or nil,
+                                            nodeKind = (not isTravelPhase) and first and first.kind or nil,
                                             suppressed = suppress,
                                             isSmartPath = (curPoly ~= polyline) or hasSmartPath,
                                             awaitingSmartPath = false,
@@ -1693,7 +1699,7 @@ function EventBus:TryRestoreSavedState(snapshot)
     end
     local cfg = {
         mode = pMode,
-        autoPreset = CR.Config:Get("autoPreset"),
+        autoPreset = (CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, CR.Config:Get("autoPreset"))) or CR.Config:Get("autoPreset"),
         targetSubMode = CR.Config:Get("targetSubMode"),
         selectedDungeonID = CR.Config:Get("selectedDungeonID"),
         reputationFactionID = CR.Config:Get("reputationFactionID"),
@@ -2107,7 +2113,8 @@ function EventBus:GetOrBuildGraph(snapshot, options)
     local useCache = not (options.zones or options.questIDs or options.forceRuntimeDB)
     local targets = (CR.Config and CR.Config.GetTargetQuests and CR.Config:GetTargetQuests()) or {}
     local mode = (CR.Config and CR.Config.Get and CR.Config:Get("mode")) or "auto"
-    local preset = (CR.Config and CR.Config.Get and CR.Config:Get("autoPreset")) or "leveling"
+    local rawPreset = (CR.Config and CR.Config.Get and CR.Config:Get("autoPreset")) or "leveling"
+    local preset = (CR.Config and CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, rawPreset)) or rawPreset
     local dungeonID = (mode == "dungeon_prep" and CR.Config and CR.Config.Get and CR.Config:Get("selectedDungeonID")) or ""
 
     if useCache then
@@ -3202,7 +3209,7 @@ local function HandleZoneExhaustion(self, plan, config)
         else
             autoCfg = {
                 mode = plan.mode or CR.Config:Get("mode"),
-                autoPreset = plan.preset or CR.Config:Get("autoPreset"),
+                autoPreset = (CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, plan.preset or CR.Config:Get("autoPreset"))) or plan.preset or CR.Config:Get("autoPreset"),
                 targetSubMode = plan.subMode or CR.Config:Get("targetSubMode"),
                 selectedDungeonID = CR.Config:Get("selectedDungeonID"),
                 reputationFactionID = CR.Config:Get("reputationFactionID"),
@@ -4050,7 +4057,7 @@ function CR:RunSolveNow(options)
     for _, qID in ipairs(targets) do targetSet[qID] = true end
 
     local mode = self.Config:Get("mode")
-    local preset = self.Config:Get("autoPreset")
+    local preset = (self.Config.GetEffectiveAutoPreset and self.Config:GetEffectiveAutoPreset(snapshot, self.Config:Get("autoPreset"))) or self.Config:Get("autoPreset")
     local pinnedID = self.Config.charDb and self.Config.charDb.manualPinnedQuestID
     local autoPrioID, autoPrioKind = nil, nil
     if mode == "auto" and self.Config.GetAutoPriorityQuestID then
@@ -4896,7 +4903,7 @@ function EventBus:TryExecutePartialRecalc(reason, forceThisRun, snapshot, skippe
     end
     local cfg = {
         mode = pMode,
-        autoPreset = CR.Config:Get("autoPreset"),
+        autoPreset = (CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, CR.Config:Get("autoPreset"))) or CR.Config:Get("autoPreset"),
         targetSubMode = CR.Config:Get("targetSubMode"),
         selectedDungeonID = CR.Config:Get("selectedDungeonID"),
         reputationFactionID = CR.Config:Get("reputationFactionID"),
@@ -5076,7 +5083,7 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                 local targetSet = {}
                 for _, qID in ipairs(targets) do targetSet[qID] = true end
                 local mode = CR.Config:Get("mode")
-                local preset = CR.Config:Get("autoPreset")
+                local preset = (CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, CR.Config:Get("autoPreset"))) or CR.Config:Get("autoPreset")
                 local pinnedID = CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
                 local autoPrioID, autoPrioKind = nil, nil
                 if mode == "auto" and CR.Config.GetAutoPriorityQuestID then
@@ -5430,6 +5437,9 @@ function EventBus:EnsureEventFrame()
     local onEventFn = function(_, event, arg1, arg2, arg3, arg4, arg5)
         if event == "PLAYER_ENTERING_WORLD" then
             CR.Config:Init()
+            if CR.Config.PromoteMaxLevelPreset then
+                CR.Config:PromoteMaxLevelPreset(CR.lastSnapshot)
+            end
             EventBus:InstallResetInstancesHook()
             EventBus:HandleDungeonInstanceTransition()
             if CR.lastSnapshot and CR.lastSnapshot.inDungeonInstance and type(_G.RequestRaidInfo) == "function" then
@@ -6019,6 +6029,10 @@ function EventBus:EnsureEventFrame()
                 EventBus._inFlightStructSig = nil
             end
         elseif event == "PLAYER_LEVEL_UP" then
+            if CR.Config and CR.Config.PromoteMaxLevelPreset then
+                local newLvl = tonumber(arg1) or (_G.UnitLevel and tonumber(_G.UnitLevel("player"))) or 1
+                CR.Config:PromoteMaxLevelPreset({ level = newLvl })
+            end
             if CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.InvalidateSpells then
                 CR.Compat.CharacterAPI:InvalidateSpells()
             end

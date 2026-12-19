@@ -7,6 +7,7 @@ CR.UI.ModePanel = ModePanel
 
 local AUTO_PRESETS = {
     { id = "leveling",      label = "Leveling (XP / hr)" },
+    { id = "gold",          label = "Gold / hr" },
     { id = "dungeons",      label = "Leveling + Relevant Dungeons" },
     { id = "completionist", label = "Completionist (All Unfinished)" },
     { id = "reputation",    label = "Reputation / Faction Unlock" },
@@ -219,7 +220,9 @@ function ModePanel:Refresh()
     if not f then return end
 
     local mode = CR.Config:Get("mode") or "auto"
-    local preset = CR.Config:Get("autoPreset") or "leveling"
+    local isMax = (CR.Config.IsMaxLevel and CR.Config:IsMaxLevel(CR.lastSnapshot) == true) or false
+    local rawPreset = CR.Config:Get("autoPreset") or (isMax and "gold" or "leveling")
+    local preset = (CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(CR.lastSnapshot, rawPreset)) or rawPreset
     local sub = CR.Config:Get("targetSubMode") or "recommended"
 
     f.autoPane:SetShown(mode == "auto")
@@ -228,11 +231,36 @@ function ModePanel:Refresh()
     f.focusedBtn:SetShown(mode ~= "auto")
     f.recBtn:SetShown(mode ~= "auto")
 
+    local visIdx = 0
+    local stepY = isMax and 32 or 28
     for _, p in ipairs(AUTO_PRESETS) do
         local btn = f.autoPane.buttons[p.id]
         if btn then
-            btn:SetEnabled(preset ~= p.id or mode ~= "auto")
+            if isMax and p.id == "leveling" then
+                if btn.Hide then btn:Hide() end
+            else
+                visIdx = visIdx + 1
+                if btn.ClearAllPoints and btn.SetPoint then
+                    btn:ClearAllPoints()
+                    btn:SetPoint("TOPLEFT", f.autoPane, "TOPLEFT", 4, -8 - (visIdx - 1) * stepY)
+                end
+                if btn.SetText then
+                    if isMax and p.id == "gold" then
+                        btn:SetText("Gold / hr (Default)")
+                    elseif isMax and p.id == "dungeons" then
+                        btn:SetText("Gold + Relevant Dungeons")
+                    else
+                        btn:SetText(p.label)
+                    end
+                end
+                if btn.Show then btn:Show() end
+                btn:SetEnabled(preset ~= p.id or mode ~= "auto")
+            end
         end
+    end
+    local xpCb = f.checks and f.checks["showXPBuffs"]
+    if xpCb and xpCb.Text and xpCb.Text.SetText then
+        xpCb.Text:SetText(isMax and "Buffs Bar" or "XP Bonus Bar")
     end
     f.focusedBtn:SetEnabled(sub ~= "focused")
     f.recBtn:SetEnabled(sub ~= "recommended")

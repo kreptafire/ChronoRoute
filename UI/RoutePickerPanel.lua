@@ -276,11 +276,18 @@ function RoutePickerPanel:EnsureFrame()
             _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
             _G.GameTooltip:SetText(opt.zoneName or ("Zone " .. tostring(opt.uiMapID)), 1.0, 0.85, 0.25)
             if ro then
-                _G.GameTooltip:AddLine(string.format("Est. %s · %s · %s total",
-                    ro:FormatXPPerHour(opt.xpPerHour),
-                    ro:FormatGoldPerHour(opt.copperPerHour),
-                    ro:FormatDuration(opt.durationSec)
-                ), 0.55, 0.95, 0.65, true)
+                if RoutePickerPanel._isMaxLevel then
+                    _G.GameTooltip:AddLine(string.format("Est. %s · %s total",
+                        ro:FormatGoldPerHour(opt.copperPerHour),
+                        ro:FormatDuration(opt.durationSec)
+                    ), 0.55, 0.95, 0.65, true)
+                else
+                    _G.GameTooltip:AddLine(string.format("Est. %s · %s · %s total",
+                        ro:FormatXPPerHour(opt.xpPerHour),
+                        ro:FormatGoldPerHour(opt.copperPerHour),
+                        ro:FormatDuration(opt.durationSec)
+                    ), 0.55, 0.95, 0.65, true)
+                end
             end
             if type(opt.sampleQuests) == "table" and #opt.sampleQuests > 0 then
                 _G.GameTooltip:AddLine(" ")
@@ -334,12 +341,12 @@ function RoutePickerPanel:Refresh(snapshot, graph, collapsed, clusters)
 
     local isDungeons = (self._view == "dungeons")
     local evalGraph = isDungeons and (graph or (CR.currentPlan and CR.currentPlan.graph)) or graph
+    local snapIsMax = (CR.Config and CR.Config.IsMaxLevel and CR.Config:IsMaxLevel(snapshot) == true) or false
+    if snapIsMax and self._sortBy == "xp" then
+        self._sortBy = "gold"
+    end
     if f.zonesTabBtn and f.zonesTabBtn.SetEnabled then f.zonesTabBtn:SetEnabled(isDungeons) end
     if f.dungeonsTabBtn and f.dungeonsTabBtn.SetEnabled then f.dungeonsTabBtn:SetEnabled(not isDungeons) end
-    for id, sb in pairs(f.sortBtns or {}) do
-        if sb.SetShown then sb:SetShown(not isDungeons) end
-        if sb.SetEnabled then sb:SetEnabled(self._sortBy ~= id) end
-    end
     if f.allDungeonsBtn and f.allDungeonsBtn.SetShown then
         f.allDungeonsBtn:SetShown(isDungeons)
         if f.allDungeonsBtn.SetText then
@@ -356,6 +363,27 @@ function RoutePickerPanel:Refresh(snapshot, graph, collapsed, clusters)
             sortBy = self._sortBy,
             maxOptions = 0,
         })
+    end
+    local isMax = (zoneMeta and zoneMeta.isMaxLevel == true) or snapIsMax
+    self._isMaxLevel = isMax
+    if isMax and self._sortBy == "xp" then
+        self._sortBy = "gold"
+    end
+    local visSortIdx = 0
+    for _, spec in ipairs(SORT_SPECS) do
+        local sb = f.sortBtns and f.sortBtns[spec.id]
+        if sb then
+            local showPill = (not isDungeons) and (not (isMax and spec.id == "xp"))
+            if sb.SetShown then sb:SetShown(showPill) end
+            if showPill then
+                visSortIdx = visSortIdx + 1
+                if sb.ClearAllPoints and sb.SetPoint and f.dungeonsTabBtn then
+                    sb:ClearAllPoints()
+                    sb:SetPoint("LEFT", f.dungeonsTabBtn, "RIGHT", 12 + (visSortIdx - 1) * 58, 0)
+                end
+                if sb.SetEnabled then sb:SetEnabled(self._sortBy ~= spec.id) end
+            end
+        end
     end
     if f.turninsBtn and f.turninsBtn.SetText then
         local rc = (zoneMeta and zoneMeta.readyTurninCount) or 0
@@ -448,7 +476,11 @@ function RoutePickerPanel:Refresh(snapshot, graph, collapsed, clusters)
                 row._option = opt
                 local tagStr = opt.tag and (" |cffffd200[" .. opt.tag .. "]|r") or ""
                 row.titleTxt:SetText(tostring(opt.zoneName or ("Zone " .. tostring(opt.uiMapID))) .. tagStr)
-                row.rateTxt:SetText(string.format("%s · %s", ro:FormatXPPerHour(opt.xpPerHour), ro:FormatGoldPerHour(opt.copperPerHour)))
+                if isMax then
+                    row.rateTxt:SetText(ro:FormatGoldPerHour(opt.copperPerHour))
+                else
+                    row.rateTxt:SetText(string.format("%s · %s", ro:FormatXPPerHour(opt.xpPerHour), ro:FormatGoldPerHour(opt.copperPerHour)))
+                end
                 local travelStr = (opt.travelToStartSec or 0) <= 15 and "Here" or (ro:FormatDuration(opt.travelToStartSec) .. " travel")
                 local bcSuffix = (opt.isUnvisited and opt.hasBreadcrumb) and " · Breadcrumb" or ""
                 row.infoTxt:SetText(string.format("%s · %s · %s total%s", FormatQuestBreakdown(opt), travelStr, ro:FormatDuration(opt.durationSec), bcSuffix))

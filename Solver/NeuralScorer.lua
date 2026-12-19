@@ -341,7 +341,16 @@ function NeuralScorer:ExplainMacroClusters(clusters, fromPos, snapshot, config, 
     end
     local scoring = CR.Solver and CR.Solver.Scoring
     local net = CR.Navigation and CR.Navigation.TravelNetwork
-    local preset = (config and config.autoPreset) or "leveling"
+    local rawPreset = (config and config.autoPreset) or "leveling"
+    local isMaxLevel = (CR.Config and CR.Config.IsMaxLevel and CR.Config:IsMaxLevel(snapshot) == true) or false
+    local preset = (CR.Config and CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, rawPreset)) or rawPreset
+    local useGoldLabels = isMaxLevel or (preset == "gold")
+    local GOLD_MACRO_LABELS = {
+        ["XP/sec efficiency"] = "Gold/sec efficiency",
+        ["Downstream chain XP"] = "Downstream chain gold",
+        ["Corridor follow-up XP/sec"] = "Corridor follow-up Gold/sec",
+        ["XP decay urgency"] = "Level urgency",
+    }
     local fromInst = (fromPos and fromPos.instanceID) or 1
     local actCh = (config and config.stabilize and config.stabilize.prevPlan and config.stabilize.prevPlan.activeChapter)
         or (CR.currentPlan and CR.currentPlan.activeChapter)
@@ -444,7 +453,8 @@ function NeuralScorer:ExplainMacroClusters(clusters, fromPos, snapshot, config, 
                         _mabx[k] = 0
                         local delta = reg - self:ForwardMacro(_mabx)
                         if math.abs(delta) >= 0.25 then
-                            drivers[#drivers + 1] = { idx = k, label = MACRO_HUMAN_LABELS[k] or ("m" .. k), delta = delta }
+                            local rawLbl = MACRO_HUMAN_LABELS[k] or ("m" .. k)
+                            drivers[#drivers + 1] = { idx = k, label = (useGoldLabels and GOLD_MACRO_LABELS[rawLbl]) or rawLbl, delta = delta }
                         end
                     end
                 end
@@ -514,6 +524,13 @@ function NeuralScorer:ExplainStep(plan, snapshot, oracle)
     end
     local pLevel = (snapshot and snapshot.level) or 1
     local baseXP = math.max(1000, pLevel * 120)
+    local isMaxLevel = (CR.Config and CR.Config.IsMaxLevel and CR.Config:IsMaxLevel(snapshot) == true) or false
+    local planPreset = (CR.Config and CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, plan and plan.preset)) or (plan and plan.preset) or "leveling"
+    local useGoldLabels = isMaxLevel or (planPreset == "gold")
+    local GOLD_STEP_LABELS = {
+        ["XP efficiency"] = "Gold efficiency",
+        ["Green/grey XP decay urgency"] = "Level urgency",
+    }
 
     local evals = {}
     local minTravel = math.huge
@@ -594,9 +611,10 @@ function NeuralScorer:ExplainStep(plan, snapshot, oracle)
                 _abx[k] = 0
                 local delta = score - self:Forward(_abx)
                 if math.abs(delta) >= 0.35 then
+                    local rawLbl = HUMAN_FEATURE_LABELS[k] or ("f" .. k)
                     drivers[#drivers + 1] = {
                         idx = k,
-                        label = HUMAN_FEATURE_LABELS[k] or ("f" .. k),
+                        label = (useGoldLabels and GOLD_STEP_LABELS[rawLbl]) or rawLbl,
                         delta = delta,
                     }
                 end

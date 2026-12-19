@@ -211,8 +211,9 @@ function DungeonRecommendBar:EnsureFrame()
             local rec = DungeonRecommendBar._currentRec
             _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
             _G.GameTooltip:SetText(rec.isActiveFocus and "Dungeon Prep Active — Return to Auto" or "Start Dungeon Prep Route", 1.0, 0.85, 0.25)
+            local isMax = (CR.Config and CR.Config.IsMaxLevel and CR.Config:IsMaxLevel(CR.lastSnapshot) == true) or false
             _G.GameTooltip:AddLine(rec.isActiveFocus
-                and "Click to cancel Dungeon Prep and return to Auto Leveling."
+                and (isMax and "Click to cancel Dungeon Prep and return to Auto Gold/hr." or "Click to cancel Dungeon Prep and return to Auto Leveling.")
                 or string.format("Click to route Dungeon Prep quests for %s.", rec.name), 1, 1, 1, true)
             _G.GameTooltip:Show()
         end

@@ -36,6 +36,20 @@ CostModel.PROFILES = {
         hearthReserveRatio = 1.5,
         hearthReserveMaxElapsedSec = 900,
     },
+    gold = {
+        xpWeight = 0.0,
+        goldWeight = 1.0,
+        chainFactor = 0.60,
+        levelBellWeight = 0.0,
+        decayUrgencyBonus = 1.0,
+        overlapDiscount = 0.14,
+        soloEliteWorkMult = 2.4,
+        slotShadowMaxTurninMult = 1.6,
+        slotShadowMaxPickupPenalty = 0.55,
+        hearthReserveMinGainSec = 120,
+        hearthReserveRatio = 1.5,
+        hearthReserveMaxElapsedSec = 900,
+    },
     dungeons = {
         xpWeight = 1.0,
         chainFactor = 0.60,
@@ -319,6 +333,143 @@ function CostModel:ComputeEffectiveDownstreamXP(quest, playerLevel, snapshot, pr
     return scaled, scaled
 end
 
+local function ComputeClassicDecayFactor(delta)
+    if delta >= -5 then
+        return 1.00
+    elseif delta == -6 then
+        return 0.80
+    elseif delta == -7 then
+        return 0.60
+    elseif delta == -8 then
+        return 0.40
+    elseif delta == -9 then
+        return 0.20
+    end
+    return 0.10
+end
+
+function CostModel:ComputeEffectiveQuestCopper(quest, playerLevel, snapshot, profile, isActiveOrTurnin)
+    if not quest then return 0 end
+    if (quest.rewardCopper or 0) > 0 then
+        return quest.rewardCopper
+    end
+    if quest.isRepeatable then
+        return 0
+    end
+    local pLevel = playerLevel or (snapshot and snapshot.level) or 1
+    local qLevel = ResolveQuestLevel(quest, pLevel)
+    local delta = qLevel - pLevel
+    local cap = CR.Compat and CR.Compat.CharacterAPI
+    local isMax = (cap and type(cap.IsMaxLevel) == "function")
+        and (cap:IsMaxLevel(snapshot) == true)
+        or ((tonumber(pLevel) or 1) >= 60)
+    local rawXP = EstimateRawXP(quest, pLevel)
+    local decayedXP = (rawXP > 0) and (rawXP * ComputeClassicDecayFactor(delta)) or 0
+    local ro = CR.Solver and CR.Solver.RouteOptions
+    if ro and type(ro.EstimateQuestCopper) == "function" then
+        return ro:EstimateQuestCopper(qLevel, isMax, decayedXP)
+    end
+    if isMax then
+        return math.floor(decayedXP * 6 + 0.5)
+    end
+    return 0
+end
+
+function CostModel:ComputeEffectiveDownstreamCopper(quest, playerLevel, snapshot, profile, graph)
+    if not quest or quest.isRepeatable or quest.isSeasonalEvent then
+        return 0
+    end
+    local qID = quest.questID
+    local graphUnlocks = graph and graph.unlocks
+    local provider = CR.Providers and CR.Providers.PrebuiltGraph
+    local flavor = (snapshot and snapshot.flavor)
+        or (CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor:GetProfile())
+        or "forever"
+    local preUnlocks, preQuests = nil, nil
+    if provider and provider.GetUnlocksIndex and provider.IsAvailable and provider:IsAvailable(snapshot or { flavor = flavor }) then
+        preUnlocks, preQuests = provider:GetUnlocksIndex(flavor)
+    end
+    local hasGraphChildren = qID and graphUnlocks and type(graphUnlocks[qID]) == "table" and #graphUnlocks[qID] > 0
+    local hasPreChildren = qID and preUnlocks and type(preUnlocks[qID]) == "table" and #preUnlocks[qID] > 0
+    local pLevel = playerLevel or (snapshot and snapshot.level) or 1
+    local greyThreshold = self:GetGreyDeltaThreshold(pLevel)
+
+    if hasGraphChildren or hasPreChildren then
+        local completed = (snapshot and snapshot.completedQuests) or {}
+        local pFaction = snapshot and snapshot.faction
+        local visited = { [qID] = true }
+        local queue = { { id = qID, depth = 0 } }
+        local head = 1
+        local totalCopper = 0
+        local maxNodes = 24
+        local seenChildren = 0
+
+        local function buildRec(cid)
+            if graph and graph.quests and graph.quests[cid] then
+                return graph.quests[cid]
+            end
+            local raw = preQuests and preQuests[cid]
+            if type(raw) ~= "table" then return nil end
+            return {
+                questID = cid,
+                minLevel = raw.ml or 1,
+                questLevel = raw.ql or raw.ml or 1,
+                rewardXP = raw.xp or 0,
+                rewardCopper = raw.rc or 0,
+                isRepeatable = raw.rp == true,
+                isDungeon = raw.d == true,
+                isSeasonalEvent = raw.ev == true,
+                reqFaction = raw.fc,
+            }
+        end
+
+        while head <= #queue do
+            local item = queue[head]
+            head = head + 1
+            if item.rec then
+                local childQL = ResolveQuestLevel(item.rec, pLevel)
+                if (childQL - pLevel) > -greyThreshold then
+                    local childCopper = self:ComputeEffectiveQuestCopper(item.rec, pLevel, snapshot, profile, false)
+                    local hopMult = 0.85 ^ math.max(0, (item.depth or 1) - 1)
+                    totalCopper = totalCopper + childCopper * hopMult
+                end
+            end
+            local nextDepth = (item.depth or 0) + 1
+            if nextDepth <= 6 and seenChildren < maxNodes then
+                local lists = {}
+                if graphUnlocks and graphUnlocks[item.id] then lists[#lists + 1] = graphUnlocks[item.id] end
+                if preUnlocks and preUnlocks[item.id] then lists[#lists + 1] = preUnlocks[item.id] end
+                for _, list in ipairs(lists) do
+                    for _, cid in ipairs(list) do
+                        if seenChildren >= maxNodes then break end
+                        if type(cid) == "number" and not visited[cid] and not completed[cid] then
+                            visited[cid] = true
+                            local cRec = buildRec(cid)
+                            if cRec and not cRec.isRepeatable and not cRec.isSeasonalEvent and not cRec.isDungeon
+                                and (not cRec.reqFaction or not pFaction or cRec.reqFaction == pFaction)
+                            then
+                                seenChildren = seenChildren + 1
+                                queue[#queue + 1] = { id = cid, depth = nextDepth, rec = cRec }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return math.floor(totalCopper + 0.5)
+    end
+
+    local cap = CR.Compat and CR.Compat.CharacterAPI
+    local isMax = (cap and type(cap.IsMaxLevel) == "function")
+        and (cap:IsMaxLevel(snapshot) == true)
+        or ((tonumber(pLevel) or 1) >= 60)
+    local rawDown = quest.downstreamXP or 0
+    if rawDown <= 0 then return 0 end
+    local qLevel = ResolveQuestLevel(quest, pLevel)
+    if (qLevel - pLevel) <= -greyThreshold then return 0 end
+    return math.floor(rawDown * (isMax and 6 or 1) + 0.5)
+end
+
 function CostModel:IsWorthwhileGreyBridge(quest, playerLevel, snapshot, profile, graph, denomSec, nonGreyDownstreamXP, chainFactor)
     if not quest or quest.isRepeatable or quest.isSeasonalEvent or quest.isDungeon then
         return false
@@ -577,8 +728,11 @@ end
 
 function CostModel:EvaluateMicroNode(node, travelSec, collapsed, snapshot, config, simFreeSlots, holdbackPenalty, contBonus, macroBonus)
     local mode = (config and config.mode) or "auto"
-    local preset = (config and config.autoPreset) or "leveling"
-    local profile = self:GetProfile(preset)
+    local rawPreset = (config and config.autoPreset) or "leveling"
+    local effectivePreset = (CR.Config and CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, rawPreset)) or rawPreset
+    local cap = CR.Compat and CR.Compat.CharacterAPI
+    local isMax = (cap and type(cap.IsMaxLevel) == "function" and cap:IsMaxLevel(snapshot) == true) or false
+    local profile = self:GetProfile(effectivePreset)
     local slot = self:ComputeSlotPressure(snapshot, simFreeSlots, profile)
 
     local kindWeight = 0
@@ -604,7 +758,8 @@ function CostModel:EvaluateMicroNode(node, travelSec, collapsed, snapshot, confi
         local xpPct = (snapshot and snapshot.xpPct) or 0
         local inGroup = (snapshot and snapshot.inGroup == true) == true
 
-        if (node.kind == "turnin" or (node.kind == "objective" and isAct))
+        if not isMax and effectivePreset ~= "gold"
+            and (node.kind == "turnin" or (node.kind == "objective" and isAct))
             and (delta == -5 or (delta == -4 and xpPct >= 0.75))
         then
             decayBonus = -18
@@ -629,7 +784,7 @@ function CostModel:EvaluateMicroNode(node, travelSec, collapsed, snapshot, confi
             end
         end
 
-        if mode == "auto" and preset == "leveling" and (node.kind == "objective" or node.kind == "pickup") then
+        if mode == "auto" and (effectivePreset == "leveling" or effectivePreset == "gold") and (node.kind == "objective" or node.kind == "pickup") then
             if delta >= 4 then
                 levelBias = levelBias + (inGroup and 17.5 or 35)
             end
@@ -743,7 +898,11 @@ function CostModel:FormatPlanBreakdown(plan, snapshot, oracle)
     if type(plan) ~= "table" or type(plan.orderedNodes) ~= "table" or #plan.orderedNodes == 0 then
         return { "CostModel: No active plan steps." }
     end
-    local preset = plan.preset or (CR.Config and CR.Config.Get and CR.Config:Get("autoPreset")) or "leveling"
+    local rawPreset = plan.preset or (CR.Config and CR.Config.Get and CR.Config:Get("autoPreset")) or "leveling"
+    local cap = CR.Compat and CR.Compat.CharacterAPI
+    local isMax = (cap and type(cap.IsMaxLevel) == "function" and cap:IsMaxLevel(snapshot) == true) or false
+    local preset = (CR.Config and CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, rawPreset)) or rawPreset
+    local useGold = isMax or (preset == "gold")
     local profile = self:GetProfile(preset)
     local slot = self:ComputeSlotPressure(snapshot, nil, profile)
     local lines = {
@@ -773,17 +932,24 @@ function CostModel:FormatPlanBreakdown(plan, snapshot, oracle)
             tSec, tMode = oracle:EstimateTravelSeconds(pos, loc, snapshot)
         end
         local rec = n and n.questID and graph and graph.quests and graph.quests[n.questID]
-        local effXP, deltaStr, classStr = 0, "-", ""
+        local effValStr, deltaStr, classStr = useGold and "effGold=0.00g" or "effXP=0", "-", ""
         if rec then
             local isAct = (n.kind == "turnin") or (snapshot and snapshot.activeQuests and snapshot.activeQuests[n.questID] ~= nil)
-            local xpVal, xpMeta = self:ComputeEffectiveQuestXP(rec, pLevel, snapshot, profile, isAct)
-            effXP = math.floor(xpVal + 0.5)
-            deltaStr = string.format("%+d", xpMeta.delta or 0)
+            if useGold then
+                local effCopper = self:ComputeEffectiveQuestCopper(rec, pLevel, snapshot, profile, isAct)
+                effValStr = string.format("effGold=%.2fg", (effCopper or 0) / 10000)
+                local ql = ResolveQuestLevel(rec, pLevel)
+                deltaStr = string.format("%+d", ql - pLevel)
+            else
+                local xpVal, xpMeta = self:ComputeEffectiveQuestXP(rec, pLevel, snapshot, profile, isAct)
+                effValStr = string.format("effXP=%d", math.floor(xpVal + 0.5))
+                deltaStr = string.format("%+d", xpMeta.delta or 0)
+            end
             local cMeta = cqp and cqp:ClassifyQuest(rec, n.questID)
             if cMeta then classStr = " [" .. tostring(cMeta.tier) .. "]" end
         end
-        lines[#lines + 1] = string.format("  %d. %s | travel=%.0fs (%s) | effXP=%d (dLvl=%s)%s",
-            i, tostring(n and n.id), tSec or 0, tostring(tMode), effXP, deltaStr, classStr)
+        lines[#lines + 1] = string.format("  %d. %s | travel=%.0fs (%s) | %s (dLvl=%s)%s",
+            i, tostring(n and n.id), tSec or 0, tostring(tMode), effValStr, deltaStr, classStr)
         if loc then pos = loc end
     end
     return lines

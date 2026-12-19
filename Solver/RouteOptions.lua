@@ -36,6 +36,10 @@ local function InterpolateQuestCopper(qLevel)
 end
 
 local function IsPlayerAtMaxLevel(snapshot)
+    local capApi = CR.Compat and CR.Compat.CharacterAPI
+    if capApi and type(capApi.IsMaxLevel) == "function" then
+        return capApi:IsMaxLevel(snapshot) == true
+    end
     local pLevel = (snapshot and snapshot.level) or 1
     local flavor = (snapshot and snapshot.flavor)
         or (CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor:GetProfile())
@@ -43,7 +47,7 @@ local function IsPlayerAtMaxLevel(snapshot)
     local cap = 60
     if flavor == "retail" then
         cap = (_G.GetMaxPlayerLevel and _G.GetMaxPlayerLevel()) or 80
-    elseif _G.GetMaxPlayerLevel then
+    elseif flavor == "classic" and _G.GetMaxPlayerLevel then
         local ok, m = pcall(_G.GetMaxPlayerLevel)
         if ok and type(m) == "number" and m > 0 then cap = m end
     end
@@ -271,6 +275,7 @@ function RouteOptions:BuildZoneOptions(snapshot, graph, collapsed, clusters, ora
                         pickupCount = 0,
                         totalXP = 0,
                         questCopper = 0,
+                        downCopper = 0,
                         workSec = 0,
                         levelSum = 0,
                         levelCount = 0,
@@ -342,13 +347,20 @@ function RouteOptions:BuildZoneOptions(snapshot, graph, collapsed, clusters, ora
                                 local liveCopper = isActive and QueryLiveQuestRewardCopper(qID) or nil
                                 local estCopper = liveCopper or self:EstimateQuestCopper(qLvl, isMaxLevel, qXP)
                                 bucket.questCopper = bucket.questCopper + estCopper
+                                local dCopper = 0
+                                if cm and cm.ComputeEffectiveDownstreamCopper then
+                                    local dc = cm:ComputeEffectiveDownstreamCopper(qRec, pLevel, snapshot, profile, graph)
+                                    dCopper = math.min(estCopper * 1.5, 0.35 * (dc or 0))
+                                end
+                                bucket.downCopper = bucket.downCopper + dCopper
 
                                 bucket.sampleList[#bucket.sampleList + 1] = {
                                     questID = qID,
                                     name = qRec.name or ("Quest " .. tostring(qID)),
                                     isActive = isActive,
                                     isReady = isReady,
-                                    xp = math.floor(qXP + 0.5),
+                                    xp = isMaxLevel and 0 or math.floor(qXP + 0.5),
+                                    copper = math.floor(estCopper + 0.5),
                                 }
                             end
                         end
@@ -386,13 +398,17 @@ function RouteOptions:BuildZoneOptions(snapshot, graph, collapsed, clusters, ora
             local lootCopper = self:EstimateLootCopperPerSec(avgLevel) * workSec
             local totalCopper = math.floor(bucket.questCopper + lootCopper + 0.5)
             local hours = math.max(1 / 60, totalSec / 3600)
-            local xpPerHour = math.floor((bucket.totalXP / hours) + 0.5)
+            local xpPerHour = isMaxLevel and 0 or math.floor((bucket.totalXP / hours) + 0.5)
             local copperPerHour = math.floor((totalCopper / hours) + 0.5)
 
             table.sort(bucket.sampleList, function(a, b)
                 if a.isReady ~= b.isReady then return a.isReady end
                 if a.isActive ~= b.isActive then return a.isActive end
-                if a.xp ~= b.xp then return a.xp > b.xp end
+                if isMaxLevel then
+                    if (a.copper or 0) ~= (b.copper or 0) then return (a.copper or 0) > (b.copper or 0) end
+                elseif a.xp ~= b.xp then
+                    return a.xp > b.xp
+                end
                 return a.questID < b.questID
             end)
             local samples = {}
@@ -400,8 +416,14 @@ function RouteOptions:BuildZoneOptions(snapshot, graph, collapsed, clusters, ora
                 samples[i] = bucket.sampleList[i]
             end
 
-            local recScore = (xpPerHour + (isMaxLevel and (copperPerHour / 10) or (copperPerHour * 0.05)))
-                / (1 + bestTravel / 600)
+            local recScore
+            if isMaxLevel then
+                recScore = (copperPerHour + math.floor(((bucket.downCopper or 0) / hours) * 0.25))
+                    / (1 + bestTravel / 600)
+            else
+                recScore = (xpPerHour + (copperPerHour * 0.05))
+                    / (1 + bestTravel / 600)
+            end
             if bucket.activeCount > 0 then
                 recScore = recScore * (1.12 + math.min(0.35, bucket.activeCount * 0.06))
             end
@@ -451,7 +473,7 @@ function RouteOptions:BuildZoneOptions(snapshot, graph, collapsed, clusters, ora
                 travelToStartSec = math.floor(bestTravel + 0.5),
                 travelMode = bestMode,
                 durationSec = math.floor(totalSec + 0.5),
-                totalXP = math.floor(bucket.totalXP + 0.5),
+                totalXP = isMaxLevel and 0 or math.floor(bucket.totalXP + 0.5),
                 totalCopper = totalCopper,
                 xpPerHour = xpPerHour,
                 copperPerHour = copperPerHour,
@@ -479,14 +501,14 @@ function RouteOptions:BuildZoneOptions(snapshot, graph, collapsed, clusters, ora
         if opt.travelToStartSec < closestSec then closestSec = opt.travelToStartSec; closestIdx = idx end
     end
     for idx, opt in ipairs(options) do
-        opt.isBestXP = (idx == bestXPIdx)
+        opt.isBestXP = (not isMaxLevel) and (idx == bestXPIdx)
         opt.isBestGold = (idx == bestGoldIdx)
         opt.isClosest = (idx == closestIdx)
         if opt.isSelected then
             opt.tag = "Active Route"
         elseif opt.isCurrentZone then
             opt.tag = "Current Zone"
-        elseif opt.isBestXP then
+        elseif not isMaxLevel and opt.isBestXP then
             opt.tag = "Best XP/hr"
         elseif opt.isBestGold then
             opt.tag = "Best Gold/hr"
@@ -500,6 +522,9 @@ function RouteOptions:BuildZoneOptions(snapshot, graph, collapsed, clusters, ora
     end
 
     local sortBy = opts.sortBy or "recommended"
+    if isMaxLevel and sortBy == "xp" then
+        sortBy = "gold"
+    end
     table.sort(options, function(a, b)
         if a.isSelected ~= b.isSelected then return a.isSelected end
         if sortBy == "xp" then

@@ -263,10 +263,18 @@ function XPBuffBar:GetActionableBonuses()
     local level = (CR.IsSafeNumber and CR.IsSafeNumber(rawLevel) and rawLevel)
         or ((type(rawLevel) == "number" and not (_G.issecretvalue and _G.issecretvalue(rawLevel))) and rawLevel)
         or 1
-    local rawMaxCap = _G.GetMaxPlayerLevel and _G.GetMaxPlayerLevel()
-    local maxCap = (CR.IsSafeNumber and CR.IsSafeNumber(rawMaxCap) and rawMaxCap)
-        or ((type(rawMaxCap) == "number" and not (_G.issecretvalue and _G.issecretvalue(rawMaxCap))) and rawMaxCap)
-        or 60
+    local capApi = CR.Compat and CR.Compat.CharacterAPI
+    local maxCap = (capApi and type(capApi.GetMaxPlayerLevel) == "function" and capApi:GetMaxPlayerLevel())
+        or nil
+    if not maxCap then
+        local rawMaxCap = _G.GetMaxPlayerLevel and _G.GetMaxPlayerLevel()
+        maxCap = (CR.IsSafeNumber and CR.IsSafeNumber(rawMaxCap) and rawMaxCap)
+            or ((type(rawMaxCap) == "number" and not (_G.issecretvalue and _G.issecretvalue(rawMaxCap))) and rawMaxCap)
+            or 60
+    end
+    local isMax = (capApi and type(capApi.IsMaxLevel) == "function")
+        and (capApi:IsMaxLevel({ level = level }) == true)
+        or (level >= maxCap)
     local actionable = {}
     local minWakeSec = nil
     local function noteWake(sec)
@@ -286,7 +294,7 @@ function XPBuffBar:GetActionableBonuses()
         end
     end
 
-    if level >= maxCap then
+    if isMax then
         return actionable, minWakeSec
     end
 
@@ -483,6 +491,19 @@ function XPBuffBar:Refresh(anchorFrame, precomputedBonuses, precomputedMinCD, ex
         f:Hide()
         ReanchorDungeonBannerBelow(false, f, useAnchor, useW)
         return 0
+    end
+
+    local capApi = CR.Compat and CR.Compat.CharacterAPI
+    local isMax = (capApi and type(capApi.IsMaxLevel) == "function" and capApi:IsMaxLevel() == true) or false
+    local onlyLeyLine = (#bonuses > 0)
+    for _, b in ipairs(bonuses) do
+        if b.kind ~= "ley_line" and not (b.key and tostring(b.key):find("ley", 1, true)) then
+            onlyLeyLine = false
+            break
+        end
+    end
+    if f.header and f.header.Text and f.header.Text.SetText then
+        f.header.Text:SetText((isMax or onlyLeyLine) and "Ley Line Buff" or "XP Bonuses")
     end
 
     local inCombat = _G.InCombatLockdown and _G.InCombatLockdown()
