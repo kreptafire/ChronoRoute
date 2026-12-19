@@ -1464,7 +1464,7 @@ function MapLines:TrimPolylineAtArea(pts, primaryArea, outScratch, ptScratch)
             out[outN] = b
         end
     end
-    -- Guarantee terrain lines reach all the way to the golden border at a minimum when ending outside
+    -- Bridge short navmesh-snap gaps to the golden border; never draw long straight cuts across cliffs
     local lastPt = out[outN]
     local lastW = lastPt and ResolvePos2D(lastPt, net) or nil
     if lastW and not IsPointInsidePolygon(lastW.x, lastW.y, verts) then
@@ -1473,9 +1473,11 @@ function MapLines:TrimPolylineAtArea(pts, primaryArea, outScratch, ptScratch)
         if edgeW then
             local dx = edgeW.x - lastW.x
             local dy = edgeW.y - lastW.y
+            local dSq = dx * dx + dy * dy
             local isMap = (lastW.coordSpace == "map" or math.abs(lastW.x) <= 100) and verts[1] and math.abs(verts[1].x) <= 100
             local minGapSq = isMap and (0.02 * 0.02) or (1.0 * 1.0)
-            if (dx * dx + dy * dy) > minGapSq then
+            local maxSnapSq = isMap and ((65 / 40) * (65 / 40)) or (65 * 65)
+            if dSq > minGapSq and dSq <= maxSnapSq then
                 outN = outN + 1
                 out[outN] = edgePt
             end

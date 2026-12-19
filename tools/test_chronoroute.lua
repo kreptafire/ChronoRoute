@@ -24997,4 +24997,103 @@ do
     CR.currentPlan, CR.lastSnapshot = savedPlanG, savedSnapG
 end
 
+-- [Test 148] Tighter Golden Borders, Combined Questie+Blizzard Sources, Outlier Pruning & Interior Smart-Road Routing
+do
+    print("[Test 148] Verifying tighter golden borders, combined Questie+Blizzard sources, outlier pruning & interior smart-road routing...")
+    local guid = CR.Navigation.ObjectiveAreaGuidance
+    local ml = CR.Navigation.MapLines
+
+    -- 148a: Tightened golden border constants
+    assertEq(guid.AREA_CLUSTER_LINK_YARDS, 200, "148a: AREA_CLUSTER_LINK_YARDS must be 200")
+    assertEq(guid.CONTOUR_RADIUS_YARDS, 52, "148a: CONTOUR_RADIUS_YARDS must be 52")
+    assertEq(guid.SINGLE_POINT_RADIUS_YARDS, 62, "148a: SINGLE_POINT_RADIUS_YARDS must be 62")
+    assertEq(guid.NATIVE_POI_SINGLE_RADIUS_YARDS, 36, "148a: NATIVE_POI_SINGLE_RADIUS_YARDS must be 36")
+    assertEq(guid.MIN_AREA_RADIUS_YARDS, 48, "148a: MIN_AREA_RADIUS_YARDS must be 48")
+
+    -- 148b: Combined Questie + Blizzard POI + outlier pruning + interior steerTarget
+    local savedQM148 = guid._questieMapOverride
+    local savedPOI148 = guid.QueryNativeQuestPOI
+    local savedSpawn148 = guid._spawnQueryOverride
+    guid._spawnQueryOverride = function() return nil end
+    guid._questieMapOverride = function(qID)
+        if qID == 99801 then
+            return {
+                -- Main cluster around (50, 50)
+                { uiMapID = 2482, x = 48.0, y = 49.0 },
+                { uiMapID = 2482, x = 49.5, y = 48.0 },
+                { uiMapID = 2482, x = 50.0, y = 50.0 },
+                { uiMapID = 2482, x = 51.0, y = 49.0 },
+                { uiMapID = 2482, x = 51.5, y = 51.0 },
+                { uiMapID = 2482, x = 49.0, y = 51.5 },
+                { uiMapID = 2482, x = 48.5, y = 50.5 },
+                { uiMapID = 2482, x = 50.5, y = 50.5 },
+                -- Isolated cliff outlier ~350y east (8.75 map units)
+                { uiMapID = 2482, x = 59.5, y = 50.0 },
+            }
+        end
+        return {}
+    end
+    guid.QueryNativeQuestPOI = function(_, qID)
+        if qID == 99801 then
+            return { { uiMapID = 2482, instanceID = 1, x = 50.2, y = 50.1, mapX = 50.2, mapY = 50.1, coordSpace = "map", isNativePOI = true } }
+        end
+        return {}
+    end
+    local node148 = {
+        id = "obj:99801:1", kind = "objective", questID = 99801, objectiveKind = "kill",
+        locations = { { uiMapID = 2482, instanceID = 1, x = 50.0, y = 50.0, mapX = 50.0, mapY = 50.0, coordSpace = "map" } },
+    }
+    local pWest148 = { uiMapID = 2482, instanceID = 1, x = 44.0, y = 50.0, mapX = 44.0, mapY = 50.0, coordSpace = "map" }
+    local areas148 = guid:BuildObjectiveAreas(node148, { orderedNodes = { node148 }, graph = { quests = { [99801] = { name = "Combined Border Test" } } } }, pWest148)
+    assertTrue(type(areas148) == "table" and #areas148 == 1, "148b: Isolated cliff outlier must be pruned leaving 1 tight area")
+    assertEq(areas148[1].combinedSources, true, "148b: Agreeing Blizzard POI + Questie dots must set combinedSources=true")
+    assertEq(areas148[1].fromBlizzardPOI, true, "148b: Agreeing Blizzard POI must set fromBlizzardPOI=true")
+    assertTrue(areas148[1].nativePOITarget ~= nil, "148b: nativePOITarget must be preserved on combined area")
+    local stMX = areas148[1].steerTarget and (areas148[1].steerTarget.mapX or areas148[1].steerTarget.x)
+    assertTrue(stMX and math.abs(stMX - 50.2) <= 0.1, "148b: steerTarget must be interior Blizzard POI (~50.2), not western rim dot (got " .. tostring(stMX) .. ")")
+    -- Verify isolated outlier at (59.5, 50.0) is outside contour
+    assertEq(guid:IsPointInArea({ uiMapID = 2482, instanceID = 1, x = 59.5, y = 50.0, mapX = 59.5, mapY = 50.0, coordSpace = "map" }, areas148[1]), false,
+        "148b: Pruned cliff outlier must lie outside golden border")
+
+    -- Without Blizzard POI, steerTarget selects interior medoid spawn closest to center (not western rim)
+    guid.QueryNativeQuestPOI = function() return {} end
+    local areasMedoid = guid:BuildObjectiveAreas(node148, { orderedNodes = { node148 }, graph = { quests = { [99801] = { name = "Medoid Test" } } } }, pWest148)
+    assertTrue(type(areasMedoid) == "table" and #areasMedoid >= 1, "148b: Medoid area must build")
+    local medMX = areasMedoid[1].steerTarget and (areasMedoid[1].steerTarget.mapX or areasMedoid[1].steerTarget.x)
+    assertTrue(medMX and medMX > 49.0 and medMX < 51.0, "148b: Without Blizzard POI, steerTarget must pick interior medoid spawn (~50.0), got " .. tostring(medMX))
+
+    guid._questieMapOverride = savedQM148
+    guid.QueryNativeQuestPOI = savedPOI148
+    guid._spawnQueryOverride = savedSpawn148
+
+    -- 148c: Curved smart road trims cleanly at golden border; huge cliff gaps are NOT bridged straight
+    local sq148 = {
+        questID = 99802, isPrimary = true, uiMapID = 2482, instanceID = 1, radiusYards = 52,
+        center = { x = 5000, y = -2000, instanceID = 1, uiMapID = 2482, _isWorld = true },
+        outline = {
+            { x = 4960, y = -2040, instanceID = 1, uiMapID = 2482, _isWorld = true },
+            { x = 5040, y = -2040, instanceID = 1, uiMapID = 2482, _isWorld = true },
+            { x = 5040, y = -1960, instanceID = 1, uiMapID = 2482, _isWorld = true },
+            { x = 4960, y = -1960, instanceID = 1, uiMapID = 2482, _isWorld = true },
+        },
+    }
+    local curvedRoad = {
+        { x = 5200, y = -2000, instanceID = 1, uiMapID = 2482, _isWorld = true },
+        { x = 5120, y = -2080, instanceID = 1, uiMapID = 2482, _isWorld = true },
+        { x = 5000, y = -2080, instanceID = 1, uiMapID = 2482, _isWorld = true },
+        { x = 5000, y = -2000, instanceID = 1, uiMapID = 2482, _isWorld = true },
+    }
+    local trimmedRoad = ml:TrimPolylineAtArea(curvedRoad, sq148)
+    assertEq(#trimmedRoad, 4, "148c: Curved smart road must retain road bend up to golden border intersection")
+    assertTrue(math.abs(trimmedRoad[4].x - 5000) <= 1.0 and math.abs(trimmedRoad[4].y - (-2040)) <= 1.0,
+        "148c: Road must terminate where road enters south edge of golden border (5000, -2040)")
+
+    local farGapPoly = {
+        { x = 5250, y = -2000, instanceID = 1, uiMapID = 2482, _isWorld = true },
+        { x = 5160, y = -2000, instanceID = 1, uiMapID = 2482, _isWorld = true },
+    }
+    local noJump = ml:TrimPolylineAtArea(farGapPoly, sq148)
+    assertEq(#noJump, 2, "148c: TrimPolylineAtArea must NOT draw a >100y straight cliff jump across unwalkable terrain")
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

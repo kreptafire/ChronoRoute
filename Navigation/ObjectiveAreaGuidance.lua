@@ -10,11 +10,11 @@ Guidance.FALLBACK_AREA_RADIUS = 120
 Guidance.OBJECT_NEARBY_RADIUS = 200
 Guidance.OBJECT_ARRIVAL_RADIUS = 12
 Guidance.RETARGET_HYSTERESIS = 35
-Guidance.AREA_CLUSTER_LINK_YARDS = 230
-Guidance.CONTOUR_RADIUS_YARDS = 85
-Guidance.SINGLE_POINT_RADIUS_YARDS = 95
-Guidance.NATIVE_POI_SINGLE_RADIUS_YARDS = 45
-Guidance.MIN_AREA_RADIUS_YARDS = 70
+Guidance.AREA_CLUSTER_LINK_YARDS = 200
+Guidance.CONTOUR_RADIUS_YARDS = 52
+Guidance.SINGLE_POINT_RADIUS_YARDS = 62
+Guidance.NATIVE_POI_SINGLE_RADIUS_YARDS = 36
+Guidance.MIN_AREA_RADIUS_YARDS = 48
 Guidance.MAX_OBJECTIVE_AREAS = 6
 Guidance.ENTERED_AREA_RADIUS = 155
 
@@ -942,20 +942,74 @@ local function BuildMarchingSquaresContour(cluster, radius)
         if p.y > maxY then maxY = p.y end
     end
 
-    local pad = radius * 1.35
+    local pad = radius * 1.25
     local x0, x1 = minX - pad, maxX + pad
     local y0, y1 = minY - pad, maxY + pad
     local spanX = math.max(x1 - x0, 1e-4)
     local spanY = math.max(y1 - y0, 1e-4)
     local maxSpan = math.max(spanX, spanY)
 
-    local nx = math.max(14, math.min(28, math.floor((spanX / maxSpan) * 24 + 0.5)))
-    local ny = math.max(14, math.min(28, math.floor((spanY / maxSpan) * 24 + 0.5)))
+    local nx = math.max(14, math.min(34, math.floor((spanX / maxSpan) * 28 + 0.5)))
+    local ny = math.max(14, math.min(34, math.floor((spanY / maxSpan) * 28 + 0.5)))
     local dx = spanX / nx
     local dy = spanY / ny
 
+    -- Build MST bridge segments so tight contour radius stays connected across sparse clusters
+    -- without inflating dense areas or filling concave notches.
+    local bridges = {}
+    local nPts = #cluster
+    if nPts >= 2 then
+        local bridgeThreshSq = (1.5 * radius) ^ 2
+        local inTree = { [1] = true }
+        local minDistSq = {}
+        local parent = {}
+        local p1 = cluster[1]
+        for i = 2, nPts do
+            local pi = cluster[i]
+            local ddx, ddy = pi.x - p1.x, pi.y - p1.y
+            minDistSq[i] = ddx * ddx + ddy * ddy
+            parent[i] = 1
+        end
+        for _ = 2, nPts do
+            local bestIdx, bestD = nil, math.huge
+            for i = 2, nPts do
+                if not inTree[i] and minDistSq[i] < bestD then
+                    bestD = minDistSq[i]
+                    bestIdx = i
+                end
+            end
+            if not bestIdx then break end
+            inTree[bestIdx] = true
+            local parIdx = parent[bestIdx]
+            if bestD > bridgeThreshSq and parIdx then
+                local a = cluster[parIdx]
+                local b = cluster[bestIdx]
+                bridges[#bridges + 1] = {
+                    ax = a.x,
+                    ay = a.y,
+                    dx = b.x - a.x,
+                    dy = b.y - a.y,
+                    invLenSq = 1 / bestD,
+                }
+            end
+            local bn = cluster[bestIdx]
+            for i = 2, nPts do
+                if not inTree[i] then
+                    local pi = cluster[i]
+                    local ddx, ddy = pi.x - bn.x, pi.y - bn.y
+                    local dSq = ddx * ddx + ddy * ddy
+                    if dSq < minDistSq[i] then
+                        minDistSq[i] = dSq
+                        parent[i] = bestIdx
+                    end
+                end
+            end
+        end
+    end
+
     -- Sample scalar distance field on (nx+1) x (ny+1) grid (squared dist inner loop, sqrt once per cell corner)
     local val = {}
+    local numBridges = #bridges
     for ix = 0, nx do
         local col = {}
         local gx = x0 + ix * dx
@@ -965,6 +1019,16 @@ local function BuildMarchingSquaresContour(cluster, radius)
             for _, p in ipairs(cluster) do
                 local ddx = gx - p.x
                 local ddy = gy - p.y
+                local dSq = ddx * ddx + ddy * ddy
+                if dSq < bestDSq then bestDSq = dSq end
+            end
+            for bi = 1, numBridges do
+                local br = bridges[bi]
+                local t = ((gx - br.ax) * br.dx + (gy - br.ay) * br.dy) * br.invLenSq
+                if t < 0 then t = 0 elseif t > 1 then t = 1 end
+                local px = br.ax + t * br.dx
+                local py = br.ay + t * br.dy
+                local ddx, ddy = gx - px, gy - py
                 local dSq = ddx * ddx + ddy * ddy
                 if dSq < bestDSq then bestDSq = dSq end
             end
@@ -1152,14 +1216,36 @@ function Guidance:DistanceToArea(pos, area)
     return math.huge, nil
 end
 
+local function SelectInteriorSteerTarget(area)
+    if not area then return nil end
+    if area.nativePOITarget then
+        return area.nativePOITarget
+    end
+    local spawns = area.spawns
+    local center = area.center
+    if type(spawns) == "table" and #spawns > 0 and center then
+        local bestSp, bestD = nil, math.huge
+        for _, sp in ipairs(spawns) do
+            local d = PlanarDist(sp, center)
+            if d < bestD then
+                bestD = d
+                bestSp = sp
+            end
+        end
+        if bestSp then
+            return bestSp
+        end
+    end
+    return center
+end
+
 function Guidance:ReRankAreasForPlayer(areas, playerPos)
     if type(areas) ~= "table" or #areas < 2 or not playerPos then
         return false
     end
     if areas[1] and areas[1].nativePOILocked == true then
-        local _, pt = self:DistanceToArea(playerPos, areas[1])
         areas[1].isPrimary = true
-        areas[1].steerTarget = pt or areas[1].center
+        areas[1].steerTarget = SelectInteriorSteerTarget(areas[1])
         return false
     end
     local dists = {}
@@ -1179,7 +1265,7 @@ function Guidance:ReRankAreasForPlayer(areas, playerPos)
     if bestIdx ~= 1 and (bestDist + self.RETARGET_HYSTERESIS) < curDist then
         local newPrimary = areas[bestIdx]
         newPrimary.isPrimary = true
-        newPrimary.steerTarget = closests[bestIdx] or newPrimary.center
+        newPrimary.steerTarget = SelectInteriorSteerTarget(newPrimary)
         local rest = {}
         for i, area in ipairs(areas) do
             if i ~= bestIdx then
@@ -1199,7 +1285,7 @@ function Guidance:ReRankAreasForPlayer(areas, playerPos)
     end
     for i, area in ipairs(areas) do
         area.isPrimary = (i == 1)
-        area.steerTarget = (i == 1) and (closests[1] or area.center) or nil
+        area.steerTarget = (i == 1) and SelectInteriorSteerTarget(area) or nil
     end
     return false
 end
@@ -1350,6 +1436,31 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
                 fromNativePOI = true
             end
         end
+        -- Combine agreeing Blizzard POIs with Questie spawn clouds for maximum accuracy
+        -- (respect [Test 119] discrepancy threshold for single/pair pins so Blizzard wins when disagreeing)
+        if not fromNativePOI and #rawPoints > 0 and #nativePOIs > 0 then
+            local isNewZoneCombine = (targetUiMapID or 0) >= 2000
+            local combineAgreeRadius = (#rawPoints <= 2) and (isNewZoneCombine and 40 or 60) or 140
+            for _, nPoi in ipairs(nativePOIs) do
+                local minD = math.huge
+                for _, rp in ipairs(rawPoints) do
+                    local d = PlanarDist(nPoi, rp)
+                    if d < minD then minD = d end
+                end
+                if minD <= combineAgreeRadius then
+                    rawPoints[#rawPoints + 1] = {
+                        uiMapID = nPoi.uiMapID or targetUiMapID,
+                        instanceID = (nPoi.instanceID ~= nil) and nPoi.instanceID or targetInstID,
+                        x = nPoi.x,
+                        y = nPoi.y,
+                        mapX = nPoi.mapX or nPoi.x,
+                        mapY = nPoi.mapY or nPoi.y,
+                        coordSpace = nPoi.coordSpace or "map",
+                        _isBlizzardPOI = true,
+                    }
+                end
+            end
+        end
     end
 
     local anchors = {}
@@ -1378,6 +1489,7 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
                     mapY = wp.mapY or pt.mapY,
                     uiMapID = pt.uiMapID or targetUiMapID,
                     instanceID = wpInst,
+                    _isBlizzardPOI = pt._isBlizzardPOI or nil,
                 }
             else
                 useWorld = false
@@ -1401,6 +1513,8 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
                     mapY = my,
                     uiMapID = pt.uiMapID or targetUiMapID,
                     instanceID = (pt.instanceID ~= nil) and pt.instanceID or targetInstID,
+                    coordSpace = "map",
+                    _isBlizzardPOI = pt._isBlizzardPOI or nil,
                 }
             end
         end
@@ -1414,16 +1528,71 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
     local dedupSq = (10 * scaleToUnit) ^ 2
     local deduped = {}
     for _, p in ipairs(normalized) do
-        local dup = false
+        local dup = nil
         for _, q in ipairs(deduped) do
             local dx, dy = p.x - q.x, p.y - q.y
             if (dx * dx + dy * dy) <= dedupSq then
-                dup = true
+                dup = q
                 break
             end
         end
-        if not dup then
+        if dup then
+            if p._isBlizzardPOI then dup._isBlizzardPOI = true end
+        else
             deduped[#deduped + 1] = p
+        end
+    end
+
+    -- Prune isolated Questie cliff outliers from larger spawn clouds (never drop Blizzard POIs)
+    if #deduped >= 8 and not fromNativePOI then
+        local normNativePOIs = {}
+        for _, np in ipairs(nativePOIs or {}) do
+            if useWorld and net and type(net.ToWorldPos) == "function" then
+                local wp = net:ToWorldPos(np)
+                if wp and type(wp.x) == "number" and type(wp.y) == "number"
+                    and ((wp.instanceID ~= nil) and wp.instanceID or 1) == targetInstID
+                then
+                    normNativePOIs[#normNativePOIs + 1] = wp
+                end
+            else
+                local nmx = np.mapX or ((np.coordSpace == "map" or (np.x >= 0 and np.x <= 100)) and np.x) or nil
+                local nmy = np.mapY or ((np.coordSpace == "map" or (np.y >= 0 and np.y <= 100)) and np.y) or nil
+                if type(nmx) == "number" and type(nmy) == "number" then
+                    normNativePOIs[#normNativePOIs + 1] = { x = nmx, y = nmy }
+                end
+            end
+        end
+        local neighborSq = (175 * scaleToUnit) ^ 2
+        local poiKeepSq = (220 * scaleToUnit) ^ 2
+        local kept = {}
+        for i, p in ipairs(deduped) do
+            local keep = p._isBlizzardPOI == true
+            if not keep then
+                for j, q in ipairs(deduped) do
+                    if i ~= j then
+                        local dx, dy = p.x - q.x, p.y - q.y
+                        if (dx * dx + dy * dy) <= neighborSq then
+                            keep = true
+                            break
+                        end
+                    end
+                end
+            end
+            if not keep and #normNativePOIs > 0 then
+                for _, np in ipairs(normNativePOIs) do
+                    local dx, dy = p.x - np.x, p.y - np.y
+                    if (dx * dx + dy * dy) <= poiKeepSq then
+                        keep = true
+                        break
+                    end
+                end
+            end
+            if keep then
+                kept[#kept + 1] = p
+            end
+        end
+        if #kept >= 4 then
+            deduped = kept
         end
     end
 
@@ -1559,12 +1728,19 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
         local radiusYards = (#cluster == 1) and singleRadYards
             or math.max(self.MIN_AREA_RADIUS_YARDS, (maxR / scaleToUnit) + self.CONTOUR_RADIUS_YARDS)
 
+        local nonPoiCount = 0
+        for _, sp in ipairs(cluster) do
+            if not sp._isBlizzardPOI then
+                nonPoiCount = nonPoiCount + 1
+            end
+        end
+        local displaySpawnCount = (nonPoiCount > 0) and nonPoiCount or #cluster
         areas[#areas + 1] = {
             center = centerPt,
             outline = outline,
             spawns = cluster,
             radiusYards = radiusYards,
-            spawnCount = #cluster,
+            spawnCount = displaySpawnCount,
             fromQuestiePins = fromQuestiePins,
             fromNativePOI = fromNativePOI or nil,
             nativePOILocked = fromNativePOI or nil,
@@ -1575,7 +1751,7 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
             uiMapID = targetUiMapID,
             instanceID = targetInstID,
             isPrimary = false,
-            isFocalPOI = (#cluster == 1) or nil,
+            isFocalPOI = (displaySpawnCount == 1) or nil,
             isPrereqItemArea = reqStep ~= nil or nil,
             prereqItemID = reqStep and reqStep.itemID or nil,
             prereqItemName = reqStep and reqStep.itemName or nil,
@@ -1662,6 +1838,8 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
             bestClosestPt = closests[bestPoiIdx] or bestPoiClosest or areas[bestPoiIdx].center
             areas[bestPoiIdx].nativePOILocked = true
             areas[bestPoiIdx].nativePOITarget = primaryNativePOI
+            areas[bestPoiIdx].fromBlizzardPOI = true
+            areas[bestPoiIdx].combinedSources = (areas[bestPoiIdx].fromQuestiePins == true or (areas[bestPoiIdx].spawnCount or 0) > 1) or nil
         elseif bestPoiDist > agreeRadius then
             local poiCoord = primaryNativePOI
             if useWorld and net and type(net.ToWorldPos) == "function" then
@@ -1729,11 +1907,7 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
     else
         ordered = { areas[primaryIdx] }
         ordered[1].isPrimary = true
-        if ordered[1].isFocalPOI == true then
-            ordered[1].steerTarget = ordered[1].nativePOITarget or ordered[1].center
-        else
-            ordered[1].steerTarget = bestClosestPt or ordered[1].center
-        end
+        ordered[1].steerTarget = SelectInteriorSteerTarget(ordered[1])
         for i, a in ipairs(areas) do
             if i ~= primaryIdx then
                 a.isPrimary = false

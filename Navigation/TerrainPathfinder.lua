@@ -1070,7 +1070,39 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
                 end
             end
 
-            -- Snap to walkable green objective border point if interior spawn/object is off-mesh
+            -- Retry without explicit goal height if NPC height landed off-mesh (e.g., booth counter)
+            if toArg.z ~= nil then
+                work()
+                local probeTo = { instanceID = inst, x = toArg.x, y = toArg.y }
+                local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(routeOpts, probeTo, workFrom, true), work)
+                if IsUsableRouteResult(probeRes) then
+                    probeRes._usedApproach = true
+                    return probeRes
+                end
+            end
+
+            -- Probe nearby walkable approach spots around interior/behind-counter NPCs (Ring 1)
+            local offsets = {
+                { ux * 6, uy * 6 },
+                { ux * 12, uy * 12 },
+                { -uy * 8, ux * 8 },
+                { uy * 8, -ux * 8 },
+                { -ux * 8, -uy * 8 },
+                { (ux - uy) * 10, (uy + ux) * 10 },
+            }
+            for _, off in ipairs(offsets) do
+                work()
+                local probeTo = { instanceID = inst, x = toArg.x + off[1], y = toArg.y + off[2] }
+                if hasSurface(probeTo) then
+                    local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(routeOpts, probeTo, workFrom, true), work)
+                    if IsUsableRouteResult(probeRes) then
+                        probeRes._usedApproach = true
+                        return probeRes
+                    end
+                end
+            end
+
+            -- Snap to walkable golden objective border point only if interior POI & Ring 1 are unreachable
             if opts and opts.fallbackGoal then
                 local wFb = (net and net.ToWorldPos and net:ToWorldPos(opts.fallbackGoal)) or opts.fallbackGoal
                 if wFb and type(wFb.x) == "number" and type(wFb.y) == "number" and (wFb.instanceID or inst) == inst then
@@ -1094,38 +1126,6 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
                             fbZlessRes._usedApproach = true
                             return fbZlessRes
                         end
-                    end
-                end
-            end
-
-            -- Retry without explicit goal height if NPC height landed off-mesh (e.g., booth counter)
-            if toArg.z ~= nil then
-                work()
-                local probeTo = { instanceID = inst, x = toArg.x, y = toArg.y }
-                local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(routeOpts, probeTo, workFrom, true), work)
-                if IsUsableRouteResult(probeRes) then
-                    probeRes._usedApproach = true
-                    return probeRes
-                end
-            end
-
-            -- Probe nearby walkable approach spots around indoor/behind-counter NPCs (Ring 1)
-            local offsets = {
-                { ux * 6, uy * 6 },
-                { ux * 12, uy * 12 },
-                { -uy * 8, ux * 8 },
-                { uy * 8, -ux * 8 },
-                { -ux * 8, -uy * 8 },
-                { (ux - uy) * 10, (uy + ux) * 10 },
-            }
-            for _, off in ipairs(offsets) do
-                work()
-                local probeTo = { instanceID = inst, x = toArg.x + off[1], y = toArg.y + off[2] }
-                if hasSurface(probeTo) then
-                    local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(routeOpts, probeTo, workFrom, true), work)
-                    if IsUsableRouteResult(probeRes) then
-                        probeRes._usedApproach = true
-                        return probeRes
                     end
                 end
             end
