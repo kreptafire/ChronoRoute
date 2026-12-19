@@ -1,0 +1,9 @@
+{
+  "name": "chrononav-tools",
+  "private": true,
+  "type": "module",
+  "description": "Clean-room WoW CASC/Recast/CCH NavMesh baking pipeline for ChronoRoute",
+  "dependencies": {
+    "recast-navigation": "^0.44.0"
+  }
+}
