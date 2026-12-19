@@ -5552,6 +5552,9 @@ function EventBus:EnsureEventFrame()
             EventBus:VerifyNpcQuestEligibility("MERCHANT_SHOW")
             return
         elseif event == "AUCTION_HOUSE_SHOW" then
+            if CR.Automation.VendorRouting and CR.Automation.VendorRouting.OnAuctionHouseShow then
+                CR.Automation.VendorRouting:OnAuctionHouseShow()
+            end
             if CR.Automation.MapPOIRouting and CR.Automation.MapPOIRouting.CheckArrival then
                 local pos = (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.GetPosition and CR.Compat.CharacterAPI:GetPosition())
                     or (CR.lastSnapshot and CR.lastSnapshot.position)

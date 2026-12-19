@@ -32,6 +32,11 @@ function VendorAlertBar:EnsureFrame()
             elseif VendorAlertBar._currentAHSig and vr.DismissCurrentAHBanner then
                 vr:DismissCurrentAHBanner(VendorAlertBar._currentAHSig)
             end
+            if vr.IsAHBuyDetourActive and vr:IsAHBuyDetourActive() and vr.CancelAHBuyDetour then
+                vr:CancelAHBuyDetour()
+            elseif VendorAlertBar._currentAHBuySig and vr.DismissCurrentAHBuyBanner then
+                vr:DismissCurrentAHBuyBanner(VendorAlertBar._currentAHBuySig)
+            end
         end
         VendorAlertBar._dismissed = true
         if VendorAlertBar.frame and VendorAlertBar.frame.Hide then
@@ -215,10 +220,74 @@ function VendorAlertBar:EnsureFrame()
         ahBtn.routeBtn:SetScript("OnLeave", function() if _G.GameTooltip then _G.GameTooltip:Hide() end end)
     end
 
+    local ahBuyBtn = S.CreateAlertRowButton(body, {
+        name = "ChronoRouteAHBuyAlertBtn",
+        iconTexture = "Interface\\Icons\\INV_Misc_Coin_02",
+        infoColor = { 0.55, 0.90, 1.00 },
+        height = 32,
+        textRightPad = -28,
+        includeRouteBtn = true,
+    })
+    ahBuyBtn:SetPoint("TOPLEFT", ahBtn, "BOTTOMLEFT", 0, -2)
+    ahBuyBtn:SetPoint("TOPRIGHT", ahBtn, "BOTTOMRIGHT", 0, -2)
+    ahBuyBtn:SetScript("OnClick", function()
+        if CR.UI.InfoPopups and CR.UI.InfoPopups.ToggleVendorPopup then
+            CR.UI.InfoPopups:ToggleVendorPopup("ah_buy")
+        end
+    end)
+    ahBuyBtn:SetScript("OnEnter", function(selfBtn)
+        if _G.GameTooltip and VendorAlertBar._currentAHBuyNode then
+            local node = VendorAlertBar._currentAHBuyNode
+            local vr = CR.Automation and CR.Automation.VendorRouting
+            _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
+            _G.GameTooltip:SetText("Buy Quest Items — " .. tostring(node.auctioneerName or "Auctioneer"))
+            if node.topItemName then
+                local priceStr = (node.topItemTotalCopper and node.topItemTotalCopper > 0 and vr and vr.FormatCopper)
+                    and (" — ~" .. vr:FormatCopper(node.topItemTotalCopper))
+                    or ""
+                local unitStr = (node.topItemUnitCopper and node.topItemUnitCopper > 0 and vr and vr.FormatCopper)
+                    and (" (" .. vr:FormatCopper(node.topItemUnitCopper) .. " ea)")
+                    or ""
+                _G.GameTooltip:AddLine(string.format("Top: %s x%d%s%s", node.topItemName, node.topItemMissing or 1, priceStr, unitStr), 0.7, 0.92, 1.0, true)
+            end
+            if node.totalCostCopper and node.totalCostCopper > 0 and vr and vr.FormatCopper then
+                _G.GameTooltip:AddLine("Est. total: ~" .. vr:FormatCopper(node.totalCostCopper), 1, 0.85, 0.3, true)
+            end
+            _G.GameTooltip:AddLine("Click for full quest shopping list. Use the Route icon on the right to route.", 1, 1, 1, true)
+            _G.GameTooltip:Show()
+        end
+    end)
+    ahBuyBtn:SetScript("OnLeave", function() if _G.GameTooltip then _G.GameTooltip:Hide() end end)
+
+    if ahBuyBtn.routeBtn then
+        ahBuyBtn.routeBtn:SetScript("OnClick", function()
+            local vr = CR.Automation and CR.Automation.VendorRouting
+            if not vr then return end
+            if vr.IsAHBuyDetourActive and vr:IsAHBuyDetourActive() and vr.CancelAHBuyDetour then
+                vr:CancelAHBuyDetour()
+            elseif vr.RequestAHBuyDetour then
+                vr:RequestAHBuyDetour()
+            end
+        end)
+        ahBuyBtn.routeBtn:SetScript("OnEnter", function(selfBtn)
+            if _G.GameTooltip and VendorAlertBar._currentAHBuyNode then
+                local node = VendorAlertBar._currentAHBuyNode
+                local vr = CR.Automation and CR.Automation.VendorRouting
+                local active = vr and vr.IsAHBuyDetourActive and vr:IsAHBuyDetourActive()
+                _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
+                _G.GameTooltip:SetText(active and "Cancel AH Buy Route" or ("Route to " .. tostring(node.auctioneerName or "Auctioneer")), 0.6, 0.9, 1.0)
+                _G.GameTooltip:AddLine("Click to route to the Auction House to buy quest items and auto-resume your route when finished.", 1, 1, 1, true)
+                _G.GameTooltip:Show()
+            end
+        end)
+        ahBuyBtn.routeBtn:SetScript("OnLeave", function() if _G.GameTooltip then _G.GameTooltip:Hide() end end)
+    end
+
     f.button = vBtn
     f.vendorBtn = vBtn
     f.bankBtn = bankBtn
     f.ahBtn = ahBtn
+    f.ahBuyBtn = ahBuyBtn
     f:Hide()
     self.frame = f
     return f
@@ -314,6 +383,37 @@ local function FormatAHRowText(node, ahActive, vr)
     return title, summary .. " — " .. action
 end
 
+local function FormatAHBuyRowText(node, buyActive, vr)
+    local aucName = node.auctioneerName or "Auctioneer"
+    local cnt = node.itemCount or 0
+    local title
+    if buyActive then
+        title = "Routing AH Buy: " .. aucName
+    elseif cnt == 1 and node.topItemName then
+        title = string.format("Buy: %s x%d", node.topItemName, node.topItemMissing or 1)
+    else
+        title = "Buy Quest Items — " .. aucName
+    end
+    local parts = {}
+    if (node.pricedCount or 0) > 0 and (node.totalCostCopper or 0) > 0 and vr and vr.FormatCopper then
+        local costTxt = "~" .. vr:FormatCopper(node.totalCostCopper)
+        if cnt == 1 and node.topItemUnitCopper and node.topItemUnitCopper > 0 then
+            costTxt = costTxt .. " (" .. vr:FormatCopper(node.topItemUnitCopper) .. " ea)"
+        end
+        parts[#parts + 1] = costTxt
+    else
+        parts[#parts + 1] = "Price unknown (scan AH)"
+    end
+    if cnt > 1 then
+        parts[#parts + 1] = string.format("%d items", cnt)
+    end
+    if type(node.distanceYards) == "number" and node.distanceYards < math.huge then
+        parts[#parts + 1] = math.floor(node.distanceYards + 0.5) .. "y"
+    end
+    local action = buyActive and "Routing" or "Click for list"
+    return title, table.concat(parts, " · ") .. " — " .. action
+end
+
 function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
     local f = self:EnsureFrame()
     if not f then return 0 end
@@ -323,6 +423,7 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
         self._currentNode, self._currentSig = nil, nil
         self._currentBankNode = nil
         self._currentAHNode, self._currentAHSig = nil, nil
+        self._currentAHBuyNode, self._currentAHBuySig = nil, nil
         CR.UI.Shared.HideAlertFrame(self, f)
         return 0
     end
@@ -332,6 +433,7 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
         self._currentNode, self._currentSig = nil, nil
         self._currentBankNode = nil
         self._currentAHNode, self._currentAHSig = nil, nil
+        self._currentAHBuyNode, self._currentAHBuySig = nil, nil
         CR.UI.Shared.HideAlertFrame(self, f)
         return 0
     end
@@ -350,17 +452,22 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
     if vr.GetAHBannerRecommendation then
         aNode, aSig, aActive = vr:GetAHBannerRecommendation(snapshot, plan, skippedNodes)
     end
+    local buyNode, buySig, buyActive = nil, nil, false
+    if vr.GetAHBuyBannerRecommendation then
+        buyNode, buySig, buyActive = vr:GetAHBuyBannerRecommendation(snapshot, plan, skippedNodes)
+    end
     local bActive = (vr.IsBankDetourActive and vr:IsBankDetourActive()) == true
 
-    if vNode ~= nil or aNode ~= nil or bActive then
+    if vNode ~= nil or aNode ~= nil or buyNode ~= nil or bActive then
         self._dismissed = false
     end
 
     local alwaysOn = (f.bankBtn ~= nil)
-    if alwaysOn and self._dismissed and not vNode and not aNode and not bActive then
+    if alwaysOn and self._dismissed and not vNode and not aNode and not buyNode and not bActive then
         self._currentNode, self._currentSig = nil, nil
         self._currentBankNode = nil
         self._currentAHNode, self._currentAHSig = nil, nil
+        self._currentAHBuyNode, self._currentAHBuySig = nil, nil
         CR.UI.Shared.HideAlertFrame(self, f)
         return 0
     end
@@ -400,8 +507,9 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
     self._currentNode, self._currentSig = vNode, vSig
     self._currentBankNode = bNode
     self._currentAHNode, self._currentAHSig = aNode, aSig
+    self._currentAHBuyNode, self._currentAHBuySig = buyNode, buySig
 
-    if not vNode and not bNode and not aNode then
+    if not vNode and not bNode and not aNode and not buyNode then
         CR.UI.Shared.HideAlertFrame(self, f)
         return 0
     end
@@ -409,11 +517,13 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
     local vBtn = f.vendorBtn or f.button
     local bankBtn = f.bankBtn
     local ahBtn = f.ahBtn
+    local ahBuyBtn = f.ahBuyBtn
+    local hasAnyAH = (aNode ~= nil) or (buyNode ~= nil)
     local headerText
     if bNode ~= nil then
-        headerText = aNode and "Vendor, Bank & AH" or "Vendor & Bank"
+        headerText = hasAnyAH and "Vendor, Bank & AH" or "Vendor & Bank"
     else
-        headerText = (vNode and aNode) and "Repair & Auction" or (aNode and "Auction House" or "Repair & Sell")
+        headerText = (vNode and hasAnyAH) and "Repair & Auction" or (hasAnyAH and "Auction House" or "Repair & Sell")
     end
 
     local vTitle, vInfo = "", ""
@@ -428,17 +538,26 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
     if aNode and ahBtn then
         aTitle, aInfo = FormatAHRowText(aNode, aActive, vr)
     end
+    local buyTitle, buyInfo = "", ""
+    if buyNode and ahBuyBtn then
+        buyTitle, buyInfo = FormatAHBuyRowText(buyNode, buyActive, vr)
+    end
 
-    local rowsShown = ((vNode and vBtn) and 1 or 0) + ((bNode and bankBtn) and 1 or 0) + ((aNode and ahBtn) and 1 or 0)
-    local totalH = (rowsShown >= 3) and 134 or ((rowsShown == 2) and 98 or 62)
+    local rowsShown = ((vNode and vBtn) and 1 or 0)
+        + ((bNode and bankBtn) and 1 or 0)
+        + ((aNode and ahBtn) and 1 or 0)
+        + ((buyNode and ahBuyBtn) and 1 or 0)
+    local totalH = 26 + (math.max(1, rowsShown) * 36)
     local w = explicitWidth or (anchorFrame and anchorFrame.GetWidth and anchorFrame:GetWidth()) or 0
     local renderSig = table.concat({
         vNode and "1" or "0",
         bNode and "1" or "0",
         aNode and "1" or "0",
+        buyNode and "1" or "0",
         vActive and "1" or "0",
         bActive and "1" or "0",
         aActive and "1" or "0",
+        buyActive and "1" or "0",
         headerText,
         vTitle,
         vInfo,
@@ -446,6 +565,8 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
         bInfo,
         aTitle,
         aInfo,
+        buyTitle,
+        buyInfo,
         tostring(rowsShown),
         tostring(totalH),
         tostring(anchorFrame),
@@ -486,6 +607,7 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
     placeRow(vBtn, vNode ~= nil and vBtn ~= nil, vTitle, vInfo, vActive)
     placeRow(bankBtn, bNode ~= nil and bankBtn ~= nil, bTitle, bInfo, bActive)
     placeRow(ahBtn, aNode ~= nil and ahBtn ~= nil, aTitle, aInfo, aActive)
+    placeRow(ahBuyBtn, buyNode ~= nil and ahBuyBtn ~= nil, buyTitle, buyInfo, buyActive)
 
     f:SetHeight(totalH)
     f:Show()

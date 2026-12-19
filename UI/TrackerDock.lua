@@ -349,6 +349,39 @@ function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
             return "At: " .. placePart
         end
     elseif node.kind == "objective" then
+        local vr = CR.Automation and CR.Automation.VendorRouting
+        local lc = CR.Graph and CR.Graph.LiveCollapse
+        local ahLine = nil
+        if node.itemID and vr and vr.GetAuctionatorPrices and vr.FormatCopper then
+            local ahUnit = vr:GetAuctionatorPrices(node.itemID)
+            if type(ahUnit) == "number" and ahUnit > 0 then
+                local need = (node.itemCount and node.itemCount > 0 and node.itemCount) or (lc and lc.GetRequiredItemCount and lc:GetRequiredItemCount(node, rec)) or 1
+                local have = (lc and lc.GetBagItemCount and lc:GetBagItemCount(node.itemID, snapshot)) or 0
+                local missing = math.max(0, need - have)
+                if missing > 0 then
+                    ahLine = string.format("~%s · %s ea", vr:FormatCopper(ahUnit * missing), vr:FormatCopper(ahUnit))
+                end
+            end
+        end
+        if node.isCraftOrBuyItem == true then
+            local itemName = nil
+            if node.itemID then
+                if _G.C_Item and type(_G.C_Item.GetItemNameByID) == "function" then
+                    local ok, n = pcall(_G.C_Item.GetItemNameByID, node.itemID)
+                    if ok and type(n) == "string" and n ~= "" then itemName = n end
+                end
+                if not itemName and type(_G.GetItemInfo) == "function" then
+                    local ok, n = pcall(_G.GetItemInfo, node.itemID)
+                    if ok and type(n) == "string" and n ~= "" then itemName = n end
+                end
+            end
+            local ahSuffix = ahLine and (" (craft or AH: " .. ahLine .. ")") or " (craft or Auction House)"
+            local hint = itemName and ("Obtain " .. itemName .. ahSuffix) or ("Obtain required item" .. ahSuffix)
+            return placePart and (hint .. "\nAt: " .. placePart) or hint
+        end
+        if ahLine then
+            return placePart and ("Area: " .. placePart .. "\nAH option: " .. ahLine) or ("AH option: " .. ahLine)
+        end
         if placePart then
             return "Area: " .. placePart
         end
@@ -428,6 +461,20 @@ function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
         return placePart and (line1 .. "\nAt: " .. placePart) or line1
     elseif node.kind == "auction" then
         local vr = CR.Automation and CR.Automation.VendorRouting
+        if node.isQuestBuy == true then
+            local lines = {}
+            if node.topItemName then
+                local costStr = (node.topItemTotalCopper and node.topItemTotalCopper > 0 and vr and vr.FormatCopper)
+                    and (" (~" .. vr:FormatCopper(node.topItemTotalCopper) .. ")")
+                    or ""
+                lines[#lines + 1] = string.format("Buy: %s x%d%s", node.topItemName, node.topItemMissing or 1, costStr)
+            end
+            if (node.itemCount or 0) > 1 and (node.totalCostCopper or 0) > 0 and vr and vr.FormatCopper then
+                lines[#lines + 1] = string.format("Est. total: ~%s (%d items)", vr:FormatCopper(node.totalCostCopper), node.itemCount)
+            end
+            if placePart then lines[#lines + 1] = "At: " .. placePart end
+            return (#lines > 0) and table.concat(lines, "\n") or "Buy required quest items at the Auction House"
+        end
         local gainStr = (vr and vr.FormatCopper and vr:FormatCopper(node.totalGainCopper)) or "profit"
         local line1 = string.format("%d item%s (+%s over vendor)",
             node.itemCount or 0, (node.itemCount or 0) == 1 and "" or "s", gainStr)
@@ -449,22 +496,6 @@ function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
         return "Click POI again or Skip to cancel"
     elseif node.kind == "discover_fp" then
         return placePart and ("At: " .. placePart) or nil
-    elseif node.kind == "objective" and node.isCraftOrBuyItem == true then
-        local itemName = nil
-        if node.itemID then
-            if _G.C_Item and type(_G.C_Item.GetItemNameByID) == "function" then
-                local ok, n = pcall(_G.C_Item.GetItemNameByID, node.itemID)
-                if ok and type(n) == "string" and n ~= "" then itemName = n end
-            end
-            if not itemName and type(_G.GetItemInfo) == "function" then
-                local ok, n = pcall(_G.GetItemInfo, node.itemID)
-                if ok and type(n) == "string" and n ~= "" then itemName = n end
-            end
-        end
-        local hint = itemName
-            and ("Obtain " .. itemName .. " (craft or Auction House)")
-            or "Obtain required item (craft or Auction House)"
-        return placePart and (hint .. "\nAt: " .. placePart) or hint
     end
     return placePart
 end
@@ -667,6 +698,14 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot, plan)
         return "|cff66ee99Buy Recipe:|r " .. tostring(node.recipeName or "Pattern")
     elseif node.kind == "auction" then
         local vr = CR.Automation and CR.Automation.VendorRouting
+        if node.isQuestBuy == true then
+            local cnt = node.itemCount or 0
+            local costPart = ((node.pricedCount or 0) > 0 and (node.totalCostCopper or 0) > 0 and vr and vr.FormatCopper)
+                and (", ~" .. vr:FormatCopper(node.totalCostCopper))
+                or ""
+            return string.format("|cff66ddffBuy at AH:|r %s (%d quest item%s%s)",
+                tostring(node.auctioneerName or "Auctioneer"), cnt, cnt == 1 and "" or "s", costPart)
+        end
         local gainStr = (vr and vr.FormatCopper and vr:FormatCopper(node.totalGainCopper)) or "profit"
         return string.format("|cffffd200Auction House:|r %s (%d items, +%s)",
             tostring(node.auctioneerName or "Auctioneer"), node.itemCount or 0, gainStr)

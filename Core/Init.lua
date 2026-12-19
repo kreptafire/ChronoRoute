@@ -956,6 +956,28 @@ function CR:HandleSlashCommand(raw)
         local vr = self.Automation and self.Automation.VendorRouting
         if not vr then
             self:Print("VendorRouting unavailable.")
+        elseif arg and arg:lower() == "buy" then
+            if vr.IsAHBuyDetourActive and vr:IsAHBuyDetourActive() then
+                vr:CancelAHBuyDetour()
+                self:Print("Cancelled AH quest-buy detour; resuming quest route.")
+            elseif vr.RequestAHBuyDetour then
+                local buySum = vr.ScanQuestAHBuyItems and vr:ScanQuestAHBuyItems(self.lastSnapshot, self.currentPlan)
+                if not buySum or (buySum.itemCount or 0) == 0 then
+                    self:Print("No buyable quest items currently needed.")
+                else
+                    vr:RequestAHBuyDetour()
+                    local parts = {}
+                    for i = 1, math.min(5, #buySum.items) do
+                        local it = buySum.items[i]
+                        if it.totalCopper and it.totalCopper > 0 then
+                            parts[#parts + 1] = string.format("%s x%d (~%s)", it.name, it.missing, vr:FormatCopper(it.totalCopper))
+                        else
+                            parts[#parts + 1] = string.format("%s x%d", it.name, it.missing)
+                        end
+                    end
+                    self:Print("Routing to AH for quest items: " .. table.concat(parts, ", "))
+                end
+            end
         elseif arg and arg:lower() == "go" then
             if vr.IsAHDetourActive and vr:IsAHDetourActive() then
                 vr:CancelAHDetour()

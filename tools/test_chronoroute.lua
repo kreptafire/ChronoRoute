@@ -29409,9 +29409,13 @@ do
         o.GetScript = function(s, k) return s._scripts[k] end
         o.CreateFontString = function() return MakeMockOpt() end
         o.CreateTexture = function() return MakeMockOpt() end
-        o.Text = { SetText = noop }
-        o.TitleText = { SetText = noop }
-        setmetatable(o, { __index = function() return noop end })
+        local txtObj = { _text = "", SetText = function(s, t) s._text = tostring(t or "") end, GetText = function(s) return s._text end, SetJustifyH = noop, SetWordWrap = noop, SetTextColor = noop, SetPoint = noop, SetAllPoints = noop, Show = noop, Hide = noop }
+        o.Text = txtObj
+        o.TitleText = txtObj
+        setmetatable(o, { __index = function(_, k)
+            if k == "MinimizeButton" or k == "CloseButton" then return nil end
+            return noop
+        end })
         return o
     end
     _G.UIParent = MakeMockOpt()
@@ -29542,6 +29546,196 @@ do
     assertEq(objNode.locations[1].uiMapID, 1453, "177c: obj:92749:1 fallback anchor must be Stormwind (1453)")
     assertTrue(idxTurn and idx92753 and idxEnt and idxObj < idxTurn and idxTurn < idx92753 and idx92753 < idxEnt,
         "177c: Order must be obj:92749:1 -> turnin:92749 -> pickup:92753 -> dungeon:1581")
+end
+
+-- =========================================================================
+-- Test 178: Auction House Quest-Item Buy Option & Latest Gold Price
+-- =========================================================================
+print("[Test 178] Auction House quest-item buying option & latest Auctionator gold price")
+do
+    local vr = assert(CR.Automation and CR.Automation.VendorRouting, "178: VendorRouting required")
+    local vab = assert(CR.UI and CR.UI.VendorAlertBar, "178: VendorAlertBar required")
+    local ip = assert(CR.UI and CR.UI.InfoPopups, "178: InfoPopups required")
+    local td = assert(CR.UI and CR.UI.TrackerDock, "178: TrackerDock required")
+    local savedAuc = _G.Auctionator
+    local savedCItem = _G.C_Item
+    local savedGetItemInfo = _G.GetItemInfo
+    local savedCF = _G.CreateFrame
+    local savedUI = _G.UIParent
+    local savedVABFrame = vab.frame
+    local savedVFrame = ip.vendorFrame
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedBuyDetour = vr._userRequestedAHBuyDetour
+    local savedAHDetour = vr._userRequestedAHDetour
+    local savedVDetour = vr._userRequestedDetour
+    local savedBDetour = vr._userRequestedBankDetour
+    local savedRecentAH = vr._recentAHVisitUntil
+    local savedEnableAuc = CR.Config:Get("enableAuctionatorPricing")
+
+    CR.Config:Set("enableAuctionatorPricing", true)
+    vr._userRequestedAHBuyDetour = false
+    vr._userRequestedAHDetour = false
+    vr._userRequestedDetour = false
+    vr._userRequestedBankDetour = false
+    vr._dismissedAHBuySig = nil
+    vr._recentAHVisitUntil = 0
+
+    _G.Auctionator = {
+        API = {
+            v1 = {
+                GetAuctionPriceByItemID = function(_, id)
+                    if id == 4358 then return 3000 end -- 30s each -> 4x = 1g 20s
+                    if id == 2592 then return 500 end  -- 5s each
+                    return nil
+                end,
+                GetAuctionAgeByItemID = function(_, id)
+                    if id == 4358 then return 0 end -- today
+                    if id == 2592 then return 2 end -- 2d ago
+                    return nil
+                end,
+                GetVendorPriceByItemID = function() return 50 end,
+            },
+        },
+    }
+    _G.C_Item = {
+        GetItemInfo = function(id)
+            if id == 4358 then return "Rough Dynamite", "|Hitem:4358|h[Rough Dynamite]|h", 1, 10, 1, "Trade Goods", "Explosives", 20, "", 133716, 50, 7, 1, 0 end
+            if id == 99991 then return "Soulbound Quest Relic", "|Hitem:99991|h[Relic]|h", 1, 1, 1, "Quest", "Quest", 1, "", 134400, 0, 12, 0, 1 end
+            return nil
+        end,
+        GetItemNameByID = function(id) return id == 4358 and "Rough Dynamite" or nil end,
+        GetItemIconByID = function(id) return id == 4358 and 133716 or nil end,
+    }
+    _G.GetItemInfo = _G.C_Item.GetItemInfo
+
+    local mockPlan = {
+        graph = {
+            quests = {
+                [92749] = {
+                    questID = 92749, name = "A Dynamite Plan", isDungeon = false,
+                    objectives = { { index = 1, kind = "loot", itemID = 4358, itemCount = 4, locations = {} } },
+                },
+                [99992] = {
+                    questID = 99992, name = "Soulbound Step", isDungeon = false,
+                    objectives = { { index = 1, kind = "loot", itemID = 99991, itemCount = 1, locations = { { uiMapID = 1429, mapX = 50, mapY = 50 } } } },
+                },
+            },
+        },
+        orderedNodes = {
+            { id = "obj:92749:1", kind = "objective", questID = 92749, itemID = 4358, itemCount = 4, isCraftOrBuyItem = true, locations = { { uiMapID = 1453, mapX = 61.88, mapY = 30.56 } } },
+            { id = "obj:99992:1", kind = "objective", questID = 99992, itemID = 99991, itemCount = 1, locations = { { uiMapID = 1429, mapX = 50, mapY = 50 } } },
+        },
+    }
+    local mockSnap = {
+        flavor = "forever", faction = "Alliance", level = 20,
+        position = { uiMapID = 1453, instanceID = 0, mapX = 60.0, mapY = 70.0, x = -8800, y = 600 },
+        bagItems = {},
+        activeQuests = {
+            [92749] = { questID = 92749, title = "A Dynamite Plan", isComplete = false, objectives = { { numRequired = 4, numFulfilled = 0, finished = false } } },
+            [99992] = { questID = 99992, title = "Soulbound Step", isComplete = false, objectives = { { numRequired = 1, numFulfilled = 0, finished = false } } },
+        },
+    }
+    CR.currentPlan = mockPlan
+    CR.lastSnapshot = mockSnap
+
+    -- 178a: ScanQuestAHBuyItems finds Rough Dynamite x4 at 1g 20s (today), skips soulbound quest item 99991
+    local buySum = vr:ScanQuestAHBuyItems(mockSnap, mockPlan)
+    assertEq(buySum.itemCount, 1, "178a: Should find exactly 1 buyable quest item")
+    assertEq(buySum.items[1].itemID, 4358, "178a: Item must be Rough Dynamite (4358)")
+    assertEq(buySum.items[1].missing, 4, "178a: Missing count must be 4")
+    assertEq(buySum.items[1].unitCopper, 3000, "178a: Unit price must be 3000c (30s)")
+    assertEq(buySum.items[1].totalCopper, 12000, "178a: Total price must be 12000c (1g 20s)")
+    assertEq(vr:FormatPriceAge(buySum.items[1].ageDays), "today", "178a: Price age 0 must format as 'today'")
+
+    -- 178b: EvaluateQuestAHBuyNeed picks Auctioneer Fitch in Stormwind
+    local buyNode = vr:EvaluateQuestAHBuyNeed(mockSnap, mockPlan, {})
+    assertTrue(buyNode ~= nil and buyNode.kind == "auction" and buyNode.isQuestBuy == true, "178b: Must return auction_buy node")
+    assertEq(buyNode.npcID, 8719, "178b: Nearest Alliance Auctioneer in Stormwind must be Fitch (8719)")
+    assertEq(buyNode.totalCostCopper, 12000, "178b: Node totalCostCopper must be 12000")
+
+    -- 178c: TrackerDock line & tip display gold price
+    local line = td:FormatNodeLine(buyNode, mockPlan.graph, mockSnap, mockPlan)
+    assertTrue(line:find("Buy at AH:", 1, true) ~= nil and line:find("1g 20s", 1, true) ~= nil, "178c: FormatNodeLine must show 'Buy at AH:' and '1g 20s'")
+    local objTip = td:ResolveLocationDetails(mockPlan.orderedNodes[1], mockPlan.graph, mockSnap)
+    assertTrue(objTip and objTip:find("1g 20s", 1, true) ~= nil and objTip:find("30s ea", 1, true) ~= nil, "178c: Objective tip must show latest AH price")
+
+    -- 178d: Mock UI for VendorAlertBar (3 rows: Vendor + Bank + Buy Quest Items) and InfoPopups ah_buy tab
+    local function MakeMockFrame()
+        local o = { _shown = false, _text = "", _w = 240, _h = 32, _lvl = 1, _scripts = {} }
+        local noop = function() end
+        o.Show = function(s) s._shown = true end
+        o.Hide = function(s) s._shown = false end
+        o.IsShown = function(s) return s._shown end
+        o.SetSize = function(s, w, h) s._w = w; s._h = h end
+        o.SetWidth = function(s, w) s._w = w end
+        o.SetHeight = function(s, h) s._h = h end
+        o.GetWidth = function(s) return s._w end
+        o.GetHeight = function(s) return s._h end
+        o.SetText = function(s, t) s._text = tostring(t or "") end
+        o.GetText = function(s) return s._text end
+        o.SetFrameLevel = function(s, l) s._lvl = l end
+        o.GetFrameLevel = function(s) return s._lvl end
+        o.SetScript = function(s, k, fn) s._scripts[k] = fn end
+        o.GetScript = function(s, k) return s._scripts[k] end
+        o.CreateTexture = function() return MakeMockFrame() end
+        o.CreateFontString = function() return MakeMockFrame() end
+        local txtObj = { _text = "", SetText = function(s, t) s._text = tostring(t or "") end, GetText = function(s) return s._text end, SetJustifyH = noop, SetWordWrap = noop, SetTextColor = noop, SetPoint = noop, SetAllPoints = noop, Show = noop, Hide = noop }
+        o.Text = txtObj
+        o.TitleText = txtObj
+        setmetatable(o, { __index = function(_, k)
+            if k == "MinimizeButton" or k == "CloseButton" then return nil end
+            return noop
+        end })
+        return o
+    end
+    _G.UIParent = MakeMockFrame()
+    _G.CreateFrame = function() return MakeMockFrame() end
+    vab.frame = nil
+    ip.vendorFrame = nil
+    local savedAhScan = vr.ScanBagsForAuctionItems
+    vr.ScanBagsForAuctionItems = function() return { itemCount = 0, items = {}, totalGainCopper = 0 } end
+
+    local h = vab:Refresh(nil, mockSnap, mockPlan)
+    assertEq(h, 137, "178d: Vendor + Bank + AH Buy (3 rows) height must be 137")
+    assertTrue(vab.frame.ahBuyBtn and vab.frame.ahBuyBtn:IsShown(), "178d: ahBuyBtn must be visible")
+    assertTrue(vab.frame.ahBuyBtn.infoTxt:GetText():find("1g 20s", 1, true) ~= nil, "178d: ahBuyBtn info must display '~1g 20s'")
+
+    -- Clicking ahBuyBtn.routeBtn activates detour & prepends auction_buy node
+    vab.frame.ahBuyBtn.routeBtn:GetScript("OnClick")(vab.frame.ahBuyBtn.routeBtn)
+    assertEq(vr:IsAHBuyDetourActive(), true, "178e: Clicking routeBtn must activate AHBuy detour")
+    vr:InjectVendorStep(mockPlan, mockSnap, {})
+    assertEq(mockPlan.orderedNodes[1].kind, "auction", "178e: InjectVendorStep must prepend auction_buy step")
+    assertEq(mockPlan.orderedNodes[1].isQuestBuy, true, "178e: Prepended step must have isQuestBuy=true")
+
+    -- InfoPopups ah_buy tab displays shopping list + latest gold price + age
+    assertTrue(ip:ShowVendorPopup("ah_buy"), "178f: ShowVendorPopup('ah_buy') must succeed")
+    assertEq(ip._vendorTab, "ah_buy", "178f: Active tab must be ah_buy")
+    assertTrue(ip.vendorFrame.rows[1].titleTxt:GetText():find("Rough Dynamite x4", 1, true) ~= nil, "178f: Row title must show Rough Dynamite x4")
+    assertTrue(ip.vendorFrame.rows[1].subTxt:GetText():find("30s ea", 1, true) ~= nil and ip.vendorFrame.rows[1].subTxt:GetText():find("today", 1, true) ~= nil, "178f: Row subtitle must show unit price and age")
+    assertTrue(ip.vendorFrame.rows[1].rightTxt:GetText():find("1g 20s", 1, true) ~= nil, "178f: Row right text must show total gold price")
+
+    -- Closing AH clears detour & resumes quest route
+    vr:OnAuctionHouseClosed()
+    assertEq(vr:IsAHBuyDetourActive(), false, "178g: OnAuctionHouseClosed must clear AHBuy detour")
+
+    -- Restore
+    vr.ScanBagsForAuctionItems = savedAhScan
+    vr._userRequestedAHBuyDetour = savedBuyDetour
+    vr._userRequestedAHDetour = savedAHDetour
+    vr._userRequestedDetour = savedVDetour
+    vr._userRequestedBankDetour = savedBDetour
+    vr._recentAHVisitUntil = savedRecentAH
+    CR.Config:Set("enableAuctionatorPricing", savedEnableAuc)
+    _G.Auctionator = savedAuc
+    _G.C_Item = savedCItem
+    _G.GetItemInfo = savedGetItemInfo
+    _G.CreateFrame = savedCF
+    _G.UIParent = savedUI
+    vab.frame = savedVABFrame
+    ip.vendorFrame = savedVFrame
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

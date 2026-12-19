@@ -38,6 +38,8 @@ VendorRouting._userRequestedDetour = false
 VendorRouting._dismissedSig = nil
 VendorRouting._userRequestedAHDetour = false
 VendorRouting._dismissedAHSig = nil
+VendorRouting._userRequestedAHBuyDetour = false
+VendorRouting._dismissedAHBuySig = nil
 VendorRouting._recentAHVisitUntil = 0
 VendorRouting._userRequestedBankDetour = false
 
@@ -120,6 +122,46 @@ function VendorRouting:GetAuctionatorPrices(itemID, itemLink)
         end
     end
     return ahUnit, vendorUnit
+end
+
+function VendorRouting:GetAuctionatorPriceAge(itemID, itemLink)
+    if not self:IsAuctionatorAvailable() then
+        return nil
+    end
+    local api = _G.Auctionator.API.v1
+    if type(itemLink) == "string" and itemLink ~= "" and type(api.GetAuctionAgeByItemLink) == "function" then
+        local ok, age = pcall(api.GetAuctionAgeByItemLink, "ChronoRoute", itemLink)
+        if ok and type(age) == "number" and age >= 0 then
+            return math.floor(age)
+        end
+    end
+    if type(itemID) == "number" and itemID > 0 and type(api.GetAuctionAgeByItemID) == "function" then
+        local ok, age = pcall(api.GetAuctionAgeByItemID, "ChronoRoute", itemID)
+        if ok and type(age) == "number" and age >= 0 then
+            return math.floor(age)
+        end
+    end
+    return nil
+end
+
+function VendorRouting:FormatPriceAge(ageDays)
+    if type(ageDays) ~= "number" or ageDays < 0 then return nil end
+    local d = math.floor(ageDays)
+    if d == 0 then return "today" end
+    return string.format("%dd ago", d)
+end
+
+function VendorRouting:SearchItemInAuctionator(itemName)
+    if type(itemName) ~= "string" or itemName == "" then return false end
+    local ahOpen = (_G.AuctionHouseFrame and _G.AuctionHouseFrame.IsShown and _G.AuctionHouseFrame:IsShown())
+        or (_G.AuctionFrame and _G.AuctionFrame.IsShown and _G.AuctionFrame:IsShown())
+    if not ahOpen then return false end
+    local api = _G.Auctionator and _G.Auctionator.API and _G.Auctionator.API.v1
+    if type(api) ~= "table" or type(api.MultiSearchExact) ~= "function" then
+        return false
+    end
+    local ok = pcall(api.MultiSearchExact, "ChronoRoute", { itemName })
+    return ok == true
 end
 
 function VendorRouting:EvaluateItemAuctionProfit(itemID, itemLink, stackCount, quality, isBound, classID, subClassID, ahCutPct)
@@ -722,6 +764,7 @@ function VendorRouting:RequestBankDetour()
     self._userRequestedBankDetour = true
     self._userRequestedDetour = false
     self._userRequestedAHDetour = false
+    self._userRequestedAHBuyDetour = false
     self:ApplyDetourFastPath("bank_quick_click")
     return true
 end
@@ -740,6 +783,7 @@ function VendorRouting:RequestAHDetour()
     self._userRequestedAHDetour = true
     self._userRequestedDetour = false
     self._userRequestedBankDetour = false
+    self._userRequestedAHBuyDetour = false
     self._dismissedAHSig = nil
     self._recentAHVisitUntil = 0
     self:ApplyDetourFastPath("ah_banner_click")
@@ -756,6 +800,31 @@ function VendorRouting:DismissCurrentAHBanner(sig)
     self._dismissedAHSig = sig
 end
 
+function VendorRouting:IsAHBuyDetourActive()
+    return self._userRequestedAHBuyDetour == true
+end
+
+function VendorRouting:RequestAHBuyDetour()
+    self._userRequestedAHBuyDetour = true
+    self._userRequestedDetour = false
+    self._userRequestedAHDetour = false
+    self._userRequestedBankDetour = false
+    self._dismissedAHBuySig = nil
+    self._recentAHVisitUntil = 0
+    self:ApplyDetourFastPath("ah_buy_banner_click")
+    return true
+end
+
+function VendorRouting:CancelAHBuyDetour()
+    self._userRequestedAHBuyDetour = false
+    self:ApplyDetourFastPath("ah_buy_banner_cancel")
+    return true
+end
+
+function VendorRouting:DismissCurrentAHBuyBanner(sig)
+    self._dismissedAHBuySig = sig
+end
+
 function VendorRouting:IsDetourActive()
     return self._userRequestedDetour == true
 end
@@ -764,6 +833,7 @@ function VendorRouting:RequestVendorDetour()
     self._userRequestedDetour = true
     self._userRequestedAHDetour = false
     self._userRequestedBankDetour = false
+    self._userRequestedAHBuyDetour = false
     self._dismissedSig = nil
     self._recentMerchantVisitUntil = 0
     self:ApplyDetourFastPath("vendor_banner_click")
@@ -1416,11 +1486,294 @@ end
 
 local function BuildBannerSig(node)
     if not node then return nil end
+    if node.kind == "auction" and node.isQuestBuy then
+        local costSilver = math.floor(((node.totalCostCopper or 0) + 50) / 100)
+        return string.format("buy:%s:%s:%d:%d", tostring(node.id), tostring(node.itemCount or 0), node.pricedCount or 0, costSilver)
+    end
     if node.kind == "auction" then
         local gainSilver = math.floor(((node.totalGainCopper or 0) + 50) / 100)
         return string.format("%s:%s:%s:%s:%d", tostring(node.id), node.urgent and "1" or "0", tostring(node.reason or ""), tostring(node.itemCount or ""), gainSilver)
     end
     return string.format("%s:%s:%s:%s", tostring(node.id), node.urgent and "1" or "0", tostring(node.reason or ""), tostring(node.itemCount or ""))
+end
+
+local function LookupItemMeta(itemID)
+    local name, link, quality, icon, classID, subClassID, bindType
+    local getInfo = (_G.C_Item and _G.C_Item.GetItemInfo) or _G.GetItemInfo
+    if type(getInfo) == "function" then
+        local ok, n, l, q, _, _, _, _, _, _, tex, _, cid, scid, bt = pcall(getInfo, itemID)
+        if ok then
+            name, link, quality, icon, classID, subClassID, bindType = n, l, q, tex, cid, scid, bt
+        end
+    end
+    if (not name or name == "") and _G.C_Item and type(_G.C_Item.GetItemNameByID) == "function" then
+        local ok, n = pcall(_G.C_Item.GetItemNameByID, itemID)
+        if ok and type(n) == "string" and n ~= "" then name = n end
+    end
+    if not icon and _G.C_Item and type(_G.C_Item.GetItemIconByID) == "function" then
+        local ok, tex = pcall(_G.C_Item.GetItemIconByID, itemID)
+        if ok then icon = tex end
+    end
+    return name, link, quality, icon, classID, subClassID, bindType
+end
+
+function VendorRouting:ScanQuestAHBuyItems(snapshot, plan)
+    local snap = snapshot or CR.lastSnapshot or {}
+    local curPlan = plan or CR.currentPlan
+    local graph = curPlan and curPlan.graph
+    local lc = CR.Graph and CR.Graph.LiveCollapse
+    local byItem = {}
+    local orderedItemIDs = {}
+
+    local function getBagCount(itemID)
+        if lc and lc.GetBagItemCount then
+            return lc:GetBagItemCount(itemID, snap) or 0
+        end
+        if snap.bagItems and snap.bagItems[itemID] ~= nil then
+            return tonumber(snap.bagItems[itemID]) or 0
+        end
+        local gc = (_G.C_Item and _G.C_Item.GetItemCount) or _G.GetItemCount
+        if type(gc) == "function" then
+            local ok, cnt = pcall(gc, itemID)
+            if ok and type(cnt) == "number" then return cnt end
+        end
+        return 0
+    end
+
+    local function addCandidate(itemID, need, have, questID, questName, isCraftOrBuy, isImmediate)
+        if type(itemID) ~= "number" or itemID <= 0 then return end
+        local req = math.max(1, tonumber(need) or 1)
+        local cur = math.max(0, tonumber(have) or 0)
+        local missing = req - cur
+        if missing <= 0 then return end
+
+        local name, link, quality, icon, classID, subClassID, bindType = LookupItemMeta(itemID)
+        local ahUnit = self:GetAuctionatorPrices(itemID, link)
+        local hasPrice = (type(ahUnit) == "number" and ahUnit > 0)
+        -- Exclude soulbound/quest-only items unless Auctionator has a real market price or it is marked craft/buy
+        if (classID == 12 or bindType == 1) and not hasPrice and not isCraftOrBuy then
+            return
+        end
+        if not hasPrice and not isCraftOrBuy then
+            return
+        end
+
+        local ex = byItem[itemID]
+        if not ex then
+            local ageDays = hasPrice and self:GetAuctionatorPriceAge(itemID, link) or nil
+            ex = {
+                itemID = itemID,
+                name = name or ("Item #" .. tostring(itemID)),
+                itemLink = link,
+                quality = quality,
+                icon = icon,
+                need = req,
+                have = cur,
+                missing = missing,
+                unitCopper = hasPrice and ahUnit or nil,
+                totalCopper = hasPrice and (ahUnit * missing) or nil,
+                ageDays = ageDays,
+                isCraftOrBuy = (isCraftOrBuy == true),
+                isImmediate = (isImmediate == true),
+                questNames = {},
+                _seenQ = {},
+            }
+            byItem[itemID] = ex
+            orderedItemIDs[#orderedItemIDs + 1] = itemID
+        else
+            if isCraftOrBuy then ex.isCraftOrBuy = true end
+            if isImmediate then ex.isImmediate = true end
+            if ex.need < req then ex.need = req end
+            if missing > ex.missing then
+                ex.missing = missing
+                ex.have = cur
+                if ex.unitCopper then ex.totalCopper = ex.unitCopper * ex.missing end
+            end
+        end
+        local qLabel = (type(questName) == "string" and questName ~= "") and questName
+            or (questID and ("Quest #" .. tostring(questID)))
+        if qLabel and not ex._seenQ[qLabel] then
+            ex._seenQ[qLabel] = true
+            ex.questNames[#ex.questNames + 1] = qLabel
+        end
+    end
+
+    -- 1. Upcoming objective nodes in the active route (first 12 steps)
+    if curPlan and type(curPlan.orderedNodes) == "table" then
+        local limit = math.min(#curPlan.orderedNodes, 12)
+        for i = 1, limit do
+            local node = curPlan.orderedNodes[i]
+            if node and node.kind == "objective" and type(node.itemID) == "number" and node.itemID > 0 then
+                local rec = graph and graph.quests and node.questID and graph.quests[node.questID]
+                local qName = (rec and rec.name) or (snap.activeQuests and node.questID and snap.activeQuests[node.questID] and snap.activeQuests[node.questID].title) or nil
+                local need = (node.itemCount and node.itemCount > 0 and node.itemCount)
+                    or (lc and lc.GetRequiredItemCount and lc:GetRequiredItemCount(node, rec))
+                    or 1
+                local have = getBagCount(node.itemID)
+                addCandidate(node.itemID, need, have, node.questID, qName, node.isCraftOrBuyItem == true, i <= 2)
+            end
+        end
+    end
+
+    -- 2. Incomplete active quests in the player's quest log
+    if type(snap.activeQuests) == "table" then
+        for qID, aq in pairs(snap.activeQuests) do
+            if type(qID) == "number" and type(aq) == "table" and aq.isComplete ~= true then
+                local rec = graph and graph.quests and graph.quests[qID]
+                if rec and type(rec.objectives) == "table" then
+                    local liveObjs = aq.objectives
+                    for idx, ob in ipairs(rec.objectives) do
+                        local objIdx = ob.index or idx
+                        local liveOb = liveObjs and liveObjs[objIdx]
+                        local finished = liveOb and liveOb.finished == true
+                        if not finished and type(ob.itemID) == "number" and ob.itemID > 0 then
+                            local need = (liveOb and type(liveOb.numRequired) == "number" and liveOb.numRequired > 0 and liveOb.numRequired)
+                                or (ob.itemCount and ob.itemCount > 0 and ob.itemCount)
+                                or (lc and lc.GetRequiredItemCount and lc:GetRequiredItemCount(ob, rec))
+                                or 1
+                            local have = (liveOb and type(liveOb.numFulfilled) == "number" and liveOb.numFulfilled)
+                                or getBagCount(ob.itemID)
+                            local isCraft = (#(ob.locations or {}) == 0 and not rec.isDungeon)
+                            addCandidate(ob.itemID, need, have, qID, aq.title or rec.name, isCraft, false)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local items = {}
+    local totalCostCopper, pricedCount = 0, 0
+    for _, id in ipairs(orderedItemIDs) do
+        local e = byItem[id]
+        e._seenQ = nil
+        e.questName = (#e.questNames > 0) and table.concat(e.questNames, ", ") or ""
+        if type(e.totalCopper) == "number" and e.totalCopper > 0 then
+            totalCostCopper = totalCostCopper + e.totalCopper
+            pricedCount = pricedCount + 1
+        end
+        items[#items + 1] = e
+    end
+
+    table.sort(items, function(a, b)
+        local pa = (a.isImmediate and 2 or 0) + (a.isCraftOrBuy and 1 or 0)
+        local pb = (b.isImmediate and 2 or 0) + (b.isCraftOrBuy and 1 or 0)
+        if pa ~= pb then return pa > pb end
+        local ap = (a.totalCopper and a.totalCopper > 0) and 1 or 0
+        local bp = (b.totalCopper and b.totalCopper > 0) and 1 or 0
+        if ap ~= bp then return ap > bp end
+        if ap == 1 and a.totalCopper ~= b.totalCopper then
+            return a.totalCopper < b.totalCopper
+        end
+        return a.itemID < b.itemID
+    end)
+
+    return {
+        items = items,
+        itemCount = #items,
+        pricedCount = pricedCount,
+        totalCostCopper = totalCostCopper,
+        topItem = items[1],
+    }
+end
+
+function VendorRouting:EvaluateQuestAHBuyNeed(snapshot, currentPlan, skippedNodes, opts)
+    if not snapshot or not snapshot.position or snapshot.onTaxi
+        or snapshot.isDeadOrGhost or snapshot.isDead or snapshot.isGhost
+        or (_G.UnitIsDeadOrGhost and _G.UnitIsDeadOrGhost("player") == true)
+    then
+        return nil
+    end
+    local buySummary = self:ScanQuestAHBuyItems(snapshot, currentPlan)
+    if not buySummary or (buySummary.itemCount or 0) <= 0 then
+        return nil
+    end
+    local auc, dist = self:FindNearestAuctioneer(snapshot.position, snapshot.faction)
+    if not auc then
+        return nil
+    end
+    local nid = "auction_buy:" .. tostring(auc.npcID or auc.name)
+    local forceRoute = (self._userRequestedAHBuyDetour == true) or (opts and opts.forceRoute == true)
+    if skippedNodes and skippedNodes[nid] and not forceRoute then
+        return nil
+    end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local instID = (auc.mapID and net and net.GetInstanceForMap and net:GetInstanceForMap(auc.mapID)) or 1
+    local top = buySummary.topItem
+    return {
+        id = nid,
+        kind = "auction",
+        isQuestBuy = true,
+        reason = "quest_buy",
+        auctioneerName = auc.name,
+        mapName = auc.mapName,
+        npcID = auc.npcID,
+        isNeutralAH = auc.neutral == true,
+        itemCount = buySummary.itemCount,
+        pricedCount = buySummary.pricedCount,
+        totalCostCopper = buySummary.totalCostCopper,
+        topItemName = top and top.name or nil,
+        topItemMissing = top and top.missing or 0,
+        topItemUnitCopper = top and top.unitCopper or nil,
+        topItemTotalCopper = top and top.totalCopper or nil,
+        topItemAgeDays = top and top.ageDays or nil,
+        buySummary = buySummary,
+        distanceYards = dist,
+        estimatedWorkSeconds = 20,
+        locations = {
+            {
+                uiMapID = auc.mapID,
+                instanceID = instID,
+                x = auc.x,
+                y = auc.y,
+                mapX = auc.x,
+                mapY = auc.y,
+                coordSpace = "map",
+                npcID = auc.npcID,
+            },
+        },
+    }
+end
+
+function VendorRouting:GetAHBuyBannerRecommendation(snapshot, currentPlan, skippedNodes)
+    if self._userRequestedAHBuyDetour == true then
+        local activeNode = (currentPlan and currentPlan.orderedNodes and currentPlan.orderedNodes[1]
+            and currentPlan.orderedNodes[1].kind == "auction" and currentPlan.orderedNodes[1].isQuestBuy and currentPlan.orderedNodes[1])
+            or self:EvaluateQuestAHBuyNeed(snapshot, currentPlan, skippedNodes, { forceRoute = true })
+        if activeNode then
+            return activeNode, BuildBannerSig(activeNode), true
+        end
+        return nil, nil, false
+    end
+    local node = (currentPlan and currentPlan.ahBuyRecommendation)
+        or self:EvaluateQuestAHBuyNeed(snapshot, currentPlan, skippedNodes)
+    if not node then
+        return nil, nil, false
+    end
+    local sig = BuildBannerSig(node)
+    if self._dismissedAHBuySig and self._dismissedAHBuySig == sig then
+        return nil, sig, false
+    end
+    return node, sig, false
+end
+
+function VendorRouting:OnAuctionHouseShow()
+    local isBuyDetour = (self._userRequestedAHBuyDetour == true)
+        or (CR.currentPlan and CR.currentPlan.ahBuyStepActive == true)
+    if not isBuyDetour then return end
+    local buySum = self:ScanQuestAHBuyItems(CR.lastSnapshot, CR.currentPlan)
+    if buySum and (buySum.itemCount or 0) > 0 and CR.Print then
+        local parts = {}
+        for i = 1, math.min(4, #buySum.items) do
+            local e = buySum.items[i]
+            if e.totalCopper and e.totalCopper > 0 then
+                parts[#parts + 1] = string.format("%s x%d (~%s)", e.name, e.missing, self:FormatCopper(e.totalCopper))
+            else
+                parts[#parts + 1] = string.format("%s x%d", e.name, e.missing)
+            end
+        end
+        CR:Print("AH Quest Buy List: " .. table.concat(parts, ", "))
+    end
 end
 
 function VendorRouting:GetAHBannerRecommendation(snapshot, currentPlan, skippedNodes)
@@ -1480,13 +1833,16 @@ function VendorRouting:InjectVendorStep(plan, snapshot, skippedNodes)
 
     local vendorNode = self:EvaluateNeed(snapshot, plan, skippedNodes)
     local ahNode = self:EvaluateAuctionNeed(snapshot, plan, skippedNodes)
+    local ahBuyNode = self:EvaluateQuestAHBuyNeed(snapshot, plan, skippedNodes)
     local bankNode = self:EvaluateBankNeed(snapshot, plan, skippedNodes)
     local cleaned = CR.StripPlanSteps(plan.orderedNodes, "vendor", "auction", "bank")
 
     plan.vendorRecommendation = vendorNode
     plan.ahRecommendation = ahNode
+    plan.ahBuyRecommendation = ahBuyNode
     plan.vendorStepActive = nil
     plan.ahStepActive = nil
+    plan.ahBuyStepActive = nil
     plan.bankStepActive = nil
 
     local vendorMode = (CR.Config and CR.Config.Get and CR.Config:Get("vendorRoutingMode")) or "notify"
@@ -1494,6 +1850,9 @@ function VendorRouting:InjectVendorStep(plan, snapshot, skippedNodes)
     if self._userRequestedBankDetour == true and bankNode then
         stepToInsert = bankNode
         plan.bankStepActive = true
+    elseif self._userRequestedAHBuyDetour == true and ahBuyNode then
+        stepToInsert = ahBuyNode
+        plan.ahBuyStepActive = true
     elseif self._userRequestedAHDetour == true and ahNode then
         stepToInsert = ahNode
         plan.ahStepActive = true
@@ -1550,7 +1909,7 @@ function VendorRouting:ShouldTriggerLiveUpdate(currentPlan, pos, snapshot, useSn
         return false
     end
     local vendorMode = (CR.Config and CR.Config.Get and CR.Config:Get("vendorRoutingMode")) or "notify"
-    if vendorMode ~= "auto" and self._userRequestedDetour ~= true and self._userRequestedAHDetour ~= true then
+    if vendorMode ~= "auto" and self._userRequestedDetour ~= true and self._userRequestedAHDetour ~= true and self._userRequestedAHBuyDetour ~= true then
         return false
     end
     if (snapshot and (snapshot.isDeadOrGhost or snapshot.isDead or snapshot.isGhost))
@@ -1739,9 +2098,11 @@ function VendorRouting:OnMerchantClosed()
 end
 
 function VendorRouting:OnAuctionHouseClosed()
-    local wasDetour = (self._userRequestedAHDetour == true)
+    local wasDetour = (self._userRequestedAHDetour == true) or (self._userRequestedAHBuyDetour == true)
     self._userRequestedAHDetour = false
+    self._userRequestedAHBuyDetour = false
     self._dismissedAHSig = nil
+    self._dismissedAHBuySig = nil
     local now = _G.GetTime and _G.GetTime() or 0
     self._recentAHVisitUntil = now + self.MERCHANT_COOLDOWN_SEC
     self:RefreshBagMarkers(false)

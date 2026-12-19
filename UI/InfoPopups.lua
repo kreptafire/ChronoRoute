@@ -590,7 +590,7 @@ function InfoPopups:EnsureVendorPopup()
     if not f then return nil end
 
     local vendorTabBtn = _G.CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    vendorTabBtn:SetSize(140, 20)
+    vendorTabBtn:SetSize(132, 20)
     vendorTabBtn:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -32)
     vendorTabBtn:SetText("Repair & Trash")
     vendorTabBtn:SetScript("OnClick", function()
@@ -601,15 +601,26 @@ function InfoPopups:EnsureVendorPopup()
     f.vendorTabBtn = vendorTabBtn
 
     local ahTabBtn = _G.CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    ahTabBtn:SetSize(140, 20)
+    ahTabBtn:SetSize(132, 20)
     ahTabBtn:SetPoint("LEFT", vendorTabBtn, "RIGHT", 6, 0)
-    ahTabBtn:SetText("Auction House")
+    ahTabBtn:SetText("Sell at AH")
     ahTabBtn:SetScript("OnClick", function()
         InfoPopups._vendorTab = "ah"
         InfoPopups._vendorPage = 1
         InfoPopups:RefreshVendorPopup()
     end)
     f.ahTabBtn = ahTabBtn
+
+    local ahBuyTabBtn = _G.CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    ahBuyTabBtn:SetSize(132, 20)
+    ahBuyTabBtn:SetPoint("LEFT", ahTabBtn, "RIGHT", 6, 0)
+    ahBuyTabBtn:SetText("Buy for Quests")
+    ahBuyTabBtn:SetScript("OnClick", function()
+        InfoPopups._vendorTab = "ah_buy"
+        InfoPopups._vendorPage = 1
+        InfoPopups:RefreshVendorPopup()
+    end)
+    f.ahBuyTabBtn = ahBuyTabBtn
 
     local summaryTxt = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     summaryTxt:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -58)
@@ -619,6 +630,15 @@ function InfoPopups:EnsureVendorPopup()
     f.summaryTxt = summaryTxt
 
     f.rows = CreatePooledRows(f, 9, -78, 32, 34, false)
+    for _, row in ipairs(f.rows) do
+        if row.SetScript then
+            row:SetScript("OnClick", function(selfBtn)
+                if selfBtn._ahBuyItemName and CR.Automation and CR.Automation.VendorRouting and CR.Automation.VendorRouting.SearchItemInAuctionator then
+                    CR.Automation.VendorRouting:SearchItemInAuctionator(selfBtn._ahBuyItemName)
+                end
+            end)
+        end
+    end
     CreateFooterPager(
         f,
         function()
@@ -633,7 +653,13 @@ function InfoPopups:EnsureVendorPopup()
         function()
             local vr = CR.Automation and CR.Automation.VendorRouting
             if not vr then return end
-            if InfoPopups._vendorTab == "ah" then
+            if InfoPopups._vendorTab == "ah_buy" then
+                if vr.IsAHBuyDetourActive and vr:IsAHBuyDetourActive() and vr.CancelAHBuyDetour then
+                    vr:CancelAHBuyDetour()
+                elseif vr.RequestAHBuyDetour then
+                    vr:RequestAHBuyDetour()
+                end
+            elseif InfoPopups._vendorTab == "ah" then
                 if vr.IsAHDetourActive and vr:IsAHDetourActive() and vr.CancelAHDetour then
                     vr:CancelAHDetour()
                 elseif vr.RequestAHDetour then
@@ -661,10 +687,12 @@ function InfoPopups:RefreshVendorPopup()
     local vr = CR.Automation and CR.Automation.VendorRouting
     local snap = CR.lastSnapshot or (CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetCharacterSnapshot()) or {}
     local ahSummary = (vr and vr.GetCachedAHSummary and vr:GetCachedAHSummary()) or { itemCount = 0, items = {}, totalGainCopper = 0 }
+    local buySummary = (vr and vr.ScanQuestAHBuyItems and vr:ScanQuestAHBuyItems(snap, CR.currentPlan))
+        or { itemCount = 0, items = {}, totalCostCopper = 0, pricedCount = 0 }
     local breakdown = (vr and vr.GetTrashAndDurabilityBreakdown and vr:GetTrashAndDurabilityBreakdown())
         or { trashItems = {}, trashStacks = 0, totalTrashCopper = 0, durability = { lowestPct = 100, damagedSlots = 0, items = {} } }
 
-    local tab = (self._vendorTab == "ah") and "ah" or "vendor"
+    local tab = (self._vendorTab == "ah" or self._vendorTab == "ah_buy") and self._vendorTab or "vendor"
     self._vendorTab = tab
 
     if f.vendorTabBtn then
@@ -672,12 +700,58 @@ function InfoPopups:RefreshVendorPopup()
         if f.vendorTabBtn.SetAlpha then f.vendorTabBtn:SetAlpha(tab == "vendor" and 1.0 or 0.68) end
     end
     if f.ahTabBtn then
-        f.ahTabBtn:SetText(string.format("Auction House (%d)", ahSummary.itemCount or 0))
+        f.ahTabBtn:SetText(string.format("Sell at AH (%d)", ahSummary.itemCount or 0))
         if f.ahTabBtn.SetAlpha then f.ahTabBtn:SetAlpha(tab == "ah" and 1.0 or 0.68) end
+    end
+    if f.ahBuyTabBtn then
+        f.ahBuyTabBtn:SetText(string.format("Buy Quests (%d)", buySummary.itemCount or 0))
+        if f.ahBuyTabBtn.SetAlpha then f.ahBuyTabBtn:SetAlpha(tab == "ah_buy" and 1.0 or 0.68) end
     end
 
     local displayRows = {}
-    if tab == "ah" then
+    if tab == "ah_buy" then
+        local bNode = CR.UI.VendorAlertBar and CR.UI.VendorAlertBar._currentAHBuyNode
+        local aucName = (bNode and bNode.auctioneerName) or "Nearest Auctioneer"
+        local distStr = (bNode and type(bNode.distanceYards) == "number" and bNode.distanceYards < math.huge)
+            and string.format(" · %dy", math.floor(bNode.distanceYards + 0.5)) or ""
+        if f.summaryTxt then
+            if (buySummary.pricedCount or 0) > 0 and (buySummary.totalCostCopper or 0) > 0 then
+                f.summaryTxt:SetText(string.format("%s%s — %d quest item%s · Est. total: ~%s",
+                    aucName, distStr, buySummary.itemCount or 0, (buySummary.itemCount or 0) == 1 and "" or "s",
+                    FormatCopper(buySummary.totalCostCopper or 0)))
+            else
+                f.summaryTxt:SetText(string.format("%s%s — %d quest item%s · Scan AH with Auctionator for prices",
+                    aucName, distStr, buySummary.itemCount or 0, (buySummary.itemCount or 0) == 1 and "" or "s"))
+            end
+        end
+        local buyActive = vr and vr.IsAHBuyDetourActive and vr:IsAHBuyDetourActive()
+        if f.primaryBtn then f.primaryBtn:SetText(buyActive and "Cancel AH Route" or "Route to AH") end
+
+        for _, entry in ipairs(buySummary.items or {}) do
+            local ageTxt = (vr and vr.FormatPriceAge and entry.ageDays ~= nil) and vr:FormatPriceAge(entry.ageDays) or nil
+            local ageSuffix = ageTxt and (" · " .. ageTxt) or ""
+            local priceInfo = (entry.unitCopper and entry.unitCopper > 0)
+                and (FormatCopper(entry.unitCopper) .. " ea" .. ageSuffix)
+                or "No AH price scan yet"
+            displayRows[#displayRows + 1] = {
+                icon = entry.icon,
+                itemLink = entry.itemLink,
+                ahBuyItemName = entry.name,
+                title = string.format("%s x%d (have %d/%d)", tostring(entry.name or "Item"), entry.missing or 1, entry.have or 0, entry.need or 1),
+                sub = string.format("For: %s · %s", tostring(entry.questName or "Quest"), priceInfo),
+                right = (entry.totalCopper and entry.totalCopper > 0)
+                    and ("|cffffd200" .. FormatCopper(entry.totalCopper) .. "|r")
+                    or "|cff999999No price|r",
+            }
+        end
+        if #displayRows == 0 then
+            displayRows[1] = {
+                title = "No buyable quest items needed right now",
+                sub = "Requires incomplete quest items with Auctionator pricing or craft/buy tags.",
+                right = "",
+            }
+        end
+    elseif tab == "ah" then
         local aNode = CR.UI.VendorAlertBar and CR.UI.VendorAlertBar._currentAHNode
         local aucName = (aNode and aNode.auctioneerName) or "Nearest Auctioneer"
         local distStr = (aNode and type(aNode.distanceYards) == "number" and aNode.distanceYards < math.huge)
@@ -765,9 +839,11 @@ function InfoPopups:RefreshVendorPopup()
             row.subTxt:SetText(d.sub or "")
             row.rightTxt:SetText(d.right or "")
             row._itemLink = d.itemLink
+            row._ahBuyItemName = d.ahBuyItemName
             row:Show()
         elseif row then
             row._itemLink = nil
+            row._ahBuyItemName = nil
             row:Hide()
         end
     end
@@ -775,7 +851,7 @@ end
 
 function InfoPopups:ShowVendorPopup(initialTab)
     self:HideAllExcept("vendor")
-    if initialTab == "ah" or initialTab == "vendor" then
+    if initialTab == "ah" or initialTab == "ah_buy" or initialTab == "vendor" then
         if self._vendorTab ~= initialTab then
             self._vendorPage = 1
         end
