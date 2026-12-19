@@ -113,6 +113,7 @@ local function MergeRecord(existing, incoming)
     if not existing.zoneMapID and incoming.zoneMapID then existing.zoneMapID = incoming.zoneMapID end
     if not existing.instanceID and incoming.instanceID then existing.instanceID = incoming.instanceID end
     if incoming.isDungeon then existing.isDungeon = true end
+    if incoming.isElite then existing.isElite = true end
     if not existing.dungeonID and incoming.dungeonID then existing.dungeonID = incoming.dungeonID end
     if not existing.dungeonName and incoming.dungeonName then existing.dungeonName = incoming.dungeonName end
     if incoming.hasInteriorFinisher then existing.hasInteriorFinisher = true end

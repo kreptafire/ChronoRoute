@@ -124,10 +124,18 @@ local function ResolveLiveQuestiePrereqs(qID)
     local okG, preGroup = pcall(qdb.QueryQuestSingle, qID, "preQuestGroup")
     local okS, preSingle = pcall(qdb.QueryQuestSingle, qID, "preQuestSingle")
     local okR, liveMinRep = pcall(qdb.QueryQuestSingle, qID, "requiredMinRep")
+    local liveIsElite = false
+    if type(qdb.IsGroupQuest) == "function" then
+        local okE, isE = pcall(qdb.IsGroupQuest, qID)
+        liveIsElite = (okE and isE == true) or false
+    elseif type(qdb.GetQuestTagInfo) == "function" then
+        local okT, tagId = pcall(qdb.GetQuestTagInfo, qID)
+        liveIsElite = (okT and tagId == 1) or false
+    end
     local pa = (okG and type(preGroup) == "table" and #preGroup > 0) and preGroup or nil
     local po = (okS and type(preSingle) == "table" and #preSingle > 0) and preSingle or nil
     local mr = (okR and type(liveMinRep) == "table" and type(liveMinRep[1]) == "number") and liveMinRep or nil
-    return pa, po, mr
+    return pa, po, mr, liveIsElite
 end
 
 local function ExpandQuest(qID, raw, ds, flavor)
@@ -203,9 +211,11 @@ local function ExpandQuest(qID, raw, ds, flavor)
     local prereqAll = raw.pa or {}
     local prereqAny = raw.po or {}
     local minRepRaw = raw.mr
-    if not isRetail and ((#prereqAll == 0 and #prereqAny == 0) or minRepRaw == nil) then
-        local liveAll, liveAny, liveMinRep = ResolveLiveQuestiePrereqs(qID)
-        if #prereqAll == 0 and #prereqAny == 0 then
+    local liveIsElite = false
+    if not isRetail then
+        local liveAll, liveAny, liveMinRep, qIsElite = ResolveLiveQuestiePrereqs(qID)
+        liveIsElite = (qIsElite == true)
+        if (#prereqAll == 0 and #prereqAny == 0) then
             if liveAll then
                 prereqAll = liveAll
             end
@@ -229,6 +239,7 @@ local function ExpandQuest(qID, raw, ds, flavor)
         maxLevel = raw.xl,
         zoneMapID = (directFix and directFix.zoneMapID) or raw.z,
         isDungeon = raw.d == true,
+        isElite = (raw.e == true) or (not (raw.d == true) and liveIsElite == true),
         dungeonID = raw.di,
         dungeonName = dungeonName,
         dungeonMinLevel = raw.dl and raw.dl[1] or nil,

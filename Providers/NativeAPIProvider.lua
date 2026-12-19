@@ -153,6 +153,7 @@ function Provider:CollectQuests(snapshot)
             questLevel = info.level or (snapshot and snapshot.level) or 1,
             zoneMapID = mapID,
             isDungeon = info.isDungeon == true,
+            isElite = info.isElite == true,
             rewardXP = xp,
             prereqAll = {},
             prereqAny = {},

@@ -191,6 +191,17 @@ function Provider:BuildRecord(qID)
     local repReward = SafeRead(qdb, "GetReputationReward", qID)
     local zoneOrSort = SafeRead(qdb, "GetZoneOrSort", qID)
     local specialFlags = SafeRead(qdb, "GetSpecialFlags", qID)
+    local isDung = SafeRead(qdb, "IsDungeonQuest", qID) == true
+    local isRaid = SafeRead(qdb, "IsRaidQuest", qID) == true
+    local isEliteTag = false
+    if not isDung and not isRaid then
+        if type(qdb.IsGroupQuest) == "function" then
+            isEliteTag = SafeRead(qdb, "IsGroupQuest", qID) == true
+        elseif type(qdb.GetQuestTagInfo) == "function" then
+            local okT, tagId = pcall(qdb.GetQuestTagInfo, qID)
+            isEliteTag = (okT and tagId == 1) or false
+        end
+    end
     local objText = SafeRead(qdb, "GetObjectivesText", qID)
     local rawObjectives = SafeRead(qdb, "GetObjectives", qID)
     local requiredSourceItems = SafeRead(qdb, "GetRequiredSourceItems", qID)
@@ -334,6 +345,8 @@ function Provider:BuildRecord(qID)
         questLevel = qLevel or reqLevel or 1,
         maxLevel = reqMaxLevel,
         zoneMapID = type(zoneOrSort) == "number" and zoneOrSort > 0 and zoneOrSort or nil,
+        isDungeon = isDung or isRaid,
+        isElite = (not isDung and not isRaid) and isEliteTag or false,
         isRepeatable = isRepeatable,
         isDirectTurnin = isDirectTurnin,
         prereqAll = type(preGroup) == "table" and preGroup or {},

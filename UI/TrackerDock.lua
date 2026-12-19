@@ -2390,8 +2390,18 @@ function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nea
 
     local grouped = self:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
     local cleanTitle
+    local subLine = overlayLine
     if grouped then
         cleanTitle = string.format("Area Objectives (%d quests)", #grouped.quests)
+        local primaryQ = grouped.quests and grouped.quests[1]
+        local primaryName = (primaryQ and primaryQ.name)
+            or (graph and graph.quests and first.questID and graph.quests[first.questID] and graph.quests[first.questID].name)
+            or (snapshot and snapshot.activeQuests and first.questID and snapshot.activeQuests[first.questID] and snapshot.activeQuests[first.questID].title)
+            or nil
+        if primaryName and primaryName ~= "" then
+            local focalLine = "|cffffd200" .. primaryName .. "|r"
+            subLine = overlayLine and (focalLine .. "\n" .. overlayLine) or focalLine
+        end
     else
         local rec = graph and graph.quests and first.questID and graph.quests[first.questID]
         local active = snapshot and snapshot.activeQuests and first.questID and snapshot.activeQuests[first.questID]
@@ -2402,8 +2412,8 @@ function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nea
             cleanTitle = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
         end
     end
-    local inAreaText = overlayLine and (cleanTitle .. "\n" .. overlayLine) or cleanTitle
-    return cleanTitle, overlayLine, inAreaText
+    local inAreaText = subLine and (cleanTitle .. "\n" .. subLine) or cleanTitle
+    return cleanTitle, subLine, inAreaText
 end
 
 function TrackerDock:BuildPreviewLines(plan, journey, activeLegIdx, maxLines, excludeQuestSet)
@@ -2595,14 +2605,26 @@ function TrackerDock:SetSmartCalculatingState(active, progress)
     RefreshCalcIndicator(self)
 end
 
+local function GetCombinedWarningText(plan)
+    local lw = plan and plan.logWarning
+    local ew = plan and plan.eliteWarning
+    if lw and lw ~= "" and ew and ew ~= "" then
+        return lw .. "\n" .. ew
+    end
+    if lw and lw ~= "" then return lw end
+    if ew and ew ~= "" then return ew end
+    return nil
+end
+
 local function ComputeDockBodyHeight(f, dirStr, tipStr, plan)
+    local warnStr = GetCombinedWarningText(plan)
     local h = 36
         + ((f.modeText and f.modeText.GetStringHeight and f.modeText:GetStringHeight()) or 12) + 4
         + ((f.stepText and f.stepText.GetStringHeight and f.stepText:GetStringHeight()) or 16) + 4
         + (dirStr and dirStr ~= "" and (((f.dirText and f.dirText.GetStringHeight and f.dirText:GetStringHeight()) or 12) + 4) or 0)
         + (tipStr and tipStr ~= "" and (((f.tipText and f.tipText.GetStringHeight and f.tipText:GetStringHeight()) or 12) + 4) or 0)
         + ((f.subText and f.subText.GetStringHeight and f.subText:GetStringHeight()) or 14) + 8
-        + (plan and plan.logWarning and (((f.warnText and f.warnText.GetStringHeight and f.warnText:GetStringHeight()) or 14) + 6) or 0)
+        + (warnStr and (((f.warnText and f.warnText.GetStringHeight and f.warnText:GetStringHeight()) or 14) + 6) or 0)
         + (f.quickBar and 24 or 0)
     return math.max(80, math.ceil(h))
 end
@@ -2892,8 +2914,9 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
         f.subText:SetText(first and "Final step in queue" or "Click gear icon for Modes & Dungeons")
     end
 
-    if plan and plan.logWarning then
-        f.warnText:SetText(plan.logWarning)
+    local warnStr = GetCombinedWarningText(plan)
+    if warnStr then
+        f.warnText:SetText(warnStr)
         f.warnText:Show()
     else
         f.warnText:SetText("")

@@ -8493,8 +8493,8 @@ do
 
     local oTitle, oSub, oInArea = td:BuildArrowObjectiveText(overlapPlan.orderedNodes[1], overlapPlan, snap60, { mode = "in_area", suppress = true })
     assertEq(oTitle, "Area Objectives (2 quests)", "Overlapping quests Arrow title must show Area Objectives (2 quests)")
-    assertEq(oSub, nil, "Overlapping quests Arrow subtitle must stay minimal (nil)")
-    assertEq(oInArea, "Area Objectives (2 quests)", "Overlapping Arrow inAreaText must stay minimal")
+    assertEq(oSub, "|cffffd200Securing the Supply Lines|r", "Overlapping quests Arrow subtitle must show primary focal quest name")
+    assertEq(oInArea, "Area Objectives (2 quests)\n|cffffd200Securing the Supply Lines|r", "Overlapping Arrow inAreaText must show primary focal quest name without counters")
     local grpDisp60 = td:BuildAreaGroupDisplay(overlapPlan, snap60, { mode = "in_area", suppress = true })
     assertTrue(grpDisp60 and grpDisp60.details:find("3/15 Dredge Striker slain", 1, true) ~= nil
         and grpDisp60.details:find("2/8 Scorpid Stinger", 1, true) ~= nil,
@@ -8553,8 +8553,8 @@ do
     assertEq(dockCalls, 0, "Live progress update must trigger ZERO full TrackerDock Refresh/Relayout calls when height unchanged")
     assertTrue(latestDockDirTxt and latestDockDirTxt:find("4/15 Dredge Striker slain", 1, true) ~= nil,
         "TrackerDock dirText must update immediately in-place to 4/15, got: " .. tostring(latestDockDirTxt))
-    assertEq(latestArrowTxt, "Area Objectives (2 quests)",
-        "Arrow descText must stay minimal 1-line title, got: " .. tostring(latestArrowTxt))
+    assertEq(latestArrowTxt, "Area Objectives (2 quests)\n|cffffd200Securing the Supply Lines|r",
+        "Arrow descText must show Area Objectives header + primary focal quest name, got: " .. tostring(latestArrowTxt))
 
     -- 2. Movable / Lockable Crazy Arrow with right-click context menu & golden drag box
     arr.frame = savedArrFrame
@@ -17571,8 +17571,11 @@ do
     td.Refresh = function() end
     CR.Automation.RouteQuestTracker.UpdateActiveHighlights = function() end
     eb:DispatchPlan(plan108, snap108)
-    assertTrue(capturedArrowTarget108 ~= nil and capturedArrowTarget108.subtitle == nil,
-        "DispatchPlan must keep Arrow.SetTarget subtitle nil for minimal Crazy Arrow")
+    assertTrue(capturedArrowTarget108 ~= nil
+        and type(capturedArrowTarget108.subtitle) == "string"
+        and capturedArrowTarget108.subtitle:find("7/8", 1, true) == nil
+        and capturedArrowTarget108.subtitle:find("|cffffd200", 1, true) ~= nil,
+        "DispatchPlan must show primary focal quest name in Arrow.SetTarget subtitle without progress counters (got: " .. tostring(capturedArrowTarget108 and capturedArrowTarget108.subtitle) .. ")")
 
     -- Bag-loot watch: looting 1st bead (0->1) or 8th bead (7->8) must trigger full_solve even before 93925 is in orderedNodes
     local dirtyReasons108 = {}
@@ -24398,6 +24401,287 @@ do
     ml.objectiveAreas, ml.suppressed, ml.routeKind = savedAreas, savedSup, savedRk
     ml._lastRefreshKey, ml._wmRenderState, ml._bfmRenderState = savedLastKey, savedWmState, savedBfmState
     ml._worldHooked, ml._bfmHooked = savedHookW, savedHookB
+end
+
+do
+    print("[Test 146] Golden border tooltips, focal quest under Crazy Arrow, elite auto-skip+warning & focal POI routing inside yellow border")
+    local CR = _G.ChronoRoute
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+    local guid = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph.SpatialCluster, "SpatialCluster required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local ora = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local net = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+
+    -- 146a: Golden border tooltips on WorldMapFrame, BattlefieldMapFrame & Minimap
+    local savedWM, savedBFM, savedMM = _G.WorldMapFrame, _G.BattlefieldMapFrame, _G.Minimap
+    local savedTT, savedCursor, savedGetFoci, savedGetFocus = _G.GameTooltip, _G.GetCursorPosition, _G.GetMouseFoci, _G.GetMouseFocus
+    local savedAreas, savedTravel, savedPlan, savedSnap = ml.objectiveAreas, ml.isTravelPhase, CR.currentPlan, CR.lastSnapshot
+    local savedLastPos = ml._lastRenderPlayerPos
+    local savedCfgGet = CR.Config and CR.Config.Get
+    if CR.Config then CR.Config.Get = function(_, k) if k == "showMapLines" then return true end return savedCfgGet and savedCfgGet(CR.Config, k) end end
+    local savedAreaActive, savedAreaKey, savedAreaOwner = ml._areaTooltipActive, ml._areaTooltipKey, ml._areaTooltipOwnerFrame
+    local savedCQL146 = _G.C_QuestLog
+    _G.C_QuestLog = nil
+
+    local q146 = qg:New():BuildFromRecords({
+        [99610] = {
+            questID = 99610, name = "Hyjal Border Test", minLevel = 56, questLevel = 58, rewardXP = 8000, zoneMapID = 2482,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 50, y = 50, coordSpace = "map" } },
+            finishers = { { uiMapID = 2482, instanceID = 1, x = 50, y = 50, coordSpace = "map" } },
+            objectives = {
+                { index = 1, kind = "kill", locations = {
+                    { uiMapID = 2482, instanceID = 1, x = 50.0, y = 50.0, coordSpace = "map" },
+                    { uiMapID = 2482, instanceID = 1, x = 51.0, y = 50.5, coordSpace = "map" },
+                } },
+            },
+        },
+    })
+    local snap146 = {
+        flavor = "forever", level = 58, faction = "Alliance",
+        position = { uiMapID = 2482, instanceID = 1, x = 50.0, y = 50.0, mapX = 50.0, mapY = 50.0, coordSpace = "map" },
+        activeQuests = {
+            [99610] = { questID = 99610, title = "Hyjal Border Test", level = 58, isComplete = false,
+                objectives = { { text = "3/10 Satyrs slain", numFulfilled = 3, numRequired = 10, finished = false } } },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    local plan146 = { graph = q146, orderedNodes = { q146.nodes["obj:99610:1"] } }
+    local areas146 = guid:BuildObjectiveAreas(q146.nodes["obj:99610:1"], plan146, snap146.position, snap146)
+    assertTrue(areas146 and areas146[1] and areas146[1].questName == "Hyjal Border Test" and areas146[1].questLevel == 58,
+        "146a: BuildObjectiveAreas must populate questName and questLevel")
+
+    local ttLines, ttShown, ttOwner = {}, false, nil
+    local mockTT = {
+        SetOwner = function(_, o) ttOwner = o end,
+        GetOwner = function() return ttOwner end,
+        ClearLines = function() ttLines = {} end,
+        AddLine = function(_, txt) ttLines[#ttLines + 1] = tostring(txt) end,
+        Show = function() ttShown = true end,
+        Hide = function() ttShown = false end,
+        IsShown = function() return ttShown end,
+    }
+    local function ttJoined() return table.concat(ttLines, "\n") end
+    local mockCanvasWM = {
+        GetWidth = function() return 1000 end, GetHeight = function() return 600 end,
+        GetLeft = function() return 0 end, GetTop = function() return 600 end,
+        GetEffectiveScale = function() return 1 end, GetParent = function() return nil end,
+    }
+    local mockWM = {
+        IsShown = function() return true end, GetMapID = function() return 2482 end,
+        GetCanvas = function() return mockCanvasWM end, GetParent = function() return nil end,
+    }
+    local mockCanvasBFM = {
+        GetWidth = function() return 200 end, GetHeight = function() return 200 end,
+        GetLeft = function() return 1100 end, GetTop = function() return 300 end,
+        GetEffectiveScale = function() return 1 end, GetParent = function() return nil end,
+    }
+    local mockBFM = {
+        IsShown = function() return true end, GetMapID = function() return 2482 end,
+        GetCanvas = function() return mockCanvasBFM end, GetParent = function() return nil end,
+    }
+    local mockMM = {
+        IsShown = function() return true end,
+        GetWidth = function() return 140 end, GetHeight = function() return 140 end,
+        GetCenter = function() return 1500, 500 end,
+        GetEffectiveScale = function() return 1 end, GetZoom = function() return 0 end,
+        GetParent = function() return nil end,
+    }
+    local curX, curY = 505, 300 -- inside WorldMap (50.5, 50.0)
+    _G.WorldMapFrame, _G.BattlefieldMapFrame, _G.Minimap = mockWM, mockBFM, mockMM
+    _G.GameTooltip = mockTT
+    _G.GetCursorPosition = function() return curX, curY end
+    _G.GetMouseFoci = function() return { mockCanvasWM } end
+    _G.GetMouseFocus = nil
+    ml.objectiveAreas = areas146
+    ml.isTravelPhase = false
+    ml._areaTooltipActive, ml._areaTooltipKey, ml._areaTooltipOwnerFrame = false, nil, nil
+    ml._lastRenderPlayerPos = snap146.position
+    CR.currentPlan, CR.lastSnapshot = plan146, snap146
+
+    ml:UpdateAreaTooltip()
+    assertTrue(ttShown and ttJoined():find("[58] Hyjal Border Test", 1, true) ~= nil
+        and ttJoined():find("3/10 Satyrs slain", 1, true) ~= nil
+        and ttJoined():find("Primary Objective Area", 1, true) ~= nil,
+        "146a: WorldMap golden border hover must show quest title, live progress & footer (got: " .. ttJoined() .. ")")
+
+    -- Cursor moves outside -> hides tooltip
+    curX, curY = 50, 50
+    ml:UpdateAreaTooltip()
+    assertEq(ttShown, false, "146a: Moving cursor outside golden border must hide tooltip")
+
+    -- BattlefieldMap hover works
+    _G.GetMouseFoci = function() return { mockCanvasBFM } end
+    curX, curY = 1200, 200 -- center of BFM (50, 50)
+    ml:UpdateAreaTooltip()
+    assertTrue(ttShown and ttJoined():find("Hyjal Border Test", 1, true) ~= nil,
+        "146a: BattlefieldMap golden border hover must show tooltip")
+
+    -- Foreign pin tooltip owner must NOT be clobbered or hidden
+    local foreignOwner = { name = "questie_pin" }
+    ttOwner, ttShown, ttLines = foreignOwner, true, { "Foreign Pin" }
+    curX, curY = 50, 50
+    ml:UpdateAreaTooltip()
+    assertTrue(ttShown and ttOwner == foreignOwner and ttJoined() == "Foreign Pin",
+        "146a: Foreign tooltip owner must never be overwritten or hidden")
+
+    -- Minimap hover works
+    ttOwner, ttShown, ttLines = nil, false, {}
+    _G.GetMouseFoci = function() return { mockMM } end
+    curX, curY = 1500, 500
+    ml:UpdateAreaTooltip()
+    assertTrue(ttShown and ttJoined():find("Hyjal Border Test", 1, true) ~= nil,
+        "146a: Minimap golden border hover must show tooltip")
+
+    -- Clear hides active ChronoRoute area tooltip
+    ml:HideAreaTooltip()
+    assertEq(ttShown, false, "146a: HideAreaTooltip must hide active ChronoRoute area tooltip")
+
+    _G.WorldMapFrame, _G.BattlefieldMapFrame, _G.Minimap = savedWM, savedBFM, savedMM
+    _G.GameTooltip, _G.GetCursorPosition, _G.GetMouseFoci, _G.GetMouseFocus = savedTT, savedCursor, savedGetFoci, savedGetFocus
+    _G.C_QuestLog = savedCQL146
+    ml.objectiveAreas, ml.isTravelPhase, CR.currentPlan, CR.lastSnapshot = savedAreas, savedTravel, savedPlan, savedSnap
+    ml._lastRenderPlayerPos = savedLastPos
+    ml._areaTooltipActive, ml._areaTooltipKey, ml._areaTooltipOwnerFrame = savedAreaActive, savedAreaKey, savedAreaOwner
+    if CR.Config then CR.Config.Get = savedCfgGet end
+
+    -- 146b: Primary focal quest name listed under Crazy Arrow ahead of pickup cue
+    local pFocal = { uiMapID = 2482, instanceID = 1, x = 50, y = 50, mapX = 50, mapY = 50, coordSpace = "map" }
+    local g146b = qg:New():BuildFromRecords({
+        [99621] = { questID = 99621, name = "Alpha Focal Quest", minLevel = 56, questLevel = 58, zoneMapID = 2482,
+            starters = { pFocal }, finishers = { pFocal },
+            objectives = { { index = 1, kind = "kill", locations = { pFocal } } } },
+        [99622] = { questID = 99622, name = "Beta Nearby Quest", minLevel = 56, questLevel = 58, zoneMapID = 2482,
+            starters = { pFocal }, finishers = { pFocal },
+            objectives = { { index = 1, kind = "kill", locations = { pFocal } } } },
+    })
+    local snap146b = {
+        flavor = "forever", level = 58, faction = "Alliance", position = pFocal,
+        activeQuests = {
+            [99621] = { questID = 99621, title = "Alpha Focal Quest", isComplete = false, objectives = { { text = "1/5", finished = false } } },
+            [99622] = { questID = 99622, title = "Beta Nearby Quest", isComplete = false, objectives = { { text = "2/5", finished = false } } },
+        },
+        completedQuests = {}, reputations = {},
+    }
+    local plan146b = { graph = g146b, orderedNodes = { g146b.nodes["obj:99621:1"], g146b.nodes["obj:99622:1"] } }
+    local fTitle, fSub, fInArea = td:BuildArrowObjectiveText(plan146b.orderedNodes[1], plan146b, snap146b, { mode = "in_area", suppress = true }, {
+        pickups = { { name = "Side Pickup" } },
+    })
+    assertEq(fTitle, "Area Objectives (2 quests)", "146b: Grouped arrow header preserved")
+    local posFocal = fSub and fSub:find("|cffffd200Alpha Focal Quest|r", 1, true)
+    local posPickup = fSub and fSub:find("Side Pickup", 1, true)
+    assertTrue(posFocal and posPickup and posFocal < posPickup,
+        "146b: Primary focal quest name must appear before pickup cue under Crazy Arrow (got: " .. tostring(fSub) .. ")")
+    assertTrue(fInArea and fInArea:find("Alpha Focal Quest", 1, true) ~= nil,
+        "146b: inAreaText must preserve primary focal quest name")
+
+    -- 146c: Elite quest auto-skip (solo < +2 lvls) + warning line + completed/group/+2/target exemptions
+    local pEl = { uiMapID = 2482, instanceID = 1, x = 50, y = 50, mapX = 50, mapY = 50, coordSpace = "map" }
+    local pNorm = { uiMapID = 2482, instanceID = 1, x = 55, y = 50, mapX = 55, mapY = 50, coordSpace = "map" }
+    local g146c = qg:New():BuildFromRecords({
+        [99631] = { questID = 99631, name = "Elite Slaying", minLevel = 55, questLevel = 59, isElite = true, zoneMapID = 2482,
+            starters = { pEl }, finishers = { pEl },
+            objectives = { { index = 1, kind = "kill", locations = { pEl } } } },
+        [99632] = { questID = 99632, name = "Normal Solo Task", minLevel = 55, questLevel = 58, zoneMapID = 2482,
+            starters = { pNorm }, finishers = { pNorm },
+            objectives = { { index = 1, kind = "kill", locations = { pNorm } } } },
+    })
+    local function solve146c(level, inGroup, isComplete, targetSet)
+        local s = {
+            flavor = "forever", level = level, faction = "Alliance", inGroup = inGroup, position = pEl,
+            questLogCap = 40, questLogCount = 10, freeLogSlots = 30, hearthReady = false, knownFlightNodes = {},
+            completedQuests = {}, reputations = {},
+            activeQuests = {
+                [99631] = { questID = 99631, title = "Elite Slaying", level = 59, isElite = true, isComplete = isComplete, objectives = isComplete and {} or { { text = "0/1 Boss", finished = false } } },
+                [99632] = { questID = 99632, title = "Normal Solo Task", level = 58, isComplete = false, objectives = { { text = "0/5 Mob", finished = false } } },
+            },
+        }
+        ora:ClearCache()
+        local col = lc:Collapse(g146c, s, { targetSet = targetSet })
+        local pl = rs:CreateSolveJob(col, sc:Build(col, false), s, { mode = "auto", autoPreset = "leveling" }, ora):RunToCompletion()
+        return col, pl
+    end
+    local colSolo, plSolo = solve146c(58, false, false, nil)
+    assertEq(colSolo.nodeStates["obj:99631:1"].reason, "elite_solo_skipped", "146c: Solo lvl 58 elite 59+ must be skipped")
+    assertTrue(plSolo.eliteWarning and plSolo.eliteWarning:find("Elite Slaying", 1, true) ~= nil,
+        "146c: Skipped solo elite must set plan.eliteWarning (got: " .. tostring(plSolo.eliteWarning) .. ")")
+    for _, n in ipairs(plSolo.orderedNodes or {}) do
+        assertTrue(n.questID ~= 99631, "146c: Skipped solo elite must not appear in orderedNodes")
+    end
+
+    local _, plDone = solve146c(58, false, true, nil)
+    local hasDoneTurnin = false
+    for _, n in ipairs(plDone.orderedNodes or {}) do
+        if n.id == "turnin:99631" then hasDoneTurnin = true end
+    end
+    assertTrue(hasDoneTurnin, "146c: Already-completed elite quest turn-in must still route solo")
+
+    local colOver, plOver = solve146c(61, false, false, nil)
+    assertEq(colOver.nodeStates["obj:99631:1"].status, "ready", "146c: Solo lvl 61 (>= 59+2) elite quest must route normally")
+    assertEq(plOver.eliteWarning, nil, "146c: Solo lvl 61 elite quest must have no warning")
+
+    local colGrp, plGrp = solve146c(58, true, false, nil)
+    assertEq(colGrp.nodeStates["obj:99631:1"].status, "ready", "146c: Grouped lvl 58 elite quest must route normally")
+    assertEq(plGrp.eliteWarning, nil, "146c: Grouped elite quest must have no warning")
+
+    local colTgt, plTgt = solve146c(58, false, false, { [99631] = true })
+    assertEq(colTgt.nodeStates["obj:99631:1"].status, "ready", "146c: Explicitly targeted solo elite quest must still route")
+    assertTrue(plTgt.eliteWarning and plTgt.eliteWarning:find("Elite Warning", 1, true) ~= nil,
+        "146c: Targeted solo elite quest must emit Elite Warning")
+
+    -- GROUP_ROSTER_UPDATE triggers MarkDirty when inGroup flips
+    local savedInGrpFn, savedMark146, savedSnap146c = _G.IsInGroup, eb.MarkDirty, CR.lastSnapshot
+    local savedEbFrame146, savedCF146 = eb.frame, _G.CreateFrame
+    local dirtyReasons146 = {}
+    eb.MarkDirty = function(_, r) dirtyReasons146[r] = true end
+    CR.lastSnapshot = { inGroup = false }
+    _G.IsInGroup = function() return true end
+    local scripts146 = {}
+    local evFrame146 = eb.frame
+    if not evFrame146 or not evFrame146.GetScript then
+        _G.CreateFrame = function()
+            return {
+                RegisterEvent = function() end,
+                SetScript = function(_, k, fn) scripts146[k] = fn end,
+                GetScript = function(_, k) return scripts146[k] end,
+            }
+        end
+        eb.frame = nil
+        evFrame146 = eb:EnsureEventFrame()
+    end
+    local onEv146 = evFrame146 and evFrame146.GetScript and evFrame146:GetScript("OnEvent")
+    assertTrue(type(onEv146) == "function", "146c: EventBus OnEvent handler must exist")
+    onEv146(evFrame146, "GROUP_ROSTER_UPDATE")
+    assertEq(dirtyReasons146["GROUP_ROSTER_UPDATE"], true, "146c: GROUP_ROSTER_UPDATE must mark dirty when inGroup flips")
+    eb.frame, _G.CreateFrame = savedEbFrame146, savedCF146
+    _G.IsInGroup, eb.MarkDirty, CR.lastSnapshot = savedInGrpFn, savedMark146, savedSnap146c
+
+    -- 146d: Focal POI terrain routing inside yellow border vs multi-spawn region suppression
+    local pCenter = { uiMapID = 2482, instanceID = 1, x = 50.0, y = 50.0, mapX = 50.0, mapY = 50.0, coordSpace = "map" }
+    local g146d = qg:New():BuildFromRecords({
+        [99641] = { questID = 99641, name = "Single Focal POI", minLevel = 56, questLevel = 58, zoneMapID = 2482,
+            starters = { pCenter }, finishers = { pCenter },
+            objectives = { { index = 1, kind = "kill", locations = { pCenter } } } },
+    })
+    local focalAreas = guid:BuildObjectiveAreas(g146d.nodes["obj:99641:1"], { graph = g146d, orderedNodes = { g146d.nodes["obj:99641:1"] } }, pCenter)
+    assertEq(focalAreas[1].isFocalPOI, true, "146d: Single-spawn objective must be tagged isFocalPOI=true")
+    local wCenter = net:ToWorldPos(pCenter)
+    local pInsideFar = { uiMapID = 2482, instanceID = 1, x = wCenter.x + 35, y = wCenter.y, _isWorld = true }
+    local pInsideClose = { uiMapID = 2482, instanceID = 1, x = wCenter.x + 12, y = wCenter.y, _isWorld = true }
+    local evFar = guid:Evaluate(g146d.nodes["obj:99641:1"], pInsideFar, g146d, focalAreas)
+    assertTrue(evFar.suppress == false and evFar.mode == "direct_object" and evFar.isFocalPOI == true,
+        "146d: Inside yellow border 35y from focal POI must keep terrain routing active (suppress=false)")
+    local evClose = guid:Evaluate(g146d.nodes["obj:99641:1"], pInsideClose, g146d, focalAreas)
+    assertTrue(evClose.suppress == true and evClose.mode == "in_area",
+        "146d: Arriving <= 18y from focal POI must suppress route")
+    assertEq(areas146[1].isFocalPOI, nil, "146d: Multi-spawn region objective must NOT be tagged isFocalPOI")
+    local evRegion = guid:Evaluate(q146.nodes["obj:99610:1"], snap146.position, q146, areas146)
+    assertTrue(evRegion.suppress == true and evRegion.mode == "in_area",
+        "146d: Entering multi-spawn region yellow border must still suppress immediately")
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

@@ -73,8 +73,63 @@ local function IsDungeonTagCompat(questID)
     if _G.C_QuestLog and type(_G.C_QuestLog.GetQuestTagInfo) == "function" then
         local ok, tag = pcall(_G.C_QuestLog.GetQuestTagInfo, questID)
         if ok and type(tag) == "table" then
-            if tag.tagID == 81 or tag.tagID == 62 or tag.tagName == "Dungeon" or tag.tagName == "Raid" then
+            if tag.tagID == 81 or tag.tagID == 62 or tag.tagID == 88 or tag.tagID == 89
+                or tag.tagName == "Dungeon" or tag.tagName == "Raid"
+            then
                 return true
+            end
+        end
+    end
+    return false
+end
+
+local function IsEliteTagCompat(questID, rawTag, suggestedGroup, isDungeon)
+    if isDungeon == true then return false end
+    if _G.C_QuestLog and type(_G.C_QuestLog.GetQuestTagInfo) == "function" then
+        local ok, tag = pcall(_G.C_QuestLog.GetQuestTagInfo, questID)
+        if ok and type(tag) == "table" then
+            if tag.tagID == 81 or tag.tagID == 62 or tag.tagID == 88 or tag.tagID == 89
+                or tag.tagName == "Dungeon" or tag.tagName == "Raid"
+            then
+                return false
+            end
+            if tag.tagID == 1 or tag.tagName == "Elite" or tag.tagName == "Group" then
+                return true
+            end
+        end
+    end
+    if rawTag == "Elite" or rawTag == "Group" then
+        return true
+    end
+    if type(suggestedGroup) == "number" and suggestedGroup > 0 then
+        return true
+    end
+    return false
+end
+
+function QuestAPI:IsEliteQuest(questID)
+    if type(questID) ~= "number" or questID <= 0 then return false end
+    if IsDungeonTagCompat(questID) then return false end
+    if IsEliteTagCompat(questID, nil, nil, false) then
+        return true
+    end
+    if _G.QuestieLoader and type(_G.QuestieLoader.ImportModule) == "function" then
+        local okL, qdb = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieDB")
+        if okL and type(qdb) == "table" then
+            if type(qdb.IsDungeonQuest) == "function" then
+                local okD, isD = pcall(qdb.IsDungeonQuest, questID)
+                if okD and isD == true then return false end
+            end
+            if type(qdb.IsRaidQuest) == "function" then
+                local okR, isR = pcall(qdb.IsRaidQuest, questID)
+                if okR and isR == true then return false end
+            end
+            if type(qdb.IsGroupQuest) == "function" then
+                local okG, isG = pcall(qdb.IsGroupQuest, questID)
+                if okG and isG == true then return true end
+            elseif type(qdb.GetQuestTagInfo) == "function" then
+                local okT, tagId = pcall(qdb.GetQuestTagInfo, questID)
+                if okT and tagId == 1 then return true end
             end
         end
     end
@@ -97,6 +152,7 @@ function QuestAPI:GetActiveQuests()
             elseif info and not info.isHidden and type(info.questID) == "number" and info.questID > 0 then
                 local isComplete = (_G.C_QuestLog.IsComplete and _G.C_QuestLog.IsComplete(info.questID))
                     or info.isComplete == true
+                local isDung = IsDungeonTagCompat(info.questID)
                 local objs = self:GetQuestObjectives(info.questID)
                 active[info.questID] = {
                     questID = info.questID,
@@ -104,7 +160,8 @@ function QuestAPI:GetActiveQuests()
                     header = currentHeader,
                     level = info.level or info.questLevel,
                     isComplete = isComplete == true,
-                    isDungeon = IsDungeonTagCompat(info.questID),
+                    isDungeon = isDung,
+                    isElite = IsEliteTagCompat(info.questID, nil, info.suggestedGroup, isDung),
                     objectives = objs,
                 }
                 count = count + 1
@@ -117,10 +174,11 @@ function QuestAPI:GetActiveQuests()
         local numEntries = _G.GetNumQuestLogEntries() or 0
         local currentHeader = nil
         for i = 1, numEntries do
-            local title, level, _, isHeader, _, isComplete, _, questID = _G.GetQuestLogTitle(i)
+            local title, level, questTag, isHeader, _, isComplete, _, questID = _G.GetQuestLogTitle(i)
             if isHeader then
                 currentHeader = title
             elseif type(questID) == "number" and questID > 0 then
+                local isDung = (questTag == "Dungeon" or questTag == "Raid") or IsDungeonTagCompat(questID)
                 local objs = self:GetQuestObjectives(questID)
                 active[questID] = {
                     questID = questID,
@@ -128,6 +186,8 @@ function QuestAPI:GetActiveQuests()
                     header = currentHeader,
                     level = level,
                     isComplete = (isComplete == 1 or isComplete == true),
+                    isDungeon = isDung,
+                    isElite = IsEliteTagCompat(questID, questTag, nil, isDung),
                     objectives = objs,
                 }
                 count = count + 1

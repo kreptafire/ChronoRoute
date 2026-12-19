@@ -170,6 +170,7 @@ EventBus.EVENTS = {
     "QUEST_TURNED_IN",
     "QUEST_REMOVED",
     "PLAYER_LEVEL_UP",
+    "GROUP_ROSTER_UPDATE",
     "UPDATE_FACTION",
     "BAG_UPDATE_DELAYED",
     "UPDATE_INVENTORY_DURABILITY",
@@ -4682,6 +4683,13 @@ function EventBus:EnsureEventFrame()
                 end
             end
             EventBus:InvalidateGraphCache()
+        elseif event == "GROUP_ROSTER_UPDATE" then
+            local inGroup = ((_G.IsInGroup and _G.IsInGroup() == true) or (_G.IsInRaid and _G.IsInRaid() == true)) == true
+            local prevInGroup = (CR.lastSnapshot and CR.lastSnapshot.inGroup == true) == true
+            if inGroup ~= prevInGroup then
+                EventBus:MarkDirty("GROUP_ROSTER_UPDATE", false, 0.5)
+            end
+            return
         elseif event == "UPDATE_FACTION" then
             local cap = CR.Compat and CR.Compat.CharacterAPI
             local prevReps = cap and cap._cachedReps

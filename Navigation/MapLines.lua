@@ -218,6 +218,9 @@ function MapLines:SetObjectiveAreas(areas, skipRefresh)
     self._wmRenderState = nil
     self._bfmRenderState = nil
     self._staticAreaKeys = {}
+    if not self.objectiveAreas then
+        self:HideAreaTooltip()
+    end
     if not skipRefresh then
         self:RefreshNow()
     end
@@ -268,6 +271,7 @@ function MapLines:HideMarkers()
     if self.worldOverlayMarker and self.worldOverlayMarker.Hide then self.worldOverlayMarker:Hide() end
     if self.battlefieldOverlayMarker and self.battlefieldOverlayMarker.Hide then self.battlefieldOverlayMarker:Hide() end
     if self.minimapOverlayMarker and self.minimapOverlayMarker.Hide then self.minimapOverlayMarker:Hide() end
+    self:HideAreaTooltip()
 end
 
 function MapLines:Clear()
@@ -1705,7 +1709,7 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
     local container = self:EnsureMapLineFrame(mapFrame, lineField, canvas)
     local hasAreas = (not self.isTravelPhase) and type(self.objectiveAreas) == "table" and #self.objectiveAreas > 0
 
-    if hasAreas then
+    if hasAreas and not (self.objectiveAreas[1] and self.objectiveAreas[1].isFocalPOI) then
         if marker and marker.Hide then marker:Hide() end
     else
         self:UpdateMapMarker(mapFrame, markerField, container, mapID, w, h, scale, baseMarkerSize)
@@ -1896,7 +1900,7 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
         end
     end
 
-    if hasAreas and self.objectiveAreas[1] and pts and #pts >= 2 then
+    if hasAreas and self.objectiveAreas[1] and not self.objectiveAreas[1].isFocalPOI and pts and #pts >= 2 then
         self._trimMainScratch = self._trimMainScratch or {}
         self._trimMainPt = self._trimMainPt or {}
         pts = self:TrimPolylineAtArea(pts, self.objectiveAreas[1], self._trimMainScratch, self._trimMainPt)
@@ -2139,7 +2143,7 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
     local hasAreas = (not self.isTravelPhase) and type(self.objectiveAreas) == "table" and #self.objectiveAreas > 0
     local primaryArea = hasAreas and self.objectiveAreas[1] or nil
     local hideMarkerForArea = false
-    if primaryArea and primaryArea.center and net and net.PlanarDistance then
+    if primaryArea and not primaryArea.isFocalPOI and primaryArea.center and net and net.PlanarDistance then
         local cDist = net:PlanarDistance(playerPos, primaryArea.center)
         if cDist <= (radius + (primaryArea.radiusYards or 95)) then
             hideMarkerForArea = true
@@ -2282,7 +2286,7 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
         self:HidePool(self.minimapOverlayPool)
     end
 
-    if primaryArea and pts and #pts >= 2 then
+    if primaryArea and not primaryArea.isFocalPOI and pts and #pts >= 2 then
         self._trimMainScratch = self._trimMainScratch or {}
         self._trimMainPt = self._trimMainPt or {}
         pts = self:TrimPolylineAtArea(pts, primaryArea, self._trimMainScratch, self._trimMainPt)
@@ -2323,6 +2327,9 @@ local function HookSingleMapFrame(mapFrame)
             MapLines._bfmRenderState = nil
             MapLines._staticAreaKeys = {}
             MapLines:RefreshNow()
+        end)
+        pcall(mapFrame.HookScript, mapFrame, "OnHide", function()
+            MapLines:HideAreaTooltip()
         end)
     end
     return true
@@ -2584,6 +2591,379 @@ function MapLines:RefreshNow()
     if prof and t0 then prof:End("MapLines:RefreshNow", t0, m0) end
 end
 
+local function PointInOrNearPolygonPx(px, py, projX, projY, n, scaleX, scaleY, marginPx)
+    if n < 3 then return false end
+    local inside = false
+    local marginSq = (marginPx or 6.0) ^ 2
+    local j = n
+    for i = 1, n do
+        local axNorm, ayNorm = projX[i], projY[i]
+        local bxNorm, byNorm = projX[j], projY[j]
+        if not axNorm or not ayNorm or not bxNorm or not byNorm then
+            return false
+        end
+        local ax, ay = axNorm * scaleX, ayNorm * scaleY
+        local bx, by = bxNorm * scaleX, byNorm * scaleY
+        if ((ay > py) ~= (by > py)) then
+            local dy = by - ay
+            if dy == 0 then dy = 1e-9 end
+            if px < (bx - ax) * (py - ay) / dy + ax then
+                inside = not inside
+            end
+        end
+        local dx, dy = bx - ax, by - ay
+        local len2 = dx * dx + dy * dy
+        local t = len2 > 1e-9 and (((px - ax) * dx + (py - ay) * dy) / len2) or 0
+        if t < 0 then t = 0 elseif t > 1 then t = 1 end
+        local cx, cy = ax + t * dx, ay + t * dy
+        local ox, oy = px - cx, py - cy
+        if (ox * ox + oy * oy) <= marginSq then
+            return true
+        end
+        j = i
+    end
+    return inside
+end
+
+function MapLines:EnsureAreaTooltipOwner()
+    if self._areaTooltipOwnerFrame then
+        return self._areaTooltipOwnerFrame
+    end
+    local owner = nil
+    if _G.CreateFrame then
+        local ok, f = pcall(_G.CreateFrame, "Frame", nil, _G.UIParent)
+        if ok and f then
+            if f.EnableMouse then f:EnableMouse(false) end
+            owner = f
+        end
+    end
+    self._areaTooltipOwnerFrame = owner or {}
+    return self._areaTooltipOwnerFrame
+end
+
+function MapLines:HideAreaTooltip()
+    if not self._areaTooltipActive then
+        return
+    end
+    local tt = _G.GameTooltip
+    local owner = self._areaTooltipOwnerFrame
+    if tt and tt.Hide and (not tt.GetOwner or tt:GetOwner() == owner) then
+        tt:Hide()
+    end
+    self._areaTooltipActive = false
+    self._areaTooltipKey = nil
+    self._areaTooltipShownAt = nil
+end
+
+function MapLines:IsCursorOverSurface(targetFrame, altFrame)
+    if not targetFrame then return false end
+    local focus = nil
+    if type(_G.GetMouseFoci) == "function" then
+        local ok, foci = pcall(_G.GetMouseFoci)
+        if ok and type(foci) == "table" and foci[1] then
+            focus = foci[1]
+        end
+    elseif type(_G.GetMouseFocus) == "function" then
+        local ok, mf = pcall(_G.GetMouseFocus)
+        if ok and mf then
+            focus = mf
+        end
+    else
+        return true
+    end
+    if not focus then
+        return true
+    end
+    local cur = focus
+    for _ = 1, 8 do
+        if not cur then break end
+        if cur == targetFrame or (altFrame and cur == altFrame) then
+            return true
+        end
+        if type(cur.GetParent) == "function" then
+            cur = cur:GetParent()
+        else
+            break
+        end
+    end
+    return false
+end
+
+function MapLines:BuildAreaTooltipLines(matchedAreas, surfaceTag)
+    local quests = {}
+    local seen = {}
+    local hasPrimary = false
+    local sigParts = { tostring(surfaceTag or "map") }
+    local qAPI = CR.Compat and CR.Compat.QuestAPI
+    local snap = CR.lastSnapshot
+    local plan = CR.currentPlan
+
+    local function pushQuest(qID, qName, qLevel, isPrereq, prereqName, fallbackObjText)
+        if not qID and (not qName or qName == "") then return end
+        local key = qID and tostring(qID) or tostring(qName)
+        if seen[key] then return end
+        seen[key] = true
+
+        local qState = qID and snap and snap.activeQuests and snap.activeQuests[qID]
+        local rec = qID and plan and plan.graph and plan.graph.quests and plan.graph.quests[qID]
+        local name = qName
+            or (rec and rec.name)
+            or (qState and qState.title)
+            or (qID and qAPI and qAPI.GetQuestName and qAPI:GetQuestName(qID))
+            or (qID and ("Quest #" .. tostring(qID)))
+            or "Objective Area"
+        local level = qLevel or (qState and qState.level) or (rec and rec.questLevel)
+        local header = (type(level) == "number" and level > 0) and string.format("[%d] %s", level, name) or name
+
+        local objs = {}
+        local liveObjs = nil
+        if qID and qAPI and type(qAPI.GetQuestObjectives) == "function" then
+            local okO, resO = pcall(qAPI.GetQuestObjectives, qAPI, qID)
+            if okO and type(resO) == "table" and #resO > 0 then
+                liveObjs = resO
+            end
+        end
+        if not liveObjs and qState and type(qState.objectives) == "table" and #qState.objectives > 0 then
+            liveObjs = qState.objectives
+        end
+        if liveObjs then
+            for _, ob in ipairs(liveObjs) do
+                local txt = ob and (ob.text or ob.description)
+                if txt and txt ~= "" then
+                    local fin = (ob.finished == true)
+                    objs[#objs + 1] = { text = " - " .. txt, finished = fin }
+                end
+            end
+        elseif fallbackObjText and fallbackObjText ~= "" then
+            objs[#objs + 1] = { text = " - " .. fallbackObjText, finished = false }
+        end
+
+        sigParts[#sigParts + 1] = key .. ":" .. tostring(header) .. ":" .. tostring(isPrereq and prereqName or "")
+        for _, ol in ipairs(objs) do
+            sigParts[#sigParts + 1] = ol.text .. (ol.finished and "|1" or "|0")
+        end
+
+        quests[#quests + 1] = {
+            questID = qID,
+            header = header,
+            requiresText = (isPrereq and prereqName and prereqName ~= "") and ("Requires: " .. tostring(prereqName)) or nil,
+            objectives = objs,
+        }
+    end
+
+    for _, area in ipairs(matchedAreas or {}) do
+        if area.isPrimary then hasPrimary = true end
+        pushQuest(area.questID, area.questName, area.questLevel, area.isPrereqItemArea, area.prereqItemName, area.objectiveText)
+        if area.isPrimary and CR.UI and CR.UI.TrackerDock and CR.UI.TrackerDock.CollectOverlappingAreaQuests then
+            local okOv, ovList = pcall(CR.UI.TrackerDock.CollectOverlappingAreaQuests, CR.UI.TrackerDock, plan, snap, CR.lastAreaRes)
+            if okOv and type(ovList) == "table" then
+                for _, ov in ipairs(ovList) do
+                    if ov and ov.questID then
+                        pushQuest(ov.questID, ov.name or ov.questName, ov.level, false, nil, ov.objectiveText)
+                    end
+                end
+            end
+        end
+    end
+
+    local footer = hasPrimary
+        and "ChronoRoute \226\128\162 Primary Objective Area"
+        or "ChronoRoute \226\128\162 Secondary Objective Area"
+    sigParts[#sigParts + 1] = hasPrimary and "P" or "S"
+
+    return {
+        quests = quests,
+        footer = footer,
+        sig = table.concat(sigParts, "\n"),
+    }
+end
+
+function MapLines:UpdateAreaTooltip()
+    local showLines = not (CR.Config and CR.Config.Get and CR.Config:Get("showMapLines") == false)
+    local areas = self.objectiveAreas
+    local tt = _G.GameTooltip
+    if self.isTravelPhase or not showLines or type(areas) ~= "table" or #areas == 0
+        or not tt or type(_G.GetCursorPosition) ~= "function"
+    then
+        self:HideAreaTooltip()
+        return
+    end
+
+    local owner = self:EnsureAreaTooltipOwner()
+    local ttShown = tt.IsShown and tt:IsShown() == true
+    local ttOwner = tt.GetOwner and tt:GetOwner() or nil
+    if ttShown and ttOwner ~= nil and ttOwner ~= owner then
+        self._areaTooltipActive = false
+        self._areaTooltipKey = nil
+        return
+    end
+
+    local okCur, rawCX, rawCY = pcall(_G.GetCursorPosition)
+    if not okCur or not IsSafeNumber(rawCX) or not IsSafeNumber(rawCY) then
+        self:HideAreaTooltip()
+        return
+    end
+
+    local matched = nil
+    local surfaceTag = nil
+
+    local function probeRectSurface(mapFrame, tag)
+        if not mapFrame or not mapFrame.IsShown or mapFrame:IsShown() ~= true then return false end
+        local canvas = (mapFrame.GetCanvas and mapFrame:GetCanvas()) or (mapFrame.ScrollContainer and mapFrame.ScrollContainer.Child)
+        local mapID = mapFrame.GetMapID and mapFrame:GetMapID()
+        if not canvas or not IsSafeNumber(mapID) then return false end
+        if not self:IsCursorOverSurface(mapFrame, canvas) then return false end
+        local w = canvas.GetWidth and canvas:GetWidth() or 0
+        local h = canvas.GetHeight and canvas:GetHeight() or 0
+        local left = canvas.GetLeft and canvas:GetLeft()
+        local top = canvas.GetTop and canvas:GetTop()
+        if not IsSafeNumber(w) or not IsSafeNumber(h) or w <= 10 or h <= 10
+            or not IsSafeNumber(left) or not IsSafeNumber(top)
+        then
+            return false
+        end
+        local eff = (canvas.GetEffectiveScale and canvas:GetEffectiveScale()) or 1
+        if not IsSafeNumber(eff) or eff <= 0 then eff = 1 end
+        local cx, cy = rawCX / eff, rawCY / eff
+        local mx = (cx - left) / w
+        local my = (top - cy) / h
+        if mx < 0 or mx > 1 or my < 0 or my > 1 then return false end
+        local px, py = mx * w, my * h
+        for _, area in ipairs(areas) do
+            if type(area.outline) == "table" and #area.outline >= 3 then
+                local outlineSrc = area._worldOutline or area.outline
+                local n = #area.outline
+                for i = 1, n do
+                    _projX[i], _projY[i] = ProjectToWorldMapNormalized(outlineSrc[i] or area.outline[i], mapID)
+                end
+                if PointInOrNearPolygonPx(px, py, _projX, _projY, n, w, h, 6.0) then
+                    if not matched then matched = {} end
+                    matched[#matched + 1] = area
+                end
+            end
+        end
+        if matched and #matched > 0 then
+            surfaceTag = tag
+            return true
+        end
+        return false
+    end
+
+    if not probeRectSurface(_G.WorldMapFrame, "wm") then
+        if not probeRectSurface(_G.BattlefieldMapFrame, "bfm") then
+            local mm = _G.Minimap
+            if mm and mm.IsShown and mm:IsShown() == true and self:IsCursorOverSurface(mm) then
+                local rawW = mm.GetWidth and mm:GetWidth()
+                local rawH = mm.GetHeight and mm:GetHeight()
+                local mmW = (IsSafeNumber(rawW) and rawW or 140) * 0.5
+                local mmH = (IsSafeNumber(rawH) and rawH or 140) * 0.5
+                local eff = (mm.GetEffectiveScale and mm:GetEffectiveScale()) or 1
+                if not IsSafeNumber(eff) or eff <= 0 then eff = 1 end
+                local cx, cy = rawCX / eff, rawCY / eff
+                local centerX, centerY
+                if mm.GetCenter then centerX, centerY = mm:GetCenter() end
+                if (not IsSafeNumber(centerX) or not IsSafeNumber(centerY)) and mm.GetLeft and mm.GetTop then
+                    local ml, mt = mm:GetLeft(), mm:GetTop()
+                    if IsSafeNumber(ml) and IsSafeNumber(mt) then
+                        centerX = ml + mmW
+                        centerY = mt - mmH
+                    end
+                end
+                if IsSafeNumber(centerX) and IsSafeNumber(centerY) and mmW > 10 and mmH > 10 then
+                    local px, py = cx - centerX, cy - centerY
+                    local mx, my = px / mmW, py / mmH
+                    if (mx * mx + my * my) <= 0.8836 then
+                        local pos = self._lastRenderPlayerPos or (CR.lastSnapshot and CR.lastSnapshot.position)
+                        local net = CR.Navigation and CR.Navigation.TravelNetwork
+                        local wp = pos and (net and net:ToWorldPos(pos) or pos) or nil
+                        if wp and IsSafeNumber(wp.x) and IsSafeNumber(wp.y) then
+                            local radius
+                            if _G.C_Minimap and type(_G.C_Minimap.GetViewRadius) == "function" then
+                                local okR, vr = pcall(_G.C_Minimap.GetViewRadius)
+                                if okR and IsSafeNumber(vr) and vr > 0 then radius = vr end
+                            end
+                            if not radius then
+                                local zoom = (mm.GetZoom and mm:GetZoom()) or 0
+                                if not IsSafeNumber(zoom) then zoom = 0 end
+                                local isIndoor = _G.IsIndoors and _G.IsIndoors()
+                                radius = ((isIndoor and MINIMAP_SIZES.indoor[zoom]) or MINIMAP_SIZES.outdoor[zoom] or 300) * 0.5
+                            end
+                            local rotate = _G.GetCVar and _G.GetCVar("rotateMinimap") == "1"
+                            local facing = 0
+                            if rotate and _G.GetPlayerFacing then
+                                local okF, rf = pcall(_G.GetPlayerFacing)
+                                if okF and IsSafeNumber(rf) then facing = rf end
+                            end
+                            local sinF, cosF = math.sin(facing), math.cos(facing)
+                            for _, area in ipairs(areas) do
+                                if type(area.outline) == "table" and #area.outline >= 3 then
+                                    local cDist = (area.center and net and net.PlanarDistance) and net:PlanarDistance(pos, area.center) or 0
+                                    if cDist <= (radius + (area.radiusYards or 95) + 40) then
+                                        local outlineSrc = area._worldOutline or area.outline
+                                        local n = #area.outline
+                                        for i = 1, n do
+                                            _projX[i], _projY[i] = ProjectMinimapNormalized(outlineSrc[i] or area.outline[i], wp, net, radius, rotate, sinF, cosF)
+                                        end
+                                        if PointInOrNearPolygonPx(px, py, _projX, _projY, n, mmW, mmH, 6.0) then
+                                            if not matched then matched = {} end
+                                            matched[#matched + 1] = area
+                                        end
+                                    end
+                                end
+                            end
+                            if matched and #matched > 0 then
+                                surfaceTag = "mm"
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if not matched or #matched == 0 then
+        self:HideAreaTooltip()
+        return
+    end
+
+    local data = self:BuildAreaTooltipLines(matched, surfaceTag)
+    if not data.quests or #data.quests == 0 then
+        self:HideAreaTooltip()
+        return
+    end
+
+    local now = (_G.GetTime and _G.GetTime()) or 0
+    if not self._areaTooltipActive or self._areaTooltipKey ~= data.sig or (now - (self._areaTooltipShownAt or 0)) >= 0.5 then
+        if tt.SetOwner then tt:SetOwner(owner, "ANCHOR_CURSOR") end
+        if tt.ClearLines then tt:ClearLines() end
+        for qi, q in ipairs(data.quests) do
+            if qi > 1 and tt.AddLine then
+                tt:AddLine(" ")
+            end
+            if tt.AddLine then
+                tt:AddLine(q.header, 1.00, 0.84, 0.20)
+                if q.requiresText then
+                    tt:AddLine(q.requiresText, 1.00, 0.92, 0.72, true)
+                end
+                for _, ob in ipairs(q.objectives) do
+                    if ob.finished then
+                        tt:AddLine(ob.text, 0.45, 0.95, 0.45, true)
+                    else
+                        tt:AddLine(ob.text, 0.95, 0.95, 0.95, true)
+                    end
+                end
+            end
+        end
+        if tt.AddLine then
+            tt:AddLine(data.footer, 0.85, 0.72, 0.35)
+        end
+        if tt.Show then tt:Show() end
+        self._areaTooltipActive = true
+        self._areaTooltipKey = data.sig
+        self._areaTooltipShownAt = now
+    end
+end
+
 if _G.CreateFrame then
     local f = _G.CreateFrame("Frame")
     local accum = 0
@@ -2592,6 +2972,7 @@ if _G.CreateFrame then
         if accum < MapLines.UPDATE_INTERVAL then return end
         accum = 0
         MapLines:RefreshNow()
+        MapLines:UpdateAreaTooltip()
     end)
     MapLines:EnsureMapHooks()
     MapLines.frame = f

@@ -264,6 +264,29 @@ function Guidance:Evaluate(activeNode, playerPos, graph, objectiveAreas, snapsho
     if type(objectiveAreas) == "table" and #objectiveAreas > 0 then
         for _, area in ipairs(objectiveAreas) do
             if self:IsPointInArea(playerPos, area) then
+                if area.isFocalPOI == true then
+                    local focalTarget = area.nativePOITarget or area.center or (activeNode.locations and activeNode.locations[1])
+                    local dFocal = focalTarget and PlanarDist(playerPos, focalTarget) or 0
+                    local arrivalR = self.OBJECT_ARRIVAL_RADIUS or 18
+                    if dFocal > arrivalR then
+                        return {
+                            mode = "direct_object",
+                            suppress = false,
+                            target = focalTarget,
+                            questName = qName,
+                            label = (isInteract and "Interact: " or "Go to: ") .. qName,
+                            isFocalPOI = true,
+                        }
+                    end
+                    return {
+                        mode = "in_area",
+                        suppress = true,
+                        target = focalTarget,
+                        questName = qName,
+                        label = (isInteract and "Interact here: " or "At objective: ") .. qName,
+                        isFocalPOI = true,
+                    }
+                end
                 return {
                     mode = "in_area",
                     suppress = true,
@@ -1223,6 +1246,18 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
     end
 
     local rec = qID and plan and plan.graph and plan.graph.quests and plan.graph.quests[qID]
+    local qAPI = CR.Compat and CR.Compat.QuestAPI
+    local areaQuestName = (rec and rec.name)
+        or (activeNode and activeNode.questName)
+        or (qState and qState.title)
+        or (qID and qAPI and qAPI.GetQuestName and qAPI:GetQuestName(qID))
+        or nil
+    local areaQuestLevel = (qState and qState.level)
+        or (rec and rec.questLevel)
+        or nil
+    local areaObjectiveText = (reqStep and reqStep.itemName and ("Gather " .. tostring(reqStep.itemName)))
+        or (activeNode and activeNode.label)
+        or nil
     if rec and type(rec.objectives) == "table" then
         local obStates = qState and qState.objectives
         for idx, ob in ipairs(rec.objectives) do
@@ -1536,9 +1571,13 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
             fromNativePOI = fromNativePOI or nil,
             nativePOILocked = fromNativePOI or nil,
             questID = qID,
+            questName = areaQuestName,
+            questLevel = areaQuestLevel,
+            objectiveText = areaObjectiveText,
             uiMapID = targetUiMapID,
             instanceID = targetInstID,
             isPrimary = false,
+            isFocalPOI = (#cluster == 1) or nil,
             isPrereqItemArea = reqStep ~= nil or nil,
             prereqItemID = reqStep and reqStep.itemID or nil,
             prereqItemName = reqStep and reqStep.itemName or nil,
@@ -1666,9 +1705,13 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
                 nativePOILocked = true,
                 nativePOITarget = primaryNativePOI,
                 questID = qID,
+                questName = areaQuestName,
+                questLevel = areaQuestLevel,
+                objectiveText = areaObjectiveText,
                 uiMapID = targetUiMapID,
                 instanceID = targetInstID,
                 isPrimary = true,
+                isFocalPOI = true,
                 steerTarget = poiCoord,
             }
         end
@@ -1688,7 +1731,11 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
     else
         ordered = { areas[primaryIdx] }
         ordered[1].isPrimary = true
-        ordered[1].steerTarget = bestClosestPt or ordered[1].center
+        if ordered[1].isFocalPOI == true then
+            ordered[1].steerTarget = ordered[1].nativePOITarget or ordered[1].center
+        else
+            ordered[1].steerTarget = bestClosestPt or ordered[1].center
+        end
         for i, a in ipairs(areas) do
             if i ~= primaryIdx then
                 a.isPrimary = false

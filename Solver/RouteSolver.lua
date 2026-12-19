@@ -5400,6 +5400,35 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
 
         local activeQuestIDs = ExtractActiveQuestIDs(snapshot)
 
+        local eliteWarning = nil
+        local skipElites = collapsed and collapsed.skippedEliteQuests
+        local tgtElites = collapsed and collapsed.targetedSoloEliteQuests
+        if type(skipElites) == "table" and #skipElites > 0 then
+            if #skipElites == 1 then
+                local q = skipElites[1]
+                local ql = tonumber(q.level) or 1
+                eliteWarning = string.format("|cffffaa33Skipped Elite (solo):|r %s [%d+] \226\128\148 join group or Lvl %d+",
+                    tostring(q.name or ("Quest " .. tostring(q.questID))), ql, ql + 2)
+            else
+                local parts = {}
+                for i = 1, math.min(2, #skipElites) do
+                    local q = skipElites[i]
+                    parts[#parts + 1] = string.format("%s [%d+]",
+                        tostring(q.name or ("Quest " .. tostring(q.questID))), tonumber(q.level) or 1)
+                end
+                if #skipElites > 2 then
+                    parts[#parts + 1] = string.format("+%d more", #skipElites - 2)
+                end
+                eliteWarning = string.format("|cffffaa33Skipped Elite (%d):|r %s \226\128\148 join group or +2 lvls",
+                    #skipElites, table.concat(parts, ", "))
+            end
+        elseif type(tgtElites) == "table" and #tgtElites > 0 then
+            local q = tgtElites[1]
+            local ql = tonumber(q.level) or 1
+            eliteWarning = string.format("|cffffaa33Elite Warning:|r %s [%d+] \226\128\148 group or Lvl %d+ recommended",
+                tostring(q.name or ("Quest " .. tostring(q.questID))), ql, ql + 2)
+        end
+
         local plan = {
             mode = (config and config.mode) or "auto",
             preset = (config and config.autoPreset) or "leveling",
@@ -5418,6 +5447,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             dungeonPickupOnlySet = dungeonSpec and dungeonSpec.dungeonPickupOnlySet or nil,
             outsidePrereqSet = dungeonSpec and dungeonSpec.outsidePrereqSet or nil,
             logWarning = dungeonSpec and dungeonSpec.logWarning or nil,
+            eliteWarning = eliteWarning,
             graph = collapsed.graph,
             collapsed = collapsed,
             clusters = orderedClusters,

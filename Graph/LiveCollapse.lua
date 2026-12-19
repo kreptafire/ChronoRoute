@@ -559,14 +559,86 @@ function LiveCollapse:Collapse(graph, snapshot, options)
     end
     local logPressure = freeSlots <= 2
 
+local function IsEliteQuestRecord(qID, rec, activeInfo)
+    if (rec and rec.isDungeon == true) or (activeInfo and activeInfo.isDungeon == true) then
+        return false
+    end
+    if (rec and rec.isElite == true) or (activeInfo and activeInfo.isElite == true) then
+        return true
+    end
+    local qAPI = CR.Compat and CR.Compat.QuestAPI
+    if qID and qAPI and type(qAPI.IsEliteQuest) == "function" then
+        local okE, isE = pcall(qAPI.IsEliteQuest, qAPI, qID)
+        if okE and isE == true then return true end
+    end
+    local name = (rec and rec.name) or (activeInfo and activeInfo.title) or ""
+    if type(name) == "string" and (name:find("%(Elite%)") or name:find("%[Elite%]") or name:find("%(Group%)")) then
+        return true
+    end
+    return false
+end
+
+local function ShouldAutoSkipSoloElite(qID, rec, activeInfo, snapshot, options)
+    if not IsEliteQuestRecord(qID, rec, activeInfo) then
+        return false, nil
+    end
+    if snapshot and snapshot.inGroup == true then
+        return false, nil
+    end
+    local qLvl = (activeInfo and type(activeInfo.level) == "number" and activeInfo.level > 0 and activeInfo.level)
+        or (rec and (rec.questLevel or rec.minLevel))
+        or 1
+    local pLvl = (snapshot and type(snapshot.level) == "number" and snapshot.level > 0 and snapshot.level) or 1
+    if pLvl >= (qLvl + 2) then
+        return false, qLvl
+    end
+    return true, qLvl
+end
+
     local nodeStates = {}
     local readyNodes = {}
     local lockedNodes = {}
     local lockedRepFactions = nil
+    local skippedEliteQuests = {}
+    local seenSkippedElite = {}
+    local targetedSoloEliteQuests = {}
+    local seenTargetedElite = {}
 
     for _, node in ipairs(graph.nodeList) do
         local qID = node.questID
         local rec = qID and eligibleQuests[qID]
+        local activeInfoForElite = rec and activeQuests[qID] or nil
+        local isSoloUnderElite, eliteQLvl = false, nil
+        if rec then
+            isSoloUnderElite, eliteQLvl = ShouldAutoSkipSoloElite(qID, rec, activeInfoForElite, snapshot, options)
+        end
+        local isExplicitTargetForElite = rec and options.targetSet and options.targetSet[qID]
+        local isCompletedEliteTurnin = false
+        if isSoloUnderElite and activeInfoForElite and node.kind == "turnin" then
+            if activeInfoForElite.isComplete == true then
+                isCompletedEliteTurnin = true
+            elseif activeInfoForElite.objectives and #activeInfoForElite.objectives > 0 then
+                isCompletedEliteTurnin = true
+                for _, o in ipairs(activeInfoForElite.objectives) do
+                    if not IsBlizzardObjDone(o) then
+                        isCompletedEliteTurnin = false
+                        break
+                    end
+                end
+            elseif #(rec.objectives or {}) == 0 then
+                isCompletedEliteTurnin = true
+            end
+        end
+        if isSoloUnderElite and isExplicitTargetForElite then
+            if not seenTargetedElite[qID] then
+                seenTargetedElite[qID] = true
+                targetedSoloEliteQuests[#targetedSoloEliteQuests + 1] = {
+                    questID = qID,
+                    name = (rec and rec.name) or (activeInfoForElite and activeInfoForElite.title) or ("Quest " .. tostring(qID)),
+                    level = eliteQLvl or 1,
+                }
+            end
+        end
         if rec and ((skippedNodes and skippedNodes[node.id]) or (skippedActiveQuests and skippedActiveQuests[qID])) then
             nodeStates[node.id] = {
                 node = node,
@@ -575,6 +647,22 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                 reason = "user_skipped",
                 suppressed = false,
             }
+        elseif rec and isSoloUnderElite and not isExplicitTargetForElite and not isCompletedEliteTurnin then
+            nodeStates[node.id] = {
+                node = node,
+                quest = rec,
+                status = "skipped",
+                reason = "elite_solo_skipped",
+                suppressed = false,
+            }
+            if activeInfoForElite and not seenSkippedElite[qID] then
+                seenSkippedElite[qID] = true
+                skippedEliteQuests[#skippedEliteQuests + 1] = {
+                    questID = qID,
+                    name = (rec and rec.name) or activeInfoForElite.title or ("Quest " .. tostring(qID)),
+                    level = eliteQLvl or 1,
+                }
+            end
         elseif rec then
             local activeInfo = activeQuests[qID]
             local state = {
@@ -847,6 +935,8 @@ function LiveCollapse:Collapse(graph, snapshot, options)
         unlockByFaction = unlockByFaction,
         questRepGate = questRepGate,
         questProgress = questProgress,
+        skippedEliteQuests = skippedEliteQuests,
+        targetedSoloEliteQuests = targetedSoloEliteQuests,
         freeLogSlots = freeSlots,
         logPressure = logPressure,
     }
