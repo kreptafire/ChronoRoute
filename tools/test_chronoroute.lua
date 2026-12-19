@@ -20038,6 +20038,7 @@ do
         function w:SetHeight(ht) self._height = ht end
         function w:GetHeight() return self._height end
         function w:SetPoint(...) end
+        function w:SetAllPoints(...) end
         function w:ClearAllPoints() end
         function w:SetAllPoints() end
         function w:SetClampedToScreen() end
@@ -29917,6 +29918,337 @@ do
 
     cfg.IsRepeatableCompleted = savedRepFn
     cfg:Set("autoPreset", savedPreset)
+end
+
+print("[Test 180] In-dungeon progress panel, boss kills, wing filtering, EJ fallback, click popup, and reset")
+do
+    local CR = _G.ChronoRoute
+    local bossDb = assert(CR.DungeonBossesForever, "DungeonBossesForever table required")
+    local dp = assert(CR.Solver and CR.Solver.DungeonPrep, "DungeonPrep required")
+    local dprog = assert(CR.Automation and CR.Automation.DungeonProgress, "DungeonProgress required")
+    local drb = assert(CR.UI and CR.UI.DungeonRecommendBar, "DungeonRecommendBar required")
+    local ip = assert(CR.UI and CR.UI.InfoPopups, "InfoPopups required")
+    local eb = assert(CR.EventBus, "EventBus required")
+
+    -- Save globals & state
+    local savedIsInInst = _G.IsInInstance
+    local savedGetInstInfo = _G.GetInstanceInfo
+    local savedCLEU = _G.CombatLogGetCurrentEventInfo
+    local savedGetNumSaved = _G.GetNumSavedInstances
+    local savedGetSavedInfo = _G.GetSavedInstanceInfo
+    local savedGetSavedEnc = _G.GetSavedInstanceEncounterInfo
+    local savedInCombat = _G.InCombatLockdown
+    local savedTime = _G.time
+    local savedCreateFrame = _G.CreateFrame
+    local savedUIParent = _G.UIParent
+    local savedEJInst = _G.EJ_GetInstanceForMap
+    local savedEJSel = _G.EJ_SelectInstance
+    local savedEJEnc = _G.EJ_GetEncounterInfoByIndex
+    local savedCEJ = _G.C_EncounterJournal
+    local savedEJFrame = _G.EncounterJournal
+    local savedCharDb = CR.Config and CR.Config.charDb
+    local savedSnap = CR.lastSnapshot
+    local savedDRFrame = drb.frame
+    local savedDismissed = drb._dismissed
+    local savedIPFrame = ip.dungeonFrame
+    local savedIPID = ip._dungeonID
+    local savedIPFB = ip._dungeonFallbackRec
+    local savedIPName = ip._dungeonName
+    local savedMemState = dprog._memState
+    local savedEBFrame = eb.frame
+    local savedCLEUReg = eb._cleuRegistered
+
+    local function makeMockWidget(kind, name, parent)
+        local w = {
+            _kind = kind, _name = name, _parent = parent,
+            _shown = true, _text = "", _color = { 1, 1, 1 },
+            _h = 0, _w = 240, _scripts = {}, _events = {}, _children = {},
+        }
+        function w:SetSize(x, y) self._w = x; self._h = y end
+        function w:SetWidth(x) self._w = x end
+        function w:GetWidth() return self._w end
+        function w:SetHeight(y) self._h = y end
+        function w:GetHeight() return self._h end
+        function w:SetPoint(...) end
+        function w:SetAllPoints(...) end
+        function w:ClearAllPoints() end
+        function w:Show() self._shown = true end
+        function w:Hide() self._shown = false end
+        function w:IsShown() return self._shown end
+        function w:SetText(t) self._text = t end
+        function w:GetText() return self._text end
+        function w:SetTextColor(r, g, b) self._color = { r, g, b } end
+        function w:SetColorTexture(...) end
+        function w:SetTexture(tex) self._tex = tex end
+        function w:SetTexCoord(...) end
+        function w:SetJustifyH(...) end
+        function w:SetWordWrap(...) end
+        function w:SetBackdrop(...) end
+        function w:SetBackdropColor(...) end
+        function w:EnableMouse(...) end
+        function w:RegisterForClicks(...) end
+        function w:RegisterForDrag(...) end
+        function w:SetMovable(...) end
+        function w:SetClampedToScreen(...) end
+        function w:SetFrameStrata(...) end
+        function w:SetFrameLevel(l) self._level = l end
+        function w:GetFrameLevel() return self._level or 1 end
+        function w:SetHighlightTexture(...) return makeMockWidget("Texture") end
+        function w:SetScript(ev, fn) self._scripts[ev] = fn end
+        function w:GetScript(ev) return self._scripts[ev] end
+        function w:RegisterEvent(ev) self._events[ev] = true end
+        function w:UnregisterEvent(ev) self._events[ev] = nil end
+        function w:Enable() self._enabled = true end
+        function w:Disable() self._enabled = false end
+        function w:SetAlpha(a) self._alpha = a end
+        function w:CreateTexture() return makeMockWidget("Texture", nil, self) end
+        function w:CreateFontString()
+            local fs = makeMockWidget("FontString", nil, self)
+            return fs
+        end
+        return w
+    end
+
+    _G.UIParent = makeMockWidget("Frame", "UIParent")
+    _G.CreateFrame = function(kind, name, parent)
+        local f = makeMockWidget(kind, name, parent)
+        if name and name:find("Header") then
+            f.Text = makeMockWidget("FontString", nil, f)
+        end
+        return f
+    end
+
+    -- 1. Validate static boss catalog
+    assertTrue(bossDb[36] ~= nil and #bossDb[36].bosses == 7, "180a: Deadmines must have 7 standard bosses")
+    assertTrue(bossDb[2974] ~= nil and #bossDb[2974].bosses == 7, "180a: Blackmaw Hold must have 7 standard bosses")
+    assertTrue(bossDb[3052] ~= nil and #bossDb[3052].bosses == 9, "180a: The Barrow Deeps must have all 9 BigWigs bosses")
+    assertTrue(bossDb[2981] ~= nil and #bossDb[2981].bosses >= 13, "180a: Hyjal Summit must have >= 13 bosses")
+    for _, b in ipairs(bossDb[36].bosses) do
+        assertTrue(b.name ~= "Miner Johnson", "180a: rare spawn Miner Johnson must be excluded from Deadmines")
+        assertTrue(not b.name:find("<", 1, true), "180a: boss name must strip <Title>: " .. b.name)
+    end
+    for _, b in ipairs(bossDb[2974].bosses) do
+        assertTrue(b.name ~= "Moontouched Wanderer", "180a: rare spawn Moontouched Wanderer must be excluded from Blackmaw Hold")
+    end
+
+    -- Wing filtering: Scarlet Monastery (189) & Dire Maul (429)
+    local smLib = dprog:GetBossListForInstance(189, "Scarlet Monastery", 303, "forever")
+    assertEq(#smLib, 2, "180b: SM Library (map 303) must filter to 2 bosses")
+    local smCath = dprog:GetBossListForInstance(189, "Scarlet Monastery", 305, "forever")
+    assertEq(#smCath, 3, "180b: SM Cathedral (map 305) must filter to 3 bosses")
+    local dmNorth = dprog:GetBossListForInstance(429, "Dire Maul", 235, "forever")
+    assertEq(#dmNorth, 7, "180b: Dire Maul North (map 235) must filter to 7 bosses")
+    local dmAll = dprog:GetBossListForInstance(429, "Dire Maul", nil, "forever")
+    assertEq(#dmAll, 18, "180b: Dire Maul with no mapID must fall back to all 18 bosses")
+
+    -- 2. Entering Blackmaw Hold replaces header and displays Quests completed: X/Y + bosses
+    local nowTime = 1000
+    _G.time = function() return nowTime end
+    _G.InCombatLockdown = function() return false end
+    _G.IsInInstance = function() return true, "party" end
+    _G.GetInstanceInfo = function() return "Blackmaw Hold", "party", 1, "Normal", 5, 0, false, 2974 end
+    CR.Config.charDb = {}
+    dprog._memState = nil
+    drb._dismissed = false
+    drb.frame = nil
+    drb._lastRenderSig = nil
+    ip.dungeonFrame = nil
+
+    -- Mock EventBus frame for CLEU registration check
+    local mockEvFrame = makeMockWidget("Frame", "MockEvFrame")
+    eb.frame = mockEvFrame
+    eb._cleuRegistered = false
+
+    local snapBM = {
+        flavor = "forever",
+        level = 59,
+        faction = "Alliance",
+        inDungeonInstance = true,
+        instanceID = 2974,
+        instanceName = "Blackmaw Hold",
+        activeQuests = {
+            [92065] = { isComplete = true, objectives = { { finished = true } } },
+        },
+        completedQuests = { [92066] = true },
+    }
+    CR.lastSnapshot = snapBM
+
+    -- Resolve expected X/Y via DungeonPrep directly so test is resilient to catalog faction flags
+    local expectedCatID = dp:FindDungeonForInstance(2974, "Blackmaw Hold", snapBM)
+    assertEq(expectedCatID, 16554, "180c: Blackmaw Hold must map to catalogID 16554")
+    local expectedSum = dp:GetInDungeonQuestSummary(expectedCatID, "Blackmaw Hold", snapBM)
+    assertTrue(expectedSum.questsDone >= 2, "180c: questsDone must include completed + active isComplete quests")
+
+    -- Reset transition state so enter triggers CLEU registration
+    CR.lastSnapshot = { flavor = "forever", level = 59, faction = "Alliance", inDungeonInstance = false }
+    local entered = eb:HandleDungeonInstanceTransition()
+    assertTrue(entered, "180c: HandleDungeonInstanceTransition must detect dungeon entry")
+    assertTrue(eb._cleuRegistered == true and mockEvFrame._events["COMBAT_LOG_EVENT_UNFILTERED"] == true,
+        "180c: entering dungeon must register COMBAT_LOG_EVENT_UNFILTERED")
+
+    CR.lastSnapshot = snapBM
+    local hIn = drb:Refresh(makeMockWidget("Frame", "Anchor"), snapBM, nil, 240)
+    assertTrue(hIn > 0 and drb.frame:IsShown(), "180c: in-dungeon banner must be shown")
+    assertEq(drb.frame.header.Text:GetText(), "Blackmaw Hold", "180c: header must be <dungeon name>, not Recommended Dungeon")
+    assertEq(drb.frame.button:IsShown(), false, "180c: outdoor button must be hidden in dungeon")
+    assertEq(drb.frame.routeBtn:IsShown(), false, "180c: outdoor routeBtn must be hidden in dungeon")
+    assertEq(drb.frame.inDungeonBtn:IsShown(), true, "180c: inDungeonBtn must be shown in dungeon")
+    assertEq(drb.frame.inDungeonBtn.questTxt:GetText(),
+        string.format("Quests completed: %d/%d", expectedSum.questsDone, expectedSum.questsTotal),
+        "180c: quest summary must display Quests completed: X/Y")
+    assertEq(#drb.frame.inDungeonBtn.bossRows, 7, "180c: all 7 Blackmaw Hold boss rows must exist")
+    assertEq(drb.frame.inDungeonBtn.bossRows[1].checkTex:IsShown(), false, "180c: alive boss checkmark hidden")
+    assertEq(drb.frame.inDungeonBtn.bossRows[1].bulletTxt:IsShown(), true, "180c: alive boss bullet shown")
+
+    -- 3. Combat-time CLEU UNIT_DIED marks boss dead with checkmark and grayed name
+    _G.InCombatLockdown = function() return true end
+    _G.CombatLogGetCurrentEventInfo = function()
+        return 0, "UNIT_DIED", false, nil, nil, 0, 0, "Creature-0-3134-2974-1-247206-00001234", "Impaan the Imprisoner"
+    end
+    assertTrue(dprog:OnCombatLogEvent() == true, "180d: UNIT_DIED for Impaan (247206) must mark boss dead")
+    drb:RefreshInDungeonStatus(snapBM, nil)
+    local impRow = drb.frame.inDungeonBtn.bossRows[1]
+    assertEq(impRow.checkTex:IsShown(), true, "180d: dead boss checkmark must show even in combat")
+    assertEq(impRow.bulletTxt:IsShown(), false, "180d: dead boss bullet must hide")
+    assertEq(impRow.nameTxt._color[1], 0.50, "180d: dead boss name must be grayed out")
+
+    -- ENCOUNTER_END wipe (success=0) must NOT mark boss dead; success=1 DOES
+    _G.InCombatLockdown = function() return false end
+    assertEq(dprog:RecordBossKill({ encounterID = 3484, encounterName = "Amethrax", instanceID = 3052, instanceName = "The Barrow Deeps" }), true,
+        "180d: ENCOUNTER_END/BOSS_KILL encounterID match must mark Barrow Deeps boss dead")
+    -- Test via real EventBus OnEvent handler for wipe vs kill on Hyjal Summit + CHAT_MSG_SYSTEM reset
+    _G.IsInInstance = function() return true, "raid" end
+    _G.GetInstanceInfo = function() return "Hyjal Summit", "raid", 1, "Normal", 20, 0, false, 2981 end
+    CR.lastSnapshot = { flavor = "forever", level = 60, faction = "Alliance", inDungeonInstance = true, instanceID = 2981, instanceName = "Hyjal Summit", activeQuests = {}, completedQuests = {} }
+    dprog:SetState(nil)
+    local evOn = savedEBFrame and savedEBFrame._scripts and savedEBFrame._scripts["OnEvent"]
+    if evOn then
+        evOn(savedEBFrame, "ENCOUNTER_END", 3337, "Bandalar, Summit Guardian", 1, 20, 0)
+        local stWipe = dprog:GetState()
+        assertTrue(not (stWipe and stWipe.killed and stWipe.killed["2981:bandalar"]), "180d: wipe (success=0) must not mark boss dead")
+        evOn(savedEBFrame, "ENCOUNTER_END", 3337, "Bandalar, Summit Guardian", 1, 20, 1)
+        assertTrue(dprog:GetState().killed["2981:bandalar"] == true, "180d: kill (success=1) must mark boss dead")
+        evOn(savedEBFrame, "BOSS_KILL", 3338, "Old Gloomlurker")
+        assertTrue(dprog:GetState().killed["2981:old_gloomlurker"] == true, "180d: BOSS_KILL must mark boss dead")
+        evOn(savedEBFrame, "CHAT_MSG_SYSTEM", "Hyjal Summit has been reset.")
+        assertEq(dprog:GetState(), nil, "180d: CHAT_MSG_SYSTEM reset must clear boss kills")
+    end
+
+    -- Multi-mob requireAll: The Lost Dwarves (70 Uldaman)
+    dprog:SetState(nil)
+    assertEq(dprog:RecordBossKill({ npcID = 6906, instanceID = 70, instanceName = "Uldaman" }), false, "180e: 1/3 Lost Dwarves must not mark dead")
+    assertEq(dprog:RecordBossKill({ npcID = 6907, instanceID = 70, instanceName = "Uldaman" }), false, "180e: 2/3 Lost Dwarves must not mark dead")
+    assertEq(dprog:RecordBossKill({ npcID = 6908, instanceID = 70, instanceName = "Uldaman" }), true, "180e: 3/3 Lost Dwarves must mark dead")
+
+    -- Saved instance lockout sync
+    dprog:SetState(nil)
+    _G.GetNumSavedInstances = function() return 1 end
+    _G.GetSavedInstanceInfo = function() return "Blackmaw Hold", 1, 3600, 1, true, false, 0, false, 5, "Normal", 1 end
+    _G.GetSavedInstanceEncounterInfo = function() return "Withermaw", 1, true end
+    assertTrue(dprog:SyncSavedInstanceKills(2974, "Blackmaw Hold", nil, "forever") == true,
+        "180f: SyncSavedInstanceKills must mark saved dead boss")
+    assertTrue(dprog:GetState().killed["2974:withermaw"] == true, "180f: Withermaw must be marked dead from lockout")
+
+    -- 4. Clicking inDungeonBtn opens InfoPopups for both catalogued and uncatalogued instances
+    _G.IsInInstance = function() return true, "party" end
+    _G.GetInstanceInfo = function() return "Blackmaw Hold", "party", 1, "Normal", 5, 0, false, 2974 end
+    CR.lastSnapshot = snapBM
+    drb._lastRenderSig = nil
+    drb:Refresh(nil, snapBM, nil, 240)
+    drb.frame.inDungeonBtn._scripts["OnClick"](drb.frame.inDungeonBtn)
+    assertTrue(ip.dungeonFrame ~= nil and ip.dungeonFrame:IsShown(), "180g: clicking inDungeonBtn must open quest popup for Blackmaw Hold")
+
+    -- Uncatalogued raid: Hyjal Summit
+    local snapHyjal = {
+        flavor = "forever", level = 60, faction = "Alliance",
+        inDungeonInstance = true, instanceID = 2981, instanceName = "Hyjal Summit",
+        activeQuests = { [99901] = { title = "Save the Tree", level = 60, header = "Hyjal Summit", isComplete = true } },
+        completedQuests = {},
+    }
+    CR.lastSnapshot = snapHyjal
+    drb._lastRenderSig = nil
+    drb:Refresh(nil, snapHyjal, nil, 240)
+    assertEq(drb.frame.inDungeonBtn.questTxt:GetText(), "Quests completed: 1/1", "180g: uncatalogued raid must count header-matched active quests")
+    drb.frame.inDungeonBtn._scripts["OnClick"](drb.frame.inDungeonBtn)
+    assertTrue(ip.dungeonFrame:IsShown(), "180g: clicking inDungeonBtn for uncatalogued raid must open fallback popup")
+    assertEq(ip.dungeonFrame.primaryBtn:IsShown(), false, "180g: fallback popup must hide Start Prep Route button")
+
+    -- 5. Retail Encounter Journal fallback & open-AJ guard
+    _G.C_EncounterJournal = nil
+    _G.EJ_GetInstanceForMap = function() return 777 end
+    _G.EJ_SelectInstance = function() end
+    local ejData = { { "EJ Boss One", 101, 501 }, { "EJ Boss Two", 102, 502 } }
+    _G.EJ_GetEncounterInfoByIndex = function(i)
+        local r = ejData[i]
+        if not r then return nil end
+        return r[1], nil, r[2], nil, nil, nil, r[3]
+    end
+    _G.EncounterJournal = { IsShown = function() return false end }
+    local ejList = dprog:GetBossListForInstance(9999, "Some Retail Dungeon", 1234, "retail")
+    assertEq(#ejList, 2, "180h: retail EJ fallback must return EJ bosses")
+    assertEq(ejList[1].name, "EJ Boss One", "180h: EJ boss name must match")
+    _G.EncounterJournal = { IsShown = function() return true end }
+    local ejBlocked = dprog:GetBossListForInstance(9999, "Some Retail Dungeon", 1234, "retail")
+    assertEq(#ejBlocked, 0, "180h: must not call EJ_SelectInstance while EncounterJournal is shown")
+
+    -- 6. Persistence across short exit/re-entry (corpse run) and reset on CHAT_MSG_SYSTEM / different dungeon
+    dprog:SetState(nil)
+    dprog:OnInstanceStateChanged(true, 2974, "Blackmaw Hold", false, nil)
+    dprog:RecordBossKill({ npcID = 247206, instanceID = 2974, instanceName = "Blackmaw Hold" })
+    nowTime = 1050
+    dprog:OnInstanceStateChanged(false, nil, nil, true, "Blackmaw Hold")
+    nowTime = 1200 -- 150s later (corpse run)
+    dprog:OnInstanceStateChanged(true, 2974, "Blackmaw Hold", false, nil)
+    assertTrue(dprog:GetState().killed["2974:impaan_the_imprisoner"] == true, "180i: short exit/re-entry must preserve boss kills")
+    assertTrue(dprog:ResetInstanceKills("Blackmaw Hold") == true, "180i: reset matching dungeon name must clear kills")
+    assertEq(dprog:GetState(), nil, "180i: state must be nil after reset")
+
+    -- 7. Exiting dungeon unregisters CLEU and restores outdoor Recommended Dungeon view
+    _G.IsInInstance = function() return false, "none" end
+    _G.GetInstanceInfo = function() return "Kalimdor", "none", 0, "", 0, 0, false, 1 end
+    CR.lastSnapshot = { flavor = "forever", level = 59, faction = "Alliance", inDungeonInstance = true, instanceID = 2974, instanceName = "Blackmaw Hold", activeQuests = {}, completedQuests = {} }
+    local exited = eb:HandleDungeonInstanceTransition()
+    assertTrue(exited, "180j: HandleDungeonInstanceTransition must detect dungeon exit")
+    assertEq(eb._cleuRegistered, false, "180j: exiting dungeon must unregister COMBAT_LOG_EVENT_UNFILTERED")
+    assertEq(mockEvFrame._events["COMBAT_LOG_EVENT_UNFILTERED"], nil, "180j: CLEU must be removed from event frame")
+    drb._lastRenderSig = nil
+    drb:Refresh(nil, { flavor = "forever", level = 59, faction = "Alliance", inDungeonInstance = false, activeQuests = {}, completedQuests = {} }, nil, 240)
+    assertEq(drb.frame.inDungeonBtn:IsShown(), false, "180j: inDungeonBtn must hide outside dungeon")
+    assertEq(drb.frame.button:IsShown(), true, "180j: outdoor button must show outside dungeon")
+    assertEq(drb.frame.routeBtn:IsShown(), true, "180j: outdoor routeBtn must show outside dungeon")
+
+    -- Restore globals & state
+    drb._lastRenderSig = nil
+    drb._lastFrame = nil
+    drb._lastVisible = nil
+    drb._lastAnchor = nil
+    drb._lastHeight = nil
+    _G.IsInInstance = savedIsInInst
+    _G.GetInstanceInfo = savedGetInstInfo
+    _G.CombatLogGetCurrentEventInfo = savedCLEU
+    _G.GetNumSavedInstances = savedGetNumSaved
+    _G.GetSavedInstanceInfo = savedGetSavedInfo
+    _G.GetSavedInstanceEncounterInfo = savedGetSavedEnc
+    _G.InCombatLockdown = savedInCombat
+    _G.time = savedTime
+    _G.CreateFrame = savedCreateFrame
+    _G.UIParent = savedUIParent
+    _G.EJ_GetInstanceForMap = savedEJInst
+    _G.EJ_SelectInstance = savedEJSel
+    _G.EJ_GetEncounterInfoByIndex = savedEJEnc
+    _G.C_EncounterJournal = savedCEJ
+    _G.EncounterJournal = savedEJFrame
+    CR.Config.charDb = savedCharDb
+    CR.lastSnapshot = savedSnap
+    drb.frame = savedDRFrame
+    drb._dismissed = savedDismissed
+    ip.dungeonFrame = savedIPFrame
+    ip._dungeonID = savedIPID
+    ip._dungeonFallbackRec = savedIPFB
+    ip._dungeonName = savedIPName
+    dprog._memState = savedMemState
+    eb.frame = savedEBFrame
+    eb._cleuRegistered = savedCLEUReg
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

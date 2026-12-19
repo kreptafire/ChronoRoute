@@ -674,6 +674,113 @@ function DungeonPrep:DoesInstanceMatchDungeon(instanceName, dungeonID, snapshot)
     return DungeonNamesMatch(instanceName, dMeta.n)
 end
 
+function DungeonPrep:FindDungeonForInstance(instanceID, instanceName, snapshot, graph)
+    local catalog = self:GetCatalog(snapshot)
+    local bossDb = CR.DungeonBossesForever
+    if bossDb and type(instanceID) == "number" and bossDb[instanceID] then
+        local catID = bossDb[instanceID].catalogID
+        if catID and catalog and catalog[catID] then
+            return catID
+        end
+    end
+    if type(instanceName) ~= "string" or instanceName == "" or type(catalog) ~= "table" then
+        return nil
+    end
+    local bestID, bestCount = nil, -1
+    for dID, dMeta in pairs(catalog) do
+        if dMeta and dMeta.n and DungeonNamesMatch(instanceName, dMeta.n) then
+            local qCount = (type(dMeta.q) == "table") and #dMeta.q or 0
+            if qCount > bestCount or (qCount == bestCount and (bestID == nil or dID < bestID)) then
+                bestID = dID
+                bestCount = qCount
+            end
+        end
+    end
+    return bestID
+end
+
+local function IsActiveQuestReady(aq)
+    if type(aq) ~= "table" then return false end
+    if aq.isComplete == true then return true end
+    if type(aq.objectives) == "table" and #aq.objectives > 0 then
+        for _, ob in ipairs(aq.objectives) do
+            if not (ob and ob.finished == true) then
+                return false
+            end
+        end
+        return true
+    end
+    return false
+end
+
+function DungeonPrep:GetInDungeonQuestSummary(dungeonID, instanceName, snapshot, graph)
+    snapshot = snapshot or CR.lastSnapshot or {}
+    local activeQuests = snapshot.activeQuests or {}
+    if dungeonID then
+        local breakdown = self:GetDungeonBreakdown(dungeonID, snapshot, graph)
+        if breakdown and #(breakdown.items or {}) > 0 then
+            local activeReadyCount = 0
+            for _, item in ipairs(breakdown.items or {}) do
+                if item.status == "active" then
+                    if item.isComplete == true or IsActiveQuestReady(activeQuests[item.questID]) then
+                        activeReadyCount = activeReadyCount + 1
+                    end
+                end
+            end
+            return {
+                dungeonID = breakdown.id,
+                name = breakdown.name,
+                minLevel = breakdown.minLevel,
+                maxLevel = breakdown.maxLevel,
+                questsDone = (breakdown.completedCount or 0) + activeReadyCount,
+                questsTotal = #(breakdown.items or {}),
+                breakdown = breakdown,
+            }
+        end
+    end
+
+    local items = {}
+    local questsDone = 0
+    if type(instanceName) == "string" and instanceName ~= "" then
+        for qID, aq in pairs(activeQuests) do
+            if type(aq) == "table" and aq.header and DungeonNamesMatch(aq.header, instanceName) then
+                local ready = IsActiveQuestReady(aq)
+                if ready then questsDone = questsDone + 1 end
+                local stText = "In quest log"
+                if ready then
+                    stText = "Ready to turn in"
+                elseif type(aq.objectives) == "table" and #aq.objectives > 0 then
+                    local doneCnt = 0
+                    for _, ob in ipairs(aq.objectives) do
+                        if ob and ob.finished then doneCnt = doneCnt + 1 end
+                    end
+                    stText = string.format("%d/%d objectives", doneCnt, #aq.objectives)
+                end
+                items[#items + 1] = {
+                    questID = qID,
+                    name = aq.title or aq.name or ("Quest " .. tostring(qID)),
+                    level = aq.level or aq.questLevel or 0,
+                    status = "active",
+                    statusText = stText,
+                    zoneName = aq.header,
+                    isComplete = ready,
+                }
+            end
+        end
+        table.sort(items, function(a, b)
+            if (a.level or 0) ~= (b.level or 0) then return (a.level or 0) < (b.level or 0) end
+            return (a.questID or 0) < (b.questID or 0)
+        end)
+    end
+    return {
+        dungeonID = nil,
+        name = instanceName,
+        questsDone = questsDone,
+        questsTotal = #items,
+        fallbackItems = items,
+    }
+end
+
 --- Builds pickup-only nodes for missing dungeon quests plus full pickup->obj->turnin chains for outside prereqs,
 --- ending with a synthetic "Enter <Dungeon>" entrance node (or switches to outdoor turn-in tour after exiting).
 function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot, options)

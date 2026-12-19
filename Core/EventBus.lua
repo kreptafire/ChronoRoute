@@ -225,6 +225,10 @@ EventBus.EVENTS = {
     "VIGNETTES_UPDATED",
     "VIGNETTE_MINIMAP_UPDATED",
     "UNIT_SPELLCAST_SUCCEEDED",
+    "ENCOUNTER_END",
+    "BOSS_KILL",
+    "UPDATE_INSTANCE_INFO",
+    "CHAT_MSG_SYSTEM",
 }
 
 local ApplyQuestieRuntimeUnsuppress
@@ -2886,6 +2890,14 @@ function EventBus:HandleQuestProgressUpdate(event)
     end
 
     if structuralChange then
+        if prevSnap.inDungeonInstance == true and (questCompletedChanged or questSetChanged or objDoneChanged)
+            and CR.UI and CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.RefreshInDungeonStatus
+        then
+            local liveSnap = {}
+            for k, v in pairs(prevSnap) do liveSnap[k] = v end
+            liveSnap.activeQuests = liveActive
+            CR.UI.DungeonRecommendBar:RefreshInDungeonStatus(liveSnap, plan.graph)
+        end
         if questCompletedChanged and not questSetChanged and self:TryIncrementalPlanAdvance(event or "QUEST_LOG_UPDATE", nil, liveActive) then
             local bagSig, objSig, finSig = ComputeQuestBagSignature(plan, prevSnap)
             self._lastQuestSigPlan = plan
@@ -2950,6 +2962,11 @@ function EventBus:HandleQuestProgressUpdate(event)
     if progressChange or objDoneChanged then
         local prevOverlapSig = (self._lastOverlapPlan == plan and self._lastOverlapGroupSig) or ComputeOverlapGroupSignature(plan, prevSnap, CR.lastAreaRes)
         prevSnap.activeQuests = liveActive
+        if objDoneChanged and prevSnap.inDungeonInstance == true
+            and CR.UI and CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.RefreshInDungeonStatus
+        then
+            CR.UI.DungeonRecommendBar:RefreshInDungeonStatus(prevSnap, plan.graph)
+        end
         local cap = CR.Compat and CR.Compat.CharacterAPI
         local livePos = (cap and cap.GetPosition and cap:GetPosition()) or prevSnap.position
         if livePos then
@@ -5243,6 +5260,38 @@ local function OnBuffCooldownTimer()
     if prof and bt0 then prof:End("OnBuffCooldownTimer", bt0, bm0) end
 end
 
+function EventBus:UpdateCombatLogRegistration(inDungeon)
+    local frame = self.frame
+    if not frame then return end
+    if inDungeon == true then
+        if not self._cleuRegistered and type(frame.RegisterEvent) == "function" then
+            local ok = pcall(frame.RegisterEvent, frame, "COMBAT_LOG_EVENT_UNFILTERED")
+            if ok then self._cleuRegistered = true end
+        end
+    else
+        if self._cleuRegistered and type(frame.UnregisterEvent) == "function" then
+            pcall(frame.UnregisterEvent, frame, "COMBAT_LOG_EVENT_UNFILTERED")
+            self._cleuRegistered = false
+        end
+    end
+end
+
+function EventBus:InstallResetInstancesHook()
+    if self._resetInstancesHooked then return end
+    if type(_G.hooksecurefunc) == "function" and type(_G.ResetInstances) == "function" then
+        self._resetInstancesHooked = true
+        pcall(_G.hooksecurefunc, "ResetInstances", function()
+            local dpProg = CR.Automation and CR.Automation.DungeonProgress
+            if dpProg and dpProg.ResetInstanceKills then
+                dpProg:ResetInstanceKills()
+            end
+            if CR.UI and CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.RefreshInDungeonStatus then
+                CR.UI.DungeonRecommendBar:RefreshInDungeonStatus()
+            end
+        end)
+    end
+end
+
 --- Detects party/raid instance enter/exit transitions, persisting activeDungeonInstanceName across reloads and setting exitedDungeonID on exit.
 function EventBus:HandleDungeonInstanceTransition()
     local inInst, instType = nil, nil
@@ -5260,10 +5309,14 @@ function EventBus:HandleDungeonInstanceTransition()
         or nil
 
     local curInstName = nil
+    local curInstID = nil
     if curInDungeon then
         if type(_G.GetInstanceInfo) == "function" then
-            local okN, n = pcall(_G.GetInstanceInfo)
-            if okN and type(n) == "string" and n ~= "" then curInstName = n end
+            local okN, n, _, _, _, _, _, _, id = pcall(_G.GetInstanceInfo)
+            if okN then
+                if type(n) == "string" and n ~= "" then curInstName = n end
+                if type(id) == "number" and id > 0 then curInstID = id end
+            end
         end
         if not curInstName and type(_G.GetRealZoneText) == "function" then
             local okZ, zn = pcall(_G.GetRealZoneText)
@@ -5295,13 +5348,35 @@ function EventBus:HandleDungeonInstanceTransition()
         end
     end
 
+    self:UpdateCombatLogRegistration(curInDungeon)
+
+    local dpProg = CR.Automation and CR.Automation.DungeonProgress
+    if dpProg and dpProg.OnInstanceStateChanged then
+        dpProg:OnInstanceStateChanged(curInDungeon, curInstID, curInstName, prevInDungeon, prevInstName)
+    end
+
+    if CR.lastSnapshot then
+        CR.lastSnapshot.inDungeonInstance = curInDungeon
+        CR.lastSnapshot.instanceName = curInstName
+        CR.lastSnapshot.instanceID = curInstID
+    end
+
     if curInDungeon ~= prevInDungeon then
+        if curInDungeon then
+            if CR.UI and CR.UI.DungeonRecommendBar then
+                CR.UI.DungeonRecommendBar._dismissed = false
+            end
+            if type(_G.RequestRaidInfo) == "function" then
+                pcall(_G.RequestRaidInfo)
+            end
+        end
         if CR.lastSnapshot then
-            CR.lastSnapshot.inDungeonInstance = curInDungeon
-            CR.lastSnapshot.instanceName = curInstName
             if CR.currentPlan and CR.Automation and CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.OnPlanUpdated then
                 CR.Automation.RouteQuestTracker:OnPlanUpdated(CR.currentPlan, CR.lastSnapshot)
             end
+        end
+        if CR.UI and CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.RefreshInDungeonStatus then
+            CR.UI.DungeonRecommendBar:RefreshInDungeonStatus(CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph)
         end
         return true
     end
@@ -5352,10 +5427,14 @@ function EventBus:EnsureEventFrame()
             pcall(frame.RegisterEvent, frame, ev)
         end
     end
-    local onEventFn = function(_, event, arg1, arg2, arg3)
+    local onEventFn = function(_, event, arg1, arg2, arg3, arg4, arg5)
         if event == "PLAYER_ENTERING_WORLD" then
             CR.Config:Init()
+            EventBus:InstallResetInstancesHook()
             EventBus:HandleDungeonInstanceTransition()
+            if CR.lastSnapshot and CR.lastSnapshot.inDungeonInstance and type(_G.RequestRaidInfo) == "function" then
+                pcall(_G.RequestRaidInfo)
+            end
             EventBus._wasInTransit = nil
             EventBus._flightDisplayActive = nil
             EventBus._deferredTransitReason = nil
@@ -6106,6 +6185,11 @@ function EventBus:EnsureEventFrame()
                 EventBus:MarkDirty("ZONE_CHANGED_NEW_AREA", false, 0.5)
                 return
             end
+            if CR.lastSnapshot and CR.lastSnapshot.inDungeonInstance
+                and CR.UI and CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.RefreshInDungeonStatus
+            then
+                CR.UI.DungeonRecommendBar:RefreshInDungeonStatus(CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph)
+            end
             if CR.currentPlan ~= nil and CR.lastSnapshot and CR.lastSnapshot.position then
                 local cap = CR.Compat and CR.Compat.CharacterAPI
                 local pos = cap and cap.GetPosition and cap:GetPosition()
@@ -6138,6 +6222,64 @@ function EventBus:EnsureEventFrame()
                 _G.C_Timer.After(0.15, OnQuestPOIDebounceTimer)
             elseif not (_G.C_Timer and _G.C_Timer.After) then
                 EventBus:HandleQuestPOIUpdate(event)
+            end
+            return
+        elseif event == "ENCOUNTER_END" then
+            if arg5 == 1 then
+                local dpProg = CR.Automation and CR.Automation.DungeonProgress
+                if dpProg and dpProg.RecordBossKill
+                    and dpProg:RecordBossKill({ encounterID = arg1, encounterName = arg2 })
+                    and CR.UI and CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.RefreshInDungeonStatus
+                then
+                    CR.UI.DungeonRecommendBar:RefreshInDungeonStatus()
+                end
+            end
+            return
+        elseif event == "BOSS_KILL" then
+            local dpProg = CR.Automation and CR.Automation.DungeonProgress
+            if dpProg and dpProg.RecordBossKill
+                and dpProg:RecordBossKill({ encounterID = arg1, encounterName = arg2 })
+                and CR.UI and CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.RefreshInDungeonStatus
+            then
+                CR.UI.DungeonRecommendBar:RefreshInDungeonStatus()
+            end
+            return
+        elseif event == "COMBAT_LOG_EVENT_UNFILTERED" then
+            local dpProg = CR.Automation and CR.Automation.DungeonProgress
+            if dpProg and dpProg.OnCombatLogEvent
+                and dpProg:OnCombatLogEvent()
+                and CR.UI and CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.RefreshInDungeonStatus
+            then
+                CR.UI.DungeonRecommendBar:RefreshInDungeonStatus()
+            end
+            return
+        elseif event == "UPDATE_INSTANCE_INFO" then
+            local snap = CR.lastSnapshot
+            if snap and snap.inDungeonInstance then
+                local dpProg = CR.Automation and CR.Automation.DungeonProgress
+                if dpProg and dpProg.SyncSavedInstanceKills
+                    and dpProg:SyncSavedInstanceKills(snap.instanceID, snap.instanceName)
+                    and CR.UI and CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.RefreshInDungeonStatus
+                then
+                    CR.UI.DungeonRecommendBar:RefreshInDungeonStatus()
+                end
+            end
+            return
+        elseif event == "CHAT_MSG_SYSTEM" then
+            if type(arg1) == "string" then
+                local resetName = arg1:match("^(.+) has been reset%.$")
+                if not resetName and type(_G.INSTANCE_RESET_SUCCESS) == "string" and _G.INSTANCE_RESET_SUCCESS ~= "" then
+                    local pat = "^" .. _G.INSTANCE_RESET_SUCCESS:gsub("([%%%^%$%(%)%.%[%]%*%+%-%?])", "%%%1"):gsub("%%%%s", "(.+)") .. "$"
+                    resetName = arg1:match(pat)
+                end
+                if resetName then
+                    local dpProg = CR.Automation and CR.Automation.DungeonProgress
+                    if dpProg and dpProg.ResetInstanceKills and dpProg:ResetInstanceKills(resetName) then
+                        if CR.UI and CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.RefreshInDungeonStatus then
+                            CR.UI.DungeonRecommendBar:RefreshInDungeonStatus()
+                        end
+                    end
+                end
             end
             return
         end

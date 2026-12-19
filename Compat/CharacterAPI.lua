@@ -674,6 +674,7 @@ function CharacterAPI:GetCharacterSnapshot()
     local _, classFile, classID = nil, nil, nil
     if _G.UnitClass then _, classFile, classID = _G.UnitClass("player") end
     local activeQuests, activeCount = QuestAPI:GetActiveQuests()
+    activeCount = tonumber(activeCount) or 0
     local logCap = QuestAPI:GetMaxQuestLogCap()
     local pos = self:GetPosition()
 
@@ -743,11 +744,17 @@ function CharacterAPI:GetCharacterSnapshot()
     end
     local inDungeonInstance = (inInst == true and (instType == "party" or instType == "raid")) == true
     local instanceName = nil
+    local instanceID = nil
     if inDungeonInstance then
         if type(_G.GetInstanceInfo) == "function" then
-            local okN, name = pcall(_G.GetInstanceInfo)
-            if okN and type(name) == "string" and name ~= "" then
-                instanceName = name
+            local okN, name, _, _, _, _, _, _, instID = pcall(_G.GetInstanceInfo)
+            if okN then
+                if type(name) == "string" and name ~= "" then
+                    instanceName = name
+                end
+                if type(instID) == "number" and instID > 0 then
+                    instanceID = instID
+                end
             end
         end
         if not instanceName and type(_G.GetRealZoneText) == "function" then
@@ -774,6 +781,7 @@ function CharacterAPI:GetCharacterSnapshot()
         inGroup = inGroup,
         inDungeonInstance = inDungeonInstance,
         instanceName = instanceName,
+        instanceID = instanceID,
         faction = faction,
         raceID = raceID,
         raceFile = raceFile,

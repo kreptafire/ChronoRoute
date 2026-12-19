@@ -221,11 +221,108 @@ function DungeonRecommendBar:EnsureFrame()
         if _G.GameTooltip then _G.GameTooltip:Hide() end
     end)
 
+    local inDungeonBtn = _G.CreateFrame("Button", "ChronoRouteInDungeonBtn", body)
+    inDungeonBtn:SetPoint("TOPLEFT", body, "TOPLEFT", 4, -3)
+    inDungeonBtn:SetPoint("BOTTOMRIGHT", body, "BOTTOMRIGHT", -4, 3)
+    if inDungeonBtn.EnableMouse then inDungeonBtn:EnableMouse(true) end
+    if inDungeonBtn.RegisterForClicks then inDungeonBtn:RegisterForClicks("LeftButtonUp") end
+    if inDungeonBtn.SetFrameLevel then inDungeonBtn:SetFrameLevel((body:GetFrameLevel() or 1) + 5) end
+    if inDungeonBtn.SetHighlightTexture then
+        inDungeonBtn:SetHighlightTexture("Interface\\Buttons\\UI-Common-MouseHilight", "ADD")
+    end
+
+    local questTxt = inDungeonBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    questTxt:SetPoint("TOPLEFT", inDungeonBtn, "TOPLEFT", 4, -2)
+    questTxt:SetPoint("TOPRIGHT", inDungeonBtn, "TOPRIGHT", -4, -2)
+    if questTxt.SetJustifyH then questTxt:SetJustifyH("LEFT") end
+    if questTxt.SetTextColor then questTxt:SetTextColor(0.55, 0.85, 1.0) end
+    inDungeonBtn.questTxt = questTxt
+
+    local idDiv = inDungeonBtn:CreateTexture(nil, "ARTWORK")
+    idDiv:SetPoint("TOPLEFT", questTxt, "BOTTOMLEFT", 0, -3)
+    idDiv:SetPoint("TOPRIGHT", questTxt, "BOTTOMRIGHT", 0, -3)
+    idDiv:SetHeight(1)
+    if idDiv.SetColorTexture then idDiv:SetColorTexture(0.55, 0.44, 0.20, 0.35) end
+    inDungeonBtn.divider = idDiv
+    inDungeonBtn.bossRows = {}
+
+    inDungeonBtn:SetScript("OnClick", function()
+        local rec = DungeonRecommendBar._currentInDungeonRec
+        if rec and CR.UI.InfoPopups and CR.UI.InfoPopups.ToggleDungeonPopup then
+            CR.UI.InfoPopups:ToggleDungeonPopup(rec)
+        end
+    end)
+    inDungeonBtn:SetScript("OnEnter", function(selfBtn)
+        local st = DungeonRecommendBar._currentInDungeonState
+        if _G.GameTooltip and st then
+            _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
+            _G.GameTooltip:SetText(st.name or "Dungeon", 1.0, 0.85, 0.25)
+            _G.GameTooltip:AddLine(string.format("Quests completed: %d/%d", st.questsDone or 0, st.questsTotal or 0), 0.55, 0.85, 1.0)
+            if (st.bossesTotal or 0) > 0 then
+                _G.GameTooltip:AddLine(string.format("Bosses: %d/%d", st.bossesDead or 0, st.bossesTotal or 0), 0.9, 0.9, 0.9)
+            end
+            _G.GameTooltip:AddLine("Click to open detailed dungeon quest list.", 1, 1, 1, true)
+            _G.GameTooltip:Show()
+        end
+    end)
+    inDungeonBtn:SetScript("OnLeave", function()
+        if _G.GameTooltip then _G.GameTooltip:Hide() end
+    end)
+    inDungeonBtn:Hide()
+
     f.button = btn
     f.routeBtn = routeBtn
+    f.inDungeonBtn = inDungeonBtn
     f:Hide()
     self.frame = f
     return f
+end
+
+local function EnsureBossRow(inDungeonBtn, idx)
+    local rows = inDungeonBtn.bossRows
+    if rows[idx] then return rows[idx] end
+    local row = _G.CreateFrame("Frame", nil, inDungeonBtn)
+    row:SetHeight(14)
+    if idx == 1 then
+        row:SetPoint("TOPLEFT", inDungeonBtn.divider, "BOTTOMLEFT", 0, -2)
+        row:SetPoint("TOPRIGHT", inDungeonBtn.divider, "BOTTOMRIGHT", 0, -2)
+    else
+        row:SetPoint("TOPLEFT", rows[idx - 1], "BOTTOMLEFT", 0, -1)
+        row:SetPoint("TOPRIGHT", rows[idx - 1], "BOTTOMRIGHT", 0, -1)
+    end
+    local checkTex = row:CreateTexture(nil, "OVERLAY")
+    checkTex:SetSize(12, 12)
+    checkTex:SetPoint("LEFT", row, "LEFT", 4, 0)
+    checkTex:SetTexture("Interface\\RaidFrame\\ReadyCheck-Ready")
+    checkTex:Hide()
+    row.checkTex = checkTex
+
+    local bulletTxt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    bulletTxt:SetPoint("CENTER", checkTex, "CENTER", 0, 0)
+    bulletTxt:SetText("-")
+    if bulletTxt.SetTextColor then bulletTxt:SetTextColor(0.55, 0.55, 0.55) end
+    row.bulletTxt = bulletTxt
+
+    local nameTxt = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    nameTxt:SetPoint("LEFT", checkTex, "RIGHT", 4, 0)
+    nameTxt:SetPoint("RIGHT", row, "RIGHT", -4, 0)
+    if nameTxt.SetJustifyH then nameTxt:SetJustifyH("LEFT") end
+    if nameTxt.SetWordWrap then nameTxt:SetWordWrap(false) end
+    row.nameTxt = nameTxt
+
+    rows[idx] = row
+    return row
+end
+
+function DungeonRecommendBar:RefreshInDungeonStatus(snapshot, graph)
+    local prevH = self._lastHeight or 0
+    local newH = self:Refresh(nil, snapshot or CR.lastSnapshot, graph or (CR.currentPlan and CR.currentPlan.graph), self._lastAnchorWidth) or 0
+    if newH ~= prevH and not (_G.InCombatLockdown and _G.InCombatLockdown()) then
+        if CR.UI.TrackerDock and CR.UI.TrackerDock.Relayout then
+            CR.UI.TrackerDock:Relayout()
+        end
+    end
+    return newH
 end
 
 function DungeonRecommendBar:AnchorBelow(anchorFrame, explicitWidth)
@@ -237,6 +334,94 @@ function DungeonRecommendBar:Refresh(anchorFrame, snapshot, graph, explicitWidth
     local f = self:EnsureFrame()
     if not f then return 0 end
     if anchorFrame then self:AnchorBelow(anchorFrame, explicitWidth) end
+
+    local bannerAllowed = (not self._dismissed)
+        and (not CR.Config or not CR.Config.Get or CR.Config:Get("showDungeonBanner") ~= false)
+    local dpProg = CR.Automation and CR.Automation.DungeonProgress
+    local inState = (bannerAllowed and dpProg and dpProg.GetInDungeonState)
+        and dpProg:GetInDungeonState(snapshot, graph)
+        or nil
+
+    if inState then
+        self._currentInDungeonState = inState
+        self._currentInDungeonRec = inState.rec
+        self._currentRec = inState.rec
+        self._isSelectPrompt = false
+
+        local headerText = inState.name or "Dungeon"
+        local summaryText = string.format("Quests completed: %d/%d", inState.questsDone or 0, inState.questsTotal or 0)
+        local bosses = inState.bosses or {}
+        local w = explicitWidth or (anchorFrame and anchorFrame.GetWidth and anchorFrame:GetWidth()) or 0
+        local sigParts = { "in_dungeon", headerText, tostring(inState.questsDone or 0), tostring(inState.questsTotal or 0), tostring(anchorFrame), tostring(w) }
+        for i = 1, #bosses do
+            local b = bosses[i]
+            sigParts[#sigParts + 1] = tostring(b.name or "") .. (b.dead and ":1" or ":0")
+        end
+        local totalH = 24 + 2 + 8 + 16 + (#bosses > 0 and (5 + #bosses * 15) or 0)
+        local renderSig = table.concat(sigParts, "\31")
+        if self._lastFrame == f and self._lastVisible == true and self._lastRenderSig == renderSig then
+            return self._lastHeight or (totalH + 3)
+        end
+
+        if f.button and f.button.Hide then f.button:Hide() end
+        if f.routeBtn and f.routeBtn.Hide then f.routeBtn:Hide() end
+        if f.inDungeonBtn then
+            if f.inDungeonBtn.Show then f.inDungeonBtn:Show() end
+            if f.inDungeonBtn.questTxt then
+                f.inDungeonBtn.questTxt:SetText(summaryText)
+                if f.inDungeonBtn.questTxt.SetTextColor then
+                    if (inState.questsTotal or 0) > 0 and (inState.questsDone or 0) >= (inState.questsTotal or 0) then
+                        f.inDungeonBtn.questTxt:SetTextColor(0.40, 0.95, 0.55)
+                    else
+                        f.inDungeonBtn.questTxt:SetTextColor(0.55, 0.85, 1.0)
+                    end
+                end
+            end
+            if f.inDungeonBtn.divider then
+                if #bosses > 0 then
+                    if f.inDungeonBtn.divider.Show then f.inDungeonBtn.divider:Show() end
+                else
+                    if f.inDungeonBtn.divider.Hide then f.inDungeonBtn.divider:Hide() end
+                end
+            end
+            for i = 1, #bosses do
+                local b = bosses[i]
+                local row = EnsureBossRow(f.inDungeonBtn, i)
+                row.nameTxt:SetText(b.name or "")
+                if b.dead then
+                    if row.checkTex and row.checkTex.Show then row.checkTex:Show() end
+                    if row.bulletTxt and row.bulletTxt.Hide then row.bulletTxt:Hide() end
+                    if row.nameTxt and row.nameTxt.SetTextColor then row.nameTxt:SetTextColor(0.50, 0.50, 0.50) end
+                else
+                    if row.checkTex and row.checkTex.Hide then row.checkTex:Hide() end
+                    if row.bulletTxt and row.bulletTxt.Show then row.bulletTxt:Show() end
+                    if row.nameTxt and row.nameTxt.SetTextColor then row.nameTxt:SetTextColor(0.95, 0.95, 0.95) end
+                end
+                if row.Show then row:Show() end
+            end
+            local pool = f.inDungeonBtn.bossRows or {}
+            for i = #bosses + 1, #pool do
+                if pool[i] and pool[i].Hide then pool[i]:Hide() end
+            end
+        end
+
+        if f.header and f.header.Text and f.header.Text.SetText then
+            f.header.Text:SetText(headerText)
+        end
+        f:SetHeight(totalH)
+        f:Show()
+        self._lastFrame = f
+        self._lastVisible = true
+        self._lastRenderSig = renderSig
+        self._lastHeight = totalH + 3
+        return self._lastHeight
+    end
+
+    self._currentInDungeonState = nil
+    self._currentInDungeonRec = nil
+    if f.inDungeonBtn and f.inDungeonBtn.Hide then f.inDungeonBtn:Hide() end
+    if f.button and f.button.Show then f.button:Show() end
+    if f.routeBtn and f.routeBtn.Show then f.routeBtn:Show() end
 
     local curMode = (CR.Config and CR.Config.Get and CR.Config:Get("mode")) or "auto"
     local selectedID = CR.Config and CR.Config.Get and CR.Config:Get("selectedDungeonID")

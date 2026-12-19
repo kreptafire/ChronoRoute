@@ -458,11 +458,54 @@ function InfoPopups:RefreshDungeonPopup()
     if not breakdown then
         self._primaryRepGate = nil
         if f.repBar then f.repBar:Hide() end
+        if self._dungeonFallbackRec then
+            local fb = self._dungeonFallbackRec
+            local fbName = fb.instanceName or fb.name or "Dungeon"
+            local summary = (dp and dp.GetInDungeonQuestSummary)
+                and dp:GetInDungeonQuestSummary(nil, fbName, snap, graph)
+                or nil
+            local items = (summary and summary.fallbackItems) or fb.fallbackItems or {}
+            local doneCnt = (summary and summary.questsDone) or 0
+            if f.TitleText and f.TitleText.SetText then
+                f.TitleText:SetText(string.format("%s — Quests", fbName))
+            end
+            if f.summaryTxt and f.summaryTxt.SetText then
+                if #items > 0 then
+                    f.summaryTxt:SetText(string.format("Active: %d · Ready: %d", #items, doneCnt))
+                else
+                    f.summaryTxt:SetText("No quests in log for this dungeon.")
+                end
+            end
+            if f.primaryBtn and f.primaryBtn.Hide then f.primaryBtn:Hide() end
+            local totalPages = math.max(1, math.ceil(#items / self.MAX_ROWS))
+            self._dungeonPage = math.min(totalPages, math.max(1, self._dungeonPage or 1))
+            local startIdx = (self._dungeonPage - 1) * self.MAX_ROWS + 1
+            CR.UI.Shared.UpdatePagerButtons(f.pageTxt, f.prevPageBtn, f.nextPageBtn, self._dungeonPage, totalPages)
+            for i = 1, self.MAX_ROWS do
+                local row = f.rows[i]
+                local item = items[startIdx + i - 1]
+                if row and item then
+                    SetRowTextAnchor(row, false)
+                    local tag = STATUS_LABELS[item.status] or ""
+                    row.titleTxt:SetText(string.format("%s [%d] %s", tag, item.level or 0, item.name or ""))
+                    row.subTxt:SetText(item.statusText or "")
+                    if row.rightTxt then row.rightTxt:SetText("") end
+                    ApplyRowVisual(row, false, item.status)
+                    if row.actBtn then row.actBtn:Hide() end
+                    if row.skipBtn then row.skipBtn:Hide() end
+                    row:Show()
+                elseif row then
+                    row:Hide()
+                end
+            end
+            return
+        end
         if f.TitleText and f.TitleText.SetText then f.TitleText:SetText("ChronoRoute — Dungeon Prep Status") end
         if f.summaryTxt and f.summaryTxt.SetText then f.summaryTxt:SetText("No dungeon data available.") end
         for i = 1, self.MAX_ROWS do if f.rows[i] then f.rows[i]:Hide() end end
         return
     end
+    if f.primaryBtn and f.primaryBtn.Show then f.primaryBtn:Show() end
 
     self._dungeonName = breakdown.name
     if f.TitleText and f.TitleText.SetText then
@@ -554,13 +597,30 @@ function InfoPopups:RefreshDungeonPopup()
 end
 
 function InfoPopups:ShowDungeonPopup(recOrID)
+    local isFallback = (type(recOrID) == "table" and recOrID.fallbackInstance == true and recOrID.id == nil)
+    if isFallback then
+        self:HideAllExcept("dungeon")
+        local fbName = recOrID.name or recOrID.instanceName or "Dungeon"
+        if self._dungeonID ~= nil or not self._dungeonFallbackRec or self._dungeonFallbackRec.name ~= fbName then
+            self._dungeonPage = 1
+        end
+        self._dungeonID = nil
+        self._dungeonFallbackRec = recOrID
+        self._dungeonName = fbName
+        local f = self:EnsureDungeonPopup()
+        if not f then return false end
+        self:RefreshDungeonPopup()
+        if f.Show then f:Show() end
+        return true
+    end
     local dID = (type(recOrID) == "table" and recOrID.id) or (type(recOrID) == "number" and recOrID) or nil
     if not dID then return false end
     self:HideAllExcept("dungeon")
-    if self._dungeonID ~= dID then
+    if self._dungeonID ~= dID or self._dungeonFallbackRec ~= nil then
         self._dungeonPage = 1
     end
     self._dungeonID = dID
+    self._dungeonFallbackRec = nil
     self._dungeonName = (type(recOrID) == "table" and recOrID.name) or self._dungeonName
     local f = self:EnsureDungeonPopup()
     if not f then return false end
@@ -570,8 +630,18 @@ function InfoPopups:ShowDungeonPopup(recOrID)
 end
 
 function InfoPopups:ToggleDungeonPopup(recOrID)
+    if type(recOrID) == "table" and recOrID.fallbackInstance == true and recOrID.id == nil then
+        local fbName = recOrID.name or recOrID.instanceName or "Dungeon"
+        if self.dungeonFrame and self.dungeonFrame.IsShown and self.dungeonFrame:IsShown()
+            and self._dungeonID == nil and self._dungeonFallbackRec and self._dungeonFallbackRec.name == fbName
+        then
+            self.dungeonFrame:Hide()
+            return false
+        end
+        return self:ShowDungeonPopup(recOrID)
+    end
     local dID = (type(recOrID) == "table" and recOrID.id) or (type(recOrID) == "number" and recOrID) or self._dungeonID
-    if self.dungeonFrame and self.dungeonFrame.IsShown and self.dungeonFrame:IsShown() and self._dungeonID == dID then
+    if self.dungeonFrame and self.dungeonFrame.IsShown and self.dungeonFrame:IsShown() and self._dungeonID == dID and self._dungeonFallbackRec == nil then
         self.dungeonFrame:Hide()
         return false
     end

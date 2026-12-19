@@ -23,6 +23,7 @@ Providers\PrebuiltGraphProvider.lua
 Providers\QuestieDBProvider.lua
 Providers\BtWQuestsProvider.lua
 Providers\NativeAPIProvider.lua
+Data\DungeonBosses_Forever.lua
 Graph\LiveCollapse.lua
 Graph\SpatialCluster.lua
 Data\FlightPaths_Forever.lua
@@ -46,6 +47,7 @@ Solver\DungeonPrep.lua
 Solver\RouteSolver.lua
 Solver\RouteOptions.lua
 Automation\RouteQuestTracker.lua
+Automation\DungeonProgress.lua
 Automation\VendorRouting.lua
 Automation\ClassTrainerRouting.lua
 Automation\HearthstoneRouting.lua
