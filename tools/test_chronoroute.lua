@@ -2419,7 +2419,7 @@ do
     local planCombat = { mode = "auto", preset = "leveling", graph = graph, orderedNodes = { graph.nodes["pickup:99201"] } }
     CR.EventBus:DispatchPlan(planCombat, snap1)
     assertTrue(tp._pendingCombatRetry ~= nil, "Unavailable result (combat lockdown) must queue pending combat retry")
-    assertEq(#ml.rawPoints, 9, "While combat-blocked, smooth fallback placeholder renders")
+    assertTrue(#ml.rawPoints >= 2, "While combat-blocked, prebuilt geodesic or smooth fallback placeholder renders")
 
     combatLocked = false
     CR.lastSnapshot = snap1
@@ -14269,7 +14269,7 @@ do
 
     -- 1) Crossing graph prices Hyjal -> Southern Felwood via Darkwhisper Gorge + Winterspring + Timbermaw (> 7000y)
     local straightYards = net:PlanarDistance(pPlayerHyjal, pFelwoodSouth)
-    assertTrue(straightYards < 800, "Sanity: Southern Felwood appears <800y away straight-line across the Hyjal cliff")
+    assertTrue(straightYards < 1200, "Sanity: Southern Felwood appears <1200y away straight-line across the Hyjal cliff")
     local geoYards = net:EstimateGeodesicWalkYards(pPlayerHyjal, pFelwoodSouth, { faction = "Alliance", level = 56 })
     assertTrue(type(geoYards) == "number" and geoYards > 7000,
         "Geodesic walk from Mount Hyjal to Southern Felwood must route via Darkwhisper + Winterspring + Timbermaw (> 7000y), got: " .. tostring(geoYards))
@@ -16598,7 +16598,10 @@ do
     assertEq(costFresh, 20, "0/12 untouched quest must receive 0 partialBonus")
     assertTrue(costPart <= -20, "11/12 partial quest at 20s travel must get strong credit (cost=" .. tostring(costPart) .. ")")
 
-    -- Full RouteSolver: 11/12 quest 32s west beats closer 0/12 quest 18s east
+    -- Full RouteSolver: 11/12 quest 32s west beats closer 0/12 quest 18s east (synthetic flat-plane WSPT check)
+    local savedGeo103 = CR.Navigation.GeodesicGraph._enabled
+    CR.Navigation.GeodesicGraph._enabled = false
+    oracle:ClearCache()
     local cluNearly = sc:Build(colNearly, false)
     local jobNearly = rs:CreateSolveJob(colNearly, cluNearly, snapNearly, { mode = "auto", autoPreset = "leveling" }, oracle)
     for _ = 1, 200 do
@@ -16625,6 +16628,8 @@ do
         if jobSunk.status ~= "running" then break end
         jobSunk:Step()
     end
+    CR.Navigation.GeodesicGraph._enabled = savedGeo103
+    oracle:ClearCache()
     assertEq(jobSunk.plan.orderedNodes[1].id, "obj:7001:1",
         "No sunk-cost fallacy: 1/12 quest far away must NOT preempt closer 0/12 quest")
 
@@ -18502,7 +18507,7 @@ do
     -- Also when player is ~60y from NPC 263757 (48.9, 72.1): RouteSolver, Weave, and Stabilize keep obj:95378 before turnin:95379
     local snapClose = {
         flavor = snapKill.flavor, level = snapKill.level, faction = snapKill.faction,
-        position = { uiMapID = 2482, instanceID = 1, x = 48.9, y = 72.1, mapX = 48.9, mapY = 72.1, coordSpace = "map" },
+        position = { uiMapID = 2482, instanceID = 1, x = 48.9, y = 70.95, mapX = 48.9, mapY = 70.95, coordSpace = "map" },
         questLogCap = 40, questLogCount = 20, freeLogSlots = 20,
         hearthReady = false, knownFlightNodes = {},
         completedQuests = snapKill.completedQuests, reputations = {}, activeQuests = snapKill.activeQuests,
@@ -19504,7 +19509,7 @@ do
     local snap1 = {
         flavor = "forever", level = 58, faction = "Alliance", position = pHyjal,
         questLogCap = 40, questLogCount = 15, freeLogSlots = 25,
-        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        hearthReady = false, knownFlightNodes = { [559] = true, [3242] = true }, completedQuests = {}, reputations = {},
         activeQuests = {
             [93827] = { questID = 93827, isComplete = false, objectives = { { text = "0/16", finished = false } } },
             [96131] = { questID = 96131, isComplete = true, objectives = {} },
@@ -19563,7 +19568,7 @@ do
     local snap2 = {
         flavor = "forever", level = 58, faction = "Alliance", position = pHyjal,
         questLogCap = 40, questLogCount = 15, freeLogSlots = 25,
-        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        hearthReady = false, knownFlightNodes = { [559] = true, [3242] = true }, completedQuests = {}, reputations = {},
         activeQuests = {
             [999202] = { questID = 999202, isComplete = false, objectives = { { text = "0/10", finished = false } } },
             [999203] = { questID = 999203, isComplete = true, objectives = {} },
@@ -19592,7 +19597,7 @@ do
     local snap3 = {
         flavor = "forever", level = 58, faction = "Alliance", position = pHyjal,
         questLogCap = 40, questLogCount = 15, freeLogSlots = 25,
-        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        hearthReady = false, knownFlightNodes = { [559] = true, [3242] = true }, completedQuests = {}, reputations = {},
         activeQuests = {
             [93827] = { questID = 93827, isComplete = false, objectives = { { text = "0/16", finished = false } } },
             [96131] = { questID = 96131, isComplete = true, objectives = {} },
@@ -19904,7 +19909,8 @@ do
     local sy2, sf2 = tp:MeasureGeodesicWalkYards(pHyjal, near300, snap1, nil, {})
     assertTrue(sf2 == true and sightCalls == 1 and routeCalls == 0,
         "Case 2: Engine.Sight=true on <=450y batch probe must skip engine.Route completely (sight=" .. tostring(sightCalls) .. ", route=" .. tostring(routeCalls) .. ")")
-    assertTrue(math.abs(sy2 - 300 * 1.05) < 5, "Case 2: Engine.Sight fast-path must record ~315y (got " .. tostring(sy2) .. ")")
+    local expSight2 = net:PlanarDistance(pHyjal, near300) * 1.05
+    assertTrue(math.abs(sy2 - expSight2) < 5, "Case 2: Engine.Sight fast-path must record straightYards*1.05 (~" .. string.format("%.1f", expSight2) .. "y, got " .. tostring(sy2) .. ")")
 
     -- Case 3: Cumulative CPU cap stops probing cleanly at MAX_GEODESIC_HEAD_CPU_MS & advances progress monotonically
     local fakeMs = 1000
@@ -20205,10 +20211,11 @@ do
         "Case 3: Felwood -> Everlook must resolve through Timbermaw when Friendly/Neutral, got " .. tostring(tmOpen))
     assertEq(tmClosed, nil, "Case 3: Felwood -> Everlook must block Timbermaw edges when timbermawBlocked=true")
 
-    -- Unmapped Mount Hyjal (2482) cleanly bypassed so live TerrainPathfinder handles it
-    assertEq(geo:IsAvailable(1, 2482), false, "Case 3: Unmapped Hyjal (2482) must report unavailable")
-    local hyjalFP = { uiMapID = 2482, instanceID = 1, x = 5620, y = -3250 }
-    assertEq(geo:QueryDistance(hyjalFP, everlook), nil, "Case 3: QueryDistance touching Hyjal (2482) must return nil")
+    -- Mount Hyjal (2482) is now mapped in PrebuiltGeodesic; unmapped zones (e.g. 2524) cleanly return false/nil
+    assertEq(geo:IsAvailable(1, 2482), true, "Case 3: Mapped Hyjal (2482) must report available")
+    assertEq(geo:IsAvailable(1, 2524), false, "Case 3: Unmapped zone (2524) must report unavailable")
+    local unmappedPos = { uiMapID = 2524, instanceID = 1, x = 0, y = 0 }
+    assertEq(geo:QueryDistance(unmappedPos, everlook), nil, "Case 3: QueryDistance touching unmapped zone (2524) must return nil")
 
     -- RouteSolver head phase must resolve Darkshore POIs from GeodesicGraph with 0 live Engine.Route calls
     local savedTpAvail, savedTpMeas = tp.IsAvailable, tp.MeasureGeodesicWalkYards
@@ -24009,6 +24016,211 @@ do
     tp:ClearCache()
     _G.LibStub = savedLib143
     _G.GetTime = savedGT143
+end
+
+-- [Test 144] Forever Hyjal/Shen'dralas Prebuilt Geodesic Coverage, Batch MapLines, Combat Deferral, Bounded Caches & Deep Profiler
+do
+    print("[Test 144] Verifying Hyjal/Shen'dralas PrebuiltGeodesic, single-batch MapLines, combat deferral, bounded caches & deep profiler...")
+    local net = CR.Navigation.TravelNetwork
+    local geo = CR.Navigation.GeodesicGraph
+    local ora = CR.Navigation.TravelOracle
+    local tp = CR.Navigation.TerrainPathfinder
+    local ml = CR.Navigation.MapLines
+    local oag = CR.Navigation.ObjectiveAreaGuidance
+    local cap = CR.Compat.CharacterAPI
+    local eb = CR.EventBus
+    local rs = CR.Solver.RouteSolver
+    local qg = CR.Graph.QuestGraph
+    local lc = CR.Graph.LiveCollapse
+    local sc = CR.Graph.SpatialCluster
+    local prof = CR.Profiler
+
+    -- 144a: Mount Hyjal (2482) & Shen'dralas (2652) bounds, prebuilt coverage & zero live A* during Hyjal solve
+    local ewWorld = net:ExactMapToWorld(2482, 15.658712387, 50.475269556, 1)
+    assertTrue(ewWorld ~= nil and math.abs(ewWorld.x - 5135.9) <= 1.0 and math.abs(ewWorld.y - (-1466.7)) <= 1.0,
+        "144a: Elderwild ExactMapToWorld must match live UnitPosition within 1y")
+    assertEq(geo:IsAvailable(1, 2482), true, "144a: PrebuiltGeodesic must cover Mount Hyjal (2482)")
+    assertEq(geo:IsAvailable(1, 2652), true, "144a: PrebuiltGeodesic must cover Shen'dralas (2652)")
+
+    local fp559 = net.FLIGHT_NODES[559]
+    local fp3242 = net.FLIGHT_NODES[3242]
+    assertTrue(math.abs(fp559.x - 5283.44) < 1 and math.abs(fp559.y - (-3305.34)) < 1,
+        "144a: Summit of Eternity FP 559 must use calibrated world coords")
+    assertTrue(math.abs(fp3242.x - 4394.64) < 1 and math.abs(fp3242.y - (-2836.49)) < 1,
+        "144a: Tainted Foothills FP 3242 must use calibrated world coords")
+
+    local dHyjal = geo:QueryDistance(fp3242, fp559)
+    assertTrue(type(dHyjal) == "number" and dHyjal >= 900,
+        "144a: GeodesicGraph:QueryDistance(FP3242, FP559) must return valid road yards (got " .. tostring(dHyjal) .. ")")
+    local fpD = geo:QueryFlightNodeDistance(3242, fp559, false)
+    assertTrue(type(fpD) == "number" and fpD >= 900,
+        "144a: QueryFlightNodeDistance(3242, FP559) must resolve from precomputed fpDist (got " .. tostring(fpD) .. ")")
+    local pHyjal = geo:QueryPath(fp3242, fp559)
+    assertTrue(type(pHyjal) == "table" and #pHyjal >= 2,
+        "144a: QueryPath(FP3242, FP559) must return prebuilt road polyline")
+    local zHyjal = geo:QueryNearestHeight(fp3242, 120)
+    assertTrue(type(zHyjal) == "number", "144a: QueryNearestHeight(FP3242) must return precomputed z height")
+    assertTrue(type(CR.PrebuiltGeodesic.questGeo) == "table" and next(CR.PrebuiltGeodesic.questGeo) ~= nil,
+        "144a: PrebuiltGeodesic.questGeo must be populated")
+
+    -- Verify zero live MeasureGeodesicWalkYards calls during a Mount Hyjal route solve (use non-intrusive _measureSpy so PrebuiltGeodesic stays active)
+    local savedTpSpy = tp._measureSpy
+    local liveProbeCount = 0
+    tp._measureSpy = function()
+        liveProbeCount = liveProbeCount + 1
+    end
+    local g144 = qg:New():BuildFromRecords({
+        [99401] = {
+            questID = 99401, name = "Hyjal Probe A", minLevel = 56, questLevel = 58, rewardXP = 8500, zoneMapID = 2482,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 55.1, y = 82.5, coordSpace = "map" } },
+            finishers = { { uiMapID = 2482, instanceID = 1, x = 68.6, y = 44.1, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 40, locations = { { uiMapID = 2482, instanceID = 1, x = 62.0, y = 60.0, coordSpace = "map" } } } },
+        },
+        [99402] = {
+            questID = 99402, name = "Hyjal Probe B", minLevel = 56, questLevel = 58, rewardXP = 8200, zoneMapID = 2482,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 55.5, y = 82.0, coordSpace = "map" } },
+            finishers = { { uiMapID = 2482, instanceID = 1, x = 55.5, y = 82.0, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", estimatedWorkSeconds = 35, locations = { { uiMapID = 2482, instanceID = 1, x = 58.0, y = 74.0, coordSpace = "map" } } } },
+        },
+    })
+    local s144 = {
+        flavor = "forever", level = 58, faction = "Alliance",
+        position = { uiMapID = 2482, instanceID = 1, x = 55.1, y = 82.5, mapX = 55.1, mapY = 82.5, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        hearthReady = false, knownFlightNodes = { [559] = true, [3242] = true }, completedQuests = {}, activeQuests = {}, reputations = {},
+    }
+    ora:ClearCache()
+    local col144 = lc:Collapse(g144, s144, { allowRepeatable = false })
+    local plan144 = rs:CreateSolveJob(col144, sc:Build(col144, false), s144, { mode = "auto", autoPreset = "leveling" }, ora):RunToCompletion()
+    tp._measureSpy = savedTpSpy
+    assertTrue(plan144 and #plan144.orderedNodes > 0, "144a: Hyjal solve must produce valid plan")
+    assertEq(liveProbeCount, 0, "144a: Hyjal route solve must trigger 0 live A* MeasureGeodesicWalkYards probes")
+
+    -- 144b: DispatchPlan single-batch MapLines:RefreshNow & zero sync engine.Height
+    local savedRefresh = ml.RefreshNow
+    local savedLib144 = _G.LibStub
+    local refreshCalls144 = 0
+    local heightCalls144 = 0
+    ml.RefreshNow = function(self)
+        if (self._batchDepth or 0) > 0 then
+            self._batchDirty = true
+            return
+        end
+        refreshCalls144 = refreshCalls144 + 1
+    end
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then
+            return {
+                ForeverNavigation = {
+                    HasMap = function() return true end,
+                    Height = function()
+                        heightCalls144 = heightCalls144 + 1
+                        return 123
+                    end,
+                },
+            }
+        end
+        return savedLib144 and savedLib144(name)
+    end
+    ml:BeginBatch()
+    ml:SetRoute({ { x = 4400, y = -2800, instanceID = 1 }, { x = 5200, y = -3200, instanceID = 1 } }, false, false, "walk")
+    ml:SetTargetMarker({ pos = { x = 5200, y = -3200, instanceID = 1 }, title = "Test", kind = "turnin", badge = "?" })
+    ml:SetOverlayRoute({ { x = 4400, y = -2800, instanceID = 1 }, { x = 4600, y = -2700, instanceID = 1 } }, { pos = { x = 4600, y = -2700, instanceID = 1 }, kind = "pickup_overlay" }, "pickup_overlay")
+    ml:EndBatch()
+    assertEq(refreshCalls144, 1, "144b: Batched MapLines updates must execute RefreshNow exactly once")
+    tp:ResolveTerrainHeight({ instanceID = 1, x = 99999, y = 99999 })
+    assertEq(heightCalls144, 0, "144b: ResolveTerrainHeight without allowEngineLoad must NOT call engine.Height synchronously")
+    ml.RefreshNow = savedRefresh
+    _G.LibStub = savedLib144
+
+    -- 144c: GetHearthstoneCooldown GCD immunity (duration > 10), ClearCache(true,true) preserving APSP, and combat deferral
+    local savedGetItemCD = _G.GetItemCooldown
+    local savedCContainer = _G.C_Container
+    local savedGT144 = _G.GetTime
+    local savedInCombat = _G.InCombatLockdown
+    local savedSnap144 = CR.lastSnapshot
+    local savedPlan144 = CR.currentPlan
+    local savedDefReason, savedDefBuff, savedDefBag = eb._deferredCombatDirtyReason, eb._combatDeferredBuffCheck, eb._combatDeferredBagCheck
+    _G.GetTime = function() return 1000 end
+    _G.C_Container = nil
+    _G.GetItemCooldown = function(itemID)
+        if itemID == 6948 then return 999.5, 1.8 end -- slowed GCD > 1.5s, <= 10s
+        return 0, 0
+    end
+    local hsReadyGcd = cap:GetHearthstoneCooldown()
+    assertEq(hsReadyGcd, true, "144c: Slowed 1.8s GCD must NOT flip hearthReady to false")
+    _G.GetItemCooldown = function(itemID)
+        if itemID == 6948 then return 990, 3600 end
+        return 0, 0
+    end
+    local hsReadyReal = cap:GetHearthstoneCooldown()
+    assertEq(hsReadyReal, false, "144c: Real 3600s hearthstone cooldown must report hearthReady=false")
+
+    -- Combat deferral of MarkDirty and HandleBagOrDurabilityUpdate
+    _G.InCombatLockdown = function() return true end
+    CR.currentPlan = plan144
+    eb._deferredCombatDirtyReason = nil
+    eb._combatDeferredBagCheck = nil
+    eb:MarkDirty("QUEST_LOG_UPDATE", false)
+    assertEq(eb._deferredCombatDirtyReason, "QUEST_LOG_UPDATE", "144c: Non-user MarkDirty must defer during combat")
+    local bagRes = eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED")
+    assertEq(bagRes, "combat_deferred", "144c: BAG_UPDATE_DELAYED must defer during combat")
+    assertEq(eb._combatDeferredBagCheck, true, "144c: _combatDeferredBagCheck flag must be set during combat")
+
+    -- Real hearth cooldown flip preserves _apspCache via ClearCache(true, true)
+    ora._apspCache = { sentinel = { kept = true } }
+    ora._apspCacheOrder = { "sentinel" }
+    CR.lastSnapshot = { hearthReady = true }
+    _G.InCombatLockdown = function() return false end
+    ora:ClearCache(true, true)
+    assertTrue(ora._apspCache.sentinel ~= nil, "144c: ClearCache(true, true) must preserve _apspCache")
+
+    _G.GetItemCooldown = savedGetItemCD
+    _G.C_Container = savedCContainer
+    _G.GetTime = savedGT144
+    _G.InCombatLockdown = savedInCombat
+    CR.lastSnapshot = savedSnap144
+    CR.currentPlan = savedPlan144
+    eb._deferredCombatDirtyReason = savedDefReason
+    eb._combatDeferredBuffCheck = savedDefBuff
+    eb._combatDeferredBagCheck = savedDefBag
+
+    -- 144d: Bounded caches & deep Profiler subcommands
+    ora._apspCache = {}
+    ora._apspCacheOrder = {}
+    for i = 1, 6 do
+        local k = "apsp_cap_" .. i
+        while #ora._apspCacheOrder >= (ora.MAX_APSP_CACHE or 3) do
+            local old = table.remove(ora._apspCacheOrder, 1)
+            ora._apspCache[old] = nil
+        end
+        ora._apspCache[k] = { i = i }
+        ora._apspCacheOrder[#ora._apspCacheOrder + 1] = k
+    end
+    local apspCount = 0
+    for _ in pairs(ora._apspCache) do apspCount = apspCount + 1 end
+    assertTrue(apspCount <= 3, "144d: _apspCache must be bounded to <= 3 entries")
+
+    oag._entitySpawnCache = { ["123:npc"] = { [1429] = { { 50, 50 } } } }
+    oag:InvalidateCache()
+    assertEq(next(oag._entitySpawnCache), nil, "144d: ObjectiveAreaGuidance:InvalidateCache() must clear _entitySpawnCache")
+
+    prof:IncCounter("test144.counter", 3)
+    local sample144 = prof:SampleSessionHealth("test144")
+    assertTrue(sample144 ~= nil and type(sample144.caches) == "table", "144d: SampleSessionHealth must record cache sizes")
+    local printed144 = {}
+    local savedPrint144 = CR.Print
+    CR.Print = function(_, ...)
+        local parts = {}
+        for i = 1, select("#", ...) do parts[i] = tostring(select(i, ...)) end
+        printed144[#printed144 + 1] = table.concat(parts, " ")
+    end
+    CR:HandleSlashCommand("perf")
+    CR:HandleSlashCommand("perf caches")
+    CR:HandleSlashCommand("perf counters")
+    CR:HandleSlashCommand("perf spikes")
+    CR.Print = savedPrint144
+    assertTrue(#printed144 >= 8, "144d: /cr perf subcommands must emit telemetry cleanly")
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

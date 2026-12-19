@@ -809,8 +809,15 @@ function CR:HandleSlashCommand(raw)
         elseif sub == "off" then
             self.Config:Set("perfMonitor", false)
             self:Print("Performance monitor disabled.")
+        elseif sub == "live" then
+            local nextVal = not self.Config:Get("perfLiveAlerts")
+            self.Config:Set("perfLiveAlerts", nextVal)
+            self:Print("Perf live spike alerts:", tostring(nextVal))
         elseif self.Profiler and self.Profiler.PrintSummary then
-            self.Profiler:PrintSummary(function(...) self:Print(...) end)
+            if self.Profiler.SampleSessionHealth and (sub == "caches" or sub == "mem") then
+                self.Profiler:SampleSessionHealth("manual")
+            end
+            self.Profiler:PrintSummary(function(...) self:Print(...) end, sub ~= "" and sub or "summary")
         else
             self:Print("Profiler module unavailable.")
         end
@@ -878,7 +885,7 @@ function CR:HandleSlashCommand(raw)
             "v%s | flavor=%s | mode=%s (%s / %s) | logCap=%s | planSteps=%d",
             self.version, flavor, mode, preset, subMode, tostring(logCap), planCount
         ))
-        self:Print("Commands: /cr routes | mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation|turnins> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | prof | train [done|auto|notify] | vendor | ah [go] | policy [neural|classic] | why | ineligible | unavailable [questID] | reset_ineligible | cost | debug | perf [reset|on|off]")
+        self:Print("Commands: /cr routes | mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation|turnins> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | prof | train [done|auto|notify] | vendor | ah [go] | policy [neural|classic] | why | ineligible | unavailable [questID] | reset_ineligible | cost | debug | perf [summary|full|caches|mem|spikes|counters|live|reset|on|off]")
     end
 end
 

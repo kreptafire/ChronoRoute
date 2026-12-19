@@ -48,6 +48,13 @@ function BackgroundScheduler:OnFrame(dt)
     local ms = math.max(1, math.min(250, (tonumber(dt) or 0.0166) * 1000))
     self.lastFrameMs = ms
     self.emaFrameMs = self.emaFrameMs * 0.85 + ms * 0.15
+    local now = (_G.GetTime and _G.GetTime()) or 0
+    if now > 0 and (now - (self._lastHealthSampleAt or 0)) >= 60.0 then
+        self._lastHealthSampleAt = now
+        if CR.Profiler and CR.Profiler.SampleSessionHealth then
+            CR.Profiler:SampleSessionHealth("periodic")
+        end
+    end
 end
 
 function BackgroundScheduler:IsFrameSpiking()
@@ -141,6 +148,19 @@ local function IsUserInitiatedReason(reason)
     return IsForceReplanReason(reason) or (type(reason) == "string" and USER_INITIATED_REASONS[reason] == true)
 end
 
+local COMBAT_IMMEDIATE_REASONS = {
+    PLAYER_DEAD = true,
+    PLAYER_ALIVE = true,
+    PLAYER_ALIVE_SETTLED = true,
+    PLAYER_UNGHOST = true,
+    CORPSE_IN_RANGE = true,
+    CORPSE_OUT_OF_RANGE = true,
+}
+
+local function IsCombatImmediateReason(reason)
+    return IsUserInitiatedReason(reason) or (type(reason) == "string" and COMBAT_IMMEDIATE_REASONS[reason] == true)
+end
+
 EventBus.EVENTS = {
     "PLAYER_ENTERING_WORLD",
     "QUEST_LOG_UPDATE",
@@ -163,6 +183,7 @@ EventBus.EVENTS = {
     "ZONE_CHANGED_NEW_AREA",
     "HEARTHSTONE_BOUND",
     "SKILL_LINES_CHANGED",
+    "LEARNED_SPELL_IN_TAB",
     "TAXIMAP_OPENED",
     "TAXIMAP_CLOSED",
     "PLAYER_REGEN_ENABLED",
@@ -620,6 +641,10 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         CR.UI.TrackerDock._overlapCache = nil
     end
     self._inFlightStructSig = nil
+    local prevPlanRef = CR.currentPlan
+    if prevPlanRef and prevPlanRef ~= plan and type(prevPlanRef) == "table" and prevPlanRef.collapsed ~= nil then
+        prevPlanRef.collapsed = nil
+    end
     CR.currentPlan = plan
     CR.lastSnapshot = snapshot
     if plan and plan.mode == "dungeon_prep" and plan.dungeonCompleted == true then
@@ -925,6 +950,8 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         end
         local badge = (CR.Navigation.MapLines and CR.Navigation.MapLines.GetRouteStyle and CR.Navigation.MapLines:GetRouteStyle(markerKind).badge) or "1"
         local markerRingOnly = (markerKind == "pickup" or markerKind == "turnin" or markerKind == "objective")
+        local mlBatch = CR.Navigation.MapLines
+        if mlBatch and mlBatch.BeginBatch then mlBatch:BeginBatch() end
         if CR.Navigation.MapLines and CR.Navigation.MapLines.SetObjectiveAreas then
             CR.Navigation.MapLines:SetObjectiveAreas(objectiveAreas, true)
         end
@@ -1249,6 +1276,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 requestOverlay(overlayTarget, 0)
             end
         end
+        if mlBatch and mlBatch.EndBatch then mlBatch:EndBatch() end
     else
         CR.lastNearbyPickups = nil
         CR.lastMediumTermPickup = nil
@@ -1416,22 +1444,40 @@ local function ComputeQuestBagSignature(plan, snapshot, collectLiveObjs)
 
     local pMap = snapshot and snapshot.position and snapshot.position.uiMapID
     if pMap and type(plan.graph.quests) == "table" then
-        for qID, rec in pairs(plan.graph.quests) do
-            if not seenQuests[qID] and rec and rec.isDirectTurnin and not (activeQuests and activeQuests[qID]) then
-                local inZone = (rec.zoneMapID == pMap)
-                    or (rec.finishers and rec.finishers[1] and rec.finishers[1].uiMapID == pMap)
-                    or (rec.starters and rec.starters[1] and rec.starters[1].uiMapID == pMap)
-                if not inZone then
-                    for _, ob in ipairs(rec.objectives or {}) do
-                        if ob and ob.locations and ob.locations[1] and ob.locations[1].uiMapID == pMap then
-                            inZone = true
-                            break
+        local byMap = plan.graph._directTurninsByMap
+        if not byMap then
+            byMap = {}
+            for qID, rec in pairs(plan.graph.quests) do
+                if rec and rec.isDirectTurnin then
+                    local seenM = {}
+                    local function addM(m)
+                        if m and not seenM[m] then
+                            seenM[m] = true
+                            local list = byMap[m]
+                            if not list then list = {}; byMap[m] = list end
+                            list[#list + 1] = qID
                         end
                     end
+                    addM(rec.zoneMapID)
+                    if rec.finishers and rec.finishers[1] then addM(rec.finishers[1].uiMapID) end
+                    if rec.starters and rec.starters[1] then addM(rec.starters[1].uiMapID) end
+                    for _, ob in ipairs(rec.objectives or {}) do
+                        if ob and ob.locations and ob.locations[1] then addM(ob.locations[1].uiMapID) end
+                    end
                 end
-                if inZone then
-                    seenQuests[qID] = true
-                    recordDirectTurninItems(rec)
+            end
+            plan.graph._directTurninsByMap = byMap
+        end
+        local zoneList = byMap[pMap]
+        if zoneList then
+            for i = 1, #zoneList do
+                local qID = zoneList[i]
+                if not seenQuests[qID] and not (activeQuests and activeQuests[qID]) then
+                    local rec = plan.graph.quests[qID]
+                    if rec then
+                        seenQuests[qID] = true
+                        recordDirectTurninItems(rec)
+                    end
                 end
             end
         end
@@ -1592,6 +1638,7 @@ function EventBus:FlushDeferredAHBagScan()
     local cap = CR.Compat and CR.Compat.CharacterAPI
     local hasLiveBags = (_G.C_Container and type(_G.C_Container.GetContainerNumSlots) == "function")
         or type(_G.GetContainerNumSlots) == "function"
+
     local snap = CR.lastSnapshot
     if snap and hasLiveBags and cap then
         if cap.GetFreeBagSlots then
@@ -1698,6 +1745,20 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
 
     local hasLiveBags = (_G.C_Container and type(_G.C_Container.GetContainerNumSlots) == "function")
         or type(_G.GetContainerNumSlots) == "function"
+
+    if event == "BAG_UPDATE_DELAYED" and _G.InCombatLockdown and _G.InCombatLockdown() == true then
+        self._combatDeferredBagCheck = true
+        self._ahBagScanDeferred = true
+        if CR.Automation and CR.Automation.VendorRouting then
+            CR.Automation.VendorRouting._ahScanDirty = true
+        end
+        if prof and prof.IncCounter then prof:IncCounter("combat.deferredBagCheck") end
+        if prof and t0 then
+            local ms, kb = prof:End("HandleBagOrDurabilityUpdate", t0, m0, "combat_deferred")
+            prof:RecordEvent(event, "combat_deferred", ms, kb)
+        end
+        return "combat_deferred"
+    end
 
     local evalSnap = {}
     if type(prevSnap) == "table" then
@@ -3508,50 +3569,69 @@ function EventBus:PumpJob()
         NotifyCalculatingProgress(true, 0.97, "Finalizing")
         self.activeJob = nil
         self._pumpJobRef = nil
-        local active = self._pendingSnapshot and self._pendingSnapshot.activeQuests
-        local sq, sn, saq
-        if CR.Config and CR.Config.GetSkippedLookup then
-            sq, sn, saq = CR.Config:GetSkippedLookup(active)
-        end
-        local finalSkippedNodes = sn or self._pendingSkippedNodes
-        local finalSkippedActiveQuests = saq or self._pendingSkippedActiveQuests
-        if not (plan and plan._stabilizedByJob == true) then
-            FilterSkippedPlanNodes(plan, finalSkippedNodes, sq, finalSkippedActiveQuests)
-            if CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.StabilizePlan then
-                local sz0, szm0 = prof and prof:Begin("RouteSolver:StabilizePlan")
-                local prevCommitted = CR.currentPlan or (CR.Config and CR.Config.GetCommittedPlan and CR.Config:GetCommittedPlan())
-                plan = CR.Solver.RouteSolver:StabilizePlan(prevCommitted, plan, self._pendingCollapsed, self._pendingSnapshot, {
-                    forceReplan = self._pendingForceReplanRun == true,
-                    modeSignature = self._pendingModeSig,
-                    skippedNodes = finalSkippedNodes,
-                    skippedQuests = sq,
-                    skippedActiveQuests = finalSkippedActiveQuests,
-                    acceptedQuests = self._runAcceptedQuests,
-                    turnedInQuests = self._runTurnedInQuests,
-                    oracle = CR.Navigation and CR.Navigation.TravelOracle,
-                })
-                if prof and sz0 then prof:End("RouteSolver:StabilizePlan", sz0, szm0) end
-            end
-        end
-        plan = FinalizeSolvedPlan(self, plan, self._pendingSnapshot, finalSkippedNodes, nil)
-        self:SyncQuestieEligibilitySuppressions(self._pendingCollapsed, self._pendingSnapshot)
-        local dispatchSnap = self._pendingSnapshot
-        local capNow = CR.Compat and CR.Compat.CharacterAPI
-        if dispatchSnap and capNow and capNow.GetPosition then
-            local curPos = capNow:GetPosition()
-            if curPos and (curPos.uiMapID or (curPos.x and curPos.x ~= 0) or (curPos.y and curPos.y ~= 0)) then
-                dispatchSnap.position = curPos
-            end
-        end
+        local readyPipeSeq = self._solvePipelineSeq
+        local readySnap = self._pendingSnapshot
+        local readySkippedNodes = self._pendingSkippedNodes
+        local readySkippedActiveQuests = self._pendingSkippedActiveQuests
+        local readyCollapsed = self._pendingCollapsed
+        local readyForceRun = self._pendingForceReplanRun == true
+        local readyModeSig = self._pendingModeSig
+        local readyAccepted = self._runAcceptedQuests
+        local readyTurnedIn = self._runTurnedInQuests
         self._pendingSkippedNodes = nil
         self._pendingSkippedActiveQuests = nil
         self._pendingCollapsed = nil
         self._pendingForceReplanRun = nil
         self._runAcceptedQuests = nil
         self._runTurnedInQuests = nil
-        self:DispatchPlan(plan, dispatchSnap)
-        NotifyCalculatingProgress(false, 1.0)
-        CR:Debug("Solve complete. Steps:", plan and #plan.orderedNodes or 0)
+
+        local function finishReadyPlan()
+            if readyPipeSeq ~= self._solvePipelineSeq then return end
+            local active = readySnap and readySnap.activeQuests
+            local sq, sn, saq
+            if CR.Config and CR.Config.GetSkippedLookup then
+                sq, sn, saq = CR.Config:GetSkippedLookup(active)
+            end
+            local finalSkippedNodes = sn or readySkippedNodes
+            local finalSkippedActiveQuests = saq or readySkippedActiveQuests
+            if not (plan and plan._stabilizedByJob == true) then
+                FilterSkippedPlanNodes(plan, finalSkippedNodes, sq, finalSkippedActiveQuests)
+                if CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.StabilizePlan then
+                    local sz0, szm0 = prof and prof:Begin("RouteSolver:StabilizePlan")
+                    local prevCommitted = CR.currentPlan or (CR.Config and CR.Config.GetCommittedPlan and CR.Config:GetCommittedPlan())
+                    plan = CR.Solver.RouteSolver:StabilizePlan(prevCommitted, plan, readyCollapsed, readySnap, {
+                        forceReplan = readyForceRun,
+                        modeSignature = readyModeSig,
+                        skippedNodes = finalSkippedNodes,
+                        skippedQuests = sq,
+                        skippedActiveQuests = finalSkippedActiveQuests,
+                        acceptedQuests = readyAccepted,
+                        turnedInQuests = readyTurnedIn,
+                        oracle = CR.Navigation and CR.Navigation.TravelOracle,
+                    })
+                    if prof and sz0 then prof:End("RouteSolver:StabilizePlan", sz0, szm0) end
+                end
+            end
+            plan = FinalizeSolvedPlan(self, plan, readySnap, finalSkippedNodes, nil)
+            self:SyncQuestieEligibilitySuppressions(readyCollapsed, readySnap)
+            local dispatchSnap = readySnap
+            local capNow = CR.Compat and CR.Compat.CharacterAPI
+            if dispatchSnap and capNow and capNow.GetPosition then
+                local curPos = capNow:GetPosition()
+                if curPos and (curPos.uiMapID or (curPos.x and curPos.x ~= 0) or (curPos.y and curPos.y ~= 0)) then
+                    dispatchSnap.position = curPos
+                end
+            end
+            self:DispatchPlan(plan, dispatchSnap)
+            NotifyCalculatingProgress(false, 1.0)
+            CR:Debug("Solve complete. Steps:", plan and #plan.orderedNodes or 0)
+        end
+
+        if sched and sched._onUpdateActive == true and _G.C_Timer and _G.C_Timer.After then
+            _G.C_Timer.After(0, finishReadyPlan)
+        else
+            finishReadyPlan()
+        end
     elseif status == "running" and _G.C_Timer and _G.C_Timer.After then
         local pct = 0.12 + 0.83 * math.max(0, math.min(1, tonumber(job.progress) or 0))
         NotifyCalculatingProgress(true, pct, "Calculating")
@@ -3767,6 +3847,18 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
         self._deferredTransitReason = reason or self._deferredTransitReason or "transit_deferred"
         return
     end
+    if CR.currentPlan ~= nil and not IsCombatImmediateReason(reason)
+        and _G.InCombatLockdown and _G.InCombatLockdown() == true
+    then
+        self._deferredCombatDirtyReason = reason or self._deferredCombatDirtyReason or "combat_deferred"
+        if IsForceReplanReason(reason) then
+            self._deferredCombatForce = true
+        end
+        if CR.Profiler and CR.Profiler.IncCounter then
+            CR.Profiler:IncCounter("combat.deferredMarkDirty")
+        end
+        return
+    end
     self.dirty = true
     self.lastReason = reason
     if IsForceReplanReason(reason) then
@@ -3806,6 +3898,18 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
 
             local reasonThisRun = EventBus.lastReason
             local forceThisRun = (EventBus._pendingForceReplan == true) or inheritedForce
+            if CR.currentPlan ~= nil and not IsCombatImmediateReason(reasonThisRun)
+                and not forceThisRun and _G.InCombatLockdown and _G.InCombatLockdown() == true
+            then
+                EventBus._deferredCombatDirtyReason = reasonThisRun or EventBus._deferredCombatDirtyReason or "combat_deferred"
+                if CR.Profiler and CR.Profiler.IncCounter then
+                    CR.Profiler:IncCounter("combat.deferredMarkDirty")
+                end
+                if EventBus._calcInFlight then
+                    NotifyCalculatingProgress(false, 0)
+                end
+                return
+            end
             EventBus._pendingForceReplan = nil
             if EventBus._pendingAcceptedQuests then
                 EventBus._runAcceptedQuests = EventBus._runAcceptedQuests or {}
@@ -3822,16 +3926,23 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                 EventBus._pendingTurnedInQuests = nil
             end
 
+            -- Single-snapshot capture shared by partial recalc fast path and Stage 1
+            local prof = CR.Profiler
+            local sn0, snm0 = prof and prof:Begin("MarkDirty:Snapshot")
+            CR.Config:Init()
+            local snapshot = CR.Compat.CharacterAPI:GetCharacterSnapshot()
+            if CR.Navigation.TravelNetwork and snapshot.position and snapshot.position.uiMapID then
+                CR.Navigation.TravelNetwork:HydrateFromClient(snapshot.position.uiMapID)
+            end
+            CR.Config:PruneResolvedSkips(snapshot)
+            local skippedQuests, skippedNodes, skippedActiveQuests = CR.Config:GetSkippedLookup(snapshot.activeQuests)
+            if prof and sn0 then prof:End("MarkDirty:Snapshot", sn0, snm0, tostring(reasonThisRun)) end
+
             -- Parsimonious partial recalc fast path: zero spinner and zero full async solve when local repair suffices
             if not forceThisRun and not wasSolveInFlight and PARTIAL_RECALC_REASONS[reasonThisRun] and CR.currentPlan and EventBus._cachedGraph then
-                CR.Config:Init()
-                local pSnap = CR.Compat.CharacterAPI:GetCharacterSnapshot()
-                if CR.Navigation.TravelNetwork and pSnap.position and pSnap.position.uiMapID then
-                    CR.Navigation.TravelNetwork:HydrateFromClient(pSnap.position.uiMapID)
-                end
-                CR.Config:PruneResolvedSkips(pSnap)
-                local pSQ, pSN, pSAQ = CR.Config:GetSkippedLookup(pSnap.activeQuests)
-                local pStatus = EventBus:TryExecutePartialRecalc(reasonThisRun, forceThisRun, pSnap, pSQ, pSN, pSAQ)
+                local pr0, prm0 = prof and prof:Begin("MarkDirty:PartialRecalc")
+                local pStatus = EventBus:TryExecutePartialRecalc(reasonThisRun, forceThisRun, snapshot, skippedQuests, skippedNodes, skippedActiveQuests)
+                if prof and pr0 then prof:End("MarkDirty:PartialRecalc", pr0, prm0, tostring(pStatus)) end
                 if pStatus ~= nil then
                     if EventBus._calcInFlight then
                         NotifyCalculatingProgress(false, 0)
@@ -3840,17 +3951,10 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                 end
             end
 
-            -- Stage 1: Lightweight character & quest log snapshot
+            -- Stage 1: Lightweight character & quest log snapshot (reused above)
             EventBus._lastCalcProgress = 0
             EventBus._stageInFlight = true
             NotifyCalculatingProgress(true, 0.03, "Reading quests")
-            CR.Config:Init()
-            local snapshot = CR.Compat.CharacterAPI:GetCharacterSnapshot()
-            if CR.Navigation.TravelNetwork and snapshot.position and snapshot.position.uiMapID then
-                CR.Navigation.TravelNetwork:HydrateFromClient(snapshot.position.uiMapID)
-            end
-            CR.Config:PruneResolvedSkips(snapshot)
-            local skippedQuests, skippedNodes, skippedActiveQuests = CR.Config:GetSkippedLookup(snapshot.activeQuests)
 
             local function runStage3(graph)
                 if pipeSeq ~= EventBus._solvePipelineSeq then
@@ -3870,6 +3974,7 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                 if mode == "target" and pinnedID and targets[1] == pinnedID then
                     subMode = "focused"
                 end
+                local lc0, lcm0 = prof and prof:Begin("LiveCollapse:Collapse")
                 local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapshot, {
                     targetSet = targetSet,
                     allowRepeatable = (mode == "auto" and preset == "reputation"),
@@ -3877,7 +3982,10 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                     skippedNodes = skippedNodes,
                     skippedActiveQuests = skippedActiveQuests,
                 })
+                if prof and lc0 then prof:End("LiveCollapse:Collapse", lc0, lcm0) end
+                local sc0, scm0 = prof and prof:Begin("SpatialCluster:Build")
                 local clusters = CR.Graph.SpatialCluster:Build(collapsed, mode == "target" or mode == "dungeon_prep")
+                if prof and sc0 then prof:End("SpatialCluster:Build", sc0, scm0) end
                 local cfg = {
                     mode = mode,
                     autoPreset = preset,
@@ -4005,6 +4113,15 @@ end
 
 local function OnBuffCooldownTimer()
     EventBus._buffCheckPending = nil
+    if _G.InCombatLockdown and _G.InCombatLockdown() == true then
+        EventBus._combatDeferredBuffCheck = true
+        if CR.Profiler and CR.Profiler.IncCounter then
+            CR.Profiler:IncCounter("combat.deferredBuffCheck")
+        end
+        return
+    end
+    local prof = CR.Profiler
+    local bt0, bm0 = prof and prof:Begin("OnBuffCooldownTimer")
     local xpChanged = CR.UI.XPBuffBar and CR.UI.XPBuffBar.RefreshIfChanged
         and CR.UI.XPBuffBar:RefreshIfChanged(CR.UI.TrackerDock and CR.UI.TrackerDock.frame)
     if xpChanged then
@@ -4015,12 +4132,14 @@ local function OnBuffCooldownTimer()
     then
         local nowReady = CR.Compat.CharacterAPI:GetHearthstoneReady()
         if nowReady ~= CR.lastSnapshot.hearthReady then
+            CR.lastSnapshot.hearthReady = nowReady
             if CR.Navigation and CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.ClearCache then
-                CR.Navigation.TravelOracle:ClearCache()
+                CR.Navigation.TravelOracle:ClearCache(true, true)
             end
             EventBus:MarkDirty("hearth_cooldown_changed", false)
         end
     end
+    if prof and bt0 then prof:End("OnBuffCooldownTimer", bt0, bm0) end
 end
 
 --- Detects party/raid instance enter/exit transitions, persisting activeDungeonInstanceName across reloads and setting exitedDungeonID on exit.
@@ -4094,10 +4213,23 @@ function EventBus:EnsureEventFrame()
     end
     local frame = _G.CreateFrame("Frame")
     if not frame then return nil end
+    local unitFrame = nil
+    local unitEvents = { UNIT_AURA = true, UNIT_QUEST_LOG_CHANGED = true }
     for _, ev in ipairs(EventBus.EVENTS) do
-        pcall(frame.RegisterEvent, frame, ev)
+        if unitEvents[ev] and type(frame.RegisterUnitEvent) == "function" then
+            if not unitFrame then
+                unitFrame = _G.CreateFrame("Frame")
+            end
+            if unitFrame and type(unitFrame.RegisterUnitEvent) == "function" then
+                pcall(unitFrame.RegisterUnitEvent, unitFrame, ev, "player")
+            else
+                pcall(frame.RegisterEvent, frame, ev)
+            end
+        else
+            pcall(frame.RegisterEvent, frame, ev)
+        end
     end
-    frame:SetScript("OnEvent", function(_, event, arg1, arg2)
+    local onEventFn = function(_, event, arg1, arg2)
         if event == "PLAYER_ENTERING_WORLD" then
             CR.Config:Init()
             EventBus:HandleDungeonInstanceTransition()
@@ -4117,6 +4249,7 @@ function EventBus:EnsureEventFrame()
             if CR.Compat.CharacterAPI then
                 if CR.Compat.CharacterAPI.InvalidateReputations then CR.Compat.CharacterAPI:InvalidateReputations() end
                 if CR.Compat.CharacterAPI.InvalidateSkills then CR.Compat.CharacterAPI:InvalidateSkills() end
+                if CR.Compat.CharacterAPI.InvalidateSpells then CR.Compat.CharacterAPI:InvalidateSpells() end
             end
             if CR.Navigation.TravelNetwork and CR.Navigation.TravelNetwork.HydrateContinents then
                 local pos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
@@ -4279,7 +4412,15 @@ function EventBus:EnsureEventFrame()
             end
             EventBus:VerifyNpcQuestEligibility("TRAINER_SHOW")
             return
+        elseif event == "LEARNED_SPELL_IN_TAB" then
+            if CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.InvalidateSpells then
+                CR.Compat.CharacterAPI:InvalidateSpells()
+            end
+            return
         elseif event == "TRAINER_UPDATE" then
+            if CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.InvalidateSpells then
+                CR.Compat.CharacterAPI:InvalidateSpells()
+            end
             if CR.Automation.ClassTrainerRouting and CR.Automation.ClassTrainerRouting.OnTrainerUpdate then
                 CR.Automation.ClassTrainerRouting:OnTrainerUpdate()
             end
@@ -4292,6 +4433,7 @@ function EventBus:EnsureEventFrame()
         elseif event == "BAG_UPDATE_DELAYED" or event == "UPDATE_INVENTORY_DURABILITY" then
             if event == "BAG_UPDATE_DELAYED" then
                 EventBus._bagDirtyFlag = true
+                EventBus._bagScanRev = (EventBus._bagScanRev or 0) + 1
             end
             EventBus._bagCheckEvent = EventBus._bagDirtyFlag and "BAG_UPDATE_DELAYED" or event
             if not EventBus._bagCheckPending and _G.C_Timer and _G.C_Timer.After then
@@ -4371,12 +4513,33 @@ function EventBus:EnsureEventFrame()
             return
         elseif event == "PLAYER_REGEN_ENABLED" then
             if CR.Automation.RouteQuestTracker then CR.Automation.RouteQuestTracker:OnCombatEnd() end
-            if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.OnCombatEnd then
-                local pos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
-                CR.Navigation.TerrainPathfinder:OnCombatEnd(pos, CR.lastSnapshot)
+            if CR.Navigation.TerrainPathfinder then
+                if CR.Navigation.TerrainPathfinder.OnCombatEnd then
+                    local pos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
+                    CR.Navigation.TerrainPathfinder:OnCombatEnd(pos, CR.lastSnapshot)
+                end
+                if CR.Navigation.TerrainPathfinder.TrimIdleEngineCaches then
+                    CR.Navigation.TerrainPathfinder:TrimIdleEngineCaches()
+                end
+            end
+            if EventBus._combatDeferredBuffCheck then
+                EventBus._combatDeferredBuffCheck = nil
+                OnBuffCooldownTimer()
+            end
+            if EventBus._combatDeferredBagCheck then
+                EventBus._combatDeferredBagCheck = nil
+                EventBus:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED")
             end
             if EventBus._ahBagScanDeferred or (CR.Automation.VendorRouting and CR.Automation.VendorRouting._ahScanDirty) then
                 EventBus:FlushDeferredAHBagScan()
+            end
+            if EventBus._deferredCombatDirtyReason then
+                local defReason = EventBus._deferredCombatDirtyReason
+                local defForce = EventBus._deferredCombatForce == true
+                EventBus._deferredCombatDirtyReason = nil
+                EventBus._deferredCombatForce = nil
+                if defForce then EventBus._pendingForceReplan = true end
+                EventBus:MarkDirty(defReason, false, 0.15)
             end
             local xpChanged = CR.UI.XPBuffBar and CR.UI.XPBuffBar.RefreshIfChanged
                 and CR.UI.XPBuffBar:RefreshIfChanged(CR.UI.TrackerDock and CR.UI.TrackerDock.frame)
@@ -4506,6 +4669,9 @@ function EventBus:EnsureEventFrame()
                 EventBus._inFlightStructSig = nil
             end
         elseif event == "PLAYER_LEVEL_UP" then
+            if CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.InvalidateSpells then
+                CR.Compat.CharacterAPI:InvalidateSpells()
+            end
             if CR.Automation.ClassTrainerRouting and CR.Automation.ClassTrainerRouting.OnLevelUp then
                 CR.Automation.ClassTrainerRouting:OnLevelUp(arg1)
             end
@@ -4550,6 +4716,7 @@ function EventBus:EnsureEventFrame()
             return
         elseif event == "SKILL_LINES_CHANGED" then
             local cap = CR.Compat and CR.Compat.CharacterAPI
+            if cap and cap.InvalidateSpells then cap:InvalidateSpells() end
             local function buildProfSig(skillsTbl)
                 if type(skillsTbl) ~= "table" or not (cap and cap.PROFESSION_NAME_TO_ID) then
                     return ""
@@ -4662,7 +4829,12 @@ function EventBus:EnsureEventFrame()
             return
         end
         EventBus:MarkDirty(event, false)
-    end)
+    end
+    frame:SetScript("OnEvent", onEventFn)
+    if unitFrame and unitFrame.SetScript then
+        unitFrame:SetScript("OnEvent", onEventFn)
+    end
+    EventBus.unitFrame = unitFrame
     if frame.SetScript then
         frame:SetScript("OnUpdate", function(_, dt)
             if CR.BackgroundScheduler and CR.BackgroundScheduler.OnFrame then

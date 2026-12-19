@@ -1267,7 +1267,8 @@ if _G.CreateFrame then
 
             if needsOffPath then
                 offPathAccum = 0
-                if not inTransit and CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.CheckOffPath and pos and Arrow.target then
+                local inCombatOff = (_G.InCombatLockdown and _G.InCombatLockdown() == true) or false
+                if not inCombatOff and not inTransit and CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.CheckOffPath and pos and Arrow.target then
                     local snap = CR.lastSnapshot
                     if snap then snap.onTaxi = onTaxi end
                     CR.Navigation.TerrainPathfinder:CheckOffPath(pos, snap)
@@ -1276,7 +1277,8 @@ if _G.CreateFrame then
 
             if needsProx then
                 proxAccum = 0
-                if not inTransit and not onTaxi and pos and CR.currentPlan and CR.currentPlan.orderedNodes
+                local inCombatProx = (_G.InCombatLockdown and _G.InCombatLockdown() == true) or false
+                if not inCombatProx and not inTransit and not onTaxi and pos and CR.currentPlan and CR.currentPlan.orderedNodes
                     and CR.EventBus and CR.EventBus.MarkDirty
                 then
                     local net = CR.Navigation and CR.Navigation.TravelNetwork

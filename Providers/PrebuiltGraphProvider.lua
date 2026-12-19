@@ -498,6 +498,7 @@ function Provider:CollectQuests(snapshot, options)
     if not expandedCache then
         expandedCache = {}
         ds._expandedCache = expandedCache
+        ds._expandedCacheCount = 0
     end
 
     local records = {}
@@ -508,6 +509,11 @@ function Provider:CollectQuests(snapshot, options)
             if raw then
                 rec = ExpandQuest(qID, raw, ds, flavor)
                 rec._immutable = true
+                ds._expandedCacheCount = (ds._expandedCacheCount or 0) + 1
+                if ds._expandedCacheCount > 1500 then
+                    for k in pairs(expandedCache) do expandedCache[k] = nil end
+                    ds._expandedCacheCount = 1
+                end
                 expandedCache[qID] = rec
             end
         end

@@ -93,8 +93,8 @@ TravelNetwork.FLIGHT_NODES = {
     [77]   = Node(77,   "Camp Taurajo, The Barrens",        "Horde",    1413, 1, -2387.20, -1886.42, 44.5, 59.1),
     [79]   = Node(79,   "Marshal's Refuge, Un'Goro Crater", "Neutral",  1449, 1, -6114.67, -1142.77, 45.3,  6.0),
     [80]   = Node(80,   "Ratchet, The Barrens",             "Neutral",  1413, 1,  -894.07, -3771.22, 63.1, 37.1),
-    [559]  = Node(559,  "Summit of Eternity, Mount Hyjal",  "Neutral",  2482, 1,  5620.00, -3250.00, 68.6, 44.1),
-    [3242] = Node(3242, "Tainted Foothills, Mount Hyjal",   "Neutral",  2482, 1,  4510.00, -2800.00, 55.1, 82.5),
+    [559]  = Node(559,  "Summit of Eternity, Mount Hyjal",  "Neutral",  2482, 1,  5283.44, -3305.34, 68.6, 44.1),
+    [3242] = Node(3242, "Tainted Foothills, Mount Hyjal",   "Neutral",  2482, 1,  4394.64, -2836.49, 55.1, 82.5),
 
     -- Special Druid-only Nighthaven flight master (only flies to Rut'theran [27] or Thunder Bluff [22])
     ["druid_moonglade_alliance"] = Node("druid_moonglade_alliance", "Nighthaven, Moonglade (Druid FP)", "Alliance", 1450, 1, 7795.8, -2399.2, 44.1, 45.2, {
@@ -134,7 +134,7 @@ TravelNetwork.MAP_INSTANCE = {
     [1411] = 1, [1412] = 1, [1413] = 1, [1414] = 1, [1415] = 0, [1438] = 1, [1439] = 1,
     [1440] = 1, [1441] = 1, [1442] = 1, [1443] = 1, [1444] = 1, [1445] = 1, [1446] = 1,
     [1447] = 1, [1448] = 1, [1449] = 1, [1450] = 1, [1451] = 1, [1452] = 1, [1454] = 1,
-    [1456] = 1, [1457] = 1, [2482] = 1, [2521] = 2521, [2257] = 369,
+    [1456] = 1, [1457] = 1, [2482] = 1, [2521] = 2521, [2652] = 1, [2257] = 369,
 }
 
 TravelNetwork.ZONE_NAMES = {
@@ -153,11 +153,14 @@ TravelNetwork.ZONE_NAMES = {
     [1451] = "Silithus", [1452] = "Winterspring", [1453] = "Stormwind City",
     [1454] = "Orgrimmar", [1455] = "Ironforge", [1456] = "Thunder Bluff",
     [1457] = "Darnassus", [1458] = "Undercity", [2257] = "Deeprun Tram",
-    [2482] = "Mount Hyjal", [2521] = "Zephras Isle", [2548] = "Riverglades",
+    [2482] = "Mount Hyjal", [2521] = "Zephras Isle", [2548] = "Riverglades", [2652] = "Shen'dralas",
 }
 
 TravelNetwork._graphRevision = 0
 TravelNetwork._flightRouteCache = {}
+TravelNetwork._flightRouteCacheCount = 0
+TravelNetwork._flightRouteCachePrev = {}
+TravelNetwork.FLIGHT_ROUTE_CACHE_MAX = 256
 TravelNetwork._hostileHubsCache = {}
 TravelNetwork._eliteHazardsCache = {}
 TravelNetwork._crossingGraphCache = {}
@@ -165,6 +168,8 @@ TravelNetwork._crossingGraphCache = {}
 function TravelNetwork:BumpGraphRevision()
     self._graphRevision = (self._graphRevision or 0) + 1
     self._flightRouteCache = {}
+    self._flightRouteCacheCount = 0
+    self._flightRouteCachePrev = {}
     self._hostileHubsCache = {}
     self._eliteHazardsCache = {}
     self._crossingGraphCache = {}
@@ -244,6 +249,7 @@ TravelNetwork.ZONE_MOB_LEVELS = {
     [1452] = { min = 53, max = 60, eliteLevel = 61, instanceID = 1 }, -- Winterspring
     [1451] = { min = 55, max = 60, eliteLevel = 60, instanceID = 1 }, -- Silithus
     [2482] = { min = 55, max = 60, eliteLevel = 60, instanceID = 1 }, -- Mount Hyjal
+    [2652] = { min = 35, max = 45, instanceID = 1 }, -- Shen'dralas
     [1454] = { min = 1,  max = 1,  safe = true, instanceID = 1 }, -- Orgrimmar
     [1456] = { min = 1,  max = 1,  safe = true, instanceID = 1 }, -- Thunder Bluff
     [1457] = { min = 1,  max = 1,  safe = true, instanceID = 1 }, -- Darnassus
@@ -729,7 +735,7 @@ end
 table.sort(sortedAnchorIDs)
 for _, id in ipairs(sortedAnchorIDs) do
     local node = TravelNetwork.FLIGHT_NODES[id]
-    if node.uiMapID and not ZONE_ANCHORS[node.uiMapID] then
+    if node.uiMapID and node.uiMapID ~= 2482 and node.uiMapID ~= 2652 and not ZONE_ANCHORS[node.uiMapID] then
         ZONE_ANCHORS[node.uiMapID] = node
     end
 end
@@ -800,8 +806,12 @@ TravelNetwork.ZONE_BOUNDS = {
     [1456] = { c = 1, top = -850, bottom = -1545.833, left = 516.667, right = -527.083 },
     [1457] = { c = 1, top = 10238.316, bottom = 9532.587, left = 2938.363, right = 1880.03 },
     [1458] = { c = 0, top = 1877.945, bottom = 1237.841, left = 873.193, right = -86.182 },
+    [1414] = { c = 1, top = 12800, bottom = -11733.333, left = 17066.667, right = -19733.333 },
+    [1415] = { c = 0, top = 7466.667, bottom = -16000, left = 16000, right = -19200 },
+    [2482] = { c = 1, top = 6304.167, bottom = 3989.583, left = -922.917, right = -4395.833 },
     [2521] = { c = 2991, top = 4956.25, bottom = 1247.917, left = 4231.25, right = -1331.25 },
     [2548] = { c = 0, top = -6466.666, bottom = -9700, left = -1891.666, right = -6741.666 },
+    [2652] = { c = 1, top = -1900, bottom = -3266.667, left = 2025, right = -25 },
 }
 
 function TravelNetwork:ExactMapToWorld(uiMapID, mx, my, instanceID)
@@ -1593,10 +1603,30 @@ function TravelNetwork:ComputeFlightRoute(fromNode, toNode, snapshot)
     table.sort(knownSigParts)
 
     self._flightRouteCache = self._flightRouteCache or {}
+    self._flightRouteCachePrev = self._flightRouteCachePrev or {}
     local cacheKey = string.format("%s->%s|%s|%s", tostring(fromID), tostring(toID), tostring(effFaction), table.concat(knownSigParts, ","))
     local cached = self._flightRouteCache[cacheKey]
+    if cached == nil then
+        cached = self._flightRouteCachePrev[cacheKey]
+        if cached ~= nil then
+            self._flightRouteCache[cacheKey] = cached
+            self._flightRouteCacheCount = (self._flightRouteCacheCount or 0) + 1
+        end
+    end
     if cached ~= nil then
         return cached ~= false and cached or nil
+    end
+
+    local function putFlightCache(k, val)
+        if self._flightRouteCache[k] == nil then
+            self._flightRouteCacheCount = (self._flightRouteCacheCount or 0) + 1
+            if self._flightRouteCacheCount > (self.FLIGHT_ROUTE_CACHE_MAX or 256) then
+                self._flightRouteCachePrev = self._flightRouteCache
+                self._flightRouteCache = {}
+                self._flightRouteCacheCount = 1
+            end
+        end
+        self._flightRouteCache[k] = val
     end
 
     -- Step 1: Direct observed/DB2 edge
@@ -1612,7 +1642,7 @@ function TravelNetwork:ComputeFlightRoute(fromNode, toNode, snapshot)
                 points = pts,
                 isRealPath = true,
             }
-            self._flightRouteCache[cacheKey] = route
+            putFlightCache(cacheKey, route)
             return route
         end
     end
@@ -1627,7 +1657,7 @@ function TravelNetwork:ComputeFlightRoute(fromNode, toNode, snapshot)
         route = RunFlightDijkstra(self, fromID, toID, instID, effFaction, false, knownLookup, dynBridges)
     end
     if route then
-        self._flightRouteCache[cacheKey] = route
+        putFlightCache(cacheKey, route)
         return route
     end
 
@@ -1642,7 +1672,7 @@ function TravelNetwork:ComputeFlightRoute(fromNode, toNode, snapshot)
         points = nil,
         isRealPath = false,
     }
-    self._flightRouteCache[cacheKey] = fb
+    putFlightCache(cacheKey, fb)
     return fb
 end
 
@@ -1984,6 +2014,9 @@ TravelNetwork.ZONE_CROSSINGS = {
     { c = 1, a = { map = 1454, x = 1708.6,   y = -3933.1 }, b = { map = 1413, x = 1612.5,   y = -3850.3 } }, -- Orgrimmar <-> Barrens
     { c = 1, a = { map = 1413, x = -392.8,   y = -1371.6 }, b = { map = 1442, x = -239.9,   y = -796.6 } },  -- Barrens <-> Stonetalon
     { c = 1, a = { map = 1443, x = 286.6,    y = 1832.6 },  b = { map = 1442, x = 454.6,    y = 1770.6 } },  -- Desolace <-> Stonetalon
+    { c = 1, a = { map = 1443, x = -1965.5,  y = 1352.1 },  b = { map = 2652, x = -1967.8,  y = 1352.1 } }, -- Desolace Valley of Bones N <-> Shen'dralas
+    { c = 1, a = { map = 1443, x = -2165.5,  y = 1547.9 },  b = { map = 2652, x = -2167.8,  y = 1547.9 } }, -- Desolace Valley of Bones W <-> Shen'dralas
+    { c = 1, a = { map = 1412, x = -2193.7,  y = 398.9 },   b = { map = 2652, x = -2193.7,  y = 401.1 } },  -- Mulgore Bristleback <-> Shen'dralas
     { c = 1, a = { map = 1443, x = -2267.6,  y = 2394.1 },  b = { map = 1444, x = -2497.3,  y = 2282.9 } },  -- Desolace <-> Feralas
     { c = 1, a = { map = 1444, x = -4272.8,  y = -750.8 },  b = { map = 1441, x = -4287.3,  y = -784.5 } },  -- Feralas <-> Thousand Needles
     { c = 1, a = { map = 1413, x = -4551.2,  y = -1850.9 }, b = { map = 1441, x = -4677.1,  y = -1837.8 } }, -- Barrens <-> Thousand Needles

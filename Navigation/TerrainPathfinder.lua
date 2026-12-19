@@ -196,6 +196,72 @@ function TerrainPathfinder:ClearCache()
     mobOverrideOrder = {}
 end
 
+local function CountTableEntries(t)
+    if type(t) ~= "table" then return 0 end
+    local n = 0
+    for _ in pairs(t) do n = n + 1 end
+    return n
+end
+
+function TerrainPathfinder:GetEngineMemoryStats()
+    local eng = GetEngine()
+    local data = eng and eng.Data
+    if not data or type(data.State) ~= "function" then
+        return nil
+    end
+    local out = { regions = 0, zones = 0, spawns = 0, graphs = 0, details = 0, grids = 0 }
+    for _, inst in ipairs({ 0, 1, 2991 }) do
+        local st = data.State(inst)
+        if type(st) == "table" then
+            out.regions = out.regions + CountTableEntries(st.regions)
+            out.zones = out.zones + CountTableEntries(st.zones)
+            out.spawns = out.spawns + CountTableEntries(st.spawns)
+            out.graphs = out.graphs + CountTableEntries(st.graphs)
+            out.details = out.details + CountTableEntries(st.details)
+            out.grids = out.grids + CountTableEntries(st.grids)
+        end
+    end
+    return out
+end
+
+function TerrainPathfinder:GetCacheStats()
+    local engStats = self:GetEngineMemoryStats()
+    return {
+        paths = #cacheOrder,
+        heights = self._heightOrder and #self._heightOrder or 0,
+        mobOverrides = #mobOverrideOrder,
+        branchQueue = self.branchQueue and #self.branchQueue or 0,
+        engine = engStats,
+    }
+end
+
+function TerrainPathfinder:TrimIdleEngineCaches(threshold)
+    if self.activeJob or self.activeBranchJob then return false end
+    if _G.InCombatLockdown and _G.InCombatLockdown() == true then return false end
+    local eng = GetEngine()
+    local data = eng and eng.Data
+    if not data or type(data.State) ~= "function" then return false end
+    local lim = threshold or 96
+    local trimmed = false
+    for _, inst in ipairs({ 0, 1, 2991 }) do
+        local st = data.State(inst)
+        if type(st) == "table" then
+            local zCnt = CountTableEntries(st.zones)
+            local sCnt = CountTableEntries(st.spawns)
+            if (zCnt + sCnt) > lim then
+                st.zones = {}
+                st.spawns = {}
+                st.regions = {}
+                trimmed = true
+            end
+        end
+    end
+    if trimmed and CR.Profiler and CR.Profiler.IncCounter then
+        CR.Profiler:IncCounter("terrain.engineTrimCount")
+    end
+    return trimmed
+end
+
 local function ClearArrowAwaitingSmartPath()
     local arr = CR.Navigation and CR.Navigation.Arrow
     if arr and arr.target and arr.target.awaitingSmartPath then
@@ -944,6 +1010,9 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
     end
 
     local function resolveRawRoute()
+            if CR.Profiler and CR.Profiler.IncCounter then
+                CR.Profiler:IncCounter("terrain.liveAStarStart")
+            end
             local res = engine.Route(inst, fromArg, toArg, routeOpts, work)
             if IsUsableRouteResult(res) then
                 return res
@@ -955,7 +1024,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
             local hasHeightFn = type(engine.Height) == "function"
             local function hasSurface(pt)
                 if not hasHeightFn then return true end
-                local okH, h = pcall(engine.Height, inst, pt)
+                local okH, h = pcall(engine.Height, inst, pt, nil, work)
                 return okH and h ~= nil
             end
 
@@ -1153,6 +1222,7 @@ end
 --- Measures true geodesic walking distance via LibAPRNavigation-1.0 quick A* and caches it in TravelOracle.
 -- Returns yards (number) or false (no_path), followed by whether a fresh probe ran.
 function TerrainPathfinder:MeasureGeodesicWalkYards(fromPos, toPos, snapshot, yieldFn, batchCache)
+    if self._measureSpy then self._measureSpy(fromPos, toPos) end
     if not fromPos or not toPos then return nil, false end
     local net = CR.Navigation and CR.Navigation.TravelNetwork
     local wFrom = (net and net.ToWorldPos and net:ToWorldPos(fromPos)) or fromPos
@@ -1383,6 +1453,9 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
             end),
         }
         self.activeBranchJob = bJob
+        if CR.Profiler and CR.Profiler.IncCounter then
+            CR.Profiler:IncCounter("terrain.liveAStarStart")
+        end
         job = bJob
     end
 
@@ -1391,10 +1464,13 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
         return #self.branchQueue > 0
     end
 
+    local prof = CR.Profiler
+    local t0, m0 = prof and prof:Begin("TerrainPathfinder:StepBranchJob")
     job.deadline = ClockMs() + (budgetMs or self.BRANCH_BUDGET_MS)
     local ok, res = coroutine.resume(job.co)
     if not ok then
         self.activeBranchJob = nil
+        if prof and t0 then prof:End("TerrainPathfinder:StepBranchJob", t0, m0, "err") end
         return #self.branchQueue > 0
     end
     if coroutine.status(job.co) == "dead" then
@@ -1415,8 +1491,10 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
                 end
             end
         end
+        if prof and t0 then prof:End("TerrainPathfinder:StepBranchJob", t0, m0, "done") end
         return #self.branchQueue > 0
     end
+    if prof and t0 then prof:End("TerrainPathfinder:StepBranchJob", t0, m0, "yield") end
     return true
 end
 
@@ -1461,19 +1539,36 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
                         onBranchReady(area, cached)
                     end
                 else
-                    self.branchQueue[#self.branchQueue + 1] = {
-                        area = area,
-                        instanceID = inst,
-                        fromPos = wFrom,
-                        toPos = wTo,
-                        cacheKey = cacheKey,
-                        faction = faction,
-                        level = level,
-                        rawLevel = rawLevel,
-                        waterWalking = waterWalking,
-                        swimFactor = swimFactor,
-                        onReady = onBranchReady,
-                    }
+                    local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
+                    local prePath = nil
+                    if geoGraph and geoGraph.QueryPath then
+                        local rep576 = snapshot and snapshot.reputations and snapshot.reputations[576]
+                        local tmBlocked = (type(rep576) == "number" and rep576 < 0) or false
+                        prePath = geoGraph:QueryPath(wFrom, wTo, { timbermawBlocked = tmBlocked, minYards = 55 })
+                    end
+                    if prePath and #prePath >= 2 then
+                        CachePut(cacheKey, prePath)
+                        if CR.Profiler and CR.Profiler.IncCounter then
+                            CR.Profiler:IncCounter("terrain.branchPrebuiltHit")
+                        end
+                        if type(onBranchReady) == "function" then
+                            onBranchReady(area, prePath)
+                        end
+                    else
+                        self.branchQueue[#self.branchQueue + 1] = {
+                            area = area,
+                            instanceID = inst,
+                            fromPos = wFrom,
+                            toPos = wTo,
+                            cacheKey = cacheKey,
+                            faction = faction,
+                            level = level,
+                            rawLevel = rawLevel,
+                            waterWalking = waterWalking,
+                            swimFactor = swimFactor,
+                            onReady = onBranchReady,
+                        }
+                    end
                 end
             end
         end
@@ -1522,6 +1617,21 @@ function TerrainPathfinder:RequestOverlayPath(fromPos, toPos, snapshot, onReady)
     if cached and #cached >= 2 then
         onReady(cached)
         return true
+    end
+
+    local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
+    if geoGraph and geoGraph.QueryPath then
+        local rep576 = snapshot and snapshot.reputations and snapshot.reputations[576]
+        local tmBlocked = (type(rep576) == "number" and rep576 < 0) or false
+        local prePath = geoGraph:QueryPath(wFrom, wTo, { timbermawBlocked = tmBlocked, minYards = 55 })
+        if prePath and #prePath >= 2 then
+            CachePut(cacheKey, prePath)
+            if CR.Profiler and CR.Profiler.IncCounter then
+                CR.Profiler:IncCounter("terrain.overlayPrebuiltHit")
+            end
+            onReady(prePath)
+            return true
+        end
     end
 
     if #self.branchQueue < 8 then
@@ -1630,7 +1740,7 @@ function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
     return false
 end
 
-function TerrainPathfinder:ResolveTerrainHeight(pos)
+function TerrainPathfinder:ResolveTerrainHeight(pos, allowEngineLoad)
     if not pos then return nil end
     if type(pos.z) == "number" and pos.z == pos.z and (math.abs(pos.z) > 1e-4 or pos._explicitZ) then
         return pos.z
@@ -1643,10 +1753,6 @@ function TerrainPathfinder:ResolveTerrainHeight(pos)
     if type(wPos.z) == "number" and wPos.z == wPos.z and (math.abs(wPos.z) > 1e-4 or wPos._explicitZ) then
         return wPos.z
     end
-    local engine = GetEngine()
-    if not engine or type(engine.Height) ~= "function" then
-        return nil
-    end
     local inst = wPos.instanceID or pos.instanceID or 1
     self._heightCache = self._heightCache or {}
     self._heightOrder = self._heightOrder or {}
@@ -1654,6 +1760,26 @@ function TerrainPathfinder:ResolveTerrainHeight(pos)
     local cached = self._heightCache[cKey]
     if cached ~= nil then
         return (cached ~= false) and cached or nil
+    end
+    local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
+    if geoGraph and geoGraph.QueryNearestHeight then
+        local preZ = geoGraph:QueryNearestHeight(wPos, 95)
+        if type(preZ) == "number" then
+            self._heightCache[cKey] = preZ
+            self._heightOrder[#self._heightOrder + 1] = cKey
+            if #self._heightOrder > 512 then
+                local old = table.remove(self._heightOrder, 1)
+                if old then self._heightCache[old] = nil end
+            end
+            return preZ
+        end
+    end
+    if allowEngineLoad ~= true then
+        return nil
+    end
+    local engine = GetEngine()
+    if not engine or type(engine.Height) ~= "function" then
+        return nil
     end
     local ok, z = pcall(engine.Height, inst, { x = wPos.x, y = wPos.y })
     local val = (ok and type(z) == "number" and z == z and z ~= math.huge and z ~= -math.huge) and z or false
@@ -1666,7 +1792,8 @@ function TerrainPathfinder:ResolveTerrainHeight(pos)
     return (val ~= false) and val or nil
 end
 
-function TerrainPathfinder:ResolveElevationDelta(fromPos, toPos, path)
+function TerrainPathfinder:ResolveElevationDelta(fromPos, toPos, path, noSyncEngineLoad)
+    local allowLoad = (noSyncEngineLoad ~= true)
     if not fromPos or not toPos then return nil, nil end
     local net = CR.Navigation and CR.Navigation.TravelNetwork
     local wFrom = (net and net.ToWorldPos and net:ToWorldPos(fromPos)) or fromPos
@@ -1694,7 +1821,7 @@ function TerrainPathfinder:ResolveElevationDelta(fromPos, toPos, path)
         fromZ = path[1].z
     end
     if not fromZ then
-        fromZ = self:ResolveTerrainHeight(wFrom)
+        fromZ = self:ResolveTerrainHeight(wFrom, allowLoad)
     end
 
     local toZ = (type(toPos.z) == "number" and toPos.z == toPos.z and (math.abs(toPos.z) > 1e-4 or toPos._explicitZ))
@@ -1708,7 +1835,7 @@ function TerrainPathfinder:ResolveElevationDelta(fromPos, toPos, path)
         toZ = path[#path].z
     end
     if not toZ then
-        toZ = self:ResolveTerrainHeight(wTo)
+        toZ = self:ResolveTerrainHeight(wTo, allowLoad)
     end
 
     if type(fromZ) ~= "number" or type(toZ) ~= "number" then
@@ -1723,6 +1850,9 @@ function TerrainPathfinder:ResolveElevationDelta(fromPos, toPos, path)
     end
     return nil, dz
 end
+
+TerrainPathfinder._origMeasureFn = TerrainPathfinder.MeasureGeodesicWalkYards
+TerrainPathfinder._origRequestOverlayFn = TerrainPathfinder.RequestOverlayPath
 
 if _G.CreateFrame then
     local f = _G.CreateFrame("Frame")

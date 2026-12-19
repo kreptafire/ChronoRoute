@@ -196,17 +196,22 @@ local function isTimbermawEdge(u, v)
     return set[m1] and set[m2]
 end
 
+-- Skip continent/world maps so zone POIs keep their real zone uiMapID
+local SKIP_MAPS = { [947] = true, [1414] = true, [1415] = true }
+
 -- 1. Build deterministic vertices per continent c in {0, 1, 2991}
-local CLUSTER_R = tonumber(opts.radius) or 220
+local CLUSTER_R = tonumber(opts.radius) or 125
 local CLUSTER_R2 = CLUSTER_R * CLUSTER_R
 local continents = { 0, 1, 2991 }
 local vertsByInst = { [0] = {}, [1] = {}, [2991] = {} }
+local fpTargets = {}
 
 local function tryAddVertex(c, x, y, m, z, priority, isHub)
     local list = vertsByInst[c]
     if not list then return end
+    if m and SKIP_MAPS[m] then return end
     local reg = regionTag(c, m, x, y)
-    local minR2 = priority and 900 or CLUSTER_R2 -- 30y dedupe for critical hubs, 180y for quest POIs
+    local minR2 = priority and 900 or CLUSTER_R2 -- 30y dedupe for critical hubs, 125y for quest POIs
     for i = 1, #list do
         local v = list[i]
         if v.reg == reg then
@@ -241,6 +246,7 @@ for _, id in ipairs(fpIDs) do
         local c, wx, wy = toNavWorld(fn.uiMapID, fn.mapX, fn.mapY, fn.x, fn.y, fn.z, fn.instanceID)
         if c then
             tryAddVertex(c, wx, wy, fn.uiMapID, nil, true, true)
+            fpTargets[#fpTargets + 1] = { id = id, c = c, x = wx, y = wy, m = fn.uiMapID }
         end
     end
 end
@@ -253,6 +259,18 @@ for _, tr in ipairs(TN.TRANSPORTS or {}) do
             local c, wx, wy, zm, wz = toNavWorld(p.uiMapID, p.mapX, p.mapY, p.x, p.y, p.z, p.instanceID)
             if c then
                 tryAddVertex(c, wx, wy, zm, wz, true, true)
+            end
+        end
+    end
+end
+
+-- Priority 1C: Zone border passage endpoints so cross-zone road paths connect seamlessly
+for _, cr in ipairs(TN.ZONE_CROSSINGS or {}) do
+    if cr and cr.c then
+        for _, side in ipairs({ "a", "b" }) do
+            local p = cr[side]
+            if p and p.map and p.x and p.y then
+                tryAddVertex(cr.c, math.floor(p.x + 0.5), math.floor(p.y + 0.5), p.map, nil, true, true)
             end
         end
     end
@@ -310,12 +328,31 @@ for _, c in ipairs(continents) do
     end)
 end
 
--- 2. Build deterministic candidate undirected edge list (k = 4 nearest neighbors + nearest 1 hub)
+-- Map every Flight Node ID to its deterministic vertex index after sort
+local fpVertByInst = { [0] = {}, [1] = {}, [2991] = {} }
+for _, fp in ipairs(fpTargets) do
+    local verts = vertsByInst[fp.c]
+    local bestIdx, bestD2 = nil, 2500 -- within 50y
+    for i = 1, #verts do
+        local v = verts[i]
+        local dx, dy = v.x - fp.x, v.y - fp.y
+        local d2 = dx * dx + dy * dy
+        if d2 <= bestD2 then
+            bestD2 = d2
+            bestIdx = i
+        end
+    end
+    if bestIdx then
+        fpVertByInst[fp.c][fp.id] = bestIdx
+    end
+end
+
+-- 2. Build deterministic candidate undirected edge list (k = 5 nearest neighbors + nearest 2 hubs)
 local candidatePairs = {}
-local K_KNN = 4
-local MAX_EDGE_DIST = 1100
-local MAX_HUB_DIST = 1600
-local FALLBACK_EDGE_DIST = 2200
+local K_KNN = 5
+local MAX_EDGE_DIST = 1200
+local MAX_HUB_DIST = 1800
+local FALLBACK_EDGE_DIST = 2400
 
 for _, c in ipairs(continents) do
     local verts = vertsByInst[c]
@@ -370,8 +407,8 @@ for _, c in ipairs(continents) do
             end
         end
         table.sort(nearHubs, function(a, b) return a.d < b.d end)
-        if #nearHubs >= 1 then
-            addPair(i, nearHubs[1].j, nearHubs[1].d)
+        for hk = 1, math.min(2, #nearHubs) do
+            addPair(i, nearHubs[hk].j, nearHubs[hk].d)
         end
     end
 end
@@ -384,47 +421,165 @@ if opts["dry-run"] then
     return
 end
 
+local snapOffsets = {
+    { 0, 0 }, { 10, 0 }, { -10, 0 }, { 0, 10 }, { 0, -10 },
+    { 18, 18 }, { -18, 18 }, { 18, -18 }, { -18, -18 },
+    { 28, 0 }, { -28, 0 }, { 0, 28 }, { 0, -28 },
+    { 40, 0 }, { -40, 0 }, { 0, 40 }, { 0, -40 },
+}
+local snapCache = {}
+local function snapToSurface(c, v, idx)
+    local ck = c .. ":" .. idx
+    local cached = snapCache[ck]
+    if cached then return cached[1], cached[2], cached[3] end
+    if v.z ~= nil then
+        local res = { v.x, v.y, math.floor(v.z + 0.5) }
+        snapCache[ck] = res
+        return res[1], res[2], res[3]
+    end
+    local noop = function() end
+    for _, o in ipairs(snapOffsets) do
+        local px, py = v.x + o[1], v.y + o[2]
+        local h = eng.Height(c, { x = px, y = py }, nil, noop)
+        if type(h) == "number" then
+            local res = { px, py, math.floor(h + 0.5) }
+            snapCache[ck] = res
+            return res[1], res[2], res[3]
+        end
+    end
+    local res = { v.x, v.y, false }
+    snapCache[ck] = res
+    return v.x, v.y, false
+end
+
+local function pointSegDist(px, py, ax, ay, bx, by)
+    local dx, dy = bx - ax, by - ay
+    local l2 = dx * dx + dy * dy
+    if l2 < 1e-4 then return math.sqrt((px - ax) ^ 2 + (py - ay) ^ 2) end
+    local t = ((px - ax) * dx + (py - ay) * dy) / l2
+    if t < 0 then t = 0 elseif t > 1 then t = 1 end
+    local cx, cy = ax + t * dx, ay + t * dy
+    return math.sqrt((px - cx) ^ 2 + (py - cy) ^ 2)
+end
+
+local function simplifyDouglasPeucker(pts, i0, i1, tol, keep)
+    if i1 - i0 <= 1 then return end
+    local a, b = pts[i0], pts[i1]
+    local maxD, maxIdx = -1, nil
+    for i = i0 + 1, i1 - 1 do
+        local d = pointSegDist(pts[i].x, pts[i].y, a.x, a.y, b.x, b.y)
+        if d > maxD then maxD, maxIdx = d, i end
+    end
+    if maxIdx and maxD > tol then
+        keep[maxIdx] = true
+        simplifyDouglasPeucker(pts, i0, maxIdx, tol, keep)
+        simplifyDouglasPeucker(pts, maxIdx, i1, tol, keep)
+    end
+end
+
+local function extractEdgePolyline(path, tol, maxMid)
+    if type(path) ~= "table" or #path < 3 then return nil end
+    -- Quick deviation check before DP
+    local first, last = path[1], path[#path]
+    local maxDev = 0
+    for i = 2, #path - 1 do
+        local d = pointSegDist(path[i].x, path[i].y, first.x, first.y, last.x, last.y)
+        if d > maxDev then maxDev = d end
+    end
+    if maxDev <= tol then return nil end
+    local keep = { [1] = true, [#path] = true }
+    simplifyDouglasPeucker(path, 1, #path, tol, keep)
+    local mids = {}
+    for i = 2, #path - 1 do
+        if keep[i] then
+            mids[#mids + 1] = path[i]
+        end
+    end
+    if #mids == 0 then return nil end
+    if #mids > maxMid then
+        local trimmed = {}
+        local step = (#mids - 1) / math.max(1, maxMid - 1)
+        for k = 0, maxMid - 1 do
+            trimmed[#trimmed + 1] = mids[math.floor(1 + k * step + 0.5)]
+        end
+        mids = trimmed
+    end
+    local flat = {}
+    for _, pt in ipairs(mids) do
+        flat[#flat + 1] = math.floor(pt.x + 0.5)
+        flat[#flat + 1] = math.floor(pt.y + 0.5)
+    end
+    return flat
+end
+
 local function measurePair(pair)
     local verts = vertsByInst[pair.c]
     local a = verts[pair.i]
     local b = verts[pair.j]
-    local fromArg = { x = a.x, y = a.y, z = a.z }
-    local toArg = { x = b.x, y = b.y, z = b.z }
+    local ax, ay, az = snapToSurface(pair.c, a, pair.i)
+    local bx, by, bz = snapToSurface(pair.c, b, pair.j)
+    local fromArg = { x = ax, y = ay, z = (a.z ~= nil) and a.z or nil }
+    local toArg = { x = bx, y = by, z = (b.z ~= nil) and b.z or nil }
     local noop = function() end
-    if pair.d <= 400 and a.z == nil and b.z == nil then
+    local snapD = math.sqrt((bx - ax) ^ 2 + (by - ay) ^ 2)
+    if snapD <= 400 and a.z == nil and b.z == nil then
         local okS, modeS = eng.Sight(pair.c, fromArg, toArg, { style = "safe" }, noop)
         if okS == true and modeS == "walk" then
-            return math.max(1, math.floor(pair.d + 0.5))
+            return math.max(1, math.floor(pair.d + 0.5)), nil, az, bz
         end
     end
     local r = eng.Route(pair.c, fromArg, toArg, { style = "safe", quick = true }, noop)
     if type(r) == "table" and r.path and #r.path >= 2 then
         local first = r.path[1]
         local last = r.path[#r.path]
-        local startErr = math.sqrt((first.x - a.x) ^ 2 + (first.y - a.y) ^ 2)
-        local endErr = math.sqrt((last.x - b.x) ^ 2 + (last.y - b.y) ^ 2)
-        if r.state == "ready" or (r.state == "partial" and startErr <= 30 and endErr <= 30) then
+        local startErr = math.sqrt((first.x - ax) ^ 2 + (first.y - ay) ^ 2)
+        local endErr = math.sqrt((last.x - bx) ^ 2 + (last.y - by) ^ 2)
+        if r.state == "ready" or (r.state == "partial" and startErr <= 35 and endErr <= 35) then
             local len = 0
             for idx = 2, #r.path do
                 local p0, p1 = r.path[idx - 1], r.path[idx]
                 len = len + math.sqrt((p1.x - p0.x) ^ 2 + (p1.y - p0.y) ^ 2)
             end
-            len = len + startErr + endErr
-            if len >= pair.d * 0.95 then
-                return math.max(1, math.floor(len + 0.5))
+            local origStartErr = math.sqrt((first.x - a.x) ^ 2 + (first.y - a.y) ^ 2)
+            local origEndErr = math.sqrt((last.x - b.x) ^ 2 + (last.y - b.y) ^ 2)
+            len = len + math.min(origStartErr, startErr + 40) + math.min(origEndErr, endErr + 40)
+            if len >= pair.d * 0.90 then
+                local flatPoly = extractEdgePolyline(r.path, 22, 6)
+                local z1 = (type(az) == "number") and az or (first.z and math.floor(first.z + 0.5) or false)
+                local z2 = (type(bz) == "number") and bz or (last.z and math.floor(last.z + 0.5) or false)
+                return math.max(1, math.floor(len + 0.5)), flatPoly, z1, z2
             end
         end
     end
-    return false
+    return false, nil, az, bz
 end
 
 local measuredByKey = {}
+local polyByKey = {}
+local zByVert = { [0] = {}, [1] = {}, [2991] = {} }
 
 if opts.merge then
     for sPath in tostring(opts.merge):gmatch("[^,]+") do
         local tbl = assert(loadfile(sPath))()
-        for k, v in pairs(tbl) do
-            measuredByKey[k] = v
+        for k, v in pairs(tbl.e or tbl) do
+            if type(v) == "table" then
+                measuredByKey[k] = v[1]
+                if v[2] then polyByKey[k] = v[2] end
+            else
+                measuredByKey[k] = v
+            end
+        end
+        if tbl.z then
+            for cKey, zMap in pairs(tbl.z) do
+                local dst = zByVert[cKey]
+                if dst then
+                    for vi, zv in pairs(zMap) do
+                        if dst[vi] == nil and type(zv) == "number" then
+                            dst[vi] = zv
+                        end
+                    end
+                end
+            end
         end
     end
 elseif opts.shard then
@@ -434,15 +589,36 @@ elseif opts.shard then
     local outPath = assert(opts.out, "--out required with --shard")
     local t0 = os.clock()
     local done, okCnt = 0, 0
-    local outLines = { "return {" }
+    local outLines = { "return { e = {" }
+    local shardZ = { [0] = {}, [1] = {}, [2991] = {} }
     for idx = shardIdx, #candidatePairs, shardTot do
         local pair = candidatePairs[idx]
-        local res = measurePair(pair)
+        local res, poly, z1, z2 = measurePair(pair)
         done = done + 1
-        if type(res) == "number" then okCnt = okCnt + 1 end
-        outLines[#outLines + 1] = string.format("[%q]=%s,", pair.key, tostring(res))
+        if type(res) == "number" then
+            okCnt = okCnt + 1
+            if poly and #poly >= 2 then
+                outLines[#outLines + 1] = string.format("[%q]={%d,{%s}},", pair.key, res, table.concat(poly, ","))
+            else
+                outLines[#outLines + 1] = string.format("[%q]=%d,", pair.key, res)
+            end
+        else
+            outLines[#outLines + 1] = string.format("[%q]=false,", pair.key)
+        end
+        if type(z1) == "number" then shardZ[pair.c][pair.i] = z1 end
+        if type(z2) == "number" then shardZ[pair.c][pair.j] = z2 end
     end
-    outLines[#outLines + 1] = "}"
+    outLines[#outLines + 1] = "}, z = {"
+    for _, c in ipairs(continents) do
+        local parts = {}
+        for vi, zv in pairs(shardZ[c]) do
+            parts[#parts + 1] = string.format("[%d]=%d", vi, zv)
+        end
+        if #parts > 0 then
+            outLines[#outLines + 1] = string.format("[%d]={%s},", c, table.concat(parts, ","))
+        end
+    end
+    outLines[#outLines + 1] = "} }"
     local f = assert(io.open(outPath, "w"))
     f:write(table.concat(outLines, "\n"))
     f:close()
@@ -453,8 +629,11 @@ else
     local t0 = os.clock()
     local okCnt = 0
     for idx, pair in ipairs(candidatePairs) do
-        local res = measurePair(pair)
+        local res, poly, z1, z2 = measurePair(pair)
         measuredByKey[pair.key] = res
+        if poly and #poly >= 2 then polyByKey[pair.key] = poly end
+        if type(z1) == "number" then zByVert[pair.c][pair.i] = z1 end
+        if type(z2) == "number" then zByVert[pair.c][pair.j] = z2 end
         if type(res) == "number" then okCnt = okCnt + 1 end
         if idx % 400 == 0 then
             print(string.format("Progress: %d/%d (%.1fs)", idx, #candidatePairs, os.clock() - t0))
@@ -463,14 +642,21 @@ else
     print(string.format("Single-process finished: %d/%d ok in %.2fs", okCnt, #candidatePairs, os.clock() - t0))
 end
 
--- 3. Assemble adjacency lists & write Data/GeodesicGraph_Forever.lua
-local totalOkEdges, totalFailEdges = 0, 0
+-- 3. Assemble adjacency lists & edge polylines
+local totalOkEdges, totalFailEdges, totalPolyEdges = 0, 0, 0
 local adjByInst = {}
+local epByInst = {}
 for _, c in ipairs(continents) do
     local verts = vertsByInst[c]
     local adj = {}
-    for i = 1, #verts do adj[i] = {} end
+    for i = 1, #verts do
+        adj[i] = {}
+        if verts[i].z ~= nil and zByVert[c][i] == nil then
+            zByVert[c][i] = math.floor(verts[i].z + 0.5)
+        end
+    end
     adjByInst[c] = adj
+    epByInst[c] = {}
 end
 
 for _, pair in ipairs(candidatePairs) do
@@ -485,11 +671,258 @@ for _, pair in ipairs(candidatePairs) do
         local aj = adj[pair.j]
         aj[#aj + 1] = pair.i
         aj[#aj + 1] = signedW
+        local poly = polyByKey[pair.key]
+        if poly and #poly >= 2 then
+            totalPolyEdges = totalPolyEdges + 1
+            epByInst[pair.c][pair.i .. ":" .. pair.j] = poly
+        end
     else
         totalFailEdges = totalFailEdges + 1
     end
 end
 
+-- 4. Offline Dijkstra helper for Flight-Point -> Vertex distances (<= 5500y) and Quest internal distances
+local function runDijkstraFrom(adj, startIdx, maxDist)
+    local dist = { [startIdx] = 0 }
+    local heap = { { v = startIdx, d = 0 } }
+    local function hPush(v, d)
+        local i = #heap + 1
+        while i > 1 do
+            local p = math.floor(i / 2)
+            if heap[p].d <= d then break end
+            heap[i] = heap[p]
+            i = p
+        end
+        heap[i] = { v = v, d = d }
+    end
+    local function hPop()
+        local top = heap[1]
+        local n = #heap
+        local tail = heap[n]
+        heap[n] = nil
+        if n > 1 then
+            local i = 1
+            n = n - 1
+            while true do
+                local l = i * 2
+                if l > n then break end
+                local r = l + 1
+                local s = (r <= n and heap[r].d < heap[l].d) and r or l
+                if tail.d <= heap[s].d then break end
+                heap[i] = heap[s]
+                i = s
+            end
+            heap[i] = tail
+        end
+        return top
+    end
+    while #heap > 0 do
+        local top = hPop()
+        local u, du = top.v, top.d
+        if du > maxDist then break end
+        if du <= (dist[u] or math.huge) + 1e-6 then
+            local nb = adj[u]
+            if nb then
+                for ni = 1, #nb, 2 do
+                    local v = nb[ni]
+                    local rawW = nb[ni + 1]
+                    local w = rawW < 0 and -rawW or rawW
+                    local nd = du + w
+                    if nd <= maxDist and nd < (dist[v] or math.huge) then
+                        dist[v] = nd
+                        hPush(v, nd)
+                    end
+                end
+            end
+        end
+    end
+    return dist
+end
+
+local fpDistByInst = { [0] = {}, [1] = {}, [2991] = {} }
+local totalFpEntries = 0
+for _, c in ipairs(continents) do
+    local adj = adjByInst[c]
+    for fpID, vIdx in pairs(fpVertByInst[c]) do
+        local dMap = runDijkstraFrom(adj, vIdx, 5500)
+        local compact = {}
+        local cnt = 0
+        for targetV, d in pairs(dMap) do
+            if targetV ~= vIdx then
+                compact[targetV] = math.floor(d + 0.5)
+                cnt = cnt + 1
+            end
+        end
+        if cnt > 0 then
+            fpDistByInst[c][fpID] = compact
+            totalFpEntries = totalFpEntries + cnt
+        end
+    end
+end
+
+-- Build spatial index per continent for fast offline questGeo precalculation
+local offlineIdx = {}
+for _, c in ipairs(continents) do
+    local verts = vertsByInst[c]
+    local cells = {}
+    for i = 1, #verts do
+        local vx, vy = verts[i].x, verts[i].y
+        local ck = math.floor(vx / 250) * 10000 + math.floor(vy / 250)
+        local b = cells[ck]
+        if not b then b = {}; cells[ck] = b end
+        b[#b + 1] = i
+    end
+    offlineIdx[c] = cells
+end
+
+local function findNearestVert(c, x, y, maxR)
+    local verts = vertsByInst[c]
+    local cells = offlineIdx[c]
+    if not verts or not cells then return nil, math.huge end
+    local cx0, cy0 = math.floor(x / 250), math.floor(y / 250)
+    local span = math.max(1, math.ceil(maxR / 250))
+    local bestV, bestD2 = nil, maxR * maxR
+    for dx = -span, span do
+        for dy = -span, span do
+            local b = cells[(cx0 + dx) * 10000 + (cy0 + dy)]
+            if b then
+                for bi = 1, #b do
+                    local vi = b[bi]
+                    local ox, oy = verts[vi].x - x, verts[vi].y - y
+                    local d2 = ox * ox + oy * oy
+                    if d2 <= bestD2 then
+                        bestD2 = d2
+                        bestV = vi
+                    end
+                end
+            end
+        end
+    end
+    return bestV, bestV and math.sqrt(bestD2) or math.huge
+end
+
+local function offlineGeoDist(cA, xA, yA, cB, xB, yB)
+    if cA ~= cB then return nil end
+    local straight = math.sqrt((xB - xA) ^ 2 + (yB - yA) ^ 2)
+    if straight < 50 then return math.floor(straight + 0.5) end
+    if straight > 3500 then return nil end
+    local vA, dA = findNearestVert(cA, xA, yA, 300)
+    local vB, dB = findNearestVert(cB, xB, yB, 300)
+    if not vA or not vB then return math.floor(straight + 0.5) end
+    if vA == vB then return math.floor(straight + 0.5) end
+    -- Fast A* over assembled adj
+    local verts = vertsByInst[cA]
+    local adj = adjByInst[cA]
+    local gx, gy = verts[vB].x, verts[vB].y
+    local seen = { [vA] = 0 }
+    local heap = { { v = vA, g = 0, f = math.sqrt((verts[vA].x - gx) ^ 2 + (verts[vA].y - gy) ^ 2) } }
+    local maxE = 0
+    while #heap > 0 do
+        local top = heap[1]
+        local n = #heap
+        local tail = heap[n]
+        heap[n] = nil
+        if n > 1 then
+            local i = 1; n = n - 1
+            while true do
+                local l = i * 2; if l > n then break end
+                local r = l + 1
+                local s = (r <= n and heap[r].f < heap[l].f) and r or l
+                if tail.f <= heap[s].f then break end
+                heap[i] = heap[s]; i = s
+            end
+            heap[i] = tail
+        end
+        if top.v == vB then
+            local tot = top.g + dA + dB
+            return math.max(math.floor(straight + 0.5), math.floor(tot + 0.5))
+        end
+        maxE = maxE + 1
+        if maxE > 400 then break end
+        if top.g <= (seen[top.v] or math.huge) + 1e-6 then
+            local nb = adj[top.v]
+            if nb then
+                for ni = 1, #nb, 2 do
+                    local v = nb[ni]
+                    local rawW = nb[ni + 1]
+                    local w = rawW < 0 and -rawW or rawW
+                    local ng = top.g + w
+                    if ng < (seen[v] or math.huge) and ng <= 4500 then
+                        seen[v] = ng
+                        local nf = ng + math.sqrt((verts[v].x - gx) ^ 2 + (verts[v].y - gy) ^ 2)
+                        local i = #heap + 1
+                        while i > 1 do
+                            local p = math.floor(i / 2)
+                            if heap[p].f <= nf then break end
+                            heap[i] = heap[p]; i = p
+                        end
+                        heap[i] = { v = v, g = ng, f = nf }
+                    end
+                end
+            end
+        end
+    end
+    return math.floor(straight + 0.5)
+end
+
+local questGeo = {}
+local totalQuestGeo = 0
+for _, qID in ipairs(qIDs) do
+    local q = DS.quests[qID]
+    local stL = q.st and q.st[1]
+    local fnL = q.fn and q.fn[1]
+    local sc, sx, sy = nil, nil, nil
+    if stL and stL.m and stL.x and stL.y then sc, sx, sy = toNavWorld(stL.m, stL.x, stL.y) end
+    local fc, fx, fy = nil, nil, nil
+    if fnL and fnL.m and fnL.x and fnL.y then fc, fx, fy = toNavWorld(fnL.m, fnL.x, fnL.y) end
+    local objPts = {}
+    for _, ob in ipairs(q.ob or {}) do
+        local ol = ob and ob.l and ob.l[1]
+        if ol and ol.m and ol.x and ol.y then
+            local oc, ox, oy = toNavWorld(ol.m, ol.x, ol.y)
+            if oc then objPts[#objPts + 1] = { c = oc, x = ox, y = oy } end
+        end
+    end
+    local s2o, o2f, s2f, span = 0, 0, 0, 0
+    if sc and #objPts >= 1 then
+        local d = offlineGeoDist(sc, sx, sy, objPts[1].c, objPts[1].x, objPts[1].y)
+        if d then s2o = d end
+    end
+    if fc and #objPts >= 1 then
+        local lastO = objPts[#objPts]
+        local d = offlineGeoDist(lastO.c, lastO.x, lastO.y, fc, fx, fy)
+        if d then o2f = d end
+    end
+    if sc and fc then
+        local d = offlineGeoDist(sc, sx, sy, fc, fx, fy)
+        if d then s2f = d end
+    end
+    if #objPts >= 2 then
+        local used = { [1] = true }
+        local cur = objPts[1]
+        for _ = 2, #objPts do
+            local bestJ, bestD = nil, math.huge
+            for j = 2, #objPts do
+                if not used[j] then
+                    local dj = offlineGeoDist(cur.c, cur.x, cur.y, objPts[j].c, objPts[j].x, objPts[j].y) or math.huge
+                    if dj < bestD then bestD, bestJ = dj, j end
+                end
+            end
+            if bestJ and bestD < math.huge then
+                used[bestJ] = true
+                span = span + bestD
+                cur = objPts[bestJ]
+            end
+        end
+        span = math.floor(span + 0.5)
+    end
+    if s2o > 0 or o2f > 0 or s2f > 0 or span > 0 then
+        questGeo[qID] = { s2o, o2f, s2f, span }
+        totalQuestGeo = totalQuestGeo + 1
+    end
+end
+
+-- 5. Emit Data/GeodesicGraph_Forever.lua using (function() ... end)() IIFEs so Lua 5.1 never hits 65k constants
 local outPath = opts.out or "Data\\GeodesicGraph_Forever.lua"
 local out = {}
 out[#out + 1] = "-- AUTO-GENERATED OFFLINE BY tools/build_geodesic_graph.lua. DO NOT EDIT BY HAND."
@@ -497,30 +930,92 @@ out[#out + 1] = "local _, CR = ..."
 out[#out + 1] = "CR = CR or _G.ChronoRoute"
 out[#out + 1] = "CR.PrebuiltGeodesic = CR.PrebuiltGeodesic or {}"
 
+local function emitIIFEChunks(lines, maxPerChunk, emitFn)
+    local buf = {}
+    local function flush()
+        if #buf == 0 then return end
+        lines[#lines + 1] = ";(function()"
+        for i = 1, #buf do lines[#lines + 1] = buf[i] end
+        lines[#lines + 1] = "end)()"
+        buf = {}
+    end
+    emitFn(function(s)
+        buf[#buf + 1] = s
+        if #buf >= maxPerChunk then flush() end
+    end)
+    flush()
+end
+
 for _, c in ipairs(continents) do
     local verts = vertsByInst[c]
     local adj = adjByInst[c]
+    local zMap = zByVert[c]
+    local epMap = epByInst[c]
+    local fpVerts = fpVertByInst[c]
+    local fpDists = fpDistByInst[c]
     local n = #verts
-    out[#out + 1] = string.format("do local nx,ny,nm,adj={},{},{},{}")
-    -- Emit in chunks of 250 vertices inside do..end to respect Lua 5.1 per-chunk constant limits
-    local CHUNK = 250
-    for startIdx = 1, n, CHUNK do
-        local endIdx = math.min(n, startIdx + CHUNK - 1)
-        out[#out + 1] = "do"
-        for i = startIdx, endIdx do
+    out[#out + 1] = "do local nx,ny,nz,nm,adj,ep,fpVert,fpDist={},{},{},{},{},{},{},{}"
+    emitIIFEChunks(out, 200, function(add)
+        for i = 1, n do
             local v = verts[i]
             local aStr = table.concat(adj[i], ",")
-            out[#out + 1] = string.format("nx[%d]=%d ny[%d]=%d nm[%d]=%d adj[%d]={%s}",
-                i, v.x, i, v.y, i, v.m, i, aStr)
+            local zv = zMap[i]
+            if type(zv) == "number" then
+                add(string.format("nx[%d]=%d ny[%d]=%d nz[%d]=%d nm[%d]=%d adj[%d]={%s}",
+                    i, v.x, i, v.y, i, zv, i, v.m, i, aStr))
+            else
+                add(string.format("nx[%d]=%d ny[%d]=%d nm[%d]=%d adj[%d]={%s}",
+                    i, v.x, i, v.y, i, v.m, i, aStr))
+            end
         end
-        out[#out + 1] = "end"
-    end
-    out[#out + 1] = string.format("CR.PrebuiltGeodesic[%d]={n=%d,nx=nx,ny=ny,nm=nm,adj=adj} end", c, n)
+    end)
+    local epKeys = {}
+    for k in pairs(epMap) do epKeys[#epKeys + 1] = k end
+    table.sort(epKeys)
+    emitIIFEChunks(out, 200, function(add)
+        for _, k in ipairs(epKeys) do
+            add(string.format("ep[%q]={%s}", k, table.concat(epMap[k], ",")))
+        end
+    end)
+    local fpKeys = {}
+    for k in pairs(fpVerts) do fpKeys[#fpKeys + 1] = k end
+    table.sort(fpKeys, function(a, b) return tostring(a) < tostring(b) end)
+    emitIIFEChunks(out, 200, function(add)
+        for _, fpID in ipairs(fpKeys) do
+            local keyFmt = type(fpID) == "number" and string.format("%d", fpID) or string.format("%q", fpID)
+            add(string.format("fpVert[%s]=%d", keyFmt, fpVerts[fpID]))
+            local dm = fpDists[fpID]
+            if dm then
+                local parts = {}
+                for tv, d in pairs(dm) do
+                    parts[#parts + 1] = string.format("[%d]=%d", tv, d)
+                end
+                if #parts > 0 then
+                    add(string.format("fpDist[%s]={%s}", keyFmt, table.concat(parts, ",")))
+                end
+            end
+        end
+    end)
+    out[#out + 1] = string.format("CR.PrebuiltGeodesic[%d]={n=%d,nx=nx,ny=ny,nz=nz,nm=nm,adj=adj,ep=ep,fpVert=fpVert,fpDist=fpDist} end", c, n)
 end
+
+-- Emit Quest internal geodesic table
+out[#out + 1] = "do local qg={}"
+local qgKeys = {}
+for qID in pairs(questGeo) do qgKeys[#qgKeys + 1] = qID end
+table.sort(qgKeys)
+emitIIFEChunks(out, 300, function(add)
+    for _, qID in ipairs(qgKeys) do
+        local r = questGeo[qID]
+        add(string.format("qg[%d]={%d,%d,%d,%d}", qID, r[1], r[2], r[3], r[4]))
+    end
+end)
+out[#out + 1] = "CR.PrebuiltGeodesic.questGeo=qg end"
 
 local fh = assert(io.open(outPath, "w"))
 fh:write(table.concat(out, "\n"))
 fh:write("\n")
 fh:close()
 
-print(string.format("Wrote %s (%d connected edges, %d pruned/disconnected)", outPath, totalOkEdges, totalFailEdges))
+print(string.format("Wrote %s (%d connected edges, %d curved polylines, %d fpDist entries, %d questGeo entries, %d pruned)",
+    outPath, totalOkEdges, totalPolyEdges, totalFpEntries, totalQuestGeo, totalFailEdges))

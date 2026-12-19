@@ -98,6 +98,23 @@ MapLines.targetMarker = nil
 MapLines.objectiveAreas = nil
 MapLines._worldHooked = false
 MapLines._bfmHooked = false
+MapLines._batchDepth = 0
+MapLines._batchDirty = false
+local _fastPosScratch = { _isWorld = true }
+
+function MapLines:BeginBatch()
+    self._batchDepth = (self._batchDepth or 0) + 1
+end
+
+function MapLines:EndBatch()
+    local d = (self._batchDepth or 0) - 1
+    if d < 0 then d = 0 end
+    self._batchDepth = d
+    if d == 0 and self._batchDirty then
+        self._batchDirty = false
+        self:RefreshNow()
+    end
+end
 
 local function CatmullRomPoint(p0, p1, p2, p3, t)
     local t2 = t * t
@@ -873,17 +890,32 @@ local function ProbeMapRectCorner(mapID, px, py)
     return wx, wy, (IsSafeNumber(inst) and inst or nil)
 end
 
+local function FallbackMapRect(mapID)
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local b = net and net.ZONE_BOUNDS and net.ZONE_BOUNDS[mapID]
+    if b and type(b.top) == "number" and type(b.bottom) == "number" and type(b.left) == "number" and type(b.right) == "number" then
+        local dx = b.bottom - b.top
+        local dy = b.right - b.left
+        if dx ~= 0 and dy ~= 0 then
+            local rect = { instanceID = b.c, x0 = b.top, y0 = b.left, dx = dx, dy = dy }
+            MapRects[mapID] = rect
+            return rect
+        end
+    end
+    return nil
+end
+
 local function GetMapRect(mapID)
     if not IsSafeNumber(mapID) then return nil end
     if MapRects[mapID] ~= nil then
         return MapRects[mapID]
     end
     if not _G.C_Map or type(_G.C_Map.GetWorldPosFromMapPos) ~= "function" or not _G.CreateVector2D then
-        return nil
+        return FallbackMapRect(mapID)
     end
 
     local x0, y0, inst0 = ProbeMapRectCorner(mapID, 0, 0)
-    if not x0 then return nil end
+    if not x0 then return FallbackMapRect(mapID) end
 
     -- Probe (0.5, 0.5) first (twice half-width/height) as in HereBeDragons-2.0 to avoid edge clamping
     local xHalf, yHalf = ProbeMapRectCorner(mapID, 0.5, 0.5)
@@ -908,7 +940,7 @@ local function GetMapRect(mapID)
         end
     end
 
-    return nil
+    return FallbackMapRect(mapID)
 end
 
 local _hbdCache
@@ -1435,7 +1467,7 @@ local function RenderSingleMapMarker(self, mapFrame, markerField, m, container, 
         local pts = (m == self.overlayMarker) and self.overlayPoints or self.rawPoints
         local elevDir, elevDz = nil, nil
         if tp and tp.ResolveElevationDelta and pPos then
-            elevDir, elevDz = tp:ResolveElevationDelta(pPos, m.pos, pts)
+            elevDir, elevDz = tp:ResolveElevationDelta(pPos, m.pos, pts, true)
         end
         UpdateMarkerElevation(marker, elevDir, elevDz, mSize, style.markerColor)
         SetSinglePointFast(marker, "CENTER", container, "TOPLEFT", mx * width, -my * height)
@@ -1812,7 +1844,7 @@ local function UpdateSingleMinimapMarker(self, mm, markerField, m, wp, net, radi
             local tp = CR.Navigation and CR.Navigation.TerrainPathfinder
             local pts = (m == self.overlayMarker) and self.overlayPoints or self.rawPoints
             if tp and tp.ResolveElevationDelta and wp then
-                elevDir, elevDz = tp:ResolveElevationDelta(wp, m.pos, pts)
+                elevDir, elevDz = tp:ResolveElevationDelta(wp, m.pos, pts, true)
             end
         end
         UpdateMarkerElevation(cur, elevDir, elevDz, mSize, mStyle.markerColor)
@@ -2221,6 +2253,13 @@ function MapLines:PrewarmPools(counts)
 end
 
 function MapLines:RefreshNow()
+    if (self._batchDepth or 0) > 0 then
+        self._batchDirty = true
+        if CR.Profiler and CR.Profiler.IncCounter then
+            CR.Profiler:IncCounter("maplines.refreshBatchedSkip")
+        end
+        return
+    end
     self:EnsureMapHooks()
     local showLines = not (CR.Config and CR.Config.Get and CR.Config:Get("showMapLines") == false)
     if not showLines then
@@ -2249,7 +2288,6 @@ function MapLines:RefreshNow()
         self:HideMarkers()
         return
     end
-    local pos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
     local wm = _G.WorldMapFrame
     local wmShown = wm and wm.IsShown and wm:IsShown() == true or false
     local wmMap = (wmShown and wm.GetMapID and wm:GetMapID()) or 0
@@ -2257,6 +2295,23 @@ function MapLines:RefreshNow()
     local bfm = _G.BattlefieldMapFrame
     local bfmShown = bfm and bfm.IsShown and bfm:IsShown() == true or false
     local bfmMap = (bfmShown and bfm.GetMapID and bfm:GetMapID()) or 0
+    local pos = nil
+    local lastSnapPos = CR.lastSnapshot and CR.lastSnapshot.position
+    if not wmShown and not bfmShown and type(_G.UnitPosition) == "function" and lastSnapPos and lastSnapPos.uiMapID then
+        local okU, wy, wx, _, instID = pcall(_G.UnitPosition, "player")
+        if okU and IsSafeNumber(wy) and IsSafeNumber(wx) and (wy ~= 0 or wx ~= 0)
+            and (not lastSnapPos.instanceID or instID == lastSnapPos.instanceID)
+        then
+            _fastPosScratch.x = wy
+            _fastPosScratch.y = wx
+            _fastPosScratch.instanceID = instID or lastSnapPos.instanceID or 1
+            _fastPosScratch.uiMapID = lastSnapPos.uiMapID
+            pos = _fastPosScratch
+        end
+    end
+    if not pos then
+        pos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
+    end
     local mm = _G.Minimap
     local mmShown = mm and mm.IsShown and mm:IsShown() == true or false
     local mmZoom = (mmShown and mm.GetZoom and mm:GetZoom()) or -1
@@ -2264,7 +2319,10 @@ function MapLines:RefreshNow()
     local facing = 0
     if rotate and _G.GetPlayerFacing then
         local okF, rf = pcall(_G.GetPlayerFacing)
-        if okF and IsSafeNumber(rf) then facing = math.floor(rf * 50 + 0.5) end
+        if okF and IsSafeNumber(rf) then
+            local mult = (_G.InCombatLockdown and _G.InCombatLockdown() == true) and 16 or 50
+            facing = math.floor(rf * mult + 0.5)
+        end
     end
     local rev = self._revision or 0
     local pxKey = pos and IsSafeNumber(pos.x) and math.floor(pos.x / 2.0 + 0.5) or 0
@@ -2276,6 +2334,9 @@ function MapLines:RefreshNow()
         and self._lkMmShown == mmShown and self._lkMmZoom == mmZoom
     then
         self._lastRefreshSkipped = true
+        if CR.Profiler and CR.Profiler.IncCounter then
+            CR.Profiler:IncCounter("maplines.refreshKeySkip")
+        end
         return
     end
     self._lastRefreshKey = true
@@ -2285,6 +2346,9 @@ function MapLines:RefreshNow()
     self._lkMmShown, self._lkMmZoom = mmShown, mmZoom
     self._lastRefreshSkipped = false
     local prof = CR.Profiler
+    if prof and prof.IncCounter then
+        prof:IncCounter("maplines.refreshExecuted")
+    end
     local t0, m0 = prof and prof:Begin("MapLines:RefreshNow")
 
     local suppressed = self.suppressed

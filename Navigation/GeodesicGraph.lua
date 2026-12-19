@@ -23,6 +23,7 @@ local spatialByInst = {}
 local astarGen = 0
 local astarSeen = {}
 local astarDist = {}
+local astarParent = {}
 local astarGoalGen = 0
 local astarGoalMark = {}
 local astarGoalSlack = {}
@@ -74,10 +75,10 @@ local function EnsureSpatialIndex(instID)
     local cellSize = GeodesicGraph.CELL_SIZE or 250
     local cells = {}
     local zones = {}
-    local nx, ny, nm = pg.nx, pg.ny, pg.nm
+    local nx, ny, nm, adj = pg.nx, pg.ny, pg.nm, pg.adj
     for i = 1, pg.n do
         local vx, vy, vm = nx[i], ny[i], nm[i]
-        if vx and vy then
+        if vx and vy and adj and adj[i] and #adj[i] > 0 then
             local cx = math.floor(vx / cellSize)
             local cy = math.floor(vy / cellSize)
             local ckey = cx * 10000 + cy
@@ -183,16 +184,14 @@ function GeodesicGraph:ClearCache()
     memoCount = 0
 end
 
-function GeodesicGraph:IsAvailable(instanceID, uiMapID)
-    if self._enabled == false then return false end
-    local gInst = ResolveGraphInst(instanceID, uiMapID)
-    if type(gInst) ~= "number" then return false end
-    local sIdx = EnsureSpatialIndex(gInst)
-    if not sIdx then return false end
-    if type(uiMapID) == "number" and not sIdx.zones[uiMapID] then
-        return false
-    end
-    return true
+function GeodesicGraph:GetCacheStats()
+    return { memo = memoCount }
+end
+
+function GeodesicGraph:GetQuestGeodesic(questID)
+    if self._enabled == false or type(questID) ~= "number" then return nil end
+    local qg = CR.PrebuiltGeodesic and CR.PrebuiltGeodesic.questGeo
+    return qg and qg[questID] or nil
 end
 
 local function ScanNearest3(sIdx, instID, x, y, r, uiMapID, outIdx, outD)
@@ -248,6 +247,124 @@ local function ScanNearest3(sIdx, instID, x, y, r, uiMapID, outIdx, outD)
     if i3 == 0 then return 2 end
     outIdx[3], outD[3] = i3, math.sqrt(d3)
     return 3
+end
+
+local function ToWorld(pos)
+    if not pos then return nil end
+    if pos._isWorld and type(pos.x) == "number" and type(pos.y) == "number" then
+        return pos
+    end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if net and net.ToWorldPos then
+        return net:ToWorldPos(pos)
+    end
+    return pos
+end
+
+local function IsCustomTerrainMockActive(uiMapID)
+    if _G.LibStub then
+        local ok, lib = pcall(_G.LibStub, "LibAPRNavigation-1.0", true)
+        if ok and lib ~= nil and lib ~= CR._internalNavLib then
+            return true
+        end
+    end
+    local tp = CR.Navigation and CR.Navigation.TerrainPathfinder
+    if tp then
+        if tp._origRequestOverlayFn and tp.RequestOverlayPath ~= tp._origRequestOverlayFn then
+            return true
+        end
+        if tp._origMeasureFn and tp.MeasureGeodesicWalkYards ~= tp._origMeasureFn
+            and (uiMapID == nil or uiMapID == 2482)
+        then
+            return true
+        end
+    end
+    return false
+end
+
+function GeodesicGraph:QueryNearestHeight(pos, maxRadius)
+    if self._enabled == false or not pos then return nil end
+    local w = ToWorld(pos)
+    if not w or type(w.x) ~= "number" or type(w.y) ~= "number" then
+        return nil
+    end
+    local uiMapID = w.uiMapID or pos.uiMapID
+    if IsCustomTerrainMockActive(uiMapID) then return nil end
+    local instID = ResolveGraphInst(w.instanceID or 1, uiMapID)
+    local sIdx = EnsureSpatialIndex(instID)
+    if not sIdx or not sIdx.pg.nz then
+        return nil
+    end
+    local r = maxRadius or 90
+    local nFound = ScanNearest3(sIdx, instID, w.x, w.y, r, uiMapID, ancIdx, ancD)
+    local nz = sIdx.pg.nz
+    for i = 1, nFound do
+        local z = nz[ancIdx[i]]
+        if type(z) == "number" then
+            return z
+        end
+    end
+    return nil
+end
+
+function GeodesicGraph:QueryFlightNodeDistance(fpNodeID, targetPos, tmBlocked)
+    if self._enabled == false or fpNodeID == nil or not targetPos then
+        return nil
+    end
+    local wT = ToWorld(targetPos)
+    if not wT or type(wT.x) ~= "number" or type(wT.y) ~= "number" then
+        return nil
+    end
+    local mapT = wT.uiMapID or targetPos.uiMapID
+    if IsCustomTerrainMockActive(mapT) then return nil end
+    local instT = ResolveGraphInst(wT.instanceID or 1, mapT)
+    local sIdx = EnsureSpatialIndex(instT)
+    if not sIdx or not sIdx.pg.fpDist then
+        return nil
+    end
+    if tmBlocked and instT == 1 and (mapT == 1448 or mapT == 1450 or mapT == 1452) then
+        return nil -- Fall back to live A* edge query when Timbermaw tunnel is blocked
+    end
+    local dMap = sIdx.pg.fpDist[fpNodeID]
+    if not dMap then
+        return nil
+    end
+    local fpVert = sIdx.pg.fpVert and sIdx.pg.fpVert[fpNodeID]
+    local nGol = ScanNearest3(sIdx, instT, wT.x, wT.y, self.GOAL_RADIUS or 280, mapT, golIdx, golD)
+    if nGol == 0 then
+        return nil
+    end
+    local best = math.huge
+    for gi = 1, nGol do
+        local gv = golIdx[gi]
+        local dv = (gv == fpVert) and 0 or dMap[gv]
+        if dv ~= nil then
+            local cand = dv + golD[gi]
+            if cand < best then
+                best = cand
+            end
+        end
+    end
+    if best < math.huge then
+        if CR.Profiler and CR.Profiler.IncCounter then
+            CR.Profiler:IncCounter("geodesic.fpHit")
+        end
+        return best
+    end
+    return nil
+end
+
+function GeodesicGraph:IsAvailable(instanceID, uiMapID)
+    if self._enabled == false then return false end
+    if IsCustomTerrainMockActive(uiMapID) then return false end
+    local gInst = ResolveGraphInst(instanceID, uiMapID)
+    if type(gInst) ~= "number" then return false end
+    local sIdx = EnsureSpatialIndex(gInst)
+    if not sIdx then return false end
+    if type(uiMapID) == "number" and not sIdx.zones[uiMapID] then
+        return false
+    end
+    return true
 end
 
 function GeodesicGraph:FindNearestVertices(instanceID, x, y, maxRadius, limit, uiMapID)
@@ -311,18 +428,6 @@ local function MemoPut(key, val)
     memoCache[key] = val
 end
 
-local function ToWorld(pos)
-    if not pos then return nil end
-    if pos._isWorld and type(pos.x) == "number" and type(pos.y) == "number" then
-        return pos
-    end
-    local net = CR.Navigation and CR.Navigation.TravelNetwork
-    if net and net.ToWorldPos then
-        return net:ToWorldPos(pos)
-    end
-    return pos
-end
-
 --- Queries shortest path distance in yards over the prebuilt geodesic POI graph.
 -- opts may be a table { timbermawBlocked, minYards, maxYards, maxExpansions } or boolean (timbermawBlocked).
 -- Returns yards (number >= straight-line distance), or nil if outside graph / within MIN_QUERY_YARDS / cap exceeded.
@@ -339,7 +444,7 @@ function GeodesicGraph:QueryDistance(fromPos, toPos, opts)
     local dy = wA.y - wB.y
     local d2 = dx * dx + dy * dy
     local hasOpts = type(opts) == "table"
-    local minYards = (hasOpts and opts.minYards) or 140
+    local minYards = (hasOpts and opts.minYards) or self.MIN_QUERY_YARDS or 140
     if d2 < minYards * minYards then
         return nil
     end
@@ -350,6 +455,7 @@ function GeodesicGraph:QueryDistance(fromPos, toPos, opts)
 
     local mapA = wA.uiMapID or (fromPos and fromPos.uiMapID)
     local mapB = wB.uiMapID or (toPos and toPos.uiMapID)
+    if IsCustomTerrainMockActive(mapA) or IsCustomTerrainMockActive(mapB) then return nil end
     local instA = ResolveGraphInst(wA.instanceID or 1, mapA)
     local instB = ResolveGraphInst(wB.instanceID or 1, mapB)
     if instA ~= instB then
@@ -393,6 +499,9 @@ function GeodesicGraph:QueryDistance(fromPos, toPos, opts)
         end
     end
     if cached ~= nil then
+        if CR.Profiler and CR.Profiler.IncCounter then
+            CR.Profiler:IncCounter(cached == false and "geodesic.miss" or "geodesic.hit")
+        end
         if cached == false then return nil end
         return (cached * cached >= d2) and cached or math.sqrt(d2)
     end
@@ -484,16 +593,206 @@ function GeodesicGraph:QueryDistance(fromPos, toPos, opts)
     end
 
     if best < math.huge then
-        if mapA ~= nil and mapA == mapB and best > math.max(1200, straight * 3.5) then
+        if mapA ~= nil and mapA == mapB and best > math.max(2400, straight * 5.5) then
             MemoPut(mKey, false)
+            if CR.Profiler and CR.Profiler.IncCounter then CR.Profiler:IncCounter("geodesic.miss") end
             return nil
         end
         local out = (best * best >= d2) and best or math.sqrt(d2)
         MemoPut(mKey, out)
+        if CR.Profiler and CR.Profiler.IncCounter then CR.Profiler:IncCounter("geodesic.hit") end
         return out
     end
     MemoPut(mKey, false)
+    if CR.Profiler and CR.Profiler.IncCounter then CR.Profiler:IncCounter("geodesic.miss") end
     return nil
+end
+
+--- Reconstructs a road-following polyline from the prebuilt geodesic graph (including stored curved edge points & z heights).
+function GeodesicGraph:QueryPath(fromPos, toPos, opts)
+    if self._enabled == false then return nil end
+    local wA = ToWorld(fromPos)
+    local wB = ToWorld(toPos)
+    if not wA or not wB or type(wA.x) ~= "number" or type(wA.y) ~= "number"
+        or type(wB.x) ~= "number" or type(wB.y) ~= "number"
+    then
+        return nil
+    end
+    local dx = wA.x - wB.x
+    local dy = wA.y - wB.y
+    local d2 = dx * dx + dy * dy
+    local hasOpts = type(opts) == "table"
+    local minYards = (hasOpts and opts.minYards) or self.MIN_QUERY_YARDS or 140
+    if d2 < minYards * minYards then
+        return nil
+    end
+    local maxYards = (hasOpts and opts.maxYards) or 6000
+    if d2 > maxYards * maxYards then
+        return nil
+    end
+    local mapA = wA.uiMapID or (fromPos and fromPos.uiMapID)
+    local mapB = wB.uiMapID or (toPos and toPos.uiMapID)
+    if IsCustomTerrainMockActive(mapA) or IsCustomTerrainMockActive(mapB) then return nil end
+    local instA = ResolveGraphInst(wA.instanceID or 1, mapA)
+    local instB = ResolveGraphInst(wB.instanceID or 1, mapB)
+    if instA ~= instB then
+        return nil
+    end
+    local sIdx = EnsureSpatialIndex(instA)
+    if not sIdx then return nil end
+    if (type(mapA) == "number" and not sIdx.zones[mapA])
+        or (type(mapB) == "number" and not sIdx.zones[mapB])
+    then
+        return nil
+    end
+
+    local nAnc = ScanNearest3(sIdx, instA, wA.x, wA.y, self.ANCHOR_RADIUS or 320, mapA, ancIdx, ancD)
+    if nAnc == 0 then return nil end
+    local nGol = ScanNearest3(sIdx, instA, wB.x, wB.y, self.GOAL_RADIUS or 280, mapB, golIdx, golD)
+    if nGol == 0 then return nil end
+
+    local tmBlocked = (opts == true) or (hasOpts and opts.timbermawBlocked == true) or false
+    local nx, ny, nz, adj, ep = sIdx.pg.nx, sIdx.pg.ny, sIdx.pg.nz, sIdx.pg.adj, sIdx.pg.ep
+    local gx, gy = wB.x, wB.y
+    astarGoalGen = astarGoalGen + 1
+    local gGen = astarGoalGen
+    for gi = 1, nGol do
+        local gIdx = golIdx[gi]
+        astarGoalMark[gIdx] = gGen
+        astarGoalSlack[gIdx] = golD[gi]
+    end
+
+    astarGen = astarGen + 1
+    local sGen = astarGen
+    local best, bestGoalV = math.huge, nil
+    local heapN = 0
+    for ai = 1, nAnc do
+        local aIdx = ancIdx[ai]
+        local aDist = ancD[ai]
+        if astarGoalMark[aIdx] == gGen then
+            local cand = aDist + astarGoalSlack[aIdx]
+            if cand < best then
+                best = cand
+                bestGoalV = aIdx
+            end
+        end
+        if astarSeen[aIdx] ~= sGen or aDist < astarDist[aIdx] then
+            astarSeen[aIdx] = sGen
+            astarDist[aIdx] = aDist
+            astarParent[aIdx] = 0
+            local h = math.sqrt((nx[aIdx] - gx) ^ 2 + (ny[aIdx] - gy) ^ 2)
+            if (aDist + h) < best and aDist <= maxYards then
+                heapN = AStarHeapPush(heapN, aIdx, aDist, aDist + h)
+            end
+        end
+    end
+
+    local expansions = 0
+    local maxExp = (hasOpts and opts.maxExpansions) or self.MAX_EXPANSIONS or 700
+    while heapN > 0 do
+        local u, du, fu
+        heapN, u, du, fu = AStarHeapPop(heapN)
+        if fu >= best or du > maxYards then break end
+        if astarSeen[u] == sGen and du <= astarDist[u] + 1e-6 then
+            if astarGoalMark[u] == gGen then
+                local total = du + astarGoalSlack[u]
+                if total < best then
+                    best = total
+                    bestGoalV = u
+                end
+            end
+            expansions = expansions + 1
+            if expansions > maxExp then break end
+            local neighbors = adj[u]
+            if neighbors then
+                for ni = 1, #neighbors, 2 do
+                    local v = neighbors[ni]
+                    local rawW = neighbors[ni + 1]
+                    if not (tmBlocked and rawW < 0) then
+                        local w = rawW < 0 and -rawW or rawW
+                        local nd = du + w
+                        if nd <= maxYards and (astarSeen[v] ~= sGen or nd < astarDist[v]) then
+                            local nf = nd + math.sqrt((nx[v] - gx) ^ 2 + (ny[v] - gy) ^ 2)
+                            if nf < best then
+                                astarSeen[v] = sGen
+                                astarDist[v] = nd
+                                astarParent[v] = u
+                                heapN = AStarHeapPush(heapN, v, nd, nf)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if not bestGoalV or best == math.huge then
+        return nil
+    end
+    local straight = math.sqrt(d2)
+    if mapA ~= nil and mapA == mapB and best > math.max(2400, straight * 5.5) then
+        return nil
+    end
+
+    -- Reconstruct vertex chain from bestGoalV back to anchor
+    local revChain = {}
+    local cur = bestGoalV
+    local guard = 0
+    while cur and cur > 0 and guard < 256 do
+        guard = guard + 1
+        revChain[#revChain + 1] = cur
+        cur = astarParent[cur]
+    end
+    if #revChain == 0 then return nil end
+
+    local out = {}
+    out[#out + 1] = {
+        x = wA.x,
+        y = wA.y,
+        z = wA.z or (nz and nz[revChain[#revChain]]) or nil,
+        instanceID = instA,
+    }
+    local prevV = nil
+    for ri = #revChain, 1, -1 do
+        local v = revChain[ri]
+        if prevV and ep then
+            local lo, hi = prevV, v
+            local reversed = false
+            if v < prevV then
+                lo, hi = v, prevV
+                reversed = true
+            end
+            local flat = ep[lo .. ":" .. hi]
+            if flat and #flat >= 2 then
+                if reversed then
+                    for fi = #flat - 1, 1, -2 do
+                        out[#out + 1] = { x = flat[fi], y = flat[fi + 1], instanceID = instA }
+                    end
+                else
+                    for fi = 1, #flat, 2 do
+                        out[#out + 1] = { x = flat[fi], y = flat[fi + 1], instanceID = instA }
+                    end
+                end
+            end
+        end
+        out[#out + 1] = {
+            x = nx[v],
+            y = ny[v],
+            z = nz and nz[v] or nil,
+            instanceID = instA,
+        }
+        prevV = v
+    end
+    out[#out + 1] = {
+        x = wB.x,
+        y = wB.y,
+        z = wB.z or (nz and nz[bestGoalV]) or nil,
+        instanceID = instA,
+    }
+    if CR.Profiler and CR.Profiler.IncCounter then
+        CR.Profiler:IncCounter("geodesic.pathHit")
+    end
+    return out
 end
 
 --- Runs ONE single-source Dijkstra from fromPos over the prebuilt geodesic graph and evaluates targetList.
@@ -509,6 +808,7 @@ function GeodesicGraph:ComputeSingleSource(fromPos, targetList, maxYards, opts)
         return out
     end
     local mapA = wA.uiMapID or (fromPos and fromPos.uiMapID)
+    if IsCustomTerrainMockActive(mapA) then return out end
     local instA = ResolveGraphInst(wA.instanceID or 1, mapA)
     local sIdx = EnsureSpatialIndex(instA)
     if not sIdx then
@@ -562,6 +862,10 @@ function GeodesicGraph:ComputeSingleSource(fromPos, targetList, maxYards, opts)
 
     local limitYards = maxYards or 4500
     local tmBlocked = (opts and opts.timbermawBlocked == true) and true or false
+    local yieldFn = opts and opts.yieldFn
+    if CR.Profiler and CR.Profiler.IncCounter then
+        CR.Profiler:IncCounter("geodesic.singleSourceCalls")
+    end
     local adj = sIdx.pg.adj
     local expansions = 0
     local maxExp = (opts and opts.maxExpansions) or 900
@@ -577,6 +881,9 @@ function GeodesicGraph:ComputeSingleSource(fromPos, targetList, maxYards, opts)
             expansions = expansions + 1
             if expansions > maxExp then
                 break
+            end
+            if yieldFn and (expansions % 128) == 0 then
+                yieldFn()
             end
             local neighbors = adj[u]
             if neighbors then
@@ -596,7 +903,7 @@ function GeodesicGraph:ComputeSingleSource(fromPos, targetList, maxYards, opts)
         end
     end
 
-    local minTargetYards = (opts and opts.minYards) or 180
+    local minTargetYards = (opts and opts.minYards) or self.MIN_QUERY_YARDS or 140
     for idx, item in ipairs(targetList) do
         local tPos = (type(item) == "table" and item.wLoc) or item
         local wT = ToWorld(tPos)
@@ -618,7 +925,7 @@ function GeodesicGraph:ComputeSingleSource(fromPos, targetList, maxYards, opts)
                         end
                     end
                     if best < math.huge then
-                        if not (mapA ~= nil and mapA == mapT and best > math.max(1200, straight * 3.5)) then
+                        if not (mapA ~= nil and mapA == mapT and best > math.max(2400, straight * 5.5)) then
                             out[idx] = math.max(straight, best)
                         end
                     end

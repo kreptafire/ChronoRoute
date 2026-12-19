@@ -79,7 +79,9 @@ local function DistYards(a, b)
     local net = Net()
     if net and net.PlanarDistance then
         -- When both points share the exact same uiMapID and carry local map percentages, keep tight 40y/pct planar scale
-        if a and b and a.uiMapID and b.uiMapID and a.uiMapID == b.uiMapID then
+        if a and b and a.uiMapID and b.uiMapID and a.uiMapID == b.uiMapID
+            and a.uiMapID ~= 2482 and a.uiMapID ~= 2652
+        then
             local ax = a.mapX or (a.coordSpace == "map" and a.x)
             local ay = a.mapY or (a.coordSpace == "map" and a.y)
             local bx = b.mapX or (b.coordSpace == "map" and b.x)
@@ -96,6 +98,26 @@ end
 TravelOracle._geodesicWalkCache = {}
 TravelOracle._geodesicWalkOrder = {}
 local GEODESIC_WALK_CACHE_MAX = 256
+TravelOracle.MAX_APSP_CACHE = 3
+TravelOracle.MAX_ESTIMATE_CACHE = 2048
+TravelOracle.MAX_FLIGHT_CTX_CACHE = 32
+TravelOracle._apspCacheOrder = {}
+TravelOracle._estimateCachePrev = {}
+TravelOracle._estimateCacheCount = 0
+TravelOracle._flightCtxCacheCount = 0
+
+function TravelOracle:GetCacheStats()
+    local apspN, geoN, flCtxN = 0, 0, 0
+    for _ in pairs(self._apspCache or {}) do apspN = apspN + 1 end
+    for _ in pairs(self._geodesicWalkCache or {}) do geoN = geoN + 1 end
+    for _ in pairs(self._flightCtxCache or {}) do flCtxN = flCtxN + 1 end
+    return {
+        apsp = apspN,
+        est = self._estimateCacheCount or 0,
+        geoWalk = geoN,
+        flightCtx = flCtxN,
+    }
+end
 
 function TravelOracle:ClearGeodesicCache()
     self._geodesicWalkCache = {}
@@ -216,7 +238,10 @@ end
 
 function TravelOracle:ClearCache(keepCommitted, keepAPSP)
     self._estimateCache = {}
+    self._estimateCachePrev = {}
+    self._estimateCacheCount = 0
     self._flightCtxCache = {}
+    self._flightCtxCacheCount = 0
     self._nonHearthCache = {}
     self._nonHearthCount = 0
     if self._batchEstHearth then
@@ -230,6 +255,7 @@ function TravelOracle:ClearCache(keepCommitted, keepAPSP)
     self._batchEstNoHearth = nil
     if keepAPSP ~= true then
         self._apspCache = {}
+        self._apspCacheOrder = {}
         self:ClearGeodesicCache()
     else
         WipeScalarCaches(self._apspCache)
@@ -406,7 +432,7 @@ local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor)
     local crossZone = IsCrossZoneWalk(a, b)
     local straightD = DistYards(a, b)
     local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
-    local allowGeoGraph = (not crossZone and straightD <= 2500)
+    local allowGeoGraph = (not crossZone and straightD <= 4000)
         or (crossZone and crossZoneFactor ~= nil
             and a and b and net and net.AreZonesDirectlyAdjacent
             and net:AreZonesDirectlyAdjacent(a.uiMapID, b.uiMapID))
@@ -416,7 +442,19 @@ local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor)
     then
         local rep576 = snapshot and snapshot.reputations and snapshot.reputations[576]
         local tmBlocked = (type(rep576) == "number" and rep576 < 0) or false
-        local preGeoYards = geoGraph:QueryDistance(a, b, tmBlocked)
+        local preGeoYards = nil
+        if straightD >= (geoGraph.MIN_QUERY_YARDS or 140) and geoGraph.QueryFlightNodeDistance then
+            local fpA = a and (a._fpNodeID or a.nodeID)
+            local fpB = b and (b._fpNodeID or b.nodeID)
+            if fpA ~= nil then
+                preGeoYards = geoGraph:QueryFlightNodeDistance(fpA, b, tmBlocked)
+            elseif fpB ~= nil then
+                preGeoYards = geoGraph:QueryFlightNodeDistance(fpB, a, tmBlocked)
+            end
+        end
+        if preGeoYards == nil then
+            preGeoYards = geoGraph:QueryDistance(a, b, tmBlocked)
+        end
         if type(preGeoYards) == "number" and preGeoYards > 0 then
             local swimMul = (IsOnFeathermoonIsle(a) ~= IsOnFeathermoonIsle(b)) and FeathermoonSwimMultiplier(snapshot) or 1.0
             return (preGeoYards * swimMul) / speed
@@ -629,16 +667,18 @@ local function BuildTransitGraph(net, snapshot, speed)
     local cacheKey = BuildTransitGraphKey(net, snapshot, speed)
     local cached = TravelOracle._apspCache[cacheKey]
     if cached then
+        if CR.Profiler and CR.Profiler.IncCounter then CR.Profiler:IncCounter("oracle.apspHit") end
         if batchKey then TravelOracle._batchGraphCache[batchKey] = cached end
         return cached
     end
+    if CR.Profiler and CR.Profiler.IncCounter then CR.Profiler:IncCounter("oracle.apspBuild") end
 
-    local count = 0
-    for _ in pairs(TravelOracle._apspCache) do
-        count = count + 1
-        if count >= 8 then
-            TravelOracle._apspCache = {}
-            break
+    TravelOracle._apspCacheOrder = TravelOracle._apspCacheOrder or {}
+    local maxApsp = TravelOracle.MAX_APSP_CACHE or 3
+    while #TravelOracle._apspCacheOrder >= maxApsp do
+        local oldestKey = table.remove(TravelOracle._apspCacheOrder, 1)
+        if oldestKey and oldestKey ~= cacheKey then
+            TravelOracle._apspCache[oldestKey] = nil
         end
     end
 
@@ -954,6 +994,8 @@ local function BuildTransitGraph(net, snapshot, speed)
         inf = INF,
     }
     TravelOracle._apspCache[cacheKey] = graph
+    TravelOracle._apspCacheOrder = TravelOracle._apspCacheOrder or {}
+    TravelOracle._apspCacheOrder[#TravelOracle._apspCacheOrder + 1] = cacheKey
     if batchKey and TravelOracle._batchGraphCache then
         TravelOracle._batchGraphCache[batchKey] = graph
     end
@@ -979,6 +1021,11 @@ local function GetFlightNodesForContinent(net, instanceID, faction)
         if node.instanceID == instanceID and net:IsFactionMatch(node.faction, faction) then
             nodes[#nodes + 1] = node
         end
+    end
+    TravelOracle._flightCtxCacheCount = (TravelOracle._flightCtxCacheCount or 0) + 1
+    if TravelOracle._flightCtxCacheCount > (TravelOracle.MAX_FLIGHT_CTX_CACHE or 32) then
+        for k in pairs(TravelOracle._flightCtxCache) do TravelOracle._flightCtxCache[k] = nil end
+        TravelOracle._flightCtxCacheCount = 1
     end
     TravelOracle._flightCtxCache[cacheKey] = nodes
     return nodes
@@ -2666,11 +2713,27 @@ function TravelOracle:EstimateTravelSeconds(fromPos, toPos, snapshot)
         .. ":" .. hsBindKey .. ":" .. hsSrc .. ":" .. tostring(snapshot and snapshot.classFile) .. ":" .. tpItemKey
         .. ":" .. tostring(spBucket) .. ":" .. tostring(rev)
     self._estimateCache = self._estimateCache or {}
+    self._estimateCachePrev = self._estimateCachePrev or {}
     local cached = self._estimateCache[key]
+    if not cached then
+        cached = self._estimateCachePrev[key]
+        if cached then
+            self._estimateCache[key] = cached
+            self._estimateCacheCount = (self._estimateCacheCount or 0) + 1
+        end
+    end
     if cached then
+        if CR.Profiler and CR.Profiler.IncCounter then CR.Profiler:IncCounter("oracle.estCacheHit") end
         return cached.seconds, cached.mode
     end
+    if CR.Profiler and CR.Profiler.IncCounter then CR.Profiler:IncCounter("oracle.estCacheMiss") end
     local sec, mode = self:EstimateJourneySeconds(fromPos, toPos, snapshot, tpItemKey)
+    self._estimateCacheCount = (self._estimateCacheCount or 0) + 1
+    if self._estimateCacheCount > (self.MAX_ESTIMATE_CACHE or 2048) then
+        self._estimateCachePrev = self._estimateCache
+        self._estimateCache = {}
+        self._estimateCacheCount = 1
+    end
     self._estimateCache[key] = { seconds = sec, mode = mode }
     return sec, mode
 end
@@ -2952,6 +3015,15 @@ function TravelOracle:GetGroundPolyline(fromPos, toPos, snapshot)
     local bent = self:BendPolylineAroundHostileHubs(wFrom, wTo, faction, isGhost)
     if type(bent) == "table" and #bent >= 2 then
         return bent
+    end
+    local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
+    if geoGraph and geoGraph.QueryPath and not isGhost then
+        local rep576 = snapshot and snapshot.reputations and snapshot.reputations[576]
+        local tmBlocked = (type(rep576) == "number" and rep576 < 0) or false
+        local prePath = geoGraph:QueryPath(wFrom, wTo, { timbermawBlocked = tmBlocked, minYards = 140 })
+        if type(prePath) == "table" and #prePath >= 2 then
+            return prePath
+        end
     end
 
     -- Smooth fallback curve; live smart road/terrain paths arrive via TerrainPathfinder when available.

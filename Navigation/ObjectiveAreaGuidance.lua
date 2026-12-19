@@ -62,9 +62,27 @@ end
 function Guidance:InvalidateCache()
     self._lastTargetKey = nil
     self._lastQuestID = nil
+    self._entitySpawnCache = {}
+    self._entitySpawnCacheCount = 0
     self._questSpawnCache = {}
+    self._questSpawnCacheCount = 0
     self._reqSourceCache = {}
+    self._reqSourceCacheCount = 0
     self._itemSourceCache = {}
+    self._itemSourceCacheCount = 0
+end
+
+local GUIDANCE_CACHE_MAX = 256
+local function BoundedCachePut(tbl, countField, key, val)
+    if tbl[key] == nil then
+        local nextCount = (Guidance[countField] or 0) + 1
+        if nextCount > GUIDANCE_CACHE_MAX then
+            for k in pairs(tbl) do tbl[k] = nil end
+            nextCount = 1
+        end
+        Guidance[countField] = nextCount
+    end
+    tbl[key] = val
 end
 
 local function ResolvePos2DForArea(pt, net)
@@ -411,10 +429,10 @@ function Guidance:GetQuestRequiredSourceItems(questID, rec)
     local items = ReadDBField(qdb, questID, "requiredSourceItems", "GetRequiredSourceItems")
     local srcItem = (rec and rec.sourceItemId) or ReadDBField(qdb, questID, "sourceItemId", "GetSourceItemId")
     if type(items) == "table" and #items > 0 then
-        self._reqSourceCache[questID] = { items = items, sourceItemId = srcItem }
+        BoundedCachePut(self._reqSourceCache, "_reqSourceCacheCount", questID, { items = items, sourceItemId = srcItem })
         return items, srcItem
     end
-    self._reqSourceCache[questID] = false
+    BoundedCachePut(self._reqSourceCache, "_reqSourceCacheCount", questID, false)
     return nil, srcItem
 end
 
@@ -464,9 +482,9 @@ function Guidance:ResolveMissingSourceItemStep(questID, rec, snapshot, filterUiM
                                 objectDrops = objDrops,
                                 vendors = vendors,
                             }
-                            self._itemSourceCache[itemID] = meta
+                            BoundedCachePut(self._itemSourceCache, "_itemSourceCacheCount", itemID, meta)
                         else
-                            self._itemSourceCache[itemID] = false
+                            BoundedCachePut(self._itemSourceCache, "_itemSourceCacheCount", itemID, false)
                         end
                     elseif meta == false then
                         meta = nil
@@ -556,7 +574,8 @@ function Guidance:QueryLiveEntitySpawns(entityID, preferredKind, filterUiMapID)
             else
                 rawSpawns = ReadEntitySpawnsTable(npcTbl, entityID) or ReadEntitySpawnsTable(objTbl, entityID)
             end
-            self._entitySpawnCache[cacheKey] = rawSpawns or false
+            self._entitySpawnCache = self._entitySpawnCache or {}
+            BoundedCachePut(self._entitySpawnCache, "_entitySpawnCacheCount", cacheKey, rawSpawns or false)
         elseif rawSpawns == false then
             rawSpawns = nil
         end
@@ -695,7 +714,7 @@ function Guidance:GetQuestSpawnPoints(questID, nodes, graph, uiMapID, snapshot)
     end
 
     if allowCache then
-        self._questSpawnCache[cacheKey] = out
+        BoundedCachePut(self._questSpawnCache, "_questSpawnCacheCount", cacheKey, out)
     end
     return out
 end

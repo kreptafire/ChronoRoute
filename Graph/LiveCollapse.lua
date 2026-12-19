@@ -213,8 +213,16 @@ function LiveCollapse:ResolveExpectedObjectiveLabel(src)
                 name = ReadEntityNameFromDB(npcTbl, eid) or ReadEntityNameFromDB(objTbl, eid)
             end
         end
-        self._entityNameCache[cacheKey] = (type(name) == "string" and #name >= 3) and name or false
-        if type(name) == "string" and #name >= 3 then return name end
+        local validName = (type(name) == "string" and #name >= 3) and name or false
+        if self._entityNameCache[cacheKey] == nil then
+            self._entityNameCacheCount = (self._entityNameCacheCount or 0) + 1
+            if self._entityNameCacheCount > 512 then
+                for k in pairs(self._entityNameCache) do self._entityNameCache[k] = nil end
+                self._entityNameCacheCount = 1
+            end
+        end
+        self._entityNameCache[cacheKey] = validName
+        if validName then return name end
     end
     return nil
 end

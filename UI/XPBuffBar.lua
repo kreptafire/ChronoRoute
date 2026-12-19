@@ -199,6 +199,10 @@ local function ClassifyTooltipXPConsumable(itemID)
 end
 
 local function ScanBagXPConsumables(knownIDSet)
+    local bagRev = CR.EventBus and CR.EventBus._bagScanRev
+    if bagRev ~= nil and XPBuffBar._bagXPCacheRev == bagRev and XPBuffBar._bagXPCacheList ~= nil then
+        return XPBuffBar._bagXPCacheList
+    end
     local getNumSlots = (_G.C_Container and _G.C_Container.GetContainerNumSlots) or _G.GetContainerNumSlots
     local getItemID = (_G.C_Container and _G.C_Container.GetContainerItemID) or _G.GetContainerItemID
     if type(getNumSlots) ~= "function" or type(getItemID) ~= "function"
@@ -222,6 +226,10 @@ local function ScanBagXPConsumables(knownIDSet)
                 end
             end
         end
+    end
+    if bagRev ~= nil then
+        XPBuffBar._bagXPCacheRev = bagRev
+        XPBuffBar._bagXPCacheList = discovered
     end
     return discovered
 end

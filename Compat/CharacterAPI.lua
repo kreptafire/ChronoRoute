@@ -428,6 +428,48 @@ function CharacterAPI:GetWaterTravelProfile(classFile, flavor, travelSpeedYPS)
     return canWaterWalk, hasAquaticForm, waterSwimFactor
 end
 
+function CharacterAPI:InvalidateSpells()
+    self._cachedSpellProfile = nil
+end
+
+function CharacterAPI:GetCachedSpellProfile(level, classFile, flavor, skills)
+    local ridingSkill = type(skills) == "table" and (tonumber(skills["Riding"]) or tonumber(skills[762]) or 0) or 0
+    local cached = self._cachedSpellProfile
+    if cached
+        and cached.level == level
+        and cached.classFile == classFile
+        and cached.flavor == flavor
+        and cached.ridingSkill == ridingSkill
+        and cached.isSpellKnownRef == _G.IsSpellKnown
+        and cached.cSpellKnownRef == (_G.C_SpellBook and _G.C_SpellBook.IsSpellKnown)
+    then
+        return cached
+    end
+    local knownSpells = {}
+    for _, spellID in ipairs(TRACKED_TRAVEL_SPELLS) do
+        if IsSpellKnownCompat(spellID) then
+            knownSpells[spellID] = true
+        end
+    end
+    local baseSpeed = self:GetTravelSpeedYPS(level, classFile, flavor, skills)
+    local canWaterWalk, hasAquaticForm, waterSwimFactor = self:GetWaterTravelProfile(classFile, flavor, baseSpeed)
+    local prof = {
+        level = level,
+        classFile = classFile,
+        flavor = flavor,
+        ridingSkill = ridingSkill,
+        isSpellKnownRef = _G.IsSpellKnown,
+        cSpellKnownRef = (_G.C_SpellBook and _G.C_SpellBook.IsSpellKnown),
+        knownSpells = knownSpells,
+        baseSpeed = baseSpeed,
+        canWaterWalk = canWaterWalk,
+        hasAquaticForm = hasAquaticForm,
+        waterSwimFactor = waterSwimFactor,
+    }
+    self._cachedSpellProfile = prof
+    return prof
+end
+
 function CharacterAPI:GetHearthstoneCooldown()
     local flavor = CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()
     local defaultDur = (flavor == "retail") and 1800 or 3600
@@ -435,7 +477,7 @@ function CharacterAPI:GetHearthstoneCooldown()
     local hsReady, hsRem, hsDur = true, 0, defaultDur
     if type(getCD) == "function" then
         local ok, start, duration = pcall(getCD, 6948)
-        if ok and IsSafeNumber(start) and IsSafeNumber(duration) and duration > 1.5 then
+        if ok and IsSafeNumber(start) and IsSafeNumber(duration) and duration > 10 then
             hsDur = duration
             if start > 0 then
                 local now = _G.GetTime and _G.GetTime() or 0
@@ -452,7 +494,7 @@ function CharacterAPI:GetHearthstoneCooldown()
         if _G.C_Spell and type(_G.C_Spell.GetSpellCooldown) == "function" then
             local ok, info = pcall(_G.C_Spell.GetSpellCooldown, 556)
             if ok and type(info) == "table" and IsSafeNumber(info.duration) then
-                if info.duration > 1.5 and IsSafeNumber(info.startTime) and info.startTime > 0 then
+                if info.duration > 10 and IsSafeNumber(info.startTime) and info.startTime > 0 then
                     arDur = info.duration
                     local now = _G.GetTime and _G.GetTime() or 0
                     if IsSafeNumber(now) and (info.startTime + info.duration) > now then
@@ -467,7 +509,7 @@ function CharacterAPI:GetHearthstoneCooldown()
         elseif type(_G.GetSpellCooldown) == "function" then
             local ok, start, duration = pcall(_G.GetSpellCooldown, 556)
             if ok and IsSafeNumber(duration) then
-                if duration > 1.5 and IsSafeNumber(start) and start > 0 then
+                if duration > 10 and IsSafeNumber(start) and start > 0 then
                     arDur = duration
                     local now = _G.GetTime and _G.GetTime() or 0
                     if IsSafeNumber(now) and (start + duration) > now then
@@ -578,12 +620,10 @@ function CharacterAPI:GetCharacterSnapshot()
     local logCap = QuestAPI:GetMaxQuestLogCap()
     local pos = self:GetPosition()
 
-    local knownSpells = {}
-    for _, spellID in ipairs(TRACKED_TRAVEL_SPELLS) do
-        if IsSpellKnownCompat(spellID) then
-            knownSpells[spellID] = true
-        end
-    end
+    local flavor = Flavor:GetProfile()
+    local skills, skillCaps = self:GetSkills()
+    local spellProf = self:GetCachedSpellProfile(level, classFile, flavor, skills)
+    local knownSpells = spellProf.knownSpells
 
     local charDb = CR.Config and CR.Config.charDb
     local knownFlightNodes = (charDb and charDb.knownFlightNodes) or {}
@@ -614,11 +654,23 @@ function CharacterAPI:GetCharacterSnapshot()
     local corpsePos = isGhost and self:GetCorpsePosition(pos and pos.uiMapID, pos) or nil
     local corpseInRange = (isGhost and ((self._corpseInRange == true) or (_G.StaticPopup_Visible and _G.StaticPopup_Visible("RECOVER_CORPSE") ~= nil))) or false
     local graveyardPos = isGhost and self._lastGraveyardPos or nil
-    local skills, skillCaps = self:GetSkills()
     local trashCount = self:GetTrashInfo()
     local lowestDurability, damagedSlots = self:GetDurabilityInfo()
     local vr = CR.Automation and CR.Automation.VendorRouting
-    local ahSummary = (vr and vr.ScanBagsForAuctionItems and vr:ScanBagsForAuctionItems()) or nil
+    local ahSummary = nil
+    local inCombatNow = (_G.InCombatLockdown and _G.InCombatLockdown() == true) or false
+    local nowT = (_G.GetTime and _G.GetTime()) or 0
+    local bagRev = CR.EventBus and CR.EventBus._bagScanRev or 0
+    if inCombatNow then
+        ahSummary = CR.lastSnapshot and CR.lastSnapshot.ahSummary or nil
+    elseif self._lastAHSummaryRev == bagRev and self._lastAHScanAt and nowT > 0 and (nowT - self._lastAHScanAt) < 2.0 then
+        ahSummary = self._lastAHSummary
+    elseif vr and vr.ScanBagsForAuctionItems then
+        ahSummary = vr:ScanBagsForAuctionItems()
+        self._lastAHSummary = ahSummary
+        self._lastAHSummaryRev = bagRev
+        self._lastAHScanAt = nowT
+    end
     local readyTeleportItems = self:GetReadyTeleportItems()
     local inGroup = ((_G.IsInGroup and _G.IsInGroup() == true)
         or (_G.GetNumGroupMembers and (_G.GetNumGroupMembers() or 0) > 1)) == true
@@ -649,9 +701,8 @@ function CharacterAPI:GetCharacterSnapshot()
         end
     end
 
-    local flavor = Flavor:GetProfile()
-    local travelSpeedYPS = self:GetTravelSpeedYPS(level, classFile, flavor, skills)
-    local canWaterWalk, hasAquaticForm, waterSwimFactor = self:GetWaterTravelProfile(classFile, flavor, travelSpeedYPS)
+    local travelSpeedYPS = spellProf.baseSpeed
+    local canWaterWalk, hasAquaticForm, waterSwimFactor = spellProf.canWaterWalk, spellProf.hasAquaticForm, spellProf.waterSwimFactor
 
     return {
         flavor = flavor,

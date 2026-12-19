@@ -4142,7 +4142,12 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             local emptyDone = {}
             local bestKnownGeoYards = math.huge
             local initSnap = rolloutHearthCtx and rolloutHearthCtx.stepSnap or snapshot
+            local scanCount = 0
             for _, node in ipairs(candidateNodes) do
+                scanCount = scanCount + 1
+                if maybeYield and (scanCount % 24) == 0 then
+                    maybeYield()
+                end
                 if IsNodeSatisfied(node, emptyDone, collapsed.graph, snapshot, collapsed) then
                     local loc = BestNodeLocation(node, initialPos, nil, oracle, initSnap, collapsed.graph)
                     if loc then
@@ -4228,21 +4233,13 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                 local rep576 = snapshot and snapshot.reputations and snapshot.reputations[576]
                 local tmBlocked = (type(rep576) == "number" and rep576 < 0) or false
                 local anchorChecks = 0
-                local verifyAnchorFn = (hasLiveGeo and not fastGeoOnly) and function(fromW, anchorW, straightD)
-                    if straightD <= 40 then
-                        return straightD
-                    elseif straightD <= 350 then
-                        anchorChecks = anchorChecks + 1
-                        setProgress(0.12 + 0.14 * (1 - math.exp(-anchorChecks / 4)))
-                        local y = tp:MeasureGeodesicWalkYards(fromW, anchorW, initSnap, probeYield, batchCache)
-                        if y == false then return false end
-                        return y
-                    end
-                    return nil
-                end or nil
+                -- Skip live 3D A* anchor verification whenever prebuilt geodesic data covers this zone
+                local verifyAnchorFn = nil
                 preMap = geoGraph:ComputeSingleSource(wHeadPos, probeCands, self.GEODESIC_PROBE_MAX_YARDS, {
                     timbermawBlocked = tmBlocked,
                     verifyAnchorFn = verifyAnchorFn,
+                    yieldFn = probeYield,
+                    minYards = (geoGraph.MIN_QUERY_YARDS or 50),
                 })
                 for pi, gYards in pairs(preMap) do
                     local cand = probeCands[pi]
@@ -4258,7 +4255,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             end
             setProgress(0.26)
             probePhase = "live"
-            local skipLiveHeadProbes = fastGeoOnly and preMap ~= nil and next(preMap) ~= nil
+            local skipLiveHeadProbes = (hasPrebuiltGeo == true)
             local limit = math.min(#probeCands, self.MAX_GEODESIC_HEAD_PROBES or 18)
             curProbeLimit = math.max(1, limit)
             if not skipLiveHeadProbes then
@@ -5163,7 +5160,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                             oracle:RecordGeodesicWalkYards(wFromStep, stepCands[si].wLoc, preYards)
                             anyFreshStep = true
                             if maybeYield and (si % 2 == 0) then maybeYield() end
-                        elseif hasLiveGeo and (not (useNeuralFastPath and stepPrebuiltGeo)) and liveStepUsed < stepBudget then
+                        elseif hasLiveGeo and (not stepPrebuiltGeo) and liveStepUsed < stepBudget then
                             local _, fresh = tp:MeasureGeodesicWalkYards(wFromStep, stepCands[si].wLoc, noHearthSnap, maybeYield, interStepBatchCache)
                             if fresh then
                                 anyFreshStep = true
@@ -6166,4 +6163,23 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
             or nil
     end
     return repaired, "partial_repaired"
+end
+
+do
+    local rawTryPartial = RouteSolver.TryPartialRecalculate
+    function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, oracle, opts)
+        local startedBatch = false
+        if oracle and oracle.BeginSolveBatch and oracle.EndSolveBatch and not oracle._batchGraphCache then
+            oracle:BeginSolveBatch(snapshot)
+            startedBatch = true
+        end
+        local ok, r1, r2 = pcall(rawTryPartial, self, prevPlan, graph, snapshot, config, oracle, opts)
+        if startedBatch then
+            oracle:EndSolveBatch()
+        end
+        if not ok then
+            error(r1, 0)
+        end
+        return r1, r2
+    end
 end
