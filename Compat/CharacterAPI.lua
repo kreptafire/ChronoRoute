@@ -23,21 +23,106 @@ CharacterAPI.TRACKED_REP_FACTIONS = {
 
 CharacterAPI.FACTION_NAMES = {
     [21]   = "Booty Bay",
+    [47]   = "Ironforge",
+    [54]   = "Gnomeregan Exiles",
     [59]   = "Thorium Brotherhood",
+    [67]   = "Horde",
+    [68]   = "Undercity",
+    [69]   = "Darnassus",
+    [72]   = "Stormwind",
+    [76]   = "Orgrimmar",
+    [81]   = "Thunder Bluff",
     [87]   = "Bloodsail Buccaneers",
+    [92]   = "Gelkis Clan Centaur",
+    [93]   = "Magram Clan Centaur",
+    [169]  = "Steamwheedle Cartel",
     [270]  = "Zandalar Tribe",
+    [349]  = "Ravenholdt",
     [369]  = "Gadgetzan",
+    [469]  = "Alliance",
     [470]  = "Ratchet",
+    [471]  = "Wildhammer Clan",
+    [509]  = "The League of Arathor",
+    [510]  = "The Defilers",
     [529]  = "Argent Dawn",
+    [530]  = "Darkspear Trolls",
     [576]  = "Timbermaw Hold",
     [577]  = "Everlook",
+    [589]  = "Wintersaber Trainers",
     [609]  = "Cenarion Circle",
+    [729]  = "Frostwolf Clan",
+    [730]  = "Stormpike Guard",
     [749]  = "Hydraxian Waterlords",
+    [809]  = "Shen'dralar",
+    [889]  = "Warsong Outriders",
+    [890]  = "Silverwing Sentinels",
+    [909]  = "Darkmoon Faire",
     [910]  = "Brood of Nozdormu",
     [2740] = "Kirin Tor",
     [2747] = "Barkskin Burrow",
     [2787] = "Silvermoon Remnant",
 }
+
+CharacterAPI.FACTION_SIDES = {
+    [47]  = "Alliance",
+    [54]  = "Alliance",
+    [69]  = "Alliance",
+    [72]  = "Alliance",
+    [469] = "Alliance",
+    [471] = "Alliance",
+    [509] = "Alliance",
+    [589] = "Alliance",
+    [730] = "Alliance",
+    [890] = "Alliance",
+    [67]  = "Horde",
+    [68]  = "Horde",
+    [76]  = "Horde",
+    [81]  = "Horde",
+    [510] = "Horde",
+    [530] = "Horde",
+    [729] = "Horde",
+    [889] = "Horde",
+}
+
+function CharacterAPI:GetAllKnownFactions()
+    local out = {}
+    if _G.C_Reputation and type(_G.C_Reputation.GetNumFactions) == "function"
+        and type(_G.C_Reputation.GetFactionDataByIndex) == "function"
+    then
+        local num = _G.C_Reputation.GetNumFactions() or 0
+        for i = 1, num do
+            local okD, data = pcall(_G.C_Reputation.GetFactionDataByIndex, i)
+            if okD and type(data) == "table" and type(data.factionID) == "number" and data.factionID > 0 then
+                if not data.isHeader or data.isHeaderWithRep then
+                    out[data.factionID] = {
+                        factionID = data.factionID,
+                        name = (type(data.name) == "string" and data.name ~= "") and data.name or self:GetFactionName(data.factionID),
+                        standing = tonumber(data.currentStanding) or 0,
+                        reaction = tonumber(data.reaction) or 4,
+                        isLive = true,
+                    }
+                end
+            end
+        end
+    elseif type(_G.GetNumFactions) == "function" and type(_G.GetFactionInfo) == "function" then
+        local num = _G.GetNumFactions() or 0
+        for i = 1, num do
+            local okD, name, _, standingId, _, _, earnedValue, _, _, isHeader, _, hasRep, _, _, factionID = pcall(_G.GetFactionInfo, i)
+            if okD and type(factionID) == "number" and factionID > 0 then
+                if not isHeader or hasRep then
+                    out[factionID] = {
+                        factionID = factionID,
+                        name = (type(name) == "string" and name ~= "") and name or self:GetFactionName(factionID),
+                        standing = tonumber(earnedValue) or 0,
+                        reaction = tonumber(standingId) or 4,
+                        isLive = true,
+                    }
+                end
+            end
+        end
+    end
+    return out
+end
 
 function CharacterAPI:GetFactionName(factionID)
     local fid = tonumber(factionID)

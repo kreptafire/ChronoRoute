@@ -10,6 +10,8 @@
 
 Libs\LibStub\LibStub.lua
 Libs\LibAPRNavigation-1.0\LibAPRNavigation.xml
+Libs\ChronoNav\Decoder.lua
+Libs\ChronoNav\Engine.lua
 Core\Init.lua
 Compat\Flavor.lua
 Compat\QuestAPI.lua

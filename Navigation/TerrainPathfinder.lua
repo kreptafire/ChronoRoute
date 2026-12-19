@@ -10,7 +10,7 @@ TerrainPathfinder.OFF_PATH_YARDS = 45
 TerrainPathfinder.OFF_PATH_REPLAN_COOLDOWN = 1.2
 TerrainPathfinder.OFF_PATH_MIN_MOVE_YARDS = 18
 TerrainPathfinder.START_BUCKET_YARDS = 16
-TerrainPathfinder.CACHE_MAX = 40
+TerrainPathfinder.CACHE_MAX = 96
 TerrainPathfinder.CHECK_INTERVAL = 0.35
 TerrainPathfinder.BRANCH_BUDGET_MS = 1.5
 TerrainPathfinder.SYNC_FIRST_SLICE_MS = 2.5
@@ -43,7 +43,16 @@ end
 
 local ClockMs = CR.ClockMs
 
-local function GetEngine()
+local function GetPreferredEngineName()
+    local cfg = CR.Config
+    local mode = cfg and cfg.Get and cfg:Get("navEngine") or "chrononav"
+    if mode == "apr" then
+        return "apr"
+    end
+    return "chrononav"
+end
+
+local function GetAPREngine()
     if not _G.LibStub then return nil end
     local ok, lib = pcall(_G.LibStub, "LibAPRNavigation-1.0", true)
     if not ok or type(lib) ~= "table" then return nil end
@@ -54,8 +63,41 @@ local function GetEngine()
     return nil
 end
 
+local function GetChronoNavEngine()
+    local eng = CR.ChronoNav or _G.ChronoNav
+    if type(eng) == "table" and type(eng.Route) == "function" and type(eng.HasMap) == "function" then
+        return eng
+    end
+    return nil
+end
+
+local function GetEngine(instanceID)
+    if GetPreferredEngineName() == "chrononav" then
+        local cn = GetChronoNavEngine()
+        if cn then
+            if type(instanceID) ~= "number" then
+                return cn, "chrononav"
+            end
+            local ok, has = pcall(cn.HasMap, instanceID)
+            if ok and has == true then
+                return cn, "chrononav"
+            end
+        end
+    end
+    local apr = GetAPREngine()
+    if apr then
+        return apr, "apr"
+    end
+    return nil, "none"
+end
+
+function TerrainPathfinder:GetActiveEngineName(instanceID)
+    local _, name = GetEngine(instanceID)
+    return name
+end
+
 function TerrainPathfinder:IsAvailable(instanceID)
-    local eng = GetEngine()
+    local eng = GetEngine(instanceID)
     if not eng or type(instanceID) ~= "number" then return false end
     local ok, has = pcall(eng.HasMap, instanceID)
     return ok and has == true
@@ -67,10 +109,13 @@ function TerrainPathfinder:GetStatusInfo(instanceID)
         local ok, lib = pcall(_G.LibStub, "LibAPRNavigation-1.0", true)
         hasLib = ok and type(lib) == "table"
     end
-    local eng = GetEngine()
+    local eng, activeName = GetEngine(instanceID)
     local hasMap = eng and type(instanceID) == "number" and self:IsAvailable(instanceID) or false
     return {
         libLoaded = hasLib,
+        chronoNavLoaded = GetChronoNavEngine() ~= nil,
+        preferredEngine = GetPreferredEngineName(),
+        activeEngine = activeName,
         engineLoaded = eng ~= nil,
         hasMap = hasMap,
         activeVertices = self.activePath and #self.activePath or 0,
@@ -198,6 +243,10 @@ function TerrainPathfinder:ClearCache()
     cacheOrder = {}
     mobOverrideCache = {}
     mobOverrideOrder = {}
+    self._lastBranchAreas = nil
+    self._lastBranchFrom = nil
+    self._lastBranchOnReady = nil
+    self._lastBranchReplanAt = nil
 end
 
 local function CountTableEntries(t)
@@ -208,12 +257,30 @@ local function CountTableEntries(t)
 end
 
 function TerrainPathfinder:GetEngineMemoryStats()
-    local eng = GetEngine()
+    local eng, activeName = GetEngine()
     local data = eng and eng.Data
-    if not data or type(data.State) ~= "function" then
+    if not data then
         return nil
     end
-    local out = { regions = 0, zones = 0, spawns = 0, graphs = 0, details = 0, grids = 0 }
+    if activeName == "chrononav" and type(data.GetStats) == "function" then
+        local s = data.GetStats()
+        if type(s) == "table" then
+            return {
+                engine = "chrononav",
+                regions = s.cachedHierarchies or 0,
+                zones = s.cachedTiles or 0,
+                spawns = 0,
+                graphs = s.cachedCorridors or 0,
+                details = s.maxCachedTiles or 0,
+                grids = s.maxCachedCorridors or 0,
+            }
+        end
+        return nil
+    end
+    if type(data.State) ~= "function" then
+        return nil
+    end
+    local out = { engine = "apr", regions = 0, zones = 0, spawns = 0, graphs = 0, details = 0, grids = 0 }
     for _, inst in ipairs({ 0, 1, 2991 }) do
         local st = data.State(inst)
         if type(st) == "table" then
@@ -242,9 +309,22 @@ end
 function TerrainPathfinder:TrimIdleEngineCaches(threshold)
     if self.activeJob or self.activeBranchJob then return false end
     if _G.InCombatLockdown and _G.InCombatLockdown() == true then return false end
-    local eng = GetEngine()
+    local eng, activeName = GetEngine()
     local data = eng and eng.Data
-    if not data or type(data.State) ~= "function" then return false end
+    if not data then return false end
+    if activeName == "chrononav" then
+        local lim = threshold or 24
+        local s = type(data.GetStats) == "function" and data.GetStats() or nil
+        if s and ((s.cachedTiles or 0) > lim or (s.cachedCorridors or 0) > 256) and type(eng.ClearCache) == "function" then
+            eng.ClearCache()
+            if CR.Profiler and CR.Profiler.IncCounter then
+                CR.Profiler:IncCounter("terrain.engineTrimCount")
+            end
+            return true
+        end
+        return false
+    end
+    if type(data.State) ~= "function" then return false end
     local lim = threshold or 96
     local trimmed = false
     for _, inst in ipairs({ 0, 1, 2991 }) do
@@ -317,6 +397,10 @@ function TerrainPathfinder:Cancel()
     self._offPathStreak = nil
     self.branchQueue = {}
     self.activeBranchJob = nil
+    self._lastBranchAreas = nil
+    self._lastBranchFrom = nil
+    self._lastBranchOnReady = nil
+    self._lastBranchReplanAt = nil
     if self.ClearOverlayState then
         self:ClearOverlayState()
     end
@@ -491,10 +575,33 @@ function TerrainPathfinder:ComputeMobAvoidanceProfile(inst, fromPos, toPos, snap
         end
     end
 
+    local safety = (CR.Config and CR.Config.Get and tonumber(CR.Config:Get("pathSafety"))) or 0.5
+    if safety < 0 then safety = 0 elseif safety > 1 then safety = 1 end
+    if safety <= 0.10 then
+        style = "fastest"
+        overrides = nil
+        threatTier = "slider_direct"
+    elseif safety <= 0.25 then
+        style = "fastest"
+        if overrides then
+            local scaled = {}
+            for k, v in pairs(overrides) do scaled[k] = math.max(1.2, v * 0.5) end
+            overrides = scaled
+        end
+    elseif safety >= 0.75 then
+        style = "roads"
+        if overrides then
+            local scaled = {}
+            for k, v in pairs(overrides) do scaled[k] = v * 1.5 end
+            overrides = scaled
+        end
+    end
+
     return {
         style = style,
         dangerOverrides = overrides,
         threatTier = threatTier,
+        pathSafety = safety,
         fromZone = fromZone,
         toZone = toZone,
     }
@@ -509,7 +616,7 @@ function TerrainPathfinder:ComputeDestKey(toPos, opts, snapshot, fromPos)
     end
     local wFrom = fromPos and ((net and net.ToWorldPos and net:ToWorldPos(fromPos)) or fromPos) or nil
     local inst = wTo.instanceID or 1
-    local avoidProfile = self:ComputeMobAvoidanceProfile(inst, wFrom, wTo, snapshot, opts, GetEngine())
+    local avoidProfile = self:ComputeMobAvoidanceProfile(inst, wFrom, wTo, snapshot, opts, GetEngine(inst))
     local style = avoidProfile.style
     local faction = (snapshot and snapshot.faction) or "Alliance"
     local isGhost = IsGhostSnapshot(snapshot)
@@ -517,7 +624,10 @@ function TerrainPathfinder:ComputeDestKey(toPos, opts, snapshot, fromPos)
     local ghostTag = isGhost and ":ghost" or ""
     local levelTag = (not isGhost and snapshot and type(snapshot.level) == "number" and snapshot.level > 0)
         and (":L" .. tostring(math.floor(snapshot.level))) or ""
-    local destKey = string.format("%d:%.1f:%.1f:%s:%s%s%s%s", inst, wTo.x, wTo.y, style, faction, ghostTag, levelTag, waterTag)
+    local safety = avoidProfile.pathSafety or 0.5
+    local psTag = (not isGhost and math.abs(safety - 0.5) > 0.01)
+        and (":ps" .. tostring(math.floor(safety * 100 + 0.5))) or ""
+    local destKey = string.format("%d:%.1f:%.1f:%s:%s%s%s%s%s", inst, wTo.x, wTo.y, style, faction, ghostTag, levelTag, waterTag, psTag)
     return destKey, wTo, style, avoidProfile
 end
 
@@ -1056,7 +1166,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
     local by = math.floor((wFrom.y or 0) / self.START_BUCKET_YARDS)
     local cacheKey = BuildPathCacheKey(bx, by, destKey)
 
-    local engine = GetEngine()
+    local engine = GetEngine(inst)
     if not engine then return false end
 
     local fromArg = {
@@ -1083,6 +1193,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
 
     local routeOpts = {
         style = style,
+        pathSafety = (not isGhost) and avoidProfile.pathSafety or nil,
         waterWalking = waterWalking,
         swimFactor = swimFactor,
         walkingOrigin = fromArg,
@@ -1371,7 +1482,7 @@ function TerrainPathfinder:MeasureGeodesicWalkYards(fromPos, toPos, snapshot, yi
     if not self:IsAvailable(inst) then
         return nil, false
     end
-    local engine = GetEngine()
+    local engine = GetEngine(inst)
     if not engine then
         return nil, false
     end
@@ -1516,241 +1627,297 @@ end
 
 function TerrainPathfinder:StepBranchJob(budgetMs)
     if self.activeJob then return false end
-    local job = self.activeBranchJob
-    if not job then
-        if type(self.branchQueue) ~= "table" or #self.branchQueue == 0 then
-            return false
-        end
-        local item = table.remove(self.branchQueue, 1)
-        if not item then return false end
-        local engine = GetEngine()
-        if not engine then
-            self.branchQueue = {}
-            return false
-        end
-        local inst = item.instanceID
-        local wFrom = item.fromPos
-        local wTo = item.toPos
-        local fromArg = { instanceID = inst, x = wFrom.x, y = wFrom.y, z = wFrom.z }
-        local toArg = { instanceID = inst, x = wTo.x, y = wTo.y, z = wTo.z }
-        local bJob
-        local function work()
-            if bJob and bJob.deadline and ClockMs() >= bJob.deadline then
-                coroutine.yield()
+    local sliceBudget = budgetMs or self.BRANCH_BUDGET_MS
+    local sliceDeadline = ClockMs() + sliceBudget
+    local maxJobsPerSlice = 8
+    local jobsDone = 0
+    local prof = CR.Profiler
+
+    while jobsDone < maxJobsPerSlice do
+        local job = self.activeBranchJob
+        if not job then
+            if type(self.branchQueue) ~= "table" or #self.branchQueue == 0 then
+                return false
             end
-        end
-        local isOverlay = (item.isOverlay == true)
-        local isGhost = (item.isGhost == true)
-        local branchAvoid = TerrainPathfinder:ComputeMobAvoidanceProfile(inst, wFrom, wTo, { faction = item.faction, level = item.rawLevel }, nil, engine)
-        local bOpts = {
-            style = branchAvoid.style,
-            profile = (not isGhost) and item.faction or nil,
-            level = (not isGhost) and item.level or nil,
-            danger = (not isGhost) and nil or false,
-            dangerOverrides = (not isGhost) and branchAvoid.dangerOverrides or nil,
-            waterWalking = (item.waterWalking == true),
-            swimFactor = item.swimFactor,
-            walkingOrigin = fromArg,
-            walkingGoal = toArg,
-            quick = (not isOverlay),
-        }
-        bJob = {
-            area = item.area,
-            instanceID = inst,
-            cacheKey = item.cacheKey,
-            fromPos = wFrom,
-            toPos = wTo,
-            onReady = item.onReady,
-            isOverlay = isOverlay,
-            deadline = 0,
-            co = coroutine.create(function()
-                local res = engine.Route(inst, fromArg, toArg, bOpts, work)
-                if isOverlay then
-                    if not IsUsableRouteResult(res)
-                        and not (type(res) == "table" and res.state == "unavailable" and (res.reason == "data" or res.reason == "unreachable"))
-                    then
-                        local hasHeightFn = type(engine.Height) == "function"
-                        local function hasSurface(pt)
-                            if not hasHeightFn then return true end
-                            local okH, h = pcall(engine.Height, inst, pt, nil, work)
-                            return okH and h ~= nil
-                        end
-                        local dx = (fromArg.x or 0) - (toArg.x or 0)
-                        local dy = (fromArg.y or 0) - (toArg.y or 0)
-                        local len = math.sqrt(dx * dx + dy * dy)
-                        local ux = (len > 0.001) and (dx / len) or 1
-                        local uy = (len > 0.001) and (dy / len) or 0
-                        local workFrom = fromArg
-                        if type(res) == "table" and res.state == "unavailable" and res.reason == "surface"
-                            and (not hasHeightFn or not hasSurface(fromArg))
+            local item = table.remove(self.branchQueue, 1)
+            if not item then return false end
+            local engine = GetEngine(item.instanceID)
+            if not engine then
+                self.branchQueue = {}
+                return false
+            end
+            local inst = item.instanceID
+            local wFrom = item.fromPos
+            local wTo = item.toPos
+            if not wFrom or not wTo or type(wFrom.x) ~= "number" or type(wTo.x) ~= "number" then
+                jobsDone = jobsDone + 1
+                if #self.branchQueue == 0 then return false end
+            else
+            local fromArg = { instanceID = inst, x = wFrom.x, y = wFrom.y, z = wFrom.z }
+            local toArg = { instanceID = inst, x = wTo.x, y = wTo.y, z = wTo.z }
+            local bJob
+            local function work()
+                if bJob and bJob.deadline and ClockMs() >= bJob.deadline then
+                    coroutine.yield()
+                end
+            end
+            local isOverlay = (item.isOverlay == true)
+            local isPreview = (item.isPreview == true)
+            local isGhost = (item.isGhost == true)
+            local branchAvoid = TerrainPathfinder:ComputeMobAvoidanceProfile(inst, wFrom, wTo, { faction = item.faction, level = item.rawLevel }, nil, engine)
+            local bOpts = {
+                style = branchAvoid.style,
+                pathSafety = (not isGhost) and branchAvoid.pathSafety or nil,
+                profile = (not isGhost) and item.faction or nil,
+                level = (not isGhost) and item.level or nil,
+                danger = (not isGhost) and nil or false,
+                dangerOverrides = (not isGhost) and branchAvoid.dangerOverrides or nil,
+                waterWalking = (item.waterWalking == true),
+                swimFactor = item.swimFactor,
+                walkingOrigin = fromArg,
+                walkingGoal = toArg,
+                quick = (not isOverlay),
+            }
+            bJob = {
+                area = item.area,
+                instanceID = inst,
+                cacheKey = item.cacheKey,
+                fromPos = wFrom,
+                toPos = wTo,
+                onReady = item.onReady,
+                isOverlay = isOverlay,
+                isPreview = isPreview,
+                previewIdx = item.previewIdx,
+                deadline = 0,
+                co = coroutine.create(function()
+                    local res = engine.Route(inst, fromArg, toArg, bOpts, work)
+                    if isOverlay then
+                        if not IsUsableRouteResult(res)
+                            and not (type(res) == "table" and res.state == "unavailable" and (res.reason == "data" or res.reason == "unreachable"))
                         then
-                            local originOffsets = {
-                                { -ux * 6, -uy * 6 },
-                                { -ux * 14, -uy * 14 },
-                                { -ux * 24, -uy * 24 },
-                                { -uy * 8, ux * 8 },
-                                { uy * 8, -ux * 8 },
-                                { -uy * 18, ux * 18 },
-                                { uy * 18, -ux * 18 },
-                            }
-                            for _, off in ipairs(originOffsets) do
-                                work()
-                                local probeFrom = { instanceID = inst, x = fromArg.x + off[1], y = fromArg.y + off[2] }
-                                if hasSurface(probeFrom) then
-                                    workFrom = probeFrom
-                                    local probeRes = engine.Route(inst, probeFrom, toArg, CopyRouteOpts(bOpts, toArg, probeFrom, false), work)
-                                    if IsUsableRouteResult(probeRes) then
-                                        res = probeRes
-                                        break
+                            local hasHeightFn = type(engine.Height) == "function"
+                            local function hasSurface(pt)
+                                if not hasHeightFn then return true end
+                                local okH, h = pcall(engine.Height, inst, pt, nil, work)
+                                return okH and h ~= nil
+                            end
+                            local dx = (fromArg.x or 0) - (toArg.x or 0)
+                            local dy = (fromArg.y or 0) - (toArg.y or 0)
+                            local len = math.sqrt(dx * dx + dy * dy)
+                            local ux = (len > 0.001) and (dx / len) or 1
+                            local uy = (len > 0.001) and (dy / len) or 0
+                            local workFrom = fromArg
+                            if type(res) == "table" and res.state == "unavailable" and res.reason == "surface"
+                                and (not hasHeightFn or not hasSurface(fromArg))
+                            then
+                                local originOffsets = {
+                                    { -ux * 6, -uy * 6 },
+                                    { -ux * 14, -uy * 14 },
+                                    { -ux * 24, -uy * 24 },
+                                    { -uy * 8, ux * 8 },
+                                    { uy * 8, -ux * 8 },
+                                    { -uy * 18, ux * 18 },
+                                    { uy * 18, -ux * 18 },
+                                }
+                                for _, off in ipairs(originOffsets) do
+                                    work()
+                                    local probeFrom = { instanceID = inst, x = fromArg.x + off[1], y = fromArg.y + off[2] }
+                                    if hasSurface(probeFrom) then
+                                        workFrom = probeFrom
+                                        local probeRes = engine.Route(inst, probeFrom, toArg, CopyRouteOpts(bOpts, toArg, probeFrom, false), work)
+                                        if IsUsableRouteResult(probeRes) then
+                                            res = probeRes
+                                            break
+                                        end
+                                        if type(probeRes) == "table" and probeRes.state == "no_path" then
+                                            break
+                                        end
                                     end
-                                    if type(probeRes) == "table" and probeRes.state == "no_path" then
-                                        break
+                                end
+                            end
+                            if not IsUsableRouteResult(res) and toArg.z ~= nil then
+                                work()
+                                local probeTo = { instanceID = inst, x = toArg.x, y = toArg.y }
+                                local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(bOpts, probeTo, workFrom, false), work)
+                                if IsUsableRouteResult(probeRes) then
+                                    res = probeRes
+                                end
+                            end
+                            if not IsUsableRouteResult(res) then
+                                local ring1 = {
+                                    { ux * 6, uy * 6 },
+                                    { ux * 12, uy * 12 },
+                                    { -uy * 8, ux * 8 },
+                                    { uy * 8, -ux * 8 },
+                                    { -ux * 8, -uy * 8 },
+                                    { (ux - uy) * 10, (uy + ux) * 10 },
+                                }
+                                for _, off in ipairs(ring1) do
+                                    work()
+                                    local probeTo = { instanceID = inst, x = toArg.x + off[1], y = toArg.y + off[2] }
+                                    if hasSurface(probeTo) then
+                                        local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(bOpts, probeTo, workFrom, false), work)
+                                        if IsUsableRouteResult(probeRes) then
+                                            res = probeRes
+                                            break
+                                        end
+                                    end
+                                end
+                            end
+                            if not IsUsableRouteResult(res) then
+                                local ring2 = {
+                                    { 18, 0 }, { -18, 0 }, { 0, 18 }, { 0, -18 },
+                                    { 13, 13 }, { -13, 13 }, { 13, -13 }, { -13, -13 },
+                                    { 32, 0 }, { -32, 0 }, { 0, 32 }, { 0, -32 },
+                                    { 23, 23 }, { -23, 23 }, { 23, -23 }, { -23, -23 },
+                                }
+                                for _, off in ipairs(ring2) do
+                                    work()
+                                    local probeTo = { instanceID = inst, x = toArg.x + off[1], y = toArg.y + off[2] }
+                                    if hasSurface(probeTo) then
+                                        local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(bOpts, probeTo, workFrom, false), work)
+                                        if IsUsableRouteResult(probeRes) then
+                                            res = probeRes
+                                            break
+                                        end
                                     end
                                 end
                             end
                         end
-                        if not IsUsableRouteResult(res) and toArg.z ~= nil then
+                        if IsUsableRouteResult(res) and not isGhost and self.AvoidHostileHubs then
+                            if item.isOverlay and type(item.onReady) == "function" then
+                                local ovPreview = self:NormalizePath(res.path, inst, wFrom, wTo)
+                                if #ovPreview >= 2 then
+                                    item.onReady(item.area, ovPreview)
+                                end
+                            end
+                            local avoided = self:AvoidHostileHubs(res.path, wFrom, wTo, inst, item.faction, false, engine, bOpts, work, item.rawLevel)
+                            if type(avoided) == "table" and #avoided >= 2 then
+                                res = { state = res.state, path = avoided, yards = res.yards }
+                            end
+                        end
+                    elseif not IsUsableRouteResult(res)
+                        and not (type(res) == "table" and res.state == "unavailable" and res.reason == "data")
+                    then
+                        -- Lightweight off-mesh endpoint recovery for secondary branches & preview legs
+                        if toArg.z ~= nil then
                             work()
                             local probeTo = { instanceID = inst, x = toArg.x, y = toArg.y }
-                            local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(bOpts, probeTo, workFrom, false), work)
+                            local probeRes = engine.Route(inst, fromArg, probeTo, CopyRouteOpts(bOpts, probeTo, fromArg, false), work)
                             if IsUsableRouteResult(probeRes) then
                                 res = probeRes
                             end
                         end
                         if not IsUsableRouteResult(res) then
-                            local ring1 = {
-                                { ux * 6, uy * 6 },
-                                { ux * 12, uy * 12 },
-                                { -uy * 8, ux * 8 },
-                                { uy * 8, -ux * 8 },
-                                { -ux * 8, -uy * 8 },
-                                { (ux - uy) * 10, (uy + ux) * 10 },
+                            local cardOffsets = {
+                                { 10, 0 }, { -10, 0 }, { 0, 10 }, { 0, -10 },
                             }
-                            for _, off in ipairs(ring1) do
+                            for _, off in ipairs(cardOffsets) do
                                 work()
                                 local probeTo = { instanceID = inst, x = toArg.x + off[1], y = toArg.y + off[2] }
-                                if hasSurface(probeTo) then
-                                    local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(bOpts, probeTo, workFrom, false), work)
-                                    if IsUsableRouteResult(probeRes) then
-                                        res = probeRes
-                                        break
-                                    end
-                                end
-                            end
-                        end
-                        if not IsUsableRouteResult(res) then
-                            local ring2 = {
-                                { 18, 0 }, { -18, 0 }, { 0, 18 }, { 0, -18 },
-                                { 13, 13 }, { -13, 13 }, { 13, -13 }, { -13, -13 },
-                                { 32, 0 }, { -32, 0 }, { 0, 32 }, { 0, -32 },
-                                { 23, 23 }, { -23, 23 }, { 23, -23 }, { -23, -23 },
-                            }
-                            for _, off in ipairs(ring2) do
-                                work()
-                                local probeTo = { instanceID = inst, x = toArg.x + off[1], y = toArg.y + off[2] }
-                                if hasSurface(probeTo) then
-                                    local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(bOpts, probeTo, workFrom, false), work)
-                                    if IsUsableRouteResult(probeRes) then
-                                        res = probeRes
-                                        break
-                                    end
+                                local probeRes = engine.Route(inst, fromArg, probeTo, CopyRouteOpts(bOpts, probeTo, fromArg, false), work)
+                                if IsUsableRouteResult(probeRes) then
+                                    res = probeRes
+                                    break
                                 end
                             end
                         end
                     end
-                    if IsUsableRouteResult(res) and not isGhost and self.AvoidHostileHubs then
-                        if item.isOverlay and type(item.onReady) == "function" then
-                            local ovPreview = self:NormalizePath(res.path, inst, wFrom, wTo)
-                            if #ovPreview >= 2 then
-                                item.onReady(item.area, ovPreview)
-                            end
-                        end
-                        local avoided = self:AvoidHostileHubs(res.path, wFrom, wTo, inst, item.faction, false, engine, bOpts, work, item.rawLevel)
-                        if type(avoided) == "table" and #avoided >= 2 then
-                            res = { state = res.state, path = avoided, yards = res.yards }
-                        end
-                    end
-                elseif not IsUsableRouteResult(res)
-                    and not (type(res) == "table" and res.state == "unavailable" and res.reason == "data")
-                then
-                    local dx = (fromArg.x or 0) - (toArg.x or 0)
-                    local dy = (fromArg.y or 0) - (toArg.y or 0)
-                    local len = math.sqrt(dx * dx + dy * dy)
-                    local ux = (len > 0.001) and (dx / len) or 1
-                    local uy = (len > 0.001) and (dy / len) or 0
-                    work()
-                    local probeTo = { instanceID = inst, x = toArg.x + ux * 8, y = toArg.y + uy * 8 }
-                    local probeRes = engine.Route(inst, fromArg, probeTo, CopyRouteOpts(bOpts, probeTo), work)
-                    if IsUsableRouteResult(probeRes) then
-                        res = probeRes
-                    end
-                end
-                return res
-            end),
-        }
-        self.activeBranchJob = bJob
-        if CR.Profiler and CR.Profiler.IncCounter then
-            CR.Profiler:IncCounter("terrain.liveAStarStart")
-        end
-        job = bJob
-    end
-
-    if coroutine.status(job.co) == "dead" then
-        self.activeBranchJob = nil
-        return #self.branchQueue > 0
-    end
-
-    local prof = CR.Profiler
-    local t0, m0 = prof and prof:Begin("TerrainPathfinder:StepBranchJob")
-    job.deadline = ClockMs() + (budgetMs or self.BRANCH_BUDGET_MS)
-    local ok, res = coroutine.resume(job.co)
-    if not ok then
-        self.activeBranchJob = nil
-        if prof and t0 then prof:End("TerrainPathfinder:StepBranchJob", t0, m0, "err") end
-        return #self.branchQueue > 0
-    end
-    if coroutine.status(job.co) == "dead" then
-        self.activeBranchJob = nil
-        local handled = false
-        if IsUsableRouteResult(res) then
-            local norm = self:NormalizePath(res.path, job.instanceID, job.fromPos, job.toPos)
-            if #norm >= 2 then
-                handled = true
-                CachePut(job.cacheKey, norm)
-                if job.isOverlay then
-                    self.activeOverlayPath = norm
-                    self.activeOverlayFrom = job.fromPos
-                    self._overlayFailedCount = nil
-                    self._overlayFailedAt = nil
-                    self._overlayFailedFrom = nil
-                end
-                local ora = CR.Navigation and CR.Navigation.TravelOracle
-                if ora and ora.RecordGeodesicWalkYards then
-                    local polyLen = self:ComputePolylineLength(norm)
-                    if polyLen and polyLen > 0 then
-                        ora:RecordGeodesicWalkYards(job.fromPos, job.toPos, polyLen)
-                    end
-                end
-                if type(job.onReady) == "function" then
-                    job.onReady(job.area, norm)
-                end
+                    return res
+                end),
+            }
+            self.activeBranchJob = bJob
+            if CR.Profiler and CR.Profiler.IncCounter then
+                CR.Profiler:IncCounter("terrain.liveAStarStart")
+            end
+            job = bJob
             end
         end
-        if not handled and job.isOverlay then
-            self._overlayFailedCount = (self._overlayFailedCount or 0) + 1
-            self._overlayFailedAt = (_G.GetTime and _G.GetTime()) or 0
-            self._overlayFailedFrom = job.fromPos
+
+        if not job then
+            -- skipped invalid queue entry
+        elseif coroutine.status(job.co) == "dead" then
+            self.activeBranchJob = nil
+            jobsDone = jobsDone + 1
+        else
+            local t0, m0 = prof and prof:Begin("TerrainPathfinder:StepBranchJob")
+            job.deadline = sliceDeadline
+            local ok, res = coroutine.resume(job.co)
+            if not ok then
+                self.activeBranchJob = nil
+                jobsDone = jobsDone + 1
+                if prof and t0 then prof:End("TerrainPathfinder:StepBranchJob", t0, m0, "err") end
+            elseif coroutine.status(job.co) == "dead" then
+                self.activeBranchJob = nil
+                jobsDone = jobsDone + 1
+                local handled = false
+                if IsUsableRouteResult(res) then
+                    local norm = self:NormalizePath(res.path, job.instanceID, job.fromPos, job.toPos)
+                    if #norm >= 2 then
+                        handled = true
+                        CachePut(job.cacheKey, norm)
+                        if job.isOverlay then
+                            self.activeOverlayPath = norm
+                            self.activeOverlayFrom = job.fromPos
+                            self._overlayFailedCount = nil
+                            self._overlayFailedAt = nil
+                            self._overlayFailedFrom = nil
+                        end
+                        local ora = CR.Navigation and CR.Navigation.TravelOracle
+                        if ora and ora.RecordGeodesicWalkYards then
+                            local polyLen = self:ComputePolylineLength(norm)
+                            if polyLen and polyLen > 0 then
+                                ora:RecordGeodesicWalkYards(job.fromPos, job.toPos, polyLen)
+                            end
+                        end
+                        if type(job.onReady) == "function" then
+                            job.onReady(job.area, norm)
+                        end
+                    end
+                end
+                if not handled and job.isOverlay then
+                    self._overlayFailedCount = (self._overlayFailedCount or 0) + 1
+                    self._overlayFailedAt = (_G.GetTime and _G.GetTime()) or 0
+                    self._overlayFailedFrom = job.fromPos
+                end
+                if prof and t0 then prof:End("TerrainPathfinder:StepBranchJob", t0, m0, "done") end
+            else
+                if prof and t0 then prof:End("TerrainPathfinder:StepBranchJob", t0, m0, "yield") end
+                return true
+            end
         end
-        if prof and t0 then prof:End("TerrainPathfinder:StepBranchJob", t0, m0, "done") end
-        return #self.branchQueue > 0
+
+        if #self.branchQueue == 0 and not self.activeBranchJob then
+            return false
+        end
+        if ClockMs() >= sliceDeadline then
+            return true
+        end
+        local nextItem = self.branchQueue[1]
+        local nextInst = (self.activeBranchJob and self.activeBranchJob.instanceID) or (nextItem and nextItem.instanceID)
+        if self:GetActiveEngineName(nextInst) ~= "chrononav" then
+            return true
+        end
     end
-    if prof and t0 then prof:End("TerrainPathfinder:StepBranchJob", t0, m0, "yield") end
-    return true
+    return (self.activeBranchJob ~= nil) or (#self.branchQueue > 0)
 end
 
 function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot, onBranchReady)
-    self.branchQueue = {}
-    self.activeBranchJob = nil
+    if type(self.branchQueue) == "table" and #self.branchQueue > 0 then
+        local kept = {}
+        for i = 1, #self.branchQueue do
+            local it = self.branchQueue[i]
+            if it and (it.isOverlay or it.isPreview or it.area == nil) then
+                kept[#kept + 1] = it
+            end
+        end
+        self.branchQueue = kept
+    else
+        self.branchQueue = {}
+    end
+    if self.activeBranchJob and self.activeBranchJob.area ~= nil then
+        self.activeBranchJob = nil
+    end
     if IsPlayerOnTaxi(snapshot) then
         return false
     end
@@ -1767,37 +1934,45 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
         return false
     end
 
+    self._lastBranchAreas = areas
+    self._lastBranchFrom = { x = wFrom.x, y = wFrom.y, instanceID = inst }
+    self._lastBranchOnReady = onBranchReady
+
     local faction = (snapshot and snapshot.faction) or "Alliance"
     local rawLevel = (snapshot and type(snapshot.level) == "number" and snapshot.level > 0) and snapshot.level or nil
     local level = rawLevel or 1
-    local waterWalking, swimFactor, waterTag = ResolveWaterOptions(snapshot, IsGhostSnapshot(snapshot))
+    local isGhost = IsGhostSnapshot(snapshot)
+    local waterWalking, swimFactor, waterTag = ResolveWaterOptions(snapshot, isGhost)
     local bx = math.floor((wFrom.x or 0) / self.START_BUCKET_YARDS)
     local by = math.floor((wFrom.y or 0) / self.START_BUCKET_YARDS)
-    local engine = GetEngine()
+    local engine = GetEngine(inst)
+    local isChronoNav = (self:GetActiveEngineName(inst) == "chrononav")
 
-    local maxAreas = math.min((CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.MAX_OBJECTIVE_AREAS) or 4, 4)
-    for idx = 2, math.min(#areas, maxAreas) do
+    local maxAreas = math.min((CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.MAX_OBJECTIVE_AREAS) or 6, #areas)
+    local queued = 0
+    for idx = 2, maxAreas do
         local area = areas[idx]
         if area then
             local edgePt = (CR.Navigation.MapLines and CR.Navigation.MapLines.FindClosestOutlinePoint
                 and CR.Navigation.MapLines:FindClosestOutlinePoint(area, fromPos)) or area.center
             local wTo = edgePt and ((net and net.ToWorldPos and net:ToWorldPos(edgePt)) or edgePt) or nil
             if wTo and type(wTo.x) == "number" and type(wTo.y) == "number" and (wTo.instanceID or inst) == inst then
-                local branchAvoid = self:ComputeMobAvoidanceProfile(inst, wFrom, wTo, snapshot, nil, engine)
-                local levelTag = rawLevel and (":L" .. tostring(math.floor(rawLevel))) or ""
-                local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s%s%s", inst, bx, by, wTo.x, wTo.y, branchAvoid.style, faction, levelTag, waterTag)
+                local destKey = self:ComputeDestKey(wTo, nil, snapshot, wFrom)
+                local cacheKey = destKey and BuildPathCacheKey(bx, by, destKey) or string.format("%d:%d:%d:%.1f:%.1f", inst, bx, by, wTo.x, wTo.y)
                 local cached = pathCache[cacheKey]
                 if cached and #cached >= 2 then
                     if type(onBranchReady) == "function" then
                         onBranchReady(area, cached)
                     end
                 else
-                    local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
                     local prePath = nil
-                    if geoGraph and geoGraph.QueryPath then
-                        local rep576 = snapshot and snapshot.reputations and snapshot.reputations[576]
-                        local tmBlocked = (type(rep576) == "number" and rep576 < 0) or false
-                        prePath = geoGraph:QueryPath(wFrom, wTo, { timbermawBlocked = tmBlocked, minYards = 55 })
+                    if not isChronoNav then
+                        local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
+                        if geoGraph and geoGraph.QueryPath then
+                            local rep576 = snapshot and snapshot.reputations and snapshot.reputations[576]
+                            local tmBlocked = (type(rep576) == "number" and rep576 < 0) or false
+                            prePath = geoGraph:QueryPath(wFrom, wTo, { timbermawBlocked = tmBlocked, minYards = 55 })
+                        end
                     end
                     if prePath and #prePath >= 2 then
                         CachePut(cacheKey, prePath)
@@ -1807,7 +1982,8 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
                         if type(onBranchReady) == "function" then
                             onBranchReady(area, prePath)
                         end
-                    else
+                    elseif #self.branchQueue < 32 then
+                        queued = queued + 1
                         self.branchQueue[#self.branchQueue + 1] = {
                             area = area,
                             instanceID = inst,
@@ -1819,6 +1995,7 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
                             rawLevel = rawLevel,
                             waterWalking = waterWalking,
                             swimFactor = swimFactor,
+                            isGhost = isGhost,
                             onReady = onBranchReady,
                         }
                     end
@@ -1827,10 +2004,103 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
         end
     end
 
-    if #self.branchQueue > 0 and not self.activeJob then
+    if queued > 0 and #self.branchQueue > 0 and not self.activeJob then
         local sched = CR.BackgroundScheduler
         if sched and sched._onUpdateActive and sched.AcquireSlice then
-            local canSync, syncBudget = sched:AcquireSlice("terrain_branch", math.min(1.0, self.BRANCH_BUDGET_MS))
+            local canSync, syncBudget = sched:AcquireSlice("terrain_branch", math.min(1.5, self.BRANCH_BUDGET_MS))
+            if canSync then
+                self:StepBranchJob(syncBudget)
+            end
+        else
+            self:StepBranchJob(self.SYNC_FIRST_SLICE_MS or self.BRANCH_BUDGET_MS)
+        end
+    end
+    return true
+end
+
+function TerrainPathfinder:RequestPreviewChainPaths(legs, snapshot, onLegReady)
+    if type(self.branchQueue) == "table" and #self.branchQueue > 0 then
+        local kept = {}
+        for i = 1, #self.branchQueue do
+            local it = self.branchQueue[i]
+            if it and not it.isPreview then
+                kept[#kept + 1] = it
+            end
+        end
+        self.branchQueue = kept
+    else
+        self.branchQueue = {}
+    end
+    if self.activeBranchJob and self.activeBranchJob.isPreview then
+        self.activeBranchJob = nil
+    end
+    if IsPlayerOnTaxi(snapshot) or type(legs) ~= "table" or #legs == 0 then
+        return false
+    end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local faction = (snapshot and snapshot.faction) or "Alliance"
+    local rawLevel = (snapshot and type(snapshot.level) == "number" and snapshot.level > 0) and snapshot.level or nil
+    local level = rawLevel or 1
+    local isGhost = IsGhostSnapshot(snapshot)
+    local waterWalking, swimFactor, waterTag = ResolveWaterOptions(snapshot, isGhost)
+    local bucket = self.START_BUCKET_YARDS or 16
+    local queued = 0
+
+    for i = 1, #legs do
+        local leg = legs[i]
+        if leg and leg.fromPos and leg.toPos then
+            local wFrom = (net and net.ToWorldPos and net:ToWorldPos(leg.fromPos)) or leg.fromPos
+            local wTo = (net and net.ToWorldPos and net:ToWorldPos(leg.toPos)) or leg.toPos
+            if wFrom and wTo and type(wFrom.x) == "number" and type(wFrom.y) == "number"
+                and type(wTo.x) == "number" and type(wTo.y) == "number"
+            then
+                local inst = leg.instanceID or wFrom.instanceID or 1
+                if inst == (wTo.instanceID or inst) and self:IsAvailable(inst) then
+                    local engine = GetEngine(inst)
+                    local avoid = self:ComputeMobAvoidanceProfile(inst, wFrom, wTo, snapshot, nil, engine)
+                    local fbx = math.floor(wFrom.x / bucket)
+                    local fby = math.floor(wFrom.y / bucket)
+                    local tbx = math.floor(wTo.x / bucket)
+                    local tby = math.floor(wTo.y / bucket)
+                    local cacheKey = string.format("%d:%d:%d:%d:%d:%s:%s%s:preview", inst, fbx, fby, tbx, tby, avoid.style, faction, waterTag)
+                    local cached = pathCache[cacheKey]
+                    if cached and #cached >= 2 then
+                        if type(onLegReady) == "function" then
+                            onLegReady(leg.idx or i, cached)
+                        end
+                    elseif #self.branchQueue < 32 then
+                        local legIdx = leg.idx or i
+                        queued = queued + 1
+                        self.branchQueue[#self.branchQueue + 1] = {
+                            area = nil,
+                            isPreview = true,
+                            previewIdx = legIdx,
+                            isGhost = isGhost,
+                            instanceID = inst,
+                            fromPos = wFrom,
+                            toPos = wTo,
+                            cacheKey = cacheKey,
+                            faction = faction,
+                            level = level,
+                            rawLevel = rawLevel,
+                            waterWalking = waterWalking,
+                            swimFactor = swimFactor,
+                            onReady = function(_, pts)
+                                if type(onLegReady) == "function" then
+                                    onLegReady(legIdx, pts)
+                                end
+                            end,
+                        }
+                    end
+                end
+            end
+        end
+    end
+
+    if queued > 0 and not self.activeJob then
+        local sched = CR.BackgroundScheduler
+        if sched and sched._onUpdateActive and sched.AcquireSlice then
+            local canSync, syncBudget = sched:AcquireSlice("terrain_branch", math.min(1.5, self.BRANCH_BUDGET_MS))
             if canSync then
                 self:StepBranchJob(syncBudget)
             end
@@ -1866,7 +2136,7 @@ function TerrainPathfinder:RequestOverlayPath(fromPos, toPos, snapshot, onReady)
     local waterWalking, swimFactor, waterTag = ResolveWaterOptions(snapshot, isGhost)
     local bx = math.floor((wFrom.x or 0) / self.START_BUCKET_YARDS)
     local by = math.floor((wFrom.y or 0) / self.START_BUCKET_YARDS)
-    local engine = GetEngine()
+    local engine = GetEngine(inst)
     local avoid = self:ComputeMobAvoidanceProfile(inst, wFrom, wTo, snapshot, nil, engine)
     local levelTag = rawLevel and (":L" .. tostring(math.floor(rawLevel))) or ""
     local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s%s%s:overlay", inst, bx, by, wTo.x, wTo.y, avoid.style, faction, levelTag, waterTag)
@@ -1902,7 +2172,7 @@ function TerrainPathfinder:RequestOverlayPath(fromPos, toPos, snapshot, onReady)
         self.branchQueue = kept
     end
 
-    if #self.branchQueue < 8 then
+    if #self.branchQueue < 32 then
         table.insert(self.branchQueue, 1, {
             area = nil,
             isOverlay = true,
@@ -2027,6 +2297,19 @@ function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
         end
         return self:CheckOverlayOffPath(wPlayer, snapshot)
     end
+    local branchInst = wPlayer.instanceID or 1
+    if self:GetActiveEngineName(branchInst) == "chrononav"
+        and self._lastBranchAreas and self._lastBranchFrom and self._lastBranchOnReady
+        and not (self.activeBranchJob and self.activeBranchJob.area ~= nil)
+    then
+        local nowB = (_G.GetTime and _G.GetTime()) or 0
+        if (not self._lastBranchReplanAt or nowB == 0 or (nowB - self._lastBranchReplanAt) >= 2.5)
+            and Dist2D(wPlayer, self._lastBranchFrom) >= 45
+        then
+            self._lastBranchReplanAt = nowB
+            self:RequestSecondaryBranchPaths(wPlayer, self._lastBranchAreas, snapshot, self._lastBranchOnReady)
+        end
+    end
     if not self.activePath and self._pendingCombatRetry
         and not (_G.InCombatLockdown and _G.InCombatLockdown())
     then
@@ -2110,7 +2393,7 @@ function TerrainPathfinder:ResolveTerrainHeight(pos, allowEngineLoad)
     end
 
     if allowEngineLoad == true then
-        local engine = GetEngine()
+        local engine = GetEngine(inst)
         if engine and type(engine.Height) == "function" then
             local ok, z = pcall(engine.Height, inst, { x = wPos.x, y = wPos.y })
             if ok and type(z) == "number" and z == z and z ~= math.huge and z ~= -math.huge then

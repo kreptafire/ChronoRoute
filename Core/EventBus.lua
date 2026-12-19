@@ -1532,6 +1532,60 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 requestOverlay(overlayTarget, 0)
             end
         end
+        if (not isOnTaxi) and tpNav and tpNav.RequestPreviewChainPaths and tpNav.GetActiveEngineName
+            and tpNav:GetActiveEngineName(curInst) == "chrononav"
+            and (not CR.Config or CR.Config:Get("showPreviewChain") ~= false)
+            and type(plan.orderedNodes) == "table" and #plan.orderedNodes >= 2
+        then
+            local previewReqs = {}
+            local prevPos = steerPos
+            local maxScan = math.min(#plan.orderedNodes, 12)
+            for idx = 2, maxScan do
+                if #previewReqs >= 6 then break end
+                local node = plan.orderedNodes[idx]
+                local loc = node and PrimaryLoc(node, plan, snapshot) or nil
+                if loc then
+                    local wPrev = (net and net.ToWorldPos and net:ToWorldPos(prevPos)) or prevPos
+                    local wLoc = (net and net.ToWorldPos and net:ToWorldPos(loc)) or loc
+                    if wPrev and wLoc and type(wPrev.x) == "number" and type(wLoc.x) == "number" then
+                        local pInst = wPrev.instanceID or curInst
+                        local lInst = wLoc.instanceID or curInst
+                        if pInst == curInst and lInst == curInst then
+                            local dx = wLoc.x - wPrev.x
+                            local dy = wLoc.y - wPrev.y
+                            if (dx * dx + dy * dy) >= 625 then
+                                previewReqs[#previewReqs + 1] = {
+                                    idx = #previewReqs + 1,
+                                    fromPos = prevPos,
+                                    toPos = loc,
+                                    instanceID = curInst,
+                                }
+                                prevPos = loc
+                            end
+                        end
+                    end
+                end
+            end
+            if #previewReqs > 0 then
+                local previewLegs = {}
+                tpNav:RequestPreviewChainPaths(previewReqs, snapshot, function(legIdx, smartPts)
+                    if (_G.UnitOnTaxi and _G.UnitOnTaxi("player") == true) or (CR.lastSnapshot and CR.lastSnapshot.onTaxi == true) then
+                        return
+                    end
+                    if EventBus._lastSteerKey ~= steerKey or type(smartPts) ~= "table" or #smartPts < 2 then
+                        return
+                    end
+                    previewLegs[legIdx] = { points = smartPts }
+                    if CR.Navigation.MapLines and CR.Navigation.MapLines.SetPreviewLegs then
+                        CR.Navigation.MapLines:SetPreviewLegs(previewLegs)
+                    end
+                end)
+            elseif CR.Navigation.MapLines and CR.Navigation.MapLines.ClearPreviewLegs then
+                CR.Navigation.MapLines:ClearPreviewLegs(true)
+            end
+        elseif CR.Navigation.MapLines and CR.Navigation.MapLines.ClearPreviewLegs then
+            CR.Navigation.MapLines:ClearPreviewLegs(true)
+        end
         if mlBatch and mlBatch.EndBatch then mlBatch:EndBatch() end
     else
         CR.lastNearbyPickups = nil
@@ -1543,6 +1597,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.Cancel then
             CR.Navigation.TerrainPathfinder:Cancel()
         end
+        if CR.Navigation.MapLines and CR.Navigation.MapLines.ClearPreviewLegs then CR.Navigation.MapLines:ClearPreviewLegs(true) end
         if CR.Navigation.MapLines and CR.Navigation.MapLines.Clear then CR.Navigation.MapLines:Clear() end
         if CR.Navigation.Arrow and CR.Navigation.Arrow.Clear then CR.Navigation.Arrow:Clear() end
     end
@@ -4536,6 +4591,7 @@ function EventBus:EnterActiveFlightDisplay(pos)
     end
     local ml = CR.Navigation and CR.Navigation.MapLines
     if ml then
+        if ml.ClearPreviewLegs then ml:ClearPreviewLegs(true) end
         if ml.ClearOverlayRoute then ml:ClearOverlayRoute(true) end
         if ml.SetObjectiveAreas then ml:SetObjectiveAreas(nil, true) end
     end

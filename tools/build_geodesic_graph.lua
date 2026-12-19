@@ -110,32 +110,9 @@ local function loadNav(rel)
     assert(loadfile(navBase .. rel))()
 end
 
-loadNav("Terrain\\Namespace.lua")
-loadNav("Terrain\\Costs.lua")
-loadNav("Terrain\\PathGrid.lua")
-loadNav("Terrain\\Buildings.lua")
-loadNav("Terrain\\Path.lua")
-loadNav("Terrain\\Partitions.lua")
-loadNav("Terrain\\ForeverBaseData.lua")
--- Omit ForeverBaseDetail.lua during offline batch graph building so blocked cliff/water edges return from coarse search immediately
-loadNav("Terrain\\ForeverBase.lua")
-loadNav("Terrain\\ForeverProvider.lua")
-loadNav("Data\\forever\\Geography.lua")
-loadNav("Data\\forever\\Passages.lua")
+local useChronoNav = (tostring(opts.engine or "apr"):lower() == "chrononav")
 
--- Only decompress nav data when we actually evaluate edges
-if not opts.merge then
-    local xml = assert(io.open(navBase .. "Data\\forever\\Terrain\\Terrain.xml", "r")):read("*a")
-    for f in xml:gmatch('file="([^"]+)"') do
-        if f:match("%.lua$") then
-            loadNav("Data\\forever\\Terrain\\" .. f)
-        end
-    end
-end
-
-local eng = Lib.ForeverNavigation
-
--- Load ChronoRoute data modules
+-- Load ChronoRoute data modules early so we can pass CR namespace to ChronoNav if needed
 local CR = {
     Navigation = {},
     Providers = { Registry = { Register = function() end } },
@@ -143,6 +120,58 @@ local CR = {
     Compat = { Flavor = { GetProfile = function() return "forever" end } },
     IsSafeNumber = function(v) return type(v) == "number" and v == v and math.abs(v) < math.huge end,
 }
+
+local eng
+if useChronoNav then
+    _G.ChronoRoute = CR
+    assert(loadfile("Libs\\ChronoNav\\Decoder.lua"))("ChronoRoute", CR)
+    assert(loadfile("Libs\\ChronoNav\\Engine.lua"))("ChronoRoute", CR)
+    local cn = CR.ChronoNav
+    cn._DecompressBase64Zlib = function(b64)
+        local raw = decodeBase64(b64)
+        if not raw then return nil end
+        return LibDeflate:DecompressZlib(raw)
+    end
+    if not opts.merge then
+        local toc = assert(io.open("ChronoRoute_Camelot.toc", "r")):read("*a")
+        for line in toc:gmatch("[^\r\n]+") do
+            local trimmed = line:match("^%s*(.-)%s*$")
+            if trimmed:match("^Data\\ChronoNav\\.+%.lua$") then
+                dofile(trimmed)
+            end
+        end
+    end
+    eng = cn
+    print("Geodesic graph engine: ChronoNav (CNV3+CNH1)")
+else
+    loadNav("Terrain\\Namespace.lua")
+    loadNav("Terrain\\Costs.lua")
+    loadNav("Terrain\\PathGrid.lua")
+    loadNav("Terrain\\Buildings.lua")
+    loadNav("Terrain\\Path.lua")
+    loadNav("Terrain\\Partitions.lua")
+    loadNav("Terrain\\ForeverBaseData.lua")
+    -- Omit ForeverBaseDetail.lua during offline batch graph building so blocked cliff/water edges return from coarse search immediately
+    loadNav("Terrain\\ForeverBase.lua")
+    loadNav("Terrain\\ForeverProvider.lua")
+    loadNav("Data\\forever\\Geography.lua")
+    loadNav("Data\\forever\\Passages.lua")
+
+    -- Only decompress nav data when we actually evaluate edges
+    if not opts.merge then
+        local xml = assert(io.open(navBase .. "Data\\forever\\Terrain\\Terrain.xml", "r")):read("*a")
+        for f in xml:gmatch('file="([^"]+)"') do
+            if f:match("%.lua$") then
+                loadNav("Data\\forever\\Terrain\\" .. f)
+            end
+        end
+    end
+
+    eng = Lib.ForeverNavigation
+    print("Geodesic graph engine: LibAPRNavigation-1.0 (ForeverBase)")
+end
+
+-- Load ChronoRoute data modules
 assert(loadfile("Navigation\\TravelNetwork.lua"))("ChronoRoute", CR)
 assert(loadfile("Data\\Graph_Forever.lua"))("ChronoRoute", CR)
 assert(loadfile("Providers\\PrebuiltGraphProvider.lua"))("ChronoRoute", CR)

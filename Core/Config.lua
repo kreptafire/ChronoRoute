@@ -14,6 +14,9 @@ Config.DEFAULTS = {
     detourRatio = 0.25,
     solverBudgetMs = 2.5,
     solverPolicy = "neural",        -- "neural" | "classic"
+    navEngine = "chrononav",        -- "chrononav" | "apr" (side-by-side fallback toggle)
+    showPreviewChain = true,        -- multi-step geodesic preview chain (ChronoNav)
+    pathSafety = 0.5,               -- 0.0 = Direct, 0.5 = Balanced, 1.0 = Roads / Avoid Mobs
     autoVendorRouting = true,
     vendorRoutingMode = "notify",   -- "notify" | "auto"
     autoVendorFreeSlots = 4,
@@ -123,6 +126,12 @@ function Config:Init()
     if not _G.ChronoRouteDB._migratedDefaultQuestLogSortOff then
         _G.ChronoRouteDB.routeSortQuestLog = false
         _G.ChronoRouteDB._migratedDefaultQuestLogSortOff = true
+    end
+    if not _G.ChronoRouteDB._migratedDefaultChronoNav then
+        if _G.ChronoRouteDB.navEngine == "apr" then
+            _G.ChronoRouteDB.navEngine = "chrononav"
+        end
+        _G.ChronoRouteDB._migratedDefaultChronoNav = true
     end
     if not _G.ChronoRouteDB._migratedSmoothSolverBudget then
         if _G.ChronoRouteDB.solverBudgetMs == 5 then

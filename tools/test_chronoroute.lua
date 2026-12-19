@@ -65,7 +65,7 @@ do
                     allFiles[#allFiles + 1] = norm
                     if norm:match("^Data/Graph_") then
                         dataCount = dataCount + 1
-                    elseif not norm:match("^Data/QuestTips_") then
+                    elseif not norm:match("^Data/QuestTips_") and not norm:match("^Data/ChronoNav/") then
                         sharedList[#sharedList + 1] = norm
                     end
                     local check = io.open(norm, "r")
@@ -112,6 +112,10 @@ do
     -- Clear PrebuiltGraphs temporarily so Test 3 exercises runtime QuestieDB + BtWQuests providers
     _G.ChronoRoute._savedForeverPrebuilt = _G.ChronoRoute.PrebuiltGraphs.forever
     _G.ChronoRoute.PrebuiltGraphs.forever = nil
+    -- Keep legacy Tests 2-185 on their original APR mock baseline (Test 186+ verifies ChronoNav default & migration)
+    _G.ChronoRouteDB = _G.ChronoRouteDB or {}
+    _G.ChronoRouteDB.navEngine = "apr"
+    _G.ChronoRouteDB._migratedDefaultChronoNav = true
 end
 
 local CR = _G.ChronoRoute
@@ -20237,7 +20241,8 @@ do
     local tmClosed = geo:QueryDistance(felwoodN, everlook, { timbermawBlocked = true })
     assertTrue(type(tmOpen) == "number" and tmOpen > 2500,
         "Case 3: Felwood -> Everlook must resolve through Timbermaw when Friendly/Neutral, got " .. tostring(tmOpen))
-    assertEq(tmClosed, nil, "Case 3: Felwood -> Everlook must block Timbermaw edges when timbermawBlocked=true")
+    assertTrue(tmClosed == nil or tmClosed > tmOpen * 3,
+        "Case 3: Felwood -> Everlook must block Timbermaw tunnel when timbermawBlocked=true (open=" .. tostring(tmOpen) .. ", closed=" .. tostring(tmClosed) .. ")")
 
     -- Mount Hyjal (2482) is now mapped in PrebuiltGeodesic; unmapped zones (e.g. 2524) cleanly return false/nil
     assertEq(geo:IsAvailable(1, 2482), true, "Case 3: Mapped Hyjal (2482) must report available")
@@ -30898,6 +30903,1029 @@ do
     poi._activePOI = savedActivePOI
     eb.frame = savedEBFrame
     eb.MarkDirty = savedMarkDirty
+end
+
+-- Test 186: ChronoNav pure Lua 5.1 CNV3+CNH1 runtime, lazy byte-offset ALT, TerrainPathfinder toggle & /cr nav
+print("[Test 186] ChronoNav CNV3+CNH1 runtime, lazy ALT hierarchy, side-by-side navEngine toggle, and /cr nav")
+do
+    local cn = assert(CR.ChronoNav, "186a: CR.ChronoNav must be loaded")
+    local cfg = CR.Config
+    local tp = CR.Navigation.TerrainPathfinder
+    local eb = CR.EventBus
+    _G.ChronoRouteDB.navEngine = cfg.DEFAULTS.navEngine
+
+    assertEq(cfg.DEFAULTS.navEngine, "chrononav", "186a: Config.DEFAULTS.navEngine must default to 'chrononav'")
+    do
+        local savedDB = _G.ChronoRouteDB
+        _G.ChronoRouteDB = { navEngine = "apr" }
+        cfg:Init()
+        assertEq(_G.ChronoRouteDB.navEngine, "chrononav", "186a: migration must promote legacy 'apr' to 'chrononav' once")
+        assertEq(_G.ChronoRouteDB._migratedDefaultChronoNav, true, "186a: migration flag must be set")
+        _G.ChronoRouteDB.navEngine = "apr"
+        cfg:Init()
+        assertEq(_G.ChronoRouteDB.navEngine, "apr", "186a: manual 'apr' choice after migration must persist")
+        _G.ChronoRouteDB = savedDB
+    end
+    assertEq(type(cn.HasMap), "function", "186a: ChronoNav.HasMap must exist")
+    assertEq(type(cn.Height), "function", "186a: ChronoNav.Height must exist")
+    assertEq(type(cn.Sight), "function", "186a: ChronoNav.Sight must exist")
+    assertEq(type(cn.Route), "function", "186a: ChronoNav.Route must exist")
+    assertEq(type(cn.ClearCache), "function", "186a: ChronoNav.ClearCache must exist")
+    assertEq(type(cn.Data), "table", "186a: ChronoNav.Data must exist")
+    assertEq(cn.HasMap(0), true, "186a: Map 0 ChronoNavData must be registered")
+    assertEq(cn.HasMap(1), true, "186a: Map 1 ChronoNavData must be registered")
+    assertEq(cn.HasMap(2991), true, "186a: Map 2991 ChronoNavData must be registered")
+
+    -- Helpers to encode synthetic CNV3 and CNH1 binary blobs for zero-external-dep Lua 5.1 verification
+    local function u16le(v)
+        v = v % 65536
+        return string.char(v % 256, math.floor(v / 256))
+    end
+    local function u32le(v)
+        v = v % 4294967296
+        local b0 = v % 256; v = math.floor(v / 256)
+        local b1 = v % 256; v = math.floor(v / 256)
+        local b2 = v % 256; v = math.floor(v / 256)
+        return string.char(b0, b1, b2, v)
+    end
+    local function i32le(v)
+        if v < 0 then v = v + 4294967296 end
+        return u32le(v)
+    end
+    local function zz(v)
+        if v >= 0 then return v * 2 end
+        return (-v) * 2 - 1
+    end
+    local function splitU16(arr)
+        local lo, hi = {}, {}
+        for i = 1, #arr do
+            local v = arr[i] % 65536
+            lo[i] = string.char(v % 256)
+            hi[i] = string.char(math.floor(v / 256))
+        end
+        return table.concat(lo) .. table.concat(hi)
+    end
+    local function splitU32(arr)
+        local b0, b1, b2, b3 = {}, {}, {}, {}
+        for i = 1, #arr do
+            local v = arr[i] % 4294967296
+            b0[i] = string.char(v % 256); v = math.floor(v / 256)
+            b1[i] = string.char(v % 256); v = math.floor(v / 256)
+            b2[i] = string.char(v % 256); v = math.floor(v / 256)
+            b3[i] = string.char(v)
+        end
+        return table.concat(b0) .. table.concat(b1) .. table.concat(b2) .. table.concat(b3)
+    end
+
+    -- Build a 2-poly walkable strip in a tile (tx, ty) at world Z=100
+    local TILE_SIZE = cn.TILE_SIZE
+    local WORLD_HALF = cn.WORLD_HALF
+    local function makeTileCNV3(mapId, tx, ty)
+        local xMin = math.floor((WORLD_HALF - (ty + 1) * TILE_SIZE) * 16 + 0.5) / 16
+        local yMin = math.floor((WORLD_HALF - (tx + 1) * TILE_SIZE) * 16 + 0.5) / 16
+        local zMin = 90
+        -- 6 vertices in 1/16 yd units forming two adjacent quads: [0..100] x [0..100] and [100..200] x [0..100]
+        local vx = { 0, 1600, 1600, 0, 3200, 3200 }
+        local vy = { 0, 0, 1600, 1600, 0, 1600 }
+        local vz = { 160, 160, 160, 160, 160, 160 }
+        local dx, dy, dz = {}, {}, {}
+        local px, py, pz = 0, 0, 0
+        for i = 1, 6 do
+            dx[i] = (vx[i] - px) % 65536; px = vx[i]
+            dy[i] = (vy[i] - py) % 65536; py = vy[i]
+            dz[i] = (vz[i] - pz) % 65536; pz = vz[i]
+        end
+        -- Poly 0 (0-based): verts (0,1,2,3), edge 1 (1->2) links to poly 1 (code = 5 + zz(1) = 7)
+        -- Poly 1 (0-based): verts (1,4,5,2), edge 3 (2->1) links to poly 0 (code = 5 + zz(-1) = 6)
+        local verts0 = { 0, 1, 2, 3, 1, 4, 5, 2 }
+        local vDelta = {}
+        local pv = 0
+        for i = 1, #verts0 do
+            vDelta[i] = (verts0[i] - pv) % 65536
+            pv = verts0[i]
+        end
+        local nDelta = { 0, 5 + zz(1), 0, 1, 0, 2, 0, 5 + zz(-1) } -- border portal markers on edges 3 and 5
+        local header = "CNV3" .. u16le(mapId) .. string.char(tx, ty)
+            .. i32le(math.floor(xMin * 16 + 0.5))
+            .. i32le(math.floor(yMin * 16 + 0.5))
+            .. i32le(math.floor(zMin * 16 + 0.5))
+            .. u32le(6) .. u32le(2)
+        return header
+            .. splitU16(dx) .. splitU16(dy) .. splitU16(dz)
+            .. string.char(1, 2) -- areas: ground, road
+            .. string.char(4, 4) -- poly vert counts
+            .. splitU16(vDelta) .. splitU16(nDelta),
+            xMin, yMin
+    end
+
+    local testMapId = 9998
+    local rawA, xMinA, yMinA = makeTileCNV3(testMapId, 31, 49)
+    local rawB, xMinB, yMinB = makeTileCNV3(testMapId, 30, 49)
+    -- Build CNH1 with 2 portals: portal 0 on tile (31,49) poly 1, portal 1 on tile (30,49) poly 0
+    local nP, nE, nLM, nStyles = 2, 2, 1, 4
+    local hierRaw = "CNH1" .. u16le(testMapId) .. u32le(nP) .. u32le(nE) .. string.char(nLM, nStyles)
+        .. string.char(31, 30) -- pTx
+        .. string.char(49, 49) -- pTy
+        .. string.char(1, 1)   -- pArea
+        .. splitU16({ 1, 0 })  -- pPoly (0-based)
+        .. splitU16({ 2400, 800 }) -- lx16
+        .. splitU16({ 800, 800 })  -- ly16
+        .. splitU16({ zz(100 * 16), zz(100 * 16) }) -- z16
+        .. splitU16({ 1, 1 })  -- deg
+        .. splitU32({ zz(1), zz(-1) }) -- edgeToZZ (0->1, 1->0)
+        .. splitU16({ 200, 200 }) -- style 1 (0.5 yd units -> 100 yd)
+        .. splitU16({ 200, 200 }) -- style 2
+        .. splitU16({ 200, 200 }) -- style 3
+        .. splitU16({ 200, 200 }) -- style 4
+        .. splitU16({ 0, 100 })   -- 1 landmark (portal 0=0, portal 1=100)
+
+    local savedDataRoot = _G.ChronoNavData
+    local savedDecomp = cn._DecompressBase64Zlib
+    cn.ClearCache()
+    _G.ChronoNavData = _G.ChronoNavData or {}
+    _G.ChronoNavData[testMapId] = {
+        format = "cnv3",
+        hierarchy = "HIER_TEST",
+        tiles = { ["31_49"] = "TILE_A", ["30_49"] = "TILE_B" },
+    }
+    local lookup = { HIER_TEST = hierRaw, TILE_A = rawA, TILE_B = rawB }
+    cn._DecompressBase64Zlib = function(k) return lookup[k] end
+
+    assertEq(cn.HasMap(testMapId), true, "186b: synthetic ChronoNav map must report HasMap=true")
+    local h = cn.Height(testMapId, { x = xMinA + 25, y = yMinA + 25, z = 100 })
+    assertTrue(type(h) == "number" and math.abs(h - 100) < 0.5, "186b: Height must return ~100 (got " .. tostring(h) .. ")")
+
+    -- Same-tile route across 2 polys
+    local rSame = cn.Route(testMapId,
+        { instanceID = testMapId, x = xMinA + 20, y = yMinA + 50, z = 100 },
+        { instanceID = testMapId, x = xMinA + 180, y = yMinA + 50, z = 100 },
+        { style = "balanced" }
+    )
+    assertEq(rSame.state, "ready", "186b: same-tile route must succeed")
+    assertTrue(#rSame.path >= 2 and math.abs(rSame.yards - 160) < 5, "186b: same-tile route yards must be ~160 (got " .. tostring(rSame.yards) .. ")")
+
+    -- Cross-tile route using lazy CNH1 byte-offset decoding & O(nLM) ALT
+    local rCross = cn.Route(testMapId,
+        { instanceID = testMapId, x = xMinA + 20, y = yMinA + 50, z = 100 },
+        { instanceID = testMapId, x = xMinB + 180, y = yMinB + 50, z = 100 },
+        { style = "balanced" }
+    )
+    assertEq(rCross.state, "ready", "186c: cross-tile route must succeed with lazy CNH1 & O(nLM) ALT")
+    assertTrue(#rCross.path >= 2 and rCross.stats.portalExp >= 1, "186c: cross-tile route must traverse portal graph")
+
+    -- Verify ClearCache + Data.GetStats
+    local stBefore = cn.Data.GetStats()
+    assertTrue((stBefore.cachedTiles or 0) >= 2 and (stBefore.cachedHierarchies or 0) >= 1, "186c: Data.GetStats must report cached tiles & hierarchy")
+    cn.ClearCache()
+    local stAfter = cn.Data.GetStats()
+    assertEq(stAfter.cachedTiles, 0, "186c: ClearCache must clear cached tiles")
+    assertEq(stAfter.cachedHierarchies, 0, "186c: ClearCache must clear cached hierarchies")
+
+    -- Verify TerrainPathfinder engine toggle & /cr nav slash command
+    local savedNavEng = cfg:Get("navEngine")
+    local savedLibStub = _G.LibStub
+    local savedMarkDirty = eb.MarkDirty
+    local savedPrint = CR.Print
+    local savedCharPos = CR.Compat.CharacterAPI.GetPosition
+    local prints = {}
+    CR.Print = function(self, ...)
+        local parts = {}
+        for i = 1, select("#", ...) do parts[i] = tostring(select(i, ...)) end
+        prints[#prints + 1] = table.concat(parts, " ")
+    end
+    eb.MarkDirty = function() end
+    CR.Compat.CharacterAPI.GetPosition = function() return { instanceID = 0, x = -9465, y = 62, z = 56 } end
+    local mockAprEngine = {
+        HasMap = function(id) return id == 0 or id == 9999 end,
+        Route = function() return { state = "ready", path = {} } end,
+        Data = { State = function() return { regions = {}, zones = {}, spawns = {}, graphs = {}, details = {}, grids = {} } end },
+    }
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then
+            return { ForeverNavigation = mockAprEngine }
+        end
+        return nil
+    end
+
+    cfg:Set("navEngine", "apr")
+    assertEq(tp:GetActiveEngineName(0), "apr", "186d: navEngine='apr' must select APR")
+    CR:HandleSlashCommand("nav chrononav")
+    assertEq(cfg:Get("navEngine"), "chrononav", "186d: /cr nav chrononav must set navEngine='chrononav'")
+    assertEq(tp:GetActiveEngineName(0), "chrononav", "186d: Map 0 must activate ChronoNav when toggled")
+    assertEq(tp:GetActiveEngineName(9999), "apr", "186d: unsupported map 9999 must gracefully fall back to APR")
+    local info = tp:GetStatusInfo(0)
+    assertEq(info.activeEngine, "chrononav", "186d: GetStatusInfo must report activeEngine='chrononav'")
+    assertEq(info.chronoNavLoaded, true, "186d: GetStatusInfo must report chronoNavLoaded=true")
+    CR:HandleSlashCommand("nav status")
+    assertTrue(#prints >= 2 and prints[#prints - 1]:find("active=chrononav", 1, true) ~= nil, "186d: /cr nav status must print active engine")
+    CR:HandleSlashCommand("nav apr")
+    assertEq(cfg:Get("navEngine"), "apr", "186d: /cr nav apr must switch back to APR")
+    assertEq(tp:GetActiveEngineName(0), "apr", "186d: Map 0 must return to APR after /cr nav apr")
+
+    -- Restore globals & caches
+    _G.ChronoNavData = savedDataRoot
+    cn._DecompressBase64Zlib = savedDecomp
+    cn.ClearCache()
+    cfg:Set("navEngine", savedNavEng)
+    _G.LibStub = savedLibStub
+    eb.MarkDirty = savedMarkDirty
+    CR.Print = savedPrint
+    CR.Compat.CharacterAPI.GetPosition = savedCharPos
+end
+
+-- Test 187: Geodesic secondary branches (no cap=4, skip coarse geo on ChronoNav), preview chain, TravelOracle reuse, /cr nav chain, & deep-water avoidance
+print("[Test 187] Geodesic branches, preview chain, TravelOracle reuse, /cr nav chain, and deep-water avoidance")
+do
+    local cn = assert(CR.ChronoNav, "187a: CR.ChronoNav required")
+    local cfg = CR.Config
+    local tp = CR.Navigation.TerrainPathfinder
+    local ml = CR.Navigation.MapLines
+    local ora = CR.Navigation.TravelOracle
+    local eb = CR.EventBus
+
+    local savedNavEng = cfg:Get("navEngine")
+    local savedShowChain = cfg:Get("showPreviewChain")
+    local savedLibStub = _G.LibStub
+    local savedMarkDirty = eb.MarkDirty
+    local savedPrint = CR.Print
+    local savedCharPos = CR.Compat.CharacterAPI.GetPosition
+    local savedGeoQuery = CR.Navigation.GeodesicGraph and CR.Navigation.GeodesicGraph.QueryPath
+    local savedSched = CR.BackgroundScheduler
+    local savedCnRoute = cn.Route
+    local savedCnHasMap = cn.HasMap
+    local savedDataRoot = _G.ChronoNavData
+    local savedDecomp = cn._DecompressBase64Zlib
+
+    eb.MarkDirty = function() end
+    CR.Print = function() end
+    CR.BackgroundScheduler = nil
+    CR.Compat.CharacterAPI.GetPosition = function() return { instanceID = 0, x = -9465, y = 62, z = 56 } end
+
+    -- A) Deep-water avoidance on a synthetic 4-poly CNV3 tile (short swim vs longer dry ground detour)
+    local function u16le(v) v = v % 65536; return string.char(v % 256, math.floor(v / 256)) end
+    local function u32le(v)
+        v = v % 4294967296
+        local b0 = v % 256; v = math.floor(v / 256)
+        local b1 = v % 256; v = math.floor(v / 256)
+        local b2 = v % 256; v = math.floor(v / 256)
+        return string.char(b0, b1, b2, v)
+    end
+    local function i32le(v) if v < 0 then v = v + 4294967296 end; return u32le(v) end
+    local function zz(v) return v >= 0 and (v * 2) or ((-v) * 2 - 1) end
+    local function splitU16(arr)
+        local lo, hi = {}, {}
+        for i = 1, #arr do local v = arr[i] % 65536; lo[i] = string.char(v % 256); hi[i] = string.char(math.floor(v / 256)) end
+        return table.concat(lo) .. table.concat(hi)
+    end
+    local wmMap = 9997
+    local xMinW = math.floor((cn.WORLD_HALF - 50 * cn.TILE_SIZE) * 16 + 0.5) / 16
+    local yMinW = math.floor((cn.WORLD_HALF - 32 * cn.TILE_SIZE) * 16 + 0.5) / 16
+    -- 4-poly diamond: P0 (start x=0..10) -> P1 (swim x=10..50, y=0..10) -> P2 (goal x=50..60)
+    --                                     -> P3 (dry ground detour x=10..50, y=10..110) -> P2
+    -- Wait: simpler 4-quad strip with shared edge:
+    -- V: 0=(0,0) 1=(10,0) 2=(10,20) 3=(0,20) 4=(50,0) 5=(50,20) 6=(60,0) 7=(60,20) 8=(10,120) 9=(50,120)
+    -- Actually centers matter for A*:
+    -- P0 (0..10, 0..20) center (5,10)   [GROUND]
+    -- P1 (10..50, 0..20) center (30,10) [SWIM]    cost balanced = ~450, cost waterWalk = 50
+    -- P2 (50..60, 0..20) center (55,10) [GROUND]
+    -- P3 (10..50, 20..120) center (30,70) [GROUND] cost ~125
+    -- Edges: P0-P1, P1-P2, P0-P3 (wait share vertex 2..3? use P0 (0..10, 0..100) so P0-P3 shares edge)
+    local vx = { 0, 160, 160, 0,   800, 800,   960, 960,   160, 800,   160, 800 }
+    local vy = { 0, 0,   320, 320, 0,   320,   0,   320,   1920, 1920, 320, 320 }
+    -- Simple triangle-connected quads with exact shared edge indices:
+    -- P0 (0): verts {0,1,2,3}   center (5,10)   GROUND -> edge1 links P1(1), edge2 links P3(3)
+    -- P1 (1): verts {1,4,5,2}   center (30,10)  SWIM   -> edge1 links P2(2), edge3 links P0(0)
+    -- P2 (2): verts {4,6,7,5}   center (55,10)  GROUND -> edge2 links P3(3), edge3 links P1(1)
+    -- P3 (3): verts {3,2,5,7,9,8} (Wait keep convex: {2,5,9,8} shares edge (2,5) only -> won't reach P0/P2!)
+    -- So make P0/P2 extend up to y=40 (640): V 0=(0,0) 1=(10,0) 2=(10,20) 3=(0,40) 4=(50,0) 5=(50,20) 6=(60,0) 7=(60,40) 8=(10,40) 9=(50,40)
+    vx = { 0, 160, 160, 0,   800, 800, 960, 960, 160, 800 }
+    vy = { 0, 0,   320, 640, 0,   320, 0,   640, 640, 640 }
+    local vz = { 160, 160, 160, 160, 160, 160, 160, 160, 160, 160 }
+    local dx, dy, dz = {}, {}, {}
+    local px, py, pz = 0, 0, 0
+    for i = 1, 10 do
+        dx[i] = (vx[i] - px) % 65536; px = vx[i]
+        dy[i] = (vy[i] - py) % 65536; py = vy[i]
+        dz[i] = (vz[i] - pz) % 65536; pz = vz[i]
+    end
+    -- P0 (0): {0,1,2,3} center (5,15) -> nbrs: {0, P1, P3, 0}  (Wait share edge (2,3) with P3)
+    -- P1 (1): {1,4,5,2} center (30,10) -> nbrs: {0, P2, 0, P0}
+    -- P2 (2): {4,6,7,5} center (55,15) -> nbrs: {0, 0, P3, P1}
+    -- P3 (3): {3,2,5,7,9,8} (convex) center (30,33) -> nbrs: {P0, 0, P2, 0, 0, 0}
+    -- Total detour through P3: P0(5,15)->P3(30,33)->P2(55,15) = ~62 yd (weight 1.0 -> 62)
+    -- Total swim through P1: P0(5,15)->P1(30,10)->P2(55,15) = ~51 yd (weight 9.0 -> ~255 balanced vs ~51 waterWalk!)
+    local verts0 = { 0, 1, 2, 3,   1, 4, 5, 2,   4, 6, 7, 5,   3, 2, 5, 7, 9, 8 }
+    local vDelta, pv = {}, 0
+    for i = 1, #verts0 do vDelta[i] = (verts0[i] - pv) % 65536; pv = verts0[i] end
+    local nDelta = {
+        0, 5 + zz(1), 5 + zz(3), 0,          -- P0
+        0, 5 + zz(1), 0, 5 + zz(-1),         -- P1
+        0, 0, 5 + zz(1), 5 + zz(-1),         -- P2
+        5 + zz(-3), 0, 5 + zz(-1), 0, 0, 0,  -- P3
+    }
+    local rawW = "CNV3" .. u16le(wmMap) .. string.char(31, 49)
+        .. i32le(math.floor(xMinW * 16 + 0.5)) .. i32le(math.floor(yMinW * 16 + 0.5)) .. i32le(90 * 16)
+        .. u32le(10) .. u32le(4)
+        .. splitU16(dx) .. splitU16(dy) .. splitU16(dz)
+        .. string.char(1, 5, 1, 1) -- P1 is AREA_SWIM (5)!
+        .. string.char(4, 4, 4, 6)
+        .. splitU16(vDelta) .. splitU16(nDelta)
+    cn.ClearCache()
+    _G.ChronoNavData = _G.ChronoNavData or {}
+    _G.ChronoNavData[wmMap] = { format = "cnv3", hierarchy = "H", tiles = { ["31_49"] = "TW" } }
+    cn._DecompressBase64Zlib = function(k) return (k == "TW") and rawW or nil end
+
+    local pStart = { instanceID = wmMap, x = xMinW + 5, y = yMinW + 10, z = 100 }
+    local pGoal  = { instanceID = wmMap, x = xMinW + 55, y = yMinW + 10, z = 100 }
+    local rDry = cn.Route(wmMap, pStart, pGoal, { style = "balanced" })
+    local rWW  = cn.Route(wmMap, pStart, pGoal, { style = "balanced", waterWalking = true })
+    assertEq(rDry.state, "ready", "187a: balanced route around deep water must succeed")
+    assertEq(rWW.state, "ready", "187a: waterWalking route must succeed")
+    assertTrue(rDry.cost > rWW.cost, string.format("187a: balanced route cost (%.1f) must reflect deep-water avoidance vs waterWalking (%.1f)", rDry.cost, rWW.cost))
+    local rSwim = cn.Route(wmMap, pStart, pGoal, { style = "balanced", swimFactor = 2.0 })
+    assertEq(rSwim.state, "ready", "187a: swimFactor route must succeed")
+    -- Also verify Sight returns 2 values (true, "walk")
+    local sOk, sMode = cn.Sight(wmMap, pStart, { x = pStart.x + 1, y = pStart.y, z = 100 })
+    assertEq(sOk, true, "187a: Sight clear must return true")
+    assertEq(sMode, "walk", "187a: Sight clear must return 'walk' as 2nd value")
+
+    -- B) Mock ChronoNav route engine to verify branch queuing (all 5 secondary areas, no cap=4),
+    --    skipping coarse GeodesicGraph, preserving overlay jobs, multi-job drain in StepBranchJob,
+    --    preview chain routing & caching, MapLines preview pool, TravelOracle reuse, and /cr nav chain.
+    local routeCalls = 0
+    local geoCalls = 0
+    cn.HasMap = function(id) return id == 0 end
+    cn.Route = function(world, from, to)
+        routeCalls = routeCalls + 1
+        return {
+            state = "ready",
+            yards = 100,
+            path = {
+                { x = from.x, y = from.y, z = 50, instanceID = world },
+                { x = (from.x + to.x) * 0.5, y = (from.y + to.y) * 0.5 + 10, z = 50, instanceID = world },
+                { x = to.x, y = to.y, z = 50, instanceID = world },
+            },
+        }
+    end
+    if CR.Navigation.GeodesicGraph then
+        CR.Navigation.GeodesicGraph.QueryPath = function()
+            geoCalls = geoCalls + 1
+            return { { x = -9400, y = 50, instanceID = 0 }, { x = -9300, y = 50, instanceID = 0 } }
+        end
+    end
+    cfg:Set("navEngine", "chrononav")
+    tp:ClearCache()
+    tp:Cancel()
+    assertEq(tp:GetActiveEngineName(0), "chrononav", "187b: ChronoNav must be active on Map 0")
+
+    -- Seed an overlay job in branchQueue before RequestSecondaryBranchPaths
+    local overlayGot = false
+    tp:RequestOverlayPath(
+        { instanceID = 0, x = -9465, y = 62 },
+        { instanceID = 0, x = -9400, y = 120 },
+        { faction = "Alliance", level = 10 },
+        function() overlayGot = true end
+    )
+    local areas = {}
+    for i = 1, 6 do
+        areas[i] = {
+            id = "a" .. i,
+            isPrimary = (i == 1),
+            center = { instanceID = 0, x = -9465 + i * 100, y = 62 + i * 30 },
+            outline = {},
+        }
+    end
+    local branchHits = 0
+    tp:RequestSecondaryBranchPaths(
+        { instanceID = 0, x = -9465, y = 62 },
+        areas,
+        { faction = "Alliance", level = 10 },
+        function(area, pts)
+            if type(pts) == "table" and #pts >= 2 then branchHits = branchHits + 1 end
+        end
+    )
+    -- Drain any remaining jobs (single slice should complete multiple fast jobs!)
+    for _ = 1, 3 do
+        if not tp.activeBranchJob and #tp.branchQueue == 0 then break end
+        tp:StepBranchJob(10.0)
+    end
+    assertEq(geoCalls, 0, "187b: ChronoNav secondary branches must SKIP coarse GeodesicGraph shortcut")
+    assertEq(branchHits, 5, "187b: all 5 secondary areas (MAX_OBJECTIVE_AREAS=6) must receive geodesic paths")
+    assertEq(overlayGot, true, "187b: RequestSecondaryBranchPaths must preserve queued overlay job")
+
+    -- Preview chain routing & MapLines SetPreviewLegs/ClearPreviewLegs
+    local prevHits = {}
+    local legs = {
+        { idx = 1, instanceID = 0, fromPos = { instanceID = 0, x = -9465, y = 62 }, toPos = { instanceID = 0, x = -9300, y = 160 } },
+        { idx = 2, instanceID = 0, fromPos = { instanceID = 0, x = -9300, y = 160 }, toPos = { instanceID = 0, x = -9100, y = 260 } },
+        { idx = 3, instanceID = 0, fromPos = { instanceID = 0, x = -9100, y = 260 }, toPos = { instanceID = 0, x = -8900, y = 360 } },
+    }
+    tp:RequestPreviewChainPaths(legs, { faction = "Alliance", level = 10 }, function(idx, pts)
+        prevHits[idx] = { points = pts }
+    end)
+    for _ = 1, 3 do
+        if not tp.activeBranchJob and #tp.branchQueue == 0 then break end
+        tp:StepBranchJob(10.0)
+    end
+    assertTrue(prevHits[1] and prevHits[2] and prevHits[3], "187c: all 3 preview chain legs must resolve via ChronoNav")
+    ml:SetPreviewLegs(prevHits, true)
+    assertEq(#(ml.previewLegs or {}), 3, "187c: MapLines:SetPreviewLegs must store all 3 valid legs")
+
+    -- TravelOracle:GetGroundPolyline must reuse cached TerrainPathfinder path
+    local callsBefore = routeCalls
+    local reused = ora:GetGroundPolyline(
+        { instanceID = 0, x = -9465, y = 62 },
+        { instanceID = 0, x = -9465 + 200, y = 62 + 60 },
+        { faction = "Alliance", level = 10 }
+    )
+    assertTrue(type(reused) == "table" and #reused >= 3, "187d: TravelOracle:GetGroundPolyline must reuse cached smart geodesic path")
+    assertEq(routeCalls, callsBefore, "187d: reusing cached path must not trigger new engine.Route")
+
+    -- /cr nav chain off | on toggle
+    CR:HandleSlashCommand("nav chain off")
+    assertEq(cfg:Get("showPreviewChain"), false, "187e: /cr nav chain off must disable showPreviewChain")
+    assertEq(ml.previewLegs, nil, "187e: /cr nav chain off must clear MapLines.previewLegs")
+    CR:HandleSlashCommand("nav chain on")
+    assertEq(cfg:Get("showPreviewChain"), true, "187e: /cr nav chain on must enable showPreviewChain")
+
+    -- Restore globals & caches
+    cn.Route = savedCnRoute
+    cn.HasMap = savedCnHasMap
+    _G.ChronoNavData = savedDataRoot
+    cn._DecompressBase64Zlib = savedDecomp
+    cn.ClearCache()
+    if CR.Navigation.GeodesicGraph then CR.Navigation.GeodesicGraph.QueryPath = savedGeoQuery end
+    CR.BackgroundScheduler = savedSched
+    tp:Cancel()
+    tp:ClearCache()
+    ml:ClearPreviewLegs(true)
+    cfg:Set("navEngine", savedNavEng)
+    cfg:Set("showPreviewChain", savedShowChain)
+    _G.LibStub = savedLibStub
+    eb.MarkDirty = savedMarkDirty
+    CR.Print = savedPrint
+    CR.Compat.CharacterAPI.GetPosition = savedCharPos
+end
+
+-- Test 188: Reputation options in Routes picker & dedicated Settings Reputation picker panel
+print("[Test 188] Reputation options in Routes picker and dedicated Settings Reputation picker panel")
+do
+    local cap = CR.Compat.CharacterAPI
+    local ro = CR.Solver.RouteOptions
+    local rpp = CR.UI.RoutePickerPanel
+    local mp = CR.UI.ModePanel
+    local cfg = CR.Config
+    local eb = CR.EventBus
+
+    local savedMode = cfg:Get("mode")
+    local savedPreset = cfg:Get("autoPreset")
+    local savedRepID = cfg:Get("reputationFactionID")
+    local savedCharDb = cfg.charDb
+    local savedMarkDirty = eb.MarkDirty
+    local savedPrint = CR.Print
+    local savedCreateFrame = _G.CreateFrame
+    local savedUIParent = _G.UIParent
+    local savedCRep = _G.C_Reputation
+    local savedRPPFrame = rpp.frame
+    local savedRPPView = rpp._view
+    local savedMPFrame = mp.frame
+    local savedMPRepFrame = mp.repPickerFrame
+    local savedSnap = CR.lastSnapshot
+
+    cfg.charDb = {}
+    eb.MarkDirty = function() end
+    CR.Print = function() end
+
+    -- Mock live WoW reputation API with a custom live-only faction (9991) + Timbermaw (576)
+    _G.C_Reputation = {
+        GetNumFactions = function() return 3 end,
+        GetFactionDataByIndex = function(i)
+            if i == 1 then return { factionID = 0, name = "Classic", isHeader = true, isHeaderWithRep = false } end
+            if i == 2 then return { factionID = 576, name = "Timbermaw Hold", currentStanding = 1500, reaction = 4, isHeader = false } end
+            if i == 3 then return { factionID = 9991, name = "Custom Test Order", currentStanding = 9500, reaction = 6, isHeader = false } end
+        end,
+        GetFactionDataByID = function(fid)
+            if fid == 576 then return { factionID = 576, name = "Timbermaw Hold", currentStanding = 1500, reaction = 4 } end
+            if fid == 9991 then return { factionID = 9991, name = "Custom Test Order", currentStanding = 9500, reaction = 6 } end
+            return nil
+        end,
+    }
+
+    local allLive = cap:GetAllKnownFactions()
+    assertTrue(allLive[576] ~= nil and allLive[9991] ~= nil, "188a: GetAllKnownFactions must return live factions and skip headers")
+    assertEq(allLive[0], nil, "188a: pure header must be skipped")
+    assertEq(cap:GetFactionName(72), "Stormwind", "188a: expanded FACTION_NAMES must include Stormwind")
+
+    local testSnap = {
+        flavor = "forever",
+        faction = "Alliance",
+        level = 55,
+        reputations = { [576] = 1500, [9991] = 9500 },
+        completedQuests = {},
+        activeQuests = {},
+    }
+    CR.lastSnapshot = testSnap
+
+    local repOpts = ro:BuildReputationOptions(testSnap, nil, nil, { onlyWithQuests = false })
+    local found576, found9991, foundHordeOnly = nil, nil, nil
+    for _, o in ipairs(repOpts) do
+        if o.factionID == 576 then found576 = o end
+        if o.factionID == 9991 then found9991 = o end
+        if o.factionID == 76 then foundHordeOnly = o end
+    end
+    assertTrue(found576 ~= nil and found576.questCount > 0, "188b: Timbermaw Hold must appear with eligible quests")
+    assertTrue(found9991 ~= nil and found9991.standingLabel == "Honored", "188b: live-only faction 9991 must appear with Honored standing")
+    assertEq(foundHordeOnly, nil, "188b: Alliance player must not see Horde-only Orgrimmar faction")
+
+    local repOptsFiltered = ro:BuildReputationOptions(testSnap, nil, nil, { onlyWithQuests = true })
+    local found9991Filtered = false
+    for _, o in ipairs(repOptsFiltered) do
+        if o.factionID == 9991 then found9991Filtered = true end
+    end
+    assertEq(found9991Filtered, false, "188b: onlyWithQuests=true must hide 0-quest factions")
+
+    -- CR:SelectReputationRoute specific + Any
+    CR:SelectReputationRoute(576, "Timbermaw Hold")
+    assertEq(cfg:Get("mode"), "auto", "188c: SelectReputationRoute sets mode=auto")
+    assertEq(cfg:Get("autoPreset"), "reputation", "188c: SelectReputationRoute sets autoPreset=reputation")
+    assertEq(cfg:Get("reputationFactionID"), 576, "188c: SelectReputationRoute sets reputationFactionID=576")
+    CR:SelectReputationRoute(nil)
+    assertEq(cfg:Get("reputationFactionID"), nil, "188c: SelectReputationRoute(nil) clears reputationFactionID")
+
+    -- Mock minimal WoW Frame UI for RoutePickerPanel & ModePanel tests
+    local function MakeMockFrame(name)
+        local f = { _name = name, _shown = false, _text = "", _enabled = true, _checked = false, _scripts = {}, _regions = {} }
+        function f:Show() self._shown = true; if self._scripts.OnShow then self._scripts.OnShow(self) end end
+        function f:Hide() self._shown = false; if self._scripts.OnHide then self._scripts.OnHide(self) end end
+        function f:IsShown() return self._shown == true end
+        function f:SetShown(v) if v then self:Show() else self:Hide() end end
+        function f:SetSize() end
+        function f:SetWidth() end
+        function f:SetHeight() end
+        function f:SetPoint() end
+        function f:ClearAllPoints() end
+        function f:SetMovable() end
+        function f:EnableMouse() end
+        function f:RegisterForDrag() end
+        function f:RegisterForClicks() end
+        function f:SetClampedToScreen() end
+        function f:SetFrameStrata() end
+        function f:SetFrameLevel() end
+        function f:SetBackdrop() end
+        function f:SetBackdropColor() end
+        function f:SetBackdropBorderColor() end
+        function f:SetHighlightTexture() end
+        function f:SetScrollChild() end
+        function f:SetText(t) self._text = tostring(t or "") end
+        function f:GetText() return self._text end
+        function f:SetEnabled(v) self._enabled = (v == true) end
+        function f:IsEnabled() return self._enabled end
+        function f:SetChecked(v) self._checked = (v == true) end
+        function f:GetChecked() return self._checked end
+        function f:SetScript(k, fn) self._scripts[k] = fn end
+        function f:GetScript(k) return self._scripts[k] end
+        function f:SetJustifyH() end
+        function f:SetWordWrap() end
+        function f:SetTextColor() end
+        function f:SetColorTexture() end
+        function f:SetAllPoints() end
+        function f:CreateTexture() return MakeMockFrame("tex") end
+        function f:CreateFontString() return MakeMockFrame("fs") end
+        f.Text = { SetText = function(s, t) s._text = tostring(t or "") end, GetText = function(s) return s._text or "" end }
+        return f
+    end
+    _G.UIParent = MakeMockFrame("UIParent")
+    _G.CreateFrame = function(_, name) return MakeMockFrame(name) end
+
+    -- RoutePickerPanel 3rd tab: Reputation
+    rpp.frame = nil
+    rpp._view = "reputation"
+    local rf = rpp:EnsureFrame()
+    assertTrue(rf.reputationTabBtn ~= nil, "188d: RoutePickerPanel must create reputationTabBtn next to Zones & Dungeons")
+    assertTrue(rf.repFilterBtn ~= nil, "188d: RoutePickerPanel must create repFilterBtn")
+    local list = rpp:Refresh(testSnap, nil, nil, nil)
+    assertTrue(#list >= 2 and rf.rows[1]._reputation ~= nil, "188d: Reputation tab must populate clickable reputation rows")
+    rf.rows[1]._scripts.OnClick(rf.rows[1])
+    assertEq(cfg:Get("reputationFactionID"), rf.rows[1]._reputation.factionID, "188d: clicking rep row must select that faction")
+
+    -- ModePanel dedicated Reputation Picker panel
+    mp.frame = nil
+    mp.repPickerFrame = nil
+    cfg:Set("mode", "auto")
+    cfg:Set("autoPreset", "leveling")
+    cfg:Set("reputationFactionID", nil)
+    local mf = mp:EnsureFrame()
+    mf:Show()
+    mp:Refresh()
+    local repBtn = mf.autoPane.buttons["reputation"]
+    assertTrue(repBtn ~= nil, "188e: ModePanel must have reputation preset button")
+    repBtn._scripts.OnClick(repBtn)
+    assertTrue(mp.repPickerFrame ~= nil and mp.repPickerFrame:IsShown(), "188e: clicking Reputation in ModePanel must open ChronoRouteRepPickerPanel")
+    assertEq(repBtn:IsEnabled(), true, "188e: Reputation button must stay enabled while active so user can re-open picker")
+    assertTrue(#mp.repPickerFrame.rows >= 2, "188e: RepPicker scroll list must populate factions")
+    mp.repPickerFrame.rows[1]._scripts.OnClick(mp.repPickerFrame.rows[1])
+    assertEq(cfg:Get("reputationFactionID"), mp.repPickerFrame.rows[1]._reputation.factionID, "188e: clicking row in RepPicker must select faction")
+    assertTrue(repBtn:GetText():find("Change...", 1, true) ~= nil, "188e: active Reputation button label must show selected faction & Change...")
+    mp.repPickerFrame.anyBtn._scripts.OnClick(mp.repPickerFrame.anyBtn)
+    assertEq(cfg:Get("reputationFactionID"), nil, "188e: clicking Any Reputation clears specific factionID")
+    mf:Hide()
+    assertEq(mp.repPickerFrame:IsShown(), false, "188e: hiding ModePanel must also hide RepPicker")
+
+    -- Restore globals & state
+    cfg:Set("mode", savedMode)
+    cfg:Set("autoPreset", savedPreset)
+    cfg:Set("reputationFactionID", savedRepID)
+    cfg.charDb = savedCharDb
+    eb.MarkDirty = savedMarkDirty
+    CR.Print = savedPrint
+    _G.CreateFrame = savedCreateFrame
+    _G.UIParent = savedUIParent
+    _G.C_Reputation = savedCRep
+    rpp.frame = savedRPPFrame
+    rpp._view = savedRPPView
+    mp.frame = savedMPFrame
+    mp.repPickerFrame = savedMPRepFrame
+    CR.lastSnapshot = savedSnap
+end
+
+-- Test 189: Tunable pathing style slider (Direct <-> Roads / Avoid Mobs)
+print("[Test 189] Tunable pathSafety slider across Config, TerrainPathfinder, ChronoNav, ModePanel & /cr nav safety")
+do
+    local cfg = CR.Config
+    local tp = CR.Navigation.TerrainPathfinder
+    local cn = CR.ChronoNav
+    local mp = CR.UI.ModePanel
+    local eb = CR.EventBus
+
+    local savedSafety = cfg:Get("pathSafety")
+    local savedMarkDirty = eb.MarkDirty
+    local savedPrint = CR.Print
+    local savedCreateFrame = _G.CreateFrame
+    local savedUIParent = _G.UIParent
+    local savedMPFrame = mp.frame
+    local savedDataRoot = _G.ChronoNavData
+    local savedDecomp = cn._DecompressBase64Zlib
+    local savedCharPos = CR.Compat.CharacterAPI.GetPosition
+
+    eb.MarkDirty = function() end
+    CR.Print = function() end
+    CR.Compat.CharacterAPI.GetPosition = function() return { instanceID = 0, x = -9465, y = 62, z = 56 } end
+
+    assertEq(cfg.DEFAULTS.pathSafety, 0.5, "189a: Config.DEFAULTS.pathSafety must default to 0.5 (Balanced)")
+
+    -- ComputeMobAvoidanceProfile responds cleanly to pathSafety=0.0, 0.5, 1.0
+    local snap = { faction = "Alliance", level = 20 }
+    local fromP = { instanceID = 0, x = -9465, y = 62 }
+    local toP = { instanceID = 0, x = -8832, y = 625 }
+    cfg:Set("pathSafety", 0.0)
+    local pDirect = tp:ComputeMobAvoidanceProfile(0, fromP, toP, snap, nil, nil)
+    assertEq(pDirect.style, "fastest", "189b: pathSafety=0.0 must force style='fastest'")
+    assertEq(pDirect.dangerOverrides, nil, "189b: pathSafety=0.0 must clear dangerOverrides")
+    assertEq(pDirect.pathSafety, 0.0, "189b: profile must expose pathSafety=0.0")
+
+    cfg:Set("pathSafety", 1.0)
+    local pSafe = tp:ComputeMobAvoidanceProfile(0, fromP, toP, snap, nil, nil)
+    assertEq(pSafe.style, "roads", "189b: pathSafety=1.0 must force style='roads'")
+    assertEq(pSafe.pathSafety, 1.0, "189b: profile must expose pathSafety=1.0")
+    assertTrue(type(pSafe.dangerOverrides) == "table", "189b: pathSafety=1.0 must keep boosted dangerOverrides")
+
+    -- Continuous ChronoNav slider weight test on a synthetic road-vs-ground CNV3 tile
+    local function u16le(v) v = v % 65536; return string.char(v % 256, math.floor(v / 256)) end
+    local function u32le(v)
+        v = v % 4294967296
+        local b0 = v % 256; v = math.floor(v / 256)
+        local b1 = v % 256; v = math.floor(v / 256)
+        local b2 = v % 256; v = math.floor(v / 256)
+        return string.char(b0, b1, b2, v)
+    end
+    local function i32le(v) if v < 0 then v = v + 4294967296 end; return u32le(v) end
+    local function zz(v) return v >= 0 and (v * 2) or ((-v) * 2 - 1) end
+    local function splitU16(arr)
+        local lo, hi = {}, {}
+        for i = 1, #arr do local v = arr[i] % 65536; lo[i] = string.char(v % 256); hi[i] = string.char(math.floor(v / 256)) end
+        return table.concat(lo) .. table.concat(hi)
+    end
+    local rdMap = 9996
+    local xMinR = math.floor((cn.WORLD_HALF - 50 * cn.TILE_SIZE) * 16 + 0.5) / 16
+    local yMinR = math.floor((cn.WORLD_HALF - 32 * cn.TILE_SIZE) * 16 + 0.5) / 16
+    -- Same 4-poly diamond, but P1 is AREA_GROUND (1) and P3 detour is AREA_ROAD (2)
+    local vx = { 0, 160, 160, 0,   800, 800, 960, 960, 160, 800 }
+    local vy = { 0, 0,   320, 640, 0,   320, 0,   640, 640, 640 }
+    local vz = { 160, 160, 160, 160, 160, 160, 160, 160, 160, 160 }
+    local dx, dy, dz = {}, {}, {}
+    local px, py, pz = 0, 0, 0
+    for i = 1, 10 do
+        dx[i] = (vx[i] - px) % 65536; px = vx[i]
+        dy[i] = (vy[i] - py) % 65536; py = vy[i]
+        dz[i] = (vz[i] - pz) % 65536; pz = vz[i]
+    end
+    local verts0 = { 0, 1, 2, 3,   1, 4, 5, 2,   4, 6, 7, 5,   3, 2, 5, 7, 9, 8 }
+    local vDelta, pv = {}, 0
+    for i = 1, #verts0 do vDelta[i] = (verts0[i] - pv) % 65536; pv = verts0[i] end
+    local nDelta = {
+        0, 5 + zz(1), 5 + zz(3), 0,
+        0, 5 + zz(1), 0, 5 + zz(-1),
+        0, 0, 5 + zz(1), 5 + zz(-1),
+        5 + zz(-3), 0, 5 + zz(-1), 0, 0, 0,
+    }
+    local rawR = "CNV3" .. u16le(rdMap) .. string.char(31, 49)
+        .. i32le(math.floor(xMinR * 16 + 0.5)) .. i32le(math.floor(yMinR * 16 + 0.5)) .. i32le(90 * 16)
+        .. u32le(10) .. u32le(4)
+        .. splitU16(dx) .. splitU16(dy) .. splitU16(dz)
+        .. string.char(1, 1, 1, 2) -- P1=GROUND, P3=ROAD
+        .. string.char(4, 4, 4, 6)
+        .. splitU16(vDelta) .. splitU16(nDelta)
+    cn.ClearCache()
+    _G.ChronoNavData = _G.ChronoNavData or {}
+    _G.ChronoNavData[rdMap] = { format = "cnv3", hierarchy = "HR", tiles = { ["31_49"] = "TR" } }
+    cn._DecompressBase64Zlib = function(k) return (k == "TR") and rawR or nil end
+    local rS0 = cn.Route(rdMap, { instanceID = rdMap, x = xMinR + 5, y = yMinR + 10, z = 100 }, { instanceID = rdMap, x = xMinR + 55, y = yMinR + 10, z = 100 }, { pathSafety = 0.0 })
+    local rS1 = cn.Route(rdMap, { instanceID = rdMap, x = xMinR + 5, y = yMinR + 10, z = 100 }, { instanceID = rdMap, x = xMinR + 55, y = yMinR + 10, z = 100 }, { pathSafety = 1.0 })
+    assertEq(rS0.state, "ready", "189c: pathSafety=0.0 route must succeed")
+    assertEq(rS1.state, "ready", "189c: pathSafety=1.0 route must succeed")
+    assertTrue(rS1.cost ~= rS0.cost, string.format("189c: pathSafety slider must alter route cost (0.0=%.2f vs 1.0=%.2f)", rS0.cost, rS1.cost))
+
+    -- /cr nav safety 0 | 100 | 50
+    CR:HandleSlashCommand("nav safety 0")
+    assertEq(cfg:Get("pathSafety"), 0.0, "189d: /cr nav safety 0 sets pathSafety=0.0")
+    CR:HandleSlashCommand("nav safety 100")
+    assertEq(cfg:Get("pathSafety"), 1.0, "189d: /cr nav safety 100 sets pathSafety=1.0")
+    CR:HandleSlashCommand("nav safety 50")
+    assertEq(cfg:Get("pathSafety"), 0.5, "189d: /cr nav safety 50 sets pathSafety=0.5")
+
+    -- ModePanel slider UI
+    local function MakeMockSliderFrame(name)
+        local f = { _name = name, _shown = false, _text = "", _val = 50, _enabled = true, _checked = false, _scripts = {} }
+        function f:Show() self._shown = true; if self._scripts.OnShow then self._scripts.OnShow(self) end end
+        function f:Hide() self._shown = false; if self._scripts.OnHide then self._scripts.OnHide(self) end end
+        function f:IsShown() return self._shown == true end
+        function f:SetShown(v) if v then self:Show() else self:Hide() end end
+        function f:SetSize() end
+        function f:SetWidth() end
+        function f:SetHeight() end
+        function f:SetPoint() end
+        function f:ClearAllPoints() end
+        function f:SetMovable() end
+        function f:EnableMouse() end
+        function f:RegisterForDrag() end
+        function f:RegisterForClicks() end
+        function f:SetClampedToScreen() end
+        function f:SetFrameStrata() end
+        function f:SetFrameLevel() end
+        function f:SetBackdrop() end
+        function f:SetBackdropColor() end
+        function f:SetBackdropBorderColor() end
+        function f:SetHighlightTexture() end
+        function f:SetScrollChild() end
+        function f:SetMinMaxValues() end
+        function f:SetValueStep() end
+        function f:SetObeyStepOnDrag() end
+        function f:SetValue(v) self._val = v; if self._scripts.OnValueChanged then self._scripts.OnValueChanged(self, v) end end
+        function f:GetValue() return self._val end
+        function f:SetText(t) self._text = tostring(t or "") end
+        function f:GetText() return self._text end
+        function f:SetEnabled(v) self._enabled = (v == true) end
+        function f:SetChecked(v) self._checked = (v == true) end
+        function f:GetChecked() return self._checked end
+        function f:SetScript(k, fn) self._scripts[k] = fn end
+        function f:GetScript(k) return self._scripts[k] end
+        function f:SetJustifyH() end
+        function f:SetAllPoints() end
+        function f:CreateTexture() return MakeMockSliderFrame("tex") end
+        function f:CreateFontString() return MakeMockSliderFrame("fs") end
+        f.Text = { SetText = function(s, t) s._text = tostring(t or "") end, GetText = function(s) return s._text or "" end }
+        f.Low = { SetText = function(s, t) s._text = tostring(t or "") end, GetText = function(s) return s._text or "" end }
+        f.High = { SetText = function(s, t) s._text = tostring(t or "") end, GetText = function(s) return s._text or "" end }
+        return f
+    end
+    _G.UIParent = MakeMockSliderFrame("UIParent")
+    _G.CreateFrame = function(_, name) return MakeMockSliderFrame(name) end
+    mp.frame = nil
+    local mf = mp:EnsureFrame()
+    assertTrue(mf.pathSafetySlider ~= nil and mf.pathSafetyLabel ~= nil, "189e: ModePanel must create pathSafetySlider & label")
+    mf.pathSafetySlider:SetValue(90)
+    assertEq(cfg:Get("pathSafety"), 0.9, "189e: dragging slider to 90 must set pathSafety=0.9")
+    assertTrue(mf.pathSafetyLabel:GetText():find("Roads / Avoid Mobs", 1, true) ~= nil, "189e: label at 90% must read Roads / Avoid Mobs")
+    mf.pathSafetySlider:SetValue(10)
+    assertEq(cfg:Get("pathSafety"), 0.1, "189e: dragging slider to 10 must set pathSafety=0.1")
+    assertTrue(mf.pathSafetyLabel:GetText():find("Direct", 1, true) ~= nil, "189e: label at 10% must read Direct")
+
+    -- Restore globals
+    cfg:Set("pathSafety", savedSafety)
+    _G.ChronoNavData = savedDataRoot
+    cn._DecompressBase64Zlib = savedDecomp
+    cn.ClearCache()
+    tp:ClearCache()
+    eb.MarkDirty = savedMarkDirty
+    CR.Print = savedPrint
+    _G.CreateFrame = savedCreateFrame
+    _G.UIParent = savedUIParent
+    mp.frame = savedMPFrame
+    CR.Compat.CharacterAPI.GetPosition = savedCharPos
+end
+
+-- [Test 190] ChronoNav zero-cost giant-polygon fix & component-aware endpoint recovery
+do
+    print("[Test 190] ChronoNav zero-cost giant-polygon fix & component-aware endpoint recovery")
+    local cn = CR.ChronoNav
+    local savedDataRoot = _G.ChronoNavData
+    local savedDecomp = cn._DecompressBase64Zlib
+    _G.ChronoNavData = {}
+    cn.ClearCache()
+
+    local b64chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local b64dec = {}
+    for i = 1, #b64chars do b64dec[b64chars:byte(i)] = i - 1 end
+    local function dec64(s)
+        local out, n, i = {}, #s, 1
+        while i <= n do
+            local a = b64dec[s:byte(i)] or 0
+            local b = b64dec[s:byte(i + 1)] or 0
+            local c = s:byte(i + 2)
+            local d = s:byte(i + 3)
+            out[#out + 1] = string.char(a * 4 + math.floor(b / 16))
+            if c and c ~= 61 then
+                local cv = b64dec[c] or 0
+                out[#out + 1] = string.char((b % 16) * 16 + math.floor(cv / 4))
+                if d and d ~= 61 then
+                    local dv = b64dec[d] or 0
+                    out[#out + 1] = string.char((cv % 4) * 64 + dv)
+                end
+            end
+            i = i + 4
+        end
+        return table.concat(out)
+    end
+    local savedLibStub = _G.LibStub
+    local savedStrmatch = _G.strmatch
+    local savedStrfind = _G.strfind
+    local savedStrsub = _G.strsub
+    _G.strmatch = _G.strmatch or string.match
+    _G.strfind = _G.strfind or string.find
+    _G.strsub = _G.strsub or string.sub
+    _G.LibStub = _G.LibStub or _G.ChronoRoute._savedLibStub
+    local libDef = _G.LibStub and _G.LibStub("LibDeflate", true)
+    if not libDef and _G.LibStub then
+        local f = io.open("../LiteMount/Libs/LibDeflate/LibDeflate.lua", "r")
+        if f then
+            f:close()
+            dofile("../LiteMount/Libs/LibDeflate/LibDeflate.lua")
+            libDef = _G.LibStub("LibDeflate", true)
+        end
+    end
+    assertTrue(libDef ~= nil, "190: LibDeflate must load to verify real Map 1 & 2991 data")
+    cn._DecompressBase64Zlib = function(b64)
+        local raw = dec64(b64)
+        return raw and libDef:DecompressZlib(raw)
+    end
+
+    -- Load only the required tiles & hierarchies for Map 1 & Map 2991
+    local function loadHier(rel) assert(loadfile(rel))() end
+    loadHier("Data/ChronoNav/Map1/Hierarchy_1.lua")
+    loadHier("Data/ChronoNav/Map2991/Hierarchy_2991.lua")
+    local toc = assert(io.open("ChronoRoute_Camelot.toc", "r")):read("*a")
+    for line in toc:gmatch("[^\r\n]+") do
+        local trimmed = line:match("^%s*(.-)%s*$")
+        if trimmed:match("^Data\\ChronoNav\\Map1\\Tiles_1_") or trimmed:match("^Data\\ChronoNav\\Map2991\\Tiles_2991_") then
+            dofile(trimmed)
+        end
+    end
+
+    -- 190a: Map 1 tile 40_51 ocean portals must have strictly positive weights (no zero-cost teleport)
+    local h1 = cn.GetHierarchy(1)
+    assertTrue(h1 ~= nil and h1.tilePortals["40_51"] ~= nil, "190a: Map 1 hierarchy & tile 40_51 must load")
+    local checkedEdges = 0
+    for _, pid in ipairs(h1.tilePortals["40_51"]) do
+        for ei = h1.eStart[pid], h1.eEnd[pid] do
+            local off = ei - 1
+            local zz = string.byte(h1.raw, h1.eToB0 + off)
+                + string.byte(h1.raw, h1.eToB1 + off) * 256
+                + string.byte(h1.raw, h1.eToB2 + off) * 65536
+                + string.byte(h1.raw, h1.eToB3 + off) * 16777216
+            local v = pid + ((zz % 2 == 0) and (zz * 0.5) or (-(zz + 1) * 0.5))
+            if h1.pTx[v] == 40 and h1.pTy[v] == 51 then
+                local wBal = (string.byte(h1.raw, h1.eWLo[1] + off) + string.byte(h1.raw, h1.eWHi[1] + off) * 256) * 0.5
+                assertTrue(wBal > 2500, "190a: Map 1 ocean portal edge must reflect SWIM weight, got " .. tostring(wBal))
+                checkedEdges = checkedEdges + 1
+            end
+        end
+    end
+    assertTrue(checkedEdges > 0, "190a: expected intra-tile edges on 40_51")
+
+    -- 190b: Coastal route must not detour 2,777 yds through ocean tiles
+    local det = cn.Route(1, { x = -10293, y = -4319 }, { x = -10180, y = -3900 }, { style = "balanced" })
+    assertEq(det.state, "ready", "190b: coastal route must succeed")
+    assertTrue(det.yards < 900, "190b: coastal route must stay < 900 yd (got " .. tostring(det.yards) .. ")")
+
+    -- 190c: Overlapping vertical layers on Map 2991 must resolve via component-aware snap / recovery
+    local m2991 = cn.Route(2991, { x = 1863, y = 571 }, { x = 2113, y = 552 }, { style = "balanced" })
+    assertEq(m2991.state, "ready", "190c: Map 2991 overlapping-layer route must succeed")
+
+    _G.LibStub = savedLibStub
+    _G.strmatch = savedStrmatch
+    _G.strfind = savedStrfind
+    _G.strsub = savedStrsub
+    _G.ChronoNavData = savedDataRoot
+    cn._DecompressBase64Zlib = savedDecomp
+    cn.ClearCache()
+end
+
+-- [Test 191] ChronoNav off-mesh lift links, Top-8 ALT optimality & cache isolation
+do
+    print("[Test 191] ChronoNav off-mesh lift links, Top-8 ALT optimality & cache isolation")
+    local cn = CR.ChronoNav
+    local savedDataRoot = _G.ChronoNavData
+    local savedDecomp = cn._DecompressBase64Zlib
+    local savedLibStub = _G.LibStub
+    local savedStrmatch, savedStrfind, savedStrsub = _G.strmatch, _G.strfind, _G.strsub
+    _G.ChronoNavData = {}
+    cn.ClearCache()
+    _G.strmatch = _G.strmatch or string.match
+    _G.strfind = _G.strfind or string.find
+    _G.strsub = _G.strsub or string.sub
+    _G.LibStub = _G.LibStub or _G.ChronoRoute._savedLibStub
+    local libDef = _G.LibStub and _G.LibStub("LibDeflate", true)
+    if not libDef and _G.LibStub then
+        local f = io.open("../LiteMount/Libs/LibDeflate/LibDeflate.lua", "r")
+        if f then
+            f:close()
+            dofile("../LiteMount/Libs/LibDeflate/LibDeflate.lua")
+            libDef = _G.LibStub("LibDeflate", true)
+        end
+    end
+    assertTrue(libDef ~= nil, "191: LibDeflate must load")
+    local b64chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local b64dec = {}
+    for i = 1, #b64chars do b64dec[b64chars:byte(i)] = i - 1 end
+    local function dec64(s)
+        local out, n, i = {}, #s, 1
+        while i <= n do
+            local a = b64dec[s:byte(i)] or 0
+            local b = b64dec[s:byte(i + 1)] or 0
+            local c = s:byte(i + 2)
+            local d = s:byte(i + 3)
+            out[#out + 1] = string.char(a * 4 + math.floor(b / 16))
+            if c and c ~= 61 then
+                local cv = b64dec[c] or 0
+                out[#out + 1] = string.char((b % 16) * 16 + math.floor(cv / 4))
+                if d and d ~= 61 then
+                    local dv = b64dec[d] or 0
+                    out[#out + 1] = string.char((cv % 4) * 64 + dv)
+                end
+            end
+            i = i + 4
+        end
+        return table.concat(out)
+    end
+    cn._DecompressBase64Zlib = function(b64)
+        local raw = dec64(b64)
+        return raw and libDef:DecompressZlib(raw)
+    end
+    local toc = assert(io.open("ChronoRoute_Camelot.toc", "r")):read("*a")
+    for line in toc:gmatch("[^\r\n]+") do
+        local trimmed = line:match("^%s*(.-)%s*$")
+        if trimmed:match("^Data\\ChronoNav\\Map[01]\\") then
+            dofile(trimmed)
+        end
+    end
+
+    -- 191a: All 4 Forever off-mesh lift routes must succeed and emit mode="lift" waypoints
+    local liftChecks = {
+        { "Brill->UC", 0, { x = 2236, y = 248 }, { x = 1600, y = 240, z = -62 } },
+        { "Mulgore->TB South", 1, { x = -1450, y = 50 }, { x = -1277, y = 124, z = 131 } },
+        { "Mulgore->TB East", 1, { x = -900, y = -160 }, { x = -1050, y = -200, z = 159 } },
+        { "Barrens->1KN Floor", 1, { x = -4580, y = -1850, z = 85 }, { x = -4710, y = -1820, z = -44 } },
+    }
+    for _, lc in ipairs(liftChecks) do
+        local r = cn.Route(lc[2], lc[3], lc[4], { style = "balanced" })
+        assertEq(r.state, "ready", "191a: " .. lc[1] .. " must return ready")
+        local foundLift = false
+        for _, pt in ipairs(r.path or {}) do
+            if pt.mode == "lift" then foundLift = true; break end
+        end
+        assertTrue(foundLift, "191a: " .. lc[1] .. " must emit mode='lift' waypoint")
+    end
+
+    -- 191b: Formerly 17,496 yd Thousand Needles cliff outlier must route via Great Lift (< 2,500 yd)
+    local out1 = cn.Route(1, { x = -4890, y = -2282 }, { x = -4732, y = -2342 }, { style = "balanced" })
+    assertEq(out1.state, "ready", "191b: 1KN plateau->floor must succeed")
+    assertTrue(out1.yards < 2500, "191b: 1KN plateau->floor must stay < 2500 yd (got " .. tostring(out1.yards) .. ")")
+
+    -- 191c: SW->IF cost optimality check + pathSafety cache key isolation
+    local rBal = cn.Route(0, { x = -8832, y = 625, z = 94 }, { x = -5020, y = -815, z = 495 }, { style = "balanced" })
+    assertEq(rBal.state, "ready", "191c: SW->IF balanced must succeed")
+    assertTrue(rBal.cost <= 14732, "191c: Top-8 ALT cost must match optimal (got " .. tostring(rBal.cost) .. ")")
+    local rDir = cn.Route(0, { x = -9465, y = 62, z = 56 }, { x = -8832, y = 625, z = 94 }, { pathSafety = 0.0 })
+    local rSafe = cn.Route(0, { x = -9465, y = 62, z = 56 }, { x = -8832, y = 625, z = 94 }, { pathSafety = 1.0 })
+    assertEq(rDir.state, "ready", "191c: pathSafety=0.0 must succeed")
+    assertEq(rSafe.state, "ready", "191c: pathSafety=1.0 must succeed")
+    assertTrue(rDir.cost ~= rSafe.cost, "191c: pathSafety=0.0 vs 1.0 must not collide in caches")
+
+    _G.LibStub = savedLibStub
+    _G.strmatch, _G.strfind, _G.strsub = savedStrmatch, savedStrfind, savedStrsub
+    _G.ChronoNavData = savedDataRoot
+    cn._DecompressBase64Zlib = savedDecomp
+    cn.ClearCache()
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

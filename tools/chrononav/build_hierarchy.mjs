@@ -24,13 +24,46 @@ const __filename = fileURLToPath(import.meta.url);
 const TILES_ROOT = path.join(path.dirname(__filename), "out", "tiles");
 const HIER_ROOT = path.join(path.dirname(__filename), "out", "hierarchy");
 
+export const AREA_LIFT = 6;
 export const STYLE_NAMES = ["balanced", "roads", "fastest", "waterWalk"];
 export const STYLE_COSTS = {
-    balanced: { [AREA_GROUND]: 1.0, [AREA_ROAD]: 0.8, [AREA_ROUGH]: 1.8, [AREA_SHALLOW]: 1.3, [AREA_SWIM]: 3.0 },
-    roads:    { [AREA_GROUND]: 1.3, [AREA_ROAD]: 0.5, [AREA_ROUGH]: 3.0, [AREA_SHALLOW]: 1.6, [AREA_SWIM]: 3.5 },
-    fastest:  { [AREA_GROUND]: 1.0, [AREA_ROAD]: 1.0, [AREA_ROUGH]: 1.15, [AREA_SHALLOW]: 1.05, [AREA_SWIM]: 3.0 },
+    balanced: { [AREA_GROUND]: 1.0, [AREA_ROAD]: 0.8, [AREA_ROUGH]: 1.8, [AREA_SHALLOW]: 1.6, [AREA_SWIM]: 9.0 },
+    roads:    { [AREA_GROUND]: 1.3, [AREA_ROAD]: 0.5, [AREA_ROUGH]: 3.0, [AREA_SHALLOW]: 1.9, [AREA_SWIM]: 11.0 },
+    fastest:  { [AREA_GROUND]: 1.0, [AREA_ROAD]: 1.0, [AREA_ROUGH]: 1.15, [AREA_SHALLOW]: 1.2, [AREA_SWIM]: 8.0 },
     waterWalk:{ [AREA_GROUND]: 1.0, [AREA_ROAD]: 0.8, [AREA_ROUGH]: 1.8, [AREA_SHALLOW]: 1.0, [AREA_SWIM]: 1.0 },
 };
+
+// Clean-room Forever off-mesh lift connections (probed directly from our CNV3 tiles).
+// Tagged with AREA_LIFT (6) so Engine.lua emits mode="lift" waypoints with zero CNH1 format break.
+const OFF_MESH_LINKS = {
+    0: [
+        { name: "Undercity Courtyard -> Lower Ring", tileA: "31_28", a: [1866.2, 272.4, 61.9], tileB: "31_28", b: [1649.3, 243.8, -61.8], rideSec: 18, cost: 140 },
+        { name: "Undercity Lift Lobby -> Lower Ring", tileA: "31_28", a: [1627.8, 234.4, 63.4], tileB: "31_28", b: [1649.3, 243.8, -61.8], rideSec: 18, cost: 140 },
+    ],
+    1: [
+        { name: "Thunder Bluff East Lift", tileA: "32_33", a: [-980.8, -175.8, 32.3], tileB: "32_33", b: [-1025.9, -199.3, 159.2], rideSec: 20, cost: 150 },
+        { name: "Thunder Bluff South Lift", tileA: "31_34", a: [-1360.0, 1.1, 47.1], tileB: "31_34", b: [-1239.3, 28.7, 128.5], rideSec: 20, cost: 150 },
+        { name: "Thousand Needles Great Lift", tileA: "35_40", a: [-4643.8, -1835.1, 85.7], tileB: "35_40", b: [-4669.7, -1817.9, -44.3], rideSec: 22, cost: 160 },
+    ],
+};
+
+function findClosestPoly3D(tile, centers, hx, hy, hz, maxZDiff = 18) {
+    let best = -1;
+    let bestScore = Infinity;
+    for (let pi = 0; pi < tile.polys.length; pi++) {
+        const cx = centers[pi * 3];
+        const cy = centers[pi * 3 + 1];
+        const cz = centers[pi * 3 + 2];
+        const dz = Math.abs(cz - hz);
+        if (dz > maxZDiff) continue;
+        const score = Math.hypot(cx - hx, cy - hy) + dz * 2.0;
+        if (score < bestScore) {
+            bestScore = score;
+            best = pi;
+        }
+    }
+    return best;
+}
 
 class MinHeap {
     constructor() { this.k = []; this.v = []; }
@@ -98,7 +131,44 @@ function extractBorderEdges(tile) {
     return sides;
 }
 
-function intraTileDijkstra(tile, centers, srcPoly, weights) {
+function buildTileGeomMeta(tile, centers) {
+    const { verts, polys } = tile;
+    const np = polys.length;
+    const polyRadius = new Float32Array(np);
+    const edgeMids = new Array(np);
+    for (let pi = 0; pi < np; pi++) {
+        const p = polys[pi];
+        const k = p.v.length;
+        const cx = centers[pi * 3];
+        const cy = centers[pi * 3 + 1];
+        let maxR = 0;
+        for (let ei = 0; ei < k; ei++) {
+            const vi = p.v[ei] * 3;
+            const wx = tile.xMin + verts[vi] / QUANT_SCALE;
+            const wy = tile.yMin + verts[vi + 1] / QUANT_SCALE;
+            const r = Math.hypot(wx - cx, wy - cy);
+            if (r > maxR) maxR = r;
+        }
+        polyRadius[pi] = maxR;
+
+        const mids = new Array(k);
+        for (let ei = 0; ei < k; ei++) {
+            const v = p.n[ei];
+            if (v === NULL_NEIGHBOR || v >= 0x8000) continue;
+            const a = p.v[ei] * 3;
+            const b = p.v[(ei + 1) % k] * 3;
+            mids[ei] = [
+                tile.xMin + (verts[a] + verts[b]) * 0.5 / QUANT_SCALE,
+                tile.yMin + (verts[a + 1] + verts[b + 1]) * 0.5 / QUANT_SCALE,
+                tile.zMin + (verts[a + 2] + verts[b + 2]) * 0.5 / QUANT_SCALE,
+            ];
+        }
+        edgeMids[pi] = mids;
+    }
+    return { polyRadius, edgeMids };
+}
+
+function intraTileDijkstra(tile, centers, edgeMids, srcPoly, weights) {
     const np = tile.polys.length;
     const dist = new Float64Array(np);
     dist.fill(Infinity);
@@ -109,6 +179,7 @@ function intraTileDijkstra(tile, centers, srcPoly, weights) {
         const [d, u] = heap.pop();
         if (d > dist[u]) continue;
         const p = tile.polys[u];
+        const mids = edgeMids[u];
         const ux = centers[u * 3], uy = centers[u * 3 + 1], uz = centers[u * 3 + 2];
         const wu = weights[p.area] ?? 1.0;
         for (let i = 0; i < p.n.length; i++) {
@@ -116,8 +187,58 @@ function intraTileDijkstra(tile, centers, srcPoly, weights) {
             if (v === NULL_NEIGHBOR || v >= 0x8000) continue;
             const vp = tile.polys[v];
             const wv = weights[vp.area] ?? 1.0;
-            const stepLen = Math.hypot(centers[v * 3] - ux, centers[v * 3 + 1] - uy, (centers[v * 3 + 2] - uz) * 0.5);
-            const nd = d + stepLen * (wu + wv) * 0.5;
+            const mid = mids[i];
+            const d1 = Math.hypot(mid[0] - ux, mid[1] - uy, (mid[2] - uz) * 0.5);
+            const d2 = Math.hypot(centers[v * 3] - mid[0], centers[v * 3 + 1] - mid[1], (centers[v * 3 + 2] - mid[2]) * 0.5);
+            const nd = d + d1 * wu + d2 * wv;
+            if (nd < dist[v]) {
+                dist[v] = nd;
+                heap.push(nd, v);
+            }
+        }
+    }
+    return dist;
+}
+
+function intraTileDijkstraFromPoint(tile, centers, edgeMids, srcPoly, sx, sy, sz, weights) {
+    const np = tile.polys.length;
+    const dist = new Float64Array(np);
+    dist.fill(Infinity);
+    dist[srcPoly] = 0;
+    const heap = new MinHeap();
+    const sp = tile.polys[srcPoly];
+    const sMids = edgeMids[srcPoly];
+    const wSrc = weights[sp.area] ?? 1.0;
+    for (let i = 0; i < sp.n.length; i++) {
+        const v = sp.n[i];
+        if (v === NULL_NEIGHBOR || v >= 0x8000) continue;
+        const vp = tile.polys[v];
+        const wv = weights[vp.area] ?? 1.0;
+        const mid = sMids[i];
+        const d1 = Math.hypot(mid[0] - sx, mid[1] - sy, (mid[2] - sz) * 0.5);
+        const d2 = Math.hypot(centers[v * 3] - mid[0], centers[v * 3 + 1] - mid[1], (centers[v * 3 + 2] - mid[2]) * 0.5);
+        const nd = d1 * wSrc + d2 * wv;
+        if (nd < dist[v]) {
+            dist[v] = nd;
+            heap.push(nd, v);
+        }
+    }
+    while (heap.size > 0) {
+        const [d, u] = heap.pop();
+        if (d > dist[u]) continue;
+        const p = tile.polys[u];
+        const mids = edgeMids[u];
+        const ux = centers[u * 3], uy = centers[u * 3 + 1], uz = centers[u * 3 + 2];
+        const wu = weights[p.area] ?? 1.0;
+        for (let i = 0; i < p.n.length; i++) {
+            const v = p.n[i];
+            if (v === NULL_NEIGHBOR || v >= 0x8000) continue;
+            const vp = tile.polys[v];
+            const wv = weights[vp.area] ?? 1.0;
+            const mid = mids[i];
+            const d1 = Math.hypot(mid[0] - ux, mid[1] - uy, (mid[2] - uz) * 0.5);
+            const d2 = Math.hypot(centers[v * 3] - mid[0], centers[v * 3 + 1] - mid[1], (centers[v * 3 + 2] - mid[2]) * 0.5);
+            const nd = d + d1 * wu + d2 * wv;
             if (nd < dist[v]) {
                 dist[v] = nd;
                 heap.push(nd, v);
@@ -246,49 +367,188 @@ function buildHierarchy(mapId) {
         if (tiles.has(tkW)) stitchSeam(tk, sidesA[2], tkW, borderEdges.get(tkW)[3], false);
     }
 
-    // Build adjacency list: seam edges + 4-style intra-tile portal edges
-    const adj = Array.from({ length: portals.length }, () => []);
+    // 1b. Inject clean-room off-mesh lift links BEFORE intra-tile Dijkstra so lifts connect to tile portals
+    const liftLinks = OFF_MESH_LINKS[mapId] || [];
+    const liftEdges = [];
+    for (const link of liftLinks) {
+        const tileA = tiles.get(link.tileA);
+        const tileB = tiles.get(link.tileB);
+        if (!tileA || !tileB) continue;
+        const cA = tileCenters.get(link.tileA);
+        const cB = tileCenters.get(link.tileB);
+        const pA = findClosestPoly3D(tileA, cA, link.a[0], link.a[1], link.a[2], 18);
+        const pB = findClosestPoly3D(tileB, cB, link.b[0], link.b[1], link.b[2], 18);
+        if (pA < 0 || pB < 0) {
+            console.warn(`WARNING: Could not resolve lift link "${link.name}" on Map ${mapId}`);
+            continue;
+        }
+        const idA = portals.length;
+        portals.push({ id: idA, tileKey: link.tileA, poly: pA, x: cA[pA * 3], y: cA[pA * 3 + 1], z: cA[pA * 3 + 2], area: AREA_LIFT });
+        tilePortals.get(link.tileA).push(idA);
+        const idB = portals.length;
+        portals.push({ id: idB, tileKey: link.tileB, poly: pB, x: cB[pB * 3], y: cB[pB * 3 + 1], z: cB[pB * 3 + 2], area: AREA_LIFT });
+        tilePortals.get(link.tileB).push(idB);
+        liftEdges.push([idA, idB, link.cost]);
+    }
+
+    // Build adjacency list: seam edges + lift edges + 4-style intra-tile portal edges
+    let adj = Array.from({ length: portals.length }, () => []);
     for (const [a, b, w] of seamEdges) {
         const ws = [w, w, w, w];
         adj[a].push({ to: b, ws, seam: true });
         adj[b].push({ to: a, ws, seam: true });
     }
+    for (const [a, b, w] of liftEdges) {
+        const ws = [w, w, w, w];
+        adj[a].push({ to: b, ws, lift: true });
+        adj[b].push({ to: a, ws, lift: true });
+    }
 
+    const LARGE_POLY_R = 25;
+    const minStyleW = STYLE_NAMES.map((name) => Math.min(...Object.values(STYLE_COSTS[name])));
     let intraEdgeCount = 0;
+    let zeroWeightAnomalies = 0;
     for (const [tk, pList] of tilePortals) {
         if (pList.length < 2) continue;
         const tile = tiles.get(tk);
         const centers = tileCenters.get(tk);
+        const { polyRadius, edgeMids } = buildTileGeomMeta(tile, centers);
         const uniqPolys = [...new Set(pList.map((pid) => portals[pid].poly))];
-        const distByStyle = new Map();
+        const smallPolys = uniqPolys.filter((sp) => polyRadius[sp] <= LARGE_POLY_R);
+        const largePortals = pList.filter((pid) => polyRadius[portals[pid].poly] > LARGE_POLY_R);
+        const distByStyle = new Array(STYLE_NAMES.length);
+        const portalDistByStyle = new Array(STYLE_NAMES.length);
         for (let si = 0; si < STYLE_NAMES.length; si++) {
             const weights = STYLE_COSTS[STYLE_NAMES[si]];
-            const map = new Map();
-            for (const sp of uniqPolys) map.set(sp, intraTileDijkstra(tile, centers, sp, weights));
-            distByStyle.set(si, map);
+            const pMap = new Map();
+            for (const sp of smallPolys) pMap.set(sp, intraTileDijkstra(tile, centers, edgeMids, sp, weights));
+            distByStyle[si] = pMap;
+            const ptMap = new Map();
+            for (const pid of largePortals) {
+                const pt = portals[pid];
+                ptMap.set(pid, intraTileDijkstraFromPoint(tile, centers, edgeMids, pt.poly, pt.x, pt.y, pt.z, weights));
+            }
+            portalDistByStyle[si] = ptMap;
         }
+        const computePairCost = (si, pA, pB) => {
+            const weights = STYLE_COSTS[STYLE_NAMES[si]];
+            const euclid3D = Math.hypot(pA.x - pB.x, pA.y - pB.y, (pA.z - pB.z) * 0.5);
+            if (pA.poly === pB.poly) {
+                const paArea = tile.polys[pA.poly].area;
+                return Math.max(euclid3D * (weights[paArea] ?? 1.0), euclid3D * minStyleW[si]);
+            }
+            const distVec = polyRadius[pA.poly] > LARGE_POLY_R
+                ? portalDistByStyle[si].get(pA.id)
+                : distByStyle[si].get(pA.poly);
+            let d = distVec[pB.poly];
+            if (!Number.isFinite(d)) return Infinity;
+            if (polyRadius[pB.poly] > LARGE_POLY_R) {
+                const pb = tile.polys[pB.poly];
+                const bMids = edgeMids[pB.poly];
+                const wb = weights[pb.area] ?? 1.0;
+                const wa = weights[tile.polys[pA.poly].area] ?? 1.0;
+                let refined = Infinity;
+                for (let ei = 0; ei < pb.n.length; ei++) {
+                    const u = pb.n[ei];
+                    if (u === NULL_NEIGHBOR || u >= 0x8000) continue;
+                    const mid = bMids[ei];
+                    const dMidB = Math.hypot(pB.x - mid[0], pB.y - mid[1], (pB.z - mid[2]) * 0.5) * wb;
+                    if (u === pA.poly) {
+                        const cand = Math.hypot(mid[0] - pA.x, mid[1] - pA.y, (mid[2] - pA.z) * 0.5) * wa + dMidB;
+                        if (cand < refined) refined = cand;
+                    } else if (Number.isFinite(distVec[u])) {
+                        const wu = weights[tile.polys[u].area] ?? 1.0;
+                        const cand = distVec[u]
+                            + Math.hypot(mid[0] - centers[u * 3], mid[1] - centers[u * 3 + 1], (mid[2] - centers[u * 3 + 2]) * 0.5) * wu
+                            + dMidB;
+                        if (cand < refined) refined = cand;
+                    }
+                }
+                if (Number.isFinite(refined)) d = refined;
+            }
+            const floorW = euclid3D * minStyleW[si];
+            return d < floorW ? floorW : d;
+        };
         for (let i = 0; i < pList.length; i++) {
             const pA = portals[pList[i]];
             for (let j = i + 1; j < pList.length; j++) {
                 const pB = portals[pList[j]];
-                const d0 = distByStyle.get(0).get(pA.poly)[pB.poly];
+                const d0 = computePairCost(0, pA, pB);
                 if (!Number.isFinite(d0)) continue;
                 const ws = [
                     Number(d0.toFixed(1)),
-                    Number(distByStyle.get(1).get(pA.poly)[pB.poly].toFixed(1)),
-                    Number(distByStyle.get(2).get(pA.poly)[pB.poly].toFixed(1)),
-                    Number(distByStyle.get(3).get(pA.poly)[pB.poly].toFixed(1)),
+                    Number(computePairCost(1, pA, pB).toFixed(1)),
+                    Number(computePairCost(2, pA, pB).toFixed(1)),
+                    Number(computePairCost(3, pA, pB).toFixed(1)),
                 ];
+                const e3 = Math.hypot(pA.x - pB.x, pA.y - pB.y, (pA.z - pB.z) * 0.5);
+                if (e3 > 0.5 && (ws[0] <= 0 || ws[1] <= 0 || ws[2] <= 0 || ws[3] <= 0)) zeroWeightAnomalies++;
                 adj[pA.id].push({ to: pB.id, ws });
                 adj[pB.id].push({ to: pA.id, ws });
                 intraEdgeCount++;
             }
         }
     }
+    if (zeroWeightAnomalies > 0) {
+        console.warn(`WARNING: Map ${mapId} has ${zeroWeightAnomalies} zero-weight intra-tile portal edges!`);
+    }
 
-    // 3. 16-landmark Farthest-Point ALT table (provably admissible: min weight across all 4 styles!)
+    // 2b. Prune tiny isolated cliff/roof portal components (size < 6 with no lift portals)
+    let prunedIsolatedPortals = 0;
+    {
+        const rawN = portals.length;
+        const compOf = new Int32Array(rawN);
+        compOf.fill(-1);
+        const keepComp = [];
+        let cid = 0;
+        for (let i = 0; i < rawN; i++) {
+            if (compOf[i] !== -1) continue;
+            compOf[i] = cid;
+            const q = [i];
+            let hasLift = portals[i].area === AREA_LIFT;
+            for (let qi = 0; qi < q.length; qi++) {
+                const u = q[qi];
+                for (const e of adj[u]) {
+                    const v = e.to;
+                    if (compOf[v] === -1) {
+                        compOf[v] = cid;
+                        q.push(v);
+                        if (portals[v].area === AREA_LIFT) hasLift = true;
+                    }
+                }
+            }
+            keepComp.push(q.length >= 6 || hasLift);
+            cid++;
+        }
+        const oldToNew = new Int32Array(rawN);
+        oldToNew.fill(-1);
+        const keptPortals = [];
+        for (let i = 0; i < rawN; i++) {
+            if (keepComp[compOf[i]]) {
+                oldToNew[i] = keptPortals.length;
+                keptPortals.push({ ...portals[i], id: keptPortals.length });
+            } else {
+                prunedIsolatedPortals++;
+            }
+        }
+        const keptAdj = Array.from({ length: keptPortals.length }, () => []);
+        for (let i = 0; i < rawN; i++) {
+            const ni = oldToNew[i];
+            if (ni === -1) continue;
+            for (const e of adj[i]) {
+                const nv = oldToNew[e.to];
+                if (nv !== -1) keptAdj[ni].push({ ...e, to: nv });
+            }
+        }
+        portals.length = 0;
+        for (const p of keptPortals) portals.push(p);
+        adj = keptAdj;
+    }
+
+    // 3. 16-landmark Farthest-Point ALT table baked using `balanced` (style 0) weights!
+    // Engine.lua scales by provably admissible area-weight ratio alpha: balanced=1.0, roads=0.625, fastest=0.638.
     const nP = portals.length;
-    const minAdj = adj.map((list) => list.map((e) => [e.to, Math.min(...e.ws)]));
+    const balAdj = adj.map((list) => list.map((e) => [e.to, e.ws[0]]));
     function portalDijkstra(src) {
         const dist = new Float64Array(nP);
         dist.fill(Infinity);
@@ -299,7 +559,7 @@ function buildHierarchy(mapId) {
         while (h.size > 0) {
             const [d, u] = h.pop();
             if (d > dist[u]) continue;
-            for (const [v, w] of minAdj[u]) {
+            for (const [v, w] of balAdj[u]) {
                 const nd = d + w;
                 if (nd < dist[v]) { dist[v] = nd; h.push(nd, v); }
             }
@@ -311,9 +571,29 @@ function buildHierarchy(mapId) {
     const landmarks = [];
     const landmarkDists = [];
     if (nP > 0) {
-        let seed = 0, bestDeg = -1;
+        // Pick seed in the LARGEST connected component so landmarks always span the main continent
+        const seen = new Uint8Array(nP);
+        let mainCompNodes = [];
         for (let i = 0; i < nP; i++) {
-            if (minAdj[i].length > bestDeg) { bestDeg = minAdj[i].length; seed = i; }
+            if (seen[i]) continue;
+            seen[i] = 1;
+            const q = [i];
+            for (let qi = 0; qi < q.length; qi++) {
+                for (const [v] of balAdj[q[qi]]) {
+                    if (!seen[v]) { seen[v] = 1; q.push(v); }
+                }
+            }
+            if (q.length > mainCompNodes.length) mainCompNodes = q;
+        }
+        const mainLandNodes = mainCompNodes.filter((u) => {
+            const a = portals[u].area;
+            return a === AREA_GROUND || a === AREA_ROAD;
+        });
+        const lmPool = mainLandNodes.length >= numLandmarks ? mainLandNodes : mainCompNodes;
+        let seed = lmPool[0] ?? 0;
+        let bestDeg = -1;
+        for (const u of lmPool) {
+            if (balAdj[u].length > bestDeg) { bestDeg = balAdj[u].length; seed = u; }
         }
         const minDistToLM = new Float32Array(nP);
         minDistToLM.fill(Infinity);
@@ -321,7 +601,7 @@ function buildHierarchy(mapId) {
             let pick = seed;
             if (li > 0) {
                 let farD = -1;
-                for (let i = 0; i < nP; i++) {
+                for (const i of lmPool) {
                     if (Number.isFinite(minDistToLM[i]) && minDistToLM[i] > farD) {
                         farD = minDistToLM[i]; pick = i;
                     }
@@ -341,7 +621,7 @@ function buildHierarchy(mapId) {
     let shortcuts = 0;
     const MAX_CCH_NODES = 16000;
     if (nP <= MAX_CCH_NODES) {
-        const cchSets = minAdj.map((list, i) => {
+        const cchSets = balAdj.map((list, i) => {
             const s = new Set();
             for (const [v] of list) if (v !== i) s.add(v);
             return s;
@@ -392,6 +672,7 @@ function buildHierarchy(mapId) {
 
     console.log(
         `Hierarchy Map ${mapId}: tiles=${tiles.size} rawOverlaps=${rawOverlapCount} -> mergedPortals=${nP} ` +
+        `(prunedIsolated=${prunedIsolatedPortals}, lifts=${liftEdges.length}) ` +
         `seamEdges=${seamEdges.length} intraEdges=${intraEdgeCount} landmarks=${landmarks.length} cchShortcuts=${shortcuts} (${ms}ms)`
     );
     return out;

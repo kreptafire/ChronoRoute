@@ -4,9 +4,12 @@
 -- Usage: lua.exe tools/ml/export_sim_env.lua [--out=path/to/world_sim_env.json]
 
 local outPath = nil
+local geodesicOverride = nil
 for _, a in ipairs(arg or {}) do
     local m = tostring(a):match("^%-%-out=(.+)$")
     if m then outPath = m end
+    local g = tostring(a):match("^%-%-geodesic=(.+)$")
+    if g then geodesicOverride = g end
 end
 if not outPath then
     outPath = (os.getenv("TEMP") or os.getenv("TMP") or "/tmp") .. "/chronoroute_world_sim_env.json"
@@ -49,8 +52,12 @@ for line in tocContent:gmatch("[^\r\n]+") do
     local trimmed = line:match("^%s*(.-)%s*$")
     if trimmed ~= "" and trimmed:sub(1, 1) ~= "#" then
         local norm = trimmed:gsub("\\", "/")
-        if norm:match("%.lua$") then
-            LoadFile(norm)
+        if norm:match("%.lua$") and not norm:match("^Data/ChronoNav/") then
+            if geodesicOverride and norm == "Data/GeodesicGraph_Forever.lua" then
+                LoadFile(geodesicOverride)
+            else
+                LoadFile(norm)
+            end
         end
     end
 end

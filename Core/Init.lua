@@ -411,6 +411,67 @@ function CR:StartFactionRepRoute(factionID, factionName, targetStanding, returnD
     return true
 end
 
+function CR:SelectReputationRoute(factionID, factionName)
+    self.Config:Init()
+    local cap = self.Compat and self.Compat.CharacterAPI
+    local fid = tonumber(factionID)
+    if fid and fid > 0 then
+        local fName = factionName or (cap and cap.GetFactionName and cap:GetFactionName(fid)) or ("Faction " .. tostring(fid))
+        self.Config:ClearTargets()
+        if self.Config.ClearPreferredStartZone then self.Config:ClearPreferredStartZone() end
+        if self.Config.ClearCommittedPlan then self.Config:ClearCommittedPlan() end
+        if self.Automation and self.Automation.MapPOIRouting and self.Automation.MapPOIRouting.HasActivePOI and self.Automation.MapPOIRouting:HasActivePOI() then
+            self.Automation.MapPOIRouting:ClearTargetPOI("select_reputation", true)
+        end
+        self.Config:Set("mode", "auto")
+        self.Config:Set("autoPreset", "reputation")
+        self.Config:Set("reputationFactionID", fid)
+        if self.Config.charDb then
+            self.Config.charDb.repFarmGoal = {
+                factionID = fid,
+                factionName = fName,
+                targetStanding = 42000,
+            }
+        end
+        if self.EventBus then
+            self.EventBus.activeJob = nil
+            self.EventBus._lastSteerKey = nil
+        end
+        self:Print(string.format("Routing for reputation: %s.", fName))
+    else
+        self.Config:ClearTargets()
+        if self.Config.ClearPreferredStartZone then self.Config:ClearPreferredStartZone() end
+        if self.Config.ClearCommittedPlan then self.Config:ClearCommittedPlan() end
+        if self.Automation and self.Automation.MapPOIRouting and self.Automation.MapPOIRouting.HasActivePOI and self.Automation.MapPOIRouting:HasActivePOI() then
+            self.Automation.MapPOIRouting:ClearTargetPOI("select_reputation", true)
+        end
+        self.Config:Set("mode", "auto")
+        self.Config:Set("autoPreset", "reputation")
+        self.Config:Set("reputationFactionID", nil)
+        if self.Config.charDb then
+            self.Config.charDb.repFarmGoal = nil
+        end
+        if self.EventBus then
+            self.EventBus.activeJob = nil
+            self.EventBus._lastSteerKey = nil
+        end
+        self:Print("Routing for all reputations (any faction).")
+    end
+    if self.EventBus and self.EventBus.MarkDirty then
+        self.EventBus:MarkDirty("select_reputation", true)
+    end
+    if self.UI and self.UI.ModePanel and self.UI.ModePanel.frame and self.UI.ModePanel.frame.IsShown and self.UI.ModePanel.frame:IsShown() then
+        self.UI.ModePanel:Refresh()
+    end
+    if self.UI and self.UI.RoutePickerPanel and self.UI.RoutePickerPanel.frame and self.UI.RoutePickerPanel.frame.IsShown and self.UI.RoutePickerPanel.frame:IsShown() then
+        self.UI.RoutePickerPanel:Refresh(self.lastSnapshot, self.currentPlan and self.currentPlan.graph)
+    end
+    if self.UI and self.UI.TrackerDock and self.UI.TrackerDock.Refresh and self.currentPlan then
+        self.UI.TrackerDock:Refresh(self.currentPlan, self.lastSnapshot)
+    end
+    return true
+end
+
 function CR:StopFactionRepRoute(returnToDungeon)
     self.Config:Init()
     local goal = self.Config.charDb and self.Config.charDb.repFarmGoal
@@ -885,6 +946,64 @@ function CR:HandleSlashCommand(raw)
             local first = plan and plan.orderedNodes and plan.orderedNodes[1]
             self:Print("Solved:", plan and #plan.orderedNodes or 0, "steps. Next:", first and first.id or "none")
         end
+    elseif cmd == "nav" then
+        self.Config:Init()
+        local sub, sub2 = (arg or ""):match("^(%S*)%s*(%S*)")
+        sub = sub and sub:lower() or ""
+        sub2 = sub2 and sub2:lower() or ""
+        local tp = self.Navigation and self.Navigation.TerrainPathfinder
+        local pos = self.Compat.CharacterAPI and self.Compat.CharacterAPI:GetPosition()
+        local inst = pos and pos.instanceID or 1
+        if sub == "apr" or sub == "chrononav" then
+            self.Config:Set("navEngine", sub)
+            if tp and tp.ClearCache then tp:ClearCache() end
+            local active = tp and tp.GetActiveEngineName and tp:GetActiveEngineName(inst) or sub
+            self:Print(string.format("Nav engine set to '%s' (active on map %s: %s).", sub, tostring(inst), tostring(active)))
+            if self.EventBus and self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_nav", true) end
+        elseif sub == "chain" and (sub2 == "on" or sub2 == "off") then
+            local enabled = (sub2 == "on")
+            self.Config:Set("showPreviewChain", enabled)
+            if not enabled and self.Navigation and self.Navigation.MapLines and self.Navigation.MapLines.ClearPreviewLegs then
+                self.Navigation.MapLines:ClearPreviewLegs()
+            end
+            self:Print(string.format("Preview chain geodesic lines: %s.", enabled and "ON" or "OFF"))
+            if self.EventBus and self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_nav_chain", true) end
+        elseif sub == "safety" then
+            local n = tonumber(sub2)
+            if n then
+                if n < 0 then n = 0 elseif n > 100 then n = 100 end
+                local v = n / 100
+                self.Config:Set("pathSafety", v)
+                if tp and tp.ClearCache then tp:ClearCache() end
+                local label = (n <= 25 and "Direct") or (n >= 75 and "Roads / Avoid Mobs") or "Balanced"
+                self:Print(string.format("Pathing style set to %s (%d%%).", label, math.floor(n + 0.5)))
+                if self.UI and self.UI.ModePanel and self.UI.ModePanel.frame and self.UI.ModePanel.frame.IsShown and self.UI.ModePanel.frame:IsShown() then
+                    self.UI.ModePanel:Refresh()
+                end
+                if self.EventBus and self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_nav_safety", true) end
+            else
+                self:Print("Usage: /cr nav safety <0-100> (0=Direct, 50=Balanced, 100=Roads/Avoid Mobs)")
+            end
+        else
+            local st = tp and tp.GetStatusInfo and tp:GetStatusInfo(inst) or {}
+            local mem = tp and tp.GetEngineMemoryStats and tp:GetEngineMemoryStats() or {}
+            local safetyPct = math.floor(((tonumber(self.Config:Get("pathSafety")) or 0.5) * 100) + 0.5)
+            self:Print(string.format(
+                "Nav engine: pref=%s active=%s (map %s) chain=%s safety=%d%% libAPR=%s chronoNav=%s hasMap=%s | cached tiles/zones=%s hierarchies/regions=%s corridors/graphs=%s",
+                tostring(st.preferredEngine or self.Config:Get("navEngine") or "chrononav"),
+                tostring(st.activeEngine or "none"),
+                tostring(inst),
+                tostring(self.Config:Get("showPreviewChain") ~= false),
+                safetyPct,
+                tostring(st.libLoaded),
+                tostring(st.chronoNavLoaded),
+                tostring(st.hasMap),
+                tostring(mem.zones or 0),
+                tostring(mem.regions or 0),
+                tostring(mem.graphs or 0)
+            ))
+            self:Print("Usage: /cr nav apr | chrononav | chain on|off | safety <0-100> | status")
+        end
     elseif cmd == "navdebug" then
         local pos = self.Compat.CharacterAPI and self.Compat.CharacterAPI:GetPosition()
         local inst = pos and pos.instanceID or 1
@@ -893,8 +1012,9 @@ function CR:HandleSlashCommand(raw)
         local pinned = self.Config and self.Config.charDb and self.Config.charDb.manualPinnedQuestID
         local hasMarker = (self.Navigation.MapLines and self.Navigation.MapLines.targetMarker ~= nil)
         self:Print(string.format(
-            "NavDebug: libAPR=%s engine=%s hasMap(%s)=%s pathVerts=%s marker=%s pinnedQuest=%s lastState=%s(%s) approach=%s",
-            tostring(status.libLoaded), tostring(status.engineLoaded), tostring(inst),
+            "NavDebug: pref=%s active=%s libAPR=%s chronoNav=%s hasMap(%s)=%s pathVerts=%s marker=%s pinnedQuest=%s lastState=%s(%s) approach=%s",
+            tostring(status.preferredEngine), tostring(status.activeEngine),
+            tostring(status.libLoaded), tostring(status.chronoNavLoaded), tostring(inst),
             tostring(status.hasMap), tostring(status.activeVertices or 0),
             tostring(hasMarker), tostring(pinned),
             tostring(status.lastState), tostring(status.lastReason), tostring(status.lastApproach)

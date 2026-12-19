@@ -3096,6 +3096,14 @@ function TravelOracle:GetGroundPolyline(fromPos, toPos, snapshot)
     local wTo = net and net:ToWorldPos(toPos) or toPos
     if not wFrom or not wTo then return {} end
 
+    local tp = CR.Navigation and CR.Navigation.TerrainPathfinder
+    if tp and tp.GetReusablePath then
+        local reusable = tp:GetReusablePath(wFrom, wTo, snapshot)
+        if type(reusable) == "table" and #reusable >= 2 then
+            return reusable
+        end
+    end
+
     local isGhost = snapshot and (snapshot.isGhost == true or snapshot.isDeadOrGhost == true)
     local faction = snapshot and snapshot.faction
     local bent = self:BendPolylineAroundHostileHubs(wFrom, wTo, faction, isGhost)

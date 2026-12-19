@@ -554,3 +554,172 @@ function RouteOptions:BuildZoneOptions(snapshot, graph, collapsed, clusters, ora
         isMaxLevel = isMaxLevel,
     }
 end
+
+function RouteOptions:BuildReputationOptions(snapshot, graph, collapsed, opts)
+    opts = opts or {}
+    snapshot = snapshot or CR.lastSnapshot or {}
+    local cap = CR.Compat and CR.Compat.CharacterAPI
+    local playerFaction = snapshot.faction
+    local completed = snapshot.completedQuests or {}
+    local flavor = (snapshot.flavor) or (CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor.GetProfile and CR.Compat.Flavor:GetProfile()) or "forever"
+    local ds = CR.PrebuiltGraphs and CR.PrebuiltGraphs[flavor]
+    local liveReps = (cap and cap.GetAllKnownFactions and cap:GetAllKnownFactions()) or {}
+    local snapReps = snapshot.reputations or {}
+    local curMode = CR.Config and CR.Config.Get and CR.Config:Get("mode") or "auto"
+    local curPreset = CR.Config and CR.Config.Get and CR.Config:Get("autoPreset") or "leveling"
+    local selectedRepID = CR.Config and CR.Config.Get and CR.Config:Get("reputationFactionID") or nil
+    local onlyWithQuests = (opts.onlyWithQuests == true)
+
+    local function factionCompatible(side)
+        if not side or not playerFaction then return true end
+        if CR.IsFactionCompatible then
+            return CR.IsFactionCompatible(side, playerFaction)
+        end
+        return side == playerFaction or side == "Both" or side == "Neutral"
+    end
+
+    local byID = {}
+    local function ensureFaction(fid, nameHint)
+        fid = tonumber(fid)
+        if not fid or fid <= 0 then return nil end
+        local e = byID[fid]
+        if not e then
+            local live = liveReps[fid]
+            local side = cap and cap.FACTION_SIDES and cap.FACTION_SIDES[fid]
+            if not live and side and not factionCompatible(side) then
+                return nil
+            end
+            local standing = (live and live.standing) or snapReps[fid] or 0
+            local hasLive = (live ~= nil or snapReps[fid] ~= nil)
+            local name = (live and live.name) or nameHint or (cap and cap.GetFactionName and cap:GetFactionName(fid)) or ("Faction " .. tostring(fid))
+            e = {
+                factionID = fid,
+                name = name,
+                standing = standing,
+                standingLabel = (cap and cap.GetStandingLabel and cap:GetStandingLabel(standing)) or "Neutral",
+                hasLiveStanding = hasLive,
+                questCount = 0,
+                repeatableCount = 0,
+                totalRep = 0,
+                sampleQuests = {},
+                isSelected = (curMode == "auto" and curPreset == "reputation" and selectedRepID == fid),
+            }
+            byID[fid] = e
+        end
+        return e
+    end
+
+    -- 1. Seed from live WoW reputations & snapshot.reputations
+    for fid, info in pairs(liveReps) do
+        ensureFaction(fid, info.name)
+    end
+    for fid in pairs(snapReps) do
+        ensureFaction(fid)
+    end
+
+    -- 2. Seed from CharacterAPI.FACTION_NAMES (filtered by player side)
+    if cap and type(cap.FACTION_NAMES) == "table" then
+        for fid, fname in pairs(cap.FACTION_NAMES) do
+            if (fid ~= 469 and fid ~= 67) or liveReps[fid] ~= nil then
+                ensureFaction(fid, fname)
+            end
+        end
+    end
+
+    -- 3. Scan quests for rep rewards & rep gates
+    local seenQuest = {}
+    local function processQuest(qID, qName, qSide, isRep, rewardRepList, minRepID, finisherMinRepID)
+        if not qID or seenQuest[qID] then return end
+        seenQuest[qID] = true
+        if qSide and not factionCompatible(qSide) then return end
+        if minRepID then ensureFaction(minRepID) end
+        if finisherMinRepID then ensureFaction(finisherMinRepID) end
+        if completed[qID] and not isRep then return end
+        if type(rewardRepList) ~= "table" then return end
+        for _, pair in ipairs(rewardRepList) do
+            local fid, amt
+            if type(pair) == "table" then
+                fid = pair.factionID or pair[1]
+                amt = pair.amount or pair[2] or 0
+            end
+            if type(fid) == "number" and fid > 0 then
+                local e = ensureFaction(fid)
+                if e and amt > 0 then
+                    e.questCount = e.questCount + 1
+                    if isRep then e.repeatableCount = e.repeatableCount + 1 end
+                    e.totalRep = e.totalRep + amt
+                    e._samples = e._samples or {}
+                    if #e._samples < 12 then
+                        e._samples[#e._samples + 1] = {
+                            questID = qID,
+                            name = qName or ("Quest " .. tostring(qID)),
+                            amount = amt,
+                            isRepeatable = isRep == true,
+                        }
+                    end
+                end
+            end
+        end
+    end
+
+    if graph and type(graph.quests) == "table" then
+        for qID, q in pairs(graph.quests) do
+            if type(q) == "table" then
+                processQuest(
+                    qID, q.name or q.n, q.reqFaction or q.fc, q.isRepeatable == true,
+                    q.rewardRep or q.rr,
+                    (q.minRep and q.minRep.factionID) or (type(q.mr) == "table" and q.mr[1]) or nil,
+                    (q.finisherMinRep and q.finisherMinRep.factionID) or (type(q.fmr) == "table" and q.fmr[1]) or nil
+                )
+            end
+        end
+    end
+    if ds and type(ds.quests) == "table" then
+        for qID, raw in pairs(ds.quests) do
+            if type(raw) == "table" and (raw.rr or raw.mr or raw.fmr) then
+                processQuest(
+                    qID, raw.n, raw.fc, raw.rp == true, raw.rr,
+                    (type(raw.mr) == "table" and raw.mr[1]) or nil,
+                    (type(raw.fmr) == "table" and raw.fmr[1]) or nil
+                )
+            end
+        end
+    end
+
+    local options = {}
+    for fid, e in pairs(byID) do
+        local isMetaHeader = (fid == 469 or fid == 67)
+        if not (isMetaHeader and e.questCount == 0 and not liveReps[fid]) then
+            if e._samples then
+                table.sort(e._samples, function(a, b)
+                    if a.amount ~= b.amount then return a.amount > b.amount end
+                    return a.questID < b.questID
+                end)
+                for i = 1, math.min(3, #e._samples) do
+                    e.sampleQuests[i] = e._samples[i]
+                end
+                e._samples = nil
+            end
+            if (not onlyWithQuests) or e.questCount > 0 or e.isSelected then
+                options[#options + 1] = e
+            end
+        end
+    end
+
+    table.sort(options, function(a, b)
+        if a.isSelected ~= b.isSelected then return a.isSelected end
+        local aHas = (a.questCount or 0) > 0
+        local bHas = (b.questCount or 0) > 0
+        if aHas ~= bHas then return aHas end
+        if a.totalRep ~= b.totalRep then return a.totalRep > b.totalRep end
+        if a.questCount ~= b.questCount then return a.questCount > b.questCount end
+        local an, bn = tostring(a.name or ""), tostring(b.name or "")
+        if an ~= bn then return an < bn end
+        return a.factionID < b.factionID
+    end)
+
+    return options, {
+        selectedFactionID = selectedRepID,
+        totalCount = #options,
+    }
+end

@@ -74,21 +74,27 @@ MapLines.AREA_FILL_MINIMAP_SECONDARY_COLOR = { 0.96, 0.72, 0.06, 0.10 }
 MapLines.FILL_SCANLINES_WORLD = 32
 MapLines.FILL_SCANLINES_MINIMAP = 16
 MapLines.AREA_BRANCH_COLOR = { 1.00, 0.82, 0.20, 0.65 }
+MapLines.PREVIEW_LEG_COLOR = { 0.98, 0.84, 0.36, 0.56 }
 local _projX, _projY = {}, {}
 local _mapPtsX, _mapPtsY, _mapSimpX, _mapSimpY = {}, {}, {}, {}
 local _mmPtsX, _mmPtsY, _mmSimpX, _mmSimpY = {}, {}, {}, {}
 local _clipAX, _clipAY, _clipBX, _clipBY = {}, {}, {}, {}
-local MAX_MAP_DASHES = 96
-local MAX_MINIMAP_DASHES = 64
+local MAX_MAP_DASHES = 160
+local MAX_MINIMAP_DASHES = 96
+local MAX_BRANCH_MAP_DASHES = 320
+local MAX_BRANCH_MINIMAP_DASHES = 160
+local MAX_PREVIEW_MAP_DASHES = 320
 MapLines.worldPool = {}
 MapLines.worldAreaPool = {}
 MapLines.worldFillPool = {}
 MapLines.worldBranchPool = {}
+MapLines.worldPreviewPool = {}
 MapLines.worldOverlayPool = {}
 MapLines.battlefieldPool = {}
 MapLines.battlefieldAreaPool = {}
 MapLines.battlefieldFillPool = {}
 MapLines.battlefieldBranchPool = {}
+MapLines.battlefieldPreviewPool = {}
 MapLines.battlefieldOverlayPool = {}
 MapLines.minimapPool = {}
 MapLines.minimapAreaPool = {}
@@ -98,6 +104,7 @@ MapLines.minimapOverlayPool = {}
 MapLines._staticAreaKeys = {}
 MapLines.rawPoints = {}
 MapLines.smoothPoints = {}
+MapLines.previewLegs = nil
 MapLines.overlayPoints = nil
 MapLines.overlayKind = "pickup_overlay"
 MapLines.overlayMarker = nil
@@ -250,6 +257,42 @@ function MapLines:SetOverlayRoute(points, marker, styleKind, skipRefresh)
     end
 end
 
+function MapLines:SetPreviewLegs(legs, skipRefresh)
+    if type(legs) ~= "table" then
+        self:ClearPreviewLegs(skipRefresh)
+        return
+    end
+    local clean = {}
+    for _, leg in pairs(legs) do
+        local pts = leg and leg.points
+        if type(pts) == "table" and #pts >= 2 then
+            clean[#clean + 1] = { points = PreResolveWorldList(pts) }
+        end
+    end
+    self.previewLegs = (#clean > 0) and clean or nil
+    if not self.previewLegs then
+        self:HidePool(self.worldPreviewPool)
+        self:HidePool(self.battlefieldPreviewPool)
+    end
+    self._lastRefreshKey = nil
+    if not skipRefresh then
+        self:RefreshNow()
+    end
+end
+
+function MapLines:ClearPreviewLegs(skipRefresh)
+    local had = (self.previewLegs ~= nil)
+    self.previewLegs = nil
+    self:HidePool(self.worldPreviewPool)
+    self:HidePool(self.battlefieldPreviewPool)
+    if had then
+        self._lastRefreshKey = nil
+        if not skipRefresh then
+            self:RefreshNow()
+        end
+    end
+end
+
 function MapLines:ClearOverlayRoute(skipRefresh)
     local had = (self.overlayPoints ~= nil or self.overlayMarker ~= nil)
     self.overlayPoints = nil
@@ -310,6 +353,7 @@ function MapLines:Clear()
     self:HidePool(self.minimapAreaPool)
     self:HidePool(self.minimapFillPool)
     self:HidePool(self.minimapBranchPool)
+    self:ClearPreviewLegs(true)
     self:ClearOverlayRoute(true)
     self:HideMarkers()
 end
@@ -1663,11 +1707,12 @@ function MapLines:UpdateMapMarker(mapFrame, markerField, container, mapID, width
     RenderSingleMapMarker(self, mapFrame, markerField, self.targetMarker, container, mapID, width, height, scale, baseSize, self.routeKind)
 end
 
-local function HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker, overlayPool, overlayMarker)
+local function HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker, overlayPool, overlayMarker, previewPool)
     self:HidePool(pool)
     self:HidePool(areaPool)
     self:HidePool(fillPool)
     self:HidePool(branchPool)
+    self:HidePool(previewPool)
     self:HidePool(overlayPool)
     self._staticAreaKeys[lineField] = nil
     if marker and marker.Hide then marker:Hide() end
@@ -1809,26 +1854,26 @@ local function RenderMapPolylineSegments(self, pool, container, mapID, w, h, sca
     end
 end
 
-function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool, branchPool, markerField, baseThickness, baseMarkerSize, pts, suppressed, playerPos, overlayPool, overlayMarkerField)
+function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool, branchPool, markerField, baseThickness, baseMarkerSize, pts, suppressed, playerPos, overlayPool, overlayMarkerField, previewPool)
     if playerPos then
         self._lastRenderPlayerPos = playerPos
     end
     local marker = self[markerField]
     local overlayMarker = overlayMarkerField and self[overlayMarkerField] or nil
     if not mapFrame or not mapFrame.IsShown or not mapFrame:IsShown() then
-        HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker, overlayPool, overlayMarker)
+        HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker, overlayPool, overlayMarker, previewPool)
         return
     end
     local canvas = (mapFrame.GetCanvas and mapFrame:GetCanvas()) or (mapFrame.ScrollContainer and mapFrame.ScrollContainer.Child)
     local mapID = mapFrame.GetMapID and mapFrame:GetMapID()
     if not canvas or not IsSafeNumber(mapID) then
-        HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker, overlayPool, overlayMarker)
+        HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker, overlayPool, overlayMarker, previewPool)
         return
     end
     local w = canvas.GetWidth and canvas:GetWidth() or 0
     local h = canvas.GetHeight and canvas:GetHeight() or 0
     if not IsSafeNumber(w) or not IsSafeNumber(h) or w <= 10 or h <= 10 then
-        HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker, overlayPool, overlayMarker)
+        HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker, overlayPool, overlayMarker, previewPool)
         return
     end
     local scale = GetEffectiveCanvasScale(mapFrame, canvas)
@@ -1991,7 +2036,7 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
                                         _clipBY[clipCount] = -cby * h
                                     end
                                 end
-                                usedBranch = EmitContinuousDashes(clipCount, AcquireWorldSegment, branchPool, container, "TOPLEFT", usedBranch, branchThick, self.AREA_BRANCH_COLOR, dashStep, MAX_MAP_DASHES)
+                                usedBranch = EmitContinuousDashes(clipCount, AcquireWorldSegment, branchPool, container, "TOPLEFT", usedBranch, branchThick, self.AREA_BRANCH_COLOR, dashStep, MAX_BRANCH_MAP_DASHES)
                             end
                         end
                     end
@@ -2011,6 +2056,67 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
     end
 
     local thickness = baseThickness / math.max(0.25, scale)
+    if previewPool then
+        local usedPrev = 0
+        if type(self.previewLegs) == "table" and #self.previewLegs > 0 then
+            local prevThick = thickness * 0.68
+            local prevDash = math.max(6, 10 * invScale)
+            for _, leg in ipairs(self.previewLegs) do
+                local lPts = leg and leg.points
+                if type(lPts) == "table" and #lPts >= 2 then
+                    local pCount = 0
+                    for li = 1, #lPts do
+                        local nx, ny = ProjectToWorldMapNormalized(lPts[li], mapID)
+                        if nx and ny then
+                            pCount = pCount + 1
+                            _mapPtsX[pCount] = nx
+                            _mapPtsY[pCount] = ny
+                        end
+                    end
+                    if pCount >= 2 then
+                        local simpCount = 1
+                        _mapSimpX[1] = _mapPtsX[1]
+                        _mapSimpY[1] = _mapPtsY[1]
+                        local lastX, lastY = _mapPtsX[1], _mapPtsY[1]
+                        for li = 2, pCount - 1 do
+                            local cx, cy = _mapPtsX[li], _mapPtsY[li]
+                            local dxPx = (cx - lastX) * w
+                            local dyPx = (cy - lastY) * h
+                            if (dxPx * dxPx + dyPx * dyPx) >= 12.25 then
+                                simpCount = simpCount + 1
+                                _mapSimpX[simpCount] = cx
+                                _mapSimpY[simpCount] = cy
+                                lastX, lastY = cx, cy
+                            end
+                        end
+                        local endX, endY = _mapPtsX[pCount], _mapPtsY[pCount]
+                        local endDx = (endX - lastX) * w
+                        local endDy = (endY - lastY) * h
+                        if simpCount == 1 or (endDx * endDx + endDy * endDy) > 0.25 then
+                            simpCount = simpCount + 1
+                        end
+                        _mapSimpX[simpCount] = endX
+                        _mapSimpY[simpCount] = endY
+                        local clipCount = 0
+                        for li = 1, simpCount - 1 do
+                            local cax, cay, cbx, cby = self:ClipSegmentRect(_mapSimpX[li], _mapSimpY[li], _mapSimpX[li + 1], _mapSimpY[li + 1])
+                            if cax then
+                                clipCount = clipCount + 1
+                                _clipAX[clipCount] = cax * w
+                                _clipAY[clipCount] = -cay * h
+                                _clipBX[clipCount] = cbx * w
+                                _clipBY[clipCount] = -cby * h
+                            end
+                        end
+                        usedPrev = EmitContinuousDashes(clipCount, AcquireWorldSegment, previewPool, container, "TOPLEFT", usedPrev, prevThick, self.PREVIEW_LEG_COLOR, prevDash, MAX_PREVIEW_MAP_DASHES)
+                    end
+                end
+            end
+        end
+        for i = usedPrev + 1, #previewPool do
+            HideSegment(previewPool[i])
+        end
+    end
     if overlayPool then
         local overlayPts = (self.overlayPoints and #self.overlayPoints >= 2) and self.overlayPoints or nil
         if overlayPts and playerPos then
@@ -2044,14 +2150,14 @@ end
 function MapLines:UpdateWorldMap(pts, suppressed, playerPos)
     self:UpdateMapSurface(
         _G.WorldMapFrame, "worldLineFrame", self.worldPool, self.worldAreaPool, self.worldFillPool, self.worldBranchPool, "worldMarker",
-        self.WORLD_THICKNESS, self.WORLD_MARKER_SIZE, pts, suppressed, playerPos, self.worldOverlayPool, "worldOverlayMarker"
+        self.WORLD_THICKNESS, self.WORLD_MARKER_SIZE, pts, suppressed, playerPos, self.worldOverlayPool, "worldOverlayMarker", self.worldPreviewPool
     )
 end
 
 function MapLines:UpdateBattlefieldMap(pts, suppressed, playerPos)
     self:UpdateMapSurface(
         _G.BattlefieldMapFrame, "battlefieldLineFrame", self.battlefieldPool, self.battlefieldAreaPool, self.battlefieldFillPool, self.battlefieldBranchPool, "battlefieldMarker",
-        self.BATTLEFIELD_THICKNESS, self.BATTLEFIELD_MARKER_SIZE, pts, suppressed, playerPos, self.battlefieldOverlayPool, "battlefieldOverlayMarker"
+        self.BATTLEFIELD_THICKNESS, self.BATTLEFIELD_MARKER_SIZE, pts, suppressed, playerPos, self.battlefieldOverlayPool, "battlefieldOverlayMarker", self.battlefieldPreviewPool
     )
 end
 
@@ -2385,7 +2491,7 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
                                         _clipBY[clipCount] = cby * mmH
                                     end
                                 end
-                                usedBranch = EmitContinuousDashes(clipCount, AcquireMinimapLine, self.minimapBranchPool, mmCanvas, "CENTER", usedBranch, self.MINIMAP_THICKNESS * 0.72, self.AREA_BRANCH_COLOR, 8, MAX_MINIMAP_DASHES)
+                                usedBranch = EmitContinuousDashes(clipCount, AcquireMinimapLine, self.minimapBranchPool, mmCanvas, "CENTER", usedBranch, self.MINIMAP_THICKNESS * 0.72, self.AREA_BRANCH_COLOR, 8, MAX_BRANCH_MINIMAP_DASHES)
                             end
                         end
                     end
@@ -2577,6 +2683,8 @@ function MapLines:RefreshNow()
         self:HidePool(self.minimapAreaPool)
         self:HidePool(self.minimapFillPool)
         self:HidePool(self.minimapBranchPool)
+        self:HidePool(self.worldPreviewPool)
+        self:HidePool(self.battlefieldPreviewPool)
         self:HidePool(self.worldOverlayPool)
         self:HidePool(self.battlefieldOverlayPool)
         self:HidePool(self.minimapOverlayPool)

@@ -11,6 +11,8 @@ RoutePickerPanel._view = "zones"
 RoutePickerPanel._showAllDungeons = false
 RoutePickerPanel._dungeonPage = 1
 RoutePickerPanel._zonePage = 1
+RoutePickerPanel._repPage = 1
+RoutePickerPanel._repOnlyWithQuests = false
 
 local SORT_SPECS = {
     { id = "recommended", label = "Rec" },
@@ -52,7 +54,7 @@ end
 function RoutePickerPanel:EnsureFrame()
     if self.frame or not _G.CreateFrame or not _G.UIParent then return self.frame end
 
-    local f = CR.UI.Shared.CreateStandardWindow("ChronoRoutePickerPanel", "ChronoRoute — Routes & Dungeons", 424, 504, {
+    local f = CR.UI.Shared.CreateStandardWindow("ChronoRoutePickerPanel", "ChronoRoute — Routes, Dungeons & Reputations", 456, 504, {
         bgAlpha = 0.95,
         titleX = 14,
         titleY = -10,
@@ -99,9 +101,9 @@ function RoutePickerPanel:EnsureFrame()
     end)
     f.refreshBtn = refreshBtn
 
-    -- View tabs (Zones | Dungeons) + right-side contextual controls
+    -- View tabs (Zones | Dungeons | Reputation) + right-side contextual controls
     local zonesTabBtn = _G.CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    zonesTabBtn:SetSize(68, 18)
+    zonesTabBtn:SetSize(56, 18)
     zonesTabBtn:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -62)
     zonesTabBtn:SetText("Zones")
     zonesTabBtn:SetScript("OnClick", function()
@@ -111,7 +113,7 @@ function RoutePickerPanel:EnsureFrame()
     f.zonesTabBtn = zonesTabBtn
 
     local dungeonsTabBtn = _G.CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-    dungeonsTabBtn:SetSize(78, 18)
+    dungeonsTabBtn:SetSize(72, 18)
     dungeonsTabBtn:SetPoint("LEFT", zonesTabBtn, "RIGHT", 4, 0)
     dungeonsTabBtn:SetText("Dungeons")
     dungeonsTabBtn:SetScript("OnClick", function()
@@ -120,12 +122,22 @@ function RoutePickerPanel:EnsureFrame()
     end)
     f.dungeonsTabBtn = dungeonsTabBtn
 
+    local reputationTabBtn = _G.CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    reputationTabBtn:SetSize(80, 18)
+    reputationTabBtn:SetPoint("LEFT", dungeonsTabBtn, "RIGHT", 4, 0)
+    reputationTabBtn:SetText("Reputation")
+    reputationTabBtn:SetScript("OnClick", function()
+        RoutePickerPanel._view = "reputation"
+        RoutePickerPanel:Refresh(CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph)
+    end)
+    f.reputationTabBtn = reputationTabBtn
+
     -- Sort pills (visible in Zones view)
     f.sortBtns = {}
     for idx, spec in ipairs(SORT_SPECS) do
         local sb = _G.CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-        sb:SetSize(54, 18)
-        sb:SetPoint("LEFT", dungeonsTabBtn, "RIGHT", 12 + (idx - 1) * 58, 0)
+        sb:SetSize(50, 18)
+        sb:SetPoint("LEFT", reputationTabBtn, "RIGHT", 10 + (idx - 1) * 53, 0)
         sb:SetText(spec.label)
         sb:SetScript("OnClick", function()
             RoutePickerPanel._sortBy = spec.id
@@ -138,7 +150,7 @@ function RoutePickerPanel:EnsureFrame()
     -- Dungeon toolbar controls (visible in Dungeons view)
     local allDungeonsBtn = _G.CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
     allDungeonsBtn:SetSize(88, 18)
-    allDungeonsBtn:SetPoint("LEFT", dungeonsTabBtn, "RIGHT", 12, 0)
+    allDungeonsBtn:SetPoint("LEFT", reputationTabBtn, "RIGHT", 10, 0)
     allDungeonsBtn:SetText("Show All")
     allDungeonsBtn:SetScript("OnClick", function()
         RoutePickerPanel._showAllDungeons = not RoutePickerPanel._showAllDungeons
@@ -148,6 +160,19 @@ function RoutePickerPanel:EnsureFrame()
     allDungeonsBtn:Hide()
     f.allDungeonsBtn = allDungeonsBtn
 
+    -- Reputation toolbar controls (visible in Reputation view)
+    local repFilterBtn = _G.CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+    repFilterBtn:SetSize(96, 18)
+    repFilterBtn:SetPoint("LEFT", reputationTabBtn, "RIGHT", 10, 0)
+    repFilterBtn:SetText("All Reps")
+    repFilterBtn:SetScript("OnClick", function()
+        RoutePickerPanel._repOnlyWithQuests = not RoutePickerPanel._repOnlyWithQuests
+        RoutePickerPanel._repPage = 1
+        RoutePickerPanel:Refresh(CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph)
+    end)
+    repFilterBtn:Hide()
+    f.repFilterBtn = repFilterBtn
+
     local prevPageBtn = _G.CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
     prevPageBtn:SetSize(28, 20)
     prevPageBtn:SetPoint("BOTTOM", f, "BOTTOM", -44, 10)
@@ -155,6 +180,8 @@ function RoutePickerPanel:EnsureFrame()
     prevPageBtn:SetScript("OnClick", function()
         if RoutePickerPanel._view == "dungeons" then
             RoutePickerPanel._dungeonPage = math.max(1, (RoutePickerPanel._dungeonPage or 1) - 1)
+        elseif RoutePickerPanel._view == "reputation" then
+            RoutePickerPanel._repPage = math.max(1, (RoutePickerPanel._repPage or 1) - 1)
         else
             RoutePickerPanel._zonePage = math.max(1, (RoutePickerPanel._zonePage or 1) - 1)
         end
@@ -176,6 +203,8 @@ function RoutePickerPanel:EnsureFrame()
     nextPageBtn:SetScript("OnClick", function()
         if RoutePickerPanel._view == "dungeons" then
             RoutePickerPanel._dungeonPage = (RoutePickerPanel._dungeonPage or 1) + 1
+        elseif RoutePickerPanel._view == "reputation" then
+            RoutePickerPanel._repPage = (RoutePickerPanel._repPage or 1) + 1
         else
             RoutePickerPanel._zonePage = (RoutePickerPanel._zonePage or 1) + 1
         end
@@ -194,7 +223,7 @@ function RoutePickerPanel:EnsureFrame()
     f.rows = {}
     for i = 1, self.MAX_ROWS do
         local row = _G.CreateFrame("Button", nil, f)
-        row:SetSize(392, 42)
+        row:SetSize(424, 42)
         row:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -106 - (i - 1) * 44)
         if row.EnableMouse then row:EnableMouse(true) end
         if row.RegisterForClicks then row:RegisterForClicks("LeftButtonUp") end
@@ -242,6 +271,12 @@ function RoutePickerPanel:EnsureFrame()
         row.infoTxt = infoTxt
 
         row:SetScript("OnClick", function(selfBtn)
+            local rep = selfBtn._reputation
+            if rep and CR.SelectReputationRoute then
+                CR:SelectReputationRoute(rep.factionID, rep.name)
+                RoutePickerPanel:Refresh(CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph)
+                return
+            end
             local dng = selfBtn._dungeon
             if dng and CR.SelectDungeonPrep then
                 CR:SelectDungeonPrep(dng.id, dng.name, "route_picker_dungeon")
@@ -255,6 +290,28 @@ function RoutePickerPanel:EnsureFrame()
             RoutePickerPanel:Hide()
         end)
         row:SetScript("OnEnter", function(selfBtn)
+            local rep = selfBtn._reputation
+            if _G.GameTooltip and rep then
+                _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
+                _G.GameTooltip:SetText(tostring(rep.name or ("Faction " .. tostring(rep.factionID))), 1.0, 0.85, 0.25)
+                _G.GameTooltip:AddLine(string.format("Standing: %s (%d)", tostring(rep.standingLabel or "Neutral"), rep.standing or 0), 0.55, 0.95, 0.65, true)
+                local qLine = string.format("%d quests · +%d total rep", rep.questCount or 0, rep.totalRep or 0)
+                if (rep.repeatableCount or 0) > 0 then
+                    qLine = qLine .. string.format(" (%d repeatable)", rep.repeatableCount)
+                end
+                _G.GameTooltip:AddLine(qLine, 0.82, 0.88, 0.96, true)
+                if type(rep.sampleQuests) == "table" and #rep.sampleQuests > 0 then
+                    _G.GameTooltip:AddLine(" ")
+                    for _, sq in ipairs(rep.sampleQuests) do
+                        local tag = sq.isRepeatable and "|cff55ccff[Repeat]|r " or "|cffffd200[Quest]|r "
+                        _G.GameTooltip:AddLine(string.format("%s%s (+%d)", tag, tostring(sq.name), sq.amount or 0), 1, 1, 1, true)
+                    end
+                end
+                _G.GameTooltip:AddLine(" ")
+                _G.GameTooltip:AddLine("Click to optimize ChronoRoute for this reputation.", 0.75, 0.75, 0.75, true)
+                _G.GameTooltip:Show()
+                return
+            end
             local dng = selfBtn._dungeon
             if _G.GameTooltip and dng then
                 _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
@@ -340,17 +397,26 @@ function RoutePickerPanel:Refresh(snapshot, graph, collapsed, clusters)
     local selectedDungeonID = CR.Config and CR.Config.Get and CR.Config:Get("selectedDungeonID") or nil
 
     local isDungeons = (self._view == "dungeons")
-    local evalGraph = isDungeons and (graph or (CR.currentPlan and CR.currentPlan.graph)) or graph
+    local isReputation = (self._view == "reputation")
+    local evalGraph = (isDungeons or isReputation) and (graph or (CR.currentPlan and CR.currentPlan.graph)) or graph
+    local selectedRepID = CR.Config and CR.Config.Get and CR.Config:Get("reputationFactionID") or nil
     local snapIsMax = (CR.Config and CR.Config.IsMaxLevel and CR.Config:IsMaxLevel(snapshot) == true) or false
     if snapIsMax and self._sortBy == "xp" then
         self._sortBy = "gold"
     end
-    if f.zonesTabBtn and f.zonesTabBtn.SetEnabled then f.zonesTabBtn:SetEnabled(isDungeons) end
+    if f.zonesTabBtn and f.zonesTabBtn.SetEnabled then f.zonesTabBtn:SetEnabled(isDungeons or isReputation) end
     if f.dungeonsTabBtn and f.dungeonsTabBtn.SetEnabled then f.dungeonsTabBtn:SetEnabled(not isDungeons) end
+    if f.reputationTabBtn and f.reputationTabBtn.SetEnabled then f.reputationTabBtn:SetEnabled(not isReputation) end
     if f.allDungeonsBtn and f.allDungeonsBtn.SetShown then
         f.allDungeonsBtn:SetShown(isDungeons)
         if f.allDungeonsBtn.SetText then
             f.allDungeonsBtn:SetText(self._showAllDungeons and "Show: All" or "Show All")
+        end
+    end
+    if f.repFilterBtn and f.repFilterBtn.SetShown then
+        f.repFilterBtn:SetShown(isReputation)
+        if f.repFilterBtn.SetText then
+            f.repFilterBtn:SetText(self._repOnlyWithQuests and "Quests Only" or "All Reps")
         end
     end
     if f.prevPageBtn and f.prevPageBtn.SetShown then f.prevPageBtn:SetShown(true) end
@@ -358,7 +424,7 @@ function RoutePickerPanel:Refresh(snapshot, graph, collapsed, clusters)
     if f.nextPageBtn and f.nextPageBtn.SetShown then f.nextPageBtn:SetShown(true) end
 
     local zoneOptions, zoneMeta = nil, nil
-    if ro and ro.BuildZoneOptions then
+    if (not isReputation) and ro and ro.BuildZoneOptions then
         zoneOptions, zoneMeta = ro:BuildZoneOptions(snapshot, graph, collapsed, clusters, CR.Navigation and CR.Navigation.TravelOracle, {
             sortBy = self._sortBy,
             maxOptions = 0,
@@ -373,13 +439,13 @@ function RoutePickerPanel:Refresh(snapshot, graph, collapsed, clusters)
     for _, spec in ipairs(SORT_SPECS) do
         local sb = f.sortBtns and f.sortBtns[spec.id]
         if sb then
-            local showPill = (not isDungeons) and (not (isMax and spec.id == "xp"))
+            local showPill = (not isDungeons) and (not isReputation) and (not (isMax and spec.id == "xp"))
             if sb.SetShown then sb:SetShown(showPill) end
             if showPill then
                 visSortIdx = visSortIdx + 1
-                if sb.ClearAllPoints and sb.SetPoint and f.dungeonsTabBtn then
+                if sb.ClearAllPoints and sb.SetPoint and f.reputationTabBtn then
                     sb:ClearAllPoints()
-                    sb:SetPoint("LEFT", f.dungeonsTabBtn, "RIGHT", 12 + (visSortIdx - 1) * 58, 0)
+                    sb:SetPoint("LEFT", f.reputationTabBtn, "RIGHT", 10 + (visSortIdx - 1) * 53, 0)
                 end
                 if sb.SetEnabled then sb:SetEnabled(self._sortBy ~= spec.id) end
             end
@@ -395,9 +461,20 @@ function RoutePickerPanel:Refresh(snapshot, graph, collapsed, clusters)
         local cat = dp:GetCatalog(snapshot)
         activeDungeonName = cat and cat[selectedDungeonID] and cat[selectedDungeonID].n or ("Dungeon " .. tostring(selectedDungeonID))
     end
+    local activeRepName = nil
+    if curMode == "auto" and curPreset == "reputation" then
+        if selectedRepID then
+            local cap = CR.Compat and CR.Compat.CharacterAPI
+            activeRepName = (cap and cap.GetFactionName and cap:GetFactionName(selectedRepID)) or ("Faction " .. tostring(selectedRepID))
+        else
+            activeRepName = "Any Faction"
+        end
+    end
 
     if f.statusTxt and f.statusTxt.SetText then
-        if curMode == "dungeon_prep" and activeDungeonName then
+        if curMode == "auto" and curPreset == "reputation" and activeRepName then
+            f.statusTxt:SetText("Current: Reputation — " .. tostring(activeRepName))
+        elseif curMode == "dungeon_prep" and activeDungeonName then
             f.statusTxt:SetText("Current: Dungeon Prep — " .. tostring(activeDungeonName))
         elseif curMode == "dungeon_prep" then
             f.statusTxt:SetText("Current: Dungeon Prep — Pick a dungeon to start:")
@@ -405,11 +482,65 @@ function RoutePickerPanel:Refresh(snapshot, graph, collapsed, clusters)
             f.statusTxt:SetText("Current: Turn In All Completed Quests")
         elseif prefID then
             f.statusTxt:SetText("Current Start Route: " .. tostring(prefName or ("Zone " .. tostring(prefID))) .. " (auto-resumes after)")
+        elseif isReputation then
+            f.statusTxt:SetText("All Reputations — Pick a faction to optimize:")
         elseif isDungeons then
             f.statusTxt:SetText("Current: Best Overall (Full Auto) — Pick a dungeon to prep:")
         else
             f.statusTxt:SetText(string.format("All Level Zones (%d) — Pick a zone to start there:", #(zoneOptions or {})))
         end
+    end
+
+    if isReputation then
+        local list = (ro and ro.BuildReputationOptions) and ro:BuildReputationOptions(snapshot, evalGraph, collapsed, {
+            onlyWithQuests = self._repOnlyWithQuests == true,
+        }) or {}
+        self._lastReputations = list
+        local perPage = self.MAX_ROWS
+        local totalPages = math.max(1, math.ceil(#list / perPage))
+        local page = math.max(1, math.min(totalPages, self._repPage or 1))
+        self._repPage = page
+        if CR.UI.Shared and CR.UI.Shared.UpdatePagerButtons then
+            CR.UI.Shared.UpdatePagerButtons(f.pageTxt, f.prevPageBtn, f.nextPageBtn, page, totalPages)
+        end
+
+        local startIdx = (page - 1) * perPage
+        for i = 1, self.MAX_ROWS do
+            local row = f.rows[i]
+            local rep = list[startIdx + i]
+            if row then
+                row._option = nil
+                row._dungeon = nil
+                if rep then
+                    row._reputation = rep
+                    local badge = rep.isSelected and " |cffffd200[Active]|r" or ""
+                    row.titleTxt:SetText(tostring(rep.name or ("Faction " .. tostring(rep.factionID))) .. badge)
+                    row.rateTxt:SetText(tostring(rep.standingLabel or "Neutral"))
+                    local info
+                    if (rep.questCount or 0) > 0 then
+                        info = string.format("%d quests · +%d rep", rep.questCount, rep.totalRep or 0)
+                        if (rep.repeatableCount or 0) > 0 then
+                            info = info .. string.format(" (%d repeat)", rep.repeatableCount)
+                        end
+                    else
+                        info = "0 quests in current graph"
+                    end
+                    if rep.hasLiveStanding then
+                        info = info .. string.format(" · Standing %d", rep.standing or 0)
+                    end
+                    row.infoTxt:SetText(info)
+                    ApplyRowStyle(row, rep.isSelected == true)
+                    row:Show()
+                else
+                    row._reputation = nil
+                    row:Hide()
+                end
+            end
+        end
+        if #list == 0 and f.statusTxt and f.statusTxt.SetText then
+            f.statusTxt:SetText("No matching reputations found. Click 'All Reps' above.")
+        end
+        return list
     end
 
     if isDungeons then
@@ -429,6 +560,7 @@ function RoutePickerPanel:Refresh(snapshot, graph, collapsed, clusters)
             local d = list[startIdx + i]
             if row then
                 row._option = nil
+                row._reputation = nil
                 if d then
                     row._dungeon = d
                     local isSelected = (curMode == "dungeon_prep" and selectedDungeonID == d.id)
@@ -472,6 +604,7 @@ function RoutePickerPanel:Refresh(snapshot, graph, collapsed, clusters)
         local opt = options[startIdx + i]
         if row then
             row._dungeon = nil
+            row._reputation = nil
             if opt then
                 row._option = opt
                 local tagStr = opt.tag and (" |cffffd200[" .. opt.tag .. "]|r") or ""
