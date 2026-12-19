@@ -57,6 +57,40 @@ local FOREVER_MIN_REP_FIXES = {
     [95107] = { 2747, 0 },
     [95108] = { 2747, 0 },
     [96666] = { 2747, 0 },
+    -- Timbermaw Hold Neutral (Azshara / Blackmaw Hold questline; 92069 Ogtinc is offered at Unfriendly)
+    [86746] = { 576, 0 },
+    [86747] = { 576, 0 },
+    [86752] = { 576, 0 },
+    [86777] = { 576, 0 },
+    [86791] = { 576, 0 },
+    [86792] = { 576, 0 },
+    [86796] = { 576, 0 },
+    [86797] = { 576, 0 },
+    [86798] = { 576, 0 },
+    [86799] = { 576, 0 },
+    [86804] = { 576, 0 },
+    [86812] = { 576, 0 },
+    [86813] = { 576, 0 },
+    [86814] = { 576, 0 },
+    [86925] = { 576, 0 },
+    [86926] = { 576, 0 },
+    [86927] = { 576, 0 },
+    [87346] = { 576, 0 },
+    [92065] = { 576, 0 },
+    [92066] = { 576, 0 },
+    [96246] = { 576, 0 },
+    [97327] = { 576, 0 },
+}
+
+local FOREVER_FINISHER_MIN_REP_FIXES = {
+    [8470]  = { 576, 0 }, -- Deadwood Ritual Totem (turn-in inside Timbermaw Hold)
+    [8471]  = { 576, 0 }, -- Winterfall Ritual Totem (turn-in inside Timbermaw Hold)
+    [92070] = { 576, 0 }, -- A Lost Memento (dropped in Blackmaw Hold, turn-in to Unele in Timbermaw Hold)
+}
+
+local FOREVER_DUNGEON_EXTRA_QUESTS = {
+    [16611] = { 92401, 97288, 95204, 92415 }, -- Ruins of Lordaeron
+    [16919] = { 98423 },                      -- The Hall of Thanes
 }
 
 local FOREVER_DUNGEON_ENTRANCE_FIXES = {
@@ -93,6 +127,25 @@ local function ApplyForeverDungeonFixes(ds, flavor)
                 isRaid = extra.isRaid,
                 q = extra.q,
             }
+        end
+    end
+    for did, extraQIDs in pairs(FOREVER_DUNGEON_EXTRA_QUESTS) do
+        local meta = ds.dungeons[did]
+        if meta then
+            meta.q = meta.q or {}
+            local seen = {}
+            for _, qID in ipairs(meta.q) do seen[qID] = true end
+            for _, qID in ipairs(extraQIDs) do
+                if not seen[qID] then
+                    seen[qID] = true
+                    meta.q[#meta.q + 1] = qID
+                end
+                local qRaw = ds.quests and ds.quests[qID]
+                if type(qRaw) == "table" then
+                    qRaw.d = true
+                    qRaw.di = did
+                end
+            end
         end
     end
 end
@@ -211,6 +264,7 @@ local function ExpandQuest(qID, raw, ds, flavor)
     local prereqAll = raw.pa or {}
     local prereqAny = raw.po or {}
     local minRepRaw = raw.mr
+    local finisherMinRepRaw = raw.fmr or ((not isRetail) and FOREVER_FINISHER_MIN_REP_FIXES[qID] or nil)
     local liveIsElite = false
     if not isRetail then
         local liveAll, liveAny, liveMinRep, qIsElite = ResolveLiveQuestiePrereqs(qID)
@@ -257,6 +311,7 @@ local function ExpandQuest(qID, raw, ds, flavor)
         reqFaction = raw.fc,
         reqSkill = raw.sk and { skillID = raw.sk[1], rank = raw.sk[2] } or nil,
         minRep = minRepRaw and { factionID = minRepRaw[1], standing = minRepRaw[2] or 0 } or nil,
+        finisherMinRep = finisherMinRepRaw and { factionID = finisherMinRepRaw[1], standing = finisherMinRepRaw[2] or 0 } or nil,
         maxRep = raw.xr and { factionID = raw.xr[1], standing = raw.xr[2] } or nil,
         rewardRep = rewardRep,
         isRepeatable = raw.rp == true,
@@ -278,6 +333,50 @@ function Provider:GetDataset(flavor)
     if graphs[flavor] then return graphs[flavor] end
     if (flavor == "vanilla" or flavor == "classic") and graphs.forever then
         return graphs.forever
+    end
+    return nil
+end
+
+function Provider:GetEffectiveMinRep(qID, qObj, flavor)
+    if type(qObj) == "table" then
+        if type(qObj.minRep) == "table" and type(qObj.minRep.factionID) == "number" then
+            return { factionID = qObj.minRep.factionID, standing = qObj.minRep.standing or 0 }
+        end
+        if type(qObj.mr) == "table" and type(qObj.mr[1]) == "number" then
+            return { factionID = qObj.mr[1], standing = qObj.mr[2] or 0 }
+        end
+    end
+    local effFlavor = flavor or (CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever"
+    if effFlavor == "retail" then return nil end
+    if type(qID) == "number" then
+        local _, _, liveMinRep = ResolveLiveQuestiePrereqs(qID)
+        if type(liveMinRep) == "table" and type(liveMinRep[1]) == "number" then
+            return { factionID = liveMinRep[1], standing = liveMinRep[2] or 0 }
+        end
+        local fix = FOREVER_MIN_REP_FIXES[qID]
+        if fix then
+            return { factionID = fix[1], standing = fix[2] or 0 }
+        end
+    end
+    return nil
+end
+
+function Provider:GetEffectiveFinisherMinRep(qID, qObj, flavor)
+    if type(qObj) == "table" then
+        if type(qObj.finisherMinRep) == "table" and type(qObj.finisherMinRep.factionID) == "number" then
+            return { factionID = qObj.finisherMinRep.factionID, standing = qObj.finisherMinRep.standing or 0 }
+        end
+        if type(qObj.fmr) == "table" and type(qObj.fmr[1]) == "number" then
+            return { factionID = qObj.fmr[1], standing = qObj.fmr[2] or 0 }
+        end
+    end
+    local effFlavor = flavor or (CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever"
+    if effFlavor == "retail" then return nil end
+    if type(qID) == "number" then
+        local fix = FOREVER_FINISHER_MIN_REP_FIXES[qID]
+        if fix then
+            return { factionID = fix[1], standing = fix[2] or 0 }
+        end
     end
     return nil
 end

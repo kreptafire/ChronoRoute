@@ -183,6 +183,20 @@ local function FormatModeLabel()
             return "Route: " .. tostring(zName or ("Zone " .. tostring(prefZoneID)))
         end
     end
+    if preset == "reputation" and CR.Config and CR.Config.Get then
+        local repFID = CR.Config:Get("reputationFactionID")
+        if repFID then
+            local cap = CR.Compat and CR.Compat.CharacterAPI
+            local goal = CR.Config.charDb and CR.Config.charDb.repFarmGoal
+            local fName = (goal and goal.factionID == repFID and goal.factionName)
+                or (cap and cap.GetFactionName and cap:GetFactionName(repFID))
+                or ("Faction " .. tostring(repFID))
+            if goal and goal.factionID == repFID and goal.targetStanding ~= nil and cap and cap.GetStandingLabel then
+                return string.format("Auto: Rep — %s (%s)", fName, cap:GetStandingLabel(goal.targetStanding))
+            end
+            return "Auto: Rep — " .. fName
+        end
+    end
     local labels = {
         leveling = "Auto: Leveling",
         dungeons = "Auto: Lvling+Dungeons",

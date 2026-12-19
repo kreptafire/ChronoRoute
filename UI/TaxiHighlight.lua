@@ -13,21 +13,9 @@ TaxiHighlight._activeButton = nil
 TaxiHighlight._hookedTaxiFrame = false
 TaxiHighlight._hookedFlightMap = false
 
-local function FormatEtaShort(sec)
-    if type(sec) ~= "number" or sec <= 0 or sec == math.huge then
-        return nil
-    end
-    local r = math.floor(sec + 0.5)
-    if r >= 60 then
-        local m = math.floor(r / 60)
-        local s = r % 60
-        if s >= 15 then
-            return string.format("~%dm%ds", m, s)
-        end
-        return string.format("~%dm", m)
-    end
-    return string.format("~%ds", r)
-end
+local RING_SEGMENTS = 20
+local RING_SHADOW_COLOR = { 0.10, 0.05, 0.00, 0.82 }
+local RING_GOLD_COLOR = { 1.00, 0.84, 0.16, 1.00 }
 
 function TaxiHighlight:GetRecommendedFlightNode(originNodeID)
     local journey = CR.activeJourney
@@ -100,112 +88,101 @@ function TaxiHighlight:FindRetailFlightPin(destNode)
     return nil, nil, nil
 end
 
+local function ApplyBorderRing(f, radius)
+    if not f then return false end
+    local rad = math.max(11, math.min(20, radius or 13))
+    local dia = math.floor(rad * 2 + 8 + 0.5)
+    if f.SetSize then f:SetSize(dia, dia) end
+
+    if f.CreateLine then
+        if not f.ringShadowSegs then
+            f.ringShadowSegs = {}
+            for i = 1, RING_SEGMENTS do
+                local sLine = f:CreateLine(nil, "BORDER")
+                if sLine then f.ringShadowSegs[i] = sLine end
+            end
+        end
+        if not f.ringSegs then
+            f.ringSegs = {}
+            for i = 1, RING_SEGMENTS do
+                local gLine = f:CreateLine(nil, "OVERLAY")
+                if gLine then f.ringSegs[i] = gLine end
+            end
+        end
+        if f.borderRing and f.borderRing.Hide then f.borderRing:Hide() end
+        local radQ = math.floor(rad * 10 + 0.5)
+        if f._ringRadQ ~= radQ then
+            local step = (2 * math.pi) / RING_SEGMENTS
+            for i = 1, RING_SEGMENTS do
+                local a0 = (i - 1) * step
+                local a1 = i * step
+                local sx0, sy0 = math.cos(a0) * rad, math.sin(a0) * rad
+                local sx1, sy1 = math.cos(a1) * rad, math.sin(a1) * rad
+                local sLine = f.ringShadowSegs[i]
+                if sLine then
+                    if sLine.SetThickness then sLine:SetThickness(4.0) end
+                    if sLine.SetColorTexture then
+                        sLine:SetColorTexture(RING_SHADOW_COLOR[1], RING_SHADOW_COLOR[2], RING_SHADOW_COLOR[3], RING_SHADOW_COLOR[4])
+                    elseif sLine.SetVertexColor then
+                        sLine:SetVertexColor(RING_SHADOW_COLOR[1], RING_SHADOW_COLOR[2], RING_SHADOW_COLOR[3], RING_SHADOW_COLOR[4])
+                    end
+                    if sLine.SetStartPoint then sLine:SetStartPoint("CENTER", f, sx0, sy0) end
+                    if sLine.SetEndPoint then sLine:SetEndPoint("CENTER", f, sx1, sy1) end
+                    if sLine.Show then sLine:Show() end
+                end
+                local gLine = f.ringSegs[i]
+                if gLine then
+                    if gLine.SetThickness then gLine:SetThickness(2.4) end
+                    if gLine.SetColorTexture then
+                        gLine:SetColorTexture(RING_GOLD_COLOR[1], RING_GOLD_COLOR[2], RING_GOLD_COLOR[3], RING_GOLD_COLOR[4])
+                    elseif gLine.SetVertexColor then
+                        gLine:SetVertexColor(RING_GOLD_COLOR[1], RING_GOLD_COLOR[2], RING_GOLD_COLOR[3], RING_GOLD_COLOR[4])
+                    end
+                    if gLine.SetStartPoint then gLine:SetStartPoint("CENTER", f, sx0, sy0) end
+                    if gLine.SetEndPoint then gLine:SetEndPoint("CENTER", f, sx1, sy1) end
+                    if gLine.Show then gLine:Show() end
+                end
+            end
+            f._ringRadQ = radQ
+        else
+            for i = 1, RING_SEGMENTS do
+                if f.ringShadowSegs[i] and f.ringShadowSegs[i].Show then f.ringShadowSegs[i]:Show() end
+                if f.ringSegs[i] and f.ringSegs[i].Show then f.ringSegs[i]:Show() end
+            end
+        end
+        return true
+    end
+
+    if f.CreateTexture then
+        if not f.borderRing then
+            local ring = f:CreateTexture(nil, "OVERLAY")
+            if ring then
+                if ring.SetTexture then ring:SetTexture("Interface\\AddOns\\ChronoRoute\\Assets\\SpinnerTrack.tga") end
+                if ring.SetBlendMode then ring:SetBlendMode("BLEND") end
+                if ring.SetVertexColor then
+                    ring:SetVertexColor(RING_GOLD_COLOR[1], RING_GOLD_COLOR[2], RING_GOLD_COLOR[3], RING_GOLD_COLOR[4])
+                end
+                if ring.SetPoint then ring:SetPoint("CENTER", f, "CENTER", 0, 0) end
+                f.borderRing = ring
+            end
+        end
+        if f.borderRing then
+            local ringDia = math.floor(rad * 2 + 2 + 0.5)
+            if f.borderRing.SetSize then f.borderRing:SetSize(ringDia, ringDia) end
+            if f.borderRing.Show then f.borderRing:Show() end
+            return true
+        end
+    end
+    return false
+end
+
 function TaxiHighlight:EnsureHighlightFrame(parent)
     local f = self._frame
     if not f and _G.CreateFrame then
         f = _G.CreateFrame("Frame", nil, parent or _G.UIParent)
         if f.EnableMouse then f:EnableMouse(false) end
-        if f.SetSize then f:SetSize(44, 44) end
-
-        if f.CreateTexture then
-            local glow = f:CreateTexture(nil, "OVERLAY")
-            if glow then
-                if glow.SetTexture then glow:SetTexture("Interface\\Buttons\\UI-ActionButton-Border") end
-                if glow.SetBlendMode then glow:SetBlendMode("ADD") end
-                if glow.SetVertexColor then glow:SetVertexColor(1.0, 0.84, 0.14, 0.95) end
-                if glow.SetSize then glow:SetSize(44, 44) end
-                if glow.SetPoint then glow:SetPoint("CENTER", f, "CENTER", 0, 0) end
-                f.glow = glow
-            end
-            local ring = f:CreateTexture(nil, "OVERLAY")
-            if ring then
-                if ring.SetTexture then ring:SetTexture("Interface\\AddOns\\ChronoRoute\\Assets\\Icon.tga") end
-                if ring.SetVertexColor then ring:SetVertexColor(1.0, 0.86, 0.22, 0.35) end
-                if ring.SetSize then ring:SetSize(28, 28) end
-                if ring.SetPoint then ring:SetPoint("CENTER", f, "CENTER", 0, 0) end
-                f.ring = ring
-            end
-        end
-
-        if f.CreateAnimationGroup and f.glow then
-            local okAG, ag = pcall(f.glow.CreateAnimationGroup, f.glow)
-            if okAG and ag then
-                if ag.SetLooping then ag:SetLooping("REPEAT") end
-                if ag.CreateAnimation then
-                    local sUp = ag:CreateAnimation("Scale")
-                    if sUp then
-                        if sUp.SetScale then sUp:SetScale(1.28, 1.28) end
-                        if sUp.SetDuration then sUp:SetDuration(0.65) end
-                        if sUp.SetOrder then sUp:SetOrder(1) end
-                        if sUp.SetSmoothing then sUp:SetSmoothing("IN_OUT") end
-                    end
-                    local sDn = ag:CreateAnimation("Scale")
-                    if sDn then
-                        if sDn.SetScale then sDn:SetScale(1 / 1.28, 1 / 1.28) end
-                        if sDn.SetDuration then sDn:SetDuration(0.65) end
-                        if sDn.SetOrder then sDn:SetOrder(2) end
-                        if sDn.SetSmoothing then sDn:SetSmoothing("IN_OUT") end
-                    end
-                    local aUp = ag:CreateAnimation("Alpha")
-                    if aUp then
-                        if aUp.SetFromAlpha then aUp:SetFromAlpha(0.65) end
-                        if aUp.SetToAlpha then aUp:SetToAlpha(1.0) end
-                        if aUp.SetDuration then aUp:SetDuration(0.65) end
-                        if aUp.SetOrder then aUp:SetOrder(1) end
-                    end
-                    local aDn = ag:CreateAnimation("Alpha")
-                    if aDn then
-                        if aDn.SetFromAlpha then aDn:SetFromAlpha(1.0) end
-                        if aDn.SetToAlpha then aDn:SetToAlpha(0.65) end
-                        if aDn.SetDuration then aDn:SetDuration(0.65) end
-                        if aDn.SetOrder then aDn:SetOrder(2) end
-                    end
-                end
-                f.pulse = ag
-            end
-        end
-
-        local pill = _G.CreateFrame("Frame", nil, f)
-        if pill then
-            if pill.EnableMouse then pill:EnableMouse(false) end
-            if pill.SetSize then pill:SetSize(110, 18) end
-            if pill.CreateTexture then
-                local bg = pill:CreateTexture(nil, "BACKGROUND")
-                if bg then
-                    if bg.SetColorTexture then bg:SetColorTexture(0.06, 0.05, 0.03, 0.90) end
-                    if bg.SetAllPoints then bg:SetAllPoints(pill) end
-                    pill.bg = bg
-                end
-                local borderTop = pill:CreateTexture(nil, "BORDER")
-                if borderTop then
-                    if borderTop.SetColorTexture then borderTop:SetColorTexture(1.0, 0.84, 0.20, 0.90) end
-                    if borderTop.SetHeight then borderTop:SetHeight(1) end
-                    if borderTop.SetPoint then
-                        borderTop:SetPoint("TOPLEFT", pill, "TOPLEFT", 0, 0)
-                        borderTop:SetPoint("TOPRIGHT", pill, "TOPRIGHT", 0, 0)
-                    end
-                end
-                local borderBot = pill:CreateTexture(nil, "BORDER")
-                if borderBot then
-                    if borderBot.SetColorTexture then borderBot:SetColorTexture(1.0, 0.84, 0.20, 0.90) end
-                    if borderBot.SetHeight then borderBot:SetHeight(1) end
-                    if borderBot.SetPoint then
-                        borderBot:SetPoint("BOTTOMLEFT", pill, "BOTTOMLEFT", 0, 0)
-                        borderBot:SetPoint("BOTTOMRIGHT", pill, "BOTTOMRIGHT", 0, 0)
-                    end
-                end
-            end
-            if pill.CreateFontString then
-                local lbl = pill:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-                if lbl then
-                    if lbl.SetPoint then lbl:SetPoint("CENTER", pill, "CENTER", 0, 0) end
-                    if lbl.SetTextColor then lbl:SetTextColor(1.0, 0.84, 0.30, 1.0) end
-                    pill.label = lbl
-                end
-            end
-            f.pill = pill
-        end
-
+        if f.SetSize then f:SetSize(32, 32) end
+        ApplyBorderRing(f, 13)
         if f.Hide then f:Hide() end
         self._frame = f
     end
@@ -236,14 +213,13 @@ function TaxiHighlight:Hide()
     self._activeButton = nil
     local f = self._frame
     if f then
-        if f.pulse and f.pulse.Stop then pcall(f.pulse.Stop, f.pulse) end
         if f.Hide then f:Hide() end
     end
 end
 
 function TaxiHighlight:Refresh(originNodeID)
     self:EnsureHooks()
-    local destNode, etaSec = self:GetRecommendedFlightNode(originNodeID)
+    local destNode = self:GetRecommendedFlightNode(originNodeID)
     if not destNode then
         self:Hide()
         return false
@@ -272,42 +248,17 @@ function TaxiHighlight:Refresh(originNodeID)
     if not f then
         return false
     end
+    local btnW = (targetBtn.GetWidth and tonumber(targetBtn:GetWidth())) or 18
+    local btnH = (targetBtn.GetHeight and tonumber(targetBtn:GetHeight())) or btnW
+    local btnSize = math.max(btnW, btnH)
+    ApplyBorderRing(f, math.max(12, math.min(20, (btnSize * 0.55) + 3)))
+
     local btnLevel = (targetBtn.GetFrameLevel and targetBtn:GetFrameLevel()) or 10
     if f.SetFrameLevel then f:SetFrameLevel(btnLevel + 12) end
     if f.ClearAllPoints then f:ClearAllPoints() end
     if f.SetPoint then f:SetPoint("CENTER", targetBtn, "CENTER", 0, 0) end
 
-    if f.pill then
-        local etaStr = FormatEtaShort(etaSec)
-        local txt = etaStr and ("★ Fly Here (" .. etaStr .. ")") or "★ Fly Here"
-        if f.pill.label and f.pill.label.SetText then
-            f.pill.label:SetText(txt)
-            local sw = f.pill.label.GetStringWidth and f.pill.label:GetStringWidth() or nil
-            if f.pill.SetWidth then
-                f.pill:SetWidth(math.max(76, (sw and (sw + 14)) or (#txt * 6.5 + 14)))
-            end
-        end
-        local placeBelow = false
-        if hostFrame and hostFrame.GetTop and targetBtn.GetTop then
-            local hTop = hostFrame:GetTop()
-            local bTop = targetBtn:GetTop()
-            if type(hTop) == "number" and type(bTop) == "number" and (hTop - bTop) < 28 then
-                placeBelow = true
-            end
-        end
-        if f.pill.ClearAllPoints then f.pill:ClearAllPoints() end
-        if f.pill.SetPoint then
-            if placeBelow then
-                f.pill:SetPoint("TOP", f, "BOTTOM", 0, -2)
-            else
-                f.pill:SetPoint("BOTTOM", f, "TOP", 0, 2)
-            end
-        end
-        if f.pill.Show then f.pill:Show() end
-    end
-
     if f.Show then f:Show() end
-    if f.pulse and f.pulse.Play then pcall(f.pulse.Play, f.pulse) end
     self._activeSlot = slotOrID
     self._activeNodeID = destNode.nodeID
     self._activeButton = targetBtn

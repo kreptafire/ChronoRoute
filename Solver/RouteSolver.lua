@@ -4237,6 +4237,29 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             end
         end
 
+        local function IsNodeRoutableForClosure(node, st, rec, blockTargetDungeonID)
+            if not node then return false end
+            if st and (st.status == "done" or st.status == "skipped" or st.suppressed == true) then
+                return false
+            end
+            if node.isInteriorFinisher or node.isMissingFinisher then
+                return false
+            end
+            if blockTargetDungeonID and node.kind == "objective" and rec and rec.isDungeon == true and rec.dungeonID == blockTargetDungeonID then
+                return false
+            end
+            if #(node.locations or {}) == 0 then
+                if node.kind == "pickup" and rec and rec.starterItemID then
+                    local lc = CR.Graph and CR.Graph.LiveCollapse
+                    if lc and lc.GetBagItemCount and lc:GetBagItemCount(rec.starterItemID, snapshot) >= 1 then
+                        return true
+                    end
+                end
+                return false
+            end
+            return true
+        end
+
         if dungeonSpec and not isPostDungeonTurnin and not isDungeonDoneOrUnselected then
             -- Pickup-only for missing dungeon quests
             for _, qID in ipairs(SortedNumericKeys(dungeonSpec.dungeonPickupOnlySet)) do
@@ -4249,25 +4272,25 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                     candidateNodes[#candidateNodes + 1] = node
                 end
             end
-            -- Full chains for outside prerequisites / rep unlockers
+            -- Full chains for outside prerequisites / rep unlockers (skip target dungeon's own interior objectives)
             for _, qID in ipairs(SortedNumericKeys(dungeonSpec.outsidePrereqSet)) do
                 local userSkipped = collapsed.prunedReasons and collapsed.prunedReasons[qID] == "user_skipped"
+                local rec = collapsed.graph.quests[qID]
                 if not userSkipped then
                     for _, nid in ipairs({ "pickup:" .. qID, "turnin:" .. qID }) do
                         local node = collapsed.graph.nodes[nid]
                         local st = collapsed.nodeStates[nid]
-                        if node and (not st or (st.status ~= "done" and st.status ~= "skipped" and not IsHardLockedPickupState(st))) and not seenNode[nid] then
+                        if IsNodeRoutableForClosure(node, st, rec, dungeonSpec.dungeonID) and not (st and IsHardLockedPickupState(st)) and not seenNode[nid] then
                             seenNode[nid] = true
                             candidateNodes[#candidateNodes + 1] = node
                         end
                     end
-                    local rec = collapsed.graph.quests[qID]
                     if rec then
                         for idx, obj in ipairs(rec.objectives or {}) do
                             local nid = "obj:" .. qID .. ":" .. (obj.index or idx)
                             local node = collapsed.graph.nodes[nid]
                             local st = collapsed.nodeStates[nid]
-                            if node and (not st or (st.status ~= "done" and st.status ~= "skipped")) and not seenNode[nid] then
+                            if IsNodeRoutableForClosure(node, st, rec, dungeonSpec.dungeonID) and not seenNode[nid] then
                                 seenNode[nid] = true
                                 candidateNodes[#candidateNodes + 1] = node
                             end
@@ -4286,22 +4309,22 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             -- Ensure full pickup -> obj -> turnin chain exists for every quest in target closure
             for _, qID in ipairs(SortedNumericKeys(closureSet)) do
                 local userSkipped = collapsed.prunedReasons and collapsed.prunedReasons[qID] == "user_skipped"
+                local rec = collapsed.graph.quests[qID]
                 if not userSkipped then
                     for _, nid in ipairs({ "pickup:" .. qID, "turnin:" .. qID }) do
                         local node = collapsed.graph.nodes[nid]
                         local st = collapsed.nodeStates[nid]
-                        if node and (not st or (st.status ~= "done" and st.status ~= "skipped")) and not seenNode[nid] then
+                        if IsNodeRoutableForClosure(node, st, rec, false) and not seenNode[nid] then
                             seenNode[nid] = true
                             candidateNodes[#candidateNodes + 1] = node
                         end
                     end
-                    local rec = collapsed.graph.quests[qID]
                     if rec then
                         for idx, obj in ipairs(rec.objectives or {}) do
                             local nid = "obj:" .. qID .. ":" .. (obj.index or idx)
                             local node = collapsed.graph.nodes[nid]
                             local st = collapsed.nodeStates[nid]
-                            if node and (not st or (st.status ~= "done" and st.status ~= "skipped")) and not seenNode[nid] then
+                            if IsNodeRoutableForClosure(node, st, rec, false) and not seenNode[nid] then
                                 seenNode[nid] = true
                                 candidateNodes[#candidateNodes + 1] = node
                             end
@@ -4426,8 +4449,9 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                     probeSliceAt = nowMs
                 end
             end
+            local isTargetedRepMode = (config and config.autoPreset == "reputation" and config.reputationFactionID ~= nil)
             local nsHead = CR.Solver and CR.Solver.NeuralScorer
-            local fastGeoOnly = (not isTurninAll) and hasPrebuiltGeo
+            local fastGeoOnly = (not isTurninAll) and (not isTargetedRepMode) and hasPrebuiltGeo
                 and ((CR.ModelWeights and CR.ModelWeights.version or 0) >= 4)
                 and nsHead and nsHead.IsEnabled and nsHead:IsEnabled(config)
             local preMap = nil
@@ -4503,8 +4527,9 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         local interStepProbes = 0
         local maxInterStepProbes = self.MAX_INTERSTEP_GEODESIC_PROBES or 6
         local interStepBatchCache = {}
+        local isTargetedRepMode = (config and config.autoPreset == "reputation" and config.reputationFactionID ~= nil)
         local neuralScorer = CR.Solver and CR.Solver.NeuralScorer
-        local useNeuralPolicy = (not isTurninAll) and neuralScorer and neuralScorer.IsEnabled and neuralScorer:IsEnabled(config)
+        local useNeuralPolicy = (not isTurninAll) and (not isTargetedRepMode) and neuralScorer and neuralScorer.IsEnabled and neuralScorer:IsEnabled(config)
         local useNeuralFastPath = useNeuralPolicy and ((CR.ModelWeights and CR.ModelWeights.version or 0) >= 4)
         local beamRunnerUpId = nil
         local neuralCtx = useNeuralPolicy and {} or nil

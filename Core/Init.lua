@@ -244,6 +244,11 @@ function CR:SelectDungeonPrep(dungeonID, dungeonName, reason)
         self.Config.charDb.exitedDungeonID = nil
         self.Config.charDb.lastCompletedDungeonID = nil
         self.Config.charDb.lastCompletedDungeonName = nil
+        self.Config.charDb.repFarmGoal = nil
+    end
+    self.Config:Set("reputationFactionID", nil)
+    if self.Config:Get("autoPreset") == "reputation" then
+        self.Config:Set("autoPreset", "leveling")
     end
     self.Config:Set("selectedDungeonID", dungeonID)
     self.Config:Set("mode", "dungeon_prep")
@@ -279,12 +284,14 @@ function CR:ReturnToAutoMode()
         self.Config.charDb.exitedDungeonID = nil
         self.Config.charDb.lastCompletedDungeonID = nil
         self.Config.charDb.lastCompletedDungeonName = nil
+        self.Config.charDb.repFarmGoal = nil
     end
+    self.Config:Set("reputationFactionID", nil)
     if self.Automation and self.Automation.MapPOIRouting and self.Automation.MapPOIRouting.HasActivePOI and self.Automation.MapPOIRouting:HasActivePOI() then
         self.Automation.MapPOIRouting:ClearTargetPOI("return_to_auto", true)
     end
     self.Config:Set("mode", "auto")
-    if curMode == "auto" and curPreset == "turnins" then
+    if curPreset == "reputation" or (curMode == "auto" and curPreset == "turnins") then
         self.Config:Set("autoPreset", "leveling")
     end
     if CR.UI and CR.UI.DungeonRecommendBar then
@@ -293,6 +300,73 @@ function CR:ReturnToAutoMode()
     self:Debug("Returned to Auto routing mode.")
     if self.EventBus and self.EventBus.MarkDirty then
         self.EventBus:MarkDirty("return_to_auto", true)
+    end
+    return true
+end
+
+function CR:StartFactionRepRoute(factionID, factionName, targetStanding, returnDungeonID)
+    if type(factionID) ~= "number" or factionID <= 0 then return false end
+    self.Config:Init()
+    local cap = self.Compat and self.Compat.CharacterAPI
+    local fName = factionName or (cap and cap.GetFactionName and cap:GetFactionName(factionID)) or ("Faction " .. tostring(factionID))
+    local target = tonumber(targetStanding) or 0
+    local standingLabel = (cap and cap.GetStandingLabel and cap:GetStandingLabel(target)) or tostring(target)
+
+    self.Config:ClearTargets()
+    if self.Config.ClearPreferredStartZone then
+        self.Config:ClearPreferredStartZone()
+    end
+    if self.Config.ClearCommittedPlan then
+        self.Config:ClearCommittedPlan()
+    end
+    if self.Automation and self.Automation.MapPOIRouting and self.Automation.MapPOIRouting.HasActivePOI and self.Automation.MapPOIRouting:HasActivePOI() then
+        self.Automation.MapPOIRouting:ClearTargetPOI("faction_rep_farm", true)
+    end
+    self.Config:Set("mode", "auto")
+    self.Config:Set("autoPreset", "reputation")
+    self.Config:Set("reputationFactionID", factionID)
+    if self.Config.charDb then
+        self.Config.charDb.repFarmGoal = {
+            factionID = factionID,
+            factionName = fName,
+            targetStanding = target,
+            returnDungeonID = returnDungeonID,
+        }
+    end
+    if self.EventBus then
+        self.EventBus.activeJob = nil
+        self.EventBus._lastSteerKey = nil
+    end
+    self:Print(string.format("Optimizing %s reputation toward %s.", fName, standingLabel))
+    if self.EventBus and self.EventBus.MarkDirty then
+        self.EventBus:MarkDirty("faction_rep_farm", true)
+    end
+    return true
+end
+
+function CR:StopFactionRepRoute(returnToDungeon)
+    self.Config:Init()
+    local goal = self.Config.charDb and self.Config.charDb.repFarmGoal
+    if self.Config.charDb then
+        self.Config.charDb.repFarmGoal = nil
+    end
+    self.Config:Set("reputationFactionID", nil)
+    if returnToDungeon and goal and type(goal.returnDungeonID) == "number" and goal.returnDungeonID > 0 then
+        return self:SelectDungeonPrep(goal.returnDungeonID, nil, "rep_farm_return_dungeon")
+    end
+    self.Config:Set("mode", "auto")
+    if self.Config:Get("autoPreset") == "reputation" then
+        self.Config:Set("autoPreset", "leveling")
+    end
+    if self.Config.ClearCommittedPlan then
+        self.Config:ClearCommittedPlan()
+    end
+    if self.EventBus then
+        self.EventBus.activeJob = nil
+        self.EventBus._lastSteerKey = nil
+    end
+    if self.EventBus and self.EventBus.MarkDirty then
+        self.EventBus:MarkDirty("rep_farm_stop", true)
     end
     return true
 end

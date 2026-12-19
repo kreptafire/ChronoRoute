@@ -685,6 +685,17 @@ function main() {
         const xpEntry = xpMap.get(qid);
         const rewardXP = xpEntry ? xpEntry.xp : 0;
 
+        const EXTRA_DUNGEON_QUEST_MAP = {
+            92401: 16611, // Ruins of Lordaeron: A Frightened Request
+            97288: 16611, // Ruins of Lordaeron: Unending Torment
+            95204: 16611, // Ruins of Lordaeron: Crest of Lordaeron
+            92415: 16611, // Ruins of Lordaeron: Remember That I Love You
+            98423: 16919, // The Hall of Thanes: The Treaty of Understanding
+        };
+        if (!dungeonID && EXTRA_DUNGEON_QUEST_MAP[qid]) {
+            dungeonID = EXTRA_DUNGEON_QUEST_MAP[qid];
+            isDungeon = true;
+        }
         if (isDungeon && dungeonID) {
             dungeonQuestCount++;
             if (!dungeonQuestBuckets.has(dungeonID)) dungeonQuestBuckets.set(dungeonID, new Set());

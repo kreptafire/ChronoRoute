@@ -64,9 +64,13 @@ function DungeonRecommendBar:GetRecommendedDungeon(snapshot, graph)
             if v then compCount = compCount + 1 end
         end
     end
-    local memoKey = string.format("%s|%s|%s|%s|%d|%d|%d",
+    local repSig = ""
+    if type(snapshot.reputations) == "table" then
+        repSig = tostring(snapshot.reputations[576] or "") .. ":" .. tostring(snapshot.reputations[2747] or "")
+    end
+    local memoKey = string.format("%s|%s|%s|%s|%d|%d|%d|%s",
         tostring(curMode), tostring(selectedID), tostring(snapshot.level),
-        tostring(snapshot.faction), actCount, actSum, compCount)
+        tostring(snapshot.faction), actCount, actSum, compCount, repSig)
     if self._recMemoKey == memoKey and self._recMemoGraph == graph and self._recMemoSnap == snapshot then
         return self._recMemoResult
     end
@@ -280,15 +284,21 @@ function DungeonRecommendBar:Refresh(anchorFrame, snapshot, graph, explicitWidth
     end
     local title = string.format("%s (%d-%d)", rec.name, rec.minLevel, rec.maxLevel)
     local info
+    local repLockedN = rec.repLockedCount or 0
+    local repSuffix = (repLockedN > 0) and string.format(", %d rep-locked", repLockedN) or ""
     if isActive then
         if (rec.missingCount or 0) > 0 then
-            info = string.format("%d active, %d missing, %d done — Active", rec.activeCount or 0, rec.missingCount or 0, rec.completedCount or 0)
+            info = string.format("%d active, %d missing%s, %d done — Active", rec.activeCount or 0, rec.missingCount or 0, repSuffix, rec.completedCount or 0)
+        elseif repLockedN > 0 then
+            info = string.format("%d active%s — Active", rec.activeCount or 0, repSuffix)
         else
             info = string.format("%d active, ready to enter! — Active", rec.activeCount or 0)
         end
     else
         if (rec.missingCount or 0) > 0 then
-            info = string.format("%d active, %d missing — Click for details", rec.activeCount or 0, rec.missingCount or 0)
+            info = string.format("%d active, %d missing%s — Click for details", rec.activeCount or 0, rec.missingCount or 0, repSuffix)
+        elseif repLockedN > 0 then
+            info = string.format("%d active%s — Click for details", rec.activeCount or 0, repSuffix)
         else
             info = string.format("%d active, ready! — Click for details", rec.activeCount or 0)
         end

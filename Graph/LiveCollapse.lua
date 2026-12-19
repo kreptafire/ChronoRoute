@@ -347,13 +347,54 @@ local FACTIONS_STARTING_BELOW_NEUTRAL = {
     [2747] = true, -- Barkskin Burrow
 }
 
+function LiveCollapse:GetCurrentStanding(factionID, snapshot)
+    if type(factionID) ~= "number" or factionID <= 0 then return 0 end
+    local current = snapshot and snapshot.reputations and snapshot.reputations[factionID]
+    if current == nil then
+        current = FACTIONS_STARTING_BELOW_NEUTRAL[factionID] and -36000 or 0
+    end
+    return current
+end
+
 local function IsRepMet(repReq, snapshot)
     if not repReq or not repReq.factionID then return true end
-    local current = snapshot.reputations and snapshot.reputations[repReq.factionID]
-    if current == nil then
-        current = FACTIONS_STARTING_BELOW_NEUTRAL[repReq.factionID] and -36000 or 0
+    return LiveCollapse:GetCurrentStanding(repReq.factionID, snapshot) >= (repReq.standing or 0)
+end
+
+function LiveCollapse:IsRepMet(repReq, snapshot)
+    return IsRepMet(repReq, snapshot)
+end
+
+local function HasRoutableUnlockLocation(qID, rec, snapshot)
+    if not rec then return false end
+    if rec.isDungeon or rec.hasInteriorFinisher or rec.hasMissingFinisher then
+        return false
     end
-    return current >= (repReq.standing or 0)
+    local active = snapshot and snapshot.activeQuests and snapshot.activeQuests[qID]
+    if active then
+        if active.isComplete == true then
+            return #(rec.finishers or {}) > 0
+        end
+        local liveObjs = active.objectives
+        for idx, ob in ipairs(rec.objectives or {}) do
+            local objIdx = ob.index or idx
+            local fin = liveObjs and liveObjs[objIdx] and liveObjs[objIdx].finished == true
+            if not fin and #(ob.locations or {}) > 0 then
+                return true
+            end
+        end
+        return false
+    end
+    if #(rec.starters or {}) > 0 then
+        return true
+    end
+    if rec.starterItemID and LiveCollapse.GetBagItemCount and LiveCollapse:GetBagItemCount(rec.starterItemID, snapshot) >= 1 then
+        return true
+    end
+    if rec.isDirectTurnin and #(rec.finishers or {}) > 0 then
+        return true
+    end
+    return false
 end
 
 local function IsQuestHidden(qID, rec, options)
@@ -431,14 +472,18 @@ function LiveCollapse:Collapse(graph, snapshot, options)
             local ok, reason = CheckQuestEligibility(rec, snapshot)
             if ok then
                 eligibleQuests[qID] = rec
-                for _, repEntry in ipairs(rec.rewardRep or {}) do
-                    if type(repEntry.factionID) == "number" and (repEntry.amount or 0) > 0 then
-                        local bucket = unlockByFaction[repEntry.factionID]
-                        if not bucket then
-                            bucket = {}
-                            unlockByFaction[repEntry.factionID] = bucket
+                if IsRepMet(rec.minRep, snapshot) and IsRepMet(rec.finisherMinRep, snapshot)
+                    and HasRoutableUnlockLocation(qID, rec, snapshot)
+                then
+                    for _, repEntry in ipairs(rec.rewardRep or {}) do
+                        if type(repEntry.factionID) == "number" and (repEntry.amount or 0) > 0 then
+                            local bucket = unlockByFaction[repEntry.factionID]
+                            if not bucket then
+                                bucket = {}
+                                unlockByFaction[repEntry.factionID] = bucket
+                            end
+                            bucket[#bucket + 1] = qID
                         end
-                        bucket[#bucket + 1] = qID
                     end
                 end
                 local trackGate = not rec.isRepeatable and not (rec.dungeonID and PVP_OR_TRANSIT_INSTANCES[rec.dungeonID])

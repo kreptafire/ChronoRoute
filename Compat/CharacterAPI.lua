@@ -21,6 +21,53 @@ CharacterAPI.TRACKED_REP_FACTIONS = {
     2747, -- Barkskin Burrow
 }
 
+CharacterAPI.FACTION_NAMES = {
+    [21]   = "Booty Bay",
+    [59]   = "Thorium Brotherhood",
+    [87]   = "Bloodsail Buccaneers",
+    [270]  = "Zandalar Tribe",
+    [369]  = "Gadgetzan",
+    [470]  = "Ratchet",
+    [529]  = "Argent Dawn",
+    [576]  = "Timbermaw Hold",
+    [577]  = "Everlook",
+    [609]  = "Cenarion Circle",
+    [749]  = "Hydraxian Waterlords",
+    [910]  = "Brood of Nozdormu",
+    [2740] = "Kirin Tor",
+    [2747] = "Barkskin Burrow",
+    [2787] = "Silvermoon Remnant",
+}
+
+function CharacterAPI:GetFactionName(factionID)
+    local fid = tonumber(factionID)
+    if not fid or fid <= 0 then return "Unknown Faction" end
+    if _G.C_Reputation and type(_G.C_Reputation.GetFactionDataByID) == "function" then
+        local okD, data = pcall(_G.C_Reputation.GetFactionDataByID, fid)
+        if okD and type(data) == "table" and type(data.name) == "string" and data.name ~= "" then
+            return data.name
+        end
+    elseif type(_G.GetFactionInfoByID) == "function" then
+        local okD, name = pcall(_G.GetFactionInfoByID, fid)
+        if okD and type(name) == "string" and name ~= "" then
+            return name
+        end
+    end
+    return self.FACTION_NAMES[fid] or ("Faction " .. tostring(fid))
+end
+
+function CharacterAPI:GetStandingLabel(standing)
+    local v = tonumber(standing) or 0
+    if v >= 42000 then return "Exalted" end
+    if v >= 21000 then return "Revered" end
+    if v >= 9000 then return "Honored" end
+    if v >= 3000 then return "Friendly" end
+    if v >= 0 then return "Neutral" end
+    if v >= -3000 then return "Unfriendly" end
+    if v >= -6000 then return "Hostile" end
+    return "Hated"
+end
+
 function CharacterAPI:GetReputations()
     if self._cachedReps then
         return self._cachedReps

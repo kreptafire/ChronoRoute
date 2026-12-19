@@ -7,10 +7,52 @@ CR.Solver.TargetSlicer = TargetSlicer
 
 local IsCompleted = CR.IsQuestCompleted
 
-function TargetSlicer:ComputePrerequisiteClosure(graph, collapsed, targetQuestIDs, snapshot)
+function TargetSlicer:ComputePrerequisiteClosure(graph, collapsed, targetQuestIDs, snapshot, options)
+    options = options or {}
+    local includeRepUnlockers = options.includeRepUnlockers ~= false
+    local lc = CR.Graph and CR.Graph.LiveCollapse
     local closure = {}
     local queue = {}
     local visited = {}
+
+    local function isGateMet(gate)
+        if not gate or not gate.factionID then return true end
+        if lc and lc.IsRepMet then
+            return lc:IsRepMet(gate, snapshot)
+        end
+        local standing = (snapshot.reputations and snapshot.reputations[gate.factionID]) or 0
+        return standing >= (gate.standing or 0)
+    end
+
+    local function isRoutableUnlocker(uqID)
+        local uRec = graph and graph.quests and graph.quests[uqID]
+        if not uRec or uRec.isDungeon or uRec.hasInteriorFinisher or uRec.hasMissingFinisher then
+            return false
+        end
+        if not isGateMet(uRec.minRep) or not isGateMet(uRec.finisherMinRep) then
+            return false
+        end
+        local active = snapshot and snapshot.activeQuests and snapshot.activeQuests[uqID]
+        if active then
+            if active.isComplete == true then
+                return #(uRec.finishers or {}) > 0
+            end
+            for idx, ob in ipairs(uRec.objectives or {}) do
+                local objIdx = ob.index or idx
+                local fin = active.objectives and active.objectives[objIdx] and active.objectives[objIdx].finished == true
+                if not fin and #(ob.locations or {}) > 0 then
+                    return true
+                end
+            end
+            return false
+        end
+        if #(uRec.starters or {}) > 0 then return true end
+        if uRec.starterItemID and lc and lc.GetBagItemCount and lc:GetBagItemCount(uRec.starterItemID, snapshot) >= 1 then
+            return true
+        end
+        if uRec.isDirectTurnin and #(uRec.finishers or {}) > 0 then return true end
+        return false
+    end
 
     local function enqueueQuest(qID)
         if type(qID) == "number" and qID > 0 and not visited[qID] and not IsCompleted(qID, snapshot) then
@@ -47,17 +89,35 @@ function TargetSlicer:ComputePrerequisiteClosure(graph, collapsed, targetQuestID
                     end
                 end
                 if not alreadyDoneOrActive then
-                    enqueueQuest(anyList[1])
+                    local chosen = anyList[1]
+                    for _, preID in ipairs(anyList) do
+                        local pRec = graph.quests[preID]
+                        if pRec and not pRec.isDungeon and not pRec.hasInteriorFinisher and not pRec.hasMissingFinisher then
+                            local allObjsRoutable = true
+                            for _, ob in ipairs(pRec.objectives or {}) do
+                                if #(ob.locations or {}) == 0 then
+                                    allObjsRoutable = false
+                                    break
+                                end
+                            end
+                            if allObjsRoutable and (#(pRec.starters or {}) > 0 or pRec.isDirectTurnin) then
+                                chosen = preID
+                                break
+                            end
+                        end
+                    end
+                    enqueueQuest(chosen)
                 end
             end
             -- Smart reputation gate resolution (e.g. pull Timbermaw Hold rep quest before Winterspring turn-in)
-            for _, gate in ipairs({ rec.minRep, rec.finisherMinRep }) do
-                if gate and gate.factionID then
-                    local standing = (snapshot.reputations and snapshot.reputations[gate.factionID]) or 0
-                    if standing < (gate.standing or 0) then
+            if includeRepUnlockers then
+                for _, gate in ipairs({ rec.minRep, rec.finisherMinRep }) do
+                    if gate and gate.factionID and not isGateMet(gate) then
                         local unlockers = (collapsed.unlockByFaction and collapsed.unlockByFaction[gate.factionID]) or {}
                         for _, uqID in ipairs(unlockers) do
-                            enqueueQuest(uqID)
+                            if isRoutableUnlocker(uqID) then
+                                enqueueQuest(uqID)
+                            end
                         end
                     end
                 end

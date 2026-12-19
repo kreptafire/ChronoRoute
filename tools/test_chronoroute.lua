@@ -27431,7 +27431,10 @@ do
     assertEq(th._activeButton, _G.TaxiButton3, "161a: Highlight must anchor to TaxiButton3")
     assertEq(th._frame._mouse, false, "161a: Highlight overlay must have EnableMouse(false)")
     assertEq(th._frame:IsShown(), true, "161a: Highlight frame must be shown")
-    assertTrue(th._frame.pill.label:GetText():find("Fly Here", 1, true) ~= nil, "161a: Pill must display 'Fly Here'")
+    assertEq(th._frame.pill, nil, "161a: Highlight frame must NOT create a floating tooltip/pill")
+    assertEq(th._frame.glow, nil, "161a: Highlight frame must NOT create a square glow texture")
+    local hasGoldBorder = (th._frame.ringSegs and #th._frame.ringSegs >= 16) or (th._frame.borderRing ~= nil)
+    assertTrue(hasGoldBorder == true, "161a: Highlight frame must render a golden circular border")
     -- Hide on TaxiFrame OnHide
     _G.TaxiFrame:GetScript("OnHide")(_G.TaxiFrame)
     assertEq(th._frame:IsShown(), false, "161a: TaxiFrame OnHide must hide TaxiHighlight")
@@ -27533,6 +27536,272 @@ do
     ml.targetMarker, ml.routeKind, ml.isTravelPhase = savedMlRefs[10], savedMlRefs[11], savedMlRefs[12]
     CR.currentPlan = savedPlan
     CR.lastSnapshot = savedSnap
+end
+
+-- [Test 162] Blackmaw Hold / Forever Dungeon Quest Catalog, Rep-Gating Warnings, Routing Guards & Faction Rep Optimization
+print("[Test 162] Blackmaw Hold quests, rep-gating warnings, locationless/dungeon exclusion, and faction rep optimization...")
+do
+    local pbg = assert(CR.Providers and CR.Providers.PrebuiltGraph, "162: PrebuiltGraph required")
+    local qdbProv = assert(CR.Providers and CR.Providers.QuestieDB, "162: QuestieDBProvider required")
+    local dp = assert(CR.Solver and CR.Solver.DungeonPrep, "162: DungeonPrep required")
+    local lc = assert(CR.Graph and CR.Graph.LiveCollapse, "162: LiveCollapse required")
+    local ip = assert(CR.UI and CR.UI.InfoPopups, "162: InfoPopups required")
+    local cap = assert(CR.Compat and CR.Compat.CharacterAPI, "162: CharacterAPI required")
+
+    -- 162a: Forever dungeon catalog includes all Blackmaw Hold quests + Wowhead-audited Ruins of Lordaeron & Hall of Thanes quests
+    local cat = pbg:GetDungeonCatalog("forever")
+    assertTrue(cat[16554] ~= nil, "162a: Blackmaw Hold (16554) must exist in Forever dungeon catalog")
+    local bmSet = {}
+    for _, qid in ipairs(cat[16554].q or {}) do bmSet[qid] = true end
+    for _, qid in ipairs({ 92065, 92066, 92069, 92070, 92344, 97173, 97327 }) do
+        assertTrue(bmSet[qid] == true, "162a: Blackmaw Hold must include quest " .. tostring(qid))
+    end
+    local rlSet = {}
+    for _, qid in ipairs(cat[16611].q or {}) do rlSet[qid] = true end
+    for _, qid in ipairs({ 92401, 97288, 95204, 92415 }) do
+        assertTrue(rlSet[qid] == true, "162a: Ruins of Lordaeron (16611) must include quest " .. tostring(qid))
+    end
+    local hotSet = {}
+    for _, qid in ipairs(cat[16919].q or {}) do hotSet[qid] = true end
+    assertTrue(hotSet[98423] == true, "162a: Hall of Thanes (16919) must include quest 98423")
+
+    -- 162b: IsQuestHiddenByQuestie ignores ChronoRoute runtimeHiddenQuests while still hiding static blacklists
+    local savedQL = _G.QuestieLoader
+    local mockQC = {
+        hiddenQuests = { [92066] = true, [97327] = true, [999999] = true },
+        runtimeHiddenQuests = { [92066] = "questie_mismatch:min_rep:576", [97327] = "questie_mismatch:min_rep:576" },
+    }
+    _G.QuestieLoader = {
+        ImportModule = function(_, name)
+            if name == "QuestieCorrections" then return mockQC end
+            return nil
+        end,
+    }
+    local h1, isH1 = qdbProv:IsQuestHiddenByQuestie(92066, {})
+    assertEq(h1, true, "162b: Should detect live QuestieCorrections")
+    assertEq(isH1, false, "162b: runtimeHiddenQuests entry 92066 must NOT be treated as permanent blacklist")
+    local _, isH2 = qdbProv:IsQuestHiddenByQuestie(97327, {})
+    assertEq(isH2, false, "162b: runtimeHiddenQuests entry 97327 must NOT be treated as permanent blacklist")
+    local _, isH3 = qdbProv:IsQuestHiddenByQuestie(999999, {})
+    assertEq(isH3, true, "162b: Static hiddenQuests entry 999999 must still be hidden")
+
+    -- Snapshot matching user screenshot (Talrendis Point, Azshara, Alliance Druid lvl 59, Unfriendly Timbermaw -3000)
+    local snap162 = {
+        flavor = "forever",
+        level = 59,
+        faction = "Alliance",
+        raceID = 4,
+        raceFile = "NightElf",
+        classFile = "DRUID",
+        questLogCount = 19,
+        questLogCap = 40,
+        freeLogSlots = 21,
+        position = { uiMapID = 1447, instanceID = 1, x = 2726, y = -3913, mapX = 12.0, mapY = 76.3 },
+        reputations = { [576] = -3000 },
+        completedQuests = {},
+        activeQuests = {
+            [8470] = { questID = 8470, objectives = { { text = "Unfriendly / Neutral Timbermaw Hold", finished = false } } },
+            [8471] = { questID = 8471, objectives = { { text = "Unfriendly / Neutral Timbermaw Hold", finished = false } } },
+            [92069] = { questID = 92069, objectives = { { text = "0/1 Claws of the Great Bear", finished = false }, { text = "0/1 Tusks of the Unbroken", finished = false } } },
+            [92344] = { questID = 92344, objectives = { { text = "0/10 Nordrassil Root Cap", finished = false } } },
+        },
+        bagItems = {},
+    }
+
+    -- Build real Forever graph
+    local quests162 = pbg:CollectQuests(snap162)
+    local graph162 = CR.Graph.QuestGraph:New():BuildFromRecords(quests162)
+    local collapsed162 = lc:Collapse(graph162, snap162, {})
+    local clusters162 = CR.Graph.SpatialCluster:Build(collapsed162, true)
+
+    -- Verify unlockByFaction[576] excludes dungeon, unmet-rep, and locationless quests
+    local u576 = {}
+    for _, qid in ipairs(collapsed162.unlockByFaction[576] or {}) do u576[qid] = true end
+    assertEq(u576[8470], nil, "162b: unlockByFaction[576] must exclude locationless/finisher-rep-locked 8470")
+    assertEq(u576[8471], nil, "162b: unlockByFaction[576] must exclude locationless/finisher-rep-locked 8471")
+    assertEq(u576[92069], nil, "162b: unlockByFaction[576] must exclude dungeon quest 92069")
+    assertEq(u576[6031], nil, "162b: unlockByFaction[576] must exclude Friendly-gated quest 6031")
+    assertEq(u576[8481], nil, "162b: unlockByFaction[576] must exclude Exalted-gated quest 8481")
+
+    -- 162c: DungeonPrep:GetDungeonBreakdown(16554) accurate statuses, zone names, chain label, rep-locked warnings
+    local bd = assert(dp:GetDungeonBreakdown(16554, snap162, graph162), "162c: Breakdown must exist for Blackmaw Hold")
+    local byQ = {}
+    for _, it in ipairs(bd.items or {}) do byQ[it.questID] = it end
+    assertEq(byQ[92344] and byQ[92344].status, "active", "162c: 92344 must be active")
+    assertEq(byQ[92069] and byQ[92069].status, "active", "162c: 92069 must be active")
+    assertEq(byQ[97173] and byQ[97173].status, "missing", "162c: 97173 Blackmaw Magic must be missing (eligible now)")
+    assertEq(byQ[97173].zoneName, "Alterac Mountains", "162c: 97173 pickup zone must be Alterac Mountains (NOT Azshara)")
+    assertTrue(byQ[97173].statusText:find("Alterac Mountains", 1, true) ~= nil, "162c: 97173 statusText must say Alterac Mountains")
+    for _, rid in ipairs({ 92065, 92066, 97327 }) do
+        assertEq(byQ[rid] and byQ[rid].status, "rep_locked", "162c: " .. rid .. " must be rep_locked at Unfriendly Timbermaw")
+        assertTrue(byQ[rid].statusText:find("Not enough reputation", 1, true) ~= nil, "162c: " .. rid .. " statusText must warn 'Not enough reputation'")
+        assertTrue(byQ[rid].statusText:find("Timbermaw Hold", 1, true) ~= nil, "162c: " .. rid .. " statusText must name Timbermaw Hold")
+    end
+    assertTrue(byQ[92065].statusText:find("chain", 1, true) ~= nil, "162c: 92065 Blackmaw Reclamation must indicate chain")
+    assertEq(byQ[92070] and byQ[92070].status, "inside", "162c: 92070 A Lost Memento must be status 'inside'")
+    assertTrue(byQ[92070].statusText:find("Dropped inside dungeon", 1, true) ~= nil, "162c: 92070 must note dropped inside dungeon")
+    assertTrue(bd.repGateFactions and bd.repGateFactions[1] ~= nil, "162c: repGateFactions must be populated")
+    assertEq(bd.repGateFactions[1].factionID, 576, "162c: Primary rep gate faction must be Timbermaw Hold (576)")
+    assertEq(bd.repGateFactions[1].requiredStanding, 0, "162c: Primary rep gate must require Neutral (0)")
+    assertEq(bd.repGateFactions[1].gatedCount, 3, "162c: Exactly 3 pickable Blackmaw quests should be rep-locked")
+
+    -- 162d: DungeonPrep solve for Blackmaw Hold routes valid pickup:97173 -> dungeon:16554, NEVER locationless 8470/8471 or dungeon 92069
+    local savedCharDb = CR.Config.charDb
+    local savedSnap = CR.lastSnapshot
+    local savedPlan = CR.currentPlan
+    local savedCF = _G.CreateFrame
+    local savedDPFrame = ip.dungeonFrame
+    local savedDPID = ip._dungeonID
+    local savedDPName = ip._dungeonName
+    local savedPrimaryGate = ip._primaryRepGate
+
+    CR.Config.charDb = CR.Config.charDb or {}
+    local savedMode = CR.Config:Get("mode")
+    local savedPreset = CR.Config:Get("autoPreset")
+    local savedRepFID = CR.Config:Get("reputationFactionID")
+    local savedSelDungeon = CR.Config:Get("selectedDungeonID")
+    local savedRepGoal = CR.Config.charDb.repFarmGoal
+
+    CR.Config:Set("mode", "dungeon_prep")
+    CR.Config:Set("selectedDungeonID", 16554)
+    CR.Config:Set("autoPreset", "leveling")
+    CR.Config:Set("reputationFactionID", nil)
+    CR.Config.charDb.repFarmGoal = nil
+    CR.lastSnapshot = snap162
+
+    local dPlan = CR.Solver.RouteSolver:CreateSolveJob(collapsed162, clusters162, snap162, {
+        mode = "dungeon_prep",
+        selectedDungeonID = 16554,
+        autoPreset = "leveling",
+        targetSubMode = "recommended",
+    }):RunToCompletion()
+    assertTrue(dPlan and dPlan.orderedNodes and #dPlan.orderedNodes > 0, "162d: Blackmaw Hold Dungeon Prep plan must be non-empty")
+    local firstStep = dPlan.orderedNodes[1]
+    assertTrue(firstStep and firstStep.locations and #firstStep.locations > 0, "162d: Step 1 MUST have valid routable coordinates (no missing arrow)")
+    local seenBad = {}
+    local saw97173, sawDungeon = false, false
+    for _, nd in ipairs(dPlan.orderedNodes) do
+        if nd.id == "obj:8470:1" or nd.id == "obj:8471:1" or nd.id == "obj:92069:1" or nd.id == "obj:92069:2" then
+            seenBad[nd.id] = true
+        end
+        if nd.id == "pickup:97173" then saw97173 = true end
+        if nd.id == "dungeon:16554" then sawDungeon = true end
+    end
+    assertEq(next(seenBad), nil, "162d: Plan must NOT contain locationless 8470/8471 or interior dungeon obj:92069")
+    assertEq(saw97173, true, "162d: Plan must route pickup:97173 (Blackmaw Magic)")
+    assertEq(sawDungeon, true, "162d: Plan must end with Enter Blackmaw Hold (dungeon:16554)")
+
+    -- 162e: InfoPopups shows warning rep bar + Optimize Timbermaw Rep button, clicking activates faction rep routing
+    local function makePopupWidget()
+        local w = { _shown = false, _text = "", _scripts = {}, _r = 1, _g = 1, _b = 1 }
+        function w:SetSize() end
+        function w:SetWidth() end
+        function w:SetHeight() end
+        function w:SetPoint() end
+        function w:ClearAllPoints() end
+        function w:SetAllPoints() end
+        function w:SetColorTexture(r, g, b) w._r, w._g, w._b = r, g, b end
+        function w:SetTextColor(r, g, b) w._r, w._g, w._b = r, g, b end
+        function w:SetText(t) w._text = tostring(t or "") end
+        function w:GetText() return w._text end
+        function w:SetJustifyH() end
+        function w:SetJustifyV() end
+        function w:SetWordWrap() end
+        function w:SetMaxLines() end
+        function w:SetNonSpaceWrap() end
+        function w:SetTexture() end
+        function w:SetTexCoord() end
+        function w:SetBlendMode() end
+        function w:SetHighlightTexture() end
+        function w:EnableMouse() end
+        function w:SetMovable() end
+        function w:RegisterForDrag() end
+        function w:SetClampedToScreen() end
+        function w:SetFrameStrata() end
+        function w:SetFrameLevel() end
+        function w:GetFrameLevel() return 10 end
+        function w:Show() w._shown = true end
+        function w:Hide() w._shown = false end
+        function w:IsShown() return w._shown end
+        function w:Enable() end
+        function w:Disable() end
+        function w:SetScript(ev, fn) w._scripts[ev] = fn end
+        function w:GetScript(ev) return w._scripts[ev] end
+        function w:HookScript() end
+        function w:CreateTexture() return makePopupWidget() end
+        function w:CreateFontString() return makePopupWidget() end
+        function w:SetBackdrop() end
+        function w:SetBackdropColor() end
+        function w:SetBackdropBorderColor() end
+        return w
+    end
+    _G.CreateFrame = function() return makePopupWidget() end
+    _G.UIParent = _G.UIParent or makePopupWidget()
+    ip.dungeonFrame = nil
+    CR.currentPlan = dPlan
+    assertEq(ip:ShowDungeonPopup(16554), true, "162e: ShowDungeonPopup(16554) must succeed")
+    local df = ip.dungeonFrame
+    assertEq(df.repBar:IsShown(), true, "162e: Dungeon popup repBar must be visible when quests are rep-locked")
+    assertTrue(df.repTxt:GetText():find("Timbermaw Hold", 1, true) ~= nil, "162e: repTxt must mention Timbermaw Hold")
+    assertTrue(df.repBtn:GetText():find("Optimize", 1, true) ~= nil, "162e: repBtn must show Optimize button label")
+    local foundRepRow = false
+    for i = 1, ip.MAX_ROWS do
+        local r = df.rows[i]
+        if r and r:IsShown() and r.subTxt:GetText():find("Not enough reputation", 1, true) then
+            foundRepRow = true
+            assertTrue(r.subTxt._r > 0.9 and r.subTxt._g < 0.75, "162e: Rep-locked row must use warning color")
+            assertEq(r.actBtn:IsShown(), false, "162e: Rep-locked row must hide Route button")
+            break
+        end
+    end
+    assertEq(foundRepRow, true, "162e: Popup must render at least one 'Not enough reputation' warning row")
+
+    -- Click Optimize button -> switches to auto/reputation focused on faction 576
+    df.repBtn:GetScript("OnClick")(df.repBtn)
+    assertEq(CR.Config:Get("mode"), "auto", "162e: Clicking repBtn must switch mode to auto")
+    assertEq(CR.Config:Get("autoPreset"), "reputation", "162e: Clicking repBtn must switch preset to reputation")
+    assertEq(CR.Config:Get("reputationFactionID"), 576, "162e: Clicking repBtn must target faction 576")
+    assertEq(df.repBtn:GetText(), "Stop Rep Farm", "162e: Active repBtn must toggle label to 'Stop Rep Farm'")
+
+    -- Solve in targeted Timbermaw rep mode -> must route real outdoor Timbermaw rep quests
+    local repPlan = CR.Solver.RouteSolver:CreateSolveJob(collapsed162, clusters162, snap162, {
+        mode = "auto",
+        autoPreset = "reputation",
+        reputationFactionID = 576,
+        allowRepeatable = true,
+    }):RunToCompletion()
+    assertTrue(repPlan and repPlan.orderedNodes and #repPlan.orderedNodes > 0, "162e: Timbermaw rep optimization plan must be non-empty")
+    local repFirst = nil
+    for _, nd in ipairs(repPlan.orderedNodes) do
+        if nd and nd.questID ~= nil then
+            repFirst = nd
+            break
+        end
+    end
+    assertTrue(repFirst and repFirst.questID ~= nil and repFirst.questID ~= 8470 and repFirst.questID ~= 8471 and repFirst.questID ~= 92069,
+        "162e: Rep farm first quest step must be a real outdoor Timbermaw rep quest (got " .. tostring(repFirst and repFirst.id) .. ")")
+    local repRec = graph162.quests[repFirst.questID]
+    local gives576 = false
+    for _, rr in ipairs((repRec and repRec.rewardRep) or {}) do
+        if rr.factionID == 576 and (rr.amount or 0) > 0 then gives576 = true break end
+    end
+    assertEq(gives576, true, "162e: Rep farm Step 1 quest " .. tostring(repFirst.questID) .. " must reward Timbermaw Hold (576) reputation")
+
+    -- Restore globals & config
+    _G.QuestieLoader = savedQL
+    _G.CreateFrame = savedCF
+    ip.dungeonFrame = savedDPFrame
+    ip._dungeonID = savedDPID
+    ip._dungeonName = savedDPName
+    ip._primaryRepGate = savedPrimaryGate
+    CR.Config.charDb = savedCharDb
+    CR.Config:Set("mode", savedMode)
+    CR.Config:Set("autoPreset", savedPreset)
+    CR.Config:Set("reputationFactionID", savedRepFID)
+    CR.Config:Set("selectedDungeonID", savedSelDungeon)
+    if CR.Config.charDb then CR.Config.charDb.repFarmGoal = savedRepGoal end
+    CR.lastSnapshot = savedSnap
+    CR.currentPlan = savedPlan
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

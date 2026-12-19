@@ -394,6 +394,9 @@ function Provider:IsQuestHiddenByQuestie(questID, rec)
         return true, false, nil
     end
     local hiddenFlag = qc.hiddenQuests[questID]
+    if type(qc.runtimeHiddenQuests) == "table" and qc.runtimeHiddenQuests[questID] ~= nil then
+        return true, false, nil
+    end
     if hiddenFlag == true then
         return true, true, "hidden_by_questie"
     end

@@ -5750,6 +5750,22 @@ function EventBus:EnsureEventFrame()
                     ApplyQuestieRuntimeUnsuppress(cqID)
                 end
             end
+            local repGoal = CR.Config and CR.Config.charDb and CR.Config.charDb.repFarmGoal
+            if repGoal and type(repGoal.factionID) == "number" then
+                local lc = CR.Graph and CR.Graph.LiveCollapse
+                local snapNow = { reputations = (cap and cap.GetReputations and cap:GetReputations()) or {} }
+                local curStanding = (lc and lc.GetCurrentStanding and lc:GetCurrentStanding(repGoal.factionID, snapNow))
+                    or snapNow.reputations[repGoal.factionID]
+                if type(curStanding) == "number" and curStanding >= (repGoal.targetStanding or 0) then
+                    local stLabel = (cap and cap.GetStandingLabel and cap:GetStandingLabel(repGoal.targetStanding or 0)) or tostring(repGoal.targetStanding or 0)
+                    local fName = repGoal.factionName or (cap and cap.GetFactionName and cap:GetFactionName(repGoal.factionID)) or ("Faction " .. tostring(repGoal.factionID))
+                    CR:Print(string.format("Reached %s with %s! Returning to Dungeon Prep.", stLabel, fName))
+                    if CR.StopFactionRepRoute then
+                        CR:StopFactionRepRoute(true)
+                        return
+                    end
+                end
+            end
             EventBus:MarkDirty("UPDATE_FACTION", false, 0.5)
             return
         elseif event == "SKILL_LINES_CHANGED" then

@@ -194,6 +194,156 @@ local function IsQuestOrPrereqSkipped(qID, graph, snapshot, skippedQuests, skipp
     return false
 end
 
+local function MakeRepGateInfo(repReq, snapshot)
+    if not repReq or type(repReq.factionID) ~= "number" or repReq.factionID <= 0 then
+        return nil
+    end
+    local lc = CR.Graph and CR.Graph.LiveCollapse
+    if lc and lc.IsRepMet and lc:IsRepMet(repReq, snapshot) then
+        return nil
+    end
+    local cap = CR.Compat and CR.Compat.CharacterAPI
+    local fid = repReq.factionID
+    local reqStanding = repReq.standing or 0
+    local curStanding = (lc and lc.GetCurrentStanding and lc:GetCurrentStanding(fid, snapshot))
+        or (snapshot and snapshot.reputations and snapshot.reputations[fid])
+        or 0
+    if curStanding >= reqStanding then
+        return nil
+    end
+    local fName = (cap and cap.GetFactionName and cap:GetFactionName(fid)) or ("Faction " .. tostring(fid))
+    local reqLabel = (cap and cap.GetStandingLabel and cap:GetStandingLabel(reqStanding)) or tostring(reqStanding)
+    local curLabel = (cap and cap.GetStandingLabel and cap:GetStandingLabel(curStanding)) or tostring(curStanding)
+    return {
+        factionID = fid,
+        factionName = fName,
+        requiredStanding = reqStanding,
+        requiredLabel = reqLabel,
+        currentStanding = curStanding,
+        currentLabel = curLabel,
+    }
+end
+
+local function FindUnmetRepGate(qID, graph, rawQuests, snapshot, flavor, visited)
+    if type(qID) ~= "number" or qID <= 0 then return nil end
+    visited = visited or {}
+    if visited[qID] then return nil end
+    visited[qID] = true
+
+    local qObj = (graph and graph.quests and graph.quests[qID]) or (rawQuests and rawQuests[qID])
+    if not qObj then return nil end
+
+    local pbg = CR.Providers and CR.Providers.PrebuiltGraph
+    local minRep = (pbg and pbg.GetEffectiveMinRep and pbg:GetEffectiveMinRep(qID, qObj, flavor))
+        or qObj.minRep
+        or (type(qObj.mr) == "table" and { factionID = qObj.mr[1], standing = qObj.mr[2] or 0 })
+        or nil
+    local directGate = MakeRepGateInfo(minRep, snapshot)
+    if directGate then
+        return directGate
+    end
+
+    local activeQuests = snapshot and snapshot.activeQuests or {}
+    local reqAll = qObj.prereqAll or qObj.pa
+    if type(reqAll) == "table" then
+        for _, preID in ipairs(reqAll) do
+            if not IsCompleted(preID, snapshot) and not activeQuests[preID] then
+                local g = FindUnmetRepGate(preID, graph, rawQuests, snapshot, flavor, visited)
+                if g then return g end
+            end
+        end
+    end
+
+    local parentID = qObj.parentQuestID or qObj.pq
+    if type(parentID) == "number" and parentID > 0 and not IsCompleted(parentID, snapshot) and not activeQuests[parentID] then
+        local g = FindUnmetRepGate(parentID, graph, rawQuests, snapshot, flavor, visited)
+        if g then return g end
+    end
+
+    local reqAny = qObj.prereqAny or qObj.po
+    if type(reqAny) == "table" and #reqAny > 0 then
+        local anySatisfied = false
+        local firstGate = nil
+        local allGated = true
+        for _, preID in ipairs(reqAny) do
+            if IsCompleted(preID, snapshot) or activeQuests[preID] then
+                anySatisfied = true
+                break
+            end
+            local g = FindUnmetRepGate(preID, graph, rawQuests, snapshot, flavor, visited)
+            if g then
+                if not firstGate then firstGate = g end
+            else
+                allGated = false
+            end
+        end
+        if not anySatisfied and allGated and firstGate then
+            return firstGate
+        end
+    end
+
+    return nil
+end
+
+local function IsHardUnpickableExceptStarter(qID, rawOrRec, snapshot, collapsed, options)
+    if not rawOrRec then return true, "missing_record" end
+    if collapsed and collapsed.nodeStates then
+        local st = collapsed.nodeStates["pickup:" .. tostring(qID)]
+        if st and st.status == "locked" and IsHardLockedPickupReason(st.reason) then
+            return true, st.reason
+        end
+    end
+    if (rawOrRec.isSeasonalEvent or rawOrRec.ev) and not (options and options.allowSeasonalEvents) then
+        return true, "seasonal_event"
+    end
+    if not (options and options.allowHiddenQuests) then
+        local qdb = CR.Providers and CR.Providers.QuestieDB
+        if qdb and qdb.IsQuestHiddenByQuestie then
+            local hasLive, isHidden, reason = qdb:IsQuestHiddenByQuestie(qID, rawOrRec)
+            if hasLive then
+                if isHidden then
+                    return true, reason or "hidden_quest"
+                end
+            elseif rawOrRec.isHidden or rawOrRec.hd then
+                return true, "hidden_quest"
+            end
+        elseif rawOrRec.isHidden or rawOrRec.hd then
+            return true, "hidden_quest"
+        end
+    end
+    if (rawOrRec.isRepeatable or rawOrRec.rp) and not (options and options.allowRepeatable) then
+        return true, "repeatable_skipped"
+    end
+    return false, nil
+end
+
+local function HasMissingStarterOutside(rawOrRec, snapshot)
+    local si = rawOrRec.starterItemID or rawOrRec.si
+    if type(si) == "number" and si > 0 then
+        local lc = CR.Graph and CR.Graph.LiveCollapse
+        local have = (lc and lc.GetBagItemCount and lc:GetBagItemCount(si, snapshot)) or 0
+        if have < 1 then
+            return true, "dropped"
+        end
+        return false, nil
+    end
+    local starters = rawOrRec.starters or rawOrRec.st
+    if type(starters) ~= "table" or #starters == 0 then
+        return true, "inside"
+    end
+    return false, nil
+end
+
+local function HasPrereqChain(qObj)
+    if type(qObj) ~= "table" then return false end
+    local pa = qObj.prereqAll or qObj.pa or qObj.pr
+    if type(pa) == "table" and #pa > 0 then return true end
+    local po = qObj.prereqAny or qObj.po
+    if type(po) == "table" and #po > 0 then return true end
+    if (qObj.parentQuestID or qObj.pq) ~= nil then return true end
+    return false
+end
+
 function DungeonPrep:ListDungeons(snapshot, graph, options)
     snapshot = snapshot or {}
     options = options or {}
@@ -201,8 +351,9 @@ function DungeonPrep:ListDungeons(snapshot, graph, options)
     local playerLevel = snapshot.level or 1
     local activeQuests = snapshot.activeQuests or {}
     local skippedQuests, skippedNodes = GetSkippedSets(snapshot, options.collapsed, options)
+    local flavor = snapshot.flavor or (CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever"
     local pbg = CR.Providers and CR.Providers.PrebuiltGraph
-    local ds = pbg and pbg:GetDataset(snapshot.flavor or (CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever")
+    local ds = pbg and pbg:GetDataset(flavor)
     local catalog = (ds and ds.dungeons) or {}
     local rawQuests = (ds and ds.quests) or {}
 
@@ -211,7 +362,7 @@ function DungeonPrep:ListDungeons(snapshot, graph, options)
         if not NON_DUNGEON_IDS[did] then
             local ml = meta.ml or 1
             local xl = meta.xl or 60
-            local totalEligible, missingCount, activeCount, completedCount, skippedCount = 0, 0, 0, 0, 0
+            local totalEligible, missingCount, activeCount, completedCount, skippedCount, repLockedCount = 0, 0, 0, 0, 0, 0
             for _, qID in ipairs(meta.q or {}) do
                 local qObj = (graph and graph.quests and graph.quests[qID]) or rawQuests[qID]
                 if qObj and IsQuestEligibleBasic(qObj, snapshot) then
@@ -223,7 +374,9 @@ function DungeonPrep:ListDungeons(snapshot, graph, options)
                         activeCount = activeCount + 1
                     elseif not IsUnpickableForPrep(qID, qObj, snapshot, options.collapsed, options) then
                         totalEligible = totalEligible + 1
-                        if skippedQuests[qID] or skippedNodes["pickup:" .. tostring(qID)] then
+                        if FindUnmetRepGate(qID, graph, rawQuests, snapshot, flavor) then
+                            repLockedCount = repLockedCount + 1
+                        elseif skippedQuests[qID] or skippedNodes["pickup:" .. tostring(qID)] then
                             skippedCount = skippedCount + 1
                         else
                             missingCount = missingCount + 1
@@ -251,6 +404,7 @@ function DungeonPrep:ListDungeons(snapshot, graph, options)
                     relevant = relevant,
                     totalEligible = totalEligible,
                     missingCount = missingCount,
+                    repLockedCount = repLockedCount,
                     activeCount = activeCount,
                     completedCount = completedCount,
                     skippedCount = skippedCount,
@@ -270,12 +424,12 @@ end
 local function ResolveQuestZoneName(recOrLoc, snapshot)
     local mID = nil
     if type(recOrLoc) == "table" then
-        mID = recOrLoc.m or recOrLoc.uiMapID or recOrLoc.z or recOrLoc.zoneMapID
+        local sts = recOrLoc.starters or recOrLoc.st
+        if type(sts) == "table" and sts[1] then
+            mID = sts[1].m or sts[1].uiMapID
+        end
         if not mID then
-            local sts = recOrLoc.starters or recOrLoc.st
-            if type(sts) == "table" and sts[1] then
-                mID = sts[1].m or sts[1].uiMapID
-            end
+            mID = recOrLoc.m or recOrLoc.uiMapID or recOrLoc.z or recOrLoc.zoneMapID
         end
     elseif type(recOrLoc) == "number" then
         mID = recOrLoc
@@ -300,14 +454,20 @@ function DungeonPrep:GetDungeonBreakdown(dungeonID, snapshot, graph, options)
     options = options or {}
     local activeQuests = snapshot.activeQuests or {}
     local skippedQuests, skippedNodes = GetSkippedSets(snapshot, options.collapsed, options)
+    local flavor = snapshot.flavor or (CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever"
     local pbg = CR.Providers and CR.Providers.PrebuiltGraph
-    local ds = pbg and pbg:GetDataset(snapshot.flavor or (CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever")
+    local ds = pbg and pbg:GetDataset(flavor)
+    if ds and pbg.GetDungeonCatalog then
+        pbg:GetDungeonCatalog(flavor)
+    end
     local dMeta = ds and ds.dungeons and ds.dungeons[dungeonID]
     if not dMeta then return nil end
     local rawQuests = (ds and ds.quests) or {}
 
     local items = {}
-    local activeCount, missingCount, completedCount, skippedCount = 0, 0, 0, 0
+    local activeCount, missingCount, repLockedCount, insideCount, completedCount, skippedCount = 0, 0, 0, 0, 0, 0
+    local repGateFactionsByID = {}
+
     for _, qID in ipairs(dMeta.q or {}) do
         local qObj = (graph and graph.quests and graph.quests[qID]) or rawQuests[qID]
         if qObj and IsQuestEligibleBasic(qObj, snapshot) then
@@ -347,39 +507,103 @@ function DungeonPrep:GetDungeonBreakdown(dungeonID, snapshot, graph, options)
                     zoneName = zName,
                     isComplete = aq.isComplete == true,
                 }
-            elseif not IsUnpickableForPrep(qID, qObj, snapshot, options.collapsed, options) then
-                if IsQuestOrPrereqSkipped(qID, graph, snapshot, skippedQuests, skippedNodes) then
-                    skippedCount = skippedCount + 1
-                    items[#items + 1] = {
-                        questID = qID,
-                        name = qName,
-                        level = qLvl,
-                        status = "skipped",
-                        statusText = zName and ("Skipped (" .. zName .. ")") or "Skipped",
-                        zoneName = zName,
-                    }
-                else
-                    missingCount = missingCount + 1
-                    local stText = zName and ("Pick up in " .. zName) or "Available to pick up"
-                    local hasPrereq = (type(qObj.prereqAll or qObj.pr) == "table" and #(qObj.prereqAll or qObj.pr) > 0)
-                        or (qObj.parentQuestID or qObj.pq) ~= nil
-                    if hasPrereq then
-                        stText = stText .. " (chain)"
+            elseif not IsHardUnpickableExceptStarter(qID, qObj, snapshot, options.collapsed, options) then
+                local missingOutside, insideKind = HasMissingStarterOutside(qObj, snapshot)
+                local hasPrereq = HasPrereqChain(qObj)
+                if missingOutside then
+                    insideCount = insideCount + 1
+                    local stText = (insideKind == "dropped") and "Dropped inside dungeon" or "Pick up inside dungeon"
+                    local fMinRep = (pbg and pbg.GetEffectiveFinisherMinRep and pbg:GetEffectiveFinisherMinRep(qID, qObj, flavor))
+                        or qObj.finisherMinRep
+                        or (type(qObj.fmr) == "table" and { factionID = qObj.fmr[1], standing = qObj.fmr[2] or 0 })
+                        or nil
+                    local fGate = MakeRepGateInfo(fMinRep, snapshot)
+                    if fGate then
+                        stText = stText .. string.format(" (turn-in: %s %s)", fGate.factionName, fGate.requiredLabel)
                     end
                     items[#items + 1] = {
                         questID = qID,
                         name = qName,
                         level = qLvl,
-                        status = "missing",
+                        status = "inside",
                         statusText = stText,
                         zoneName = zName,
+                        turninRepGate = fGate,
                     }
+                else
+                    local repGate = FindUnmetRepGate(qID, graph, rawQuests, snapshot, flavor)
+                    if repGate then
+                        repLockedCount = repLockedCount + 1
+                        local stText = string.format("Not enough reputation (%s: %s)", repGate.factionName, repGate.requiredLabel)
+                        if hasPrereq then
+                            stText = stText .. " · chain"
+                        end
+                        items[#items + 1] = {
+                            questID = qID,
+                            name = qName,
+                            level = qLvl,
+                            status = "rep_locked",
+                            statusText = stText,
+                            zoneName = zName,
+                            repGate = repGate,
+                        }
+                        local fEntry = repGateFactionsByID[repGate.factionID]
+                        if not fEntry then
+                            fEntry = {
+                                factionID = repGate.factionID,
+                                factionName = repGate.factionName,
+                                requiredStanding = repGate.requiredStanding,
+                                requiredLabel = repGate.requiredLabel,
+                                currentStanding = repGate.currentStanding,
+                                currentLabel = repGate.currentLabel,
+                                gatedCount = 0,
+                            }
+                            repGateFactionsByID[repGate.factionID] = fEntry
+                        elseif repGate.requiredStanding > fEntry.requiredStanding then
+                            fEntry.requiredStanding = repGate.requiredStanding
+                            fEntry.requiredLabel = repGate.requiredLabel
+                        end
+                        fEntry.gatedCount = fEntry.gatedCount + 1
+                    elseif IsQuestOrPrereqSkipped(qID, graph, snapshot, skippedQuests, skippedNodes) then
+                        skippedCount = skippedCount + 1
+                        items[#items + 1] = {
+                            questID = qID,
+                            name = qName,
+                            level = qLvl,
+                            status = "skipped",
+                            statusText = zName and ("Skipped (" .. zName .. ")") or "Skipped",
+                            zoneName = zName,
+                        }
+                    else
+                        missingCount = missingCount + 1
+                        local stText = zName and ("Pick up in " .. zName) or "Available to pick up"
+                        if hasPrereq then
+                            stText = stText .. " (chain)"
+                        end
+                        items[#items + 1] = {
+                            questID = qID,
+                            name = qName,
+                            level = qLvl,
+                            status = "missing",
+                            statusText = stText,
+                            zoneName = zName,
+                        }
+                    end
                 end
             end
         end
     end
 
-    local statusRank = { active = 1, missing = 2, skipped = 3, completed = 4 }
+    local repGateFactions = {}
+    for _, entry in pairs(repGateFactionsByID) do
+        repGateFactions[#repGateFactions + 1] = entry
+    end
+    table.sort(repGateFactions, function(a, b)
+        if a.gatedCount ~= b.gatedCount then return a.gatedCount > b.gatedCount end
+        return a.factionID < b.factionID
+    end)
+
+    local statusRank = { active = 1, missing = 2, rep_locked = 3, inside = 4, skipped = 5, completed = 6 }
     table.sort(items, function(a, b)
         local ra, rb = statusRank[a.status] or 9, statusRank[b.status] or 9
         if ra ~= rb then return ra < rb end
@@ -396,9 +620,12 @@ function DungeonPrep:GetDungeonBreakdown(dungeonID, snapshot, graph, options)
         zoneName = ResolveQuestZoneName(dMeta, snapshot),
         activeCount = activeCount,
         missingCount = missingCount,
+        repLockedCount = repLockedCount,
+        insideCount = insideCount,
         completedCount = completedCount,
         skippedCount = skippedCount,
-        totalEligible = activeCount + missingCount + completedCount + skippedCount,
+        totalEligible = activeCount + missingCount + repLockedCount + completedCount + skippedCount,
+        repGateFactions = repGateFactions,
         items = items,
     }
 end
@@ -542,15 +769,113 @@ function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot, option
     table.sort(completedDungeonTurnins)
 
     local missingDungeonQuests = {}
+    local repLockedQuests = {}
     local dungeonPickupOnlySet = {}
     local seenCandidate = {}
     local skippedDungeonCount = 0
+    local flavor = snapshot.flavor or (CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever"
+    local pbg = CR.Providers and CR.Providers.PrebuiltGraph
+    local ds = pbg and pbg:GetDataset(flavor)
+    local rawQuests = (ds and ds.quests) or {}
+
+    local function isPrereqQuestUnroutable(preID, depthVisited)
+        if type(preID) ~= "number" or preID <= 0 or IsCompleted(preID, snapshot) then
+            return false
+        end
+        depthVisited = depthVisited or {}
+        if depthVisited[preID] then return false end
+        depthVisited[preID] = true
+
+        local preRec = graphQuests[preID]
+        if not preRec then return false end
+        if preRec.hasInteriorFinisher or preRec.hasMissingFinisher then
+            return true
+        end
+        local active = activeQuests[preID]
+        if not active then
+            local hasStarter = #(preRec.starters or {}) > 0
+            local hasBagStarter = false
+            if preRec.starterItemID then
+                local lc = CR.Graph and CR.Graph.LiveCollapse
+                hasBagStarter = (lc and lc.GetBagItemCount and lc:GetBagItemCount(preRec.starterItemID, snapshot) >= 1) or false
+            end
+            if not hasStarter and not preRec.isDirectTurnin and not hasBagStarter then
+                return true
+            end
+        end
+        if not (active and active.isComplete == true) then
+            local liveObjs = active and active.objectives
+            for idx, ob in ipairs(preRec.objectives or {}) do
+                local objIdx = ob.index or idx
+                local fin = liveObjs and liveObjs[objIdx] and liveObjs[objIdx].finished == true
+                if not fin and #(ob.locations or {}) == 0 then
+                    return true
+                end
+            end
+        end
+        for _, subID in ipairs(preRec.prereqAll or {}) do
+            if isPrereqQuestUnroutable(subID, depthVisited) then
+                return true
+            end
+        end
+        if preRec.parentQuestID and isPrereqQuestUnroutable(preRec.parentQuestID, depthVisited) then
+            return true
+        end
+        local anyList = preRec.prereqAny or {}
+        if #anyList > 0 then
+            local anyViable = false
+            for _, subID in ipairs(anyList) do
+                if IsCompleted(subID, snapshot) or activeQuests[subID] or not isPrereqQuestUnroutable(subID, depthVisited) then
+                    anyViable = true
+                    break
+                end
+            end
+            if not anyViable then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function hasUnroutableOutsidePrereq(qID)
+        local rec = graphQuests[qID]
+        if not rec then return false end
+        for _, preID in ipairs(rec.prereqAll or {}) do
+            if isPrereqQuestUnroutable(preID, {}) then
+                return true
+            end
+        end
+        if rec.parentQuestID and isPrereqQuestUnroutable(rec.parentQuestID, {}) then
+            return true
+        end
+        local anyList = rec.prereqAny or {}
+        if #anyList > 0 then
+            local anyViable = false
+            for _, preID in ipairs(anyList) do
+                if IsCompleted(preID, snapshot) or activeQuests[preID] or not isPrereqQuestUnroutable(preID, {}) then
+                    anyViable = true
+                    break
+                end
+            end
+            if not anyViable then
+                return true
+            end
+        end
+        return false
+    end
 
     local function considerDungeonQuest(qID, rec)
         if not qID or seenCandidate[qID] or not rec then return end
         seenCandidate[qID] = true
         if not IsCompleted(qID, snapshot) and not activeQuests[qID] then
             if IsUnpickableForPrep(qID, rec, snapshot, collapsed, options) then
+                return
+            end
+            if FindUnmetRepGate(qID, graph, rawQuests, snapshot, flavor) then
+                repLockedQuests[#repLockedQuests + 1] = qID
+                return
+            end
+            if hasUnroutableOutsidePrereq(qID) then
                 return
             end
             if IsQuestOrPrereqSkipped(qID, graph, snapshot, skippedQuests, skippedNodes) then
@@ -631,7 +956,7 @@ function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot, option
         and (incompleteDungeonCount == 0)
         and (#completedDungeonTurnins == 0)
         and (#missingDungeonQuests == 0)
-        and (turnedInDungeonCount > 0 or skippedDungeonCount == 0)
+        and (turnedInDungeonCount > 0 or (skippedDungeonCount == 0 and #repLockedQuests == 0))
     if dungeonCompleted then
         return {
             dungeonID = dungeonID,
@@ -642,6 +967,7 @@ function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot, option
             completedDungeonTurnins = {},
             completedDungeonTurninSet = {},
             missingDungeonQuests = {},
+            repLockedQuests = repLockedQuests,
             skippedDungeonCount = skippedDungeonCount,
             turnedInDungeonCount = turnedInDungeonCount,
             dungeonPickupOnlySet = {},
@@ -655,7 +981,7 @@ function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot, option
 
     local closure = {}
     if CR.Solver.TargetSlicer and CR.Solver.TargetSlicer.ComputePrerequisiteClosure then
-        closure = CR.Solver.TargetSlicer:ComputePrerequisiteClosure(graph, collapsed, missingDungeonQuests, snapshot)
+        closure = CR.Solver.TargetSlicer:ComputePrerequisiteClosure(graph, collapsed, missingDungeonQuests, snapshot, { includeRepUnlockers = false })
     end
 
     -- Partition closure into pickup-only dungeon quests vs full outside prerequisites
@@ -701,6 +1027,7 @@ function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot, option
         completedDungeonTurnins = completedDungeonTurnins,
         completedDungeonTurninSet = completedDungeonTurninSet,
         missingDungeonQuests = missingDungeonQuests,
+        repLockedQuests = repLockedQuests,
         skippedDungeonCount = skippedDungeonCount,
         turnedInDungeonCount = turnedInDungeonCount,
         dungeonPickupOnlySet = dungeonPickupOnlySet,

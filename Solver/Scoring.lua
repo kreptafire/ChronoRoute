@@ -214,7 +214,9 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
             if not targetFaction or rep.factionID == targetFaction then
                 totalRep = totalRep + (rep.amount or 0)
             end
-            if collapsed and collapsed.unlockByFaction and collapsed.unlockByFaction[rep.factionID] then
+            if (not targetFaction or rep.factionID == targetFaction)
+                and collapsed and collapsed.unlockByFaction and collapsed.unlockByFaction[rep.factionID]
+            then
                 if lockedRepReasonSet then
                     if lockedRepReasonSet[rep.factionID] then
                         unlocksGate = true
@@ -267,7 +269,14 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
             local compWeight = questCount * 1000 + (dungeonCount * 1200)
             score = (compWeight + totalXP * 0.25) / denom
         elseif preset == "reputation" then
-            if totalRep <= 0 and not unlocksGate then
+            if dungeonNonTurninCount > 0 then return -1, travelSec end
+            if allUnlocatable and turninCount == 0 then return -1, travelSec end
+            if targetFaction then
+                if totalRep <= 0 and not unlocksGate then
+                    return -1, travelSec
+                end
+                score = ((totalRep * 50) + (unlocksGate and 1500 or 0)) / denom
+            elseif totalRep <= 0 and not unlocksGate then
                 score = 0.01 * questCount / denom
             else
                 score = (totalRep * 10 + (unlocksGate and 500 or 0)) / denom

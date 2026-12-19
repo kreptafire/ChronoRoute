@@ -57,21 +57,31 @@ local function CreateShellFrame(frameName, titleText, width, height)
     })
 end
 
-local function ApplyRowVisual(row, highlighted)
+local function ApplyRowVisual(row, highlighted, variant)
     if not row then return end
+    local isWarning = (variant == "rep_locked")
     if row.bg and row.bg.SetColorTexture then
-        if highlighted then
+        if isWarning then
+            row.bg:SetColorTexture(0.26, 0.11, 0.04, 0.90)
+        elseif highlighted then
             row.bg:SetColorTexture(0.24, 0.19, 0.04, 0.90)
         else
             row.bg:SetColorTexture(0.08, 0.08, 0.10, 0.82)
         end
     end
-    local edgeC = highlighted and EDGE_HIGHLIGHT or EDGE_NORMAL
+    local edgeC = isWarning and { 0.95, 0.45, 0.15, 0.85 } or (highlighted and EDGE_HIGHLIGHT or EDGE_NORMAL)
     if row.borderTop and row.borderTop.SetColorTexture then
         row.borderTop:SetColorTexture(edgeC[1], edgeC[2], edgeC[3], edgeC[4])
     end
     if row.borderBot and row.borderBot.SetColorTexture then
         row.borderBot:SetColorTexture(edgeC[1], edgeC[2], edgeC[3], edgeC[4])
+    end
+    if row.subTxt and row.subTxt.SetTextColor then
+        if isWarning then
+            row.subTxt:SetTextColor(1.0, 0.62, 0.28)
+        else
+            row.subTxt:SetTextColor(0.76, 0.78, 0.82)
+        end
     end
 end
 
@@ -303,7 +313,7 @@ function InfoPopups:EnsureDungeonPopup()
     if self.dungeonFrame or not _G.CreateFrame or not _G.UIParent then
         return self.dungeonFrame
     end
-    local f = CreateShellFrame("ChronoRouteDungeonInfoPopup", "ChronoRoute — Dungeon Prep Status", 440, 444)
+    local f = CreateShellFrame("ChronoRouteDungeonInfoPopup", "ChronoRoute — Dungeon Prep Status", 440, 478)
     if not f then return nil end
 
     local summaryTxt = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
@@ -314,6 +324,64 @@ function InfoPopups:EnsureDungeonPopup()
     f.summaryTxt = summaryTxt
 
     f.rows = CreatePooledRows(f, self.MAX_ROWS, -56, 32, 34, true)
+
+    local repBar = _G.CreateFrame("Frame", nil, f)
+    repBar:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 14, 42)
+    repBar:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -14, 42)
+    repBar:SetHeight(30)
+    local repBg = repBar:CreateTexture(nil, "BACKGROUND")
+    repBg:SetAllPoints(repBar)
+    repBg:SetColorTexture(0.24, 0.11, 0.03, 0.90)
+    local repTop = repBar:CreateTexture(nil, "BORDER")
+    repTop:SetHeight(1)
+    repTop:SetPoint("TOPLEFT", repBar, "TOPLEFT", 0, 0)
+    repTop:SetPoint("TOPRIGHT", repBar, "TOPRIGHT", 0, 0)
+    repTop:SetColorTexture(0.95, 0.50, 0.15, 0.85)
+    local repBot = repBar:CreateTexture(nil, "BORDER")
+    repBot:SetHeight(1)
+    repBot:SetPoint("BOTTOMLEFT", repBar, "BOTTOMLEFT", 0, 0)
+    repBot:SetPoint("BOTTOMRIGHT", repBar, "BOTTOMRIGHT", 0, 0)
+    repBot:SetColorTexture(0.95, 0.50, 0.15, 0.85)
+    local repTxt = repBar:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    repTxt:SetPoint("LEFT", repBar, "LEFT", 8, 0)
+    repTxt:SetPoint("RIGHT", repBar, "RIGHT", -178, 0)
+    repTxt:SetJustifyH("LEFT")
+    repTxt:SetTextColor(1.0, 0.72, 0.34)
+    local repBtn = _G.CreateFrame("Button", nil, repBar, "UIPanelButtonTemplate")
+    repBtn:SetSize(166, 22)
+    repBtn:SetPoint("RIGHT", repBar, "RIGHT", -6, 0)
+    repBtn:SetText("Optimize Rep")
+    repBtn:SetScript("OnClick", function()
+        local gate = InfoPopups._primaryRepGate
+        if not gate then return end
+        local curMode = CR.Config and CR.Config.Get and CR.Config:Get("mode")
+        local curPreset = CR.Config and CR.Config.Get and CR.Config:Get("autoPreset")
+        local curFaction = CR.Config and CR.Config.Get and CR.Config:Get("reputationFactionID")
+        if curMode == "auto" and curPreset == "reputation" and curFaction == gate.factionID then
+            if CR.StopFactionRepRoute then CR:StopFactionRepRoute(true) end
+        elseif CR.StartFactionRepRoute then
+            CR:StartFactionRepRoute(gate.factionID, gate.factionName, gate.requiredStanding, InfoPopups._dungeonID)
+        end
+        InfoPopups:RefreshDungeonPopup()
+    end)
+    repBtn:SetScript("OnEnter", function(selfBtn)
+        local gate = InfoPopups._primaryRepGate
+        if _G.GameTooltip and gate then
+            _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
+            _G.GameTooltip:SetText("Optimize " .. tostring(gate.factionName) .. " Reputation", 1.0, 0.85, 0.25)
+            _G.GameTooltip:AddLine("Switches ChronoRoute to optimize outdoor reputation quests and repeatables for this faction until " .. tostring(gate.requiredLabel) .. " is reached.", 1, 1, 1, true)
+            _G.GameTooltip:Show()
+        end
+    end)
+    repBtn:SetScript("OnLeave", function()
+        if _G.GameTooltip then _G.GameTooltip:Hide() end
+    end)
+    repBar:Hide()
+    f.repBar = repBar
+    f.repTxt = repTxt
+    f.repBtn = repBtn
+    f.repBar:Hide()
+
     CreateFooterPager(
         f,
         function()
@@ -345,11 +413,27 @@ function InfoPopups:EnsureDungeonPopup()
 end
 
 local STATUS_LABELS = {
-    active    = "|cff66ee99[Active]|r",
-    missing   = "|cffffd200[Missing]|r",
-    skipped   = "|cff999999[Skipped]|r",
-    completed = "|cff55aaee[Done]|r",
+    active     = "|cff66ee99[Active]|r",
+    missing    = "|cffffd200[Missing]|r",
+    rep_locked = "|cffff6633[Rep Locked]|r",
+    inside     = "|cff66ccee[Inside]|r",
+    skipped    = "|cff999999[Skipped]|r",
+    completed  = "|cff55aaee[Done]|r",
 }
+
+local function FormatShortFactionButtonLabel(factionName)
+    local name = tostring(factionName or "Faction")
+    local firstWord = name:match("^(%S+)") or name
+    local fullLabel = "Optimize " .. name .. " Rep"
+    if #fullLabel <= 24 then
+        return fullLabel
+    end
+    local shortLabel = "Optimize " .. firstWord .. " Rep"
+    if #shortLabel <= 24 then
+        return shortLabel
+    end
+    return "Optimize Rep"
+end
 
 function InfoPopups:RefreshDungeonPopup()
     local f = self:EnsureDungeonPopup()
@@ -362,6 +446,8 @@ function InfoPopups:RefreshDungeonPopup()
         or nil
 
     if not breakdown then
+        self._primaryRepGate = nil
+        if f.repBar then f.repBar:Hide() end
         if f.TitleText and f.TitleText.SetText then f.TitleText:SetText("ChronoRoute — Dungeon Prep Status") end
         if f.summaryTxt and f.summaryTxt.SetText then f.summaryTxt:SetText("No dungeon data available.") end
         for i = 1, self.MAX_ROWS do if f.rows[i] then f.rows[i]:Hide() end end
@@ -373,19 +459,44 @@ function InfoPopups:RefreshDungeonPopup()
         f.TitleText:SetText(string.format("Dungeon Prep — %s (%d-%d)", breakdown.name, breakdown.minLevel, breakdown.maxLevel))
     end
     local zoneStr = breakdown.zoneName and (breakdown.zoneName .. " · ") or ""
+    local repStr = ((breakdown.repLockedCount or 0) > 0) and string.format(" · Rep Locked: %d", breakdown.repLockedCount) or ""
     local skipStr = (breakdown.skippedCount > 0) and string.format(" · Skipped: %d", breakdown.skippedCount) or ""
     if f.summaryTxt and f.summaryTxt.SetText then
         f.summaryTxt:SetText(string.format(
-            "%sActive: %d · Missing: %d · Done: %d%s",
-            zoneStr, breakdown.activeCount, breakdown.missingCount, breakdown.completedCount, skipStr
+            "%sActive: %d · Missing: %d · Done: %d%s%s",
+            zoneStr, breakdown.activeCount, breakdown.missingCount, breakdown.completedCount, repStr, skipStr
         ))
     end
 
     local curMode = CR.Config and CR.Config.Get and CR.Config:Get("mode")
+    local curPreset = CR.Config and CR.Config.Get and CR.Config:Get("autoPreset")
+    local curRepFaction = CR.Config and CR.Config.Get and CR.Config:Get("reputationFactionID")
     local selID = CR.Config and CR.Config.Get and CR.Config:Get("selectedDungeonID")
     local isActive = (curMode == "dungeon_prep" and selID == breakdown.id)
     if f.primaryBtn and f.primaryBtn.SetText then
         f.primaryBtn:SetText(isActive and "Return to Auto" or "Start Prep Route")
+    end
+
+    local primaryGate = breakdown.repGateFactions and breakdown.repGateFactions[1] or nil
+    self._primaryRepGate = primaryGate
+    if f.repBar then
+        if primaryGate then
+            local isFarming = (curMode == "auto" and curPreset == "reputation" and curRepFaction == primaryGate.factionID)
+            if f.repTxt and f.repTxt.SetText then
+                f.repTxt:SetText(string.format(
+                    "|cffff9933Need Rep:|r %s (%s) — %d locked",
+                    tostring(primaryGate.factionName),
+                    tostring(primaryGate.requiredLabel),
+                    primaryGate.gatedCount or 1
+                ))
+            end
+            if f.repBtn and f.repBtn.SetText then
+                f.repBtn:SetText(isFarming and "Stop Rep Farm" or FormatShortFactionButtonLabel(primaryGate.factionName))
+            end
+            f.repBar:Show()
+        else
+            f.repBar:Hide()
+        end
     end
 
     local items = breakdown.items or {}
@@ -405,7 +516,7 @@ function InfoPopups:RefreshDungeonPopup()
             row.titleTxt:SetText(string.format("%s [%d] %s", tag, item.level or 1, item.name or ""))
             row.subTxt:SetText(item.statusText or "")
             if row.rightTxt then row.rightTxt:SetText("") end
-            ApplyRowVisual(row, pinnedID == item.questID)
+            ApplyRowVisual(row, pinnedID == item.questID, item.status)
 
             if row.actBtn and row.skipBtn then
                 row.actBtn._popupMode = "dungeon"
