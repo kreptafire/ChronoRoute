@@ -559,7 +559,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
     end
     local logPressure = freeSlots <= 2
 
-local function IsEliteQuestRecord(qID, rec, activeInfo)
+function LiveCollapse:IsEliteQuestRecord(qID, rec, activeInfo)
     if (rec and rec.isDungeon == true) or (activeInfo and activeInfo.isDungeon == true) then
         return false
     end
@@ -578,8 +578,8 @@ local function IsEliteQuestRecord(qID, rec, activeInfo)
     return false
 end
 
-local function ShouldAutoSkipSoloElite(qID, rec, activeInfo, snapshot, options)
-    if not IsEliteQuestRecord(qID, rec, activeInfo) then
+function LiveCollapse:ShouldAutoSkipSoloElite(qID, rec, activeInfo, snapshot, options)
+    if not self:IsEliteQuestRecord(qID, rec, activeInfo) then
         return false, nil
     end
     if snapshot and snapshot.inGroup == true then
@@ -593,6 +593,14 @@ local function ShouldAutoSkipSoloElite(qID, rec, activeInfo, snapshot, options)
         return false, qLvl
     end
     return true, qLvl
+end
+
+local function IsEliteQuestRecord(qID, rec, activeInfo)
+    return LiveCollapse:IsEliteQuestRecord(qID, rec, activeInfo)
+end
+
+local function ShouldAutoSkipSoloElite(qID, rec, activeInfo, snapshot, options)
+    return LiveCollapse:ShouldAutoSkipSoloElite(qID, rec, activeInfo, snapshot, options)
 end
 
     local nodeStates = {}

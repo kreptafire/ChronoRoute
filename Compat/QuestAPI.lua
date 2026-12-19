@@ -83,7 +83,7 @@ local function IsDungeonTagCompat(questID)
     return false
 end
 
-local function IsEliteTagCompat(questID, rawTag, suggestedGroup, isDungeon)
+local function IsEliteTagCompat(questID, rawTag, suggestedGroup, isDungeon, title)
     if isDungeon == true then return false end
     if _G.C_QuestLog and type(_G.C_QuestLog.GetQuestTagInfo) == "function" then
         local ok, tag = pcall(_G.C_QuestLog.GetQuestTagInfo, questID)
@@ -102,6 +102,9 @@ local function IsEliteTagCompat(questID, rawTag, suggestedGroup, isDungeon)
         return true
     end
     if type(suggestedGroup) == "number" and suggestedGroup > 0 then
+        return true
+    end
+    if type(title) == "string" and (title:find("%(Elite%)") or title:find("%[Elite%]") or title:find("%(Group%)")) then
         return true
     end
     return false
@@ -161,7 +164,7 @@ function QuestAPI:GetActiveQuests()
                     level = info.level or info.questLevel,
                     isComplete = isComplete == true,
                     isDungeon = isDung,
-                    isElite = IsEliteTagCompat(info.questID, nil, info.suggestedGroup, isDung),
+                    isElite = IsEliteTagCompat(info.questID, nil, info.suggestedGroup, isDung, info.title),
                     objectives = objs,
                 }
                 count = count + 1
@@ -187,7 +190,7 @@ function QuestAPI:GetActiveQuests()
                     level = level,
                     isComplete = (isComplete == 1 or isComplete == true),
                     isDungeon = isDung,
-                    isElite = IsEliteTagCompat(questID, questTag, nil, isDung),
+                    isElite = IsEliteTagCompat(questID, questTag, nil, isDung, title),
                     objectives = objs,
                 }
                 count = count + 1

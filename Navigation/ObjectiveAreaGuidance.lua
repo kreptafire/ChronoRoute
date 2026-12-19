@@ -1999,6 +1999,25 @@ function Guidance:FindActiveQuestAtPosition(pos, plan, snapshot, excludeQuestID)
         end
     end
 
+    local pinnedID = (CR.Config and CR.Config.GetEffectivePinnedQuestID and CR.Config:GetEffectivePinnedQuestID(snapshot))
+        or (CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID)
+    local targetSet = {}
+    if type(plan.targetSet) == "table" then
+        for tq, v in pairs(plan.targetSet) do
+            if v then targetSet[tq] = true end
+        end
+    end
+    if CR.Config and type(CR.Config.GetTargetQuests) == "function" then
+        for _, tq in ipairs(CR.Config:GetTargetQuests() or {}) do
+            targetSet[tq] = true
+        end
+    end
+    if pinnedID then
+        targetSet[pinnedID] = true
+    end
+    local nodeStates = plan.collapsed and plan.collapsed.nodeStates
+    local lc = CR.Graph and CR.Graph.LiveCollapse
+
     local radius = self.ENTERED_AREA_RADIUS or 115
     local bestQID, bestNode, bestIdx, bestDist = nil, nil, math.huge, math.huge
 
@@ -2010,7 +2029,10 @@ function Guidance:FindActiveQuestAtPosition(pos, plan, snapshot, excludeQuestID)
         then
             local qRec = graph.quests and graph.quests[qID]
             local skipDungeon = (plan.mode == "auto" and plan.preset == "leveling" and qRec and qRec.isDungeon == true)
-            if not skipDungeon then
+            local isExplicitTarget = targetSet[qID] == true
+            local skipSoloElite = (not isExplicitTarget) and lc and type(lc.ShouldAutoSkipSoloElite) == "function"
+                and (lc:ShouldAutoSkipSoloElite(qID, qRec, qState, snapshot) == true)
+            if not skipDungeon and not skipSoloElite then
                 local entry = nodeByQuest[qID]
                 local candNode = entry and entry.node or nil
                 local candIdx = entry and entry.idx or math.huge
@@ -2029,6 +2051,12 @@ function Guidance:FindActiveQuestAtPosition(pos, plan, snapshot, excludeQuestID)
                                 break
                             end
                         end
+                    end
+                end
+                if candNode and nodeStates and candNode.id then
+                    local st = nodeStates[candNode.id]
+                    if st and ((st.reason == "elite_solo_skipped" and not isExplicitTarget) or (st.status == "skipped" and st.reason ~= "elite_solo_skipped")) then
+                        candNode = nil
                     end
                 end
                 if candNode then

@@ -12,17 +12,17 @@ local BackgroundScheduler = {
     _onUpdateActive = false,
     _skipStreak = {},
     _lastRunAt = {},
-    HEAVY_FRAME_MS = 18.0,
-    HEAVY_EMA_MS = 16.8,
-    REL_SPIKE_RATIO = 1.35,
-    REL_SPIKE_MIN_MS = 9.5,
-    MAX_CONSECUTIVE_SKIPS = 3,
-    NORMAL_MIN_INTERVAL = 0.016,
+    HEAVY_FRAME_MS = 24.0,
+    HEAVY_EMA_MS = 22.0,
+    REL_SPIKE_RATIO = 1.6,
+    REL_SPIKE_MIN_MS = 14.0,
+    MAX_CONSECUTIVE_SKIPS = 2,
+    NORMAL_MIN_INTERVAL = 0.008,
     COMBAT_MIN_INTERVAL = 0.090,
     BUDGET_CAPS = {
-        solver = 0.65,
-        terrain = 0.55,
-        terrain_branch = 0.35,
+        solver = 3.0,
+        terrain = 2.5,
+        terrain_branch = 1.5,
     },
     COMBAT_BUDGET_CAPS = {
         solver = 0.25,
@@ -69,7 +69,7 @@ function BackgroundScheduler:GetNextDelay()
         return self.COMBAT_MIN_INTERVAL
     end
     if self._onUpdateActive and self:IsFrameSpiking() then
-        return 0.045
+        return 0.025
     end
     return self.NORMAL_MIN_INTERVAL
 end
@@ -3636,7 +3636,7 @@ function EventBus:PumpJob()
         return
     end
     local sched = CR.BackgroundScheduler
-    local reqBudget = CR.Config and CR.Config.Get and CR.Config:Get("solverBudgetMs") or 0.65
+    local reqBudget = CR.Config and CR.Config.Get and CR.Config:Get("solverBudgetMs") or 2.5
     local canRun, effBudget = true, reqBudget
     if sched and sched.AcquireSlice then
         canRun, effBudget = sched:AcquireSlice("solver", reqBudget)

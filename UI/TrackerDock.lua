@@ -1544,7 +1544,8 @@ function TrackerDock:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
     local nodesByQuest = {}
     for i = 1, maxScan do
         local cand = nodes[i]
-        if cand and cand.kind == "objective" and cand.questID then
+        local cState = cand and cand.id and plan.collapsed and plan.collapsed.nodeStates and plan.collapsed.nodeStates[cand.id]
+        if cand and cand.kind == "objective" and cand.questID and not (cState and cState.status == "skipped") then
             local qList = nodesByQuest[cand.questID]
             if not qList then
                 qList = {}
@@ -1587,7 +1588,8 @@ function TrackerDock:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
 
     for i = 1, maxScan do
         local cand = nodes[i]
-        if cand and cand.kind == "objective" and cand.questID then
+        local cState = cand and cand.id and plan.collapsed and plan.collapsed.nodeStates and plan.collapsed.nodeStates[cand.id]
+        if cand and cand.kind == "objective" and cand.questID and not (cState and cState.status == "skipped") then
             local candAQ = activeQuests and activeQuests[cand.questID]
             if i == 1 or cand.questID == first.questID or not (candAQ and candAQ.isComplete == true) then
                 local candMapID = cand.locations and cand.locations[1] and cand.locations[1].uiMapID

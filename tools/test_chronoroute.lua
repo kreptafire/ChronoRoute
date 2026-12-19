@@ -9347,40 +9347,41 @@ do
     local oracle = assert(CR.Navigation.TravelOracle, "TravelOracle required")
     local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
 
-    -- 1) Gentle frame budgets & migration of legacy solverBudgetMs 5/1.5/2.0/2.5/4.0/4.5/6.5/1.25 -> 0.65 (V8)
-    assertEq(CR.Config.DEFAULTS.solverBudgetMs, 0.65, "Default solverBudgetMs must be 0.65ms for hiccup-free route calculation")
-    assertEq(tp.BUDGET_MS, 0.65, "TerrainPathfinder BUDGET_MS must be 0.65ms")
-    assertEq(tp.BRANCH_BUDGET_MS, 0.35, "TerrainPathfinder BRANCH_BUDGET_MS must be 0.35ms")
+    -- 1) Faster V9 frame budgets & migration of legacy solverBudgetMs 5/1.5/2.0/2.5/4.0/4.5/6.5/1.25/0.65 -> 2.5 (V9)
+    assertEq(CR.Config.DEFAULTS.solverBudgetMs, 2.5, "Default solverBudgetMs must be 2.5ms for faster smart route calculation")
+    assertEq(tp.BUDGET_MS, 2.5, "TerrainPathfinder BUDGET_MS must be 2.5ms")
+    assertEq(tp.BRANCH_BUDGET_MS, 1.5, "TerrainPathfinder BRANCH_BUDGET_MS must be 1.5ms")
     local savedLegacyDB = _G.ChronoRouteDB
     _G.ChronoRouteDB = { solverBudgetMs = 5 }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 0.65, "Config:Init must migrate legacy solverBudgetMs=5 to 0.65ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 2.5, "Config:Init must migrate legacy solverBudgetMs=5 to 2.5ms")
     assertEq(_G.ChronoRouteDB._migratedSmoothSolverBudget, true, "Migration flag must be recorded")
     _G.ChronoRouteDB = { solverBudgetMs = 1.5, _migratedSmoothSolverBudget = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 0.65, "Config:Init must migrate solverBudgetMs=1.5 to 0.65ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 2.5, "Config:Init must migrate solverBudgetMs=1.5 to 2.5ms")
     assertEq(_G.ChronoRouteDB._migratedSmartRouterBudgetV2, true, "V2 smart router budget migration flag must be recorded")
     _G.ChronoRouteDB = { solverBudgetMs = 2.0, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 0.65, "Config:Init must migrate solverBudgetMs=2.0 to 0.65ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 2.5, "Config:Init must migrate solverBudgetMs=2.0 to 2.5ms")
     assertEq(_G.ChronoRouteDB._migratedSolverBudgetV3, true, "V3 solver budget migration flag must be recorded")
     _G.ChronoRouteDB = { solverBudgetMs = 4.0, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true, _migratedSolverBudgetV3 = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 0.65, "Config:Init must migrate solverBudgetMs=4.0 to 0.65ms")
+    assertEq(CR.Config:Get("solverBudgetMs"), 2.5, "Config:Init must migrate solverBudgetMs=4.0 to 2.5ms")
     assertEq(_G.ChronoRouteDB._migratedSolverBudgetV4, true, "V4 solver budget migration flag must be recorded")
     assertEq(_G.ChronoRouteDB._migratedSolverBudgetV5, true, "V5 solver budget migration flag must be recorded")
     assertEq(_G.ChronoRouteDB._migratedSolverBudgetV6, true, "V6 solver budget migration flag must be recorded")
     assertEq(_G.ChronoRouteDB._migratedSolverBudgetV7, true, "V7 solver budget migration flag must be recorded")
     assertEq(_G.ChronoRouteDB._migratedSolverBudgetV8, true, "V8 solver budget migration flag must be recorded")
+    assertEq(_G.ChronoRouteDB._migratedSolverBudgetV9, true, "V9 solver budget migration flag must be recorded")
     _G.ChronoRouteDB = { solverBudgetMs = 6.5, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true, _migratedSolverBudgetV3 = true, _migratedSolverBudgetV4 = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 0.65, "Config:Init must migrate 6.5ms to 0.65ms under V8")
-    _G.ChronoRouteDB = { solverBudgetMs = 2.5, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true, _migratedSolverBudgetV3 = true, _migratedSolverBudgetV4 = true, _migratedSolverBudgetV5 = true, _migratedSolverBudgetV6 = true }
-    CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 0.65, "Config:Init must migrate 2.5ms to 0.65ms under V8")
+    assertEq(CR.Config:Get("solverBudgetMs"), 2.5, "Config:Init must migrate 6.5ms to 2.5ms under V9")
     _G.ChronoRouteDB = { solverBudgetMs = 1.25, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true, _migratedSolverBudgetV3 = true, _migratedSolverBudgetV4 = true, _migratedSolverBudgetV5 = true, _migratedSolverBudgetV6 = true, _migratedSolverBudgetV7 = true }
     CR.Config:Init()
-    assertEq(CR.Config:Get("solverBudgetMs"), 0.65, "Config:Init must migrate 1.25ms to 0.65ms under V8")
+    assertEq(CR.Config:Get("solverBudgetMs"), 2.5, "Config:Init must migrate 1.25ms to 2.5ms under V9")
+    _G.ChronoRouteDB = { solverBudgetMs = 0.65, _migratedSmoothSolverBudget = true, _migratedSmartRouterBudgetV2 = true, _migratedSolverBudgetV3 = true, _migratedSolverBudgetV4 = true, _migratedSolverBudgetV5 = true, _migratedSolverBudgetV6 = true, _migratedSolverBudgetV7 = true, _migratedSolverBudgetV8 = true }
+    CR.Config:Init()
+    assertEq(CR.Config:Get("solverBudgetMs"), 2.5, "Config:Init must migrate 0.65ms to 2.5ms under V9")
     _G.ChronoRouteDB = savedLegacyDB
     CR.Config:Init()
 
@@ -13762,20 +13763,20 @@ do
     arrow.SetTarget = savedArrSet
     CR.currentPlan, CR.lastSnapshot = savedPlan88, savedSnap88
 
-    -- 3) Tuned BackgroundScheduler priority (0.65ms OOC solver cap, 16ms interval, same-frame lock & combat cap intact)
+    -- 3) Tuned BackgroundScheduler priority (3.0ms OOC solver cap, 8ms interval, same-frame lock & combat cap intact)
     local savedInCombat88 = _G.InCombatLockdown
     _G.InCombatLockdown = function() return false end
     sched:Reset()
     sched:OnFrame(0.016)
     local ok88a, b88a = sched:AcquireSlice("solver", 4.0, 200.0)
     assertEq(ok88a, true, "First tuned solver slice must succeed")
-    assertEq(b88a, 0.65, "Tuned out-of-combat solver cap must grant 0.65ms")
+    assertEq(b88a, 3.0, "Tuned out-of-combat solver cap must grant 3.0ms")
     local ok88same = sched:AcquireSlice("terrain", 2.5, 200.0)
     assertEq(ok88same, false, "Same-frame mutex must remain enforced")
     sched:OnFrame(0.016)
     local ok88b, b88b = sched:AcquireSlice("solver", 4.0, 200.020)
-    assertEq(ok88b, true, "Next frame after 16ms interval must grant solver slice")
-    assertEq(b88b, 0.65, "Follow-up tuned solver slice must grant 0.65ms")
+    assertEq(ok88b, true, "Next frame after 8ms interval must grant solver slice")
+    assertEq(b88b, 3.0, "Follow-up tuned solver slice must grant 3.0ms")
 
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)
@@ -14102,25 +14103,25 @@ do
     if gg91 then gg91._enabled = savedGeo91 end
     oracle:ClearCache()
 
-    -- 4) V8 hiccup-free OOC budget caps while preserving same-frame mutex and combat caps
-    assertEq(tp.BUDGET_MS, 0.65, "TerrainPathfinder BUDGET_MS tuned to 0.65ms")
-    assertEq(tp.BRANCH_BUDGET_MS, 0.35, "TerrainPathfinder BRANCH_BUDGET_MS tuned to 0.35ms")
-    assertEq(sched.NORMAL_MIN_INTERVAL, 0.016, "BackgroundScheduler NORMAL_MIN_INTERVAL set to 0.016s")
-    assertEq(sched.BUDGET_CAPS.terrain, 0.55, "BackgroundScheduler OOC terrain cap tuned to 0.55ms")
-    assertEq(sched.BUDGET_CAPS.terrain_branch, 0.35, "BackgroundScheduler OOC branch cap tuned to 0.35ms")
-    assertEq(sched.BUDGET_CAPS.solver, 0.65, "BackgroundScheduler OOC solver cap tuned to 0.65ms")
+    -- 4) V9 faster smart route OOC budget caps while preserving same-frame mutex and combat caps
+    assertEq(tp.BUDGET_MS, 2.5, "TerrainPathfinder BUDGET_MS tuned to 2.5ms")
+    assertEq(tp.BRANCH_BUDGET_MS, 1.5, "TerrainPathfinder BRANCH_BUDGET_MS tuned to 1.5ms")
+    assertEq(sched.NORMAL_MIN_INTERVAL, 0.008, "BackgroundScheduler NORMAL_MIN_INTERVAL set to 0.008s")
+    assertEq(sched.BUDGET_CAPS.terrain, 2.5, "BackgroundScheduler OOC terrain cap tuned to 2.5ms")
+    assertEq(sched.BUDGET_CAPS.terrain_branch, 1.5, "BackgroundScheduler OOC branch cap tuned to 1.5ms")
+    assertEq(sched.BUDGET_CAPS.solver, 3.0, "BackgroundScheduler OOC solver cap tuned to 3.0ms")
 
     local savedCombat91 = _G.InCombatLockdown
     sched:Reset()
     _G.InCombatLockdown = function() return false end
     sched:OnFrame(0.016)
     local okT91, bT91 = sched:AcquireSlice("terrain", tp.BUDGET_MS, 300.0)
-    assertTrue(okT91 and math.abs(bT91 - 0.55) < 1e-6, "OOC terrain slice must cap at 0.55ms")
+    assertTrue(okT91 and math.abs(bT91 - 2.5) < 1e-6, "OOC terrain slice must cap at 2.5ms")
     local okS91, _ = sched:AcquireSlice("solver", 4.5, 300.0)
     assertEq(okS91, false, "Same-frame mutex must still block second slice on same frame")
     sched:OnFrame(0.016)
-    local okBr91, bBr91 = sched:AcquireSlice("terrain_branch", tp.BRANCH_BUDGET_MS, 300.005)
-    assertTrue(okBr91 and math.abs(bBr91 - 0.35) < 1e-6, "OOC terrain_branch slice must cap at 0.35ms")
+    local okBr91, bBr91 = sched:AcquireSlice("terrain_branch", tp.BRANCH_BUDGET_MS, 300.010)
+    assertTrue(okBr91 and math.abs(bBr91 - 1.5) < 1e-6, "OOC terrain_branch slice must cap at 1.5ms")
 
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)
@@ -14972,7 +14973,7 @@ do
         _migratedSolverBudgetV4 = true,
     }
     cfg:Init()
-    assertEq(cfg:Get("solverBudgetMs"), 0.65, "V8 migration must lower 6.5ms to 0.65ms")
+    assertEq(cfg:Get("solverBudgetMs"), 2.5, "V9 migration must normalize 6.5ms to 2.5ms")
     _G.ChronoRouteDB = {
         solverBudgetMs = 2.5,
         _migratedSmoothSolverBudget = true,
@@ -14983,7 +14984,7 @@ do
         _migratedSolverBudgetV6 = true,
     }
     cfg:Init()
-    assertEq(cfg:Get("solverBudgetMs"), 0.65, "V8 migration must lower 2.5ms to 0.65ms")
+    assertEq(cfg:Get("solverBudgetMs"), 2.5, "V9 migration must normalize 2.5ms to 2.5ms")
     _G.ChronoRouteDB = savedDB
     cfg:Init()
 
@@ -14992,7 +14993,7 @@ do
     _G.InCombatLockdown = function() return false end
     sched:OnFrame(0.016)
     local okS97, bS97 = sched:AcquireSlice("solver", 10.0, 500.0)
-    assertTrue(okS97 and math.abs(bS97 - 0.65) < 1e-6, "OOC solver slice must cap at 0.65ms")
+    assertTrue(okS97 and math.abs(bS97 - 3.0) < 1e-6, "OOC solver slice must cap at 3.0ms")
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)
     local okCS97, bCS97 = sched:AcquireSlice("solver", 10.0, 501.0)
@@ -17729,11 +17730,11 @@ do
     assertEq(CR.activeJourney and CR.activeJourney.mode, "walk", "Inside live objective area must produce walk journey, not hearth")
     assertEq(ml.isTravelPhase, false, "Inside live objective area must keep isTravelPhase=false")
 
-    -- Verify V8 CPU budget caps & synchronous slice limit
-    assertEq(tp.SYNC_FIRST_SLICE_MS, 1.05, "TerrainPathfinder SYNC_FIRST_SLICE_MS must be 1.05ms")
-    assertEq(sched.BUDGET_CAPS.solver, 0.65, "BackgroundScheduler solver OOC cap must be 0.65ms")
-    assertEq(sched.BUDGET_CAPS.terrain, 0.55, "BackgroundScheduler terrain OOC cap must be 0.55ms")
-    assertEq(sched.BUDGET_CAPS.terrain_branch, 0.35, "BackgroundScheduler terrain_branch OOC cap must be 0.35ms")
+    -- Verify V9 CPU budget caps & synchronous slice limit
+    assertEq(tp.SYNC_FIRST_SLICE_MS, 2.5, "TerrainPathfinder SYNC_FIRST_SLICE_MS must be 2.5ms")
+    assertEq(sched.BUDGET_CAPS.solver, 3.0, "BackgroundScheduler solver OOC cap must be 3.0ms")
+    assertEq(sched.BUDGET_CAPS.terrain, 2.5, "BackgroundScheduler terrain OOC cap must be 2.5ms")
+    assertEq(sched.BUDGET_CAPS.terrain_branch, 1.5, "BackgroundScheduler terrain_branch OOC cap must be 1.5ms")
 
     -- Restore globals & caches
     oracle:ClearGeodesicCache()
@@ -23825,14 +23826,14 @@ do
         sched:OnFrame(0.0069)
     end
     assertEq(sched:IsFrameSpiking(), false, "Case 2: Steady 144 FPS frames must not trigger spike backoff")
-    local okBase = sched:AcquireSlice("solver", 0.65, 100.0)
+    local okBase = sched:AcquireSlice("solver", 2.5, 100.0)
     assertEq(okBase, true, "Case 2: Steady 144 FPS frame must allow slice")
-    sched:OnFrame(0.012) -- 12ms spike (> ema * 1.35, still < 18ms absolute)
-    assertEq(sched:IsFrameSpiking(), true, "Case 2: 12ms spike on 144 FPS baseline must trigger relative spike detection")
-    local okSpike = sched:AcquireSlice("solver", 0.65, 100.05)
+    sched:OnFrame(0.016) -- 16ms spike (> 14ms min & > ema * 1.6, still < 24ms absolute)
+    assertEq(sched:IsFrameSpiking(), true, "Case 2: 16ms spike on 144 FPS baseline must trigger relative spike detection")
+    local okSpike = sched:AcquireSlice("solver", 2.5, 100.05)
     assertEq(okSpike, false, "Case 2: AcquireSlice must yield during relative high-FPS frame spike")
     sched:OnFrame(0.0069)
-    local okRecov = sched:AcquireSlice("solver", 0.65, 100.10)
+    local okRecov = sched:AcquireSlice("solver", 2.5, 100.10)
     assertEq(okRecov, true, "Case 2: AcquireSlice must resume once frame returns to 6.9ms")
     sched:Reset()
     _G.InCombatLockdown = savedCombat143
@@ -25318,6 +25319,215 @@ do
     td.CollectNearbyAreaPickups = savedColl149
     eb._lastAreasKey, eb._lastAreasResult = savedAreasKey149c, savedAreasRes149c
     _G.CreateFrame, _G.WorldMapFrame = savedCF149c, savedWM149c
+end
+
+print("[Test 150] Solo elite area-entry/stabilization skip (93422), V9 faster smart budgets, and elevation anti-flip guards")
+do
+    local CR = _G.ChronoRoute
+    local qg = assert(CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph.LiveCollapse, "LiveCollapse required")
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local guid = assert(CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local sched = assert(CR.BackgroundScheduler, "BackgroundScheduler required")
+    local gg = CR.Navigation and CR.Navigation.GeodesicGraph
+
+    -- Case 1: Solo elite [60+] Blackthorne Blackout (93422) at player level 59 standing inside its area
+    local locElite = { uiMapID = 2482, instanceID = 1, x = 76.04, y = 33.88, mapX = 76.04, mapY = 33.88, coordSpace = "map" }
+    local locNorm  = { uiMapID = 2482, instanceID = 1, x = 78.00, y = 35.00, mapX = 78.00, mapY = 35.00, coordSpace = "map" }
+    local g150 = qg:New():BuildFromRecords({
+        [93422] = {
+            questID = 93422, name = "Blackthorne Blackout", minLevel = 54, questLevel = 60, isElite = true,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 70.66, y = 51.25, mapX = 70.66, mapY = 51.25, coordSpace = "map" } },
+            finishers = { { uiMapID = 2482, instanceID = 1, x = 70.66, y = 51.25, mapX = 70.66, mapY = 51.25, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "kill", locations = { locElite } } },
+        },
+        [96303] = {
+            questID = 96303, name = "Memory Mist", minLevel = 54, questLevel = 60, isElite = false,
+            starters = { { uiMapID = 2482, instanceID = 1, x = 68.99, y = 49.99, mapX = 68.99, mapY = 49.99, coordSpace = "map" } },
+            finishers = { { uiMapID = 2482, instanceID = 1, x = 68.99, y = 49.99, mapX = 68.99, mapY = 49.99, coordSpace = "map" } },
+            objectives = { { index = 1, kind = "interact", locations = { locNorm } } },
+        },
+    })
+    local snapSolo59 = {
+        level = 59, inGroup = false, faction = "Alliance", position = locElite,
+        completedQuests = {},
+        activeQuests = {
+            [93422] = { questID = 93422, title = "Blackthorne Blackout (Elite)", level = 60, isComplete = false, isElite = true,
+                objectives = { { finished = false, numFulfilled = 0, numRequired = 1, text = "0/1 Blackthorne Courier slain" } } },
+            [96303] = { questID = 96303, title = "Memory Mist", level = 60, isComplete = false, isElite = false,
+                objectives = { { finished = false, numFulfilled = 0, numRequired = 5, text = "0/5 Wisp released" } } },
+        },
+    }
+    local col150 = lc:Collapse(g150, snapSolo59, {})
+    assertEq(col150.nodeStates["obj:93422:1"].reason, "elite_solo_skipped", "150a: Solo lvl 59 must skip [60+] Blackthorne Blackout")
+
+    local savedTargetQ150 = CR.Config.charDb and CR.Config.charDb.targetQuests
+    local savedPin150 = CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+    local savedAutoPrio150 = CR.Config.charDb and CR.Config.charDb.autoPriorityQuestID
+    if CR.Config.charDb then
+        CR.Config.charDb.targetQuests = {}
+        CR.Config.charDb.manualPinnedQuestID = nil
+        CR.Config.charDb.autoPriorityQuestID = nil
+    end
+    local plan150 = {
+        mode = "auto", preset = "leveling", graph = g150, collapsed = col150,
+        orderedNodes = { g150.nodes["obj:96303:1"] },
+    }
+    local savedMinD150 = guid.MinDistanceToQuestSpawns
+    guid.MinDistanceToQuestSpawns = function(_, pos, qID)
+        if qID == 93422 then return 10 end
+        return 500
+    end
+    local foundSolo = guid:FindActiveQuestAtPosition(locElite, plan150, snapSolo59, 96303)
+    assertEq(foundSolo, nil, "150a: FindActiveQuestAtPosition must NOT return solo-skipped elite 93422")
+
+    local savedSwAt150 = eb._lastAreaSwitchAt
+    local savedDisp150 = eb.DispatchPlan
+    eb._lastAreaSwitchAt = nil
+    eb.DispatchPlan = function() end
+    local switched = eb:TrySwitchToEnteredQuestArea(plan150, snapSolo59, { mode = "approach", suppress = false })
+    assertEq(switched, false, "150a: TrySwitchToEnteredQuestArea must NOT promote solo-skipped elite 93422")
+    assertEq(plan150.orderedNodes[1].questID, 96303, "150a: Non-elite 96303 must remain head node")
+    eb._lastAreaSwitchAt = savedSwAt150
+    eb.DispatchPlan = savedDisp150
+
+    -- Group, +2 levels, or explicit target SHOULD allow 93422
+    local snapGroup = { level = 59, inGroup = true, faction = "Alliance", position = locElite, completedQuests = {}, activeQuests = snapSolo59.activeQuests }
+    local foundGroup = guid:FindActiveQuestAtPosition(locElite, { mode = "auto", preset = "leveling", graph = g150, orderedNodes = { g150.nodes["obj:96303:1"] } }, snapGroup, 96303)
+    assertTrue(foundGroup ~= nil and foundGroup.questID == 93422, "150a: Grouped player may enter and promote elite 93422")
+    local snapLvl62 = { level = 62, inGroup = false, faction = "Alliance", position = locElite, completedQuests = {}, activeQuests = snapSolo59.activeQuests }
+    local foundLvl62 = guid:FindActiveQuestAtPosition(locElite, { mode = "auto", preset = "leveling", graph = g150, orderedNodes = { g150.nodes["obj:96303:1"] } }, snapLvl62, 96303)
+    assertTrue(foundLvl62 ~= nil and foundLvl62.questID == 93422, "150a: Player >= questLevel+2 (62) may enter and promote elite 93422")
+    local foundTargeted = guid:FindActiveQuestAtPosition(locElite, { mode = "auto", preset = "leveling", graph = g150, collapsed = col150, targetSet = { [93422] = true }, orderedNodes = { g150.nodes["obj:96303:1"] } }, snapSolo59, 96303)
+    assertTrue(foundTargeted ~= nil and foundTargeted.questID == 93422, "150a: Explicitly targeted elite 93422 remains allowed")
+    guid.MinDistanceToQuestSpawns = savedMinD150
+    if CR.Config.charDb then
+        CR.Config.charDb.targetQuests = savedTargetQ150
+        CR.Config.charDb.manualPinnedQuestID = savedPin150
+        CR.Config.charDb.autoPriorityQuestID = savedAutoPrio150
+    end
+
+    -- StabilizePlan & TryPartialRecalculate must drop elite_solo_skipped node from prevPlan
+    local prevElitePlan = {
+        mode = "auto", preset = "leveling", graph = g150,
+        modeSignature = rs:ComputeModeSignature({ mode = "auto", autoPreset = "leveling" }),
+        orderedNodes = { g150.nodes["obj:93422:1"], g150.nodes["obj:96303:1"], g150.nodes["turnin:96303"] },
+    }
+    local freshNonElitePlan = {
+        mode = "auto", preset = "leveling", graph = g150, collapsed = col150,
+        orderedNodes = { g150.nodes["obj:96303:1"], g150.nodes["turnin:96303"] },
+    }
+    local stab150 = rs:StabilizePlan(prevElitePlan, freshNonElitePlan, col150, snapSolo59, {
+        forceReplan = false,
+        modeSignature = prevElitePlan.modeSignature,
+    })
+    assertEq(stab150.orderedNodes[1].questID, 96303, "150a: StabilizePlan must drop elite_solo_skipped 93422 from prevPlan")
+    local partial150 = rs:TryPartialRecalculate(prevElitePlan, g150, snapSolo59, { mode = "auto", autoPreset = "leveling" }, nil, { forceReplan = false })
+    if partial150 then
+        for _, n in ipairs(partial150.orderedNodes or {}) do
+            assertTrue(n.questID ~= 93422, "150a: TryPartialRecalculate must drop elite_solo_skipped 93422")
+        end
+    end
+
+    -- Case 2: V9 faster smart route budgets + RequestOverlayPath acquires 'terrain' (2.5ms cap)
+    assertEq(CR.Config.DEFAULTS.solverBudgetMs, 2.5, "150b: solverBudgetMs default must be 2.5ms")
+    assertEq(tp.BUDGET_MS, 2.5, "150b: TerrainPathfinder.BUDGET_MS must be 2.5ms")
+    assertEq(tp.BRANCH_BUDGET_MS, 1.5, "150b: TerrainPathfinder.BRANCH_BUDGET_MS must be 1.5ms")
+    assertEq(tp.SYNC_FIRST_SLICE_MS, 2.5, "150b: TerrainPathfinder.SYNC_FIRST_SLICE_MS must be 2.5ms")
+    assertEq(sched.BUDGET_CAPS.solver, 3.0, "150b: BackgroundScheduler solver cap must be 3.0ms")
+    assertEq(sched.BUDGET_CAPS.terrain, 2.5, "150b: BackgroundScheduler terrain cap must be 2.5ms")
+    assertEq(sched.BUDGET_CAPS.terrain_branch, 1.5, "150b: BackgroundScheduler terrain_branch cap must be 1.5ms")
+    sched:Reset()
+    sched:OnFrame(0.0167)
+    assertEq(sched:IsFrameSpiking(), false, "150b: Normal 60 FPS (16.7ms) frame must NOT trigger IsFrameSpiking")
+    local savedAcquire150 = sched.AcquireSlice
+    local savedOnUpd150 = sched._onUpdateActive
+    local savedIsAvail150 = tp.IsAvailable
+    local savedStepBr150 = tp.StepBranchJob
+    local savedActiveJob150 = tp.activeJob
+    local savedBrQ150 = tp.branchQueue
+    local capturedKind150, capturedBudget150 = nil, nil
+    tp.activeJob = nil
+    tp.branchQueue = {}
+    tp.IsAvailable = function() return true end
+    tp.StepBranchJob = function() return false end
+    sched._onUpdateActive = true
+    sched.AcquireSlice = function(_, kind, req)
+        capturedKind150, capturedBudget150 = kind, req
+        return true, math.min(req, sched.BUDGET_CAPS[kind] or req)
+    end
+    tp:ClearCache()
+    tp:RequestOverlayPath({ x = 5100, y = -3300, instanceID = 1 }, { x = 5200, y = -3300, instanceID = 1 }, snapSolo59, function() end)
+    assertEq(capturedKind150, "terrain", "150b: RequestOverlayPath must acquire primary 'terrain' slice, not 'terrain_branch'")
+    assertEq(capturedBudget150, 2.0, "150b: RequestOverlayPath must request up to 2.0ms initial slice")
+    sched.AcquireSlice, sched._onUpdateActive = savedAcquire150, savedOnUpd150
+    tp.IsAvailable, tp.StepBranchJob = savedIsAvail150, savedStepBr150
+    tp.activeJob, tp.branchQueue = savedActiveJob150, savedBrQ150
+    sched:Reset()
+
+    -- Case 3: Elevation indicator anti-flip & NormalizePath scan-back guards
+    local savedGeoQ150 = gg and gg.QueryNearestHeight
+    local savedLib150 = _G.LibStub
+    tp._heightCache = {}
+    tp._heightOrder = {}
+    if gg then
+        gg.QueryNearestHeight = function() return 1710 end
+    end
+    local dMix, dzMix = tp:ResolveElevationDelta(
+        { x = 5172, y = -3331, z = 1720, instanceID = 1 },
+        { x = 5147, y = -3318, instanceID = 1 },
+        nil,
+        true
+    )
+    assertEq(dMix, nil, "150c: Mixing exact player z=1720 with coarse GeodesicGraph 1710 (35y away) must return nil, NOT 'down'")
+    assertEq(dzMix, nil, "150c: Mixed coarse/exact dz must be nil")
+
+    -- NormalizePath appended z-less toPos after raised lodge vertex z=1732
+    local dScan, dzScan = tp:ResolveElevationDelta(
+        { x = 5172, y = -3331, z = 1720, instanceID = 1 },
+        { x = 5147, y = -3318, instanceID = 1 },
+        {
+            { x = 5172, y = -3331, z = 1720, instanceID = 1 },
+            { x = 5158, y = -3324, z = 1726, instanceID = 1 },
+            { x = 5149, y = -3319, z = 1732, instanceID = 1 },
+            { x = 5147, y = -3318, instanceID = 1 }, -- z-less appended toPos
+        },
+        true
+    )
+    assertEq(dScan, "up", "150c: ResolveElevationDelta must scan back past z-less endpoint to vertex z=1732 -> 'up'")
+    assertEq(dzScan, 12, "150c: Scanned dz must be +12")
+
+    -- When allowLoad=true, exact engine.Height overrides coarse GeodesicGraph:QueryNearestHeight
+    tp._heightCache = {}
+    tp._heightOrder = {}
+    local mockEng150 = {
+        HasMap = function() return true end,
+        Route = function() return nil end,
+        Height = function(_, p)
+            if math.abs(p.x - 5172) < 5 then return 1720 end
+            if math.abs(p.x - 5147) < 5 then return 1734 end
+            return nil
+        end,
+    }
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then return { ForeverNavigation = mockEng150 } end
+        return nil
+    end
+    local dEng150, dzEng150 = tp:ResolveElevationDelta(
+        { x = 5172, y = -3331, instanceID = 1 },
+        { x = 5147, y = -3318, instanceID = 1 },
+        nil,
+        false
+    )
+    assertEq(dEng150, "up", "150c: Exact engine.Height must beat coarse GeodesicGraph when allowLoad=true (+14y -> 'up')")
+    assertEq(dzEng150, 14, "150c: Exact engine dz must be +14")
+
+    if gg then gg.QueryNearestHeight = savedGeoQ150 end
+    _G.LibStub = savedLib150
+    tp._heightCache = {}
+    tp._heightOrder = {}
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

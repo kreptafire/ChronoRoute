@@ -5,15 +5,15 @@ CR = CR or _G.ChronoRoute
 local TerrainPathfinder = {}
 CR.Navigation.TerrainPathfinder = TerrainPathfinder
 
-TerrainPathfinder.BUDGET_MS = 0.65
+TerrainPathfinder.BUDGET_MS = 2.5
 TerrainPathfinder.OFF_PATH_YARDS = 45
-TerrainPathfinder.OFF_PATH_REPLAN_COOLDOWN = 2.5
+TerrainPathfinder.OFF_PATH_REPLAN_COOLDOWN = 1.2
 TerrainPathfinder.OFF_PATH_MIN_MOVE_YARDS = 18
 TerrainPathfinder.START_BUCKET_YARDS = 16
 TerrainPathfinder.CACHE_MAX = 40
-TerrainPathfinder.CHECK_INTERVAL = 0.5
-TerrainPathfinder.BRANCH_BUDGET_MS = 0.35
-TerrainPathfinder.SYNC_FIRST_SLICE_MS = 1.05
+TerrainPathfinder.CHECK_INTERVAL = 0.35
+TerrainPathfinder.BRANCH_BUDGET_MS = 1.5
+TerrainPathfinder.SYNC_FIRST_SLICE_MS = 2.5
 TerrainPathfinder.ELEVATION_THRESHOLD_YARDS = 8
 TerrainPathfinder.ELEVATION_MAX_DIST_YARDS = 600
 TerrainPathfinder.branchQueue = {}
@@ -1238,7 +1238,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
     -- Cap synchronous initial slice and honor live BackgroundScheduler pacing
     local sched = CR.BackgroundScheduler
     if sched and sched._onUpdateActive and sched.AcquireSlice then
-        local canSync, syncBudget = sched:AcquireSlice("terrain", math.min(0.35, self.BUDGET_MS))
+        local canSync, syncBudget = sched:AcquireSlice("terrain", math.min(2.0, self.BUDGET_MS))
         if canSync then
             self:StepActiveJob(syncBudget)
         end
@@ -1723,7 +1723,7 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
     if #self.branchQueue > 0 and not self.activeJob then
         local sched = CR.BackgroundScheduler
         if sched and sched._onUpdateActive and sched.AcquireSlice then
-            local canSync, syncBudget = sched:AcquireSlice("terrain_branch", math.min(0.25, self.BRANCH_BUDGET_MS))
+            local canSync, syncBudget = sched:AcquireSlice("terrain_branch", math.min(1.0, self.BRANCH_BUDGET_MS))
             if canSync then
                 self:StepBranchJob(syncBudget)
             end
@@ -1813,7 +1813,7 @@ function TerrainPathfinder:RequestOverlayPath(fromPos, toPos, snapshot, onReady)
         if not self.activeJob then
             local sched = CR.BackgroundScheduler
             if sched and sched._onUpdateActive and sched.AcquireSlice then
-                local canSync, syncBudget = sched:AcquireSlice("terrain_branch", math.min(0.45, self.BUDGET_MS))
+                local canSync, syncBudget = sched:AcquireSlice("terrain", math.min(2.0, self.BUDGET_MS))
                 if canSync then
                     self:StepBranchJob(syncBudget)
                 end
@@ -1951,55 +1951,85 @@ function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
 end
 
 function TerrainPathfinder:ResolveTerrainHeight(pos, allowEngineLoad)
-    if not pos then return nil end
+    if not pos then return nil, nil end
     if type(pos.z) == "number" and pos.z == pos.z and (math.abs(pos.z) > 1e-4 or pos._explicitZ) then
-        return pos.z
+        return pos.z, "explicit"
     end
     local net = CR.Navigation and CR.Navigation.TravelNetwork
     local wPos = (net and net.ToWorldPos and net:ToWorldPos(pos)) or pos
     if not wPos or type(wPos.x) ~= "number" or type(wPos.y) ~= "number" then
-        return nil
+        return nil, nil
     end
     if type(wPos.z) == "number" and wPos.z == wPos.z and (math.abs(wPos.z) > 1e-4 or wPos._explicitZ) then
-        return wPos.z
+        return wPos.z, "explicit"
     end
     local inst = wPos.instanceID or pos.instanceID or 1
     self._heightCache = self._heightCache or {}
     self._heightOrder = self._heightOrder or {}
     local cKey = string.format("%d:%d:%d", inst, math.floor(wPos.x / 16 + 0.5), math.floor(wPos.y / 16 + 0.5))
-    local cached = self._heightCache[cKey]
-    if cached ~= nil then
-        return (cached ~= false) and cached or nil
-    end
-    local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
-    if geoGraph and geoGraph.QueryNearestHeight then
-        local preZ = geoGraph:QueryNearestHeight(wPos, 95)
-        if type(preZ) == "number" then
-            self._heightCache[cKey] = preZ
+    local function cachePut(val, src)
+        if self._heightCache[cKey] == nil then
             self._heightOrder[#self._heightOrder + 1] = cKey
             if #self._heightOrder > 512 then
                 local old = table.remove(self._heightOrder, 1)
                 if old then self._heightCache[old] = nil end
             end
-            return preZ
+        end
+        self._heightCache[cKey] = { z = val, src = src }
+    end
+
+    local cached = self._heightCache[cKey]
+    if cached ~= nil then
+        if type(cached) == "table" then
+            if cached.src == "engine" then
+                return cached.z, "engine"
+            elseif cached.src == "engine_miss" then
+                if allowEngineLoad == true then
+                    return nil, nil
+                end
+            elseif cached.src == "coarse_geo" and allowEngineLoad ~= true then
+                return cached.z, "coarse_geo"
+            elseif cached.src == "coarse_miss" and allowEngineLoad ~= true then
+                return nil, nil
+            end
+        elseif cached == false then
+            if allowEngineLoad == true then return nil, nil end
+        elseif type(cached) == "number" and allowEngineLoad ~= true then
+            return cached, "coarse_geo"
         end
     end
-    if allowEngineLoad ~= true then
-        return nil
+
+    if allowEngineLoad == true then
+        local engine = GetEngine()
+        if engine and type(engine.Height) == "function" then
+            local ok, z = pcall(engine.Height, inst, { x = wPos.x, y = wPos.y })
+            if ok and type(z) == "number" and z == z and z ~= math.huge and z ~= -math.huge then
+                cachePut(z, "engine")
+                return z, "engine"
+            end
+        end
+        local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
+        if geoGraph and geoGraph.QueryNearestHeight then
+            local preZ = geoGraph:QueryNearestHeight(wPos, 25)
+            if type(preZ) == "number" then
+                cachePut(preZ, "coarse_geo")
+                return preZ, "coarse_geo"
+            end
+        end
+        cachePut(nil, "engine_miss")
+        return nil, nil
     end
-    local engine = GetEngine()
-    if not engine or type(engine.Height) ~= "function" then
-        return nil
+
+    local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
+    if geoGraph and geoGraph.QueryNearestHeight then
+        local preZ = geoGraph:QueryNearestHeight(wPos, 25)
+        if type(preZ) == "number" then
+            cachePut(preZ, "coarse_geo")
+            return preZ, "coarse_geo"
+        end
     end
-    local ok, z = pcall(engine.Height, inst, { x = wPos.x, y = wPos.y })
-    local val = (ok and type(z) == "number" and z == z and z ~= math.huge and z ~= -math.huge) and z or false
-    self._heightCache[cKey] = val
-    self._heightOrder[#self._heightOrder + 1] = cKey
-    if #self._heightOrder > 512 then
-        local old = table.remove(self._heightOrder, 1)
-        if old then self._heightCache[old] = nil end
-    end
-    return (val ~= false) and val or nil
+    cachePut(nil, "coarse_miss")
+    return nil, nil
 end
 
 function TerrainPathfinder:ResolveElevationDelta(fromPos, toPos, path, noSyncEngineLoad)
@@ -2016,41 +2046,73 @@ function TerrainPathfinder:ResolveElevationDelta(fromPos, toPos, path, noSyncEng
     if (wFrom.instanceID or 1) ~= (wTo.instanceID or 1) then
         return nil, nil
     end
-    if Dist2D(wFrom, wTo) > (self.ELEVATION_MAX_DIST_YARDS or 600) then
+    local dist2D = Dist2D(wFrom, wTo)
+    if dist2D > (self.ELEVATION_MAX_DIST_YARDS or 600) then
         return nil, nil
     end
 
-    local fromZ = (type(fromPos.z) == "number" and fromPos.z == fromPos.z and (math.abs(fromPos.z) > 1e-4 or fromPos._explicitZ))
-        and fromPos.z or nil
-    if not fromZ and type(wFrom.z) == "number" and wFrom.z == wFrom.z and (math.abs(wFrom.z) > 1e-4 or wFrom._explicitZ) then
-        fromZ = wFrom.z
-    end
-    if not fromZ and type(path) == "table" and #path >= 2 and path[1] and type(path[1].z) == "number"
-        and path[1].z == path[1].z and Dist2D(wFrom, path[1]) <= 40
-    then
-        fromZ = path[1].z
-    end
-    if not fromZ then
-        fromZ = self:ResolveTerrainHeight(wFrom, allowLoad)
+    local pathFirstZ, pathFirstIdx = nil, nil
+    local pathLastZ, pathLastIdx = nil, nil
+    if type(path) == "table" and #path >= 2 then
+        local maxFirst = math.min(#path, 3)
+        for i = 1, maxFirst do
+            local pt = path[i]
+            if pt and type(pt.z) == "number" and pt.z == pt.z and Dist2D(wFrom, pt) <= 30 then
+                pathFirstZ = pt.z
+                pathFirstIdx = i
+                break
+            end
+        end
+        local minLast = math.max(1, #path - 2)
+        for j = #path, minLast, -1 do
+            local pt = path[j]
+            if pt and type(pt.z) == "number" and pt.z == pt.z and Dist2D(wTo, pt) <= 30 then
+                pathLastZ = pt.z
+                pathLastIdx = j
+                break
+            end
+        end
     end
 
-    local toZ = (type(toPos.z) == "number" and toPos.z == toPos.z and (math.abs(toPos.z) > 1e-4 or toPos._explicitZ))
-        and toPos.z or nil
-    if not toZ and type(wTo.z) == "number" and wTo.z == wTo.z and (math.abs(wTo.z) > 1e-4 or wTo._explicitZ) then
-        toZ = wTo.z
+    local fromZ, fromSrc = nil, nil
+    if type(fromPos.z) == "number" and fromPos.z == fromPos.z and (math.abs(fromPos.z) > 1e-4 or fromPos._explicitZ) then
+        fromZ, fromSrc = fromPos.z, "exact"
+    elseif type(wFrom.z) == "number" and wFrom.z == wFrom.z and (math.abs(wFrom.z) > 1e-4 or wFrom._explicitZ) then
+        fromZ, fromSrc = wFrom.z, "exact"
+    elseif pathFirstZ ~= nil then
+        fromZ, fromSrc = pathFirstZ, "path"
+    else
+        fromZ, fromSrc = self:ResolveTerrainHeight(wFrom, allowLoad)
     end
-    if not toZ and type(path) == "table" and #path >= 2 and path[#path] and type(path[#path].z) == "number"
-        and path[#path].z == path[#path].z and Dist2D(wTo, path[#path]) <= 40
-    then
-        toZ = path[#path].z
-    end
-    if not toZ then
-        toZ = self:ResolveTerrainHeight(wTo, allowLoad)
+
+    local toZ, toSrc = nil, nil
+    if type(toPos.z) == "number" and toPos.z == toPos.z and (math.abs(toPos.z) > 1e-4 or toPos._explicitZ) then
+        toZ, toSrc = toPos.z, "exact"
+    elseif type(wTo.z) == "number" and wTo.z == wTo.z and (math.abs(wTo.z) > 1e-4 or wTo._explicitZ) then
+        toZ, toSrc = wTo.z, "exact"
+    elseif pathLastZ ~= nil and (pathLastIdx ~= pathFirstIdx or fromSrc ~= "path") then
+        toZ, toSrc = pathLastZ, "path"
+    else
+        toZ, toSrc = self:ResolveTerrainHeight(wTo, allowLoad)
     end
 
     if type(fromZ) ~= "number" or type(toZ) ~= "number" then
         return nil, nil
     end
+    if (fromSrc == "coarse_geo") ~= (toSrc == "coarse_geo") then
+        return nil, nil
+    end
+    if fromSrc == "coarse_geo" and dist2D < 60 then
+        return nil, nil
+    end
+    if fromSrc == "exact" and toSrc == "path" and pathFirstZ ~= nil and math.abs(fromZ - pathFirstZ) >= 6 then
+        local dzCand = toZ - fromZ
+        local pathDz = pathLastZ - pathFirstZ
+        if (dzCand > 0 and pathDz <= 0) or (dzCand < 0 and pathDz >= 0) then
+            return nil, nil
+        end
+    end
+
     local dz = toZ - fromZ
     local thresh = self.ELEVATION_THRESHOLD_YARDS or 8
     if dz >= thresh then
@@ -2080,10 +2142,11 @@ if _G.CreateFrame then
             elseif TerrainPathfinder.activeBranchJob or #TerrainPathfinder.branchQueue > 0 then
                 local isOverlayNext = (TerrainPathfinder.activeBranchJob and TerrainPathfinder.activeBranchJob.isOverlay == true)
                     or (TerrainPathfinder.branchQueue[1] and TerrainPathfinder.branchQueue[1].isOverlay == true)
+                local wantKind = isOverlayNext and "terrain" or "terrain_branch"
                 local wantBudget = isOverlayNext and TerrainPathfinder.BUDGET_MS or TerrainPathfinder.BRANCH_BUDGET_MS
                 local canRun, effBudget = true, wantBudget
                 if sched and sched.AcquireSlice then
-                    canRun, effBudget = sched:AcquireSlice("terrain_branch", wantBudget)
+                    canRun, effBudget = sched:AcquireSlice(wantKind, wantBudget)
                 end
                 if canRun then
                     TerrainPathfinder:StepBranchJob(effBudget)

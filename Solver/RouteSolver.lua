@@ -3426,7 +3426,7 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
                     if not isSkipped(nid, prevNode.questID) then
                         local gNode = graph.nodes[nid]
                         local st = nodeStates[nid]
-                        if gNode and st and st.status ~= "done" and st.status ~= "locked" then
+                        if gNode and st and st.status ~= "done" and st.status ~= "locked" and st.status ~= "skipped" then
                             remIndices[#remIndices + 1] = idx
                             presentIDs[nid] = true
                             if not baseNode then baseNode = gNode end
@@ -3454,7 +3454,7 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
                 local st = nodeStates[prevNode.id]
                 local qRec = prevNode.questID and graph.quests and graph.quests[prevNode.questID]
                 local chainOk = IsChainLockedNodeValidInPrefix(gNode, st, presentIDs, graph, snapshot)
-                if gNode and st and st.status ~= "done" and (st.status ~= "locked" or chainOk) and isAllowedInPlan(gNode, qRec) then
+                if gNode and st and st.status ~= "done" and st.status ~= "skipped" and (st.status ~= "locked" or chainOk) and isAllowedInPlan(gNode, qRec) then
                     kept[#kept + 1] = gNode
                     presentIDs[gNode.id] = true
                 end
@@ -6010,7 +6010,7 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
                     if not isSkipped(nid, prevNode.questID) then
                         local gNode = graph.nodes[nid]
                         local st = nodeStates[nid]
-                        if gNode and st and st.status ~= "done" and (st.status ~= "locked" or IsChainLockedNodeValidInPrefix(gNode, st, presentIDs, graph, snapshot)) then
+                        if gNode and st and st.status ~= "done" and st.status ~= "skipped" and (st.status ~= "locked" or IsChainLockedNodeValidInPrefix(gNode, st, presentIDs, graph, snapshot)) then
                             remIndices[#remIndices + 1] = idx
                             presentIDs[nid] = true
                             if not baseNode then baseNode = gNode end
@@ -6037,7 +6037,7 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
                 local gNode = graph.nodes[prevNode.id]
                 local st = nodeStates[prevNode.id]
                 local chainOk = IsChainLockedNodeValidInPrefix(gNode, st, presentIDs, graph, snapshot)
-                if gNode and st and st.status ~= "done" and (st.status ~= "locked" or chainOk)
+                if gNode and st and st.status ~= "done" and st.status ~= "skipped" and (st.status ~= "locked" or chainOk)
                     and IsNodeAllowedForPlanMode(mode, preset, pinnedID, graph, nodeStates, snapshot, prevPlan, gNode, qRec, config)
                 then
                     kept[#kept + 1] = cloneNodeLoc(gNode)
