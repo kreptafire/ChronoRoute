@@ -198,7 +198,7 @@ ProfessionPlanner.TRAINERS = {
 -- Opportunistic vendor recipes & skill books (low-detour pickup when passing nearby).
 ProfessionPlanner.VENDOR_RECIPES = {
     -- Leatherworking
-    { itemID = 4294,  name = "Pattern: Hillman's Shoulders",        skillID = 165, minSkill = 130, maxSkill = 185, faction = "A", mapID = 1424, x = 51.6, y = 58.6, npcID = 2381, vendorName = "Micha Yance",         note = "Strong Agility leveling shoulders + skillup" },
+    { itemID = 4294,  name = "Pattern: Hillman's Shoulders",        skillID = 165, minSkill = 130, maxSkill = 185, faction = "A", mapID = 1424, x = 48.94, y = 55.03, npcID = 2381, vendorName = "Micha Yance",         note = "Strong Agility leveling shoulders + skillup" },
     { itemID = 18949, name = "Pattern: Barbaric Bracers",           skillID = 165, minSkill = 155, maxSkill = 205, faction = "H", mapID = 1442, x = 45.6, y = 59.4, npcID = 11874, vendorName = "Masat T'andr",       note = "Limited-supply Agility bracer pattern" },
     { itemID = 8409,  name = "Pattern: Nightscape Shoulders",       skillID = 165, minSkill = 200, maxSkill = 245, faction = "A", mapID = 1444, x = 30.6, y = 42.8, npcID = 7854, vendorName = "Jangdor Swiftstrider", note = "Key Thick Leather leveling craft + Agi upgrade" },
     { itemID = 8409,  name = "Pattern: Nightscape Shoulders",       skillID = 165, minSkill = 200, maxSkill = 245, faction = "H", mapID = 1444, x = 74.5, y = 42.9, npcID = 8160, vendorName = "Nioma",                note = "Key Thick Leather leveling craft + Agi upgrade" },

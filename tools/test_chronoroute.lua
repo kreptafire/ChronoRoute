@@ -6227,7 +6227,7 @@ do
         hearthReady = true,
         hearthBindLocation = "Orgrimmar",
         hearthBindPos = { uiMapID = 1454, instanceID = 1, x = 54.1, y = 68.4, coordSpace = "map" },
-        position = { uiMapID = 1454, instanceID = 1, x = 25.0, y = 68.4, coordSpace = "map" }, -- Saves ~94s vs Hearth
+        position = { uiMapID = 1411, instanceID = 1, x = 52.0, y = 42.0, coordSpace = "map" }, -- Razor Hill, Durotar (~115s saved vs Hearth)
         knownFlightNodes = {},
     }
     local hsNodes = {
@@ -28651,6 +28651,261 @@ do
     assertEq(routed[91723], nil, "168b: Gray non-prereq 91723 Delicate Instruments must NOT be routed at lvl 22")
     assertEq(routed[91724], nil, "168b: Gray followup 91724 Delicate Instruments must NOT be routed at lvl 22")
     assertEq(routed[91725], nil, "168b: Gray non-prereq 91725 Stolen Enchanting Supplies must NOT be routed at lvl 22")
+end
+
+-- [Test 169] Stormwind Keep turn-in (Reading Room 97234) exact projection, city cache bypass, indoors mapID keep
+print("[Test 169] Stormwind Keep turn-in (Reading Room 97234) exact projection & anti-replan...")
+do
+    local net = CR.Navigation.TravelNetwork
+    local oracle = CR.Navigation.TravelOracle
+    local cap = CR.Compat.CharacterAPI
+    local eb = CR.EventBus
+
+    -- 169a: ExactMapToWorld runs BEFORE ZONE_ANCHORS even when C_Map is nil
+    local savedCMap = _G.C_Map
+    local savedVec = _G.CreateVector2D
+    _G.C_Map = nil
+    _G.CreateVector2D = nil
+    local wKeep = net:ToWorldPos({ uiMapID = 1453, mapX = 75.05, mapY = 30.12, coordSpace = "map" })
+    assertTrue(wKeep ~= nil and wKeep.instanceID == 0, "169a: Stormwind Keep must resolve on instance 0")
+    assertTrue(math.abs(wKeep.x - (-8344.7)) < 2.0 and math.abs(wKeep.y - 418.9) < 2.0,
+        string.format("169a: Must use ExactMapToWorld (-8344.7, 418.9), got (%.1f, %.1f)", wKeep.x, wKeep.y))
+
+    -- 169b: CharacterAPI:GetPosition keeps uiMapID=1453 when C_Map returns nil inside Keep within 250y
+    local savedLastPos = cap._lastSafePos
+    local savedUnitPos = _G.UnitPosition
+    _G.C_Map = { GetBestMapForUnit = function() return nil end }
+    cap._lastSafePos = { uiMapID = 1453, instanceID = 0, x = -8400, y = 370 }
+    _G.UnitPosition = function() return -8355, 412, 110, 0 end
+    local keepPos = cap:GetPosition()
+    assertEq(keepPos.uiMapID, 1453, "169b: Must preserve uiMapID=1453 inside Stormwind Keep when GetBestMapForUnit returns nil")
+    cap._lastSafePos = savedLastPos
+    _G.UnitPosition = savedUnitPos
+    _G.C_Map = savedCMap
+    _G.CreateVector2D = savedVec
+
+    -- 169c: TravelOracle ignores poisoned RecordGeodesicWalkYards cache in compact city (1453, <500y)
+    local pGate = { uiMapID = 1453, instanceID = 0, x = -8440, y = 330, _isWorld = true }
+    local pNPC = { uiMapID = 1453, instanceID = 0, x = -8344.7, y = 418.9, _isWorld = true }
+    local snap169 = { flavor = "forever", faction = "Alliance", level = 22, position = pGate }
+    oracle:RecordGeodesicWalkYards(pGate, pNPC, 2400)
+    local citySec = oracle:EstimateTravelSeconds(pGate, pNPC, snap169)
+    assertTrue(citySec ~= nil and citySec < 25,
+        string.format("169c: Compact city <500y walk must ignore poisoned geodesic cache (got %.1fs)", citySec or -1))
+
+    -- 169d: EventBus suppresses RecordGeodesicWalkYards & geodesic_walk_replan when entering Keep for turnin:97234
+    local savedIndoors = _G.IsIndoors
+    local savedTP = CR.Navigation.TerrainPathfinder
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedMarkDirty = eb.MarkDirty
+    local savedRecGeo = oracle.RecordGeodesicWalkYards
+    local recordedGeo, replanFired = 0, false
+    local capturedCB = nil
+    _G.IsIndoors = function() return true end
+    eb.MarkDirty = function(_, r) if r == "geodesic_walk_replan" then replanFired = true end end
+    oracle.RecordGeodesicWalkYards = function() recordedGeo = recordedGeo + 1 end
+    CR.Navigation.TerrainPathfinder = {
+        IsAvailable = function() return false end,
+        Cancel = function() end,
+        ComputePolylineLength = function() return 1800 end,
+        RequestPath = function(_, _, _, _, _, cb) capturedCB = cb end,
+    }
+    local turnin97234 = {
+        id = "turnin:97234", kind = "turnin", questID = 97234,
+        locations = { pNPC },
+    }
+    local plan169 = {
+        mode = "auto", preset = "leveling",
+        graph = { quests = { [97234] = { name = "Reading Room" } }, nodes = { ["turnin:97234"] = turnin97234 } },
+        orderedNodes = { turnin97234 },
+    }
+    snap169.activeQuests = { [97234] = { questID = 97234, isComplete = true } }
+    CR.activeJourney = { legs = { { kind = "walk", from = pGate, to = pNPC, seconds = 12 } } }
+    CR.activeLegIdx = 1
+    eb._lastSteerKey = nil
+    eb:DispatchPlan(plan169, snap169, { skipWatchSync = true })
+    if capturedCB then
+        capturedCB({ pGate, { uiMapID = 1453, instanceID = 0, x = -9200, y = 400, _isWorld = true }, pNPC }, true)
+    end
+    assertEq(recordedGeo, 0, "169d: Must NOT record geodesic detour inside Stormwind Keep for turn-in")
+    assertEq(replanFired, false, "169d: Must NOT fire geodesic_walk_replan inside Stormwind Keep")
+
+    _G.IsIndoors = savedIndoors
+    CR.Navigation.TerrainPathfinder = savedTP
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    eb.MarkDirty = savedMarkDirty
+    oracle.RecordGeodesicWalkYards = savedRecGeo
+    oracle:ClearCache()
+end
+
+-- [Test 170] Live boat spline & duration recording built into connected transit graph
+print("[Test 170] Live boat spline & duration recording into connected transit graph...")
+do
+    local net = CR.Navigation.TravelNetwork
+    local oracle = CR.Navigation.TravelOracle
+    local eb = CR.EventBus
+
+    local savedDbPaths = CR.Config.db.observedBoatPaths
+    local savedDbDurs = CR.Config.db.observedBoatDurations
+    local savedCharPaths = CR.Config.charDb.observedBoatPaths
+    local savedCharDurs = CR.Config.charDb.observedBoatDurations
+    local savedRide = eb._activeBoatRide
+    local savedWatch = eb._boatWatch
+    local savedUnitOnTaxi = _G.UnitOnTaxi
+    local savedDead = _G.UnitIsDeadOrGhost
+    local savedSnap = CR.lastSnapshot
+
+    _G.UnitOnTaxi = function() return false end
+    _G.UnitIsDeadOrGhost = function() return false end
+    CR.Config.db.observedBoatPaths = {}
+    CR.Config.db.observedBoatDurations = {}
+    CR.Config.charDb.observedBoatPaths = {}
+    CR.Config.charDb.observedBoatDurations = {}
+    eb._activeBoatRide = nil
+    eb._boatWatch = nil
+    CR.lastSnapshot = { flavor = "forever", faction = "Alliance", level = 22 }
+    net:BumpGraphRevision()
+
+    -- 170a: Record cross-continent Stormwind Harbor (inst 0) -> Auberdine (inst 1) ride
+    local t0 = 1000
+    assertEq(eb:SampleBoatTransit({ uiMapID = 1453, instanceID = 0, x = -8646.0, y = 1331.1, _isWorld = true }, { now = t0, faction = "Alliance" }), false, "170a: Arrival at pier starts watch")
+    assertTrue(eb._boatWatch ~= nil and #eb._boatWatch.piers >= 1, "170a: Must watch boat_stormwind_auberdine pier")
+    -- Boat sails west out of harbor (EK inst 0, >90y from pier watch radius)
+    eb:SampleBoatTransit({ uiMapID = 1453, instanceID = 0, x = -8640.0, y = 1445.0, _isWorld = true }, { now = t0 + 15, faction = "Alliance" })
+    assertTrue(eb._activeBoatRide ~= nil, "170a: Leaving pier must start active boat recording")
+    eb:SampleBoatTransit({ uiMapID = 1453, instanceID = 0, x = -8620.0, y = 1650.0, _isWorld = true }, { now = t0 + 50, faction = "Alliance" })
+    -- Loading screen -> PLAYER_ENTERING_WORLD must NOT discard _activeBoatRide!
+    local savedEbF = eb.frame
+    if not eb.frame then eb:EnsureEventFrame() end
+    local onEvt170 = eb.frame and eb.frame:GetScript("OnEvent")
+    if onEvt170 then onEvt170(eb.frame, "PLAYER_ENTERING_WORLD") end
+    eb.frame = savedEbF
+    assertTrue(eb._activeBoatRide ~= nil, "170a: PLAYER_ENTERING_WORLD must preserve _activeBoatRide across loading screen")
+    -- Kalimdor approach (inst 1) -> arrive Auberdine West Pier (6542.6, 926.2) at +140s
+    eb:SampleBoatTransit({ uiMapID = 1439, instanceID = 1, x = 6610.0, y = 1180.0, _isWorld = true }, { now = t0 + 110, faction = "Alliance" })
+    local recorded, recID, recDir = eb:SampleBoatTransit({ uiMapID = 1439, instanceID = 1, x = 6542.6, y = 926.2, _isWorld = true }, { now = t0 + 140, faction = "Alliance" })
+    assertEq(recorded, true, "170a: Reaching Auberdine must commit observed boat path")
+    assertEq(recID, "boat_stormwind_auberdine", "170a: Recorded transport ID must be boat_stormwind_auberdine")
+    assertEq(recDir, "fw", "170a: Recorded direction must be fw")
+
+    local stored = CR.Config.db.observedBoatPaths["boat_stormwind_auberdine:fw"]
+    assertTrue(stored ~= nil and type(stored.segs) == "table" and #stored.segs == 2,
+        "170b: Stored boat path must contain BOTH continent segments (EK inst=0 & Kalimdor inst=1)")
+    assertEq(stored.s, 125, "170b: Ride duration must be elapsed 125s (from departure t0+15 to arrival t0+140)")
+    local ptsEK, realEK = net:GetBoatPolyline("boat_stormwind_auberdine", "fw", 0)
+    local ptsKal, realKal = net:GetBoatPolyline("boat_stormwind_auberdine", "fw", 1)
+    assertTrue(realEK == true and #ptsEK >= 2, "170b: EK segment spline must decode >= 2 points")
+    assertTrue(realKal == true and #ptsKal >= 2, "170b: Kalimdor segment spline must decode >= 2 points")
+
+    -- TravelOracle:GetBoatPathPolyline returns real spline
+    local legPts, legReal = oracle:GetBoatPathPolyline(
+        { instanceID = 0, uiMapID = 1453, x = -8646, y = 1331 },
+        { instanceID = 1, uiMapID = 1439, x = 6542.6, y = 926.2 },
+        { kind = "boat", transportId = "boat_stormwind_auberdine", direction = "fw" }
+    )
+    assertTrue(legReal == true and #legPts >= 2, "170b: TravelOracle:GetBoatPathPolyline must return real recorded spline")
+
+    -- Transit graph uses observed boat duration (125 + 44 = 169s, NOT static 180s)
+    local jBoat = oracle:PlanJourney(
+        { instanceID = 0, uiMapID = 1453, x = -8646, y = 1331.1, _isWorld = true },
+        { instanceID = 1, uiMapID = 1439, x = 6542.6, y = 926.2, _isWorld = true },
+        { flavor = "forever", faction = "Alliance", level = 22, knownFlightNodes = {} }
+    )
+    assertEq(jBoat and jBoat.mode, "boat", "170c: PlanJourney must pick boat_stormwind_auberdine")
+    local expectedW = 125 + math.min(60, math.floor(125 * 0.35 + 0.5))
+    assertEq(math.floor((jBoat.legs[1].seconds or 0) + 0.5), expectedW,
+        "170c: Connected transit graph must use observed boat duration w=" .. tostring(expectedW))
+
+    -- 170d: Walking inland or teleporting away from dock must NOT commit a false boat record
+    local t1 = 2000
+    eb:SampleBoatTransit({ uiMapID = 1453, instanceID = 0, x = -8646.0, y = 1331.1, _isWorld = true }, { now = t1, faction = "Alliance" })
+    eb:SampleBoatTransit({ uiMapID = 1453, instanceID = 0, x = -8680.0, y = 1210.0, _isWorld = true }, { now = t1 + 10, faction = "Alliance" })
+    eb:SampleBoatTransit({ uiMapID = 1453, instanceID = 0, x = -9800.0, y = 500.0, _isWorld = true }, { now = t1 + 14, faction = "Alliance" })
+    assertEq(eb._activeBoatRide, nil, "170d: Large teleport jump (>600y in <15s) must cancel _activeBoatRide")
+    assertEq(CR.Config.db.observedBoatPaths["boat_stormwind_auberdine:bw"], nil, "170d: Cancelled ride must NOT write false boat path")
+
+    -- Restore
+    CR.Config.db.observedBoatPaths = savedDbPaths
+    CR.Config.db.observedBoatDurations = savedDbDurs
+    CR.Config.charDb.observedBoatPaths = savedCharPaths
+    CR.Config.charDb.observedBoatDurations = savedCharDurs
+    eb._activeBoatRide = savedRide
+    eb._boatWatch = savedWatch
+    _G.UnitOnTaxi = savedUnitOnTaxi
+    _G.UnitIsDeadOrGhost = savedDead
+    CR.lastSnapshot = savedSnap
+    net:BumpGraphRevision()
+end
+
+-- [Test 171] Filter/purge deprecated zzOLD Riverglades taxi nodes & Micha Yance (2381) coordinates
+print("[Test 171] Filter/purge zzOLD Riverglades flight nodes & Micha Yance coords...")
+do
+    local net = CR.Navigation.TravelNetwork
+    local oracle = CR.Navigation.TravelOracle
+    local pp = CR.Solver.ProfessionPlanner
+
+    local savedDisc = CR.Config.charDb.discoveredFlightNodes
+    local savedKnown = CR.Config.charDb.knownFlightNodes
+    local savedTaxiMap = _G.C_TaxiMap
+    local savedNodes3206, savedNodes3207, savedNodes3208 = net.FLIGHT_NODES[3206], net.FLIGHT_NODES[3207], net.FLIGHT_NODES[3208]
+    local savedUnitFac = _G.UnitFactionGroup
+
+    _G.UnitFactionGroup = function() return "Alliance" end
+    net.FLIGHT_NODES[3206], net.FLIGHT_NODES[3207], net.FLIGHT_NODES[3208] = nil, nil, nil
+    CR.Config.charDb.discoveredFlightNodes = {
+        [3206] = { nodeID = 3206, name = "zzOLDBolder'ok, Riverglades", faction = "Alliance", uiMapID = 1415, instanceID = 0, x = -6554.9, y = -1100.0 },
+        [3207] = { nodeID = 3207, name = "zzOLDRiverglades, Farholde Keep", faction = "Alliance", uiMapID = 1415, instanceID = 0, x = -711.5, y = -515.5 },
+        [3208] = { nodeID = 3208, name = "zzOLDPowderfuse Port, Riverglades", faction = "Alliance", uiMapID = 1414, instanceID = 1, x = -894.6, y = -3773.0 },
+    }
+    CR.Config.charDb.knownFlightNodes = { [3207] = true, ["zzOLDRiverglades, Farholde Keep"] = true }
+    net:RestorePersistedNodes()
+    assertEq(net.FLIGHT_NODES[3206], nil, "171a: zzOLD 3206 must NOT be restored into FLIGHT_NODES")
+    assertEq(net.FLIGHT_NODES[3207], nil, "171a: zzOLD 3207 must NOT be restored into FLIGHT_NODES")
+    assertEq(net.FLIGHT_NODES[3208], nil, "171a: zzOLD 3208 must NOT be restored into FLIGHT_NODES")
+    assertEq(CR.Config.charDb.discoveredFlightNodes[3207], nil, "171a: zzOLD 3207 must be purged from discoveredFlightNodes")
+    assertEq(CR.Config.charDb.knownFlightNodes[3207], nil, "171a: zzOLD 3207 must be purged from knownFlightNodes")
+
+    -- HydrateFromClient must reject zzOLD/dev/deprecated taxi nodes
+    _G.C_TaxiMap = {
+        GetTaxiNodesForMap = function()
+            return {
+                { nodeID = 3207, name = "zzOLDRiverglades, Farholde Keep", state = 2, position = { GetXY = function() return 0.469, 0.348 end } },
+                { nodeID = 3206, name = "zzOLDBolder'ok, Riverglades", state = 2, position = { GetXY = function() return 0.486, 0.598 end } },
+                { nodeID = 3208, name = "zzOLDPowderfuse Port, Riverglades", state = 2, position = { GetXY = function() return 0.566, 0.558 end } },
+            }
+        end,
+    }
+    assertEq(net:HydrateFromClient(1415), 0, "171b: HydrateFromClient must ignore zzOLD Riverglades stubs")
+    assertEq(net.FLIGHT_NODES[3207], nil, "171b: zzOLD 3207 must NOT be hydrated")
+
+    -- Southshore -> Dalaran Crater (Blackmaw Magic) must walk directly (never discover_fp:3207)
+    local southshore = { uiMapID = 1424, instanceID = 0, x = -714, y = -514, _isWorld = true }
+    local dalaran = net:ToWorldPos({ uiMapID = 1416, mapX = 20.0, mapY = 83.0, coordSpace = "map" })
+    local j = oracle:PlanJourney(southshore, dalaran, { flavor = "forever", faction = "Alliance", level = 55, knownFlightNodes = { [14] = true } })
+    assertEq(j and j.mode, "walk", "171c: Southshore -> Dalaran Crater must walk directly, not discover_fp:3207")
+    assertTrue(j and j.legs and j.legs[1] and j.legs[1].kind == "walk", "171c: First leg must be walk")
+
+    -- Micha Yance (NPC 2381) coordinates updated to 48.94, 55.03
+    local foundMicha = nil
+    for _, rec in ipairs(pp.VENDOR_RECIPES or {}) do
+        if type(rec) == "table" and rec.npcID == 2381 then
+            foundMicha = rec
+            break
+        end
+    end
+    assertTrue(foundMicha ~= nil, "171d: Micha Yance (2381) must exist in ProfessionPlanner")
+    assertEq(foundMicha.x, 48.94, "171d: Micha Yance x must be 48.94")
+    assertEq(foundMicha.y, 55.03, "171d: Micha Yance y must be 55.03")
+
+    -- Restore
+    CR.Config.charDb.discoveredFlightNodes = savedDisc
+    CR.Config.charDb.knownFlightNodes = savedKnown
+    _G.C_TaxiMap = savedTaxiMap
+    _G.UnitFactionGroup = savedUnitFac
+    net.FLIGHT_NODES[3206], net.FLIGHT_NODES[3207], net.FLIGHT_NODES[3208] = savedNodes3206, savedNodes3207, savedNodes3208
+    net:BumpGraphRevision()
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

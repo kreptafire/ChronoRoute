@@ -63,6 +63,8 @@ end
 local COMPACT_CITY_MAPS = {
     [1453] = true, [1454] = true, [1455] = true,
     [1456] = true, [1457] = true, [1458] = true,
+    [84] = true, [85] = true, [87] = true,
+    [88] = true, [89] = true, [90] = true,
 }
 
 local function DistYards(a, b)
@@ -419,25 +421,30 @@ local function FeathermoonSwimMultiplier(snapshot)
 end
 
 local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor)
-    local cachedGeo = TravelOracle:LookupGeodesicWalkYards(a, b)
-    if cachedGeo == false then
-        return nil
-    elseif type(cachedGeo) == "number" and cachedGeo > 0 then
-        return cachedGeo / speed
+    local straightD = DistYards(a, b)
+    local inCompactCity = a and b
+        and ((a.uiMapID and COMPACT_CITY_MAPS[a.uiMapID]) or (b.uiMapID and COMPACT_CITY_MAPS[b.uiMapID]))
+        and straightD < 500
+    if not inCompactCity then
+        local cachedGeo = TravelOracle:LookupGeodesicWalkYards(a, b)
+        if cachedGeo == false then
+            return nil
+        elseif type(cachedGeo) == "number" and cachedGeo > 0 then
+            return cachedGeo / speed
+        end
     end
     if IsBlockedByTimbermaw(a, b, snapshot) or IsBlockedByTeldrassilCliff(a, b) then
         return nil
     end
     local net = Net()
     local crossZone = IsCrossZoneWalk(a, b)
-    local straightD = DistYards(a, b)
     local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
     local allowGeoGraph = (not crossZone and straightD <= 4000)
         or (crossZone and crossZoneFactor ~= nil
             and a and b and net and net.AreZonesDirectlyAdjacent
             and net:AreZonesDirectlyAdjacent(a.uiMapID, b.uiMapID))
     if allowGeoGraph
-        and not (a and a.uiMapID and COMPACT_CITY_MAPS[a.uiMapID] and straightD < 500)
+        and not inCompactCity
         and geoGraph and geoGraph.QueryDistance
     then
         local rep576 = snapshot and snapshot.reputations and snapshot.reputations[576]
@@ -818,8 +825,9 @@ local function BuildTransitGraph(net, snapshot, speed)
     -- 3A. Fixed transport edges
     for _, item in ipairs(activeTransports) do
         local tr, wA, wB = item.tr, item.wA, item.wB
-        local wSec = tr.seconds or (tr.kind == "portal" and 6 or 120)
-        addDirectEdge(item.fromIdx, item.toIdx, wSec, {
+        local fwSec = (net and net.GetTransportSeconds and net:GetTransportSeconds(tr, "fw"))
+            or tr.seconds or (tr.kind == "portal" and 6 or 120)
+        addDirectEdge(item.fromIdx, item.toIdx, fwSec, {
             kind = tr.kind,
             transport = tr,
             direction = "fw",
@@ -827,10 +835,12 @@ local function BuildTransitGraph(net, snapshot, speed)
             approachLabel = tr.forwardApproachLabel,
             from = wA,
             to = wB,
-            seconds = wSec,
+            seconds = fwSec,
         })
         if tr.bidirectional == true then
-            addDirectEdge(item.toIdx, item.fromIdx, wSec, {
+            local bwSec = (net and net.GetTransportSeconds and net:GetTransportSeconds(tr, "bw"))
+                or tr.seconds or (tr.kind == "portal" and 6 or 120)
+            addDirectEdge(item.toIdx, item.fromIdx, bwSec, {
                 kind = tr.kind,
                 transport = tr,
                 direction = "bw",
@@ -838,7 +848,7 @@ local function BuildTransitGraph(net, snapshot, speed)
                 approachLabel = tr.backwardApproachLabel,
                 from = wB,
                 to = wA,
-                seconds = wSec,
+                seconds = bwSec,
             })
         end
     end
@@ -2964,6 +2974,22 @@ function TravelOracle:GetFlightPathPolyline(fromPos, toPos, activeLeg, snapshot)
         end
     end
     return self:GetTransportArcPolyline(fromPos, toPos, "taxi"), false
+end
+
+--- Returns real recorded boat spline points + true when available for the current continent, else curved arc + false.
+function TravelOracle:GetBoatPathPolyline(fromPos, toPos, activeLeg)
+    local net = Net()
+    local trID = activeLeg and (activeLeg.transportId or (activeLeg.transport and activeLeg.transport.id)) or nil
+    local dir = (activeLeg and activeLeg.direction == "bw") and "bw" or "fw"
+    local wFrom = fromPos and ((net and net.ToWorldPos and net:ToWorldPos(fromPos)) or fromPos) or nil
+    local curInst = (wFrom and wFrom.instanceID) or (fromPos and fromPos.instanceID) or nil
+    if net and trID and net.GetBoatPolyline then
+        local pts, isReal = net:GetBoatPolyline(trID, dir, curInst)
+        if isReal and type(pts) == "table" and #pts >= 2 then
+            return pts, true
+        end
+    end
+    return self:GetTransportArcPolyline(fromPos, toPos, "boat"), false
 end
 
 --- Bends a straight polyline around the nearer tangent side of any intersected hostile hub.

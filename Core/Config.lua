@@ -51,6 +51,8 @@ Config.DEFAULTS = {
     trackerDockCollapsed = false,
     observedFlightDurations = {},
     observedFlightPaths = {},
+    observedBoatDurations = {},
+    observedBoatPaths = {},
     debug = false,
     perfMonitor = true,
 }
@@ -68,6 +70,8 @@ Config.CHAR_DEFAULTS = {
     observedFlightContinents = {},
     observedFlightDurations = {},
     observedFlightPaths = {},
+    observedBoatDurations = {},
+    observedBoatPaths = {},
     discoveredFlightNodes = {},
     hearthBindPos = nil,
     hearthBindLocation = nil,

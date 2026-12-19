@@ -115,6 +115,30 @@ TravelNetwork.DRUID_ONLY_NODE_IDS = {
     [63] = true, -- Nighthaven, Moonglade (Horde Druid)
 }
 
+local DEPRECATED_TAXI_NODE_IDS = {
+    [3206] = true, -- zzOLDBolder'ok, Riverglades
+    [3207] = true, -- zzOLDRiverglades, Farholde Keep (misplaced at Southshore)
+    [3208] = true, -- zzOLDPowderfuse Port, Riverglades
+}
+
+local function IsDeprecatedOrDevTaxiNode(nodeID, name)
+    if nodeID and DEPRECATED_TAXI_NODE_IDS[nodeID] then
+        return true
+    end
+    if type(name) == "string" then
+        local ln = name:lower()
+        if ln:find("zzold", 1, true)
+            or ln:find("[dnt]", 1, true)
+            or ln:find("deprecated", 1, true)
+            or ln:match("^dnt%s")
+            or ln:match("^nyi%s")
+        then
+            return true
+        end
+    end
+    return false
+end
+
 local function IsNighthavenDruidNode(nodeID, name)
     if nodeID and TravelNetwork.DRUID_ONLY_NODE_IDS[nodeID] then
         return true
@@ -733,21 +757,19 @@ for id in pairs(TravelNetwork.FLIGHT_NODES) do
     if type(id) == "number" then sortedAnchorIDs[#sortedAnchorIDs + 1] = id end
 end
 table.sort(sortedAnchorIDs)
+local COMPACT_CAPITAL_MAPS = {
+    [1453] = true, [1454] = true, [1455] = true,
+    [1456] = true, [1457] = true, [1458] = true,
+}
 for _, id in ipairs(sortedAnchorIDs) do
     local node = TravelNetwork.FLIGHT_NODES[id]
-    if node.uiMapID and node.uiMapID ~= 2482 and node.uiMapID ~= 2652 and not ZONE_ANCHORS[node.uiMapID] then
+    if node.uiMapID and node.uiMapID ~= 2482 and node.uiMapID ~= 2652
+        and not COMPACT_CAPITAL_MAPS[node.uiMapID]
+        and not ZONE_ANCHORS[node.uiMapID]
+    then
         ZONE_ANCHORS[node.uiMapID] = node
     end
 end
-ZONE_ANCHORS[1457] = ZONE_ANCHORS[1457] or {
-    uiMapID = 1457,
-    instanceID = 1,
-    x = 9946.0,
-    y = 2613.0,
-    mapX = 30.5,
-    mapY = 41.4,
-    pctScale = 10,
-}
 ZONE_ANCHORS[2521] = ZONE_ANCHORS[2521] or {
     uiMapID = 2521,
     instanceID = 2521,
@@ -1260,6 +1282,194 @@ function TravelNetwork:RecordObservedFlightPath(fromNodeID, toNodeID, points, se
     end
     self:BumpGraphRevision()
     return true
+end
+
+function TravelNetwork:FindNearestBoatPiers(pos, faction, maxRadiusYards)
+    if not pos then return {} end
+    local wPos = (pos._isWorld and pos) or self:ToWorldPos(pos)
+    if not wPos or not IsSafeNumber(wPos.x) or not IsSafeNumber(wPos.y) then
+        return {}
+    end
+    local pInst = wPos.instanceID or 1
+    local maxR = maxRadiusYards or 90
+    local maxRSq = maxR * maxR
+    local out = {}
+    for _, tr in ipairs(self.TRANSPORTS or {}) do
+        if tr and tr.kind == "boat" and tr.id and tr.from and tr.to and self:IsFactionMatch(tr.faction, faction) then
+            local wA = (tr.from._isWorld and tr.from) or self:ToWorldPos(tr.from) or tr.from
+            local wB = (tr.to._isWorld and tr.to) or self:ToWorldPos(tr.to) or tr.to
+            if wA and IsSafeNumber(wA.x) and IsSafeNumber(wA.y) and (wA.instanceID or 1) == pInst then
+                local dx, dy = wPos.x - wA.x, wPos.y - wA.y
+                local dSq = dx * dx + dy * dy
+                if dSq <= maxRSq then
+                    out[#out + 1] = {
+                        transport = tr,
+                        id = tr.id,
+                        dir = "fw",
+                        fromPos = wA,
+                        toPos = wB,
+                        dist = math.sqrt(dSq),
+                    }
+                end
+            end
+            if tr.bidirectional == true and wB and IsSafeNumber(wB.x) and IsSafeNumber(wB.y) and (wB.instanceID or 1) == pInst then
+                local dx, dy = wPos.x - wB.x, wPos.y - wB.y
+                local dSq = dx * dx + dy * dy
+                if dSq <= maxRSq then
+                    out[#out + 1] = {
+                        transport = tr,
+                        id = tr.id,
+                        dir = "bw",
+                        fromPos = wB,
+                        toPos = wA,
+                        dist = math.sqrt(dSq),
+                    }
+                end
+            end
+        end
+    end
+    table.sort(out, function(a, b)
+        if math.abs(a.dist - b.dist) > 1e-4 then return a.dist < b.dist end
+        return tostring(a.id) < tostring(b.id)
+    end)
+    return out
+end
+
+function TravelNetwork:RecordObservedBoatPath(transportID, dir, segments, rideSeconds)
+    if type(transportID) ~= "string" or transportID == "" then return false end
+    dir = (dir == "bw") and "bw" or "fw"
+    if type(segments) ~= "table" or #segments == 0 then return false end
+    if type(rideSeconds) ~= "number" or rideSeconds < 20 or rideSeconds > 900 then
+        return false
+    end
+
+    -- Accept either array of { instanceID, points } segments or flat array of { x, y, instanceID } points
+    local rawSegs = {}
+    if type(segments[1]) == "table" and type(segments[1].points) == "table" then
+        rawSegs = segments
+    else
+        local curSeg = nil
+        for _, pt in ipairs(segments) do
+            local wp = self:ToWorldPos(pt) or pt
+            if wp and IsSafeNumber(wp.x) and IsSafeNumber(wp.y) then
+                local inst = wp.instanceID or 1
+                if not curSeg or curSeg.instanceID ~= inst then
+                    curSeg = { instanceID = inst, points = {} }
+                    rawSegs[#rawSegs + 1] = curSeg
+                end
+                curSeg.points[#curSeg.points + 1] = wp
+            end
+        end
+    end
+
+    local encodedSegs = {}
+    local totalLen = 0
+    for _, seg in ipairs(rawSegs) do
+        if type(seg) == "table" and type(seg.points) == "table" and #seg.points >= 2 then
+            local wPts = {}
+            local inst = seg.instanceID or 1
+            for _, pt in ipairs(seg.points) do
+                local wp = self:ToWorldPos(pt) or pt
+                if wp and IsSafeNumber(wp.x) and IsSafeNumber(wp.y) then
+                    wPts[#wPts + 1] = { x = wp.x, y = wp.y, instanceID = wp.instanceID or inst }
+                end
+            end
+            if #wPts >= 2 then
+                for i = 2, #wPts do
+                    local a, b = wPts[i - 1], wPts[i]
+                    totalLen = totalLen + math.sqrt((b.x - a.x) ^ 2 + (b.y - a.y) ^ 2)
+                end
+                local simp = SimplifyWorldPoints(wPts, 30)
+                local flat = {}
+                for _, pt in ipairs(simp) do
+                    flat[#flat + 1] = math.floor(pt.x + 0.5)
+                    flat[#flat + 1] = math.floor(pt.y + 0.5)
+                end
+                encodedSegs[#encodedSegs + 1] = { i = inst, p = flat }
+            end
+        end
+    end
+    if #encodedSegs == 0 then return false end
+
+    local s = math.floor(rideSeconds + 0.5)
+    local w = math.min(900, math.max(30, s + math.min(60, math.floor(s * 0.35 + 0.5))))
+    local key = tostring(transportID) .. ":" .. tostring(dir)
+    local rec = { s = s, w = w, l = math.floor(totalLen + 0.5), segs = encodedSegs }
+
+    CR.Config:Init()
+    if CR.Config.charDb then
+        CR.Config.charDb.observedBoatPaths = CR.Config.charDb.observedBoatPaths or {}
+        CR.Config.charDb.observedBoatPaths[key] = rec
+        CR.Config.charDb.observedBoatDurations = CR.Config.charDb.observedBoatDurations or {}
+        CR.Config.charDb.observedBoatDurations[key] = w
+    end
+    if CR.Config.db then
+        CR.Config.db.observedBoatPaths = CR.Config.db.observedBoatPaths or {}
+        CR.Config.db.observedBoatPaths[key] = rec
+        CR.Config.db.observedBoatDurations = CR.Config.db.observedBoatDurations or {}
+        CR.Config.db.observedBoatDurations[key] = w
+    end
+    self:BumpGraphRevision()
+    return true, rec
+end
+
+function TravelNetwork:GetObservedBoatEdge(transportID, dir)
+    if type(transportID) ~= "string" or transportID == "" then return nil end
+    dir = (dir == "bw") and "bw" or "fw"
+    local key = tostring(transportID) .. ":" .. tostring(dir)
+    local charPaths = CR.Config and CR.Config.charDb and CR.Config.charDb.observedBoatPaths
+    if charPaths and charPaths[key] then
+        return charPaths[key]
+    end
+    local acctPaths = CR.Config and CR.Config.db and CR.Config.db.observedBoatPaths
+    if acctPaths and acctPaths[key] then
+        return acctPaths[key]
+    end
+    local static = CR.Data and CR.Data.BoatPaths
+    if static and static[transportID] and static[transportID][dir] then
+        return static[transportID][dir]
+    end
+    return nil
+end
+
+function TravelNetwork:GetTransportSeconds(tr, dir)
+    if tr and tr.kind == "boat" and tr.id then
+        local d = (dir == "bw") and "bw" or "fw"
+        local rec = self:GetObservedBoatEdge(tr.id, d)
+        if rec and type(rec.w) == "number" and rec.w > 0 then
+            return rec.w
+        end
+        local key = tostring(tr.id) .. ":" .. d
+        local charDur = CR.Config and CR.Config.charDb and CR.Config.charDb.observedBoatDurations
+        if charDur and type(charDur[key]) == "number" and charDur[key] > 0 then
+            return charDur[key]
+        end
+        local acctDur = CR.Config and CR.Config.db and CR.Config.db.observedBoatDurations
+        if acctDur and type(acctDur[key]) == "number" and acctDur[key] > 0 then
+            return acctDur[key]
+        end
+    end
+    return (tr and tr.seconds) or ((tr and tr.kind == "portal") and 6 or 120)
+end
+
+function TravelNetwork:GetBoatPolyline(transportID, dir, instanceID)
+    local rec = self:GetObservedBoatEdge(transportID, dir or "fw")
+    if not rec or type(rec.segs) ~= "table" then
+        return nil, false
+    end
+    local pts = {}
+    for _, seg in ipairs(rec.segs) do
+        if type(seg) == "table" and type(seg.p) == "table" and (instanceID == nil or seg.i == instanceID) then
+            local p = seg.p
+            for j = 1, #p - 1, 2 do
+                pts[#pts + 1] = { x = p[j], y = p[j + 1], instanceID = seg.i }
+            end
+        end
+    end
+    if #pts >= 2 then
+        return pts, true
+    end
+    return nil, false
 end
 
 function TravelNetwork:GetDirectFlightEdge(fromNodeID, toNodeID)
@@ -1794,7 +2004,7 @@ function TravelNetwork:ObserveTaxiMap()
         local tType = _G.TaxiNodeGetType and _G.TaxiNodeGetType(i)
         local name = _G.TaxiNodeName(i)
         slotTypes[i] = tType
-        if name and not IsNighthavenDruidNode(nil, name) then
+        if name and not IsNighthavenDruidNode(nil, name) and not IsDeprecatedOrDevTaxiNode(nil, name) then
             local matchedSlotID = nil
             local isReachable = (tType == "CURRENT" or tType == "REACHABLE")
             local nodeNew = isReachable and (db[name] ~= true) or false
@@ -1914,8 +2124,9 @@ function TravelNetwork:HydrateFromClient(uiMapID)
     for _, info in ipairs(nodes) do
         local nid = info.nodeID
         if type(nid) == "number" and info.position and info.position.GetXY then
-            if IsNighthavenDruidNode(nid, info.name) then
-                -- Nighthaven Druid FPs are modeled exclusively via druid_moonglade_* with restricted directTargets
+            if IsNighthavenDruidNode(nid, info.name) or IsDeprecatedOrDevTaxiNode(nid, info.name) then
+                -- Nighthaven Druid FPs are modeled exclusively via druid_moonglade_* with restricted directTargets;
+                -- zzOLD/dev/deprecated taxi nodes (e.g. misplaced Riverglades stubs) are never hydrated.
                 nid = nil
             end
         end
@@ -1986,7 +2197,13 @@ function TravelNetwork:RestorePersistedNodes()
     local restored = 0
     for nid, rec in pairs(disc) do
         local nodeID = (rec and rec.nodeID) or nid
-        if type(nodeID) == "number" and type(rec) == "table"
+        if IsDeprecatedOrDevTaxiNode(nodeID, rec and rec.name) then
+            disc[nid] = nil
+            if CR.Config.charDb and CR.Config.charDb.knownFlightNodes then
+                CR.Config.charDb.knownFlightNodes[nodeID] = nil
+                if rec and rec.name then CR.Config.charDb.knownFlightNodes[rec.name] = nil end
+            end
+        elseif type(nodeID) == "number" and type(rec) == "table"
             and not self.FLIGHT_NODES[nodeID]
             and not IsNighthavenDruidNode(nodeID, rec.name)
         then
@@ -2006,6 +2223,17 @@ function TravelNetwork:RestorePersistedNodes()
     end
     if restored > 0 then
         self:BumpGraphRevision()
+    else
+        local hasBoatData = (CR.Config.db and (
+            (type(CR.Config.db.observedBoatPaths) == "table" and next(CR.Config.db.observedBoatPaths) ~= nil)
+            or (type(CR.Config.db.observedBoatDurations) == "table" and next(CR.Config.db.observedBoatDurations) ~= nil)
+        )) or (CR.Config.charDb and (
+            (type(CR.Config.charDb.observedBoatPaths) == "table" and next(CR.Config.charDb.observedBoatPaths) ~= nil)
+            or (type(CR.Config.charDb.observedBoatDurations) == "table" and next(CR.Config.charDb.observedBoatDurations) ~= nil)
+        ))
+        if hasBoatData then
+            self:BumpGraphRevision()
+        end
     end
     return restored
 end

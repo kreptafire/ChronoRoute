@@ -1043,6 +1043,8 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 local fpFrom = (activeLeg and activeLeg.from) or snapshot.position
                 local fpTo = (activeLeg and activeLeg.to) or steerPos
                 polyline, hasRealFlightPath = CR.Navigation.TravelOracle:GetFlightPathPolyline(fpFrom, fpTo, activeLeg, snapshot)
+            elseif legKind == "boat" and CR.Navigation.TravelOracle.GetBoatPathPolyline then
+                polyline, hasRealFlightPath = CR.Navigation.TravelOracle:GetBoatPathPolyline(snapshot.position, steerPos, activeLeg)
             elseif CR.Navigation.TravelOracle.GetTransportArcPolyline then
                 polyline = CR.Navigation.TravelOracle:GetTransportArcPolyline(snapshot.position, steerPos, legKind)
             else
@@ -1253,7 +1255,21 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                         then
                             local pathLen = CR.Navigation.TerrainPathfinder:ComputePolylineLength(smartPoints)
                             if pathLen and pathLen > 0 then
-                                if isFinal ~= false and not inQuestArea and CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.RecordGeodesicWalkYards then
+                                local cityMaps = {
+                                    [1453] = true, [1454] = true, [1455] = true,
+                                    [1456] = true, [1457] = true, [1458] = true,
+                                    [84] = true, [85] = true, [87] = true,
+                                    [88] = true, [89] = true, [90] = true,
+                                }
+                                local straightSteerDist = (net and net.PlanarDistance and net:PlanarDistance(snapshot.position, steerPos)) or math.huge
+                                local isIndoorsNow = (_G.IsIndoors and _G.IsIndoors() == true) == true
+                                local inCompactCity = ((snapshot.position and snapshot.position.uiMapID and cityMaps[snapshot.position.uiMapID])
+                                    or (steerPos and steerPos.uiMapID and cityMaps[steerPos.uiMapID]))
+                                    and straightSteerDist < 500
+                                local suppressCityIndoorDetour = inCompactCity
+                                    or (isIndoorsNow and straightSteerDist <= 300)
+                                    or (first and (first.kind == "turnin" or first.kind == "pickup") and straightSteerDist <= 180)
+                                if isFinal ~= false and not inQuestArea and not suppressCityIndoorDetour and CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.RecordGeodesicWalkYards then
                                     CR.Navigation.TravelOracle:RecordGeodesicWalkYards(snapshot.position, steerPos, pathLen)
                                     local pNodeLoc = first and PrimaryLoc(first, plan, snapshot) or nil
                                     if pNodeLoc and net and net.PlanarDistance then
@@ -1279,7 +1295,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                     or (CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID)
                                 local isPinnedStep = (pinnedID ~= nil) and (first ~= nil) and (first.questID == pinnedID)
                                 local fpDetour = (curLeg.flightNode ~= nil) and newSec >= 300 and type(prevSec) == "number" and (newSec - prevSec) >= 180
-                                local walkDetour = (not inQuestArea) and (not isPinnedStep) and type(prevSec) == "number" and newSec >= 90 and (newSec - prevSec) >= 45 and newSec >= (prevSec * 1.45)
+                                local walkDetour = (not inQuestArea) and (not suppressCityIndoorDetour) and (not isPinnedStep) and type(prevSec) == "number" and newSec >= 90 and (newSec - prevSec) >= 45 and newSec >= (prevSec * 1.45)
                                 if EventBus._geodesicReplanKey == nil then
                                     EventBus._geodesicReplanSeen = {}
                                     EventBus._lastGeodesicReplanAt = nil
@@ -4580,6 +4596,162 @@ function EventBus:SampleActiveFlightPosition(pos)
     return appended or (wasMissing and #samples >= 1)
 end
 
+function EventBus:SampleBoatTransit(pos, opts)
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if not net or not net.FindNearestBoatPiers or not net.RecordObservedBoatPath then
+        return false
+    end
+    pos = pos or (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition())
+        or (CR.lastSnapshot and CR.lastSnapshot.position)
+    if not pos then return false end
+    local wPos = (net.ToWorldPos and net:ToWorldPos(pos)) or pos
+    if not wPos or type(wPos.x) ~= "number" or type(wPos.y) ~= "number" then
+        return false
+    end
+    if (_G.UnitOnTaxi and _G.UnitOnTaxi("player") == true)
+        or (CR.lastSnapshot and (CR.lastSnapshot.onTaxi == true or CR.lastSnapshot.isDeadOrGhost == true))
+        or (_G.UnitIsDeadOrGhost and _G.UnitIsDeadOrGhost("player") == true)
+    then
+        self._activeBoatRide = nil
+        return false
+    end
+
+    local now = (opts and opts.now) or (_G.GetTime and _G.GetTime()) or 0
+    local pInst = wPos.instanceID or 1
+    local faction = (opts and opts.faction)
+        or (CR.lastSnapshot and CR.lastSnapshot.faction)
+        or (_G.UnitFactionGroup and _G.UnitFactionGroup("player"))
+        or nil
+
+    local ride = self._activeBoatRide
+    if not ride then
+        local piers = net:FindNearestBoatPiers(wPos, faction, 90)
+        if #piers > 0 then
+            self._boatWatch = {
+                piers = piers,
+                pierPos = { x = wPos.x, y = wPos.y, instanceID = pInst },
+                seenAt = now,
+            }
+            return false
+        end
+        local bw = self._boatWatch
+        if bw then
+            if (now - (bw.seenAt or 0)) > 600 then
+                self._boatWatch = nil
+                return false
+            end
+            local instChanged = (bw.pierPos.instanceID ~= pInst)
+            local dFromPier = instChanged and math.huge or math.sqrt((wPos.x - bw.pierPos.x) ^ 2 + (wPos.y - bw.pierPos.y) ^ 2)
+            if (not instChanged) and dFromPier > 600 then
+                -- Teleport / hearth away from dock
+                self._boatWatch = nil
+                return false
+            end
+            if instChanged or (dFromPier > 25 and dFromPier <= 350) then
+                local segs = {
+                    {
+                        instanceID = bw.pierPos.instanceID,
+                        points = { { x = bw.pierPos.x, y = bw.pierPos.y, instanceID = bw.pierPos.instanceID } },
+                    },
+                }
+                local curSeg = segs[1]
+                if instChanged then
+                    curSeg = {
+                        instanceID = pInst,
+                        points = { { x = wPos.x, y = wPos.y, instanceID = pInst } },
+                    }
+                    segs[#segs + 1] = curSeg
+                else
+                    curSeg.points[#curSeg.points + 1] = { x = wPos.x, y = wPos.y, instanceID = pInst }
+                end
+                self._activeBoatRide = {
+                    candidates = bw.piers,
+                    originPos = bw.pierPos,
+                    departedAt = now,
+                    lastPos = { x = wPos.x, y = wPos.y, instanceID = pInst },
+                    lastSampleAt = now,
+                    segments = segs,
+                }
+                self._boatWatch = nil
+                return false
+            end
+        end
+        return false
+    end
+
+    local elapsed = now - (ride.departedAt or now)
+    if elapsed > 900 then
+        self._activeBoatRide = nil
+        return false
+    end
+    local prevInst = ride.lastPos and ride.lastPos.instanceID or pInst
+    local dt = math.max(0, now - (ride.lastSampleAt or now))
+    if prevInst == pInst then
+        local jumpSq = (wPos.x - ride.lastPos.x) ^ 2 + (wPos.y - ride.lastPos.y) ^ 2
+        if dt < 15 and jumpSq > (600 * 600) then
+            -- Teleport / hearth mid-ride
+            self._activeBoatRide = nil
+            return false
+        end
+        -- If player is still pacing right by origin pier early on, keep resetting departure clock
+        if #ride.segments == 1 and elapsed < 20 and ride.originPos and ride.originPos.instanceID == pInst then
+            local oDx, oDy = wPos.x - ride.originPos.x, wPos.y - ride.originPos.y
+            if (oDx * oDx + oDy * oDy) <= (25 * 25) then
+                ride.departedAt = now
+                ride.segments[1].points = { { x = wPos.x, y = wPos.y, instanceID = pInst } }
+                ride.lastPos = { x = wPos.x, y = wPos.y, instanceID = pInst }
+                ride.lastSampleAt = now
+                return false
+            end
+        end
+    end
+
+    local curSeg = ride.segments[#ride.segments]
+    if not curSeg or curSeg.instanceID ~= pInst then
+        curSeg = { instanceID = pInst, points = { { x = wPos.x, y = wPos.y, instanceID = pInst } } }
+        ride.segments[#ride.segments + 1] = curSeg
+    else
+        local lastPt = curSeg.points[#curSeg.points]
+        if not lastPt or ((wPos.x - lastPt.x) ^ 2 + (wPos.y - lastPt.y) ^ 2) >= (18 * 18) then
+            if #curSeg.points < 160 then
+                curSeg.points[#curSeg.points + 1] = { x = wPos.x, y = wPos.y, instanceID = pInst }
+            end
+        end
+    end
+    ride.lastPos = { x = wPos.x, y = wPos.y, instanceID = pInst }
+    ride.lastSampleAt = now
+
+    for _, cand in ipairs(ride.candidates or {}) do
+        local dest = cand and cand.toPos
+        if dest and (dest.instanceID or 1) == pInst then
+            local dDestSq = (wPos.x - dest.x) ^ 2 + (wPos.y - dest.y) ^ 2
+            if dDestSq <= (95 * 95) then
+                local totalLen = 0
+                for _, seg in ipairs(ride.segments) do
+                    for i = 2, #seg.points do
+                        local a, b = seg.points[i - 1], seg.points[i]
+                        totalLen = totalLen + math.sqrt((b.x - a.x) ^ 2 + (b.y - a.y) ^ 2)
+                    end
+                end
+                local crossInst = (#ride.segments >= 2)
+                if elapsed >= 20 and elapsed <= 900 and (crossInst or totalLen >= 200) then
+                    local lastPt = curSeg.points[#curSeg.points]
+                    if not lastPt or ((dest.x - lastPt.x) ^ 2 + (dest.y - lastPt.y) ^ 2) >= (5 * 5) then
+                        curSeg.points[#curSeg.points + 1] = { x = dest.x, y = dest.y, instanceID = pInst }
+                    end
+                    local okRec = net:RecordObservedBoatPath(cand.id, cand.dir, ride.segments, elapsed)
+                    self._activeBoatRide = nil
+                    if okRec and CR.Debug then
+                        CR:Debug("Recorded boat spline:", cand.id, cand.dir, string.format("%.0fs", elapsed))
+                    end
+                    return okRec == true, cand.id, cand.dir
+                end
+            end
+        end
+    end
+    return false
+end
+
 function EventBus:OnTransitEnded(pos)
     self._wasInTransit = nil
     self._flightDisplayActive = nil
@@ -5168,6 +5340,11 @@ function EventBus:EnsureEventFrame()
             EventBus._awaitingTaxiStart = nil
             if CR.Navigation.TravelNetwork and CR.Navigation.TravelNetwork.RestorePersistedNodes then
                 CR.Navigation.TravelNetwork:RestorePersistedNodes()
+            end
+            if EventBus._activeBoatRide and EventBus.SampleBoatTransit then
+                local capB = CR.Compat and CR.Compat.CharacterAPI
+                local posB = capB and capB.GetPosition and capB:GetPosition()
+                if posB then EventBus:SampleBoatTransit(posB) end
             end
             if CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.OnEnteringWorld then
                 CR.Automation.RouteQuestTracker:OnEnteringWorld()
@@ -5892,6 +6069,9 @@ function EventBus:EnsureEventFrame()
             if CR.currentPlan ~= nil and CR.lastSnapshot and CR.lastSnapshot.position then
                 local cap = CR.Compat and CR.Compat.CharacterAPI
                 local pos = cap and cap.GetPosition and cap:GetPosition()
+                if pos and EventBus.SampleBoatTransit then
+                    EventBus:SampleBoatTransit(pos)
+                end
                 if pos and (pos.instanceID or 1) == (CR.lastSnapshot.position.instanceID or 1) then
                     if pos.uiMapID ~= CR.lastSnapshot.position.uiMapID then
                         CR.lastSnapshot.position = pos

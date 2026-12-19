@@ -283,6 +283,16 @@ function CharacterAPI:GetPosition()
     end
 
     if safeWy and safeWx then
+        if not safeMapID and self._lastSafePos and self._lastSafePos.uiMapID
+            and (self._lastSafePos.instanceID or 1) == (safeInst or 1)
+            and type(self._lastSafePos.x) == "number" and type(self._lastSafePos.y) == "number"
+        then
+            local dx = safeWy - self._lastSafePos.x
+            local dy = safeWx - self._lastSafePos.y
+            if (dx * dx + dy * dy) <= (250 * 250) then
+                safeMapID = self._lastSafePos.uiMapID
+            end
+        end
         local pos = {
             uiMapID = safeMapID,
             instanceID = safeInst or 1,

@@ -1256,6 +1256,9 @@ if _G.CreateFrame then
                     if (needsOffPath or needsProx) and pos and CR.EventBus.SampleActiveFlightPosition then
                         CR.EventBus:SampleActiveFlightPosition(pos)
                     end
+                    if (needsOffPath or needsProx) and pos and CR.EventBus.SampleBoatTransit then
+                        CR.EventBus:SampleBoatTransit(pos)
+                    end
                 end
                 legAccum = 0
                 if needsOffPath then offPathAccum = 0 end
@@ -1338,6 +1341,12 @@ if _G.CreateFrame then
                             Arrow._lastOverlapMap = pMap
                             Arrow._lastOverlapPlan = CR.currentPlan
                             CR.EventBus:SyncLiveAreaOverlap(pos)
+                        end
+                        if (now - (Arrow._lastBoatSampleAt or 0)) >= 1.5
+                            and CR.EventBus and CR.EventBus.SampleBoatTransit
+                        then
+                            Arrow._lastBoatSampleAt = now
+                            CR.EventBus:SampleBoatTransit(pos)
                         end
                         if (now - (Arrow._lastProxTrigger or 0)) >= 3.0 then
                             Arrow._lastProxX = px
