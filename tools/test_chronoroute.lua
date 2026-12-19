@@ -26531,4 +26531,55 @@ do
     ora:ClearCache(true, true)
 end
 
+print("[Test 157] Proximity promotion uses prebuilt geodesic distance (minYards=35) to reject cliff-separated NPCs")
+do
+    local CR = _G.ChronoRoute
+    local rs = assert(CR.Solver.RouteSolver, "RouteSolver required")
+    local gg = assert(CR.Navigation.GeodesicGraph, "GeodesicGraph required")
+    local ora = assert(CR.Navigation.TravelOracle, "TravelOracle required")
+
+    local savedQuery = gg.QueryDistance
+    local savedTaxiOrig = ora._activeTaxiOriginNodeID
+    ora._activeTaxiOriginNodeID = nil
+
+    local pos = { uiMapID = 2482, instanceID = 1, x = 4395.0, y = -2836.5, _isWorld = true }
+    local farHead = {
+        id = "turnin:99401", kind = "turnin", questID = 99401,
+        locations = { { uiMapID = 2482, instanceID = 1, x = 5283.4, y = -3305.3, _isWorld = true } },
+    }
+    local nearTurnin = {
+        id = "turnin:99402", kind = "turnin", questID = 99402,
+        locations = { { uiMapID = 2482, instanceID = 1, x = 4485.0, y = -2836.5, _isWorld = true } }, -- 90y planar
+    }
+    local plan157 = { orderedNodes = { farHead, nearTurnin } }
+    local snap157 = { position = pos, activeQuests = { [99401] = { isComplete = true }, [99402] = { isComplete = true } } }
+
+    local seenMinYards = nil
+    -- 1) Planar 90y but geodesic 650y (cliff/switchback) must NOT promote
+    gg.QueryDistance = function(_, _, _, opts)
+        seenMinYards = opts and opts.minYards
+        return 650
+    end
+    assertEq(rs:FindProximityPromotedIndex(plan157.orderedNodes, nil, snap157), nil,
+        "157a: Cliff-separated turn-in (90y planar, 650y geodesic) must NOT be proximity-promoted")
+    assertTrue(type(seenMinYards) == "number" and seenMinYards <= 35,
+        "157a: FindProximityPromotedIndex must query GeodesicGraph with minYards <= 35, got " .. tostring(seenMinYards))
+    assertEq(rs:ShouldTriggerProximityPromotion(plan157, pos, snap157), false,
+        "157a: ShouldTriggerProximityPromotion must return false when geodesic walk exceeds limit")
+
+    -- 2) Planar 90y and geodesic 110y (<= 160y) MUST promote
+    gg.QueryDistance = function(_, _, _, opts)
+        seenMinYards = opts and opts.minYards
+        return 110
+    end
+    assertEq(rs:FindProximityPromotedIndex(plan157.orderedNodes, nil, snap157), 2,
+        "157b: Nearby walkable turn-in (90y planar, 110y geodesic) must be proximity-promoted")
+    assertEq(rs:ShouldTriggerProximityPromotion(plan157, pos, snap157), true,
+        "157b: ShouldTriggerProximityPromotion must return true when geodesic walk <= limit")
+
+    -- Restore
+    gg.QueryDistance = savedQuery
+    ora._activeTaxiOriginNodeID = savedTaxiOrig
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

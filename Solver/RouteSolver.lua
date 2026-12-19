@@ -805,8 +805,21 @@ function RouteSolver:FindProximityPromotedIndex(orderedNodes, collapsed, snapsho
                     if d <= limit and d < bestDist then
                         local crossZoneBlocked = false
                         local candLoc = NodeLocation(cand)
+                        local effDist = d
+                        local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
+                        if candLoc and geoGraph and type(geoGraph.QueryDistance) == "function" then
+                            local rep576 = snapshot and snapshot.reputations and snapshot.reputations[576]
+                            local tmBlocked = (type(rep576) == "number" and rep576 < 0) or false
+                            local geoD = geoGraph:QueryDistance(pos, candLoc, { minYards = 35, timbermawBlocked = tmBlocked })
+                            if type(geoD) == "number" and geoD > effDist then
+                                effDist = geoD
+                            end
+                            if effDist > limit then
+                                crossZoneBlocked = true
+                            end
+                        end
                         local net = CR.Navigation and CR.Navigation.TravelNetwork
-                        if candLoc and pos.uiMapID and candLoc.uiMapID and pos.uiMapID ~= candLoc.uiMapID
+                        if not crossZoneBlocked and candLoc and pos.uiMapID and candLoc.uiMapID and pos.uiMapID ~= candLoc.uiMapID
                             and net and type(net.EstimateGeodesicWalkYards) == "function"
                         then
                             local geoYards = net:EstimateGeodesicWalkYards(pos, candLoc, snapshot)
@@ -814,13 +827,13 @@ function RouteSolver:FindProximityPromotedIndex(orderedNodes, collapsed, snapsho
                                 crossZoneBlocked = true
                             end
                         end
-                        if not crossZoneBlocked and d > 35
-                            and IsTurninHeldBackForHeadObjective(self, cand, candLoc, head, pos, graph, snapshot, oracle, d / 11.2, "walk", collapsed)
+                        if not crossZoneBlocked and effDist > 35
+                            and IsTurninHeldBackForHeadObjective(self, cand, candLoc, head, pos, graph, snapshot, oracle, effDist / 11.2, "walk", collapsed)
                         then
                             crossZoneBlocked = true
                         end
-                        if not crossZoneBlocked then
-                            bestDist = d
+                        if not crossZoneBlocked and effDist < bestDist then
+                            bestDist = effDist
                             bestIdx = i
                         end
                     end
@@ -853,6 +866,7 @@ function RouteSolver:ShouldTriggerProximityPromotion(plan, pos, snapshot)
         position = pos,
         onTaxi = snapshot and snapshot.onTaxi or false,
         activeQuests = snapshot and snapshot.activeQuests or nil,
+        reputations = snapshot and snapshot.reputations or nil,
     }
     return self:FindProximityPromotedIndex(plan.orderedNodes, nil, evalSnap) ~= nil
 end
