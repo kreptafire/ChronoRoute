@@ -1298,10 +1298,8 @@ end
 local CUSTOM_FLIGHT_BRIDGE_SPECS = {
     -- Mount Hyjal (instanceID = 1)
     { a = 3242, b = 559,  s = 52, i = 1 },  -- Tainted Foothills <-> Summit of Eternity
-    { a = 3242, b = 52,   s = 125, i = 1 }, -- Tainted Foothills <-> Everlook (Alliance)
-    { a = 3242, b = 53,   s = 125, i = 1 }, -- Tainted Foothills <-> Everlook (Horde)
-    { a = 559,  b = 52,   s = 98, i = 1 },  -- Summit of Eternity <-> Everlook (Alliance)
-    { a = 559,  b = 53,   s = 98, i = 1 },  -- Summit of Eternity <-> Everlook (Horde)
+    { a = 3242, b = 52,   s = 100, i = 1 }, -- Tainted Foothills <-> Everlook (Alliance)
+    { a = 3242, b = 53,   s = 100, i = 1 }, -- Tainted Foothills <-> Everlook (Horde)
     -- Riverglades (instanceID = 0)
     { a = 3276, b = 5,    i = 0 }, -- Farholde Keep <-> Lakeshire
     { a = 3276, b = 45,   i = 0 }, -- Farholde Keep <-> Nethergarde Keep
@@ -1330,6 +1328,19 @@ do
             bridges[sp.b][sp.a] = { s = sec, l = len, i = inst, isSynthetic = true }
         end
     end
+end
+
+local function HasObservedTopologyForNode(fromID, instID)
+    local topo = CR.Config and CR.Config.db and CR.Config.db.observedFlightTopology
+    if type(topo) ~= "table" then return false end
+    local prefix = tostring(fromID) .. "->"
+    local plen = #prefix
+    for k, edge in pairs(topo) do
+        if type(k) == "string" and k:sub(1, plen) == prefix and type(edge) == "table" and (edge.i == nil or edge.i == instID) then
+            return true
+        end
+    end
+    return false
 end
 
 local function GatherObservedOutgoing(fromID, instID, outAdj)
@@ -1472,12 +1483,14 @@ local function RunFlightDijkstra(self, fromID, toID, instID, effFaction, restric
                 end
             end
         end
-        local bridgeOut = self.CUSTOM_FLIGHT_BRIDGES and self.CUSTOM_FLIGHT_BRIDGES[bestNode]
-        if type(bridgeOut) == "table" then
-            for nxtID, edge in pairs(bridgeOut) do
-                if nxtID ~= bestNode and not seenAdded[nxtID] and type(edge) == "table" and (edge.i == nil or edge.i == instID) then
-                    seenAdded[nxtID] = true
-                    adj[#adj + 1] = { toID = nxtID, edge = edge }
+        if not HasObservedTopologyForNode(bestNode, instID) then
+            local bridgeOut = self.CUSTOM_FLIGHT_BRIDGES and self.CUSTOM_FLIGHT_BRIDGES[bestNode]
+            if type(bridgeOut) == "table" then
+                for nxtID, edge in pairs(bridgeOut) do
+                    if nxtID ~= bestNode and not seenAdded[nxtID] and type(edge) == "table" and (edge.i == nil or edge.i == instID) then
+                        seenAdded[nxtID] = true
+                        adj[#adj + 1] = { toID = nxtID, edge = edge }
+                    end
                 end
             end
         end
@@ -1680,6 +1693,59 @@ function TravelNetwork:GetFlightPolyline(fromNode, toNode, snapshot)
     local route = self:ComputeFlightRoute(fromNode, toNode, snapshot)
     if not route then return nil, false, nil, nil end
     return route.points, route.isRealPath == true, route.seconds, route.hops
+end
+
+function TravelNetwork:GetFlightPolylineForHops(hops, instID)
+    if type(hops) ~= "table" or #hops == 0 then
+        return nil, false
+    end
+    local pts = {}
+    local allReal = true
+    local hasReal = false
+    for _, hop in ipairs(hops) do
+        local srcID = hop and hop.src
+        local dstID = hop and hop.dst
+        if srcID ~= nil and dstID ~= nil and srcID ~= dstID then
+            local edge = self:GetDirectFlightEdge(srcID, dstID)
+            local hopInst = (edge and edge.i) or instID or 1
+            if edge and not edge.isSynthetic and not edge.isTopology and type(edge.p) == "table" and #edge.p >= 4 then
+                AppendFlatPolyline(pts, edge.p, hopInst)
+                hasReal = true
+            else
+                allReal = false
+                local uN = self.FLIGHT_NODES and self.FLIGHT_NODES[srcID]
+                local vN = self.FLIGHT_NODES and self.FLIGHT_NODES[dstID]
+                if uN and vN and type(uN.x) == "number" and type(uN.y) == "number" and type(vN.x) == "number" and type(vN.y) == "number" then
+                    local ax, ay = uN.x, uN.y
+                    local bx, by = vN.x, vN.y
+                    local dx, dy = bx - ax, by - ay
+                    local dist = math.sqrt(dx * dx + dy * dy)
+                    local nInst = uN.instanceID or hopInst
+                    if dist >= 50 then
+                        local bow = math.min(180, dist * 0.10)
+                        local nx, ny = -dy / dist, dx / dist
+                        local cx = (ax + bx) * 0.5 + nx * bow
+                        local cy = (ay + by) * 0.5 + ny * bow
+                        local flat = {}
+                        local steps = 8
+                        for s = 0, steps do
+                            local t = s / steps
+                            local omt = 1 - t
+                            flat[#flat + 1] = (omt * omt * ax) + (2 * omt * t * cx) + (t * t * bx)
+                            flat[#flat + 1] = (omt * omt * ay) + (2 * omt * t * cy) + (t * t * by)
+                        end
+                        AppendFlatPolyline(pts, flat, nInst)
+                    else
+                        AppendFlatPolyline(pts, { ax, ay, bx, by }, nInst)
+                    end
+                end
+            end
+        end
+    end
+    if #pts < 2 then
+        return nil, false
+    end
+    return pts, (allReal and hasReal)
 end
 
 function TravelNetwork:EstimateFlightDuration(fromNode, toNode, snapshot)

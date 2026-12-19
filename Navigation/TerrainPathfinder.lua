@@ -25,6 +25,10 @@ local mobOverrideCache = {}
 local mobOverrideOrder = {}
 local MOB_OVERRIDE_CACHE_MAX = 64
 
+local function IsPlayerOnTaxi(snapshot)
+    return ((_G.UnitOnTaxi and _G.UnitOnTaxi("player") == true) or (snapshot and snapshot.onTaxi == true)) == true
+end
+
 local function ResolveWaterOptions(snapshot, isGhost)
     local waterWalking = (isGhost == true) or (snapshot and snapshot.canWaterWalk == true) or false
     local swimFactor = (not waterWalking and snapshot and type(snapshot.waterSwimFactor) == "number" and snapshot.waterSwimFactor >= 1)
@@ -985,6 +989,12 @@ function TerrainPathfinder:StepActiveJob(budgetMs)
 end
 
 function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
+    if IsPlayerOnTaxi(snapshot) then
+        if self.activeJob then
+            self:Cancel()
+        end
+        return false
+    end
     if not fromPos or not toPos then
         self:Cancel()
         return false
@@ -1741,6 +1751,9 @@ end
 function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot, onBranchReady)
     self.branchQueue = {}
     self.activeBranchJob = nil
+    if IsPlayerOnTaxi(snapshot) then
+        return false
+    end
     if not fromPos or type(areas) ~= "table" or #areas < 2 then
         return false
     end
@@ -1829,6 +1842,9 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
 end
 
 function TerrainPathfinder:RequestOverlayPath(fromPos, toPos, snapshot, onReady)
+    if IsPlayerOnTaxi(snapshot) then
+        return false
+    end
     if not fromPos or not toPos or type(onReady) ~= "function" then
         return false
     end
@@ -1965,7 +1981,7 @@ function TerrainPathfinder:CheckOverlayOffPath(wPlayer, snapshot)
 end
 
 function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
-    if not playerPos or (snapshot and snapshot.onTaxi) or self.activeJob then return false end
+    if not playerPos or IsPlayerOnTaxi(snapshot) or self.activeJob then return false end
     local net = CR.Navigation and CR.Navigation.TravelNetwork
     local wPlayer = (net and net.ToWorldPos and net:ToWorldPos(playerPos)) or playerPos
     if not wPlayer or type(wPlayer.x) ~= "number" or type(wPlayer.y) ~= "number" then return false end

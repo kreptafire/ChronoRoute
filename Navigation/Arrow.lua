@@ -1227,31 +1227,53 @@ if _G.CreateFrame then
             local stepDt = accum
             accum = 0
 
-            local needsLeg = (CR.activeJourney and CR.activeJourney.legs and #CR.activeJourney.legs > 1 and legAccum >= (Arrow.AREA_CHECK_INTERVAL or 0.20))
+            local needsTransitPoll = (legAccum >= (Arrow.AREA_CHECK_INTERVAL or 0.20))
+            local needsLeg = (needsTransitPoll and CR.activeJourney and CR.activeJourney.legs and #CR.activeJourney.legs > 1)
             local needsOffPath = (offPathAccum >= 0.5)
             local needsProx = (proxAccum >= 1.0)
             local pos = nil
             local onTaxi = nil
-            if needsLeg or needsOffPath or needsProx then
+            if needsTransitPoll or needsLeg or needsOffPath or needsProx then
                 pos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetPosition()
                 onTaxi = _G.UnitOnTaxi and _G.UnitOnTaxi("player") == true or false
             end
 
-            local inTransit = (onTaxi == true) or ((needsLeg or needsOffPath or needsProx) and CR.EventBus and CR.EventBus.IsInTransit and CR.EventBus:IsInTransit(pos, { onTaxi = onTaxi }) == true)
-            if inTransit then
+            local inTransit = (onTaxi == true) or ((needsTransitPoll or needsLeg or needsOffPath or needsProx) and CR.EventBus and CR.EventBus.IsInTransit and CR.EventBus:IsInTransit(pos, { onTaxi = onTaxi }) == true)
+            if onTaxi then
+                if CR.lastSnapshot then
+                    CR.lastSnapshot.onTaxi = true
+                end
+                if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.activeJob and CR.Navigation.TerrainPathfinder.Cancel then
+                    CR.Navigation.TerrainPathfinder:Cancel()
+                end
                 if CR.EventBus then
                     CR.EventBus._wasInTransit = true
-                    if onTaxi and (needsOffPath or needsProx) and pos and CR.EventBus.SampleActiveFlightPosition then
+                    if not CR.EventBus._flightDisplayActive and CR.EventBus.EnterActiveFlightDisplay then
+                        CR.EventBus:EnterActiveFlightDisplay(pos)
+                        legAccum = 0
+                        return
+                    end
+                    if (needsOffPath or needsProx) and pos and CR.EventBus.SampleActiveFlightPosition then
                         CR.EventBus:SampleActiveFlightPosition(pos)
                     end
                 end
-            elseif (needsLeg or needsOffPath or needsProx) and CR.EventBus and CR.EventBus._wasInTransit and CR.EventBus.OnTransitEnded then
+                legAccum = 0
+                if needsOffPath then offPathAccum = 0 end
+                if needsProx then proxAccum = 0 end
+                return
+            elseif inTransit then
+                if CR.EventBus then
+                    CR.EventBus._wasInTransit = true
+                end
+            elseif (needsTransitPoll or needsLeg or needsOffPath or needsProx) and CR.EventBus and CR.EventBus._wasInTransit and CR.EventBus.OnTransitEnded then
                 CR.EventBus:OnTransitEnded(pos)
                 return
             end
 
-            if needsLeg then
+            if needsTransitPoll then
                 legAccum = 0
+            end
+            if needsLeg then
                 if CR.Navigation.TravelOracle and pos then
                     local _, idx = CR.Navigation.TravelOracle:GetActiveLeg(CR.activeJourney, pos, { onTaxi = onTaxi })
                     if idx and idx ~= CR.activeLegIdx and CR.lastSnapshot and CR.currentPlan and CR.EventBus and CR.EventBus.DispatchPlan then
@@ -1261,8 +1283,6 @@ if _G.CreateFrame then
                         return
                     end
                 end
-            elseif not (CR.activeJourney and CR.activeJourney.legs and #CR.activeJourney.legs > 1) then
-                legAccum = 0
             end
 
             if needsOffPath then

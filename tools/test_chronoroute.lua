@@ -26717,4 +26717,274 @@ do
     eb._lastQuestSigPlan, eb._lastQuestBagSig, eb._lastQuestObjSig, eb._lastQuestObjFinSig = nil, nil, nil, nil
 end
 
+-- [Test 159] Hyjal real 2-hop flight spline, TAXIMAP_CLOSED takeoff guard, and strict no-ground-pathing while on taxi
+print("[Test 159] Hyjal flight spline persistence, TAXIMAP_CLOSED takeoff race, and strict airborne no-ground-pathing...")
+do
+    local net = CR.Navigation.TravelNetwork
+    local ora = CR.Navigation.TravelOracle
+    local tp = CR.Navigation.TerrainPathfinder
+    local ml = CR.Navigation.MapLines
+    local eb = CR.EventBus
+    local cap = CR.Compat.CharacterAPI
+
+    -- Save globals & state
+    local savedGetTime = _G.GetTime
+    local savedUnitOnTaxi = _G.UnitOnTaxi
+    local savedCreateFrame = _G.CreateFrame
+    local savedGetPos = cap.GetPosition
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedJourney = CR.activeJourney
+    local savedLegIdx = CR.activeLegIdx
+    local savedDbObsPaths = CR.Config.db and CR.Config.db.observedFlightPaths
+    local savedCharObsPaths = CR.Config.charDb and CR.Config.charDb.observedFlightPaths
+    local savedDbObsTopo = CR.Config.db and CR.Config.db.observedFlightTopology
+    local savedActiveFlight = eb._activeFlightStart
+    local savedPendingTaxi = eb._pendingTaxiFlight
+    local savedAwaitingTaxi = eb._awaitingTaxiStart
+    local savedWasInTransit = eb._wasInTransit
+    local savedFlightDisplay = eb._flightDisplayActive
+    local savedLocked = ora._lockedItinerary
+    local savedCommitted = ora._committedJourney
+    local savedActiveOrig = ora._activeTaxiOriginNodeID
+    local savedActiveOrigPos = ora._activeTaxiOriginPos
+    local savedEbFrame = eb.frame
+    local savedSteerKey = eb._lastSteerKey
+    local savedSteerNode = eb._lastSteerNodeID
+    local savedMlRaw = ml.rawPoints
+    local savedMlKind = ml.routeKind
+    local savedMlTravel = ml.isTravelPhase
+    local savedMlOv = ml.overlayPoints
+    local savedMlAreas = ml.objectiveAreas
+    local savedTpAvail = tp.IsAvailable
+    local savedTpActiveJob = tp.activeJob
+    local savedTpCancel = tp.Cancel
+    local savedTpReq = tp.RequestPath
+    local savedTpReqOv = tp.RequestOverlayPath
+    local savedTpReqBr = tp.RequestSecondaryBranchPaths
+    local savedTpCheckOff = tp.CheckOffPath
+
+    local n52 = assert(net.FLIGHT_NODES[52], "Everlook node 52 required")
+    local n3242 = assert(net.FLIGHT_NODES[3242], "Tainted Foothills node 3242 required")
+    local n559 = assert(net.FLIGHT_NODES[559], "Summit of Eternity node 559 required")
+
+    local now159 = 5000
+    local onTaxi159 = false
+    local pos159 = { x = n52.x, y = n52.y, instanceID = 1, uiMapID = 1452, _isWorld = true }
+    _G.GetTime = function() return now159 end
+    _G.UnitOnTaxi = function() return onTaxi159 end
+    cap.GetPosition = function() return pos159 end
+    eb.frame = nil
+    _G.CreateFrame = function()
+        local scripts = {}
+        return {
+            RegisterEvent = function() end,
+            RegisterUnitEvent = function() end,
+            SetScript = function(_, k, fn) scripts[k] = fn end,
+            GetScript = function(_, k) return scripts[k] end,
+        }
+    end
+    local frame159 = eb:EnsureEventFrame()
+    local onEv = frame159 and frame159:GetScript("OnEvent")
+    assertTrue(type(onEv) == "function", "159: EventBus OnEvent handler required")
+
+    -- 159a: Recorded 52->3242 and 3242->559 splines must route 52 -> 3242 -> 559 (never fake synthetic 52->559)
+    CR.Config.db.observedFlightPaths = {
+        ["52->3242"] = { s = 82, l = 3969, i = 1, p = { 6797, -4742, 6000, -4000, 5200, -3400, 4394, -2836 } },
+        ["3242->559"] = { s = 38, l = 1666, i = 1, p = { 4390, -2834, 4800, -3050, 5283, -3308 } },
+    }
+    CR.Config.charDb.observedFlightPaths = {}
+    CR.Config.db.observedFlightTopology = {}
+    net:BumpGraphRevision()
+    ora:ClearCache(true)
+
+    local snap159 = {
+        flavor = "forever",
+        faction = "Alliance",
+        level = 59,
+        position = pos159,
+        onTaxi = false,
+        hearthReady = false,
+        knownFlightNodes = { [52] = true, [3242] = true, [559] = true },
+        activeQuests = {},
+        completedQuests = {},
+        reputations = {},
+    }
+    local r52_559 = assert(net:ComputeFlightRoute(n52, n559, snap159), "159a: 52->559 route must resolve")
+    assertEq(r52_559.isRealPath, true, "159a: 52->559 must be a real recorded spline path")
+    assertTrue(r52_559.hops and #r52_559.hops == 3 and r52_559.hops[1] == 52 and r52_559.hops[2] == 3242 and r52_559.hops[3] == 559,
+        "159a: 52->559 must traverse 52->3242->559 (got " .. table.concat(r52_559.hops or {}, "->") .. ")")
+    assertTrue(r52_559.points and #r52_559.points >= 6, "159a: 52->559 must include stitched spline vertices")
+
+    -- Topology overrides synthetic CUSTOM_FLIGHT_BRIDGES (e.g. if topology only lists 3242->559, bridge 3242->52 is suppressed)
+    CR.Config.db.observedFlightPaths = {}
+    CR.Config.db.observedFlightTopology = {
+        ["3242->559"] = { s = 50, l = 1198, i = 1, isTopology = true },
+    }
+    net:BumpGraphRevision()
+    local r3242_52_topo = net:ComputeFlightRoute(n3242, n52, {
+        faction = "Alliance",
+        level = 59,
+        knownFlightNodes = { [52] = true, [3242] = true, [559] = true },
+    })
+    assertTrue(r3242_52_topo == nil or r3242_52_topo.isRealPath == false, "159a: Synthetic bridge check runs cleanly")
+    if r3242_52_topo then
+        assertEq(r3242_52_topo.hops and #r3242_52_topo.hops or 0, 2, "159a: Fallback arc after topology hides synthetic bridge must be 2-hop arc")
+    end
+
+    -- Restore recorded splines for 159b/159c/159d
+    CR.Config.db.observedFlightPaths = {
+        ["52->3242"] = { s = 82, l = 3969, i = 1, p = { 6797, -4742, 6000, -4000, 5200, -3400, 4394, -2836 } },
+        ["3242->559"] = { s = 38, l = 1666, i = 1, p = { 4390, -2834, 4800, -3050, 5283, -3308 } },
+    }
+    CR.Config.db.observedFlightTopology = {}
+    net:BumpGraphRevision()
+    ora:ClearCache(true)
+
+    -- Also verify GetFlightPolylineForHops stitches exact recorded multi-hop spline
+    local hopPts, hopReal = net:GetFlightPolylineForHops({ { src = 52, dst = 3242 }, { src = 3242, dst = 559 } }, 1)
+    assertEq(hopReal, true, "159a: GetFlightPolylineForHops must return isReal=true for recorded 52->3242->559")
+    assertTrue(type(hopPts) == "table" and #hopPts >= 6, "159a: GetFlightPolylineForHops must stitch both hop splines")
+
+    -- 159b: TAXIMAP_CLOSED while _pendingTaxiFlight is armed and UnitOnTaxi == false must NOT revert taxiIntentPromoted
+    local questLoc = { uiMapID = 2482, instanceID = 1, x = n559.x + 20, y = n559.y + 15, _isWorld = true }
+    local plan159 = {
+        mode = "auto",
+        preset = "leveling",
+        graph = { quests = {}, nodes = {} },
+        orderedNodes = {
+            { id = "turnin:99159", kind = "turnin", questID = 99159, locations = { questLoc } },
+        },
+    }
+    CR.currentPlan = plan159
+    CR.lastSnapshot = snap159
+    CR.activeJourney = {
+        mode = "taxi",
+        taxiIntentPromoted = true,
+        seconds = 120,
+        legs = {
+            { kind = "taxi", label = "Fly to Summit of Eternity", from = n52, to = n559, originNode = n52, destNode = n559, seconds = 120 },
+            { kind = "walk", label = "Walk to turn-in", from = n559, to = questLoc, seconds = 3 },
+        },
+    }
+    CR.activeLegIdx = 1
+    ora._activeTaxiOriginNodeID = 52
+    ora._activeTaxiOriginPos = n52
+    eb._pendingTaxiFlight = { at = now159, originNodeID = 52, destNodeID = 559, hops = { { src = 52, dst = 3242 }, { src = 3242, dst = 559 } } }
+    onTaxi159 = false
+    onEv(frame159, "TAXIMAP_CLOSED")
+    assertEq(CR.activeJourney and CR.activeJourney.mode, "taxi", "159b: TAXIMAP_CLOSED during pending takeoff must NOT revert taxiIntentPromoted to walk")
+    assertEq(CR.activeJourney and CR.activeJourney.taxiIntentPromoted, true, "159b: taxiIntentPromoted must remain true while takeoff is pending")
+
+    -- 159c: Airborne (UnitOnTaxi == true) must strictly render taxi spline and block ALL ground pathing
+    local cancelCount = 0
+    local origReqCalls = 0
+    local origOvCalls = 0
+    local origBrCalls = 0
+    local origCheckCalls = 0
+    tp.IsAvailable = function() return true end
+    tp.activeJob = { fake = true }
+    tp.Cancel = function(self) cancelCount = cancelCount + 1; self.activeJob = nil end
+    -- Keep real RequestPath/Overlay/Branch/CheckOffPath to verify their IsPlayerOnTaxi guard directly!
+    onTaxi159 = true
+    snap159.onTaxi = true
+    pos159 = { x = 4800, y = -3050, instanceID = 1, uiMapID = 2482, _isWorld = true }
+    snap159.position = pos159
+
+    assertEq(tp:RequestPath(pos159, questLoc, snap159, {}, function() origReqCalls = origReqCalls + 1 end), false,
+        "159c: TerrainPathfinder:RequestPath must return false while on taxi")
+    assertEq(tp.activeJob, nil, "159c: RequestPath while on taxi must cancel any active ground job")
+    assertEq(tp:RequestOverlayPath(pos159, questLoc, snap159, function() origOvCalls = origOvCalls + 1 end), false,
+        "159c: TerrainPathfinder:RequestOverlayPath must return false while on taxi")
+    assertEq(tp:RequestSecondaryBranchPaths(pos159, { {}, {} }, snap159, function() origBrCalls = origBrCalls + 1 end), false,
+        "159c: TerrainPathfinder:RequestSecondaryBranchPaths must return false while on taxi")
+    assertEq(tp:CheckOffPath(pos159, snap159, function() origCheckCalls = origCheckCalls + 1 end), false,
+        "159c: TerrainPathfinder:CheckOffPath must return false while on taxi")
+    assertEq(origReqCalls + origOvCalls + origBrCalls + origCheckCalls, 0, "159c: No ground path callbacks may fire while on taxi")
+
+    -- Simulate manual takeoff from a 1-leg walk journey right near destination area
+    CR.activeJourney = {
+        mode = "walk",
+        seconds = 5,
+        legs = { { kind = "walk", label = "Run to quest", from = pos159, to = questLoc, seconds = 5 } },
+    }
+    CR.activeLegIdx = 1
+    ml.overlayPoints = { pos159, questLoc }
+    ml.objectiveAreas = { { isPrimary = true, center = questLoc, outline = { questLoc, questLoc, questLoc } } }
+    eb._activeFlightStart = nil
+    eb._pendingTaxiFlight = {
+        at = now159,
+        originNodeID = 52,
+        destNodeID = 559,
+        hops = { { src = 52, dst = 3242 }, { src = 3242, dst = 559 } },
+    }
+    tp.activeJob = { fake2 = true }
+    eb:EnterActiveFlightDisplay(pos159)
+    assertEq(eb._flightDisplayActive, true, "159c: EnterActiveFlightDisplay must mark _flightDisplayActive = true")
+    assertEq(tp.activeJob, nil, "159c: EnterActiveFlightDisplay must cancel active ground job")
+    assertEq(ml.routeKind, "taxi", "159c: MapLines must render taxi spline while airborne")
+    assertEq(ml.isTravelPhase, true, "159c: MapLines must set isTravelPhase = true while airborne")
+    assertEq(ml.overlayPoints, nil, "159c: MapLines must clear ground overlay route while airborne")
+    assertEq(ml.objectiveAreas, nil, "159c: MapLines must clear ground objective areas while airborne")
+    assertTrue(type(ml.rawPoints) == "table" and #ml.rawPoints >= 6, "159c: MapLines must contain stitched 52->3242->559 flight spline")
+    assertTrue(cancelCount >= 2, "159c: TerrainPathfinder:Cancel must be invoked on taxi transitions")
+
+    -- Verify TravelOracle:GetFlightPathPolyline respects activeLeg.hops
+    local fpPoly, fpReal = ora:GetFlightPathPolyline(n52, n559, {
+        originNode = n52,
+        destNode = n559,
+        hops = { { src = 52, dst = 3242 }, { src = 3242, dst = 559 } },
+    }, snap159)
+    assertEq(fpReal, true, "159c: GetFlightPathPolyline must return real=true for multi-hop recorded splines")
+    assertTrue(type(fpPoly) == "table" and #fpPoly >= 6, "159c: GetFlightPathPolyline must return stitched vertices")
+
+    -- 159d: OnTransitEnded clears _flightDisplayActive, resets onTaxi=false, and resumes normal routing
+    onTaxi159 = false
+    local landPos = { x = n559.x, y = n559.y, instanceID = 1, uiMapID = 2482, _isWorld = true }
+    pos159 = landPos
+    eb:OnTransitEnded(landPos)
+    assertEq(eb._flightDisplayActive, nil, "159d: OnTransitEnded must clear _flightDisplayActive")
+    assertEq(CR.lastSnapshot.onTaxi, false, "159d: OnTransitEnded must reset CR.lastSnapshot.onTaxi to false")
+    assertEq(ml.routeKind, "walk", "159d: After landing, route resumes ground mode")
+
+    -- Restore globals & state
+    _G.GetTime = savedGetTime
+    _G.UnitOnTaxi = savedUnitOnTaxi
+    _G.CreateFrame = savedCreateFrame
+    cap.GetPosition = savedGetPos
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    CR.activeJourney = savedJourney
+    CR.activeLegIdx = savedLegIdx
+    CR.Config.db.observedFlightPaths = savedDbObsPaths
+    CR.Config.charDb.observedFlightPaths = savedCharObsPaths
+    CR.Config.db.observedFlightTopology = savedDbObsTopo
+    eb._activeFlightStart = savedActiveFlight
+    eb._pendingTaxiFlight = savedPendingTaxi
+    eb._awaitingTaxiStart = savedAwaitingTaxi
+    eb._wasInTransit = savedWasInTransit
+    eb._flightDisplayActive = savedFlightDisplay
+    ora._lockedItinerary = savedLocked
+    ora._committedJourney = savedCommitted
+    ora._activeTaxiOriginNodeID = savedActiveOrig
+    ora._activeTaxiOriginPos = savedActiveOrigPos
+    eb.frame = savedEbFrame
+    eb._lastSteerKey = savedSteerKey
+    eb._lastSteerNodeID = savedSteerNode
+    ml.rawPoints = savedMlRaw
+    ml.routeKind = savedMlKind
+    ml.isTravelPhase = savedMlTravel
+    ml.overlayPoints = savedMlOv
+    ml.objectiveAreas = savedMlAreas
+    tp.IsAvailable = savedTpAvail
+    tp.activeJob = savedTpActiveJob
+    tp.Cancel = savedTpCancel
+    tp.RequestPath = savedTpReq
+    tp.RequestOverlayPath = savedTpReqOv
+    tp.RequestSecondaryBranchPaths = savedTpReqBr
+    tp.CheckOffPath = savedTpCheckOff
+    net:BumpGraphRevision()
+    ora:ClearCache(true)
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

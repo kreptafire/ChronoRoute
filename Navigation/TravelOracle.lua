@@ -2257,8 +2257,20 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
 
     -- Preserve locked taxi itinerary while airborne so routes do not thrash mid-flight
     local targetKey = PosKey(toPos)
-    if snapshot and snapshot.onTaxi and self._lockedItinerary and self._lockedItinerary.targetKey == targetKey then
-        return self._lockedItinerary.plan
+    if snapshot and snapshot.onTaxi then
+        if self._lockedItinerary and self._lockedItinerary.targetKey == targetKey then
+            return self._lockedItinerary.plan
+        end
+        if CR.activeJourney and type(CR.activeJourney.legs) == "table" then
+            for _, lg in ipairs(CR.activeJourney.legs) do
+                if lg and lg.kind == "taxi" then
+                    if not dryRun then
+                        self._lockedItinerary = { targetKey = targetKey, plan = CR.activeJourney }
+                    end
+                    return CR.activeJourney
+                end
+            end
+        end
     end
 
     local activeTaxiOrigID = (opts and opts.taxiMapOriginNodeID)
@@ -2916,6 +2928,13 @@ function TravelOracle:GetFlightPathPolyline(fromPos, toPos, activeLeg, snapshot)
     local faction = (snapshot and snapshot.faction) or "Alliance"
     local originNode = activeLeg and activeLeg.originNode or nil
     local destNode = activeLeg and activeLeg.destNode or nil
+    if net and activeLeg and type(activeLeg.hops) == "table" and #activeLeg.hops >= 1 and net.GetFlightPolylineForHops then
+        local hopInst = (originNode and originNode.instanceID) or (fromPos and fromPos.instanceID) or 1
+        local hPts, hReal = net:GetFlightPolylineForHops(activeLeg.hops, hopInst)
+        if type(hPts) == "table" and #hPts >= 2 then
+            return hPts, hReal == true
+        end
+    end
     if net and net.FindNearestFlightNode then
         if not originNode and fromPos then
             originNode = net:FindNearestFlightNode(fromPos, faction, 160)

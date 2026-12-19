@@ -851,8 +851,16 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         local builtPreAreas = false
         local isTravelPhase = false
         local steerPos = targetLoc
+        local isOnTaxi = (not (type(opts) == "table" and opts.landed == true)) and (
+            (snapshot and snapshot.onTaxi == true)
+            or (_G.UnitOnTaxi and _G.UnitOnTaxi("player") == true)
+            or false
+        )
+        if isOnTaxi and snapshot then
+            snapshot.onTaxi = true
+        end
 
-        if first.kind == "objective" and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.BuildObjectiveAreas then
+        if not isOnTaxi and first.kind == "objective" and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.BuildObjectiveAreas then
             local targetInst = (targetLoc.instanceID ~= nil) and targetLoc.instanceID or 1
             local sameInst = (targetInst == posInst)
             local nearOrSameZone = sameInst and (
@@ -895,36 +903,105 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         end
 
         if not journey then
-            local journeySnap = snapshot
-            if plan and plan.hearthReservation and plan.hearthReservation.conserveStep1 == true and snapshot.hearthReady then
-                journeySnap = {}
-                for k, v in pairs(snapshot) do journeySnap[k] = v end
-                journeySnap.hearthReady = false
-            end
-            journey = CR.Navigation.TravelOracle:PlanJourney(snapshot.position, targetLoc, journeySnap)
-            activeLeg, activeLegIdx = CR.Navigation.TravelOracle:GetActiveLeg(journey, snapshot.position, journeySnap)
-            isTravelPhase = journey and ((journey.legs and #journey.legs > 1) or (activeLeg and activeLeg.kind ~= "walk"))
-            steerPos = (isTravelPhase and activeLeg and activeLeg.to) or targetLoc
-
-            if isTravelPhase then
+            if isOnTaxi then
+                self:EnsureActiveFlightRecording(snapshot.position)
+                self._wasInTransit = true
+                self._flightDisplayActive = true
                 objectiveAreas = nil
+                areaRes = nil
                 self._lastAreasKey = nil
                 self._lastAreasResult = nil
-            elseif first.kind == "objective" and not builtPreAreas then
-                objectiveAreas = resolveObjectiveAreas(targetLoc)
-                local areaInst = type(objectiveAreas) == "table" and objectiveAreas[1]
-                    and (objectiveAreas[1].instanceID ~= nil and objectiveAreas[1].instanceID or 1)
-                if type(objectiveAreas) == "table" and objectiveAreas[1] and areaInst == posInst then
-                    if CR.Navigation.ObjectiveAreaGuidance.Evaluate then
-                        areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, snapshot.position, plan and plan.graph, objectiveAreas, snapshot)
+                isTravelPhase = true
+                local activeFlightLeg = self:BuildActiveFlightLeg(snapshot.position, snapshot)
+                if activeFlightLeg then
+                    local reused = nil
+                    local reusedIdx = nil
+                    if CR.activeJourney and type(CR.activeJourney.legs) == "table" then
+                        local fDestID = activeFlightLeg.destNode and activeFlightLeg.destNode.nodeID or nil
+                        for li, lg in ipairs(CR.activeJourney.legs) do
+                            if lg and lg.kind == "taxi" then
+                                local lDestID = lg.destNode and lg.destNode.nodeID or nil
+                                if lg == activeFlightLeg or (fDestID ~= nil and lDestID == fDestID) then
+                                    reused = CR.activeJourney
+                                    reusedIdx = li
+                                    if type(activeFlightLeg.hops) == "table" and #activeFlightLeg.hops > 0 then
+                                        lg.hops = activeFlightLeg.hops
+                                    end
+                                    break
+                                end
+                            end
+                        end
                     end
-                    if not (areaRes and areaRes.suppress) and (objectiveAreas[1].steerTarget or objectiveAreas[1].center) then
-                        steerPos = objectiveAreas[1].steerTarget or objectiveAreas[1].center
+                    if reused then
+                        journey = reused
+                        activeLeg = reused.legs[reusedIdx]
+                        activeLegIdx = reusedIdx
+                    else
+                        journey = {
+                            mode = "taxi",
+                            seconds = activeFlightLeg.seconds or 60,
+                            legs = { activeFlightLeg },
+                        }
+                        activeLeg = activeFlightLeg
+                        activeLegIdx = 1
                     end
+                    steerPos = (activeLeg and activeLeg.to) or targetLoc
+                    local wTgt = (net and net.ToWorldPos and targetLoc and net:ToWorldPos(targetLoc)) or targetLoc
+                    local tgtKey = wTgt and string.format("%d:%d:%d", wTgt.instanceID or 1, math.floor((wTgt.x or 0) + 0.5), math.floor((wTgt.y or 0) + 0.5)) or nil
+                    if tgtKey and CR.Navigation.TravelOracle then
+                        CR.Navigation.TravelOracle._lockedItinerary = { targetKey = tgtKey, plan = journey }
+                    end
+                else
+                    journey = {
+                        mode = "taxi",
+                        seconds = 0,
+                        legs = {
+                            {
+                                kind = "taxi",
+                                label = "In flight",
+                                from = snapshot.position,
+                                to = targetLoc,
+                                seconds = 0,
+                                _unknownDest = true,
+                            },
+                        },
+                    }
+                    activeLeg = journey.legs[1]
+                    activeLegIdx = 1
+                    steerPos = targetLoc
                 end
-            elseif first.kind ~= "objective" then
-                self._lastAreasKey = nil
-                self._lastAreasResult = nil
+            else
+                local journeySnap = snapshot
+                if plan and plan.hearthReservation and plan.hearthReservation.conserveStep1 == true and snapshot.hearthReady then
+                    journeySnap = {}
+                    for k, v in pairs(snapshot) do journeySnap[k] = v end
+                    journeySnap.hearthReady = false
+                end
+                journey = CR.Navigation.TravelOracle:PlanJourney(snapshot.position, targetLoc, journeySnap)
+                activeLeg, activeLegIdx = CR.Navigation.TravelOracle:GetActiveLeg(journey, snapshot.position, journeySnap)
+                isTravelPhase = journey and ((journey.legs and #journey.legs > 1) or (activeLeg and activeLeg.kind ~= "walk"))
+                steerPos = (isTravelPhase and activeLeg and activeLeg.to) or targetLoc
+
+                if isTravelPhase then
+                    objectiveAreas = nil
+                    self._lastAreasKey = nil
+                    self._lastAreasResult = nil
+                elseif first.kind == "objective" and not builtPreAreas then
+                    objectiveAreas = resolveObjectiveAreas(targetLoc)
+                    local areaInst = type(objectiveAreas) == "table" and objectiveAreas[1]
+                        and (objectiveAreas[1].instanceID ~= nil and objectiveAreas[1].instanceID or 1)
+                    if type(objectiveAreas) == "table" and objectiveAreas[1] and areaInst == posInst then
+                        if CR.Navigation.ObjectiveAreaGuidance.Evaluate then
+                            areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, snapshot.position, plan and plan.graph, objectiveAreas, snapshot)
+                        end
+                        if not (areaRes and areaRes.suppress) and (objectiveAreas[1].steerTarget or objectiveAreas[1].center) then
+                            steerPos = objectiveAreas[1].steerTarget or objectiveAreas[1].center
+                        end
+                    end
+                elseif first.kind ~= "objective" then
+                    self._lastAreasKey = nil
+                    self._lastAreasResult = nil
+                end
             end
         end
 
@@ -945,9 +1022,9 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         end
         self._lastSteerNodeID = first.id
 
-        local legKind = (activeLeg and activeLeg.kind) or (journey and journey.mode) or "walk"
-        local isTransportLeg = (legKind == "taxi" or legKind == "boat" or legKind == "zeppelin" or legKind == "tram" or legKind == "portal" or legKind == "spell" or legKind == "item_teleport" or legKind == "hearth")
-        local inQuestArea = (areaRes and areaRes.mode == "in_area") == true
+        local legKind = isOnTaxi and "taxi" or ((activeLeg and activeLeg.kind) or (journey and journey.mode) or "walk")
+        local isTransportLeg = isOnTaxi or (legKind == "taxi" or legKind == "boat" or legKind == "zeppelin" or legKind == "tram" or legKind == "portal" or legKind == "spell" or legKind == "item_teleport" or legKind == "hearth")
+        local inQuestArea = (not isOnTaxi) and ((areaRes and areaRes.mode == "in_area") == true)
         local hasRealFlightPath = false
         local hasSmartPath = false
         local tpNav = CR.Navigation.TerrainPathfinder
@@ -957,8 +1034,13 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
             if tpNav and tpNav.Cancel then
                 tpNav:Cancel()
             end
-            if legKind == "taxi" and CR.Navigation.TravelOracle.GetFlightPathPolyline then
-                polyline, hasRealFlightPath = CR.Navigation.TravelOracle:GetFlightPathPolyline(snapshot.position, steerPos, activeLeg, snapshot)
+            if activeLeg and activeLeg._unknownDest == true then
+                polyline = {}
+                hasRealFlightPath = false
+            elseif legKind == "taxi" and CR.Navigation.TravelOracle.GetFlightPathPolyline then
+                local fpFrom = (activeLeg and activeLeg.from) or snapshot.position
+                local fpTo = (activeLeg and activeLeg.to) or steerPos
+                polyline, hasRealFlightPath = CR.Navigation.TravelOracle:GetFlightPathPolyline(fpFrom, fpTo, activeLeg, snapshot)
             elseif CR.Navigation.TravelOracle.GetTransportArcPolyline then
                 polyline = CR.Navigation.TravelOracle:GetTransportArcPolyline(snapshot.position, steerPos, legKind)
             else
@@ -1075,7 +1157,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
             return "Next Pickup: "
         end
 
-        local overlayTarget = (not isTravelPhase) and ((nearbyPickups and nearbyPickups.primary) or mediumTermPickup) or nil
+        local overlayTarget = (not isOnTaxi and not isTravelPhase) and ((nearbyPickups and nearbyPickups.primary) or mediumTermPickup) or nil
         if CR.Navigation.MapLines then
             if overlayTarget and overlayTarget.loc then
                 local overlayPts = CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.GetGroundPolyline
@@ -1097,7 +1179,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 CR.Navigation.MapLines:ClearOverlayRoute()
             end
         end
-        if not (overlayTarget and overlayTarget.loc) and tpNav and tpNav.ClearOverlayState then
+        if (isOnTaxi or not (overlayTarget and overlayTarget.loc)) and tpNav and tpNav.ClearOverlayState then
             tpNav:ClearOverlayState()
         end
         if CR.Navigation.Arrow and CR.Navigation.Arrow.SetTarget then
@@ -1136,6 +1218,9 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                     snapshot,
                     { inQuestArea = inQuestArea, fallbackGoal = primaryEdge, isFocalPOI = isPrimaryFocal },
                     function(smartPoints, isFinal)
+                    if (_G.UnitOnTaxi and _G.UnitOnTaxi("player") == true) or (CR.lastSnapshot and CR.lastSnapshot.onTaxi == true) then
+                        return
+                    end
                     if EventBus._lastSteerKey ~= steerKey or type(smartPoints) ~= "table" or #smartPoints < 2 then
                         return
                     end
@@ -1264,6 +1349,9 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                     objectiveAreas,
                     snapshot,
                     function(area, smartBranch)
+                        if (_G.UnitOnTaxi and _G.UnitOnTaxi("player") == true) or (CR.lastSnapshot and CR.lastSnapshot.onTaxi == true) then
+                            return
+                        end
                         if EventBus._lastSteerKey ~= steerKey or type(smartBranch) ~= "table" or #smartBranch < 2 then
                             return
                         end
@@ -1290,6 +1378,9 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                         overlayDest,
                         snapshot,
                         function(smartOverlay)
+                            if (_G.UnitOnTaxi and _G.UnitOnTaxi("player") == true) or (CR.lastSnapshot and CR.lastSnapshot.onTaxi == true) then
+                                return
+                            end
                             if EventBus._lastSteerKey ~= steerKey or type(smartOverlay) ~= "table" or #smartOverlay < 2 then
                                 return
                             end
@@ -4180,6 +4271,7 @@ function EventBus:OnTakeTaxiNode(slot)
             end
         end
     end
+    self._activeFlightStart = nil
     self._pendingTaxiFlight = {
         at = now,
         originNodeID = originNodeID,
@@ -4189,7 +4281,119 @@ function EventBus:OnTakeTaxiNode(slot)
             and { x = wStart.x, y = wStart.y, instanceID = wStart.instanceID or 1 }
             or nil,
     }
+    if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.Cancel then
+        CR.Navigation.TerrainPathfinder:Cancel()
+    end
     return true
+end
+
+function EventBus:BuildActiveFlightLeg(pos, snapshot)
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local now = (_G.GetTime and _G.GetTime()) or 0
+    local flightStart = self._activeFlightStart
+    if not flightStart then
+        if self._pendingTaxiFlight and (now - (self._pendingTaxiFlight.at or 0)) <= 12 then
+            flightStart = self._pendingTaxiFlight
+        elseif self._awaitingTaxiStart and (now - (self._awaitingTaxiStart.at or 0)) <= 12 then
+            flightStart = self._awaitingTaxiStart
+        end
+    end
+    local originNode = flightStart and flightStart.originNodeID and net and net.FLIGHT_NODES and net.FLIGHT_NODES[flightStart.originNodeID] or nil
+    local destNode = flightStart and flightStart.destNodeID and net and net.FLIGHT_NODES and net.FLIGHT_NODES[flightStart.destNodeID] or nil
+    if destNode then
+        local estSec = (originNode and net and net.EstimateFlightDuration and net:EstimateFlightDuration(originNode, destNode, snapshot)) or 60
+        return {
+            kind = "taxi",
+            label = "Fly to " .. tostring(destNode.name or "destination"),
+            from = originNode or pos,
+            to = destNode,
+            originNode = originNode,
+            destNode = destNode,
+            hops = flightStart and flightStart.hops or nil,
+            seconds = estSec,
+        }
+    end
+    if CR.activeJourney and type(CR.activeJourney.legs) == "table" then
+        for _, lg in ipairs(CR.activeJourney.legs) do
+            if lg and lg.kind == "taxi" then
+                return lg
+            end
+        end
+    end
+    local locked = CR.Navigation and CR.Navigation.TravelOracle and CR.Navigation.TravelOracle._lockedItinerary
+    if locked and locked.plan and type(locked.plan.legs) == "table" then
+        for _, lg in ipairs(locked.plan.legs) do
+            if lg and lg.kind == "taxi" then
+                return lg
+            end
+        end
+    end
+    return nil
+end
+
+function EventBus:EnterActiveFlightDisplay(pos)
+    self._wasInTransit = true
+    self._flightDisplayActive = true
+    local tpNav = CR.Navigation and CR.Navigation.TerrainPathfinder
+    if tpNav then
+        if tpNav.Cancel then tpNav:Cancel() end
+        if tpNav.ClearOverlayState then tpNav:ClearOverlayState() end
+    end
+    local ml = CR.Navigation and CR.Navigation.MapLines
+    if ml then
+        if ml.ClearOverlayRoute then ml:ClearOverlayRoute(true) end
+        if ml.SetObjectiveAreas then ml:SetObjectiveAreas(nil, true) end
+    end
+    self:EnsureActiveFlightRecording(pos)
+    if CR.lastSnapshot then
+        CR.lastSnapshot.onTaxi = true
+        if pos then
+            CR.lastSnapshot.position = pos
+        end
+    end
+    if CR.currentPlan and CR.lastSnapshot then
+        self:DispatchPlan(CR.currentPlan, CR.lastSnapshot)
+        return true
+    end
+    local fLeg = self:BuildActiveFlightLeg(pos, CR.lastSnapshot)
+    if fLeg then
+        local poly, isReal = {}, false
+        local oracle = CR.Navigation and CR.Navigation.TravelOracle
+        if oracle and oracle.GetFlightPathPolyline then
+            poly, isReal = oracle:GetFlightPathPolyline(fLeg.from or pos, fLeg.to, fLeg, CR.lastSnapshot)
+        end
+        local fTitle = tostring(fLeg.label or "In flight")
+        if ml then
+            if ml.SetRoute then ml:SetRoute(poly, false, true, "taxi") end
+            if ml.SetTargetMarker and fLeg.to then
+                local badge = (ml.GetRouteStyle and ml:GetRouteStyle("taxi").badge) or "FP"
+                ml:SetTargetMarker({
+                    pos = fLeg.to,
+                    title = fTitle,
+                    kind = "taxi",
+                    badge = badge,
+                    ringOnly = false,
+                })
+            end
+        end
+        if CR.Navigation.Arrow and CR.Navigation.Arrow.SetTarget and fLeg.to then
+            CR.Navigation.Arrow:SetTarget({
+                pos = fLeg.to,
+                polyline = poly,
+                title = fTitle,
+                travelMode = "taxi",
+                hasRealFlightPath = isReal,
+                suppressed = false,
+                isSmartPath = false,
+                awaitingSmartPath = false,
+            })
+        end
+        return true
+    end
+    if ml and ml.Clear then
+        ml:Clear()
+    end
+    return false
 end
 
 function EventBus:EnsureActiveFlightRecording(pos, forcedPending)
@@ -4344,6 +4548,7 @@ end
 
 function EventBus:OnTransitEnded(pos)
     self._wasInTransit = nil
+    self._flightDisplayActive = nil
     local flightStart = self._activeFlightStart
     self._activeFlightStart = nil
     self._pendingTaxiFlight = nil
@@ -4414,7 +4619,7 @@ function EventBus:OnTransitEnded(pos)
         self:MarkDirty(reason, true)
         return true
     elseif CR.currentPlan and CR.lastSnapshot then
-        self:DispatchPlan(CR.currentPlan, CR.lastSnapshot)
+        self:DispatchPlan(CR.currentPlan, CR.lastSnapshot, { landed = true })
         return true
     end
     return false
@@ -4922,6 +5127,7 @@ function EventBus:EnsureEventFrame()
             CR.Config:Init()
             EventBus:HandleDungeonInstanceTransition()
             EventBus._wasInTransit = nil
+            EventBus._flightDisplayActive = nil
             EventBus._deferredTransitReason = nil
             EventBus._activeFlightStart = nil
             EventBus._pendingTaxiFlight = nil
@@ -5072,8 +5278,16 @@ function EventBus:EnsureEventFrame()
             if oracle and oracle.ClearActiveTaxiMapOrigin then
                 oracle:ClearActiveTaxiMapOrigin()
             end
+            local now = (_G.GetTime and _G.GetTime()) or 0
             local onTaxiNow = (_G.UnitOnTaxi and _G.UnitOnTaxi("player") == true) or false
-            if not onTaxiNow and CR.activeJourney and CR.activeJourney.taxiIntentPromoted == true
+            local pendingTakeoff = (EventBus._pendingTaxiFlight and (now - (EventBus._pendingTaxiFlight.at or 0)) <= 5)
+                or (EventBus._awaitingTaxiStart and (now - (EventBus._awaitingTaxiStart.at or 0)) <= 5)
+                or false
+            if onTaxiNow then
+                local pos = (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.GetPosition and CR.Compat.CharacterAPI:GetPosition())
+                    or (CR.lastSnapshot and CR.lastSnapshot.position)
+                EventBus:EnterActiveFlightDisplay(pos)
+            elseif not pendingTakeoff and CR.activeJourney and CR.activeJourney.taxiIntentPromoted == true
                 and CR.currentPlan and CR.lastSnapshot
             then
                 if oracle then
@@ -5496,11 +5710,7 @@ function EventBus:EnsureEventFrame()
                 or (CR.lastSnapshot and CR.lastSnapshot.position)
             local now = (_G.GetTime and _G.GetTime()) or 0
             if onTaxiNow then
-                EventBus._wasInTransit = true
-                EventBus:EnsureActiveFlightRecording(pos)
-                if CR.lastSnapshot then
-                    CR.lastSnapshot.onTaxi = true
-                end
+                EventBus:EnterActiveFlightDisplay(pos)
             else
                 -- Classic fires PLAYER_CONTROL_LOST before UnitOnTaxi("player") flips true.
                 local pending = nil
@@ -5529,6 +5739,9 @@ function EventBus:EnsureEventFrame()
                         startPos = pending.startPos or ((wStart and type(wStart.x) == "number" and type(wStart.y) == "number")
                             and { x = wStart.x, y = wStart.y, instanceID = wStart.instanceID or 1 } or nil),
                     }
+                    if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.Cancel then
+                        CR.Navigation.TerrainPathfinder:Cancel()
+                    end
                 end
                 if EventBus:IsInTransit() then
                     EventBus._wasInTransit = true
