@@ -1,0 +1,74 @@
+name: Release ChronoRoute
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Stage clean ChronoRoute package
+        run: |
+          rm -rf dist stage
+          mkdir -p dist stage/ChronoRoute
+          cp -a . stage/ChronoRoute/
+          rm -rf \
+            stage/ChronoRoute/.git \
+            stage/ChronoRoute/.github \
+            stage/ChronoRoute/tools \
+            stage/ChronoRoute/dist \
+            stage/ChronoRoute/stage \
+            stage/ChronoRoute/.gitignore \
+            stage/ChronoRoute/.gitattributes \
+            stage/ChronoRoute/.DS_Store \
+            stage/ChronoRoute/Thumbs.db
+          find stage/ChronoRoute -name '*.bak' -delete
+          test -f stage/ChronoRoute/ChronoRoute.toc
+          test -f stage/ChronoRoute/ChronoRoute_Mainline.toc
+          test -f stage/ChronoRoute/Libs/LibAPRNavigation-1.0/LICENSE-GPL3
+          (cd stage && zip -r ../dist/ChronoRoute.zip ChronoRoute)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          DATE_TAG="$(date -u +%Y%m%d)"
+          DATE_HUMAN="$(date -u +%Y-%m-%d)"
+          TAG="v-${DATE_TAG}-${SHORT_SHA}"
+          NOTES=$(cat <<EOF
+          Standalone **ChronoRoute** release built from \`main\` (\`${SHORT_SHA}\`) on ${DATE_HUMAN}.
+
+          Includes embedded \`LibStub\` and \`LibAPRNavigation-1.0\` (GPLv3 — see \`Libs/LibAPRNavigation-1.0/LICENSE-GPL3\`).
+
+          ### Install
+          Extract \`ChronoRoute/\` directly into:
+          - **Forever / Classic:** \`World of Warcraft\\_forever_\\Interface\\AddOns\\\`
+          - **Retail:** \`World of Warcraft\\_retail_\\Interface\\AddOns\\\`
+
+          ### Optional Companion Addons
+          - **EnhanceBattlefieldMinimap** + **Scorpio** (floating zone map for route lines)
+          - **Questie** + **QuestieDB** (Classic/Forever live objective spawn overlays)
+          - **Auctionator** (AH vs. vendor bag appraisal)
+          EOF
+          )
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/ChronoRoute.zip --clobber
+          else
+            gh release create "$TAG" dist/ChronoRoute.zip \
+              --title "ChronoRoute (${DATE_HUMAN} - ${SHORT_SHA})" \
+              --notes "$NOTES" \
+              --latest
+          fi
