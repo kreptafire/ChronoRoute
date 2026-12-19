@@ -16116,7 +16116,8 @@ do
         function f:SetThickness() end
         function f:SetColorTexture() end
         function f:SetVertexColor() end
-        function f:SetTexture() end
+        function f:SetTexture(t) self._tex = t end
+        function f:SetTexCoord(...) self._texCoord = { ... } end
         function f:SetRotation() end
         function f:SetText(t) self._text = t end
         function f:GetText() return self._text end
@@ -16266,15 +16267,17 @@ do
     assertTrue(ml.worldMarker.icon and not ml.worldMarker.icon:IsShown(),
         "ringOnly marker must hide solid background disc")
 
-    -- Reused frame switches cleanly back to badge mode for utility/flight markers (e.g. "FP")
+    -- Reused frame switches cleanly to golden circle + icon mode for utility/flight markers (no "FP" text)
     ml:SetTargetMarker({ pos = locShrine, title = "Fly", kind = "taxi", badge = "FP", ringOnly = false })
     ml:UpdateWorldMap(nil, false, player50)
-    assertTrue(ml.worldMarker._ringOnly == false and ml.worldMarker:IsMouseEnabled() == true,
-        "Utility/taxi marker must restore badge mode and mouse tooltip")
-    assertTrue(ml.worldMarker.ringSegs and not ml.worldMarker.ringSegs[1]:IsShown(),
-        "Utility/taxi marker must hide hollow ring segments")
-    assertTrue(ml.worldMarker.text and ml.worldMarker.text:IsShown() and ml.worldMarker.text:GetText() == "FP",
-        "Taxi marker must restore 'FP' badge text")
+    assertTrue(ml.worldMarker._ringOnly == false and ml.worldMarker._iconMode == true and ml.worldMarker:IsMouseEnabled() == true,
+        "Utility/taxi marker must enable golden circle icon mode and mouse tooltip")
+    assertTrue(ml.worldMarker.ringSegs and ml.worldMarker.ringSegs[1]:IsShown(),
+        "Utility/taxi marker must render golden circle ring segments")
+    assertTrue(ml.worldMarker.badgeIcon and ml.worldMarker.badgeIcon:IsShown() and ml.worldMarker.badgeIcon._tex == "Interface\\Minimap\\Tracking\\FlightMaster",
+        "Taxi marker must show FlightMaster icon inside golden circle")
+    assertTrue(ml.worldMarker.text and not ml.worldMarker.text:IsShown(),
+        "Taxi marker must hide 'FP' text abbreviation")
 
     ml:Clear()
     ml.worldPool, ml.worldOverlayPool, ml.minimapPool, ml.minimapOverlayPool = {}, {}, {}, {}
@@ -25528,6 +25531,150 @@ do
     _G.LibStub = savedLib150
     tp._heightCache = {}
     tp._heightOrder = {}
+end
+
+print("[Test 151] Golden circle + icon map markers replace FP/HS/etc. abbreviations on World Map and Shift+M Battlefield Map")
+do
+    local CR = _G.ChronoRoute
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+
+    -- 1) Every non-ringOnly style has an iconTexture; ringOnly quest styles stay hollow with nil iconTexture
+    local iconKinds = {
+        "taxi", "discover_fp", "bind_hearth", "hearth", "vendor", "bank", "auction",
+        "class_trainer", "prof_trainer", "prof_recipe", "boat", "zeppelin", "tram",
+        "portal", "spell", "item_teleport", "corpse_run", "dead_release", "spirit_healer", "walk",
+    }
+    for _, kind in ipairs(iconKinds) do
+        local st = ml:GetRouteStyle(kind)
+        assertTrue(st.ringOnly ~= true, "151a: Utility/travel style " .. kind .. " must not be ringOnly")
+        assertTrue(type(st.iconTexture) == "string" and st.iconTexture ~= "", "151a: Style " .. kind .. " must define iconTexture")
+    end
+    for _, qKind in ipairs({ "pickup", "turnin", "objective", "pickup_overlay" }) do
+        local st = ml:GetRouteStyle(qKind)
+        assertEq(st.ringOnly, true, "151a: Quest style " .. qKind .. " must stay ringOnly")
+        assertEq(st.iconTexture, nil, "151a: Quest style " .. qKind .. " must not set iconTexture")
+    end
+
+    -- 2) Verify World Map, Shift+M Battlefield Map, and Minimap rendering
+    local savedCF, savedWM, savedBFM, savedMM = _G.CreateFrame, _G.WorldMapFrame, _G.BattlefieldMapFrame, _G.Minimap
+    local savedGetPos = CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.GetPosition
+    local savedPool = {
+        ml.worldLineFrame, ml.battlefieldLineFrame, ml.minimapLineFrame,
+        ml.worldMarker, ml.battlefieldMarker, ml.minimapMarker,
+        ml.worldPool, ml.battlefieldPool, ml.minimapPool,
+    }
+    local function MakeMock151()
+        local o = { _shown = false, _mouse = false, _lines = {} }
+        function o:Show() self._shown = true end
+        function o:Hide() self._shown = false end
+        function o:IsShown() return self._shown == true end
+        function o:EnableMouse(v) self._mouse = (v == true) end
+        function o:IsMouseEnabled() return self._mouse == true end
+        function o:GetParent() return self._parent end
+        function o:SetParent(p) self._parent = p end
+        function o:GetFrameLevel() return self._lvl or 2020 end
+        function o:SetFrameLevel(l) self._lvl = l end
+        function o:SetFrameStrata() end
+        function o:GetWidth() return 1000 end
+        function o:GetHeight() return 660 end
+        function o:SetSize(w, h) self._w, self._h = w, h end
+        function o:ClearAllPoints() end
+        function o:SetAllPoints() end
+        function o:SetPoint() end
+        function o:SetStartPoint() end
+        function o:SetEndPoint() end
+        function o:SetThickness() end
+        function o:SetColorTexture(r, g, b, a) self._color = { r, g, b, a } end
+        function o:SetVertexColor(r, g, b, a) self._vc = { r, g, b, a } end
+        function o:SetTexture(t) self._tex = t end
+        function o:SetTexCoord(...) self._tc = { ... } end
+        function o:SetRotation() end
+        function o:SetText(t) self._text = t end
+        function o:GetText() return self._text end
+        function o:SetTextColor() end
+        function o:SetScript() end
+        function o:CreateTexture() return MakeMock151() end
+        function o:CreateFontString() return MakeMock151() end
+        function o:CreateLine()
+            local l = MakeMock151()
+            self._lines[#self._lines + 1] = l
+            return l
+        end
+        function o:GetMapID() return 2482 end
+        function o:GetCanvasScale() return 1 end
+        function o:GetCanvas() return o end
+        return o
+    end
+    _G.CreateFrame = function() return MakeMock151() end
+    _G.WorldMapFrame = MakeMock151()
+    _G.WorldMapFrame._shown = true
+    _G.BattlefieldMapFrame = MakeMock151()
+    _G.BattlefieldMapFrame._shown = true
+    _G.Minimap = MakeMock151()
+    _G.Minimap._shown = true
+    _G.Minimap.GetWidth = function() return 140 end
+    _G.Minimap.GetHeight = function() return 140 end
+    ml.worldLineFrame, ml.battlefieldLineFrame, ml.minimapLineFrame = nil, nil, nil
+    ml.worldMarker, ml.battlefieldMarker, ml.minimapMarker = nil, nil, nil
+    ml.worldPool, ml.battlefieldPool, ml.minimapPool = {}, {}, {}
+
+    local p151 = { uiMapID = 2482, instanceID = 1, x = 50, y = 50, mapX = 50, mapY = 50, coordSpace = "map" }
+    if CR.Compat.CharacterAPI then
+        CR.Compat.CharacterAPI.GetPosition = function() return p151 end
+    end
+
+    -- Taxi (FlightMaster icon + golden circle, no "FP" text) on WorldMap & BattlefieldMap
+    ml:Clear()
+    ml:SetTargetMarker({ pos = p151, title = "Fly to Felwood", kind = "taxi", badge = "FP", ringOnly = false })
+    ml:UpdateWorldMap(nil, false, p151)
+    ml:UpdateBattlefieldMap(nil, false, p151)
+    for _, field in ipairs({ "worldMarker", "battlefieldMarker" }) do
+        local mk = ml[field]
+        assertTrue(mk ~= nil and mk:IsShown(), "151b: " .. field .. " must be shown for taxi")
+        assertEq(mk._iconMode, true, "151b: " .. field .. " must use iconMode for taxi")
+        assertTrue(mk.ringSegs and mk.ringSegs[1]:IsShown(), "151b: " .. field .. " must show golden outer ring")
+        assertTrue(mk.ringSegs[1]._color and math.abs(mk.ringSegs[1]._color[1] - ml.MARKER_COLOR[1]) < 1e-4
+            and math.abs(mk.ringSegs[1]._color[2] - ml.MARKER_COLOR[2]) < 1e-4, "151b: Outer ring must use golden MARKER_COLOR")
+        assertTrue(mk.badgeIcon and mk.badgeIcon:IsShown() and mk.badgeIcon._tex == "Interface\\Minimap\\Tracking\\FlightMaster",
+            "151b: " .. field .. " must render FlightMaster icon")
+        assertTrue(mk.badgeIcon._tc and mk.badgeIcon._tc[1] == 0 and mk.badgeIcon._tc[2] == 1,
+            "151b: Native tracking FlightMaster icon must not be border-cropped")
+        assertTrue(mk.text and not mk.text:IsShown(), "151b: " .. field .. " must hide 'FP' text abbreviation")
+    end
+
+    -- Hearthstone (cropped INV_Misc_Rune_01 icon + golden circle, no "HS" text)
+    ml:SetTargetMarker({ pos = p151, title = "Hearthstone", kind = "hearth", badge = "HS", ringOnly = false })
+    ml:UpdateWorldMap(nil, false, p151)
+    ml:UpdateBattlefieldMap(nil, false, p151)
+    assertTrue(ml.worldMarker.badgeIcon:IsShown() and ml.worldMarker.badgeIcon._tex == "Interface\\Icons\\INV_Misc_Rune_01",
+        "151b: WorldMap hearth marker must render Hearthstone icon")
+    assertTrue(ml.worldMarker.badgeIcon._tc and math.abs(ml.worldMarker.badgeIcon._tc[1] - 0.08) < 1e-4
+        and math.abs(ml.worldMarker.badgeIcon._tc[2] - 0.92) < 1e-4,
+        "151b: Square INV_Misc_Rune_01 icon must crop borders (0.08..0.92)")
+    assertTrue(ml.battlefieldMarker.badgeIcon:IsShown() and ml.battlefieldMarker.text and not ml.battlefieldMarker.text:IsShown(),
+        "151b: BattlefieldMap hearth marker must render icon and hide 'HS' text")
+
+    -- Switching back to ringOnly pickup hides badgeIcon and dark disc while keeping hollow ring
+    ml:SetTargetMarker({ pos = p151, title = "Pick up", kind = "pickup", badge = "!", ringOnly = true })
+    ml:UpdateWorldMap(nil, false, p151)
+    assertEq(ml.worldMarker._iconMode, false, "151b: ringOnly pickup must turn off iconMode")
+    assertTrue(ml.worldMarker.badgeIcon and not ml.worldMarker.badgeIcon:IsShown(), "151b: ringOnly pickup must hide badgeIcon")
+    assertTrue(ml.worldMarker.icon and not ml.worldMarker.icon:IsShown(), "151b: ringOnly pickup must hide background disc")
+    assertTrue(ml.worldMarker.ringSegs and ml.worldMarker.ringSegs[1]:IsShown(), "151b: ringOnly pickup must keep hollow ring")
+
+    -- Minimap stays untouched (no badgeIcon created/shown)
+    ml:SetTargetMarker({ pos = p151, title = "Fly", kind = "taxi", badge = "FP", ringOnly = false })
+    ml:UpdateMinimap(nil, false)
+    if ml.minimapMarker and ml.minimapMarker.badgeIcon then
+        assertEq(ml.minimapMarker.badgeIcon:IsShown(), false, "151b: Minimap marker must stay unchanged without badgeIcon")
+    end
+
+    -- Restore
+    _G.CreateFrame, _G.WorldMapFrame, _G.BattlefieldMapFrame, _G.Minimap = savedCF, savedWM, savedBFM, savedMM
+    if CR.Compat.CharacterAPI and savedGetPos then CR.Compat.CharacterAPI.GetPosition = savedGetPos end
+    ml.worldLineFrame, ml.battlefieldLineFrame, ml.minimapLineFrame = savedPool[1], savedPool[2], savedPool[3]
+    ml.worldMarker, ml.battlefieldMarker, ml.minimapMarker = savedPool[4], savedPool[5], savedPool[6]
+    ml.worldPool, ml.battlefieldPool, ml.minimapPool = savedPool[7], savedPool[8], savedPool[9]
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

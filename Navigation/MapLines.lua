@@ -22,30 +22,30 @@ MapLines.BATTLEFIELD_RING_SIZE = 18
 MapLines.UPDATE_INTERVAL = 0.066 -- ~15 Hz for smooth, low-overhead real-time guidance
 
 MapLines.ROUTE_STYLES = {
-    walk           = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "1" },
+    walk           = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "1", iconTexture = "Interface\\Icons\\INV_Boots_05", iconCrop = true },
     pickup         = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "!", ringOnly = true },
     turnin         = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "?", ringOnly = true },
     objective      = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "",  ringOnly = true },
     pickup_overlay = { color = { 0.32, 0.92, 1.00, 0.95 }, markerColor = { 0.32, 0.92, 1.00, 1.0 }, dashed = true,  dashPx = 10, badge = "!", ringOnly = true },
-    discover_fp   = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "1" },
-    vendor        = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "$" },
-    auction       = { color = { 1.00, 0.78, 0.12, 0.94 }, markerColor = { 1.00, 0.85, 0.15, 1.0 }, dashed = false, badge = "AH" },
-    bank          = { color = { 0.45, 0.85, 1.00, 0.94 }, markerColor = { 0.55, 0.90, 1.00, 1.0 }, dashed = false, badge = "B" },
-    prof_trainer  = { color = { 0.40, 0.92, 0.72, 0.94 }, markerColor = { 0.40, 0.92, 0.72, 1.0 }, dashed = false, badge = "TR" },
-    class_trainer = { color = { 0.45, 0.78, 1.00, 0.94 }, markerColor = { 0.45, 0.78, 1.00, 1.0 }, dashed = false, badge = "TR" },
-    prof_recipe   = { color = { 0.40, 0.92, 0.72, 0.94 }, markerColor = { 0.40, 0.92, 0.72, 1.0 }, dashed = false, badge = "RX" },
-    bind_hearth   = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 0.35, 0.85, 1.00, 1.0 }, dashed = false, badge = "HS" },
-    corpse_run    = { color = { 0.65, 0.82, 1.00, 0.92 }, markerColor = { 0.65, 0.82, 1.00, 1.0 }, dashed = false, badge = "RIP" },
-    spirit_healer = { color = { 0.85, 0.92, 1.00, 0.92 }, markerColor = { 0.95, 0.85, 0.45, 1.0 }, dashed = false, badge = "GY" },
-    dead_release  = { color = { 0.85, 0.40, 0.40, 0.90 }, markerColor = { 0.95, 0.35, 0.35, 1.0 }, dashed = false, badge = "RIP" },
-    taxi          = { color = { 0.25, 0.80, 1.00, 0.92 }, markerColor = { 0.25, 0.80, 1.00, 1.0 }, dashed = true,  dashPx = 12, badge = "FP" },
-    boat          = { color = { 0.10, 0.88, 0.92, 0.92 }, markerColor = { 0.10, 0.88, 0.92, 1.0 }, dashed = true,  dashPx = 12, badge = "B" },
-    zeppelin      = { color = { 1.00, 0.68, 0.20, 0.92 }, markerColor = { 1.00, 0.68, 0.20, 1.0 }, dashed = true,  dashPx = 12, badge = "Z" },
-    tram          = { color = { 0.35, 0.86, 0.95, 0.92 }, markerColor = { 0.35, 0.86, 0.95, 1.0 }, dashed = true,  dashPx = 12, badge = "T" },
-    spell         = { color = { 0.78, 0.48, 1.00, 0.92 }, markerColor = { 0.78, 0.48, 1.00, 1.0 }, dashed = true,  dashPx = 10, badge = "TP" },
-    portal        = { color = { 0.78, 0.48, 1.00, 0.94 }, markerColor = { 0.78, 0.48, 1.00, 1.0 }, dashed = true,  dashPx = 10, badge = "TP" },
-    item_teleport = { color = { 0.78, 0.48, 1.00, 0.92 }, markerColor = { 0.78, 0.48, 1.00, 1.0 }, dashed = true,  dashPx = 10, badge = "TP" },
-    hearth        = { color = { 0.78, 0.48, 1.00, 0.92 }, markerColor = { 0.78, 0.48, 1.00, 1.0 }, dashed = true,  dashPx = 10, badge = "HS" },
+    discover_fp    = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "1", iconTexture = "Interface\\Minimap\\Tracking\\FlightMaster" },
+    vendor         = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 1.00, 0.84, 0.18, 1.0 }, dashed = false, badge = "$", iconTexture = "Interface\\Minimap\\Tracking\\Repair" },
+    auction        = { color = { 1.00, 0.78, 0.12, 0.94 }, markerColor = { 1.00, 0.85, 0.15, 1.0 }, dashed = false, badge = "AH", iconTexture = "Interface\\Minimap\\Tracking\\Auctioneer" },
+    bank           = { color = { 0.45, 0.85, 1.00, 0.94 }, markerColor = { 0.55, 0.90, 1.00, 1.0 }, dashed = false, badge = "B", iconTexture = "Interface\\Minimap\\Tracking\\Banker" },
+    prof_trainer   = { color = { 0.40, 0.92, 0.72, 0.94 }, markerColor = { 0.40, 0.92, 0.72, 1.0 }, dashed = false, badge = "TR", iconTexture = "Interface\\Minimap\\Tracking\\Profession" },
+    class_trainer  = { color = { 0.45, 0.78, 1.00, 0.94 }, markerColor = { 0.45, 0.78, 1.00, 1.0 }, dashed = false, badge = "TR", iconTexture = "Interface\\Minimap\\Tracking\\Class" },
+    prof_recipe    = { color = { 0.40, 0.92, 0.72, 0.94 }, markerColor = { 0.40, 0.92, 0.72, 1.0 }, dashed = false, badge = "RX", iconTexture = "Interface\\Icons\\INV_Scroll_03", iconCrop = true },
+    bind_hearth    = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 0.35, 0.85, 1.00, 1.0 }, dashed = false, badge = "HS", iconTexture = "Interface\\Icons\\INV_Misc_Rune_01", iconCrop = true },
+    corpse_run     = { color = { 0.65, 0.82, 1.00, 0.92 }, markerColor = { 0.65, 0.82, 1.00, 1.0 }, dashed = false, badge = "RIP", iconTexture = "Interface\\Icons\\INV_Misc_Bone_HumanSkull_01", iconCrop = true },
+    spirit_healer  = { color = { 0.85, 0.92, 1.00, 0.92 }, markerColor = { 0.95, 0.85, 0.45, 1.0 }, dashed = false, badge = "GY", iconTexture = "Interface\\Icons\\Spell_Holy_Resurrection", iconCrop = true },
+    dead_release   = { color = { 0.85, 0.40, 0.40, 0.90 }, markerColor = { 0.95, 0.35, 0.35, 1.0 }, dashed = false, badge = "RIP", iconTexture = "Interface\\Icons\\INV_Misc_Bone_HumanSkull_01", iconCrop = true },
+    taxi           = { color = { 0.25, 0.80, 1.00, 0.92 }, markerColor = { 0.25, 0.80, 1.00, 1.0 }, dashed = true,  dashPx = 12, badge = "FP", iconTexture = "Interface\\Minimap\\Tracking\\FlightMaster" },
+    boat           = { color = { 0.10, 0.88, 0.92, 0.92 }, markerColor = { 0.10, 0.88, 0.92, 1.0 }, dashed = true,  dashPx = 12, badge = "B", iconTexture = "Interface\\Icons\\INV_Misc_Spyglass_02", iconCrop = true },
+    zeppelin       = { color = { 1.00, 0.68, 0.20, 0.92 }, markerColor = { 1.00, 0.68, 0.20, 1.0 }, dashed = true,  dashPx = 12, badge = "Z", iconTexture = "Interface\\Icons\\Trade_Engineering", iconCrop = true },
+    tram           = { color = { 0.35, 0.86, 0.95, 0.92 }, markerColor = { 0.35, 0.86, 0.95, 1.0 }, dashed = true,  dashPx = 12, badge = "T", iconTexture = "Interface\\Icons\\Trade_Engineering", iconCrop = true },
+    spell          = { color = { 0.78, 0.48, 1.00, 0.92 }, markerColor = { 0.78, 0.48, 1.00, 1.0 }, dashed = true,  dashPx = 10, badge = "TP", iconTexture = "Interface\\Icons\\Spell_Arcane_PortalStormWind", iconCrop = true },
+    portal         = { color = { 0.78, 0.48, 1.00, 0.94 }, markerColor = { 0.78, 0.48, 1.00, 1.0 }, dashed = true,  dashPx = 10, badge = "TP", iconTexture = "Interface\\Icons\\Spell_Arcane_PortalStormWind", iconCrop = true },
+    item_teleport  = { color = { 0.78, 0.48, 1.00, 0.92 }, markerColor = { 0.78, 0.48, 1.00, 1.0 }, dashed = true,  dashPx = 10, badge = "TP", iconTexture = "Interface\\Icons\\Spell_Arcane_PortalStormWind", iconCrop = true },
+    hearth         = { color = { 0.78, 0.48, 1.00, 0.92 }, markerColor = { 0.78, 0.48, 1.00, 1.0 }, dashed = true,  dashPx = 10, badge = "HS", iconTexture = "Interface\\Icons\\INV_Misc_Rune_01", iconCrop = true },
 }
 
 function MapLines:GetRouteStyle(kind)
@@ -576,8 +576,58 @@ local function HideRingGeometry(btn)
     end
 end
 
-local function EnsureMarkerFrame(existing, parent, size, level, badgeText, color, ringOnly)
+local function ApplyBadgeIcon(btn, size, iconTexture, iconCrop)
+    if not btn then return false end
+    if type(iconTexture) ~= "string" or iconTexture == "" then
+        if btn.badgeIcon and btn.badgeIcon.Hide then
+            btn.badgeIcon:Hide()
+        end
+        btn._badgeIconTex = nil
+        return false
+    end
+    if not btn.badgeIcon and btn.CreateTexture then
+        btn.badgeIcon = btn:CreateTexture(nil, "OVERLAY", nil, 1)
+    end
+    local bi = btn.badgeIcon
+    if not bi then return false end
+    local iSize = math.max(10, math.floor((size or 18) * 0.78 + 0.5))
+    SetSizeFast(bi, iSize, iSize)
+    SetSinglePointFast(bi, "CENTER", btn, "CENTER", 0, 0)
+    if btn._badgeIconTex ~= iconTexture and bi.SetTexture then
+        bi:SetTexture(iconTexture)
+        btn._badgeIconTex = iconTexture
+    end
+    if bi.SetTexCoord then
+        if iconCrop == true then
+            bi:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        else
+            bi:SetTexCoord(0, 1, 0, 1)
+        end
+    end
+    if iconCrop == true and btn.CreateMaskTexture and bi.AddMaskTexture then
+        if not btn.badgeIconMask then
+            local m = btn:CreateMaskTexture()
+            if m then
+                if m.SetTexture then m:SetTexture("Interface\\CharacterFrame\\TempPortraitAlphaMask", "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE") end
+                if m.SetAllPoints then m:SetAllPoints(bi) end
+                btn.badgeIconMask = m
+            end
+        end
+        if btn.badgeIconMask and not btn._badgeIconMasked then
+            bi:AddMaskTexture(btn.badgeIconMask)
+            btn._badgeIconMasked = true
+        end
+    elseif btn.badgeIconMask and btn._badgeIconMasked and bi.RemoveMaskTexture then
+        bi:RemoveMaskTexture(btn.badgeIconMask)
+        btn._badgeIconMasked = false
+    end
+    if bi.Show then bi:Show() end
+    return true
+end
+
+local function EnsureMarkerFrame(existing, parent, size, level, badgeText, color, ringOnly, iconTexture, iconCrop)
     local mc = color or MapLines.MARKER_COLOR
+    local hasIcon = (not ringOnly) and (type(iconTexture) == "string" and iconTexture ~= "")
     if not existing and parent and _G.CreateFrame then
         local btn = _G.CreateFrame("Button", nil, parent)
         btn:SetSize(size, size)
@@ -617,7 +667,21 @@ local function EnsureMarkerFrame(existing, parent, size, level, badgeText, color
         if ringOnly then
             local drewRing = ApplyRingGeometry(btn, size, mc)
             if drewRing and btn.icon and btn.icon.Hide then btn.icon:Hide() end
+            ApplyBadgeIcon(btn, size, nil)
             if btn.text and btn.text.Hide then btn.text:Hide() end
+            btn._iconMode = false
+        elseif hasIcon then
+            ApplyRingGeometry(btn, size, MapLines.MARKER_COLOR)
+            if btn.icon then
+                if btn.icon.SetVertexColor then btn.icon:SetVertexColor(0.08, 0.07, 0.05, 0.78) end
+                if btn.icon.Show then btn.icon:Show() end
+            end
+            ApplyBadgeIcon(btn, size, iconTexture, iconCrop)
+            if btn.text and btn.text.Hide then btn.text:Hide() end
+            btn._iconMode = true
+        else
+            ApplyBadgeIcon(btn, size, nil)
+            btn._iconMode = false
         end
         btn._ringOnly = (ringOnly == true)
         btn:Hide()
@@ -645,9 +709,21 @@ local function EnsureMarkerFrame(existing, parent, size, level, badgeText, color
                 if existing.icon.SetVertexColor then existing.icon:SetVertexColor(mc[1], mc[2], mc[3], mc[4]) end
                 if existing.icon.Show then existing.icon:Show() end
             end
+            ApplyBadgeIcon(existing, size, nil)
             if existing.text and existing.text.Hide then existing.text:Hide() end
+            existing._iconMode = false
+        elseif hasIcon then
+            ApplyRingGeometry(existing, size, MapLines.MARKER_COLOR)
+            if existing.icon then
+                if existing.icon.SetVertexColor then existing.icon:SetVertexColor(0.08, 0.07, 0.05, 0.78) end
+                if existing.icon.Show then existing.icon:Show() end
+            end
+            ApplyBadgeIcon(existing, size, iconTexture, iconCrop)
+            if existing.text and existing.text.Hide then existing.text:Hide() end
+            existing._iconMode = true
         else
             HideRingGeometry(existing)
+            ApplyBadgeIcon(existing, size, nil)
             if existing.icon then
                 if existing.icon.SetVertexColor then existing.icon:SetVertexColor(mc[1], mc[2], mc[3], mc[4]) end
                 if existing.icon.Show then existing.icon:Show() end
@@ -656,6 +732,7 @@ local function EnsureMarkerFrame(existing, parent, size, level, badgeText, color
                 if badgeText ~= nil then existing.text:SetText(badgeText) end
                 if existing.text.Show then existing.text:Show() end
             end
+            existing._iconMode = false
         end
         existing._ringOnly = (ringOnly == true)
     end
@@ -1531,11 +1608,13 @@ local function RenderSingleMapMarker(self, mapFrame, markerField, m, container, 
     end
     local style = self:GetRouteStyle((m and m.kind) or defaultKind or self.routeKind)
     local ringOnly = (m and m.ringOnly == true) or (style.ringOnly == true)
-    local effectiveBase = ringOnly
+    local iconTexture = (not ringOnly) and ((m and m.iconTexture) or style.iconTexture) or nil
+    local iconCrop = (m and m.iconCrop ~= nil) and (m.iconCrop == true) or (style.iconCrop == true)
+    local effectiveBase = (ringOnly or iconTexture ~= nil)
         and ((baseSize == self.BATTLEFIELD_MARKER_SIZE) and self.BATTLEFIELD_RING_SIZE or self.WORLD_RING_SIZE)
         or (baseSize or self.WORLD_MARKER_SIZE)
     local mSize = effectiveBase / math.max(0.5, scale or 1)
-    marker = EnsureMarkerFrame(marker, container, mSize, level, (m and m.badge) or style.badge or "", style.markerColor, ringOnly)
+    marker = EnsureMarkerFrame(marker, container, mSize, level, (m and m.badge) or style.badge or "", style.markerColor, ringOnly, iconTexture, iconCrop)
     self[markerField] = marker
     if marker then
         ConfigureMarkerButton(marker, m.title, m.subtitle)
