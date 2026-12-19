@@ -687,6 +687,17 @@ local function FindFirstHostileHubOnPath(path, hubs, fromPos, toPos)
     return nil, nil, nil
 end
 
+local function SlicePath(path, startIdx, endIdx)
+    local out = {}
+    if type(path) ~= "table" or startIdx > endIdx then return out end
+    for i = startIdx, endIdx do
+        if path[i] then
+            out[#out + 1] = path[i]
+        end
+    end
+    return out
+end
+
 function TerrainPathfinder:AvoidHostileHubs(rawPath, fromPos, toPos, inst, faction, isGhost, engine, routeOpts, work, playerLevel)
     if isGhost == true or type(rawPath) ~= "table" or #rawPath < 2 then
         return rawPath
@@ -736,7 +747,12 @@ function TerrainPathfinder:AvoidHostileHubs(rawPath, fromPos, toPos, inst, facti
 
     local curPath = rawPath
     local MAX_AVOID_HOPS = 2
+    local MAX_TOTAL_PROBES = 12
+    local totalProbes = 0
     for _ = 1, MAX_AVOID_HOPS do
+        if totalProbes >= MAX_TOTAL_PROBES then
+            break
+        end
         local hitHub, firstIdx, lastIdx = FindFirstHostileHubOnPath(curPath, hubs, fromPos, toPos)
         if not hitHub then
             break
@@ -745,17 +761,51 @@ function TerrainPathfinder:AvoidHostileHubs(rawPath, fromPos, toPos, inst, facti
         local bestHits, bestPen, bestLen = curHits, curPen, math.huge
         local bestPath = nil
 
-        local pIn = curPath[math.max(1, firstIdx)] or fromPos
-        local pOut = curPath[math.min(#curPath, (lastIdx or firstIdx) + 1)] or toPos
-        local dx, dy = (pOut.x or toPos.x) - (pIn.x or fromPos.x), (pOut.y or toPos.y) - (pIn.y or fromPos.y)
+        local radius = hitHub.radius or 145
+        local anchorDist = radius + 160
+        local entryIdx = 1
+        for i = math.max(1, firstIdx - 1), 1, -1 do
+            if curPath[i] and Dist2D(curPath[i], hitHub) >= anchorDist then
+                entryIdx = i
+                break
+            end
+        end
+        local exitIdx = #curPath
+        for i = math.min(#curPath, (lastIdx or firstIdx) + 1), #curPath do
+            if curPath[i] and Dist2D(curPath[i], hitHub) >= anchorDist then
+                exitIdx = i
+                break
+            end
+        end
+        local localFrom = (entryIdx <= 1) and fromArg
+            or { instanceID = inst, x = curPath[entryIdx].x, y = curPath[entryIdx].y, z = curPath[entryIdx].z }
+        local localTo = (exitIdx >= #curPath) and toArg
+            or { instanceID = inst, x = curPath[exitIdx].x, y = curPath[exitIdx].y, z = curPath[exitIdx].z }
+        local prefix = (entryIdx > 1) and SlicePath(curPath, 1, entryIdx) or nil
+        local suffix = (exitIdx < #curPath) and SlicePath(curPath, exitIdx, #curPath) or nil
+        local isLocalSplice = (localFrom ~= fromArg) or (localTo ~= toArg)
+        local allowArcProbes = (not isLocalSplice) or (Dist2D(localFrom, localTo) <= 1400)
+
+        local function spliceDetour(legs)
+            local parts = {}
+            if prefix and #prefix >= 2 then parts[#parts + 1] = prefix end
+            for _, lp in ipairs(legs) do
+                if lp and #lp >= 2 then parts[#parts + 1] = lp end
+            end
+            if suffix and #suffix >= 2 then parts[#parts + 1] = suffix end
+            return StitchPaths(parts)
+        end
+
+        local pIn = curPath[math.max(1, firstIdx)] or localFrom
+        local pOut = curPath[math.min(#curPath, (lastIdx or firstIdx) + 1)] or localTo
+        local dx, dy = (pOut.x or localTo.x) - (pIn.x or localFrom.x), (pOut.y or localTo.y) - (pIn.y or localFrom.y)
         local len = math.sqrt(dx * dx + dy * dy)
         if len <= 1e-3 then
-            dx, dy = (toPos.x or 0) - (fromPos.x or 0), (toPos.y or 0) - (fromPos.y or 0)
+            dx, dy = (localTo.x or 0) - (localFrom.x or 0), (localTo.y or 0) - (localFrom.y or 0)
             len = math.sqrt(dx * dx + dy * dy)
         end
         local ux = (len > 1e-3) and (dx / len) or 1
         local uy = (len > 1e-3) and (dy / len) or 0
-        local radius = hitHub.radius or 145
 
         local function evalCandidate(candPath)
             local hits, pen = self:CountHostileIntersections(candPath, hubs, fromPos, toPos)
@@ -770,20 +820,35 @@ function TerrainPathfinder:AvoidHostileHubs(rawPath, fromPos, toPos, inst, facti
             return hits
         end
 
-        local sideDot = (hitHub.x - (pIn.x or fromPos.x)) * (-uy) + (hitHub.y - (pIn.y or fromPos.y)) * ux
+        local function routeDetourLeg(a, b)
+            local probeOpts = CopyRouteOpts(subOpts, b, a)
+            if isLocalSplice then
+                probeOpts.maxAbstractCost = math.max(1500, Dist2D(a, b) * 4.5)
+            end
+            return engine.Route(inst, a, b, probeOpts, work)
+        end
+
+        local sideDot = (hitHub.x - (pIn.x or localFrom.x)) * (-uy) + (hitHub.y - (pIn.y or localFrom.y)) * ux
         local firstSign = (sideDot > 0) and -1 or 1
         for _, sign in ipairs({ firstSign, -firstSign }) do
+            if totalProbes >= MAX_TOTAL_PROBES then break end
             local px, py = -uy * sign, ux * sign
             local sideClear = false
             for _, clearance in ipairs({ radius + 55, radius + 115 }) do
+                if totalProbes >= MAX_TOTAL_PROBES then break end
                 if work then work() end
                 local wp = snapPoint(hitHub.x + px * clearance, hitHub.y + py * clearance, px, py)
                 if wp then
-                    local leg1 = engine.Route(inst, fromArg, wp, CopyRouteOpts(subOpts, wp, fromArg), work)
-                    if work then work() end
-                    local leg2 = IsUsableRouteResult(leg1) and engine.Route(inst, wp, toArg, CopyRouteOpts(subOpts, toArg, wp), work) or nil
+                    totalProbes = totalProbes + 1
+                    local leg1 = routeDetourLeg(localFrom, wp)
+                    local leg2 = nil
+                    if IsUsableRouteResult(leg1) and totalProbes < MAX_TOTAL_PROBES then
+                        if work then work() end
+                        totalProbes = totalProbes + 1
+                        leg2 = routeDetourLeg(wp, localTo)
+                    end
                     if IsUsableRouteResult(leg1) and IsUsableRouteResult(leg2) then
-                        local stitched = StitchPaths({ leg1.path, leg2.path })
+                        local stitched = spliceDetour({ leg1.path, leg2.path })
                         if #stitched >= 2 and evalCandidate(stitched) == 0 then
                             sideClear = true
                             break
@@ -791,20 +856,29 @@ function TerrainPathfinder:AvoidHostileHubs(rawPath, fromPos, toPos, inst, facti
                     end
                 end
             end
-            if not sideClear then
+            if not sideClear and allowArcProbes and (totalProbes + 3) <= MAX_TOTAL_PROBES then
                 local arcDist = radius + 60
                 local span = radius * 0.65
                 if work then work() end
                 local wpA = snapPoint(hitHub.x - ux * span + px * arcDist, hitHub.y - uy * span + py * arcDist, px, py)
                 local wpB = wpA and snapPoint(hitHub.x + ux * span + px * arcDist, hitHub.y + uy * span + py * arcDist, px, py) or nil
                 if wpA and wpB then
-                    local leg1 = engine.Route(inst, fromArg, wpA, CopyRouteOpts(subOpts, wpA, fromArg), work)
-                    if work then work() end
-                    local leg2 = IsUsableRouteResult(leg1) and engine.Route(inst, wpA, wpB, CopyRouteOpts(subOpts, wpB, wpA), work) or nil
-                    if work then work() end
-                    local leg3 = IsUsableRouteResult(leg2) and engine.Route(inst, wpB, toArg, CopyRouteOpts(subOpts, toArg, wpB), work) or nil
+                    totalProbes = totalProbes + 1
+                    local leg1 = routeDetourLeg(localFrom, wpA)
+                    local leg2 = nil
+                    if IsUsableRouteResult(leg1) and totalProbes < MAX_TOTAL_PROBES then
+                        if work then work() end
+                        totalProbes = totalProbes + 1
+                        leg2 = routeDetourLeg(wpA, wpB)
+                    end
+                    local leg3 = nil
+                    if IsUsableRouteResult(leg2) and totalProbes < MAX_TOTAL_PROBES then
+                        if work then work() end
+                        totalProbes = totalProbes + 1
+                        leg3 = routeDetourLeg(wpB, localTo)
+                    end
                     if IsUsableRouteResult(leg1) and IsUsableRouteResult(leg2) and IsUsableRouteResult(leg3) then
-                        local stitched = StitchPaths({ leg1.path, leg2.path, leg3.path })
+                        local stitched = spliceDetour({ leg1.path, leg2.path, leg3.path })
                         if #stitched >= 2 then
                             evalCandidate(stitched)
                         end
@@ -1224,6 +1298,17 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
         co = coroutine.create(function()
             local res = resolveRawRoute()
             if IsUsableRouteResult(res) and not isGhost then
+                local previewNorm = TerrainPathfinder:NormalizePath(res.path, inst, wFrom, wTo)
+                if #previewNorm >= 2 and TerrainPathfinder.activeJob == job then
+                    TerrainPathfinder.activeDestKey = destKey
+                    TerrainPathfinder.activePath = previewNorm
+                    TerrainPathfinder.activeTo = wTo
+                    TerrainPathfinder.activeStyle = style
+                    TerrainPathfinder.activeOpts = opts
+                    if type(job.onReady) == "function" then
+                        job.onReady(previewNorm, false)
+                    end
+                end
                 local avoided = TerrainPathfinder:AvoidHostileHubs(res.path, wFrom, wTo, inst, faction, isGhost, engine, routeOpts, work, rawLevel)
                 if type(avoided) == "table" and #avoided >= 2 then
                     res.path = avoided
@@ -1561,6 +1646,12 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
                         end
                     end
                     if IsUsableRouteResult(res) and not isGhost and self.AvoidHostileHubs then
+                        if item.isOverlay and type(item.onReady) == "function" then
+                            local ovPreview = self:NormalizePath(res.path, inst, wFrom, wTo)
+                            if #ovPreview >= 2 then
+                                item.onReady(item.area, ovPreview)
+                            end
+                        end
                         local avoided = self:AvoidHostileHubs(res.path, wFrom, wTo, inst, item.faction, false, engine, bOpts, work, item.rawLevel)
                         if type(avoided) == "table" and #avoided >= 2 then
                             res = { state = res.state, path = avoided, yards = res.yards }

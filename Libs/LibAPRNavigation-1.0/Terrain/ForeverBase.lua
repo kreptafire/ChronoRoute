@@ -109,6 +109,7 @@ local function context(st, options, work)
         swimFactor = options.swimFactor,
         danger = options.danger, allowLifts = options.allowLifts ~= false,
         style = options.style, batch = options.batch,
+        maxAbstractCost = (type(options.maxAbstractCost) == "number" and options.maxAbstractCost > 0) and options.maxAbstractCost or nil,
     }
 end
 
@@ -1025,7 +1026,9 @@ local function abstract(ctx, startTile, startNodes, endTile, finishNodes, reject
             local cell = Data.Entrance(graphAt(ctx, key), index)
             if not cell then ctx.unavailable = true; return end
             local x, y = Data.Position(st, key, cell)
-            estimate = #finishNodes == 1 and sqrt((x - targetX) ^ 2 + (y - targetY) ^ 2) * min(0.8, ctx.minimum) or 0
+            local rawDist = sqrt((x - targetX) ^ 2 + (y - targetY) ^ 2)
+            if #finishNodes > 1 then rawDist = max(0, rawDist - 48) end
+            estimate = rawDist * min(0.8, ctx.minimum)
             estimates[id] = estimate
         end
         push(heap, id, score, score + estimate)
@@ -1042,6 +1045,7 @@ local function abstract(ctx, startTile, startNodes, endTile, finishNodes, reject
         ctx.work()
         local id, score, rank = pop(heap)
         if bestCost and rank > bestCost then break end
+        if ctx.maxAbstractCost and rank > ctx.maxAbstractCost then break end
         if score == distance[id] then
             local key, index = floor(id / 4096), id % 4096
             local graph = graphAt(ctx, key)
@@ -1062,7 +1066,7 @@ local function abstract(ctx, startTile, startNodes, endTile, finishNodes, reject
                             factor = max(danger(ctx, key, cell), nextCell and danger(ctx, nextKey, nextCell) or 1)
                         end
                         local cost = score + Data.Number(bytes, p + ctx.profileIndex, 3) * factor
-                        if not distance[to] or cost < distance[to] then
+                        if (not ctx.maxAbstractCost or cost <= ctx.maxAbstractCost) and (not distance[to] or cost < distance[to]) then
                             distance[to], parents[to] = cost, id
                             add(to, nextKey, nextIndex, cost)
                         end
@@ -1110,7 +1114,7 @@ local function refine(ctx, chain, initial, final, from, to, options, deferPrevie
             local p = point(ctx.st, tile, node)
             p.discrete = true
             append(raw, p)
-            if not deferPreview and not previewPublished and options.preview and attachedStart and #raw > 1
+            if not deferPreview and not previewPublished and options.preview and #raw > 1
                 and (i > 1 or final.parents[node]) then
                 previewPrefix(ctx, raw, #raw, startFloor, options)
                 previewPublished = true
@@ -1187,7 +1191,17 @@ function Engine.Route(world, from, to, options, work)
             -- A recorded height is only a candidate until it yields an
             -- attached route. The quick search proves both ends before previewing.
             local preferred = search(st, from, known, options, work, true)
-            if preferred.state == "ready" then
+            local acceptPreferred = (preferred.state == "ready")
+            if not acceptPreferred and preferred.state == "partial" and type(preferred.path) == "table" and #preferred.path >= 2 then
+                local lastPt = preferred.path[#preferred.path]
+                if lastPt and type(lastPt.x) == "number" and type(lastPt.y) == "number" then
+                    local ex, ey = lastPt.x - to.x, lastPt.y - to.y
+                    if (ex * ex + ey * ey) <= 225 then -- <= 15y: goal already attached cleanly
+                        acceptPreferred = true
+                    end
+                end
+            end
+            if acceptPreferred then
                 if options.passages then markPassages(st, preferred.path, work, options.plannedPassages) end
                 return preferred
             end

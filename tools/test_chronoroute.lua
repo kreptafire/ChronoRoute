@@ -25868,4 +25868,95 @@ do
     _G.CreateFrame = savedCF152
 end
 
+print("[Test 153] AvoidHostileHubs local-splice, early RequestPath publish, and ForeverBase partial-goal reuse")
+do
+    local CR = _G.ChronoRoute
+    local tp = assert(CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local net = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+
+    -- Case 1: AvoidHostileHubs local-splices around a hub on a 3000y cross-zone path (never re-routes global 0 <-> 3000)
+    local savedGetHubs = net.GetHostileHubs
+    local savedGetHaz = net.GetEliteHazards
+    local hubX, hubY, hubR = 1500, 0, 145
+    net.GetHostileHubs = function()
+        return { { id = "mock_hub", name = "Mock Hub", x = hubX, y = hubY, radius = hubR, instanceID = 1 } }
+    end
+    net.GetEliteHazards = function() return {} end
+
+    local longPath = {}
+    for i = 0, 30 do
+        longPath[#longPath + 1] = { x = i * 100, y = 0, instanceID = 1 }
+    end
+    local from153 = { x = 0, y = 0, instanceID = 1 }
+    local to153 = { x = 3000, y = 0, instanceID = 1 }
+    local seenEndpoints = {}
+    local mockEng153 = {
+        HasMap = function() return true end,
+        Height = function(_, p) return 100 end,
+        Route = function(_, a, b)
+            seenEndpoints[#seenEndpoints + 1] = { ax = a.x, bx = b.x }
+            return { state = "ready", path = { { x = a.x, y = a.y, instanceID = 1 }, { x = b.x, y = b.y, instanceID = 1 } } }
+        end,
+    }
+    local spliced = tp:AvoidHostileHubs(longPath, from153, to153, 1, "Alliance", false, mockEng153, {}, function() end, 59)
+    assertTrue(#seenEndpoints >= 2, "153a: AvoidHostileHubs must probe a detour around the hub")
+    for _, seg in ipairs(seenEndpoints) do
+        assertTrue(seg.ax >= 1000 and seg.ax <= 2000, "153a: Local splice start must stay near hub, got " .. tostring(seg.ax))
+        assertTrue(seg.bx >= 1000 and seg.bx <= 2000, "153a: Local splice end must stay near hub, got " .. tostring(seg.bx))
+    end
+    assertEq(tp:CountHostileIntersections(spliced, { { x = hubX, y = hubY, radius = hubR, instanceID = 1 } }, from153, to153), 0,
+        "153a: Spliced path must clear the hostile hub")
+    assertEq(spliced[1].x, 0, "153a: Spliced path must keep exact global start")
+    assertEq(spliced[#spliced].x, 3000, "153a: Spliced path must keep exact global end")
+
+    -- Case 2: RequestPath publishes raw smart path (isFinal=false) BEFORE AvoidHostileHubs runs, then final (isFinal=true)
+    local savedLib153 = _G.LibStub
+    local savedAvoid153 = tp.AvoidHostileHubs
+    local savedActive153 = tp.activeJob
+    local callOrder = {}
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then
+            return { ForeverNavigation = {
+                HasMap = function() return true end,
+                Height = function() return 100 end,
+                Route = function(_, a, b)
+                    return { state = "ready", path = { { x = a.x, y = a.y, instanceID = 1 }, { x = (a.x + b.x) * 0.5, y = 20, instanceID = 1 }, { x = b.x, y = b.y, instanceID = 1 } } }
+                end,
+            } }
+        end
+        return nil
+    end
+    tp.AvoidHostileHubs = function(_, rawP)
+        callOrder[#callOrder + 1] = "avoid_start"
+        return rawP
+    end
+    tp:ClearCache()
+    tp:RequestPath({ x = 200, y = 0, instanceID = 1 }, { x = 600, y = 0, instanceID = 1 }, { faction = "Alliance", level = 59 }, {}, function(_, isFinal)
+        callOrder[#callOrder + 1] = isFinal and "onReady_final" or "onReady_preview"
+    end)
+    local guard = 0
+    while tp.activeJob and guard < 10 do
+        tp:StepActiveJob(50)
+        guard = guard + 1
+    end
+    assertEq(callOrder[1], "onReady_preview", "153b: RequestPath must publish non-final smart path BEFORE AvoidHostileHubs")
+    assertEq(callOrder[2], "avoid_start", "153b: AvoidHostileHubs must run after early preview publish")
+    assertEq(callOrder[3], "onReady_final", "153b: Final onReady must fire after AvoidHostileHubs completes")
+
+    tp.AvoidHostileHubs = savedAvoid153
+    tp.activeJob = savedActive153
+    _G.LibStub = savedLib153
+    net.GetHostileHubs = savedGetHubs
+    net.GetEliteHazards = savedGetHaz
+
+    -- Case 3: ForeverBase Engine.Route source invariants (partial goal <=15y reuse + preview without attachedStart)
+    local fBase = assert(io.open("Libs/LibAPRNavigation-1.0/Terrain/ForeverBase.lua", "r"), "ForeverBase.lua required")
+    local baseSrc = fBase:read("*a")
+    fBase:close()
+    assertTrue(baseSrc:find("acceptPreferred", 1, true) ~= nil and baseSrc:find("<= 225", 1, true) ~= nil,
+        "153c: ForeverBase Engine.Route must reuse partial search results ending within 15y of goal")
+    assertEq(baseSrc:find("options.preview and attachedStart and #raw > 1", 1, true), nil,
+        "153c: ForeverBase refine must not gate previewPrefix on attachedStart")
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
