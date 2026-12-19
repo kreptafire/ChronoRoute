@@ -27070,16 +27070,32 @@ do
     local leaBoat = {
         isLeaMapsPin = true,
         IsShown = function() return true end,
-        data = { "TravelA", 22.0, 56.0, "Boat to Auberdine", "Stormwind Harbor" },
+        data = { "TravelA", 22.0, 56.0, "Boat to Auberdine", "Stormwind Harbor", nil, nil, nil, nil, nil, nil, 0, 1439 },
+    }
+    local leaFlight = {
+        isLeaMapsPin = true,
+        IsShown = function() return true end,
+        data = { "FlightA", 71.0, 72.0, "Stormwind, Elwynn", nil },
+    }
+    local ebfmNestedPin = {
+        shownIcon = { size = 30 },
+        IsShown = function() return true end,
+        data = { "Dungeon", 80.0, 20.0, "EBFM Nested Dungeon", "Dungeon" },
+    }
+    local ebfmLeaContainer = {
+        GetChildren = function() return ebfmNestedPin end,
     }
     local mockCanvas = {
-        GetChildren = function() return leaDungeon, leaBoat end,
+        GetChildren = function() return leaDungeon, leaBoat, leaFlight end,
     }
-    local function makeMockMap(mapID)
+    local mockBfmCanvas = {
+        GetChildren = function() return ebfmLeaContainer end,
+    }
+    local function makeMockMap(mapID, cvs)
         return {
             IsShown = function() return true end,
             GetMapID = function() return mapID end,
-            GetCanvas = function() return mockCanvas end,
+            GetCanvas = function() return cvs or mockCanvas end,
             EnumerateAllPins = function()
                 local pins = {}
                 local i = 0
@@ -27087,8 +27103,8 @@ do
             end,
         }
     end
-    _G.WorldMapFrame = makeMockMap(1453)
-    _G.BattlefieldMapFrame = makeMockMap(1453)
+    _G.WorldMapFrame = makeMockMap(1453, mockCanvas)
+    _G.BattlefieldMapFrame = makeMockMap(1453, mockBfmCanvas)
 
     local pois = mpr:CollectMapPOIs(_G.WorldMapFrame, 1453)
     local foundCat = {}
@@ -27162,6 +27178,39 @@ do
     local onTopPos = { x = mbWorld.loc.x + 5, y = mbWorld.loc.y, instanceID = mbWorld.loc.instanceID or 0, uiMapID = 1453, _isWorld = true }
     assertEq(mpr:CheckArrival(onTopPos), true, "160d: Direct proximity <= 14y must auto-complete POI")
     assertEq(mpr:HasActivePOI(), false, "160d: POI must clear after proximity arrival")
+
+    -- 160e: Clickable Leatrix POIs require Shift+Left-Click on WorldMapFrame; non-clickable still plain-click; Questie ignores Shift+Click; EBFM nested pins work
+    local okPlainDun, reasonPlainDun = mpr:HandleMapClick(_G.WorldMapFrame, 1453, 0.70, 0.30, 1000, 700, { shiftDown = false })
+    assertEq(okPlainDun, false, "160e: Plain Left-Click on clickable Leatrix Dungeon must NOT hijack Leatrix")
+    assertEq(reasonPlainDun, "requires_shift", "160e: Plain Left-Click reason must be requires_shift")
+    assertEq(mpr:HasActivePOI(), false, "160e: Plain Left-Click on Leatrix Dungeon must leave _activePOI nil")
+
+    local okPlainBoat, reasonPlainBoat = mpr:HandleMapClick(_G.WorldMapFrame, 1453, 0.22, 0.56, 1000, 700, { shiftDown = false })
+    assertEq(okPlainBoat, false, "160e: Plain Left-Click on clickable Leatrix TravelA (with map link d[13]) must NOT hijack Leatrix")
+    assertEq(reasonPlainBoat, "requires_shift", "160e: TravelA map link reason must be requires_shift")
+
+    local okShiftDun, statusShiftDun = mpr:HandleMapClick(_G.WorldMapFrame, 1453, 0.70, 0.30, 1000, 700, { shiftDown = true })
+    assertEq(okShiftDun, true, "160e: Shift+Left-Click on Leatrix Dungeon must route")
+    assertEq(statusShiftDun, "set", "160e: First Shift+Left-Click must set active POI")
+    assertEq(mpr:GetActivePOI().name, "The Stockade", "160e: Active POI must be The Stockade")
+    local okShiftTog, statusShiftTog = mpr:HandleMapClick(_G.WorldMapFrame, 1453, 0.70, 0.30, 1000, 700, { shiftDown = true })
+    assertEq(okShiftTog, true, "160e: Second Shift+Left-Click on Leatrix Dungeon must toggle off")
+    assertEq(statusShiftTog, "cleared", "160e: Second Shift+Left-Click must clear active POI")
+
+    local okPlainFP, statusPlainFP = mpr:HandleMapClick(_G.WorldMapFrame, 1453, 0.71, 0.72, 1000, 700, { shiftDown = false })
+    assertEq(okPlainFP, true, "160e: Plain Left-Click on non-clickable Leatrix FlightA must still route without Shift")
+    assertEq(statusPlainFP, "set", "160e: Non-clickable Leatrix FlightA must activate on plain click")
+    mpr:ClearTargetPOI("cleanup", true)
+
+    local okShiftMB, reasonShiftMB = mpr:HandleMapClick(_G.WorldMapFrame, 1453, 0.55, 0.60, 1000, 700, { shiftDown = true })
+    assertEq(okShiftMB, false, "160e: Shift+Left-Click on Questie Mailbox must NOT hijack Questie's Shift+Click hide/remove")
+    assertEq(reasonShiftMB, "none", "160e: Questie Shift+Click reason must be none")
+
+    local okBfmNested, statusBfmNested = mpr:HandleMapClick(_G.BattlefieldMapFrame, 1453, 0.80, 0.20, 1000, 700, { shiftDown = false })
+    assertEq(okBfmNested, true, "160e: EBFM nested Leatrix pin on BattlefieldMapFrame must be discovered and clickable")
+    assertEq(statusBfmNested, "set", "160e: EBFM nested pin must activate on plain click")
+    assertEq(mpr:GetActivePOI().name, "EBFM Nested Dungeon", "160e: Active POI must be EBFM Nested Dungeon")
+    mpr:ClearTargetPOI("cleanup", true)
 
     -- Restore globals & state
     _G.QuestieLoader = savedQL

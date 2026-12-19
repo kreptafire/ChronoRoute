@@ -175,6 +175,7 @@ function MapPOIRouting:BuildPOIRecord(spec)
         iconTexture = (type(spec.iconTexture) == "string" and spec.iconTexture ~= "") and spec.iconTexture or nil,
         npcID = spec.npcID,
         source = spec.source or "map",
+        requiresShift = (spec.requiresShift == true),
     }
 end
 
@@ -536,29 +537,64 @@ function MapPOIRouting:CollectMapPOIs(mapFrame, mapID)
     end
 
     -- 4. Leatrix Maps & EBFM Leatrix icon frames on canvas
+    local function isClickableLeatrixPin(pin, d)
+        if pin and pin.DungeonMaps ~= nil then
+            return true
+        end
+        if type(d[13]) == "number" and d[13] > 0 then
+            return true
+        end
+        local dType = d[1]
+        if dType == "Dungeon" or dType == "Raid" or dType == "Dunraid" or dType == "Arrow" then
+            return true
+        end
+        return false
+    end
+
+    local function scanLeatrixPin(pin)
+        if not pin or not IsFrameVisibleSafe(pin) or type(pin.data) ~= "table" then
+            return false
+        end
+        if pin.isLeaMapsPin ~= true and pin.shownIcon == nil then
+            return false
+        end
+        local d = pin.data
+        if type(d[1]) ~= "string" then
+            return false
+        end
+        local dType = d[1]
+        local facTag = dType:sub(-1)
+        local facOK = true
+        if dType:match("^Flight[AH]$") or dType:match("^Travel[AH]$") or dType:match("^Portal[AH]$") then
+            facOK = IsFactionCompatible(facTag, playerFaction)
+        end
+        if facOK and IsSafeNumber(d[2]) and IsSafeNumber(d[3]) then
+            local reqShift = isWorld and isClickableLeatrixPin(pin, d) or false
+            pushSpec({
+                mapID = mapID,
+                nx = d[2] / 100,
+                ny = d[3] / 100,
+                name = d[4],
+                subtitle = d[5],
+                rawType = dType,
+                source = "leatrix",
+                requiresShift = reqShift,
+            })
+        end
+        return true
+    end
+
     local canvas = mapFrame and ((mapFrame.GetCanvas and mapFrame:GetCanvas()) or (mapFrame.ScrollContainer and mapFrame.ScrollContainer.Child)) or nil
     if canvas and type(canvas.GetChildren) == "function" then
         local okC, children = pcall(function() return { canvas:GetChildren() } end)
         if okC and type(children) == "table" then
             for _, child in ipairs(children) do
-                if child and (child.isLeaMapsPin == true) and IsFrameVisibleSafe(child) and type(child.data) == "table" then
-                    local d = child.data
-                    local dType = tostring(d[1] or "")
-                    local facTag = dType:sub(-1)
-                    local facOK = true
-                    if dType:match("^Flight[AH]$") or dType:match("^Travel[AH]$") or dType:match("^Portal[AH]$") then
-                        facOK = IsFactionCompatible(facTag, playerFaction)
-                    end
-                    if facOK and IsSafeNumber(d[2]) and IsSafeNumber(d[3]) then
-                        pushSpec({
-                            mapID = mapID,
-                            nx = d[2] / 100,
-                            ny = d[3] / 100,
-                            name = d[4],
-                            subtitle = d[5],
-                            rawType = dType,
-                            source = "leatrix",
-                        })
+                if child and not scanLeatrixPin(child) and type(child.GetChildren) == "function" and not IsChronoRouteMarker(child) then
+                    local okSub, subChildren = pcall(function() return { child:GetChildren() } end)
+                    if okSub and type(subChildren) == "table" then
+                        for _, sub in ipairs(subChildren) do
+                            scanLeatrixPin(sub)
+                        end
                     end
                 end
             end
@@ -609,7 +645,7 @@ function MapPOIRouting:CollectMapPOIs(mapFrame, mapID)
     return out
 end
 
-function MapPOIRouting:FindPOIAtCursor(mapFrame, mapID, nx, ny, w, h, hitRadiusPx)
+function MapPOIRouting:FindPOIAtCursor(mapFrame, mapID, nx, ny, w, h, hitRadiusPx, clickOpts)
     if not IsSafeNumber(mapID) or not IsSafeNumber(nx) or not IsSafeNumber(ny)
         or not IsSafeNumber(w) or not IsSafeNumber(h) or w <= 10 or h <= 10
     then
@@ -618,19 +654,40 @@ function MapPOIRouting:FindPOIAtCursor(mapFrame, mapID, nx, ny, w, h, hitRadiusP
     if self:IsQuestPinUnderCursor(mapFrame, mapID, nx, ny, w, h, self.QUEST_EXCLUSION_RADIUS_PX) then
         return nil, "quest_pin"
     end
+    local shiftDown = (type(clickOpts) == "table" and clickOpts.shiftDown == true) or false
     local r = hitRadiusPx or ((mapFrame == _G.BattlefieldMapFrame) and self.BFM_HIT_RADIUS_PX or self.WORLD_HIT_RADIUS_PX)
     local bestDistSq = r * r
     local best = nil
+    local skippedShiftDistSq = r * r
+    local sawRequiresShift = false
     local candidates = self:CollectMapPOIs(mapFrame, mapID)
     for i = 1, #candidates do
         local c = candidates[i]
         local dSq = PixelDistSq(nx, ny, c.nx, c.ny, w, h)
-        if dSq <= bestDistSq then
-            bestDistSq = dSq
-            best = c
+        if shiftDown then
+            if (c.requiresShift == true or c.source == "leatrix") and dSq <= bestDistSq then
+                bestDistSq = dSq
+                best = c
+            end
+        else
+            if c.requiresShift == true then
+                if dSq <= skippedShiftDistSq then
+                    skippedShiftDistSq = dSq
+                    sawRequiresShift = true
+                end
+            elseif dSq <= bestDistSq then
+                bestDistSq = dSq
+                best = c
+            end
         end
     end
-    return best, best and "ok" or "none"
+    if best then
+        return best, "ok"
+    end
+    if (not shiftDown) and sawRequiresShift then
+        return nil, "requires_shift"
+    end
+    return nil, "none"
 end
 
 function MapPOIRouting:HasActivePOI()
@@ -837,8 +894,8 @@ function MapPOIRouting:InjectPOIStep(plan, snapshot)
     return plan
 end
 
-function MapPOIRouting:HandleMapClick(mapFrame, mapID, nx, ny, w, h)
-    local poi, reason = self:FindPOIAtCursor(mapFrame, mapID, nx, ny, w, h)
+function MapPOIRouting:HandleMapClick(mapFrame, mapID, nx, ny, w, h, clickOpts)
+    local poi, reason = self:FindPOIAtCursor(mapFrame, mapID, nx, ny, w, h, nil, clickOpts)
     if not poi then
         return false, reason
     end
@@ -884,27 +941,44 @@ function MapPOIRouting:InstallHooks()
     self._hookFrame = f
     pcall(f.RegisterEvent, f, "GLOBAL_MOUSE_DOWN")
     pcall(f.RegisterEvent, f, "GLOBAL_MOUSE_UP")
-    local downX, downY, downAt = nil, nil, nil
+    local downX, downY, downAt, downShift, downShiftPOI = nil, nil, nil, false, nil
     f:SetScript("OnEvent", function(_, event, button)
         if button ~= "LeftButton" then return end
         if event == "GLOBAL_MOUSE_DOWN" then
+            downShift = false
+            downShiftPOI = nil
             if IsFrameVisibleSafe(_G.WorldMapFrame) or IsFrameVisibleSafe(_G.BattlefieldMapFrame) then
+                if (_G.IsControlKeyDown and _G.IsControlKeyDown())
+                    or (_G.IsAltKeyDown and _G.IsAltKeyDown())
+                then
+                    downX, downY, downAt = nil, nil, nil
+                    return
+                end
                 if type(_G.GetCursorPosition) == "function" then
                     local ok, x, y = pcall(_G.GetCursorPosition)
                     if ok and IsSafeNumber(x) and IsSafeNumber(y) then
                         downX, downY = x, y
                         downAt = (_G.GetTime and _G.GetTime()) or 0
+                        downShift = (_G.IsShiftKeyDown and _G.IsShiftKeyDown() == true) or false
+                        if downShift then
+                            local mf, mID, nx, ny, w, h = ProbeSurfaceCursor(_G.WorldMapFrame)
+                            if not mf then
+                                mf, mID, nx, ny, w, h = ProbeSurfaceCursor(_G.BattlefieldMapFrame)
+                            end
+                            if mf and mID then
+                                downShiftPOI = MapPOIRouting:FindPOIAtCursor(mf, mID, nx, ny, w, h, nil, { shiftDown = true })
+                            end
+                        end
                     end
                 end
             else
                 downX, downY, downAt = nil, nil, nil
             end
         elseif event == "GLOBAL_MOUSE_UP" then
-            local sx, sy, st = downX, downY, downAt
-            downX, downY, downAt = nil, nil, nil
+            local sx, sy, st, wasShift, capturedPOI = downX, downY, downAt, downShift, downShiftPOI
+            downX, downY, downAt, downShift, downShiftPOI = nil, nil, nil, false, nil
             if not sx or not sy then return end
-            if (_G.IsShiftKeyDown and _G.IsShiftKeyDown())
-                or (_G.IsControlKeyDown and _G.IsControlKeyDown())
+            if (_G.IsControlKeyDown and _G.IsControlKeyDown())
                 or (_G.IsAltKeyDown and _G.IsAltKeyDown())
             then
                 return
@@ -922,12 +996,17 @@ function MapPOIRouting:InstallHooks()
                     end
                 end
             end
+            local isShift = (wasShift == true) or (_G.IsShiftKeyDown and _G.IsShiftKeyDown() == true) or false
+            if isShift and capturedPOI then
+                MapPOIRouting:ToggleTargetPOI(capturedPOI)
+                return
+            end
             local mapFrame, mapID, nx, ny, w, h = ProbeSurfaceCursor(_G.WorldMapFrame)
             if not mapFrame then
                 mapFrame, mapID, nx, ny, w, h = ProbeSurfaceCursor(_G.BattlefieldMapFrame)
             end
             if mapFrame and mapID then
-                MapPOIRouting:HandleMapClick(mapFrame, mapID, nx, ny, w, h)
+                MapPOIRouting:HandleMapClick(mapFrame, mapID, nx, ny, w, h, { shiftDown = isShift })
             end
         end
     end)
