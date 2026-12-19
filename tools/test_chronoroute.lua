@@ -29738,4 +29738,185 @@ do
     CR.lastSnapshot = savedSnap
 end
 
+-- =========================================================================
+-- Test 179: Passive Bag-Only Turn-Ins (Scourgestones & Bulk World Drops)
+-- =========================================================================
+print("[Test 179] Passive bag-only turn-ins (Scourgestones & bulk world drops)")
+do
+    local lc = assert(CR.Graph and CR.Graph.LiveCollapse, "179: LiveCollapse required")
+    local qg = assert(CR.Graph and CR.Graph.QuestGraph, "179: QuestGraph required")
+    local eb = assert(CR.EventBus, "179: EventBus required")
+    local cfg = CR.Config
+    cfg:Init()
+
+    -- 1. Required stack counts (including newly added Corruptor's Scourgestone = 1)
+    assertEq(lc.DIRECT_TURNIN_COUNTS[12840], 20, "179a: Minion's Scourgestone count must be 20")
+    assertEq(lc.DIRECT_TURNIN_COUNTS[12841], 10, "179a: Invader's Scourgestone count must be 10")
+    assertEq(lc.DIRECT_TURNIN_COUNTS[12843], 1, "179a: Corruptor's Scourgestone count must be 1")
+
+    -- 2. Classification checks (including non-dt Paladin class quest 8416 excluded)
+    assertEq(lc:IsPassiveBagTurninQuest(5402), true, "179b: 5402 must be passive bag turn-in")
+    assertEq(lc:IsPassiveBagTurninQuest(5510), true, "179b: 5510 must be passive bag turn-in")
+    assertEq(lc:IsPassiveBagTurninQuest(9127), true, "179b: 9127 Bone Fragments must be passive bag turn-in")
+    assertEq(lc:IsBagOnlyTurninQuest(5402), true, "179b: 5402 must be bag-only turn-in")
+    assertEq(lc:IsBagOnlyTurninQuest(7791), true, "179b: 7791 cloth donation must be bag-only turn-in")
+    assertEq(lc:IsPassiveBagTurninQuest(8416, { questID = 8416, name = "Inert Scourgestones", isDirectTurnin = false }), false, "179b: Paladin quest 8416 must NOT be passive bag turn-in")
+    assertEq(lc:IsBagOnlyTurninQuest(8416, { questID = 8416, name = "Inert Scourgestones", isDirectTurnin = false }), false, "179b: Paladin quest 8416 must NOT be bag-only")
+
+    local testQuests = {
+        [5402] = {
+            questID = 5402, name = "Minion's Scourgestones", minLevel = 50, questLevel = 55,
+            zoneMapID = 1422, isDirectTurnin = true, isRepeatable = true,
+            rewardRep = { { factionID = 529, amount = 25 } },
+            starters = { { uiMapID = 1422, mapX = 42.9, mapY = 84.5, npcID = 10840 } },
+            finishers = { { uiMapID = 1422, mapX = 42.9, mapY = 84.5, npcID = 10840 } },
+            objectives = { { index = 1, kind = "loot", itemID = 12840, locations = { { uiMapID = 1422, mapX = 50.0, mapY = 50.0 } } } },
+        },
+        [5403] = {
+            questID = 5403, name = "Invader's Scourgestones", minLevel = 50, questLevel = 55,
+            zoneMapID = 1422, isDirectTurnin = true, isRepeatable = true,
+            rewardRep = { { factionID = 529, amount = 25 } },
+            starters = { { uiMapID = 1422, mapX = 42.9, mapY = 84.5, npcID = 10840 } },
+            finishers = { { uiMapID = 1422, mapX = 42.9, mapY = 84.5, npcID = 10840 } },
+            objectives = { { index = 1, kind = "loot", itemID = 12841, locations = { { uiMapID = 1422, mapX = 52.0, mapY = 52.0 } } } },
+        },
+        [5404] = {
+            questID = 5404, name = "Corruptor's Scourgestones", minLevel = 50, questLevel = 55,
+            zoneMapID = 1422, isDirectTurnin = true, isRepeatable = true,
+            rewardRep = { { factionID = 529, amount = 25 } },
+            starters = { { uiMapID = 1422, mapX = 42.9, mapY = 84.5, npcID = 10840 } },
+            finishers = { { uiMapID = 1422, mapX = 42.9, mapY = 84.5, npcID = 10840 } },
+            objectives = { { index = 1, kind = "loot", itemID = 12843, locations = { { uiMapID = 1423, mapX = 40.0, mapY = 40.0 } } } },
+        },
+        [5510] = {
+            questID = 5510, name = "Corruptor's Scourgestones", minLevel = 50, questLevel = 55,
+            zoneMapID = 1423, isDirectTurnin = true, isRepeatable = true,
+            rewardRep = { { factionID = 529, amount = 25 } },
+            starters = { { uiMapID = 1423, mapX = 81.5, mapY = 59.3, npcID = 11039 } },
+            finishers = { { uiMapID = 1423, mapX = 81.5, mapY = 59.3, npcID = 11039 } },
+            objectives = { { index = 1, kind = "loot", itemID = 12843, locations = { { uiMapID = 1423, mapX = 40.0, mapY = 40.0 } } } },
+        },
+        [9127] = {
+            questID = 9127, name = "Bone Fragments", minLevel = 55, questLevel = 60,
+            zoneMapID = 1423, isDirectTurnin = true, isRepeatable = true,
+            rewardRep = { { factionID = 529, amount = 10 } },
+            starters = { { uiMapID = 1423, mapX = 81.5, mapY = 59.3 } },
+            finishers = { { uiMapID = 1423, mapX = 81.5, mapY = 59.3 } },
+            objectives = { { index = 1, kind = "loot", itemID = 22526, locations = { { uiMapID = 1423, mapX = 45.0, mapY = 45.0 } } } },
+        },
+        -- Non-repeatable Revered-gated Argent Dawn quest so gatedFactions[529] = true
+        [5507] = {
+            questID = 5507, name = "Mantles of the Dawn", minLevel = 55, questLevel = 60,
+            zoneMapID = 1423, isRepeatable = false,
+            minRep = { factionID = 529, value = 21000 },
+            starters = { { uiMapID = 1423, mapX = 81.5, mapY = 59.3 } },
+            finishers = { { uiMapID = 1423, mapX = 81.5, mapY = 59.3 } },
+            objectives = {},
+        },
+        -- Mock progression-unlock case: bag-only quest required once by non-repeatable storyline quest
+        [99801] = {
+            questID = 99801, name = "Minion's Scourgestones", minLevel = 50, questLevel = 55,
+            zoneMapID = 1422, isDirectTurnin = true, isRepeatable = true,
+            rewardRep = { { factionID = 529, amount = 25 } },
+            starters = { { uiMapID = 1422, mapX = 42.9, mapY = 84.5 } },
+            finishers = { { uiMapID = 1422, mapX = 42.9, mapY = 84.5 } },
+            objectives = { { index = 1, kind = "loot", itemID = 12840, locations = { { uiMapID = 1422, mapX = 50.0, mapY = 50.0 } } } },
+        },
+        [99802] = {
+            questID = 99802, name = "Storyline Follow-up", minLevel = 50, questLevel = 56,
+            zoneMapID = 1422, isRepeatable = false,
+            prereqAll = { 99801 },
+            starters = { { uiMapID = 1422, mapX = 42.9, mapY = 84.5 } },
+            finishers = { { uiMapID = 1422, mapX = 42.9, mapY = 84.5 } },
+            objectives = {},
+        },
+    }
+    local g = qg:New():BuildFromRecords(testQuests)
+    local repSnap = { [529] = 3000 }
+
+    -- 3. At 0 items (even with gatedFactions[529] = true): locked on obj and turnin
+    local snap0 = { level = 60, faction = "Alliance", activeQuests = {}, completedQuests = {}, reputations = repSnap, bagItems = {}, position = { uiMapID = 1422, mapX = 43, mapY = 84 } }
+    local c0 = lc:Collapse(g, snap0, { allowRepeatable = false })
+    assertEq(c0.nodeStates["obj:5402:1"].status, "locked", "179c: 5402 obj locked at 0/20")
+    assertEq(c0.nodeStates["turnin:5402"].status, "locked", "179c: 5402 turnin locked at 0/20")
+    assertEq(c0.nodeStates["obj:5403:1"].status, "locked", "179c: 5403 obj locked at 0/10")
+    assertEq(c0.nodeStates["turnin:5404"].status, "locked", "179c: 5404 turnin locked at 0/1")
+    assertEq(c0.nodeStates["turnin:5510"].status, "locked", "179c: 5510 turnin locked at 0/1")
+    assertEq(c0.nodeStates["obj:9127:1"].status, "locked", "179c: 9127 obj locked at 0/30")
+    assertEq(c0.nodeStates["turnin:9127"].status, "locked", "179c: 9127 turnin locked at 0/30")
+
+    -- 4. Partial stacks (19/20, 9/10, 29/30) MUST stay locked (never farm partial stacks!)
+    local snapPartial = {
+        level = 60, faction = "Alliance", activeQuests = {}, completedQuests = {}, reputations = repSnap,
+        bagItems = { [12840] = 19, [12841] = 9, [22526] = 29 },
+        position = { uiMapID = 1422, mapX = 43, mapY = 84 },
+    }
+    local cP = lc:Collapse(g, snapPartial, { allowRepeatable = false })
+    assertEq(cP.nodeStates["obj:5402:1"].status, "locked", "179d: 5402 obj must stay locked at 19/20")
+    assertEq(cP.nodeStates["turnin:5402"].status, "locked", "179d: 5402 turnin must stay locked at 19/20")
+    assertEq(cP.nodeStates["obj:5403:1"].status, "locked", "179d: 5403 obj must stay locked at 9/10")
+    assertEq(cP.nodeStates["turnin:5403"].status, "locked", "179d: 5403 turnin must stay locked at 9/10")
+    assertEq(cP.nodeStates["obj:9127:1"].status, "locked", "179d: 9127 obj must stay locked at 29/30")
+    assertEq(cP.nodeStates["turnin:9127"].status, "locked", "179d: 9127 turnin must stay locked at 29/30")
+
+    -- 5. Full stacks -> turnin READY, obj STILL locked; stays READY after first completion
+    local snapFull = {
+        level = 60, faction = "Alliance", activeQuests = {}, completedQuests = {},
+        completedRepeatableQuests = { [5402] = true },
+        reputations = repSnap,
+        bagItems = { [12840] = 20, [12841] = 10, [12843] = 1, [22526] = 30 },
+        position = { uiMapID = 1422, mapX = 43, mapY = 84 },
+    }
+    local cFull = lc:Collapse(g, snapFull, { allowRepeatable = false })
+    assertEq(cFull.nodeStates["obj:5402:1"].status, "locked", "179e: 5402 obj stays locked at 20/20")
+    assertEq(cFull.nodeStates["turnin:5402"].status, "ready", "179e: 5402 turnin ready at 20/20 even after repeatable completed")
+    assertEq(cFull.nodeStates["obj:5403:1"].status, "locked", "179e: 5403 obj stays locked at 10/10")
+    assertEq(cFull.nodeStates["turnin:5403"].status, "ready", "179e: 5403 turnin ready at 10/10")
+    assertEq(cFull.nodeStates["turnin:5404"].status, "ready", "179e: 5404 turnin ready at 1/1")
+    assertEq(cFull.nodeStates["turnin:5510"].status, "ready", "179e: 5510 turnin ready at 1/1")
+    assertEq(cFull.nodeStates["obj:9127:1"].status, "locked", "179e: 9127 obj stays locked at 30/30")
+    assertEq(cFull.nodeStates["turnin:9127"].status, "ready", "179e: 9127 turnin ready at 30/30")
+
+    -- 6. Progression-unlock exception: 99801 is required once by 99802
+    assertEq(c0.nodeStates["obj:99801:1"].status, "ready", "179f: progression-required bag-only quest 99801 must be routable before first completion")
+    local snapProgDone = {
+        level = 60, faction = "Alliance", activeQuests = {}, completedQuests = {},
+        completedRepeatableQuests = { [99801] = true },
+        reputations = repSnap, bagItems = {}, position = { uiMapID = 1422, mapX = 43, mapY = 84 },
+    }
+    local cProgDone = lc:Collapse(g, snapProgDone, { allowRepeatable = false })
+    assertEq(cProgDone.nodeStates["obj:99801:1"].status, "locked", "179f: 99801 reverts to locked once progression requirement satisfied")
+    assertEq(cProgDone.nodeStates["obj:99801:1"].reason, "bag_only_turnin_no_bags", "179f: 99801 locked reason must be bag_only_turnin_no_bags")
+
+    -- 7. Explicit target and reputation preset still allow farming 5402
+    local cTarget = lc:Collapse(g, snap0, { targetSet = { [5402] = true } })
+    assertEq(cTarget.nodeStates["obj:5402:1"].status, "ready", "179g: Explicit target allows farming 5402")
+    local cRep = lc:Collapse(g, snap0, { allowRepeatable = true })
+    assertEq(cRep.nodeStates["obj:5402:1"].status, "ready", "179g: Reputation preset (allowRepeatable) allows farming 5402")
+
+    -- 8. ComputeQuestBagSignature: identical for 0, 1, 19; changes at 20 even if repeatable completed
+    local savedRepFn = cfg.IsRepeatableCompleted
+    local savedPreset = cfg:Get("autoPreset")
+    cfg.IsRepeatableCompleted = function(_, qID) return qID == 5402 end
+    cfg:Set("autoPreset", "leveling")
+    local mockPlan = { graph = g, orderedNodes = {} }
+    local function sigFor(count)
+        return eb:ComputeQuestBagSignature(mockPlan, {
+            level = 60, faction = "Alliance", activeQuests = {}, completedQuests = {},
+            bagItems = { [12840] = count },
+            position = { uiMapID = 1422, mapX = 43, mapY = 84 },
+        })
+    end
+    local s0 = sigFor(0)
+    local s1 = sigFor(1)
+    local s19 = sigFor(19)
+    local s20 = sigFor(20)
+    assertEq(s0, s1, "179h: bag signature unchanged from 0 to 1 Minion's Scourgestone")
+    assertEq(s1, s19, "179h: bag signature unchanged from 1 to 19 Minion's Scourgestones")
+    assertTrue(s19 ~= s20, "179h: bag signature must change at 19 -> 20 Minion's Scourgestones even after repeatable completed")
+
+    cfg.IsRepeatableCompleted = savedRepFn
+    cfg:Set("autoPreset", savedPreset)
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

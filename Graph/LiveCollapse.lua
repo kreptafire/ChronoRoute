@@ -35,6 +35,7 @@ LiveCollapse.DIRECT_TURNIN_COUNTS = {
     [20404] = 10, -- Encrypted Twilight Text
     [12840] = 20, -- Minion's Scourgestone
     [12841] = 10, -- Invader's Scourgestone
+    [12843] = 1,  -- Corruptor's Scourgestone
     [22525] = 30, -- Crypt Fiend Parts
     [22526] = 30, -- Bone Fragments
     [22527] = 30, -- Core of Elements
@@ -84,6 +85,20 @@ LiveCollapse.PVP_QUEST_IDS = {
 
 LiveCollapse._pvpQuestCache = {}
 
+LiveCollapse.PASSIVE_BAG_TURNIN_QUEST_IDS = {
+    -- Argent Dawn Scourgestone turn-ins (passively accumulate in bags; turn in on full stack)
+    [5402] = true, [5403] = true, [5404] = true, -- Chillwind Camp
+    [5406] = true, [5407] = true, [5408] = true, -- Bulwark
+    [5508] = true, [5509] = true, [5510] = true, -- Light's Hope Chapel
+    -- Bulk world-drop passive repeatable turn-ins
+    [8319] = true, -- Encrypted Twilight Texts (10x 20404)
+    [9125] = true, -- Crypt Fiend Parts (30x 22525)
+    [9127] = true, -- Bone Fragments (30x 22526)
+    [9129] = true, -- Core of Elements (30x 22527)
+    [9132] = true, -- Dark Iron Scraps (30x 22528)
+    [9137] = true, -- Savage Fronds (30x 22529)
+}
+
 function LiveCollapse:IsClothDonationQuest(qID, rec)
     if type(qID) == "number" and self.CLOTH_DONATION_QUEST_IDS[qID] then
         return true
@@ -95,6 +110,22 @@ function LiveCollapse:IsClothDonationQuest(qID, rec)
         end
     end
     return false
+end
+
+function LiveCollapse:IsPassiveBagTurninQuest(qID, rec)
+    if type(qID) == "number" and self.PASSIVE_BAG_TURNIN_QUEST_IDS[qID] then
+        return true
+    end
+    if rec and rec.isDirectTurnin == true and type(rec.name) == "string" then
+        if rec.name:lower():find("scourgestones$") ~= nil then
+            return true
+        end
+    end
+    return false
+end
+
+function LiveCollapse:IsBagOnlyTurninQuest(qID, rec)
+    return self:IsClothDonationQuest(qID, rec) or self:IsPassiveBagTurninQuest(qID, rec)
 end
 
 function LiveCollapse:HasAllDirectTurninItemsInBags(rec, snapshot)
@@ -616,6 +647,54 @@ function LiveCollapse:Collapse(graph, snapshot, options)
         end
     end
 
+    local function IsRepeatableAlreadyDone(qID)
+        if snapshot and snapshot.completedRepeatableQuests and snapshot.completedRepeatableQuests[qID] == true then
+            return true
+        end
+        if CR.Config and CR.Config.IsRepeatableCompleted and CR.Config:IsRepeatableCompleted(qID) == true then
+            return true
+        end
+        return false
+    end
+
+    -- Track quests required at least once to unlock an uncompleted non-repeatable, non-bag-only quest
+    local requiredForProgression = {}
+    for depID, depRec in pairs(eligibleQuests) do
+        if depRec
+            and not depRec.isRepeatable
+            and not self:IsBagOnlyTurninQuest(depID, depRec)
+            and not IsQuestHidden(depID, depRec, options)
+            and not (depRec.isSeasonalEvent and not options.allowSeasonalEvents)
+        then
+            for _, preID in ipairs(depRec.prereqAll or {}) do
+                if not IsCompleted(preID, snapshot) and not IsRepeatableAlreadyDone(preID) then
+                    requiredForProgression[preID] = true
+                end
+            end
+            if depRec.parentQuestID
+                and not IsCompleted(depRec.parentQuestID, snapshot)
+                and not IsRepeatableAlreadyDone(depRec.parentQuestID)
+            then
+                requiredForProgression[depRec.parentQuestID] = true
+            end
+            local anyList = depRec.prereqAny
+            if anyList and #anyList > 0 then
+                local anyMet = false
+                for _, preID in ipairs(anyList) do
+                    if IsCompleted(preID, snapshot) or IsRepeatableAlreadyDone(preID) then
+                        anyMet = true
+                        break
+                    end
+                end
+                if not anyMet then
+                    for _, preID in ipairs(anyList) do
+                        requiredForProgression[preID] = true
+                    end
+                end
+            end
+        end
+    end
+
     local unlocksGatedByQuest = {}
     local function UnlocksGatedFaction(qID, rec)
         local cached = unlocksGatedByQuest[qID]
@@ -661,7 +740,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                 return false
             end
         end
-        if self:IsClothDonationQuest(rec.questID, rec) then
+        if self:IsBagOnlyTurninQuest(rec.questID, rec) then
             return self:HasAllDirectTurninItemsInBags(rec, snapshot)
         end
         local pMap = snapshot and snapshot.position and snapshot.position.uiMapID
@@ -696,16 +775,6 @@ function LiveCollapse:Collapse(graph, snapshot, options)
         return allReady or anyLocatedBagProg
     end
 
-    local function IsRepeatableAlreadyDone(qID)
-        if snapshot and snapshot.completedRepeatableQuests and snapshot.completedRepeatableQuests[qID] == true then
-            return true
-        end
-        if CR.Config and CR.Config.IsRepeatableCompleted and CR.Config:IsRepeatableCompleted(qID) == true then
-            return true
-        end
-        return false
-    end
-
     local function checkDirectTurninGate(qID, rec, isExplicitTarget)
         if rec.isSeasonalEvent and not options.allowSeasonalEvents and not isExplicitTarget then
             return false, "seasonal_event", false
@@ -717,11 +786,18 @@ function LiveCollapse:Collapse(graph, snapshot, options)
         if UsesNonRoutableRepeatableItem(rec) and not isExplicitTarget then
             return false, "utility_repeatable_skipped", false
         end
-        if rec.isRepeatable and IsRepeatableAlreadyDone(qID) and not options.allowRepeatable and not isExplicitTarget then
+        local isPassiveBag = self:IsPassiveBagTurninQuest(qID, rec)
+        local isBagOnly = self:IsBagOnlyTurninQuest(qID, rec)
+        local bagProg = hasLocalDirectTurninBagProgress(rec)
+        if rec.isRepeatable and IsRepeatableAlreadyDone(qID)
+            and not options.allowRepeatable and not isExplicitTarget
+            and not (isPassiveBag and bagProg)
+        then
             return false, "repeatable_already_completed", false
         end
-        local bagProg = hasLocalDirectTurninBagProgress(rec)
-        if rec.isRepeatable and not options.allowRepeatable and not isExplicitTarget and not UnlocksGatedFaction(qID, rec) and not bagProg then
+        if rec.isRepeatable and not options.allowRepeatable and not isExplicitTarget
+            and not (isBagOnly and requiredForProgression[qID]) and not UnlocksGatedFaction(qID, rec) and not bagProg
+        then
             return false, "repeatable_skipped", false
         end
         local ok, reason = ArePrereqsMet(rec, snapshot)
@@ -920,12 +996,17 @@ end
             else
                 local isExplicitTarget = options.targetSet and options.targetSet[qID]
                 local isClothDonation = self:IsClothDonationQuest(qID, rec)
-                local restrictCloth = isClothDonation and not isExplicitTarget and not options.allowClothDonations
+                local isBagOnly = self:IsBagOnlyTurninQuest(qID, rec)
+                local isProgRequired = requiredForProgression[qID] == true
+                local restrictBagOnly = isBagOnly and not isProgRequired and not isExplicitTarget
+                    and not options.allowRepeatable
+                    and not (isClothDonation and options.allowClothDonations)
+                local bagOnlyReason = isClothDonation and "cloth_donation_no_bags" or "bag_only_turnin_no_bags"
                 if rec.isDirectTurnin then
                     if node.kind == "pickup" then
                         local ok, gateReason = checkDirectTurninGate(qID, rec, isExplicitTarget)
-                        if restrictCloth and not self:HasAllDirectTurninItemsInBags(rec, snapshot) then
-                            ok, gateReason = false, "cloth_donation_no_bags"
+                        if restrictBagOnly and not self:HasAllDirectTurninItemsInBags(rec, snapshot) then
+                            ok, gateReason = false, bagOnlyReason
                         end
                         if not ok then
                             state.status = "locked"
@@ -937,10 +1018,10 @@ end
                         end
                     elseif node.kind == "objective" then
                         local ok, gateReason, hasBagProg = checkDirectTurninGate(qID, rec, isExplicitTarget)
-                        if restrictCloth then
-                            -- Never route to farm cloth for donation quests in Auto mode
+                        if restrictBagOnly then
+                            -- Never route to farm cloth donations or passive bulk turn-ins in Auto mode
                             state.status = "locked"
-                            state.reason = "cloth_donation_no_bags"
+                            state.reason = bagOnlyReason
                             lockedNodes[#lockedNodes + 1] = node
                         elseif not ok then
                             state.status = "locked"
@@ -967,8 +1048,8 @@ end
                         end
                     elseif node.kind == "turnin" then
                         local ok, gateReason, hasBagProg = checkDirectTurninGate(qID, rec, isExplicitTarget)
-                        if restrictCloth and not self:HasAllDirectTurninItemsInBags(rec, snapshot) then
-                            ok, gateReason = false, "cloth_donation_no_bags"
+                        if restrictBagOnly and not self:HasAllDirectTurninItemsInBags(rec, snapshot) then
+                            ok, gateReason = false, bagOnlyReason
                         end
                         if not ok then
                             state.status = "locked"

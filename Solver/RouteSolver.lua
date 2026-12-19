@@ -2554,14 +2554,14 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                 local lcRef = CR.Graph and CR.Graph.LiveCollapse
                 local isBlockedPvP = strictOutdoor and (not allowPvPCfg) and lcRef and lcRef.IsPvPQuestRecord
                     and lcRef:IsPvPQuestRecord(pNode.questID, rec, nil)
-                local isBlockedCloth = strictOutdoor and rec and lcRef and lcRef.IsClothDonationQuest
-                    and lcRef:IsClothDonationQuest(pNode.questID, rec)
+                local isBlockedBagOnly = strictOutdoor and rec and lcRef and lcRef.IsBagOnlyTurninQuest
+                    and lcRef:IsBagOnlyTurninQuest(pNode.questID, rec)
                 local skipStrict = (strictOutdoor and rec and (
                     (rec.isDungeon and not isRelevantDungeonPickup)
                     or rec.isRepeatable
                     or isSkippedGrey
                     or isBlockedPvP
-                    or isBlockedCloth
+                    or isBlockedBagOnly
                 )) or isDeferredClass
                 if st and not st.suppressed and rec and pLoc and not skipStrict then
                     if isRelevantDungeonPickup then
@@ -5921,7 +5921,7 @@ function RouteSolver:ExpandLookaheadHorizon(candidateNodes, seenNode, nodeMacroB
             if not allowPvPCfg and lcRef.IsPvPQuestRecord and lcRef:IsPvPQuestRecord(qID, rec, nil) then
                 return false
             end
-            if lcRef.IsClothDonationQuest and lcRef:IsClothDonationQuest(qID, rec) then
+            if lcRef.IsBagOnlyTurninQuest and lcRef:IsBagOnlyTurninQuest(qID, rec) then
                 return false
             end
         end

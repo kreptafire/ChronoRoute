@@ -1937,14 +1937,23 @@ local function ComputeQuestBagSignature(plan, snapshot, collectLiveObjs)
     local activeQuests = snapshot and snapshot.activeQuests
     local function recordDirectTurninItems(rec)
         if not (rec and rec.isDirectTurnin and lc and lc.GetBagItemCount) then return end
+        local isBagOnly = lc.IsBagOnlyTurninQuest and lc:IsBagOnlyTurninQuest(rec.questID, rec)
         for _, ob in ipairs(rec.objectives or {}) do
             if type(ob.itemID) == "number" and ob.itemID > 0 then
-                local key = "d:" .. tostring(ob.itemID)
-                if not sigSeen[key] then
-                    sigSeen[key] = true
-                    local have = lc:GetBagItemCount(ob.itemID, snapshot) or 0
-                    local need = (lc.GetRequiredItemCount and lc:GetRequiredItemCount(ob, rec)) or tonumber(ob.itemCount) or 1
-                    sigParts[#sigParts + 1] = key .. ":" .. tostring(math.min(have, need)) .. "/" .. tostring(need)
+                local have = lc:GetBagItemCount(ob.itemID, snapshot) or 0
+                local need = (lc.GetRequiredItemCount and lc:GetRequiredItemCount(ob, rec)) or tonumber(ob.itemCount) or 1
+                if isBagOnly then
+                    local key = "db:" .. tostring(ob.itemID) .. ":" .. tostring(need)
+                    if not sigSeen[key] then
+                        sigSeen[key] = true
+                        sigParts[#sigParts + 1] = key .. ":" .. (have >= need and "1" or "0")
+                    end
+                else
+                    local key = "d:" .. tostring(ob.itemID)
+                    if not sigSeen[key] then
+                        sigSeen[key] = true
+                        sigParts[#sigParts + 1] = key .. ":" .. tostring(math.min(have, need)) .. "/" .. tostring(need)
+                    end
                 end
             end
         end
@@ -2021,8 +2030,10 @@ local function ComputeQuestBagSignature(plan, snapshot, collectLiveObjs)
                 local qID = zoneList[i]
                 if not seenQuests[qID] and not (activeQuests and activeQuests[qID]) then
                     local rec = plan.graph.quests[qID]
+                    local isPassiveBag = lc and lc.IsPassiveBagTurninQuest and lc:IsPassiveBagTurninQuest(qID, rec)
                     local skipDoneRep = rec and rec.isRepeatable == true
                         and not allowRepWatch
+                        and not isPassiveBag
                         and CR.Config and CR.Config.IsRepeatableCompleted
                         and CR.Config:IsRepeatableCompleted(qID) == true
                     if rec and not skipDoneRep then
@@ -2081,6 +2092,10 @@ local function ComputeQuestBagSignature(plan, snapshot, collectLiveObjs)
     end
 
     return itemSig, table.concat(objParts, ","), table.concat(finParts, ","), liveObjsMap
+end
+
+function EventBus:ComputeQuestBagSignature(plan, snapshot, collectLiveObjs)
+    return ComputeQuestBagSignature(plan, snapshot, collectLiveObjs)
 end
 
 function EventBus:GetOrBuildGraph(snapshot, options)
