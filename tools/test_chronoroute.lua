@@ -25677,4 +25677,195 @@ do
     ml.worldPool, ml.battlefieldPool, ml.minimapPool = savedPool[7], savedPool[8], savedPool[9]
 end
 
+print("[Test 152] Live taxi spline recording (Classic timing race, multi-hop split & lazy fallback) for Mount Hyjal")
+do
+    local CR = _G.ChronoRoute
+    local eb = assert(CR.EventBus, "EventBus required")
+    local net = assert(CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+
+    local savedGetTime = _G.GetTime
+    local savedUnitOnTaxi = _G.UnitOnTaxi
+    local savedNumTaxi = _G.NumTaxiNodes
+    local savedTaxiName = _G.TaxiNodeName
+    local savedTaxiType = _G.TaxiNodeGetType
+    local savedGetNumRoutes = _G.GetNumRoutes
+    local savedTaxiGetSlot = _G.TaxiGetNodeSlot
+    local savedUnitFaction = _G.UnitFactionGroup
+    local savedGetPos = cap.GetPosition
+    local savedObsDB = CR.Config.db and CR.Config.db.observedFlightPaths
+    local savedObsChar = CR.Config.charDb and CR.Config.charDb.observedFlightPaths
+    local savedDurDB = CR.Config.db and CR.Config.db.observedFlightDurations
+    local savedDurChar = CR.Config.charDb and CR.Config.charDb.observedFlightDurations
+    local savedKnown = CR.Config.charDb and CR.Config.charDb.knownFlightNodes
+    local savedTopo = CR.Config.db and CR.Config.db.observedFlightTopology
+    local savedFlightStart = eb._activeFlightStart
+    local savedPending = eb._pendingTaxiFlight
+    local savedAwaiting = eb._awaitingTaxiStart
+    local savedLastMapOrig = eb._lastTaxiMapOrigin
+    local savedWasInTransit = eb._wasInTransit
+    local savedLastSlots = net._lastTaxiSlotNodeID
+    local savedLastOrig = net._lastTaxiOriginNodeID
+    local savedEbFrame152 = eb.frame
+    local savedCF152 = _G.CreateFrame
+    if not eb.frame then
+        _G.CreateFrame = function()
+            local f = { _scripts = {} }
+            function f:RegisterEvent() end
+            function f:RegisterUnitEvent() end
+            function f:SetScript(k, v) self._scripts[k] = v end
+            function f:GetScript(k) return self._scripts[k] end
+            return f
+        end
+        if eb.EnsureEventFrame then eb:EnsureEventFrame() end
+    end
+    local onEvent152 = assert(eb.frame and eb.frame:GetScript("OnEvent"), "152: EventBus OnEvent handler required")
+
+    CR.Config.db.observedFlightPaths = {}
+    CR.Config.charDb.observedFlightPaths = {}
+    CR.Config.db.observedFlightDurations = {}
+    CR.Config.charDb.observedFlightDurations = {}
+    CR.Config.charDb.knownFlightNodes = {}
+    CR.Config.db.observedFlightTopology = {}
+    eb._activeFlightStart = nil
+    eb._pendingTaxiFlight = nil
+    eb._awaitingTaxiStart = nil
+    eb._lastTaxiMapOrigin = nil
+    eb._wasInTransit = nil
+
+    local n559 = assert(net.FLIGHT_NODES[559], "Hyjal 559 required")
+    local n3242 = assert(net.FLIGHT_NODES[3242], "Hyjal 3242 required")
+    local n52 = assert(net.FLIGHT_NODES[52], "Everlook 52 required")
+
+    local fakeTime = 1000
+    local fakePos = { x = n559.x, y = n559.y, instanceID = 1, _isWorld = true }
+    _G.GetTime = function() return fakeTime end
+    _G.UnitFactionGroup = function() return "Alliance" end
+    cap.GetPosition = function() return fakePos end
+
+    -- Case 1: Classic timing race (PLAYER_CONTROL_LOST fires while UnitOnTaxi == false)
+    local slots152 = {
+        { id = 559,  name = n559.name,  t = "CURRENT" },
+        { id = 3242, name = n3242.name, t = "REACHABLE" },
+        { id = 52,   name = n52.name,   t = "REACHABLE" },
+    }
+    _G.NumTaxiNodes = function() return #slots152 end
+    _G.TaxiNodeName = function(i) return slots152[i] and slots152[i].name end
+    _G.TaxiNodeGetType = function(i) return slots152[i] and slots152[i].t end
+    _G.GetNumRoutes = function(slot)
+        if slot == 2 then return 1 end
+        if slot == 3 then return 2 end
+        return 0
+    end
+    _G.TaxiGetNodeSlot = function(slot, hop, isSrc)
+        if slot == 2 then return isSrc and 1 or 2 end
+        if slot == 3 then
+            if hop == 1 then return isSrc and 1 or 2 end
+            if hop == 2 then return isSrc and 2 or 3 end
+        end
+        return nil
+    end
+
+    local _, _, curID = net:ObserveTaxiMap()
+    assertEq(curID, 559, "152a: ObserveTaxiMap must detect Summit of Eternity (559)")
+    assertEq(net._lastTaxiSlotNodeID[2], 3242, "152a: Slot 2 must map to Tainted Foothills (3242)")
+    assertEq(net._lastTaxiOriginNodeID, 559, "152a: _lastTaxiOriginNodeID must cache 559")
+
+    eb:OnTakeTaxiNode(2)
+    assertTrue(eb._pendingTaxiFlight ~= nil and eb._pendingTaxiFlight.originNodeID == 559 and eb._pendingTaxiFlight.destNodeID == 3242,
+        "152a: OnTakeTaxiNode must record pending 559->3242 flight")
+
+    -- Simulate Classic PLAYER_CONTROL_LOST while UnitOnTaxi is still false
+    _G.UnitOnTaxi = function() return false end
+    onEvent152(eb.frame, "PLAYER_CONTROL_LOST")
+    assertTrue(eb._awaitingTaxiStart ~= nil and eb._awaitingTaxiStart.originNodeID == 559,
+        "152a: PLAYER_CONTROL_LOST before UnitOnTaxi=true must arm _awaitingTaxiStart")
+
+    -- Now UnitOnTaxi flips true shortly after takeoff and samples Hyjal spline points
+    _G.UnitOnTaxi = function() return true end
+    fakeTime = 1004
+    fakePos = { x = 4980, y = -3180, instanceID = 1, _isWorld = true }
+    assertEq(eb:SampleActiveFlightPosition(fakePos), true, "152a: First airborne sample must lazy-init _activeFlightStart and record pt")
+    fakeTime = 1032
+    fakePos = { x = 4680, y = -2960, instanceID = 1, _isWorld = true }
+    assertEq(eb:SampleActiveFlightPosition(fakePos), true, "152a: Second airborne sample must append spline vertex")
+    fakeTime = 1048
+    fakePos = { x = n3242.x, y = n3242.y, instanceID = 1, _isWorld = true }
+    eb:OnTransitEnded(fakePos)
+
+    local rec152 = CR.Config.db.observedFlightPaths["559->3242"]
+    assertTrue(rec152 ~= nil and rec152.i == 1 and rec152.s == 48 and type(rec152.p) == "table" and #rec152.p >= 6,
+        "152a: Hyjal 559->3242 spline and 48s duration must be recorded in account SavedVariables")
+    assertTrue(CR.Config.charDb.observedFlightPaths["559->3242"] ~= nil,
+        "152a: Hyjal 559->3242 spline must also persist in char SavedVariables")
+    assertEq(CR.Config.db.observedFlightDurations["559->3242"], 48, "152a: Duration 48s must be recorded")
+    assertTrue(net:GetDirectFlightEdge(559, 3242) == CR.Config.charDb.observedFlightPaths["559->3242"],
+        "152a: GetDirectFlightEdge must immediately serve recorded Hyjal spline")
+
+    -- Case 2: Multi-hop Hyjal flight (559 -> 3242 -> 52) splits into two direct splines, no fake 559->52 shortcut
+    CR.Config.db.observedFlightPaths = {}
+    CR.Config.charDb.observedFlightPaths = {}
+    CR.Config.db.observedFlightDurations = {}
+    CR.Config.charDb.observedFlightDurations = {}
+    fakeTime = 2000
+    fakePos = { x = n559.x, y = n559.y, instanceID = 1, _isWorld = true }
+    eb:OnTakeTaxiNode(3)
+    assertEq(#eb._pendingTaxiFlight.hops, 2, "152b: Multi-hop slot 3 must capture 2 hops")
+    _G.UnitOnTaxi = function() return false end
+    onEvent152(eb.frame, "PLAYER_CONTROL_LOST")
+    _G.UnitOnTaxi = function() return true end
+    fakeTime = 2004
+    eb:SampleActiveFlightPosition({ x = 4900, y = -3120, instanceID = 1, _isWorld = true })
+    fakeTime = 2050
+    eb:SampleActiveFlightPosition({ x = n3242.x + 15, y = n3242.y + 10, instanceID = 1, _isWorld = true })
+    fakeTime = 2110
+    eb:SampleActiveFlightPosition({ x = (n3242.x + n52.x) * 0.5, y = (n3242.y + n52.y) * 0.5, instanceID = 1, _isWorld = true })
+    fakeTime = 2170
+    eb:OnTransitEnded({ x = n52.x, y = n52.y, instanceID = 1, _isWorld = true })
+
+    assertTrue(CR.Config.db.observedFlightPaths["559->3242"] ~= nil and CR.Config.db.observedFlightPaths["559->3242"].s == 50,
+        "152b: First hop 559->3242 must be split and recorded with 50s")
+    assertTrue(CR.Config.db.observedFlightPaths["3242->52"] ~= nil and CR.Config.db.observedFlightPaths["3242->52"].s == 120,
+        "152b: Second hop 3242->52 must be split and recorded with 120s")
+    assertEq(CR.Config.db.observedFlightPaths["559->52"], nil,
+        "152b: Multi-hop flight must NOT record a bogus direct 559->52 shortcut")
+
+    -- Case 3: Pure lazy fallback without TakeTaxiNode hook (3242 -> 559)
+    CR.Config.db.observedFlightPaths = {}
+    CR.Config.charDb.observedFlightPaths = {}
+    CR.Config.db.observedFlightDurations = {}
+    CR.Config.charDb.observedFlightDurations = {}
+    eb._activeFlightStart, eb._pendingTaxiFlight, eb._awaitingTaxiStart, eb._lastTaxiMapOrigin = nil, nil, nil, nil
+    fakeTime = 3000
+    assertEq(eb:SampleActiveFlightPosition({ x = n3242.x, y = n3242.y, instanceID = 1, _isWorld = true }), true,
+        "152c: Lazy fallback must auto-detect origin 3242 on first sample")
+    fakeTime = 3025
+    eb:SampleActiveFlightPosition({ x = 4850, y = -3090, instanceID = 1, _isWorld = true })
+    fakeTime = 3052
+    eb:OnTransitEnded({ x = n559.x, y = n559.y, instanceID = 1, _isWorld = true })
+    assertTrue(CR.Config.db.observedFlightPaths["3242->559"] ~= nil and CR.Config.db.observedFlightPaths["3242->559"].s == 52,
+        "152c: Lazy fallback must record direct 3242->559 spline and 52s duration")
+
+    -- Restore state
+    _G.GetTime, _G.UnitOnTaxi, _G.NumTaxiNodes, _G.TaxiNodeName, _G.TaxiNodeGetType =
+        savedGetTime, savedUnitOnTaxi, savedNumTaxi, savedTaxiName, savedTaxiType
+    _G.GetNumRoutes, _G.TaxiGetNodeSlot, _G.UnitFactionGroup = savedGetNumRoutes, savedTaxiGetSlot, savedUnitFaction
+    cap.GetPosition = savedGetPos
+    CR.Config.db.observedFlightPaths = savedObsDB
+    CR.Config.charDb.observedFlightPaths = savedObsChar
+    CR.Config.db.observedFlightDurations = savedDurDB
+    CR.Config.charDb.observedFlightDurations = savedDurChar
+    CR.Config.charDb.knownFlightNodes = savedKnown
+    CR.Config.db.observedFlightTopology = savedTopo
+    eb._activeFlightStart = savedFlightStart
+    eb._pendingTaxiFlight = savedPending
+    eb._awaitingTaxiStart = savedAwaiting
+    eb._lastTaxiMapOrigin = savedLastMapOrig
+    eb._wasInTransit = savedWasInTransit
+    net._lastTaxiSlotNodeID = savedLastSlots
+    net._lastTaxiOriginNodeID = savedLastOrig
+    eb.frame = savedEbFrame152
+    _G.CreateFrame = savedCF152
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

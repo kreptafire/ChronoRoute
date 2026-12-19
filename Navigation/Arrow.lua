@@ -1241,7 +1241,7 @@ if _G.CreateFrame then
             if inTransit then
                 if CR.EventBus then
                     CR.EventBus._wasInTransit = true
-                    if onTaxi and needsProx and pos and CR.EventBus.SampleActiveFlightPosition then
+                    if onTaxi and (needsOffPath or needsProx) and pos and CR.EventBus.SampleActiveFlightPosition then
                         CR.EventBus:SampleActiveFlightPosition(pos)
                     end
                 end

@@ -1827,6 +1827,9 @@ function TravelNetwork:ObserveTaxiMap()
             obsCont[pos.instanceID] = true
         end
     end
+    self._lastTaxiSlotNodeID = slotNodeID
+    self._lastTaxiOriginNodeID = currentNodeID
+    self._lastTaxiObservedAt = (_G.GetTime and _G.GetTime()) or 0
     if newlyLearned > 0 or topoAdded then
         self:BumpGraphRevision()
     end
