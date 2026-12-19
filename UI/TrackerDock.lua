@@ -384,6 +384,9 @@ function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
             detail = detail .. " (saves ~" .. saveTxt .. " return)"
         end
         return placePart and (detail .. "\nAt: " .. placePart) or detail
+    elseif node.kind == "ley_line" then
+        local detail = node.tip or ("Stand on the " .. tostring(node.label or "Ley Line") .. " and cast " .. tostring(node.spellName or "Read Ley Line"))
+        return placePart and (detail .. "\nAt: " .. placePart) or detail
     elseif node.kind == "dead_release" then
         return node.detail or "Click Release Spirit to evaluate Corpse Run vs Spirit Healer"
     elseif node.kind == "corpse_run" then
@@ -446,6 +449,22 @@ function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
         return "Click POI again or Skip to cancel"
     elseif node.kind == "discover_fp" then
         return placePart and ("At: " .. placePart) or nil
+    elseif node.kind == "objective" and node.isCraftOrBuyItem == true then
+        local itemName = nil
+        if node.itemID then
+            if _G.C_Item and type(_G.C_Item.GetItemNameByID) == "function" then
+                local ok, n = pcall(_G.C_Item.GetItemNameByID, node.itemID)
+                if ok and type(n) == "string" and n ~= "" then itemName = n end
+            end
+            if not itemName and type(_G.GetItemInfo) == "function" then
+                local ok, n = pcall(_G.GetItemInfo, node.itemID)
+                if ok and type(n) == "string" and n ~= "" then itemName = n end
+            end
+        end
+        local hint = itemName
+            and ("Obtain " .. itemName .. " (craft or Auction House)")
+            or "Obtain required item (craft or Auction House)"
+        return placePart and (hint .. "\nAt: " .. placePart) or hint
     end
     return placePart
 end
@@ -626,6 +645,9 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot, plan)
         return prefix .. vName .. suffix
     elseif node.kind == "bind_hearth" then
         return "|cff33ccffBind Hearthstone:|r " .. tostring(node.innName or "Innkeeper")
+    elseif node.kind == "ley_line" then
+        local prefix = (node.nodeKind == "elemental_convergence") and "|cffc084ffConvergence:|r " or "|cffc084ffLey Line:|r "
+        return prefix .. tostring(node.title or node.label or "Ley Line")
     elseif node.kind == "dead_release" then
         return "|cffff5555You Died:|r Release Spirit"
     elseif node.kind == "corpse_run" then
@@ -855,6 +877,10 @@ local function CreateTrackerHeader(parent, name, titleText, showOptions)
         prevBtn:SetScript("OnClick", function(_, button)
             if button == "RightButton" then
                 if CR.ClearSkippedSteps then CR:ClearSkippedSteps() end
+            elseif _G.IsShiftKeyDown and _G.IsShiftKeyDown() then
+                if CR.UnskipLastStep then CR:UnskipLastStep() end
+            elseif CR.UI and CR.UI.InfoPopups and CR.UI.InfoPopups.ToggleSkippedPopup then
+                CR.UI.InfoPopups:ToggleSkippedPopup()
             else
                 if CR.UnskipLastStep then CR:UnskipLastStep() end
             end
@@ -867,7 +893,8 @@ local function CreateTrackerHeader(parent, name, titleText, showOptions)
             if #skipped > 0 then
                 local last = skipped[#skipped]
                 local lbl = (last and last.label) or (last and last.nodeId) or "step"
-                _G.GameTooltip:AddLine("Left-click: Restore " .. lbl, 0.4, 0.95, 0.5, true)
+                _G.GameTooltip:AddLine("Left-click: View & unskip skipped list", 0.4, 0.95, 0.5, true)
+                _G.GameTooltip:AddLine("Shift+Left-click: Restore " .. lbl, 0.85, 0.9, 1.0, true)
                 _G.GameTooltip:AddLine(string.format("Right-click: Restore all (%d skipped)", #skipped), 0.8, 0.8, 0.8, true)
             else
                 _G.GameTooltip:AddLine("No skipped steps.", 0.7, 0.7, 0.7, true)
@@ -967,6 +994,50 @@ function TrackerDock:EnsureFrame()
     end)
     returnBtn:Hide()
     f.returnBtn = returnBtn
+
+    local skippedBtn = _G.CreateFrame("Button", "ChronoRouteSkippedBtn", body)
+    if skippedBtn then
+        if skippedBtn.SetSize then skippedBtn:SetSize(72, 16) end
+        if skippedBtn.SetPoint then skippedBtn:SetPoint("TOPRIGHT", body, "TOPRIGHT", -10, -4) end
+        if skippedBtn.EnableMouse then skippedBtn:EnableMouse(true) end
+        if skippedBtn.RegisterForClicks then skippedBtn:RegisterForClicks("LeftButtonUp") end
+        if skippedBtn.SetFrameLevel then skippedBtn:SetFrameLevel((body:GetFrameLevel() or 1) + 5) end
+        local sLbl = skippedBtn.CreateFontString and skippedBtn:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall") or nil
+        if sLbl then
+            if sLbl.SetAllPoints then sLbl:SetAllPoints(skippedBtn) end
+            if sLbl.SetJustifyH then sLbl:SetJustifyH("RIGHT") end
+            if sLbl.SetWordWrap then sLbl:SetWordWrap(false) end
+            skippedBtn.label = sLbl
+        end
+        if skippedBtn.SetScript then
+            skippedBtn:SetScript("OnClick", function()
+                if CR.UI and CR.UI.InfoPopups and CR.UI.InfoPopups.ToggleSkippedPopup then
+                    CR.UI.InfoPopups:ToggleSkippedPopup()
+                end
+            end)
+            skippedBtn:SetScript("OnEnter", function(btn)
+                local cnt = (CR.Config and CR.Config.GetSkippedSteps and #CR.Config:GetSkippedSteps()) or 0
+                if btn.label and btn.label.SetText and cnt > 0 then
+                    btn.label:SetText(string.format("|cffffd200(%d skipped)|r", cnt))
+                end
+                if _G.GameTooltip then
+                    _G.GameTooltip:SetOwner(btn, "ANCHOR_RIGHT")
+                    _G.GameTooltip:SetText(string.format("Skipped Quests & Steps (%d)", cnt), 1.0, 0.85, 0.25)
+                    _G.GameTooltip:AddLine("Click to view list and unskip individual items or all.", 1, 1, 1, true)
+                    _G.GameTooltip:Show()
+                end
+            end)
+            skippedBtn:SetScript("OnLeave", function(btn)
+                local cnt = (CR.Config and CR.Config.GetSkippedSteps and #CR.Config:GetSkippedSteps()) or 0
+                if btn.label and btn.label.SetText and cnt > 0 then
+                    btn.label:SetText(string.format("|cffcccccc(%d skipped)|r", cnt))
+                end
+                if _G.GameTooltip then _G.GameTooltip:Hide() end
+            end)
+        end
+        if skippedBtn.Hide then skippedBtn:Hide() end
+        f.skippedBtn = skippedBtn
+    end
 
     local bodyClickBtn = _G.CreateFrame("Button", "ChronoRouteTrackerBodyClickBtn", body)
     bodyClickBtn:SetPoint("TOPLEFT", body, "TOPLEFT", 2, -2)
@@ -2501,6 +2572,7 @@ local function UpdateModeTextRightAnchor(self, f)
     end
     local showReturn = (f.returnBtn and f.returnBtn.IsShown and f.returnBtn:IsShown() == true) and true or false
     local showCalc = (self._calcActive == true) or (self._smartCalcActive == true)
+    local showSkipped = (f.skippedBtn and f.skippedBtn.IsShown and f.skippedBtn:IsShown() == true) and true or false
     local rightOff = -10
     if showReturn and showCalc then
         rightOff = -122
@@ -2509,11 +2581,24 @@ local function UpdateModeTextRightAnchor(self, f)
     elseif showReturn then
         rightOff = -58
     end
-    if self._lastModeRightOff == rightOff then return end
+    local skippedW = showSkipped and ((f.skippedBtn.GetWidth and f.skippedBtn:GetWidth()) or 72) or 0
+    if self._lastModeRightOff == rightOff and self._lastModeShowSkipped == showSkipped and self._lastModeSkippedW == skippedW then
+        return
+    end
     self._lastModeRightOff = rightOff
+    self._lastModeShowSkipped = showSkipped
+    self._lastModeSkippedW = skippedW
+    local modeRightOff = rightOff
+    if showSkipped and f.skippedBtn then
+        if f.skippedBtn.ClearAllPoints then f.skippedBtn:ClearAllPoints() end
+        if f.skippedBtn.SetPoint then
+            f.skippedBtn:SetPoint("TOPRIGHT", f.body, "TOPRIGHT", rightOff, -4)
+        end
+        modeRightOff = rightOff - skippedW - 4
+    end
     f.modeText:ClearAllPoints()
     f.modeText:SetPoint("TOPLEFT", f.body, "TOPLEFT", 10, -6)
-    f.modeText:SetPoint("TOPRIGHT", f.body, "TOPRIGHT", rightOff, -6)
+    f.modeText:SetPoint("TOPRIGHT", f.body, "TOPRIGHT", modeRightOff, -6)
 end
 
 local function UpdateCalcIndicatorAnchor(self, f, cf)
@@ -2719,7 +2804,20 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
     local preset = CR.Config and CR.Config.Get and CR.Config:Get("autoPreset") or "leveling"
     local collapsed = CR.Config and CR.Config.Get and CR.Config:Get("trackerDockCollapsed")
     local modeStr = FormatModeLabel()
-    if skippedCount > 0 then
+    if f.skippedBtn then
+        if skippedCount > 0 and not collapsed then
+            if f.skippedBtn.label and f.skippedBtn.label.SetText then
+                f.skippedBtn.label:SetText(string.format("|cffcccccc(%d skipped)|r", skippedCount))
+            end
+            if f.skippedBtn.SetWidth then
+                local w = (f.skippedBtn.label and f.skippedBtn.label.GetStringWidth and f.skippedBtn.label:GetStringWidth()) or 72
+                f.skippedBtn:SetWidth(math.max(66, math.min(96, w + 8)))
+            end
+            if f.skippedBtn.Show then f.skippedBtn:Show() end
+        elseif f.skippedBtn.Hide then
+            f.skippedBtn:Hide()
+        end
+    elseif skippedCount > 0 then
         modeStr = modeStr .. string.format(" |cffaaaaaa(%d skipped)|r", skippedCount)
     end
     f.modeText:SetText(modeStr)
@@ -2747,6 +2845,7 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
 
     if collapsed then
         if f.body then f.body:Hide() end
+        if f.skippedBtn and f.skippedBtn.Hide then f.skippedBtn:Hide() end
         f.stepText:Hide()
         if f.dirText then f.dirText:Hide() end
         if f.tipText then f.tipText:Hide() end

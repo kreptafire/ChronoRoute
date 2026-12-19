@@ -154,6 +154,7 @@ function ModePanel:EnsureFrame()
         { key = "showQuestTips",        label = "Quest Tips" },
         { key = "includeClassQuests",   label = "Class Quests" },
         { key = "includeProfessions",   label = "Profession Guide" },
+        { key = "includePvPQuests",     label = "Include PvP Quests" },
     }
     f.checks = {}
     for i, t in ipairs(toggles) do

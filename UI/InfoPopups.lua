@@ -2,6 +2,7 @@
 --   1. Dungeon Prep Status Popup (quest-by-quest breakdown + Route/Skip/Restore)
 --   2. Repair & Auction House Details Popup (damaged gear, grey trash & Auctionator AH items)
 --   3. Full Route Overview Popup (complete ordered step list with per-step Route/Skip)
+--   4. Skipped Quests & Steps Popup (selective Unskip or Unskip All)
 local _, CR = ...
 CR = CR or _G.ChronoRoute
 
@@ -14,6 +15,7 @@ InfoPopups._dungeonPage = 1
 InfoPopups._vendorPage = 1
 InfoPopups._vendorTab = "vendor" -- "vendor" | "ah"
 InfoPopups._routePage = 1
+InfoPopups._skippedPage = 1
 
 local function FormatZoneName(uiMapID)
     if type(uiMapID) ~= "number" or uiMapID <= 0 then return nil end
@@ -126,6 +128,11 @@ local function OnPopupActClick(btn)
             CR:SelectManualTargetQuest(qID)
         end
         InfoPopups:RefreshRouteOverview()
+    elseif mode == "skipped" then
+        if CR.UnskipStepAt and btn._skipIndex then
+            CR:UnskipStepAt(btn._skipIndex)
+        end
+        InfoPopups:RefreshSkippedPopup()
     end
 end
 
@@ -298,6 +305,9 @@ function InfoPopups:HideAllExcept(keepKind)
     end
     if keepKind ~= "route" and self.routeFrame and self.routeFrame.Hide then
         self.routeFrame:Hide()
+    end
+    if keepKind ~= "skipped" and self.skippedFrame and self.skippedFrame.Hide then
+        self.skippedFrame:Hide()
     end
 end
 
@@ -821,6 +831,7 @@ function InfoPopups:EnsureRouteOverview()
         function()
             if CR.ReturnToAutoMode then CR:ReturnToAutoMode() end
             InfoPopups._routePage = 1
+InfoPopups._skippedPage = 1
             InfoPopups:RefreshRouteOverview()
         end,
         function() f:Hide() end
@@ -928,4 +939,142 @@ function InfoPopups:ToggleRouteOverview()
         return false
     end
     return self:ShowRouteOverview()
+end
+
+-- ==========================================================================
+-- 4. Skipped Quests & Steps Popup
+-- ==========================================================================
+
+function InfoPopups:EnsureSkippedPopup()
+    if self.skippedFrame or not _G.CreateFrame or not _G.UIParent then
+        return self.skippedFrame
+    end
+    local f = CreateShellFrame("ChronoRouteSkippedPopup", "ChronoRoute — Skipped Quests & Steps", 440, 444)
+    if not f then return nil end
+
+    local summaryTxt = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    summaryTxt:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -34)
+    summaryTxt:SetPoint("TOPRIGHT", f, "TOPRIGHT", -16, -34)
+    summaryTxt:SetJustifyH("LEFT")
+    summaryTxt:SetTextColor(0.95, 0.85, 0.35)
+    f.summaryTxt = summaryTxt
+
+    f.rows = CreatePooledRows(f, self.MAX_ROWS, -56, 32, 34, true)
+    for _, row in ipairs(f.rows) do
+        if row.skipBtn and row.skipBtn.Hide then row.skipBtn:Hide() end
+        if row.actBtn then
+            if row.actBtn.SetSize then row.actBtn:SetSize(60, 18) end
+            if row.actBtn.ClearAllPoints then row.actBtn:ClearAllPoints() end
+            if row.actBtn.SetPoint then row.actBtn:SetPoint("RIGHT", row, "RIGHT", -8, 0) end
+            if row.actBtn.SetText then row.actBtn:SetText("Unskip") end
+        end
+    end
+
+    CreateFooterPager(
+        f,
+        function()
+            InfoPopups._skippedPage = math.max(1, (InfoPopups._skippedPage or 1) - 1)
+            InfoPopups:RefreshSkippedPopup()
+        end,
+        function()
+            InfoPopups._skippedPage = (InfoPopups._skippedPage or 1) + 1
+            InfoPopups:RefreshSkippedPopup()
+        end,
+        "Unskip All",
+        function()
+            if CR.ClearSkippedSteps then CR:ClearSkippedSteps() end
+            InfoPopups._skippedPage = 1
+            InfoPopups:RefreshSkippedPopup()
+        end,
+        function() f:Hide() end
+    )
+    f:Hide()
+    self.skippedFrame = f
+    return f
+end
+
+function InfoPopups:RefreshSkippedPopup()
+    local f = self:EnsureSkippedPopup()
+    if not f then return end
+    local list = (CR.Config and CR.Config.GetSkippedSteps and CR.Config:GetSkippedSteps()) or {}
+    local count = #list
+    if f.summaryTxt then
+        if count > 0 then
+            f.summaryTxt:SetText(string.format(
+                "%d skipped %s — click Unskip to restore individually or Unskip All below.",
+                count, count == 1 and "item" or "items"
+            ))
+        else
+            f.summaryTxt:SetText("No skipped quests or steps.")
+        end
+    end
+    if f.primaryBtn then
+        if count > 0 then
+            f.primaryBtn:Show()
+        else
+            f.primaryBtn:Hide()
+        end
+    end
+
+    local totalPages = math.max(1, math.ceil(count / self.MAX_ROWS))
+    self._skippedPage = math.min(totalPages, math.max(1, self._skippedPage or 1))
+    local startIdx = (self._skippedPage - 1) * self.MAX_ROWS + 1
+    CR.UI.Shared.UpdatePagerButtons(f.pageTxt, f.prevPageBtn, f.nextPageBtn, self._skippedPage, totalPages)
+
+    local questAPI = CR.Compat and CR.Compat.QuestAPI
+    for i = 1, self.MAX_ROWS do
+        local row = f.rows[i]
+        -- Display newest-first while storing the real 1-based list index on _skipIndex
+        local entryIdx = count - (startIdx + i - 2)
+        local entry = (entryIdx >= 1 and entryIdx <= count) and list[entryIdx] or nil
+        if row and entry then
+            SetRowTextAnchor(row, false)
+            local label = entry.label
+            if (not label or label == "") and entry.questID and questAPI and questAPI.GetQuestTitle then
+                label = questAPI:GetQuestTitle(entry.questID)
+            end
+            if not label or label == "" then
+                label = entry.nodeId or (entry.questID and ("Quest " .. tostring(entry.questID))) or "Skipped step"
+            end
+            local meta
+            if entry.kind == "quest" and entry.questID then
+                meta = "Skipped quest pickup · Quest #" .. tostring(entry.questID)
+            elseif entry.questID then
+                meta = "Skipped quest step · Quest #" .. tostring(entry.questID)
+            else
+                meta = "Skipped route step"
+            end
+            row.titleTxt:SetText(tostring(label))
+            row.subTxt:SetText(meta)
+            if row.rightTxt then row.rightTxt:SetText("") end
+            ApplyRowVisual(row, false)
+            if row.skipBtn then row.skipBtn:Hide() end
+            if row.actBtn then
+                row.actBtn._popupMode = "skipped"
+                row.actBtn._skipIndex = entryIdx
+                row.actBtn:SetText("Unskip")
+                row.actBtn:Show()
+            end
+            row:Show()
+        elseif row then
+            row:Hide()
+        end
+    end
+end
+
+function InfoPopups:ShowSkippedPopup()
+    self:HideAllExcept("skipped")
+    local f = self:EnsureSkippedPopup()
+    if not f then return false end
+    self:RefreshSkippedPopup()
+    if f.Show then f:Show() end
+    return true
+end
+
+function InfoPopups:ToggleSkippedPopup()
+    if self.skippedFrame and self.skippedFrame.IsShown and self.skippedFrame:IsShown() then
+        self.skippedFrame:Hide()
+        return false
+    end
+    return self:ShowSkippedPopup()
 end

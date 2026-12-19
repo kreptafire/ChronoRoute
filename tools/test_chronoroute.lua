@@ -28908,4 +28908,640 @@ do
     net:BumpGraphRevision()
 end
 
+-- =========================================================================
+-- Test 172: Skipped Quests/Steps Clickable List Popup & Selective Unskip
+-- =========================================================================
+print("[Test 172] Skipped quests/steps popup & selective unskip")
+do
+    local cfg = CR.Config
+    local ip = assert(CR.UI and CR.UI.InfoPopups, "172: InfoPopups required")
+    local td = assert(CR.UI and CR.UI.TrackerDock, "172: TrackerDock required")
+    cfg:Init()
+    local savedSkipped = cfg.charDb.skippedSteps
+    local savedInel = cfg.charDb.ineligibleQuests
+    local savedSkFrame = ip.skippedFrame
+    local savedCF = _G.CreateFrame
+    local savedUI = _G.UIParent
+    local savedTimer = _G.C_Timer
+
+    local function MakeUIFrame()
+        local obj = { _shown = false, _text = "", _w = 240, _h = 20, _lvl = 1, _scripts = {} }
+        obj.SetSize = function(s, w, h) s._w = w; s._h = h end
+        obj.SetWidth = function(s, w) s._w = w end
+        obj.SetHeight = function(s, h) s._h = h end
+        obj.GetWidth = function(s) return s._w end
+        obj.GetHeight = function(s) return s._h end
+        obj.SetPoint = function(s, ...) s._lastPt = { ... } end
+        obj.ClearAllPoints = function() end
+        obj.SetAllPoints = function() end
+        obj.SetClampedToScreen = function() end
+        obj.SetMovable = function() end
+        obj.EnableMouse = function() end
+        obj.RegisterForDrag = function() end
+        obj.RegisterForClicks = function() end
+        obj.SetScript = function(s, name, fn) s._scripts[name] = fn end
+        obj.GetScript = function(s, name) return s._scripts[name] end
+        obj.SetBackdrop = function() end
+        obj.SetBackdropColor = function() end
+        obj.SetBackdropBorderColor = function() end
+        obj.SetText = function(s, t) s._text = tostring(t or "") end
+        obj.GetText = function(s) return s._text end
+        obj.SetTextColor = function() end
+        obj.SetJustifyH = function() end
+        obj.SetWordWrap = function() end
+        obj.SetColorTexture = function() end
+        obj.SetTexture = function() end
+        obj.SetTexCoord = function() end
+        obj.SetNormalTexture = function() end
+        obj.SetPushedTexture = function() end
+        obj.SetDisabledTexture = function() end
+        obj.SetHighlightTexture = function() end
+        obj.SetFrameLevel = function(s, l) s._lvl = l end
+        obj.GetFrameLevel = function(s) return s._lvl end
+        obj.SetFrameStrata = function() end
+        obj.GetStringWidth = function(s) return #s._text * 6 end
+        obj.GetStringHeight = function() return 14 end
+        obj.Enable = function(s) s._enabled = true end
+        obj.Disable = function(s) s._enabled = false end
+        obj.SetEnabled = function(s, v) s._enabled = (v == true) end
+        obj.Show = function(s) s._shown = true end
+        obj.Hide = function(s) s._shown = false end
+        obj.IsShown = function(s) return s._shown end
+        obj.SetShown = function(s, v) s._shown = (v == true) end
+        obj.CreateTexture = function() return MakeUIFrame() end
+        obj.CreateFontString = function() return MakeUIFrame() end
+        return obj
+    end
+
+    _G.C_Timer = nil
+    _G.UIParent = MakeUIFrame()
+    _G.CreateFrame = function() return MakeUIFrame() end
+    ip.skippedFrame = nil
+    cfg.charDb.skippedSteps = {}
+    cfg.charDb.ineligibleQuests = { [5002] = { reason = "npc_visited_not_offered" } }
+
+    cfg:PushSkippedStep({ kind = "quest", questID = 5001, nodeId = "pickup:5001", label = "First Skipped" })
+    cfg:PushSkippedStep({ kind = "quest", questID = 5002, nodeId = "pickup:5002", label = "Middle Skipped" })
+    cfg:PushSkippedStep({ kind = "node", questID = 5003, nodeId = "turnin:5003", label = "Last Skipped" })
+    assertEq(#cfg:GetSkippedSteps(), 3, "172a: Should start with 3 skipped entries")
+
+    assertTrue(ip:ShowSkippedPopup(), "172b: ShowSkippedPopup must succeed")
+    local sf = ip.skippedFrame
+    assertTrue(sf and sf:IsShown(), "172b: skippedFrame must be visible")
+    assertEq(sf.rows[1].titleTxt:GetText(), "Last Skipped", "172b: Row 1 must show newest skipped item")
+    assertEq(sf.rows[2].titleTxt:GetText(), "Middle Skipped", "172b: Row 2 must show middle skipped item")
+    assertEq(sf.rows[3].titleTxt:GetText(), "First Skipped", "172b: Row 3 must show oldest skipped item")
+    assertEq(sf.rows[2].actBtn:GetText(), "Unskip", "172b: Action button must say Unskip")
+    assertTrue(sf.primaryBtn and sf.primaryBtn:IsShown(), "172b: Unskip All button must be visible when count > 0")
+
+    -- Click Unskip on middle item (index 2 in underlying list)
+    local onClickMid = sf.rows[2].actBtn:GetScript("OnClick")
+    assertTrue(type(onClickMid) == "function", "172c: Unskip button must have OnClick")
+    onClickMid(sf.rows[2].actBtn)
+    assertEq(#cfg:GetSkippedSteps(), 2, "172c: Selective unskip must drop count 3 -> 2")
+    assertEq(cfg:GetSkippedSteps()[1].questID, 5001, "172c: First skipped must remain")
+    assertEq(cfg:GetSkippedSteps()[2].questID, 5003, "172c: Last skipped must remain")
+    assertEq(cfg.charDb.ineligibleQuests[5002], nil, "172c: Unskipping middle item must clear npc_visited_not_offered")
+    assertEq(sf.rows[1].titleTxt:GetText(), "Last Skipped", "172c: Refreshed row 1 must stay Last Skipped")
+    assertEq(sf.rows[2].titleTxt:GetText(), "First Skipped", "172c: Refreshed row 2 must shift to First Skipped")
+
+    -- TrackerDock clickable skippedBtn
+    local savedTDFrame = td.frame
+    td.frame = nil
+    td:Refresh({ orderedNodes = {} })
+    assertTrue(td.frame and td.frame.skippedBtn and td.frame.skippedBtn:IsShown(), "172d: TrackerDock skippedBtn must show when count > 0")
+    assertTrue(td.frame.skippedBtn.label:GetText():find("2 skipped", 1, true) ~= nil, "172d: skippedBtn must display (2 skipped)")
+    -- Clicking skippedBtn toggles popup closed (was open)
+    td.frame.skippedBtn:GetScript("OnClick")(td.frame.skippedBtn)
+    assertEq(sf:IsShown(), false, "172d: Clicking skippedBtn must toggle popup closed")
+    td.frame.skippedBtn:GetScript("OnClick")(td.frame.skippedBtn)
+    assertEq(sf:IsShown(), true, "172d: Clicking skippedBtn again must reopen popup")
+
+    -- Click Unskip All
+    local onClickAll = sf.primaryBtn:GetScript("OnClick")
+    onClickAll(sf.primaryBtn)
+    assertEq(#cfg:GetSkippedSteps(), 0, "172e: Unskip All must clear all skipped entries")
+    assertEq(sf.primaryBtn:IsShown(), false, "172e: Unskip All must hide when empty")
+    td:Refresh({ orderedNodes = {} })
+    assertEq(td.frame.skippedBtn:IsShown(), false, "172e: skippedBtn must hide when count == 0")
+
+    -- Restore
+    cfg.charDb.skippedSteps = savedSkipped
+    cfg.charDb.ineligibleQuests = savedInel
+    ip.skippedFrame = savedSkFrame
+    td.frame = savedTDFrame
+    _G.CreateFrame = savedCF
+    _G.UIParent = savedUI
+    _G.C_Timer = savedTimer
+end
+
+-- =========================================================================
+-- Test 173: Skyborne (Sky Elf) Ley Line & Elemental Convergence Routing
+-- =========================================================================
+print("[Test 173] Skyborne Ley Line & Elemental Convergence routing")
+do
+    local ll = assert(CR.Automation and CR.Automation.LeyLineRouting, "173: LeyLineRouting required")
+    local cfg = CR.Config
+    cfg:Init()
+    local savedLL = cfg.db.observedLeyLines
+    local savedConv = cfg.db.observedConvergences
+    local savedAutoLL = cfg.db.autoRouteLeyLines
+    local savedVig = _G.C_VignetteInfo
+    local savedAuras = _G.C_UnitAuras
+    local savedSpell = _G.C_Spell
+    local savedInst = _G.IsInInstance
+    local savedGetTime = _G.GetTime
+    local savedMapPOI = CR.Automation.MapPOIRouting
+
+    local fakeTime = 1000
+    _G.GetTime = function() return fakeTime end
+    cfg.db.observedLeyLines = {}
+    cfg.db.observedConvergences = {}
+    cfg.db.autoRouteLeyLines = true
+    ll._liveNodes = { ley_line = {}, elemental_convergence = {} }
+    ll._visitedUnspawned = {}
+    ll._dwellState = nil
+    ll._lastAuraRemaining = 0
+
+    local mockAuras = {}
+    _G.C_UnitAuras = {
+        GetAuraDataByIndex = function(_, idx) return mockAuras[idx] end,
+    }
+    _G.C_Spell = {
+        GetSpellCooldown = function() return { startTime = 0, duration = 0 } end,
+    }
+    local fakeInInst, fakeInstType = false, "none"
+    _G.IsInInstance = function() return fakeInInst, fakeInstType end
+    _G.C_VignetteInfo = {
+        GetVignettes = function() return { "vig-1" } end,
+        GetVignetteInfo = function(g) return g == "vig-1" and { name = "Ley Line" } or nil end,
+        GetVignettePosition = function(g) return g == "vig-1" and { x = 0.505, y = 0.505 } or nil end,
+    }
+
+    local baseQuestNode = {
+        id = "obj:100:1", kind = "objective", questID = 100,
+        locations = { { uiMapID = 1429, mapX = 52.0, mapY = 50.0, instanceID = 0 } },
+    }
+
+    -- Non-Skyborne (Night Elf raceID = 4) -> strict no-op
+    local neSnap = { raceID = 4, faction = "Alliance", position = { uiMapID = 1429, mapX = 50.0, mapY = 50.0, instanceID = 0 } }
+    local nePlan = { orderedNodes = { baseQuestNode } }
+    ll:InjectLeyLineStep(nePlan, neSnap, {}, nil)
+    assertEq(nePlan.orderedNodes[1].id, "obj:100:1", "173a: Non-Skyborne must NOT get ley_line step")
+
+    -- Alliance Skyborne (raceID = 95) with live Ley Line vignette, no Attuned buff
+    local aSnap = { raceID = 95, faction = "Alliance", position = { uiMapID = 1429, mapX = 50.0, mapY = 50.0, instanceID = 0 } }
+    local aPlan = { orderedNodes = { baseQuestNode } }
+    ll:InjectLeyLineStep(aPlan, aSnap, {}, nil)
+    assertEq(aPlan.orderedNodes[1].kind, "ley_line", "173b: Alliance Skyborne must get ley_line step from live vignette")
+    assertEq(aPlan.orderedNodes[1].spellID, 1259705, "173b: Alliance Skyborne must use Read Ley Line (1259705)")
+    assertEq(aPlan.orderedNodes[1].isLive, true, "173b: Live vignette must be tagged isLive=true")
+    assertTrue(#cfg:GetObservedLeyLines("ley_line", 1429) >= 1, "173b: Live vignette must be persisted account-wide")
+
+    -- Attuned buff with 2400s left -> skip
+    mockAuras = { { name = "Attuned", expirationTime = fakeTime + 2400 } }
+    local aPlan2 = { orderedNodes = { baseQuestNode } }
+    ll:InjectLeyLineStep(aPlan2, aSnap, {}, nil)
+    assertEq(aPlan2.orderedNodes[1].id, "obj:100:1", "173c: Active Attuned (2400s) must suppress ley_line routing")
+
+    -- Attuned buff expiring (300s < 600s) -> route
+    mockAuras = { { name = "Attuned", expirationTime = fakeTime + 300 } }
+    local aPlan3 = { orderedNodes = { baseQuestNode } }
+    ll:InjectLeyLineStep(aPlan3, aSnap, {}, nil)
+    assertEq(aPlan3.orderedNodes[1].kind, "ley_line", "173d: Expiring Attuned (300s) must route to ley_line")
+
+    -- Inside raid instance -> never route
+    fakeInInst, fakeInstType = true, "raid"
+    local aPlanRaid = { orderedNodes = { baseQuestNode } }
+    ll:InjectLeyLineStep(aPlanRaid, aSnap, {}, nil)
+    assertEq(aPlanRaid.orderedNodes[1].id, "obj:100:1", "173e: Raid instance must suppress ley_line routing")
+    fakeInInst, fakeInstType = false, "none"
+
+    -- Horde Skyborne (raceID = 96) with persisted Elemental Convergence
+    _G.C_VignetteInfo = { GetVignettes = function() return {} end }
+    mockAuras = {}
+    cfg:RecordObservedLeyLine("elemental_convergence", 1411, 51.0, 50.0, "Durotar Convergence", true)
+    local hSnap = { raceID = 96, faction = "Horde", position = { uiMapID = 1411, mapX = 50.0, mapY = 50.0, instanceID = 1 } }
+    local hPlan = { orderedNodes = { { id = "obj:200:1", kind = "objective", questID = 200, locations = { { uiMapID = 1411, mapX = 52.0, mapY = 50.0, instanceID = 1 } } } } }
+    ll:InjectLeyLineStep(hPlan, hSnap, {}, nil)
+    assertEq(hPlan.orderedNodes[1].kind, "ley_line", "173f: Horde Skyborne must get Elemental Convergence step")
+    assertEq(hPlan.orderedNodes[1].spellID, 1259686, "173f: Horde Skyborne must use Skysight (1259686)")
+    assertEq(hPlan.orderedNodes[1].nodeKind, "elemental_convergence", "173f: Horde nodeKind must be elemental_convergence")
+
+    -- Casting Read Ley Line (1259705) with fresh Attuned (3595s) confirms coordinates
+    mockAuras = { { name = "Attuned", expirationTime = fakeTime + 3595 } }
+    local castSnap = { raceID = 95, faction = "Alliance", position = { uiMapID = 1429, mapX = 41.2, mapY = 66.8, instanceID = 0 } }
+    assertTrue(ll:OnSpellCastOrAura(1259705, castSnap), "173g: OnSpellCastOrAura must confirm fresh Attuned")
+    local confirmed = false
+    for _, e in ipairs(cfg:GetObservedLeyLines("ley_line", 1429)) do
+        if math.abs(e.x - 41.2) <= 0.2 and math.abs(e.y - 66.8) <= 0.2 and e.confirmed == true then
+            confirmed = true
+        end
+    end
+    assertTrue(confirmed, "173g: Cast location must be saved with confirmed=true")
+
+    -- Unspawned non-live spot backoff after dwelling >= 12s within 24y without buff
+    mockAuras = {}
+    local unspPlan = {
+        orderedNodes = {
+            {
+                id = "ley_line:1429:412:668", kind = "ley_line", isLive = false,
+                locations = { { uiMapID = 1429, mapX = 41.2, mapY = 66.8, instanceID = 0 } },
+            },
+            baseQuestNode,
+        },
+    }
+    assertEq(ll:TrackUnspawnedVisit(castSnap, unspPlan), false, "173h: First dwell sample must start timer")
+    fakeTime = fakeTime + 15
+    assertEq(ll:TrackUnspawnedVisit(castSnap, unspPlan), true, "173h: Dwelling >=12s without buff must back off unspawned spot")
+    local retryPlan = { orderedNodes = { baseQuestNode } }
+    ll:InjectLeyLineStep(retryPlan, castSnap, {}, nil)
+    assertEq(retryPlan.orderedNodes[1].id, "obj:100:1", "173h: Backed-off unspawned spot must be skipped")
+
+    -- Restore
+    cfg.db.observedLeyLines = savedLL
+    cfg.db.observedConvergences = savedConv
+    cfg.db.autoRouteLeyLines = savedAutoLL
+    _G.C_VignetteInfo = savedVig
+    _G.C_UnitAuras = savedAuras
+    _G.C_Spell = savedSpell
+    _G.IsInInstance = savedInst
+    _G.GetTime = savedGetTime
+    CR.Automation.MapPOIRouting = savedMapPOI
+    ll._liveNodes = { ley_line = {}, elemental_convergence = {} }
+    ll._visitedUnspawned = {}
+    ll._dwellState = nil
+end
+
+-- =========================================================================
+-- Test 174: Default Exclamation (!) Pin Sits Strictly ON TOP of CR Gold Circle
+-- =========================================================================
+print("[Test 174] CR gold circle z-ordering strictly below default ! pin")
+do
+    local ml = assert(CR.Navigation and CR.Navigation.MapLines, "174: MapLines required")
+    local savedMM = _G.Minimap
+    local savedCF = _G.CreateFrame
+    local savedViewRadius = _G.C_Minimap and _G.C_Minimap.GetViewRadius
+    local savedMMLineFrame, savedMMMarker = ml.minimapLineFrame, ml.minimapMarker
+    local savedWLF, savedWMarker = ml.worldLineFrame, ml.worldMarker
+    local savedTargetMarker, savedKind, savedTravel = ml.targetMarker, ml.routeKind, ml.isTravelPhase
+    local savedAreas = ml.objectiveAreas
+
+    local function MakeDrawObj()
+        local o = { _shown = false, _lvl = 5, _w = 0, _h = 0, _rot = 0, _tex = nil }
+        o.Show = function(s) s._shown = true end
+        o.Hide = function(s) s._shown = false end
+        o.IsShown = function(s) return s._shown end
+        o.SetSize = function(s, w, h) s._w = w; s._h = h end
+        o.SetPoint = function() end
+        o.ClearAllPoints = function() end
+        o.SetAllPoints = function() end
+        o.SetParent = function() end
+        o.GetParent = function() return nil end
+        o.EnableMouse = function() end
+        o.SetScript = function() end
+        o.SetFrameLevel = function(s, l) s._lvl = l end
+        o.GetFrameLevel = function(s) return s._lvl end
+        o.SetFrameStrata = function() end
+        o.GetFrameStrata = function() return "LOW" end
+        o.SetTexture = function(s, t) s._tex = t end
+        o.SetVertexColor = function() end
+        o.SetColorTexture = function() end
+        o.SetThickness = function() end
+        o.SetStartPoint = function() end
+        o.SetEndPoint = function() end
+        o.SetRotation = function(s, r) s._rot = r end
+        o.SetText = function() end
+        o.SetTextColor = function() end
+        o.SetTexCoord = function() end
+        o.AddMaskTexture = function() end
+        o.RemoveMaskTexture = function() end
+        o.CreateLine = function() return MakeDrawObj() end
+        o.CreateTexture = function() return MakeDrawObj() end
+        o.CreateMaskTexture = function() return MakeDrawObj() end
+        o.CreateFontString = function() return MakeDrawObj() end
+        return o
+    end
+
+    local mockMM = MakeDrawObj()
+    mockMM:Show()
+    mockMM:SetFrameLevel(5)
+    mockMM.GetWidth = function() return 140 end
+    mockMM.GetHeight = function() return 140 end
+    mockMM.GetZoom = function() return 2 end
+    _G.Minimap = mockMM
+    _G.CreateFrame = function() return MakeDrawObj() end
+    _G.C_Minimap = _G.C_Minimap or {}
+    _G.C_Minimap.GetViewRadius = function() return 100 end
+
+    ml.minimapLineFrame, ml.minimapMarker, ml.objectiveAreas = nil, nil, nil
+    ml.minimapPool, ml.minimapAreaPool, ml.minimapFillPool, ml.minimapBranchPool = {}, {}, {}, {}
+    ml.routeKind = "pickup"
+    ml.isTravelPhase = false
+
+    local pWorld = { instanceID = 1, x = 0, y = 0 }
+    ml.targetMarker = { pos = { instanceID = 1, x = 0, y = -20 }, kind = "pickup", title = "Pickup Quest" }
+    ml:UpdateMinimap({ pWorld, ml.targetMarker.pos }, pWorld, false)
+    assertTrue(ml.minimapMarker ~= nil, "174a: minimapMarker must be created")
+    assertEq(ml.minimapMarker._ringOnly, true, "174a: Minimap pickup marker must be hollow ringOnly")
+    assertEq(ml.minimapMarker.icon:IsShown(), false, "174a: Minimap pickup marker must hide solid disc so ! shows through")
+    assertEq(ml.minimapMarker._w, 18, "174a: Minimap ringOnly size must be 18 to frame ! pin")
+    assertEq(ml.minimapMarker:GetFrameLevel(), 6, "174a: Minimap ringOnly frame level must be mmLevel + 1 (below pin frames)")
+
+    -- Edge chevron stays on top at mmLevel + 15
+    ml.targetMarker = { pos = { instanceID = 1, x = 400, y = 0 }, kind = "pickup", title = "Far Pickup" }
+    ml:UpdateMinimap({ pWorld, ml.targetMarker.pos }, pWorld, false)
+    assertEq(ml.minimapMarker._isEdgeChevron, true, "174b: Far pickup must switch to edge chevron")
+    assertEq(ml.minimapMarker:GetFrameLevel(), 20, "174b: Edge chevron must sit at mmLevel + 15")
+    assertEq(ml.minimapMarker.icon._tex, ml.MINIMAP_CHEVRON_TEXTURE, "174b: Edge chevron must use MinimapChevron.tga")
+
+    -- WorldMap pickup ring sits strictly BELOW PIN_FRAME_LEVEL_QUEST_OFFER
+    local mockMapFrame = {
+        GetPinFrameLevelsManager = function()
+            return {
+                GetFrameLevelStart = function(_, key)
+                    if key == "PIN_FRAME_LEVEL_QUEST_OFFER" then return 2050 end
+                    if key == "PIN_FRAME_LEVEL_ACTIVE_QUEST" then return 2060 end
+                    if key == "PIN_FRAME_LEVEL_SUPER_TRACKED_QUEST" then return 2080 end
+                    return 2020
+                end,
+            }
+        end,
+    }
+    local mockContainer = MakeDrawObj()
+    mockContainer:SetFrameLevel(2020)
+    ml.worldMarker = nil
+    ml.targetMarker = { pos = { uiMapID = 1429, mapX = 50.0, mapY = 50.0 }, kind = "pickup", title = "World Pickup" }
+    ml:UpdateMapMarker(mockMapFrame, "worldMarker", mockContainer, 1429, 1000, 666, 1.0, ml.WORLD_MARKER_SIZE)
+    assertTrue(ml.worldMarker ~= nil, "174c: worldMarker must be created")
+    assertEq(ml.worldMarker._ringOnly, true, "174c: WorldMap pickup marker must be ringOnly")
+    assertTrue(ml.worldMarker:GetFrameLevel() < 2050, "174c: WorldMap pickup ring must sit strictly BELOW PIN_FRAME_LEVEL_QUEST_OFFER (2050)")
+
+    -- Non-ring custom icon badge (taxi) stays above SUPER_TRACKED_QUEST
+    ml.targetMarker = { pos = { uiMapID = 1429, mapX = 50.0, mapY = 50.0 }, kind = "taxi", title = "Flight Master" }
+    ml:UpdateMapMarker(mockMapFrame, "worldMarker", mockContainer, 1429, 1000, 666, 1.0, ml.WORLD_MARKER_SIZE)
+    assertEq(ml.worldMarker._ringOnly, false, "174d: Taxi marker must NOT be ringOnly")
+    assertTrue(ml.worldMarker:GetFrameLevel() >= 2085, "174d: Taxi badge must remain above SUPER_TRACKED_QUEST (2085)")
+
+    -- Restore
+    _G.Minimap = savedMM
+    _G.CreateFrame = savedCF
+    if _G.C_Minimap then _G.C_Minimap.GetViewRadius = savedViewRadius end
+    ml.minimapLineFrame, ml.minimapMarker = savedMMLineFrame, savedMMMarker
+    ml.worldLineFrame, ml.worldMarker = savedWLF, savedWMarker
+    ml.targetMarker, ml.routeKind, ml.isTravelPhase = savedTargetMarker, savedKind, savedTravel
+    ml.objectiveAreas = savedAreas
+end
+
+-- =========================================================================
+-- Test 175: Cloth Donation Quests Excluded in Auto Mode Unless In Bags
+-- =========================================================================
+print("[Test 175] Cloth donation quests gated on full bag items in Auto mode")
+do
+    local lc = assert(CR.Graph and CR.Graph.LiveCollapse, "175: LiveCollapse required")
+    local qg = assert(CR.Graph and CR.Graph.QuestGraph, "175: QuestGraph required")
+
+    local testQuests = {
+        [7791] = {
+            questID = 7791, name = "A Donation of Wool", minLevel = 12, questLevel = 60,
+            zoneMapID = 1453, isDirectTurnin = true,
+            starters = { { uiMapID = 1453, mapX = 53.9, mapY = 81.7, npcID = 14722 } },
+            finishers = { { uiMapID = 1453, mapX = 53.9, mapY = 81.7, npcID = 14722 } },
+            objectives = { { index = 1, kind = "loot", itemID = 2592, locations = { { uiMapID = 1424, mapX = 44.0, mapY = 29.3 } } } },
+        },
+        [99191] = {
+            questID = 99191, name = "A Donation of Wool", minLevel = 12, questLevel = 60,
+            zoneMapID = 1416, isDirectTurnin = true,
+            starters = { { uiMapID = 1416, mapX = 11.7, mapY = 57.8 } },
+            finishers = { { uiMapID = 1416, mapX = 11.7, mapY = 57.8 } },
+            objectives = { { index = 1, kind = "loot", itemID = 2592, locations = { { uiMapID = 1424, mapX = 44.0, mapY = 29.3 } } } },
+        },
+        [7796] = {
+            questID = 7796, name = "Additional Runecloth", minLevel = 50, questLevel = 60,
+            zoneMapID = 1453, isDirectTurnin = true, isRepeatable = true,
+            rewardRep = { { factionID = 72, value = 50 } },
+            starters = { { uiMapID = 1453, mapX = 53.9, mapY = 81.7, npcID = 14722 } },
+            finishers = { { uiMapID = 1453, mapX = 53.9, mapY = 81.7, npcID = 14722 } },
+            objectives = { { index = 1, kind = "loot", itemID = 14047, locations = {} } },
+        },
+    }
+    local g = qg:New():BuildFromRecords(testQuests)
+    local baseSnap = { level = 60, faction = "Alliance", activeQuests = {}, completedQuests = {}, bagItems = {}, position = { uiMapID = 1453, mapX = 50, mapY = 50 } }
+
+    -- 0 wool -> locked
+    local c0 = lc:Collapse(g, baseSnap, { allowRepeatable = false })
+    assertEq(c0.nodeStates["obj:7791:1"].status, "locked", "175a: 7791 objective locked with 0 wool")
+    assertEq(c0.nodeStates["turnin:7791"].status, "locked", "175a: 7791 turnin locked with 0 wool")
+    assertEq(c0.nodeStates["turnin:99191"].status, "locked", "175a: Forever 99191 turnin locked with 0 wool")
+
+    -- 30/60 wool -> STILL locked (must NOT farm partial cloth!)
+    local snap30 = { level = 60, faction = "Alliance", activeQuests = {}, completedQuests = {}, bagItems = { [2592] = 30, [14047] = 10 }, position = { uiMapID = 1453, mapX = 50, mapY = 50 } }
+    local c30 = lc:Collapse(g, snap30, { allowRepeatable = false })
+    assertEq(c30.nodeStates["obj:7791:1"].status, "locked", "175b: 7791 farming objective must stay locked with partial 30/60 wool")
+    assertEq(c30.nodeStates["turnin:7791"].status, "locked", "175b: 7791 turnin must stay locked with partial 30/60 wool")
+    assertEq(c30.nodeStates["turnin:7796"].status, "locked", "175b: 7796 Additional Runecloth locked with 10/20 Runecloth")
+
+    -- 60/60 wool & 20/20 Runecloth -> turnin READY, farming objective still locked
+    local snapFull = { level = 60, faction = "Alliance", activeQuests = {}, completedQuests = {}, bagItems = { [2592] = 60, [14047] = 20 }, position = { uiMapID = 1453, mapX = 50, mapY = 50 } }
+    local cFull = lc:Collapse(g, snapFull, { allowRepeatable = false })
+    assertEq(cFull.nodeStates["obj:7791:1"].status, "locked", "175c: 7791 farming objective stays locked even at 60/60 wool")
+    assertEq(cFull.nodeStates["turnin:7791"].status, "ready", "175c: 7791 turnin must be ready with 60/60 wool")
+    assertEq(cFull.nodeStates["turnin:99191"].status, "ready", "175c: Forever 99191 turnin must be ready with 60/60 wool")
+    assertEq(cFull.nodeStates["turnin:7796"].status, "ready", "175c: 7796 Additional Runecloth must be ready with 20/20 Runecloth")
+
+    -- Explicit target mode still allows routing 7791 even with 0 wool
+    local cTarget = lc:Collapse(g, baseSnap, { targetSet = { [7791] = true } })
+    assertEq(cTarget.nodeStates["obj:7791:1"].status, "ready", "175d: Explicit target mode allows routing cloth donation quest")
+end
+
+-- =========================================================================
+-- Test 176: PvP Quests Excluded in Auto Leveling Unless Checked (Default OFF)
+-- =========================================================================
+print("[Test 176] PvP quest filter & ModePanel checkbox (default OFF)")
+do
+    local cfg = CR.Config
+    local lc = assert(CR.Graph and CR.Graph.LiveCollapse, "176: LiveCollapse required")
+    local qg = assert(CR.Graph and CR.Graph.QuestGraph, "176: QuestGraph required")
+    local mp = assert(CR.UI and CR.UI.ModePanel, "176: ModePanel required")
+    cfg:Init()
+    local savedPvP = cfg.db.includePvPQuests
+    local savedQL = _G.C_QuestLog
+    local savedMPFrame = mp.frame
+    local savedCF = _G.CreateFrame
+    local savedUI = _G.UIParent
+
+    cfg.db.includePvPQuests = false
+    lc._pvpQuestCache = {}
+    _G.C_QuestLog = {
+        GetQuestTagInfo = function(qID)
+            if qID == 99999 then return { tagID = 41, tagName = "PvP" } end
+            return nil
+        end,
+    }
+
+    local pvpQuests = {
+        [8371] = { questID = 8371, name = "Concerted Efforts", minLevel = 51, questLevel = 60, zoneMapID = 1455, starters = { { uiMapID = 1455, mapX = 39, mapY = 82 } }, finishers = { { uiMapID = 1455, mapX = 39, mapY = 82 } }, objectives = {} },
+        [8367] = { questID = 8367, name = "For Great Honor", minLevel = 51, questLevel = 60, zoneMapID = 1454, starters = { { uiMapID = 1454, mapX = 55, mapY = 22 } }, finishers = { { uiMapID = 1454, mapX = 55, mapY = 22 } }, objectives = {} },
+        [8105] = { questID = 8105, name = "The Battle for Arathi Basin!", minLevel = 50, questLevel = 55, zoneMapID = 1461, isDungeon = true, dungeonID = 3358, starters = { { uiMapID = 1417, mapX = 45, mapY = 45 } }, finishers = { { uiMapID = 1417, mapX = 45, mapY = 45 } }, objectives = {} },
+        [7810] = { questID = 7810, name = "Arena Master", minLevel = 1, questLevel = 55, zoneMapID = 1434, starters = { { uiMapID = 1434, mapX = 29, mapY = 47 } }, finishers = { { uiMapID = 1434, mapX = 29, mapY = 47 } }, objectives = {} },
+        [99999] = { questID = 99999, name = "Custom Tagged PvP", minLevel = 20, questLevel = 25, zoneMapID = 1429, starters = { { uiMapID = 1429, mapX = 40, mapY = 40 } }, finishers = { { uiMapID = 1429, mapX = 40, mapY = 40 } }, objectives = {} },
+    }
+    local g = qg:New():BuildFromRecords(pvpQuests)
+    local snap = { level = 60, faction = "Alliance", activeQuests = { [8371] = { questID = 8371, isComplete = true, title = "Concerted Efforts" } }, completedQuests = {}, position = { uiMapID = 1455, mapX = 39, mapY = 82 } }
+
+    -- Default OFF: all PvP quests locked (or skipped if active)
+    assertEq(cfg.DEFAULTS.includePvPQuests, false, "176a: Default includePvPQuests must be false")
+    local cOff = lc:Collapse(g, snap, { allowPvPQuests = false })
+    assertEq(cOff.nodeStates["turnin:8371"].status, "skipped", "176a: Active PvP quest 8371 must be skipped when OFF")
+    assertEq(cOff.nodeStates["turnin:8371"].reason, "pvp_quest_disabled", "176a: Reason must be pvp_quest_disabled")
+    assertEq(cOff.nodeStates["pickup:8367"].status, "locked", "176a: 8367 must be locked when OFF")
+    assertEq(cOff.nodeStates["pickup:8105"].status, "locked", "176a: 8105 (AB) must be locked when OFF")
+    assertEq(cOff.nodeStates["pickup:7810"].status, "locked", "176a: 7810 (Arena Master) must be locked when OFF")
+    assertEq(cOff.nodeStates["pickup:99999"].status, "locked", "176a: C_QuestLog PvP-tagged 99999 must be locked when OFF")
+
+    -- ModePanel has includePvPQuests checkbox, clicking enables PvP quests
+    local function MakeMockOpt()
+        local o = { _checked = false, _scripts = {} }
+        local noop = function() end
+        o.SetChecked = function(s, v) s._checked = (v == true) end
+        o.GetChecked = function(s) return s._checked end
+        o.SetScript = function(s, k, fn) s._scripts[k] = fn end
+        o.GetScript = function(s, k) return s._scripts[k] end
+        o.CreateFontString = function() return MakeMockOpt() end
+        o.CreateTexture = function() return MakeMockOpt() end
+        o.Text = { SetText = noop }
+        o.TitleText = { SetText = noop }
+        setmetatable(o, { __index = function() return noop end })
+        return o
+    end
+    _G.UIParent = MakeMockOpt()
+    _G.CreateFrame = function() return MakeMockOpt() end
+    mp.frame = nil
+    local mf = mp:EnsureFrame()
+    assertTrue(mf and mf.checks and mf.checks.includePvPQuests, "176b: ModePanel must expose includePvPQuests checkbox")
+    mf.checks.includePvPQuests:SetChecked(true)
+    mf.checks.includePvPQuests:GetScript("OnClick")(mf.checks.includePvPQuests)
+    assertEq(cfg:Get("includePvPQuests"), true, "176b: Checking includePvPQuests must persist true in Config")
+
+    -- Enabled ON: PvP quests allowed
+    local cOn = lc:Collapse(g, snap, { allowPvPQuests = true })
+    assertEq(cOn.nodeStates["turnin:8371"].status, "ready", "176c: Active 8371 must be ready when includePvPQuests is ON")
+    assertEq(cOn.nodeStates["pickup:8367"].status, "ready", "176c: 8367 must be ready when includePvPQuests is ON")
+    assertEq(cOn.nodeStates["pickup:7810"].status, "ready", "176c: 7810 must be ready when includePvPQuests is ON")
+    assertEq(cOn.nodeStates["pickup:99999"].status, "ready", "176c: 99999 must be ready when includePvPQuests is ON")
+
+    -- Explicit target mode still allows targeting PvP quest when option is OFF
+    cfg.db.includePvPQuests = false
+    local cTarget = lc:Collapse(g, snap, { allowPvPQuests = false, targetSet = { [7810] = true } })
+    assertEq(cTarget.nodeStates["pickup:7810"].status, "ready", "176d: Explicit target mode must allow targeting PvP quest")
+
+    -- Restore
+    cfg.db.includePvPQuests = savedPvP
+    _G.C_QuestLog = savedQL
+    mp.frame = savedMPFrame
+    _G.CreateFrame = savedCF
+    _G.UIParent = savedUI
+    lc._pvpQuestCache = {}
+end
+
+-- =========================================================================
+-- Test 177: Destruction in Deadmines (92753) Chain Prerequisite Routing
+-- =========================================================================
+print("[Test 177] Destruction in Deadmines (92753) chain prerequisite routing")
+do
+    local dp = assert(CR.Solver and CR.Solver.DungeonPrep, "177: DungeonPrep required")
+    local rs = assert(CR.Solver and CR.Solver.RouteSolver, "177: RouteSolver required")
+    local lc = assert(CR.Graph and CR.Graph.LiveCollapse, "177: LiveCollapse required")
+    local qg = assert(CR.Graph and CR.Graph.QuestGraph, "177: QuestGraph required")
+    local sc = assert(CR.Graph and CR.Graph.SpatialCluster, "177: SpatialCluster required")
+    local pb = assert(CR.Providers and CR.Providers.PrebuiltGraph, "177: PrebuiltGraph required")
+    local baseOtherActive = {
+        [166] = { questID = 166, title = "The Defias Brotherhood" },
+        [167] = { questID = 167, title = "Oh Brother..." },
+        [168] = { questID = 168, title = "Collecting Memories" },
+        [214] = { questID = 214, title = "Red Silk Bandanas" },
+        [2040] = { questID = 2040, title = "Underground Assault" },
+        [95036] = { questID = 95036, title = "Deadmines Forever" },
+    }
+    local function makePosWestfall()
+        return { uiMapID = 1436, instanceID = 0, mapX = 52.0, mapY = 53.0, x = -10500, y = 1050 }
+    end
+
+    -- 177a: Unstarted chain -> must NOT jump straight to dungeon:1581; must include full 92742..92752 chain
+    local snapA = {
+        flavor = "forever", faction = "Alliance", level = 20, raceID = 1,
+        questLogCap = 40, questLogCount = 6, freeLogSlots = 34,
+        activeQuests = baseOtherActive, completedQuests = {},
+        position = makePosWestfall(),
+    }
+    local quests177 = pb:CollectQuests(snapA)
+    local graph = qg:New():BuildFromRecords(quests177)
+    assertTrue(graph and graph.quests and graph.quests[92753] ~= nil, "177: Forever graph must contain 92753")
+    assertTrue(graph.quests[92749] ~= nil, "177: Forever graph must contain 92749 (A Dynamite Plan)")
+
+    local colA = lc:Collapse(graph, snapA, { allowRepeatable = false, allowPvPQuests = false })
+    local cluA = sc:Build(colA, true)
+    local specA = dp:BuildPlanSpec(graph, colA, 1581, snapA)
+    assertTrue(specA and specA.dungeonPickupOnlySet and specA.dungeonPickupOnlySet[92753] == true,
+        "177a: 92753 Destruction in Deadmines must be in dungeonPickupOnlySet")
+    for _, preID in ipairs({ 92742, 92744, 92745, 92747, 92748, 92749, 92750, 92751, 92752 }) do
+        assertTrue(specA.outsidePrereqSet and specA.outsidePrereqSet[preID] == true,
+            "177a: Outside prereq " .. tostring(preID) .. " must be in outsidePrereqSet")
+    end
+    local planA = rs:CreateSolveJob(colA, cluA, snapA, { mode = "dungeon_prep", selectedDungeonID = 1581, autoPreset = "leveling", targetSubMode = "recommended" }):RunToCompletion()
+    assertTrue(planA and planA.orderedNodes and #planA.orderedNodes > 1, "177a: Plan must contain chain steps before dungeon")
+    assertTrue(planA.orderedNodes[1].id ~= "dungeon:1581", "177a: First step must NOT be Enter The Deadmines")
+    assertTrue(planA.orderedNodes[1].id == "pickup:92742" or planA.orderedNodes[1].id == "pickup:92744",
+        "177a: First step must start the Westfall chain (92742 or 92744), got " .. tostring(planA.orderedNodes[1].id))
+    local sawPickup92753, sawEnt = false, false
+    for _, n in ipairs(planA.orderedNodes) do
+        if n.id == "pickup:92753" then sawPickup92753 = true end
+        if n.id == "dungeon:1581" then sawEnt = true end
+    end
+    assertTrue(sawPickup92753 and sawEnt, "177a: Plan must include pickup:92753 and dungeon:1581")
+
+    -- 177b: Mid-chain (92742, 92744, 92745 completed) -> picks up at 92747 Moonbrook Espionage
+    local snapB = {
+        flavor = "forever", faction = "Alliance", level = 20, raceID = 1,
+        questLogCap = 40, questLogCount = 6, freeLogSlots = 34,
+        activeQuests = baseOtherActive,
+        completedQuests = { [92742] = true, [92744] = true, [92745] = true },
+        position = makePosWestfall(),
+    }
+    local colB = lc:Collapse(graph, snapB, { allowRepeatable = false, allowPvPQuests = false })
+    local cluB = sc:Build(colB, true)
+    local planB = rs:CreateSolveJob(colB, cluB, snapB, { mode = "dungeon_prep", selectedDungeonID = 1581, autoPreset = "leveling", targetSubMode = "recommended" }):RunToCompletion()
+    assertTrue(planB and planB.orderedNodes and planB.orderedNodes[1].id == "pickup:92747",
+        "177b: Mid-chain must resume at pickup:92747, got " .. tostring(planB and planB.orderedNodes and planB.orderedNodes[1] and planB.orderedNodes[1].id))
+
+    -- 177c: At 92749 A Dynamite Plan active without Rough Dynamite -> anchors obj:92749:1 in Stormwind (1453)
+    local actC = {}
+    for k, v in pairs(baseOtherActive) do actC[k] = v end
+    actC[92749] = { questID = 92749, title = "A Dynamite Plan", isComplete = false, objectives = { { finished = false } } }
+    local snapC = {
+        flavor = "forever", faction = "Alliance", level = 20, raceID = 1,
+        questLogCap = 40, questLogCount = 7, freeLogSlots = 33,
+        activeQuests = actC,
+        completedQuests = { [92742] = true, [92744] = true, [92745] = true, [92747] = true, [92748] = true, [92750] = true, [92751] = true },
+        bagItems = {},
+        position = { uiMapID = 1453, instanceID = 0, mapX = 61.88, mapY = 30.56, x = -8500, y = 600 },
+    }
+    local colC = lc:Collapse(graph, snapC, { allowRepeatable = false, allowPvPQuests = false })
+    local cluC = sc:Build(colC, true)
+    local planC = rs:CreateSolveJob(colC, cluC, snapC, { mode = "dungeon_prep", selectedDungeonID = 1581, autoPreset = "leveling", targetSubMode = "recommended" }):RunToCompletion()
+    local idxObj, idxTurn, idx92753, idxEnt = nil, nil, nil, nil
+    local objNode = nil
+    for i, n in ipairs(planC.orderedNodes or {}) do
+        if n.id == "obj:92749:1" then idxObj = i; objNode = n end
+        if n.id == "turnin:92749" then idxTurn = i end
+        if n.id == "pickup:92753" then idx92753 = i end
+        if n.id == "dungeon:1581" then idxEnt = i end
+    end
+    assertTrue(idxObj ~= nil and objNode and objNode.isCraftOrBuyItem == true,
+        "177c: obj:92749:1 must be routed with isCraftOrBuyItem=true")
+    assertEq(objNode.locations[1].uiMapID, 1453, "177c: obj:92749:1 fallback anchor must be Stormwind (1453)")
+    assertTrue(idxTurn and idx92753 and idxEnt and idxObj < idxTurn and idxTurn < idx92753 and idx92753 < idxEnt,
+        "177c: Order must be obj:92749:1 -> turnin:92749 -> pickup:92753 -> dungeon:1581")
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

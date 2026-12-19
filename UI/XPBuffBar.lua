@@ -267,13 +267,6 @@ function XPBuffBar:GetActionableBonuses()
     local maxCap = (CR.IsSafeNumber and CR.IsSafeNumber(rawMaxCap) and rawMaxCap)
         or ((type(rawMaxCap) == "number" and not (_G.issecretvalue and _G.issecretvalue(rawMaxCap))) and rawMaxCap)
         or 60
-    if level >= maxCap then
-        return {}, nil
-    end
-
-    local leadSec = (CR.Config and CR.Config.Get and CR.Config:Get("xpBuffRefreshLeadSeconds"))
-        or self.REFRESH_THRESHOLD_SECONDS
-        or 600
     local actionable = {}
     local minWakeSec = nil
     local function noteWake(sec)
@@ -282,6 +275,24 @@ function XPBuffBar:GetActionableBonuses()
         end
     end
 
+    -- Skyborne (Sky Elf) Ley Line / Elemental Convergence cast prompt works at any level including cap
+    local ll = CR.Automation and CR.Automation.LeyLineRouting
+    if ll and ll.GetActionBarPrompt then
+        local llPrompt, llCD = ll:GetActionBarPrompt(CR.lastSnapshot, CR.currentPlan)
+        if llPrompt then
+            actionable[#actionable + 1] = llPrompt
+        elseif llCD and llCD > 0 then
+            noteWake(llCD)
+        end
+    end
+
+    if level >= maxCap then
+        return actionable, minWakeSec
+    end
+
+    local leadSec = (CR.Config and CR.Config.Get and CR.Config:Get("xpBuffRefreshLeadSeconds"))
+        or self.REFRESH_THRESHOLD_SECONDS
+        or 600
     local candidates = {}
     local knownIDSet = {}
     for _, def in ipairs(self.ITEMS) do
@@ -530,13 +541,21 @@ function XPBuffBar:Refresh(anchorFrame, precomputedBonuses, precomputedMinCD, ex
             row.text:SetText(b.label)
         end
         if not inCombat and row.SetAttribute then
-            local wantType = (b.kind == "item" and b.itemID) and "item" or nil
-            local wantItem = wantType and ("item:" .. b.itemID) or nil
-            if row._attrType ~= wantType or row._attrItem ~= wantItem then
+            local wantType, wantItem, wantSpell = nil, nil, nil
+            if b.kind == "item" and b.itemID then
+                wantType = "item"
+                wantItem = "item:" .. b.itemID
+            elseif b.kind == "spell" and b.spellName then
+                wantType = "spell"
+                wantSpell = b.spellName
+            end
+            if row._attrType ~= wantType or row._attrItem ~= wantItem or row._attrSpell ~= wantSpell then
                 row._attrType = wantType
                 row._attrItem = wantItem
+                row._attrSpell = wantSpell
                 row:SetAttribute("type", wantType)
                 row:SetAttribute("item", wantItem)
+                row:SetAttribute("spell", wantSpell)
             end
         end
         if row.Show then row:Show() end

@@ -27,6 +27,8 @@ Config.DEFAULTS = {
     ahNotifyMinTotalGainCopper = 50000,
     ahVicinityYards = 450,
     autoHearthRouting = true,
+    autoLeyLineRouting = true,
+    autoRouteLeyLines = true,
     autoTrainSkills = true,
     classTrainerRoutingMode = "notify", -- "notify" | "auto"
     showClassTrainerBanner = true,
@@ -45,6 +47,7 @@ Config.DEFAULTS = {
     showQuestTips = true,
     includeClassQuests = true,
     includeProfessions = true,
+    includePvPQuests = false,
     arrowScale = 1.0,
     arrowPos = nil,
     arrowLocked = true,
@@ -53,6 +56,8 @@ Config.DEFAULTS = {
     observedFlightPaths = {},
     observedBoatDurations = {},
     observedBoatPaths = {},
+    observedLeyLines = {},
+    observedConvergences = {},
     debug = false,
     perfMonitor = true,
 }
@@ -72,6 +77,8 @@ Config.CHAR_DEFAULTS = {
     observedFlightPaths = {},
     observedBoatDurations = {},
     observedBoatPaths = {},
+    observedLeyLines = {},
+    observedConvergences = {},
     discoveredFlightNodes = {},
     hearthBindPos = nil,
     hearthBindLocation = nil,
@@ -381,6 +388,29 @@ function Config:PopSkippedStep()
     return table.remove(list)
 end
 
+function Config:RemoveSkippedStepAt(index)
+    local list = self:GetSkippedSteps()
+    if type(index) ~= "number" or index < 1 or index > #list then
+        return nil
+    end
+    local idx = math.floor(index)
+    if idx < 1 or idx > #list then return nil end
+    self._skipRevision = (self._skipRevision or 0) + 1
+    return table.remove(list, idx)
+end
+
+function Config:RemoveSkippedEntry(nodeId, questID)
+    local list = self:GetSkippedSteps()
+    for i = #list, 1, -1 do
+        local entry = list[i]
+        if entry and ((nodeId and entry.nodeId == nodeId) or (questID and entry.questID == questID)) then
+            self._skipRevision = (self._skipRevision or 0) + 1
+            return table.remove(list, i)
+        end
+    end
+    return nil
+end
+
 function Config:ClearSkippedSteps()
     if not self.charDb then self:Init() end
     self.charDb.skippedSteps = {}
@@ -679,6 +709,82 @@ function Config:ClearRepeatableCompleted(questID)
     elseif type(self.charDb.completedRepeatableQuests) == "table" then
         self.charDb.completedRepeatableQuests[questID] = nil
     end
+end
+
+local function LeyLineBucketKey(nodeKind)
+    if nodeKind == "elemental_convergence" then
+        return "observedConvergences"
+    end
+    return "observedLeyLines"
+end
+
+function Config:RecordObservedLeyLine(nodeKind, uiMapID, x, y, name, confirmed)
+    if type(uiMapID) ~= "number" or type(x) ~= "number" or type(y) ~= "number" then
+        return false, nil
+    end
+    if not self.db then self:Init() end
+    local bucketName = LeyLineBucketKey(nodeKind)
+    if type(self.db[bucketName]) ~= "table" then
+        self.db[bucketName] = {}
+    end
+    local mapBucket = self.db[bucketName][uiMapID]
+    if type(mapBucket) ~= "table" then
+        mapBucket = {}
+        self.db[bucketName][uiMapID] = mapBucket
+    end
+    local rx = math.floor(x * 10 + 0.5) / 10
+    local ry = math.floor(y * 10 + 0.5) / 10
+    local now = (_G.time and _G.time()) or 0
+    for _, existing in ipairs(mapBucket) do
+        if existing and type(existing.x) == "number" and type(existing.y) == "number" then
+            local dx = existing.x - rx
+            local dy = existing.y - ry
+            if (dx * dx + dy * dy) <= (0.6 * 0.6) then
+                if confirmed == true then existing.confirmed = true end
+                if type(name) == "string" and name ~= "" and (not existing.name or existing.name == "") then
+                    existing.name = name
+                end
+                existing.lastSeen = now
+                return false, existing
+            end
+        end
+    end
+    local entry = {
+        uiMapID = uiMapID,
+        x = rx,
+        y = ry,
+        name = (type(name) == "string" and name ~= "") and name or nil,
+        confirmed = (confirmed == true),
+        lastSeen = now,
+    }
+    mapBucket[#mapBucket + 1] = entry
+    return true, entry
+end
+
+function Config:GetObservedLeyLines(nodeKind, uiMapID)
+    if not self.db then self:Init() end
+    local bucketName = LeyLineBucketKey(nodeKind)
+    local root = self.db and self.db[bucketName]
+    if type(root) ~= "table" then return {} end
+    if uiMapID ~= nil then
+        local list = root[uiMapID]
+        return (type(list) == "table") and list or {}
+    end
+    local all = {}
+    for _, list in pairs(root) do
+        if type(list) == "table" then
+            for _, entry in ipairs(list) do
+                all[#all + 1] = entry
+            end
+        end
+    end
+    return all
+end
+
+function Config:ClearObservedLeyLines(nodeKind)
+    if not self.db then self:Init() end
+    local bucketName = LeyLineBucketKey(nodeKind)
+    self.db[bucketName] = {}
 end
 
 function Config:GetCharIneligibleQuests()

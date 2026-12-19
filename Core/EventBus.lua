@@ -222,6 +222,9 @@ EventBus.EVENTS = {
     "UI_ERROR_MESSAGE",
     "QUEST_POI_UPDATE",
     "WAYPOINT_UPDATE",
+    "VIGNETTES_UPDATED",
+    "VIGNETTE_MINIMAP_UPDATED",
+    "UNIT_SPELLCAST_SUCCEEDED",
 }
 
 local ApplyQuestieRuntimeUnsuppress
@@ -1725,6 +1728,7 @@ function EventBus:TryRestoreSavedState(snapshot)
     local skippedQuests, skippedNodes, skippedActiveQuests = CR.Config:GetSkippedLookup(snapshot and snapshot.activeQuests)
     local collapsed = lc:Collapse(graph, snapshot, {
         allowRepeatable = (pMode == "auto" and cfg.autoPreset == "reputation"),
+        allowPvPQuests = (cfg and cfg.includePvPQuests == true) or false,
         skippedQuests = skippedQuests,
         skippedNodes = skippedNodes,
         skippedActiveQuests = skippedActiveQuests,
@@ -3972,6 +3976,9 @@ FinalizeSolvedPlan = function(self, plan, snapshot, skippedNodes, config)
     if auto and auto.HearthstoneRouting and auto.HearthstoneRouting.InjectBindStep then
         plan = auto.HearthstoneRouting:InjectBindStep(plan, snapshot, skippedNodes, oracle)
     end
+    if auto and auto.LeyLineRouting and auto.LeyLineRouting.InjectLeyLineStep then
+        plan = auto.LeyLineRouting:InjectLeyLineStep(plan, snapshot, skippedNodes, oracle)
+    end
     if CR.Solver and CR.Solver.ProfessionPlanner and CR.Solver.ProfessionPlanner.InjectOpportunisticStep then
         plan = CR.Solver.ProfessionPlanner:InjectOpportunisticStep(plan, snapshot, skippedNodes)
     end
@@ -4028,6 +4035,7 @@ function CR:RunSolveNow(options)
     local collapsed = self.Graph.LiveCollapse:Collapse(graph, snapshot, {
         targetSet = targetSet,
         allowRepeatable = (mode == "auto" and preset == "reputation"),
+        allowPvPQuests = (self.Config and self.Config.Get and self.Config:Get("includePvPQuests") == true) or false,
         skippedQuests = skippedQuests,
         skippedNodes = skippedNodes,
         skippedActiveQuests = skippedActiveQuests,
@@ -5053,6 +5061,7 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                 local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapshot, {
                     targetSet = targetSet,
                     allowRepeatable = (mode == "auto" and preset == "reputation"),
+                    allowPvPQuests = (CR.Config and CR.Config.Get and CR.Config:Get("includePvPQuests") == true) or false,
                     skippedQuests = skippedQuests,
                     skippedNodes = skippedNodes,
                     skippedActiveQuests = skippedActiveQuests,
@@ -5313,7 +5322,7 @@ function EventBus:EnsureEventFrame()
     local frame = _G.CreateFrame("Frame")
     if not frame then return nil end
     local unitFrame = nil
-    local unitEvents = { UNIT_AURA = true, UNIT_QUEST_LOG_CHANGED = true }
+    local unitEvents = { UNIT_AURA = true, UNIT_QUEST_LOG_CHANGED = true, UNIT_SPELLCAST_SUCCEEDED = true }
     for _, ev in ipairs(EventBus.EVENTS) do
         if unitEvents[ev] and type(frame.RegisterUnitEvent) == "function" then
             if not unitFrame then
@@ -5328,7 +5337,7 @@ function EventBus:EnsureEventFrame()
             pcall(frame.RegisterEvent, frame, ev)
         end
     end
-    local onEventFn = function(_, event, arg1, arg2)
+    local onEventFn = function(_, event, arg1, arg2, arg3)
         if event == "PLAYER_ENTERING_WORLD" then
             CR.Config:Init()
             EventBus:HandleDungeonInstanceTransition()
@@ -5727,7 +5736,20 @@ function EventBus:EnsureEventFrame()
             return
         elseif event == "UNIT_AURA" and arg1 ~= "player" then
             return
+        elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
+            if arg1 == "player" and CR.Automation and CR.Automation.LeyLineRouting and CR.Automation.LeyLineRouting.OnSpellCastOrAura then
+                CR.Automation.LeyLineRouting:OnSpellCastOrAura(arg3, CR.lastSnapshot)
+            end
+            return
+        elseif event == "VIGNETTES_UPDATED" or event == "VIGNETTE_MINIMAP_UPDATED" then
+            if CR.Automation and CR.Automation.LeyLineRouting and CR.Automation.LeyLineRouting.OnVignettesUpdated then
+                CR.Automation.LeyLineRouting:OnVignettesUpdated()
+            end
+            return
         elseif event == "UNIT_AURA" or event == "BAG_UPDATE_COOLDOWN" or event == "SPELL_UPDATE_COOLDOWN" then
+            if event == "UNIT_AURA" and CR.Automation and CR.Automation.LeyLineRouting and CR.Automation.LeyLineRouting.OnSpellCastOrAura then
+                CR.Automation.LeyLineRouting:OnSpellCastOrAura(nil, CR.lastSnapshot)
+            end
             if not EventBus._buffCheckPending and _G.C_Timer and _G.C_Timer.After then
                 EventBus._buffCheckPending = true
                 _G.C_Timer.After(0.25, OnBuffCooldownTimer)
@@ -6109,9 +6131,20 @@ function EventBus:EnsureEventFrame()
     end
     EventBus.unitFrame = unitFrame
     if frame.SetScript then
+        local llAccum = 0
         frame:SetScript("OnUpdate", function(_, dt)
             if CR.BackgroundScheduler and CR.BackgroundScheduler.OnFrame then
                 CR.BackgroundScheduler:OnFrame(dt)
+            end
+            llAccum = llAccum + (dt or 0)
+            if llAccum >= 1.5 then
+                llAccum = 0
+                local first = CR.currentPlan and CR.currentPlan.orderedNodes and CR.currentPlan.orderedNodes[1]
+                if first and first.kind == "ley_line" and CR.Automation and CR.Automation.LeyLineRouting
+                    and CR.Automation.LeyLineRouting.TrackUnspawnedVisit
+                then
+                    CR.Automation.LeyLineRouting:TrackUnspawnedVisit(CR.lastSnapshot, CR.currentPlan)
+                end
             end
         end)
     end

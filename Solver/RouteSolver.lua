@@ -2549,10 +2549,19 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                         isSkippedGrey = true
                     end
                 end
+                local allowPvPCfg = (config and config.includePvPQuests == true)
+                    or (CR.Config and CR.Config.Get and CR.Config:Get("includePvPQuests") == true)
+                local lcRef = CR.Graph and CR.Graph.LiveCollapse
+                local isBlockedPvP = strictOutdoor and (not allowPvPCfg) and lcRef and lcRef.IsPvPQuestRecord
+                    and lcRef:IsPvPQuestRecord(pNode.questID, rec, nil)
+                local isBlockedCloth = strictOutdoor and rec and lcRef and lcRef.IsClothDonationQuest
+                    and lcRef:IsClothDonationQuest(pNode.questID, rec)
                 local skipStrict = (strictOutdoor and rec and (
                     (rec.isDungeon and not isRelevantDungeonPickup)
                     or rec.isRepeatable
                     or isSkippedGrey
+                    or isBlockedPvP
+                    or isBlockedCloth
                 )) or isDeferredClass
                 if st and not st.suppressed and rec and pLoc and not skipStrict then
                     if isRelevantDungeonPickup then
@@ -4330,6 +4339,26 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                     if lc and lc.GetBagItemCount and lc:GetBagItemCount(rec.starterItemID, snapshot) >= 1 then
                         return true
                     end
+                elseif node.kind == "objective" and node.itemID ~= nil and rec and not rec.isDungeon then
+                    local fb = (rec.finishers and rec.finishers[1]) or (rec.starters and rec.starters[1])
+                    if fb then
+                        node.locations = {
+                            {
+                                uiMapID = fb.uiMapID,
+                                mapX = fb.mapX,
+                                mapY = fb.mapY,
+                                x = fb.x,
+                                y = fb.y,
+                                instanceID = fb.instanceID,
+                                coordSpace = fb.coordSpace,
+                                npcID = fb.npcID,
+                                name = fb.name,
+                                isCraftOrBuyFallback = true,
+                            },
+                        }
+                        node.isCraftOrBuyItem = true
+                        return true
+                    end
                 end
                 return false
             end
@@ -5885,6 +5914,17 @@ function RouteSolver:ExpandLookaheadHorizon(candidateNodes, seenNode, nodeMacroB
         if not rec or not qID then return false end
         if skippedQuests and skippedQuests[qID] then return false end
         if strictOutdoor and (rec.isDungeon or rec.isRepeatable) then return false end
+        local lcRef = CR.Graph and CR.Graph.LiveCollapse
+        if strictOutdoor and lcRef then
+            local allowPvPCfg = (config and config.includePvPQuests == true)
+                or (CR.Config and CR.Config.Get and CR.Config:Get("includePvPQuests") == true)
+            if not allowPvPCfg and lcRef.IsPvPQuestRecord and lcRef:IsPvPQuestRecord(qID, rec, nil) then
+                return false
+            end
+            if lcRef.IsClothDonationQuest and lcRef:IsClothDonationQuest(qID, rec) then
+                return false
+            end
+        end
         if rec.isInteriorFinisher or rec.hasInteriorFinisher or rec.hasMissingFinisher then return false end
         return IsNodeAllowedForPlanMode(
             (config and config.mode) or "auto",
@@ -6435,6 +6475,9 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
     local skippedActiveQuests = opts.skippedActiveQuests or cfgSAQ or {}
     local collapsed = lc:Collapse(graph, snapshot, {
         allowRepeatable = (preset == "reputation"),
+        allowPvPQuests = (config and config.includePvPQuests == true)
+            or (CR.Config and CR.Config.Get and CR.Config:Get("includePvPQuests") == true)
+            or false,
         skippedQuests = skippedQuests,
         skippedNodes = skippedNodes,
         skippedActiveQuests = skippedActiveQuests,

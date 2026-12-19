@@ -36,6 +36,7 @@ MapLines.ROUTE_STYLES = {
     class_trainer  = { color = { 0.45, 0.78, 1.00, 0.94 }, markerColor = { 0.45, 0.78, 1.00, 1.0 }, dashed = false, badge = "TR", iconTexture = "Interface\\Minimap\\Tracking\\Class" },
     prof_recipe    = { color = { 0.40, 0.92, 0.72, 0.94 }, markerColor = { 0.40, 0.92, 0.72, 1.0 }, dashed = false, badge = "RX", iconTexture = "Interface\\Icons\\INV_Scroll_03", iconCrop = true },
     bind_hearth    = { color = { 1.00, 0.82, 0.16, 0.94 }, markerColor = { 0.35, 0.85, 1.00, 1.0 }, dashed = false, badge = "HS", iconTexture = "Interface\\Icons\\INV_Misc_Rune_01", iconCrop = true },
+    ley_line       = { color = { 0.72, 0.46, 1.00, 0.94 }, markerColor = { 0.78, 0.52, 1.00, 1.0 }, dashed = false, badge = "LL", iconTexture = "Interface\\Icons\\Spell_Arcane_Arcane04", iconCrop = true, minimapIcon = true },
     corpse_run     = { color = { 0.65, 0.82, 1.00, 0.92 }, markerColor = { 0.65, 0.82, 1.00, 1.0 }, dashed = false, badge = "RIP", iconTexture = "Interface\\Icons\\INV_Misc_Bone_HumanSkull_01", iconCrop = true },
     spirit_healer  = { color = { 0.85, 0.92, 1.00, 0.92 }, markerColor = { 0.95, 0.85, 0.45, 1.0 }, dashed = false, badge = "GY", iconTexture = "Interface\\Icons\\Spell_Holy_Resurrection", iconCrop = true },
     dead_release   = { color = { 0.85, 0.40, 0.40, 0.90 }, markerColor = { 0.95, 0.35, 0.35, 1.0 }, dashed = false, badge = "RIP", iconTexture = "Interface\\Icons\\INV_Misc_Bone_HumanSkull_01", iconCrop = true },
@@ -504,7 +505,7 @@ local function ApplyRingGeometry(btn, size, color)
     if not btn.ringSegs then
         btn.ringSegs = {}
         for i = 1, RING_SEGMENTS do
-            local line = btn:CreateLine(nil, "OVERLAY")
+            local line = btn:CreateLine(nil, "ARTWORK")
             if line then
                 btn.ringSegs[i] = line
             end
@@ -1598,23 +1599,45 @@ local function RenderSingleMapMarker(self, mapFrame, markerField, m, container, 
     end
     mx = math.max(0, math.min(1, mx))
     my = math.max(0, math.min(1, my))
-    local baseLevel = container.GetFrameLevel and container:GetFrameLevel()
-    local level = (IsSafeNumber(baseLevel) and baseLevel or 2020) + 30
-    local superStart
-    if container._cachedSuperMapID == mapID then
-        superStart = container._cachedSuperLevel
-    else
-        superStart = QueryPinLevelStart(mapFrame, "PIN_FRAME_LEVEL_SUPER_TRACKED_QUEST")
-        container._cachedSuperMapID = mapID
-        container._cachedSuperLevel = superStart
-    end
-    if superStart and (superStart + 5) > level then
-        level = superStart + 5
-    end
     local style = self:GetRouteStyle((m and m.kind) or defaultKind or self.routeKind)
     local ringOnly = (m and m.ringOnly == true) or (style.ringOnly == true)
     local iconTexture = (not ringOnly) and ((m and m.iconTexture) or style.iconTexture) or nil
     local iconCrop = (m and m.iconCrop ~= nil) and (m.iconCrop == true) or (style.iconCrop == true)
+    local baseLevel = container.GetFrameLevel and container:GetFrameLevel()
+    local safeBase = IsSafeNumber(baseLevel) and baseLevel or 2020
+    local level
+    if ringOnly then
+        -- Keep hollow CR gold circle strictly BELOW default Blizzard ! / ? quest pins
+        local minQuestLevel
+        if container._cachedMinQuestMapID == mapID then
+            minQuestLevel = container._cachedMinQuestLevel
+        else
+            local pOffer = QueryPinLevelStart(mapFrame, "PIN_FRAME_LEVEL_QUEST_OFFER")
+            local pActive = QueryPinLevelStart(mapFrame, "PIN_FRAME_LEVEL_ACTIVE_QUEST")
+            local pSuper = QueryPinLevelStart(mapFrame, "PIN_FRAME_LEVEL_SUPER_TRACKED_QUEST")
+            for _, cand in ipairs({ pOffer, pActive, pSuper }) do
+                if IsSafeNumber(cand) and (not minQuestLevel or cand < minQuestLevel) then
+                    minQuestLevel = cand
+                end
+            end
+            container._cachedMinQuestMapID = mapID
+            container._cachedMinQuestLevel = minQuestLevel
+        end
+        level = minQuestLevel and math.max(safeBase + 1, minQuestLevel - 1) or (safeBase + 1)
+    else
+        level = safeBase + 30
+        local superStart
+        if container._cachedSuperMapID == mapID then
+            superStart = container._cachedSuperLevel
+        else
+            superStart = QueryPinLevelStart(mapFrame, "PIN_FRAME_LEVEL_SUPER_TRACKED_QUEST")
+            container._cachedSuperMapID = mapID
+            container._cachedSuperLevel = superStart
+        end
+        if superStart and (superStart + 5) > level then
+            level = superStart + 5
+        end
+    end
     local effectiveBase = (ringOnly or iconTexture ~= nil)
         and ((baseSize == self.BATTLEFIELD_MARKER_SIZE) and self.BATTLEFIELD_RING_SIZE or self.WORLD_RING_SIZE)
         or (baseSize or self.WORLD_MARKER_SIZE)
@@ -2073,22 +2096,26 @@ local function UpdateSingleMinimapMarker(self, mm, markerField, m, wp, net, radi
         my = (my / r) * 0.94
     end
     local useMinimapIcon = (not isOutside) and (m.minimapIcon == true or mStyle.minimapIcon == true)
+    local ringOnly = (not isOutside) and (not useMinimapIcon) and ((m.ringOnly == true) or (mStyle.ringOnly == true))
     local iconTex = useMinimapIcon and (m.iconTexture or mStyle.iconTexture) or nil
     local iconCrop = useMinimapIcon and ((m.iconCrop ~= nil) and (m.iconCrop == true) or (mStyle.iconCrop == true)) or false
-    local mSize = (isOutside or useMinimapIcon) and 16 or 14
-    local mLevel = ((mm.GetFrameLevel and mm:GetFrameLevel()) or 5) + 15
-    cur = EnsureMarkerFrame(cur, mm, mSize, mLevel, nil, mStyle.markerColor, false, iconTex, iconCrop)
+    local mSize = (isOutside or useMinimapIcon) and 16 or (ringOnly and 18 or 14)
+    local mmBaseLevel = (mm.GetFrameLevel and mm:GetFrameLevel()) or 5
+    local mLevel = ringOnly and math.max(1, mmBaseLevel + 1) or (mmBaseLevel + 15)
+    cur = EnsureMarkerFrame(cur, mm, mSize, mLevel, nil, mStyle.markerColor, ringOnly, iconTex, iconCrop)
     self[markerField] = cur
     if cur then
         if cur.icon then
-            local targetTex = isOutside and self.MINIMAP_CHEVRON_TEXTURE or self.MARKER_TEXTURE
-            if cur._activeTexture ~= targetTex and cur.icon.SetTexture then
-                cur.icon:SetTexture(targetTex)
-                cur._activeTexture = targetTex
-            end
             local rot = isOutside and self:ComputeEdgeChevronRotation(mx, my) or 0
-            if cur.icon.SetRotation and cur._edgeRotation ~= rot then
-                cur.icon:SetRotation(rot)
+            if not ringOnly then
+                local targetTex = isOutside and self.MINIMAP_CHEVRON_TEXTURE or self.MARKER_TEXTURE
+                if cur._activeTexture ~= targetTex and cur.icon.SetTexture then
+                    cur.icon:SetTexture(targetTex)
+                    cur._activeTexture = targetTex
+                end
+                if cur.icon.SetRotation and cur._edgeRotation ~= rot then
+                    cur.icon:SetRotation(rot)
+                end
             end
             cur._isEdgeChevron = isOutside
             cur._edgeRotation = rot

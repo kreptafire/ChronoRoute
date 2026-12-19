@@ -47,7 +47,123 @@ LiveCollapse.DIRECT_TURNIN_QUEST_COUNTS = {
     [4148]  = 3,  -- Bloodpetal Zapper (Horde, Larion)
     [5150]  = 15, -- Dadanga is Hungry! (Repeatable, Spraggle Frock)
     [93925] = 8,  -- Beads for Brerufa (Deadwood Tribal Beads)
+    -- Additional Runecloth (repeatable turn-in requires 20 Runecloth, not 60)
+    [7796]  = 20, [7801]  = 20, [7806]  = 20, [7812]  = 20, [7819]  = 20,
+    [7825]  = 20, [7832]  = 20, [7837]  = 20, [99195] = 20, [99200] = 20,
 }
+
+LiveCollapse.CLOTH_DONATION_QUEST_IDS = {
+    -- Classic capital cloth donation chains (Wool, Silk, Mageweave, Runecloth, Additional Runecloth)
+    [7791] = true, [7792] = true, [7793] = true, [7794] = true, [7795] = true, [7796] = true,
+    [7798] = true, [7799] = true, [7800] = true, [7801] = true,
+    [7802] = true, [7803] = true, [7804] = true, [7805] = true, [7806] = true,
+    [7807] = true, [7808] = true, [7809] = true, [7811] = true, [7812] = true,
+    [7813] = true, [7814] = true, [7817] = true, [7818] = true, [7819] = true,
+    [7820] = true, [7821] = true, [7822] = true, [7823] = true, [7824] = true, [7825] = true,
+    [7826] = true, [7827] = true, [7831] = true, [7832] = true,
+    [7833] = true, [7834] = true, [7835] = true, [7836] = true, [7837] = true,
+    -- WoW: Forever Skyborne cloth donations
+    [99191] = true, [99192] = true, [99193] = true, [99194] = true, [99195] = true,
+    [99196] = true, [99197] = true, [99198] = true, [99199] = true, [99200] = true,
+}
+
+LiveCollapse.PVP_MAP_IDS = {
+    [1459] = true, -- Alterac Valley
+    [1460] = true, -- Warsong Gulch
+    [1461] = true, -- Arathi Basin
+}
+
+LiveCollapse.PVP_QUEST_IDS = {
+    [7810] = true, -- Arena Master
+    [7838] = true, -- Arena Grandmaster
+    [8367] = true, -- For Great Honor (Horde)
+    [8388] = true, -- For Great Honor (Horde repeatable)
+    [8371] = true, -- Concerted Efforts (Alliance)
+    [8385] = true, -- Concerted Efforts (Alliance repeatable)
+}
+
+LiveCollapse._pvpQuestCache = {}
+
+function LiveCollapse:IsClothDonationQuest(qID, rec)
+    if type(qID) == "number" and self.CLOTH_DONATION_QUEST_IDS[qID] then
+        return true
+    end
+    if rec and rec.isDirectTurnin == true and type(rec.name) == "string" then
+        local nl = rec.name:lower()
+        if nl:find("^a donation of ") ~= nil or nl:find("^additional runecloth") ~= nil then
+            return true
+        end
+    end
+    return false
+end
+
+function LiveCollapse:HasAllDirectTurninItemsInBags(rec, snapshot)
+    if not rec or #(rec.objectives or {}) == 0 then
+        return false
+    end
+    for _, o in ipairs(rec.objectives or {}) do
+        if not (o and o.itemID) then
+            return false
+        end
+        local have = self:GetBagItemCount(o.itemID, snapshot)
+        local need = self:GetRequiredItemCount(o, rec)
+        if have < need then
+            return false
+        end
+    end
+    return true
+end
+
+function LiveCollapse:IsPvPQuestRecord(qID, rec, activeInfo)
+    if (rec and rec.isPvP == true) or (activeInfo and activeInfo.isPvP == true) then
+        return true
+    end
+    if rec and rec.dungeonID and (rec.dungeonID == 2597 or rec.dungeonID == 3277 or rec.dungeonID == 3358) then
+        return true
+    end
+    if rec and rec.zoneMapID and self.PVP_MAP_IDS[rec.zoneMapID] then
+        return true
+    end
+    if type(qID) == "number" and self.PVP_QUEST_IDS[qID] then
+        return true
+    end
+    if type(qID) == "number" and qID > 0 then
+        local cached = self._pvpQuestCache and self._pvpQuestCache[qID]
+        if cached ~= nil then
+            return cached == true
+        end
+        local isPvP = nil
+        if _G.C_QuestLog and type(_G.C_QuestLog.GetQuestTagInfo) == "function" then
+            local ok, tagInfo = pcall(_G.C_QuestLog.GetQuestTagInfo, qID)
+            if ok and type(tagInfo) == "table" then
+                if tagInfo.tagID == 41 or tagInfo.tagName == "PvP" then
+                    isPvP = true
+                elseif tagInfo.tagID ~= nil then
+                    isPvP = false
+                end
+            end
+        end
+        if isPvP == nil and _G.QuestieLoader and type(_G.QuestieLoader.ImportModule) == "function" then
+            local okQ, qdb = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieDB")
+            if okQ and type(qdb) == "table" then
+                if type(qdb.IsPvPQuest) == "function" then
+                    local okP, res = pcall(qdb.IsPvPQuest, qID)
+                    if okP and res == true then isPvP = true end
+                end
+                if isPvP == nil and type(qdb.QueryQuestSingle) == "function" then
+                    local okZ, z = pcall(qdb.QueryQuestSingle, qID, "zoneOrSort")
+                    if okZ and z == -25 then isPvP = true end
+                end
+            end
+        end
+        if isPvP ~= nil then
+            self._pvpQuestCache = self._pvpQuestCache or {}
+            self._pvpQuestCache[qID] = isPvP
+            return isPvP
+        end
+    end
+    return false
+end
 
 LiveCollapse.NON_ROUTABLE_REPEATABLE_ITEMS = {
     [11516] = true, -- Cenarion Plant Salve (Felwood Corrupted Songflower / Windblossom / Whipper Root / Night Dragon world-object cleansing)
@@ -545,6 +661,9 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                 return false
             end
         end
+        if self:IsClothDonationQuest(rec.questID, rec) then
+            return self:HasAllDirectTurninItemsInBags(rec, snapshot)
+        end
         local pMap = snapshot and snapshot.position and snapshot.position.uiMapID
         if pMap then
             local inZone = (rec.zoneMapID == pMap)
@@ -679,6 +798,10 @@ end
             isSoloUnderElite, eliteQLvl = ShouldAutoSkipSoloElite(qID, rec, activeInfoForElite, snapshot, options)
         end
         local isExplicitTargetForElite = rec and options.targetSet and options.targetSet[qID]
+        local allowPvP = (options.allowPvPQuests == true)
+            or (options.allowPvPQuests == nil and CR.Config and CR.Config.Get and CR.Config:Get("includePvPQuests") == true)
+        local isPvPBlocked = rec and (not allowPvP) and (not isExplicitTargetForElite)
+            and self:IsPvPQuestRecord(qID, rec, activeInfoForElite)
         local isCompletedEliteTurnin = false
         if isSoloUnderElite and activeInfoForElite and node.kind == "turnin" then
             if activeInfoForElite.isComplete == true then
@@ -713,6 +836,17 @@ end
                 reason = "user_skipped",
                 suppressed = false,
             }
+        elseif isPvPBlocked then
+            nodeStates[node.id] = {
+                node = node,
+                quest = rec,
+                status = activeInfoForElite and "skipped" or "locked",
+                reason = "pvp_quest_disabled",
+                suppressed = false,
+            }
+            if not activeInfoForElite then
+                lockedNodes[#lockedNodes + 1] = node
+            end
         elseif rec and isSoloUnderElite and not isExplicitTargetForElite and not isCompletedEliteTurnin then
             nodeStates[node.id] = {
                 node = node,
@@ -785,9 +919,14 @@ end
                 end
             else
                 local isExplicitTarget = options.targetSet and options.targetSet[qID]
+                local isClothDonation = self:IsClothDonationQuest(qID, rec)
+                local restrictCloth = isClothDonation and not isExplicitTarget and not options.allowClothDonations
                 if rec.isDirectTurnin then
                     if node.kind == "pickup" then
                         local ok, gateReason = checkDirectTurninGate(qID, rec, isExplicitTarget)
+                        if restrictCloth and not self:HasAllDirectTurninItemsInBags(rec, snapshot) then
+                            ok, gateReason = false, "cloth_donation_no_bags"
+                        end
                         if not ok then
                             state.status = "locked"
                             state.reason = gateReason
@@ -798,7 +937,12 @@ end
                         end
                     elseif node.kind == "objective" then
                         local ok, gateReason, hasBagProg = checkDirectTurninGate(qID, rec, isExplicitTarget)
-                        if not ok then
+                        if restrictCloth then
+                            -- Never route to farm cloth for donation quests in Auto mode
+                            state.status = "locked"
+                            state.reason = "cloth_donation_no_bags"
+                            lockedNodes[#lockedNodes + 1] = node
+                        elseif not ok then
                             state.status = "locked"
                             state.reason = gateReason
                             lockedNodes[#lockedNodes + 1] = node
@@ -823,6 +967,9 @@ end
                         end
                     elseif node.kind == "turnin" then
                         local ok, gateReason, hasBagProg = checkDirectTurninGate(qID, rec, isExplicitTarget)
+                        if restrictCloth and not self:HasAllDirectTurninItemsInBags(rec, snapshot) then
+                            ok, gateReason = false, "cloth_donation_no_bags"
+                        end
                         if not ok then
                             state.status = "locked"
                             state.reason = gateReason
@@ -870,6 +1017,10 @@ end
                     elseif rec.isSeasonalEvent and not options.allowSeasonalEvents and not isExplicitTarget then
                         state.status = "locked"
                         state.reason = "seasonal_event"
+                        lockedNodes[#lockedNodes + 1] = node
+                    elseif restrictCloth and not self:HasAllDirectTurninItemsInBags(rec, snapshot) then
+                        state.status = "locked"
+                        state.reason = "cloth_donation_no_bags"
                         lockedNodes[#lockedNodes + 1] = node
                     elseif hidden and not isExplicitTarget then
                         state.status = "locked"

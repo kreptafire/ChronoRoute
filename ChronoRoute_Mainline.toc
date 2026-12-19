@@ -49,6 +49,7 @@ Automation\RouteQuestTracker.lua
 Automation\VendorRouting.lua
 Automation\ClassTrainerRouting.lua
 Automation\HearthstoneRouting.lua
+Automation\LeyLineRouting.lua
 Automation\DeathRouting.lua
 Automation\MapPOIRouting.lua
 Automation\BtWQuestsBridge.lua

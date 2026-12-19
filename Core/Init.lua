@@ -650,23 +650,24 @@ function CR:SkipCurrentStep()
     return true, entry
 end
 
-function CR:UnskipLastStep()
-    self.Config:Init()
-    local popped = self.Config:PopSkippedStep()
-    if not popped then return false end
-    if popped.questID and self.Config and self.Config.GetCharIneligibleQuests then
+local function ClearIneligibleForSkippedEntry(self, entry)
+    if not entry or not entry.questID then return end
+    if self.Config and self.Config.GetCharIneligibleQuests then
         local ch = self.Config:GetCharIneligibleQuests()
-        local inel = ch and ch[popped.questID]
+        local inel = ch and ch[entry.questID]
         if type(inel) == "table" and inel.reason == "npc_visited_not_offered" then
-            self.Config:ClearIneligibleQuestForChar(popped.questID)
+            self.Config:ClearIneligibleQuestForChar(entry.questID)
             if _G.QuestieLoader and type(_G.QuestieLoader.ImportModule) == "function" then
                 local okC, qc = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieCorrections")
                 if okC and type(qc) == "table" and type(qc.UnsuppressRuntimeQuest) == "function" then
-                    pcall(qc.UnsuppressRuntimeQuest, popped.questID)
+                    pcall(qc.UnsuppressRuntimeQuest, entry.questID)
                 end
             end
         end
     end
+end
+
+local function FinalizeUnskipRefresh(self, reason)
     if self.EventBus then
         self.EventBus.activeJob = nil
         self.EventBus._lastSteerKey = nil
@@ -682,10 +683,33 @@ function CR:UnskipLastStep()
         self.Navigation.TerrainPathfinder:Cancel()
     end
     if self.EventBus and self.EventBus.MarkDirty and _G.C_Timer and _G.C_Timer.After then
-        self.EventBus:MarkDirty("unskip_step", true)
+        self.EventBus:MarkDirty(reason or "unskip_step", true)
     elseif self.UI and self.UI.TrackerDock and self.UI.TrackerDock.Refresh then
         self.UI.TrackerDock:Refresh()
     end
+    if self.UI and self.UI.InfoPopups and self.UI.InfoPopups.skippedFrame
+        and self.UI.InfoPopups.skippedFrame.IsShown and self.UI.InfoPopups.skippedFrame:IsShown()
+        and self.UI.InfoPopups.RefreshSkippedPopup
+    then
+        self.UI.InfoPopups:RefreshSkippedPopup()
+    end
+end
+
+function CR:UnskipStepAt(index)
+    self.Config:Init()
+    local removed = self.Config.RemoveSkippedStepAt and self.Config:RemoveSkippedStepAt(index) or nil
+    if not removed then return false end
+    ClearIneligibleForSkippedEntry(self, removed)
+    FinalizeUnskipRefresh(self, "unskip_step")
+    return true, removed
+end
+
+function CR:UnskipLastStep()
+    self.Config:Init()
+    local popped = self.Config:PopSkippedStep()
+    if not popped then return false end
+    ClearIneligibleForSkippedEntry(self, popped)
+    FinalizeUnskipRefresh(self, "unskip_step")
     return true, popped
 end
 
@@ -693,26 +717,11 @@ function CR:ClearSkippedSteps()
     self.Config:Init()
     local list = self.Config:GetSkippedSteps()
     if #list == 0 then return false end
+    for i = 1, #list do
+        ClearIneligibleForSkippedEntry(self, list[i])
+    end
     self.Config:ClearSkippedSteps()
-    if self.EventBus then
-        self.EventBus.activeJob = nil
-        self.EventBus._lastSteerKey = nil
-        self.EventBus._lastAreasKey = nil
-        self.EventBus._lastAreasResult = nil
-        self.EventBus._lastOverlapPlan = nil
-        self.EventBus._lastOverlapGroupSig = nil
-    end
-    if self.UI and self.UI.TrackerDock then
-        self.UI.TrackerDock._overlapCache = nil
-    end
-    if self.Navigation and self.Navigation.TerrainPathfinder and self.Navigation.TerrainPathfinder.Cancel then
-        self.Navigation.TerrainPathfinder:Cancel()
-    end
-    if self.EventBus and self.EventBus.MarkDirty and _G.C_Timer and _G.C_Timer.After then
-        self.EventBus:MarkDirty("clear_skips", true)
-    elseif self.UI and self.UI.TrackerDock and self.UI.TrackerDock.Refresh then
-        self.UI.TrackerDock:Refresh()
-    end
+    FinalizeUnskipRefresh(self, "clear_skips")
     return true
 end
 
@@ -830,6 +839,55 @@ function CR:HandleSlashCommand(raw)
             self:Print("Skipped step:", entry.label or entry.nodeId or "step")
         else
             self:Print("No active step to skip.")
+        end
+    elseif cmd == "skipped" then
+        if self.UI and self.UI.InfoPopups and self.UI.InfoPopups.ToggleSkippedPopup then
+            self.UI.InfoPopups:ToggleSkippedPopup()
+        else
+            local list = self.Config and self.Config.GetSkippedSteps and self.Config:GetSkippedSteps() or {}
+            self:Print(string.format("Skipped items: %d", #list))
+        end
+    elseif cmd == "leyline" or cmd == "leylines" then
+        self.Config:Init()
+        local ll = self.Automation and self.Automation.LeyLineRouting
+        local sub = (arg or ""):match("^(%S*)")
+        sub = sub and sub:lower() or ""
+        local snap = self.Compat and self.Compat.CharacterAPI and self.Compat.CharacterAPI.GetCharacterSnapshot and self.Compat.CharacterAPI:GetCharacterSnapshot()
+        local profile = ll and ll.GetPlayerProfile and ll:GetPlayerProfile(snap) or nil
+        if sub == "off" or sub == "disable" then
+            self.Config:Set("autoRouteLeyLines", false)
+            self:Print("Skyborne Ley Line / Convergence routing disabled.")
+            if self.EventBus and self.EventBus.MarkDirty then self.EventBus:MarkDirty("leyline_opt", true) end
+        elseif sub == "auto" or sub == "on" or sub == "enable" then
+            self.Config:Set("autoRouteLeyLines", true)
+            self:Print("Skyborne Ley Line / Convergence routing enabled.")
+            if self.EventBus and self.EventBus.MarkDirty then self.EventBus:MarkDirty("leyline_opt", true) end
+        elseif sub == "clear" then
+            local kind = (profile and profile.nodeKind) or "ley_line"
+            self.Config:ClearObservedLeyLines(kind)
+            self:Print("Cleared observed " .. kind .. " locations.")
+        elseif sub == "add" then
+            local pos = snap and snap.position
+            if pos and pos.uiMapID and pos.mapX and pos.mapY then
+                local kind = (profile and profile.nodeKind) or "ley_line"
+                self.Config:RecordObservedLeyLine(kind, pos.uiMapID, pos.mapX, pos.mapY, (profile and profile.label) or "Ley Line", true)
+                self:Print(string.format("Saved %s at map %d (%.1f, %.1f).", kind, pos.uiMapID, pos.mapX, pos.mapY))
+                if self.EventBus and self.EventBus.MarkDirty then self.EventBus:MarkDirty("leyline_add", true) end
+            else
+                self:Print("Could not read current player map position.")
+            end
+        elseif sub == "list" then
+            local kind = (profile and profile.nodeKind) or "ley_line"
+            local list = self.Config:GetObservedLeyLines(kind)
+            self:Print(string.format("Observed %s spots: %d", kind, #list))
+            for i = 1, math.min(10, #list) do
+                local e = list[i]
+                self:Print(string.format("  %d) map %d (%.1f, %.1f)%s", i, e.uiMapID or 0, e.x or 0, e.y or 0, e.confirmed and " [confirmed]" or ""))
+            end
+        else
+            local enabled = self.Config:Get("autoRouteLeyLines") ~= false
+            self:Print(string.format("Ley Line routing: %s | profile: %s | Usage: /cr leyline [add|list|auto|off|clear]",
+                enabled and "on" or "off", profile and profile.label or "non-Skyborne"))
         end
     elseif cmd == "back" or cmd == "prev" or cmd == "unskip" then
         if arg and arg:lower() == "all" then
@@ -1083,7 +1141,7 @@ function CR:HandleSlashCommand(raw)
             "v%s | flavor=%s | mode=%s (%s / %s) | logCap=%s | planSteps=%d",
             self.version, flavor, mode, preset, subMode, tostring(logCap), planCount
         ))
-        self:Print("Commands: /cr routes | mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation|turnins> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | back | unskip all | ui | clear | solve | prof | train [done|auto|notify] | vendor | ah [go] | policy [neural|classic] | why | ineligible | unavailable [questID] | reset_ineligible | cost | debug | perf [summary|full|caches|mem|spikes|counters|live|reset|on|off]")
+        self:Print("Commands: /cr routes | mode <auto|target|dungeon_prep> | preset <leveling|dungeons|completionist|reputation|turnins> | turnins | dungeon <name|id> | dungeons | submode <focused|recommended> | target <questID> | skip | skipped | back | unskip all | leyline [add|list|auto|off|clear] | ui | clear | solve | prof | train [done|auto|notify] | vendor | ah [go] | policy [neural|classic] | why | ineligible | unavailable [questID] | reset_ineligible | cost | debug | perf [summary|full|caches|mem|spikes|counters|live|reset|on|off]")
     end
 end
 

@@ -804,12 +804,18 @@ function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot, option
             end
         end
         if not (active and active.isComplete == true) then
+            local hasValidFinisher = #(preRec.finishers or {}) > 0 and not preRec.hasInteriorFinisher and not preRec.hasMissingFinisher
             local liveObjs = active and active.objectives
             for idx, ob in ipairs(preRec.objectives or {}) do
                 local objIdx = ob.index or idx
                 local fin = liveObjs and liveObjs[objIdx] and liveObjs[objIdx].finished == true
                 if not fin and #(ob.locations or {}) == 0 then
-                    return true
+                    -- Allow craftable/buyable item objectives (e.g. Rough Dynamite on 92749 A Dynamite Plan)
+                    -- when the outdoor quest has valid starter and finisher NPCs.
+                    local allowCraftOrBuy = (not preRec.isDungeon) and hasValidFinisher and (ob.itemID ~= nil)
+                    if not allowCraftOrBuy then
+                        return true
+                    end
                 end
             end
         end
