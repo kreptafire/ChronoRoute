@@ -2283,6 +2283,22 @@ function TravelOracle:PlanJourney(fromPos, toPos, snapshot, opts)
         }
     end
 
+    -- On Retail, consult LibAPRNavigation-1.0 (portals, Dreamwalk, teleports, toys) with Blizzard transit-hint fallback.
+    if not dryRun and snapshot and snapshot.flavor == "retail"
+        and CR.Navigation and CR.Navigation.RetailNavBridge and CR.Navigation.RetailNavBridge.PlanJourney
+    then
+        local transitHint = opts and opts.blizzardTransitHint or nil
+        local sameInst = (wFrom and wTo and (wFrom.instanceID or 1) == (wTo.instanceID or 1))
+        local longDist = sameInst and (DistYards(wFrom, wTo) > (CR.Navigation.RetailNavBridge.LONG_QUERY_YARDS or 1200))
+        local diffMapWithHint = (transitHint ~= nil) and (fromPos.uiMapID ~= toPos.uiMapID)
+        if toPos.isTransitWaypoint == true or not sameInst or diffMapWithHint or longDist then
+            local rj = CR.Navigation.RetailNavBridge:PlanJourney(fromPos, toPos, snapshot, transitHint)
+            if rj and type(rj.legs) == "table" and #rj.legs > 0 then
+                return rj
+            end
+        end
+    end
+
     -- Preserve locked taxi itinerary while airborne so routes do not thrash mid-flight
     local targetKey = PosKey(toPos)
     if snapshot and snapshot.onTaxi then
@@ -2796,6 +2812,9 @@ function TravelOracle:GetActiveLeg(journey, playerPos, snapshot)
                 return cand, i
             end
         end
+    end
+    if leg and leg.isBlizzardTransit == true then
+        return leg, idx
     end
     local activeOrig = (snapshot and snapshot.taxiMapOriginNodeID) or self._activeTaxiOriginNodeID
     if activeOrig and #legs > 1 and legs[1].kind == "walk" and legs[2] and legs[2].kind == "taxi"

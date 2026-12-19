@@ -5,6 +5,7 @@ CR = CR or _G.ChronoRoute
 local Config = CR.Config
 Config.DEFAULTS = {
     enabled = true,
+    autoEnabled = true,
     mode = "auto",                  -- "auto" | "target" | "dungeon_prep"
     autoPreset = "leveling",        -- "leveling" | "gold" | "dungeons" | "completionist" | "reputation" | "turnins"
     targetSubMode = "recommended",  -- "focused" | "recommended"
@@ -93,6 +94,7 @@ Config.CHAR_DEFAULTS = {
 }
 
 Config.CHAR_SCOPED_KEYS = {
+    autoEnabled = true,
     mode = true,
     autoPreset = true,
     targetSubMode = true,
@@ -233,6 +235,14 @@ function Config:Set(key, value)
     if self.CHAR_SCOPED_KEYS[key] and self.charDb then
         self.charDb[key] = value
     end
+end
+
+function Config:IsAutoEnabled()
+    return self:Get("autoEnabled") ~= false
+end
+
+function Config:SetAutoEnabled(val)
+    self:Set("autoEnabled", val == true)
 end
 
 function Config:IsMaxLevel(snapshot)

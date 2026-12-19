@@ -73,6 +73,9 @@ local function ShouldPreferNativeLoc(existingLocs, incomingLocs)
     if existingLocs[1].isDungeonEntrance == true then
         return false
     end
+    if incomingLocs[1] and incomingLocs[1].isTransitWaypoint == true then
+        return false
+    end
     local nativePt = incomingLocs[1]
     local minDist = math.huge
     for _, exPt in ipairs(existingLocs) do
@@ -110,6 +113,7 @@ local function MergeRecord(existing, incoming)
     if (not existing.minLevel or existing.minLevel <= 1) and incoming.minLevel then existing.minLevel = incoming.minLevel end
     if (not existing.questLevel or existing.questLevel <= 0) and incoming.questLevel then existing.questLevel = incoming.questLevel end
     if not existing.maxLevel and incoming.maxLevel then existing.maxLevel = incoming.maxLevel end
+    if incoming.blizzardTransitHint then existing.blizzardTransitHint = incoming.blizzardTransitHint end
     if not existing.zoneMapID and incoming.zoneMapID then existing.zoneMapID = incoming.zoneMapID end
     if not existing.instanceID and incoming.instanceID then existing.instanceID = incoming.instanceID end
     if incoming.isDungeon then existing.isDungeon = true end

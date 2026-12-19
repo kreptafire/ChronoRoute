@@ -986,9 +986,12 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                     for k, v in pairs(snapshot) do journeySnap[k] = v end
                     journeySnap.hearthReady = false
                 end
-                journey = CR.Navigation.TravelOracle:PlanJourney(snapshot.position, targetLoc, journeySnap)
+                local firstQuestRec = first.questID and plan and plan.graph and plan.graph.quests and plan.graph.quests[first.questID] or nil
+                journey = CR.Navigation.TravelOracle:PlanJourney(snapshot.position, targetLoc, journeySnap, {
+                    blizzardTransitHint = firstQuestRec and firstQuestRec.blizzardTransitHint or nil,
+                })
                 activeLeg, activeLegIdx = CR.Navigation.TravelOracle:GetActiveLeg(journey, snapshot.position, journeySnap)
-                isTravelPhase = journey and ((journey.legs and #journey.legs > 1) or (activeLeg and activeLeg.kind ~= "walk"))
+                isTravelPhase = journey and ((journey.legs and #journey.legs > 1) or (activeLeg and activeLeg.kind ~= "walk") or (targetLoc and targetLoc.isTransitWaypoint == true))
                 steerPos = (isTravelPhase and activeLeg and activeLeg.to) or targetLoc
 
                 if isTravelPhase then
@@ -4038,6 +4041,65 @@ FinalizeSolvedPlan = function(self, plan, snapshot, skippedNodes, config)
     return plan
 end
 
+function EventBus:HasManualTargetWhileAutoOff(snapshot)
+    local poiMod = CR.Automation and CR.Automation.MapPOIRouting
+    if poiMod and poiMod.HasActivePOI and poiMod:HasActivePOI() then
+        return true, "poi"
+    end
+    local cfg = CR.Config
+    if not cfg then return false, nil end
+    local mode = cfg.Get and cfg:Get("mode") or "auto"
+    if mode == "target" or mode == "dungeon_prep" then
+        return true, mode
+    end
+    local prioID = cfg.GetAutoPriorityQuestID and cfg:GetAutoPriorityQuestID(snapshot) or nil
+    if prioID and snapshot and type(snapshot.activeQuests) == "table" and snapshot.activeQuests[prioID] then
+        return true, "quest", prioID
+    end
+    return false, nil
+end
+
+function EventBus:EnterAutoOffIdle(snapshot)
+    self._solvePipelineSeq = (self._solvePipelineSeq or 0) + 1
+    self.activeJob = nil
+    self._stageInFlight = false
+    self._lastSteerKey = nil
+    self._lastSteerNodeID = nil
+    if CR.Navigation then
+        if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.Cancel then
+            CR.Navigation.TerrainPathfinder:Cancel()
+        end
+        if CR.Navigation.Arrow and CR.Navigation.Arrow.Clear then
+            CR.Navigation.Arrow:Clear()
+        end
+        if CR.Navigation.MapLines and CR.Navigation.MapLines.Clear then
+            CR.Navigation.MapLines:Clear()
+        end
+        if CR.Navigation.TravelOracle then
+            CR.Navigation.TravelOracle._committedJourney = nil
+        end
+    end
+    CR.activeJourney = nil
+    CR.activeLegIdx = nil
+    local idlePlan = {
+        mode = "auto",
+        autoOff = true,
+        orderedNodes = {},
+        graph = self._cachedGraph,
+    }
+    CR.currentPlan = idlePlan
+    if snapshot then CR.lastSnapshot = snapshot end
+    if CR.UI and CR.UI.TrackerDock then
+        if CR.UI.TrackerDock.Refresh then
+            CR.UI.TrackerDock:Refresh(idlePlan, nil, 1)
+        end
+        if CR.UI.TrackerDock.UpdateAutoToggleButton then
+            CR.UI.TrackerDock:UpdateAutoToggleButton()
+        end
+    end
+    return idlePlan
+end
+
 function CR:RunSolveNow(options)
     local prof = self.Profiler
     self.Config:Init()
@@ -4046,6 +4108,42 @@ function CR:RunSolveNow(options)
     if prof and st0 then prof:End("CharacterAPI:GetCharacterSnapshot", st0, sm0) end
     if self.Navigation.TravelNetwork and snapshot.position and snapshot.position.uiMapID then
         self.Navigation.TravelNetwork:HydrateFromClient(snapshot.position.uiMapID)
+    end
+    if self.Config.IsAutoEnabled and not self.Config:IsAutoEnabled() then
+        local hasManual, manualKind, manualQID = EventBus:HasManualTargetWhileAutoOff(snapshot)
+        if not hasManual then
+            return EventBus:EnterAutoOffIdle(snapshot)
+        end
+        if manualKind == "poi" then
+            local poiPlan = { mode = "auto", autoOff = true, manualOnly = true, orderedNodes = {}, graph = EventBus._cachedGraph }
+            local autoMod = self.Automation and self.Automation.MapPOIRouting
+            if autoMod and autoMod.InjectPOIStep then
+                poiPlan = autoMod:InjectPOIStep(poiPlan, snapshot)
+            end
+            EventBus:DispatchPlan(poiPlan, snapshot)
+            return poiPlan
+        end
+        if manualKind == "quest" and manualQID then
+            local gtQ, gmQ = prof and prof:Begin("EventBus:GetOrBuildGraph")
+            local graphQ = EventBus:GetOrBuildGraph(snapshot, options)
+            if prof and gtQ then prof:End("EventBus:GetOrBuildGraph", gtQ, gmQ) end
+            local colQ = self.Graph.LiveCollapse:Collapse(graphQ, snapshot, { targetSet = { [manualQID] = true } })
+            local cluQ = self.Graph.SpatialCluster:Build(colQ, true)
+            local cfgQ = {
+                mode = "target",
+                autoPreset = "leveling",
+                targetSubMode = "focused",
+                targetQuests = { manualQID },
+                detourRatio = self.Config:Get("detourRatio"),
+                solverBudgetMs = self.Config:Get("solverBudgetMs"),
+                solverPolicy = self.Config:Get("solverPolicy"),
+            }
+            local planQ = self.Solver.RouteSolver:Solve(colQ, cluQ, snapshot, cfgQ, self.Navigation.TravelOracle)
+            planQ.autoOff = true
+            planQ.autoOffManualQuest = manualQID
+            EventBus:DispatchPlan(planQ, snapshot)
+            return planQ
+        end
     end
     self.Config:PruneResolvedSkips(snapshot)
     local skippedQuests, skippedNodes, skippedActiveQuests = self.Config:GetSkippedLookup(snapshot.activeQuests)
@@ -5043,6 +5141,45 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
             local skippedQuests, skippedNodes, skippedActiveQuests = CR.Config:GetSkippedLookup(snapshot.activeQuests)
             if prof and sn0 then prof:End("MarkDirty:Snapshot", sn0, snm0, tostring(reasonThisRun)) end
 
+            if CR.Config.IsAutoEnabled and not CR.Config:IsAutoEnabled() then
+                local hasManual, manualKind, manualQID = EventBus:HasManualTargetWhileAutoOff(snapshot)
+                if not hasManual then
+                    EventBus:EnterAutoOffIdle(snapshot)
+                    if EventBus._calcInFlight then NotifyCalculatingProgress(false, 0) end
+                    return
+                end
+                if manualKind == "poi" then
+                    local poiPlan = { mode = "auto", autoOff = true, manualOnly = true, orderedNodes = {}, graph = EventBus._cachedGraph }
+                    local autoMod = CR.Automation and CR.Automation.MapPOIRouting
+                    if autoMod and autoMod.InjectPOIStep then
+                        poiPlan = autoMod:InjectPOIStep(poiPlan, snapshot)
+                    end
+                    EventBus:DispatchPlan(poiPlan, snapshot)
+                    if EventBus._calcInFlight then NotifyCalculatingProgress(false, 0) end
+                    return
+                end
+                if manualKind == "quest" and manualQID then
+                    local graphQ = EventBus:GetOrBuildGraph(snapshot)
+                    local colQ = CR.Graph.LiveCollapse:Collapse(graphQ, snapshot, { targetSet = { [manualQID] = true } })
+                    local cluQ = CR.Graph.SpatialCluster:Build(colQ, true)
+                    local cfgQ = {
+                        mode = "target",
+                        autoPreset = "leveling",
+                        targetSubMode = "focused",
+                        targetQuests = { manualQID },
+                        detourRatio = CR.Config:Get("detourRatio"),
+                        solverBudgetMs = CR.Config:Get("solverBudgetMs"),
+                        solverPolicy = CR.Config:Get("solverPolicy"),
+                    }
+                    local planQ = CR.Solver.RouteSolver:Solve(colQ, cluQ, snapshot, cfgQ, CR.Navigation.TravelOracle)
+                    planQ.autoOff = true
+                    planQ.autoOffManualQuest = manualQID
+                    EventBus:DispatchPlan(planQ, snapshot)
+                    if EventBus._calcInFlight then NotifyCalculatingProgress(false, 0) end
+                    return
+                end
+            end
+
             -- Instant restore on login/reload without triggering a full solve
             if reasonThisRun == "PLAYER_ENTERING_WORLD" and not forceThisRun and CR.currentPlan == nil then
                 if EventBus:TryRestoreSavedState(snapshot) then
@@ -5440,6 +5577,9 @@ function EventBus:EnsureEventFrame()
             if CR.Config.PromoteMaxLevelPreset then
                 CR.Config:PromoteMaxLevelPreset(CR.lastSnapshot)
             end
+            if CR.Navigation and CR.Navigation.RetailNavBridge and CR.Navigation.RetailNavBridge.InvalidateCaches then
+                CR.Navigation.RetailNavBridge:InvalidateCaches()
+            end
             EventBus:InstallResetInstancesHook()
             EventBus:HandleDungeonInstanceTransition()
             if CR.lastSnapshot and CR.lastSnapshot.inDungeonInstance and type(_G.RequestRaidInfo) == "function" then
@@ -5704,6 +5844,9 @@ function EventBus:EnsureEventFrame()
             if CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.InvalidateSpells then
                 CR.Compat.CharacterAPI:InvalidateSpells()
             end
+            if CR.Navigation and CR.Navigation.RetailNavBridge and CR.Navigation.RetailNavBridge.InvalidateCaches then
+                CR.Navigation.RetailNavBridge:InvalidateCaches()
+            end
             return
         elseif event == "TRAINER_UPDATE" then
             if CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.InvalidateSpells then
@@ -5854,6 +5997,9 @@ function EventBus:EnsureEventFrame()
             end
             return
         elseif event == "UNIT_AURA" or event == "BAG_UPDATE_COOLDOWN" or event == "SPELL_UPDATE_COOLDOWN" then
+            if event == "SPELL_UPDATE_COOLDOWN" and CR.Navigation and CR.Navigation.RetailNavBridge and CR.Navigation.RetailNavBridge.InvalidateCaches then
+                CR.Navigation.RetailNavBridge:InvalidateCaches()
+            end
             if event == "UNIT_AURA" and CR.Automation and CR.Automation.LeyLineRouting and CR.Automation.LeyLineRouting.OnSpellCastOrAura then
                 CR.Automation.LeyLineRouting:OnSpellCastOrAura(nil, CR.lastSnapshot)
             end
@@ -5968,6 +6114,13 @@ function EventBus:EnsureEventFrame()
             if CR.Config.charDb and CR.Config.charDb.autoPriorityQuestID and arg1 == CR.Config.charDb.autoPriorityQuestID and CR.Config.ClearAutoPriorityQuestID then
                 CR.Config:ClearAutoPriorityQuestID()
             end
+            if CR.Config.IsAutoEnabled and not CR.Config:IsAutoEnabled() then
+                if CR.Config.charDb and CR.Config.charDb.autoOffQuestTarget == arg1 then
+                    CR.Config.charDb.autoOffQuestTarget = nil
+                    EventBus:EnterAutoOffIdle(CR.lastSnapshot)
+                    return
+                end
+            end
             if not EventBus:TryIncrementalPlanAdvance("QUEST_TURNED_IN", arg1) then
                 EventBus:MarkDirty(event, false, 0.05)
             end
@@ -6020,6 +6173,13 @@ function EventBus:EnsureEventFrame()
             end
             if CR.Config and CR.Config.charDb and CR.Config.charDb.autoPriorityQuestID and arg1 == CR.Config.charDb.autoPriorityQuestID and CR.Config.ClearAutoPriorityQuestID then
                 CR.Config:ClearAutoPriorityQuestID()
+            end
+            if CR.Config and CR.Config.IsAutoEnabled and not CR.Config:IsAutoEnabled() then
+                if CR.Config.charDb and CR.Config.charDb.autoOffQuestTarget == arg1 then
+                    CR.Config.charDb.autoOffQuestTarget = nil
+                    EventBus:EnterAutoOffIdle(CR.lastSnapshot)
+                    return
+                end
             end
             if not EventBus._cachedGraph then
                 EventBus:InvalidateGraphCache()

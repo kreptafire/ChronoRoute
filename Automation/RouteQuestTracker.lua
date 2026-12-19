@@ -1772,6 +1772,26 @@ function RouteQuestTracker:OnSuperTrackingChanged()
     if self._callingSuperTrack or self._syncingWatches then
         return false
     end
+    if CR.Config and CR.Config.IsAutoEnabled and not CR.Config:IsAutoEnabled() then
+        local curSuper = (_G.C_SuperTrack and type(_G.C_SuperTrack.GetSuperTrackedQuestID) == "function")
+            and _G.C_SuperTrack.GetSuperTrackedQuestID() or 0
+        if type(curSuper) ~= "number" or curSuper <= 0 then
+            if CR.Config.ClearAutoPriorityQuestID then CR.Config:ClearAutoPriorityQuestID() end
+            if CR.Config.charDb then CR.Config.charDb.autoOffQuestTarget = nil end
+            if CR.EventBus and CR.EventBus.EnterAutoOffIdle then
+                CR.EventBus:EnterAutoOffIdle(CR.lastSnapshot)
+            end
+            return true
+        end
+        local activeQuests = (CR.Compat and CR.Compat.QuestAPI and CR.Compat.QuestAPI.GetActiveQuests and CR.Compat.QuestAPI:GetActiveQuests())
+            or (CR.lastSnapshot and CR.lastSnapshot.activeQuests)
+            or nil
+        local aq = activeQuests and activeQuests[curSuper]
+        if aq and CR.SetAutoPriorityQuest then
+            return CR:SetAutoPriorityQuest(curSuper, aq.isComplete == true and "turnin" or "objective")
+        end
+        return false
+    end
     if not self._hasCompletedInitialPlan or not CR.currentPlan then
         return false
     end
@@ -1896,6 +1916,9 @@ function RouteQuestTracker:InstallHooks()
 end
 
 function RouteQuestTracker:OnPlanUpdated(plan, snapshot)
+    if plan and plan.autoOff == true and #(plan.orderedNodes or {}) == 0 then
+        return
+    end
     self:SyncWatches(plan, snapshot)
     self:UpdateActiveHighlights(plan, snapshot)
     self:InstallHooks()

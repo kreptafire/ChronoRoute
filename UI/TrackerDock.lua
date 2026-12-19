@@ -155,6 +155,13 @@ end
 
 local function FormatModeLabel()
     local mode = CR.Config and CR.Config:Get("mode") or "auto"
+    if CR.Config and CR.Config.IsAutoEnabled and not CR.Config:IsAutoEnabled() then
+        local nodes = CR.currentPlan and CR.currentPlan.orderedNodes
+        if type(nodes) == "table" and #nodes > 0 then
+            return "Manual Route (Auto: Off)"
+        end
+        return "Auto: Off"
+    end
     local sub = CR.Config and CR.Config:Get("targetSubMode") or "recommended"
     if mode == "dungeon_prep" then
         local plan = CR.currentPlan
@@ -949,7 +956,7 @@ local function CreateTrackerHeader(parent, name, titleText, showOptions)
         header.PrevButton = prevBtn
 
         local routesBtn = _G.CreateFrame("Button", name .. "RoutesButton", header, "UIPanelButtonTemplate")
-        routesBtn:SetSize(44, 16)
+        routesBtn:SetSize(42, 16)
         routesBtn:SetPoint("RIGHT", prevBtn, "LEFT", -3, 0)
         routesBtn:SetText("Routes")
         routesBtn:SetScript("OnClick", function()
@@ -974,10 +981,36 @@ local function CreateTrackerHeader(parent, name, titleText, showOptions)
         end)
         header.RoutesButton = routesBtn
 
+        local autoToggleBtn = _G.CreateFrame("Button", name .. "AutoToggleButton", header, "UIPanelButtonTemplate")
+        autoToggleBtn:SetSize(28, 16)
+        autoToggleBtn:SetPoint("RIGHT", routesBtn, "LEFT", -3, 0)
+        autoToggleBtn:SetText("|cff55ee66On|r")
+        autoToggleBtn:SetScript("OnClick", function()
+            if CR.ToggleAutoEnabled then
+                CR:ToggleAutoEnabled()
+            end
+        end)
+        autoToggleBtn:SetScript("OnEnter", function(btn)
+            if not _G.GameTooltip then return end
+            local isOn = not (CR.Config and CR.Config.IsAutoEnabled and not CR.Config:IsAutoEnabled())
+            _G.GameTooltip:SetOwner(btn, "ANCHOR_RIGHT")
+            _G.GameTooltip:SetText(isOn and "Full Auto: ON" or "Full Auto: OFF")
+            _G.GameTooltip:AddLine(
+                isOn and "Click to turn off Full Auto. Clicking a quest or map pin will still smart-route to it (/cr off)."
+                    or "Click to turn on Full Auto optimization (/cr on). While Off, click any quest or map pin to route.",
+                1, 0.92, 0.72, true
+            )
+            _G.GameTooltip:Show()
+        end)
+        autoToggleBtn:SetScript("OnLeave", function()
+            if _G.GameTooltip then _G.GameTooltip:Hide() end
+        end)
+        header.AutoToggleButton = autoToggleBtn
+
         if header.Text then
             header.Text:ClearAllPoints()
             header.Text:SetPoint("LEFT", header, "LEFT", 10, 0)
-            header.Text:SetPoint("RIGHT", routesBtn, "LEFT", -4, 0)
+            header.Text:SetPoint("RIGHT", autoToggleBtn, "LEFT", -4, 0)
         end
     end
 
@@ -1004,6 +1037,8 @@ function TrackerDock:EnsureFrame()
     f.prevBtn = header.PrevButton
     f.nextBtn = header.NextButton
     f.routesBtn = header.RoutesButton
+    f.autoToggleBtn = header.AutoToggleButton
+    if self.UpdateAutoToggleButton then self:UpdateAutoToggleButton() end
 
     -- Borderless translucent backdrop matching Blizzard's ObjectiveTracker block style
     local body = _G.CreateFrame("Frame", "ChronoRouteTrackerBody", f, "BackdropTemplate")
@@ -2835,6 +2870,13 @@ function TrackerDock:RefreshObjectiveDetailsOnly(plan, snapshot)
     return true
 end
 
+function TrackerDock:UpdateAutoToggleButton()
+    local f = self.frame
+    if not f or not f.autoToggleBtn or not f.autoToggleBtn.SetText then return end
+    local isOn = not (CR.Config and CR.Config.IsAutoEnabled and not CR.Config:IsAutoEnabled())
+    f.autoToggleBtn:SetText(isOn and "|cff55ee66On|r" or "|cffbbbbbbOff|r")
+end
+
 function TrackerDock:Refresh(plan, journey, activeLegIdx)
     local prof = CR.Profiler
     local t0, m0 = prof and prof:Begin("TrackerDock:Refresh")
@@ -2851,7 +2893,9 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
 
     SetButtonEnabledState(f.prevBtn, skippedCount > 0)
     SetButtonEnabledState(f.nextBtn, #nodes >= 1)
+    self:UpdateAutoToggleButton()
 
+    local isAutoOff = (CR.Config and CR.Config.IsAutoEnabled and not CR.Config:IsAutoEnabled()) == true
     local mode = CR.Config and CR.Config.Get and CR.Config:Get("mode") or "auto"
     local preset = CR.Config and CR.Config.Get and CR.Config:Get("autoPreset") or "leveling"
     local collapsed = CR.Config and CR.Config.Get and CR.Config:Get("trackerDockCollapsed")
@@ -2875,7 +2919,7 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
     f.modeText:SetText(modeStr)
     if f.returnBtn then
         local prefZoneID = (CR.Config and CR.Config.GetPreferredStartZone and CR.Config:GetPreferredStartZone()) or nil
-        local showReturn = (not collapsed) and (mode == "target" or mode == "dungeon_prep" or (mode == "auto" and (preset == "turnins" or prefZoneID ~= nil)))
+        local showReturn = (not collapsed) and (not isAutoOff) and (mode == "target" or mode == "dungeon_prep" or (mode == "auto" and (preset == "turnins" or prefZoneID ~= nil)))
         if f.returnBtn.SetText then
             f.returnBtn:SetText("Auto")
         end
@@ -2935,7 +2979,10 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
             dirStr = nil
         end
     else
-        if not first and mode == "auto" and preset == "turnins" then
+        if not first and isAutoOff then
+            primaryLine = "|cffbbbbbbClick any quest or map pin to route|r"
+            dirStr = nil
+        elseif not first and mode == "auto" and preset == "turnins" then
             primaryLine = "|cffffd200All completed quests turned in!|r"
             dirStr = nil
         elseif not first and mode == "dungeon_prep" then

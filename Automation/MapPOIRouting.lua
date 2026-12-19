@@ -1071,6 +1071,18 @@ function MapPOIRouting:CheckArrival(pos, serviceEvent, skipDispatch)
     if CR.EventBus then
         CR.EventBus._lastSteerKey = nil
     end
+    if CR.Config and CR.Config.IsAutoEnabled and not CR.Config:IsAutoEnabled() then
+        if CR.Print then
+            CR:Print("Arrived at " .. name .. " — Auto is Off.")
+        end
+        if not skipDispatch and CR.EventBus and CR.EventBus.EnterAutoOffIdle then
+            CR.EventBus:EnterAutoOffIdle(CR.lastSnapshot)
+        end
+        if CR.UI and CR.UI.TrackerDock and CR.UI.TrackerDock.Relayout then
+            CR.UI.TrackerDock:Relayout()
+        end
+        return true
+    end
     if CR.Print then
         CR:Print("Arrived at " .. name .. " — resuming route.")
     end
@@ -1104,6 +1116,18 @@ function MapPOIRouting:OnQuestAccepted(questID)
     end
     if CR.EventBus then
         CR.EventBus._lastSteerKey = nil
+    end
+    if CR.Config and CR.Config.IsAutoEnabled and not CR.Config:IsAutoEnabled() then
+        if CR.Print then
+            CR:Print("Accepted " .. name .. " — Auto is Off.")
+        end
+        if CR.EventBus and CR.EventBus.EnterAutoOffIdle then
+            CR.EventBus:EnterAutoOffIdle(CR.lastSnapshot)
+        end
+        if CR.UI and CR.UI.TrackerDock and CR.UI.TrackerDock.Relayout then
+            CR.UI.TrackerDock:Relayout()
+        end
+        return true
     end
     if CR.Print then
         CR:Print("Accepted " .. name .. " — resuming route.")

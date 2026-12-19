@@ -30,6 +30,7 @@ Data\FlightPaths_Forever.lua
 Data\GeodesicGraph_Forever.lua
 Navigation\TravelNetwork.lua
 Navigation\GeodesicGraph.lua
+Navigation\RetailNavBridge.lua
 Navigation\TravelOracle.lua
 Navigation\TerrainPathfinder.lua
 Navigation\ObjectiveAreaGuidance.lua

@@ -438,6 +438,46 @@ function CR:StopFactionRepRoute(returnToDungeon)
     return true
 end
 
+function CR:SetAutoEnabled(enabled, reason)
+    self.Config:Init()
+    local turnOn = (enabled == true)
+    self.Config:SetAutoEnabled(turnOn)
+    if not turnOn then
+        if self.Config.ClearAutoPriorityQuestID then
+            self.Config:ClearAutoPriorityQuestID()
+        end
+        if self.Config.ClearPreferredStartZone then
+            self.Config:ClearPreferredStartZone()
+        end
+        if self.Config.ClearCommittedPlan then
+            self.Config:ClearCommittedPlan()
+        end
+        if self.Config.charDb then
+            self.Config.charDb.autoOffQuestTarget = nil
+        end
+        if self.EventBus and self.EventBus.EnterAutoOffIdle then
+            self.EventBus:EnterAutoOffIdle(self.lastSnapshot)
+        end
+    else
+        if self.Config.charDb then
+            self.Config.charDb.autoOffQuestTarget = nil
+        end
+        self.Config:Set("mode", "auto")
+        if self.EventBus and self.EventBus.MarkDirty then
+            self.EventBus:MarkDirty(reason or "toggle_auto_on", true)
+        end
+    end
+    if self.UI and self.UI.TrackerDock and self.UI.TrackerDock.UpdateAutoToggleButton then
+        self.UI.TrackerDock:UpdateAutoToggleButton()
+    end
+    return turnOn
+end
+
+function CR:ToggleAutoEnabled()
+    self.Config:Init()
+    return self:SetAutoEnabled(not self.Config:IsAutoEnabled(), "header_toggle")
+end
+
 function CR:SetAutoPriorityQuest(questID, targetKind)
     if type(questID) ~= "number" or questID <= 0 then return false end
     self.Config:Init()
@@ -459,6 +499,9 @@ function CR:SetAutoPriorityQuest(questID, targetKind)
     end
     if self.Config.SetAutoPriorityQuestID then
         self.Config:SetAutoPriorityQuestID(questID, targetKind)
+    end
+    if self.Config.IsAutoEnabled and not self.Config:IsAutoEnabled() and self.Config.charDb then
+        self.Config.charDb.autoOffQuestTarget = questID
     end
     if self.Config.ClearCommittedPlan then
         self.Config:ClearCommittedPlan()
@@ -499,7 +542,18 @@ function CR:SkipCurrentStep()
     end
     if first.kind == "map_poi" and self.Automation and self.Automation.MapPOIRouting then
         self.Automation.MapPOIRouting:ClearTargetPOI("skip")
+        if self.Config.IsAutoEnabled and not self.Config:IsAutoEnabled() and self.EventBus and self.EventBus.EnterAutoOffIdle then
+            self.EventBus:EnterAutoOffIdle(self.lastSnapshot)
+        end
         return true, { kind = "node", nodeId = first.id, label = first.poiName or "POI" }
+    end
+    if self.Config.IsAutoEnabled and not self.Config:IsAutoEnabled() then
+        if self.Config.ClearAutoPriorityQuestID then self.Config:ClearAutoPriorityQuestID() end
+        if self.Config.charDb then self.Config.charDb.autoOffQuestTarget = nil end
+        if self.EventBus and self.EventBus.EnterAutoOffIdle then
+            self.EventBus:EnterAutoOffIdle(self.lastSnapshot)
+        end
+        return true, { kind = "node", nodeId = first.id, label = first.title or first.id }
     end
 
     local rawLabel = (self.UI and self.UI.TrackerDock and self.UI.TrackerDock.FormatNodeLine
@@ -730,7 +784,13 @@ function CR:HandleSlashCommand(raw)
     local cmd, arg = input:match("^(%S+)%s*(.-)$")
     cmd = cmd and cmd:lower() or "status"
 
-    if cmd == "mode" and (arg == "auto" or arg == "target" or arg == "dungeon_prep") then
+    if cmd == "on" then
+        self:SetAutoEnabled(true, "slash_on")
+        self:Print("Full Auto enabled.")
+    elseif cmd == "off" then
+        self:SetAutoEnabled(false, "slash_off")
+        self:Print("Full Auto disabled. Click any quest or map pin to route.")
+    elseif cmd == "mode" and (arg == "auto" or arg == "target" or arg == "dungeon_prep") then
         self.Config:Set("mode", arg)
         self:Print("Mode set to:", arg)
         if self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_mode", true) end

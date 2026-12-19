@@ -30624,4 +30624,280 @@ do
     end
 end
 
+print("[Test 184] Retail routing: Blizzard transit waypoint separation, LibAPRNavigation bridge & portal fallback")
+do
+    local CR = _G.ChronoRoute
+    local nat = assert(CR.Providers and CR.Providers.NativeAPI, "NativeAPIProvider required")
+    local rnb = assert(CR.Navigation and CR.Navigation.RetailNavBridge, "RetailNavBridge required")
+    local ora = assert(CR.Navigation and CR.Navigation.TravelOracle, "TravelOracle required")
+    local reg = assert(CR.Providers and CR.Providers.Registry, "ProviderRegistry required")
+
+    -- Save globals & state
+    local savedCQL = _G.C_QuestLog
+    local savedGetQuestUiMapID = _G.GetQuestUiMapID
+    local savedCTaskQuest = _G.C_TaskQuest
+    local savedCMap = _G.C_Map
+    local savedNavOverride = rnb._navOverride
+    local savedRouteCache = rnb._routeCache
+
+    -- 1. NativeAPIProvider resolves true destination map (CoT 75) while keeping Blizzard transit hint (SW 84)
+    _G.C_QuestLog = {
+        GetNextWaypointText = function(qID)
+            if qID == 70001 then return "Take the portal to Caverns of Time" end
+            if qID == 70002 then return "Take the portal to Silvermoon City" end
+            return nil
+        end,
+        GetNextWaypoint = function(qID)
+            if qID == 70001 then return 84, 0.49, 0.87 end
+            if qID == 70002 then return 84, 0.49, 0.87 end
+            return nil
+        end,
+        GetQuestsOnMap = function(mID)
+            if mID == 75 then
+                return { { questID = 70001, x = 0.58, y = 0.54 } }
+            end
+            return {}
+        end,
+        GetNextWaypointForMap = function() return nil end,
+    }
+    _G.GetQuestUiMapID = function(qID)
+        if qID == 70001 then return 75 end
+        return nil
+    end
+    _G.C_TaskQuest = nil
+    _G.C_Map = {
+        GetWorldPosFromMapPos = function(mID)
+            if mID == 75 then return 1, { x = -8177, y = -4700 } end
+            if mID == 84 then return 0, { x = -9004, y = 871 } end
+            return nil
+        end,
+    }
+
+    local snapRetail = {
+        flavor = "retail",
+        level = 80,
+        faction = "Alliance",
+        classFile = "DRUID",
+        position = { uiMapID = 84, mapX = 46.45, mapY = 90.19, instanceID = 0, coordSpace = "map" },
+        activeQuests = {
+            [70001] = { questID = 70001, title = "A Legendary Engagement", isComplete = true, objectives = {} },
+            [70002] = { questID = 70002, title = "The Coreway Advance", isComplete = true, objectives = {} },
+        },
+    }
+    local recs = nat:CollectQuests(snapRetail)
+    local r1 = assert(recs[70001], "184a: quest 70001 record required")
+    assertEq(r1.zoneMapID, 75, "184a: true zoneMapID must resolve to Caverns of Time (75), not SW (84)")
+    assertEq(r1.finishers[1].uiMapID, 75, "184a: finisher must be at CoT (75), not portal doorway (84)")
+    assertEq(r1.finishers[1].isTransitWaypoint, nil, "184a: true CoT finisher must not be flagged as transit")
+    assertTrue(r1.blizzardTransitHint ~= nil and r1.blizzardTransitHint.kind == "portal", "184a: must retain Blizzard portal transitHint")
+    assertEq(r1.blizzardTransitHint.text, "Take the portal to Caverns of Time", "184a: transitHint text must match")
+
+    -- Unresolved destination keeps fallback transit waypoint flagged so it never becomes a fake turn-in
+    local r2 = assert(recs[70002], "184b: quest 70002 record required")
+    assertEq(r2.finishers[1].isTransitWaypoint, true, "184b: unresolved transit waypoint must be flagged isTransitWaypoint=true")
+    assertEq(r2.finishers[1].transitKind, "portal", "184b: transit kind must be portal")
+
+    -- 2. RetailNavBridge with mocked LibAPRNavigation returns portal/spell legs (e.g. Druid Dreamwalk 193753)
+    rnb._routeCache = {}
+    rnb._navOverride = {
+        BuildEdges = function() return "ready", { {} }, { resources = {} } end,
+        NormalizeLocation = function(_, p) return p end,
+        GetEdgeInstruction = function(_, seg)
+            if seg.kind == "spell" then return "Cast Dreamwalk (Emerald Dreamway)" end
+            if seg.kind == "portal" then return "Take the portal to Caverns of Time" end
+            return "Walk"
+        end,
+        CreateSearch = function()
+            return {
+                status = "ready",
+                Step = function() end,
+                GetResult = function()
+                    return {
+                        totalSeconds = 22,
+                        segments = {
+                            { kind = "spell", action = { type = "spell", data = 193753 }, from = { space = "world", instanceID = 0, x = -9004, y = 871 }, to = { space = "world", instanceID = 1220, x = 0, y = 0 }, seconds = 10 },
+                            { kind = "portal", from = { space = "world", instanceID = 1220, x = 0, y = 0 }, to = { space = "world", instanceID = 1, x = -8177, y = -4700 }, seconds = 12 },
+                        },
+                    }
+                end,
+            }
+        end,
+    }
+    local jDream = ora:PlanJourney(snapRetail.position, { uiMapID = 75, mapX = 58, mapY = 54, instanceID = 1, coordSpace = "map" }, snapRetail, { blizzardTransitHint = r1.blizzardTransitHint })
+    assertTrue(jDream and jDream.source == "libapr_retail", "184c: Retail TravelOracle must delegate to LibAPRNavigation bridge")
+    assertEq(jDream.legs[1].kind, "spell", "184c: Dreamwalk leg must have kind=spell")
+    assertEq(jDream.legs[1].spellID, 193753, "184c: Dreamwalk leg must carry spellID 193753")
+    assertEq(jDream.legs[2].kind, "portal", "184c: Portal leg must have kind=portal")
+
+    -- 3. When LibAPRNavigation has no_path, RetailNavBridge falls back cleanly to Blizzard transitHint
+    rnb._routeCache = {}
+    rnb._navOverride = {
+        BuildEdges = function() return "ready", {}, { resources = {} } end,
+        NormalizeLocation = function(_, p) return p end,
+        CreateSearch = function()
+            return { status = "no_path", Step = function() end, GetResult = function() return nil end }
+        end,
+    }
+    local jFallback = ora:PlanJourney(snapRetail.position, { uiMapID = 75, mapX = 58, mapY = 54, instanceID = 1, coordSpace = "map" }, snapRetail, { blizzardTransitHint = r1.blizzardTransitHint })
+    assertTrue(jFallback and jFallback.source == "blizzard_transit", "184d: no_path must fall back to Blizzard transit hint")
+    local transitLeg = jFallback.legs[#jFallback.legs]
+    assertEq(transitLeg.kind, "portal", "184d: fallback transit leg must have kind=portal")
+    assertEq(transitLeg.isBlizzardTransit, true, "184d: fallback transit leg must set isBlizzardTransit=true")
+    assertEq(transitLeg.label, "Take the portal to Caverns of Time", "184d: fallback label must match Blizzard text")
+    -- GetActiveLeg must keep Blizzard transit leg active even if player is standing right on the doorway
+    local activeFB = ora:GetActiveLeg(jFallback, r1.blizzardTransitHint.pos, snapRetail)
+    assertEq(activeFB.isBlizzardTransit, true, "184d: Blizzard transit leg must stay active until zoning")
+
+    -- Restore globals & state
+    _G.C_QuestLog = savedCQL
+    _G.GetQuestUiMapID = savedGetQuestUiMapID
+    _G.C_TaskQuest = savedCTaskQuest
+    _G.C_Map = savedCMap
+    rnb._navOverride = savedNavOverride
+    rnb._routeCache = savedRouteCache
+end
+
+print("[Test 185] TrackerDock On/Off Full Auto toggle with manual POI/quest routing returning to Off")
+do
+    local CR = _G.ChronoRoute
+    local cfg = assert(CR.Config, "Config required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local td = assert(CR.UI and CR.UI.TrackerDock, "TrackerDock required")
+    local poi = assert(CR.Automation and CR.Automation.MapPOIRouting, "MapPOIRouting required")
+    local rqt = assert(CR.Automation and CR.Automation.RouteQuestTracker, "RouteQuestTracker required")
+
+    -- Save globals & state
+    local savedAutoEnabled = cfg:Get("autoEnabled")
+    local savedMode = cfg:Get("mode")
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedTDFrame = td.frame
+    local savedCreateFrame = _G.CreateFrame
+    local savedUIParent = _G.UIParent
+    local savedSuperTrack = _G.C_SuperTrack
+    local savedActivePOI = poi._activePOI
+    local savedCharDb = cfg.charDb
+    local savedEBFrame = eb.frame
+    local savedMarkDirty = eb.MarkDirty
+
+    local function mkW()
+        local w = { _shown = true, _text = "", _enabled = true, _scripts = {} }
+        function w:SetSize(...) end
+        function w:SetWidth(...) end
+        function w:GetWidth() return 240 end
+        function w:SetHeight(...) end
+        function w:GetHeight() return 24 end
+        function w:SetPoint(...) end
+        function w:SetAllPoints(...) end
+        function w:ClearAllPoints() end
+        function w:Show() self._shown = true end
+        function w:Hide() self._shown = false end
+        function w:SetShown(v) self._shown = (v == true) end
+        function w:IsShown() return self._shown end
+        function w:SetText(t) self._text = t end
+        function w:GetText() return self._text end
+        function w:GetStringWidth() return 60 end
+        function w:SetTextColor(...) end
+        function w:SetColorTexture(...) end
+        function w:SetTexture(...) end
+        function w:SetTexCoord(...) end
+        function w:SetNormalTexture(...) end
+        function w:SetPushedTexture(...) end
+        function w:SetDisabledTexture(...) end
+        function w:GetNormalTexture() return mkW() end
+        function w:GetPushedTexture() return mkW() end
+        function w:GetDisabledTexture() return mkW() end
+        function w:SetHighlightTexture(...) return mkW() end
+        function w:SetJustifyH(...) end
+        function w:SetWordWrap(...) end
+        function w:SetBackdrop(...) end
+        function w:SetBackdropColor(...) end
+        function w:EnableMouse(...) end
+        function w:RegisterForClicks(...) end
+        function w:RegisterForDrag(...) end
+        function w:SetMovable(...) end
+        function w:SetClampedToScreen(...) end
+        function w:SetFrameStrata(...) end
+        function w:SetFrameLevel(...) end
+        function w:GetFrameLevel() return 1 end
+        function w:SetScript(ev, fn) self._scripts[ev] = fn end
+        function w:Enable() self._enabled = true end
+        function w:Disable() self._enabled = false end
+        function w:SetEnabled(v) self._enabled = (v == true) end
+        function w:CreateTexture() return mkW() end
+        function w:CreateFontString() return mkW() end
+        return w
+    end
+
+    _G.UIParent = mkW()
+    _G.CreateFrame = function(_, name, parent)
+        local w = mkW()
+        if name and name:find("Header") then
+            w.Text = mkW()
+            w.MinimizeButton = mkW()
+        end
+        return w
+    end
+
+    cfg.charDb = {}
+    td.frame = nil
+    td:EnsureFrame()
+    assertTrue(td.frame.autoToggleBtn ~= nil, "185a: TrackerDock header must create autoToggleBtn next to Routes")
+    assertEq(cfg:IsAutoEnabled(), true, "185a: autoEnabled must default to true")
+    assertTrue(td.frame.autoToggleBtn:GetText():find("On", 1, true) ~= nil, "185a: button must display On by default")
+
+    -- Click button -> toggles to Off and enters idle empty state
+    local dirtyCalled = 0
+    eb.MarkDirty = function() dirtyCalled = dirtyCalled + 1 end
+    td.frame.autoToggleBtn._scripts["OnClick"](td.frame.autoToggleBtn)
+    assertEq(cfg:IsAutoEnabled(), false, "185b: clicking On toggles autoEnabled to false")
+    assertTrue(td.frame.autoToggleBtn:GetText():find("Off", 1, true) ~= nil, "185b: button must display Off")
+    assertEq(CR.currentPlan.autoOff, true, "185b: idle plan must be tagged autoOff=true")
+    assertEq(#(CR.currentPlan.orderedNodes or {}), 0, "185b: idle plan must have 0 nodes")
+    assertEq(td:GetModeLabel(), "Auto: Off", "185b: mode label must read Auto: Off")
+    assertEq(dirtyCalled, 0, "185b: toggling Off must not trigger Auto solver")
+
+    -- While Off, arriving at a clicked POI clears back to Off idle (does not resume Auto)
+    local testPOI = {
+        id = "poi:mailbox:1",
+        category = "mailbox",
+        name = "Mailbox",
+        loc = { uiMapID = 1429, mapX = 42, mapY = 65, x = -9460, y = 60, instanceID = 0, _isWorld = true },
+    }
+    poi._activePOI = testPOI
+    local arrived = poi:CheckArrival({ uiMapID = 1429, mapX = 42, mapY = 65, x = -9460, y = 60, instanceID = 0, _isWorld = true })
+    assertEq(arrived, true, "185c: arriving at clicked POI while Off must succeed")
+    assertEq(poi._activePOI, nil, "185c: active POI cleared on arrival")
+    assertEq(cfg:IsAutoEnabled(), false, "185c: must remain Auto=Off after POI arrival")
+    assertEq(CR.currentPlan.autoOff, true, "185c: must return to autoOff idle plan")
+
+    -- While Off, deselecting super-tracked yellow quest returns to Off idle
+    cfg.charDb.autoPriorityQuestID = 12345
+    cfg.charDb.autoOffQuestTarget = 12345
+    _G.C_SuperTrack = { GetSuperTrackedQuestID = function() return 0 end }
+    rqt:OnSuperTrackingChanged()
+    assertEq(cfg.charDb.autoPriorityQuestID, nil, "185d: clearing super-tracked quest clears autoPriorityQuestID")
+    assertEq(CR.currentPlan.autoOff, true, "185d: clearing super-tracked quest returns to autoOff idle")
+
+    -- Click button again -> toggles back On and triggers Auto solve
+    td.frame.autoToggleBtn._scripts["OnClick"](td.frame.autoToggleBtn)
+    assertEq(cfg:IsAutoEnabled(), true, "185e: clicking Off toggles autoEnabled back to true")
+    assertTrue(td.frame.autoToggleBtn:GetText():find("On", 1, true) ~= nil, "185e: button displays On again")
+    assertTrue(dirtyCalled >= 1, "185e: toggling On must trigger Auto solve")
+
+    -- Restore globals & state
+    cfg:Set("autoEnabled", savedAutoEnabled)
+    cfg:Set("mode", savedMode)
+    cfg.charDb = savedCharDb
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    td.frame = savedTDFrame
+    _G.CreateFrame = savedCreateFrame
+    _G.UIParent = savedUIParent
+    _G.C_SuperTrack = savedSuperTrack
+    poi._activePOI = savedActivePOI
+    eb.frame = savedEBFrame
+    eb.MarkDirty = savedMarkDirty
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
