@@ -420,8 +420,13 @@ local function FeathermoonSwimMultiplier(snapshot)
     return 2.4
 end
 
-local function PathSafetyStyleBucket()
-    local ps = CR.Config and CR.Config.Get and tonumber(CR.Config:Get("pathSafety"))
+local function PathSafetyStyleBucket(snapshot, fromPos, toPos)
+    local ps
+    if CR.Config and type(CR.Config.GetEffectivePathSafety) == "function" then
+        ps = CR.Config:GetEffectivePathSafety(snapshot, fromPos and fromPos.uiMapID, toPos and toPos.uiMapID)
+    else
+        ps = CR.Config and CR.Config.Get and tonumber(CR.Config:Get("pathSafety"))
+    end
     if type(ps) ~= "number" then return "B" end
     if ps <= 0.25 then return "F" end
     if ps >= 0.75 then return "R" end
@@ -450,8 +455,13 @@ local function IsUnifiedChronoNavActive(instID)
     return true
 end
 
-local function BuildMacroNavOpts(snapshot)
-    local ps = (CR.Config and CR.Config.Get and tonumber(CR.Config:Get("pathSafety"))) or 0.5
+local function BuildMacroNavOpts(snapshot, fromPos, toPos)
+    local ps
+    if CR.Config and type(CR.Config.GetEffectivePathSafety) == "function" then
+        ps = CR.Config:GetEffectivePathSafety(snapshot, fromPos and fromPos.uiMapID, toPos and toPos.uiMapID)
+    else
+        ps = (CR.Config and CR.Config.Get and tonumber(CR.Config:Get("pathSafety"))) or 0.5
+    end
     return {
         pathSafety = ps,
         waterWalking = (snapshot and snapshot.canWaterWalk == true) or false,
@@ -478,7 +488,7 @@ function TravelOracle:EstimateMacroWalkYards(a, b, snapshot, opts)
     local straightD = DistYards(wA, wB)
     if straightD < minYards then return straightD end
     if IsUnifiedChronoNavActive(instA) then
-        local mOpts = BuildMacroNavOpts(snapshot)
+        local mOpts = BuildMacroNavOpts(snapshot, wA, wB)
         if type(opts) == "table" and opts.maxExpansions then
             mOpts.maxExpansions = opts.maxExpansions
         end
@@ -518,7 +528,7 @@ local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor, maxUnifie
     if not inCompactCity and straightD >= 140 and IsUnifiedChronoNavActive(instA)
         and (not maxUnifiedYards or straightD <= maxUnifiedYards)
     then
-        local macroYards = CR.ChronoNav.EstimateDistance(instA, a, b, BuildMacroNavOpts(snapshot), TravelOracle._activeYieldFn)
+        local macroYards = CR.ChronoNav.EstimateDistance(instA, a, b, BuildMacroNavOpts(snapshot, a, b), TravelOracle._activeYieldFn)
         if macroYards == false then
             return nil
         elseif type(macroYards) == "number" and macroYards > 0 then
@@ -626,7 +636,7 @@ local function BuildTransitGraphKey(net, snapshot, speed)
     end
     local trCount = (net and net.TRANSPORTS and #net.TRANSPORTS) or 0
     local uTok = (CR.Config and CR.Config.IsUnifiedNavMetricEnabled and CR.Config:IsUnifiedNavMetricEnabled()) and "U1" or "U0"
-    local psTok = PathSafetyStyleBucket()
+    local psTok = PathSafetyStyleBucket(snapshot)
     return table.concat({
         faction, race, isDruid, capFb, timbermaw, waterTok, uTok, psTok,
         tostring(spBucket), tostring(rev), tostring(trCount), tostring(durCount), fpSig,
@@ -1673,7 +1683,7 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                         end
                     end
                     if #pfTargets > 1 then
-                        CR.ChronoNav.EstimateDistancesFromSource(wTo.instanceID, wTo, pfTargets, nil, BuildMacroNavOpts(snapshot), TravelOracle._activeYieldFn)
+                        CR.ChronoNav.EstimateDistancesFromSource(wTo.instanceID, wTo, pfTargets, nil, BuildMacroNavOpts(snapshot, wTo), TravelOracle._activeYieldFn)
                     end
                 end
                 for i = 1, #destIdxs do
@@ -1768,7 +1778,7 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                     topExitSet[ranked[i].vIdx] = true
                 end
                 if #pfTargets > 1 and CR.ChronoNav and CR.ChronoNav.EstimateDistancesFromSource then
-                    CR.ChronoNav.EstimateDistancesFromSource(wTo.instanceID, wTo, pfTargets, maxExitPf, BuildMacroNavOpts(snapshot), TravelOracle._activeYieldFn)
+                    CR.ChronoNav.EstimateDistancesFromSource(wTo.instanceID, wTo, pfTargets, maxExitPf, BuildMacroNavOpts(snapshot, wTo), TravelOracle._activeYieldFn)
                 end
             end
             for i = 1, #destIdxs do
@@ -2051,7 +2061,7 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                         topEntrySet[ranked[i].uIdx] = true
                     end
                     if #pfTargets > 1 and CR.ChronoNav and CR.ChronoNav.EstimateDistancesFromSource then
-                        CR.ChronoNav.EstimateDistancesFromSource(wFrom.instanceID, wFrom, pfTargets, maxEntryPf, BuildMacroNavOpts(snapshot), TravelOracle._activeYieldFn)
+                        CR.ChronoNav.EstimateDistancesFromSource(wFrom.instanceID, wFrom, pfTargets, maxEntryPf, BuildMacroNavOpts(snapshot, wFrom), TravelOracle._activeYieldFn)
                     end
                 end
                 for i = 1, #fromIdxs do
@@ -2981,7 +2991,7 @@ local function BuildNoHearthBaseKey(fromPos, toPos, snapshot, speed, net, tpItem
     local capFb = (snapshot and snapshot.allowCapitalFlightFallback == true) and "1" or "0"
     local isDruid = (snapshot and snapshot.classFile == "DRUID" and (snapshot.level or 1) >= 10) and "1" or "0"
     local uTok = (CR.Config and CR.Config.IsUnifiedNavMetricEnabled and CR.Config:IsUnifiedNavMetricEnabled()) and "U1" or "U0"
-    local psTok = PathSafetyStyleBucket()
+    local psTok = PathSafetyStyleBucket(snapshot, fromPos, toPos)
     return GridPosKey(fromPos) .. "->" .. GridPosKey(toPos)
         .. ":" .. tostring(snapshot and snapshot.faction)
         .. ":" .. tostring(snapshot and (snapshot.raceFile or snapshot.race))

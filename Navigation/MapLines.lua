@@ -71,6 +71,9 @@ MapLines.AREA_FILL_PRIMARY_COLOR = { 1.00, 0.74, 0.04, 0.28 }
 MapLines.AREA_FILL_SECONDARY_COLOR = { 0.96, 0.72, 0.06, 0.18 }
 MapLines.AREA_FILL_MINIMAP_PRIMARY_COLOR = { 1.00, 0.74, 0.04, 0.16 }
 MapLines.AREA_FILL_MINIMAP_SECONDARY_COLOR = { 0.96, 0.72, 0.06, 0.10 }
+MapLines.AREA_OUTLINE_OVERLAY_COLOR = { 0.32, 0.92, 1.00, 0.95 }
+MapLines.AREA_FILL_OVERLAY_COLOR = { 0.24, 0.80, 1.00, 0.12 }
+MapLines.AREA_FILL_MINIMAP_OVERLAY_COLOR = { 0.24, 0.80, 1.00, 0.08 }
 MapLines.FILL_SCANLINES_WORLD = 32
 MapLines.FILL_SCANLINES_BATTLEFIELD = 14
 MapLines.FILL_SCANLINES_MINIMAP = 16
@@ -91,17 +94,23 @@ MapLines.worldFillPool = {}
 MapLines.worldBranchPool = {}
 MapLines.worldPreviewPool = {}
 MapLines.worldOverlayPool = {}
+MapLines.worldOverlayAreaPool = {}
+MapLines.worldOverlayFillPool = {}
 MapLines.battlefieldPool = {}
 MapLines.battlefieldAreaPool = {}
 MapLines.battlefieldFillPool = {}
 MapLines.battlefieldBranchPool = {}
 MapLines.battlefieldPreviewPool = {}
 MapLines.battlefieldOverlayPool = {}
+MapLines.battlefieldOverlayAreaPool = {}
+MapLines.battlefieldOverlayFillPool = {}
 MapLines.minimapPool = {}
 MapLines.minimapAreaPool = {}
 MapLines.minimapFillPool = {}
 MapLines.minimapBranchPool = {}
 MapLines.minimapOverlayPool = {}
+MapLines.minimapOverlayAreaPool = {}
+MapLines.minimapOverlayFillPool = {}
 MapLines._staticAreaKeys = {}
 MapLines.rawPoints = {}
 MapLines.smoothPoints = {}
@@ -109,6 +118,7 @@ MapLines.previewLegs = nil
 MapLines.overlayPoints = nil
 MapLines.overlayKind = "pickup_overlay"
 MapLines.overlayMarker = nil
+MapLines.overlayArea = nil
 MapLines.suppressed = false
 MapLines.isTravelPhase = false
 MapLines.routeKind = "walk"
@@ -258,11 +268,23 @@ function MapLines:SetTargetMarker(marker)
     self:RefreshNow()
 end
 
-function MapLines:SetOverlayRoute(points, marker, styleKind, skipRefresh)
+function MapLines:SetOverlayRoute(points, marker, styleKind, skipRefresh, overlayArea)
     local hasPts = (type(points) == "table" and #points >= 2)
     self.overlayKind = styleKind or "pickup_overlay"
     self.overlayPoints = hasPts and PreResolveWorldList(points) or nil
     self.overlayMarker = marker
+    if type(overlayArea) == "table" and type(overlayArea.outline) == "table" and #overlayArea.outline >= 3 then
+        overlayArea._worldOutline = PreResolveWorldList(overlayArea.outline)
+        self.overlayArea = overlayArea
+    else
+        self.overlayArea = nil
+        self:HidePool(self.worldOverlayAreaPool)
+        self:HidePool(self.worldOverlayFillPool)
+        self:HidePool(self.battlefieldOverlayAreaPool)
+        self:HidePool(self.battlefieldOverlayFillPool)
+        self:HidePool(self.minimapOverlayAreaPool)
+        self:HidePool(self.minimapOverlayFillPool)
+    end
     self._revision = (self._revision or 0) + 1
     self._lastRefreshKey = nil
     if not skipRefresh then
@@ -307,13 +329,20 @@ function MapLines:ClearPreviewLegs(skipRefresh)
 end
 
 function MapLines:ClearOverlayRoute(skipRefresh)
-    local had = (self.overlayPoints ~= nil or self.overlayMarker ~= nil)
+    local had = (self.overlayPoints ~= nil or self.overlayMarker ~= nil or self.overlayArea ~= nil)
     self.overlayPoints = nil
     self.overlayMarker = nil
+    self.overlayArea = nil
     self.overlayKind = "pickup_overlay"
     self:HidePool(self.worldOverlayPool)
+    self:HidePool(self.worldOverlayAreaPool)
+    self:HidePool(self.worldOverlayFillPool)
     self:HidePool(self.battlefieldOverlayPool)
+    self:HidePool(self.battlefieldOverlayAreaPool)
+    self:HidePool(self.battlefieldOverlayFillPool)
     self:HidePool(self.minimapOverlayPool)
+    self:HidePool(self.minimapOverlayAreaPool)
+    self:HidePool(self.minimapOverlayFillPool)
     if self.worldOverlayMarker and self.worldOverlayMarker.Hide then self.worldOverlayMarker:Hide() end
     if self.battlefieldOverlayMarker and self.battlefieldOverlayMarker.Hide then self.battlefieldOverlayMarker:Hide() end
     if self.minimapOverlayMarker and self.minimapOverlayMarker.Hide then self.minimapOverlayMarker:Hide() end
@@ -1720,13 +1749,15 @@ function MapLines:UpdateMapMarker(mapFrame, markerField, container, mapID, width
     RenderSingleMapMarker(self, mapFrame, markerField, self.targetMarker, container, mapID, width, height, scale, baseSize, self.routeKind)
 end
 
-local function HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker, overlayPool, overlayMarker, previewPool)
+local function HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker, overlayPool, overlayMarker, previewPool, overlayAreaPool, overlayFillPool)
     self:HidePool(pool)
     self:HidePool(areaPool)
     self:HidePool(fillPool)
     self:HidePool(branchPool)
     self:HidePool(previewPool)
     self:HidePool(overlayPool)
+    self:HidePool(overlayAreaPool)
+    self:HidePool(overlayFillPool)
     self._staticAreaKeys[lineField] = nil
     if marker and marker.Hide then marker:Hide() end
     if overlayMarker and overlayMarker.Hide then overlayMarker:Hide() end
@@ -1867,26 +1898,26 @@ local function RenderMapPolylineSegments(self, pool, container, mapID, w, h, sca
     end
 end
 
-function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool, branchPool, markerField, baseThickness, baseMarkerSize, pts, suppressed, playerPos, overlayPool, overlayMarkerField, previewPool)
+function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool, branchPool, markerField, baseThickness, baseMarkerSize, pts, suppressed, playerPos, overlayPool, overlayMarkerField, previewPool, overlayAreaPool, overlayFillPool)
     if playerPos then
         self._lastRenderPlayerPos = playerPos
     end
     local marker = self[markerField]
     local overlayMarker = overlayMarkerField and self[overlayMarkerField] or nil
     if not mapFrame or not mapFrame.IsShown or not mapFrame:IsShown() then
-        HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker, overlayPool, overlayMarker, previewPool)
+        HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker, overlayPool, overlayMarker, previewPool, overlayAreaPool, overlayFillPool)
         return
     end
     local canvas = (mapFrame.GetCanvas and mapFrame:GetCanvas()) or (mapFrame.ScrollContainer and mapFrame.ScrollContainer.Child)
     local mapID = mapFrame.GetMapID and mapFrame:GetMapID()
     if not canvas or not IsSafeNumber(mapID) then
-        HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker, overlayPool, overlayMarker, previewPool)
+        HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker, overlayPool, overlayMarker, previewPool, overlayAreaPool, overlayFillPool)
         return
     end
     local w = canvas.GetWidth and canvas:GetWidth() or 0
     local h = canvas.GetHeight and canvas:GetHeight() or 0
     if not IsSafeNumber(w) or not IsSafeNumber(h) or w <= 10 or h <= 10 then
-        HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker, overlayPool, overlayMarker, previewPool)
+        HideSurface(self, pool, areaPool, fillPool, branchPool, lineField, marker, overlayPool, overlayMarker, previewPool, overlayAreaPool, overlayFillPool)
         return
     end
     local scale = GetEffectiveCanvasScale(mapFrame, canvas)
@@ -2131,12 +2162,57 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
             HideSegment(previewPool[i])
         end
     end
+    if overlayAreaPool then
+        local ovArea = self.overlayArea
+        if ovArea and not ovArea.isFocalPOI and type(ovArea.outline) == "table" and #ovArea.outline >= 3 then
+            local outlineSrc = ovArea._worldOutline or ovArea.outline
+            local n = #ovArea.outline
+            for i = 1, n do
+                _projX[i], _projY[i] = ProjectToWorldMapNormalized(outlineSrc[i] or ovArea.outline[i], mapID)
+            end
+            if overlayFillPool then
+                local fillLines = (lineField == "battlefieldLineFrame") and (self.FILL_SCANLINES_BATTLEFIELD or 14) or self.FILL_SCANLINES_WORLD
+                local usedOvFill = FillPolygonRect(overlayFillPool, container, 0, _projX, _projY, n, w, h, self.AREA_FILL_OVERLAY_COLOR, fillLines)
+                for i = usedOvFill + 1, #overlayFillPool do
+                    HideFillTexture(overlayFillPool[i])
+                end
+            end
+            local clipCount = 0
+            for i = 1, n do
+                local ni = (i % n) + 1
+                local ax, ay, bx, by = _projX[i], _projY[i], _projX[ni], _projY[ni]
+                if ax and ay and bx and by then
+                    local cax, cay, cbx, cby = self:ClipSegmentRect(ax, ay, bx, by)
+                    if cax then
+                        clipCount = clipCount + 1
+                        _clipAX[clipCount] = cax * w
+                        _clipAY[clipCount] = -cay * h
+                        _clipBX[clipCount] = cbx * w
+                        _clipBY[clipCount] = -cby * h
+                    end
+                end
+            end
+            local ovDash = math.max(5, 8 * invScale)
+            local usedOvArea = EmitContinuousDashes(clipCount, AcquireWorldSegment, overlayAreaPool, container, "TOPLEFT", 0, baseThickness * 0.95 * invScale, self.AREA_OUTLINE_OVERLAY_COLOR, ovDash, MAX_MAP_DASHES)
+            for i = usedOvArea + 1, #overlayAreaPool do
+                HideSegment(overlayAreaPool[i])
+            end
+        else
+            self:HidePool(overlayAreaPool)
+            if overlayFillPool then self:HidePool(overlayFillPool) end
+        end
+    end
     if overlayPool then
         local overlayPts = (self.overlayPoints and #self.overlayPoints >= 2) and self.overlayPoints or nil
         if overlayPts and playerPos then
             self._overlayLiveScratch = self._overlayLiveScratch or {}
             self._overlayOriginScratch = self._overlayOriginScratch or {}
             overlayPts = self:BuildLivePoints(overlayPts, playerPos, self._overlayLiveScratch, self._overlayOriginScratch)
+        end
+        if overlayPts and #overlayPts >= 2 and self.overlayArea and not self.overlayArea.isFocalPOI then
+            self._trimOvScratch = self._trimOvScratch or {}
+            self._trimOvPt = self._trimOvPt or {}
+            overlayPts = self:TrimPolylineAtArea(overlayPts, self.overlayArea, self._trimOvScratch, self._trimOvPt)
         end
         if overlayPts and #overlayPts >= 2 then
             local oStyle = self:GetRouteStyle(self.overlayKind)
@@ -2164,14 +2240,16 @@ end
 function MapLines:UpdateWorldMap(pts, suppressed, playerPos)
     self:UpdateMapSurface(
         _G.WorldMapFrame, "worldLineFrame", self.worldPool, self.worldAreaPool, self.worldFillPool, self.worldBranchPool, "worldMarker",
-        self.WORLD_THICKNESS, self.WORLD_MARKER_SIZE, pts, suppressed, playerPos, self.worldOverlayPool, "worldOverlayMarker", self.worldPreviewPool
+        self.WORLD_THICKNESS, self.WORLD_MARKER_SIZE, pts, suppressed, playerPos, self.worldOverlayPool, "worldOverlayMarker", self.worldPreviewPool,
+        self.worldOverlayAreaPool, self.worldOverlayFillPool
     )
 end
 
 function MapLines:UpdateBattlefieldMap(pts, suppressed, playerPos)
     self:UpdateMapSurface(
         _G.BattlefieldMapFrame, "battlefieldLineFrame", self.battlefieldPool, self.battlefieldAreaPool, self.battlefieldFillPool, self.battlefieldBranchPool, "battlefieldMarker",
-        self.BATTLEFIELD_THICKNESS, self.BATTLEFIELD_MARKER_SIZE, pts, suppressed, playerPos, self.battlefieldOverlayPool, "battlefieldOverlayMarker", self.battlefieldPreviewPool
+        self.BATTLEFIELD_THICKNESS, self.BATTLEFIELD_MARKER_SIZE, pts, suppressed, playerPos, self.battlefieldOverlayPool, "battlefieldOverlayMarker", self.battlefieldPreviewPool,
+        self.battlefieldOverlayAreaPool, self.battlefieldOverlayFillPool
     )
 end
 
@@ -2348,6 +2426,8 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
         self:HidePool(self.minimapFillPool)
         self:HidePool(self.minimapBranchPool)
         self:HidePool(self.minimapOverlayPool)
+        self:HidePool(self.minimapOverlayAreaPool)
+        self:HidePool(self.minimapOverlayFillPool)
         if self.minimapMarker and self.minimapMarker.Hide then self.minimapMarker:Hide() end
         if self.minimapOverlayMarker and self.minimapOverlayMarker.Hide then self.minimapOverlayMarker:Hide() end
         return
@@ -2360,6 +2440,8 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
         self:HidePool(self.minimapFillPool)
         self:HidePool(self.minimapBranchPool)
         self:HidePool(self.minimapOverlayPool)
+        self:HidePool(self.minimapOverlayAreaPool)
+        self:HidePool(self.minimapOverlayFillPool)
         if self.minimapMarker and self.minimapMarker.Hide then self.minimapMarker:Hide() end
         if self.minimapOverlayMarker and self.minimapOverlayMarker.Hide then self.minimapOverlayMarker:Hide() end
         return
@@ -2527,11 +2609,59 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
         self:HidePool(self.minimapBranchPool)
     end
 
+    local ovArea = self.overlayArea
+    if ovArea and not ovArea.isFocalPOI and type(ovArea.outline) == "table" and #ovArea.outline >= 3 then
+        local cDist = (ovArea.center and net and net.PlanarDistance) and net:PlanarDistance(playerPos, ovArea.center) or 0
+        local areaR = ovArea.radiusYards or 95
+        if cDist <= (radius + areaR + 40) then
+            local outlineSrc = ovArea._worldOutline or ovArea.outline
+            local n = #ovArea.outline
+            for i = 1, n do
+                _projX[i], _projY[i] = ProjectMinimapNormalized(outlineSrc[i] or ovArea.outline[i], wp, net, radius, rotate, sinF, cosF)
+            end
+            local fillParent = (mm and mm.CreateTexture) and mm or mmCanvas
+            local usedOvFill = FillPolygonCircle(self.minimapOverlayFillPool, fillParent, 0, _projX, _projY, n, mmW, mmH, self.AREA_FILL_MINIMAP_OVERLAY_COLOR, self.FILL_SCANLINES_MINIMAP, 0.90, "BORDER", -8)
+            for i = usedOvFill + 1, #self.minimapOverlayFillPool do
+                HideFillTexture(self.minimapOverlayFillPool[i])
+            end
+            local clipCount = 0
+            for i = 1, n do
+                local ni = (i % n) + 1
+                local ax, ay, bx, by = _projX[i], _projY[i], _projX[ni], _projY[ni]
+                if ax and ay and bx and by then
+                    local cax, cay, cbx, cby = self:ClipSegmentCircle(ax, ay, bx, by, 0.94)
+                    if cax then
+                        clipCount = clipCount + 1
+                        _clipAX[clipCount] = cax * mmW
+                        _clipAY[clipCount] = cay * mmH
+                        _clipBX[clipCount] = cbx * mmW
+                        _clipBY[clipCount] = cby * mmH
+                    end
+                end
+            end
+            local usedOvArea = EmitContinuousDashes(clipCount, AcquireMinimapLine, self.minimapOverlayAreaPool, mmCanvas, "CENTER", 0, self.MINIMAP_THICKNESS * 0.95, self.AREA_OUTLINE_OVERLAY_COLOR, 7, MAX_MINIMAP_DASHES)
+            for i = usedOvArea + 1, #self.minimapOverlayAreaPool do
+                HideSegment(self.minimapOverlayAreaPool[i])
+            end
+        else
+            self:HidePool(self.minimapOverlayAreaPool)
+            self:HidePool(self.minimapOverlayFillPool)
+        end
+    else
+        self:HidePool(self.minimapOverlayAreaPool)
+        self:HidePool(self.minimapOverlayFillPool)
+    end
+
     local overlayPts = (self.overlayPoints and #self.overlayPoints >= 2) and self.overlayPoints or nil
     if overlayPts and playerPos then
         self._overlayLiveScratch = self._overlayLiveScratch or {}
         self._overlayOriginScratch = self._overlayOriginScratch or {}
         overlayPts = self:BuildLivePoints(overlayPts, playerPos, self._overlayLiveScratch, self._overlayOriginScratch)
+    end
+    if overlayPts and #overlayPts >= 2 and ovArea and not ovArea.isFocalPOI then
+        self._trimOvScratch = self._trimOvScratch or {}
+        self._trimOvPt = self._trimOvPt or {}
+        overlayPts = self:TrimPolylineAtArea(overlayPts, ovArea, self._trimOvScratch, self._trimOvPt)
     end
     if overlayPts and #overlayPts >= 2 then
         RenderMinimapPolyline(self, self.minimapOverlayPool, mmCanvas, wp, net, radius, rotate, sinF, cosF, mmW, mmH, overlayPts, self:GetRouteStyle(self.overlayKind), self.MINIMAP_THICKNESS * 0.85)

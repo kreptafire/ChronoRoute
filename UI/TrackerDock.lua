@@ -2137,7 +2137,7 @@ end
 function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
     local nodes = plan and plan.orderedNodes
     local first = nodes and nodes[1]
-    if not first or first.kind ~= "objective" or not first.questID then
+    if not first or (first.kind ~= "objective" and first.kind ~= "pickup" and first.kind ~= "turnin") or not first.questID then
         return nil
     end
     local logFull = snapshot and type(snapshot.questLogCount) == "number" and type(snapshot.questLogCap) == "number"
@@ -2159,11 +2159,16 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
     local guidance = CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
     local maxScan = math.min(#nodes, self.MEDIUM_TERM_PICKUP_MAX_SCAN or 10)
     local maxDist = self.MEDIUM_TERM_PICKUP_MAX_YARDS or 2200
+    local primaryArea = objectiveAreas and objectiveAreas[1] or nil
+    local function isOverlappingCurrentArea(candLoc)
+        if not candLoc or not primaryArea or primaryArea.isFocalPOI then return false end
+        if type(primaryArea.outline) ~= "table" or #primaryArea.outline < 3 then return false end
+        return (guidance and guidance.IsPointInArea and guidance:IsPointInArea(candLoc, primaryArea) == true) or false
+    end
 
     local nextPlannedObj, nextPlannedObjIdx, nextObjLoc, tPlayerToNextObj = nil, nil, nil, nil
     if playerPos then
-        local scanObjLim = math.min(#nodes, 6)
-        for i = 2, scanObjLim do
+        for i = 2, maxScan do
             local n = nodes[i]
             if n and n.kind == "objective" and type(n.questID) == "number" and n.questID > 0
                 and n.questID ~= first.questID
@@ -2187,17 +2192,19 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
                             end
                         end
                     end
-                    local dNext = LocDistYards(playerPos, nLoc)
-                    if dNext <= maxDist then
-                        local estNext = (oracle and oracle.EstimateTravelSeconds)
-                            and oracle:EstimateTravelSeconds(playerPos, nLoc, walkSnap)
-                            or nil
-                        if not estNext or estNext <= 240 then
-                            nextPlannedObj = n
-                            nextPlannedObjIdx = i
-                            nextObjLoc = nLoc
-                            tPlayerToNextObj = estNext or (dNext / 11.2)
-                            break
+                    if not isOverlappingCurrentArea(nLoc) then
+                        local dNext = LocDistYards(playerPos, nLoc)
+                        if dNext <= maxDist then
+                            local estNext = (oracle and oracle.EstimateTravelSeconds)
+                                and oracle:EstimateTravelSeconds(playerPos, nLoc, walkSnap)
+                                or nil
+                            if not estNext or estNext <= 360 then
+                                nextPlannedObj = n
+                                nextPlannedObjIdx = i
+                                nextObjLoc = nLoc
+                                tPlayerToNextObj = estNext or (dNext / 11.2)
+                                break
+                            end
                         end
                     end
                 end
@@ -2208,7 +2215,7 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
     local seenCand = {}
     local bestCandidate, bestScore = nil, math.huge
     local function considerCandidate(cand, orderIdx)
-        if not cand or (cand.kind ~= "pickup" and cand.kind ~= "turnin")
+        if not cand or (cand.kind ~= "pickup" and cand.kind ~= "turnin" and cand.kind ~= "objective")
             or type(cand.questID) ~= "number" or cand.questID <= 0 or cand.questID == first.questID
         then
             return
@@ -2220,6 +2227,7 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
 
         local rec = graph and graph.quests and graph.quests[qID]
         local eligible = false
+        local loc = nil
         if cand.kind == "pickup" then
             eligible = (not logFull)
                 and (not activeQuests or activeQuests[qID] == nil)
@@ -2228,14 +2236,34 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
                 and not (saq and saq[qID] == true)
                 and not (sn and cand.id and sn[cand.id] == true)
                 and IsPickupReadyForDisplay(cand, qID, rec, plan.collapsed, snapshot)
+            loc = eligible and cand.locations and cand.locations[1] or nil
         elseif cand.kind == "turnin" then
             eligible = not (sq and sq[qID] == true)
                 and not (saq and saq[qID] == true)
                 and not (sn and cand.id and sn[cand.id] == true)
                 and (not completedQuests or completedQuests[qID] ~= true)
                 and IsTurninReadyForCorridor(cand, qID, rec, activeQuests, plan.collapsed, snapshot)
+            loc = eligible and cand.locations and cand.locations[1] or nil
+        elseif cand.kind == "objective" then
+            eligible = (activeQuests and activeQuests[qID] ~= nil and activeQuests[qID].isComplete ~= true)
+                and not (sq and sq[qID] == true)
+                and not (saq and saq[qID] == true)
+                and not (sn and cand.id and sn[cand.id] == true)
+                and (not completedQuests or completedQuests[qID] ~= true)
+            loc = eligible and cand.locations and cand.locations[1] or nil
+            if loc and playerPos and guidance and guidance.FindNearestLiveSpawn and playerPos.uiMapID then
+                local liveLoc, liveDist = guidance:FindNearestLiveSpawn(playerPos, cand, graph, snapshot)
+                if liveLoc and type(liveDist) == "number" and liveDist < math.huge then
+                    local baseDist = LocDistYards(playerPos, loc)
+                    if liveDist + 15 < baseDist then
+                        loc = liveLoc
+                    end
+                end
+            end
+            if loc and isOverlappingCurrentArea(loc) then
+                return
+            end
         end
-        local loc = eligible and cand.locations and cand.locations[1]
         if not loc then return end
 
         local candInst = loc.instanceID or 1
@@ -2251,9 +2279,13 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
         local estSec = (oracle and playerPos and oracle.EstimateTravelSeconds)
             and oracle:EstimateTravelSeconds(playerPos, loc, walkSnap)
             or nil
-        if estSec and estSec > 240 then return end
+        local maxEstSec = (cand.kind == "objective") and 360 or 240
+        if estSec and estSec > maxEstSec then return end
 
         local baseSec = estSec or (((playerPos and dPlayer < math.huge) and dPlayer or dMin) / 11.2)
+        if cand.kind == "objective" and first.kind == "objective" and baseSec <= 15 then
+            return
+        end
         local corridorPen = 0
         if nextPlannedObj and nextObjLoc and tPlayerToNextObj and tPlayerToNextObj > 15
             and cand.kind == "pickup" and orderIdx > nextPlannedObjIdx
@@ -2275,15 +2307,20 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
         local score
         if cand.kind == "turnin" then
             score = baseSec + math.min(math.max(0, orderIdx - 2), 4) * 2 - 8
+        elseif cand.kind == "objective" then
+            local longPen = (baseSec > 240) and 18 or 0
+            score = baseSec + math.max(0, orderIdx - 2) * 2.5 + longPen
         else
             score = baseSec + math.max(0, orderIdx - 2) * 3 + corridorPen
         end
         if score < bestScore then
             bestScore = score
+            local badge = (cand.kind == "turnin") and "?"
+                or ((cand.kind == "objective") and "•" or "!")
             bestCandidate = {
                 questID = qID,
                 kind = cand.kind,
-                badge = (cand.kind == "turnin") and "?" or "!",
+                badge = badge,
                 node = cand,
                 name = (rec and rec.name) or ("Quest " .. tostring(qID)),
                 loc = loc,
@@ -2299,7 +2336,7 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
         local isActionable = false
         if cand and cand.questID then
             if cand.kind == "objective" then
-                isActionable = (activeQuests and activeQuests[cand.questID] ~= nil) or false
+                isActionable = (activeQuests and activeQuests[cand.questID] ~= nil and activeQuests[cand.questID].isComplete ~= true) or false
             elseif cand.kind == "turnin" then
                 isActionable = IsTurninReadyForCorridor(cand, cand.questID, graph and graph.quests and graph.quests[cand.questID], activeQuests, plan.collapsed, snapshot)
             elseif cand.kind == "pickup" then
@@ -2315,21 +2352,6 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
                 considerCandidate(cand, actionableRank)
             end
         end
-    end
-    if nextPlannedObj and nextObjLoc and tPlayerToNextObj and tPlayerToNextObj > 15 and tPlayerToNextObj <= 240
-        and (not bestCandidate or tPlayerToNextObj < (bestScore - 15))
-    then
-        local nextRec = graph and graph.quests and nextPlannedObj.questID and graph.quests[nextPlannedObj.questID]
-        return {
-            questID = nextPlannedObj.questID,
-            kind = "objective",
-            badge = "•",
-            node = nextPlannedObj,
-            name = (nextRec and nextRec.name) or ("Quest " .. tostring(nextPlannedObj.questID)),
-            loc = nextObjLoc,
-            dist = LocDistYards(playerPos, nextObjLoc),
-            isCorridorGoal = true,
-        }
     end
     return bestCandidate
 end

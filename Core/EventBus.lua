@@ -1101,7 +1101,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
             if first.kind == "objective" and td and td.CollectNearbyAreaPickups then
                 nearbyPickups = td:CollectNearbyAreaPickups(plan, snapshot, areaRes, objectiveAreas)
             end
-            if first.kind == "objective" and not nearbyPickups and td and td.FindMediumTermPickup then
+            if (first.kind == "objective" or first.kind == "pickup" or first.kind == "turnin") and not nearbyPickups and td and td.FindMediumTermPickup then
                 mediumTermPickup = td:FindMediumTermPickup(plan, snapshot, objectiveAreas)
             end
             if first.kind == "objective" and td and td.BuildArrowObjectiveText then
@@ -1193,6 +1193,19 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
             return "Next Pickup: "
         end
 
+        local function buildOverlayArea(tgt)
+            if not tgt or tgt.kind ~= "objective" or not tgt.node then return nil end
+            local guid = CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
+            if not (guid and guid.BuildObjectiveAreas) then return nil end
+            local ovAreas = guid:BuildObjectiveAreas(tgt.node, plan, snapshot.position, snapshot, { title = tgt.name })
+            local ovArea = ovAreas and ovAreas[1] or nil
+            if ovArea and not ovArea.isFocalPOI and type(ovArea.outline) == "table" and #ovArea.outline >= 3 then
+                ovArea.isOverlayArea = true
+                return ovArea
+            end
+            return nil
+        end
+
         local overlayTarget = (not isOnTaxi and not isTravelPhase) and ((nearbyPickups and nearbyPickups.primary) or mediumTermPickup) or nil
         if CR.Navigation.MapLines then
             if overlayTarget and overlayTarget.loc then
@@ -1201,15 +1214,16 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                     or { snapshot.position, overlayTarget.loc }
                 local prefix = formatOverlayPrefix(overlayTarget)
                 local ovBadge = overlayTarget.badge or ((overlayTarget.kind == "turnin") and "?" or "!")
-                local overlayMarker = {
+                local ovArea = buildOverlayArea(overlayTarget)
+                local overlayMarker = (not ovArea) and {
                     pos = overlayTarget.loc,
                     title = prefix .. tostring(overlayTarget.name or ("Quest " .. tostring(overlayTarget.questID))),
                     kind = "pickup_overlay",
                     badge = ovBadge,
                     ringOnly = true,
-                }
+                } or nil
                 if CR.Navigation.MapLines.SetOverlayRoute then
-                    CR.Navigation.MapLines:SetOverlayRoute(overlayPts, overlayMarker, "pickup_overlay")
+                    CR.Navigation.MapLines:SetOverlayRoute(overlayPts, overlayMarker, "pickup_overlay", nil, ovArea)
                 end
             elseif CR.Navigation.MapLines.ClearOverlayRoute then
                 CR.Navigation.MapLines:ClearOverlayRoute()
@@ -1225,7 +1239,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 pos = steerPos,
                 polyline = polyline,
                 title = cleanTitle,
-                subtitle = (not isTravelPhase and first.kind == "objective") and subtitle or nil,
+                subtitle = (not isTravelPhase and (first.kind == "objective" or first.kind == "pickup" or first.kind == "turnin")) and subtitle or nil,
                 inAreaText = inAreaText,
                 travelMode = legKind,
                 hasRealFlightPath = hasRealFlightPath,
@@ -1450,7 +1464,8 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                 local straightYards = (netOver and netOver.PlanarDistance and netOver:PlanarDistance(snapshot.position, overlayDest)) or 0
                                 local straightSec = straightYards / math.max(1, sp)
                                 local tdOver = CR.UI and CR.UI.TrackerDock
-                                local exceedLimit = (target.isCorridorGoal and overlaySec > 240)
+                                local maxCorrSec = (target.kind == "objective") and 360 or 240
+                                local exceedLimit = (target.isCorridorGoal and overlaySec > maxCorrSec)
                                     or (not target.isCorridorGoal and overlaySec > 120)
                                 local severeDetour = target.isCorridorGoal and straightSec > 0
                                     and overlaySec > 75 and overlaySec > (straightSec * 1.35)
@@ -1501,13 +1516,15 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                         local nextPts = (oraOver.GetGroundPolyline and oraOver:GetGroundPolyline(snapshot.position, nextTarget.loc, snapshot))
                                             or { snapshot.position, nextTarget.loc }
                                         if CR.Navigation.MapLines and CR.Navigation.MapLines.SetOverlayRoute then
-                                            CR.Navigation.MapLines:SetOverlayRoute(nextPts, {
+                                            local nextArea = buildOverlayArea(nextTarget)
+                                            local nextMarker = (not nextArea) and {
                                                 pos = nextTarget.loc,
                                                 title = nextTitle,
                                                 kind = "pickup_overlay",
                                                 badge = nextBadge,
                                                 ringOnly = true,
-                                            }, "pickup_overlay")
+                                            } or nil
+                                            CR.Navigation.MapLines:SetOverlayRoute(nextPts, nextMarker, "pickup_overlay", nil, nextArea)
                                         end
                                         requestOverlay(nextTarget, depth + 1)
                                         return
@@ -1520,13 +1537,15 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                 end
                             end
                             if CR.Navigation.MapLines and CR.Navigation.MapLines.SetOverlayRoute then
-                                CR.Navigation.MapLines:SetOverlayRoute(smartOverlay, {
+                                local ovArea = buildOverlayArea(target)
+                                local ovMarker = (not ovArea) and {
                                     pos = overlayDest,
                                     title = overlayTitle,
                                     kind = "pickup_overlay",
                                     badge = overlayBadge,
                                     ringOnly = true,
-                                }, "pickup_overlay")
+                                } or nil
+                                CR.Navigation.MapLines:SetOverlayRoute(smartOverlay, ovMarker, "pickup_overlay", nil, ovArea)
                             end
                         end
                     )
@@ -5153,20 +5172,13 @@ local PARTIAL_RECALC_REASONS = {
     UNIT_QUEST_LOG_CHANGED = true,
 }
 
-function EventBus:TryExecutePartialRecalc(reason, forceThisRun, snapshot, skippedQuests, skippedNodes, skippedActiveQuests)
-    if forceThisRun or not PARTIAL_RECALC_REASONS[reason] then return nil end
-    local prevPlan = CR.currentPlan
-    local graph = self._cachedGraph
-    local rs = CR.Solver and CR.Solver.RouteSolver
-    if not prevPlan or not graph or not rs or type(rs.TryPartialRecalculate) ~= "function" then
-        return nil
-    end
+function EventBus:BuildPartialRecalcConfig(snapshot)
     local pMode = CR.Config:Get("mode")
     local pAutoID, pAutoKind = nil, nil
     if pMode == "auto" and CR.Config.GetAutoPriorityQuestID then
         pAutoID, pAutoKind = CR.Config:GetAutoPriorityQuestID(snapshot)
     end
-    local cfg = {
+    return {
         mode = pMode,
         autoPreset = (CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, CR.Config:Get("autoPreset"))) or CR.Config:Get("autoPreset"),
         targetSubMode = CR.Config:Get("targetSubMode"),
@@ -5180,6 +5192,17 @@ function EventBus:TryExecutePartialRecalc(reason, forceThisRun, snapshot, skippe
         solverBudgetMs = CR.Config:Get("solverBudgetMs"),
         solverPolicy = CR.Config:Get("solverPolicy"),
     }
+end
+
+function EventBus:TryExecutePartialRecalc(reason, forceThisRun, snapshot, skippedQuests, skippedNodes, skippedActiveQuests)
+    if forceThisRun or not PARTIAL_RECALC_REASONS[reason] then return nil end
+    local prevPlan = CR.currentPlan
+    local graph = self._cachedGraph
+    local rs = CR.Solver and CR.Solver.RouteSolver
+    if not prevPlan or not graph or not rs or type(rs.TryPartialRecalculate) ~= "function" then
+        return nil
+    end
+    local cfg = self:BuildPartialRecalcConfig(snapshot)
     local repaired, status = rs:TryPartialRecalculate(prevPlan, graph, snapshot, cfg, CR.Navigation and CR.Navigation.TravelOracle, {
         forceReplan = false,
         acceptedQuests = self._runAcceptedQuests,
@@ -5357,136 +5380,210 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                 end
             end
 
-            -- Parsimonious partial recalc fast path: zero spinner and zero full async solve when local repair suffices
-            if not forceThisRun and not wasSolveInFlight and PARTIAL_RECALC_REASONS[reasonThisRun] and CR.currentPlan and EventBus._cachedGraph then
-                local pr0, prm0 = prof and prof:Begin("MarkDirty:PartialRecalc")
-                local pStatus = EventBus:TryExecutePartialRecalc(reasonThisRun, forceThisRun, snapshot, skippedQuests, skippedNodes, skippedActiveQuests)
-                if prof and pr0 then prof:End("MarkDirty:PartialRecalc", pr0, prm0, tostring(pStatus)) end
-                if pStatus ~= nil then
-                    if EventBus._calcInFlight then
-                        NotifyCalculatingProgress(false, 0)
-                    end
-                    return
-                end
-            end
+            -- Parsimonious partial recalc fast path: time-sliced via BackgroundScheduler when live to avoid frame stutter
+            EventBus._activePartialJob = nil
+            local function startFullSolveStages()
+                if pipeSeq ~= EventBus._solvePipelineSeq then return end
+                EventBus._lastCalcProgress = 0
+                EventBus._stageInFlight = true
+                NotifyCalculatingProgress(true, 0.03, "Reading quests")
 
-            -- Stage 1: Lightweight character & quest log snapshot (reused above)
-            EventBus._lastCalcProgress = 0
-            EventBus._stageInFlight = true
-            NotifyCalculatingProgress(true, 0.03, "Reading quests")
-
-            local function runStage3(graph)
-                if pipeSeq ~= EventBus._solvePipelineSeq then
-                    if EventBus.activeJob == nil and not EventBus._stageInFlight and EventBus._calcInFlight then
-                        NotifyCalculatingProgress(false, 0)
-                    end
-                    return
-                end
-                NotifyCalculatingProgress(true, 0.12, "Clustering")
-                local targets = CR.Config:GetTargetQuests()
-                local targetSet = {}
-                for _, qID in ipairs(targets) do targetSet[qID] = true end
-                local mode = CR.Config:Get("mode")
-                local preset = (CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, CR.Config:Get("autoPreset"))) or CR.Config:Get("autoPreset")
-                local pinnedID = CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
-                local autoPrioID, autoPrioKind = nil, nil
-                if mode == "auto" and CR.Config.GetAutoPriorityQuestID then
-                    autoPrioID, autoPrioKind = CR.Config:GetAutoPriorityQuestID(snapshot)
-                    if autoPrioID then
-                        targetSet[autoPrioID] = true
-                    end
-                end
-                local subMode = CR.Config:Get("targetSubMode")
-                if mode == "target" and pinnedID and targets[1] == pinnedID then
-                    subMode = "focused"
-                end
-                local lc0, lcm0 = prof and prof:Begin("LiveCollapse:Collapse")
-                local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapshot, {
-                    targetSet = targetSet,
-                    allowRepeatable = (mode == "auto" and preset == "reputation"),
-                    allowPvPQuests = (CR.Config and CR.Config.Get and CR.Config:Get("includePvPQuests") == true) or false,
-                    skippedQuests = skippedQuests,
-                    skippedNodes = skippedNodes,
-                    skippedActiveQuests = skippedActiveQuests,
-                })
-                if prof and lc0 then prof:End("LiveCollapse:Collapse", lc0, lcm0) end
-                local sc0, scm0 = prof and prof:Begin("SpatialCluster:Build")
-                local clusters = CR.Graph.SpatialCluster:Build(collapsed, mode == "target" or mode == "dungeon_prep")
-                if prof and sc0 then prof:End("SpatialCluster:Build", sc0, scm0) end
-                local cfg = {
-                    mode = mode,
-                    autoPreset = preset,
-                    targetSubMode = subMode,
-                    selectedDungeonID = CR.Config:Get("selectedDungeonID"),
-                    reputationFactionID = CR.Config:Get("reputationFactionID"),
-                    preferredStartZoneID = (CR.Config.GetPreferredStartZone and CR.Config:GetPreferredStartZone()) or nil,
-                    targetQuests = targets,
-                    autoPriorityQuestID = autoPrioID,
-                    autoPriorityKind = autoPrioKind,
-                    detourRatio = CR.Config:Get("detourRatio"),
-                    solverBudgetMs = CR.Config:Get("solverBudgetMs"),
-                    solverPolicy = CR.Config:Get("solverPolicy"),
-                }
-                local modeSig = CR.Solver.RouteSolver.ComputeModeSignature and CR.Solver.RouteSolver:ComputeModeSignature(cfg) or nil
-                local prevCommitted = CR.currentPlan or (CR.Config and CR.Config.GetCommittedPlan and CR.Config:GetCommittedPlan())
-                cfg.stabilize = {
-                    prevPlan = prevCommitted,
-                    forceReplan = forceThisRun,
-                    modeSignature = modeSig,
-                    skippedNodes = skippedNodes,
-                    skippedQuests = skippedQuests,
-                    skippedActiveQuests = skippedActiveQuests,
-                    acceptedQuests = EventBus._runAcceptedQuests,
-                    turnedInQuests = EventBus._runTurnedInQuests,
-                    filterSkippedFn = function(p)
-                        FilterSkippedPlanNodes(p, skippedNodes, skippedQuests, skippedActiveQuests)
-                    end,
-                }
-                EventBus._pendingSnapshot = snapshot
-                EventBus._pendingSkippedNodes = skippedNodes
-                EventBus._pendingSkippedActiveQuests = skippedActiveQuests
-                EventBus._pendingCollapsed = collapsed
-                EventBus._pendingModeSig = modeSig
-                EventBus._pendingForceReplanRun = forceThisRun
-                local job = CR.Solver.RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, cfg, CR.Navigation.TravelOracle)
-                EventBus._stageInFlight = false
-                EventBus.activeJob = job
-                local sched = CR.BackgroundScheduler
-                local stageDelay = (sched and sched._onUpdateActive and sched.GetNextDelay and sched:GetNextDelay()) or 0
-                if _G.C_Timer and _G.C_Timer.After then
-                    _G.C_Timer.After(stageDelay, function()
-                        if pipeSeq == EventBus._solvePipelineSeq and EventBus.activeJob == job then
-                            EventBus:PumpJob()
+                local function runStage3(graph)
+                    if pipeSeq ~= EventBus._solvePipelineSeq then
+                        if EventBus.activeJob == nil and not EventBus._stageInFlight and EventBus._calcInFlight then
+                            NotifyCalculatingProgress(false, 0)
                         end
-                    end)
-                else
-                    EventBus:PumpJob()
-                end
-            end
-
-            local function runStage2()
-                if pipeSeq ~= EventBus._solvePipelineSeq then
-                    if EventBus.activeJob == nil and not EventBus._stageInFlight and EventBus._calcInFlight then
-                        NotifyCalculatingProgress(false, 0)
+                        return
                     end
-                    return
+                    NotifyCalculatingProgress(true, 0.12, "Clustering")
+                    local targets = CR.Config:GetTargetQuests()
+                    local targetSet = {}
+                    for _, qID in ipairs(targets) do targetSet[qID] = true end
+                    local mode = CR.Config:Get("mode")
+                    local preset = (CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, CR.Config:Get("autoPreset"))) or CR.Config:Get("autoPreset")
+                    local pinnedID = CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+                    local autoPrioID, autoPrioKind = nil, nil
+                    if mode == "auto" and CR.Config.GetAutoPriorityQuestID then
+                        autoPrioID, autoPrioKind = CR.Config:GetAutoPriorityQuestID(snapshot)
+                        if autoPrioID then
+                            targetSet[autoPrioID] = true
+                        end
+                    end
+                    local subMode = CR.Config:Get("targetSubMode")
+                    if mode == "target" and pinnedID and targets[1] == pinnedID then
+                        subMode = "focused"
+                    end
+                    local lc0, lcm0 = prof and prof:Begin("LiveCollapse:Collapse")
+                    local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapshot, {
+                        targetSet = targetSet,
+                        allowRepeatable = (mode == "auto" and preset == "reputation"),
+                        allowPvPQuests = (CR.Config and CR.Config.Get and CR.Config:Get("includePvPQuests") == true) or false,
+                        skippedQuests = skippedQuests,
+                        skippedNodes = skippedNodes,
+                        skippedActiveQuests = skippedActiveQuests,
+                    })
+                    if prof and lc0 then prof:End("LiveCollapse:Collapse", lc0, lcm0) end
+                    local sc0, scm0 = prof and prof:Begin("SpatialCluster:Build")
+                    local clusters = CR.Graph.SpatialCluster:Build(collapsed, mode == "target" or mode == "dungeon_prep")
+                    if prof and sc0 then prof:End("SpatialCluster:Build", sc0, scm0) end
+                    local cfg = {
+                        mode = mode,
+                        autoPreset = preset,
+                        targetSubMode = subMode,
+                        selectedDungeonID = CR.Config:Get("selectedDungeonID"),
+                        reputationFactionID = CR.Config:Get("reputationFactionID"),
+                        preferredStartZoneID = (CR.Config.GetPreferredStartZone and CR.Config:GetPreferredStartZone()) or nil,
+                        targetQuests = targets,
+                        autoPriorityQuestID = autoPrioID,
+                        autoPriorityKind = autoPrioKind,
+                        detourRatio = CR.Config:Get("detourRatio"),
+                        solverBudgetMs = CR.Config:Get("solverBudgetMs"),
+                        solverPolicy = CR.Config:Get("solverPolicy"),
+                    }
+                    local modeSig = CR.Solver.RouteSolver.ComputeModeSignature and CR.Solver.RouteSolver:ComputeModeSignature(cfg) or nil
+                    local prevCommitted = CR.currentPlan or (CR.Config and CR.Config.GetCommittedPlan and CR.Config:GetCommittedPlan())
+                    cfg.stabilize = {
+                        prevPlan = prevCommitted,
+                        forceReplan = forceThisRun,
+                        modeSignature = modeSig,
+                        skippedNodes = skippedNodes,
+                        skippedQuests = skippedQuests,
+                        skippedActiveQuests = skippedActiveQuests,
+                        acceptedQuests = EventBus._runAcceptedQuests,
+                        turnedInQuests = EventBus._runTurnedInQuests,
+                        filterSkippedFn = function(p)
+                            FilterSkippedPlanNodes(p, skippedNodes, skippedQuests, skippedActiveQuests)
+                        end,
+                    }
+                    EventBus._pendingSnapshot = snapshot
+                    EventBus._pendingSkippedNodes = skippedNodes
+                    EventBus._pendingSkippedActiveQuests = skippedActiveQuests
+                    EventBus._pendingCollapsed = collapsed
+                    EventBus._pendingModeSig = modeSig
+                    EventBus._pendingForceReplanRun = forceThisRun
+                    local job = CR.Solver.RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, cfg, CR.Navigation.TravelOracle)
+                    EventBus._stageInFlight = false
+                    EventBus.activeJob = job
+                    local sched = CR.BackgroundScheduler
+                    local stageDelay = (sched and sched._onUpdateActive and sched.GetNextDelay and sched:GetNextDelay()) or 0
+                    if _G.C_Timer and _G.C_Timer.After then
+                        _G.C_Timer.After(stageDelay, function()
+                            if pipeSeq == EventBus._solvePipelineSeq and EventBus.activeJob == job then
+                                EventBus:PumpJob()
+                            end
+                        end)
+                    else
+                        EventBus:PumpJob()
+                    end
                 end
-                NotifyCalculatingProgress(true, 0.06, "Loading graph")
-                local graph = EventBus:GetOrBuildGraph(snapshot)
+
+                local function runStage2()
+                    if pipeSeq ~= EventBus._solvePipelineSeq then
+                        if EventBus.activeJob == nil and not EventBus._stageInFlight and EventBus._calcInFlight then
+                            NotifyCalculatingProgress(false, 0)
+                        end
+                        return
+                    end
+                    NotifyCalculatingProgress(true, 0.06, "Loading graph")
+                    local graph = EventBus:GetOrBuildGraph(snapshot)
+                    local sched = CR.BackgroundScheduler
+                    local stageDelay = (sched and sched._onUpdateActive and sched.GetNextDelay and sched:GetNextDelay()) or 0
+                    if _G.C_Timer and _G.C_Timer.After then
+                        _G.C_Timer.After(stageDelay, function()
+                            runStage3(graph)
+                        end)
+                    else
+                        runStage3(graph)
+                    end
+                end
+
                 local sched = CR.BackgroundScheduler
                 local stageDelay = (sched and sched._onUpdateActive and sched.GetNextDelay and sched:GetNextDelay()) or 0
-                if _G.C_Timer and _G.C_Timer.After then
-                    _G.C_Timer.After(stageDelay, function()
-                        runStage3(graph)
-                    end)
+                _G.C_Timer.After(stageDelay, runStage2)
+            end
+
+            if not forceThisRun and not wasSolveInFlight and PARTIAL_RECALC_REASONS[reasonThisRun] and CR.currentPlan and EventBus._cachedGraph then
+                local schedP = CR.BackgroundScheduler
+                local rsP = CR.Solver and CR.Solver.RouteSolver
+                if schedP and schedP._onUpdateActive and _G.C_Timer and type(_G.C_Timer.After) == "function"
+                    and rsP and type(rsP.CreatePartialRecalcJob) == "function"
+                then
+                    local pCfg = EventBus:BuildPartialRecalcConfig(snapshot)
+                    local pOpts = {
+                        forceReplan = false,
+                        acceptedQuests = EventBus._runAcceptedQuests,
+                        turnedInQuests = EventBus._runTurnedInQuests,
+                        skippedQuests = skippedQuests,
+                        skippedNodes = skippedNodes,
+                        skippedActiveQuests = skippedActiveQuests,
+                    }
+                    local pJob = rsP:CreatePartialRecalcJob(CR.currentPlan, EventBus._cachedGraph, snapshot, pCfg, CR.Navigation and CR.Navigation.TravelOracle, pOpts)
+                    EventBus._activePartialJob = pJob
+                    local function pumpPartial()
+                        if pipeSeq ~= EventBus._solvePipelineSeq or EventBus._activePartialJob ~= pJob then
+                            return
+                        end
+                        local baseBudget = pCfg.solverBudgetMs or 2.5
+                        local sliceBudget = (schedP.GetBudgetMs and schedP:GetBudgetMs("solver", baseBudget)) or baseBudget
+                        local ps0, psm0 = prof and prof:Begin("MarkDirty:PartialRecalcSlice")
+                        local st, repaired, pStatus = pJob:Step(sliceBudget)
+                        if prof and ps0 then prof:End("MarkDirty:PartialRecalcSlice", ps0, psm0, tostring(st == "ready" and pStatus or st)) end
+                        if st == "running" then
+                            local nextDelay = (schedP._onUpdateActive and schedP.GetNextDelay and schedP:GetNextDelay()) or 0
+                            _G.C_Timer.After(nextDelay, pumpPartial)
+                            return
+                        end
+                        if pipeSeq ~= EventBus._solvePipelineSeq or EventBus._activePartialJob ~= pJob then
+                            return
+                        end
+                        EventBus._activePartialJob = nil
+                        if st == "ready" and pStatus == "consistent_noop" and repaired then
+                            EventBus._runAcceptedQuests = nil
+                            EventBus._runTurnedInQuests = nil
+                            if not EventBus.activeJob and not EventBus._stageInFlight and not EventBus._finishPlanPending then
+                                EventBus._inFlightStructSig = nil
+                            end
+                            CR.lastSnapshot = snapshot
+                            if EventBus._calcInFlight then
+                                NotifyCalculatingProgress(false, 0)
+                            end
+                            return
+                        elseif st == "ready" and pStatus == "partial_repaired" and repaired then
+                            EventBus._runAcceptedQuests = nil
+                            EventBus._runTurnedInQuests = nil
+                            if not EventBus.activeJob and not EventBus._stageInFlight and not EventBus._finishPlanPending then
+                                EventBus._inFlightStructSig = nil
+                            end
+                            _G.C_Timer.After(0, function()
+                                if pipeSeq ~= EventBus._solvePipelineSeq then return end
+                                repaired = FinalizeSolvedPlan(EventBus, repaired, snapshot, skippedNodes, pCfg)
+                                EventBus:SyncQuestieEligibilitySuppressions(repaired.collapsed, snapshot)
+                                EventBus:DispatchPlan(repaired, snapshot)
+                                if EventBus._calcInFlight then
+                                    NotifyCalculatingProgress(false, 0)
+                                end
+                            end)
+                            return
+                        end
+                        startFullSolveStages()
+                    end
+                    local initDelay = (schedP._onUpdateActive and schedP.GetNextDelay and schedP:GetNextDelay()) or 0
+                    _G.C_Timer.After(initDelay, pumpPartial)
+                    return
                 else
-                    runStage3(graph)
+                    local pr0, prm0 = prof and prof:Begin("MarkDirty:PartialRecalc")
+                    local pStatus = EventBus:TryExecutePartialRecalc(reasonThisRun, forceThisRun, snapshot, skippedQuests, skippedNodes, skippedActiveQuests)
+                    if prof and pr0 then prof:End("MarkDirty:PartialRecalc", pr0, prm0, tostring(pStatus)) end
+                    if pStatus ~= nil then
+                        if EventBus._calcInFlight then
+                            NotifyCalculatingProgress(false, 0)
+                        end
+                        return
+                    end
                 end
             end
 
-            local sched = CR.BackgroundScheduler
-            local stageDelay = (sched and sched._onUpdateActive and sched.GetNextDelay and sched:GetNextDelay()) or 0
-            _G.C_Timer.After(stageDelay, runStage2)
+            startFullSolveStages()
         end)
     end
 end
@@ -6381,6 +6478,9 @@ function EventBus:EnsureEventFrame()
                     ApplyQuestieRuntimeUnsuppress(cqID)
                 end
             end
+            if CR.UI and CR.UI.ModePanel and CR.UI.ModePanel.frame and CR.UI.ModePanel.frame.IsShown and CR.UI.ModePanel.frame:IsShown() then
+                CR.UI.ModePanel:Refresh()
+            end
             EventBus:InvalidateGraphCache()
         elseif event == "GROUP_ROSTER_UPDATE" then
             local inGroup = ((_G.IsInGroup and _G.IsInGroup() == true) or (_G.IsInRaid and _G.IsInRaid() == true)) == true
@@ -6549,6 +6649,9 @@ function EventBus:EnsureEventFrame()
                 if pos and (pos.instanceID or 1) == (CR.lastSnapshot.position.instanceID or 1) then
                     if pos.uiMapID ~= CR.lastSnapshot.position.uiMapID then
                         CR.lastSnapshot.position = pos
+                        if CR.UI and CR.UI.ModePanel and CR.UI.ModePanel.frame and CR.UI.ModePanel.frame.IsShown and CR.UI.ModePanel.frame:IsShown() then
+                            CR.UI.ModePanel:Refresh()
+                        end
                         EventBus:DispatchPlan(CR.currentPlan, CR.lastSnapshot, { skipWatchSync = true })
                     end
                     return

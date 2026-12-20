@@ -304,9 +304,39 @@ TravelNetwork.ELITE_HAZARDS = {
     { id = "wyrmbog",           name = "Wyrmbog",           uiMapID = 1445, instanceID = 1, x =  -4623.3, y = -3705.0, radius = 200, level = 43, elite = true },
 }
 
---- Returns level-range and elite metadata for a zone uiMapID.
+--- Returns level-range and elite metadata for a zone uiMapID (walking parent maps and C_Map.GetMapLevels fallback).
 function TravelNetwork:GetZoneMobInfo(uiMapID)
-    return uiMapID and self.ZONE_MOB_LEVELS[uiMapID] or nil
+    if not uiMapID then return nil end
+    local info = self.ZONE_MOB_LEVELS[uiMapID]
+    if info then return info end
+    local cmap = _G.C_Map
+    if cmap and type(cmap.GetMapInfo) == "function" then
+        local curID = uiMapID
+        for _ = 1, 3 do
+            local ok, mi = pcall(cmap.GetMapInfo, curID)
+            local parentID = ok and type(mi) == "table" and mi.parentMapID or nil
+            if type(parentID) ~= "number" or parentID <= 0 or parentID == curID then
+                break
+            end
+            info = self.ZONE_MOB_LEVELS[parentID]
+            if info then return info end
+            curID = parentID
+        end
+    end
+    if cmap and type(cmap.GetMapLevels) == "function" then
+        local ok, minL, maxL = pcall(cmap.GetMapLevels, uiMapID)
+        if ok and type(minL) == "number" and type(maxL) == "number" and minL > 0 and maxL >= minL then
+            self._retailZoneMobCache = self._retailZoneMobCache or {}
+            local cached = self._retailZoneMobCache[uiMapID]
+            if cached and cached.min == minL and cached.max == maxL then
+                return cached
+            end
+            local tbl = { min = minL, max = maxL }
+            self._retailZoneMobCache[uiMapID] = tbl
+            return tbl
+        end
+    end
+    return nil
 end
 
 --- Returns outdoor elite strongholds on an instance scaled by discrepancy against playerLevel.
@@ -882,6 +912,7 @@ local function StoreWorldPosMemo(pos, res, curMapFn)
     m.sinst = pos.instanceID
     m.sz = pos.z
     m.scs = pos.coordSpace
+    m.sind = pos.indoors
     m.sfn = curMapFn
     m.res = res
     return res
@@ -976,7 +1007,7 @@ function TravelNetwork:ToWorldPos(pos)
         if m and m.sx == pos.x and m.sy == pos.y and m.smx == pos.mapX and m.smy == pos.mapY
             and m.swx == pos.worldX and m.swy == pos.worldY and m.smap == pos.uiMapID
             and m.sinst == pos.instanceID and m.sz == pos.z and m.scs == pos.coordSpace
-            and m.sfn == curMapFn
+            and m.sind == pos.indoors and m.sfn == curMapFn
         then
             return m.res
         end
@@ -995,6 +1026,8 @@ function TravelNetwork:ToWorldPos(pos)
     local pz = IsSafeNumber(pos.z) and pos.z or nil
     local pmx = IsSafeNumber(pos.mapX) and pos.mapX or nil
     local pmy = IsSafeNumber(pos.mapY) and pos.mapY or nil
+    local pind = nil
+    if type(pos.indoors) == "boolean" then pind = pos.indoors end
 
     if IsSafeNumber(pos.worldX) and IsSafeNumber(pos.worldY)
         and (math.abs(pos.worldX) > 100 or math.abs(pos.worldY) > 100)
@@ -1005,6 +1038,7 @@ function TravelNetwork:ToWorldPos(pos)
             x = pos.worldX,
             y = pos.worldY,
             z = pz,
+            indoors = pind,
             mapX = pmx or (pos.coordSpace == "map" and px or nil),
             mapY = pmy or (pos.coordSpace == "map" and py or nil),
             _isWorld = true,
@@ -1017,7 +1051,7 @@ function TravelNetwork:ToWorldPos(pos)
         if pos.instanceID == instID and (pos._isWorld == true or pos.uiMapID == uiMapID) then
             return pos
         end
-        return StoreWorldPosMemo(pos, { instanceID = instID, uiMapID = uiMapID, x = px, y = py, z = pz, mapX = pmx, mapY = pmy, _isWorld = true }, curMapFn)
+        return StoreWorldPosMemo(pos, { instanceID = instID, uiMapID = uiMapID, x = px, y = py, z = pz, indoors = pind, mapX = pmx, mapY = pmy, _isWorld = true }, curMapFn)
     end
 
     local mx = isMapSpace and px or pmx
@@ -1025,7 +1059,7 @@ function TravelNetwork:ToWorldPos(pos)
     if uiMapID and mx and my then
         local cInst, wy, wx = GetCalibratedMapWorld(self, uiMapID, mx, my)
         if cInst and wy and wx then
-            return StoreWorldPosMemo(pos, { instanceID = cInst, uiMapID = uiMapID, x = wy, y = wx, z = pz, mapX = mx, mapY = my, _isWorld = true }, curMapFn)
+            return StoreWorldPosMemo(pos, { instanceID = cInst, uiMapID = uiMapID, x = wy, y = wx, z = pz, indoors = pind, mapX = mx, mapY = my, _isWorld = true }, curMapFn)
         end
         local anchor = ZONE_ANCHORS[uiMapID]
         if anchor then
@@ -1033,11 +1067,12 @@ function TravelNetwork:ToWorldPos(pos)
             local scale = anchor.pctScale or 40
             local awx = anchor.x - (my - anchor.mapY) * scale
             local awy = anchor.y - (mx - anchor.mapX) * scale
-            return StoreWorldPosMemo(pos, { instanceID = anchor.instanceID, uiMapID = uiMapID, x = awx, y = awy, z = pz, mapX = mx, mapY = my, _isWorld = true }, curMapFn)
+            return StoreWorldPosMemo(pos, { instanceID = anchor.instanceID, uiMapID = uiMapID, x = awx, y = awy, z = pz, indoors = pind, mapX = mx, mapY = my, _isWorld = true }, curMapFn)
         end
         local exact = self:ExactMapToWorld(uiMapID, mx, my, instID)
         if exact then
             exact.z = pz
+            if pind ~= nil then exact.indoors = pind end
             return StoreWorldPosMemo(pos, exact, curMapFn)
         end
     end
@@ -1049,6 +1084,7 @@ function TravelNetwork:ToWorldPos(pos)
             x = px,
             y = py,
             z = pz,
+            indoors = pind,
             mapX = pmx,
             mapY = pmy,
         }, curMapFn)

@@ -153,8 +153,18 @@ function ModePanel:EnsureFrame()
     end)
     f.recBtn = recBtn
 
-    -- Pathing style slider (Direct <-> Roads / Avoid Mobs)
-    local function formatSafetyLabel(pct)
+    -- Pathing style slider (Direct <-> Roads / Avoid Mobs) with Auto mode
+    local function formatSafetyLabel(pct, isAuto, reason)
+        if isAuto then
+            if reason == "safe_zone" then
+                return string.format("Pathing: Auto — Direct (%d%%, Safe Zone)", pct)
+            elseif pct <= 25 then
+                return string.format("Pathing: Auto — Direct (%d%%)", pct)
+            elseif pct >= 75 then
+                return string.format("Pathing: Auto — Roads / Safe (%d%%)", pct)
+            end
+            return string.format("Pathing: Auto — Balanced (%d%%)", pct)
+        end
         if pct <= 25 then
             return string.format("Pathing: Direct (%d%%)", pct)
         elseif pct >= 75 then
@@ -164,8 +174,13 @@ function ModePanel:EnsureFrame()
     end
     local pathLabel = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     pathLabel:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 18, 196)
-    pathLabel:SetText(formatSafetyLabel(50))
+    pathLabel:SetText(formatSafetyLabel(50, true, "at_level"))
     f.pathSafetyLabel = pathLabel
+
+    local autoCheck = _G.CreateFrame("CheckButton", "ChronoRouteOpt_pathSafetyAuto", f, "UICheckButtonTemplate")
+    autoCheck:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 308, 190)
+    if autoCheck.Text then autoCheck.Text:SetText("Auto") end
+    f.pathSafetyAutoCheck = autoCheck
 
     local slider = _G.CreateFrame("Slider", "ChronoRoutePathSafetySlider", f, "OptionsSliderTemplate")
     slider:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 20, 172)
@@ -179,17 +194,35 @@ function ModePanel:EnsureFrame()
     if type(lowTxt) == "table" and type(lowTxt.SetText) == "function" then lowTxt:SetText("Direct") end
     if type(highTxt) == "table" and type(highTxt.SetText) == "function" then highTxt:SetText("Roads / Avoid Mobs") end
     if type(midTxt) == "table" and type(midTxt.SetText) == "function" then midTxt:SetText("") end
+    autoCheck:SetScript("OnClick", function(selfBtn)
+        local checked = (selfBtn:GetChecked() == true)
+        CR.Config:Set("pathSafetyAuto", checked)
+        if CR.Navigation and CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.ClearCache then
+            CR.Navigation.TerrainPathfinder:ClearCache()
+        end
+        if CR.Navigation and CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.ClearCache then
+            CR.Navigation.TravelOracle:ClearCache(true, false)
+        end
+        ModePanel:Refresh()
+        TriggerResolve("ui_path_safety_auto")
+    end)
     slider:SetScript("OnValueChanged", function(_, rawVal)
+        if f._syncingPathSafety then return end
         local n = tonumber(rawVal) or 50
         local rounded = math.floor(n / 5 + 0.5) * 5
         if rounded < 0 then rounded = 0 elseif rounded > 100 then rounded = 100 end
         local v = rounded / 100
         if f.pathSafetyLabel and f.pathSafetyLabel.SetText then
-            f.pathSafetyLabel:SetText(formatSafetyLabel(rounded))
+            f.pathSafetyLabel:SetText(formatSafetyLabel(rounded, false))
         end
         local cur = (CR.Config and CR.Config.Get and tonumber(CR.Config:Get("pathSafety"))) or 0.5
-        if math.abs(v - cur) >= 0.01 then
+        local wasAuto = (CR.Config and CR.Config.IsPathSafetyAuto and CR.Config:IsPathSafetyAuto()) == true
+        if wasAuto or math.abs(v - cur) >= 0.01 then
             CR.Config:Set("pathSafety", v)
+            if f.pathSafetyAutoCheck and f.pathSafetyAutoCheck.SetChecked then
+                f.pathSafetyAutoCheck:SetChecked(false)
+            end
+            if slider.SetAlpha then slider:SetAlpha(1.0) end
             if CR.Navigation and CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.ClearCache then
                 CR.Navigation.TerrainPathfinder:ClearCache()
             end
@@ -495,10 +528,35 @@ function ModePanel:Refresh()
         cb:SetChecked(CR.Config:Get(key) ~= false)
     end
     if f.pathSafetySlider and f.pathSafetySlider.SetValue then
-        local pct = math.floor(((CR.Config and CR.Config.Get and tonumber(CR.Config:Get("pathSafety"))) or 0.5) * 100 + 0.5)
+        local effSafety, isAuto, reason
+        if CR.Config and CR.Config.GetEffectivePathSafety then
+            effSafety, isAuto, reason = CR.Config:GetEffectivePathSafety(CR.lastSnapshot)
+        else
+            effSafety = (CR.Config and CR.Config.Get and tonumber(CR.Config:Get("pathSafety"))) or 0.5
+            isAuto = false
+        end
+        local pct = math.floor((tonumber(effSafety) or 0.5) * 100 + 0.5)
+        if f.pathSafetyAutoCheck and f.pathSafetyAutoCheck.SetChecked then
+            f.pathSafetyAutoCheck:SetChecked(isAuto == true)
+        end
+        f._syncingPathSafety = true
         f.pathSafetySlider:SetValue(pct)
+        f._syncingPathSafety = false
+        if f.pathSafetySlider.SetAlpha then
+            f.pathSafetySlider:SetAlpha(isAuto and 0.65 or 1.0)
+        end
         if f.pathSafetyLabel and f.pathSafetyLabel.SetText then
-            if pct <= 25 then
+            if isAuto then
+                if reason == "safe_zone" then
+                    f.pathSafetyLabel:SetText(string.format("Pathing: Auto — Direct (%d%%, Safe Zone)", pct))
+                elseif pct <= 25 then
+                    f.pathSafetyLabel:SetText(string.format("Pathing: Auto — Direct (%d%%)", pct))
+                elseif pct >= 75 then
+                    f.pathSafetyLabel:SetText(string.format("Pathing: Auto — Roads / Safe (%d%%)", pct))
+                else
+                    f.pathSafetyLabel:SetText(string.format("Pathing: Auto — Balanced (%d%%)", pct))
+                end
+            elseif pct <= 25 then
                 f.pathSafetyLabel:SetText(string.format("Pathing: Direct (%d%%)", pct))
             elseif pct >= 75 then
                 f.pathSafetyLabel:SetText(string.format("Pathing: Roads / Avoid Mobs (%d%%)", pct))

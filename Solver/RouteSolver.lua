@@ -2152,6 +2152,172 @@ local function MarkNodeDone(doneTbl, node)
     end
 end
 
+-- Compacts contiguous dense-hub runs of turn-ins and pickups so the player finishes every
+-- turn-in and pickup at the current NPC (turn-ins first to free slots / unlock follow-ups)
+-- before moving to the closest remaining NPC in the hub.
+function RouteSolver:CompactHubNPCVisits(orderedNodes, startPos, collapsed, snapshot, opts)
+    if type(orderedNodes) ~= "table" or #orderedNodes < 2 or not (collapsed and collapsed.graph) then
+        return orderedNodes
+    end
+    local graph = collapsed.graph
+    local HUB_COMPACT_RADIUS = 160
+    local SAME_NPC_DIST = 12
+    local hasExplicitCap = snapshot and type(snapshot.questLogCount) == "number" and type(snapshot.questLogCap) == "number"
+    local logCap = hasExplicitCap and snapshot.questLogCap or 40
+    local simLogCount = hasExplicitCap and snapshot.questLogCount or 0
+    local simDone = {}
+    local lockHeadQuestID = opts and opts.lockHeadQuestID or nil
+
+    local function sameNPC(locA, locB)
+        if not locA or not locB then return false end
+        local idA = (type(locA.npcID) == "number" and locA.npcID > 0) and locA.npcID or nil
+        local idB = (type(locB.npcID) == "number" and locB.npcID > 0) and locB.npcID or nil
+        if idA and idB then
+            return idA == idB
+        end
+        return LocationPairDistance(locA, locB) <= SAME_NPC_DIST
+    end
+
+    local out = {}
+    local curPos = startPos
+    local i = 1
+    local n = #orderedNodes
+    while i <= n do
+        local first = orderedNodes[i]
+        local firstLoc = first and NodeLocation(first) or nil
+        if not first or (first.kind ~= "turnin" and first.kind ~= "pickup") or not firstLoc then
+            out[#out + 1] = first
+            if first then
+                MarkNodeDone(simDone, first)
+                local qd = QuestLogDelta(first, graph, snapshot)
+                simLogCount = simLogCount + qd
+                if firstLoc then curPos = firstLoc end
+            end
+            i = i + 1
+        else
+            local fInst = firstLoc.instanceID or 1
+            local fMap = firstLoc.uiMapID
+            local j = i
+            while j + 1 <= n do
+                local nxt = orderedNodes[j + 1]
+                local nLoc = nxt and NodeLocation(nxt) or nil
+                if nxt and (nxt.kind == "turnin" or nxt.kind == "pickup") and nLoc
+                    and (nLoc.instanceID or 1) == fInst
+                    and (not fMap or not nLoc.uiMapID or nLoc.uiMapID == fMap)
+                    and LocationPairDistance(firstLoc, nLoc) <= HUB_COMPACT_RADIUS
+                then
+                    j = j + 1
+                else
+                    break
+                end
+            end
+
+            if j == i then
+                out[#out + 1] = first
+                MarkNodeDone(simDone, first)
+                simLogCount = simLogCount + QuestLogDelta(first, graph, snapshot)
+                curPos = firstLoc
+                i = i + 1
+            else
+                local pending = {}
+                for k = i, j do
+                    pending[#pending + 1] = { node = orderedNodes[k], loc = NodeLocation(orderedNodes[k]), origIdx = k }
+                end
+                local curNpcLoc = nil
+                if i == 1 and lockHeadQuestID and pending[1].node.questID == lockHeadQuestID then
+                    local chosen = table.remove(pending, 1)
+                    out[#out + 1] = chosen.node
+                    MarkNodeDone(simDone, chosen.node)
+                    simLogCount = simLogCount + QuestLogDelta(chosen.node, graph, snapshot)
+                    curPos = chosen.loc or curPos
+                    curNpcLoc = chosen.loc
+                end
+
+                local function hasPendingSameQuestPickup(qID)
+                    if not qID then return false end
+                    for p = 1, #pending do
+                        local pn = pending[p].node
+                        if pn and pn.questID == qID and pn.kind == "pickup" then
+                            return true
+                        end
+                    end
+                    return false
+                end
+
+                while #pending > 0 do
+                    local eligible = {}
+                    local satNoCap = {}
+                    local allOrderOk = {}
+                    for p = 1, #pending do
+                        local entry = pending[p]
+                        local cand = entry.node
+                        local orderOk = not (cand.kind == "turnin" and hasPendingSameQuestPickup(cand.questID))
+                        if orderOk then
+                            allOrderOk[#allOrderOk + 1] = p
+                            if IsNodeSatisfied(cand, simDone, graph, snapshot, collapsed) then
+                                satNoCap[#satNoCap + 1] = p
+                                local qd = QuestLogDelta(cand, graph, snapshot)
+                                if not (hasExplicitCap and qd > 0 and (simLogCount + qd) > logCap) then
+                                    eligible[#eligible + 1] = p
+                                end
+                            end
+                        end
+                    end
+                    local pool = (#eligible > 0 and eligible) or (#satNoCap > 0 and satNoCap) or allOrderOk
+                    if #pool == 0 then
+                        pool = {}
+                        for p = 1, #pending do pool[p] = p end
+                    end
+
+                    -- 1) Stay at current NPC first (turn-ins before pickups, then original order)
+                    local bestPickIdx = nil
+                    if curNpcLoc then
+                        local bestKindRank = 99
+                        local bestOrig = 1e9
+                        for _, p in ipairs(pool) do
+                            local entry = pending[p]
+                            if sameNPC(curNpcLoc, entry.loc) then
+                                local kRank = (entry.node.kind == "turnin") and 1 or 2
+                                if kRank < bestKindRank or (kRank == bestKindRank and entry.origIdx < bestOrig) then
+                                    bestKindRank = kRank
+                                    bestOrig = entry.origIdx
+                                    bestPickIdx = p
+                                end
+                            end
+                        end
+                    end
+
+                    -- 2) Otherwise move to closest remaining NPC (small -2 yd tie-break for turnin over pickup)
+                    if not bestPickIdx then
+                        local bestScore = math.huge
+                        local bestOrig = 1e9
+                        for _, p in ipairs(pool) do
+                            local entry = pending[p]
+                            local d = (curPos and entry.loc) and LocationPairDistance(curPos, entry.loc) or 0
+                            local tie = (entry.node.kind == "turnin") and -2 or 0
+                            local sc = d + tie
+                            if sc < bestScore - 1e-4 or (math.abs(sc - bestScore) <= 1e-4 and entry.origIdx < bestOrig) then
+                                bestScore = sc
+                                bestOrig = entry.origIdx
+                                bestPickIdx = p
+                            end
+                        end
+                    end
+
+                    local chosen = table.remove(pending, bestPickIdx)
+                    out[#out + 1] = chosen.node
+                    MarkNodeDone(simDone, chosen.node)
+                    simLogCount = simLogCount + QuestLogDelta(chosen.node, graph, snapshot)
+                    curPos = chosen.loc or curPos
+                    curNpcLoc = chosen.loc
+                end
+                i = j + 1
+            end
+        end
+    end
+    return out
+end
+
 local function PolishInsertedFrontBlocks(kept, frontInsertedIDs, startPos, collapsed, snapshot, oracle, minFloor, maybeYield)
     local count = math.min(#kept, 16)
     if count < 2 or not oracle or not startPos then
@@ -5728,6 +5894,11 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                 skippedNodes = nil,
             })
         end
+        if self.CompactHubNPCVisits and #orderedNodes >= 2 then
+            orderedNodes = self:CompactHubNPCVisits(orderedNodes, initialPos, collapsed, snapshot, {
+                lockHeadQuestID = autoPrioID,
+            })
+        end
         setProgress(0.92)
         job.stage = "finalize"
 
@@ -6468,6 +6639,7 @@ end
 --- Parsimonious O(1)-window partial recalculation over an existing plan without re-solving all world clusters.
 function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, oracle, opts)
     opts = opts or {}
+    local maybeYield = opts.yieldFn or nil
     if opts.forceReplan == true or type(prevPlan) ~= "table" or type(prevPlan.orderedNodes) ~= "table" or #prevPlan.orderedNodes == 0 then
         return nil, "no_prev_plan"
     end
@@ -6518,6 +6690,7 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
         skippedNodes = skippedNodes,
         skippedActiveQuests = skippedActiveQuests,
     })
+    if maybeYield then maybeYield() end
     local nodeStates = collapsed.nodeStates or {}
     local pinnedID = ResolvePinnedQuestID(snapshot, config)
     local activeQ = (snapshot and snapshot.activeQuests) or {}
@@ -6701,11 +6874,12 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
             table.insert(kept, 1, pNode)
         end
         if oracle and curPos and #kept >= 3 then
-            kept = self:PolishOrderWithSOP(kept, curPos, collapsed, snapshot, oracle, nil, {
+            kept = self:PolishOrderWithSOP(kept, curPos, collapsed, snapshot, oracle, maybeYield, {
                 windowLimit = math.min(8, #kept),
                 minSavingsSec = self.TWO_OPT_MIN_SAVINGS_SEC or 15,
             })
         end
+        if maybeYield then maybeYield() end
         if oracle and curPos and #kept >= 1 then
             kept = self:WeaveEnRouteTurninsAndPickups(kept, curPos, collapsed, snapshot, prevPlan, oracle, {
                 isStabilize = true,
@@ -6747,6 +6921,7 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
             local dLoc = NodeLocation(dNode)
             if oracle and curPos and dLoc then
                 for pos = 1, maxScan do
+                    if maybeYield then maybeYield() end
                     local doneBefore = {}
                     for k = 1, pos - 1 do MarkNodeDone(doneBefore, kept[k]) end
                     local validPos = IsNodeSatisfied(dNode, doneBefore, graph, snapshot, collapsed)
@@ -6817,7 +6992,7 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
         end
         kept = self:MergeColocatedObjectives(kept)
         if oracle and curPos and #kept >= 3 then
-            kept = self:PolishOrderWithSOP(kept, curPos, collapsed, snapshot, oracle, nil, {
+            kept = self:PolishOrderWithSOP(kept, curPos, collapsed, snapshot, oracle, maybeYield, {
                 windowLimit = math.min(10, #kept),
                 minSavingsSec = self.TWO_OPT_MIN_SAVINGS_SEC or 15,
             })
@@ -6827,6 +7002,12 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
         end
     end
 
+    if self.CompactHubNPCVisits and #kept >= 2 then
+        kept = self:CompactHubNPCVisits(kept, curPos, collapsed, snapshot, {
+            lockHeadQuestID = pinnedID,
+        })
+    end
+    if maybeYield then maybeYield() end
     local timedAlert = nil
     if self.EnforceTimedQuestDeadlines then
         kept, timedAlert = self:EnforceTimedQuestDeadlines(kept, curPos, collapsed, snapshot, oracle, {
@@ -6879,5 +7060,79 @@ do
             error(r1, 0)
         end
         return r1, r2
+    end
+
+    function RouteSolver:CreatePartialRecalcJob(prevPlan, graph, snapshot, config, oracle, opts)
+        local budgetMs = (config and config.solverBudgetMs) or 2.5
+        local activeBudgetMs = budgetMs
+        local sliceStart = 0
+        local job = {
+            status = "running",
+            progress = 0,
+            stage = "partial",
+            _oracleBatch = {},
+        }
+        local function curYieldFn()
+            if _G.debugprofilestop and (_G.debugprofilestop() - sliceStart) >= activeBudgetMs then
+                coroutine.yield()
+                sliceStart = _G.debugprofilestop()
+            end
+        end
+        local runOpts = {}
+        for k, v in pairs(opts or {}) do
+            runOpts[k] = v
+        end
+        runOpts.yieldFn = curYieldFn
+        local co = coroutine.create(function()
+            return rawTryPartial(self, prevPlan, graph, snapshot, config, oracle, runOpts)
+        end)
+
+        function job:Step(overrideBudgetMs)
+            if self.status ~= "running" then
+                return self.status, self.repaired, self.reason
+            end
+            activeBudgetMs = (type(overrideBudgetMs) == "number" and overrideBudgetMs > 0) and overrideBudgetMs or budgetMs
+            sliceStart = (_G.debugprofilestop and _G.debugprofilestop()) or 0
+            local startedBatch = false
+            if oracle then
+                oracle._activeYieldFn = curYieldFn
+                if oracle.BeginSolveBatch and not oracle._batchGraphCache then
+                    oracle:BeginSolveBatch(snapshot, self._oracleBatch)
+                    startedBatch = true
+                end
+            end
+            local ok, r1, r2 = coroutine.resume(co)
+            if oracle then
+                if startedBatch and oracle.EndSolveBatch then
+                    oracle:EndSolveBatch()
+                end
+                if oracle._activeYieldFn == curYieldFn then
+                    oracle._activeYieldFn = nil
+                end
+            end
+            if not ok then
+                self.status = "error"
+                self.error = r1
+                return "error", nil, r1
+            end
+            if coroutine.status(co) == "dead" then
+                self.status = "ready"
+                self.progress = 1
+                self.stage = "done"
+                self.repaired = r1
+                self.reason = r2
+                return "ready", r1, r2
+            end
+            return "running", nil, nil
+        end
+
+        function job:RunToCompletion()
+            while self.status == "running" do
+                self:Step()
+            end
+            return self.repaired, self.reason, self.error
+        end
+
+        return job
     end
 end

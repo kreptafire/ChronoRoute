@@ -24,6 +24,7 @@ local TILE_SIZE = ChronoNav.TILE_SIZE
 local WORLD_HALF = ChronoNav.WORLD_HALF
 local BUCKET_N = 8
 local BUCKET_SIZE = TILE_SIZE / BUCKET_N
+local WALL_CLEARANCE = 2.0 -- ~2 yd breathing room off building/cave walls (auto-clamped in narrow doorways)
 
 local AREA_GROUND = ChronoNav.AREA_GROUND
 local AREA_ROAD = ChronoNav.AREA_ROAD
@@ -175,6 +176,41 @@ local function pointInPoly2D(tile, pi, x, y)
         j = i
     end
     return inside
+end
+
+-- Closest point on polygon boundary in 2D (returns 0, x, y, true when inside)
+local function closestPointOnPoly2D(tile, pi, x, y)
+    if pointInPoly2D(tile, pi, x, y) then
+        return 0, x, y, true
+    end
+    local st = tile.pStart[pi]
+    local k = tile.pCount[pi]
+    local vx, vy, pv = tile.vx, tile.vy, tile.pVerts
+    local bestD2 = huge
+    local bestX, bestY = tile.cx[pi], tile.cy[pi]
+    local j = st + k - 1
+    for i = st, st + k - 1 do
+        local vi = pv[i]
+        local vj = pv[j]
+        local ax, ay = vx[vj], vy[vj]
+        local bx, by = vx[vi], vy[vi]
+        local abx, aby = bx - ax, by - ay
+        local denom = abx * abx + aby * aby
+        local t = 0
+        if denom > 1e-9 then
+            t = ((x - ax) * abx + (y - ay) * aby) / denom
+            if t < 0 then t = 0 elseif t > 1 then t = 1 end
+        end
+        local px, py = ax + abx * t, ay + aby * t
+        local dx, dy = x - px, y - py
+        local d2 = dx * dx + dy * dy
+        if d2 < bestD2 then
+            bestD2 = d2
+            bestX, bestY = px, py
+        end
+        j = i
+    end
+    return sqrt(bestD2), bestX, bestY, false
 end
 
 -- Interpolate Z inside polygon plane (falls back to centroid Z)
@@ -380,7 +416,7 @@ local function ensureTileComps(tile, hier)
     return compId
 end
 
-local function findNearestPoly(tile, x, y, z, maxZDist, hier)
+local function findNearestPoly(tile, x, y, z, maxZDist, hier, isIndoors)
     if not tile or tile.np == 0 then return nil end
     local buckets = ChronoNav.EnsureBuckets(tile)
     local bx = max(0, min(BUCKET_N - 1, floor((x - tile.xMin) / BUCKET_SIZE)))
@@ -412,7 +448,7 @@ local function findNearestPoly(tile, x, y, z, maxZDist, hier)
                                     local dxy = sqrt(ddx * ddx + ddy * ddy)
                                     local score = (inside and 0 or (dxy + 2.0)) + dz * 0.5
                                     if cands then
-                                        if inside or dxy <= 3.0 then
+                                        if inside or dxy <= 5.0 then
                                             closeCount = closeCount + 1
                                         end
                                         cands[#cands + 1] = pi
@@ -434,19 +470,35 @@ local function findNearestPoly(tile, x, y, z, maxZDist, hier)
     scanRadius(0)
     if not best then scanRadius(1) end
     if not best then scanRadius(2) end
-    -- When Z is unknown and multiple polygons overlap vertically, prefer main/portal-connected ground
+    -- When Z is unknown and multiple polygons overlap vertically, prefer indoor/outdoor layer & main/portal-connected ground
     if cands and closeCount > 1 then
         ensureTileComps(tile, hier)
         local compId = tile._compId
         local compSize = tile._compSize
         local compPortals = tile._compPortals
         local compMain = tile._compMain
+        local minZ, maxZFound = huge, -huge
+        for i = 1, #cands, 2 do
+            if cands[i + 1] <= 7.0 then
+                local pz = cz[cands[i]]
+                if pz < minZ then minZ = pz end
+                if pz > maxZFound then maxZFound = pz end
+            end
+        end
+        local hasVerticalSplit = (isIndoors ~= nil) and ((maxZFound - minZ) >= 5.0)
         best, bestScore = nil, huge
         for i = 1, #cands, 2 do
             local pi = cands[i]
             local score = cands[i + 1]
             local cid = compId[pi]
             if cid and score <= 7.0 then
+                if hasVerticalSplit then
+                    if isIndoors == true and cz[pi] <= maxZFound - 5.0 then
+                        score = score - 200
+                    elseif isIndoors == false and cz[pi] >= maxZFound - 5.0 then
+                        score = score - 200
+                    end
+                end
                 if compMain and compMain[cid] then
                     score = score - 1000
                 elseif compPortals and (compPortals[cid] or 0) > 0 then
@@ -462,9 +514,89 @@ local function findNearestPoly(tile, x, y, z, maxZDist, hier)
     end
     -- Retry without Z cap if target Z was slightly off-mesh (e.g. elevated NPC or unknown Z)
     if not best and z then
-        return findNearestPoly(tile, x, y, nil, nil, hier)
+        return findNearestPoly(tile, x, y, nil, nil, hier, isIndoors)
     end
     return best
+end
+
+-- Finds distinct vertical navmesh layers near (x, y) clustered by Z gap (for cave/roof/multi-story goal disambiguation)
+local function findVerticalLayerPolys(tile, x, y, maxEdgeDist, minZGap, hier)
+    if not tile or tile.np == 0 then return nil end
+    ensureTileComps(tile, hier)
+    local compId = tile._compId
+    local compSize = tile._compSize
+    local compPortals = tile._compPortals
+    local compMain = tile._compMain
+    local buckets = ChronoNav.EnsureBuckets(tile)
+    local bx = max(0, min(BUCKET_N - 1, floor((x - tile.xMin) / BUCKET_SIZE)))
+    local by = max(0, min(BUCKET_N - 1, floor((y - tile.yMin) / BUCKET_SIZE)))
+    local pad = maxEdgeDist + 24
+    local minIx = bx
+    local maxIx = bx
+    local minIy = by
+    local maxIy = by
+    if bx > 0 and (x - (tile.xMin + bx * BUCKET_SIZE)) <= pad then minIx = bx - 1 end
+    if bx < BUCKET_N - 1 and ((tile.xMin + (bx + 1) * BUCKET_SIZE) - x) <= pad then maxIx = bx + 1 end
+    if by > 0 and (y - (tile.yMin + by * BUCKET_SIZE)) <= pad then minIy = by - 1 end
+    if by < BUCKET_N - 1 and ((tile.yMin + (by + 1) * BUCKET_SIZE) - y) <= pad then maxIy = by + 1 end
+    local cx, cy, cz = tile.cx, tile.cy, tile.cz
+    local layers = {}
+    for ix = minIx, maxIx do
+        local rowBase = ix * BUCKET_N
+        for iy = minIy, maxIy do
+            local list = buckets[rowBase + iy]
+            if list then
+                for i = 1, #list do
+                    local pi = list[i]
+                    if abs(cx[pi] - x) <= 36 and abs(cy[pi] - y) <= 36 then
+                        local ed, cpx, cpy, inside = closestPointOnPoly2D(tile, pi, x, y)
+                        if ed <= maxEdgeDist then
+                            local cid = compId and compId[pi]
+                            local rScore = ed
+                            if cid then
+                                if compMain and compMain[cid] then
+                                    rScore = rScore - 1000
+                                elseif compPortals and (compPortals[cid] or 0) > 0 then
+                                    rScore = rScore - 500
+                                end
+                                rScore = rScore - min(50, (compSize[cid] or 0) * 0.01)
+                            end
+                            local pz = cz[pi]
+                            local matched = nil
+                            for li = 1, #layers do
+                                if abs(pz - layers[li].z) < minZGap then
+                                    matched = layers[li]
+                                    break
+                                end
+                            end
+                            if matched then
+                                if rScore < matched.rScore then
+                                    matched.poly = pi
+                                    matched.z = pz
+                                    matched.edgeDist = ed
+                                    matched.inside = inside
+                                    matched.cpx = cpx
+                                    matched.cpy = cpy
+                                    matched.rScore = rScore
+                                end
+                            else
+                                layers[#layers + 1] = {
+                                    poly = pi,
+                                    z = pz,
+                                    edgeDist = ed,
+                                    inside = inside,
+                                    cpx = cpx,
+                                    cpy = cpy,
+                                    rScore = rScore,
+                                }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return layers
 end
 
 local function findConnectedPolyNear(tile, x, y, z, maxDist, acceptFn)
@@ -516,6 +648,39 @@ local function triArea2(ax, ay, bx, by, cx, cy)
     return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
 end
 
+-- Marks vertices touching real obstacle/wall edges (excludes invisible ADT tile borders)
+local function ensureWallVerts(tile)
+    local wallVert = tile._wallVert
+    if wallVert then return wallVert end
+    wallVert = {}
+    local vx, vy = tile.vx, tile.vy
+    local pStart, pCount, pVerts, pNbrs = tile.pStart, tile.pCount, tile.pVerts, tile.pNbrs
+    local xMin, xMax = tile.xMin + 0.6, tile.xMin + TILE_SIZE - 0.6
+    local yMin, yMax = tile.yMin + 0.6, tile.yMin + TILE_SIZE - 0.6
+    for pi = 1, tile.np do
+        local st = pStart[pi]
+        local k = pCount[pi]
+        for j = 0, k - 1 do
+            if pNbrs[st + j] == 0 then
+                local a = pVerts[st + j]
+                local b = pVerts[st + ((j + 1) % k)]
+                local ax, ay = vx[a], vy[a]
+                local bx, by = vx[b], vy[b]
+                local onBorder = (ax <= xMin and bx <= xMin)
+                    or (ax >= xMax and bx >= xMax)
+                    or (ay <= yMin and by <= yMin)
+                    or (ay >= yMax and by >= yMax)
+                if not onBorder then
+                    wallVert[a] = true
+                    wallVert[b] = true
+                end
+            end
+        end
+    end
+    tile._wallVert = wallVert
+    return wallVert
+end
+
 -- Oriented shared portal edge between adjacent polygons A -> B (left strictly LEFT of centerA -> edgeMid)
 local function getSharedPortal(tile, polyA, polyB)
     local st = tile.pStart[polyA]
@@ -530,9 +695,9 @@ local function getSharedPortal(tile, polyA, polyB)
             local bx, by, bz = vx[b], vy[b], vz[b]
             local mx, my = (ax + bx) * 0.5, (ay + by) * 0.5
             if triArea2(tile.cx[polyA], tile.cy[polyA], mx, my, ax, ay) >= 0 then
-                return ax, ay, az, bx, by, bz
+                return ax, ay, az, bx, by, bz, a, b
             end
-            return bx, by, bz, ax, ay, az
+            return bx, by, bz, ax, ay, az, b, a
         end
     end
     local pn = tile._pinchNbrs and tile._pinchNbrs[polyA]
@@ -541,15 +706,15 @@ local function getSharedPortal(tile, polyA, polyB)
             if pn[j] == polyB then
                 local vi = pn[j + 1]
                 local px, py, pz = vx[vi], vy[vi], vz[vi]
-                return px, py, pz, px, py, pz
+                return px, py, pz, px, py, pz, nil, nil
             end
         end
     end
     local px, py, pz = tile.cx[polyB], tile.cy[polyB], tile.cz[polyB]
-    return px, py, pz, px, py, pz
+    return px, py, pz, px, py, pz, nil, nil
 end
 
--- Loop-safe Simple Stupid Funnel (Mikko Mononen)
+-- Loop-safe Simple Stupid Funnel (Mikko Mononen) with wall-vertex clearance inset
 local function funnelSmooth(tile, polyPath, sx, sy, sz, gx, gy, gz)
     local out = { { x = sx, y = sy, z = sz, mode = "walk" } }
     local nPolys = #polyPath
@@ -560,17 +725,53 @@ local function funnelSmooth(tile, polyPath, sx, sy, sz, gx, gy, gz)
         return out
     end
 
-    local plx, ply, plz, prx, pry, prz = {}, {}, {}, {}, {}, {}
+    local wallVert = ensureWallVerts(tile)
+    local plx, ply, plz, prx, pry, prz, plvi, prvi = {}, {}, {}, {}, {}, {}, {}, {}
     local pn = 1
     plx[1], ply[1], plz[1], prx[1], pry[1], prz[1] = sx, sy, sz, sx, sy, sz
     for i = 1, nPolys - 1 do
         pn = pn + 1
-        local lx, ly, lz, rx, ry, rz = getSharedPortal(tile, polyPath[i], polyPath[i + 1])
+        local lx, ly, lz, rx, ry, rz, lvi, rvi = getSharedPortal(tile, polyPath[i], polyPath[i + 1])
         plx[pn], ply[pn], plz[pn] = lx, ly, lz
         prx[pn], pry[pn], prz[pn] = rx, ry, rz
+        plvi[pn], prvi[pn] = lvi, rvi
     end
     pn = pn + 1
     plx[pn], ply[pn], plz[pn], prx[pn], pry[pn], prz[pn] = gx, gy, gz, gx, gy, gz
+
+    local function pushCornerFromWall(pIdx, isLeft)
+        local vi = isLeft and plvi[pIdx] or prvi[pIdx]
+        local wx = isLeft and plx[pIdx] or prx[pIdx]
+        local wy = isLeft and ply[pIdx] or pry[pIdx]
+        local wz = isLeft and plz[pIdx] or prz[pIdx]
+        if not (vi and wallVert[vi]) then
+            return wx, wy, wz
+        end
+        -- Scan consecutive portals sharing the same corner vertex so a triangle fan around a 90° corner
+        -- pushes outward along the middle (bisector) portal edge rather than grazing one wall.
+        local lastSame = pIdx
+        for k = pIdx + 1, pn - 1 do
+            local kvi = isLeft and plvi[k] or prvi[k]
+            if kvi == vi then
+                lastSame = k
+            else
+                break
+            end
+        end
+        local midIdx = floor((pIdx + lastSame) * 0.5)
+        local ox = isLeft and prx[midIdx] or plx[midIdx]
+        local oy = isLeft and pry[midIdx] or ply[midIdx]
+        local oz = isLeft and prz[midIdx] or plz[midIdx]
+        local ovi = isLeft and prvi[midIdx] or plvi[midIdx]
+        local dx, dy = ox - wx, oy - wy
+        local w = sqrt(dx * dx + dy * dy)
+        if w <= 0.25 then
+            return wx, wy, wz
+        end
+        local frac = (ovi and wallVert[ovi]) and 0.35 or 0.45
+        local t = min(WALL_CLEARANCE, w * frac) / w
+        return wx + dx * t, wy + dy * t, wz + (oz - wz) * t
+    end
 
     local ax, ay, az, aIdx = sx, sy, sz, 1
     local lx, ly, lz, lIdx = sx, sy, sz, 1
@@ -588,7 +789,8 @@ local function funnelSmooth(tile, polyPath, sx, sy, sz, gx, gy, gz)
             if (ax == rx and ay == ry) or triArea2(ax, ay, lx, ly, crx, cry) < 0 then
                 rx, ry, rz, rIdx = crx, cry, crz, i
             else
-                out[#out + 1] = { x = lx, y = ly, z = lz, mode = "walk" }
+                local px, py, pz = pushCornerFromWall(lIdx, true)
+                out[#out + 1] = { x = px, y = py, z = pz, mode = "walk" }
                 if lIdx <= aIdx then break end
                 ax, ay, az, aIdx = lx, ly, lz, lIdx
                 lx, ly, lz, lIdx = ax, ay, az, aIdx
@@ -602,7 +804,8 @@ local function funnelSmooth(tile, polyPath, sx, sy, sz, gx, gy, gz)
             if (ax == lx and ay == ly) or triArea2(ax, ay, rx, ry, clx, cly) > 0 then
                 lx, ly, lz, lIdx = clx, cly, clz, i
             else
-                out[#out + 1] = { x = rx, y = ry, z = rz, mode = "walk" }
+                local px, py, pz = pushCornerFromWall(rIdx, false)
+                out[#out + 1] = { x = px, y = py, z = pz, mode = "walk" }
                 if rIdx <= aIdx then break end
                 ax, ay, az, aIdx = rx, ry, rz, rIdx
                 lx, ly, lz, lIdx = ax, ay, az, aIdx
@@ -627,7 +830,7 @@ local _laSeen, _laClosed, _laG, _laPar, _laHK, _laHV = {}, {}, {}, {}, {}, {}
 local _laStamp = 0
 
 -- Local polygon A* inside one ADT tile (zero-GC stamped scratch + inlined heap + tight minW heuristic)
-local function localAStar(tile, srcPoly, dstPoly, weights, minW, work)
+local function localAStar(tile, srcPoly, dstPoly, weights, minW, work, maxCost)
     if srcPoly == dstPoly then
         return { srcPoly }, 0, 1
     end
@@ -652,6 +855,7 @@ local function localAStar(tile, srcPoly, dstPoly, weights, minW, work)
     local exp = 0
 
     while hn > 0 do
+        local poppedF = hk[1]
         local u = hv[1]
         if hn == 1 then
             hn = 0
@@ -671,6 +875,10 @@ local function localAStar(tile, srcPoly, dstPoly, weights, minW, work)
                 hv[i], hv[s] = hv[s], hv[i]
                 i = s
             end
+        end
+
+        if maxCost and poppedF > maxCost then
+            break
         end
 
         if closed[u] ~= stamp then
@@ -1464,7 +1672,9 @@ function ChronoNav.Route(world, from, to, options, work)
     end
     if hier then ChronoNav._activeHier = hier end
 
-    local sPoly = findNearestPoly(sTile, from.x, from.y, from.z, 10, hier)
+    local fromIndoors = nil
+    if type(from.indoors) == "boolean" then fromIndoors = from.indoors end
+    local sPoly = findNearestPoly(sTile, from.x, from.y, from.z, 10, hier, fromIndoors)
     local gPoly = findNearestPoly(gTile, to.x, to.y, to.z, 10, hier)
     if not sPoly or not gPoly then
         return { state = "no_path", reason = "surface" }
@@ -1474,9 +1684,39 @@ function ChronoNav.Route(world, from, to, options, work)
     local gx, gy = to.x, to.y
     local sz = from.z or interpPolyZ(sTile, sPoly, sx, sy)
     local gz = to.z or interpPolyZ(gTile, gPoly, gx, gy)
+    local gLayers = (to.z == nil) and findVerticalLayerPolys(gTile, to.x, to.y, 12.0, 5.0, hier) or nil
 
     -- Fast path: same ADT tile (try direct polygon A* first; fall through to portal/lift graph if tile has lifts)
     if sTk == gTk then
+        if gLayers and #gLayers >= 2 then
+            table.sort(gLayers, function(a, b) return abs(a.z - sz) < abs(b.z - sz) end)
+            local bestPath, bestLayerCost, bestScore, bestLayer, totalExp = nil, huge, huge, nil, 0
+            for li = 1, #gLayers do
+                local layer = gLayers[li]
+                local snapPen = layer.edgeDist * 1.5
+                local cutoff = (bestScore < huge) and (bestScore - snapPen) or nil
+                if not cutoff or cutoff > 0 then
+                    local lp, lc, le = localAStar(sTile, sPoly, layer.poly, weights, minW, work, cutoff)
+                    totalExp = totalExp + (le or 0)
+                    if lp and (lc + snapPen) < bestScore then
+                        bestPath = lp
+                        bestLayerCost = lc
+                        bestScore = lc + snapPen
+                        bestLayer = layer
+                    end
+                end
+            end
+            if bestPath and bestLayer then
+                gPoly = bestLayer.poly
+                if bestLayer.inside then
+                    gz = interpPolyZ(gTile, gPoly, gx, gy)
+                else
+                    gx, gy = bestLayer.cpx, bestLayer.cpy
+                    gz = interpPolyZ(gTile, gPoly, gx, gy)
+                end
+                return finishSameTile(sTile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, bestPath, bestLayerCost, totalExp)
+            end
+        end
         local polyPath, cost, exp = localAStar(sTile, sPoly, gPoly, weights, minW, work)
         if polyPath then
             return finishSameTile(sTile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, polyPath, cost, exp)
@@ -1518,7 +1758,10 @@ function ChronoNav.Route(world, from, to, options, work)
         return { state = "no_path", reason = "isolated_tile" }
     end
 
-    local ck = world .. ":" .. sTk .. ":" .. gTk .. ":" .. sPoly .. ":" .. gPoly .. ":" .. weightsKey
+    local multiLayerGoal = (to.z == nil) and gLayers and (#gLayers >= 2)
+    local ck = multiLayerGoal
+        and (world .. ":" .. sTk .. ":" .. gTk .. ":" .. sPoly .. ":ml:" .. floor(gx + 0.5) .. ":" .. floor(gy + 0.5) .. ":" .. weightsKey)
+        or (world .. ":" .. sTk .. ":" .. gTk .. ":" .. sPoly .. ":" .. gPoly .. ":" .. weightsKey)
     local cHit = chainCache[ck]
     local sCosts, gCosts, sExp, gExp, chain, bestCost, portalExp
     if cHit and (sx - cHit.sx) ^ 2 + (sy - cHit.sy) ^ 2 <= 16 and (gx - cHit.gx) ^ 2 + (gy - cHit.gy) ^ 2 <= 16 then
@@ -1527,16 +1770,62 @@ function ChronoNav.Route(world, from, to, options, work)
         chain, bestCost, portalExp = cHit.chain, cHit.cost, 0
         sExp, gExp = 0, 0
         sCosts, gCosts = cHit.sCosts, cHit.gCosts
+        if cHit.gPoly then
+            gPoly = cHit.gPoly
+            gx = cHit.winGx or gx
+            gy = cHit.winGy or gy
+            gz = cHit.winGz or gz
+        end
     else
         sCosts, sExp = connectEndpointToPortals(world, sTile, sPoly, sx, sy, sz, weights, weightsKey, sPortals, hier, work)
-        gCosts, gExp = connectEndpointToPortals(world, gTile, gPoly, gx, gy, gz, weights, weightsKey, gPortals, hier, work)
+        local gOwner = nil
+        if multiLayerGoal then
+            gCosts = {}
+            gExp = 0
+            gOwner = {}
+            for li = 1, #gLayers do
+                local layer = gLayers[li]
+                local lgx = layer.inside and gx or layer.cpx
+                local lgy = layer.inside and gy or layer.cpy
+                local lgz = interpPolyZ(gTile, layer.poly, lgx, lgy)
+                local lc, le = connectEndpointToPortals(world, gTile, layer.poly, lgx, lgy, lgz, weights, weightsKey, gPortals, hier, work)
+                gExp = gExp + (le or 0)
+                local snapPen = layer.edgeDist * 1.5
+                for pid, c in pairs(lc) do
+                    local adj = c + snapPen
+                    if not gCosts[pid] or adj < gCosts[pid] then
+                        gCosts[pid] = adj
+                        gOwner[pid] = layer
+                    end
+                end
+            end
+        else
+            gCosts, gExp = connectEndpointToPortals(world, gTile, gPoly, gx, gy, gz, weights, weightsKey, gPortals, hier, work)
+        end
         chain, bestCost, portalExp = nil, huge, 0
         if next(sCosts) and next(gCosts) then
             chain, bestCost, portalExp = runCrossTileALT(hier, styleIdx, sCosts, gCosts, sx, sy, gx, gy, work)
         end
+        local rawGx, rawGy = gx, gy
+        if chain and gOwner then
+            local winLayer = gOwner[chain[#chain]]
+            if winLayer then
+                gPoly = winLayer.poly
+                if winLayer.inside then
+                    gz = interpPolyZ(gTile, gPoly, gx, gy)
+                else
+                    gx, gy = winLayer.cpx, winLayer.cpy
+                    gz = interpPolyZ(gTile, gPoly, gx, gy)
+                end
+            end
+        end
         if chain then
             chainSerial = chainSerial + 1
-            chainCache[ck] = { sx = sx, sy = sy, gx = gx, gy = gy, chain = chain, cost = bestCost, sCosts = sCosts, gCosts = gCosts, _stamp = chainSerial }
+            chainCache[ck] = {
+                sx = sx, sy = sy, gx = rawGx, gy = rawGy,
+                gPoly = gPoly, winGx = gx, winGy = gy, winGz = gz,
+                chain = chain, cost = bestCost, sCosts = sCosts, gCosts = gCosts, _stamp = chainSerial,
+            }
             if not cHit then
                 chainOrder[#chainOrder + 1] = ck
                 if #chainOrder > MAX_CHAIN_CACHE then

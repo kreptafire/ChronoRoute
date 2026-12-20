@@ -33203,7 +33203,8 @@ do
     -- 199.2 Northshire Abbey Far North & West wings (z=nil)
     local rFarN = cn.Route(0, { x = -8909.4, y = -151.4, z = 82.3 }, { x = -8858.0, y = -187.0 })
     assertEq(rFarN and rFarN.state, "ready", "199.2a Abbey->FarNorth(z=nil): expected state=ready")
-    assertTrue(rFarN.yards < 85, "199.2a Abbey->FarNorth(z=nil): expected yards < 85, got " .. tostring(rFarN.yards))
+    -- 199.2a allows < 95 yd (was 82.3 yd exact; ~90.5 yd with 2 yd post-funnel wall clearance across 10 Abbey corners)
+    assertTrue(rFarN.yards < 95, "199.2a Abbey->FarNorth(z=nil): expected yards < 95, got " .. tostring(rFarN.yards))
     for i = 1, #rFarN.path do
         local p = rFarN.path[i]
         assertTrue(p.x >= -8916 and p.x <= -8850 and p.y >= -196 and p.y <= -145 and p.z >= 78 and p.z <= 86,
@@ -33658,6 +33659,752 @@ do
     assertTrue(grpDir ~= nil and grpDir.questSet[18] == true and grpDir.questSet[99912] == true and not grpDir.questSet[99911],
         "202.3: unlocked isDirectTurnin (99912) must group while locked isDirectTurnin (99911) must be excluded")
     td._overlapCache = nil
+end
+
+print("[Test 203] Auto pathSafety route slider (level vs zone danger, safe zones, UI toggle, slash)")
+do
+    local CR = _G.ChronoRoute
+    local cfg = assert(CR and CR.Config, "Config required")
+    local tp = assert(CR.Navigation and CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local mp = assert(CR.UI and CR.UI.ModePanel, "ModePanel required")
+    local eb = assert(CR.EventBus, "EventBus required")
+
+    local savedSafety = cfg:Get("pathSafety")
+    local savedAuto = cfg:Get("pathSafetyAuto")
+    local savedLastSnap = CR.lastSnapshot
+    local savedMarkDirty = eb.MarkDirty
+    local savedPrint = CR.Print
+    local savedUIParent = _G.UIParent
+    local savedCreateFrame = _G.CreateFrame
+    local savedMPFrame = mp.frame
+    local savedCharPos = CR.Compat.CharacterAPI.GetPosition
+    local savedIndoors = _G.IsIndoors
+
+    eb.MarkDirty = function() end
+    CR.Print = function() end
+    _G.IsIndoors = function() return false end
+
+    -- 203.1 Default is Auto enabled
+    assertEq(cfg.DEFAULTS.pathSafetyAuto, true, "203.1: Config.DEFAULTS.pathSafetyAuto must default to true")
+    cfg:Set("pathSafetyAuto", true)
+    assertEq(cfg:IsPathSafetyAuto(), true, "203.1: IsPathSafetyAuto() must be true")
+
+    -- 203.2 At-level zone -> 50% (0.50, at_level)
+    local sElw4, rElw4 = cfg:ComputeAutoPathSafety(4, 1429)
+    assertEq(sElw4, 0.5, "203.2: Lv 4 in Elwynn (1-12) must be 0.50")
+    assertEq(rElw4, "at_level", "203.2: Lv 4 in Elwynn reason must be at_level")
+
+    local sEpl55, rEpl55 = cfg:ComputeAutoPathSafety(55, 1423)
+    assertEq(sEpl55, 0.5, "203.2: Lv 55 in EPL (53-60) must be 0.50")
+    assertEq(rEpl55, "at_level", "203.2: Lv 55 in EPL reason must be at_level")
+
+    -- 203.3 High-danger zones -> 100% (1.00) and intermediate ramp
+    local sDusk4, rDusk4 = cfg:ComputeAutoPathSafety(4, 1431)
+    assertEq(sDusk4, 1.0, "203.3: Lv 4 in Duskwood (18-30) must be 1.00")
+    assertEq(rDusk4, "high_danger", "203.3: Lv 4 in Duskwood reason must be high_danger")
+
+    local sEpl45 = cfg:ComputeAutoPathSafety(45, 1423)
+    assertEq(sEpl45, 1.0, "203.3: Lv 45 in EPL (53-60) must be 1.00")
+
+    local sDusk14 = cfg:ComputeAutoPathSafety(14, 1431)
+    assertEq(sDusk14, 0.75, "203.3: Lv 14 in Duskwood (18-30, +4 over min) must ramp to 0.75")
+
+    -- 203.4 Low-danger / outleveled zones -> 0% (0.00) and intermediate ramp
+    local sElw60, rElw60 = cfg:ComputeAutoPathSafety(60, 1429)
+    assertEq(sElw60, 0.0, "203.4: Lv 60 in Elwynn (1-12) must be 0.00")
+    assertEq(rElw60, "low_danger", "203.4: Lv 60 in Elwynn reason must be low_danger")
+
+    local sElw35 = cfg:ComputeAutoPathSafety(35, 1429)
+    assertEq(sElw35, 0.0, "203.4: Lv 35 in Elwynn (1-12) must be 0.00")
+
+    local sWest24 = cfg:ComputeAutoPathSafety(24, 1436)
+    assertEq(sWest24, 0.3, "203.4: Lv 24 in Westfall (10-20, +4 over max) must ramp to 0.30")
+
+    -- 203.5 Safe capital city & cross-zone max danger
+    local sSW, rSW = cfg:ComputeAutoPathSafety(10, 1453)
+    assertEq(sSW, 0.0, "203.5: Stormwind City (safe) must be 0.00")
+    assertEq(rSW, "safe_zone", "203.5: Stormwind City reason must be safe_zone")
+
+    local sCross, rCross = cfg:ComputeAutoPathSafety(10, 1453, 1431)
+    assertEq(sCross, 1.0, "203.5: Cross-zone Stormwind -> Duskwood at Lv 10 must use 1.00")
+    assertEq(rCross, "high_danger", "203.5: Cross-zone reason must be high_danger")
+
+    -- 203.6 TerrainPathfinder uses Auto safety & preserves cross-zone dangerOverrides
+    local pElwynnA = { uiMapID = 1429, instanceID = 0, x = -9449, y = 64 }
+    local pElwynnB = { uiMapID = 1429, instanceID = 0, x = -9600, y = 200 }
+    local profAuto30 = tp:ComputeMobAvoidanceProfile(0, pElwynnA, pElwynnB, { faction = "Alliance", level = 30 }, nil, nil)
+    assertEq(profAuto30.pathSafetyAuto, true, "203.6: profile must report pathSafetyAuto=true")
+    assertEq(profAuto30.pathSafety, 0.0, "203.6: Lv 30 in Elwynn must compute auto pathSafety=0.0")
+    assertEq(profAuto30.style, "fastest", "203.6: Lv 30 in Elwynn must use style=fastest")
+    assertTrue(type(profAuto30.dangerOverrides) == "table" and profAuto30.dangerOverrides[1430] == 25,
+        "203.6: Auto mode must preserve skull-zone dangerOverrides (Deadwind Pass=25)")
+
+    -- 203.7 Slash command numeric disables Auto; /cr nav safety auto re-enables Auto
+    CR:HandleSlashCommand("nav safety 80")
+    assertEq(cfg:IsPathSafetyAuto(), false, "203.7: /cr nav safety 80 must disable Auto")
+    assertEq(cfg:Get("pathSafety"), 0.8, "203.7: /cr nav safety 80 must set pathSafety=0.8")
+    CR:HandleSlashCommand("nav safety auto")
+    assertEq(cfg:IsPathSafetyAuto(), true, "203.7: /cr nav safety auto must re-enable Auto")
+
+    -- 203.8 ModePanel Auto checkbox, Refresh() sync, and manual drag disabling Auto
+    local function MakeMockFrame(name)
+        local f = { _name = name, _shown = false, _text = "", _val = 50, _enabled = true, _checked = false, _alpha = 1, _scripts = {} }
+        function f:Show() self._shown = true; if self._scripts.OnShow then self._scripts.OnShow(self) end end
+        function f:Hide() self._shown = false; if self._scripts.OnHide then self._scripts.OnHide(self) end end
+        function f:IsShown() return self._shown == true end
+        function f:SetShown(v) if v then self:Show() else self:Hide() end end
+        function f:SetSize() end
+        function f:SetWidth() end
+        function f:SetHeight() end
+        function f:SetPoint() end
+        function f:ClearAllPoints() end
+        function f:SetMovable() end
+        function f:EnableMouse() end
+        function f:RegisterForDrag() end
+        function f:RegisterForClicks() end
+        function f:SetClampedToScreen() end
+        function f:SetFrameStrata() end
+        function f:SetFrameLevel() end
+        function f:SetBackdrop() end
+        function f:SetBackdropColor() end
+        function f:SetBackdropBorderColor() end
+        function f:SetHighlightTexture() end
+        function f:SetScrollChild() end
+        function f:SetMinMaxValues() end
+        function f:SetValueStep() end
+        function f:SetObeyStepOnDrag() end
+        function f:SetAlpha(a) self._alpha = a end
+        function f:GetAlpha() return self._alpha end
+        function f:SetValue(v) self._val = v; if self._scripts.OnValueChanged then self._scripts.OnValueChanged(self, v) end end
+        function f:GetValue() return self._val end
+        function f:SetText(t) self._text = tostring(t or "") end
+        function f:GetText() return self._text end
+        function f:SetEnabled(v) self._enabled = (v == true) end
+        function f:SetChecked(v) self._checked = (v == true) end
+        function f:GetChecked() return self._checked end
+        function f:SetScript(k, fn) self._scripts[k] = fn end
+        function f:GetScript(k) return self._scripts[k] end
+        function f:SetJustifyH() end
+        function f:SetAllPoints() end
+        function f:CreateTexture() return MakeMockFrame("tex") end
+        function f:CreateFontString() return MakeMockFrame("fs") end
+        f.Text = { SetText = function(s, t) s._text = tostring(t or "") end, GetText = function(s) return s._text or "" end }
+        f.Low = { SetText = function(s, t) s._text = tostring(t or "") end, GetText = function(s) return s._text or "" end }
+        f.High = { SetText = function(s, t) s._text = tostring(t or "") end, GetText = function(s) return s._text or "" end }
+        return f
+    end
+    _G.UIParent = MakeMockFrame("UIParent")
+    _G.CreateFrame = function(_, name) return MakeMockFrame(name) end
+    CR.lastSnapshot = { level = 4, faction = "Alliance", position = { uiMapID = 1431, instanceID = 0 } }
+    CR.Compat.CharacterAPI.GetPosition = function() return { uiMapID = 1431, instanceID = 0, x = -10500, y = -1200 } end
+    cfg:Set("pathSafetyAuto", true)
+    mp.frame = nil
+    local mf = mp:EnsureFrame()
+    assertTrue(mf.pathSafetyAutoCheck ~= nil, "203.8: ModePanel must create pathSafetyAutoCheck")
+    mp:Refresh()
+    assertEq(cfg:IsPathSafetyAuto(), true, "203.8: Refresh() must NOT disable Auto mode")
+    assertEq(mf.pathSafetyAutoCheck:GetChecked(), true, "203.8: Auto checkbox must be checked")
+    assertEq(mf.pathSafetySlider:GetValue(), 100, "203.8: Lv 4 in Duskwood Refresh() must move slider to 100")
+    assertTrue(mf.pathSafetyLabel:GetText():find("Auto", 1, true) ~= nil, "203.8: Label in Auto mode must contain 'Auto'")
+    assertTrue(mf.pathSafetyLabel:GetText():find("100%", 1, true) ~= nil, "203.8: Label in Duskwood must show 100%")
+
+    -- Manual slider drag switches off Auto
+    mf.pathSafetySlider:SetValue(30)
+    assertEq(cfg:IsPathSafetyAuto(), false, "203.8: dragging slider must disable Auto")
+    assertEq(mf.pathSafetyAutoCheck:GetChecked(), false, "203.8: dragging slider must uncheck Auto box")
+    assertEq(cfg:Get("pathSafety"), 0.3, "203.8: dragging slider to 30 must set pathSafety=0.3")
+
+    -- Clicking Auto checkbox re-enables Auto
+    mf.pathSafetyAutoCheck:SetChecked(true)
+    mf.pathSafetyAutoCheck:GetScript("OnClick")(mf.pathSafetyAutoCheck)
+    assertEq(cfg:IsPathSafetyAuto(), true, "203.8: checking Auto box must re-enable Auto")
+    assertEq(mf.pathSafetySlider:GetValue(), 100, "203.8: re-enabling Auto in Duskwood must snap slider back to 100")
+
+    -- Restore globals
+    cfg:Set("pathSafety", savedSafety)
+    cfg:Set("pathSafetyAuto", savedAuto)
+    CR.lastSnapshot = savedLastSnap
+    eb.MarkDirty = savedMarkDirty
+    CR.Print = savedPrint
+    _G.UIParent = savedUIParent
+    _G.CreateFrame = savedCreateFrame
+    mp.frame = savedMPFrame
+    CR.Compat.CharacterAPI.GetPosition = savedCharPos
+    _G.IsIndoors = savedIndoors
+    tp:ClearCache()
+end
+
+print("[Test 204] Echo Ridge Mine multi-layer cave & indoor/outdoor pathfinding")
+do
+    local CR = _G.ChronoRoute
+    local cn = assert(CR and CR.ChronoNav, "ChronoNav required")
+
+    local savedDataRoot = _G.ChronoNavData
+    local savedDecomp = cn._DecompressBase64Zlib
+    _G.strmatch = _G.strmatch or string.match
+    _G.strfind = _G.strfind or string.find
+    _G.strsub = _G.strsub or string.sub
+    _G.LibStub = _G.LibStub or CR._savedLibStub
+    local libDef = _G.LibStub and _G.LibStub("LibDeflate", true)
+    if not libDef and _G.LibStub then
+        local f = io.open("../LiteMount/Libs/LibDeflate/LibDeflate.lua", "r")
+        if f then
+            f:close()
+            dofile("../LiteMount/Libs/LibDeflate/LibDeflate.lua")
+            libDef = _G.LibStub("LibDeflate", true)
+        end
+    end
+    assertTrue(libDef ~= nil, "204: LibDeflate must load")
+    local b64chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local b64dec = {}
+    for i = 1, #b64chars do b64dec[b64chars:byte(i)] = i - 1 end
+    local function dec64(s)
+        local out, n, i = {}, #s, 1
+        while i <= n do
+            local a = b64dec[s:byte(i)] or 0
+            local b = b64dec[s:byte(i + 1)] or 0
+            local c = s:byte(i + 2)
+            local d = s:byte(i + 3)
+            out[#out + 1] = string.char(a * 4 + math.floor(b / 16))
+            if c and c ~= 61 then
+                local cv = b64dec[c] or 0
+                out[#out + 1] = string.char((b % 16) * 16 + math.floor(cv / 4))
+                if d and d ~= 61 then
+                    local dv = b64dec[d] or 0
+                    out[#out + 1] = string.char((cv % 4) * 64 + dv)
+                end
+            end
+            i = i + 4
+        end
+        return table.concat(out)
+    end
+    _G.ChronoNavData = {}
+    if cn.ClearDecoderCaches then cn.ClearDecoderCaches() end
+    if cn.ClearCache then cn.ClearCache() end
+    cn._DecompressBase64Zlib = function(b64)
+        local raw = dec64(b64)
+        return raw and libDef:DecompressZlib(raw)
+    end
+    assert(loadfile("Data/ChronoNav/Map0/Hierarchy_0.lua"))()
+    assert(loadfile("Data/ChronoNav/Map0/Tiles_0_4.lua"))() -- 32_48 Northshire / Echo Ridge Mine
+
+    local top, bottom, left, right = -7939.583, -10254.166, 1535.417, -1935.417
+    local function mapToWorld(mx, my)
+        return top + (my / 100) * (bottom - top), left + (mx / 100) * (right - left)
+    end
+    local function worldToMap(wx, wy)
+        return (wy - left) / (right - left) * 100, (wx - top) / (bottom - top) * 100
+    end
+
+    -- 204.1 Screenshot 1: Inside Echo Ridge Mine (47.80, 31.36) -> deep mine targets with z=nil
+    local p1x, p1y = mapToWorld(47.80, 31.36)
+    for _, mob in ipairs({ { 48.80, 29.80 }, { 48.70, 30.10 }, { 49.00, 29.70 } }) do
+        local gx, gy = mapToWorld(mob[1], mob[2])
+        local r = cn.Route(0, { x = p1x, y = p1y, indoors = true }, { x = gx, y = gy }, { pathSafety = 0.5 })
+        assertEq(r and r.state, "ready", string.format("204.1 (%.2f,%.2f): expected ready", mob[1], mob[2]))
+        assertTrue(r.cost < 85, string.format("204.1 (%.2f,%.2f): expected direct cave cost < 85, got %.1f", mob[1], mob[2], r.cost or -1))
+        local maxZ = -999
+        for i = 1, #r.path do
+            if (r.path[i].z or -999) > maxZ then maxZ = r.path[i].z end
+        end
+        assertTrue(maxZ < 105, string.format("204.1 (%.2f,%.2f): route must stay inside mine (maxZ=%.1f >= 105)", mob[1], mob[2], maxZ))
+    end
+
+    -- 204.2 Screenshot 2: Deeper inside mine (49.29, 27.98) -> exterior south (49.90, 32.00) must exit via tunnel
+    local p2x, p2y = mapToWorld(49.29, 27.98)
+    local g2x, g2y = mapToWorld(49.90, 32.00)
+    local rExit = cn.Route(0, { x = p2x, y = p2y, indoors = true }, { x = g2x, y = g2y }, { pathSafety = 0.5 })
+    assertEq(rExit and rExit.state, "ready", "204.2: mine exit route must succeed")
+    assertTrue(rExit.path[1].z < 100, string.format("204.2: start must snap to cave floor (z=%.1f), not mountain roof", rExit.path[1].z or 999))
+    local pt2MapX = worldToMap(rExit.path[2].x, rExit.path[2].y)
+    assertTrue(pt2MapX < 49.0, string.format("204.2: pt[2] must walk west into main tunnel (mapX=%.2f), not south through rock", pt2MapX))
+
+    -- 204.3 Outdoor roof above Echo Ridge Mine (indoors=false) stays on mountain roof
+    local g3x, g3y = mapToWorld(48.80, 29.80)
+    local rRoof = cn.Route(0, { x = p1x, y = p1y, indoors = false }, { x = g3x, y = g3y }, { pathSafety = 0.5 })
+    assertEq(rRoof and rRoof.state, "ready", "204.3: outdoor roof route must succeed")
+    assertTrue(rRoof.yards < 260, string.format("204.3: outdoor roof route yards=%.1f expected < 260", rRoof.yards or -1))
+    assertTrue(rRoof.path[1].z > 105, string.format("204.3: outdoor start must snap to roof (z=%.1f > 105)", rRoof.path[1].z or -1))
+    assertTrue(rRoof.path[#rRoof.path].z > 120, string.format("204.3: outdoor goal must snap to roof (z=%.1f > 120)", rRoof.path[#rRoof.path].z or -1))
+    for i = 1, #rRoof.path do
+        assertTrue((rRoof.path[i].z or -1) > 100,
+            string.format("204.3: outdoor roof wp[%d] dropped underground (z=%.1f <= 100)", i, rRoof.path[i].z or -1))
+    end
+
+    _G.ChronoNavData = savedDataRoot
+    cn._DecompressBase64Zlib = savedDecomp
+    if cn.ClearDecoderCaches then cn.ClearDecoderCaches() end
+    if cn.ClearCache then cn.ClearCache() end
+end
+
+print("[Test 205] Building wall clearance in funnelSmooth (L-corner, narrow doorway, open interior)")
+do
+    local CR = _G.ChronoRoute
+    local cn = assert(CR and CR.ChronoNav, "ChronoNav required")
+
+    local savedDataRoot = _G.ChronoNavData
+    local savedDecomp = cn._DecompressBase64Zlib
+
+    local function u16le(v) v = v % 65536; return string.char(v % 256, math.floor(v / 256)) end
+    local function u32le(v)
+        v = v % 4294967296
+        local b0 = v % 256; v = math.floor(v / 256)
+        local b1 = v % 256; v = math.floor(v / 256)
+        local b2 = v % 256; v = math.floor(v / 256)
+        return string.char(b0, b1, b2, v)
+    end
+    local function i32le(v) if v < 0 then v = v + 4294967296 end; return u32le(v) end
+    local function zz(v) return v >= 0 and (v * 2) or ((-v) * 2 - 1) end
+    local function splitU16(arr)
+        local lo, hi = {}, {}
+        for i = 1, #arr do local v = arr[i] % 65536; lo[i] = string.char(v % 256); hi[i] = string.char(math.floor(v / 256)) end
+        return table.concat(lo) .. table.concat(hi)
+    end
+
+    local wcMap = 9994
+    local xMinW = math.floor((cn.WORLD_HALF - 50 * cn.TILE_SIZE) * 16 + 0.5) / 16
+    local yMinW = math.floor((cn.WORLD_HALF - 32 * cn.TILE_SIZE) * 16 + 0.5) / 16
+    -- All coords shifted (+100, +100) yd inside tile so tile-border exclusion does not ignore walls
+    local OX, OY = 100 * 16, 100 * 16
+    local function yd(v) return math.floor(v * 16 + 0.5) end
+
+    local vx, vy, vz = {}, {}, {}
+    local function addV(x, y)
+        vx[#vx + 1] = OX + yd(x)
+        vy[#vy + 1] = OY + yd(y)
+        vz[#vz + 1] = yd(10)
+        return #vx - 1
+    end
+    local pVerts0, pNbrs0, pAreas, pCounts = {}, {}, {}, {}
+    local function addPoly(verts, nbrs, area)
+        local pi = #pAreas + 1
+        pAreas[pi] = area or 1
+        pCounts[pi] = #verts
+        for i = 1, #verts do
+            pVerts0[#pVerts0 + 1] = verts[i]
+            local nb = nbrs[i] or 0
+            pNbrs0[#pNbrs0 + 1] = (nb == 0) and 0 or (5 + zz(nb - pi))
+        end
+        return pi
+    end
+
+    -- Component A: L-shaped building corner at (20, 20), 20-yd shared portal (20,0)-(20,20)
+    local a0 = addV(0, 0);   local a1 = addV(20, 0);  local a2 = addV(20, 20)
+    local a3 = addV(20, 40); local a4 = addV(0, 40);  local a5 = addV(40, 0); local a6 = addV(40, 20)
+    addPoly({ a0, a1, a2, a3, a4 }, { 0, 2, 0, 0, 0 }, 1) -- P1
+    addPoly({ a1, a5, a6, a2 },     { 0, 0, 0, 1 },    1) -- P2
+
+    -- Component B (shifted +100 yd in X): narrow 3-yd doorway
+    local b0 = addV(100, 0);   local b1 = addV(110, 0);   local b2 = addV(110, 3);   local b3 = addV(100, 3)
+    local b4 = addV(120, 0);   local b5 = addV(120, 3)
+    local b6 = addV(130, 0);   local b7 = addV(130, 3)
+    addPoly({ b0, b1, b2, b3 }, { 0, 4, 0, 0 }, 1) -- P3
+    addPoly({ b1, b4, b5, b2 }, { 0, 5, 0, 3 }, 1) -- P4
+    addPoly({ b4, b6, b7, b5 }, { 0, 0, 0, 4 }, 1) -- P5
+
+    -- Component C (shifted +200 yd in X): wide open interior (y = 0..40)
+    local c0 = addV(200, 0); local c1 = addV(220, 0); local c2 = addV(220, 40); local c3 = addV(200, 40)
+    local c4 = addV(240, 0); local c5 = addV(240, 40)
+    local c6 = addV(260, 0); local c7 = addV(260, 40)
+    addPoly({ c0, c1, c2, c3 }, { 0, 7, 0, 0 }, 1) -- P6
+    addPoly({ c1, c4, c5, c2 }, { 0, 8, 0, 6 }, 1) -- P7
+    addPoly({ c4, c6, c7, c5 }, { 0, 0, 0, 7 }, 1) -- P8
+
+    local dx, dy, dz = {}, {}, {}
+    local px, py, pz = 0, 0, 0
+    for i = 1, #vx do
+        dx[i] = (vx[i] - px) % 65536; px = vx[i]
+        dy[i] = (vy[i] - py) % 65536; py = vy[i]
+        dz[i] = (vz[i] - pz) % 65536; pz = vz[i]
+    end
+    local vDelta, pv = {}, 0
+    for i = 1, #pVerts0 do vDelta[i] = (pVerts0[i] - pv) % 65536; pv = pVerts0[i] end
+
+    local rawW = "CNV3" .. u16le(wcMap) .. string.char(31, 49)
+        .. i32le(math.floor(xMinW * 16 + 0.5)) .. i32le(math.floor(yMinW * 16 + 0.5)) .. i32le(90 * 16)
+        .. u32le(#vx) .. u32le(#pAreas)
+        .. splitU16(dx) .. splitU16(dy) .. splitU16(dz)
+        .. string.char(unpack(pAreas))
+        .. string.char(unpack(pCounts))
+        .. splitU16(vDelta) .. splitU16(pNbrs0)
+
+    _G.ChronoNavData = _G.ChronoNavData or {}
+    _G.ChronoNavData[wcMap] = { format = "cnv3", hierarchy = "HW", tiles = { ["31_49"] = "TW" } }
+    cn._DecompressBase64Zlib = function(k) return (k == "TW") and rawW or nil end
+    if cn.ClearDecoderCaches then cn.ClearDecoderCaches() end
+    if cn.ClearCache then cn.ClearCache() end
+
+    local function W(lx, ly)
+        return { instanceID = wcMap, x = xMinW + 100 + lx, y = yMinW + 100 + ly, z = 100 }
+    end
+
+    -- 205.1 L-shaped building corner clearance (>= 1.8 yd, <= 2.2 yd off corner (20, 20))
+    local rCorner = cn.Route(wcMap, W(10, 35), W(35, 10), { pathSafety = 0.5 })
+    assertEq(rCorner and rCorner.state, "ready", "205.1: L-corner route must succeed")
+    assertTrue(#rCorner.path >= 3, "205.1: L-corner route must have turning waypoint")
+    local cx, cy = xMinW + 100 + 20, yMinW + 100 + 20
+    local minCornerDist = 999
+    for i = 1, #rCorner.path do
+        local p = rCorner.path[i]
+        local d = math.sqrt((p.x - cx) ^ 2 + (p.y - cy) ^ 2)
+        if d < minCornerDist then minCornerDist = d end
+        assertTrue(p.x >= xMinW + 100 and p.x <= xMinW + 140 and p.y >= yMinW + 100 and p.y <= yMinW + 140,
+            "205.1: waypoint must stay strictly inside walkable corridor")
+    end
+    assertTrue(minCornerDist >= 1.8 and minCornerDist <= 2.2,
+        string.format("205.1: turning waypoint must clear corner (20,20) by ~2.0 yd, got %.2f yd", minCornerDist))
+
+    -- 205.2 Narrow 3-yd doorway stays near centerline
+    local rDoor = cn.Route(wcMap, W(105, 1.5), W(125, 1.5), { pathSafety = 0.5 })
+    assertEq(rDoor and rDoor.state, "ready", "205.2: narrow 3-yd doorway route must succeed")
+    local midY = yMinW + 100 + 1.5
+    for i = 1, #rDoor.path do
+        assertTrue(math.abs(rDoor.path[i].y - midY) <= 0.6,
+            string.format("205.2: doorway wp[%d] offset %.2f yd exceeded 0.6 yd from centerline", i, math.abs(rDoor.path[i].y - midY)))
+    end
+
+    -- 205.3 Wide open interior has zero lateral deflection
+    local rOpen = cn.Route(wcMap, W(205, 20), W(255, 20), { pathSafety = 0.5 })
+    assertEq(rOpen and rOpen.state, "ready", "205.3: open interior route must succeed")
+    assertTrue(math.abs(rOpen.yards - 50.0) < 0.05,
+        string.format("205.3: open interior straight-line must be 50.0 yd, got %.3f", rOpen.yards or -1))
+
+    _G.ChronoNavData = savedDataRoot
+    cn._DecompressBase64Zlib = savedDecomp
+    if cn.ClearDecoderCaches then cn.ClearDecoderCaches() end
+    if cn.ClearCache then cn.ClearCache() end
+end
+
+print("[Test 206] Blue dotted overlay promotes in-progress quest objectives & renders blue dotted area borders")
+do
+    local CR = _G.ChronoRoute
+    local qg = assert(CR.Graph and CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph and CR.Graph.LiveCollapse, "LiveCollapse required")
+    local td = assert(CR.UI and CR.UI.TrackerDock, "TrackerDock required")
+    local oracle = assert(CR.Navigation and CR.Navigation.TravelOracle, "TravelOracle required")
+    local ml = assert(CR.Navigation and CR.Navigation.MapLines, "MapLines required")
+
+    -- 206.1 FindMediumTermPickup promotes in-progress quest objectives cleanly
+    local posA = { uiMapID = 1429, instanceID = 0, x = 40.0, y = 40.0, mapX = 40.0, mapY = 40.0, coordSpace = "map" }
+    local locObjA = { uiMapID = 1429, instanceID = 0, x = 40.0, y = 40.0, coordSpace = "map" }
+    local locObjB = { uiMapID = 1429, instanceID = 0, x = 46.0, y = 40.0, coordSpace = "map" }
+    local locPickC = { uiMapID = 1429, instanceID = 0, x = 47.0, y = 40.0, coordSpace = "map" }
+    local g206 = qg:New():BuildFromRecords({
+        [998601] = { questID = 998601, name = "Active A", minLevel = 1, questLevel = 4, zoneMapID = 1429, starters = { locObjA }, finishers = { locObjA }, objectives = { { index = 1, kind = "kill", locations = { locObjA } } } },
+        [998602] = { questID = 998602, name = "Active B", minLevel = 1, questLevel = 4, zoneMapID = 1429, starters = { locObjB }, finishers = { locObjB }, objectives = { { index = 1, kind = "kill", locations = { locObjB } } } },
+        [998603] = { questID = 998603, name = "Pickup C", minLevel = 1, questLevel = 4, zoneMapID = 1429, starters = { locPickC }, finishers = { locPickC }, objectives = { { index = 1, kind = "kill", locations = { locPickC } } } },
+    })
+    local snap206 = {
+        flavor = "forever", level = 4, faction = "Alliance", position = posA,
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {}, bagItems = {},
+        activeQuests = {
+            [998601] = { questID = 998601, isComplete = false, objectives = { { text = "0/5", finished = false } } },
+            [998602] = { questID = 998602, isComplete = false, objectives = { { text = "0/5", finished = false } } },
+        },
+    }
+    oracle:ClearCache()
+    local col206 = lc:Collapse(g206, snap206, {})
+    local planObj = {
+        mode = "auto", preset = "leveling", graph = g206, collapsed = col206,
+        orderedNodes = { g206.nodes["obj:998601:1"], g206.nodes["obj:998602:1"], g206.nodes["pickup:998603"] },
+    }
+    local mtpObj = td:FindMediumTermPickup(planObj, snap206)
+    assertTrue(mtpObj ~= nil and mtpObj.questID == 998602 and mtpObj.kind == "objective" and mtpObj.badge == "•",
+        "206.1: FindMediumTermPickup must select closer in-progress objective B (got " .. tostring(mtpObj and mtpObj.questID) .. ")")
+
+    -- 206.2 Also works when Step #1 is a pickup
+    local planPickFirst = {
+        mode = "auto", preset = "leveling", graph = g206, collapsed = col206,
+        orderedNodes = { g206.nodes["pickup:998603"], g206.nodes["obj:998602:1"] },
+    }
+    local mtpPickFirst = td:FindMediumTermPickup(planPickFirst, snap206)
+    assertTrue(mtpPickFirst ~= nil and mtpPickFirst.questID == 998602 and mtpPickFirst.kind == "objective",
+        "206.2: FindMediumTermPickup must work when Step #1 is a pickup")
+
+    -- 206.3 Skips in-progress objective overlapping current primary golden area
+    local overlapAreas = {
+        {
+            isPrimary = true,
+            outline = {
+                { uiMapID = 1429, instanceID = 0, x = 38.0, y = 38.0, coordSpace = "map" },
+                { uiMapID = 1429, instanceID = 0, x = 46.5, y = 38.0, coordSpace = "map" },
+                { uiMapID = 1429, instanceID = 0, x = 46.5, y = 42.0, coordSpace = "map" },
+                { uiMapID = 1429, instanceID = 0, x = 38.0, y = 42.0, coordSpace = "map" },
+            },
+        },
+    }
+    local mtpSkipOverlap = td:FindMediumTermPickup(planObj, snap206, overlapAreas)
+    assertTrue(mtpSkipOverlap ~= nil and mtpSkipOverlap.questID == 998603 and mtpSkipOverlap.kind == "pickup",
+        "206.3: overlapping objective B must be skipped in favor of pickup C (got " .. tostring(mtpSkipOverlap and mtpSkipOverlap.questID) .. ")")
+
+    -- 206.4 Medium/long-term objective (~280s) surfaces while 280s pickup stays capped at 240s
+    oracle:ClearCache()
+    oracle:RecordGeodesicWalkYards(posA, locObjB, 280 * 11.2)
+    oracle:RecordGeodesicWalkYards(posA, locPickC, 280 * 11.2)
+    local mtpLongObj = td:FindMediumTermPickup(planObj, snap206)
+    assertTrue(mtpLongObj ~= nil and mtpLongObj.questID == 998602 and mtpLongObj.kind == "objective",
+        "206.4: ~280s active objective must surface as medium/long-term overlay")
+    local planPickOnly = {
+        mode = "auto", preset = "leveling", graph = g206, collapsed = col206,
+        orderedNodes = { g206.nodes["obj:998601:1"], g206.nodes["pickup:998603"] },
+    }
+    assertEq(td:FindMediumTermPickup(planPickOnly, snap206), nil,
+        "206.4: ~280s pickup must remain capped at 240s")
+    oracle:ClearGeodesicCache()
+
+    -- 206.5 MapLines renders blue dotted overlay area border on WorldMap & Minimap (even when suppressed) and clears cleanly
+    local savedWM = _G.WorldMapFrame
+    local savedMM = _G.Minimap
+    local savedCreateFrame = _G.CreateFrame
+    local savedWMState = ml._wmRenderState
+    local savedWorldLineFrame = ml.worldLineFrame
+    local savedMinimapCanvas = ml.minimapCanvas
+    local savedOverlayPts = ml.overlayPoints
+    local savedOverlayArea = ml.overlayArea
+    local savedOverlayMarker = ml.overlayMarker
+
+    local function countShown(pool)
+        local n = 0
+        for _, seg in ipairs(pool or {}) do
+            if seg and seg.line and seg.line._shown then n = n + 1 end
+        end
+        return n
+    end
+    local function mkLine()
+        return {
+            _shown = false,
+            SetColorTexture = function() end, SetVertexColor = function(s, r, g, b, a) s._col = { r, g, b, a } end,
+            SetTexture = function() end, SetThickness = function() end, SetWidth = function() end,
+            SetHeight = function() end, SetSize = function() end, SetAlpha = function() end,
+            SetAllPoints = function() end, SetText = function() end, SetTextColor = function() end,
+            SetTexCoord = function() end, SetDrawLayer = function() end, ClearAllPoints = function() end,
+            SetPoint = function() end, SetStartPoint = function() end, SetEndPoint = function() end,
+            SetMask = function() end, SetBlendMode = function() end, SetHorizTile = function() end,
+            Show = function(s) s._shown = true end, Hide = function(s) s._shown = false end,
+            IsShown = function(s) return s._shown end,
+        }
+    end
+    local function mkFrame(w, h)
+        return {
+            _shown = true, _w = w or 1000, _h = h or 666,
+            IsShown = function(s) return s._shown end,
+            GetWidth = function(s) return s._w end, GetHeight = function(s) return s._h end,
+            GetEffectiveScale = function() return 1 end, GetScale = function() return 1 end,
+            GetFrameLevel = function() return 10 end, SetFrameLevel = function() end, SetFrameStrata = function() end,
+            SetAllPoints = function() end, SetSize = function() end, SetPoint = function() end,
+            ClearAllPoints = function() end, EnableMouse = function() end, SetScript = function() end,
+            SetClipsChildren = function() end, SetAlpha = function() end, SetHitRectInsets = function() end,
+            Show = function(s) s._shown = true end, Hide = function(s) s._shown = false end,
+            CreateLine = function() return mkLine() end,
+            CreateTexture = function() return mkLine() end,
+            CreateFontString = function() return mkLine() end,
+            GetCanvas = function(s) return s._canvas end,
+            GetMapID = function() return 1429 end,
+        }
+    end
+    local wm = mkFrame(1000, 666)
+    wm._canvas = mkFrame(1000, 666)
+    local mm = mkFrame(140, 140)
+    _G.WorldMapFrame = wm
+    _G.Minimap = mm
+    _G.CreateFrame = function() return mkFrame(140, 140) end
+    ml.worldLineFrame = nil
+    ml.minimapCanvas = nil
+    ml._wmRenderState = nil
+
+    local ovArea = {
+        isOverlayArea = true,
+        center = { uiMapID = 1429, instanceID = 0, x = 50.0, y = 50.0, coordSpace = "map" },
+        radiusYards = 60,
+        outline = {
+            { uiMapID = 1429, instanceID = 0, x = 48.0, y = 48.0, coordSpace = "map" },
+            { uiMapID = 1429, instanceID = 0, x = 52.0, y = 48.0, coordSpace = "map" },
+            { uiMapID = 1429, instanceID = 0, x = 52.0, y = 52.0, coordSpace = "map" },
+            { uiMapID = 1429, instanceID = 0, x = 48.0, y = 52.0, coordSpace = "map" },
+        },
+    }
+    local pStart = { uiMapID = 1429, instanceID = 0, x = 45.0, y = 50.0, coordSpace = "map" }
+    local pEnd = { uiMapID = 1429, instanceID = 0, x = 50.0, y = 50.0, coordSpace = "map" }
+    ml:SetOverlayRoute({ pStart, pEnd }, nil, "pickup_overlay", true, ovArea)
+    assertEq(ml.overlayArea, ovArea, "206.5: SetOverlayRoute must store overlayArea")
+    assertTrue(type(ml.overlayArea._worldOutline) == "table" and #ml.overlayArea._worldOutline == 4,
+        "206.5: overlayArea._worldOutline must be pre-resolved")
+    ml:UpdateWorldMap(nil, true, pStart)
+    assertTrue(countShown(ml.worldOverlayAreaPool) > 0, "206.5: WorldMap must render blue dotted overlayArea border even when suppressed")
+    assertTrue(countShown(ml.worldOverlayPool) > 0, "206.5: WorldMap must render blue dotted overlay route")
+    local mmPos = { uiMapID = 1429, instanceID = 0, x = 47.0, y = 50.0, coordSpace = "map" }
+    ml:UpdateMinimap(nil, mmPos, true)
+    assertTrue(countShown(ml.minimapOverlayAreaPool) > 0, "206.5: Minimap must render blue dotted overlayArea border")
+    ml:ClearOverlayRoute(true)
+    assertEq(ml.overlayArea, nil, "206.5: ClearOverlayRoute must clear overlayArea")
+    assertEq(countShown(ml.worldOverlayAreaPool), 0, "206.5: ClearOverlayRoute must hide worldOverlayAreaPool")
+    assertEq(countShown(ml.minimapOverlayAreaPool), 0, "206.5: ClearOverlayRoute must hide minimapOverlayAreaPool")
+
+    _G.WorldMapFrame = savedWM
+    _G.Minimap = savedMM
+    _G.CreateFrame = savedCreateFrame
+    ml._wmRenderState = savedWMState
+    ml.worldLineFrame = savedWorldLineFrame
+    ml.minimapCanvas = savedMinimapCanvas
+    ml.overlayPoints = savedOverlayPts
+    ml.overlayArea = savedOverlayArea
+    ml.overlayMarker = savedOverlayMarker
+end
+
+print("[Test 207] Time-sliced RouteSolver:CreatePartialRecalcJob yields across slices and cleans up yieldFn")
+do
+    local CR = _G.ChronoRoute
+    local qg = assert(CR.Graph and CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph and CR.Graph.LiveCollapse, "LiveCollapse required")
+    local rs = assert(CR.Solver and CR.Solver.RouteSolver, "RouteSolver required")
+    local oracle = assert(CR.Navigation and CR.Navigation.TravelOracle, "TravelOracle required")
+
+    local savedDps = _G.debugprofilestop
+    local fakeClock = 0
+    _G.debugprofilestop = function()
+        fakeClock = fakeClock + 1.5
+        return fakeClock
+    end
+
+    local locBase = { uiMapID = 1429, instanceID = 0, x = 42.0, y = 66.0, npcID = 197, coordSpace = "map" }
+    local locObj1 = { uiMapID = 1429, instanceID = 0, x = 45.0, y = 66.0, coordSpace = "map" }
+    local locObj2 = { uiMapID = 1429, instanceID = 0, x = 48.0, y = 66.0, coordSpace = "map" }
+    local g207 = qg:New():BuildFromRecords({
+        [998701] = { questID = 998701, name = "Alpha", minLevel = 1, questLevel = 5, zoneMapID = 1429, starters = { locBase }, finishers = { locBase }, objectives = { { index = 1, kind = "kill", locations = { locObj1 } } } },
+        [998702] = { questID = 998702, name = "Beta",  minLevel = 1, questLevel = 5, zoneMapID = 1429, starters = { locBase }, finishers = { locBase }, objectives = { { index = 1, kind = "kill", locations = { locObj2 } } } },
+        [998703] = { questID = 998703, name = "Gamma", minLevel = 1, questLevel = 5, zoneMapID = 1429, starters = { locBase }, finishers = { locBase }, objectives = { { index = 1, kind = "kill", locations = { locObj2 } } } },
+    })
+    local snap207 = {
+        flavor = "forever", level = 5, faction = "Alliance", position = locBase,
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {}, bagItems = {},
+        activeQuests = {
+            [998701] = { questID = 998701, isComplete = false, objectives = { { text = "0/5", finished = false } } },
+            [998702] = { questID = 998702, isComplete = false, objectives = { { text = "0/5", finished = false } } },
+        },
+    }
+    local cfg207 = { mode = "auto", autoPreset = "leveling", solverBudgetMs = 2.0 }
+    local modeSig = rs:ComputeModeSignature(cfg207)
+    local prevPlan = {
+        mode = "auto", preset = "leveling", modeSignature = modeSig, originInstanceID = 0,
+        graph = g207, collapsed = lc:Collapse(g207, snap207, {}),
+        orderedNodes = { g207.nodes["obj:998701:1"], g207.nodes["turnin:998701"], g207.nodes["obj:998702:1"], g207.nodes["turnin:998702"] },
+    }
+    local job = rs:CreatePartialRecalcJob(prevPlan, g207, snap207, cfg207, oracle, { forceReplan = false })
+    local steps = 0
+    local st, rep, rsn
+    repeat
+        steps = steps + 1
+        st, rep, rsn = job:Step(2.0)
+        assertEq(oracle._activeYieldFn, nil, "207: oracle._activeYieldFn must be cleared after every Step()")
+    until st ~= "running" or steps >= 50
+    assertEq(st, "ready", "207: partial recalc job must finish with state='ready'")
+    assertTrue(steps > 1, "207: partial recalc job must yield across multiple slices (got steps=" .. tostring(steps) .. ")")
+    assertTrue(rsn == "partial_repaired" and rep ~= nil and #rep.orderedNodes >= 2,
+        "207: expected partial_repaired plan (got " .. tostring(rsn) .. ")")
+
+    _G.debugprofilestop = savedDps
+end
+
+print("[Test 208] Dense-hub NPC visit compaction (Goldshire ping-pong fix) & Crazy Arrow pickup quest giver")
+do
+    local CR = _G.ChronoRoute
+    local qg = assert(CR.Graph and CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph and CR.Graph.LiveCollapse, "LiveCollapse required")
+    local rs = assert(CR.Solver and CR.Solver.RouteSolver, "RouteSolver required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local arr = assert(CR.Navigation and CR.Navigation.Arrow, "Arrow required")
+    local td = assert(CR.UI and CR.UI.TrackerDock, "TrackerDock required")
+
+    -- 208.1 Goldshire-style 3-NPC dense hub: zero back-and-forth, turn-in before pickup at each NPC
+    local locDughan = { uiMapID = 1429, instanceID = 0, x = 42.1, y = 65.9, npcID = 240, coordSpace = "map" }
+    local locFarley = { uiMapID = 1429, instanceID = 0, x = 43.1, y = 65.9, npcID = 295, coordSpace = "map" } -- ~35-40 yd east
+    local locPestle = { uiMapID = 1429, instanceID = 0, x = 43.8, y = 65.9, npcID = 253, coordSpace = "map" } -- ~25 yd east of Farley
+    local locField  = { uiMapID = 1429, instanceID = 0, x = 55.0, y = 65.9, coordSpace = "map" }
+    local g208 = qg:New():BuildFromRecords({
+        [998801] = { questID = 998801, name = "Dughan Done",   minLevel = 1, questLevel = 6, zoneMapID = 1429, starters = { locDughan }, finishers = { locDughan }, objectives = {} },
+        [998802] = { questID = 998802, name = "Dughan Chain",  minLevel = 1, questLevel = 6, zoneMapID = 1429, prereqAll = { 998801 }, starters = { locDughan }, finishers = { locDughan }, objectives = { { index = 1, kind = "kill", locations = { locField } } } },
+        [998803] = { questID = 998803, name = "Dughan Pickup", minLevel = 1, questLevel = 6, zoneMapID = 1429, starters = { locDughan }, finishers = { locDughan }, objectives = { { index = 1, kind = "kill", locations = { locField } } } },
+        [998804] = { questID = 998804, name = "Farley Done",   minLevel = 1, questLevel = 6, zoneMapID = 1429, starters = { locFarley }, finishers = { locFarley }, objectives = {} },
+        [998805] = { questID = 998805, name = "Farley Pickup", minLevel = 1, questLevel = 6, zoneMapID = 1429, starters = { locFarley }, finishers = { locFarley }, objectives = { { index = 1, kind = "kill", locations = { locField } } } },
+        [998806] = { questID = 998806, name = "Pestle Done",   minLevel = 1, questLevel = 6, zoneMapID = 1429, starters = { locPestle }, finishers = { locPestle }, objectives = {} },
+        [998807] = { questID = 998807, name = "Pestle Pickup", minLevel = 1, questLevel = 6, zoneMapID = 1429, starters = { locPestle }, finishers = { locPestle }, objectives = { { index = 1, kind = "kill", locations = { locField } } } },
+    })
+    local snap208 = {
+        flavor = "forever", level = 6, faction = "Alliance", position = locDughan,
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {}, bagItems = {},
+        activeQuests = {
+            [998801] = { questID = 998801, isComplete = true, objectives = {} },
+            [998804] = { questID = 998804, isComplete = true, objectives = {} },
+            [998806] = { questID = 998806, isComplete = true, objectives = {} },
+        },
+    }
+    local col208 = lc:Collapse(g208, snap208, {})
+    -- Ping-pong input order: all turn-ins first, then all pickups scattered back across NPCs
+    local pingPong = {
+        g208.nodes["turnin:998801"],
+        g208.nodes["turnin:998804"],
+        g208.nodes["turnin:998806"],
+        g208.nodes["pickup:998803"],
+        g208.nodes["pickup:998802"],
+        g208.nodes["pickup:998805"],
+        g208.nodes["pickup:998807"],
+    }
+    local comp = rs:CompactHubNPCVisits(pingPong, locDughan, col208, snap208, {})
+    local expectedIDs = {
+        "turnin:998801", "pickup:998803", "pickup:998802",
+        "turnin:998804", "pickup:998805",
+        "turnin:998806", "pickup:998807",
+    }
+    assertEq(#comp, #expectedIDs, "208.1: CompactHubNPCVisits must keep all 7 hub nodes")
+    -- Count NPC transitions: should be strictly 2 (Dughan -> Farley -> Pestle)
+    local npcOrder = {}
+    for _, n in ipairs(comp) do
+        local nid = n.locations[1].npcID
+        if npcOrder[#npcOrder] ~= nid then npcOrder[#npcOrder + 1] = nid end
+    end
+    assertEq(#npcOrder, 3, "208.1: must visit each NPC exactly once (no ping-ponging), got " .. tostring(#npcOrder) .. " visits")
+    assertEq(npcOrder[1], 240, "208.1: first NPC must be Dughan (240)")
+    assertEq(npcOrder[2], 295, "208.1: second NPC must be Farley (295)")
+    assertEq(npcOrder[3], 253, "208.1: third NPC must be Pestle (253)")
+    assertEq(comp[1].id, "turnin:998801", "208.1: Dughan turn-in must precede Dughan pickups")
+    assertEq(comp[4].id, "turnin:998804", "208.1: Farley turn-in must precede Farley pickup")
+    assertEq(comp[6].id, "turnin:998806", "208.1: Pestle turn-in must precede Pestle pickup")
+
+    -- 208.2 Quest log full: skips closer pickup-only NPC (Farley), turns in at Dughan first to free slot
+    local snapFull = {
+        flavor = "forever", level = 6, faction = "Alliance", position = locFarley,
+        questLogCap = 20, questLogCount = 20, freeLogSlots = 0,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {}, bagItems = {},
+        activeQuests = { [998801] = { questID = 998801, isComplete = true, objectives = {} } },
+    }
+    local colFull = lc:Collapse(g208, snapFull, {})
+    local fullOrder = rs:CompactHubNPCVisits({ g208.nodes["pickup:998805"], g208.nodes["turnin:998801"] }, locFarley, colFull, snapFull, {})
+    assertEq(fullOrder[1].id, "turnin:998801", "208.2: when quest log is full, must visit turn-in NPC before closer pickup-only NPC")
+    assertEq(fullOrder[2].id, "pickup:998805", "208.2: after freeing slot, must pick up quest at Farley")
+
+    -- 208.3 Crazy Arrow subtitle shows quest giver ("From: <name>") for pickup nodes
+    local savedArrSet = arr.SetTarget
+    local savedResDet = td.ResolveLocationDetails
+    local captured208 = nil
+    arr.SetTarget = function(_, t) captured208 = t end
+    td.ResolveLocationDetails = function(_, node)
+        if node and node.kind == "pickup" then return "From: Marshal Dughan — Elwynn Forest" end
+        return nil
+    end
+    local planPick = {
+        mode = "auto", preset = "leveling", graph = g208, collapsed = col208,
+        orderedNodes = { g208.nodes["pickup:998803"] },
+    }
+    eb:DispatchPlan(planPick, snap208, { skipWatchSync = true })
+    assertTrue(captured208 ~= nil and type(captured208.subtitle) == "string"
+        and captured208.subtitle:find("From: Marshal Dughan", 1, true) ~= nil,
+        "208.3: Crazy Arrow pickup subtitle must include quest giver name (got " .. tostring(captured208 and captured208.subtitle) .. ")")
+
+    arr.SetTarget = savedArrSet
+    td.ResolveLocationDetails = savedResDet
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

@@ -18,6 +18,7 @@ Config.DEFAULTS = {
     unifiedNavMetric = true,        -- Use ChronoNav CNH1 G_portal macro distances in TravelOracle/RouteSolver
     showPreviewChain = true,        -- multi-step geodesic preview chain (ChronoNav)
     pathSafety = 0.5,               -- 0.0 = Direct, 0.5 = Balanced, 1.0 = Roads / Avoid Mobs
+    pathSafetyAuto = true,          -- Automatically adapt pathSafety to player level vs zone level
     autoVendorRouting = true,
     vendorRoutingMode = "notify",   -- "notify" | "auto"
     autoVendorFreeSlots = 4,
@@ -245,6 +246,9 @@ end
 
 function Config:Set(key, value)
     if not self.db then self:Init() end
+    if key == "pathSafety" and type(value) == "number" then
+        self.db.pathSafetyAuto = false
+    end
     if self.CHAR_SCOPED_KEYS[key] and self.charDb then
         self.charDb[key] = value
         return
@@ -266,6 +270,109 @@ end
 
 function Config:IsUnifiedNavMetricEnabled()
     return self:Get("unifiedNavMetric") ~= false and self:Get("navEngine") == "chrononav"
+end
+
+function Config:IsPathSafetyAuto()
+    return self:Get("pathSafetyAuto") ~= false
+end
+
+--- Computes automatic pathSafety in [0, 1] from playerLevel vs zone level range(s).
+-- At-level ([min, max]) -> 0.50; zone greatly above player (+8 over min) -> 1.00;
+-- player greatly above zone (+10 over max) -> 0.00; cross-zone uses max danger.
+function Config:ComputeAutoPathSafety(playerLevel, fromZoneID, toZoneID)
+    local lvl = (type(playerLevel) == "number" and playerLevel > 0) and playerLevel or nil
+    if not lvl then
+        local snapLvl = CR.lastSnapshot and CR.lastSnapshot.level
+        if type(snapLvl) == "number" and snapLvl > 0 then
+            lvl = snapLvl
+        elseif _G.UnitLevel then
+            local ok, ul = pcall(_G.UnitLevel, "player")
+            if ok and type(ul) == "number" and ul > 0 then lvl = ul end
+        end
+    end
+    if not lvl then
+        return 0.5, "unknown", nil
+    end
+
+    local fz = fromZoneID
+    if not fz then
+        local cap = CR.Compat and CR.Compat.CharacterAPI
+        local pos = cap and cap.GetPosition and cap:GetPosition()
+        fz = (pos and pos.uiMapID)
+            or (CR.lastSnapshot and CR.lastSnapshot.position and CR.lastSnapshot.position.uiMapID)
+            or (_G.C_Map and _G.C_Map.GetBestMapForUnit and _G.C_Map.GetBestMapForUnit("player"))
+            or nil
+    end
+
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if not net or type(net.GetZoneMobInfo) ~= "function" then
+        return 0.5, "unknown", nil
+    end
+
+    local sawOutdoor = false
+    local sawSafe = false
+    local safeInfo = nil
+    local bestRaw = -1
+    local bestReason = "unknown"
+    local bestInfo = nil
+
+    for pass = 1, 2 do
+        local zid = (pass == 1) and fz or toZoneID
+        if zid and (pass == 1 or zid ~= fz) then
+            local info = net:GetZoneMobInfo(zid)
+            if info then
+                if info.safe == true then
+                    sawSafe = true
+                    if not safeInfo then safeInfo = info end
+                else
+                    sawOutdoor = true
+                    local zMin = info.min or 1
+                    local zMax = info.max or zMin
+                    local raw, reason
+                    if lvl >= zMin and lvl <= zMax then
+                        raw, reason = 0.50, "at_level"
+                    elseif lvl < zMin then
+                        local delta = zMin - lvl
+                        raw = 0.50 + 0.50 * math.min(1, delta / 8)
+                        reason = "high_danger"
+                    else
+                        local delta = zMax - lvl -- negative
+                        raw = 0.50 + 0.50 * math.max(-1, delta / 10)
+                        reason = "low_danger"
+                    end
+                    if raw > bestRaw then
+                        bestRaw = raw
+                        bestReason = reason
+                        bestInfo = info
+                    end
+                end
+            end
+        end
+    end
+
+    if not sawOutdoor then
+        if sawSafe then
+            return 0.0, "safe_zone", safeInfo
+        end
+        return 0.5, "unknown", nil
+    end
+
+    local rounded = math.floor(bestRaw * 20 + 0.5) / 20
+    if rounded < 0 then rounded = 0 elseif rounded > 1 then rounded = 1 end
+    return rounded, bestReason, bestInfo
+end
+
+--- Returns effective pathSafety in [0, 1], isAuto flag, and reason string.
+function Config:GetEffectivePathSafety(snapshot, fromZoneID, toZoneID)
+    if self:IsPathSafetyAuto() then
+        local lvl = (snapshot and type(snapshot.level) == "number" and snapshot.level > 0) and snapshot.level or nil
+        local fz = fromZoneID or (snapshot and snapshot.position and snapshot.position.uiMapID) or nil
+        local s, reason = self:ComputeAutoPathSafety(lvl, fz, toZoneID)
+        return s, true, reason
+    end
+    local v = tonumber(self:Get("pathSafety")) or 0.5
+    if v < 0 then v = 0 elseif v > 1 then v = 1 end
+    return v, false, "manual"
 end
 
 function Config:SetAutoEnabled(val)

@@ -989,38 +989,61 @@ function CR:HandleSlashCommand(raw)
             self:Print(string.format("Preview chain geodesic lines: %s.", enabled and "ON" or "OFF"))
             if self.EventBus and self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_nav_chain", true) end
         elseif sub == "safety" then
-            local n = tonumber(sub2)
-            if n then
-                if n < 0 then n = 0 elseif n > 100 then n = 100 end
-                local v = n / 100
-                self.Config:Set("pathSafety", v)
+            if sub2 == "auto" then
+                self.Config:Set("pathSafetyAuto", true)
                 if tp and tp.ClearCache then tp:ClearCache() end
                 if self.Navigation and self.Navigation.TravelOracle and self.Navigation.TravelOracle.ClearCache then
                     self.Navigation.TravelOracle:ClearCache(true, false)
                 end
-                local label = (n <= 25 and "Direct") or (n >= 75 and "Roads / Avoid Mobs") or "Balanced"
-                self:Print(string.format("Pathing style set to %s (%d%%).", label, math.floor(n + 0.5)))
+                local eff = (self.Config.GetEffectivePathSafety and self.Config:GetEffectivePathSafety(self.lastSnapshot)) or 0.5
+                local pct = math.floor(eff * 100 + 0.5)
+                local label = (pct <= 25 and "Direct") or (pct >= 75 and "Roads / Safe") or "Balanced"
+                self:Print(string.format("Pathing style set to Auto (currently %s, %d%%).", label, pct))
                 if self.UI and self.UI.ModePanel and self.UI.ModePanel.frame and self.UI.ModePanel.frame.IsShown and self.UI.ModePanel.frame:IsShown() then
                     self.UI.ModePanel:Refresh()
                 end
                 if self.EventBus and self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_nav_safety", true) end
             else
-                self:Print("Usage: /cr nav safety <0-100> (0=Direct, 50=Balanced, 100=Roads/Avoid Mobs)")
+                local n = tonumber(sub2)
+                if n then
+                    if n < 0 then n = 0 elseif n > 100 then n = 100 end
+                    local v = n / 100
+                    self.Config:Set("pathSafety", v)
+                    if tp and tp.ClearCache then tp:ClearCache() end
+                    if self.Navigation and self.Navigation.TravelOracle and self.Navigation.TravelOracle.ClearCache then
+                        self.Navigation.TravelOracle:ClearCache(true, false)
+                    end
+                    local label = (n <= 25 and "Direct") or (n >= 75 and "Roads / Avoid Mobs") or "Balanced"
+                    self:Print(string.format("Pathing style set to %s (%d%%).", label, math.floor(n + 0.5)))
+                    if self.UI and self.UI.ModePanel and self.UI.ModePanel.frame and self.UI.ModePanel.frame.IsShown and self.UI.ModePanel.frame:IsShown() then
+                        self.UI.ModePanel:Refresh()
+                    end
+                    if self.EventBus and self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_nav_safety", true) end
+                else
+                    self:Print("Usage: /cr nav safety auto | <0-100> (0=Direct, 50=Balanced, 100=Roads/Avoid Mobs)")
+                end
             end
         else
             local st = tp and tp.GetStatusInfo and tp:GetStatusInfo(inst) or {}
             local mem = tp and tp.GetEngineMemoryStats and tp:GetEngineMemoryStats() or {}
             local cnStats = self.ChronoNav and self.ChronoNav.Data and self.ChronoNav.Data.GetStats and self.ChronoNav.Data.GetStats() or {}
-            local safetyPct = math.floor(((tonumber(self.Config:Get("pathSafety")) or 0.5) * 100) + 0.5)
+            local effSafety, isAutoSafety = 0.5, false
+            if self.Config.GetEffectivePathSafety then
+                effSafety, isAutoSafety = self.Config:GetEffectivePathSafety(self.lastSnapshot)
+            else
+                effSafety = tonumber(self.Config:Get("pathSafety")) or 0.5
+            end
+            local safetyPct = math.floor(effSafety * 100 + 0.5)
+            local safetyStr = isAutoSafety and string.format("auto(%d%%)", safetyPct) or string.format("%d%%", safetyPct)
             local unifiedOn = (self.Config.IsUnifiedNavMetricEnabled and self.Config:IsUnifiedNavMetricEnabled()) == true
             self:Print(string.format(
-                "Nav engine: pref=%s active=%s (map %s) unified=%s chain=%s safety=%d%% libAPR=%s chronoNav=%s hasMap=%s | cached tiles/zones=%s hierarchies/regions=%s corridors/graphs=%s macro=%s",
+                "Nav engine: pref=%s active=%s (map %s) unified=%s chain=%s safety=%s libAPR=%s chronoNav=%s hasMap=%s | cached tiles/zones=%s hierarchies/regions=%s corridors/graphs=%s macro=%s",
                 tostring(st.preferredEngine or self.Config:Get("navEngine") or "chrononav"),
                 tostring(st.activeEngine or "none"),
                 tostring(inst),
                 tostring(unifiedOn),
                 tostring(self.Config:Get("showPreviewChain") ~= false),
-                safetyPct,
+                safetyStr,
                 tostring(st.libLoaded),
                 tostring(st.chronoNavLoaded),
                 tostring(st.hasMap),
@@ -1029,7 +1052,7 @@ function CR:HandleSlashCommand(raw)
                 tostring(mem.graphs or 0),
                 tostring(cnStats.cachedMacro or 0)
             ))
-            self:Print("Usage: /cr nav apr | chrononav | unified on|off | chain on|off | safety <0-100> | status")
+            self:Print("Usage: /cr nav apr | chrononav | unified on|off | chain on|off | safety auto | <0-100> | status")
         end
     elseif cmd == "navdebug" then
         local pos = self.Compat.CharacterAPI and self.Compat.CharacterAPI:GetPosition()

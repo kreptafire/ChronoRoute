@@ -437,6 +437,16 @@ local function IsGhostSnapshot(snapshot)
     return type(snapshot) == "table" and (snapshot.isGhost == true or snapshot.isDeadOrGhost == true)
 end
 
+local function ResolveIndoorsFlag(pos)
+    if pos and type(pos.indoors) == "boolean" then
+        return pos.indoors
+    end
+    if _G.IsIndoors then
+        return _G.IsIndoors() == true
+    end
+    return nil
+end
+
 local function ResolveZoneID(pos, inst, engine)
     if not pos then return nil end
     if type(pos.uiMapID) == "number" then
@@ -575,25 +585,40 @@ function TerrainPathfinder:ComputeMobAvoidanceProfile(inst, fromPos, toPos, snap
         end
     end
 
-    local safety = (CR.Config and CR.Config.Get and tonumber(CR.Config:Get("pathSafety"))) or 0.5
+    local safety, isAutoSafety
+    if CR.Config and type(CR.Config.GetEffectivePathSafety) == "function" then
+        safety, isAutoSafety = CR.Config:GetEffectivePathSafety(snapshot, fromZone, toZone)
+    else
+        safety = (CR.Config and CR.Config.Get and tonumber(CR.Config:Get("pathSafety"))) or 0.5
+        isAutoSafety = false
+    end
+    safety = tonumber(safety) or 0.5
     if safety < 0 then safety = 0 elseif safety > 1 then safety = 1 end
-    if safety <= 0.10 then
-        style = "fastest"
-        overrides = nil
-        threatTier = "slider_direct"
-    elseif safety <= 0.25 then
-        style = "fastest"
-        if overrides then
-            local scaled = {}
-            for k, v in pairs(overrides) do scaled[k] = math.max(1.2, v * 0.5) end
-            overrides = scaled
+    if isAutoSafety then
+        if safety <= 0.25 then
+            style = "fastest"
+        elseif safety >= 0.75 then
+            style = "roads"
         end
-    elseif safety >= 0.75 then
-        style = "roads"
-        if overrides then
-            local scaled = {}
-            for k, v in pairs(overrides) do scaled[k] = v * 1.5 end
-            overrides = scaled
+    else
+        if safety <= 0.10 then
+            style = "fastest"
+            overrides = nil
+            threatTier = "slider_direct"
+        elseif safety <= 0.25 then
+            style = "fastest"
+            if overrides then
+                local scaled = {}
+                for k, v in pairs(overrides) do scaled[k] = math.max(1.2, v * 0.5) end
+                overrides = scaled
+            end
+        elseif safety >= 0.75 then
+            style = "roads"
+            if overrides then
+                local scaled = {}
+                for k, v in pairs(overrides) do scaled[k] = v * 1.5 end
+                overrides = scaled
+            end
         end
     end
 
@@ -602,6 +627,7 @@ function TerrainPathfinder:ComputeMobAvoidanceProfile(inst, fromPos, toPos, snap
         dangerOverrides = overrides,
         threatTier = threatTier,
         pathSafety = safety,
+        pathSafetyAuto = isAutoSafety,
         fromZone = fromZone,
         toZone = toZone,
     }
@@ -627,7 +653,13 @@ function TerrainPathfinder:ComputeDestKey(toPos, opts, snapshot, fromPos)
     local safety = avoidProfile.pathSafety or 0.5
     local psTag = (not isGhost and math.abs(safety - 0.5) > 0.01)
         and (":ps" .. tostring(math.floor(safety * 100 + 0.5))) or ""
-    local destKey = string.format("%d:%.1f:%.1f:%s:%s%s%s%s%s", inst, wTo.x, wTo.y, style, faction, ghostTag, levelTag, waterTag, psTag)
+    local indTag = ""
+    if fromPos and type(fromPos.indoors) == "boolean" then
+        indTag = fromPos.indoors and ":in1" or ":in0"
+    elseif _G.IsIndoors then
+        indTag = (_G.IsIndoors() == true) and ":in1" or ":in0"
+    end
+    local destKey = string.format("%d:%.1f:%.1f:%s:%s%s%s%s%s%s", inst, wTo.x, wTo.y, style, faction, ghostTag, levelTag, waterTag, psTag, indTag)
     return destKey, wTo, style, avoidProfile
 end
 
@@ -1169,12 +1201,13 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
     local engine = GetEngine(inst)
     if not engine then return false end
 
+    local liveIndoors = ResolveIndoorsFlag(fromPos)
     local fromArg = {
         instanceID = inst,
         x = wFrom.x,
         y = wFrom.y,
         z = fromPos.z or wFrom.z,
-        indoors = (_G.IsIndoors and _G.IsIndoors() == true) or nil,
+        indoors = liveIndoors,
     }
     local toArg = {
         instanceID = inst,
@@ -1495,12 +1528,13 @@ function TerrainPathfinder:MeasureGeodesicWalkYards(fromPos, toPos, snapshot, yi
     local faction = (snapshot and snapshot.faction) or "Alliance"
     local isBatchProbe = (batchCache ~= nil)
     local avoidProfile = (not isBatchProbe) and self:ComputeMobAvoidanceProfile(inst, wFrom, wTo, snapshot, nil, engine) or nil
+    local liveIndoors = ResolveIndoorsFlag(fromPos)
     local fromArg = {
         instanceID = inst,
         x = wFrom.x,
         y = wFrom.y,
         z = fromPos.z or wFrom.z,
-        indoors = (_G.IsIndoors and _G.IsIndoors() == true) or nil,
+        indoors = liveIndoors,
     }
     local toArg = {
         instanceID = inst,
@@ -1656,7 +1690,7 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
                 jobsDone = jobsDone + 1
                 if #self.branchQueue == 0 then return false end
             else
-            local fromArg = { instanceID = inst, x = wFrom.x, y = wFrom.y, z = wFrom.z }
+            local fromArg = { instanceID = inst, x = wFrom.x, y = wFrom.y, z = wFrom.z, indoors = item.indoors }
             local toArg = { instanceID = inst, x = wTo.x, y = wTo.y, z = wTo.z }
             local bJob
             local function work()
@@ -1996,6 +2030,7 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
                             faction = faction,
                             level = level,
                             rawLevel = rawLevel,
+                            indoors = ResolveIndoorsFlag(wFrom),
                             waterWalking = waterWalking,
                             swimFactor = swimFactor,
                             isGhost = isGhost,
@@ -2132,7 +2167,12 @@ function TerrainPathfinder:RequestOverlayPath(fromPos, toPos, snapshot, onReady)
     local engine = GetEngine(inst)
     local avoid = self:ComputeMobAvoidanceProfile(inst, wFrom, wTo, snapshot, nil, engine)
     local levelTag = rawLevel and (":L" .. tostring(math.floor(rawLevel))) or ""
-    local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s%s%s:overlay", inst, bx, by, wTo.x, wTo.y, avoid.style, faction, levelTag, waterTag)
+    local ps = avoid.pathSafety or 0.5
+    local psTag = (not isGhost and math.abs(ps - 0.5) > 0.01)
+        and (":ps" .. tostring(math.floor(ps * 100 + 0.5))) or ""
+    local fromIndoors = ResolveIndoorsFlag(fromPos)
+    local indTag = (fromIndoors == true) and ":in1" or ((fromIndoors == false) and ":in0" or "")
+    local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s%s%s%s%s:overlay", inst, bx, by, wTo.x, wTo.y, avoid.style, faction, levelTag, waterTag, psTag, indTag)
     self.activeOverlayTo = wTo
     self.activeOverlayFrom = wFrom
     self.activeOverlayOnReady = onReady
@@ -2177,6 +2217,7 @@ function TerrainPathfinder:RequestOverlayPath(fromPos, toPos, snapshot, onReady)
             faction = faction,
             level = level,
             rawLevel = rawLevel,
+            indoors = fromIndoors,
             waterWalking = waterWalking,
             swimFactor = swimFactor,
             onReady = function(_, pathPts)
