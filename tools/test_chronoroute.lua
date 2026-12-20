@@ -35244,6 +35244,15 @@ do
         end
     end
     assertTrue(hits >= 2, "216.3 Expected >= 2/3 canonical POI/hub pairs to hit precomputed tables (got " .. tostring(hits) .. ")")
+
+    -- 216.4 Un'Goro cliff-rim 2D portal mis-snap regression (tile 33_46 -> 33_47 must stay on crater floor)
+    local ugA = net216:ToWorldPos({ uiMapID = 1449, x = 30.9, y = 50.4, coordSpace = "map" })
+    local ugB = net216:ToWorldPos({ uiMapID = 1449, x = 38.5, y = 66.1, coordSpace = "map" })
+    if ugA and ugB then
+        local dUG = cn216.EstimateDistance(1, ugA, ugB, { pathSafety = 0.5 })
+        assertTrue(type(dUG) == "number" and dUG < 1800,
+            "216.4 Un'Goro crater-floor leg (30.9,50.4)->(38.5,66.1) must not detour via cliff rim (got " .. tostring(dUG) .. ")")
+    end
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

@@ -831,16 +831,17 @@ local function runScenario(spec)
                 for _, other in ipairs(plan.orderedNodes) do
                     local aq = other and other.questID and snap.activeQuests and snap.activeQuests[other.questID]
                     if other ~= head and aq and ((other.kind == "objective" and not aq.isComplete) or (other.kind == "turnin" and aq.isComplete == true)) then
-                        local oLoc = bestNodeLoc(other, snap.position, snap)
-                        if oLoc and oLoc.uiMapID == snap.hearthBindPos.uiMapID and distYards(oLoc, snap.hearthBindPos) > 300 then
+                        local oLocBefore = bestNodeLoc(other, snap.position, snap)
+                        local oLocAfter = bestNodeLoc(other, targetLoc, snap) or oLocBefore
+                        if oLocBefore and oLocAfter and oLocAfter.uiMapID == snap.hearthBindPos.uiMapID and distYards(oLocAfter, snap.hearthBindPos) > 300 then
                             if not nhSnap then
                                 nhSnap = {}
                                 for sk, sv in pairs(snap) do nhSnap[sk] = sv end
                                 nhSnap.hearthReady = false
                             end
-                            local tOut = oracle:EstimateTravelSeconds(snap.hearthBindPos, oLoc, nhSnap) or 0
-                            local tBack = oracle:EstimateTravelSeconds(oLoc, targetLoc, nhSnap) or 0
-                            local tDirect = oracle:EstimateTravelSeconds(snap.position, oLoc, nhSnap) or 0
+                            local tOut = oracle:EstimateTravelSeconds(snap.hearthBindPos, oLocAfter, nhSnap) or 0
+                            local tBack = oracle:EstimateTravelSeconds(oLocAfter, targetLoc, nhSnap) or 0
+                            local tDirect = oracle:EstimateTravelSeconds(snap.position, oLocBefore, nhSnap) or 0
                             local oppLoss = (tOut + tBack) - tDirect
                             if oppLoss > 45 and tDirect < tOut then
                                 hasWastefulHearth = true

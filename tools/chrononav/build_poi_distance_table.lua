@@ -399,6 +399,22 @@ for _, inst in ipairs(VALID_MAPS) do
                     if #batchTargets > 0 then
                         local bRes = cn.EstimateDistancesFromSource(inst, { x = src.x, y = src.y, z = src.z }, batchTargets, boundedMaxYards, st.opts)
                         for v, val in pairs(bRes) do mapRes[v] = val end
+                        -- Elevation-coherence retry for cliff-rim / multi-tier 2D mis-snaps (e.g. Un'Goro crater floor vs rim)
+                        for bi = 1, #batchTargets do
+                            local bt = batchTargets[bi]
+                            local v = bt.id
+                            local dVal = mapRes[v]
+                            if type(dVal) == "number" then
+                                local dx, dy = bt.pos.x - src.x, bt.pos.y - src.y
+                                local eu = sqrt(dx * dx + dy * dy)
+                                if dVal > 4.0 * eu + 1800 and eu <= 3000 then
+                                    local fixed = cn.EstimateDistance(inst, { x = src.x, y = src.y, z = src.z }, bt.pos, st.opts)
+                                    if type(fixed) == "number" and fixed < dVal then
+                                        mapRes[v] = fixed
+                                    end
+                                end
+                            end
+                        end
                     end
                     for ei = 1, #exactTargets do
                         local v = exactTargets[ei]

@@ -2608,6 +2608,66 @@ local function connectMacroPortals(world, hier, tx, ty, x, y, z, weights, weight
     return costs, rawDist, compSet
 end
 
+local function avgPortalZ(hier, costs)
+    local pz = hier and hier.pz
+    if not pz or not costs then return nil end
+    local sum, cnt = 0, 0
+    for pid in pairs(costs) do
+        local z = pz[pid]
+        if type(z) == "number" then
+            sum = sum + z
+            cnt = cnt + 1
+        end
+    end
+    if cnt == 0 then return nil end
+    return sum / cnt
+end
+
+local function connectMacroPortalsNearZ(world, hier, tx, ty, x, y, targetZ, weights)
+    local tk = tx .. "_" .. ty
+    local portals = hier.tilePortals[tk]
+    if not portals or #portals == 0 then return nil, nil, nil end
+    local px, py, pz = hier.px, hier.py, hier.pz
+    local pComp = ensureHierComps(hier)
+    local mainComp = getTileMainHierComp(hier, tk)
+    local wGround = (weights and weights[AREA_GROUND]) or 1.0
+    local ic, icSize = getTileIntraComps(hier, tk, tx, ty, portals)
+    local bestIC, bestScore = nil, huge
+    for i = 1, #portals do
+        local pid = portals[i]
+        if not pComp or pComp[pid] == mainComp then
+            local dz = abs(pz[pid] - targetZ)
+            if dz <= 180 then
+                local ex, ey = px[pid] - x, py[pid] - y
+                local d = sqrt(ex * ex + ey * ey)
+                local c = ic[pid]
+                local sc = d + dz * 4.0 - min(30, (icSize[c] or 1) * 3)
+                if sc < bestScore then
+                    bestScore = sc
+                    bestIC = c
+                end
+            end
+        end
+    end
+    if not bestIC then return nil, nil, nil end
+    local costs, rawDist, compSet = {}, {}, {}
+    local found = false
+    for i = 1, #portals do
+        local pid = portals[i]
+        if (not pComp or pComp[pid] == mainComp) and ic[pid] == bestIC then
+            local ex, ey = px[pid] - x, py[pid] - y
+            local d = sqrt(ex * ex + ey * ey)
+            rawDist[pid] = d
+            costs[pid] = d * wGround
+            local c = pComp and pComp[pid]
+            if c then compSet[c] = true end
+            found = true
+        end
+    end
+    if not found then return nil, nil, nil end
+    return costs, rawDist, compSet
+end
+
 local function hasSharedComp(aSet, bSet)
     if not aSet or not bSet then return true end
     for cid in pairs(aSet) do
@@ -2844,7 +2904,39 @@ function ChronoNav.EstimateDistance(world, from, to, options, work)
     local chain, _, portalExp, capped = runCrossTileALT(hier, styleIdx, sCosts, gCosts, sx, sy, gx, gy, work, maxExp)
     if chain then
         local yards, geomYards = measureChainTravelYards(hier, chain, sRawDist, gRawDist, waterWalk, aq)
-        local meta = { portals = #chain, exp = portalExp, styleIdx = styleIdx, geomYards = geomYards }
+        local zRetry = false
+        local eu = sqrt((gx - sx) * (gx - sx) + (gy - sy) * (gy - sy))
+        if yards > 4.0 * eu + 1800 and eu <= 3000 and (sz == nil or gz == nil) then
+            local sAvgZ = avgPortalZ(hier, sCosts)
+            local gAvgZ = avgPortalZ(hier, gCosts)
+            if sAvgZ and gAvgZ and abs(sAvgZ - gAvgZ) > 160 then
+                if gz == nil and not isExactConnectTile(world, hier, gTk) then
+                    local gC2, gR2, gS2 = connectMacroPortalsNearZ(world, hier, ttx, tty, gx, gy, sAvgZ, weights)
+                    if gC2 and hasSharedComp(sCompSet, gS2) then
+                        local ch2, _, exp2 = runCrossTileALT(hier, styleIdx, sCosts, gC2, sx, sy, gx, gy, work, maxExp)
+                        if ch2 then
+                            local y2, gm2 = measureChainTravelYards(hier, ch2, sRawDist, gR2, waterWalk, aq)
+                            if y2 < yards then
+                                chain, yards, geomYards, portalExp, zRetry = ch2, y2, gm2, portalExp + (exp2 or 0), true
+                            end
+                        end
+                    end
+                end
+                if sz == nil and not isExactConnectTile(world, hier, sTk) then
+                    local sC2, sR2, sS2 = connectMacroPortalsNearZ(world, hier, ftx, fty, sx, sy, gAvgZ, weights)
+                    if sC2 and hasSharedComp(sS2, gCompSet) then
+                        local ch3, _, exp3 = runCrossTileALT(hier, styleIdx, sC2, gCosts, sx, sy, gx, gy, work, maxExp)
+                        if ch3 then
+                            local y3, gm3 = measureChainTravelYards(hier, ch3, sR2, gRawDist, waterWalk, aq)
+                            if y3 < yards then
+                                chain, yards, geomYards, portalExp, zRetry = ch3, y3, gm3, portalExp + (exp3 or 0), true
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        local meta = { portals = #chain, exp = portalExp, styleIdx = styleIdx, geomYards = geomYards, zRetry = zRetry or nil }
         putMacroCache(key, yards, meta)
         return yards, meta
     end

@@ -2012,15 +2012,16 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
                                 local isObj = (other.kind == "objective")
                                 local isReadyT = (other.kind == "turnin" and activeQ and activeQ[other.questID] and activeQ[other.questID].isComplete == true)
                                 if isObj or isReadyT then
-                                    local oLoc = nodeLocSimple[other]
-                                    if oLoc == false then oLoc = nil end
-                                    if not oLoc then
-                                        oLoc = BestNodeLocation(other, cPos, nil, oracle, tripSnap, graph)
+                                    local oLocBefore = nodeLocSimple[other]
+                                    if oLocBefore == false then oLocBefore = nil end
+                                    if not oLocBefore then
+                                        oLocBefore = BestNodeLocation(other, cPos, nil, oracle, tripSnap, graph)
                                     end
-                                    if oLoc and oLoc.uiMapID == innPos.uiMapID and LocationPairDistance(oLoc, innPos) > hsHubGuard then
-                                        local tOut = estTravelFast(innPos, oLoc, tripSnap) or 0
-                                        local tBack = estTravelFast(oLoc, loc, tripSnap) or 0
-                                        local tDirect = estTravelFast(cPos, oLoc, tripSnap) or 0
+                                    local oLocAfter = BestNodeLocation(other, loc, nil, oracle, tripSnap, graph) or oLocBefore
+                                    if oLocBefore and oLocAfter and oLocAfter.uiMapID == innPos.uiMapID and LocationPairDistance(oLocAfter, innPos) > hsHubGuard then
+                                        local tOut = estTravelFast(innPos, oLocAfter, tripSnap) or 0
+                                        local tBack = estTravelFast(oLocAfter, loc, tripSnap) or 0
+                                        local tDirect = estTravelFast(cPos, oLocBefore, tripSnap) or 0
                                         local oppLoss = (tOut + tBack) - tDirect
                                         if oppLoss > 20 or isReadyT then
                                             blocked = true
@@ -5897,12 +5898,13 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                             end
                                         end
                                         if isReadyTurnin or isActiveObj then
-                                            local oLoc = BestNodeLocation(other, rCurPos, nil, oracle, evalSnap, collapsed.graph)
-                                            if oLoc and oLoc.uiMapID == innPos.uiMapID and LocationPairDistance(oLoc, innPos) > hubGuard then
+                                            local oLocBefore = BestNodeLocation(other, rCurPos, nil, oracle, evalSnap, collapsed.graph)
+                                            local oLocAfter = BestNodeLocation(other, loc, nil, oracle, evalSnap, collapsed.graph) or oLocBefore
+                                            if oLocBefore and oLocAfter and oLocAfter.uiMapID == innPos.uiMapID and LocationPairDistance(oLocAfter, innPos) > hubGuard then
                                                 local tripSnap = noHearthSnap or evalSnap
-                                                local tOut = oracle:EstimateTravelSeconds(innPos, oLoc, tripSnap) or 0
-                                                local tBack = oracle:EstimateTravelSeconds(oLoc, loc, tripSnap) or 0
-                                                local tDirect = oracle:EstimateTravelSeconds(rCurPos, oLoc, tripSnap) or 0
+                                                local tOut = oracle:EstimateTravelSeconds(innPos, oLocAfter, tripSnap) or 0
+                                                local tBack = oracle:EstimateTravelSeconds(oLocAfter, loc, tripSnap) or 0
+                                                local tDirect = oracle:EstimateTravelSeconds(rCurPos, oLocBefore, tripSnap) or 0
                                                 local oppLoss = (tOut + tBack) - tDirect
                                                 if oppLoss > 20 or isReadyTurnin then
                                                     hearthBlockedInZone = true
@@ -7154,15 +7156,17 @@ local function ShouldDeferIntraZoneHearth(seq, curPos, snapshot, oracle, graph, 
     local nhSnap = {}
     for sk, sv in pairs(snapshot) do nhSnap[sk] = sv end
     nhSnap.hearthReady = false
-    for ki = 2, math.min(#seq, 12) do
+    for ki = 2, math.min(#seq, 30) do
         local other = seq[ki]
-        if other and other.questID and (other.kind == "objective" or (other.kind == "turnin" and activeQ and activeQ[other.questID] and activeQ[other.questID].isComplete)) then
-            local oLoc = BestNodeLocation(other, curPos, nil, oracle, nhSnap, graph)
-            if oLoc and oLoc.uiMapID == innPos.uiMapID and LocationPairDistance(oLoc, innPos) > 260 then
-                local tOut = oracle:EstimateTravelSeconds(innPos, oLoc, nhSnap) or 0
-                local tBack = oracle:EstimateTravelSeconds(oLoc, hLoc, nhSnap) or 0
-                local tDirect = oracle:EstimateTravelSeconds(curPos, oLoc, nhSnap) or 0
-                if (tOut + tBack - tDirect) > 25 then
+        local aq = other and other.questID and activeQ and activeQ[other.questID]
+        if other and other.questID and aq and ((other.kind == "objective" and not aq.isComplete) or (other.kind == "turnin" and aq.isComplete == true)) then
+            local oLocBefore = BestNodeLocation(other, curPos, nil, oracle, nhSnap, graph)
+            local oLocAfter = BestNodeLocation(other, hLoc, nil, oracle, nhSnap, graph) or oLocBefore
+            if oLocBefore and oLocAfter and oLocAfter.uiMapID == innPos.uiMapID and LocationPairDistance(oLocAfter, innPos) > 260 then
+                local tOut = oracle:EstimateTravelSeconds(innPos, oLocAfter, nhSnap) or 0
+                local tBack = oracle:EstimateTravelSeconds(oLocAfter, hLoc, nhSnap) or 0
+                local tDirect = oracle:EstimateTravelSeconds(curPos, oLocBefore, nhSnap) or 0
+                if (tOut + tBack - tDirect) > 25 and tDirect < tOut then
                     return true
                 end
             end
