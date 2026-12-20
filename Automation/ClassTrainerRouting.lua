@@ -328,10 +328,6 @@ function ClassTrainerRouting:FindBestTrainer(snapshot, oracle)
                 local j = travelOracle:PlanJourney(snapshot.position, probePos, snapshot)
                 seconds = j and j.seconds
                 mode = j and j.mode
-            elseif travelOracle and travelOracle.Estimate then
-                local est = travelOracle:Estimate(snapshot.position, probePos, snapshot)
-                seconds = est and est.seconds
-                mode = est and est.mode
             end
             if type(seconds) ~= "number" then
                 seconds = (distYards < math.huge) and (distYards / 10) or 1200

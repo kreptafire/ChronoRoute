@@ -201,7 +201,7 @@ function parseCliFlags(argv) {
         workers: Math.min(24, Math.max(2, cpuCount - 4)),
         hours: 0,
         seed: 42,
-        unifiedCnh: false,
+        unifiedCnh: true,
         envIn: null,
         weightsOut: WEIGHTS_OUT,
         metricsOut: DEFAULT_METRICS_OUT,
@@ -215,6 +215,7 @@ function parseCliFlags(argv) {
         else if (a.startsWith("--hours=")) out.hours = Math.max(0, Number(a.slice(8)) || 0);
         else if (a.startsWith("--seed=")) out.seed = Number(a.slice(7)) || 42;
         else if (a === "--unified-cnh") out.unifiedCnh = true;
+        else if (a === "--legacy-geodesic") out.unifiedCnh = false;
         else if (a.startsWith("--env-in=")) out.envIn = a.slice(9);
         else if (a.startsWith("--weights-out=")) out.weightsOut = a.slice(14);
         else if (a.startsWith("--metrics-out=")) out.metricsOut = a.slice(14);
@@ -499,7 +500,7 @@ class WorldTravelOracle {
     geodesicYards(a, b, opts = null) {
         const straight = this.planarYards(a, b);
         if (!Number.isFinite(straight)) return Infinity;
-        if (straight < 140 || straight > 9500) return straight;
+        if (straight < 85 || straight > 9500) return straight;
         const inst = a.i ?? a.instanceID;
         const gInst = (inst === 2521) ? 2991 : inst;
         if (this.cnhOracle && (gInst === 0 || gInst === 1 || gInst === 2991)) {
@@ -1053,18 +1054,8 @@ function buildMacroClusters(env, oracle, state, opts = {}) {
     }
 
     for (let i = 0; i < enriched.length; i++) {
-        const a = enriched[i];
-        let bestNb = 0;
-        for (let j = 0; j < enriched.length; j++) {
-            if (i === j) continue;
-            const b = enriched[j];
-            const d = oracle.planarYards(a.centroid, b.centroid);
-            if (d <= 950) {
-                const hopXPS = b.effXPWithChain / Math.max(10, (d / speed) + b.workSec);
-                if (hopXPS > bestNb) bestNb = hopXPS;
-            }
-        }
-        a.bestNeighborXPS = bestNb;
+        // Keep intrinsic single-cluster Macro NN orthogonal to RankClusters' 2-hop Bellman corridor continuation.
+        enriched[i].bestNeighborXPS = 0;
     }
     return enriched;
 }

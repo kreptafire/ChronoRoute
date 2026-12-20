@@ -134,6 +134,16 @@ function SpatialCluster:Build(collapsed, includeAllEligible)
             local key = "dungeon:" .. tostring((quest and (quest.instanceID or quest.zoneMapID)) or node.questID)
             assigned = dungeonBuckets[key]
             if not assigned then
+                local wInit = nil
+                local netC = CR.Navigation and CR.Navigation.TravelNetwork
+                if loc and netC and netC.ToWorldPos then
+                    local w = netC:ToWorldPos(loc)
+                    if w and type(w.x) == "number" and type(w.y) == "number"
+                        and (w._isWorld == true or math.abs(w.x) > 100 or math.abs(w.y) > 100)
+                    then
+                        wInit = w
+                    end
+                end
                 assigned = {
                     id = key,
                     kind = "dungeon",
@@ -142,11 +152,15 @@ function SpatialCluster:Build(collapsed, includeAllEligible)
                     instanceID = resolvedInst,
                     x = (loc and loc.x) or 0,
                     y = (loc and loc.y) or 0,
+                    wx = wInit and wInit.x or nil,
+                    wy = wInit and wInit.y or nil,
+                    _wCount = wInit and 1 or 0,
                     coordSpace = loc and loc.coordSpace or nil,
                     nodes = {},
                     quests = {},
                     estimatedWorkSeconds = 0,
                 }
+                assigned.centroid = assigned
                 dungeonBuckets[key] = assigned
                 clusters[#clusters + 1] = assigned
             end
@@ -164,6 +178,16 @@ function SpatialCluster:Build(collapsed, includeAllEligible)
                 end
             end
             if not assigned then
+                local wInit = nil
+                local netC = CR.Navigation and CR.Navigation.TravelNetwork
+                if loc and netC and netC.ToWorldPos then
+                    local w = netC:ToWorldPos(loc)
+                    if w and type(w.x) == "number" and type(w.y) == "number"
+                        and (w._isWorld == true or math.abs(w.x) > 100 or math.abs(w.y) > 100)
+                    then
+                        wInit = w
+                    end
+                end
                 assigned = {
                     id = cKind .. ":" .. (#clusters + 1),
                     kind = cKind,
@@ -171,11 +195,15 @@ function SpatialCluster:Build(collapsed, includeAllEligible)
                     instanceID = resolvedInst,
                     x = (loc and loc.x) or 0,
                     y = (loc and loc.y) or 0,
+                    wx = wInit and wInit.x or nil,
+                    wy = wInit and wInit.y or nil,
+                    _wCount = wInit and 1 or 0,
                     coordSpace = loc and loc.coordSpace or nil,
                     nodes = {},
                     quests = {},
                     estimatedWorkSeconds = 0,
                 }
+                assigned.centroid = assigned
                 clusters[#clusters + 1] = assigned
                 if not bucket then
                     bucket = {}
@@ -183,7 +211,7 @@ function SpatialCluster:Build(collapsed, includeAllEligible)
                 end
                 bucket[#bucket + 1] = assigned
             else
-                -- Incremental centroid update only within identical map & coordinate space
+                -- Incremental centroid update in map space (same map/space) and world space (same instance)
                 local n = #assigned.nodes
                 if loc and (loc.x ~= 0 or loc.y ~= 0)
                     and assigned.uiMapID == nodeMapID
@@ -191,6 +219,25 @@ function SpatialCluster:Build(collapsed, includeAllEligible)
                 then
                     assigned.x = (assigned.x * n + loc.x) / (n + 1)
                     assigned.y = (assigned.y * n + loc.y) / (n + 1)
+                end
+                local netC = CR.Navigation and CR.Navigation.TravelNetwork
+                if loc and netC and netC.ToWorldPos then
+                    local w = netC:ToWorldPos(loc)
+                    if w and type(w.x) == "number" and type(w.y) == "number"
+                        and (w._isWorld == true or math.abs(w.x) > 100 or math.abs(w.y) > 100)
+                        and (w.instanceID or resolvedInst) == (assigned.instanceID or resolvedInst)
+                    then
+                        local wc = assigned._wCount or 0
+                        if assigned.wx and assigned.wy and wc > 0 then
+                            assigned.wx = (assigned.wx * wc + w.x) / (wc + 1)
+                            assigned.wy = (assigned.wy * wc + w.y) / (wc + 1)
+                            assigned._wCount = wc + 1
+                        else
+                            assigned.wx = w.x
+                            assigned.wy = w.y
+                            assigned._wCount = 1
+                        end
+                    end
                 end
             end
         end

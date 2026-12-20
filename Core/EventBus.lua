@@ -81,6 +81,20 @@ function BackgroundScheduler:GetNextDelay()
     return self.NORMAL_MIN_INTERVAL
 end
 
+function BackgroundScheduler:GetBudgetMs(kind, requestedBudgetMs)
+    kind = kind or "solver"
+    local inCombat = (_G.InCombatLockdown and _G.InCombatLockdown() == true) or false
+    local caps = inCombat and self.COMBAT_BUDGET_CAPS or self.BUDGET_CAPS
+    local cap = caps[kind] or 0.60
+    local effBudget = (type(requestedBudgetMs) == "number" and requestedBudgetMs > 0)
+        and math.min(requestedBudgetMs, cap)
+        or cap
+    if self._onUpdateActive and self:IsFrameSpiking() then
+        effBudget = math.min(effBudget, 0.25)
+    end
+    return effBudget
+end
+
 function BackgroundScheduler:AcquireSlice(kind, requestedBudgetMs, nowOverride)
     kind = kind or "solver"
     local inCombat = (_G.InCombatLockdown and _G.InCombatLockdown() == true) or false
@@ -302,14 +316,19 @@ local function PrimaryLoc(node, plan, snapshot)
                     if existingLoc and livePt.uiMapID and CONTINENT_OR_WORLD_MAPS[livePt.uiMapID] then
                         livePt = nil
                     elseif not existingLoc then
-                        if livePt.uiMapID and CONTINENT_OR_WORLD_MAPS[livePt.uiMapID]
-                            and CR.Navigation and CR.Navigation.GeodesicGraph
-                            and CR.Navigation.GeodesicGraph.InferZoneForWorldPos
-                        then
+                        if livePt.uiMapID and CONTINENT_OR_WORLD_MAPS[livePt.uiMapID] then
                             local net = CR.Navigation and CR.Navigation.TravelNetwork
                             local wLive = net and net.ToWorldPos and net:ToWorldPos(livePt) or livePt
                             if wLive and type(wLive.x) == "number" and type(wLive.y) == "number" then
-                                local inferredMap = CR.Navigation.GeodesicGraph:InferZoneForWorldPos(wLive.instanceID or 1, wLive.x, wLive.y, 450)
+                                local inferredMap = nil
+                                if net and net.InferZoneForWorldPos then
+                                    inferredMap = net:InferZoneForWorldPos(wLive.instanceID or 1, wLive.x, wLive.y, 450)
+                                end
+                                if not inferredMap and CR.Navigation and CR.Navigation.GeodesicGraph
+                                    and CR.Navigation.GeodesicGraph.InferZoneForWorldPos
+                                then
+                                    inferredMap = CR.Navigation.GeodesicGraph:InferZoneForWorldPos(wLive.instanceID or 1, wLive.x, wLive.y, 450)
+                                end
                                 if inferredMap then
                                     livePt.uiMapID = inferredMap
                                 end
@@ -4466,10 +4485,12 @@ function EventBus:PumpJob()
         local readyModeSig = self._pendingModeSig
         local readyAccepted = self._runAcceptedQuests
         local readyTurnedIn = self._runTurnedInQuests
+        local readyAutoOffManualQuest = self._pendingAutoOffManualQuest
         self._pendingSkippedNodes = nil
         self._pendingSkippedActiveQuests = nil
         self._pendingCollapsed = nil
         self._pendingForceReplanRun = nil
+        self._pendingAutoOffManualQuest = nil
         self._runAcceptedQuests = nil
         self._runTurnedInQuests = nil
 
@@ -4508,6 +4529,10 @@ function EventBus:PumpJob()
                     end
                 end
                 plan = FinalizeSolvedPlan(self, plan, readySnap, finalSkippedNodes, nil)
+                if readyAutoOffManualQuest then
+                    plan.autoOff = true
+                    plan.autoOffManualQuest = readyAutoOffManualQuest
+                end
                 self:SyncQuestieEligibilitySuppressions(readyCollapsed, readySnap)
                 local dispatchSnap = readySnap
                 local capNow = CR.Compat and CR.Compat.CharacterAPI
@@ -5233,6 +5258,8 @@ function EventBus:TryExecutePartialRecalc(reason, forceThisRun, snapshot, skippe
     return nil
 end
 
+EventBus._defaultTryExecutePartialRecalc = EventBus.TryExecutePartialRecalc
+
 function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
     if CR.currentPlan ~= nil and not IsUserInitiatedReason(reason) and self:IsInTransit() then
         self._wasInTransit = true
@@ -5361,6 +5388,26 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                         solverBudgetMs = CR.Config:Get("solverBudgetMs"),
                         solverPolicy = CR.Config:Get("solverPolicy"),
                     }
+                    if _G.C_Timer and type(_G.C_Timer.After) == "function" and CR.Solver.RouteSolver.CreateSolveJob then
+                        local jobQ = CR.Solver.RouteSolver:CreateSolveJob(colQ, cluQ, snapshot, cfgQ, CR.Navigation.TravelOracle)
+                        EventBus._pendingSnapshot = snapshot
+                        EventBus._pendingSkippedNodes = skippedNodes
+                        EventBus._pendingSkippedActiveQuests = skippedActiveQuests
+                        EventBus._pendingCollapsed = colQ
+                        EventBus._pendingModeSig = CR.Solver.RouteSolver.ComputeModeSignature and CR.Solver.RouteSolver:ComputeModeSignature(cfgQ) or nil
+                        EventBus._pendingForceReplanRun = true
+                        EventBus._pendingAutoOffManualQuest = manualQID
+                        EventBus._stageInFlight = false
+                        EventBus.activeJob = jobQ
+                        local schedQ = CR.BackgroundScheduler
+                        local stageDelayQ = (schedQ and schedQ._onUpdateActive and schedQ.GetNextDelay and schedQ:GetNextDelay()) or 0
+                        _G.C_Timer.After(stageDelayQ, function()
+                            if pipeSeq == EventBus._solvePipelineSeq and EventBus.activeJob == jobQ then
+                                EventBus:PumpJob()
+                            end
+                        end)
+                        return
+                    end
                     local planQ = CR.Solver.RouteSolver:Solve(colQ, cluQ, snapshot, cfgQ, CR.Navigation.TravelOracle)
                     planQ.autoOff = true
                     planQ.autoOffManualQuest = manualQID
@@ -5505,8 +5552,9 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
             if not forceThisRun and not wasSolveInFlight and PARTIAL_RECALC_REASONS[reasonThisRun] and CR.currentPlan and EventBus._cachedGraph then
                 local schedP = CR.BackgroundScheduler
                 local rsP = CR.Solver and CR.Solver.RouteSolver
-                if schedP and schedP._onUpdateActive and _G.C_Timer and type(_G.C_Timer.After) == "function"
+                if schedP and _G.C_Timer and type(_G.C_Timer.After) == "function"
                     and rsP and type(rsP.CreatePartialRecalcJob) == "function"
+                    and EventBus.TryExecutePartialRecalc == EventBus._defaultTryExecutePartialRecalc
                 then
                     local pCfg = EventBus:BuildPartialRecalcConfig(snapshot)
                     local pOpts = {
@@ -5524,10 +5572,22 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                             return
                         end
                         local baseBudget = pCfg.solverBudgetMs or 2.5
-                        local sliceBudget = (schedP.GetBudgetMs and schedP:GetBudgetMs("solver", baseBudget)) or baseBudget
+                        local canRun, sliceBudget = true, baseBudget
+                        if schedP.AcquireSlice then
+                            canRun, sliceBudget = schedP:AcquireSlice("solver", baseBudget)
+                        elseif schedP.GetBudgetMs then
+                            sliceBudget = schedP:GetBudgetMs("solver", baseBudget)
+                        end
+                        if not canRun then
+                            local retryDelay = (schedP.GetNextDelay and schedP:GetNextDelay()) or 0.016
+                            _G.C_Timer.After(retryDelay, pumpPartial)
+                            return
+                        end
+                        local sliceT0 = (_G.debugprofilestop and _G.debugprofilestop()) or 0
                         local ps0, psm0 = prof and prof:Begin("MarkDirty:PartialRecalcSlice")
                         local st, repaired, pStatus = pJob:Step(sliceBudget)
                         if prof and ps0 then prof:End("MarkDirty:PartialRecalcSlice", ps0, psm0, tostring(st == "ready" and pStatus or st)) end
+                        local sliceElapsed = (_G.debugprofilestop and (_G.debugprofilestop() - sliceT0)) or 0
                         if st == "running" then
                             local nextDelay = (schedP._onUpdateActive and schedP.GetNextDelay and schedP:GetNextDelay()) or 0
                             _G.C_Timer.After(nextDelay, pumpPartial)
@@ -5554,15 +5614,30 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                             if not EventBus.activeJob and not EventBus._stageInFlight and not EventBus._finishPlanPending then
                                 EventBus._inFlightStructSig = nil
                             end
-                            _G.C_Timer.After(0, function()
+                            local function finishPartialDispatch()
                                 if pipeSeq ~= EventBus._solvePipelineSeq then return end
-                                repaired = FinalizeSolvedPlan(EventBus, repaired, snapshot, skippedNodes, pCfg)
-                                EventBus:SyncQuestieEligibilitySuppressions(repaired.collapsed, snapshot)
                                 EventBus:DispatchPlan(repaired, snapshot)
                                 if EventBus._calcInFlight then
                                     NotifyCalculatingProgress(false, 0)
                                 end
-                            end)
+                            end
+                            local function finishPartialFinalize()
+                                if pipeSeq ~= EventBus._solvePipelineSeq then return end
+                                local finT0 = (_G.debugprofilestop and _G.debugprofilestop()) or 0
+                                repaired = FinalizeSolvedPlan(EventBus, repaired, snapshot, skippedNodes, pCfg)
+                                EventBus:SyncQuestieEligibilitySuppressions(repaired.collapsed, snapshot)
+                                local finElapsed = (_G.debugprofilestop and (_G.debugprofilestop() - finT0)) or 0
+                                if (schedP.IsFrameSpiking and schedP:IsFrameSpiking()) or finElapsed >= 2.0 then
+                                    _G.C_Timer.After(0, finishPartialDispatch)
+                                else
+                                    finishPartialDispatch()
+                                end
+                            end
+                            if (schedP.IsFrameSpiking and schedP:IsFrameSpiking()) or sliceElapsed >= 2.0 then
+                                _G.C_Timer.After(0, finishPartialFinalize)
+                            else
+                                finishPartialFinalize()
+                            end
                             return
                         end
                         startFullSolveStages()

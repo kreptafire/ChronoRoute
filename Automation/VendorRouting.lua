@@ -28,8 +28,48 @@ VendorRouting.FALLBACK_VENDORS = {
     { faction = "H", mapID = 1444, mapName = "Feralas", name = "Lard", npcID = 8154, service = "repair", x = 74.5, y = 43.4 },
     { faction = "A", mapID = 1453, mapName = "Stormwind City", name = "Aldric Moore", npcID = 1285, service = "repair", x = 56.6, y = 61.5 },
     { faction = "A", mapID = 1455, mapName = "Ironforge", name = "Brenwyn Wintersteel", npcID = 5120, service = "repair", x = 60.2, y = 89.2 },
+    { faction = "A", mapID = 1457, mapName = "Darnassus", name = "Ariyell Skyshadow", npcID = 4203, service = "repair", x = 58.6, y = 44.6 },
     { faction = "H", mapID = 1454, mapName = "Orgrimmar", name = "Borstan", npcID = 3356, service = "repair", x = 45.0, y = 68.4 },
     { faction = "H", mapID = 1456, mapName = "Thunder Bluff", name = "Taur Stonehoof", npcID = 3009, service = "repair", x = 40.0, y = 55.6 },
+    { faction = "H", mapID = 1458, mapName = "Undercity", name = "Charles Seaton", npcID = 4555, service = "repair", x = 77.2, y = 49.4 },
+    { faction = "A", mapID = 1429, mapName = "Elwynn Forest", name = "Godric Rothgar", npcID = 1213, service = "repair", x = 47.7, y = 41.4 },
+    { faction = "A", mapID = 1429, mapName = "Elwynn Forest", name = "Corina Steele", npcID = 54, service = "repair", x = 41.5, y = 65.9 },
+    { faction = "A", mapID = 1436, mapName = "Westfall", name = "Quartermaster Lewis", npcID = 491, service = "repair", x = 57.0, y = 47.2 },
+    { faction = "A", mapID = 1433, mapName = "Redridge Mountains", name = "Kara Adams", npcID = 3093, service = "repair", x = 29.9, y = 44.5 },
+    { faction = "A", mapID = 1431, mapName = "Duskwood", name = "Morgus", npcID = 229, service = "repair", x = 73.6, y = 47.6 },
+    { faction = "A", mapID = 1426, mapName = "Dun Morogh", name = "Kreg Bilmn", npcID = 1682, service = "repair", x = 47.2, y = 52.4 },
+    { faction = "A", mapID = 1432, mapName = "Loch Modan", name = "Cliff Hadin", npcID = 1686, service = "repair", x = 35.6, y = 49.0 },
+    { faction = "A", mapID = 1437, mapName = "Wetlands", name = "Wenna Silkbeard", npcID = 2679, service = "repair", x = 10.6, y = 60.5 },
+    { faction = "A", mapID = 1424, mapName = "Hillsbrad Foothills", name = "Brannock", npcID = 2382, service = "repair", x = 51.0, y = 57.8 },
+    { faction = "H", mapID = 1424, mapName = "Hillsbrad Foothills", name = "Ott", npcID = 2401, service = "repair", x = 60.4, y = 26.2 },
+    { faction = "A", mapID = 1417, mapName = "Arathi Highlands", name = "Jannos Ironwill", npcID = 2816, service = "repair", x = 46.0, y = 47.6 },
+    { faction = "H", mapID = 1417, mapName = "Arathi Highlands", name = "Mu'uta", npcID = 2848, service = "repair", x = 74.2, y = 33.8 },
+    { faction = "A", mapID = 1425, mapName = "The Hinterlands", name = "Harggan", npcID = 8160, service = "repair", x = 13.4, y = 44.0 },
+    { faction = "A", mapID = 1438, mapName = "Teldrassil", name = "Keina", npcID = 3608, service = "repair", x = 59.3, y = 41.1 },
+    { faction = "A", mapID = 1438, mapName = "Teldrassil", name = "Aldia", npcID = 3610, service = "repair", x = 55.6, y = 59.9 },
+    { faction = "H", mapID = 1420, mapName = "Tirisfal Glades", name = "Archibald Kava", npcID = 2117, service = "repair", x = 31.8, y = 66.2 },
+    { faction = "H", mapID = 1420, mapName = "Tirisfal Glades", name = "Oliver Dwor", npcID = 2119, service = "repair", x = 60.2, y = 53.0 },
+    { faction = "H", mapID = 1421, mapName = "Silverpine Forest", name = "Wallie", npcID = 3541, service = "repair", x = 44.8, y = 39.6 },
+    { faction = "H", mapID = 1411, mapName = "Durotar", name = "Rarc", npcID = 3161, service = "repair", x = 42.6, y = 67.2 },
+    { faction = "H", mapID = 1411, mapName = "Durotar", name = "Wuark", npcID = 3166, service = "repair", x = 52.0, y = 40.6 },
+    { faction = "H", mapID = 1412, mapName = "Mulgore", name = "Kawnie Softbreeze", npcID = 3076, service = "repair", x = 45.4, y = 76.2 },
+    { faction = "H", mapID = 1412, mapName = "Mulgore", name = "Mahnott Roughwound", npcID = 3079, service = "repair", x = 45.8, y = 58.6 },
+    { faction = "H", mapID = 1413, mapName = "The Barrens", name = "Nargal Deatheye", npcID = 3485, service = "repair", x = 51.2, y = 29.2 },
+    { faction = "B", mapID = 1413, mapName = "The Barrens", name = "Jazzik", npcID = 3499, service = "repair", x = 62.6, y = 38.4 },
+    { faction = "H", mapID = 1413, mapName = "The Barrens", name = "Sanuye Runetotem", npcID = 10378, service = "repair", x = 45.0, y = 58.8 },
+    { faction = "H", mapID = 1442, mapName = "Stonetalon Mountains", name = "Brawn", npcID = 4082, service = "repair", x = 45.0, y = 59.8 },
+    { faction = "H", mapID = 1441, mapName = "Thousand Needles", name = "Starn", npcID = 4878, service = "repair", x = 45.8, y = 50.6 },
+    { faction = "A", mapID = 1443, mapName = "Desolace", name = "Ullanna", npcID = 8158, service = "repair", x = 66.2, y = 7.4 },
+    { faction = "H", mapID = 1443, mapName = "Desolace", name = "Tukk", npcID = 12043, service = "repair", x = 25.4, y = 68.4 },
+    { faction = "A", mapID = 1445, mapName = "Dustwallow Marsh", name = "Caz Twosprocket", npcID = 4899, service = "repair", x = 64.6, y = 50.4 },
+    { faction = "H", mapID = 1445, mapName = "Dustwallow Marsh", name = "Gruul Darkblade", npcID = 4880, service = "repair", x = 35.6, y = 31.8 },
+    { faction = "B", mapID = 1434, mapName = "Stranglethorn Vale", name = "Kelsey Yance", npcID = 2838, service = "repair", x = 28.2, y = 74.4 },
+    { faction = "H", mapID = 1434, mapName = "Stranglethorn Vale", name = "Uthok", npcID = 1147, service = "repair", x = 31.6, y = 28.0 },
+    { faction = "H", mapID = 1435, mapName = "Swamp of Sorrows", name = "Banalash", npcID = 984, service = "repair", x = 44.8, y = 56.6 },
+    { faction = "H", mapID = 1418, mapName = "Badlands", name = "Jazzrik", npcID = 2806, service = "repair", x = 42.4, y = 52.6 },
+    { faction = "B", mapID = 1449, mapName = "Un'Goro Crater", name = "Nergal", npcID = 10360, service = "repair", x = 43.2, y = 7.8 },
+    { faction = "B", mapID = 1451, mapName = "Silithus", name = "Vargus", npcID = 15176, service = "repair", x = 51.2, y = 38.2 },
+    { faction = "B", mapID = 1423, mapName = "Eastern Plaguelands", name = "Quartermaster Miranda Breechlock", npcID = 11536, service = "repair", x = 75.8, y = 54.0 },
 }
 
 VendorRouting._indexByFlavor = {}
@@ -974,19 +1014,24 @@ local function BuildFlavorServiceIndex(cacheTbl, flavor, fallbackList, allowedSe
     local byMap = {}
     local byInst = {}
     local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local hasExactBounds = net and type(net.ExactMapToWorld) == "function"
     for _, rec in ipairs(all) do
-        local mBucket = byMap[rec.mapID]
+        local mID = rec.mapID
+        local mBucket = byMap[mID]
         if not mBucket then
             mBucket = {}
-            byMap[rec.mapID] = mBucket
+            byMap[mID] = mBucket
         end
         mBucket[#mBucket + 1] = rec
-        local instID = rec.instanceID or (rec.mapID and net and net.GetInstanceForMap and net:GetInstanceForMap(rec.mapID)) or 1
+        local instID = rec.instanceID or (mID and net and net.GetInstanceForMap and net:GetInstanceForMap(mID)) or 1
         rec._instID = instID
-        local iBucket = byInst[instID]
+        if not rec._wx and mID and type(rec.x) == "number" and type(rec.y) == "number" then
+            ResolveVendorWorld(rec, net)
+        end
+        local iBucket = byInst[rec._instID]
         if not iBucket then
             iBucket = {}
-            byInst[instID] = iBucket
+            byInst[rec._instID] = iBucket
         end
         iBucket[#iBucket + 1] = rec
     end
@@ -1019,7 +1064,10 @@ local function ComputeServiceDistSq(rec, pos, wPos, hasWorldPos, posInst, posMap
         return math.huge
     end
     if hasWorldPos then
-        local wx, wy = ResolveVendorWorld(rec, net)
+        local wx, wy = rec._wx, rec._wy
+        if not (wx and wy) then
+            wx, wy = ResolveVendorWorld(rec, net)
+        end
         if wx and wy then
             local dx, dy = wPos.x - wx, wPos.y - wy
             return dx * dx + dy * dy

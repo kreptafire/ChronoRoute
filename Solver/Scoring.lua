@@ -18,6 +18,15 @@ end
 
 function Scoring:EstimateQuestXP(quest, playerLevel)
     if not quest or quest.isRepeatable then return 0 end
+    local cm = CR.Solver and CR.Solver.CostModel
+    if cm and cm.ComputeEffectiveQuestXP then
+        local pLvl = playerLevel or 1
+        local _, meta = cm:ComputeEffectiveQuestXP(quest, pLvl, nil, cm.PROFILES and cm.PROFILES.leveling, false)
+        if meta and meta.isGrey then
+            return 0
+        end
+        return (meta and meta.rawXP) or 0
+    end
     if (quest.rewardXP or 0) > 0 then
         return quest.rewardXP
     end
@@ -67,20 +76,176 @@ local function CompareClusterScore(a, b)
     return tostring(ai) < tostring(bi)
 end
 
-local function ShouldExcludeDeferredOrGrey(cm, cqpEnabled, questCount, hasNonDeferredQuest, hasActiveWork, turninCount, hasGreyOnly, allowGreyExtra, unlocksGate, hasCriticalClass, nonGreyDownstreamSum, totalXP, denom)
+local function ShouldExcludeDeferredOrGrey(cm, cqpEnabled, questCount, hasNonDeferredQuest, hasActiveWork, turninCount, hasGreyOnly, allowGreyExtra, unlocksGate, hasCriticalClass, nonGreyDownstreamSum, totalXP, denom, isGoldOrMax, downCopperSum)
     if cqpEnabled and questCount > 0 and not hasNonDeferredQuest and not hasActiveWork and turninCount == 0 then
         return true
     end
     if hasGreyOnly and turninCount == 0 and allowGreyExtra and not unlocksGate and not hasCriticalClass then
-        local isBridge = cm
-            and nonGreyDownstreamSum >= (cm.GREY_BRIDGE_MIN_DOWNSTREAM_XP or 1500)
-            and denom <= (cm.GREY_BRIDGE_MAX_DENOM_SEC or 180)
-            and ((totalXP / denom) >= (cm.GREY_BRIDGE_MIN_XPS or 25))
+        local maxDenom = (cm and cm.GREY_BRIDGE_MAX_DENOM_SEC) or 180
+        local minDown = (cm and cm.GREY_BRIDGE_MIN_DOWNSTREAM_XP) or 1500
+        local minXps = (cm and cm.GREY_BRIDGE_MIN_XPS) or 25
+        local isBridge = (denom <= maxDenom) and (nonGreyDownstreamSum >= minDown) and ((totalXP / denom) >= minXps)
+        if not isBridge and isGoldOrMax and (denom <= maxDenom) and ((downCopperSum or 0) >= 9000) then
+            local bridgeCps = (0.60 * (downCopperSum or 0)) / math.max(15, denom)
+            if bridgeCps >= 150 then
+                isBridge = true
+            end
+        end
         if not isBridge then
             return true
         end
     end
     return false
+end
+
+local function ClusterWorldPos(cluster)
+    if not cluster then return nil end
+    if type(cluster.wx) == "number" and type(cluster.wy) == "number" then
+        return { instanceID = cluster.instanceID or 1, uiMapID = cluster.uiMapID, x = cluster.wx, y = cluster.wy, _isWorld = true }
+    end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if net and net.ToWorldPos then
+        local w = net:ToWorldPos(cluster)
+        if w and type(w.x) == "number" and type(w.y) == "number" then
+            return w
+        end
+    end
+    return nil
+end
+
+local function ClusterDiscoversNewFP(cluster, snapshot)
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if not (snapshot and snapshot.knownFlightNodes and net and net.FLIGHT_NODES) then
+        return false
+    end
+    local cPos = ClusterWorldPos(cluster) or cluster
+    if not cPos then return false end
+    local cInst = cPos.instanceID or cluster.instanceID or 1
+    for id, fn in pairs(net.FLIGHT_NODES) do
+        if type(id) == "number" and not fn.druidOnly and not snapshot.knownFlightNodes[id]
+            and (fn.instanceID or 1) == cInst
+            and (fn.uiMapID == cluster.uiMapID or not cluster.uiMapID)
+            and CR.IsFactionCompatible(fn.faction, snapshot.faction)
+        then
+            if net.PlanarDistance and net:PlanarDistance(cPos, fn) <= 450 then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function ClusterNearbyTrainerUrgency(cluster, snapshot)
+    local ctr = CR.Automation and CR.Automation.ClassTrainerRouting
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if not (ctr and ctr.TRAINERS_BY_CLASS and snapshot and snapshot.classFile and net and net.PlanarDistance) then
+        return 0
+    end
+    local lastTr = (CR.Config and CR.Config.charDb and CR.Config.charDb.lastTrainedLevel) or snapshot.lastTrainedLevel
+    local pLevel = snapshot.level or 1
+    if not lastTr then lastTr = math.max(1, pLevel - 2) end
+    local untrainedEven = 0
+    for lv = lastTr + 1, pLevel do
+        if lv >= 2 and (lv % 2) == 0 then
+            untrainedEven = untrainedEven + 1
+        end
+    end
+    if untrainedEven <= 0 then return 0 end
+    local list = ctr.TRAINERS_BY_CLASS[snapshot.classFile]
+    if type(list) ~= "table" then return 0 end
+    local cPos = ClusterWorldPos(cluster) or cluster
+    for _, tr in ipairs(list) do
+        if tr and CR.IsFactionCompatible(tr.faction, snapshot.faction) then
+            local tPos = { uiMapID = tr.mapID, x = tr.x, y = tr.y, coordSpace = "map" }
+            if net:PlanarDistance(cPos, tPos) <= 550 then
+                return math.min(1.0, untrainedEven * 0.45)
+            end
+        end
+    end
+    return 0
+end
+
+function Scoring:PopulateMacroFeatureContext(ctx, cluster, fromPos, snapshot, config, collapsed, metrics)
+    local pLevel = (snapshot and snapshot.level) or 1
+    local rawPreset = (config and config.autoPreset) or "leveling"
+    local cap = CR.Compat and CR.Compat.CharacterAPI
+    local isMaxLevel = (cap and type(cap.IsMaxLevel) == "function" and cap:IsMaxLevel(snapshot) == true) or false
+    local preset = (CR.Config and CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, rawPreset)) or rawPreset
+    local freeSlots = snapshot and snapshot.freeLogSlots
+    if freeSlots == nil and snapshot and snapshot.questLogCap then
+        freeSlots = math.max(0, (snapshot.questLogCap or 40) - (snapshot.questLogCount or 0))
+    end
+    local denom = math.max(8, (metrics and metrics.denom) or ((metrics and metrics.travelSec or 0) + (metrics and metrics.workSec or 45)))
+    local rawQuestXPSum = (metrics and metrics.rawQuestXPSum) or 0
+    local nonGreyDown = (metrics and metrics.nonGreyDownstreamSum) or 0
+    local totalCopper = (metrics and metrics.totalCopper) or 0
+    local downCopperSum = (metrics and metrics.downCopperSum) or 0
+    local hasCriticalClass = (metrics and metrics.hasCriticalClass) == true
+    local hasRecommendedClass = (metrics and metrics.hasRecommendedClass) == true
+    local hasMajorProf = (metrics and metrics.hasMajorProf) == true
+    local hasRecommendedProf = (metrics and metrics.hasRecommendedProf) == true
+    local unlocksGate = (metrics and metrics.unlocksGate) == true
+    local dungeonCount = (metrics and metrics.dungeonCount) or 0
+    local totalRep = (metrics and metrics.totalRep) or 0
+
+    local classUrg = hasCriticalClass and 1.0 or (hasRecommendedClass and 0.72 or 0)
+    if classUrg < 0.7 and snapshot and snapshot.classFile then
+        local trUrg = ClusterNearbyTrainerUrgency(cluster, snapshot)
+        if trUrg > classUrg then classUrg = trUrg end
+    end
+    local profMount = hasMajorProf and 0.90 or (hasRecommendedProf and 0.55 or 0)
+    if (isMaxLevel or preset == "gold") and totalCopper > 0 then
+        local cph = (totalCopper / denom) * 3600
+        local econ = math.min(1.0, math.max(0, cph / 80000))
+        if econ > profMount then profMount = econ end
+    elseif pLevel >= 35 and pLevel < 42 and not (snapshot and snapshot.hasMount) and totalCopper > 0 then
+        local cph = (totalCopper / denom) * 3600
+        local econ = math.min(1.0, math.max(0, cph / 60000))
+        if econ > profMount then profMount = econ end
+    end
+
+    local fromInst = (fromPos and fromPos.instanceID) or 1
+    local clustInst = cluster.instanceID or fromInst
+    local stabPrev = config and config.stabilize and config.stabilize.prevPlan
+    local actCh = stabPrev and stabPrev.activeChapter
+    local actChMap = (actCh and actCh.uiMapID) or (fromPos and fromPos.uiMapID)
+    local curZoneClusterCount = (metrics and metrics.curZoneClusterCount) or (collapsed and collapsed._activeZoneClusterCount) or 0
+
+    ctx.playerLevel = pLevel
+    ctx.freeSlots = freeSlots or 20
+    ctx.travelSec = (metrics and metrics.travelSec) or 0
+    ctx.travelMode = (metrics and metrics.travelMode) or "walk"
+    ctx.workSec = (metrics and metrics.workSec) or 45
+    if isMaxLevel or preset == "gold" then
+        local effChainC = totalCopper
+        ctx.rawXPS = effChainC / (6 * denom)
+        ctx.downstreamXP = downCopperSum / 6
+    else
+        local effXPWithChain = rawQuestXPSum + math.min(rawQuestXPSum * 0.35, nonGreyDown * 0.10)
+        ctx.rawXPS = effXPWithChain / denom
+        ctx.downstreamXP = nonGreyDown
+    end
+    ctx.questCount = math.max(1, (metrics and metrics.questCount) or 1)
+    ctx.turninCount = (metrics and metrics.turninCount) or 0
+    ctx.hasActiveWork = (metrics and metrics.hasActiveWork) == true
+    ctx.localLoopCount = cluster.localLoopCount or 0
+    ctx.sameZone = (fromPos and cluster.uiMapID and fromPos.uiMapID == cluster.uiMapID) or false
+    ctx.discoversNewFP = ClusterDiscoversNewFP(cluster, snapshot)
+    -- Keep intrinsic single-cluster Macro NN orthogonal to RankClusters' 2-hop Bellman corridor continuation.
+    ctx.bestNeighborXPS = 0
+    ctx.avgQuestLevel = (metrics and metrics.avgQuestLevel) or pLevel
+    ctx.decayUrgency = isMaxLevel and 0 or ((metrics and metrics.decayUrgency) or 0)
+    ctx.classOrTrainerUrgency = classUrg
+    ctx.profOrMountEcon = profMount
+    ctx.repOrDungeonSynergy = unlocksGate and 0.85 or (dungeonCount > 0 and 0.65 or (totalRep > 0 and 0.35 or 0))
+    ctx.modeIsGoldOrProf = (preset == "gold")
+    ctx.modeIsDungeon = (preset == "dungeons")
+    ctx.modeIsCompletionistOrRep = (preset == "completionist" or preset == "reputation")
+    ctx.isCrossContinent = (fromPos ~= nil and clustInst ~= fromInst)
+    ctx.inActiveChapter = (actChMap ~= nil and cluster.uiMapID == actChMap)
+    ctx.curZoneElig = (metrics and metrics.curZoneElig) or (collapsed and collapsed._activeZoneQuestCount) or (curZoneClusterCount * 2)
+    ctx.activeInCurZone = (metrics and metrics.activeInCurZone) or (collapsed and collapsed._activeInCurZoneCount) or 0
+    return ctx
 end
 
 function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collapsed, lockedRepReasonSet)
@@ -276,7 +441,7 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
             if dungeonNonTurninCount > 0 then return -1, travelSec end
             if allUnlocatable and turninCount == 0 then return -1, travelSec end
             if allRepeatable and not unlocksGate and not hasDirectBagProgress and turninCount == 0 then return -1, travelSec end
-            if ShouldExcludeDeferredOrGrey(cm, cqpEnabled, questCount, hasNonDeferredQuest, hasActiveWork, turninCount, hasGreyOnly, true, unlocksGate, hasCriticalClass, nonGreyDownstreamSum, totalXP, denom) then
+            if ShouldExcludeDeferredOrGrey(cm, cqpEnabled, questCount, hasNonDeferredQuest, hasActiveWork, turninCount, hasGreyOnly, true, unlocksGate, hasCriticalClass, nonGreyDownstreamSum, totalXP, denom, useCopperScoring, downCopperSum) then
                 return -1, travelSec
             end
             score = (totalXP + ((unlocksGate or hasDirectBagProgress) and 1500 or 0)) / denom
@@ -284,7 +449,7 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
             if dungeonNonTurninCount > 0 then return -1, travelSec end
             if allUnlocatable and turninCount == 0 then return -1, travelSec end
             if allRepeatable and not unlocksGate and not hasDirectBagProgress and turninCount == 0 then return -1, travelSec end
-            if ShouldExcludeDeferredOrGrey(cm, cqpEnabled, questCount, hasNonDeferredQuest, hasActiveWork, turninCount, hasGreyOnly, true, unlocksGate, hasCriticalClass, nonGreyDownstreamSum, totalXP, denom) then
+            if ShouldExcludeDeferredOrGrey(cm, cqpEnabled, questCount, hasNonDeferredQuest, hasActiveWork, turninCount, hasGreyOnly, true, unlocksGate, hasCriticalClass, nonGreyDownstreamSum, totalXP, denom, true, downCopperSum) then
                 return -1, travelSec
             end
             score = (totalCopper + ((unlocksGate or hasDirectBagProgress) and 15000 or 0)) / denom
@@ -294,7 +459,7 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
                 return -1, travelSec
             end
             if allRepeatable and not unlocksGate and not hasDirectBagProgress and turninCount == 0 then return -1, travelSec end
-            if ShouldExcludeDeferredOrGrey(cm, cqpEnabled, questCount, hasNonDeferredQuest, hasActiveWork, turninCount, hasGreyOnly, relevantDungeonCount == 0, unlocksGate, hasCriticalClass, nonGreyDownstreamSum, totalXP, denom) then
+            if ShouldExcludeDeferredOrGrey(cm, cqpEnabled, questCount, hasNonDeferredQuest, hasActiveWork, turninCount, hasGreyOnly, relevantDungeonCount == 0, unlocksGate, hasCriticalClass, nonGreyDownstreamSum, totalXP, denom, useCopperScoring, downCopperSum) then
                 return -1, travelSec
             end
             local dungeonBonus = relevantDungeonCount > 0 and 1.35 or 1.0
@@ -400,76 +565,59 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
         end
     end
 
-    -- Whole-World Macro Cluster Neural modulation (multi-mode v4 authority vs legacy v3)
+    -- Whole-World Macro Cluster Neural modulation (multi-mode v4+ authority; deferred in RankClusters so bestNeighborXPS is live)
     local ns = CR.Solver and CR.Solver.NeuralScorer
     local multiModeOk = (preset == "leveling" or preset == "gold" or preset == "dungeons" or preset == "completionist" or preset == "reputation")
-    if mode == "auto" and multiModeOk and not hasCriticalClass and ns and ns.IsMacroEnabled and ns:IsMacroEnabled(config) then
-        local discNewFP = false
-        local net = CR.Navigation and CR.Navigation.TravelNetwork
-        if snapshot and snapshot.knownFlightNodes and next(snapshot.knownFlightNodes) ~= nil and net and net.FLIGHT_NODES and cluster.centroid then
-            for id, fn in pairs(net.FLIGHT_NODES) do
-                if type(id) == "number" and not fn.druidOnly and not snapshot.knownFlightNodes[id]
-                    and fn.uiMapID == cluster.uiMapID and CR.IsFactionCompatible(fn.faction, snapshot.faction)
-                then
-                    if net.PlanarDistance and net:PlanarDistance(cluster.centroid, fn) <= 420 then
-                        discNewFP = true
-                        break
-                    end
-                end
+    local canMacroNeural = (mode == "auto" and multiModeOk and not hasCriticalClass and ns and ns.IsMacroEnabled and ns:IsMacroEnabled(config))
+    local macroMeta = nil
+    if canMacroNeural then
+        macroMeta = {
+            travelSec = travelSec,
+            travelMode = travelMode,
+            workSec = effWorkSec,
+            denom = denom,
+            rawQuestXPSum = rawQuestXPSum,
+            nonGreyDownstreamSum = nonGreyDownstreamSum,
+            totalCopper = totalCopper,
+            downCopperSum = downCopperSum,
+            questCount = math.max(1, questCount),
+            turninCount = turninCount,
+            hasActiveWork = hasActiveWork,
+            avgQuestLevel = questCount > 0 and (sumQuestLevel / questCount) or playerLevel,
+            decayUrgency = maxDecayUrgency,
+            hasCriticalClass = hasCriticalClass,
+            hasRecommendedClass = hasRecommendedClass,
+            hasMajorProf = hasMajorProf,
+            hasRecommendedProf = hasRecommendedProf,
+            unlocksGate = unlocksGate,
+            dungeonCount = dungeonCount,
+            totalRep = totalRep,
+            curZoneClusterCount = curZoneClusterCount,
+            curZoneElig = collapsed and collapsed._activeZoneQuestCount,
+            activeInCurZone = collapsed and collapsed._activeInCurZoneCount,
+            useCopperScoring = useCopperScoring,
+            effChainRate = useCopperScoring
+                and (totalCopper / (6 * math.max(10, effWorkSec)))
+                or ((rawQuestXPSum + math.min(rawQuestXPSum * 0.35, nonGreyDownstreamSum * 0.10)) / math.max(10, effWorkSec)),
+            effChainVal = useCopperScoring
+                and (totalCopper / 6)
+                or (rawQuestXPSum + math.min(rawQuestXPSum * 0.35, nonGreyDownstreamSum * 0.10)),
+        }
+        if not (collapsed and collapsed._deferMacroNeural == true) then
+            self:PopulateMacroFeatureContext(_macroCtx, cluster, fromPos, snapshot, config, collapsed, macroMeta)
+            local macroRegret = ns:ScoreMacroCluster(_macroCtx)
+            local mwVer = (CR.ModelWeights and CR.ModelWeights.version) or 0
+            local neuralMult
+            if mwVer >= 4 then
+                neuralMult = math.exp(ClampVal(-0.015 * macroRegret, -0.55, 0.55))
+            else
+                neuralMult = ClampVal(1.12 - 0.0045 * macroRegret, 0.88, 1.14)
             end
+            score = score * neuralMult
         end
-        local freeSlots = snapshot and snapshot.freeLogSlots
-        if freeSlots == nil and snapshot and snapshot.questLogCap then
-            freeSlots = math.max(0, (snapshot.questLogCap or 40) - (snapshot.questLogCount or 0))
-        end
-        _macroCtx.playerLevel = playerLevel
-        _macroCtx.freeSlots = freeSlots or 20
-        _macroCtx.travelSec = travelSec
-        _macroCtx.travelMode = travelMode
-        _macroCtx.workSec = effWorkSec
-        if isMaxLevel or preset == "gold" then
-            _macroCtx.rawXPS = totalCopper / (6 * denom)
-            _macroCtx.downstreamXP = downCopperSum / 6
-        else
-            _macroCtx.rawXPS = (rawQuestXPSum + 0.55 * nonGreyDownstreamSum) / denom
-            _macroCtx.downstreamXP = nonGreyDownstreamSum
-        end
-        _macroCtx.questCount = math.max(1, questCount)
-        _macroCtx.turninCount = turninCount
-        _macroCtx.hasActiveWork = hasActiveWork
-        _macroCtx.localLoopCount = cluster.localLoopCount or 0
-        _macroCtx.sameZone = (fromPos and cluster.uiMapID and fromPos.uiMapID == cluster.uiMapID) or false
-        _macroCtx.discoversNewFP = discNewFP
-        _macroCtx.bestNeighborXPS = 0
-        _macroCtx.avgQuestLevel = questCount > 0 and (sumQuestLevel / questCount) or playerLevel
-        _macroCtx.decayUrgency = isMaxLevel and 0 or maxDecayUrgency
-        _macroCtx.classOrTrainerUrgency = hasCriticalClass and 1.0 or (hasRecommendedClass and 0.72 or 0)
-        _macroCtx.profOrMountEcon = hasMajorProf and 0.90 or (hasRecommendedProf and 0.55 or 0)
-        _macroCtx.repOrDungeonSynergy = unlocksGate and 0.85 or ((dungeonCount or 0) > 0 and 0.65 or ((totalRep or 0) > 0 and 0.35 or 0))
-        _macroCtx.modeIsGoldOrProf = (preset == "gold")
-        _macroCtx.modeIsDungeon = (preset == "dungeons")
-        _macroCtx.modeIsCompletionistOrRep = (preset == "completionist" or preset == "reputation")
-        local fromInst = (fromPos and fromPos.instanceID) or 1
-        local clustInst = cluster.instanceID or fromInst
-        local stabPrev = config and config.stabilize and config.stabilize.prevPlan
-        local actCh = stabPrev and stabPrev.activeChapter
-        local actChMap = (actCh and actCh.uiMapID) or (fromPos and fromPos.uiMapID)
-        _macroCtx.isCrossContinent = (fromPos ~= nil and clustInst ~= fromInst)
-        _macroCtx.inActiveChapter = (actChMap ~= nil and cluster.uiMapID == actChMap)
-        _macroCtx.curZoneElig = (collapsed and collapsed._activeZoneQuestCount) or ((curZoneClusterCount or 0) * 2)
-        _macroCtx.activeInCurZone = (collapsed and collapsed._activeInCurZoneCount) or 0
-        local macroRegret = ns:ScoreMacroCluster(_macroCtx)
-        local mwVer = (CR.ModelWeights and CR.ModelWeights.version) or 0
-        local neuralMult
-        if mwVer >= 4 then
-            neuralMult = math.exp(ClampVal(-0.015 * macroRegret, -0.55, 0.55))
-        else
-            neuralMult = ClampVal(1.12 - 0.0045 * macroRegret, 0.88, 1.14)
-        end
-        score = score * neuralMult
     end
 
-    return score, travelSec, denom
+    return score, travelSec, denom, macroMeta
 end
 
 function Scoring:RankClusters(clusters, fromPos, snapshot, config, oracle, collapsed, maybeYield)
@@ -526,13 +674,14 @@ function Scoring:RankClusters(clusters, fromPos, snapshot, config, oracle, colla
 
     for _, cluster in ipairs(clusters or {}) do
         if maybeYield then maybeYield() end
-        local baseScore, travelSec, denom = self:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collapsed, lockedRepReasonSet)
+        local baseScore, travelSec, denom, macroMeta = self:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collapsed, lockedRepReasonSet)
         if baseScore >= 0 then
             local entry = {
                 cluster = cluster,
                 baseScore = baseScore,
                 travelSec = travelSec,
                 denom = denom,
+                macroMeta = macroMeta,
                 intrinsicReward = baseScore * denom,
                 workSec = math.max(5, denom - travelSec),
                 corridorBonus = 0,
@@ -554,10 +703,35 @@ function Scoring:RankClusters(clusters, fromPos, snapshot, config, oracle, colla
         return entries
     end
 
+    local speedYPS = (snapshot and type(snapshot.travelSpeedYPS) == "number" and snapshot.travelSpeedYPS > 1 and snapshot.travelSpeedYPS)
+        or (oracle and oracle.GROUND_SPEED_YPS) or 10.0
+    if speedYPS < 7.0 then speedYPS = 7.0 elseif speedYPS > 16.0 then speedYPS = 16.0 end
+
+    -- Record diagnostic bestNeighborDiagXPS (using >=45s work floor) without distorting intrinsic Macro NN score
+    for _, entry in ipairs(entries) do
+        local mm = entry.macroMeta
+        if mm then
+            local bestNbXPS = 0
+            for _, nb in ipairs(entry.cluster.neighbors or {}) do
+                local d = nb.distYards or math.huge
+                if d <= 950 then
+                    local eNb = byCluster[nb.cluster]
+                    local nbMeta = eNb and eNb.macroMeta
+                    if nbMeta and nbMeta.effChainVal then
+                        local hopXPS = nbMeta.effChainVal / math.max(45, (d / speedYPS) + math.max(45, nbMeta.workSec or 45))
+                        if hopXPS > bestNbXPS then bestNbXPS = hopXPS end
+                    end
+                end
+            end
+            mm.bestNeighborDiagXPS = bestNbXPS
+            mm.bestNeighborXPS = 0
+        end
+    end
+
     -- 2-hop non-backtracking discounted Bellman spatial-corridor continuation
     local GAMMA_1 = 0.38
     local GAMMA_2 = 0.16
-    local SPEED_YPS = 10.0
+    local SPEED_YPS = speedYPS
 
     for _, entry in ipairs(entries) do
         if maybeYield then maybeYield() end

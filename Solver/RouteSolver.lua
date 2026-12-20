@@ -1861,15 +1861,101 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
 
     local hsCtx = BuildHearthSimContext(snapshot)
     local boundaryNext = orderedNodes[limit + 1]
+    local workMemo = {}
+    local travelMemo1, travelMemo2 = {}, {}
+    local modeMemo1, modeMemo2 = {}, {}
+    local hubShareMemo = {}
+    local hubFarMemo = {}
+    local overlapMemo = {}
+    local hubSweepR = self.HUB_SWEEP_RADIUS_YARDS or 195
+    local function getWorkSec(n)
+        local v = workMemo[n]
+        if v == nil then
+            v = EffectiveNodeWorkSeconds(n, collapsed, snapshot)
+            workMemo[n] = v
+        end
+        return v
+    end
+    local function estTravelFast(cPos, loc, evalSnap)
+        local isHR = (evalSnap and evalSnap.hearthReady == true) or false
+        local tm = isHR and travelMemo1 or travelMemo2
+        local mm = isHR and modeMemo1 or modeMemo2
+        local row = tm[cPos]
+        if row then
+            local tv = row[loc]
+            if tv ~= nil then
+                return tv, mm[cPos][loc]
+            end
+        else
+            row = {}
+            tm[cPos] = row
+            mm[cPos] = {}
+        end
+        local t, mode = oracle:EstimateTravelSeconds(cPos, loc, evalSnap)
+        row[loc] = t
+        mm[cPos][loc] = mode
+        return t, mode
+    end
+    local function shareHubFast(a, b)
+        local row = hubShareMemo[a]
+        if row then
+            local v = row[b]
+            if v ~= nil then return v end
+        else
+            row = {}
+            hubShareMemo[a] = row
+        end
+        local v = LocationsShareHubOrNPC(a, b, 150)
+        row[b] = v
+        return v
+    end
+    local function farHubFast(a, b)
+        local row = hubFarMemo[a]
+        if row then
+            local v = row[b]
+            if v ~= nil then return v end
+        else
+            row = {}
+            hubFarMemo[a] = row
+        end
+        local v = LocationPairDistance(a, b) > hubSweepR
+        row[b] = v
+        return v
+    end
+    local function overlapFast(pQID, n)
+        local row = overlapMemo[pQID]
+        if row then
+            local v = row[n]
+            if v ~= nil then return v end
+        else
+            row = {}
+            overlapMemo[pQID] = row
+        end
+        local ovKind, wSave = self:ComputePickupObjectiveOverlap(graph.quests[pQID], n, graph)
+        local v = (ovKind and wSave > 0) and wSave or 0
+        row[n] = v
+        return v
+    end
+    local nodeLocSimple = {}
+    for k = 1, limit do
+        local nk = orderedNodes[k]
+        if nk then nodeLocSimple[nk] = NodeLocation(nk) or false end
+    end
+    if boundaryNext then nodeLocSimple[boundaryNext] = NodeLocation(boundaryNext) or false end
+    local pickupPosScratch = {}
+    local hubVisitsScratch = {}
+    local visitedTurninScratch = {}
+
     local function evaluatePrefixCost(seq)
-        local pickupPosByQID = {}
+        for pk in pairs(pickupPosScratch) do pickupPosScratch[pk] = nil end
+        local hasSeqPickups = false
         for idx = 1, limit do
             local n = seq[idx]
             if n and n.kind == "pickup" and n.questID then
-                pickupPosByQID[n.questID] = idx
+                pickupPosScratch[n.questID] = idx
+                hasSeqPickups = true
             end
         end
-        local hasSeqPickups = next(pickupPosByQID) ~= nil
 
         local total = 0
         local doubleFarmPenalty = 0
@@ -1878,42 +1964,42 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
         local simElapsed = 0
         local simHearthUsed = false
         local simReadyAt = hsCtx and hsCtx.initReadyAt or nil
-        local hubVisits = {}
+        for h = #hubVisitsScratch, 1, -1 do hubVisitsScratch[h] = nil end
         if startPos then
             for k = 1, limit do
                 local sk = seq[k]
                 if sk and (sk.kind == "pickup" or sk.kind == "turnin") then
-                    local sLoc = NodeLocation(sk)
+                    local sLoc = nodeLocSimple[sk]
                     if sLoc and LocationsShareHubOrNPC(startPos, sLoc, 110) then
-                        hubVisits[1] = { idx = 0, node = { kind = "hub_origin" }, loc = startPos }
+                        hubVisitsScratch[1] = { idx = 0, node = { kind = "hub_origin" }, loc = startPos }
                         break
                     end
                 end
             end
         end
-        local visitedTurninQIDs = {}
+        for vk in pairs(visitedTurninScratch) do visitedTurninScratch[vk] = nil end
         for idx = 1, limit do
             local n = seq[idx]
             local nextNode = (idx < limit) and seq[idx + 1] or boundaryNext
-            local nextHint = nextNode and NodeLocation(nextNode) or nil
+            local nextHint = nextNode and (nodeLocSimple[nextNode] or nil) or nil
             local loc = BestNodeLocation(n, cPos, nextHint, oracle, snapshot, graph) or cPos
             local evalSnap = snapshot
             if hsCtx then
                 hsCtx.stepSnap.hearthReady = (not simHearthUsed) and (simElapsed >= simReadyAt)
                 evalSnap = hsCtx.stepSnap
             end
-            local t, mode = oracle:EstimateTravelSeconds(cPos, loc, evalSnap)
+            local t, mode = estTravelFast(cPos, loc, evalSnap)
             if hsCtx and mode == "hearth" then
                 simHearthUsed = true
                 simReadyAt = simElapsed + hsCtx.cooldownDuration
             end
-            local workSec = EffectiveNodeWorkSeconds(n, collapsed, snapshot)
+            local workSec = getWorkSec(n)
             if hasSeqPickups and n.kind == "objective" and graph and graph.quests then
                 local bestOv = 0
-                for pQID, pIdx in pairs(pickupPosByQID) do
+                for pQID, pIdx in pairs(pickupPosScratch) do
                     if pIdx > idx then
-                        local ovKind, wSave = self:ComputePickupObjectiveOverlap(graph.quests[pQID], n, graph)
-                        if ovKind and wSave > bestOv then
+                        local wSave = overlapFast(pQID, n)
+                        if wSave > bestOv then
                             bestOv = wSave
                         end
                     end
@@ -1921,26 +2007,27 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
                 doubleFarmPenalty = doubleFarmPenalty + bestOv
             end
             if n and (n.kind == "turnin" or n.kind == "pickup") and loc then
-                for _, prevV in ipairs(hubVisits) do
-                    if LocationsShareHubOrNPC(prevV.loc, loc, 150) then
+                for hv = 1, #hubVisitsScratch do
+                    local prevV = hubVisitsScratch[hv]
+                    if shareHubFast(prevV.loc, loc) then
                         local leftHub = false
                         local hasUnlockedBetween = false
                         local nRec = n.questID and graph.quests and graph.quests[n.questID]
                         for m = prevV.idx + 1, idx - 1 do
                             local mid = seq[m]
                             if mid and (mid.kind == "objective" or mid.kind == "pickup") then
-                                local mLoc = NodeLocation(mid)
-                                if mLoc and LocationPairDistance(prevV.loc, mLoc) > (self.HUB_SWEEP_RADIUS_YARDS or 195) then
+                                local mLoc = nodeLocSimple[mid]
+                                if mLoc and farHubFast(prevV.loc, mLoc) then
                                     leftHub = true
                                 end
                             elseif mid and mid.kind == "turnin" and mid.questID and nRec and n.kind == "pickup" then
-                                if IsQuestNewlyUnlockedByTurnin(nRec, mid.questID, visitedTurninQIDs, snapshot, nil, graph.quests[mid.questID]) then
+                                if IsQuestNewlyUnlockedByTurnin(nRec, mid.questID, visitedTurninScratch, snapshot, nil, graph.quests[mid.questID]) then
                                     hasUnlockedBetween = true
                                 end
                             end
                             if mid and mid.kind == "pickup" and mid.questID and prevV.node.kind == "turnin" then
                                 local mRec = graph.quests and graph.quests[mid.questID]
-                                if mRec and IsQuestNewlyUnlockedByTurnin(mRec, prevV.node.questID, visitedTurninQIDs, snapshot, nil, graph.quests[prevV.node.questID]) then
+                                if mRec and IsQuestNewlyUnlockedByTurnin(mRec, prevV.node.questID, visitedTurninScratch, snapshot, nil, graph.quests[prevV.node.questID]) then
                                     hasUnlockedBetween = true
                                 end
                             end
@@ -1951,9 +2038,9 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
                         end
                     end
                 end
-                hubVisits[#hubVisits + 1] = { idx = idx, node = n, loc = loc }
+                hubVisitsScratch[#hubVisitsScratch + 1] = { idx = idx, node = n, loc = loc }
                 if n.kind == "turnin" and n.id then
-                    visitedTurninQIDs[n.id] = true
+                    visitedTurninScratch[n.id] = true
                 end
             end
             local tie = (n.kind == "turnin") and (-0.02 * (limit - idx)) or 0
@@ -1969,7 +2056,7 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
                     hsCtx.stepSnap.hearthReady = (not simHearthUsed) and (simElapsed >= simReadyAt)
                     evalSnap = hsCtx.stepSnap
                 end
-                total = total + oracle:EstimateTravelSeconds(cPos, bLoc, evalSnap)
+                total = total + estTravelFast(cPos, bLoc, evalSnap)
             end
         end
         return total + doubleFarmPenalty + hubRevisitPenalty, doubleFarmPenalty
@@ -2028,11 +2115,19 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
             if origHeadMode ~= "hearth" and origHeadSec <= 40 and newHeadSec >= 75 and newHeadSec >= (origHeadSec + 45) and candCost >= (bestCost - 120) then
                 return false
             end
+            if headKind == "turnin" and origHeadMode ~= "hearth" and origHeadSec <= 95
+                and newHeadSec >= 140
+                and (not newLoc or newLoc.uiMapID ~= startPos.uiMapID or newHeadSec >= (origHeadSec * 2.0))
+                and candCost >= (bestCost - 180)
+            then
+                return false
+            end
         end
         return true
     end
 
     local sopEvalCount, sopSkipCount = 0, 0
+    local candScratch = {}
     for _ = 1, maxPasses do
         local improved = false
 
@@ -2043,32 +2138,32 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
             for i = 1, limit - blockLen + 1 do
                 for ins = 1, remCount + 1 do
                     if ins ~= i then
-                        local cand = {}
                         local write = 1
                         local rIdx = 1
                         while rIdx <= limit or write <= limit do
                             if write == ins then
                                 for b = 0, blockLen - 1 do
-                                    cand[write] = orderedNodes[i + b]
+                                    candScratch[write] = orderedNodes[i + b]
                                     write = write + 1
                                 end
                             elseif rIdx >= i and rIdx < i + blockLen then
                                 rIdx = i + blockLen
                             elseif rIdx <= limit then
-                                cand[write] = orderedNodes[rIdx]
+                                candScratch[write] = orderedNodes[rIdx]
                                 write = write + 1
                                 rIdx = rIdx + 1
                             else
                                 break
                             end
                         end
-                        if #cand == limit and isPrefixPrecedenceValid(cand) then
-                            local candCost, candDF = evaluatePrefixCost(cand)
+                        for cc = limit + 1, #candScratch do candScratch[cc] = nil end
+                        if write - 1 == limit and isPrefixPrecedenceValid(candScratch) then
+                            local candCost, candDF = evaluatePrefixCost(candScratch)
                             sopEvalCount = sopEvalCount + 1
                             if maybeYield and (sopEvalCount % 2 == 0) then maybeYield() end
-                            if candCost < (bestCost - effectiveMinSave(cand)) and preservesLocalHead(cand, candCost, candDF) then
+                            if candCost < (bestCost - effectiveMinSave(candScratch)) and preservesLocalHead(candScratch, candCost, candDF) then
                                 for k = 1, limit do
-                                    orderedNodes[k] = cand[k]
+                                    orderedNodes[k] = candScratch[k]
                                 end
                                 bestCost = candCost
                                 bestDoubleFarm = candDF
@@ -2090,20 +2185,20 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
         if limit >= 4 then
             for i = 1, limit - 1 do
                 for j = i + 1, limit do
-                    local cand = {}
                     for k = 1, limit do
                         if k >= i and k <= j then
-                            cand[k] = orderedNodes[j - (k - i)]
+                            candScratch[k] = orderedNodes[j - (k - i)]
                         else
-                            cand[k] = orderedNodes[k]
+                            candScratch[k] = orderedNodes[k]
                         end
                     end
-                    if isPrefixPrecedenceValid(cand) then
-                        local candCost, candDF = evaluatePrefixCost(cand)
+                    for cc = limit + 1, #candScratch do candScratch[cc] = nil end
+                    if isPrefixPrecedenceValid(candScratch) then
+                        local candCost, candDF = evaluatePrefixCost(candScratch)
                         sopEvalCount = sopEvalCount + 1
-                        if candCost < (bestCost - effectiveMinSave(cand)) and preservesLocalHead(cand, candCost, candDF) then
+                        if candCost < (bestCost - effectiveMinSave(candScratch)) and preservesLocalHead(candScratch, candCost, candDF) then
                             for k = 1, limit do
-                                orderedNodes[k] = cand[k]
+                                orderedNodes[k] = candScratch[k]
                             end
                             bestCost = candCost
                             bestDoubleFarm = candDF
@@ -2152,21 +2247,25 @@ local function MarkNodeDone(doneTbl, node)
     end
 end
 
--- Compacts contiguous dense-hub runs of turn-ins and pickups so the player finishes every
--- turn-in and pickup at the current NPC (turn-ins first to free slots / unlock follow-ups)
--- before moving to the closest remaining NPC in the hub.
+-- Compacts dense-hub runs of turn-ins and pickups with:
+--  1) Pre-departure same-hub pull-forward (zero premature hub bounces for already-ready pickups),
+--  2) Per-NPC grouping (turn-ins first to free slots / unlock follow-ups, splitting only genuine
+--     intra-hub unlock revisits), and
+--  3) Exact Held-Karp subset DP (2..9 NPC groups) minimizing tour + exit-to-field distance.
 function RouteSolver:CompactHubNPCVisits(orderedNodes, startPos, collapsed, snapshot, opts)
     if type(orderedNodes) ~= "table" or #orderedNodes < 2 or not (collapsed and collapsed.graph) then
         return orderedNodes
     end
     local graph = collapsed.graph
-    local HUB_COMPACT_RADIUS = 160
+    local HUB_COMPACT_RADIUS = 175
+    local HUB_MAX_DIAMETER = 240
     local SAME_NPC_DIST = 12
     local hasExplicitCap = snapshot and type(snapshot.questLogCount) == "number" and type(snapshot.questLogCap) == "number"
     local logCap = hasExplicitCap and snapshot.questLogCap or 40
     local simLogCount = hasExplicitCap and snapshot.questLogCount or 0
     local simDone = {}
     local lockHeadQuestID = opts and opts.lockHeadQuestID or nil
+    local maybeYield = opts and opts.maybeYield or nil
 
     local function sameNPC(locA, locB)
         if not locA or not locB then return false end
@@ -2178,38 +2277,106 @@ function RouteSolver:CompactHubNPCVisits(orderedNodes, startPos, collapsed, snap
         return LocationPairDistance(locA, locB) <= SAME_NPC_DIST
     end
 
+    local function withinBatchDiameter(batchLocs, candLoc)
+        for b = 1, #batchLocs do
+            if LocationPairDistance(batchLocs[b], candLoc) > HUB_MAX_DIAMETER then
+                return false
+            end
+        end
+        return true
+    end
+
+    -- Work on a shallow copy so callers' input tables are never mutated
+    local workNodes = {}
+    for k = 1, #orderedNodes do
+        workNodes[k] = orderedNodes[k]
+    end
+
     local out = {}
     local curPos = startPos
     local i = 1
-    local n = #orderedNodes
-    while i <= n do
-        local first = orderedNodes[i]
+    while i <= #workNodes do
+        if maybeYield and (i % 6 == 0) then maybeYield() end
+        local first = workNodes[i]
         local firstLoc = first and NodeLocation(first) or nil
         if not first or (first.kind ~= "turnin" and first.kind ~= "pickup") or not firstLoc then
             out[#out + 1] = first
             if first then
                 MarkNodeDone(simDone, first)
-                local qd = QuestLogDelta(first, graph, snapshot)
-                simLogCount = simLogCount + qd
+                simLogCount = simLogCount + QuestLogDelta(first, graph, snapshot)
                 if firstLoc then curPos = firstLoc end
             end
             i = i + 1
         else
             local fInst = firstLoc.instanceID or 1
             local fMap = firstLoc.uiMapID
+            local batchLocs = { firstLoc }
             local j = i
-            while j + 1 <= n do
-                local nxt = orderedNodes[j + 1]
+            while j + 1 <= #workNodes do
+                local nxt = workNodes[j + 1]
                 local nLoc = nxt and NodeLocation(nxt) or nil
                 if nxt and (nxt.kind == "turnin" or nxt.kind == "pickup") and nLoc
                     and (nLoc.instanceID or 1) == fInst
                     and (not fMap or not nLoc.uiMapID or nLoc.uiMapID == fMap)
                     and LocationPairDistance(firstLoc, nLoc) <= HUB_COMPACT_RADIUS
+                    and withinBatchDiameter(batchLocs, nLoc)
                 then
                     j = j + 1
+                    batchLocs[#batchLocs + 1] = nLoc
                 else
                     break
                 end
+            end
+
+            -- Pass 1: Pre-departure same-hub pull-forward for non-contiguous satisfied pickups/turnins
+            local simBatchDone = {}
+            for dk, dv in pairs(simDone) do simBatchDone[dk] = dv end
+            local batchNetDelta = 0
+            local batchQIDs = {}
+            for k = i, j do
+                local bn = workNodes[k]
+                if bn then
+                    MarkNodeDone(simBatchDone, bn)
+                    batchNetDelta = batchNetDelta + QuestLogDelta(bn, graph, snapshot)
+                    if bn.questID then batchQIDs[bn.questID] = true end
+                end
+            end
+            local scanLimit = math.min(#workNodes, j + 14)
+            local k = j + 1
+            while k <= scanLimit do
+                if maybeYield then maybeYield() end
+                local cand = workNodes[k]
+                local cLoc = cand and NodeLocation(cand) or nil
+                if cand and (cand.kind == "pickup" or cand.kind == "turnin") and cLoc
+                    and (cLoc.instanceID or 1) == fInst
+                    and (not fMap or not cLoc.uiMapID or cLoc.uiMapID == fMap)
+                    and LocationPairDistance(firstLoc, cLoc) <= HUB_COMPACT_RADIUS
+                    and withinBatchDiameter(batchLocs, cLoc)
+                then
+                    local qd = QuestLogDelta(cand, graph, snapshot)
+                    local capOk = (not hasExplicitCap) or qd <= 0 or (simLogCount + batchNetDelta + qd) <= logCap
+                    local satOk = IsNodeSatisfied(cand, simBatchDone, graph, snapshot, collapsed)
+                    -- Never pull a turnin ahead of an intervening objective/pickup of the same quest
+                    if satOk and cand.kind == "turnin" and cand.questID then
+                        for m = j + 1, k - 1 do
+                            local mn = workNodes[m]
+                            if mn and mn.questID == cand.questID then
+                                satOk = false
+                                break
+                            end
+                        end
+                    end
+                    if satOk and capOk then
+                        table.remove(workNodes, k)
+                        j = j + 1
+                        table.insert(workNodes, j, cand)
+                        batchLocs[#batchLocs + 1] = cLoc
+                        MarkNodeDone(simBatchDone, cand)
+                        batchNetDelta = batchNetDelta + qd
+                        if cand.questID then batchQIDs[cand.questID] = true end
+                    end
+                end
+                k = k + 1
             end
 
             if j == i then
@@ -2220,96 +2387,330 @@ function RouteSolver:CompactHubNPCVisits(orderedNodes, startPos, collapsed, snap
                 i = i + 1
             else
                 local pending = {}
-                for k = i, j do
-                    pending[#pending + 1] = { node = orderedNodes[k], loc = NodeLocation(orderedNodes[k]), origIdx = k }
+                for pk = i, j do
+                    pending[#pending + 1] = { node = workNodes[pk], loc = NodeLocation(workNodes[pk]), origIdx = pk }
                 end
-                local curNpcLoc = nil
+                -- Determine outbound exit location for exit-aware DP
+                local exitLoc = nil
+                local afterNode = workNodes[j + 1]
+                if afterNode then
+                    local aLoc = NodeLocation(afterNode)
+                    if aLoc and (aLoc.instanceID or 1) == fInst and LocationPairDistance(firstLoc, aLoc) <= 2500 then
+                        exitLoc = aLoc
+                    end
+                end
+
+                local lockedFirst = nil
                 if i == 1 and lockHeadQuestID and pending[1].node.questID == lockHeadQuestID then
-                    local chosen = table.remove(pending, 1)
-                    out[#out + 1] = chosen.node
-                    MarkNodeDone(simDone, chosen.node)
-                    simLogCount = simLogCount + QuestLogDelta(chosen.node, graph, snapshot)
-                    curPos = chosen.loc or curPos
-                    curNpcLoc = chosen.loc
+                    lockedFirst = table.remove(pending, 1)
+                    out[#out + 1] = lockedFirst.node
+                    MarkNodeDone(simDone, lockedFirst.node)
+                    simLogCount = simLogCount + QuestLogDelta(lockedFirst.node, graph, snapshot)
+                    curPos = lockedFirst.loc or curPos
                 end
+                local lockedNpcLoc = lockedFirst and lockedFirst.loc or nil
 
-                local function hasPendingSameQuestPickup(qID)
-                    if not qID then return false end
-                    for p = 1, #pending do
-                        local pn = pending[p].node
-                        if pn and pn.questID == qID and pn.kind == "pickup" then
-                            return true
-                        end
+                -- Pass 2: Build per-NPC groups (turn-ins before pickups), splitting only genuine unlock revisits
+                local turninsByQID = {}
+                local pickupsByQID = {}
+                for p = 1, #pending do
+                    local pn = pending[p].node
+                    if pn.questID then
+                        if pn.kind == "turnin" then turninsByQID[pn.questID] = p end
+                        if pn.kind == "pickup" then pickupsByQID[pn.questID] = p end
                     end
-                    return false
                 end
 
-                while #pending > 0 do
-                    local eligible = {}
-                    local satNoCap = {}
-                    local allOrderOk = {}
-                    for p = 1, #pending do
-                        local entry = pending[p]
-                        local cand = entry.node
-                        local orderOk = not (cand.kind == "turnin" and hasPendingSameQuestPickup(cand.questID))
-                        if orderOk then
-                            allOrderOk[#allOrderOk + 1] = p
-                            if IsNodeSatisfied(cand, simDone, graph, snapshot, collapsed) then
-                                satNoCap[#satNoCap + 1] = p
-                                local qd = QuestLogDelta(cand, graph, snapshot)
-                                if not (hasExplicitCap and qd > 0 and (simLogCount + qd) > logCap) then
-                                    eligible[#eligible + 1] = p
+                -- Determine which pending entries are unlocked by another pending turnin in this batch
+                local entryPrereqs = {}
+                for p = 1, #pending do
+                    entryPrereqs[p] = {}
+                    local entry = pending[p]
+                    local cand = entry.node
+                    if cand.kind == "turnin" and cand.questID and pickupsByQID[cand.questID] then
+                        entryPrereqs[p][#entryPrereqs[p] + 1] = pickupsByQID[cand.questID]
+                    end
+                    if cand.kind == "pickup" and cand.questID then
+                        local pRec = graph.quests and graph.quests[cand.questID]
+                        if pRec then
+                            for tQID, tIdx in pairs(turninsByQID) do
+                                if tQID ~= cand.questID and IsQuestNewlyUnlockedByTurnin(pRec, tQID, simDone, snapshot, nil, graph.quests and graph.quests[tQID]) then
+                                    entryPrereqs[p][#entryPrereqs[p] + 1] = tIdx
                                 end
                             end
                         end
                     end
-                    local pool = (#eligible > 0 and eligible) or (#satNoCap > 0 and satNoCap) or allOrderOk
-                    if #pool == 0 then
-                        pool = {}
-                        for p = 1, #pending do pool[p] = p end
-                    end
+                end
 
-                    -- 1) Stay at current NPC first (turn-ins before pickups, then original order)
-                    local bestPickIdx = nil
-                    if curNpcLoc then
-                        local bestKindRank = 99
-                        local bestOrig = 1e9
-                        for _, p in ipairs(pool) do
-                            local entry = pending[p]
-                            if sameNPC(curNpcLoc, entry.loc) then
-                                local kRank = (entry.node.kind == "turnin") and 1 or 2
-                                if kRank < bestKindRank or (kRank == bestKindRank and entry.origIdx < bestOrig) then
-                                    bestKindRank = kRank
-                                    bestOrig = entry.origIdx
-                                    bestPickIdx = p
+                local groups = {}
+                local entryGroup = {}
+                local function assignToGroup(entry, loc, isPost)
+                    for gi = 1, #groups do
+                        local g = groups[gi]
+                        if g.isPost == isPost and sameNPC(g.loc, loc) then
+                            g.items[#g.items + 1] = entry
+                            return gi
+                        end
+                    end
+                    local gi = #groups + 1
+                    groups[gi] = { loc = loc, items = { entry }, isPost = isPost, delta = 0 }
+                    return gi
+                end
+                for p = 1, #pending do
+                    local entry = pending[p]
+                    local isPost = (#entryPrereqs[p] > 0)
+                    -- Only split into post group if a prereq belongs to a DIFFERENT NPC
+                    if isPost then
+                        local diffNPC = false
+                        for _, pr in ipairs(entryPrereqs[p]) do
+                            if not sameNPC(entry.loc, pending[pr].loc) then
+                                diffNPC = true
+                                break
+                            end
+                        end
+                        if not diffNPC then isPost = false end
+                    end
+                    entryGroup[p] = assignToGroup(entry, entry.loc, isPost)
+                end
+
+                -- Sort items inside each group: same-quest pickup before turn-in; otherwise turn-ins before pickups, then original order
+                for gi = 1, #groups do
+                    local g = groups[gi]
+                    local hasSameGroupPickup = {}
+                    for _, it in ipairs(g.items) do
+                        if it.node.kind == "pickup" and it.node.questID then
+                            hasSameGroupPickup[it.node.questID] = true
+                        end
+                    end
+                    table.sort(g.items, function(a, b)
+                        local aq, bq = a.node.questID, b.node.questID
+                        if aq and aq == bq then
+                            local oa = (a.node.kind == "pickup") and 1 or ((a.node.kind == "objective") and 2 or 3)
+                            local ob = (b.node.kind == "pickup") and 1 or ((b.node.kind == "objective") and 2 or 3)
+                            if oa ~= ob then return oa < ob end
+                        end
+                        -- Defer a turnin whose pickup is in this same NPC group behind all slot-freeing turnins
+                        local ka = (a.node.kind == "turnin") and (aq and hasSameGroupPickup[aq] and 3 or 1) or 2
+                        local kb = (b.node.kind == "turnin") and (bq and hasSameGroupPickup[bq] and 3 or 1) or 2
+                        if ka ~= kb then return ka < kb end
+                        return a.origIdx < b.origIdx
+                    end)
+                    local dSum = 0
+                    local dPeak = 0
+                    for _, it in ipairs(g.items) do
+                        dSum = dSum + QuestLogDelta(it.node, graph, snapshot)
+                        if dSum > dPeak then dPeak = dSum end
+                    end
+                    g.delta = dSum
+                    g.peakDelta = dPeak
+                end
+
+                local m = #groups
+                local chosenOrder = nil
+                if m >= 2 and m <= 9 then
+                    -- Build integer bitmasks (pure Lua 5.1, no bitwise operators)
+                    local pow2 = {}
+                    for gi = 1, m do pow2[gi] = 2 ^ (gi - 1) end
+                    local fullMask = (2 ^ m) - 1
+                    local prereqMask = {}
+                    for gi = 1, m do prereqMask[gi] = 0 end
+                    for p = 1, #pending do
+                        local gi = entryGroup[p]
+                        for _, pr in ipairs(entryPrereqs[p]) do
+                            local gp = entryGroup[pr]
+                            if gp and gp ~= gi then
+                                local bit = pow2[gp]
+                                if math.floor(prereqMask[gi] / bit) % 2 == 0 then
+                                    prereqMask[gi] = prereqMask[gi] + bit
                                 end
                             end
                         end
                     end
 
-                    -- 2) Otherwise move to closest remaining NPC (small -2 yd tie-break for turnin over pickup)
-                    if not bestPickIdx then
-                        local bestScore = math.huge
-                        local bestOrig = 1e9
-                        for _, p in ipairs(pool) do
-                            local entry = pending[p]
-                            local d = (curPos and entry.loc) and LocationPairDistance(curPos, entry.loc) or 0
-                            local tie = (entry.node.kind == "turnin") and -2 or 0
-                            local sc = d + tie
-                            if sc < bestScore - 1e-4 or (math.abs(sc - bestScore) <= 1e-4 and entry.origIdx < bestOrig) then
-                                bestScore = sc
-                                bestOrig = entry.origIdx
-                                bestPickIdx = p
+                    local function isSubset(sub, set)
+                        local rem = sub
+                        for gi = 1, m do
+                            local b = pow2[gi]
+                            if math.floor(rem / b) % 2 == 1 then
+                                if math.floor(set / b) % 2 == 0 then return false end
+                            end
+                        end
+                        return true
+                    end
+
+                    local distMat = {}
+                    local startDist = {}
+                    local exitDist = {}
+                    for a = 1, m do
+                        startDist[a] = (curPos and groups[a].loc) and LocationPairDistance(curPos, groups[a].loc) or 0
+                        -- Small preference to stay at locked head NPC when present
+                        if lockedNpcLoc and sameNPC(lockedNpcLoc, groups[a].loc) then
+                            startDist[a] = startDist[a] - 1000
+                        end
+                        exitDist[a] = (exitLoc and groups[a].loc) and (0.90 * LocationPairDistance(groups[a].loc, exitLoc)) or 0
+                        distMat[a] = {}
+                        for b = 1, m do
+                            distMat[a][b] = (a == b) and 0 or LocationPairDistance(groups[a].loc, groups[b].loc)
+                        end
+                    end
+
+                    local INF = 1e18
+                    local dp = {}
+                    local parent = {}
+                    local logAtMask = { [0] = simLogCount }
+                    for mask = 1, fullMask do
+                        for gi = 1, m do
+                            local b = pow2[gi]
+                            if math.floor(mask / b) % 2 == 1 then
+                                logAtMask[mask] = logAtMask[mask - b] + groups[gi].delta
+                                break
                             end
                         end
                     end
 
-                    local chosen = table.remove(pending, bestPickIdx)
-                    out[#out + 1] = chosen.node
-                    MarkNodeDone(simDone, chosen.node)
-                    simLogCount = simLogCount + QuestLogDelta(chosen.node, graph, snapshot)
-                    curPos = chosen.loc or curPos
-                    curNpcLoc = chosen.loc
+                    for gi = 1, m do
+                        if prereqMask[gi] == 0 then
+                            local mask = pow2[gi]
+                            local capOk = (not hasExplicitCap) or groups[gi].peakDelta <= 0 or (simLogCount + groups[gi].peakDelta) <= logCap
+                            if capOk then
+                                dp[mask * 16 + gi] = startDist[gi]
+                            end
+                        end
+                    end
+
+                    for mask = 1, fullMask do
+                        if maybeYield and (mask % 64 == 0) then maybeYield() end
+                        local baseLog = logAtMask[mask]
+                        for last = 1, m do
+                            local cVal = dp[mask * 16 + last]
+                            if cVal and cVal < INF then
+                                for nxt = 1, m do
+                                    local b = pow2[nxt]
+                                    if math.floor(mask / b) % 2 == 0 and isSubset(prereqMask[nxt], mask) then
+                                        local nMask = mask + b
+                                        local capOk = (not hasExplicitCap) or groups[nxt].peakDelta <= 0 or (baseLog + groups[nxt].peakDelta) <= logCap
+                                        if capOk then
+                                            local nVal = cVal + distMat[last][nxt]
+                                            local keyN = nMask * 16 + nxt
+                                            if not dp[keyN] or nVal < dp[keyN] then
+                                                dp[keyN] = nVal
+                                                parent[keyN] = last
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+
+                    local bestLast, bestTotal = nil, INF
+                    for last = 1, m do
+                        local v = dp[fullMask * 16 + last]
+                        if v then
+                            local tot = v + exitDist[last]
+                            if tot < bestTotal then
+                                bestTotal = tot
+                                bestLast = last
+                            end
+                        end
+                    end
+
+                    if bestLast then
+                        chosenOrder = {}
+                        local curMask, curLast = fullMask, bestLast
+                        while curLast do
+                            chosenOrder[#chosenOrder + 1] = curLast
+                            local prevLast = parent[curMask * 16 + curLast]
+                            curMask = curMask - pow2[curLast]
+                            curLast = prevLast
+                        end
+                        -- Reverse in place
+                        local lo, hi = 1, #chosenOrder
+                        while lo < hi do
+                            chosenOrder[lo], chosenOrder[hi] = chosenOrder[hi], chosenOrder[lo]
+                            lo = lo + 1
+                            hi = hi - 1
+                        end
+                    end
+                end
+
+                if chosenOrder then
+                    for _, gi in ipairs(chosenOrder) do
+                        local g = groups[gi]
+                        for _, entry in ipairs(g.items) do
+                            out[#out + 1] = entry.node
+                            MarkNodeDone(simDone, entry.node)
+                            simLogCount = simLogCount + QuestLogDelta(entry.node, graph, snapshot)
+                            curPos = entry.loc or curPos
+                        end
+                    end
+                else
+                    -- Greedy fallback for > 9 NPC groups or cyclic/tight-cap batches
+                    local curNpcLoc = lockedNpcLoc
+                    local function hasPendingSameQuestPickup(qID)
+                        if not qID then return false end
+                        for p = 1, #pending do
+                            local pn = pending[p].node
+                            if pn and pn.questID == qID and pn.kind == "pickup" then
+                                return true
+                            end
+                        end
+                        return false
+                    end
+                    while #pending > 0 do
+                        local eligible, satNoCap, allOrderOk = {}, {}, {}
+                        for p = 1, #pending do
+                            local entry = pending[p]
+                            local cand = entry.node
+                            local orderOk = not (cand.kind == "turnin" and hasPendingSameQuestPickup(cand.questID))
+                            if orderOk then
+                                allOrderOk[#allOrderOk + 1] = p
+                                if IsNodeSatisfied(cand, simDone, graph, snapshot, collapsed) then
+                                    satNoCap[#satNoCap + 1] = p
+                                    local qd = QuestLogDelta(cand, graph, snapshot)
+                                    if not (hasExplicitCap and qd > 0 and (simLogCount + qd) > logCap) then
+                                        eligible[#eligible + 1] = p
+                                    end
+                                end
+                            end
+                        end
+                        local pool = (#eligible > 0 and eligible) or (#satNoCap > 0 and satNoCap) or allOrderOk
+                        if #pool == 0 then
+                            pool = {}
+                            for p = 1, #pending do pool[p] = p end
+                        end
+                        local bestPickIdx = nil
+                        if curNpcLoc then
+                            local bestKindRank, bestOrig = 99, 1e9
+                            for _, p in ipairs(pool) do
+                                local entry = pending[p]
+                                if sameNPC(curNpcLoc, entry.loc) then
+                                    local kRank = (entry.node.kind == "turnin") and 1 or 2
+                                    if kRank < bestKindRank or (kRank == bestKindRank and entry.origIdx < bestOrig) then
+                                        bestKindRank, bestOrig, bestPickIdx = kRank, entry.origIdx, p
+                                    end
+                                end
+                            end
+                        end
+                        if not bestPickIdx then
+                            local bestScore, bestOrig = math.huge, 1e9
+                            for _, p in ipairs(pool) do
+                                local entry = pending[p]
+                                local d = (curPos and entry.loc) and LocationPairDistance(curPos, entry.loc) or 0
+                                local tie = (entry.node.kind == "turnin") and -2 or 0
+                                local sc = d + tie
+                                if sc < bestScore - 1e-4 or (math.abs(sc - bestScore) <= 1e-4 and entry.origIdx < bestOrig) then
+                                    bestScore, bestOrig, bestPickIdx = sc, entry.origIdx, p
+                                end
+                            end
+                        end
+                        local chosen = table.remove(pending, bestPickIdx)
+                        out[#out + 1] = chosen.node
+                        MarkNodeDone(simDone, chosen.node)
+                        simLogCount = simLogCount + QuestLogDelta(chosen.node, graph, snapshot)
+                        curPos = chosen.loc or curPos
+                        curNpcLoc = chosen.loc
+                    end
                 end
                 i = j + 1
             end
@@ -4654,7 +5055,8 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
         local wHeadPos = (net and net.ToWorldPos and net:ToWorldPos(initialPos)) or initialPos
         local curInst = (wHeadPos and wHeadPos.instanceID) or 1
-        local hasPrebuiltGeo = geoGraph and geoGraph.IsAvailable and geoGraph:IsAvailable(curInst, initialPos and initialPos.uiMapID)
+        local isUnifiedNav = (oracle and oracle.IsUnifiedMetricActive and oracle:IsUnifiedMetricActive(curInst)) == true
+        local hasPrebuiltGeo = (not isUnifiedNav) and geoGraph and geoGraph.IsAvailable and geoGraph:IsAvailable(curInst, initialPos and initialPos.uiMapID) or false
         local hasLiveGeo = tp and tp.MeasureGeodesicWalkYards and tp.IsAvailable and tp:IsAvailable(curInst)
         if not (snapshot and snapshot.onTaxi)
             and (hasPrebuiltGeo or hasLiveGeo)
@@ -4666,6 +5068,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             local emptyDone = {}
             local bestKnownGeoYards = math.huge
             local initSnap = rolloutHearthCtx and rolloutHearthCtx.stepSnap or snapshot
+            local probeMaxYards = isUnifiedNav and 240 or self.GEODESIC_PROBE_MAX_YARDS
             local scanCount = 0
             for _, node in ipairs(candidateNodes) do
                 scanCount = scanCount + 1
@@ -4678,7 +5081,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                         local wLoc = (net and net.ToWorldPos and net:ToWorldPos(loc)) or loc
                         local locInst = (wLoc and wLoc.instanceID) or curInst
                         local dYards = LocationPairDistance(initialPos, loc)
-                        if locInst == curInst and dYards <= self.GEODESIC_PROBE_MAX_YARDS then
+                        if locInst == curInst and dYards <= probeMaxYards then
                             local cachedGeo = oracle:LookupGeodesicWalkYards(wHeadPos, wLoc)
                             if type(cachedGeo) == "number" and cachedGeo > 0 then
                                 if cachedGeo < bestKnownGeoYards then
@@ -4781,7 +5184,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             setProgress(0.26)
             probePhase = "live"
             local skipLiveHeadProbes = (hasPrebuiltGeo == true)
-            local limit = math.min(#probeCands, self.MAX_GEODESIC_HEAD_PROBES or 18)
+            local limit = math.min(#probeCands, isUnifiedNav and 8 or (self.MAX_GEODESIC_HEAD_PROBES or 18))
             curProbeLimit = math.max(1, limit)
             if not skipLiveHeadProbes then
                 for pi = 1, limit do
@@ -4831,6 +5234,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         local useNeuralPolicy = (not isTurninAll) and (not isTargetedRepMode) and neuralScorer and neuralScorer.IsEnabled and neuralScorer:IsEnabled(config)
         local useNeuralFastPath = useNeuralPolicy and ((CR.ModelWeights and CR.ModelWeights.version or 0) >= 4)
         local beamRunnerUpId = nil
+        local beamRunnerUpGap = math.huge
         local neuralCtx = useNeuralPolicy and {} or nil
 
         -- Precompute sparse static overlap & unlock adjacency tables across candidateNodes
@@ -5408,6 +5812,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
 
                             -- Intra-zone Hearthstone opportunity cost while active non-hub field objectives or ready turn-ins remain
                             local hearthBlockedInZone = false
+                            local hearthOppPen = 0
                             if mode == "hearth" and loc and rCurPos and loc.uiMapID ~= nil and rCurPos.uiMapID == loc.uiMapID then
                                 local hubGuard = math.max(self.HUB_BATCH_RADIUS_YARDS or 85, 260)
                                 local hasSameZoneReadyTurnin = false
@@ -5417,7 +5822,8 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                         local isReadyTurnin = false
                                         local isActiveObj = false
                                         if other.kind == "objective" then
-                                            isActiveObj = snapshot and snapshot.activeQuests and snapshot.activeQuests[other.questID] ~= nil
+                                            isActiveObj = (snapshot and snapshot.activeQuests and snapshot.activeQuests[other.questID] ~= nil)
+                                                or (doneNodes and doneNodes["pickup:" .. tostring(other.questID)] == true)
                                         elseif other.kind == "turnin" then
                                             local aq = snapshot and snapshot.activeQuests and snapshot.activeQuests[other.questID]
                                             if aq ~= nil then
@@ -5438,22 +5844,26 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                         if isReadyTurnin or isActiveObj then
                                             local oLoc = BestNodeLocation(other, rCurPos, nil, oracle, evalSnap, collapsed.graph)
                                             if oLoc and oLoc.uiMapID == loc.uiMapID and LocationPairDistance(oLoc, loc) > hubGuard then
-                                                if isReadyTurnin then
-                                                    hasSameZoneReadyTurnin = true
-                                                    break
-                                                else
-                                                    hasSameZoneActiveObj = true
+                                                local tripSnap = noHearthSnap or evalSnap
+                                                local tOut = oracle:EstimateTravelSeconds(loc, oLoc, tripSnap) or 0
+                                                local tBack = oracle:EstimateTravelSeconds(oLoc, loc, tripSnap) or 0
+                                                local tDirect = oracle:EstimateTravelSeconds(rCurPos, oLoc, tripSnap) or 0
+                                                local oppLoss = (tOut + tBack) - tDirect
+                                                if oppLoss > 20 or isReadyTurnin then
+                                                    hearthBlockedInZone = true
+                                                    local baseP = isReadyTurnin and ((snapshot and snapshot.flavor == "retail") and 55 or 95)
+                                                        or ((snapshot and snapshot.flavor == "retail") and 35 or 65)
+                                                    local pen = math.min(240, math.max(baseP, oppLoss))
+                                                    if pen > hearthOppPen then hearthOppPen = pen end
+                                                    if isReadyTurnin then
+                                                        hasSameZoneReadyTurnin = true
+                                                    else
+                                                        hasSameZoneActiveObj = true
+                                                    end
                                                 end
                                             end
                                         end
                                     end
-                                end
-                                if hasSameZoneReadyTurnin then
-                                    cost = cost + ((snapshot and snapshot.flavor == "retail") and 50 or 95)
-                                    hearthBlockedInZone = true
-                                elseif hasSameZoneActiveObj then
-                                    cost = cost + ((snapshot and snapshot.flavor == "retail") and 25 or 45)
-                                    hearthBlockedInZone = true
                                 end
                             end
 
@@ -5558,7 +5968,10 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                 neuralCtx.activeNearFocus = (not suppressAreaN and node.kind == "objective" and holdbackPenalty == 0 and t <= 35 and (dCur <= 155 or t <= 18))
                                 neuralCtx.activeMidFocus = (not suppressAreaN and node.kind == "objective" and holdbackPenalty == 0 and isActQ and t <= 60 and (dCur <= 400 or t <= 40))
                                 neuralCtx.freeSlots = simFreeN
-                                neuralCtx.xpEfficiencyRatio = (qRec and (qRec.rewardXP or (pLvl * 110)) or pLvl * 110) / math.max(1000, pLvl * 120)
+                                local isGoldModeN = (config and (config.autoPreset == "gold" or (CR.Config and CR.Config.IsMaxLevel and CR.Config:IsMaxLevel(snapshot)))) == true
+                                neuralCtx.xpEfficiencyRatio = isGoldModeN
+                                    and (((qRec and cmRoll and cmRoll.ComputeEffectiveQuestCopper and cmRoll:ComputeEffectiveQuestCopper(qRec, pLvl, snapshot)) or (pLvl * 200)) / math.max(1000, pLvl * 250))
+                                    or (((qRec and type(qRec.rewardXP) == "number" and qRec.rewardXP > 0) and qRec.rewardXP or (pLvl * 110)) / math.max(1000, pLvl * 120))
                                 neuralCtx.decayUrgency = (dLvl == -5 or (dLvl == -4 and ((snapshot and snapshot.xpPct) or 0) >= 0.75)) and 1 or (dLvl == -4 and 0.5 or 0)
                                 neuralCtx.intraZoneHearthBlocked = hearthBlockedInZone
                                 neuralCtx.classUrgency = cUrg
@@ -5570,7 +5983,9 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                 if node.kind == "objective" and isActQ and qProg >= 0.45 then
                                     wsptCredit = -math.min(35, qProg * 36)
                                 end
-                                cost = 0.60 * neuralRegret + 0.40 * heuristicBase + wsptCredit
+                                cost = 0.60 * neuralRegret + 0.40 * heuristicBase + wsptCredit + hearthOppPen
+                            else
+                                cost = cost + hearthOppPen
                             end
                             if #seq == 0 and forcedFirstId and node.id == forcedFirstId then
                                 cost = cost - 100000
@@ -5595,6 +6010,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                     and (secondCost - bestCost) <= 5.0 and remaining[secondIdx]
                 then
                     beamRunnerUpId = remaining[secondIdx].id
+                    beamRunnerUpGap = secondCost - bestCost
                 end
                 return bestIdx, bestLoc, bestTravel, bestMode
             end
@@ -5639,7 +6055,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                 local chosenLoc = bestLoc or BestNodeLocation(chosen, rCurPos, nil, oracle, evalSnap, collapsed.graph)
                 if chosenLoc then rCurPos = chosenLoc end
                 if (#seq % 3 == 0) then maybeYield() end
-                local stepPrebuiltGeo = geoGraph and geoGraph.IsAvailable and geoGraph:IsAvailable(curInst, rCurPos and rCurPos.uiMapID)
+                local stepPrebuiltGeo = (not isUnifiedNav) and geoGraph and geoGraph.IsAvailable and geoGraph:IsAvailable(curInst, rCurPos and rCurPos.uiMapID) or false
                 if not (snapshot and snapshot.onTaxi)
                     and (hasLiveGeo or stepPrebuiltGeo)
                     and oracle and oracle.RecordGeodesicWalkYards
@@ -5651,6 +6067,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                     local wFromStep = (net and net.ToWorldPos and net:ToWorldPos(rCurPos)) or rCurPos
                     local stepCands = {}
                     local stepBucket = {}
+                    local stepMaxYards = isUnifiedNav and 240 or self.GEODESIC_PROBE_MAX_YARDS
                     for _, remNode in ipairs(remaining) do
                         if IsNodeSatisfied(remNode, doneNodes, collapsed.graph, snapshot, collapsed) then
                             local candLoc = BestNodeLocation(remNode, rCurPos, nil, oracle, noHearthSnap, collapsed.graph)
@@ -5658,7 +6075,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                 local wCand = (net and net.ToWorldPos and net:ToWorldPos(candLoc)) or candLoc
                                 local cInst = (wCand and wCand.instanceID) or curInst
                                 local dCand = LocationPairDistance(rCurPos, candLoc)
-                                if cInst == curInst and dCand <= self.GEODESIC_PROBE_MAX_YARDS
+                                if cInst == curInst and dCand <= stepMaxYards
                                     and oracle:LookupGeodesicWalkYards(wFromStep, wCand) == nil
                                 then
                                     local estSec = oracle:EstimateTravelSeconds(rCurPos, candLoc, noHearthSnap) or math.huge
@@ -5713,8 +6130,10 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         local seq1, hearthIdx1 = runRollout(false, 0.44, 0.72)
         local orderedNodes = seq1
 
-        -- 2-Beam Neural Connected-Graph Rollout: when top-2 initial candidates are close (<=5s), compare full tour cost
-        if useNeuralPolicy and (not useNeuralFastPath) and beamRunnerUpId and #seq1 >= 4 and #candidateNodes <= 28 then
+        -- 2-Beam Neural Connected-Graph Rollout: when top-2 initial candidates are close, compare full tour cost
+        if useNeuralPolicy and beamRunnerUpId and #seq1 >= 4
+            and ((not useNeuralFastPath and #candidateNodes <= 28) or (beamRunnerUpGap <= 1.2 and #candidateNodes <= 14))
+        then
             local seqBeam, hBeam = runRollout(false, 0.72, 0.76, beamRunnerUpId)
             if #seqBeam == #seq1 and seqBeam[1] and seq1[1] and seqBeam[1].id ~= seq1[1].id then
                 local function evalFastTour(seq)
@@ -5759,7 +6178,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         local sameMapBind = hsBindPos and initialPos and initialPos.uiMapID ~= nil
             and (hsBindPos.uiMapID == nil or hsBindPos.uiMapID == initialPos.uiMapID)
         if rolloutHearthCtx and snapshot and snapshot.hearthReady == true
-            and hearthIdx1 ~= nil and (not useNeuralFastPath or hearthIdx1 == 1) and sameMapBind
+            and hearthIdx1 ~= nil and ((not useNeuralFastPath and hearthIdx1 <= 6) or hearthIdx1 <= 2) and sameMapBind
             and not isTurninAll and not (config and config.mode == "dungeon_prep")
             and #seq1 >= 3 and #candidateNodes <= 140
         then
@@ -5862,8 +6281,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                     otherNodes[#otherNodes + 1] = node
                 end
             end
-            local polishOpts = useNeuralFastPath and { windowLimit = 6, maxBlock = 2, maxPasses = 1, lockHeadQuestID = autoPrioID }
-                or (autoPrioID and { lockHeadQuestID = autoPrioID } or nil)
+            local polishOpts = { windowLimit = 14, maxBlock = 3, maxPasses = 2, lockHeadQuestID = autoPrioID }
             if #prefNodes > 1 then
                 prefNodes = self:PolishOrderWith2Opt(prefNodes, initialPos, collapsed, snapshot, oracle, maybeYield, polishOpts)
             end
@@ -5877,15 +6295,22 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             orderedNodes = combined
             setProgress(0.88)
         else
-            local polishOpts = useNeuralFastPath and { windowLimit = 6, maxBlock = 2, maxPasses = 1, lockHeadQuestID = autoPrioID }
-                or (autoPrioID and { lockHeadQuestID = autoPrioID } or nil)
-            orderedNodes = self:PolishOrderWith2Opt(orderedNodes, initialPos, collapsed, snapshot, oracle, maybeYield, polishOpts)
-            setProgress(0.88)
             orderedNodes = self:WeaveEnRouteTurninsAndPickups(orderedNodes, initialPos, collapsed, snapshot, config, oracle, {
                 isStabilize = false,
                 maybeYield = maybeYield,
                 closureSet = closureSet,
             })
+            if self.CompactHubNPCVisits and #orderedNodes >= 2 then
+                orderedNodes = self:CompactHubNPCVisits(orderedNodes, initialPos, collapsed, snapshot, {
+                    lockHeadQuestID = autoPrioID,
+                    maybeYield = maybeYield,
+                })
+            end
+            setProgress(0.88)
+            local polishOpts = useNeuralFastPath
+                and { windowLimit = 8, maxBlock = 2, maxPasses = 1, lockHeadQuestID = autoPrioID }
+                or { windowLimit = 14, maxBlock = 3, maxPasses = 2, lockHeadQuestID = autoPrioID }
+            orderedNodes = self:PolishOrderWith2Opt(orderedNodes, initialPos, collapsed, snapshot, oracle, maybeYield, polishOpts)
             setProgress(0.90)
         end
         if oracle and initialPos and #orderedNodes >= 1 then
@@ -5897,10 +6322,35 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         if self.CompactHubNPCVisits and #orderedNodes >= 2 then
             orderedNodes = self:CompactHubNPCVisits(orderedNodes, initialPos, collapsed, snapshot, {
                 lockHeadQuestID = autoPrioID,
+                maybeYield = maybeYield,
             })
         end
         setProgress(0.92)
         job.stage = "finalize"
+
+        orderedNodes = self:MergeColocatedObjectives(orderedNodes)
+
+        local timedQuestAlert = nil
+        if self.EnforceTimedQuestDeadlines then
+            local stabCfgT = config and config.stabilize
+            local sqLookT, snLookT, saqLookT = nil, nil, nil
+            if CR.Config and CR.Config.GetSkippedLookup then
+                sqLookT, snLookT, saqLookT = CR.Config:GetSkippedLookup(snapshot and snapshot.activeQuests)
+            end
+            orderedNodes, timedQuestAlert = self:EnforceTimedQuestDeadlines(
+                orderedNodes,
+                initialPos,
+                collapsed,
+                snapshot,
+                oracle,
+                {
+                    skippedQuests = (stabCfgT and stabCfgT.skippedQuests) or sqLookT,
+                    skippedNodes = (stabCfgT and stabCfgT.skippedNodes) or snLookT,
+                    skippedActiveQuests = (stabCfgT and stabCfgT.skippedActiveQuests) or saqLookT,
+                    maybeYield = maybeYield,
+                }
+            )
+        end
 
         local totalSeconds = 0
         local evalPos = initialPos
@@ -5927,29 +6377,6 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             end
             totalSeconds = totalSeconds + (t or 0) + EffectiveNodeWorkSeconds(node, collapsed, evalSnap)
             if loc then evalPos = loc end
-        end
-
-        orderedNodes = self:MergeColocatedObjectives(orderedNodes)
-
-        local timedQuestAlert = nil
-        if self.EnforceTimedQuestDeadlines then
-            local stabCfgT = config and config.stabilize
-            local sqLookT, snLookT, saqLookT = nil, nil, nil
-            if CR.Config and CR.Config.GetSkippedLookup then
-                sqLookT, snLookT, saqLookT = CR.Config:GetSkippedLookup(snapshot and snapshot.activeQuests)
-            end
-            orderedNodes, timedQuestAlert = self:EnforceTimedQuestDeadlines(
-                orderedNodes,
-                initialPos,
-                collapsed,
-                snapshot,
-                oracle,
-                {
-                    skippedQuests = (stabCfgT and stabCfgT.skippedQuests) or sqLookT,
-                    skippedNodes = (stabCfgT and stabCfgT.skippedNodes) or snLookT,
-                    skippedActiveQuests = (stabCfgT and stabCfgT.skippedActiveQuests) or saqLookT,
-                }
-            )
         end
 
         local hearthReservation = CR.Solver.CostModel and CR.Solver.CostModel.SelectOptimalHearthStep
@@ -6093,6 +6520,15 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
     end
 
     return job
+end
+
+function RouteSolver:Solve(collapsed, clusters, snapshot, config, oracle)
+    local job = self:CreateSolveJob(collapsed, clusters, snapshot, config, oracle)
+    local plan, err = job:RunToCompletion()
+    if not plan and err then
+        error(err, 0)
+    end
+    return plan
 end
 
 --- Bounded 2-hop Quest DAG lookahead: expands top local pickups and follow-up chains into solver candidates.
@@ -6432,6 +6868,7 @@ function RouteSolver:EnforceTimedQuestDeadlines(orderedNodes, startPos, collapse
     local skippedQuests = opts.skippedQuests or sqLook or {}
     local skippedNodes = opts.skippedNodes or snLook or {}
     local skippedActiveQuests = opts.skippedActiveQuests or saqLook or {}
+    local maybeYield = opts and opts.maybeYield or nil
     local qapi = CR.Compat and CR.Compat.QuestAPI
 
     local function getRem(aq)
@@ -6965,6 +7402,24 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
                                 if ovSave and ovSave > 0 then
                                     score = score - math.min(35, ovSave)
                                 end
+                            elseif dNode.kind == "objective" then
+                                local prevNode = (pos > 1) and kept[pos - 1] or nil
+                                local coCamp = false
+                                if prevNode and prevNode.kind == "objective" then
+                                    local pLoc = NodeLocation(prevNode)
+                                    if ObjectivesInSameArea(dNode, prevNode, 160) or (pLoc and LocationPairDistance(pLoc, insLoc) <= 160) then
+                                        coCamp = true
+                                    end
+                                end
+                                if not coCamp and nextNode and nextNode.kind == "objective" then
+                                    local nLoc = NodeLocation(nextNode)
+                                    if ObjectivesInSameArea(dNode, nextNode, 160) or (nLoc and LocationPairDistance(nLoc, insLoc) <= 160) then
+                                        coCamp = true
+                                    end
+                                end
+                                if coCamp then
+                                    score = score - 35
+                                end
                             end
                             if dNode.kind == "turnin" and pos <= #kept and prevLoc then
                                 local insTravel = oracle:EstimateTravelSeconds(prevLoc, insLoc, snapshot) or 0
@@ -7005,15 +7460,43 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
     if self.CompactHubNPCVisits and #kept >= 2 then
         kept = self:CompactHubNPCVisits(kept, curPos, collapsed, snapshot, {
             lockHeadQuestID = pinnedID,
+            maybeYield = maybeYield,
         })
     end
     if maybeYield then maybeYield() end
+    -- Guard against executing an intra-zone Hearthstone early while distant active same-zone work remains
+    if oracle and curPos and snapshot and snapshot.hearthReady == true and kept[1] and curPos.uiMapID ~= nil then
+        local hLoc = BestNodeLocation(kept[1], curPos, nil, oracle, snapshot, graph)
+        if hLoc and hLoc.uiMapID == curPos.uiMapID then
+            local _, hMode = oracle:EstimateTravelSeconds(curPos, hLoc, snapshot)
+            if hMode == "hearth" then
+                local nhSnap = {}
+                for sk, sv in pairs(snapshot) do nhSnap[sk] = sv end
+                nhSnap.hearthReady = false
+                for ki = 2, math.min(#kept, 10) do
+                    local other = kept[ki]
+                    if other and other.questID and (other.kind == "objective" or (other.kind == "turnin" and activeQ[other.questID] and activeQ[other.questID].isComplete)) then
+                        local oLoc = BestNodeLocation(other, curPos, nil, oracle, nhSnap, graph)
+                        if oLoc and oLoc.uiMapID == curPos.uiMapID and LocationPairDistance(oLoc, hLoc) > 260 then
+                            local tOut = oracle:EstimateTravelSeconds(hLoc, oLoc, nhSnap) or 0
+                            local tBack = oracle:EstimateTravelSeconds(oLoc, hLoc, nhSnap) or 0
+                            local tDirect = oracle:EstimateTravelSeconds(curPos, oLoc, nhSnap) or 0
+                            if (tOut + tBack - tDirect) > 25 then
+                                return nil, "intra_zone_hearth_defer"
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
     local timedAlert = nil
     if self.EnforceTimedQuestDeadlines then
         kept, timedAlert = self:EnforceTimedQuestDeadlines(kept, curPos, collapsed, snapshot, oracle, {
             skippedQuests = skippedQuests,
             skippedNodes = skippedNodes,
             skippedActiveQuests = skippedActiveQuests,
+            maybeYield = maybeYield,
         })
     end
 

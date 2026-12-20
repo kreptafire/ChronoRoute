@@ -611,17 +611,15 @@ export class CnhMacroOracle {
             }
         }
 
-        const res = this._runALT(h, sc.costs, gc.costs, gx, gy, 4000);
+        const res = this._runALT(h, sc.costs, gc.costs, gx, gy, 14000);
         let ans = null;
         if (res.chain) {
             ans = this._measureTravelYards(h, res.chain, sc.rawDist, gc.rawDist);
         } else if (!res.capped) {
             ans = false;
         }
-        if (ans !== null) {
-            if (this.macroCache.size > MAX_MACRO_CACHE) this.macroCache.clear();
-            this.macroCache.set(key, ans);
-        }
+        if (this.macroCache.size > MAX_MACRO_CACHE) this.macroCache.clear();
+        this.macroCache.set(key, ans);
         return ans;
     }
 }

@@ -648,6 +648,50 @@ local function ArePrereqsMet(rec, snapshot)
     return true, nil
 end
 
+function LiveCollapse:IsEliteQuestRecord(qID, rec, activeInfo)
+    if (rec and rec.isDungeon == true) or (activeInfo and activeInfo.isDungeon == true) then
+        return false
+    end
+    if (rec and rec.isElite == true) or (activeInfo and activeInfo.isElite == true) then
+        return true
+    end
+    local qAPI = CR.Compat and CR.Compat.QuestAPI
+    if qID and qAPI and type(qAPI.IsEliteQuest) == "function" then
+        local okE, isE = pcall(qAPI.IsEliteQuest, qAPI, qID)
+        if okE and isE == true then return true end
+    end
+    local name = (rec and rec.name) or (activeInfo and activeInfo.title) or ""
+    if type(name) == "string" and (name:find("%(Elite%)") or name:find("%[Elite%]") or name:find("%(Group%)")) then
+        return true
+    end
+    return false
+end
+
+function LiveCollapse:ShouldAutoSkipSoloElite(qID, rec, activeInfo, snapshot, options)
+    if not self:IsEliteQuestRecord(qID, rec, activeInfo) then
+        return false, nil
+    end
+    if snapshot and snapshot.inGroup == true then
+        return false, nil
+    end
+    local qLvl = (activeInfo and type(activeInfo.level) == "number" and activeInfo.level > 0 and activeInfo.level)
+        or (rec and (rec.questLevel or rec.minLevel))
+        or 1
+    local pLvl = (snapshot and type(snapshot.level) == "number" and snapshot.level > 0 and snapshot.level) or 1
+    if pLvl >= (qLvl + 2) then
+        return false, qLvl
+    end
+    return true, qLvl
+end
+
+local function IsEliteQuestRecord(qID, rec, activeInfo)
+    return LiveCollapse:IsEliteQuestRecord(qID, rec, activeInfo)
+end
+
+local function ShouldAutoSkipSoloElite(qID, rec, activeInfo, snapshot, options)
+    return LiveCollapse:ShouldAutoSkipSoloElite(qID, rec, activeInfo, snapshot, options)
+end
+
 function LiveCollapse:Collapse(graph, snapshot, options)
     snapshot = snapshot or {}
     options = options or {}
@@ -869,50 +913,6 @@ function LiveCollapse:Collapse(graph, snapshot, options)
         freeSlots = math.max(0, cap - count)
     end
     local logPressure = freeSlots <= 2
-
-function LiveCollapse:IsEliteQuestRecord(qID, rec, activeInfo)
-    if (rec and rec.isDungeon == true) or (activeInfo and activeInfo.isDungeon == true) then
-        return false
-    end
-    if (rec and rec.isElite == true) or (activeInfo and activeInfo.isElite == true) then
-        return true
-    end
-    local qAPI = CR.Compat and CR.Compat.QuestAPI
-    if qID and qAPI and type(qAPI.IsEliteQuest) == "function" then
-        local okE, isE = pcall(qAPI.IsEliteQuest, qAPI, qID)
-        if okE and isE == true then return true end
-    end
-    local name = (rec and rec.name) or (activeInfo and activeInfo.title) or ""
-    if type(name) == "string" and (name:find("%(Elite%)") or name:find("%[Elite%]") or name:find("%(Group%)")) then
-        return true
-    end
-    return false
-end
-
-function LiveCollapse:ShouldAutoSkipSoloElite(qID, rec, activeInfo, snapshot, options)
-    if not self:IsEliteQuestRecord(qID, rec, activeInfo) then
-        return false, nil
-    end
-    if snapshot and snapshot.inGroup == true then
-        return false, nil
-    end
-    local qLvl = (activeInfo and type(activeInfo.level) == "number" and activeInfo.level > 0 and activeInfo.level)
-        or (rec and (rec.questLevel or rec.minLevel))
-        or 1
-    local pLvl = (snapshot and type(snapshot.level) == "number" and snapshot.level > 0 and snapshot.level) or 1
-    if pLvl >= (qLvl + 2) then
-        return false, qLvl
-    end
-    return true, qLvl
-end
-
-local function IsEliteQuestRecord(qID, rec, activeInfo)
-    return LiveCollapse:IsEliteQuestRecord(qID, rec, activeInfo)
-end
-
-local function ShouldAutoSkipSoloElite(qID, rec, activeInfo, snapshot, options)
-    return LiveCollapse:ShouldAutoSkipSoloElite(qID, rec, activeInfo, snapshot, options)
-end
 
     local nodeStates = {}
     local readyNodes = {}

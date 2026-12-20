@@ -245,7 +245,9 @@ function RouteOptions:BuildZoneOptions(snapshot, graph, collapsed, clusters, ora
     local scoring = CR.Solver and CR.Solver.Scoring
     local pLevel = snapshot.level or 1
     local isMaxLevel = IsPlayerAtMaxLevel(snapshot)
-    local profile = cm and cm.GetPresetProfile and cm:GetPresetProfile(CR.Config and CR.Config:Get("autoPreset") or "leveling") or nil
+    local rawPreset = (CR.Config and CR.Config:Get("autoPreset")) or "leveling"
+    local effectivePreset = (CR.Config and CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, rawPreset)) or rawPreset
+    local profile = cm and cm.GetProfile and cm:GetProfile(effectivePreset) or nil
     local activeQuests = snapshot.activeQuests or {}
     local playerPos = snapshot.position
     local playerMapID = playerPos and playerPos.uiMapID or nil

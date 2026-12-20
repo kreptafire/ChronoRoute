@@ -2612,9 +2612,10 @@ function ChronoNav.EstimateLowerBound(world, from, to, options)
     if ftx == ttx and fty == tty then return eu end
 
     local pComp = ensureHierComps(hier)
-    local mainComp = getTileMainHierComp(hier, tk)
-    local pS, dS = findNearestMacroPortal(hier, ftx, fty, sx, sy, from.z, pComp, mainComp)
-    local pG, dG = findNearestMacroPortal(hier, ttx, tty, gx, gy, to.z, pComp, mainComp)
+    local sMainComp = getTileMainHierComp(hier, ftx .. "_" .. fty)
+    local gMainComp = getTileMainHierComp(hier, ttx .. "_" .. tty)
+    local pS, dS = findNearestMacroPortal(hier, ftx, fty, sx, sy, from.z, pComp, sMainComp)
+    local pG, dG = findNearestMacroPortal(hier, ttx, tty, gx, gy, to.z, pComp, gMainComp)
     if not pS or not pG then return eu end
     if pS == pG then return eu end
 
@@ -2702,8 +2703,9 @@ function ChronoNav.EstimateDistance(world, from, to, options, work)
         end
     end
 
+    local reqExp = (options and options.maxExpansions) or 14000
     local hit = macroCache[key]
-    if hit then
+    if hit and (not hit.cappedAt or reqExp <= hit.cappedAt) then
         macroSerial = macroSerial + 1
         hit._stamp = macroSerial
         return hit.val, hit.meta
@@ -2720,7 +2722,7 @@ function ChronoNav.EstimateDistance(world, from, to, options, work)
         return false, meta
     end
 
-    local maxExp = (options and options.maxExpansions) or 8000
+    local maxExp = reqExp
     local chain, _, portalExp, capped = runCrossTileALT(hier, styleIdx, sCosts, gCosts, sx, sy, gx, gy, work, maxExp)
     if chain then
         local yards, geomYards = measureChainTravelYards(hier, chain, sRawDist, gRawDist, waterWalk, aq)
@@ -2729,7 +2731,12 @@ function ChronoNav.EstimateDistance(world, from, to, options, work)
         return yards, meta
     end
     if capped then
-        return nil, { capped = true, exp = portalExp }
+        local meta = { capped = true, exp = portalExp }
+        putMacroCache(key, nil, meta)
+        if macroCache[key] then
+            macroCache[key].cappedAt = maxExp
+        end
+        return nil, meta
     end
     local meta = { disconnected = true, exp = portalExp }
     putMacroCache(key, false, meta)

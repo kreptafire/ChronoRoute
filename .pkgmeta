@@ -1,0 +1,12 @@
+package-as: ChronoRoute
+
+enable-nolib-creation: no
+
+ignore:
+  - .github
+  - tools
+  - dist
+  - "*.bak"
+  - "*.tmp"
+  - ".gitignore"
+  - ".gitattributes"

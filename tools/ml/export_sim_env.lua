@@ -53,8 +53,13 @@ for line in tocContent:gmatch("[^\r\n]+") do
     if trimmed ~= "" and trimmed:sub(1, 1) ~= "#" then
         local norm = trimmed:gsub("\\", "/")
         if norm:match("%.lua$") and not norm:match("^Data/ChronoNav/") then
-            if geodesicOverride and norm == "Data/GeodesicGraph_Forever.lua" then
-                LoadFile(geodesicOverride)
+            if norm == "Data/GeodesicGraph_Forever.lua" then
+                local srcPath = geodesicOverride or norm
+                local fCheck = io.open(srcPath, "r")
+                if fCheck then
+                    fCheck:close()
+                    LoadFile(srcPath)
+                end
             else
                 LoadFile(norm)
             end
@@ -490,7 +495,7 @@ local function encLoc(l)
         l.uiMapID or 0, l.instanceID or 1, l.wx or 0, l.wy or 0, l.mx or 50, l.my or 50, l.npcID or 0)
 end
 
-w('{\n"generatedAt":"whole_world_forever_export_v4",\n')
+w('{\n"generatedAt":"whole_world_forever_export_v4",\n"unifiedChronoNav":true,\n')
 
 -- Zones
 w('"zones":[\n')

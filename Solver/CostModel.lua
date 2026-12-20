@@ -106,6 +106,10 @@ CostModel.PROFILES = {
 
 local function IsEliteQuest(quest)
     if not quest then return false end
+    local lc = CR.Graph and CR.Graph.LiveCollapse
+    if lc and lc.IsEliteQuestRecord then
+        return lc:IsEliteQuestRecord(quest.questID, quest, nil)
+    end
     if quest.isElite == true then return true end
     if type(quest.suggestedGroup) == "number" and quest.suggestedGroup >= 2 then return true end
     local name = quest.name
@@ -131,7 +135,7 @@ local function EstimateRawXP(quest, playerLevel)
         return quest.rewardXP
     end
     local qLevel = ResolveQuestLevel(quest, playerLevel)
-    local greyOff = (CR.Solver.Scoring and CR.Solver.Scoring.GREY_OFFSET) or 7
+    local greyOff = CostModel:GetGreyDeltaThreshold(playerLevel or 1)
     if playerLevel and qLevel <= (playerLevel - greyOff) then
         return 0
     end
@@ -470,7 +474,7 @@ function CostModel:ComputeEffectiveDownstreamCopper(quest, playerLevel, snapshot
     return math.floor(rawDown * (isMax and 6 or 1) + 0.5)
 end
 
-function CostModel:IsWorthwhileGreyBridge(quest, playerLevel, snapshot, profile, graph, denomSec, nonGreyDownstreamXP, chainFactor)
+function CostModel:IsWorthwhileGreyBridge(quest, playerLevel, snapshot, profile, graph, denomSec, nonGreyDownstreamXP, chainFactor, nonGreyDownstreamCopper)
     if not quest or quest.isRepeatable or quest.isSeasonalEvent or quest.isDungeon then
         return false
     end
@@ -478,21 +482,39 @@ function CostModel:IsWorthwhileGreyBridge(quest, playerLevel, snapshot, profile,
     if not (qMeta and qMeta.isGrey) then
         return false
     end
-    local ngDown = nonGreyDownstreamXP
-    if ngDown == nil then
-        local _, computedNG = self:ComputeEffectiveDownstreamXP(quest, playerLevel, snapshot, profile, graph)
-        ngDown = computedNG
-    end
-    if (ngDown or 0) < (self.GREY_BRIDGE_MIN_DOWNSTREAM_XP or 1500) then
-        return false
-    end
     local dSec = tonumber(denomSec) or 60
     if dSec > (self.GREY_BRIDGE_MAX_DENOM_SEC or 180) then
         return false
     end
     local cf = chainFactor or (profile and profile.chainFactor) or 0.60
-    local bridgeXps = (cf * ngDown) / math.max(15, dSec)
-    return bridgeXps >= (self.GREY_BRIDGE_MIN_XPS or 25)
+    local ngDown = nonGreyDownstreamXP
+    if ngDown == nil then
+        local _, computedNG = self:ComputeEffectiveDownstreamXP(quest, playerLevel, snapshot, profile, graph)
+        ngDown = computedNG
+    end
+    if (ngDown or 0) >= (self.GREY_BRIDGE_MIN_DOWNSTREAM_XP or 1500) then
+        local bridgeXps = (cf * ngDown) / math.max(15, dSec)
+        if bridgeXps >= (self.GREY_BRIDGE_MIN_XPS or 25) then
+            return true
+        end
+    end
+    -- At max level / gold mode, preserve grey bridges that unlock lucrative non-grey chains
+    local cap = CR.Compat and CR.Compat.CharacterAPI
+    local isMax = (cap and type(cap.IsMaxLevel) == "function" and cap:IsMaxLevel(snapshot) == true) or ((tonumber(playerLevel) or 1) >= 60)
+    local isGoldProfile = (profile == self.PROFILES.gold)
+    if isMax or isGoldProfile then
+        local ngCopper = nonGreyDownstreamCopper
+        if ngCopper == nil then
+            ngCopper = self:ComputeEffectiveDownstreamCopper(quest, playerLevel, snapshot, profile, graph)
+        end
+        if (ngCopper or 0) >= 9000 then
+            local bridgeCps = (cf * ngCopper) / math.max(15, dSec)
+            if bridgeCps >= 150 then
+                return true
+            end
+        end
+    end
+    return false
 end
 
 function CostModel:ComputeNodeProgress(node, collapsed, snapshot)

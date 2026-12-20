@@ -227,6 +227,10 @@ function TrackerDock:GetModeLabel()
     return FormatModeLabel()
 end
 
+function TrackerDock:FormatModeLabel(plan)
+    return FormatModeLabel(plan)
+end
+
 local function AcquireQuestieDB()
     if _G.QuestieDB and (type(_G.QuestieDB.QueryNPCSingle) == "function" or type(_G.QuestieDB.QueryObjectSingle) == "function") then
         return _G.QuestieDB
@@ -1372,7 +1376,7 @@ function TrackerDock:InstallTrackerHooks()
     end
 end
 
-function HostMovedExternally(host, st)
+HostMovedExternally = function(host, st)
     if not host or not st or not st.appliedX or not st.appliedY then return false end
     local pts = ReadPoints(host)
     if not pts or #pts ~= 1 then return true end

@@ -877,6 +877,64 @@ function TravelNetwork:ExactMapToWorld(uiMapID, mx, my, instanceID)
     return { instanceID = outInst, uiMapID = uiMapID, x = wx, y = wy, mapX = mx, mapY = my, _isWorld = true }
 end
 
+function TravelNetwork:InferZoneForWorldPos(instanceID, wx, wy, maxRadius)
+    if not IsSafeNumber(wx) or not IsSafeNumber(wy) then
+        return nil
+    end
+    local targetInst = IsSafeNumber(instanceID) and instanceID or 1
+    local boundsTbl = self.ZONE_BOUNDS
+    local bestInsideMap, bestInsideArea = nil, math.huge
+    local bestNearMap, bestNearDistSq = nil, math.huge
+    local maxR = (type(maxRadius) == "number" and maxRadius > 0) and maxRadius or 450
+    local maxRSq = maxR * maxR
+
+    if boundsTbl then
+        for mapID, b in pairs(boundsTbl) do
+            if type(mapID) == "number" and mapID ~= 1414 and mapID ~= 1415 and b and b.c == targetInst then
+                local minX = math.min(b.top, b.bottom)
+                local maxX = math.max(b.top, b.bottom)
+                local minY = math.min(b.left, b.right)
+                local maxY = math.max(b.left, b.right)
+                if wx >= minX and wx <= maxX and wy >= minY and wy <= maxY then
+                    local area = (maxX - minX) * (maxY - minY)
+                    if area < bestInsideArea then
+                        bestInsideArea = area
+                        bestInsideMap = mapID
+                    end
+                else
+                    local cx = (wx < minX) and minX or ((wx > maxX) and maxX or wx)
+                    local cy = (wy < minY) and minY or ((wy > maxY) and maxY or wy)
+                    local dx, dy = wx - cx, wy - cy
+                    local dSq = dx * dx + dy * dy
+                    if dSq <= maxRSq and dSq < bestNearDistSq then
+                        bestNearDistSq = dSq
+                        bestNearMap = mapID
+                    end
+                end
+            end
+        end
+    end
+    if bestInsideMap then
+        return bestInsideMap
+    end
+    if bestNearMap then
+        return bestNearMap
+    end
+    -- Anchor fallback via FLIGHT_NODES
+    local bestFpMap, bestFpSq = nil, maxRSq
+    for _, fn in pairs(self.FLIGHT_NODES or {}) do
+        if type(fn) == "table" and (fn.instanceID or 1) == targetInst and fn.uiMapID and IsSafeNumber(fn.x) and IsSafeNumber(fn.y) then
+            local dx, dy = wx - fn.x, wy - fn.y
+            local dSq = dx * dx + dy * dy
+            if dSq < bestFpSq then
+                bestFpSq = dSq
+                bestFpMap = fn.uiMapID
+            end
+        end
+    end
+    return bestFpMap
+end
+
 function TravelNetwork:GetInstanceForMap(uiMapID)
     if not IsSafeNumber(uiMapID) then return nil end
     if self.MAP_INSTANCE[uiMapID] ~= nil then

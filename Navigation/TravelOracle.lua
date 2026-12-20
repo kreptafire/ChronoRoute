@@ -455,6 +455,10 @@ local function IsUnifiedChronoNavActive(instID)
     return true
 end
 
+function TravelOracle:IsUnifiedMetricActive(instID)
+    return IsUnifiedChronoNavActive(instID)
+end
+
 local function BuildMacroNavOpts(snapshot, fromPos, toPos)
     local ps
     if CR.Config and type(CR.Config.GetEffectivePathSafety) == "function" then
@@ -498,6 +502,9 @@ function TravelOracle:EstimateMacroWalkYards(a, b, snapshot, opts)
             return macroYards
         end
     end
+    if IsUnifiedChronoNavActive(instA) then
+        return nil
+    end
     local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
     if geoGraph and geoGraph.QueryDistance then
         local rep576 = snapshot and snapshot.reputations and snapshot.reputations[576]
@@ -525,7 +532,7 @@ local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor, maxUnifie
         return nil
     end
     local instA = (a and a.instanceID) or 1
-    if not inCompactCity and straightD >= 140 and IsUnifiedChronoNavActive(instA)
+    if not inCompactCity and straightD >= 85 and IsUnifiedChronoNavActive(instA)
         and (not maxUnifiedYards or straightD <= maxUnifiedYards)
     then
         local macroYards = CR.ChronoNav.EstimateDistance(instA, a, b, BuildMacroNavOpts(snapshot, a, b), TravelOracle._activeYieldFn)
@@ -544,6 +551,7 @@ local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor, maxUnifie
             and net:AreZonesDirectlyAdjacent(a.uiMapID, b.uiMapID))
     if allowGeoGraph
         and not inCompactCity
+        and not IsUnifiedChronoNavActive(instA)
         and geoGraph and geoGraph.QueryDistance
     then
         local rep576 = snapshot and snapshot.reputations and snapshot.reputations[576]
@@ -3470,7 +3478,7 @@ function TravelOracle:GetGroundPolyline(fromPos, toPos, snapshot)
         return bent
     end
     local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
-    if geoGraph and geoGraph.QueryPath and not isGhost then
+    if geoGraph and geoGraph.QueryPath and not isGhost and not IsUnifiedChronoNavActive((wFrom and wFrom.instanceID) or 1) then
         local rep576 = snapshot and snapshot.reputations and snapshot.reputations[576]
         local tmBlocked = (type(rep576) == "number" and rep576 < 0) or false
         local prePath = geoGraph:QueryPath(wFrom, wTo, { timbermawBlocked = tmBlocked, minYards = 140 })

@@ -244,6 +244,24 @@ function Config:Get(key)
     return self.db[key]
 end
 
+function Config:GetAll()
+    if not self.db then self:Init() end
+    local out = {}
+    if type(self.db) == "table" then
+        for k, v in pairs(self.db) do
+            out[k] = v
+        end
+    end
+    if type(self.charDb) == "table" then
+        for key in pairs(self.CHAR_SCOPED_KEYS) do
+            if self.charDb[key] ~= nil then
+                out[key] = self.charDb[key]
+            end
+        end
+    end
+    return out
+end
+
 function Config:Set(key, value)
     if not self.db then self:Init() end
     if key == "pathSafety" and type(value) == "number" then

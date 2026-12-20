@@ -378,73 +378,27 @@ function NeuralScorer:ExplainMacroClusters(clusters, fromPos, snapshot, config, 
         end
     end
     local out = {}
-    local limit = math.min(6, #clusters)
-    for idx = 1, limit do
-        local c = clusters[idx]
-        if c then
-            local travelSec, travelMode = 0, "walk"
-            if oracle and fromPos then
-                travelSec, travelMode = oracle:EstimateTravelSeconds(fromPos, c, snapshot)
-            end
-            local qCount, tCount, rawXP, downXP, sumLvl = 0, 0, 0, 0, 0
-            local hasAct = false
-            local firstTitle = nil
-            for qID, q in pairs(c.quests or {}) do
-                qCount = qCount + 1
-                firstTitle = firstTitle or q.name
-                rawXP = rawXP + ((q.rewardXP and q.rewardXP > 0) and q.rewardXP or (pLevel * 120))
-                downXP = downXP + (q.downstreamXP or 0)
-                sumLvl = sumLvl + (q.questLevel or q.minLevel or pLevel)
-                if snapshot and snapshot.activeQuests and snapshot.activeQuests[qID] then hasAct = true end
-            end
-            for _, node in ipairs(c.nodes or {}) do
-                if node.kind == "turnin" then tCount = tCount + 1 end
-            end
-            local workSec = c.estimatedWorkSeconds or 45
-            local denom = math.max(8, (travelSec or 0) + workSec)
-            local baseScore = scoring and scoring:ScoreCluster(c, fromPos, snapshot, config, oracle, collapsed) or ((rawXP + 0.55 * downXP) / denom)
-            if baseScore and baseScore >= 0 then
-                local discFP = false
-                if snapshot and snapshot.knownFlightNodes and net and net.FLIGHT_NODES and c.centroid then
-                    for id, fn in pairs(net.FLIGHT_NODES) do
-                        if type(id) == "number" and not fn.druidOnly and not snapshot.knownFlightNodes[id]
-                            and fn.uiMapID == c.uiMapID and CR.IsFactionCompatible(fn.faction, snapshot.faction)
-                        then
-                            if net.PlanarDistance and net:PlanarDistance(c.centroid, fn) <= 450 then
-                                discFP = true
-                                break
-                            end
-                        end
-                    end
+    local macN = (CR.ModelWeights and CR.ModelWeights.macro and CR.ModelWeights.macro.nFeatures) or 16
+    local rankedEntries = nil
+    if scoring and scoring.RankClusters then
+        rankedEntries = scoring:RankClusters(clusters, fromPos, snapshot, config, oracle, collapsed)
+    end
+    if rankedEntries and #rankedEntries > 0 then
+        local limit = math.min(6, #rankedEntries)
+        for idx = 1, limit do
+            local entry = rankedEntries[idx]
+            local c = entry and entry.cluster
+            if c then
+                local firstTitle = nil
+                for _, q in pairs(c.quests or {}) do
+                    if q and q.name then firstTitle = q.name; break end
                 end
-                local cInst = c.instanceID or fromInst
+                local ctx = {}
+                if scoring and scoring.PopulateMacroFeatureContext then
+                    scoring:PopulateMacroFeatureContext(ctx, c, fromPos, snapshot, config, collapsed, entry.macroMeta)
+                end
                 local feat = {}
-                self:ExtractMacroFeatures({
-                    playerLevel = pLevel,
-                    freeSlots = freeSlots or 20,
-                    travelSec = travelSec or 0,
-                    travelMode = travelMode or "walk",
-                    workSec = workSec,
-                    rawXPS = (rawXP + 0.55 * downXP) / denom,
-                    downstreamXP = downXP,
-                    questCount = math.max(1, qCount),
-                    turninCount = tCount,
-                    hasActiveWork = hasAct,
-                    localLoopCount = c.localLoopCount or 0,
-                    sameZone = (fromPos and c.uiMapID and fromPos.uiMapID == c.uiMapID) or false,
-                    discoversNewFP = discFP,
-                    bestNeighborXPS = 0,
-                    avgQuestLevel = qCount > 0 and (sumLvl / qCount) or pLevel,
-                    decayUrgency = 0,
-                    modeIsGoldOrProf = (preset == "gold"),
-                    modeIsDungeon = (preset == "dungeons"),
-                    modeIsCompletionistOrRep = (preset == "completionist" or preset == "reputation"),
-                    isCrossContinent = (fromPos ~= nil and cInst ~= fromInst),
-                    inActiveChapter = (actChMap ~= nil and c.uiMapID == actChMap),
-                    curZoneElig = curZoneElig,
-                    activeInCurZone = activeInCurZone,
-                }, feat)
-                local macN = (CR.ModelWeights and CR.ModelWeights.macro and CR.ModelWeights.macro.nFeatures) or 16
+                self:ExtractMacroFeatures(ctx, feat)
                 local reg = self:ForwardMacro(feat)
                 local drivers = {}
                 for k = 1, macN do
@@ -463,9 +417,9 @@ function NeuralScorer:ExplainMacroClusters(clusters, fromPos, snapshot, config, 
                 out[#out + 1] = {
                     id = c.id,
                     label = firstTitle and (zName .. ": " .. firstTitle) or zName,
-                    travelSec = travelSec or 0,
-                    travelMode = travelMode or "walk",
-                    score = baseScore,
+                    travelSec = entry.travelSec or 0,
+                    travelMode = (entry.macroMeta and entry.macroMeta.travelMode) or "walk",
+                    score = entry.score or entry.baseScore or 0,
                     macroRegret = reg,
                     drivers = drivers,
                 }
@@ -599,7 +553,9 @@ function NeuralScorer:ExplainStep(plan, snapshot, oracle)
             newlyUnlockedCount = (n.kind == "turnin" and graph and graph.unlocks and n.questID and #(graph.unlocks[n.questID] or {})) or 0,
             activeNearFocus = (n.kind == "objective" and (ev.distYds <= 155 or ev.travelSec <= 18)),
             freeSlots = freeSlots or 20,
-            xpEfficiencyRatio = rec and ((rec.rewardXP or (pLevel * 110)) / baseXP) or 1.0,
+            xpEfficiencyRatio = (useGoldLabels
+                and (((rec and cm and cm.ComputeEffectiveQuestCopper and cm:ComputeEffectiveQuestCopper(rec, pLevel, snapshot)) or (pLevel * 200)) / math.max(1000, pLevel * 250))
+                or (rec and ((type(rec.rewardXP) == "number" and rec.rewardXP > 0) and rec.rewardXP or (pLevel * 110)) / baseXP or 1.0)),
             decayUrgency = (dLvl == -5) and 1 or ((dLvl == -4) and 0.5 or 0),
         }, feat)
         local score = self:Forward(feat)

@@ -34769,4 +34769,406 @@ do
     assertTrue(endDist2D(rNorthInn, -9469.6, -9.8) <= 2.5, "211.5 Goldshire north->basement: must end within 2.5 yd")
 end
 
+print("[Test 212] Runtime crash & API integrity (Solve, Config:GetAll, QuestAPI, TrackerDock, Scheduler, LiveCollapse, FallbackInns)")
+do
+    local CR = _G.ChronoRoute
+    local cfg = assert(CR.Config, "Config required")
+    local qapi = assert(CR.Compat and CR.Compat.QuestAPI, "QuestAPI required")
+    local td = assert(CR.UI and CR.UI.TrackerDock, "TrackerDock required")
+    local sched = assert(CR.BackgroundScheduler, "BackgroundScheduler required")
+    local lc = assert(CR.Graph and CR.Graph.LiveCollapse, "LiveCollapse required")
+    local rs = assert(CR.Solver and CR.Solver.RouteSolver, "RouteSolver required")
+    local ro = assert(CR.Solver and CR.Solver.RouteOptions, "RouteOptions required")
+    local hr = assert(CR.Automation and CR.Automation.HearthstoneRouting, "HearthstoneRouting required")
+    local vr = assert(CR.Automation and CR.Automation.VendorRouting, "VendorRouting required")
+    local qg = assert(CR.Graph and CR.Graph.QuestGraph, "QuestGraph required")
+    local sc = assert(CR.Graph and CR.Graph.SpatialCluster, "SpatialCluster required")
+    local oracle = assert(CR.Navigation and CR.Navigation.TravelOracle, "TravelOracle required")
+
+    -- 212.1 Config:GetAll merges db + char-scoped keys
+    local savedPreset = cfg:Get("autoPreset")
+    cfg:Set("autoPreset", "gold")
+    local allCfg = cfg:GetAll()
+    assertTrue(type(allCfg) == "table", "212.1 Config:GetAll must return a table")
+    assertEq(allCfg.autoPreset, "gold", "212.1 Config:GetAll must include char-scoped autoPreset")
+    cfg:Set("autoPreset", savedPreset)
+
+    -- 212.2 QuestAPI:GetQuestTitle / GetQuestName aliases
+    assertEq(type(qapi.GetQuestTitle), "function", "212.2 QuestAPI:GetQuestTitle must exist")
+    assertEq(qapi.GetQuestName, qapi.GetQuestTitle, "212.2 QuestAPI.GetQuestName must alias GetQuestTitle")
+    local tTitle = qapi:GetQuestTitle(7)
+    assertTrue(tTitle == nil or type(tTitle) == "string", "212.2 QuestAPI:GetQuestTitle must return string or nil")
+
+    -- 212.3 TrackerDock:FormatModeLabel & BackgroundScheduler:GetBudgetMs/AcquireSlice
+    assertEq(type(td.FormatModeLabel), "function", "212.3 TrackerDock:FormatModeLabel must exist")
+    local lbl = td:FormatModeLabel({ mode = "auto", preset = "leveling" })
+    assertTrue(type(lbl) == "string" and #lbl > 0, "212.3 FormatModeLabel must return non-empty label")
+    assertEq(type(sched.GetBudgetMs), "function", "212.3 BackgroundScheduler:GetBudgetMs must exist")
+    local bMs = sched:GetBudgetMs("solver", 10.0)
+    assertTrue(type(bMs) == "number" and bMs > 0 and bMs <= 3.5, "212.3 GetBudgetMs must cap solver budget (got " .. tostring(bMs) .. ")")
+    local okSl, slMs = sched:AcquireSlice("solver", 2.5)
+    assertTrue(type(okSl) == "boolean" and type(slMs) == "number", "212.3 AcquireSlice must return boolean, number")
+
+    -- 212.4 LiveCollapse:IsEliteQuestRecord callable standalone before Collapse
+    assertEq(type(lc.IsEliteQuestRecord), "function", "212.4 LiveCollapse:IsEliteQuestRecord must be top-level method")
+    assertEq(lc:IsEliteQuestRecord(999901, { isElite = true }, nil), true, "212.4 IsEliteQuestRecord must detect isElite=true")
+    assertEq(lc:IsEliteQuestRecord(999902, { isElite = false, tagID = 0 }, nil), false, "212.4 IsEliteQuestRecord must return false for normal quest")
+
+    -- 212.5 RouteSolver:Solve sync wrapper + RouteOptions profile resolution
+    local locA = { uiMapID = 1429, instanceID = 0, x = 48.0, y = 42.0, coordSpace = "map" }
+    local g212 = qg:New():BuildFromRecords({
+        [999101] = { questID = 999101, name = "Sync Solve Test", minLevel = 1, questLevel = 2, rewardXP = 250, zoneMapID = 1429, starters = { locA }, finishers = { locA }, objectives = {} },
+    })
+    local snap212 = {
+        flavor = "forever", level = 2, faction = "Alliance", position = locA,
+        questLogCap = 40, questLogCount = 1, freeLogSlots = 39,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {}, activeQuests = {},
+    }
+    local col212 = lc:Collapse(g212, snap212, {})
+    local clu212 = sc:Build(col212, false)
+    local plan212 = rs:Solve(col212, clu212, snap212, { mode = "auto", autoPreset = "leveling" }, oracle)
+    assertTrue(plan212 and plan212.orderedNodes and #plan212.orderedNodes >= 1, "212.5 RouteSolver:Solve must return valid plan")
+    assertEq(type(ro.GetOrBuildWorldContext), "function", "212.5 RouteOptions:GetOrBuildWorldContext must exist")
+    local origGetProf = CR.Solver.CostModel.GetProfile
+    assertEq(type(origGetProf), "function", "212.5 CostModel:GetProfile must exist")
+
+    -- 212.6 Unique non-nil npcIDs in HearthstoneRouting.FALLBACK_INNS & VendorRouting calibrated lookup
+    local seenInnIDs = {}
+    for _, inn in ipairs(hr.FALLBACK_INNS or {}) do
+        if type(inn.npcID) == "number" then
+            assertTrue(not seenInnIDs[inn.npcID], "212.6 Duplicate npcID in FALLBACK_INNS: " .. tostring(inn.npcID) .. " (" .. tostring(inn.name) .. ")")
+            seenInnIDs[inn.npcID] = inn.name
+        end
+    end
+    local savedVIdx = vr._indexByFlavor
+    local savedLS = _G.LibStub
+    vr._indexByFlavor = {}
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then
+            return { serviceLocations = { forever = { { faction = "B", mapID = 1452, mapName = "Winterspring", name = "CalibVendor", npcID = 99988, service = "repair", x = 60.0, y = 38.0 } } } }
+        end
+        return nil
+    end
+    local foundCalib = vr:FindNearestVendor({ uiMapID = 1452, instanceID = 1, x = 60.1, y = 38.1, mapX = 60.1, mapY = 38.1, coordSpace = "map" }, "Alliance", "forever", true, 180)
+    vr._indexByFlavor = savedVIdx
+    _G.LibStub = savedLS
+    assertTrue(foundCalib ~= nil and foundCalib.npcID == 99988, "212.6 VendorRouting must find calibrated Winterspring vendor")
+end
+
+print("[Test 213] Unified ChronoNav isolation, CNH1 capped memoization, Macro NN orthogonality & 0-XP fix")
+do
+    local CR = _G.ChronoRoute
+    local cn = assert(_G.ChronoNav, "ChronoNav required")
+    local oracle = assert(CR.Navigation and CR.Navigation.TravelOracle, "TravelOracle required")
+    local geo = assert(CR.Navigation and CR.Navigation.GeodesicGraph, "GeodesicGraph required")
+    local scoring = assert(CR.Solver and CR.Solver.Scoring, "Scoring required")
+    local ns = assert(CR.Solver and CR.Solver.NeuralScorer, "NeuralScorer required")
+    local qg = assert(CR.Graph and CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph and CR.Graph.LiveCollapse, "LiveCollapse required")
+    local sc = assert(CR.Graph and CR.Graph.SpatialCluster, "SpatialCluster required")
+    local rs = assert(CR.Solver and CR.Solver.RouteSolver, "RouteSolver required")
+    local libDef = assert(_G.LibStub and _G.LibStub("LibDeflate"), "LibDeflate required")
+
+    -- 213.1 ChronoNav.EstimateLowerBound cross-tile (no nil tk error) & capped memoization
+    local b64alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local b64map = {}
+    for bi = 1, 64 do b64map[b64alphabet:sub(bi, bi)] = bi - 1 end
+    local function dec64(s)
+        s = s:gsub("[^A-Za-z0-9+/=]", "")
+        local out = {}
+        for bi = 1, #s, 4 do
+            local a = b64map[s:sub(bi, bi)] or 0
+            local b = b64map[s:sub(bi + 1, bi + 1)] or 0
+            local c3, c4 = s:sub(bi + 2, bi + 2), s:sub(bi + 3, bi + 3)
+            local c = b64map[c3] or 0
+            local d = b64map[c4] or 0
+            local n = a * 262144 + b * 4096 + c * 64 + d
+            out[#out + 1] = string.char(math.floor(n / 65536) % 256)
+            if c3 ~= "=" then out[#out + 1] = string.char(math.floor(n / 256) % 256) end
+            if c4 ~= "=" then out[#out + 1] = string.char(n % 256) end
+        end
+        return table.concat(out)
+    end
+    if cn.ClearDecoderCaches then cn.ClearDecoderCaches() end
+    if cn.ClearCache then cn.ClearCache() end
+    _G.ChronoNavData = {}
+    cn._DecompressBase64Zlib = function(b64)
+        local raw = dec64(b64)
+        return raw and libDef:DecompressZlib(raw)
+    end
+    assert(loadfile("Data/ChronoNav/Map0/Hierarchy_0.lua"))()
+    assert(loadfile("Data/ChronoNav/Map1/Hierarchy_1.lua"))()
+    assert(loadfile("Data/ChronoNav/Map2991/Hierarchy_2991.lua"))()
+    geo._forceLegacy = nil
+    local swPt = { x = -8835, y = 490, z = 109 }
+    local gsPt = { x = -9465, y = 62, z = 56 }
+    local ifPt = { x = -4820, y = -1152, z = 502 }
+    local lb = cn.EstimateLowerBound(0, swPt, ifPt)
+    assertTrue(type(lb) == "number" and lb > 0, "213.1 EstimateLowerBound must succeed cross-tile without nil tk error")
+    local d1, m1 = cn.EstimateDistance(0, swPt, ifPt, { maxExpansions = 5 })
+    local d2, m2 = cn.EstimateDistance(0, swPt, ifPt, { maxExpansions = 5 })
+    assertEq(d1, nil, "213.1 maxExpansions=5 on SW->IF must cap")
+    assertEq(m1 and m1.capped, true, "213.1 capped meta must be true")
+    assertEq(d2, nil, "213.1 repeated capped query must return nil from cache")
+    assertEq(m2 and m2.capped, true, "213.1 repeated capped query must preserve capped meta")
+    assertEq(m2 and m2.exp, m1 and m1.exp, "213.1 repeated capped query must hit macroCache without re-expanding")
+    if cn.ClearCache then cn.ClearCache() end
+
+    -- 213.2 Zero GeodesicGraph calls under unified ChronoNav
+    local savedEngine = CR.Config:Get("navEngine")
+    local savedUnified = CR.Config:Get("unifiedNavMetric")
+    local savedGeoQ, savedGeoS = geo.QueryDistance, geo.ComputeSingleSource
+    local geoCalls = 0
+    geo.QueryDistance = function(...) geoCalls = geoCalls + 1; return savedGeoQ(...) end
+    geo.ComputeSingleSource = function(...) geoCalls = geoCalls + 1; return savedGeoS(...) end
+    CR.Config:Set("navEngine", "chrononav")
+    CR.Config:Set("unifiedNavMetric", true)
+    oracle:ClearCache(true, true)
+    local pSw = { uiMapID = 1429, instanceID = 0, x = -8835, y = 490, z = 109, _isWorld = true }
+    local pGs = { uiMapID = 1429, instanceID = 0, x = -9465, y = 62, z = 56, _isWorld = true }
+    local g213 = qg:New():BuildFromRecords({
+        [999201] = { questID = 999201, name = "ZeroXP Test", minLevel = 1, questLevel = 5, rewardXP = 0, zoneMapID = 1429, starters = { pSw }, finishers = { pGs }, objectives = { { index = 1, kind = "kill", locations = { pGs } } } },
+    })
+    local s213 = {
+        flavor = "forever", level = 6, faction = "Alliance", position = pSw,
+        questLogCap = 40, questLogCount = 1, freeLogSlots = 39,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        activeQuests = { [999201] = { questID = 999201, title = "ZeroXP Test", isComplete = false, objectives = { { text = "0/5", finished = false } } } },
+    }
+    local col213 = lc:Collapse(g213, s213, {})
+    local clu213 = sc:Build(col213, false)
+    local plan213 = rs:Solve(col213, clu213, s213, { mode = "auto", autoPreset = "leveling" }, oracle)
+    assertTrue(plan213 ~= nil and #plan213.orderedNodes >= 1, "213.2 Unified ChronoNav solve must succeed")
+    assertEq(geoCalls, 0, "213.2 Unified ChronoNav must make 0 legacy GeodesicGraph calls (got " .. tostring(geoCalls) .. ")")
+    geo.QueryDistance, geo.ComputeSingleSource = savedGeoQ, savedGeoS
+    CR.Config:Set("navEngine", savedEngine)
+    CR.Config:Set("unifiedNavMetric", savedUnified)
+
+    -- 213.3 Orthogonal Macro NN (bestNeighborXPS==0, bestNeighborDiagXPS>0) & ExplainMacroClusters parity
+    local gOrth = qg:New():BuildFromRecords({
+        [999211] = { questID = 999211, name = "Hub A", minLevel = 50, questLevel = 54, rewardXP = 4900, zoneMapID = 1448, starters = { { uiMapID = 1448, instanceID = 1, x = 40, y = 60, coordSpace = "map" } }, objectives = {} },
+        [999212] = { questID = 999212, name = "Hub B", minLevel = 50, questLevel = 54, rewardXP = 6000, zoneMapID = 1448, starters = { { uiMapID = 1448, instanceID = 1, x = 40, y = 66, coordSpace = "map" } }, objectives = {} },
+    })
+    local sOrth = { level = 54, faction = "Alliance", position = { uiMapID = 1448, instanceID = 1, x = 40, y = 40, mapX = 40, mapY = 40, coordSpace = "map" }, activeQuests = {}, completedQuests = {}, reputations = {}, knownFlightNodes = {} }
+    local colOrth = lc:Collapse(gOrth, sOrth, {})
+    local cluOrth = sc:Build(colOrth, false)
+    local cfgOrth = { mode = "auto", autoPreset = "leveling" }
+    local rankedOrth = scoring:RankClusters(cluOrth, sOrth.position, sOrth, cfgOrth, oracle, colOrth)
+    assertTrue(#rankedOrth >= 2, "213.3 Must rank >= 2 clusters")
+    local mm1 = rankedOrth[1].macroMeta
+    if mm1 then
+        assertEq(mm1.bestNeighborXPS, 0, "213.3 bestNeighborXPS must stay 0 (orthogonal to 2-hop Bellman corridor)")
+        assertTrue((mm1.bestNeighborDiagXPS or 0) > 0, "213.3 bestNeighborDiagXPS must capture neighbor XP/s")
+    end
+    local explained = ns:ExplainMacroClusters(cluOrth, sOrth.position, sOrth, cfgOrth, oracle, colOrth)
+    assertTrue(explained and #explained >= 1 and math.abs(explained[1].score - rankedOrth[1].score) < 1e-4, "213.3 ExplainMacroClusters must match live RankClusters score")
+
+    -- 213.4 Lua 0-truthiness fix on ExplainStep xpEfficiencyRatio for rewardXP=0
+    local stepExp = ns:ExplainStep(plan213, s213, oracle)
+    assertTrue(stepExp ~= nil and #stepExp >= 1, "213.4 ExplainStep must handle rewardXP=0 cleanly")
+end
+
+print("[Test 214] Hub compaction pull-forward, exit-aware DP, 40/40 peakDelta, hearth guard & co-camp partial insert")
+do
+    local CR = _G.ChronoRoute
+    local qg = assert(CR.Graph and CR.Graph.QuestGraph, "QuestGraph required")
+    local lc = assert(CR.Graph and CR.Graph.LiveCollapse, "LiveCollapse required")
+    local rs = assert(CR.Solver and CR.Solver.RouteSolver, "RouteSolver required")
+    local oracle = assert(CR.Navigation and CR.Navigation.TravelOracle, "TravelOracle required")
+
+    -- 214.1 Pull-forward non-contiguous ready hub pickup + exit-aware DP ends at NPC closest to outbound camp
+    local npcW = { uiMapID = 1429, instanceID = 0, x = 40.0, y = 65.0, npcID = 1001, coordSpace = "map" }
+    local npcE = { uiMapID = 1429, instanceID = 0, x = 42.5, y = 65.0, npcID = 1002, coordSpace = "map" }
+    local campE = { uiMapID = 1429, instanceID = 0, x = 58.0, y = 65.0, coordSpace = "map" }
+    local g214 = qg:New():BuildFromRecords({
+        [999301] = { questID = 999301, name = "West Turnin", minLevel = 1, questLevel = 5, zoneMapID = 1429, starters = { npcW }, finishers = { npcW }, objectives = {} },
+        [999302] = { questID = 999302, name = "East Pickup 1", minLevel = 1, questLevel = 5, zoneMapID = 1429, starters = { npcE }, finishers = { npcE }, objectives = { { index = 1, kind = "kill", locations = { campE } } } },
+        [999303] = { questID = 999303, name = "West Pickup", minLevel = 1, questLevel = 5, zoneMapID = 1429, starters = { npcW }, finishers = { npcW }, objectives = { { index = 1, kind = "kill", locations = { campE } } } },
+        [999304] = { questID = 999304, name = "East Late Pickup", minLevel = 1, questLevel = 5, zoneMapID = 1429, starters = { npcE }, finishers = { npcE }, objectives = { { index = 1, kind = "kill", locations = { campE } } } },
+    })
+    local s214 = {
+        flavor = "forever", level = 6, faction = "Alliance", position = { uiMapID = 1429, instanceID = 0, x = 39.5, y = 65.0, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 10, freeLogSlots = 30,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        activeQuests = { [999301] = { questID = 999301, isComplete = true, objectives = {} } },
+    }
+    local col214 = lc:Collapse(g214, s214, {})
+    local rawSeq = {
+        g214.nodes["turnin:999301"],  -- npcW
+        g214.nodes["pickup:999302"],  -- npcE
+        g214.nodes["pickup:999303"],  -- npcW (ping-pong!)
+        g214.nodes["obj:999302:1"],   -- campE (exit!)
+        g214.nodes["pickup:999304"],  -- npcE (non-contiguous same-hub!)
+    }
+    local comp = rs:CompactHubNPCVisits(rawSeq, s214.position, col214, s214, {})
+    assertEq(comp[1].id, "turnin:999301", "214.1 Must start at npcW turnin")
+    assertEq(comp[2].id, "pickup:999303", "214.1 Must stay at npcW for pickup before leaving (0 ping-pong)")
+    assertTrue((comp[3].id == "pickup:999302" and comp[4].id == "pickup:999304") or (comp[3].id == "pickup:999304" and comp[4].id == "pickup:999302"),
+        "214.1 Must pull forward pickup:999304 and finish both npcE pickups before heading to campE")
+    assertEq(comp[5].id, "obj:999302:1", "214.1 Must leave hub for campE only after all ready hub visits")
+
+    -- 214.2 TryPartialRecalculate intra-zone Hearthstone deferral + co-camp objective insertion
+    local inn = { uiMapID = 1429, instanceID = 0, x = 43.8, y = 65.8, npcID = 295, coordSpace = "map" }
+    local farField1 = { uiMapID = 1429, instanceID = 0, x = 72.0, y = 60.0, coordSpace = "map" }
+    local farField2 = { uiMapID = 1429, instanceID = 0, x = 73.0, y = 60.5, coordSpace = "map" }
+    local gHS = qg:New():BuildFromRecords({
+        [999311] = { questID = 999311, name = "Inn Turnin", minLevel = 1, questLevel = 6, zoneMapID = 1429, starters = { inn }, finishers = { inn }, objectives = {} },
+        [999312] = { questID = 999312, name = "Far Field 1", minLevel = 1, questLevel = 6, zoneMapID = 1429, starters = { inn }, finishers = { inn }, objectives = { { index = 1, kind = "kill", locations = { farField1 } } } },
+        [999313] = { questID = 999313, name = "Far Field 2", minLevel = 1, questLevel = 6, zoneMapID = 1429, starters = { inn }, finishers = { inn }, objectives = { { index = 1, kind = "kill", locations = { farField2 } } } },
+    })
+    local cfg214 = { mode = "auto", autoPreset = "leveling" }
+    local ms214 = rs:ComputeModeSignature(cfg214)
+    local sHS = {
+        flavor = "forever", level = 6, faction = "Alliance", position = { uiMapID = 1429, instanceID = 0, x = 70.0, y = 60.0, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 3, freeLogSlots = 37,
+        hearthReady = true, hearthBindPos = inn, knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        activeQuests = {
+            [999311] = { questID = 999311, isComplete = true, objectives = {} },
+            [999312] = { questID = 999312, isComplete = false, objectives = { { text = "0/5", finished = false } } },
+        },
+    }
+    local prevHS = {
+        mode = "auto", preset = "leveling", modeSignature = ms214, originInstanceID = 0,
+        orderedNodes = { gHS.nodes["turnin:999311"], gHS.nodes["obj:999312:1"] },
+    }
+    local repHS, hsReason = rs:TryPartialRecalculate(prevHS, gHS, sHS, cfg214, oracle, { forceReplan = false })
+    assertTrue(hsReason == "intra_zone_hearth_defer" or (repHS and repHS.orderedNodes and repHS.orderedNodes[1] and repHS.orderedNodes[1].id == "obj:999312:1"),
+        "214.2 Must defer or reorder intra-zone Hearthstone turnin behind far same-zone field work (got " .. tostring(hsReason) .. ", head=" .. tostring(repHS and repHS.orderedNodes and repHS.orderedNodes[1] and repHS.orderedNodes[1].id) .. ")")
+
+    -- Co-camp insertion when hearthReady=false
+    local sCamp = {
+        flavor = "forever", level = 6, faction = "Alliance", position = { uiMapID = 1429, instanceID = 0, x = 44.0, y = 65.0, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 3, freeLogSlots = 37,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {},
+        activeQuests = {
+            [999312] = { questID = 999312, isComplete = false, objectives = { { text = "0/5", finished = false } } },
+            [999313] = { questID = 999313, isComplete = false, objectives = { { text = "0/5", finished = false } } },
+        },
+    }
+    local prevCamp = {
+        mode = "auto", preset = "leveling", modeSignature = ms214, originInstanceID = 0,
+        orderedNodes = { gHS.nodes["obj:999312:1"], gHS.nodes["turnin:999312"] },
+    }
+    local repCamp, repStatus = rs:TryPartialRecalculate(prevCamp, gHS, sCamp, cfg214, oracle, {
+        forceReplan = false, acceptedQuests = { [999313] = true },
+    })
+    assertTrue(repCamp and (repStatus == "partial_repaired"), "214.2 Co-camp partial recalc must succeed")
+    local idx12, idx13 = nil, nil
+    for i, n in ipairs(repCamp.orderedNodes) do
+        if n.id == "obj:999312:1" then idx12 = i end
+        if n.id == "obj:999313:1" then idx13 = i end
+    end
+    assertTrue(idx12 and idx13 and math.abs(idx12 - idx13) == 1, "214.2 Newly accepted co-camp objective must be placed adjacent to obj:999312:1")
+end
+
+print("[Test 215] CurseForge clean-room load (no APR / no GeodesicGraph), global-leak check & all 5 TOC + .pkgmeta audit")
+do
+    local function fileExists(p)
+        local f = io.open(p, "r")
+        if f then f:close(); return true end
+        return false
+    end
+
+    -- 215.1 Verify all 5 .toc manifests and .pkgmeta exist and every listed file exists on disk
+    assertTrue(fileExists(".pkgmeta"), "215.1 .pkgmeta must exist at repo root")
+    local tocs = {
+        "ChronoRoute.toc",
+        "ChronoRoute_Camelot.toc",
+        "ChronoRoute_Mainline.toc",
+        "ChronoRoute_Mists.toc",
+        "ChronoRoute_Vanilla.toc",
+    }
+    local tocFilesChecked = 0
+    for _, tocName in ipairs(tocs) do
+        local tf = assert(io.open(tocName, "r"), "215.1 Missing TOC: " .. tocName)
+        local body = tf:read("*a")
+        tf:close()
+        for line in body:gmatch("[^\r\n]+") do
+            local trimmed = line:match("^%s*(.-)%s*$")
+            if trimmed ~= "" and trimmed:sub(1, 1) ~= "#" then
+                local norm = trimmed:gsub("\\", "/")
+                assertTrue(fileExists(norm), "215.1 Missing file in " .. tocName .. ": " .. norm)
+                tocFilesChecked = tocFilesChecked + 1
+            end
+        end
+    end
+    assertTrue(tocFilesChecked >= 100, "215.1 Must verify >= 100 manifest entries (got " .. tostring(tocFilesChecked) .. ")")
+
+    -- 215.2 Clean-room load excluding LibAPRNavigation-1.0 and GeodesicGraph_Forever.lua with global-leak tracker
+    local allowedGlobals = {
+        ChronoRoute = true, ChronoRouteDB = true, ChronoRouteCharDB = true,
+        ChronoNavData = true, ChronoNav = true, ChronoNavMacroHubs = true,
+        ChronoRouteBtWQuests = true, SlashCmdList = true, SLASH_CHRONOROUTE1 = true,
+        SLASH_CHRONOROUTE2 = true, SLASH_CHRONOROUTE3 = true,
+        ChronoRoute_Forever_DB = true, LibStub = true,
+        CR_TEST_CLEANROOM = true,
+    }
+    local leakedGlobals = {}
+    local cleanEnv = setmetatable({
+        GetBuildInfo = function() return "1.14.0", "1", "Jan 1", 16001 end,
+        GetTime = function() return 1000 end,
+        GetLocale = function() return "enUS" end,
+        UnitLevel = function() return 10 end,
+        UnitFactionGroup = function() return "Alliance" end,
+        UnitRace = function() return "Human", "Human" end,
+        UnitClass = function() return "Warrior", "WARRIOR", 1 end,
+        InCombatLockdown = function() return false end,
+        UnitIsDeadOrGhost = function() return false end,
+        IsMounted = function() return false end,
+        C_QuestLog = { GetMaxNumQuestsCanAccept = function() return 40 end, IsQuestFlaggedCompleted = function() return false end, GetNumQuestLogEntries = function() return 0 end },
+        SlashCmdList = {},
+    }, {
+        __index = _G,
+        __newindex = function(t, k, v)
+            if type(k) == "string" and not allowedGlobals[k] and not k:match("^SLASH_") and not k:match("^BINDING_") then
+                leakedGlobals[#leakedGlobals + 1] = k
+            end
+            rawset(t, k, v)
+        end,
+    })
+    rawset(cleanEnv, "_G", cleanEnv)
+    local toc = assert(io.open("ChronoRoute.toc", "r"))
+    local tocText = toc:read("*a")
+    toc:close()
+    local loadedClean = 0
+    for line in tocText:gmatch("[^\r\n]+") do
+        local trimmed = line:match("^%s*(.-)%s*$")
+        if trimmed ~= "" and trimmed:sub(1, 1) ~= "#" then
+            local norm = trimmed:gsub("\\", "/")
+            if norm:match("%.lua$")
+                and not norm:match("^Libs/LibAPRNavigation%-1%.0/")
+                and not norm:match("^Data/GeodesicGraph_Forever%.lua$")
+                and not norm:match("^Data/ChronoNav/Map")
+            then
+                local chunk, err = loadfile(norm)
+                assertTrue(chunk ~= nil, "215.2 Clean-room loadfile failed for " .. norm .. ": " .. tostring(err))
+                setfenv(chunk, cleanEnv)
+                local ok, rerr = pcall(chunk, "ChronoRoute", cleanEnv.ChronoRoute)
+                assertTrue(ok, "215.2 Clean-room exec failed for " .. norm .. ": " .. tostring(rerr))
+                loadedClean = loadedClean + 1
+            end
+        end
+    end
+    assertTrue(loadedClean >= 40, "215.2 Clean-room must load >= 40 addon files (got " .. tostring(loadedClean) .. ")")
+    assertEq(#leakedGlobals, 0, "215.2 Clean-room detected unexpected global leaks: " .. table.concat(leakedGlobals, ", "))
+
+    local cleanCR = assert(cleanEnv.ChronoRoute, "215.2 Clean-room ChronoRoute namespace required")
+    local cleanNet = assert(cleanCR.Navigation and cleanCR.Navigation.TravelNetwork, "215.2 Clean-room TravelNetwork required")
+    local infZone = cleanNet:InferZoneForWorldPos(0, -9465, 62)
+    assertEq(infZone, 1429, "215.2 Clean-room TravelNetwork:InferZoneForWorldPos must resolve Goldshire -> Elwynn (1429)")
+    local cleanSnap = {
+        flavor = "forever", level = 6, faction = "Alliance",
+        position = { uiMapID = 1429, instanceID = 0, x = 43.8, y = 65.8, coordSpace = "map" },
+        questLogCap = 40, questLogCount = 1, freeLogSlots = 39,
+        hearthReady = false, knownFlightNodes = {}, completedQuests = {}, reputations = {}, activeQuests = {},
+    }
+    local cleanG = cleanCR.Graph.QuestGraph:New():BuildFromRecords({
+        [999401] = { questID = 999401, name = "Standalone Solve", minLevel = 1, questLevel = 6, rewardXP = 500, zoneMapID = 1429, starters = { cleanSnap.position }, finishers = { cleanSnap.position }, objectives = {} },
+    })
+    local cleanCol = cleanCR.Graph.LiveCollapse:Collapse(cleanG, cleanSnap, {})
+    local cleanClu = cleanCR.Graph.SpatialCluster:Build(cleanCol, false)
+    local cleanPlan = cleanCR.Solver.RouteSolver:Solve(cleanCol, cleanClu, cleanSnap, { mode = "auto", autoPreset = "leveling" }, cleanCR.Navigation.TravelOracle)
+    assertTrue(cleanPlan and cleanPlan.orderedNodes and #cleanPlan.orderedNodes >= 1, "215.2 Clean-room solve must succeed without APR or GeodesicGraph")
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

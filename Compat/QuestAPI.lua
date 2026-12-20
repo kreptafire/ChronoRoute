@@ -471,3 +471,46 @@ function QuestAPI:SuperTrackQuest(questID)
     end
     return false
 end
+
+function QuestAPI:GetQuestTitle(questID)
+    if type(questID) ~= "number" or questID <= 0 then return nil end
+    if _G.C_QuestLog and type(_G.C_QuestLog.GetTitleForQuestID) == "function" then
+        local ok, title = pcall(_G.C_QuestLog.GetTitleForQuestID, questID)
+        if ok and type(title) == "string" and title ~= "" then return title end
+    end
+    if _G.C_QuestLog and type(_G.C_QuestLog.GetQuestInfo) == "function" then
+        local ok, info = pcall(_G.C_QuestLog.GetQuestInfo, questID)
+        if ok and type(info) == "table" and type(info.title) == "string" and info.title ~= "" then
+            return info.title
+        elseif ok and type(info) == "string" and info ~= "" then
+            return info
+        end
+    end
+    if type(_G.QuestUtils_GetQuestName) == "function" then
+        local ok, title = pcall(_G.QuestUtils_GetQuestName, questID)
+        if ok and type(title) == "string" and title ~= "" then return title end
+    end
+    local snap = CR.lastSnapshot
+    local aq = snap and snap.activeQuests and snap.activeQuests[questID]
+    if aq and type(aq.title) == "string" and aq.title ~= "" then return aq.title end
+    local plan = CR.currentPlan
+    local gq = plan and plan.graph and plan.graph.quests and plan.graph.quests[questID]
+    if gq and type(gq.name) == "string" and gq.name ~= "" then return gq.name end
+    local pbg = CR.Providers and CR.Providers.PrebuiltGraph
+    if pbg and type(pbg.GetDataset) == "function" then
+        local flavor = (snap and snap.flavor)
+            or (CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor:GetProfile())
+            or "forever"
+        local ds = pbg:GetDataset(flavor)
+        local raw = ds and ds.quests and ds.quests[questID]
+        if raw and type(raw.n) == "string" and raw.n ~= "" then return raw.n end
+    end
+    local qdb = CR.Providers and CR.Providers.QuestieDB
+    if qdb and type(qdb.GetQuestName) == "function" then
+        local ok, title = pcall(qdb.GetQuestName, qdb, questID)
+        if ok and type(title) == "string" and title ~= "" then return title end
+    end
+    return nil
+end
+
+QuestAPI.GetQuestName = QuestAPI.GetQuestTitle
