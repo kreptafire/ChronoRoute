@@ -700,23 +700,35 @@ local function IsCandidateNodeReady(node, collapsed, snapshot)
     if node.kind == "pickup" then
         return qInfo == nil
     elseif node.kind == "objective" then
-        if not qInfo or qInfo.isComplete then return false end
+        if not qInfo or qInfo.isFailed == true or qInfo._transientEmptyObjs == true then return false end
         local lc = CR.Graph and CR.Graph.LiveCollapse
+        local rec = graph and graph.quests and graph.quests[node.questID]
         if lc and lc.IsQuestObjectiveFinished then
-            return not lc:IsQuestObjectiveFinished(node, nil, qInfo)
+            return not lc:IsQuestObjectiveFinished(node, nil, qInfo, rec)
         end
+        if qInfo.isComplete then return false end
         return true
     elseif node.kind == "turnin" then
         if not qInfo then return false end
-        if qInfo.isComplete then return true end
-        local objs = qInfo.objectives or {}
-        if #objs == 0 then return true end
-        for _, o in ipairs(objs) do
-            if not (o.finished or (type(o.numRequired) == "number" and o.numRequired > 0 and (o.numFulfilled or 0) >= o.numRequired)) then
-                return false
-            end
+        local lc = CR.Graph and CR.Graph.LiveCollapse
+        local rec = graph and graph.quests and graph.quests[node.questID]
+        if lc and lc.IsActiveQuestReadyForTurnIn then
+            return lc:IsActiveQuestReadyForTurnIn(qInfo, rec)
         end
-        return true
+        if qInfo.isFailed == true or qInfo._transientEmptyObjs == true then return false end
+        local objs = qInfo.objectives or {}
+        if #objs > 0 then
+            local qapi = CR.Compat and CR.Compat.QuestAPI
+            for _, o in ipairs(objs) do
+                local done = (qapi and qapi.IsObjectiveDone and qapi:IsObjectiveDone(o))
+                    or (not (qapi and qapi.IsObjectiveDone) and (o.finished or (type(o.numRequired) == "number" and o.numRequired > 0 and (o.numFulfilled or 0) >= o.numRequired)))
+                if not done then
+                    return false
+                end
+            end
+            return true
+        end
+        return qInfo.isComplete == true
     end
     return false
 end
@@ -6133,15 +6145,22 @@ function RouteSolver:IsNodeExecutableNow(node, graph, snapshot, collapsed)
     elseif node.kind == "turnin" then
         local active = activeQ and activeQ[qID]
         if active then
-            if active.isComplete == true then return true end
+            local lc = CR.Graph and CR.Graph.LiveCollapse
+            if lc and lc.IsActiveQuestReadyForTurnIn then
+                return lc:IsActiveQuestReadyForTurnIn(active, rec)
+            end
+            if active.isFailed == true or active._transientEmptyObjs == true then return false end
             local objs = active.objectives
             if type(objs) == "table" and #objs > 0 then
+                local qapi = CR.Compat and CR.Compat.QuestAPI
                 for _, ob in ipairs(objs) do
-                    local done = ob and (ob.finished == true or (type(ob.numRequired) == "number" and ob.numRequired > 0 and (ob.numFulfilled or 0) >= ob.numRequired))
+                    local done = (qapi and qapi.IsObjectiveDone and qapi:IsObjectiveDone(ob))
+                        or (not (qapi and qapi.IsObjectiveDone) and ob and (ob.finished == true or (type(ob.numRequired) == "number" and ob.numRequired > 0 and (ob.numFulfilled or 0) >= ob.numRequired)))
                     if not done then return false end
                 end
                 return true
             end
+            if active.isComplete == true then return true end
             return #(rec.objectives or {}) == 0
         elseif rec.isDirectTurnin then
             if not AreQuestPrereqsSatisfied(rec, {}, snapshot or {}, collapsed or {}) then return false end

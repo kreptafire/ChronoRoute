@@ -17,15 +17,64 @@ function QuestAPI:GetMaxQuestLogCap()
 end
 
 QuestAPI._recentlyCompleted = {}
+QuestAPI._lastKnownObjectives = {}
+
+function QuestAPI:ClearQuestObjectiveCache(questID)
+    if type(questID) == "number" and questID > 0 then
+        self._lastKnownObjectives[questID] = nil
+    elseif questID == nil then
+        self._lastKnownObjectives = {}
+    end
+end
+
+function QuestAPI:ClearQuestCompleted(questID)
+    if type(questID) == "number" and questID > 0 then
+        self._recentlyCompleted[questID] = nil
+        self._lastKnownObjectives[questID] = nil
+    end
+end
 
 function QuestAPI:MarkQuestCompleted(questID)
     if type(questID) == "number" and questID > 0 then
         self._recentlyCompleted[questID] = (type(_G.GetTime) == "function" and (_G.GetTime() + 15)) or true
+        self._lastKnownObjectives[questID] = nil
     end
 end
 
 function QuestAPI:ClearRecentlyCompleted()
     self._recentlyCompleted = {}
+end
+
+local function ShallowCopyObjectives(objs)
+    local copy = {}
+    for i = 1, #objs do
+        local o = objs[i]
+        if type(o) == "table" then
+            copy[i] = {
+                text = o.text,
+                type = o.type,
+                finished = o.finished,
+                numFulfilled = o.numFulfilled,
+                numRequired = o.numRequired,
+            }
+        end
+    end
+    return copy
+end
+
+function QuestAPI:IsObjectiveDone(o)
+    if type(o) ~= "table" then return false end
+    if type(o.numRequired) == "number" and o.numRequired > 0 and type(o.numFulfilled) == "number" then
+        return o.numFulfilled >= o.numRequired
+    end
+    if type(o.text) == "string" then
+        local a, b = o.text:match("(%d+)%s*/%s*(%d+)")
+        local na, nb = tonumber(a), tonumber(b)
+        if na and nb and nb > 0 then
+            return na >= nb
+        end
+    end
+    return o.finished == true
 end
 
 function QuestAPI:IsQuestCompleted(questID)
@@ -48,15 +97,94 @@ function QuestAPI:IsQuestCompleted(questID)
     return false
 end
 
-function QuestAPI:GetQuestObjectives(questID)
+function QuestAPI:GetQuestObjectives(questID, logIndex)
     if type(questID) ~= "number" or questID <= 0 then return {} end
     if _G.C_QuestLog and type(_G.C_QuestLog.GetQuestObjectives) == "function" then
         local ok, objs = pcall(_G.C_QuestLog.GetQuestObjectives, questID)
-        if ok and type(objs) == "table" then
+        if ok and type(objs) == "table" and #objs > 0 then
             return objs
         end
     end
+    if type(logIndex) == "number" and logIndex > 0
+        and type(_G.GetNumQuestLeaderBoards) == "function"
+        and type(_G.GetQuestLogLeaderBoard) == "function"
+    then
+        local okN, nLB = pcall(_G.GetNumQuestLeaderBoards, logIndex)
+        if okN and type(nLB) == "number" and nLB > 0 then
+            local fallback = {}
+            for j = 1, nLB do
+                local okLB, text, objType, finished = pcall(_G.GetQuestLogLeaderBoard, j, logIndex)
+                if okLB and (text ~= nil or objType ~= nil or finished ~= nil) then
+                    local cur, req = nil, nil
+                    if type(text) == "string" then
+                        local a, b = text:match("(%d+)%s*/%s*(%d+)")
+                        local na, nb = tonumber(a), tonumber(b)
+                        if na and nb and nb > 0 then
+                            cur, req = na, nb
+                        end
+                    end
+                    fallback[#fallback + 1] = {
+                        text = text,
+                        type = objType,
+                        finished = (finished == true or finished == 1),
+                        numFulfilled = cur,
+                        numRequired = req,
+                    }
+                end
+            end
+            if #fallback > 0 then
+                return fallback
+            end
+        end
+    end
     return {}
+end
+
+function QuestAPI:ComputeRobustQuestComplete(questID, rawIsComplete, objs, readyForTurnIn, isFailed)
+    if isFailed == true or rawIsComplete == -1 then
+        return false, objs or {}, false
+    end
+    if isFailed == nil and type(questID) == "number" and questID > 0
+        and _G.C_QuestLog and type(_G.C_QuestLog.IsFailed) == "function"
+    then
+        local okF, fRes = pcall(_G.C_QuestLog.IsFailed, questID)
+        if okF and fRes == true then
+            return false, objs or {}, false
+        end
+    end
+    local ready = readyForTurnIn
+    if ready == nil and type(questID) == "number" and questID > 0
+        and _G.C_QuestLog and type(_G.C_QuestLog.ReadyForTurnIn) == "function"
+    then
+        local okR, rRes = pcall(_G.C_QuestLog.ReadyForTurnIn, questID)
+        ready = (okR and rRes == true) or false
+    end
+    objs = (type(objs) == "table") and objs or {}
+    if #objs > 0 then
+        if type(questID) == "number" and questID > 0 then
+            self._lastKnownObjectives[questID] = ShallowCopyObjectives(objs)
+        end
+        for i = 1, #objs do
+            if not self:IsObjectiveDone(objs[i]) then
+                return false, objs, false
+            end
+        end
+        return true, objs, false
+    end
+    local cached = (type(questID) == "number" and questID > 0) and self._lastKnownObjectives[questID] or nil
+    if type(cached) == "table" and #cached > 0 then
+        local hasUnfinished = false
+        for i = 1, #cached do
+            if not self:IsObjectiveDone(cached[i]) then
+                hasUnfinished = true
+                break
+            end
+        end
+        if hasUnfinished and ready ~= true then
+            return false, cached, true
+        end
+    end
+    return (rawIsComplete == true or rawIsComplete == 1 or ready == true), objs, false
 end
 
 function QuestAPI:GetQuestRewardXP(questID)
@@ -205,6 +333,16 @@ function QuestAPI:GetActiveQuests()
         end
     end
 
+    local function pruneObjectiveCache()
+        if count > 0 and type(self._lastKnownObjectives) == "table" then
+            for qID in pairs(self._lastKnownObjectives) do
+                if not active[qID] then
+                    self._lastKnownObjectives[qID] = nil
+                end
+            end
+        end
+    end
+
     if _G.C_QuestLog and type(_G.C_QuestLog.GetNumQuestLogEntries) == "function"
         and type(_G.C_QuestLog.GetInfo) == "function"
     then
@@ -215,25 +353,42 @@ function QuestAPI:GetActiveQuests()
             if info and info.isHeader then
                 currentHeader = info.title
             elseif info and not info.isHidden and type(info.questID) == "number" and info.questID > 0 then
-                local isComplete = (_G.C_QuestLog.IsComplete and _G.C_QuestLog.IsComplete(info.questID))
-                    or info.isComplete == true
+                local rawComplete = (_G.C_QuestLog.IsComplete and _G.C_QuestLog.IsComplete(info.questID))
+                    or info.isComplete
+                local isFailed = (info.isFailed == true or rawComplete == -1)
+                if not isFailed and type(_G.C_QuestLog.IsFailed) == "function" then
+                    local okF, fRes = pcall(_G.C_QuestLog.IsFailed, info.questID)
+                    if okF and fRes == true then isFailed = true end
+                end
+                local readyForTurnIn = false
+                if type(_G.C_QuestLog.ReadyForTurnIn) == "function" then
+                    local okR, rRes = pcall(_G.C_QuestLog.ReadyForTurnIn, info.questID)
+                    readyForTurnIn = (okR and rRes == true) or false
+                end
                 local isDung = IsDungeonTagCompat(info.questID)
-                local objs = self:GetQuestObjectives(info.questID)
+                local objs = self:GetQuestObjectives(info.questID, i)
+                local robustComplete, finalObjs, transientEmpty = self:ComputeRobustQuestComplete(
+                    info.questID, rawComplete, objs, readyForTurnIn, isFailed
+                )
                 local entry = {
                     questID = info.questID,
                     title = info.title,
                     header = currentHeader,
                     level = info.level or info.questLevel,
-                    isComplete = isComplete == true,
+                    isComplete = robustComplete == true,
+                    isFailed = isFailed == true,
+                    readyForTurnIn = readyForTurnIn == true,
+                    _transientEmptyObjs = transientEmpty == true,
                     isDungeon = isDung,
                     isElite = IsEliteTagCompat(info.questID, nil, info.suggestedGroup, isDung, info.title),
-                    objectives = objs,
+                    objectives = finalObjs,
                 }
                 attachTimer(entry, info.questID, i)
                 active[info.questID] = entry
                 count = count + 1
             end
         end
+        pruneObjectiveCache()
         if CR.Config and CR.Config.SyncTimedQuests then
             CR.Config:SyncTimedQuests(active, nowEpoch)
         end
@@ -248,23 +403,40 @@ function QuestAPI:GetActiveQuests()
             if isHeader then
                 currentHeader = title
             elseif type(questID) == "number" and questID > 0 then
+                local isFailed = (isComplete == -1)
+                if not isFailed and _G.C_QuestLog and type(_G.C_QuestLog.IsFailed) == "function" then
+                    local okF, fRes = pcall(_G.C_QuestLog.IsFailed, questID)
+                    if okF and fRes == true then isFailed = true end
+                end
+                local readyForTurnIn = false
+                if _G.C_QuestLog and type(_G.C_QuestLog.ReadyForTurnIn) == "function" then
+                    local okR, rRes = pcall(_G.C_QuestLog.ReadyForTurnIn, questID)
+                    readyForTurnIn = (okR and rRes == true) or false
+                end
                 local isDung = (questTag == "Dungeon" or questTag == "Raid") or IsDungeonTagCompat(questID)
-                local objs = self:GetQuestObjectives(questID)
+                local objs = self:GetQuestObjectives(questID, i)
+                local robustComplete, finalObjs, transientEmpty = self:ComputeRobustQuestComplete(
+                    questID, isComplete, objs, readyForTurnIn, isFailed
+                )
                 local entry = {
                     questID = questID,
                     title = title,
                     header = currentHeader,
                     level = level,
-                    isComplete = (isComplete == 1 or isComplete == true),
+                    isComplete = robustComplete == true,
+                    isFailed = isFailed == true,
+                    readyForTurnIn = readyForTurnIn == true,
+                    _transientEmptyObjs = transientEmpty == true,
                     isDungeon = isDung,
                     isElite = IsEliteTagCompat(questID, questTag, nil, isDung, title),
-                    objectives = objs,
+                    objectives = finalObjs,
                 }
                 attachTimer(entry, questID, i)
                 active[questID] = entry
                 count = count + 1
             end
         end
+        pruneObjectiveCache()
         if CR.Config and CR.Config.SyncTimedQuests then
             CR.Config:SyncTimedQuests(active, nowEpoch)
         end

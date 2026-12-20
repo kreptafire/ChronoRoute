@@ -32478,4 +32478,178 @@ do
     oracle:ClearCache(false, false)
 end
 
+print("[Test 195] Robust quest completion detection (premature isComplete, numeric desync, empty objs/cache, failed, trailing live obj, repeatable re-accept, empty log)")
+do
+    local savedQAPI = CR.Compat.QuestAPI
+    assert(loadfile("Compat/QuestAPI.lua"))()
+    local qapi = CR.Compat.QuestAPI
+    local lc = CR.Graph.LiveCollapse
+    local eb = CR.Core and CR.Core.EventBus
+
+    local savedCQL = _G.C_QuestLog
+    local savedNumEntries = _G.GetNumQuestLogEntries
+    local savedGetTitle = _G.GetQuestLogTitle
+    local savedNumLB = _G.GetNumQuestLeaderBoards
+    local savedGetLB = _G.GetQuestLogLeaderBoard
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedMarkDirty = eb and eb.MarkDirty
+    local savedGetActive = qapi.GetActiveQuests
+    local savedIsCompFlag = _G.IsQuestFlaggedCompleted
+
+    qapi:ClearRecentlyCompleted()
+    qapi:ClearQuestObjectiveCache()
+
+    -- 1. C_QuestLog.IsComplete == true while objs[1] is 3/8 (finished=false)
+    local mockObjs = {
+        [99501] = { { text = "3/8 Murlocs slain", type = "monster", finished = false, numFulfilled = 3, numRequired = 8 } },
+    }
+    local mockComplete = { [99501] = true }
+    local mockReady = { [99501] = true }
+    local mockFailed = {}
+    local mockEntries = {
+        { questID = 99501, title = "Murloc Problem", level = 12, isHeader = false, isHidden = false, isComplete = true },
+    }
+    _G.C_QuestLog = {
+        GetNumQuestLogEntries = function() return #mockEntries end,
+        GetInfo = function(i) return mockEntries[i] end,
+        IsComplete = function(id) return mockComplete[id] == true end,
+        ReadyForTurnIn = function(id) return mockReady[id] == true end,
+        IsFailed = function(id) return mockFailed[id] == true end,
+        GetQuestObjectives = function(id) return mockObjs[id] or {} end,
+        IsQuestFlaggedCompleted = function(id) return id == 99506 end,
+    }
+    local active1 = qapi:GetActiveQuests()
+    assertTrue(active1[99501] ~= nil and active1[99501].isComplete == false,
+        "195.1: GetActiveQuests must override stale IsComplete=true when objective is 3/8")
+    local rec1 = { questID = 99501, objectives = { { index = 1 } } }
+    local objNode1 = { id = "obj:99501:1", kind = "objective", questID = 99501, objectiveIndex = 1 }
+    local turnNode1 = { id = "turnin:99501", kind = "turnin", questID = 99501 }
+    assertTrue(lc:IsQuestObjectiveFinished(objNode1, nil, active1[99501], rec1) == false,
+        "195.1: IsQuestObjectiveFinished must stay false for 3/8 even if isComplete=true")
+    assertTrue(lc:IsActiveQuestReadyForTurnIn({ isComplete = true, objectives = mockObjs[99501] }, rec1) == false,
+        "195.1: IsActiveQuestReadyForTurnIn must stay false for 3/8 even if isComplete=true")
+    if eb and eb.TryIncrementalPlanAdvance then
+        CR.currentPlan = {
+            orderedNodes = { objNode1, turnNode1 },
+            graph = { quests = { [99501] = rec1 }, nodes = { [objNode1.id] = objNode1, [turnNode1.id] = turnNode1 } },
+        }
+        CR.lastSnapshot = { activeQuests = active1 }
+        local adv = eb:TryIncrementalPlanAdvance("QUEST_LOG_UPDATE", nil, { [99501] = { questID = 99501, isComplete = true, objectives = mockObjs[99501] } })
+        assertTrue(adv == false and CR.currentPlan.orderedNodes[1].id == objNode1.id,
+            "195.1: TryIncrementalPlanAdvance must refuse to advance on stale isComplete=true with 3/8")
+    end
+
+    -- 2. o.finished == true while numFulfilled < numRequired (and text-only "2/5 Boar Pelts" with finished=true)
+    assertTrue(qapi:IsObjectiveDone({ text = "Boar Pelts", finished = true, numFulfilled = 2, numRequired = 5 }) == false,
+        "195.2: IsObjectiveDone must reject finished=true when numFulfilled 2 < numRequired 5")
+    assertTrue(qapi:IsObjectiveDone({ text = "2/5 Boar Pelts", finished = true }) == false,
+        "195.2: IsObjectiveDone must reject finished=true when text count is 2/5")
+    assertTrue(qapi:IsObjectiveDone({ text = "5/5 Boar Pelts", finished = false }) == true,
+        "195.2: IsObjectiveDone must accept text count 5/5")
+    assertTrue(lc:IsQuestObjectiveFinished(objNode1, nil, {
+        isComplete = true,
+        objectives = { { text = "Boar Pelts", finished = true, numFulfilled = 2, numRequired = 5 } },
+    }, rec1) == false, "195.2: LiveCollapse must reject numeric desync finished=true")
+
+    -- 3. Transient empty C_QuestLog.GetQuestObjectives {} + IsComplete == true preserves _lastKnownObjectives cache,
+    --    and GetQuestLogLeaderBoard fallback populates objectives when C_QuestLog.GetQuestObjectives returns {}.
+    mockObjs[99501] = {}
+    mockReady[99501] = false
+    _G.GetNumQuestLeaderBoards = nil
+    _G.GetQuestLogLeaderBoard = nil
+    local active3a = qapi:GetActiveQuests()
+    assertTrue(active3a[99501] and active3a[99501].isComplete == false and active3a[99501]._transientEmptyObjs == true,
+        "195.3a: transient empty objectives must preserve cache and force isComplete=false")
+    assertTrue(#(active3a[99501].objectives or {}) == 1 and active3a[99501].objectives[1].numFulfilled == 3,
+        "195.3a: cached objective 3/8 must be reused during transient empty glitch")
+
+    _G.GetNumQuestLeaderBoards = function(idx) return (idx == 1) and 1 or 0 end
+    _G.GetQuestLogLeaderBoard = function(j, idx)
+        if idx == 1 and j == 1 then return "Wolf Pelts: 1/4", "item", false end
+    end
+    local active3b = qapi:GetActiveQuests()
+    assertTrue(active3b[99501] and active3b[99501].isComplete == false and #(active3b[99501].objectives or {}) == 1,
+        "195.3b: GetQuestLogLeaderBoard fallback must populate objectives")
+    assertTrue(active3b[99501].objectives[1].numFulfilled == 1 and active3b[99501].objectives[1].numRequired == 4,
+        "195.3b: fallback must parse 1/4 into numeric counts")
+
+    -- 4. Failed quest (GetQuestLogTitle isComplete == -1)
+    _G.C_QuestLog = nil
+    _G.GetNumQuestLogEntries = function() return 1 end
+    _G.GetQuestLogTitle = function(i)
+        return "Escort Quest", 20, nil, false, false, -1, false, 99504
+    end
+    _G.GetNumQuestLeaderBoards = function() return 0 end
+    local active4 = qapi:GetActiveQuests()
+    assertTrue(active4[99504] and active4[99504].isFailed == true and active4[99504].isComplete == false,
+        "195.4: failed quest (isComplete == -1) must set isFailed=true and isComplete=false")
+    assertTrue(lc:IsActiveQuestReadyForTurnIn(active4[99504], { questID = 99504, objectives = {} }) == false,
+        "195.4: failed quest must never be ready for turn-in")
+
+    -- 5. Extra live Blizzard objective (#objs == 3, #rec.objectives == 2, [1]&[2] done, [3] 0/1)
+    local rec5 = { questID = 99505, objectives = { { index = 1 }, { index = 2 } } }
+    local obj5_1 = { id = "obj:99505:1", kind = "objective", questID = 99505, objectiveIndex = 1 }
+    local obj5_2 = { id = "obj:99505:2", kind = "objective", questID = 99505, objectiveIndex = 2 }
+    local aq5 = {
+        questID = 99505,
+        isComplete = false,
+        objectives = {
+            { text = "1/1 Key found", finished = true, numFulfilled = 1, numRequired = 1 },
+            { text = "1/1 Lever pulled", finished = true, numFulfilled = 1, numRequired = 1 },
+            { text = "0/1 Boss slain", finished = false, numFulfilled = 0, numRequired = 1 },
+        },
+    }
+    assertTrue(lc:IsQuestObjectiveFinished(obj5_1, nil, aq5, rec5) == true,
+        "195.5: static objective 1 may finish when trailing live objective 3 is unfinished")
+    assertTrue(lc:IsQuestObjectiveFinished(obj5_2, nil, aq5, rec5) == false,
+        "195.5: last static objective 2 must stay active when trailing live objective 3 is unfinished")
+    assertTrue(lc:IsActiveQuestReadyForTurnIn(aq5, rec5) == false,
+        "195.5: turn-in must stay pending when trailing live objective 3 is unfinished")
+
+    -- 6. Repeatable quest turned in then re-accepted within 15s + active-in-log quest with IsQuestFlaggedCompleted=true
+    _G.C_QuestLog = {
+        IsQuestFlaggedCompleted = function(id) return id == 99506 end,
+    }
+    qapi:MarkQuestCompleted(99506)
+    assertTrue(qapi:IsQuestCompleted(99506) == true, "195.6: recently completed quest must report true before re-accept")
+    qapi:ClearQuestCompleted(99506)
+    local snap6 = { activeQuests = { [99506] = { questID = 99506, isComplete = false, objectives = {} } } }
+    assertTrue(CR.IsQuestCompleted(99506, snap6) == false,
+        "195.6: active-in-log repeatable quest with IsQuestFlaggedCompleted=true must NOT report completed")
+
+    -- 7. Transient empty quest log in HandleQuestProgressUpdate returns "deferred"
+    if eb and eb.HandleQuestProgressUpdate then
+        local dirtyReason = nil
+        eb.MarkDirty = function(_, r) dirtyReason = r end
+        qapi.GetActiveQuests = function() return {} end
+        CR.currentPlan = { orderedNodes = { objNode1 }, graph = { quests = { [99501] = rec1 } } }
+        CR.lastSnapshot = {
+            activeQuests = {
+                [99501] = { questID = 99501, isComplete = false, objectives = {} },
+                [99502] = { questID = 99502, isComplete = false, objectives = {} },
+                [99503] = { questID = 99503, isComplete = false, objectives = {} },
+            },
+        }
+        local res7 = eb:HandleQuestProgressUpdate("QUEST_LOG_UPDATE")
+        assertTrue(res7 == "deferred" and dirtyReason == "quest_log_transient_empty",
+            "195.7: transient empty quest log must defer instead of removing active quests (got " .. tostring(res7) .. ")")
+    end
+
+    -- Restore globals and state
+    _G.C_QuestLog = savedCQL
+    _G.GetNumQuestLogEntries = savedNumEntries
+    _G.GetQuestLogTitle = savedGetTitle
+    _G.GetNumQuestLeaderBoards = savedNumLB
+    _G.GetQuestLogLeaderBoard = savedGetLB
+    _G.IsQuestFlaggedCompleted = savedIsCompFlag
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    if eb then eb.MarkDirty = savedMarkDirty end
+    qapi.GetActiveQuests = savedGetActive
+    qapi:ClearRecentlyCompleted()
+    qapi:ClearQuestObjectiveCache()
+    CR.Compat.QuestAPI = savedQAPI
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

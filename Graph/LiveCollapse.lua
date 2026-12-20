@@ -245,12 +245,38 @@ end
 LiveCollapse._entityNameCache = {}
 
 local function IsBlizzardObjDone(o)
+    local qapi = CR.Compat and CR.Compat.QuestAPI
+    if qapi and qapi.IsObjectiveDone then
+        return qapi:IsObjectiveDone(o)
+    end
     if type(o) ~= "table" then return false end
-    if o.finished == true then return true end
-    if type(o.numRequired) == "number" and o.numRequired > 0 and type(o.numFulfilled) == "number" and o.numFulfilled >= o.numRequired then
+    if type(o.numRequired) == "number" and o.numRequired > 0 and type(o.numFulfilled) == "number" then
+        return o.numFulfilled >= o.numRequired
+    end
+    if type(o.text) == "string" then
+        local a, b = o.text:match("(%d+)%s*/%s*(%d+)")
+        local na, nb = tonumber(a), tonumber(b)
+        if na and nb and nb > 0 then
+            return na >= nb
+        end
+    end
+    return o.finished == true
+end
+
+function LiveCollapse:IsActiveQuestReadyForTurnIn(activeInfo, rec)
+    if type(activeInfo) ~= "table" then return false end
+    if activeInfo.isFailed == true or activeInfo._transientEmptyObjs == true then return false end
+    local objs = activeInfo.objectives
+    if type(objs) == "table" and #objs > 0 then
+        for i = 1, #objs do
+            if not IsBlizzardObjDone(objs[i]) then
+                return false
+            end
+        end
         return true
     end
-    return false
+    if activeInfo.isComplete == true then return true end
+    return #(rec and rec.objectives or {}) == 0
 end
 
 local function ExtractBlizzardObjProgress(o)
@@ -267,7 +293,7 @@ function LiveCollapse:ComputeObjectiveProgress(node, activeInfo, rec, snapshot)
     local f = 0
     local objs = (type(activeInfo) == "table") and activeInfo.objectives or nil
     if type(objs) == "table" and #objs > 0 then
-        if activeInfo.isComplete == true then
+        if self:IsActiveQuestReadyForTurnIn(activeInfo, rec) then
             f = 1.0
         elseif type(node and node.objectiveIndices) == "table" and #node.objectiveIndices > 0 then
             local sum, cnt = 0, 0
@@ -375,8 +401,9 @@ function LiveCollapse:ResolveExpectedObjectiveLabel(src)
 end
 
 function LiveCollapse:IsQuestObjectiveFinished(nodeOrIdx, objDef, activeInfo, rec)
-    if not activeInfo then return false end
-    if activeInfo.isComplete == true then return true end
+    if not activeInfo or activeInfo.isFailed == true or activeInfo._transientEmptyObjs == true then
+        return false
+    end
     local objs = activeInfo.objectives or {}
     if #objs > 0 then
         local allDone = true
@@ -393,10 +420,41 @@ function LiveCollapse:IsQuestObjectiveFinished(nodeOrIdx, objDef, activeInfo, re
         if rec and type(rec.objectives) == "table" and #rec.objectives <= 1 and #objs >= 2 then
             return false
         end
+    else
+        return activeInfo.isComplete == true
     end
 
     local src = type(nodeOrIdx) == "table" and nodeOrIdx or objDef
     local objIdx = type(nodeOrIdx) == "number" and nodeOrIdx or (type(src) == "table" and (src.objectiveIndex or src.index))
+
+    -- Guard against unmapped trailing live objectives (#objs > #rec.objectives): keep the last
+    -- static objective node active whenever a trailing live objective is unfinished so the quest
+    -- can never vanish from the route with pending work.
+    local staticCount = (rec and type(rec.objectives) == "table") and #rec.objectives or 0
+    if staticCount >= 1 and #objs > staticCount then
+        local trailingUnfinished = false
+        for k = staticCount + 1, #objs do
+            if not IsBlizzardObjDone(objs[k]) then
+                trailingUnfinished = true
+                break
+            end
+        end
+        if trailingUnfinished then
+            local coversLast = (objIdx == staticCount)
+            if not coversLast and type(nodeOrIdx) == "table" and type(nodeOrIdx.objectiveIndices) == "table" then
+                for _, idx in ipairs(nodeOrIdx.objectiveIndices) do
+                    if idx == staticCount then
+                        coversLast = true
+                        break
+                    end
+                end
+            end
+            if coversLast then
+                return false
+            end
+        end
+    end
+
     if #objs >= 2 and type(src) == "table" then
         local label = self:ResolveExpectedObjectiveLabel(src) or (objDef and self:ResolveExpectedObjectiveLabel(objDef))
         if type(label) == "string" and #label >= 3 then
@@ -880,19 +938,7 @@ end
             and self:IsPvPQuestRecord(qID, rec, activeInfoForElite)
         local isCompletedEliteTurnin = false
         if isSoloUnderElite and activeInfoForElite and node.kind == "turnin" then
-            if activeInfoForElite.isComplete == true then
-                isCompletedEliteTurnin = true
-            elseif activeInfoForElite.objectives and #activeInfoForElite.objectives > 0 then
-                isCompletedEliteTurnin = true
-                for _, o in ipairs(activeInfoForElite.objectives) do
-                    if not IsBlizzardObjDone(o) then
-                        isCompletedEliteTurnin = false
-                        break
-                    end
-                end
-            elseif #(rec.objectives or {}) == 0 then
-                isCompletedEliteTurnin = true
-            end
+            isCompletedEliteTurnin = self:IsActiveQuestReadyForTurnIn(activeInfoForElite, rec)
         end
         if isSoloUnderElite and isExplicitTargetForElite then
             if not seenTargetedElite[qID] then
@@ -965,18 +1011,7 @@ end
                         readyNodes[#readyNodes + 1] = node
                     end
                 elseif node.kind == "turnin" then
-                    local allDone = activeInfo.isComplete == true
-                    if not allDone and activeInfo.objectives and #activeInfo.objectives > 0 then
-                        allDone = true
-                        for _, o in ipairs(activeInfo.objectives) do
-                            if not IsBlizzardObjDone(o) then
-                                allDone = false
-                                break
-                            end
-                        end
-                    elseif not allDone and (not activeInfo.objectives or #activeInfo.objectives == 0) then
-                        allDone = #(rec.objectives or {}) == 0
-                    end
+                    local allDone = self:IsActiveQuestReadyForTurnIn(activeInfo, rec)
 
                     if not IsRepMet(rec.finisherMinRep, snapshot) then
                         state.status = "locked"

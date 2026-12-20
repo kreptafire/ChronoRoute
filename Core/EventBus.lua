@@ -2563,6 +2563,25 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
     return "noop"
 end
 
+local function IsObjFinished(ob)
+    local qapi = CR.Compat and CR.Compat.QuestAPI
+    if qapi and qapi.IsObjectiveDone then
+        return qapi:IsObjectiveDone(ob)
+    end
+    if type(ob) ~= "table" then return false end
+    if type(ob.numRequired) == "number" and ob.numRequired > 0 and type(ob.numFulfilled) == "number" then
+        return ob.numFulfilled >= ob.numRequired
+    end
+    if type(ob.text) == "string" then
+        local a, b = ob.text:match("(%d+)%s*/%s*(%d+)")
+        local na, nb = tonumber(a), tonumber(b)
+        if na and nb and nb > 0 then
+            return na >= nb
+        end
+    end
+    return ob.finished == true
+end
+
 local function ComputeStructuralQuestSig(activeQuests)
     if type(activeQuests) ~= "table" then return "" end
     local qIDs = {}
@@ -2579,17 +2598,12 @@ local function ComputeStructuralQuestSig(activeQuests)
         local mask = 0
         local bitVal = 1
         for _, ob in ipairs((q and q.objectives) or {}) do
-            local done = ob and (ob.finished == true or (type(ob.numRequired) == "number" and ob.numRequired > 0 and (ob.numFulfilled or 0) >= ob.numRequired))
-            if done then mask = mask + bitVal end
+            if IsObjFinished(ob) then mask = mask + bitVal end
             bitVal = bitVal * 2
         end
         parts[i] = string.format("%d:%d:%d", qID, (q and q.isComplete == true) and 1 or 0, mask)
     end
     return table.concat(parts, ";")
-end
-
-local function IsObjFinished(ob)
-    return (ob and (ob.finished == true or (type(ob.numRequired) == "number" and ob.numRequired > 0 and (ob.numFulfilled or 0) >= ob.numRequired))) == true
 end
 
 function EventBus:RefreshStepAreaBorders(plan, snapshot)
@@ -2783,10 +2797,34 @@ function EventBus:TryIncrementalPlanAdvance(event, questID, liveActive)
             return false
         end
         local headLive = liveActive[head.questID]
-        local headDone = (headLive and headLive.isComplete == true)
-        if not headDone and headLive and CR.Graph and CR.Graph.LiveCollapse and CR.Graph.LiveCollapse.IsQuestObjectiveFinished then
+        if not headLive or headLive.isFailed == true or headLive._transientEmptyObjs == true then
+            return false
+        end
+        local prevHead = snap.activeQuests and snap.activeQuests[head.questID]
+        if prevHead and type(prevHead.objectives) == "table" and #prevHead.objectives > 0
+            and type(headLive.objectives) == "table" and #headLive.objectives == 0
+            and headLive.readyForTurnIn ~= true
+        then
+            for _, po in ipairs(prevHead.objectives) do
+                if not IsObjFinished(po) then
+                    return false
+                end
+            end
+        end
+        local headDone = false
+        if CR.Graph and CR.Graph.LiveCollapse and CR.Graph.LiveCollapse.IsQuestObjectiveFinished then
             local rec = plan.graph and plan.graph.quests and plan.graph.quests[head.questID]
             headDone = CR.Graph.LiveCollapse:IsQuestObjectiveFinished(head, nil, headLive, rec)
+        elseif type(headLive.objectives) == "table" and #headLive.objectives > 0 then
+            headDone = true
+            for _, lo in ipairs(headLive.objectives) do
+                if not IsObjFinished(lo) then
+                    headDone = false
+                    break
+                end
+            end
+        else
+            headDone = headLive.isComplete == true
         end
         if not headDone then
             return false
@@ -2867,6 +2905,17 @@ function EventBus:HandleQuestProgressUpdate(event)
 
     local liveActive = qapi:GetActiveQuests() or {}
     local prevActive = prevSnap.activeQuests
+    local liveCount, prevCount = 0, 0
+    for _ in pairs(liveActive) do liveCount = liveCount + 1 end
+    for _ in pairs(prevActive) do prevCount = prevCount + 1 end
+    if prevCount >= 2 and liveCount == 0 then
+        self:MarkDirty("quest_log_transient_empty", false, 0.35)
+        if prof and t0 then
+            local ms, kb = prof:End("HandleQuestProgressUpdate", t0, m0, "deferred_empty_log")
+            prof:RecordEvent(event or "QUEST_LOG_UPDATE", "deferred", ms, kb)
+        end
+        return "deferred"
+    end
     local structuralChange = false
     local questSetChanged = false
     local questCompletedChanged = false
@@ -2932,19 +2981,25 @@ function EventBus:HandleQuestProgressUpdate(event)
             for qID in pairs(objDoneQuests) do
                 if first.kind == "objective" and first.questID == qID then
                     local liveQ = liveActive[qID]
-                    local liveObjs = liveQ and liveQ.objectives or {}
                     local hasRemainingInStep = false
-                    if type(first.objectiveIndices) == "table" and #first.objectiveIndices > 0 then
-                        for _, idx in ipairs(first.objectiveIndices) do
+                    local lc = CR.Graph and CR.Graph.LiveCollapse
+                    if liveQ and lc and lc.IsQuestObjectiveFinished then
+                        local rec = plan.graph and plan.graph.quests and plan.graph.quests[qID]
+                        hasRemainingInStep = not lc:IsQuestObjectiveFinished(first, nil, liveQ, rec)
+                    else
+                        local liveObjs = liveQ and liveQ.objectives or {}
+                        if type(first.objectiveIndices) == "table" and #first.objectiveIndices > 0 then
+                            for _, idx in ipairs(first.objectiveIndices) do
+                                if liveObjs[idx] and not IsObjFinished(liveObjs[idx]) then
+                                    hasRemainingInStep = true
+                                    break
+                                end
+                            end
+                        else
+                            local idx = first.objectiveIndex or 1
                             if liveObjs[idx] and not IsObjFinished(liveObjs[idx]) then
                                 hasRemainingInStep = true
-                                break
                             end
-                        end
-                    else
-                        local idx = first.objectiveIndex or 1
-                        if liveObjs[idx] and not IsObjFinished(liveObjs[idx]) then
-                            hasRemainingInStep = true
                         end
                     end
                     if not hasRemainingInStep then
@@ -6152,6 +6207,9 @@ function EventBus:EnsureEventFrame()
                 if CR.Compat.QuestAPI and CR.Compat.QuestAPI.MarkQuestCompleted then
                     CR.Compat.QuestAPI:MarkQuestCompleted(arg1)
                 end
+                if CR.Compat.QuestAPI and CR.Compat.QuestAPI.ClearQuestObjectiveCache then
+                    CR.Compat.QuestAPI:ClearQuestObjectiveCache(arg1)
+                end
                 EventBus._pendingTurnedInQuests = EventBus._pendingTurnedInQuests or {}
                 EventBus._pendingTurnedInQuests[arg1] = true
                 if CR.Config.RevalidateIneligibleQuestsForZone then
@@ -6218,6 +6276,9 @@ function EventBus:EnsureEventFrame()
                 or (type(arg1) == "number" and arg1 > 0 and arg1)
                 or nil
             if acceptedID then
+                if CR.Compat and CR.Compat.QuestAPI and CR.Compat.QuestAPI.ClearQuestCompleted then
+                    CR.Compat.QuestAPI:ClearQuestCompleted(acceptedID)
+                end
                 if CR.Automation and CR.Automation.MapPOIRouting and CR.Automation.MapPOIRouting.OnQuestAccepted then
                     CR.Automation.MapPOIRouting:OnQuestAccepted(acceptedID)
                 end
@@ -6251,6 +6312,9 @@ function EventBus:EnsureEventFrame()
             end
             return
         elseif event == "QUEST_REMOVED" then
+            if type(arg1) == "number" and CR.Compat and CR.Compat.QuestAPI and CR.Compat.QuestAPI.ClearQuestObjectiveCache then
+                CR.Compat.QuestAPI:ClearQuestObjectiveCache(arg1)
+            end
             if CR.Automation and CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.MarkPassiveSuperTrackWindow then
                 CR.Automation.RouteQuestTracker:MarkPassiveSuperTrackWindow(0.6)
             end

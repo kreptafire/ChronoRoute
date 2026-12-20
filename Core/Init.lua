@@ -51,6 +51,15 @@ function CR.IsQuestCompleted(qID, snapshot)
         return completed[qID] == true
     end
     local qapi = CR.Compat and CR.Compat.QuestAPI
+    if snapshot and snapshot.activeQuests and snapshot.activeQuests[qID] ~= nil then
+        local recent = qapi and qapi._recentlyCompleted and qapi._recentlyCompleted[qID]
+        if recent == true then
+            return true
+        elseif type(recent) == "number" and type(_G.GetTime) == "function" and _G.GetTime() <= recent then
+            return true
+        end
+        return false
+    end
     if qapi and qapi.IsQuestCompleted then
         return qapi:IsQuestCompleted(qID) == true
     end
