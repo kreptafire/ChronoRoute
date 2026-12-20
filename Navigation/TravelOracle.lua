@@ -1702,7 +1702,7 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                     table.sort(other, function(a, b) return a.d < b.d end)
                     for i = 1, math.min(4, #other) do
                         local cand = other[i]
-                        local eSec = DirectWalkSeconds(cand.pos, wTo, speed, snapshot)
+                        local eSec = DirectWalkSeconds(cand.pos, wTo, speed, snapshot, 3200)
                         if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
                             TravelOracle._activeYieldFn()
                         end
@@ -1777,7 +1777,7 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                 if v and not v.druidOnly and not IsBlockedByTeldrassilCliff(v.pos, wTo) then
                     local dExit = DistYards(v.pos, wTo)
                     if not walkSecDirect or (dExit / speed) < (walkSecDirect + 30) then
-                        local capYards = (unifiedExitActive and not (topExitSet and topExitSet[vIdx])) and 2800 or nil
+                        local capYards = (unifiedExitActive and not (topExitSet and topExitSet[vIdx])) and 2800 or 4500
                         local eSec = DirectWalkSeconds(v.pos, wTo, speed, snapshot, capYards)
                         if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
                             TravelOracle._activeYieldFn()
@@ -1840,7 +1840,7 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                         table.sort(other, function(a, b) return a.d < b.d end)
                         for i = 1, math.min(4, #other) do
                             local cand = other[i]
-                            local eSec = (cand.kind == "fp") and HubWalkSeconds(wFrom, cand.pos, speed, snapshot) or DirectWalkSeconds(wFrom, cand.pos, speed, snapshot)
+                            local eSec = (cand.kind == "fp") and HubWalkSeconds(wFrom, cand.pos, speed, snapshot, 3200) or DirectWalkSeconds(wFrom, cand.pos, speed, snapshot, 3200)
                             if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
                                 TravelOracle._activeYieldFn()
                             end
@@ -1855,27 +1855,41 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                             end
                         end
                     end
-                    local fpNodes = GetFlightNodesForContinent(net, wFrom.instanceID, faction) or {}
-                    for i = 1, #fpNodes do
-                        local fpNode = fpNodes[i]
-                        if fpNode and not fpNode.druidOnly
-                            and not net:IsFlightNodeKnown(fpNode, snapshot)
-                            and not IsBlockedByTeldrassilCliff(wFrom, fpNode)
-                        then
-                            local walkToOrig = HubWalkSeconds(wFrom, fpNode, speed, snapshot)
-                            if walkToOrig and walkToOrig <= TravelOracle.MAX_DISCOVER_FP_WALK_SECONDS then
-                                for j = 1, #fromIdxs do
-                                    local destIdx = fromIdxs[j]
-                                    local destV = nodes[destIdx]
-                                    if destV and destV.kind == "fp" and not destV.druidOnly and destV.node.nodeID ~= fpNode.nodeID then
-                                        local flySec = net:EstimateFlightDuration(fpNode, destV.node, snapshot)
-                                        if flySec then
-                                            disc[#disc + 1] = {
-                                                uIdx = destIdx,
-                                                entryKind = "discover_fp",
-                                                entrySec = walkToOrig + flySec,
-                                                bonus = TravelOracle.DISCOVER_FP_PREFERENCE_BONUS,
-                                            }
+                    local hasKnownFpOnCont = false
+                    for j = 1, #fromIdxs do
+                        local destV = nodes[fromIdxs[j]]
+                        if destV and destV.kind == "fp" and not destV.druidOnly then
+                            hasKnownFpOnCont = true
+                            break
+                        end
+                    end
+                    if hasKnownFpOnCont then
+                        local maxDiscoverYards = TravelOracle.MAX_DISCOVER_FP_WALK_SECONDS * speed
+                        local fpNodes = GetFlightNodesForContinent(net, wFrom.instanceID, faction) or {}
+                        for i = 1, #fpNodes do
+                            local fpNode = fpNodes[i]
+                            if fpNode and not fpNode.druidOnly
+                                and not net:IsFlightNodeKnown(fpNode, snapshot)
+                                and not IsBlockedByTeldrassilCliff(wFrom, fpNode)
+                            then
+                                local dFp = DistYards(wFrom, fpNode)
+                                if dFp <= maxDiscoverYards then
+                                    local walkToOrig = HubWalkSeconds(wFrom, fpNode, speed, snapshot, maxDiscoverYards)
+                                    if walkToOrig and walkToOrig <= TravelOracle.MAX_DISCOVER_FP_WALK_SECONDS then
+                                        for j = 1, #fromIdxs do
+                                            local destIdx = fromIdxs[j]
+                                            local destV = nodes[destIdx]
+                                            if destV and destV.kind == "fp" and not destV.druidOnly and destV.node.nodeID ~= fpNode.nodeID then
+                                                local flySec = net:EstimateFlightDuration(fpNode, destV.node, snapshot)
+                                                if flySec then
+                                                    disc[#disc + 1] = {
+                                                        uIdx = destIdx,
+                                                        entryKind = "discover_fp",
+                                                        entrySec = walkToOrig + flySec,
+                                                        bonus = TravelOracle.DISCOVER_FP_PREFERENCE_BONUS,
+                                                    }
+                                                end
+                                            end
                                         end
                                     end
                                 end
@@ -1955,7 +1969,7 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                                         or (wTp.uiMapID and u.pos and u.pos.uiMapID == wTp.uiMapID)
                                         or (dTp <= 1200)
                                     if isImmediateTp then
-                                        local tpWalk = (u.kind == "fp") and HubWalkSeconds(wTp, u.pos, speed, snapshot) or DirectWalkSeconds(wTp, u.pos, speed, snapshot)
+                                        local tpWalk = (u.kind == "fp") and HubWalkSeconds(wTp, u.pos, speed, snapshot, 2800) or DirectWalkSeconds(wTp, u.pos, speed, snapshot, 2800)
                                         if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
                                             TravelOracle._activeYieldFn()
                                         end
@@ -1978,7 +1992,7 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                                 table.sort(otherTpHubs, function(a, b) return a.d < b.d end)
                                 for i = 1, math.min(3, #otherTpHubs) do
                                     local cand = otherTpHubs[i]
-                                    local tpWalk = (cand.kind == "fp") and HubWalkSeconds(wTp, cand.pos, speed, snapshot) or DirectWalkSeconds(wTp, cand.pos, speed, snapshot)
+                                    local tpWalk = (cand.kind == "fp") and HubWalkSeconds(wTp, cand.pos, speed, snapshot, 3200) or DirectWalkSeconds(wTp, cand.pos, speed, snapshot, 3200)
                                     if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
                                         TravelOracle._activeYieldFn()
                                     end
@@ -2046,7 +2060,7 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                     if u and not IsBlockedByTeldrassilCliff(wFrom, u.pos) then
                         local dEntry = DistYards(wFrom, u.pos)
                         if not walkSecDirect or (dEntry / speed) < (walkSecDirect + 90) then
-                            local capYards = (unifiedEntryActive and not (topEntrySet and topEntrySet[uIdx])) and 2800 or nil
+                            local capYards = (unifiedEntryActive and not (topEntrySet and topEntrySet[uIdx])) and 2800 or 4500
                             local eSec = (u.kind == "fp") and HubWalkSeconds(wFrom, u.pos, speed, snapshot, capYards) or DirectWalkSeconds(wFrom, u.pos, speed, snapshot, capYards)
                             if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
                                 TravelOracle._activeYieldFn()
@@ -2065,32 +2079,46 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                     end
                 end
 
-                local fpNodes = GetFlightNodesForContinent(net, wFrom.instanceID, faction) or {}
-                for i = 1, #fpNodes do
-                    local fpNode = fpNodes[i]
-                    if fpNode and not fpNode.druidOnly
-                        and not net:IsFlightNodeKnown(fpNode, snapshot)
-                        and not IsBlockedByTeldrassilCliff(wFrom, fpNode)
-                    then
-                        local walkToOrig = HubWalkSeconds(wFrom, fpNode, speed, snapshot)
-                        if walkToOrig and walkToOrig <= TravelOracle.MAX_DISCOVER_FP_WALK_SECONDS then
-                            for j = 1, #fromIdxs do
-                                local destIdx = fromIdxs[j]
-                                local destV = nodes[destIdx]
-                                if destV and destV.kind == "fp" and not destV.druidOnly and destV.node.nodeID ~= fpNode.nodeID then
-                                    local flySec = net:EstimateFlightDuration(fpNode, destV.node, snapshot)
-                                    if flySec then
-                                        entries[#entries + 1] = {
-                                            uIdx = destIdx,
-                                            entryKind = "discover_fp",
-                                            entrySec = walkToOrig + flySec,
-                                            bonus = TravelOracle.DISCOVER_FP_PREFERENCE_BONUS,
-                                            discoverNode = fpNode,
-                                            destNode = destV.node,
-                                            walkToOrig = walkToOrig,
-                                            flySec = flySec,
-                                            bucketKey = "disc:" .. tostring(fpNode.nodeID),
-                                        }
+                local hasKnownFpOnCont = false
+                for j = 1, #fromIdxs do
+                    local destV = nodes[fromIdxs[j]]
+                    if destV and destV.kind == "fp" and not destV.druidOnly then
+                        hasKnownFpOnCont = true
+                        break
+                    end
+                end
+                if hasKnownFpOnCont then
+                    local maxDiscoverYards = TravelOracle.MAX_DISCOVER_FP_WALK_SECONDS * speed
+                    local fpNodes = GetFlightNodesForContinent(net, wFrom.instanceID, faction) or {}
+                    for i = 1, #fpNodes do
+                        local fpNode = fpNodes[i]
+                        if fpNode and not fpNode.druidOnly
+                            and not net:IsFlightNodeKnown(fpNode, snapshot)
+                            and not IsBlockedByTeldrassilCliff(wFrom, fpNode)
+                        then
+                            local dFp = DistYards(wFrom, fpNode)
+                            if dFp <= maxDiscoverYards then
+                                local walkToOrig = HubWalkSeconds(wFrom, fpNode, speed, snapshot, maxDiscoverYards)
+                                if walkToOrig and walkToOrig <= TravelOracle.MAX_DISCOVER_FP_WALK_SECONDS then
+                                    for j = 1, #fromIdxs do
+                                        local destIdx = fromIdxs[j]
+                                        local destV = nodes[destIdx]
+                                        if destV and destV.kind == "fp" and not destV.druidOnly and destV.node.nodeID ~= fpNode.nodeID then
+                                            local flySec = net:EstimateFlightDuration(fpNode, destV.node, snapshot)
+                                            if flySec then
+                                                entries[#entries + 1] = {
+                                                    uIdx = destIdx,
+                                                    entryKind = "discover_fp",
+                                                    entrySec = walkToOrig + flySec,
+                                                    bonus = TravelOracle.DISCOVER_FP_PREFERENCE_BONUS,
+                                                    discoverNode = fpNode,
+                                                    destNode = destV.node,
+                                                    walkToOrig = walkToOrig,
+                                                    flySec = flySec,
+                                                    bucketKey = "disc:" .. tostring(fpNode.nodeID),
+                                                }
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -2149,7 +2177,7 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                             local u = nodes[uIdx]
                             if u and not IsBlockedByTeldrassilCliff(wTp, u.pos) then
                                 local dTp = DistYards(wTp, u.pos)
-                                local tpWalk = (u.kind == "fp") and HubWalkSeconds(wTp, u.pos, speed, snapshot) or DirectWalkSeconds(wTp, u.pos, speed, snapshot)
+                                local tpWalk = (u.kind == "fp") and HubWalkSeconds(wTp, u.pos, speed, snapshot, 2800) or DirectWalkSeconds(wTp, u.pos, speed, snapshot, 2800)
                                 if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
                                     TravelOracle._activeYieldFn()
                                 end
@@ -2384,19 +2412,22 @@ function TravelOracle:ProjectPointToHub(pos, snapshot)
     for i = 1, #idxs do
         local u = graph.nodes[idxs[i]]
         if u and not u.druidOnly and not IsBlockedByTeldrassilCliff(wPos, u.pos) then
-            local wSec = DirectWalkSeconds(wPos, u.pos, speed, snapshot)
-            if wSec and wSec < bestSec then
-                bestSec = wSec
-                bestHub = {
-                    hubIdx = u.index,
-                    hubId = u.id,
-                    hubKind = u.kind,
-                    name = u.name,
-                    hubPos = u.pos,
-                    walkSec = wSec,
-                    instanceID = u.instanceID,
-                    uiMapID = u.uiMapID,
-                }
+            local lbSec = DistYards(wPos, u.pos) / speed
+            if lbSec < bestSec then
+                local wSec = DirectWalkSeconds(wPos, u.pos, speed, snapshot, 3200)
+                if wSec and wSec < bestSec then
+                    bestSec = wSec
+                    bestHub = {
+                        hubIdx = u.index,
+                        hubId = u.id,
+                        hubKind = u.kind,
+                        name = u.name,
+                        hubPos = u.pos,
+                        walkSec = wSec,
+                        instanceID = u.instanceID,
+                        uiMapID = u.uiMapID,
+                    }
+                end
             end
         end
     end

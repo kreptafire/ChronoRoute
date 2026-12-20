@@ -33390,4 +33390,172 @@ do
     ctr._knownMaxLevel = savedKnownMax
 end
 
+print("[Test 201] Low-level cold Auto solve speed: discover_fp pre-filtering and distant hub caps")
+do
+    local CR = _G.ChronoRoute
+    local cn = assert(CR and CR.ChronoNav, "ChronoNav required")
+    local cfg = assert(CR.Config, "Config required")
+    local oracle = assert(CR.Navigation and CR.Navigation.TravelOracle, "TravelOracle required")
+    local savedDataRoot = _G.ChronoNavData
+    local savedDecomp = cn._DecompressBase64Zlib
+    local savedNavEngine = cfg:Get("navEngine")
+    local savedUnified = cfg:Get("unifiedNavMetric")
+    local savedED = cn.EstimateDistance
+
+    _G.strmatch = _G.strmatch or string.match
+    _G.strfind = _G.strfind or string.find
+    _G.strsub = _G.strsub or string.sub
+    _G.LibStub = _G.LibStub or CR._savedLibStub
+    local libDef = _G.LibStub and _G.LibStub("LibDeflate", true)
+    if not libDef and _G.LibStub then
+        local f = io.open("../LiteMount/Libs/LibDeflate/LibDeflate.lua", "r")
+        if f then
+            f:close()
+            dofile("../LiteMount/Libs/LibDeflate/LibDeflate.lua")
+            libDef = _G.LibStub("LibDeflate", true)
+        end
+    end
+    assertTrue(libDef ~= nil, "201: LibDeflate must load")
+    local b64chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local b64dec = {}
+    for i = 1, #b64chars do b64dec[b64chars:byte(i)] = i - 1 end
+    local function dec64(s)
+        local out, n, i = {}, #s, 1
+        while i <= n do
+            local a = b64dec[s:byte(i)] or 0
+            local b = b64dec[s:byte(i + 1)] or 0
+            local c = s:byte(i + 2)
+            local d = s:byte(i + 3)
+            out[#out + 1] = string.char(a * 4 + math.floor(b / 16))
+            if c and c ~= 61 then
+                local cv = b64dec[c] or 0
+                out[#out + 1] = string.char((b % 16) * 16 + math.floor(cv / 4))
+                if d and d ~= 61 then
+                    local dv = b64dec[d] or 0
+                    out[#out + 1] = string.char((cv % 4) * 64 + dv)
+                end
+            end
+            i = i + 4
+        end
+        return table.concat(out)
+    end
+
+    _G.ChronoNavData = {}
+    if cn.ClearDecoderCaches then cn.ClearDecoderCaches() end
+    if cn.ClearCache then cn.ClearCache() end
+    cn._DecompressBase64Zlib = function(b64)
+        local raw = dec64(b64)
+        return raw and libDef:DecompressZlib(raw)
+    end
+    assert(loadfile("Data/ChronoNav/Map0/Hierarchy_0.lua"))()
+    assert(loadfile("Data/ChronoNav/Map1/Hierarchy_1.lua"))()
+    -- Pre-warm hierarchies so test measures solver/oracle CPU rather than pure-Lua LibDeflate load
+    cn.GetHierarchy(0)
+    cn.GetHierarchy(1)
+
+    cfg:Set("navEngine", "chrononav")
+    cfg:Set("unifiedNavMetric", true)
+    oracle:ClearCache(false, false)
+
+    -- 201.1 Track any >6000 yd EstimateDistance calls during EstimateTravelSeconds
+    local inEstimate = false
+    local farCalls = 0
+    local origETS = oracle.EstimateTravelSeconds
+    oracle.EstimateTravelSeconds = function(self, ...)
+        local prev = inEstimate
+        inEstimate = true
+        local a, b, c, d = origETS(self, ...)
+        inEstimate = prev
+        return a, b, c, d
+    end
+    cn.EstimateDistance = function(w, a, b, opts, work)
+        if inEstimate and a and b and type(a.x) == "number" and type(b.x) == "number" then
+            local dx, dy = a.x - b.x, a.y - b.y
+            local dist = math.sqrt(dx * dx + dy * dy)
+            if dist > 6000 then
+                -- Ignore direct cross-continent-scale calls where BOTH points are distant quest targets;
+                -- check specifically against far eastern hubs (Light's Hope Chapel ~2270,-5341)
+                if math.abs(b.x - 2270) < 200 and math.abs(b.y - (-5341)) < 200 then
+                    farCalls = farCalls + 1
+                end
+            end
+        end
+        return savedED(w, a, b, opts, work)
+    end
+
+    local snap4 = {
+        flavor = "forever",
+        level = 4,
+        classFile = "WARLOCK",
+        raceFile = "Human",
+        faction = "Alliance",
+        position = { uiMapID = 1429, instanceID = 0, mapX = 50.4, mapY = 45.9, x = 50.4, y = 45.9, coordSpace = "map" },
+        questLogCap = 40,
+        questLogCount = 4,
+        freeLogSlots = 36,
+        activeQuests = {
+            [18] = { questID = 18, isComplete = false },
+            [21] = { questID = 21, isComplete = false },
+            [1598] = { questID = 1598, isComplete = false },
+        },
+        completedQuests = { [783] = true, [7] = true, [5261] = true, [33] = true, [3105] = true },
+        knownFlightNodes = {},
+        knownSpells = {},
+        bagFreeSlots = 16,
+    }
+    local records = CR.Providers.Registry:CollectQuests(snap4, {})
+    local graph = CR.Graph.QuestGraph:New():BuildFromRecords(records)
+    local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snap4, {})
+    local clusters = CR.Graph.SpatialCluster:Build(collapsed, false)
+    local job = CR.Solver.RouteSolver:CreateSolveJob(collapsed, clusters, snap4, { mode = "auto", autoPreset = "leveling" })
+    local frames, status = 0, "running"
+    while status ~= "ready" and status ~= "done" do
+        status = job:Step(3.0)
+        frames = frames + 1
+        assertTrue(frames <= 300, "201.1: Level 4 Auto solve exceeded 300 frames (got " .. tostring(frames) .. ")")
+    end
+    assertEq(status, "ready", "201.1: Level 4 Auto solve must finish with status=ready")
+    assertEq(farCalls, 0, "201.1: must not run EstimateDistance to far Light's Hope FP (19,000 yd) from Northshire")
+    assertTrue(frames < 150, "201.1: Level 4 cold Auto solve must finish in <150 frames at 3ms/step, got " .. tostring(frames))
+
+    -- 201.2 With 1 known FP (Menethil Harbor) on EK and standing near unknown Stormwind FP, discover_fp still triggers
+    local snapKnown = {
+        flavor = "forever",
+        level = 20,
+        classFile = "WARLOCK",
+        raceFile = "Human",
+        faction = "Alliance",
+        position = { uiMapID = 1453, instanceID = 0, mapX = 66.0, mapY = 62.0, x = 66.0, y = 62.0, coordSpace = "map" },
+        knownFlightNodes = { [7] = true }, -- Menethil known, Stormwind (2) unknown
+        knownSpells = {},
+        bagFreeSlots = 16,
+    }
+    oracle:ClearCache(false, false)
+    local jDisc = oracle:PlanJourney(
+        snapKnown.position,
+        { uiMapID = 1437, instanceID = 0, mapX = 10.7, mapY = 59.5, x = 10.7, y = 59.5, coordSpace = "map" },
+        snapKnown
+    )
+    assertTrue(jDisc and jDisc.legs and #jDisc.legs >= 1, "201.2: PlanJourney with known Menethil FP must succeed")
+    local hasDisc = false
+    for i = 1, #jDisc.legs do
+        if jDisc.legs[i].kind == "discover_fp" or (jDisc.legs[i].label and jDisc.legs[i].label:find("Discover")) then
+            hasDisc = true
+            break
+        end
+    end
+    assertTrue(hasDisc, "201.2: nearby unknown Stormwind FP must still be considered for discover_fp when Menethil is known")
+
+    -- Restore globals & state
+    oracle.EstimateTravelSeconds = origETS
+    cn.EstimateDistance = savedED
+    cfg:Set("navEngine", savedNavEngine)
+    cfg:Set("unifiedNavMetric", savedUnified)
+    _G.ChronoNavData = savedDataRoot
+    cn._DecompressBase64Zlib = savedDecomp
+    if cn.ClearDecoderCaches then cn.ClearDecoderCaches() end
+    if cn.ClearCache then cn.ClearCache() end
+    oracle:ClearCache(false, false)
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
