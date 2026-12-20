@@ -12,6 +12,7 @@ local optVerbose = false
 local optCompareFull = false
 local optOnly = nil
 local optNo3D = false
+local optWeights = nil
 for _, a in ipairs(arg or {}) do
     local s = tostring(a)
     local sc = s:match("^%-%-scale=(.+)$")
@@ -20,6 +21,8 @@ for _, a in ipairs(arg or {}) do
     if jp then optJson = jp end
     local ol = s:match("^%-%-only=(.+)$")
     if ol then optOnly = ol:lower() end
+    local wt = s:match("^%-%-weights=(.+)$")
+    if wt then optWeights = wt end
     if s == "--verbose" then optVerbose = true end
     if s == "--compare-full-solve" then optCompareFull = true end
     if s == "--no-3d" then optNo3D = true end
@@ -134,7 +137,11 @@ do
                 local ok = io.open(norm, "r")
                 if ok then
                     ok:close()
-                    loadLua(norm)
+                    if norm == "Data/ModelWeights.lua" and optWeights then
+                        loadLua(optWeights)
+                    else
+                        loadLua(norm)
+                    end
                 end
             end
         end

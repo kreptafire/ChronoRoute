@@ -197,7 +197,8 @@ function parseCliFlags(argv) {
     const out = {
         rounds: 5,
         epochs: 48,
-        esGens: 24,
+        esGens: 40,
+        l2Anchor: 0.008,
         workers: Math.min(24, Math.max(2, cpuCount - 4)),
         hours: 0,
         seed: 42,
@@ -210,7 +211,8 @@ function parseCliFlags(argv) {
     for (const a of argv) {
         if (a.startsWith("--rounds=")) out.rounds = Math.max(1, Number(a.slice(9)) || 5);
         else if (a.startsWith("--epochs=")) out.epochs = Math.max(10, Number(a.slice(9)) || 48);
-        else if (a.startsWith("--es-gens=")) out.esGens = Math.max(2, Number(a.slice(10)) || 24);
+        else if (a.startsWith("--es-gens=")) out.esGens = Math.max(2, Number(a.slice(10)) || 40);
+        else if (a.startsWith("--l2-anchor=")) out.l2Anchor = Math.max(0, Number(a.slice(12)) || 0.008);
         else if (a.startsWith("--workers=")) out.workers = Math.max(1, Math.min(32, Number(a.slice(10)) || 24));
         else if (a.startsWith("--hours=")) out.hours = Math.max(0, Number(a.slice(8)) || 0);
         else if (a.startsWith("--seed=")) out.seed = Number(a.slice(7)) || 42;
@@ -1632,6 +1634,199 @@ function buildMicroSubproblem(env, oracle, cfg) {
     };
 }
 
+const NOISY_ARCH_INDICES = [0, 1, 5, 7];
+
+function projectMacroParams(vec) {
+    // Enforce monotonic/orthogonal linear priors on key MACRO_FEATURE_NAMES (0-based):
+    // 0=travel_sec_norm, 2=raw_xps_ratio, 5=turnin_count_norm, 6=has_active_work,
+    // 8=same_zone, 12=corridor_continuation_ratio, 22=is_cross_continent, 23=in_active_chapter
+    if (vec[0] < 0.0) vec[0] = 0.0;
+    if (vec[2] > -0.15) vec[2] = -0.15;
+    if (vec[5] > 0.0) vec[5] = 0.0;
+    if (vec[6] > 0.0) vec[6] = 0.0;
+    if (vec[8] > -0.02) vec[8] = -0.02;
+    vec[12] = 0.0;
+    if (vec[22] < 0.15) vec[22] = 0.15;
+    if (vec[23] > -0.10) vec[23] = -0.10;
+    return vec;
+}
+
+function scaleMacroHead(base, alpha, dim) {
+    const out = Float64Array.from(base);
+    for (let d = 0; d < N_MACRO_FEATURES; d++) out[d] *= alpha;
+    const headStart = dim - (MACRO_H2 + 1);
+    for (let d = headStart; d < dim; d++) out[d] *= alpha;
+    return projectMacroParams(out);
+}
+
+function computeL2AnchorPenalty(cand, supParams, paramScale, l2Anchor) {
+    if (!l2Anchor || l2Anchor <= 0) return 0;
+    let sumSq = 0;
+    for (let d = 0; d < cand.length; d++) {
+        const sc = paramScale[d];
+        if (sc <= 0) continue;
+        const diff = (cand[d] - supParams[d]) * sc;
+        sumSq += diff * diff;
+    }
+    return l2Anchor * sumSq;
+}
+
+function computeIntraZoneHearthOppPen(prob, mask, curLocIdx, candIdx, executableIndices = null) {
+    const it = prob.items[candIdx];
+    const destLoc = prob.locs[it.locIdx];
+    const curLoc = prob.locs[curLocIdx];
+    if (!destLoc || !curLoc || destLoc.m == null || curLoc.m !== destLoc.m) {
+        return { blocked: false, pen: 0 };
+    }
+    let blocked = false;
+    let maxPen = 0;
+    const limit = executableIndices ? executableIndices.length : prob.n;
+    for (let idx = 0; idx < limit; idx++) {
+        const k = executableIndices ? executableIndices[idx] : idx;
+        if (k === candIdx || (mask & (1 << k))) continue;
+        const ok = prob.items[k];
+        if (!ok || ok.kind === "pickup") continue;
+        const oLoc = prob.locs[ok.locIdx];
+        if (!oLoc || oLoc.m !== destLoc.m) continue;
+        if (prob.planarMat[ok.locIdx][prob.hearthLocIdx] <= 260) continue;
+        const tOut = prob.travelNoH[prob.hearthLocIdx][ok.locIdx].sec;
+        const tBack = prob.travelNoH[ok.locIdx][prob.hearthLocIdx].sec;
+        const tDirect = prob.travelNoH[curLocIdx][ok.locIdx].sec;
+        const oppLoss = (tOut + tBack) - tDirect;
+        const isTurnin = ok.kind === "turnin";
+        if (oppLoss > 20 || isTurnin) {
+            blocked = true;
+            const baseP = isTurnin ? 95 : 65;
+            const pen = Math.min(240, Math.max(baseP, oppLoss));
+            if (pen > maxPen) maxPen = pen;
+        }
+    }
+    return { blocked, pen: maxPen };
+}
+
+function scoreMacroClustersBellmanDinkelbach(clusters, curLoc, lastZoneID, level, speedCluster, goalMode, oracle, state, activeChapterZoneID, macroModel, isNeural) {
+    const GAMMA_1 = 0.38;
+    const GAMMA_2 = 0.16;
+    const SPEED_YPS = clamp(speedCluster, 7.0, 16.0);
+    const entries = new Array(clusters.length);
+
+    for (let i = 0; i < clusters.length; i++) {
+        const c = clusters[i];
+        const pDist = oracle.planarYards(curLoc, c.centroid);
+        const estTr = Number.isFinite(pDist)
+            ? (isNeural
+                ? (pDist <= 1400 ? c.travelSec : (0.90 * (pDist / speedCluster) + 0.10 * c.travelSec))
+                : (pDist / speedCluster))
+            : (c.travelSec * 1.18);
+        let rawImmXP = c.isDungeonRun ? c.dungeonXP : 0;
+        for (const q of c.quests) rawImmXP += computeQuestCombatAndXP(q, level).questXP;
+        let objectiveVal = rawImmXP;
+        if (goalMode === "gold") {
+            objectiveVal = rawImmXP * 0.45 + (c.totalCopper || 0) * 1.25 + (c.profOrMountEcon || 0) * 1800;
+        } else if (goalMode === "dungeons") {
+            objectiveVal = rawImmXP * (c.isDungeonRun ? 1.55 : 0.90) + (c.repOrDungeonSynergy || 0) * 1200;
+        } else if (goalMode === "completionist") {
+            objectiveVal = rawImmXP + c.questCount * Math.max(250, 22 * level);
+        } else if (goalMode === "reputation") {
+            objectiveVal = rawImmXP + (c.repOrDungeonSynergy || 0) * 2600;
+        }
+        let baseObj = objectiveVal;
+        if (c.turninCount > 0) baseObj *= 1.35;
+        if (c.uiMapID === lastZoneID) baseObj *= (isNeural ? 1.09 : 1.08);
+        if (isNeural && c.localLoopCount > 0) baseObj *= (1 + 0.04 * c.localLoopCount);
+
+        let intrinsicReward = baseObj;
+        if (isNeural) {
+            const feat = extractMacroFeatures(c, state, activeChapterZoneID);
+            const reg = forwardGeneric(macroModel, feat);
+            const mult = Math.exp(clamp(-0.015 * reg, -0.55, 0.55));
+            intrinsicReward = baseObj * mult;
+        }
+        const denom = Math.max(10, estTr + c.workSec + (isNeural ? (c.switchCostSec || 0) : 0));
+        const workSec = Math.max(1, c.workSec || 1);
+        entries[i] = {
+            c,
+            intrinsicReward,
+            denom,
+            workSec,
+            neighbors: [],
+            corridorBonus: 0,
+            corridorValue: intrinsicReward,
+            corridorRate: intrinsicReward / denom,
+            s: intrinsicReward / denom,
+        };
+    }
+
+    if (entries.length === 0) return entries;
+
+    // Spatial neighbor graph (same instanceID, <= 950 yd, up to 6 nearest)
+    for (let i = 0; i < entries.length; i++) {
+        const ci = entries[i].c;
+        if (!ci.centroid) continue;
+        const nbs = [];
+        for (let j = 0; j < entries.length; j++) {
+            if (i === j) continue;
+            const cj = entries[j].c;
+            if (cj.instanceID !== ci.instanceID || !cj.centroid) continue;
+            const d = oracle.planarYards(ci.centroid, cj.centroid);
+            if (Number.isFinite(d) && d <= 950) nbs.push({ idx: j, d });
+        }
+        if (nbs.length > 6) {
+            nbs.sort((a, b) => a.d - b.d);
+            nbs.length = 6;
+        }
+        entries[i].neighbors = nbs;
+    }
+
+    // 2-hop non-backtracking discounted Bellman continuation
+    for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        let bestCont = 0;
+        for (let ni = 0; ni < entry.neighbors.length; ni++) {
+            const nb1 = entry.neighbors[ni];
+            const e1 = entries[nb1.idx];
+            const t1 = nb1.d / SPEED_YPS;
+            const v1 = GAMMA_1 * e1.intrinsicReward * (e1.workSec / Math.max(1, t1 + e1.workSec));
+            let bestHop2 = 0;
+            for (let n2 = 0; n2 < e1.neighbors.length; n2++) {
+                const nb2 = e1.neighbors[n2];
+                if (nb2.idx === i) continue;
+                const e2 = entries[nb2.idx];
+                const t2 = nb2.d / SPEED_YPS;
+                const v2 = GAMMA_2 * e2.intrinsicReward * (e2.workSec / Math.max(1, t1 + t2 + e2.workSec));
+                if (v2 > bestHop2) bestHop2 = v2;
+            }
+            const branch = v1 + bestHop2;
+            if (branch > bestCont) bestCont = branch;
+        }
+        entry.corridorBonus = Math.min(0.75 * entry.intrinsicReward, bestCont);
+        entry.corridorValue = entry.intrinsicReward + entry.corridorBonus;
+        entry.corridorRate = entry.corridorValue / entry.denom;
+    }
+
+    // Dinkelbach parametric fractional efficiency lambda* over top K corridor rates
+    const byRate = entries.slice().sort((a, b) => b.corridorRate - a.corridorRate);
+    const kWindow = Math.min(5, byRate.length);
+    let sumTopV = 0;
+    let sumTopDenom = 0;
+    for (let k = 0; k < kWindow; k++) {
+        sumTopV += byRate[k].corridorValue;
+        sumTopDenom += byRate[k].denom;
+    }
+    const lambdaStar = sumTopV / Math.max(1, sumTopDenom);
+    const normScale = Math.max(1, lambdaStar * 60);
+
+    for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        const surplus = entry.corridorValue - lambdaStar * entry.denom;
+        const dinkelbachFactor = 1 + 0.15 * clamp(surplus / normScale, -0.4, 1.0);
+        entry.s = entry.corridorRate * dinkelbachFactor;
+    }
+
+    entries.sort((a, b) => b.s - a.s);
+    return entries;
+}
+
 function evaluateMicroStepPhysics(prob, mask, curLocIdx, hearthAvail, candIdx) {
     const it = prob.items[candIdx];
     const tr = hearthAvail ? prob.travelWithH[curLocIdx][it.locIdx] : prob.travelNoH[curLocIdx][it.locIdx];
@@ -1665,21 +1860,8 @@ function evaluateMicroStepPhysics(prob, mask, curLocIdx, hearthAvail, candIdx) {
 
     let hearthTrapPenalty = 0;
     if (mode === "hearth") {
-        let minReturn = Infinity;
-        for (let k = 0; k < prob.n; k++) {
-            if (k !== candIdx && !(mask & (1 << k))) {
-                const ok = prob.items[k];
-                if (ok.kind !== "pickup" && prob.planarMat[ok.locIdx][prob.hearthLocIdx] > 260) {
-                    const back = prob.travelNoH[prob.hearthLocIdx][ok.locIdx].sec;
-                    if (back < minReturn) minReturn = back;
-                }
-            }
-        }
-        if (Number.isFinite(minReturn)) {
-            hearthTrapPenalty = 45.0 + 0.55 * minReturn;
-        } else {
-            hearthTrapPenalty = -4.5;
-        }
+        const opp = computeIntraZoneHearthOppPen(prob, mask, curLocIdx, candIdx, null);
+        hearthTrapPenalty = opp.blocked ? opp.pen : -4.5;
     } else if (mode === "taxi" || mode === "boat" || mode === "zeppelin" || mode === "tram" || mode === "teleport") {
         hearthTrapPenalty = -3.5;
     }
@@ -1895,14 +2077,8 @@ function extractMicroFeatures(prob, mask, curLocIdx, hearthAvail, initLocIdx) {
 
         let hearthBlocked = 0;
         if (st.mode === "hearth") {
-            for (const j of executable) {
-                if (j === i) continue;
-                const jt = prob.items[j];
-                if (jt.kind !== "pickup" && prob.planarMat[jt.locIdx][prob.hearthLocIdx] > 260) {
-                    hearthBlocked = 1;
-                    break;
-                }
-            }
+            const opp = computeIntraZoneHearthOppPen(prob, mask, curLocIdx, i, executable);
+            if (opp.blocked) hearthBlocked = 1;
         }
 
         const x = new Float64Array(N_MICRO_FEATURES);
@@ -2309,36 +2485,10 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
         const speedCluster = groundSpeedForState(level, classFile, hasMount40);
         let chosenCluster = clusters[0];
         if (isNeural) {
-            const baseRateOf = (c) => {
-                const pDist = oracle.planarYards(curLoc, c.centroid);
-                const estTr = Number.isFinite(pDist)
-                    ? (pDist <= 1400 ? c.travelSec : (0.90 * (pDist / speedCluster) + 0.10 * c.travelSec))
-                    : (c.travelSec * 1.18);
-                let rawImmXP = c.isDungeonRun ? c.dungeonXP : 0;
-                for (const q of c.quests) rawImmXP += computeQuestCombatAndXP(q, level).questXP;
-                let objectiveVal = rawImmXP;
-                if (goalMode === "gold") {
-                    objectiveVal = rawImmXP * 0.45 + (c.totalCopper || 0) * 1.25 + (c.profOrMountEcon || 0) * 1800;
-                } else if (goalMode === "dungeons") {
-                    objectiveVal = rawImmXP * (c.isDungeonRun ? 1.55 : 0.90) + (c.repOrDungeonSynergy || 0) * 1200;
-                } else if (goalMode === "completionist") {
-                    objectiveVal = rawImmXP + c.questCount * Math.max(250, 22 * level);
-                } else if (goalMode === "reputation") {
-                    objectiveVal = rawImmXP + (c.repOrDungeonSynergy || 0) * 2600;
-                }
-                let s = objectiveVal / Math.max(10, estTr + c.workSec + (c.switchCostSec || 0));
-                if (c.turninCount > 0) s *= 1.35;
-                if (c.uiMapID === lastZoneID) s *= 1.09;
-                if (c.localLoopCount > 0) s *= (1 + 0.04 * c.localLoopCount);
-                return s;
-            };
-            const scored = clusters.map((c) => {
-                const feat = extractMacroFeatures(c, state, activeChapterZoneID);
-                const reg = forwardGeneric(macroModel, feat);
-                const mult = Math.exp(clamp(-0.015 * reg, -0.55, 0.55));
-                return { c, s: baseRateOf(c) * mult };
-            });
-            scored.sort((a, b) => b.s - a.s);
+            const scored = scoreMacroClustersBellmanDinkelbach(
+                clusters, curLoc, lastZoneID, level, speedCluster, goalMode,
+                oracle, state, activeChapterZoneID, macroModel, true
+            );
             // Symbolic HorizonOrchestrator chapter retention (1.35x same-cont / 1.65x cross-cont + 1.22x commit bonus)
             if (activeChapterZoneID != null) {
                 let bestInCh = null;
@@ -2384,27 +2534,11 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
                 }
             }
         } else {
-            let bestVal = -Infinity;
-            for (const c of clusters) {
-                const pDist = oracle.planarYards(curLoc, c.centroid);
-                const estTr = Number.isFinite(pDist) ? (pDist / speedCluster) : (c.travelSec * 1.18);
-                let rawImmXP = c.isDungeonRun ? c.dungeonXP : 0;
-                for (const q of c.quests) rawImmXP += computeQuestCombatAndXP(q, level).questXP;
-                let objectiveVal = rawImmXP;
-                if (goalMode === "gold") {
-                    objectiveVal = rawImmXP * 0.45 + (c.totalCopper || 0) * 1.25 + (c.profOrMountEcon || 0) * 1800;
-                } else if (goalMode === "dungeons") {
-                    objectiveVal = rawImmXP * (c.isDungeonRun ? 1.55 : 0.90) + (c.repOrDungeonSynergy || 0) * 1200;
-                } else if (goalMode === "completionist") {
-                    objectiveVal = rawImmXP + c.questCount * Math.max(250, 22 * level);
-                } else if (goalMode === "reputation") {
-                    objectiveVal = rawImmXP + (c.repOrDungeonSynergy || 0) * 2600;
-                }
-                let s = objectiveVal / Math.max(10, estTr + c.workSec);
-                if (c.turninCount > 0) s *= 1.35;
-                if (c.uiMapID === lastZoneID) s *= 1.08;
-                if (s > bestVal) { bestVal = s; chosenCluster = c; }
-            }
+            const scored = scoreMacroClustersBellmanDinkelbach(
+                clusters, curLoc, lastZoneID, level, speedCluster, goalMode,
+                oracle, state, activeChapterZoneID, null, false
+            );
+            chosenCluster = scored[0].c;
         }
 
         activeChapterZoneID = chosenCluster.uiMapID;
@@ -2608,7 +2742,11 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
                 for (const [ci, f] of feats.entries()) {
                     const it = subProb.items[ci];
                     if (readyKeys.has(it.key)) {
-                        const sc = forwardGeneric(microModel, f);
+                        let sc = forwardGeneric(microModel, f);
+                        if (hearthAvailNow && subProb.travelWithH[startLocIdx][it.locIdx].mode === "hearth") {
+                            const opp = computeIntraZoneHearthOppPen(subProb, 0, startLocIdx, ci, null);
+                            if (opp.blocked) sc += opp.pen;
+                        }
                         if (sc < bestSc) { bestSc = sc; bestKey = it.key; }
                     }
                 }
@@ -3275,11 +3413,16 @@ function runWorkerLoop() {
                 }
                 parentPort.postMessage({ jobId: msg.jobId, result: { addedRecords } });
             } else if (msg.type === "eval_classic_baselines") {
-                const res = {};
+                const byArch = {};
                 for (const arch of ARCHETYPES) {
-                    res[arch.id] = simulateWorldCampaign(env, oracle, arch, "classic", macroModel, microModel, 0, msg.seed, "leveling");
+                    byArch[arch.id] = simulateWorldCampaign(env, oracle, arch, "classic", macroModel, microModel, 0, msg.seed, "leveling");
                 }
-                parentPort.postMessage({ jobId: msg.jobId, result: res });
+                const noisyByArch = {};
+                for (const ai of NOISY_ARCH_INDICES) {
+                    const arch = ARCHETYPES[ai];
+                    noisyByArch[arch.id] = simulateWorldCampaign(env, oracle, arch, "classic", macroModel, microModel, 0.05, msg.seed + 1009, "leveling");
+                }
+                parentPort.postMessage({ jobId: msg.jobId, result: { byArch, noisyByArch } });
             } else if (msg.type === "eval_es_candidate") {
                 unpackParams(macroModel, Float64Array.from(msg.flatMacroParams));
                 unpackParams(microModel, Float64Array.from(msg.flatMicroParams));
@@ -3308,18 +3451,38 @@ function runWorkerLoop() {
                     if (lag > maxLag) maxLag = lag;
                 }
                 const meanHours = sumHours / ARCHETYPES.length;
+                // Multi-seed robustness check on 4 diverse archetypes (noiseScale=0.05, seed+1009)
+                let noisySumH = 0;
+                let noisyClassicSumH = 0;
+                let noisyMaxLag = 0;
+                for (const ai of NOISY_ARCH_INDICES) {
+                    const arch = ARCHETYPES[ai];
+                    const nSim = simulateWorldCampaign(env, oracle, arch, "neural", macroModel, microModel, 0.05, msg.seed + 1009, "leveling");
+                    const nHit60 = nSim.finalLevel >= 60;
+                    const nEffH = nHit60 ? nSim.totalHours : (nSim.totalHours + (60 - nSim.finalLevel) * 4.0);
+                    const nClassicH = (msg.noisyClassicHours && msg.noisyClassicHours[arch.id]) || msg.classicHours[arch.id] || 999;
+                    noisySumH += nEffH;
+                    noisyClassicSumH += nClassicH;
+                    const nLag = Math.max(0, (nEffH - nClassicH) + 0.25);
+                    if (nLag > noisyMaxLag) noisyMaxLag = nLag;
+                }
+                const noisyMeanHours = noisySumH / NOISY_ARCH_INDICES.length;
+                const noisyClassicMeanHours = noisyClassicSumH / NOISY_ARCH_INDICES.length;
                 // Secondary gold/dungeon mode check on 2 representative archetypes
                 const gSim = simulateWorldCampaign(env, oracle, ARCHETYPES[0], "neural", macroModel, microModel, 0, msg.seed, "gold");
                 const dSim = simulateWorldCampaign(env, oracle, ARCHETYPES[5], "neural", macroModel, microModel, 0, msg.seed, "dungeons");
                 const multiModeBonus = Math.min(2.0, gSim.goldPerHr * 0.08 + dSim.dungeonsRun * 0.25);
                 const missPenalty = (ARCHETYPES.length - winCount) * 1.5;
                 const incompletePenalty = (ARCHETYPES.length - hit60Count) * 15.0;
-                const fitness = meanHours + incompletePenalty + missPenalty + 2.8 * sumLag + 1.6 * maxLag - 0.15 * multiModeBonus;
+                const robustnessPenalty = 0.35 * (noisyMeanHours - noisyClassicMeanHours) + 0.8 * noisyMaxLag;
+                const fitness = meanHours + incompletePenalty + missPenalty + 2.8 * sumLag + 1.6 * maxLag + robustnessPenalty - 0.15 * multiModeBonus;
                 parentPort.postMessage({
                     jobId: msg.jobId,
                     result: {
                         candidateId: msg.candidateId,
                         meanHours: Number(meanHours.toFixed(3)),
+                        noisyMeanHours: Number(noisyMeanHours.toFixed(3)),
+                        noisyMaxLag: Number(noisyMaxLag.toFixed(3)),
                         maxLag: Number(maxLag.toFixed(3)),
                         sumLag: Number(sumLag.toFixed(3)),
                         winCount,
@@ -3482,20 +3645,28 @@ async function main() {
             workers: flags.workers, cpuHours: Number((((Date.now() - t0) * flags.workers) / 3600000).toFixed(3)),
         });
 
-        const classicCampaigns = await pool.run({ type: "eval_classic_baselines", seed: flags.seed });
+        const classicRes = await pool.run({ type: "eval_classic_baselines", seed: flags.seed });
+        const classicCampaigns = classicRes.byArch || classicRes;
+        const noisyClassicCampaigns = classicRes.noisyByArch || {};
         const classicHours = {};
+        const noisyClassicHours = {};
         let classicMeanHours = 0;
         for (const arch of ARCHETYPES) {
             classicHours[arch.id] = classicCampaigns[arch.id].totalHours;
             classicMeanHours += classicCampaigns[arch.id].totalHours;
         }
+        for (const ai of NOISY_ARCH_INDICES) {
+            const arch = ARCHETYPES[ai];
+            noisyClassicHours[arch.id] = (noisyClassicCampaigns[arch.id] && noisyClassicCampaigns[arch.id].totalHours) || classicHours[arch.id];
+        }
         classicMeanHours = Number((classicMeanHours / ARCHETYPES.length).toFixed(2));
-        console.log(`  Classic L1-60 Baseline Mean: ${classicMeanHours}h across 8 Race/Class archetypes.`);
+        console.log(`  Classic L1-60 Baseline Mean: ${classicMeanHours}h across 8 Race/Class archetypes (Bellman+Dinkelbach aligned).`);
 
         const flatMicro = Array.from(packParams(microModel));
-        let mu = packParams(macroModel);
+        let mu = projectMacroParams(packParams(macroModel));
+        const supParams = Float64Array.from(mu);
         const dim = mu.length;
-        // Structured high-SNR ES perturbation mask: explore policy head (wLin, W3, b3) + light W2/b2, keep W1 ReLU basis
+        // Structured high-SNR ES perturbation mask: explore policy head (wLin, W3, b3) + light W2/b2, keep W1 ReLU basis & freeze wLin[12]
         const paramScale = new Float64Array(dim);
         {
             const pKeys = macroModel.h2Dim > 0 ? ["wLin", "W1", "b1", "W2", "b2", "W3", "b3"] : ["wLin", "W1", "b1", "W2", "b2"];
@@ -3506,21 +3677,41 @@ async function main() {
                 for (let j = 0; j < len; j++) paramScale[off + j] = sc;
                 off += len;
             }
+            paramScale[12] = 0.0; // Freeze corridor_continuation_ratio orthogonal to 2-hop Bellman
         }
-        const anchorInit = Float64Array.from(mu);
-        for (let d = 0; d < N_MACRO_FEATURES; d++) anchorInit[d] = 0;
-        const headStart0 = dim - (MACRO_H2 + 1);
-        for (let d = headStart0; d < dim; d++) anchorInit[d] = 0;
-        const [supEval, anchEval] = await Promise.all([
-            pool.run({ type: "eval_es_candidate", candidateId: 0, flatMacroParams: Array.from(mu), flatMicroParams: flatMicro, classicHours, seed: flags.seed }),
-            pool.run({ type: "eval_es_candidate", candidateId: 1, flatMacroParams: Array.from(anchorInit), flatMicroParams: flatMicro, classicHours, seed: flags.seed }),
-        ]);
-        const useAnchor = anchEval.fitness < supEval.fitness;
-        if (useAnchor) mu = anchorInit;
-        const initEval = useAnchor ? anchEval : supEval;
+        const damped50 = scaleMacroHead(supParams, 0.50, dim);
+        const damped25 = scaleMacroHead(supParams, 0.25, dim);
+        const gen0Specs = [
+            { label: "Supervised 1.0x", params: supParams },
+            { label: "Supervised 0.50x", params: damped50 },
+            { label: "Supervised 0.25x", params: damped25 },
+        ];
+        const gen0Evals = await Promise.all(gen0Specs.map((sp, idx) =>
+            pool.run({
+                type: "eval_es_candidate",
+                candidateId: idx,
+                flatMacroParams: Array.from(sp.params),
+                flatMicroParams: flatMicro,
+                classicHours,
+                noisyClassicHours,
+                seed: flags.seed,
+            })));
+        for (let i = 0; i < gen0Evals.length; i++) {
+            const l2Pen = computeL2AnchorPenalty(gen0Specs[i].params, supParams, paramScale, flags.l2Anchor);
+            gen0Evals[i].l2Pen = Number(l2Pen.toFixed(4));
+            gen0Evals[i].rawFitness = gen0Evals[i].fitness;
+            gen0Evals[i].fitness = Number((gen0Evals[i].rawFitness + l2Pen).toFixed(4));
+            console.log(`    Gen-0 ${gen0Specs[i].label}: mean=${gen0Evals[i].meanHours}h, noisy=${gen0Evals[i].noisyMeanHours}h, L60=${gen0Evals[i].hit60Count}/8, wins=${gen0Evals[i].winCount}/8, l2=${gen0Evals[i].l2Pen}, fit=${gen0Evals[i].fitness}`);
+        }
+        let bestGen0Idx = 0;
+        for (let i = 1; i < gen0Evals.length; i++) {
+            if (gen0Evals[i].fitness < gen0Evals[bestGen0Idx].fitness) bestGen0Idx = i;
+        }
+        mu = Float64Array.from(gen0Specs[bestGen0Idx].params);
+        const initEval = gen0Evals[bestGen0Idx];
         let bestParams = Float64Array.from(mu);
         let bestEval = initEval;
-        console.log(`  Initial ES Gen-0 (${useAnchor ? "Zero-Head Residual Anchor" : "Supervised Macro"}): NeuralMean=${initEval.meanHours}h vs ClassicMean=${classicMeanHours}h (L60=${initEval.hit60Count}/8, wins=${initEval.winCount}/8, sumLag=${initEval.sumLag}h, fitness=${initEval.fitness})`);
+        console.log(`  Initial ES Gen-0 (${gen0Specs[bestGen0Idx].label}): NeuralMean=${initEval.meanHours}h vs ClassicMean=${classicMeanHours}h (L60=${initEval.hit60Count}/8, wins=${initEval.winCount}/8, sumLag=${initEval.sumLag}h, l2=${initEval.l2Pen}, fitness=${initEval.fitness})`);
 
         const esHistory = [{
             gen: 0,
@@ -3528,10 +3719,10 @@ async function main() {
             classicMeanHours,
             bestFitness: initEval.fitness,
             maxLag: initEval.maxLag,
-            sigma: 0.18,
+            sigma: 0.16,
         }];
 
-        let sigma = 0.18;
+        let sigma = 0.16;
         const popSize = Math.max(flags.workers, 24);
         const eliteK = Math.max(4, Math.floor(popSize * 0.25));
         const budgetEndMs = flags.hours > 0 ? (t0 + flags.hours * 3600 * 1000) : Infinity;
@@ -3539,14 +3730,11 @@ async function main() {
         for (let gen = 1; gen <= (flags.hours > 0 ? 9999 : flags.esGens); gen++) {
             if (flags.hours > 0 && Date.now() >= budgetEndMs) break;
 
-            // Candidate 0 = bestParams; on Gen 1 Candidate 1 = neutral head anchor; remaining slots = antithetic Gaussian pairs
-            const candidates = [Float64Array.from(bestParams)];
+            // Candidate 0 = bestParams; on Gen 1 Candidate 1 = alternate supervised anchor; remaining slots = projected antithetic Gaussian pairs
+            const candidates = [projectMacroParams(Float64Array.from(bestParams))];
             if (gen === 1 && popSize >= 4) {
-                const anchor = Float64Array.from(mu);
-                for (let d = 0; d < N_MACRO_FEATURES; d++) anchor[d] = 0;
-                const headStart = dim - (MACRO_H2 + 1);
-                for (let d = headStart; d < dim; d++) anchor[d] = 0;
-                candidates.push(anchor);
+                const altStart = bestGen0Idx === 0 ? Float64Array.from(damped50) : Float64Array.from(supParams);
+                candidates.push(projectMacroParams(altStart));
             }
             const half = Math.floor((popSize - candidates.length) / 2);
             for (let pi = 0; pi < half; pi++) {
@@ -3563,7 +3751,7 @@ async function main() {
                     plus[d] = mu[d] + sigma * eps[d];
                     minus[d] = mu[d] - sigma * eps[d];
                 }
-                candidates.push(plus, minus);
+                candidates.push(projectMacroParams(plus), projectMacroParams(minus));
             }
             while (candidates.length < popSize) {
                 const cand = new Float64Array(dim);
@@ -3571,7 +3759,7 @@ async function main() {
                     const g = paramScale[d] === 0 ? 0 : paramScale[d] * Math.sqrt(-2 * Math.log(Math.max(1e-7, rng()))) * Math.cos(2 * Math.PI * rng());
                     cand[d] = mu[d] + sigma * g;
                 }
-                candidates.push(cand);
+                candidates.push(projectMacroParams(cand));
             }
 
             const evals = await Promise.all(candidates.map((cand, ci) =>
@@ -3581,8 +3769,16 @@ async function main() {
                     flatMacroParams: Array.from(cand),
                     flatMicroParams: flatMicro,
                     classicHours,
+                    noisyClassicHours,
                     seed: flags.seed,
                 })));
+
+            for (const ev of evals) {
+                const l2Pen = computeL2AnchorPenalty(candidates[ev.candidateId], supParams, paramScale, flags.l2Anchor);
+                ev.l2Pen = Number(l2Pen.toFixed(4));
+                ev.rawFitness = ev.fitness;
+                ev.fitness = Number((ev.rawFitness + l2Pen).toFixed(4));
+            }
 
             evals.sort((a, b) => a.fitness - b.fitness);
             const top = evals[0];
@@ -3601,6 +3797,7 @@ async function main() {
                 wSum += w;
             }
             for (let d = 0; d < dim; d++) mu[d] = 0.25 * mu[d] + 0.75 * (nextMu[d] / wSum);
+            projectMacroParams(mu);
             sigma = Math.max(0.04, sigma * 0.95);
 
             esHistory.push({
@@ -3629,7 +3826,11 @@ async function main() {
             console.log(`  [ES Gen ${gen}/${flags.esGens}] Top=${top.meanHours}h, BestEver=${bestEval.meanHours}h vs Classic=${classicMeanHours}h (L60=${bestEval.hit60Count}/8, wins=${bestEval.winCount}/8, sumLag=${bestEval.sumLag}h, maxLag=${bestEval.maxLag}h, sigma=${sigma.toFixed(3)})`);
         }
 
-        unpackParams(macroModel, bestParams);
+        unpackParams(macroModel, projectMacroParams(Float64Array.from(bestParams)));
+        {
+            const wl = macroModel.params.wLin;
+            console.log(`  Final Macro wLin sign checks: travel=${wl[0].toFixed(3)}(>=0), raw_xps=${wl[2].toFixed(3)}(<=-0.15), turnin=${wl[5].toFixed(3)}(<=0), active=${wl[6].toFixed(3)}(<=0), same_zone=${wl[8].toFixed(3)}(<=-0.02), corridor=${wl[12].toFixed(3)}(==0), cross_cont=${wl[22].toFixed(3)}(>=0.15), chapter=${wl[23].toFixed(3)}(<=-0.10)`);
+        }
         const esSummary = {
             generations: esHistory.length - 1,
             initMeanHours: initEval.meanHours,
