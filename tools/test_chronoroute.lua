@@ -32425,6 +32425,45 @@ do
     assertEq(cfg:Get("unifiedNavMetric"), true, "194D: /cr nav unified on must enable unifiedNavMetric")
     assertEq(cfg:IsUnifiedNavMetricEnabled(), true, "194D: IsUnifiedNavMetricEnabled must return true when on")
 
+    -- Case E: Exact walled-city & lift tile portal connect (Stormwind + Undercity tiles loaded)
+    assert(loadfile("Data/ChronoNav/Map0/Tiles_0_2.lua"))()
+    assert(loadfile("Data/ChronoNav/Map0/Tiles_0_3.lua"))()
+    cn.ClearCache()
+    local swGs, swGsMeta = cn.EstimateDistance(0, pt(0, 1453, -8835, 490, 109), pt(0, 1429, -9465, 62, 56), { pathSafety = 0.5 })
+    assertTrue(type(swGs) == "number" and swGs >= 950 and swGs <= 1200,
+        "194E: SW -> Goldshire with tile loaded must respect wall (~1067y, got " .. tostring(swGs) .. ")")
+    assertTrue(swGsMeta and type(swGsMeta.geomYards) == "number" and swGsMeta.geomYards >= 950,
+        "194E: SW -> Goldshire geomYards must be >= 950")
+    local tmUc, tmUcMeta = cn.EstimateDistance(0, pt(0, 1424, -31, -932, 55), pt(0, 1458, 1568, 262, -43), { pathSafety = 0.5 })
+    assertTrue(type(tmUc) == "number" and tmUc >= 3800 and tmUc <= 4700,
+        "194E: Tarren Mill -> Undercity with tile loaded must respect tunnel/ramp (~4189y, got " .. tostring(tmUc) .. ")")
+    assertTrue(tmUcMeta and type(tmUcMeta.geomYards) == "number" and tmUcMeta.geomYards >= 3800,
+        "194E: Tarren Mill -> Undercity geomYards must be >= 3800")
+    local ucLift, ucLiftMeta = cn.EstimateDistance(0, pt(0, 1458, 1866.2, 272.4, 61.9), pt(0, 1458, 1649.3, 243.8, -61.8), { pathSafety = 0.5 })
+    assertTrue(type(ucLift) == "number" and ucLift >= 100,
+        "194E: UC Courtyard -> Lower Ring travelYards must be >= 100 (got " .. tostring(ucLift) .. ")")
+    assertTrue(ucLiftMeta and type(ucLiftMeta.geomYards) == "number" and ucLiftMeta.geomYards >= 230,
+        "194E: UC Courtyard -> Lower Ring geomYards must match 3D lift span (~251y, got " .. tostring(ucLiftMeta and ucLiftMeta.geomYards) .. ")")
+
+    -- Case F: Pre-baked Data/ChronoNav/MacroHubTable.lua serves exact walled-city/lift distances with ZERO tile decoding
+    local savedMacroHubs = _G.ChronoNavMacroHubs
+    _G.ChronoNavData = {}
+    assert(loadfile("Data/ChronoNav/Map0/Hierarchy_0.lua"))()
+    assert(loadfile("Data/ChronoNav/Map1/Hierarchy_1.lua"))()
+    assert(loadfile("Data/ChronoNav/MacroHubTable.lua"))()
+    cn.ClearCache()
+    local pbLift, pbLiftMeta = cn.EstimateDistance(0, pt(0, 1458, 1866.2, 272.4, 61.9), pt(0, 1458, 1649.3, 243.8, -61.8), { pathSafety = 0.5 })
+    assertTrue(type(pbLift) == "number" and pbLift >= 100 and pbLiftMeta and pbLiftMeta.prebaked == true,
+        "194F: UC lift must hit pre-baked MacroHubTable without tiles")
+    assertTrue(type(pbLiftMeta.geomYards) == "number" and pbLiftMeta.geomYards >= 230,
+        "194F: pre-baked UC lift geomYards must be >= 230")
+    local swNode = CR.Navigation.TravelNetwork.FLIGHT_NODES[2]
+    local pbSwGs, pbSwGsMeta = cn.EstimateDistance(0, pt(0, 1453, swNode.x, swNode.y, 109), pt(0, 1429, -9465, 62, 56), { pathSafety = 0.5 })
+    assertTrue(type(pbSwGs) == "number" and pbSwGs >= 950 and pbSwGs <= 1200,
+        "194F: SW -> Goldshire must use pre-baked SW ep vector even without tiles (got " .. tostring(pbSwGs) .. ")")
+    assertTrue(pbSwGsMeta ~= nil, "194F: SW -> Goldshire meta must be returned")
+    _G.ChronoNavMacroHubs = savedMacroHubs
+
     -- Restore globals and state
     CR.Print = savedPrint
     if eb then eb.MarkDirty = savedMarkDirty end

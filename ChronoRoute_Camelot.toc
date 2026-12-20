@@ -29,6 +29,7 @@ Data\ChronoNav\Map0\Tiles_0_12.lua
 Data\ChronoNav\Map0\Tiles_0_13.lua
 Data\ChronoNav\Map0\Tiles_0_14.lua
 Data\ChronoNav\Map1\Hierarchy_1.lua
+Data\ChronoNav\MacroHubTable.lua
 Data\ChronoNav\Map1\Tiles_1_0.lua
 Data\ChronoNav\Map1\Tiles_1_1.lua
 Data\ChronoNav\Map1\Tiles_1_2.lua

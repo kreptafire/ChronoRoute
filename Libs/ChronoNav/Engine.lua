@@ -1598,12 +1598,130 @@ local function findNearestMacroPortal(hier, tx, ty, x, y, z, pComp, mainComp)
     return nil, nil
 end
 
-local function connectMacroPortals(hier, tx, ty, x, y, z, wGround)
+local EXACT_CONNECT_TILES = {
+    [0] = {
+        ["31_48"] = true, ["30_48"] = true, ["31_47"] = true, -- Stormwind
+        ["34_41"] = true, ["33_41"] = true,                   -- Ironforge
+        ["31_28"] = true, ["31_29"] = true,                   -- Undercity
+    },
+    [1] = {
+        ["40_28"] = true, ["40_29"] = true,                   -- Orgrimmar
+        ["31_34"] = true, ["32_33"] = true,                   -- Thunder Bluff
+        ["27_13"] = true,                                     -- Darnassus
+        ["35_40"] = true,                                     -- Thousand Needles Great Lift
+    },
+}
+
+local function isExactConnectTile(world, hier, tk)
+    local t = EXACT_CONNECT_TILES[world]
+    if t and t[tk] then return true end
+    return hasLiftPortal(hier, tk)
+end
+
+local function makeEpKey(world, tk, styleIdx, x, y, z, isLift)
+    local zBand = (isLift and type(z) == "number") and floor(z / 25 + 0.5) or 0
+    return world .. ":" .. tk .. ":" .. tostring(styleIdx) .. ":"
+        .. floor(x / 16 + 0.5) .. "," .. floor(y / 16 + 0.5) .. "," .. zBand
+end
+
+local function lookupPrebakedPair(key)
+    local tbl = _G.ChronoNavMacroHubs
+    local pairsTbl = tbl and tbl.pairs
+    if not pairsTbl then return nil, nil end
+    local entry = pairsTbl[key]
+    if entry == nil then return nil, nil end
+    if entry == false then
+        return false, { disconnected = true, prebaked = true }
+    end
+    if type(entry) == "table" then
+        return entry[1], { geomYards = entry[2], prebaked = true }
+    end
+    return nil, nil
+end
+
+local function lookupPrebakedEp(hier, world, tk, styleIdx, x, y, z, isLift, pComp)
+    local tbl = _G.ChronoNavMacroHubs
+    local epTbl = tbl and tbl.ep
+    if not epTbl then return nil end
+    local flat = epTbl[makeEpKey(world, tk, styleIdx, x, y, z, isLift)]
+    if type(flat) ~= "table" or #flat < 2 then return nil end
+    local px, py = hier.px, hier.py
+    local costs, rawDist, compSet = {}, {}, {}
+    for i = 1, #flat, 2 do
+        local pid = flat[i]
+        local wCost = flat[i + 1]
+        if pid and wCost and px[pid] then
+            costs[pid] = wCost
+            local ex, ey = px[pid] - x, py[pid] - y
+            local eu = sqrt(ex * ex + ey * ey)
+            rawDist[pid] = max(eu, wCost * 0.82)
+            local c = pComp and pComp[pid]
+            if c then compSet[c] = true end
+        end
+    end
+    if next(costs) then
+        return costs, rawDist, compSet
+    end
+    return nil
+end
+
+local function resolveExactStyleIdx(weightsKey)
+    if weightsKey == "s2" then return 2 end
+    if weightsKey == "s3" then return 3 end
+    if weightsKey == "s4" then return 4 end
+    return 1
+end
+
+local function connectMacroPortals(world, hier, tx, ty, x, y, z, weights, weightsKey, work)
     local tk = tx .. "_" .. ty
     local portals = hier.tilePortals[tk]
     local px, py, pz = hier.px, hier.py, hier.pz
     local pComp = ensureHierComps(hier)
     local mainComp = hier._mainCompId
+    local wGround = (weights and weights[AREA_GROUND]) or 1.0
+    local isLift = hasLiftPortal(hier, tk)
+
+    -- Exact pre-baked or epCache-backed tile polygon connect on walled capitals & multi-floor lift tiles
+    if isExactConnectTile(world, hier, tk) and portals and #portals > 0 then
+        local styleIdx = resolveExactStyleIdx(weightsKey)
+        local pbC, pbR, pbS = lookupPrebakedEp(hier, world, tk, styleIdx, x, y, z, isLift, pComp)
+        if pbC then
+            return pbC, pbR, pbS
+        end
+        local tile = ChronoNav.GetTile(world, tx, ty, work)
+        if tile then
+            local poly = findNearestPoly(tile, x, y, z, z and 10 or nil, hier)
+            if poly then
+                local sz = z or interpPolyZ(tile, poly, x, y)
+                local epOut = connectEndpointToPortals(world, tile, poly, x, y, sz, weights, weightsKey, portals, hier, work)
+                if epOut and next(epOut) and not hasMainCompPortal(epOut, hier) and not (isLift and type(z) == "number") then
+                    local nsTile, nsTk, nsPoly, nsx, nsy, nsz = snapEndpointToMainComp(
+                        world, tile, tk, tx, ty, x, y, z, hier, 48, work
+                    )
+                    if nsPoly and nsTk == tk then
+                        local ep2 = connectEndpointToPortals(world, nsTile, nsPoly, nsx, nsy, nsz, weights, weightsKey, portals, hier, work)
+                        if ep2 and next(ep2) then
+                            epOut = ep2
+                            x, y = nsx, nsy
+                        end
+                    end
+                end
+                if epOut and next(epOut) then
+                    local costs, rawDist, compSet = {}, {}, {}
+                    for pid, wCost in pairs(epOut) do
+                        costs[pid] = wCost
+                        local ex, ey = px[pid] - x, py[pid] - y
+                        local eu = sqrt(ex * ex + ey * ey)
+                        rawDist[pid] = max(eu, wCost * 0.82)
+                        local c = pComp and pComp[pid]
+                        if c then compSet[c] = true end
+                    end
+                    return costs, rawDist, compSet
+                end
+            end
+        end
+    end
+
     local costs, rawDist, compSet = {}, {}, {}
     local found = false
 
@@ -1635,7 +1753,6 @@ local function connectMacroPortals(hier, tx, ty, x, y, z, wGround)
         return costs, rawDist, compSet
     end
 
-    local isLift = hasLiftPortal(hier, tk)
     if isLift and type(z) == "number" then
         for i = 1, #portals do
             local pid = portals[i]
@@ -1743,7 +1860,7 @@ local function measureChainTravelYards(hier, chain, sRawDist, gRawDist, waterWal
             geomTotal = geomTotal + eu
         elseif pArea[u] == AREA_LIFT and pArea[v] == AREA_LIFT and abs(pz[u] - pz[v]) > 15 then
             travelTotal = travelTotal + hopW
-            geomTotal = geomTotal + hopW
+            geomTotal = geomTotal + eu
         elseif not waterWalk and eu > 1 and hopW > eu * 4.0 then
             local swimPhys = max(eu, hopW * 0.125)
             travelTotal = travelTotal + swimPhys * (hasAquaticForm and 1.5 or 2.4)
@@ -1851,7 +1968,7 @@ function ChronoNav.EstimateDistance(world, from, to, options, work)
     if not ChronoNav.HasMapData(world) then return nil end
     local sx, sy, sz = from.x, from.y, from.z
     local gx, gy, gz = to.x, to.y, to.z
-    local styleIdx, weights = selectStyle(options)
+    local styleIdx, weights, weightsKey, minW = selectStyle(options)
     local waterWalk = (options and options.waterWalking == true) or false
     local aq = (options and options.hasAquaticForm == true) or false
 
@@ -1868,14 +1985,42 @@ function ChronoNav.EstimateDistance(world, from, to, options, work)
     local sLift = hasLiftPortal(hier, sTk)
     local gLift = hasLiftPortal(hier, gTk)
 
-    if sTk == gTk then
-        if not (sLift and type(sz) == "number" and type(gz) == "number" and abs(sz - gz) > 20) then
-            return sqrt((gx - sx) * (gx - sx) + (gy - sy) * (gy - sy)), { sameTile = true }
-        end
-    end
-
     local sTag = tostring(styleIdx) .. (waterWalk and "W" or (aq and "A" or "N"))
     local key = makeMacroKey(world, sTag, sx, sy, sz, sLift, gx, gy, gz, gLift)
+
+    local pbVal, pbMeta = lookupPrebakedPair(key)
+    if pbVal ~= nil then
+        return pbVal, pbMeta
+    end
+
+    if sTk == gTk then
+        if not (sLift and type(sz) == "number" and type(gz) == "number" and abs(sz - gz) > 20) then
+            local eu = sqrt((gx - sx) * (gx - sx) + (gy - sy) * (gy - sy))
+            if isExactConnectTile(world, hier, sTk) and eu >= 20 then
+                local sHit = macroCache[key]
+                if sHit then
+                    macroSerial = macroSerial + 1
+                    sHit._stamp = macroSerial
+                    return sHit.val, sHit.meta
+                end
+                local tile = ChronoNav.GetTile(world, ftx, fty, work)
+                if tile then
+                    local sPoly = findNearestPoly(tile, sx, sy, sz, sz and 10 or nil, hier)
+                    local gPoly = findNearestPoly(tile, gx, gy, gz, gz and 10 or nil, hier)
+                    if sPoly and gPoly then
+                        local polyPath, cost = localAStar(tile, sPoly, gPoly, weights, minW, work)
+                        if polyPath and cost then
+                            local est = max(eu, cost * 0.80)
+                            local meta = { sameTile = true, exact = true, geomYards = est }
+                            putMacroCache(key, est, meta)
+                            return est, meta
+                        end
+                    end
+                end
+            end
+            return eu, { sameTile = true }
+        end
+    end
 
     local hit = macroCache[key]
     if hit then
@@ -1884,9 +2029,8 @@ function ChronoNav.EstimateDistance(world, from, to, options, work)
         return hit.val, hit.meta
     end
 
-    local wGround = (weights and weights[AREA_GROUND]) or 1.0
-    local sCosts, sRawDist, sCompSet = connectMacroPortals(hier, ftx, fty, sx, sy, sz, wGround)
-    local gCosts, gRawDist, gCompSet = connectMacroPortals(hier, ttx, tty, gx, gy, gz, wGround)
+    local sCosts, sRawDist, sCompSet = connectMacroPortals(world, hier, ftx, fty, sx, sy, sz, weights, weightsKey, work)
+    local gCosts, gRawDist, gCompSet = connectMacroPortals(world, hier, ttx, tty, gx, gy, gz, weights, weightsKey, work)
     if not sCosts or not gCosts then
         return nil, { reason = "no_portals" }
     end
@@ -1922,7 +2066,7 @@ function ChronoNav.EstimateDistancesFromSource(world, source, targets, maxYards,
     end
     if not ChronoNav.HasMapData(world) then return results end
     local sx, sy, sz = source.x, source.y, source.z
-    local styleIdx, weights = selectStyle(options)
+    local styleIdx, weights, weightsKey = selectStyle(options)
     local waterWalk = (options and options.waterWalking == true) or false
     local aq = (options and options.hasAquaticForm == true) or false
     local sTag = tostring(styleIdx) .. (waterWalk and "W" or (aq and "A" or "N"))
@@ -1937,7 +2081,7 @@ function ChronoNav.EstimateDistancesFromSource(world, source, targets, maxYards,
     local ftx, fty = ChronoNav.WorldToTile(sx, sy)
     local sTk = ftx .. "_" .. fty
     local sLift = hasLiftPortal(hier, sTk)
-    local sCosts, sRawDist, sCompSet = connectMacroPortals(hier, ftx, fty, sx, sy, sz, wGround)
+    local sCosts, sRawDist, sCompSet = connectMacroPortals(world, hier, ftx, fty, sx, sy, sz, weights, weightsKey, work)
     local maxD2 = (type(maxYards) == "number" and maxYards > 0) and (maxYards * maxYards) or huge
 
     local pending = {}
@@ -1958,34 +2102,39 @@ function ChronoNav.EstimateDistancesFromSource(world, source, targets, maxYards,
                     results[t.id] = sqrt(d2)
                 else
                     local key = makeMacroKey(world, sTag, sx, sy, sz, sLift, gx, gy, gz, gLift)
-                    local hit = macroCache[key]
-                    if hit then
-                        macroSerial = macroSerial + 1
-                        hit._stamp = macroSerial
-                        results[t.id] = hit.val
-                    elseif sCosts then
-                        local _, gRawDist, gCompSet = connectMacroPortals(hier, ttx, tty, gx, gy, gz, wGround)
-                        if gRawDist then
-                            if sTk ~= gTk and not hasSharedComp(sCompSet, gCompSet) then
-                                putMacroCache(key, false, { disconnected = true, exp = 0, batch = true })
-                                results[t.id] = false
-                            else
-                                totalPending = totalPending + 1
-                                pending[totalPending] = {
-                                    id = t.id,
-                                    key = key,
-                                    gRawDist = gRawDist,
-                                    bestCost = huge,
-                                    bestEnd = nil,
-                                }
-                                for pid, rawD in pairs(gRawDist) do
-                                    local bucket = portalToTargets[pid]
-                                    if not bucket then
-                                        bucket = {}
-                                        portalToTargets[pid] = bucket
+                    local pbVal = lookupPrebakedPair(key)
+                    if pbVal ~= nil then
+                        results[t.id] = pbVal
+                    else
+                        local hit = macroCache[key]
+                        if hit then
+                            macroSerial = macroSerial + 1
+                            hit._stamp = macroSerial
+                            results[t.id] = hit.val
+                        elseif sCosts then
+                            local _, gRawDist, gCompSet = connectMacroPortals(world, hier, ttx, tty, gx, gy, gz, weights, weightsKey, work)
+                            if gRawDist then
+                                if sTk ~= gTk and not hasSharedComp(sCompSet, gCompSet) then
+                                    putMacroCache(key, false, { disconnected = true, exp = 0, batch = true })
+                                    results[t.id] = false
+                                else
+                                    totalPending = totalPending + 1
+                                    pending[totalPending] = {
+                                        id = t.id,
+                                        key = key,
+                                        gRawDist = gRawDist,
+                                        bestCost = huge,
+                                        bestEnd = nil,
+                                    }
+                                    for pid, rawD in pairs(gRawDist) do
+                                        local bucket = portalToTargets[pid]
+                                        if not bucket then
+                                            bucket = {}
+                                            portalToTargets[pid] = bucket
+                                        end
+                                        bucket[#bucket + 1] = totalPending
+                                        bucket[#bucket + 1] = rawD
                                     end
-                                    bucket[#bucket + 1] = totalPending
-                                    bucket[#bucket + 1] = rawD
                                 end
                             end
                         end
@@ -2156,6 +2305,56 @@ function ChronoNav.EstimateDistancesFromSource(world, source, targets, maxYards,
         end
     end
     return results
+end
+
+-- Offline baker helpers (used by tools/chrononav/build_macro_hub_table.lua)
+ChronoNav.EXACT_CONNECT_TILES = EXACT_CONNECT_TILES
+function ChronoNav._IsExactConnectTile(world, tx, ty)
+    local hier = ChronoNav.GetHierarchy(world)
+    if not hier then return false end
+    return isExactConnectTile(world, hier, tx .. "_" .. ty)
+end
+function ChronoNav._MakeMacroPairKey(world, options, a, b)
+    local hier = ChronoNav.GetHierarchy(world)
+    if not hier then return nil end
+    local styleIdx = selectStyle(options)
+    local waterWalk = (options and options.waterWalking == true) or false
+    local aq = (options and options.hasAquaticForm == true) or false
+    local sTag = tostring(styleIdx) .. (waterWalk and "W" or (aq and "A" or "N"))
+    local ftx, fty = ChronoNav.WorldToTile(a.x, a.y)
+    local ttx, tty = ChronoNav.WorldToTile(b.x, b.y)
+    return makeMacroKey(world, sTag, a.x, a.y, a.z, hasLiftPortal(hier, ftx .. "_" .. fty),
+        b.x, b.y, b.z, hasLiftPortal(hier, ttx .. "_" .. tty))
+end
+function ChronoNav._MakeMacroEpKey(world, tx, ty, styleIdx, x, y, z)
+    local hier = ChronoNav.GetHierarchy(world)
+    local tk = tx .. "_" .. ty
+    local isLift = hier and hasLiftPortal(hier, tk) or false
+    return makeEpKey(world, tk, styleIdx, x, y, z, isLift)
+end
+function ChronoNav.BakeEndpointPortals(world, tx, ty, x, y, z, styleIdx)
+    local hier = ChronoNav.GetHierarchy(world)
+    if not hier then return nil end
+    local tk = tx .. "_" .. ty
+    local portals = hier.tilePortals[tk]
+    if not portals or #portals == 0 then return nil end
+    local tile = ChronoNav.GetTile(world, tx, ty)
+    if not tile then return nil end
+    local weights = STYLE_WEIGHTS[styleIdx] or STYLE_WEIGHTS[1]
+    local weightsKey = "s" .. tostring(styleIdx)
+    local poly = findNearestPoly(tile, x, y, z, z and 10 or nil, hier)
+    if not poly then return nil end
+    local sz = z or interpPolyZ(tile, poly, x, y)
+    local epOut = connectEndpointToPortals(world, tile, poly, x, y, sz, weights, weightsKey, portals, hier)
+    local isLift = hasLiftPortal(hier, tk)
+    if epOut and next(epOut) and not hasMainCompPortal(epOut, hier) and not (isLift and type(z) == "number") then
+        local nsTile, nsTk, nsPoly, nsx, nsy, nsz = snapEndpointToMainComp(world, tile, tk, tx, ty, x, y, z, hier, 48)
+        if nsPoly and nsTk == tk then
+            local ep2 = connectEndpointToPortals(world, nsTile, nsPoly, nsx, nsy, nsz, weights, weightsKey, portals, hier)
+            if ep2 and next(ep2) then epOut = ep2 end
+        end
+    end
+    return epOut
 end
 
 function ChronoNav.ClearCache()
