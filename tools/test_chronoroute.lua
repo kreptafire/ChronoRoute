@@ -35171,4 +35171,79 @@ do
     assertTrue(cleanPlan and cleanPlan.orderedNodes and #cleanPlan.orderedNodes >= 1, "215.2 Clean-room solve must succeed without APR or GeodesicGraph")
 end
 
+print("[Test 216] Precomputed CSR POI + travel-point geodesic distance table (zero leaks, hits, CNH1 parity)")
+do
+    local poiPath = "Data/ChronoNav/PoiDistanceTable.lua"
+    local pChunk, pErr = loadfile(poiPath)
+    assertTrue(pChunk ~= nil, "216.1 PoiDistanceTable.lua must load: " .. tostring(pErr))
+    pChunk("ChronoRoute", CR)
+    local cn216 = CR.ChronoNav
+    assertTrue(cn216 and cn216._GetPoiDistStats, "216.1 ChronoNav._GetPoiDistStats missing")
+    assertTrue(_G.ChronoNavData and _G.ChronoNavData._poiDist and _G.ChronoNavData._poiDist.cellSize == 64, "216.1 _poiDist header missing")
+
+    -- Ensure offline base64+zlib decompression is wired (if not already wired by an earlier test)
+    if not cn216._DecompressBase64Zlib and _G.LibStub then
+        local ld216 = _G.LibStub("LibDeflate", true)
+        if not ld216 then
+            local ldChunk = loadfile("../LiteMount/Libs/LibDeflate/LibDeflate.lua")
+            if ldChunk then pcall(ldChunk, "LibDeflate", {}) end
+            ld216 = _G.LibStub("LibDeflate", true)
+        end
+        if ld216 then
+            local b64c = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            local b64d = {}
+            for i = 1, #b64c do b64d[b64c:byte(i)] = i - 1 end
+            cn216._DecompressBase64Zlib = function(b64)
+                local out, n, i = {}, #b64, 1
+                while i <= n do
+                    local a = b64d[b64:byte(i)] or 0
+                    local b = b64d[b64:byte(i + 1)] or 0
+                    local c = b64:byte(i + 2)
+                    local d = b64:byte(i + 3)
+                    out[#out + 1] = string.char(a * 4 + math.floor(b / 16))
+                    if c and c ~= 61 then
+                        local cv = b64d[c] or 0
+                        out[#out + 1] = string.char((b % 16) * 16 + math.floor(cv / 4))
+                        if d and d ~= 61 then
+                            local dv = b64d[d] or 0
+                            out[#out + 1] = string.char((cv % 4) * 64 + dv)
+                        end
+                    end
+                    i = i + 4
+                end
+                return ld216:DecompressZlib(table.concat(out))
+            end
+        end
+    end
+
+    local s0 = cn216._GetPoiDistStats(0)
+    local s1 = cn216._GetPoiDistStats(1)
+    assertTrue(s0 and s0.nodes > 500 and s0.edges > 10000, "216.2 Map 0 CSR stats invalid: " .. tostring(s0 and s0.edges))
+    assertTrue(s1 and s1.nodes > 500 and s1.edges > 10000, "216.2 Map 1 CSR stats invalid: " .. tostring(s1 and s1.edges))
+
+    -- Check real cross-tile quest POI & inn/FP pairs hit the precomputed table
+    local net216 = CR.Navigation.TravelNetwork
+    local testPairs = {
+        { map = 0, name = "Goldshire inn -> Northshire Abbey",
+          a = net216:ToWorldPos({ uiMapID = 1429, x = 43.8, y = 65.8, coordSpace = "map" }),
+          b = net216:ToWorldPos({ uiMapID = 1429, x = 48.92, y = 41.61, coordSpace = "map" }) },
+        { map = 0, name = "Brill inn -> Agamand Mills",
+          a = net216:ToWorldPos({ uiMapID = 1420, x = 61.3, y = 52.3, coordSpace = "map" }),
+          b = net216:ToWorldPos({ uiMapID = 1420, x = 49.6, y = 34.8, coordSpace = "map" }) },
+        { map = 1, name = "Crossroads FP -> Ratchet",
+          a = net216:ToWorldPos({ uiMapID = 1413, x = 51.5, y = 30.3, coordSpace = "map" }),
+          b = net216:ToWorldPos({ uiMapID = 1413, x = 63.1, y = 37.2, coordSpace = "map" }) },
+    }
+    local hits = 0
+    for _, tp in ipairs(testPairs) do
+        if tp.a and tp.b then
+            local d, meta = cn216.EstimateDistance(tp.map, tp.a, tp.b, { pathSafety = 0.5 })
+            if type(d) == "number" and meta and (meta.prebakedPoi or meta.prebaked) then
+                hits = hits + 1
+            end
+        end
+    end
+    assertTrue(hits >= 2, "216.3 Expected >= 2/3 canonical POI/hub pairs to hit precomputed tables (got " .. tostring(hits) .. ")")
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

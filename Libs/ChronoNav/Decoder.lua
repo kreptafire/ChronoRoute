@@ -94,6 +94,7 @@ local function decompressPayload(b64)
     end
     return nil
 end
+ChronoNav._DecompressPayload = decompressPayload
 
 local function getMapTable(mapId)
     local root = _G.ChronoNavData

@@ -127,7 +127,7 @@ do
                 local mid = tonumber(cnMap)
                 tileChunksByMap[mid] = tileChunksByMap[mid] or {}
                 tileChunksByMap[mid][#tileChunksByMap[mid] + 1] = norm
-            elseif norm:match("^Data/ChronoNav/Map(%d+)/Hierarchy_%d+%.lua$") or norm == "Data/ChronoNav/MacroHubTable.lua" then
+            elseif norm:match("^Data/ChronoNav/Map(%d+)/Hierarchy_%d+%.lua$") or norm == "Data/ChronoNav/MacroHubTable.lua" or norm == "Data/ChronoNav/PoiDistanceTable.lua" then
                 loadLua(norm)
             elseif norm:match("%.lua$")
                 and not norm:match("^UI/")

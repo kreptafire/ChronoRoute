@@ -1860,6 +1860,13 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
     end
 
     local hsCtx = BuildHearthSimContext(snapshot)
+    local noHearthSnapSOP = nil
+    if hsCtx then
+        noHearthSnapSOP = {}
+        for sk, sv in pairs(snapshot) do noHearthSnapSOP[sk] = sv end
+        noHearthSnapSOP.hearthReady = false
+    end
+    local hsHubGuard = math.max(self.HUB_BATCH_RADIUS_YARDS or 85, 260)
     local boundaryNext = orderedNodes[limit + 1]
     local workMemo = {}
     local travelMemo1, travelMemo2 = {}, {}
@@ -1992,6 +1999,52 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
             if hsCtx and mode == "hearth" then
                 simHearthUsed = true
                 simReadyAt = simElapsed + hsCtx.cooldownDuration
+                if cPos and loc and cPos.uiMapID ~= nil then
+                    local innPos = (snapshot and snapshot.hearthBindPos) or loc
+                    if innPos and innPos.uiMapID == cPos.uiMapID then
+                        local maxPen, maxOpp, sumOppLoss, blocked = 0, 0, 0, false
+                        local tripSnap = noHearthSnapSOP or evalSnap
+                        local activeQ = snapshot and snapshot.activeQuests
+                        local lastLater = boundaryNext and (limit + 1) or limit
+                        for lk = idx + 1, lastLater do
+                            local other = (lk <= limit) and seq[lk] or boundaryNext
+                            if other and other.questID then
+                                local isObj = (other.kind == "objective")
+                                local isReadyT = (other.kind == "turnin" and activeQ and activeQ[other.questID] and activeQ[other.questID].isComplete == true)
+                                if isObj or isReadyT then
+                                    local oLoc = nodeLocSimple[other]
+                                    if oLoc == false then oLoc = nil end
+                                    if not oLoc then
+                                        oLoc = BestNodeLocation(other, cPos, nil, oracle, tripSnap, graph)
+                                    end
+                                    if oLoc and oLoc.uiMapID == innPos.uiMapID and LocationPairDistance(oLoc, innPos) > hsHubGuard then
+                                        local tOut = estTravelFast(innPos, oLoc, tripSnap) or 0
+                                        local tBack = estTravelFast(oLoc, loc, tripSnap) or 0
+                                        local tDirect = estTravelFast(cPos, oLoc, tripSnap) or 0
+                                        local oppLoss = (tOut + tBack) - tDirect
+                                        if oppLoss > 20 or isReadyT then
+                                            blocked = true
+                                            local baseP = isReadyT and ((snapshot and snapshot.flavor == "retail") and 55 or 95)
+                                                or ((snapshot and snapshot.flavor == "retail") and 35 or 65)
+                                            local proxBonus = (tDirect <= 55 and oppLoss >= 60) and math.min(260, tOut) or 0
+                                            local rawPen = math.max(baseP, oppLoss + proxBonus)
+                                            local posOpp = (oppLoss > 0) and oppLoss or 0
+                                            sumOppLoss = sumOppLoss + posOpp
+                                            if rawPen > maxPen then
+                                                maxPen = rawPen
+                                                maxOpp = posOpp
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                        if blocked then
+                            local extraOppSum = math.max(0, sumOppLoss - maxOpp)
+                            total = total + math.min(900, maxPen + math.min(240, 0.35 * extraOppSum))
+                        end
+                    end
+                end
             end
             local workSec = getWorkSec(n)
             if hasSeqPickups and n.kind == "objective" and graph and graph.quests then
@@ -5810,13 +5863,15 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                 cost = cost + unrelatedPickupDefer
                             end
 
-                            -- Intra-zone Hearthstone opportunity cost while active non-hub field objectives or ready turn-ins remain
+                            -- Intra-zone Hearthstone dynamic geodesic walkback opportunity cost while active non-hub field objectives or ready turn-ins remain
                             local hearthBlockedInZone = false
                             local hearthOppPen = 0
-                            if mode == "hearth" and loc and rCurPos and loc.uiMapID ~= nil and rCurPos.uiMapID == loc.uiMapID then
+                            local innPos = (snapshot and snapshot.hearthBindPos) or loc
+                            if mode == "hearth" and loc and rCurPos and rCurPos.uiMapID ~= nil and innPos and innPos.uiMapID == rCurPos.uiMapID then
                                 local hubGuard = math.max(self.HUB_BATCH_RADIUS_YARDS or 85, 260)
                                 local hasSameZoneReadyTurnin = false
                                 local hasSameZoneActiveObj = false
+                                local maxPen, maxOpp, sumOppLoss = 0, 0, 0
                                 for _, other in ipairs(remaining) do
                                     if other ~= node and other.questID and IsNodeSatisfied(other, doneNodes, collapsed.graph, snapshot, collapsed) then
                                         local isReadyTurnin = false
@@ -5843,9 +5898,9 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                         end
                                         if isReadyTurnin or isActiveObj then
                                             local oLoc = BestNodeLocation(other, rCurPos, nil, oracle, evalSnap, collapsed.graph)
-                                            if oLoc and oLoc.uiMapID == loc.uiMapID and LocationPairDistance(oLoc, loc) > hubGuard then
+                                            if oLoc and oLoc.uiMapID == innPos.uiMapID and LocationPairDistance(oLoc, innPos) > hubGuard then
                                                 local tripSnap = noHearthSnap or evalSnap
-                                                local tOut = oracle:EstimateTravelSeconds(loc, oLoc, tripSnap) or 0
+                                                local tOut = oracle:EstimateTravelSeconds(innPos, oLoc, tripSnap) or 0
                                                 local tBack = oracle:EstimateTravelSeconds(oLoc, loc, tripSnap) or 0
                                                 local tDirect = oracle:EstimateTravelSeconds(rCurPos, oLoc, tripSnap) or 0
                                                 local oppLoss = (tOut + tBack) - tDirect
@@ -5853,8 +5908,14 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                                     hearthBlockedInZone = true
                                                     local baseP = isReadyTurnin and ((snapshot and snapshot.flavor == "retail") and 55 or 95)
                                                         or ((snapshot and snapshot.flavor == "retail") and 35 or 65)
-                                                    local pen = math.min(240, math.max(baseP, oppLoss))
-                                                    if pen > hearthOppPen then hearthOppPen = pen end
+                                                    local proxBonus = (tDirect <= 55 and oppLoss >= 60) and math.min(260, tOut) or 0
+                                                    local rawPen = math.max(baseP, oppLoss + proxBonus)
+                                                    local posOpp = (oppLoss > 0) and oppLoss or 0
+                                                    sumOppLoss = sumOppLoss + posOpp
+                                                    if rawPen > maxPen then
+                                                        maxPen = rawPen
+                                                        maxOpp = posOpp
+                                                    end
                                                     if isReadyTurnin then
                                                         hasSameZoneReadyTurnin = true
                                                     else
@@ -5864,6 +5925,10 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                             end
                                         end
                                     end
+                                end
+                                if hearthBlockedInZone then
+                                    local extraOppSum = math.max(0, sumOppLoss - maxOpp)
+                                    hearthOppPen = math.min(900, maxPen + math.min(240, 0.35 * extraOppSum))
                                 end
                             end
 
@@ -6178,7 +6243,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         local sameMapBind = hsBindPos and initialPos and initialPos.uiMapID ~= nil
             and (hsBindPos.uiMapID == nil or hsBindPos.uiMapID == initialPos.uiMapID)
         if rolloutHearthCtx and snapshot and snapshot.hearthReady == true
-            and hearthIdx1 ~= nil and ((not useNeuralFastPath and hearthIdx1 <= 6) or hearthIdx1 <= 2) and sameMapBind
+            and hearthIdx1 ~= nil and hearthIdx1 <= 6 and sameMapBind
             and not isTurninAll and not (config and config.mode == "dungeon_prep")
             and #seq1 >= 3 and #candidateNodes <= 140
         then
@@ -7073,6 +7138,39 @@ function RouteSolver:EnforceTimedQuestDeadlines(orderedNodes, startPos, collapse
     return result, alert
 end
 
+local function ShouldDeferIntraZoneHearth(seq, curPos, snapshot, oracle, graph, activeQ)
+    if not (oracle and curPos and snapshot and snapshot.hearthReady == true and seq and seq[1] and curPos.uiMapID ~= nil) then
+        return false
+    end
+    local hLoc = BestNodeLocation(seq[1], curPos, nil, oracle, snapshot, graph)
+    local innPos = (snapshot and snapshot.hearthBindPos) or hLoc
+    if not (hLoc and innPos and innPos.uiMapID == curPos.uiMapID) then
+        return false
+    end
+    local _, hMode = oracle:EstimateTravelSeconds(curPos, hLoc, snapshot)
+    if hMode ~= "hearth" then
+        return false
+    end
+    local nhSnap = {}
+    for sk, sv in pairs(snapshot) do nhSnap[sk] = sv end
+    nhSnap.hearthReady = false
+    for ki = 2, math.min(#seq, 12) do
+        local other = seq[ki]
+        if other and other.questID and (other.kind == "objective" or (other.kind == "turnin" and activeQ and activeQ[other.questID] and activeQ[other.questID].isComplete)) then
+            local oLoc = BestNodeLocation(other, curPos, nil, oracle, nhSnap, graph)
+            if oLoc and oLoc.uiMapID == innPos.uiMapID and LocationPairDistance(oLoc, innPos) > 260 then
+                local tOut = oracle:EstimateTravelSeconds(innPos, oLoc, nhSnap) or 0
+                local tBack = oracle:EstimateTravelSeconds(oLoc, hLoc, nhSnap) or 0
+                local tDirect = oracle:EstimateTravelSeconds(curPos, oLoc, nhSnap) or 0
+                if (tOut + tBack - tDirect) > 25 then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
 --- Parsimonious O(1)-window partial recalculation over an existing plan without re-solving all world clusters.
 function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, oracle, opts)
     opts = opts or {}
@@ -7340,6 +7438,9 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
             end
         end
         if sameOrder then
+            if ShouldDeferIntraZoneHearth(kept, curPos, snapshot, oracle, graph, activeQ) then
+                return nil, "intra_zone_hearth_defer"
+            end
             prevPlan.collapsed = collapsed
             prevPlan.activeQuestIDs = ExtractActiveQuestIDs(snapshot)
             return prevPlan, "consistent_noop"
@@ -7465,30 +7566,8 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
     end
     if maybeYield then maybeYield() end
     -- Guard against executing an intra-zone Hearthstone early while distant active same-zone work remains
-    if oracle and curPos and snapshot and snapshot.hearthReady == true and kept[1] and curPos.uiMapID ~= nil then
-        local hLoc = BestNodeLocation(kept[1], curPos, nil, oracle, snapshot, graph)
-        if hLoc and hLoc.uiMapID == curPos.uiMapID then
-            local _, hMode = oracle:EstimateTravelSeconds(curPos, hLoc, snapshot)
-            if hMode == "hearth" then
-                local nhSnap = {}
-                for sk, sv in pairs(snapshot) do nhSnap[sk] = sv end
-                nhSnap.hearthReady = false
-                for ki = 2, math.min(#kept, 10) do
-                    local other = kept[ki]
-                    if other and other.questID and (other.kind == "objective" or (other.kind == "turnin" and activeQ[other.questID] and activeQ[other.questID].isComplete)) then
-                        local oLoc = BestNodeLocation(other, curPos, nil, oracle, nhSnap, graph)
-                        if oLoc and oLoc.uiMapID == curPos.uiMapID and LocationPairDistance(oLoc, hLoc) > 260 then
-                            local tOut = oracle:EstimateTravelSeconds(hLoc, oLoc, nhSnap) or 0
-                            local tBack = oracle:EstimateTravelSeconds(oLoc, hLoc, nhSnap) or 0
-                            local tDirect = oracle:EstimateTravelSeconds(curPos, oLoc, nhSnap) or 0
-                            if (tOut + tBack - tDirect) > 25 then
-                                return nil, "intra_zone_hearth_defer"
-                            end
-                        end
-                    end
-                end
-            end
-        end
+    if ShouldDeferIntraZoneHearth(kept, curPos, snapshot, oracle, graph, activeQ) then
+        return nil, "intra_zone_hearth_defer"
     end
     local timedAlert = nil
     if self.EnforceTimedQuestDeadlines then

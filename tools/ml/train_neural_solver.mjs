@@ -1321,6 +1321,9 @@ function trainEpochs(model, trainRecords, valRecords, epochs, lrStart, rng, hist
                 }
             }
             adamWStep(model, Math.max(1, bOps), lr, 1.5e-4);
+            if (model.params.wLin.length === N_MICRO_FEATURES && model.params.wLin[25] < 0.0) {
+                model.params.wLin[25] = 0.0; // Keep intra_zone_hearth_blocked non-negative
+            }
         }
 
         if (ep === 1 || ep % 6 === 0 || ep === epochs) {

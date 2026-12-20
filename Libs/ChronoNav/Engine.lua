@@ -2255,6 +2255,115 @@ local function lookupPrebakedPair(key)
     return nil, nil
 end
 
+local _poiDistCache = {}
+local _poiDistMissing = {}
+local POI_CELL = 64
+local function poiCellKey(x, y, z, isLift, cellSize)
+    local cs = cellSize or POI_CELL
+    local cx = floor(x / cs + 0.5)
+    local cy = floor(y / cs + 0.5)
+    if cx < -2048 or cx > 2047 or cy < -2048 or cy > 2047 then return nil end
+    local zb = 0
+    if isLift and type(z) == "number" then
+        zb = floor(z / 25 + 0.5)
+        if zb < -32 then zb = -32 elseif zb > 31 then zb = 31 end
+    end
+    return ((cx + 2048) * 4096 + (cy + 2048)) * 64 + (zb + 32)
+end
+
+local function readU16BE(s, p)
+    local a, b = string.byte(s, p, p + 1)
+    return a * 256 + b
+end
+
+local function readU32BE(s, p)
+    local a, b, c, d = string.byte(s, p, p + 3)
+    return ((a * 256 + b) * 256 + c) * 256 + d
+end
+
+local function getPoiDistMap(world)
+    local cached = _poiDistCache[world]
+    if cached then return cached end
+    if _poiDistMissing[world] then return nil end
+    local root = _G.ChronoNavData
+    local pd = root and root._poiDist
+    local maps = pd and pd.maps
+    local b64 = maps and maps[world]
+    if type(b64) ~= "string" or #b64 == 0 then
+        _poiDistMissing[world] = true
+        return nil
+    end
+    local decFn = ChronoNav._DecompressPayload or ChronoNav._DecompressBase64Zlib
+    local raw = decFn and decFn(b64) or nil
+    if type(raw) ~= "string" or #raw < 6 then
+        _poiDistMissing[world] = true
+        return nil
+    end
+    local nodeCount = readU16BE(raw, 1)
+    local edgeCount = readU32BE(raw, 3)
+    local nodeBase = 7
+    local offBase = nodeBase + nodeCount * 6
+    local edgeBase = offBase + (nodeCount + 1) * 4
+    if #raw < edgeBase + edgeCount * 8 - 1 then
+        _poiDistMissing[world] = true
+        return nil
+    end
+    local nodeByCell = {}
+    for u = 1, nodeCount do
+        local np = nodeBase + (u - 1) * 6
+        local cx = readU16BE(raw, np) - 32768
+        local cy = readU16BE(raw, np + 2) - 32768
+        local zb = string.byte(raw, np + 4) - 128
+        local ck = ((cx + 2048) * 4096 + (cy + 2048)) * 64 + (zb + 32)
+        nodeByCell[ck] = u
+    end
+    local off = {}
+    for u = 1, nodeCount + 1 do
+        off[u] = readU32BE(raw, offBase + (u - 1) * 4)
+    end
+    local cellSize = (pd and type(pd.cellSize) == "number" and pd.cellSize > 0) and pd.cellSize or POI_CELL
+    cached = { raw = raw, cellSize = cellSize, nodeCount = nodeCount, edgeCount = edgeCount, nodeByCell = nodeByCell, off = off, edgeBase = edgeBase }
+    _poiDistCache[world] = cached
+    return cached
+end
+
+local function lookupPrebakedPoiPair(world, styleIdx, waterWalk, aq, sx, sy, sz, sLift, gx, gy, gz, gLift)
+    if waterWalk or aq or styleIdx < 1 or styleIdx > 3 then return nil, nil end
+    local m = getPoiDistMap(world)
+    if not m then return nil, nil end
+    local ckA = poiCellKey(sx, sy, sz, sLift, m.cellSize)
+    local ckB = poiCellKey(gx, gy, gz, gLift, m.cellSize)
+    if not ckA or not ckB then return nil, nil end
+    local u = m.nodeByCell[ckA]
+    local v = m.nodeByCell[ckB]
+    if not u or not v or u == v then return nil, nil end
+    if u > v then u, v = v, u end
+    local lo = m.off[u]
+    local hi = m.off[u + 1] - 1
+    if lo > hi then return nil, nil end
+    local raw = m.raw
+    local edgeBase = m.edgeBase
+    while lo <= hi do
+        local mid = floor((lo + hi) * 0.5)
+        local ep = edgeBase + (mid - 1) * 8
+        local ev = readU16BE(raw, ep)
+        if ev == v then
+            local dv = readU16BE(raw, ep + styleIdx * 2)
+            if dv == 0 then
+                return false, { disconnected = true, prebakedPoi = true }
+            elseif dv == 65535 then
+                return nil, nil
+            end
+            return dv, { geomYards = dv, prebakedPoi = true }
+        elseif ev < v then
+            lo = mid + 1
+        else
+            hi = mid - 1
+        end
+    end
+    return nil, nil
+end
+
 local function lookupPrebakedEp(hier, world, tk, styleIdx, x, y, z, isLift, pComp)
     local tbl = _G.ChronoNavMacroHubs
     local epTbl = tbl and tbl.ep
@@ -2674,33 +2783,42 @@ function ChronoNav.EstimateDistance(world, from, to, options, work)
         return pbVal, pbMeta
     end
 
-    if sTk == gTk then
-        if not (sLift and type(sz) == "number" and type(gz) == "number" and abs(sz - gz) > 20) then
-            local eu = sqrt((gx - sx) * (gx - sx) + (gy - sy) * (gy - sy))
-            if isExactConnectTile(world, hier, sTk) and eu >= 20 then
-                local sHit = macroCache[key]
-                if sHit then
-                    macroSerial = macroSerial + 1
-                    sHit._stamp = macroSerial
-                    return sHit.val, sHit.meta
-                end
-                local tile = ChronoNav.GetTile(world, ftx, fty, work)
-                if tile then
-                    local sPoly = findNearestPoly(tile, sx, sy, sz, sz and 10 or nil, hier)
-                    local gPoly = findNearestPoly(tile, gx, gy, gz, gz and 10 or nil, hier)
-                    if sPoly and gPoly then
-                        local polyPath, cost = localAStar(tile, sPoly, gPoly, weights, minW, work)
-                        if polyPath and cost then
-                            local est = max(eu, cost * 0.80)
-                            local meta = { sameTile = true, exact = true, geomYards = est }
-                            putMacroCache(key, est, meta)
-                            return est, meta
-                        end
-                    end
-                end
-            end
+    local isSameSimpleTile = (sTk == gTk) and not (sLift and type(sz) == "number" and type(gz) == "number" and abs(sz - gz) > 20)
+    if isSameSimpleTile then
+        local eu = sqrt((gx - sx) * (gx - sx) + (gy - sy) * (gy - sy))
+        if not isExactConnectTile(world, hier, sTk) or eu < 20 then
             return eu, { sameTile = true }
         end
+    end
+
+    local poiVal, poiMeta = lookupPrebakedPoiPair(world, styleIdx, waterWalk, aq, sx, sy, sz, sLift, gx, gy, gz, gLift)
+    if poiVal ~= nil then
+        return poiVal, poiMeta
+    end
+
+    if isSameSimpleTile then
+        local eu = sqrt((gx - sx) * (gx - sx) + (gy - sy) * (gy - sy))
+        local sHit = macroCache[key]
+        if sHit then
+            macroSerial = macroSerial + 1
+            sHit._stamp = macroSerial
+            return sHit.val, sHit.meta
+        end
+        local tile = ChronoNav.GetTile(world, ftx, fty, work)
+        if tile then
+            local sPoly = findNearestPoly(tile, sx, sy, sz, sz and 10 or nil, hier)
+            local gPoly = findNearestPoly(tile, gx, gy, gz, gz and 10 or nil, hier)
+            if sPoly and gPoly then
+                local polyPath, cost = localAStar(tile, sPoly, gPoly, weights, minW, work)
+                if polyPath and cost then
+                    local est = max(eu, cost * 0.80)
+                    local meta = { sameTile = true, exact = true, geomYards = est }
+                    putMacroCache(key, est, meta)
+                    return est, meta
+                end
+            end
+        end
+        return eu, { sameTile = true }
     end
 
     local reqExp = (options and options.maxExpansions) or 14000
@@ -2788,12 +2906,15 @@ function ChronoNav.EstimateDistancesFromSource(world, source, targets, maxYards,
                 if sTk == gTk and not (sLift and type(sz) == "number" and type(gz) == "number" and abs(sz - gz) > 20) then
                     results[t.id] = sqrt(d2)
                 else
-                    local key = makeMacroKey(world, sTag, sx, sy, sz, sLift, gx, gy, gz, gLift)
-                    local pbVal = lookupPrebakedPair(key)
-                    if pbVal ~= nil then
-                        results[t.id] = pbVal
-                    else
-                        local hit = macroCache[key]
+                local key = makeMacroKey(world, sTag, sx, sy, sz, sLift, gx, gy, gz, gLift)
+                local pbVal = lookupPrebakedPair(key)
+                if pbVal == nil then
+                    pbVal = lookupPrebakedPoiPair(world, styleIdx, waterWalk, aq, sx, sy, sz, sLift, gx, gy, gz, gLift)
+                end
+                if pbVal ~= nil then
+                    results[t.id] = pbVal
+                else
+                    local hit = macroCache[key]
                         if hit then
                             macroSerial = macroSerial + 1
                             hit._stamp = macroSerial
@@ -3000,6 +3121,16 @@ function ChronoNav._IsExactConnectTile(world, tx, ty)
     local hier = ChronoNav.GetHierarchy(world)
     if not hier then return false end
     return isExactConnectTile(world, hier, tx .. "_" .. ty)
+end
+function ChronoNav._IsLiftTile(world, tx, ty)
+    local hier = ChronoNav.GetHierarchy(world)
+    if not hier then return false end
+    return hasLiftPortal(hier, tx .. "_" .. ty)
+end
+function ChronoNav._GetPoiDistStats(world)
+    local m = getPoiDistMap(world)
+    if not m then return nil end
+    return { nodes = m.nodeCount, edges = m.edgeCount }
 end
 function ChronoNav._MakeMacroPairKey(world, options, a, b)
     local hier = ChronoNav.GetHierarchy(world)

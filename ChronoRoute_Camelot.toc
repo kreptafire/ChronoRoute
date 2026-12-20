@@ -43,6 +43,7 @@ Data\ChronoNav\Map0\Tiles_0_26.lua
 Data\ChronoNav\Map0\Tiles_0_27.lua
 Data\ChronoNav\Map1\Hierarchy_1.lua
 Data\ChronoNav\MacroHubTable.lua
+Data\ChronoNav\PoiDistanceTable.lua
 Data\ChronoNav\Map1\Tiles_1_0.lua
 Data\ChronoNav\Map1\Tiles_1_1.lua
 Data\ChronoNav\Map1\Tiles_1_2.lua
