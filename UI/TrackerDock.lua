@@ -1718,13 +1718,22 @@ function TrackerDock:CollectOverlappingAreaQuests(plan, snapshot, areaRes)
     local nodeSet = {}
     local activeQuests = snapshot and snapshot.activeQuests
     local eb = CR.EventBus
+    local rs = CR.Solver and CR.Solver.RouteSolver
 
     for i = 1, maxScan do
         local cand = nodes[i]
         local cState = cand and cand.id and plan.collapsed and plan.collapsed.nodeStates and plan.collapsed.nodeStates[cand.id]
         if cand and cand.kind == "objective" and cand.questID and not (cState and cState.status == "skipped") then
             local candAQ = activeQuests and activeQuests[cand.questID]
-            if i == 1 or cand.questID == first.questID or not (candAQ and candAQ.isComplete == true) then
+            local candRec = graph and graph.quests and graph.quests[cand.questID]
+            local isDirectGather = (candAQ == nil)
+                and candRec ~= nil and candRec.isDirectTurnin == true
+                and (not rs or not rs.IsNodeExecutableNow or rs:IsNodeExecutableNow(cand, graph, snapshot, plan.collapsed))
+            local isEligible = (i == 1)
+                or (cand.questID == first.questID)
+                or (candAQ ~= nil and candAQ.isComplete ~= true)
+                or isDirectGather
+            if isEligible then
                 local candMapID = cand.locations and cand.locations[1] and cand.locations[1].uiMapID
                 local sameZone = (not firstMapID or not candMapID or firstMapID == candMapID)
                 if sameZone then

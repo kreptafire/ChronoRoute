@@ -33558,4 +33558,106 @@ do
     oracle:ClearCache(false, false)
 end
 
+print("[Test 202] Area Objectives excludes unaccepted/locked future chain quests and locked direct-turnin quests")
+do
+    local CR = _G.ChronoRoute
+    local td = assert(CR and CR.UI and CR.UI.TrackerDock, "TrackerDock required")
+    local lc = assert(CR.Graph and CR.Graph.LiveCollapse, "LiveCollapse required")
+    local posVines = { uiMapID = 1429, instanceID = 0, x = 51.4, y = 44.0, mapX = 51.4, mapY = 44.0, coordSpace = "map" }
+    local locVines = { { uiMapID = 1429, instanceID = 0, x = 52.0, y = 45.0 } }
+
+    local graph202 = CR.Graph.QuestGraph:New():BuildFromRecords({
+        {
+            questID = 18, name = "Brotherhood of Thieves", minLevel = 2, questLevel = 4, zoneID = 1429,
+            prereqAll = {}, startLocs = locVines, endLocs = locVines,
+            objectives = { { kind = "item", text = "Red Burlap Bandana", locations = locVines } },
+        },
+        {
+            questID = 3904, name = "Milly's Harvest", minLevel = 2, questLevel = 4, zoneID = 1429,
+            prereqAll = { 18 }, startLocs = locVines, endLocs = locVines,
+            objectives = { { kind = "item", text = "Milly's Harvest", locations = locVines } },
+        },
+        {
+            questID = 6, name = "Bounty on Garrick Padfoot", minLevel = 2, questLevel = 5, zoneID = 1429,
+            prereqAll = { 18 }, startLocs = locVines, endLocs = locVines,
+            objectives = { { kind = "item", text = "Garrick's Head", locations = locVines } },
+        },
+        {
+            questID = 99911, name = "Locked Direct Gather", minLevel = 2, questLevel = 4, zoneID = 1429,
+            isDirectTurnin = true, prereqAll = { 18 }, endLocs = locVines,
+            objectives = { { kind = "item", itemID = 99911, text = "Locked Token", locations = locVines } },
+        },
+        {
+            questID = 99912, name = "Unlocked Direct Gather", minLevel = 2, questLevel = 4, zoneID = 1429,
+            isDirectTurnin = true, prereqAll = {}, endLocs = locVines,
+            objectives = { { kind = "item", itemID = 99912, text = "Open Token", locations = locVines } },
+        },
+    })
+
+    local snapOnly18 = {
+        flavor = "forever", level = 4, faction = "Alliance", position = posVines,
+        completedQuests = { [783] = true },
+        activeQuests = {
+            [18] = {
+                questID = 18, isComplete = false,
+                objectives = { { text = "5/12 Red Burlap Bandana", finished = false, numFulfilled = 5, numRequired = 12 } },
+            },
+        },
+    }
+    local col202 = lc:Collapse(graph202, snapOnly18, {})
+    local planLocked = {
+        mode = "auto",
+        preset = "leveling",
+        graph = graph202,
+        collapsed = col202,
+        orderedNodes = {
+            graph202.nodes["obj:18:1"],
+            graph202.nodes["obj:3904:1"],
+            graph202.nodes["obj:6:1"],
+        },
+    }
+    td._overlapCache = nil
+    -- 202.1 Neither 3904 nor 6 is accepted -> must NOT group them into Area Objectives
+    assertEq(td:CollectOverlappingAreaQuests(planLocked, snapOnly18, { mode = "in_area" }), nil,
+        "202.1: unaccepted future chain quests (3904, 6) must not appear in Area Objectives")
+    assertEq(td:BuildAreaGroupDisplay(planLocked, snapOnly18, { mode = "in_area" }), nil,
+        "202.1: BuildAreaGroupDisplay must return nil when only 1 active quest is eligible")
+
+    -- 202.2 Accepting 3904 groups 18 + 3904, while still excluding unaccepted 6
+    local snap18And3904 = {
+        flavor = "forever", level = 4, faction = "Alliance", position = posVines,
+        completedQuests = { [783] = true, [18] = true },
+        activeQuests = {
+            [18] = snapOnly18.activeQuests[18],
+            [3904] = {
+                questID = 3904, isComplete = false,
+                objectives = { { text = "0/8 Milly's Harvest", finished = false, numFulfilled = 0, numRequired = 8 } },
+            },
+        },
+    }
+    td._overlapCache = nil
+    local grp202 = td:BuildAreaGroupDisplay(planLocked, snap18And3904, { mode = "in_area" })
+    assertTrue(grp202 ~= nil and grp202.questCount == 2, "202.2: accepted 3904 must group with 18 (excluding unaccepted 6)")
+    assertTrue(grp202.questSet[18] == true and grp202.questSet[3904] == true and not grp202.questSet[6],
+        "202.2: questSet must contain exactly 18 and 3904")
+
+    -- 202.3 Locked direct-turnin (99911, prereq 18 incomplete) excluded; unlocked direct-turnin (99912) included
+    local planDirect = {
+        mode = "auto",
+        preset = "leveling",
+        graph = graph202,
+        collapsed = col202,
+        orderedNodes = {
+            graph202.nodes["obj:18:1"],
+            graph202.nodes["obj:99911:1"],
+            graph202.nodes["obj:99912:1"],
+        },
+    }
+    td._overlapCache = nil
+    local grpDir = td:CollectOverlappingAreaQuests(planDirect, snapOnly18, { mode = "in_area" })
+    assertTrue(grpDir ~= nil and grpDir.questSet[18] == true and grpDir.questSet[99912] == true and not grpDir.questSet[99911],
+        "202.3: unlocked isDirectTurnin (99912) must group while locked isDirectTurnin (99911) must be excluded")
+    td._overlapCache = nil
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
