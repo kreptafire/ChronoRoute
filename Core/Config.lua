@@ -15,6 +15,7 @@ Config.DEFAULTS = {
     solverBudgetMs = 2.5,
     solverPolicy = "neural",        -- "neural" | "classic"
     navEngine = "chrononav",        -- "chrononav" | "apr" (side-by-side fallback toggle)
+    unifiedNavMetric = true,        -- Use ChronoNav CNH1 G_portal macro distances in TravelOracle/RouteSolver
     showPreviewChain = true,        -- multi-step geodesic preview chain (ChronoNav)
     pathSafety = 0.5,               -- 0.0 = Direct, 0.5 = Balanced, 1.0 = Roads / Avoid Mobs
     autoVendorRouting = true,
@@ -248,6 +249,10 @@ end
 
 function Config:IsAutoEnabled()
     return self:Get("autoEnabled") ~= false
+end
+
+function Config:IsUnifiedNavMetricEnabled()
+    return self:Get("unifiedNavMetric") ~= false and self:Get("navEngine") == "chrononav"
 end
 
 function Config:SetAutoEnabled(val)

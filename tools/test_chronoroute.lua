@@ -32261,4 +32261,182 @@ do
     ip._routePage = savedPage
 end
 
+-- [Test 194] Unified ChronoNav CNH1 Macro Metric (EstimateLowerBound, EstimateDistance, Batch Dijkstra, /cr nav unified)
+do
+    print("[Test 194] Unified ChronoNav CNH1 macro metric, batch Dijkstra, and /cr nav unified")
+    local cn = CR.ChronoNav
+    local cfg = CR.Config
+    local oracle = CR.Navigation and CR.Navigation.TravelOracle
+    local eb = CR.EventBus
+    assertTrue(cn ~= nil and cn.EstimateDistance ~= nil and cn.EstimateLowerBound ~= nil and cn.EstimateDistancesFromSource ~= nil,
+        "194: ChronoNav macro APIs must exist")
+    assertEq(cfg.DEFAULTS.unifiedNavMetric, true, "194: Config.DEFAULTS.unifiedNavMetric must default to true")
+
+    local savedDataRoot = _G.ChronoNavData
+    local savedDecomp = cn._DecompressBase64Zlib
+    local savedLibStub = _G.LibStub
+    local savedStrmatch, savedStrfind, savedStrsub = _G.strmatch, _G.strfind, _G.strsub
+    local savedNavEng = cfg:Get("navEngine")
+    local savedUnified = cfg:Get("unifiedNavMetric")
+    local savedSafety = cfg:Get("pathSafety")
+    local savedPrint = CR.Print
+    local savedMarkDirty = eb and eb.MarkDirty
+
+    _G.ChronoNavData = {}
+    cn.ClearCache()
+    _G.strmatch = _G.strmatch or string.match
+    _G.strfind = _G.strfind or string.find
+    _G.strsub = _G.strsub or string.sub
+    _G.LibStub = _G.LibStub or CR._savedLibStub
+    local libDef = _G.LibStub and _G.LibStub("LibDeflate", true)
+    if not libDef and _G.LibStub then
+        local f = io.open("../LiteMount/Libs/LibDeflate/LibDeflate.lua", "r")
+        if f then
+            f:close()
+            dofile("../LiteMount/Libs/LibDeflate/LibDeflate.lua")
+            libDef = _G.LibStub("LibDeflate", true)
+        end
+    end
+    assertTrue(libDef ~= nil, "194: LibDeflate must load")
+    local b64chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local b64dec = {}
+    for i = 1, #b64chars do b64dec[b64chars:byte(i)] = i - 1 end
+    local function dec64(s)
+        local out, n, i = {}, #s, 1
+        while i <= n do
+            local a = b64dec[s:byte(i)] or 0
+            local b = b64dec[s:byte(i + 1)] or 0
+            local c = s:byte(i + 2)
+            local d = s:byte(i + 3)
+            out[#out + 1] = string.char(a * 4 + math.floor(b / 16))
+            if c and c ~= 61 then
+                local cv = b64dec[c] or 0
+                out[#out + 1] = string.char((b % 16) * 16 + math.floor(cv / 4))
+                if d and d ~= 61 then
+                    local dv = b64dec[d] or 0
+                    out[#out + 1] = string.char((cv % 4) * 64 + dv)
+                end
+            end
+            i = i + 4
+        end
+        return table.concat(out)
+    end
+    cn._DecompressBase64Zlib = function(b64)
+        local raw = dec64(b64)
+        return raw and libDef:DecompressZlib(raw)
+    end
+    assert(loadfile("Data/ChronoNav/Map0/Hierarchy_0.lua"))()
+    assert(loadfile("Data/ChronoNav/Map1/Hierarchy_1.lua"))()
+
+    cfg:Set("navEngine", "chrononav")
+    cfg:Set("unifiedNavMetric", true)
+    cfg:Set("pathSafety", 0.5)
+    oracle:ClearCache(false, false)
+
+    local function pt(inst, mapID, x, y, z)
+        return { instanceID = inst, uiMapID = mapID, x = x, y = y, z = z }
+    end
+    local function eu2(a, b)
+        return math.sqrt((a.x - b.x) ^ 2 + (a.y - b.y) ^ 2)
+    end
+
+    -- Case A: EstimateLowerBound admissibility + EstimateDistance connected/lift/disconnected
+    local pairsA = {
+        { "SW->IF", pt(0, 1453, -8835, 490, 109), pt(0, 1455, -4820, -1152, 502) },
+        { "Menethil->Refuge", pt(0, 1437, -3793, -782, 9), pt(0, 1417, -1240, -2513, 21) },
+        { "Org->Everlook", pt(1, 1454, 1676, -4313, 61), pt(1, 1452, 6724, -4689, 721) },
+    }
+    for _, item in ipairs(pairsA) do
+        local name, a, b = item[1], item[2], item[3]
+        local d, meta = cn.EstimateDistance(a.instanceID, a, b, { pathSafety = 0.5 })
+        local lb = cn.EstimateLowerBound(a.instanceID, a, b, { pathSafety = 0.5 })
+        local e = eu2(a, b)
+        assertTrue(type(d) == "number" and d > 0, "194A: " .. name .. " must return positive travel yards")
+        assertTrue(meta and type(meta.geomYards) == "number" and meta.geomYards > 0, "194A: " .. name .. " must return meta.geomYards")
+        assertTrue(type(lb) == "number" and lb + 1e-3 >= e and lb <= meta.geomYards + 1.0,
+            string.format("194A: %s LB=%.1f must satisfy %.1f <= LB <= geom=%.1f", name, lb or -1, e, meta.geomYards))
+    end
+
+    local ucDist = cn.EstimateDistance(0, pt(0, 1458, 1866.2, 272.4, 61.9), pt(0, 1458, 1649.3, 243.8, -61.8), { pathSafety = 0.5 })
+    assertTrue(type(ucDist) == "number" and ucDist >= 100, "194A: UC lift must route via lift portal (got " .. tostring(ucDist) .. ")")
+
+    local telPos = pt(1, 1438, 9946, 2612, 1316)
+    local dsPos = pt(1, 1439, 6343, 561, 15)
+    local discVal, discMeta = cn.EstimateDistance(1, telPos, dsPos, { pathSafety = 0.5 })
+    assertEq(discVal, false, "194A: Teldrassil -> Darkshore must return false (disconnected)")
+    assertTrue(discMeta and discMeta.disconnected == true, "194A: disconnected meta flag must be true")
+
+    -- Case B: EstimateDistancesFromSource batch matches pairwise & populates symmetric cache
+    local orgPos = pt(1, 1454, 1676, -4313, 61)
+    local xrPos = pt(1, 1413, -441, -2596, 95)
+    local rhPos = pt(1, 1411, 320, -4741, 9)
+    cn.ClearCache()
+    local batch = cn.EstimateDistancesFromSource(1, orgPos, {
+        { id = "xr", pos = xrPos },
+        { id = "rh", pos = rhPos },
+        { id = "tel", pos = telPos },
+    }, 5000, { pathSafety = 0.5, maxExpansions = 5000 })
+    assertTrue(type(batch.xr) == "number" and batch.xr > 0, "194B: batch.xr must be positive")
+    assertTrue(type(batch.rh) == "number" and batch.rh > 0, "194B: batch.rh must be positive")
+    assertEq(batch.tel, nil, "194B: batch.tel outside maxYards=5000 must be skipped (nil)")
+    local batchDisc = cn.EstimateDistancesFromSource(1, orgPos, { { id = "tel", pos = telPos } }, 15000, { pathSafety = 0.5 })
+    assertEq(batchDisc.tel, false, "194B: batchDisc.tel must be false (disconnected component)")
+    local pairXR = cn.EstimateDistance(1, orgPos, xrPos, { pathSafety = 0.5 })
+    local revXR = cn.EstimateDistance(1, xrPos, orgPos, { pathSafety = 0.5 })
+    assertTrue(math.abs(batch.xr - pairXR) < 1.0, "194B: batch.xr must match pairwise EstimateDistance")
+    assertEq(revXR, pairXR, "194B: reverse EstimateDistance must hit symmetric cache")
+
+    -- Case C: waterWalking / hasAquaticForm scaling + TravelOracle integration
+    local fmA = pt(1, 1444, -4418, 224, 24)
+    local fmB = pt(1, 1444, -4370, 3340, 12)
+    local fmN = cn.EstimateDistance(1, fmA, fmB, { pathSafety = 0.5 })
+    local fmAq = cn.EstimateDistance(1, fmA, fmB, { pathSafety = 0.5, hasAquaticForm = true })
+    local fmWW = cn.EstimateDistance(1, fmA, fmB, { pathSafety = 0.5, waterWalking = true })
+    assertTrue(type(fmWW) == "number" and type(fmAq) == "number" and type(fmN) == "number",
+        "194C: Feathermoon distances must be numeric")
+    assertTrue(fmWW < fmAq and fmAq < fmN,
+        string.format("194C: Feathermoon must satisfy waterWalk(%.0f) < aquatic(%.0f) < normal(%.0f)", fmWW, fmAq, fmN))
+
+    assertEq(cfg:IsUnifiedNavMetricEnabled(), true, "194C: IsUnifiedNavMetricEnabled must be true under chrononav")
+    local snap = {
+        flavor = "forever", faction = "Alliance", level = 60, mountSpeedFactor = 1.6,
+        knownFlightNodes = { [2] = true, [6] = true }, hearthReady = false,
+        activeQuests = {}, completedQuests = {},
+    }
+    local macroY = oracle:EstimateMacroWalkYards(orgPos, xrPos, snap)
+    assertTrue(type(macroY) == "number" and macroY > 0, "194C: TravelOracle:EstimateMacroWalkYards must return positive yards")
+    local swPos = pt(0, 1453, -8835, 490, 109)
+    local ifPos = pt(0, 1455, -4820, -1152, 502)
+    local j = oracle:PlanJourney(swPos, ifPos, snap, { dryRun = true })
+    assertTrue(j and type(j.legs) == "table" and #j.legs >= 1 and j.alternativeJourney ~= nil,
+        "194C: PlanJourney under unified metric must return valid legs and alternativeJourney")
+
+    cfg:Set("navEngine", "apr")
+    assertEq(cfg:IsUnifiedNavMetricEnabled(), false, "194C: IsUnifiedNavMetricEnabled must be false under apr")
+    cfg:Set("navEngine", "chrononav")
+
+    -- Case D: /cr nav unified on|off
+    CR.Print = function() end
+    if eb then eb.MarkDirty = function() end end
+    CR:HandleSlashCommand("nav unified off")
+    assertEq(cfg:Get("unifiedNavMetric"), false, "194D: /cr nav unified off must disable unifiedNavMetric")
+    assertEq(cfg:IsUnifiedNavMetricEnabled(), false, "194D: IsUnifiedNavMetricEnabled must return false when off")
+    CR:HandleSlashCommand("nav unified on")
+    assertEq(cfg:Get("unifiedNavMetric"), true, "194D: /cr nav unified on must enable unifiedNavMetric")
+    assertEq(cfg:IsUnifiedNavMetricEnabled(), true, "194D: IsUnifiedNavMetricEnabled must return true when on")
+
+    -- Restore globals and state
+    CR.Print = savedPrint
+    if eb then eb.MarkDirty = savedMarkDirty end
+    cfg:Set("navEngine", savedNavEng)
+    cfg:Set("unifiedNavMetric", savedUnified)
+    cfg:Set("pathSafety", savedSafety)
+    _G.ChronoNavData = savedDataRoot
+    _G.LibStub = savedLibStub
+    _G.strmatch, _G.strfind, _G.strsub = savedStrmatch, savedStrfind, savedStrsub
+    cn._DecompressBase64Zlib = savedDecomp
+    cn.ClearCache()
+    oracle:ClearCache(false, false)
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

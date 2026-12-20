@@ -957,9 +957,20 @@ function CR:HandleSlashCommand(raw)
         if sub == "apr" or sub == "chrononav" then
             self.Config:Set("navEngine", sub)
             if tp and tp.ClearCache then tp:ClearCache() end
+            if self.Navigation and self.Navigation.TravelOracle and self.Navigation.TravelOracle.ClearCache then
+                self.Navigation.TravelOracle:ClearCache(true, false)
+            end
             local active = tp and tp.GetActiveEngineName and tp:GetActiveEngineName(inst) or sub
             self:Print(string.format("Nav engine set to '%s' (active on map %s: %s).", sub, tostring(inst), tostring(active)))
             if self.EventBus and self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_nav", true) end
+        elseif sub == "unified" and (sub2 == "on" or sub2 == "off") then
+            local enabled = (sub2 == "on")
+            self.Config:Set("unifiedNavMetric", enabled)
+            if self.Navigation and self.Navigation.TravelOracle and self.Navigation.TravelOracle.ClearCache then
+                self.Navigation.TravelOracle:ClearCache(true, false)
+            end
+            self:Print(string.format("Unified CNH1 distance metric: %s.", enabled and "ON" or "OFF"))
+            if self.EventBus and self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_nav_unified", true) end
         elseif sub == "chain" and (sub2 == "on" or sub2 == "off") then
             local enabled = (sub2 == "on")
             self.Config:Set("showPreviewChain", enabled)
@@ -975,6 +986,9 @@ function CR:HandleSlashCommand(raw)
                 local v = n / 100
                 self.Config:Set("pathSafety", v)
                 if tp and tp.ClearCache then tp:ClearCache() end
+                if self.Navigation and self.Navigation.TravelOracle and self.Navigation.TravelOracle.ClearCache then
+                    self.Navigation.TravelOracle:ClearCache(true, false)
+                end
                 local label = (n <= 25 and "Direct") or (n >= 75 and "Roads / Avoid Mobs") or "Balanced"
                 self:Print(string.format("Pathing style set to %s (%d%%).", label, math.floor(n + 0.5)))
                 if self.UI and self.UI.ModePanel and self.UI.ModePanel.frame and self.UI.ModePanel.frame.IsShown and self.UI.ModePanel.frame:IsShown() then
@@ -987,12 +1001,15 @@ function CR:HandleSlashCommand(raw)
         else
             local st = tp and tp.GetStatusInfo and tp:GetStatusInfo(inst) or {}
             local mem = tp and tp.GetEngineMemoryStats and tp:GetEngineMemoryStats() or {}
+            local cnStats = self.ChronoNav and self.ChronoNav.Data and self.ChronoNav.Data.GetStats and self.ChronoNav.Data.GetStats() or {}
             local safetyPct = math.floor(((tonumber(self.Config:Get("pathSafety")) or 0.5) * 100) + 0.5)
+            local unifiedOn = (self.Config.IsUnifiedNavMetricEnabled and self.Config:IsUnifiedNavMetricEnabled()) == true
             self:Print(string.format(
-                "Nav engine: pref=%s active=%s (map %s) chain=%s safety=%d%% libAPR=%s chronoNav=%s hasMap=%s | cached tiles/zones=%s hierarchies/regions=%s corridors/graphs=%s",
+                "Nav engine: pref=%s active=%s (map %s) unified=%s chain=%s safety=%d%% libAPR=%s chronoNav=%s hasMap=%s | cached tiles/zones=%s hierarchies/regions=%s corridors/graphs=%s macro=%s",
                 tostring(st.preferredEngine or self.Config:Get("navEngine") or "chrononav"),
                 tostring(st.activeEngine or "none"),
                 tostring(inst),
+                tostring(unifiedOn),
                 tostring(self.Config:Get("showPreviewChain") ~= false),
                 safetyPct,
                 tostring(st.libLoaded),
@@ -1000,9 +1017,10 @@ function CR:HandleSlashCommand(raw)
                 tostring(st.hasMap),
                 tostring(mem.zones or 0),
                 tostring(mem.regions or 0),
-                tostring(mem.graphs or 0)
+                tostring(mem.graphs or 0),
+                tostring(cnStats.cachedMacro or 0)
             ))
-            self:Print("Usage: /cr nav apr | chrononav | chain on|off | safety <0-100> | status")
+            self:Print("Usage: /cr nav apr | chrononav | unified on|off | chain on|off | safety <0-100> | status")
         end
     elseif cmd == "navdebug" then
         local pos = self.Compat.CharacterAPI and self.Compat.CharacterAPI:GetPosition()

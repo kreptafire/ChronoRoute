@@ -861,16 +861,30 @@ function RouteSolver:FindProximityPromotedIndex(orderedNodes, collapsed, snapsho
                         local crossZoneBlocked = false
                         local candLoc = NodeLocation(cand)
                         local effDist = d
-                        local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
-                        if candLoc and geoGraph and type(geoGraph.QueryDistance) == "function" then
+                        if candLoc and oracle and type(oracle.EstimateMacroWalkYards) == "function" then
                             local rep576 = snapshot and snapshot.reputations and snapshot.reputations[576]
                             local tmBlocked = (type(rep576) == "number" and rep576 < 0) or false
-                            local geoD = geoGraph:QueryDistance(pos, candLoc, { minYards = 35, timbermawBlocked = tmBlocked })
-                            if type(geoD) == "number" and geoD > effDist then
+                            local geoD = oracle:EstimateMacroWalkYards(pos, candLoc, snapshot, { minYards = 35, timbermawBlocked = tmBlocked })
+                            if geoD == false then
+                                crossZoneBlocked = true
+                            elseif type(geoD) == "number" and geoD > effDist then
                                 effDist = geoD
                             end
                             if effDist > limit then
                                 crossZoneBlocked = true
+                            end
+                        else
+                            local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
+                            if candLoc and geoGraph and type(geoGraph.QueryDistance) == "function" then
+                                local rep576 = snapshot and snapshot.reputations and snapshot.reputations[576]
+                                local tmBlocked = (type(rep576) == "number" and rep576 < 0) or false
+                                local geoD = geoGraph:QueryDistance(pos, candLoc, { minYards = 35, timbermawBlocked = tmBlocked })
+                                if type(geoD) == "number" and geoD > effDist then
+                                    effDist = geoD
+                                end
+                                if effDist > limit then
+                                    crossZoneBlocked = true
+                                end
                             end
                         end
                         local net = CR.Navigation and CR.Navigation.TravelNetwork

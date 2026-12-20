@@ -189,6 +189,9 @@ function ModePanel:EnsureFrame()
             if CR.Navigation and CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.ClearCache then
                 CR.Navigation.TerrainPathfinder:ClearCache()
             end
+            if CR.Navigation and CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.ClearCache then
+                CR.Navigation.TravelOracle:ClearCache(true, false)
+            end
             TriggerResolve("ui_path_safety")
         end
     end)

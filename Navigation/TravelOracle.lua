@@ -420,7 +420,85 @@ local function FeathermoonSwimMultiplier(snapshot)
     return 2.4
 end
 
-local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor)
+local function PathSafetyStyleBucket()
+    local ps = CR.Config and CR.Config.Get and tonumber(CR.Config:Get("pathSafety"))
+    if type(ps) ~= "number" then return "B" end
+    if ps <= 0.25 then return "F" end
+    if ps >= 0.75 then return "R" end
+    return "B"
+end
+
+local function IsUnifiedChronoNavActive(instID)
+    if type(instID) ~= "number" then return false end
+    if not (CR.Config and CR.Config.IsUnifiedNavMetricEnabled and CR.Config:IsUnifiedNavMetricEnabled()) then
+        return false
+    end
+    local cn = CR.ChronoNav
+    if not cn or type(cn.EstimateDistance) ~= "function" or type(cn.HasMapData) ~= "function" then
+        return false
+    end
+    local gg = CR.Navigation and CR.Navigation.GeodesicGraph
+    if gg and gg._forceLegacy == true then
+        return false
+    end
+    if cn.HasMapData(instID) ~= true then
+        return false
+    end
+    if type(cn.GetHierarchy) == "function" and cn.GetHierarchy(instID) == nil then
+        return false
+    end
+    return true
+end
+
+local function BuildMacroNavOpts(snapshot)
+    local ps = (CR.Config and CR.Config.Get and tonumber(CR.Config:Get("pathSafety"))) or 0.5
+    return {
+        pathSafety = ps,
+        waterWalking = (snapshot and snapshot.canWaterWalk == true) or false,
+        hasAquaticForm = (snapshot and snapshot.hasAquaticForm == true) or false,
+    }
+end
+
+function TravelOracle:EstimateMacroWalkYards(a, b, snapshot, opts)
+    local net = Net()
+    local wA = (a and net and net.ToWorldPos and net:ToWorldPos(a)) or a
+    local wB = (b and net and net.ToWorldPos and net:ToWorldPos(b)) or b
+    if not wA or not wB or type(wA.x) ~= "number" or type(wA.y) ~= "number"
+        or type(wB.x) ~= "number" or type(wB.y) ~= "number"
+    then
+        return nil
+    end
+    local instA = wA.instanceID or 1
+    local instB = wB.instanceID or 1
+    if instA ~= instB then return false end
+    if IsBlockedByTimbermaw(wA, wB, snapshot) or IsBlockedByTeldrassilCliff(wA, wB) then
+        return false
+    end
+    local minYards = (type(opts) == "table" and opts.minYards) or 140
+    local straightD = DistYards(wA, wB)
+    if straightD < minYards then return straightD end
+    if IsUnifiedChronoNavActive(instA) then
+        local mOpts = BuildMacroNavOpts(snapshot)
+        if type(opts) == "table" and opts.maxExpansions then
+            mOpts.maxExpansions = opts.maxExpansions
+        end
+        local macroYards = CR.ChronoNav.EstimateDistance(instA, wA, wB, mOpts, TravelOracle._activeYieldFn)
+        if macroYards == false then return false end
+        if type(macroYards) == "number" and macroYards > 0 then
+            return macroYards
+        end
+    end
+    local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
+    if geoGraph and geoGraph.QueryDistance then
+        local rep576 = snapshot and snapshot.reputations and snapshot.reputations[576]
+        local tmBlocked = (type(opts) == "table" and opts.timbermawBlocked ~= nil) and (opts.timbermawBlocked == true)
+            or (type(rep576) == "number" and rep576 < 0) or false
+        return geoGraph:QueryDistance(wA, wB, { minYards = minYards, timbermawBlocked = tmBlocked })
+    end
+    return nil
+end
+
+local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor, maxUnifiedYards)
     local straightD = DistYards(a, b)
     local inCompactCity = a and b
         and ((a.uiMapID and COMPACT_CITY_MAPS[a.uiMapID]) or (b.uiMapID and COMPACT_CITY_MAPS[b.uiMapID]))
@@ -435,6 +513,17 @@ local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor)
     end
     if IsBlockedByTimbermaw(a, b, snapshot) or IsBlockedByTeldrassilCliff(a, b) then
         return nil
+    end
+    local instA = (a and a.instanceID) or 1
+    if not inCompactCity and straightD >= 140 and IsUnifiedChronoNavActive(instA)
+        and (not maxUnifiedYards or straightD <= maxUnifiedYards)
+    then
+        local macroYards = CR.ChronoNav.EstimateDistance(instA, a, b, BuildMacroNavOpts(snapshot), TravelOracle._activeYieldFn)
+        if macroYards == false then
+            return nil
+        elseif type(macroYards) == "number" and macroYards > 0 then
+            return macroYards / speed
+        end
     end
     local net = Net()
     local crossZone = IsCrossZoneWalk(a, b)
@@ -498,12 +587,12 @@ local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor)
     return (straightD * factor) / speed
 end
 
-local function DirectWalkSeconds(wFrom, wTo, speed, snapshot)
-    return BaseWalkSeconds(wFrom, wTo, speed, snapshot, TravelOracle.CROSS_ZONE_WALK_FACTOR)
+local function DirectWalkSeconds(wFrom, wTo, speed, snapshot, maxUnifiedYards)
+    return BaseWalkSeconds(wFrom, wTo, speed, snapshot, TravelOracle.CROSS_ZONE_WALK_FACTOR, maxUnifiedYards)
 end
 
-local function HubWalkSeconds(a, b, speed, snapshot)
-    return BaseWalkSeconds(a, b, speed, snapshot, nil)
+local function HubWalkSeconds(a, b, speed, snapshot, maxUnifiedYards)
+    return BaseWalkSeconds(a, b, speed, snapshot, nil, maxUnifiedYards)
 end
 
 local _knownIDBuf = {}
@@ -536,8 +625,10 @@ local function BuildTransitGraphKey(net, snapshot, speed)
         for _ in pairs(durs) do durCount = durCount + 1 end
     end
     local trCount = (net and net.TRANSPORTS and #net.TRANSPORTS) or 0
+    local uTok = (CR.Config and CR.Config.IsUnifiedNavMetricEnabled and CR.Config:IsUnifiedNavMetricEnabled()) and "U1" or "U0"
+    local psTok = PathSafetyStyleBucket()
     return table.concat({
-        faction, race, isDruid, capFb, timbermaw, waterTok,
+        faction, race, isDruid, capFb, timbermaw, waterTok, uTok, psTok,
         tostring(spBucket), tostring(rev), tostring(trCount), tostring(durCount), fpSig,
     }, "|")
 end
@@ -917,27 +1008,47 @@ local function BuildTransitGraph(net, snapshot, speed)
 
     -- 3C. Walk transfer edges bridging FPs and transport endpoints on the same continent (up to 600s)
     local maxWalkYards = 600 * math.max(1, speed)
-    for _, instIdxs in pairs(nodesByInst) do
+    local batchFn = CR.ChronoNav and CR.ChronoNav.EstimateDistancesFromSource
+    for inst, instIdxs in pairs(nodesByInst) do
         local m = #instIdxs
-        for a = 1, m do
-            if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
-                TravelOracle._activeYieldFn()
-            end
-            local uIdx = instIdxs[a]
-            local u = nodes[uIdx]
-            if not u.druidOnly then
-                for b = 1, m do
-                    if (b % 4 == 0) and TravelOracle._activeYieldFn and coroutine.running() ~= nil then
-                        TravelOracle._activeYieldFn()
-                    end
-                    if a ~= b then
+        if batchFn and IsUnifiedChronoNavActive(inst) then
+            local mOpts = BuildMacroNavOpts(snapshot)
+            local fpTransferMaxYards = math.min(maxWalkYards, 2600)
+            local nonFpTransferMaxYards = math.min(maxWalkYards, 3600)
+            for a = 1, m - 1 do
+                if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
+                    TravelOracle._activeYieldFn()
+                end
+                local uIdx = instIdxs[a]
+                local u = nodes[uIdx]
+                if not u.druidOnly then
+                    local targets = {}
+                    local distMap = {}
+                    local waveMax = 0
+                    for b = a + 1, m do
                         local vIdx = instIdxs[b]
                         local v = nodes[vIdx]
                         if not v.druidOnly then
+                            local pairCap = (u.kind == "fp" and v.kind == "fp") and fpTransferMaxYards or nonFpTransferMaxYards
                             local dAB = DistYards(u.pos, v.pos)
-                            if dAB <= maxWalkYards and not IsBlockedByTeldrassilCliff(u.pos, v.pos) then
-                                local wSec = DirectWalkSeconds(u.pos, v.pos, speed, snapshot)
-                                if wSec and wSec <= 600 then
+                            if dAB <= pairCap
+                                and not IsBlockedByTeldrassilCliff(u.pos, v.pos)
+                                and not IsBlockedByTimbermaw(u.pos, v.pos, snapshot)
+                            then
+                                targets[#targets + 1] = { id = vIdx, pos = v.pos }
+                                distMap[vIdx] = dAB
+                                if pairCap > waveMax then waveMax = pairCap end
+                            end
+                        end
+                    end
+                    if #targets > 0 then
+                        local res = batchFn(inst, u.pos, targets, waveMax, mOpts, TravelOracle._activeYieldFn)
+                        for vIdx, yards in pairs(res) do
+                            if type(yards) == "number" and yards >= 0 then
+                                local wSec = yards / speed
+                                if wSec <= 600 then
+                                    local dAB = distMap[vIdx] or yards
+                                    local v = nodes[vIdx]
                                     addDirectEdge(uIdx, vIdx, wSec, {
                                         kind = "walk",
                                         from = u.pos,
@@ -945,6 +1056,47 @@ local function BuildTransitGraph(net, snapshot, speed)
                                         seconds = wSec,
                                         distYards = dAB,
                                     })
+                                    addDirectEdge(vIdx, uIdx, wSec, {
+                                        kind = "walk",
+                                        from = v.pos,
+                                        to = u.pos,
+                                        seconds = wSec,
+                                        distYards = dAB,
+                                    })
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        else
+            for a = 1, m do
+                if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
+                    TravelOracle._activeYieldFn()
+                end
+                local uIdx = instIdxs[a]
+                local u = nodes[uIdx]
+                if not u.druidOnly then
+                    for b = 1, m do
+                        if (b % 4 == 0) and TravelOracle._activeYieldFn and coroutine.running() ~= nil then
+                            TravelOracle._activeYieldFn()
+                        end
+                        if a ~= b then
+                            local vIdx = instIdxs[b]
+                            local v = nodes[vIdx]
+                            if not v.druidOnly then
+                                local dAB = DistYards(u.pos, v.pos)
+                                if dAB <= maxWalkYards and not IsBlockedByTeldrassilCliff(u.pos, v.pos) then
+                                    local wSec = DirectWalkSeconds(u.pos, v.pos, speed, snapshot)
+                                    if wSec and wSec <= 600 then
+                                        addDirectEdge(uIdx, vIdx, wSec, {
+                                            kind = "walk",
+                                            from = u.pos,
+                                            to = v.pos,
+                                            seconds = wSec,
+                                            distYards = dAB,
+                                        })
+                                    end
                                 end
                             end
                         end
@@ -1509,6 +1661,21 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
             if not eData then
                 local imm, other = {}, nil
                 local destIdxs = graph.nodesByInst[wTo.instanceID] or {}
+                if CR.ChronoNav and CR.ChronoNav.EstimateDistancesFromSource and IsUnifiedChronoNavActive(wTo.instanceID) then
+                    local pfTargets = {}
+                    for i = 1, #destIdxs do
+                        local v = nodes[destIdxs[i]]
+                        if v and not v.druidOnly and not IsBlockedByTeldrassilCliff(v.pos, wTo) then
+                            local dExit = DistYards(v.pos, wTo)
+                            if (wTo.uiMapID and v.pos and v.pos.uiMapID == wTo.uiMapID) or (v.kind ~= "fp" and dExit <= 1200) then
+                                pfTargets[#pfTargets + 1] = { id = destIdxs[i], pos = v.pos }
+                            end
+                        end
+                    end
+                    if #pfTargets > 1 then
+                        CR.ChronoNav.EstimateDistancesFromSource(wTo.instanceID, wTo, pfTargets, nil, BuildMacroNavOpts(snapshot), TravelOracle._activeYieldFn)
+                    end
+                end
                 for i = 1, #destIdxs do
                     local vIdx = destIdxs[i]
                     local v = nodes[vIdx]
@@ -1577,13 +1744,41 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
             exits = {}
             local otherExitFPs = nil
             local destIdxs = graph.nodesByInst[wTo.instanceID] or {}
+            local unifiedExitActive = IsUnifiedChronoNavActive(wTo.instanceID)
+            local topExitSet = nil
+            if unifiedExitActive then
+                local HUB_EXACT_RADIUS = 2800
+                local maxExitPf = walkSecDirect and math.min(HUB_EXACT_RADIUS, (walkSecDirect + 30) * speed) or HUB_EXACT_RADIUS
+                local pfTargets = {}
+                local ranked = {}
+                for i = 1, #destIdxs do
+                    local vIdx = destIdxs[i]
+                    local v = nodes[vIdx]
+                    if v and not v.druidOnly and not IsBlockedByTeldrassilCliff(v.pos, wTo) then
+                        local dExit = DistYards(v.pos, wTo)
+                        ranked[#ranked + 1] = { vIdx = vIdx, d = dExit }
+                        if dExit <= maxExitPf then
+                            pfTargets[#pfTargets + 1] = { id = vIdx, pos = v.pos }
+                        end
+                    end
+                end
+                table.sort(ranked, function(a, b) return a.d < b.d end)
+                topExitSet = {}
+                for i = 1, math.min(3, #ranked) do
+                    topExitSet[ranked[i].vIdx] = true
+                end
+                if #pfTargets > 1 and CR.ChronoNav and CR.ChronoNav.EstimateDistancesFromSource then
+                    CR.ChronoNav.EstimateDistancesFromSource(wTo.instanceID, wTo, pfTargets, maxExitPf, BuildMacroNavOpts(snapshot), TravelOracle._activeYieldFn)
+                end
+            end
             for i = 1, #destIdxs do
                 local vIdx = destIdxs[i]
                 local v = nodes[vIdx]
                 if v and not v.druidOnly and not IsBlockedByTeldrassilCliff(v.pos, wTo) then
                     local dExit = DistYards(v.pos, wTo)
                     if not walkSecDirect or (dExit / speed) < (walkSecDirect + 30) then
-                        local eSec = DirectWalkSeconds(v.pos, wTo, speed, snapshot)
+                        local capYards = (unifiedExitActive and not (topExitSet and topExitSet[vIdx])) and 2800 or nil
+                        local eSec = DirectWalkSeconds(v.pos, wTo, speed, snapshot, capYards)
                         if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
                             TravelOracle._activeYieldFn()
                         end
@@ -1818,13 +2013,41 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                 -- Full candidate collection path (PlanJourney) remains unchanged
                 entries = {}
                 local fromIdxs = graph.nodesByInst[wFrom.instanceID] or {}
+                local unifiedEntryActive = IsUnifiedChronoNavActive(wFrom.instanceID)
+                local topEntrySet = nil
+                if unifiedEntryActive then
+                    local HUB_EXACT_RADIUS = 2800
+                    local maxEntryPf = walkSecDirect and math.min(HUB_EXACT_RADIUS, (walkSecDirect + 90) * speed) or HUB_EXACT_RADIUS
+                    local pfTargets = {}
+                    local ranked = {}
+                    for i = 1, #fromIdxs do
+                        local uIdx = fromIdxs[i]
+                        local u = nodes[uIdx]
+                        if u and not IsBlockedByTeldrassilCliff(wFrom, u.pos) then
+                            local dEntry = DistYards(wFrom, u.pos)
+                            ranked[#ranked + 1] = { uIdx = uIdx, d = dEntry }
+                            if dEntry <= maxEntryPf then
+                                pfTargets[#pfTargets + 1] = { id = uIdx, pos = u.pos }
+                            end
+                        end
+                    end
+                    table.sort(ranked, function(a, b) return a.d < b.d end)
+                    topEntrySet = {}
+                    for i = 1, math.min(3, #ranked) do
+                        topEntrySet[ranked[i].uIdx] = true
+                    end
+                    if #pfTargets > 1 and CR.ChronoNav and CR.ChronoNav.EstimateDistancesFromSource then
+                        CR.ChronoNav.EstimateDistancesFromSource(wFrom.instanceID, wFrom, pfTargets, maxEntryPf, BuildMacroNavOpts(snapshot), TravelOracle._activeYieldFn)
+                    end
+                end
                 for i = 1, #fromIdxs do
                     local uIdx = fromIdxs[i]
                     local u = nodes[uIdx]
                     if u and not IsBlockedByTeldrassilCliff(wFrom, u.pos) then
                         local dEntry = DistYards(wFrom, u.pos)
                         if not walkSecDirect or (dEntry / speed) < (walkSecDirect + 90) then
-                            local eSec = (u.kind == "fp") and HubWalkSeconds(wFrom, u.pos, speed, snapshot) or DirectWalkSeconds(wFrom, u.pos, speed, snapshot)
+                            local capYards = (unifiedEntryActive and not (topEntrySet and topEntrySet[uIdx])) and 2800 or nil
+                            local eSec = (u.kind == "fp") and HubWalkSeconds(wFrom, u.pos, speed, snapshot, capYards) or DirectWalkSeconds(wFrom, u.pos, speed, snapshot, capYards)
                             if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
                                 TravelOracle._activeYieldFn()
                             end
@@ -2726,11 +2949,14 @@ local function BuildNoHearthBaseKey(fromPos, toPos, snapshot, speed, net, tpItem
     local deadKey = IsDeadOrGhost(snapshot) and "1" or "0"
     local capFb = (snapshot and snapshot.allowCapitalFlightFallback == true) and "1" or "0"
     local isDruid = (snapshot and snapshot.classFile == "DRUID" and (snapshot.level or 1) >= 10) and "1" or "0"
+    local uTok = (CR.Config and CR.Config.IsUnifiedNavMetricEnabled and CR.Config:IsUnifiedNavMetricEnabled()) and "U1" or "U0"
+    local psTok = PathSafetyStyleBucket()
     return GridPosKey(fromPos) .. "->" .. GridPosKey(toPos)
         .. ":" .. tostring(snapshot and snapshot.faction)
         .. ":" .. tostring(snapshot and (snapshot.raceFile or snapshot.race))
         .. ":" .. tostring(snapshot and snapshot.classFile)
         .. ":" .. isDruid .. ":" .. capFb .. ":" .. deadKey .. ":" .. waterTok .. ":" .. tmKey
+        .. ":" .. uTok .. ":" .. psTok
         .. ":" .. (tpItemKey or "") .. ":" .. spKey .. ":" .. revKey
 end
 

@@ -589,6 +589,10 @@ local function localAStar(tile, srcPoly, dstPoly, weights, minW, work)
         if closed[u] ~= stamp then
             closed[u] = stamp
             exp = exp + 1
+            if maxExp and exp > maxExp then
+                capped = true
+                break
+            end
             if work and exp % 64 == 0 then work() end
             if u == dstPoly then
                 local rev = {}
@@ -732,6 +736,10 @@ local function connectEndpointToPortals(world, tile, srcPoly, sx, sy, sz, weight
         if closed[u] ~= stamp then
             closed[u] = stamp
             exp = exp + 1
+            if maxExp and exp > maxExp then
+                capped = true
+                break
+            end
             if work and exp % 64 == 0 then work() end
             local ux, uy, uz
             if u == srcPoly then
@@ -924,7 +932,7 @@ local _aSeen, _aClosed, _aG, _aPar, _aHK, _aHV, _aH, _aHSt = {}, {}, {}, {}, {},
 local _aStamp = 0
 local MAX_ACTIVE_LMS = 8
 
-local function runCrossTileALT(hier, styleIdx, sCosts, gCosts, sx, sy, gx, gy, work)
+local function runCrossTileALT(hier, styleIdx, sCosts, gCosts, sx, sy, gx, gy, work, maxExp)
     local raw = hier.raw
     local nP = hier.nP
     local nLM = hier.nLM
@@ -1078,6 +1086,7 @@ local function runCrossTileALT(hier, styleIdx, sCosts, gCosts, sx, sy, gx, gy, w
         if closed[u] ~= stamp then
             closed[u] = stamp
             portalExp = portalExp + 1
+            if maxExp and portalExp > maxExp then return nil, huge, portalExp, true end
             if work and portalExp % 32 == 0 then work() end
             local gu = gScore[u]
             local gc = gCosts[u]
@@ -1528,6 +1537,627 @@ function ChronoNav.Route(world, from, to, options, work)
     }
 end
 
+-- ---------- Zero-Tile-Decode Macro-Distance API (CNH1 G_portal + O(16) ALT Lower Bound) ----------
+local MAX_MACRO_CACHE = 4096
+local macroCache = {}
+local macroOrder = {}
+local macroSerial = 0
+
+local function findNearestMacroPortal(hier, tx, ty, x, y, z, pComp, mainComp)
+    local tk = tx .. "_" .. ty
+    local portals = hier.tilePortals[tk]
+    if not portals or #portals == 0 then
+        local bestPid, bestD2 = nil, 180 * 180
+        local px, py = hier.px, hier.py
+        for dx = -1, 1 do
+            for dy = -1, 1 do
+                if dx ~= 0 or dy ~= 0 then
+                    local np = hier.tilePortals[(tx + dx) .. "_" .. (ty + dy)]
+                    if np then
+                        for i = 1, #np do
+                            local pid = np[i]
+                            local ex, ey = px[pid] - x, py[pid] - y
+                            local d2 = ex * ex + ey * ey
+                            if d2 < bestD2 then
+                                bestD2 = d2
+                                bestPid = pid
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if bestPid then return bestPid, sqrt(bestD2) end
+        return nil, nil
+    end
+    local px, py, pz = hier.px, hier.py, hier.pz
+    local isLift = hasLiftPortal(hier, tk)
+    local bestPref, bestPrefD2 = nil, huge
+    local bestAny, bestAnyD2 = nil, huge
+    for i = 1, #portals do
+        local pid = portals[i]
+        local ex, ey = px[pid] - x, py[pid] - y
+        local d2 = ex * ex + ey * ey
+        if d2 < bestAnyD2 then
+            bestAnyD2 = d2
+            bestAny = pid
+        end
+        local pref = false
+        if isLift and type(z) == "number" then
+            pref = abs(pz[pid] - z) <= 35
+        elseif pComp then
+            pref = (pComp[pid] == mainComp)
+        end
+        if pref and d2 < bestPrefD2 then
+            bestPrefD2 = d2
+            bestPref = pid
+        end
+    end
+    if bestPref then return bestPref, sqrt(bestPrefD2) end
+    if bestAny then return bestAny, sqrt(bestAnyD2) end
+    return nil, nil
+end
+
+local function connectMacroPortals(hier, tx, ty, x, y, z, wGround)
+    local tk = tx .. "_" .. ty
+    local portals = hier.tilePortals[tk]
+    local px, py, pz = hier.px, hier.py, hier.pz
+    local pComp = ensureHierComps(hier)
+    local mainComp = hier._mainCompId
+    local costs, rawDist, compSet = {}, {}, {}
+    local found = false
+
+    if not portals or #portals == 0 then
+        local maxD2 = 180 * 180
+        for dx = -1, 1 do
+            for dy = -1, 1 do
+                if dx ~= 0 or dy ~= 0 then
+                    local np = hier.tilePortals[(tx + dx) .. "_" .. (ty + dy)]
+                    if np then
+                        for i = 1, #np do
+                            local pid = np[i]
+                            local ex, ey = px[pid] - x, py[pid] - y
+                            local d2 = ex * ex + ey * ey
+                            if d2 <= maxD2 then
+                                local d = sqrt(d2)
+                                rawDist[pid] = d
+                                costs[pid] = d * wGround
+                                local c = pComp and pComp[pid]
+                                if c then compSet[c] = true end
+                                found = true
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if not found then return nil, nil, nil end
+        return costs, rawDist, compSet
+    end
+
+    local isLift = hasLiftPortal(hier, tk)
+    if isLift and type(z) == "number" then
+        for i = 1, #portals do
+            local pid = portals[i]
+            if abs(pz[pid] - z) <= 35 then
+                local ex, ey = px[pid] - x, py[pid] - y
+                local d = sqrt(ex * ex + ey * ey)
+                rawDist[pid] = d
+                costs[pid] = d * wGround
+                local c = pComp and pComp[pid]
+                if c then compSet[c] = true end
+                found = true
+            end
+        end
+        if not found then
+            -- Fallback to nearest 3D portal when z sits outside 35-yd layer band
+            local bestPid, bestD3, bestD2 = nil, huge, huge
+            for i = 1, #portals do
+                local pid = portals[i]
+                local ex, ey, ez = px[pid] - x, py[pid] - y, pz[pid] - z
+                local d3 = ex * ex + ey * ey + ez * ez
+                if d3 < bestD3 then
+                    bestD3 = d3
+                    bestD2 = ex * ex + ey * ey
+                    bestPid = pid
+                end
+            end
+            if bestPid then
+                local d = sqrt(bestD2)
+                rawDist[bestPid] = d
+                costs[bestPid] = d * wGround
+                local c = pComp and pComp[bestPid]
+                if c then compSet[c] = true end
+                found = true
+            end
+        end
+    else
+        for i = 1, #portals do
+            local pid = portals[i]
+            if not pComp or pComp[pid] == mainComp then
+                local ex, ey = px[pid] - x, py[pid] - y
+                local d = sqrt(ex * ex + ey * ey)
+                rawDist[pid] = d
+                costs[pid] = d * wGround
+                local c = pComp and pComp[pid]
+                if c then compSet[c] = true end
+                found = true
+            end
+        end
+        if not found then
+            for i = 1, #portals do
+                local pid = portals[i]
+                local ex, ey = px[pid] - x, py[pid] - y
+                local d = sqrt(ex * ex + ey * ey)
+                rawDist[pid] = d
+                costs[pid] = d * wGround
+                local c = pComp and pComp[pid]
+                if c then compSet[c] = true end
+                found = true
+            end
+        end
+    end
+
+    if not found then return nil, nil, nil end
+    return costs, rawDist, compSet
+end
+
+local function hasSharedComp(aSet, bSet)
+    if not aSet or not bSet then return true end
+    for cid in pairs(aSet) do
+        if bSet[cid] then return true end
+    end
+    return false
+end
+
+local function measureChainTravelYards(hier, chain, sRawDist, gRawDist, waterWalk, hasAquaticForm)
+    local raw = hier.raw
+    local px, py, pz, pArea = hier.px, hier.py, hier.pz, hier.pArea
+    local eStart, eEnd = hier.eStart, hier.eEnd
+    local eToB0, eToB1, eToB2, eToB3 = hier.eToB0, hier.eToB1, hier.eToB2, hier.eToB3
+    local physCol = waterWalk and 4 or 3
+    local eWLoP, eWHiP = hier.eWLo[physCol], hier.eWHi[physCol]
+    local startEnd = (sRawDist[chain[1]] or 0) + (gRawDist[chain[#chain]] or 0)
+    local travelTotal = startEnd
+    local geomTotal = startEnd
+    for i = 1, #chain - 1 do
+        local u = chain[i]
+        local v = chain[i + 1]
+        local dx, dy, dz = px[v] - px[u], py[v] - py[u], pz[v] - pz[u]
+        local eu = sqrt(dx * dx + dy * dy + dz * dz)
+        local hopW = nil
+        for ei = eStart[u], eEnd[u] do
+            local off = ei - 1
+            local zz = byte(raw, eToB0 + off)
+                + byte(raw, eToB1 + off) * 256
+                + byte(raw, eToB2 + off) * 65536
+                + byte(raw, eToB3 + off) * 16777216
+            local nbr = u + ((zz % 2 == 0) and (zz * 0.5) or (-(zz + 1) * 0.5))
+            if nbr == v then
+                local w = (byte(raw, eWLoP + off) + byte(raw, eWHiP + off) * 256) * 0.5
+                if not hopW or w < hopW then hopW = w end
+            end
+        end
+        if not hopW then
+            travelTotal = travelTotal + eu
+            geomTotal = geomTotal + eu
+        elseif pArea[u] == AREA_LIFT and pArea[v] == AREA_LIFT and abs(pz[u] - pz[v]) > 15 then
+            travelTotal = travelTotal + hopW
+            geomTotal = geomTotal + hopW
+        elseif not waterWalk and eu > 1 and hopW > eu * 4.0 then
+            local swimPhys = max(eu, hopW * 0.125)
+            travelTotal = travelTotal + swimPhys * (hasAquaticForm and 1.5 or 2.4)
+            geomTotal = geomTotal + swimPhys
+        else
+            local landY = max(eu, hopW * 0.80)
+            travelTotal = travelTotal + landY
+            geomTotal = geomTotal + landY
+        end
+    end
+    return travelTotal, geomTotal
+end
+
+local function makeMacroKey(world, sTag, sx, sy, sz, sLift, gx, gy, gz, gLift)
+    local bxA, byA = floor(sx / 48 + 0.5), floor(sy / 48 + 0.5)
+    local bxB, byB = floor(gx / 48 + 0.5), floor(gy / 48 + 0.5)
+    local zA = (sLift and type(sz) == "number") and floor(sz / 25 + 0.5) or 0
+    local zB = (gLift and type(gz) == "number") and floor(gz / 25 + 0.5) or 0
+    if bxB < bxA or (bxB == bxA and (byB < byA or (byB == byA and zB < zA))) then
+        bxA, bxB = bxB, bxA
+        byA, byB = byB, byA
+        zA, zB = zB, zA
+    end
+    if zA ~= 0 or zB ~= 0 then
+        return world .. ":" .. sTag .. ":" .. bxA .. "," .. byA .. "," .. zA .. ":" .. bxB .. "," .. byB .. "," .. zB
+    end
+    return world .. ":" .. sTag .. ":" .. bxA .. "," .. byA .. ":" .. bxB .. "," .. byB
+end
+
+local function putMacroCache(key, val, meta)
+    local prev = macroCache[key]
+    macroSerial = macroSerial + 1
+    macroCache[key] = { val = val, meta = meta, _stamp = macroSerial }
+    if not prev then
+        macroOrder[#macroOrder + 1] = key
+        if #macroOrder > MAX_MACRO_CACHE then
+            local oldestIdx, oldestStamp = 1, huge
+            for i = 1, #macroOrder do
+                local k = macroOrder[i]
+                local c = macroCache[k]
+                if c and c._stamp < oldestStamp then
+                    oldestStamp = c._stamp
+                    oldestIdx = i
+                end
+            end
+            local oldK = table.remove(macroOrder, oldestIdx)
+            if oldK then macroCache[oldK] = nil end
+        end
+    end
+end
+
+-- O(16) admissible terrain lower bound from CNH1 landmarks (zero heap, zero tile decode).
+function ChronoNav.EstimateLowerBound(world, from, to, options)
+    if not from or not to or not from.x or not from.y or not to.x or not to.y then
+        return nil
+    end
+    local sx, sy = from.x, from.y
+    local gx, gy = to.x, to.y
+    local eu = sqrt((gx - sx) * (gx - sx) + (gy - sy) * (gy - sy))
+    if not ChronoNav.HasMapData(world) then return eu end
+    local hier = (ChronoNav._activeHier and ChronoNav._activeHier.mapId == world)
+        and ChronoNav._activeHier
+        or ChronoNav.GetHierarchy(world)
+    if not hier or not hier.lmLo or not hier.nLM or hier.nLM <= 0 then
+        return eu
+    end
+    local ftx, fty = ChronoNav.WorldToTile(sx, sy)
+    local ttx, tty = ChronoNav.WorldToTile(gx, gy)
+    if ftx == ttx and fty == tty then return eu end
+
+    local pComp = ensureHierComps(hier)
+    local mainComp = hier._mainCompId
+    local pS, dS = findNearestMacroPortal(hier, ftx, fty, sx, sy, from.z, pComp, mainComp)
+    local pG, dG = findNearestMacroPortal(hier, ttx, tty, gx, gy, to.z, pComp, mainComp)
+    if not pS or not pG then return eu end
+    if pS == pG then return eu end
+
+    local raw = hier.raw
+    local nP = hier.nP
+    local lmLo, lmHi = hier.lmLo, hier.lmHi
+    -- Provably admissible across all area weights (balanced AREA_SWIM = 9.0 -> 1/9 = 0.111)
+    local lbScale = 0.11
+    local bestLB = eu
+    local snapPad = 2 + dS + dG
+    for l = 0, hier.nLM - 1 do
+        local base = l * nP
+        local iS = base + pS - 1
+        local iG = base + pG - 1
+        local rawS = byte(raw, lmLo + iS) + byte(raw, lmHi + iS) * 256
+        local rawG = byte(raw, lmLo + iG) + byte(raw, lmHi + iG) * 256
+        if rawS < 65535 and rawG < 65535 then
+            local lb = abs(rawS - rawG) * 2 * lbScale - snapPad
+            if lb > bestLB then bestLB = lb end
+        end
+    end
+    return bestLB
+end
+
+-- Zero-tile-decode G_portal macro distance estimator (symmetric 48-yd LRU cache).
+-- Returns yards (number), false (proven disconnected), or nil (no coverage / search capped).
+function ChronoNav.EstimateDistance(world, from, to, options, work)
+    if not from or not to or not from.x or not from.y or not to.x or not to.y then
+        return nil
+    end
+    if not ChronoNav.HasMapData(world) then return nil end
+    local sx, sy, sz = from.x, from.y, from.z
+    local gx, gy, gz = to.x, to.y, to.z
+    local styleIdx, weights = selectStyle(options)
+    local waterWalk = (options and options.waterWalking == true) or false
+    local aq = (options and options.hasAquaticForm == true) or false
+
+    local hier = (ChronoNav._activeHier and ChronoNav._activeHier.mapId == world)
+        and ChronoNav._activeHier
+        or ChronoNav.GetHierarchy(world, work)
+    if not hier then return nil end
+    ChronoNav._activeHier = hier
+
+    local ftx, fty = ChronoNav.WorldToTile(sx, sy)
+    local ttx, tty = ChronoNav.WorldToTile(gx, gy)
+    local sTk = ftx .. "_" .. fty
+    local gTk = ttx .. "_" .. tty
+    local sLift = hasLiftPortal(hier, sTk)
+    local gLift = hasLiftPortal(hier, gTk)
+
+    if sTk == gTk then
+        if not (sLift and type(sz) == "number" and type(gz) == "number" and abs(sz - gz) > 20) then
+            return sqrt((gx - sx) * (gx - sx) + (gy - sy) * (gy - sy)), { sameTile = true }
+        end
+    end
+
+    local sTag = tostring(styleIdx) .. (waterWalk and "W" or (aq and "A" or "N"))
+    local key = makeMacroKey(world, sTag, sx, sy, sz, sLift, gx, gy, gz, gLift)
+
+    local hit = macroCache[key]
+    if hit then
+        macroSerial = macroSerial + 1
+        hit._stamp = macroSerial
+        return hit.val, hit.meta
+    end
+
+    local wGround = (weights and weights[AREA_GROUND]) or 1.0
+    local sCosts, sRawDist, sCompSet = connectMacroPortals(hier, ftx, fty, sx, sy, sz, wGround)
+    local gCosts, gRawDist, gCompSet = connectMacroPortals(hier, ttx, tty, gx, gy, gz, wGround)
+    if not sCosts or not gCosts then
+        return nil, { reason = "no_portals" }
+    end
+    if sTk ~= gTk and not hasSharedComp(sCompSet, gCompSet) then
+        local meta = { disconnected = true, exp = 0 }
+        putMacroCache(key, false, meta)
+        return false, meta
+    end
+
+    local maxExp = (options and options.maxExpansions) or 4000
+    local chain, _, portalExp, capped = runCrossTileALT(hier, styleIdx, sCosts, gCosts, sx, sy, gx, gy, work, maxExp)
+    if chain then
+        local yards, geomYards = measureChainTravelYards(hier, chain, sRawDist, gRawDist, waterWalk, aq)
+        local meta = { portals = #chain, exp = portalExp, styleIdx = styleIdx, geomYards = geomYards }
+        putMacroCache(key, yards, meta)
+        return yards, meta
+    end
+    if capped then
+        return nil, { capped = true, exp = portalExp }
+    end
+    local meta = { disconnected = true, exp = portalExp }
+    putMacroCache(key, false, meta)
+    return false, meta
+end
+
+-- Single-source bounded multi-target Dijkstra on CNH1 G_portal.
+-- Computes distances from `source` to all `targets` ({ { id=..., pos={x,y,z?} }, ... }) in ONE wave
+-- and populates the shared symmetric 48-yd macroCache for subsequent O(1) lookups.
+function ChronoNav.EstimateDistancesFromSource(world, source, targets, maxYards, options, work)
+    local results = {}
+    if not source or not source.x or not source.y or type(targets) ~= "table" or #targets == 0 then
+        return results
+    end
+    if not ChronoNav.HasMapData(world) then return results end
+    local sx, sy, sz = source.x, source.y, source.z
+    local styleIdx, weights = selectStyle(options)
+    local waterWalk = (options and options.waterWalking == true) or false
+    local aq = (options and options.hasAquaticForm == true) or false
+    local sTag = tostring(styleIdx) .. (waterWalk and "W" or (aq and "A" or "N"))
+    local wGround = (weights and weights[AREA_GROUND]) or 1.0
+
+    local hier = (ChronoNav._activeHier and ChronoNav._activeHier.mapId == world)
+        and ChronoNav._activeHier
+        or ChronoNav.GetHierarchy(world, work)
+    if not hier then return results end
+    ChronoNav._activeHier = hier
+
+    local ftx, fty = ChronoNav.WorldToTile(sx, sy)
+    local sTk = ftx .. "_" .. fty
+    local sLift = hasLiftPortal(hier, sTk)
+    local sCosts, sRawDist, sCompSet = connectMacroPortals(hier, ftx, fty, sx, sy, sz, wGround)
+    local maxD2 = (type(maxYards) == "number" and maxYards > 0) and (maxYards * maxYards) or huge
+
+    local pending = {}
+    local portalToTargets = {}
+    local totalPending = 0
+    for i = 1, #targets do
+        local t = targets[i]
+        local tp = t and t.pos
+        if tp and tp.x and tp.y then
+            local gx, gy, gz = tp.x, tp.y, tp.z
+            local dx, dy = gx - sx, gy - sy
+            local d2 = dx * dx + dy * dy
+            if d2 <= maxD2 then
+                local ttx, tty = ChronoNav.WorldToTile(gx, gy)
+                local gTk = ttx .. "_" .. tty
+                local gLift = hasLiftPortal(hier, gTk)
+                if sTk == gTk and not (sLift and type(sz) == "number" and type(gz) == "number" and abs(sz - gz) > 20) then
+                    results[t.id] = sqrt(d2)
+                else
+                    local key = makeMacroKey(world, sTag, sx, sy, sz, sLift, gx, gy, gz, gLift)
+                    local hit = macroCache[key]
+                    if hit then
+                        macroSerial = macroSerial + 1
+                        hit._stamp = macroSerial
+                        results[t.id] = hit.val
+                    elseif sCosts then
+                        local _, gRawDist, gCompSet = connectMacroPortals(hier, ttx, tty, gx, gy, gz, wGround)
+                        if gRawDist then
+                            if sTk ~= gTk and not hasSharedComp(sCompSet, gCompSet) then
+                                putMacroCache(key, false, { disconnected = true, exp = 0, batch = true })
+                                results[t.id] = false
+                            else
+                                totalPending = totalPending + 1
+                                pending[totalPending] = {
+                                    id = t.id,
+                                    key = key,
+                                    gRawDist = gRawDist,
+                                    bestCost = huge,
+                                    bestEnd = nil,
+                                }
+                                for pid, rawD in pairs(gRawDist) do
+                                    local bucket = portalToTargets[pid]
+                                    if not bucket then
+                                        bucket = {}
+                                        portalToTargets[pid] = bucket
+                                    end
+                                    bucket[#bucket + 1] = totalPending
+                                    bucket[#bucket + 1] = rawD
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if totalPending == 0 or not sCosts then
+        return results
+    end
+
+    local maxCost = (type(maxYards) == "number" and maxYards > 0)
+        and (maxYards * ((styleIdx == 2) and 1.65 or 1.45))
+        or huge
+    local maxExp = (options and options.maxExpansions)
+        or ((type(maxYards) == "number" and maxYards > 0) and 1200 or nil)
+
+    _aStamp = _aStamp + 1
+    local stamp = _aStamp
+    local seen, closed, gScore, parent, hk, hv = _aSeen, _aClosed, _aG, _aPar, _aHK, _aHV
+    local hn = 0
+    for spid, sc in pairs(sCosts) do
+        if sc <= maxCost then
+            seen[spid] = stamp
+            gScore[spid] = sc
+            parent[spid] = nil
+            hn = hn + 1
+            local n = hn
+            while n > 1 do
+                local p = floor(n * 0.5)
+                if hk[p] <= sc then break end
+                hk[n] = hk[p]
+                hv[n] = hv[p]
+                n = p
+            end
+            hk[n] = sc
+            hv[n] = spid
+        end
+    end
+
+    local raw = hier.raw
+    local eStart, eEnd = hier.eStart, hier.eEnd
+    local eToB0, eToB1, eToB2, eToB3 = hier.eToB0, hier.eToB1, hier.eToB2, hier.eToB3
+    local eWLoS, eWHiS = hier.eWLo[styleIdx], hier.eWHi[styleIdx]
+    local hitCount = 0
+    local maxBestCost = huge
+    local exp = 0
+    local capped = false
+
+    local function recomputeMaxBest()
+        local mb = 0
+        for ti = 1, totalPending do
+            local bc = pending[ti].bestCost
+            if bc > mb then mb = bc end
+        end
+        maxBestCost = mb
+    end
+
+    while hn > 0 do
+        local topG = hk[1]
+        if topG > maxCost or topG >= maxBestCost then break end
+        local u = hv[1]
+        if hn == 1 then
+            hn = 0
+        else
+            local lk, lv = hk[hn], hv[hn]
+            hn = hn - 1
+            hk[1] = lk
+            hv[1] = lv
+            local i = 1
+            while true do
+                local l = i + i
+                if l > hn then break end
+                local r = l + 1
+                local s = (r <= hn and hk[r] < hk[l]) and r or l
+                if lk <= hk[s] then break end
+                hk[i], hk[s] = hk[s], hk[i]
+                hv[i], hv[s] = hv[s], hv[i]
+                i = s
+            end
+        end
+
+        if closed[u] ~= stamp then
+            closed[u] = stamp
+            exp = exp + 1
+            if maxExp and exp > maxExp then
+                capped = true
+                break
+            end
+            if work and exp % 64 == 0 then work() end
+            local gu = gScore[u]
+            local bucket = portalToTargets[u]
+            if bucket then
+                local lowered = false
+                for bi = 1, #bucket, 2 do
+                    local ti = bucket[bi]
+                    local rawD = bucket[bi + 1]
+                    local rec = pending[ti]
+                    local cand = gu + rawD * wGround
+                    if cand < rec.bestCost then
+                        local wasHit = (rec.bestEnd ~= nil)
+                        rec.bestCost = cand
+                        rec.bestEnd = u
+                        if not wasHit then
+                            hitCount = hitCount + 1
+                            if hitCount == totalPending then
+                                recomputeMaxBest()
+                            end
+                        elseif hitCount == totalPending then
+                            lowered = true
+                        end
+                    end
+                end
+                if lowered then recomputeMaxBest() end
+            end
+
+            for ei = eStart[u], eEnd[u] do
+                local off = ei - 1
+                local zz = byte(raw, eToB0 + off)
+                    + byte(raw, eToB1 + off) * 256
+                    + byte(raw, eToB2 + off) * 65536
+                    + byte(raw, eToB3 + off) * 16777216
+                local v = u + ((zz % 2 == 0) and (zz * 0.5) or (-(zz + 1) * 0.5))
+                if closed[v] ~= stamp then
+                    local w = (byte(raw, eWLoS + off) + byte(raw, eWHiS + off) * 256) * 0.5
+                    local nd = gu + w
+                    if nd <= maxCost and nd < maxBestCost and (seen[v] ~= stamp or nd < gScore[v]) then
+                        seen[v] = stamp
+                        gScore[v] = nd
+                        parent[v] = u
+                        hn = hn + 1
+                        local n = hn
+                        while n > 1 do
+                            local p = floor(n * 0.5)
+                            if hk[p] <= nd then break end
+                            hk[n] = hk[p]
+                            hv[n] = hv[p]
+                            n = p
+                        end
+                        hk[n] = nd
+                        hv[n] = v
+                    end
+                end
+            end
+        end
+    end
+
+    local exhausted = (hn == 0) and not capped
+    for ti = 1, totalPending do
+        local rec = pending[ti]
+        if rec.bestEnd then
+            local rev = {}
+            local cur = rec.bestEnd
+            while cur do
+                rev[#rev + 1] = cur
+                cur = parent[cur]
+            end
+            local chain = {}
+            for i = #rev, 1, -1 do chain[#chain + 1] = rev[i] end
+            local yards, geomYards = measureChainTravelYards(hier, chain, sRawDist, rec.gRawDist, waterWalk, aq)
+            putMacroCache(rec.key, yards, { portals = #chain, exp = exp, batch = true, geomYards = geomYards })
+            results[rec.id] = yards
+        elseif exhausted and maxCost == huge then
+            putMacroCache(rec.key, false, { disconnected = true, exp = exp, batch = true })
+            results[rec.id] = false
+        end
+    end
+    return results
+end
+
 function ChronoNav.ClearCache()
     corridorCache = {}
     corridorOrder = {}
@@ -1535,6 +2165,8 @@ function ChronoNav.ClearCache()
     epOrder = {}
     chainCache = {}
     chainOrder = {}
+    macroCache = {}
+    macroOrder = {}
     ChronoNav.ClearDecoderCaches()
 end
 
@@ -1548,6 +2180,8 @@ ChronoNav.Data = {
         local s = ChronoNav.GetDecoderStats()
         s.cachedCorridors = #corridorOrder
         s.maxCachedCorridors = MAX_CORRIDORS
+        s.cachedMacro = #macroOrder
+        s.maxCachedMacro = MAX_MACRO_CACHE
         return s
     end,
 }
