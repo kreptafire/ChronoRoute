@@ -313,6 +313,7 @@ local function ensureTileComps(tile, hier)
         end
         -- Bridge exact shared-vertex doorway pinches between disconnected initial components
         local pVerts = tile.pVerts
+        local cz = tile.cz
         if cid > 1 and pVerts then
             local v2p = {}
             for pi = 1, np do
@@ -361,7 +362,7 @@ local function ensureTileComps(tile, hier)
                         for j = i + 1, ln do
                             local pB = list[j]
                             local cB = compId[pB]
-                            if cA ~= cB then
+                            if cA ~= cB and abs(cz[pA] - cz[pB]) <= 2.5 then
                                 if not pinchNbrs then pinchNbrs = {} end
                                 addPinch(pA, pB, vi)
                                 addPinch(pB, pA, vi)
@@ -489,9 +490,13 @@ local function findNearestPoly(tile, x, y, z, maxZDist, hier, isIndoors)
         best, bestScore = nil, huge
         for i = 1, #cands, 2 do
             local pi = cands[i]
-            local score = cands[i + 1]
+            local ed = cands[i + 1]
+            local score = ed
             local cid = compId[pi]
             if cid and score <= 7.0 then
+                if ed <= 0.01 then
+                    score = score - 300
+                end
                 if hasVerticalSplit then
                     if isIndoors == true and cz[pi] <= maxZFound - 5.0 then
                         score = score - 200
@@ -504,7 +509,7 @@ local function findNearestPoly(tile, x, y, z, maxZDist, hier, isIndoors)
                 elseif compPortals and (compPortals[cid] or 0) > 0 then
                     score = score - 500
                 end
-                score = score - min(50, (compSize[cid] or 0) * 0.01)
+                score = score - min(2.0, (compSize[cid] or 0) * 0.0005)
             end
             if score < bestScore then
                 bestScore = score
@@ -553,13 +558,16 @@ local function findVerticalLayerPolys(tile, x, y, maxEdgeDist, minZGap, hier)
                         if ed <= maxEdgeDist then
                             local cid = compId and compId[pi]
                             local rScore = ed
+                            if inside then
+                                rScore = rScore - 300
+                            end
                             if cid then
                                 if compMain and compMain[cid] then
                                     rScore = rScore - 1000
                                 elseif compPortals and (compPortals[cid] or 0) > 0 then
                                     rScore = rScore - 500
                                 end
-                                rScore = rScore - min(50, (compSize[cid] or 0) * 0.01)
+                                rScore = rScore - min(2.0, (compSize[cid] or 0) * 0.0005)
                             end
                             local pz = cz[pi]
                             local matched = nil
@@ -1650,6 +1658,36 @@ local function recoverSameTileEndpoints(tile, sPoly, gPoly, sx, sy, sz, gx, gy, 
     return nil
 end
 
+local function filterGoalLayers(gLayers, gTile, sTile, sPoly, sz, fromIndoors)
+    if not gLayers or #gLayers == 0 then return gLayers end
+    local compId = gTile._compId
+    local compMain = gTile._compMain
+    local compPortals = gTile._compPortals
+    local sCompId = (sTile == gTile and compId) and compId[sPoly] or nil
+    local hasConnectedInside = false
+    for li = 1, #gLayers do
+        local layer = gLayers[li]
+        if layer.inside then
+            local cid = compId and compId[layer.poly]
+            if cid and ((compMain and compMain[cid]) or (compPortals and (compPortals[cid] or 0) > 0) or (sCompId and cid == sCompId)) then
+                hasConnectedInside = true
+                break
+            end
+        end
+    end
+    if not hasConnectedInside then return gLayers end
+    local filtered = {}
+    for li = 1, #gLayers do
+        local layer = gLayers[li]
+        if layer.inside then
+            filtered[#filtered + 1] = layer
+        elseif fromIndoors == true and abs(layer.z - sz) <= 12.0 and layer.edgeDist <= 12.0 then
+            filtered[#filtered + 1] = layer
+        end
+    end
+    return (#filtered > 0) and filtered or gLayers
+end
+
 function ChronoNav.Route(world, from, to, options, work)
     if not from or not to or not from.x or not from.y or not to.x or not to.y then
         return { state = "unavailable", reason = "args" }
@@ -1685,6 +1723,15 @@ function ChronoNav.Route(world, from, to, options, work)
     local sz = from.z or interpPolyZ(sTile, sPoly, sx, sy)
     local gz = to.z or interpPolyZ(gTile, gPoly, gx, gy)
     local gLayers = (to.z == nil) and findVerticalLayerPolys(gTile, to.x, to.y, 12.0, 5.0, hier) or nil
+    if gLayers then
+        gLayers = filterGoalLayers(gLayers, gTile, sTile, sPoly, sz, fromIndoors)
+        if #gLayers == 1 then
+            gPoly = gLayers[1].poly
+            if gLayers[1].inside then
+                gz = interpPolyZ(gTile, gPoly, gx, gy)
+            end
+        end
+    end
 
     -- Fast path: same ADT tile (try direct polygon A* first; fall through to portal/lift graph if tile has lifts)
     if sTk == gTk then
@@ -2036,7 +2083,7 @@ end
 local EXACT_CONNECT_TILES = {
     [0] = {
         ["31_48"] = true, ["30_48"] = true, ["31_47"] = true, -- Stormwind
-        ["34_41"] = true, ["33_41"] = true,                   -- Ironforge
+        ["34_41"] = true, ["33_41"] = true, ["33_40"] = true, -- Ironforge
         ["31_28"] = true, ["31_29"] = true,                   -- Undercity
     },
     [1] = {
@@ -2105,6 +2152,52 @@ local function resolveExactStyleIdx(weightsKey)
     if weightsKey == "s3" then return 3 end
     if weightsKey == "s4" then return 4 end
     return 1
+end
+
+local function getTileIntraComps(hier, tk, tx, ty, portals)
+    local cache = hier._intraComp
+    if not cache then
+        cache = {}
+        hier._intraComp = cache
+    end
+    local entry = cache[tk]
+    if entry then return entry.ic, entry.icSize end
+    local ic, icSize = {}, {}
+    local pTx, pTy = hier.pTx, hier.pTy
+    local eStart, eEnd = hier.eStart, hier.eEnd
+    local raw = hier.raw
+    local eToB0, eToB1, eToB2, eToB3 = hier.eToB0, hier.eToB1, hier.eToB2, hier.eToB3
+    local cid = 0
+    for i = 1, #portals do
+        local start = portals[i]
+        if not ic[start] then
+            cid = cid + 1
+            ic[start] = cid
+            local q = { start }
+            local qi, qn = 1, 1
+            while qi <= qn do
+                local u = q[qi]
+                qi = qi + 1
+                for ei = eStart[u], eEnd[u] do
+                    local off = ei - 1
+                    local zz = byte(raw, eToB0 + off)
+                        + byte(raw, eToB1 + off) * 256
+                        + byte(raw, eToB2 + off) * 65536
+                        + byte(raw, eToB3 + off) * 16777216
+                    local delta = (zz % 2 == 0) and (zz * 0.5) or (-(zz + 1) * 0.5)
+                    local nb = u + delta
+                    if pTx[nb] == tx and pTy[nb] == ty and not ic[nb] then
+                        ic[nb] = cid
+                        qn = qn + 1
+                        q[qn] = nb
+                    end
+                end
+            end
+            icSize[cid] = qn
+        end
+    end
+    cache[tk] = { ic = ic, icSize = icSize }
+    return ic, icSize
 end
 
 local function connectMacroPortals(world, hier, tx, ty, x, y, z, weights, weightsKey, work)
@@ -2224,16 +2317,34 @@ local function connectMacroPortals(world, hier, tx, ty, x, y, z, weights, weight
             end
         end
     else
+        local ic, icSize = getTileIntraComps(hier, tk, tx, ty, portals)
+        local bestIC, bestScore = nil, huge
+        local hasZ = type(z) == "number"
         for i = 1, #portals do
             local pid = portals[i]
             if not pComp or pComp[pid] == mainComp then
                 local ex, ey = px[pid] - x, py[pid] - y
                 local d = sqrt(ex * ex + ey * ey)
-                rawDist[pid] = d
-                costs[pid] = d * wGround
-                local c = pComp and pComp[pid]
-                if c then compSet[c] = true end
-                found = true
+                local c = ic[pid]
+                local sc = hasZ and (d + abs(pz[pid] - z) * 4.0) or (d - min(30, (icSize[c] or 1) * 3))
+                if sc < bestScore then
+                    bestScore = sc
+                    bestIC = c
+                end
+            end
+        end
+        if bestIC then
+            for i = 1, #portals do
+                local pid = portals[i]
+                if (not pComp or pComp[pid] == mainComp) and ic[pid] == bestIC then
+                    local ex, ey = px[pid] - x, py[pid] - y
+                    local d = sqrt(ex * ex + ey * ey)
+                    rawDist[pid] = d
+                    costs[pid] = d * wGround
+                    local c = pComp and pComp[pid]
+                    if c then compSet[c] = true end
+                    found = true
+                end
             end
         end
         if not found then

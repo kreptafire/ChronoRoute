@@ -31,11 +31,11 @@ TravelNetwork.FLIGHT_NODES = {
     [2]    = Node(2,    "Stormwind, Elwynn",                "Alliance", 1453, 0, -8832.50,   484.20, 71.6, 72.3),
     [4]    = Node(4,    "Sentinel Hill, Westfall",          "Alliance", 1436, 0, -10628.50, 1037.42, 56.6, 52.7),
     [5]    = Node(5,    "Lakeshire, Redridge",              "Alliance", 1433, 0, -9435.06, -2234.89, 25.3, 59.0),
-    [6]    = Node(6,    "Ironforge, Dun Morogh",            "Alliance", 1455, 0, -4821.13, -1152.40, 55.9, 47.9),
+    [6]    = Node(6,    "Ironforge, Dun Morogh",            "Alliance", 1455, 0, -4821.13, -1152.40, 55.9, 47.9, { z = 502.4 }),
     [7]    = Node(7,    "Menethil Harbor, Wetlands",        "Alliance", 1437, 0, -3793.40,  -782.45,  9.5, 59.7),
     [8]    = Node(8,    "Thelsamar, Loch Modan",            "Alliance", 1432, 0, -5424.95, -2929.93, 33.9, 50.8),
     [10]   = Node(10,   "The Sepulcher, Silverpine Forest", "Horde",    1421, 0,   474.43,  1533.96, 45.6, 42.4),
-    [11]   = Node(11,   "Undercity, Tirisfal",              "Horde",    1458, 0,  1567.11,   266.39, 63.1, 48.3),
+    [11]   = Node(11,   "Undercity, Tirisfal",              "Horde",    1458, 0,  1567.11,   266.39, 63.1, 48.3, { z = -43.0 }),
     [12]   = Node(12,   "Darkshire, Duskwood",              "Alliance", 1431, 0, -10513.83, -1258.79, 77.6, 44.4),
     [13]   = Node(13,   "Tarren Mill, Hillsbrad",           "Horde",    1424, 0,    -1.07,  -859.73, 60.2, 18.8),
     [14]   = Node(14,   "Southshore, Hillsbrad",            "Alliance", 1424, 0,  -715.14,  -512.15, 49.4, 52.1),
@@ -752,7 +752,7 @@ TravelNetwork.TRANSPORTS = {
         transitInstanceIDs = { [369] = true },
         transitMapIDs = { [2257] = true },
         from = { uiMapID = 1453, instanceID = 0, x = -8397.8, y = 565.7,   mapX = 66.6, mapY = 34.7 },
-        to   = { uiMapID = 1455, instanceID = 0, x = -4834.1, y = -1290.7, mapX = 73.0, mapY = 50.2 },
+        to   = { uiMapID = 1455, instanceID = 0, x = -4834.1, y = -1290.7, z = 501.9, mapX = 73.0, mapY = 50.2 },
         seconds = 95,
     },
 }
@@ -760,11 +760,11 @@ TravelNetwork.TRANSPORTS = {
 TravelNetwork.TELEPORTS = {
     { spellID = 18960, name = "Teleport: Moonglade", classFile = "DRUID", castSeconds = 12, to = { uiMapID = 1450, instanceID = 1, x = 7995.56, y = -2679.75, mapX = 56.2, mapY = 32.0 } },
     { spellID = 3561,  name = "Teleport: Stormwind", faction = "Alliance", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1453, instanceID = 0, x = -8998.14, y = 861.25, mapX = 40.0, mapY = 79.0 } },
-    { spellID = 3562,  name = "Teleport: Ironforge", faction = "Alliance", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1455, instanceID = 0, x = -4613.71, y = -915.29, mapX = 27.0, mapY = 7.0 } },
+    { spellID = 3562,  name = "Teleport: Ironforge", faction = "Alliance", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1455, instanceID = 0, x = -4613.71, y = -915.29, z = 502.0, mapX = 27.0, mapY = 7.0 } },
     { spellID = 3565,  name = "Teleport: Darnassus", faction = "Alliance", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1457, instanceID = 1, x = 9656.54,  y = 2518.26, mapX = 40.0, mapY = 82.0 } },
     { spellID = 49359, name = "Teleport: Theramore", faction = "Alliance", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1445, instanceID = 1, x = -3760.00, y = -4450.00, mapX = 65.8, mapY = 49.0 } },
     { spellID = 3567,  name = "Teleport: Orgrimmar", faction = "Horde", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1454, instanceID = 1, x = 1676.21,  y = -4315.29, mapX = 45.3, mapY = 63.7 } },
-    { spellID = 3563,  name = "Teleport: Undercity", faction = "Horde", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1458, instanceID = 0, x = 1773.42,  y = 61.74,    mapX = 85.0, mapY = 26.0 } },
+    { spellID = 3563,  name = "Teleport: Undercity", faction = "Horde", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1458, instanceID = 0, x = 1773.42,  y = 61.74,   z = -60.8, mapX = 85.0, mapY = 26.0 } },
     { spellID = 3566,  name = "Teleport: Thunder Bluff", faction = "Horde", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1456, instanceID = 1, x = -967.38,  y = 284.82,   mapX = 22.0, mapY = 14.0 } },
     { spellID = 49358, name = "Teleport: Stonard", faction = "Horde", classFile = "MAGE", castSeconds = 12, to = { uiMapID = 1435, instanceID = 0, x = -10457.29, y = -3280.34, mapX = 46.1, mapY = 54.7 } },
 }
@@ -1024,6 +1024,9 @@ function TravelNetwork:ToWorldPos(pos)
     local px = IsSafeNumber(pos.x) and pos.x or nil
     local py = IsSafeNumber(pos.y) and pos.y or nil
     local pz = IsSafeNumber(pos.z) and pos.z or nil
+    if pz == nil and uiMapID == 1455 then
+        pz = 502.2
+    end
     local pmx = IsSafeNumber(pos.mapX) and pos.mapX or nil
     local pmy = IsSafeNumber(pos.mapY) and pos.mapY or nil
     local pind = nil

@@ -226,7 +226,7 @@ function buildTileGeomMeta(tile, centers) {
                     const cA = comp[pA];
                     for (let j = i + 1; j < list.length; j++) {
                         const pB = list[j];
-                        if (cA !== comp[pB]) {
+                        if (cA !== comp[pB] && Math.abs(centers[pA * 3 + 2] - centers[pB * 3 + 2]) <= 2.5) {
                             if (!mid) {
                                 const vo = vi * 3;
                                 mid = [

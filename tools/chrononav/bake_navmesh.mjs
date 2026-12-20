@@ -64,22 +64,24 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const OUT_ROOT = path.join(path.dirname(__filename), "out", "tiles");
 
-// Single-tile-per-ADT Recast config (6× finer horizontally, 8× finer vertically than APR)
-const TILE_VOXELS = 1024; // 1024×1024 interior voxels per 533.33 yd ADT tile
-const CS = TILE_SIZE / TILE_VOXELS; // 0.520833 yd
+// Single-tile-per-ADT Recast config (9× finer horizontally, 8× finer vertically than APR)
+const TILE_VOXELS = 1536; // 1536×1536 interior voxels per 533.33 yd ADT tile
+const CS = TILE_SIZE / TILE_VOXELS; // 0.347222 yd
 const CH = 0.25; // 0.25 yd vertical resolution
-const BORDER_VOXELS = 4; // 2.08 yd neighbor overlap margin
+const BORDER_VOXELS = 6; // 2.083 yd neighbor overlap margin
 const BORDER_WORLD = BORDER_VOXELS * CS;
 const WALKABLE_SLOPE_DEG = 55;
+const WALKABLE_SLOPE_WMO_DEG = 62;
 const COS_MAX_SLOPE = Math.cos((WALKABLE_SLOPE_DEG * Math.PI) / 180);
+const COS_MAX_SLOPE_WMO = Math.cos((WALKABLE_SLOPE_WMO_DEG * Math.PI) / 180);
 const COS_ROUGH_SLOPE = Math.cos((38 * Math.PI) / 180);
-const WALKABLE_HEIGHT = 8; // 2.0 yd headroom
-const WALKABLE_CLIMB = 4; // 1.0 yd step height
-const WALKABLE_RADIUS = 1; // 0.52 yd agent radius (keeps narrow doorways & stairs open!)
+const WALKABLE_HEIGHT = 6; // 1.5 yd headroom (keeps spiral staircase underside bevels open)
+const WALKABLE_CLIMB = 5; // 1.25 yd step height (handles steep spiral steps while keeping walls blocked)
+const WALKABLE_RADIUS = 1; // 0.347 yd agent radius (matches WoW player 0.389 yd!)
 const MAX_EDGE_LEN = 0; // Unlimited edge length on flat plains (huge poly count & size win!)
-const MAX_SIMP_ERROR = 3.2; // voxels (~1.67 yd)
-const MIN_REGION_AREA = 36; // 36 cells² (~9.8 yd²)
-const MERGE_REGION_AREA = 96; // 96 cells² (~26.0 yd²)
+const MAX_SIMP_ERROR = 4.0; // voxels (~1.39 yd)
+const MIN_REGION_AREA = 36; // 36 cells² (~4.34 yd²)
+const MERGE_REGION_AREA = 128; // 128 cells² (~15.4 yd²)
 
 // Detect harmful liquids (magma / slime) via common WoW LiquidType IDs
 function isHarmfulLiquid(liquidType) {
@@ -167,7 +169,8 @@ function collectTileGeometry(tileList, x0, x1, y0, y1, waterLookup) {
             const nzu = nz / len;
 
             let area = AREA_NULL;
-            if (nzu >= COS_MAX_SLOPE) {
+            const cosMax = isWmo ? COS_MAX_SLOPE_WMO : COS_MAX_SLOPE;
+            if (nzu >= cosMax) {
                 area = nzu >= COS_ROUGH_SLOPE ? (isWmo ? AREA_ROAD : AREA_GROUND) : AREA_ROUGH;
                 if (waterLookup) {
                     const mx = (ax + bx + cx) / 3;

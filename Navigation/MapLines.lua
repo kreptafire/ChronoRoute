@@ -226,6 +226,7 @@ function MapLines:SetRoute(points, suppressed, isTravelPhase, routeKind)
     end
     self._revision = (self._revision or 0) + 1
     self._lastRefreshKey = nil
+    self._liveMainSeg = nil
     self:RefreshNow()
 end
 
@@ -251,6 +252,8 @@ function MapLines:SetObjectiveAreas(areas, skipRefresh)
     end
     self._revision = (self._revision or 0) + 1
     self._lastRefreshKey = nil
+    self._liveMainSeg = nil
+    self._liveOverlaySeg = nil
     self._wmRenderState = nil
     self._bfmRenderState = nil
     self._staticAreaKeys = {}
@@ -287,6 +290,7 @@ function MapLines:SetOverlayRoute(points, marker, styleKind, skipRefresh, overla
     end
     self._revision = (self._revision or 0) + 1
     self._lastRefreshKey = nil
+    self._liveOverlaySeg = nil
     if not skipRefresh then
         self:RefreshNow()
     end
@@ -346,6 +350,7 @@ function MapLines:ClearOverlayRoute(skipRefresh)
     if self.worldOverlayMarker and self.worldOverlayMarker.Hide then self.worldOverlayMarker:Hide() end
     if self.battlefieldOverlayMarker and self.battlefieldOverlayMarker.Hide then self.battlefieldOverlayMarker:Hide() end
     if self.minimapOverlayMarker and self.minimapOverlayMarker.Hide then self.minimapOverlayMarker:Hide() end
+    self._liveOverlaySeg = nil
     if had then
         self._revision = (self._revision or 0) + 1
         self._lastRefreshKey = nil
@@ -375,6 +380,8 @@ function MapLines:Clear()
     self.targetMarker = nil
     self.objectiveAreas = nil
     self._lastRefreshKey = nil
+    self._liveMainSeg = nil
+    self._liveOverlaySeg = nil
     self._wmRenderState = nil
     self._bfmRenderState = nil
     self._staticAreaKeys = {}
@@ -1296,6 +1303,24 @@ function MapLines:ClipSegmentCircle(ax, ay, bx, by, maxR)
     return ax + t0 * dx, ay + t0 * dy, ax + t1 * dx, ay + t1 * dy
 end
 
+local function segDistSq(a, b, wx, wy, inst)
+    if a and b and IsSafeNumber(a.x) and IsSafeNumber(a.y) and IsSafeNumber(b.x) and IsSafeNumber(b.y)
+        and (a.instanceID or 1) == inst
+    then
+        local dx = (b.x or 0) - (a.x or 0)
+        local dy = (b.y or 0) - (a.y or 0)
+        local len2 = dx * dx + dy * dy
+        local t = len2 > 0 and (((wx - (a.x or 0)) * dx + (wy - (a.y or 0)) * dy) / len2) or 0
+        if t < 0 then t = 0 elseif t > 1 then t = 1 end
+        local px = (a.x or 0) + t * dx
+        local py = (a.y or 0) + t * dy
+        local ox = wx - px
+        local oy = wy - py
+        return ox * ox + oy * oy
+    end
+    return nil
+end
+
 --- Anchors vertex 1 at playerPos and trims segments already passed behind the player (reuses scratch tables for 0 GC churn).
 function MapLines:BuildLivePoints(pts, playerPos, outScratch, originScratch)
     if type(pts) ~= "table" or #pts < 2 then return pts or {} end
@@ -1321,28 +1346,81 @@ function MapLines:BuildLivePoints(pts, playerPos, outScratch, originScratch)
         for i = n + 1, #wPts do wPts[i] = nil end
     end
 
-    local bestSeg = 1
-    local bestDistSq = math.huge
-    for i = 1, #wPts - 1 do
-        local a, b = wPts[i], wPts[i + 1]
-        if a and b and IsSafeNumber(a.x) and IsSafeNumber(a.y) and IsSafeNumber(b.x) and IsSafeNumber(b.y)
-            and (a.instanceID or 1) == (wp.instanceID or 1)
-        then
-            local dx = (b.x or 0) - (a.x or 0)
-            local dy = (b.y or 0) - (a.y or 0)
-            local len2 = dx * dx + dy * dy
-            local t = len2 > 0 and ((((wp.x or 0) - (a.x or 0)) * dx + ((wp.y or 0) - (a.y or 0)) * dy) / len2) or 0
-            if t < 0 then t = 0 elseif t > 1 then t = 1 end
-            local px = (a.x or 0) + t * dx
-            local py = (a.y or 0) + t * dy
-            local ox = (wp.x or 0) - px
-            local oy = (wp.y or 0) - py
-            local d2 = ox * ox + oy * oy
-            if d2 < bestDistSq then
-                bestDistSq = d2
-                bestSeg = i
+    local nSeg = #wPts - 1
+    local wx, wy = wp.x or 0, wp.y or 0
+    local inst = wp.instanceID or 1
+    local isMain = (pts == self.smoothPoints)
+    local isOverlay = (not isMain) and (pts == self.overlayPoints)
+    local prevSeg
+    if isMain then
+        prevSeg = self._liveMainSeg
+    elseif isOverlay then
+        prevSeg = self._liveOverlaySeg
+    elseif type(pts._crLiveSeg) == "number" then
+        prevSeg = pts._crLiveSeg
+    end
+
+    local bestSeg = nil
+    if type(prevSeg) == "number" and prevSeg >= 1 and prevSeg <= nSeg then
+        local lo = math.max(1, prevSeg - 2)
+        local hi = math.min(nSeg, prevSeg + 8)
+        local bestLocalSeg = prevSeg
+        local bestLocalDistSq = math.huge
+        for i = lo, hi do
+            local d2 = segDistSq(wPts[i], wPts[i + 1], wx, wy, inst)
+            if d2 and d2 < bestLocalDistSq then
+                bestLocalDistSq = d2
+                bestLocalSeg = i
             end
         end
+        if bestLocalDistSq <= 225 then
+            bestSeg = bestLocalSeg
+        end
+    end
+
+    if not bestSeg then
+        local globalSeg = 1
+        local globalDistSq = math.huge
+        local clusterSeg = 1
+        local clusterDistSq = math.huge
+        local enteredCluster = false
+        local clusterClosed = false
+        for i = 1, nSeg do
+            local d2 = segDistSq(wPts[i], wPts[i + 1], wx, wy, inst)
+            if d2 then
+                if d2 < globalDistSq then
+                    globalDistSq = d2
+                    globalSeg = i
+                end
+                if not clusterClosed then
+                    if not enteredCluster then
+                        if d2 <= 100 then
+                            enteredCluster = true
+                            clusterDistSq = d2
+                            clusterSeg = i
+                        end
+                    else
+                        if d2 <= 225 then
+                            if d2 < clusterDistSq then
+                                clusterDistSq = d2
+                                clusterSeg = i
+                            end
+                        else
+                            clusterClosed = true
+                        end
+                    end
+                end
+            end
+        end
+        bestSeg = enteredCluster and clusterSeg or globalSeg
+    end
+
+    if isMain then
+        self._liveMainSeg = bestSeg
+    elseif isOverlay then
+        self._liveOverlaySeg = bestSeg
+    else
+        pts._crLiveSeg = bestSeg
     end
 
     local origin = originScratch or self._liveOriginPt

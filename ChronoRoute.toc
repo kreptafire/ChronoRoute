@@ -31,6 +31,12 @@ Data\ChronoNav\Map0\Tiles_0_14.lua
 Data\ChronoNav\Map0\Tiles_0_15.lua
 Data\ChronoNav\Map0\Tiles_0_16.lua
 Data\ChronoNav\Map0\Tiles_0_17.lua
+Data\ChronoNav\Map0\Tiles_0_18.lua
+Data\ChronoNav\Map0\Tiles_0_19.lua
+Data\ChronoNav\Map0\Tiles_0_20.lua
+Data\ChronoNav\Map0\Tiles_0_21.lua
+Data\ChronoNav\Map0\Tiles_0_22.lua
+Data\ChronoNav\Map0\Tiles_0_23.lua
 Data\ChronoNav\Map1\Hierarchy_1.lua
 Data\ChronoNav\MacroHubTable.lua
 Data\ChronoNav\Map1\Tiles_1_0.lua
@@ -56,6 +62,13 @@ Data\ChronoNav\Map1\Tiles_1_19.lua
 Data\ChronoNav\Map1\Tiles_1_20.lua
 Data\ChronoNav\Map1\Tiles_1_21.lua
 Data\ChronoNav\Map1\Tiles_1_22.lua
+Data\ChronoNav\Map1\Tiles_1_23.lua
+Data\ChronoNav\Map1\Tiles_1_24.lua
+Data\ChronoNav\Map1\Tiles_1_25.lua
+Data\ChronoNav\Map1\Tiles_1_26.lua
+Data\ChronoNav\Map1\Tiles_1_27.lua
+Data\ChronoNav\Map1\Tiles_1_28.lua
+Data\ChronoNav\Map1\Tiles_1_29.lua
 Data\ChronoNav\Map2991\Hierarchy_2991.lua
 Data\ChronoNav\Map2991\Tiles_2991_0.lua
 Core\Init.lua
