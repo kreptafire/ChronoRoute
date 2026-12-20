@@ -33331,4 +33331,63 @@ do
     if cn.ClearCache then cn.ClearCache() end
 end
 
+print("[Test 200] Starter-zone class trainers (Northshire Abbey / Valley of Trials) and maxLevel gating")
+do
+    local CR = _G.ChronoRoute
+    local ctr = assert(CR and CR.Automation and CR.Automation.ClassTrainerRouting, "ClassTrainerRouting required")
+    local oracle = CR.Navigation and CR.Navigation.TravelOracle
+    local savedKnownMax = ctr._knownMaxLevel
+    ctr._knownMaxLevel = 0
+
+    -- 200.1 Level 4 Alliance Warlock at Northshire Valley (1429, 50.4, 45.9) -> Drusilla La Salle (459)
+    local snap4W = {
+        level = 4,
+        classFile = "WARLOCK",
+        faction = "Alliance",
+        flavor = "forever",
+        position = { uiMapID = 1429, instanceID = 0, x = 50.4, y = 45.9, mapX = 50.4, mapY = 45.9, coordSpace = "map" },
+    }
+    local pick4W = ctr:FindBestTrainer(snap4W, oracle)
+    assertTrue(pick4W and pick4W.trainer, "200.1: Lvl 4 Warlock must find a trainer")
+    assertEq(pick4W.trainer.npcID, 459, "200.1: Lvl 4 Warlock in Northshire must pick Drusilla La Salle (459), not Goldshire")
+
+    -- 200.2 Level 8 Alliance Warlock at the same spot -> skips maxLevel=6 Drusilla, picks Maximillian Crowe (906)
+    local snap8W = {
+        level = 8,
+        classFile = "WARLOCK",
+        faction = "Alliance",
+        flavor = "forever",
+        position = { uiMapID = 1429, instanceID = 0, x = 50.4, y = 45.9, mapX = 50.4, mapY = 45.9, coordSpace = "map" },
+    }
+    local pick8W = ctr:FindBestTrainer(snap8W, oracle)
+    assertTrue(pick8W and pick8W.trainer, "200.2: Lvl 8 Warlock must find a trainer")
+    assertEq(pick8W.trainer.npcID, 906, "200.2: Lvl 8 Warlock must skip maxLevel=6 trainer and pick Maximillian Crowe (906)")
+
+    -- 200.3 Level 4 Alliance Mage at Northshire Valley -> Khelden Bremen (198)
+    local snap4M = {
+        level = 4,
+        classFile = "MAGE",
+        faction = "Alliance",
+        flavor = "forever",
+        position = { uiMapID = 1429, instanceID = 0, x = 50.4, y = 45.9, mapX = 50.4, mapY = 45.9, coordSpace = "map" },
+    }
+    local pick4M = ctr:FindBestTrainer(snap4M, oracle)
+    assertTrue(pick4M and pick4M.trainer, "200.3: Lvl 4 Mage must find a trainer")
+    assertEq(pick4M.trainer.npcID, 198, "200.3: Lvl 4 Mage in Northshire must pick Khelden Bremen (198)")
+
+    -- 200.4 Level 4 Horde Warlock in Valley of Trials (1411, 43.0, 68.0) -> Nartok (3156)
+    local snap4HW = {
+        level = 4,
+        classFile = "WARLOCK",
+        faction = "Horde",
+        flavor = "forever",
+        position = { uiMapID = 1411, instanceID = 1, x = 43.0, y = 68.0, mapX = 43.0, mapY = 68.0, coordSpace = "map" },
+    }
+    local pick4HW = ctr:FindBestTrainer(snap4HW, oracle)
+    assertTrue(pick4HW and pick4HW.trainer, "200.4: Lvl 4 Horde Warlock must find a trainer")
+    assertEq(pick4HW.trainer.npcID, 3156, "200.4: Lvl 4 Horde Warlock in Valley of Trials must pick Nartok (3156)")
+
+    ctr._knownMaxLevel = savedKnownMax
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
