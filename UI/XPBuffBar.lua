@@ -436,6 +436,63 @@ function XPBuffBar:EnsureFrame()
 end
 
 function XPBuffBar:AnchorBelow(anchorFrame, explicitWidth)
+    if not anchorFrame then return end
+    if _G.InCombatLockdown and _G.InCombatLockdown() then
+        self._pendingCombatRefresh = anchorFrame
+        self._pendingWidth = explicitWidth
+        return
+    end
+    local f = self:EnsureFrame()
+    if not f then return end
+    local w = explicitWidth or (anchorFrame.GetWidth and anchorFrame:GetWidth()) or 240
+    local uiParent = _G.UIParent
+    if uiParent
+        and type(anchorFrame.GetLeft) == "function"
+        and type(anchorFrame.GetBottom) == "function"
+        and type(anchorFrame.GetEffectiveScale) == "function"
+        and type(f.GetEffectiveScale) == "function"
+        and type(uiParent.GetEffectiveScale) == "function"
+        and (type(uiParent.GetTop) == "function" or type(uiParent.GetHeight) == "function")
+    then
+        local aLeft = anchorFrame:GetLeft()
+        local aBottom = anchorFrame:GetBottom()
+        local aScale = anchorFrame:GetEffectiveScale()
+        local uScale = uiParent:GetEffectiveScale()
+        local fScale = f:GetEffectiveScale()
+        local uTop = (type(uiParent.GetTop) == "function" and uiParent:GetTop())
+            or (type(uiParent.GetHeight) == "function" and uiParent:GetHeight())
+        if type(aLeft) == "number" and type(aBottom) == "number"
+            and type(aScale) == "number" and aScale > 0
+            and type(uScale) == "number" and uScale > 0
+            and type(fScale) == "number" and fScale > 0
+            and type(uTop) == "number" and uTop > 0
+        then
+            local xOff = (aLeft * aScale) / fScale
+            local yOff = ((aBottom * aScale) - (uTop * uScale)) / fScale - 3
+            if self._lastFrame == f
+                and self._lastAnchor == anchorFrame
+                and self._lastAnchorWidth == w
+                and self._lastAbsX and math.abs(self._lastAbsX - xOff) <= 0.5
+                and self._lastAbsY and math.abs(self._lastAbsY - yOff) <= 0.5
+            then
+                return
+            end
+            self._lastFrame = f
+            self._lastAnchor = anchorFrame
+            self._lastAnchorWidth = w
+            self._lastAbsX = xOff
+            self._lastAbsY = yOff
+            f:ClearAllPoints()
+            f:SetPoint("TOPLEFT", uiParent, "TOPLEFT", xOff, yOff)
+            if type(w) == "number" and w > 0 then
+                if f.SetWidth then f:SetWidth(w) end
+                if f.header and f.header.SetWidth then
+                    f.header:SetWidth(w)
+                end
+            end
+            return
+        end
+    end
     return CR.UI.Shared.AnchorAlertBarBelow(self, anchorFrame, explicitWidth, "_pendingCombatRefresh")
 end
 
@@ -456,9 +513,14 @@ end
 local function ReanchorDungeonBannerBelow(xpVisible, xpFrame, dockAnchor, explicitWidth)
     local db = CR.UI and CR.UI.DungeonRecommendBar
     if db and db.frame and db.frame.IsShown and db.frame:IsShown() and db.AnchorBelow then
-        local targetAnchor = (xpVisible and xpFrame) or dockAnchor or (CR.UI.TrackerDock and CR.UI.TrackerDock.frame)
-        if targetAnchor then
-            db:AnchorBelow(targetAnchor, explicitWidth)
+        local pb = CR.UI and CR.UI.POIAlertBar
+        local baseAnchor = (pb and pb.frame and pb.frame.IsShown and pb.frame:IsShown() and pb.frame)
+            or dockAnchor
+            or (CR.UI.TrackerDock and CR.UI.TrackerDock.frame)
+        if baseAnchor then
+            local xpFrameH = (xpVisible and xpFrame and xpFrame.GetHeight and xpFrame:GetHeight()) or 0
+            local yOff = (xpVisible and xpFrameH > 0) and -(xpFrameH + 6) or -3
+            db:AnchorBelow(baseAnchor, explicitWidth, yOff)
         end
     end
 end

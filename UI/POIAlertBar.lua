@@ -232,6 +232,10 @@ function POIAlertBar:Refresh(anchorFrame, snapshot, explicitWidth)
         if btn.Show then btn:Show() end
     end
 
+    if (_G.InCombatLockdown and _G.InCombatLockdown() == true) and f.IsProtected and f:IsProtected() then
+        self._pendingCombatRefresh = true
+        return self._lastHeight or 0
+    end
     if f.SetHeight then f:SetHeight(totalH) end
     if f.Show then f:Show() end
     self._lastFrame = f

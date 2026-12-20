@@ -1409,26 +1409,31 @@ local function LayoutAlertBars(anchorFrame, width, anchorXPFirst)
     local xp = CR.UI.XPBuffBar
     local xpH = 0
     if xp then
+        if xp.AnchorBelow then
+            xp:AnchorBelow(xpAnchor, width)
+        end
         if xp.RefreshIfChanged then
-            if (anchorXPFirst or poiH > 0) and xp.AnchorBelow then
-                xp:AnchorBelow(xpAnchor, width)
-            end
             xp:RefreshIfChanged(xpAnchor, width)
             xpH = (xp.GetActiveHeight and xp:GetActiveHeight()) or 0
         elseif xp.Refresh then
-            if (anchorXPFirst or poiH > 0) and xp.AnchorBelow then xp:AnchorBelow(xpAnchor, width) end
             xpH = xp:Refresh(xpAnchor, nil, nil, width) or 0
         end
     end
-    local dungeonAnchor = (xpH > 0 and IsBarShown(xp)) and xp.frame or xpAnchor
+    local xpVisible = (xpH > 0 and IsBarShown(xp)) == true
+    local xpFrameH = (xpVisible and xp.frame and xp.frame.GetHeight and xp.frame:GetHeight()) or 0
+    local dungeonYOffset = (xpVisible and xpFrameH > 0) and -(xpFrameH + 6) or -3
     local db = CR.UI.DungeonRecommendBar
-    local dungeonH = (db and db.Refresh and db:Refresh(dungeonAnchor, CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph, width)) or 0
-    local vendorAnchor = (dungeonH > 0 and IsBarShown(db)) and db.frame or dungeonAnchor
+    local dungeonH = (db and db.Refresh and db:Refresh(xpAnchor, CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph, width, dungeonYOffset)) or 0
+    local dungeonShown = (dungeonH > 0 and IsBarShown(db)) == true
+    local vendorAnchor = dungeonShown and db.frame or xpAnchor
+    local vendorYOffset = dungeonShown and -3 or dungeonYOffset
     local vb = CR.UI.VendorAlertBar
-    local vendorH = (vb and vb.Refresh and vb:Refresh(vendorAnchor, CR.lastSnapshot, CR.currentPlan, width)) or 0
-    local trainerAnchor = (vendorH > 0 and IsBarShown(vb)) and vb.frame or vendorAnchor
+    local vendorH = (vb and vb.Refresh and vb:Refresh(vendorAnchor, CR.lastSnapshot, CR.currentPlan, width, vendorYOffset)) or 0
+    local vendorShown = (vendorH > 0 and IsBarShown(vb)) == true
+    local trainerAnchor = vendorShown and vb.frame or vendorAnchor
+    local trainerYOffset = vendorShown and -3 or vendorYOffset
     local tb = CR.UI.ClassTrainerAlertBar
-    local trainerH = (tb and tb.Refresh and tb:Refresh(trainerAnchor, CR.lastSnapshot, CR.currentPlan, width)) or 0
+    local trainerH = (tb and tb.Refresh and tb:Refresh(trainerAnchor, CR.lastSnapshot, CR.currentPlan, width, trainerYOffset)) or 0
     return poiH + xpH + dungeonH + vendorH + trainerH
 end
 
@@ -1445,6 +1450,14 @@ function TrackerDock:Relayout()
         self._pendingRelayout = true
         if prof and t0 then prof:End("TrackerDock:Relayout", t0, m0, "combat") end
         return
+    end
+    self._pendingRelayout = nil
+    if self._pendingCombatHeight ~= nil then
+        local pendingH = self._pendingCombatHeight
+        self._pendingCombatHeight = nil
+        if f.SetHeight then f:SetHeight(pendingH) end
+        if f.Show then f:Show() end
+        self._lastDockHeight = pendingH
     end
     if IsEditModeActive() then
         self:ReleaseHost(false)
@@ -2898,9 +2911,14 @@ function TrackerDock:RefreshObjectiveDetailsOnly(plan, snapshot)
     local tipStr = self:ResolveQuestTip(first)
     local newH = ComputeDockBodyHeight(f, dirStr, tipStr, plan)
     if newH ~= self._lastDockHeight then
-        self._lastDockHeight = newH
-        if f.SetHeight then f:SetHeight(newH) end
-        self:Relayout()
+        if _G.InCombatLockdown and _G.InCombatLockdown() == true then
+            self._pendingCombatHeight = newH
+            self._pendingRelayout = true
+        else
+            self._lastDockHeight = newH
+            if f.SetHeight then f:SetHeight(newH) end
+            self:Relayout()
+        end
     end
     return true
 end
@@ -2982,9 +3000,14 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
         if f.tipText then f.tipText:Hide() end
         f.subText:Hide()
         f.warnText:Hide()
-        f:SetHeight(25)
-        f:Show()
-        self:Relayout()
+        if _G.InCombatLockdown and _G.InCombatLockdown() == true then
+            self._pendingCombatHeight = 25
+            self._pendingRelayout = true
+        else
+            f:SetHeight(25)
+            f:Show()
+            self:Relayout()
+        end
         if prof and t0 then prof:End("TrackerDock:Refresh", t0, m0) end
         return
     end
@@ -3116,15 +3139,23 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
     end
 
     local newH = ComputeDockBodyHeight(f, dirStr, tipStr, plan)
-    self._lastDockHeight = newH
     self._lastCollapsedState = (collapsed == true)
-    f:SetHeight(newH)
-    f:Show()
+    local inCombat = (_G.InCombatLockdown and _G.InCombatLockdown() == true) or false
+    if inCombat then
+        self._pendingCombatHeight = newH
+        self._pendingRelayout = true
+    else
+        self._lastDockHeight = newH
+        f:SetHeight(newH)
+        f:Show()
+    end
     if CR.UI and CR.UI.InfoPopups and CR.UI.InfoPopups.routeFrame
         and CR.UI.InfoPopups.routeFrame.IsShown and CR.UI.InfoPopups.routeFrame:IsShown()
     then
         CR.UI.InfoPopups:RefreshRouteOverview()
     end
-    self:Relayout()
+    if not inCombat then
+        self:Relayout()
+    end
     if prof and t0 then prof:End("TrackerDock:Refresh", t0, m0) end
 end

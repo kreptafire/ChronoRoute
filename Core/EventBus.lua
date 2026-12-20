@@ -5743,10 +5743,29 @@ local function OnBuffCooldownTimer()
     if prof and bt0 then prof:End("OnBuffCooldownTimer", bt0, bm0) end
 end
 
+function EventBus:IsCombatLogRestricted()
+    if type(_G.issecretvalue) == "function" or type(_G.C_Secrets) == "table" then
+        return true
+    end
+    if type(_G.CombatLogGetCurrentEventInfo) ~= "function" then
+        return true
+    end
+    local toc = CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor.GetTOCVersion
+        and CR.Compat.Flavor:GetTOCVersion() or 0
+    if type(toc) == "number" and (toc >= 120000 or toc == 16001) then
+        return true
+    end
+    return false
+end
+
 function EventBus:UpdateCombatLogRegistration(inDungeon)
     local frame = self.frame
     if not frame then return end
     if inDungeon == true then
+        if self:IsCombatLogRestricted() then
+            self._cleuRegistered = false
+            return
+        end
         if not self._cleuRegistered and type(frame.RegisterEvent) == "function" then
             local ok = pcall(frame.RegisterEvent, frame, "COMBAT_LOG_EVENT_UNFILTERED")
             if ok then self._cleuRegistered = true end
@@ -6313,7 +6332,15 @@ function EventBus:EnsureEventFrame()
             end
             local xpChanged = CR.UI.XPBuffBar and CR.UI.XPBuffBar.RefreshIfChanged
                 and CR.UI.XPBuffBar:RefreshIfChanged(CR.UI.TrackerDock and CR.UI.TrackerDock.frame)
-            if CR.UI.TrackerDock and (xpChanged or CR.UI.TrackerDock._pendingRelayout) then
+            local alertBarsPending = false
+            for _, barName in ipairs({ "DungeonRecommendBar", "POIAlertBar", "VendorAlertBar", "ClassTrainerAlertBar" }) do
+                local bar = CR.UI and CR.UI[barName]
+                if bar and bar._pendingCombatRefresh == true then
+                    bar._pendingCombatRefresh = nil
+                    alertBarsPending = true
+                end
+            end
+            if CR.UI.TrackerDock and (xpChanged or alertBarsPending or CR.UI.TrackerDock._pendingRelayout or CR.UI.TrackerDock._pendingCombatHeight ~= nil) then
                 if CR.UI.TrackerDock.ScheduleRelayout then
                     CR.UI.TrackerDock:ScheduleRelayout(0.1)
                 else

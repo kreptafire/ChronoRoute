@@ -143,25 +143,28 @@ function Shared.CreateAlertRowButton(body, opts)
     return btn
 end
 
-function Shared.AnchorAlertBarBelow(bar, anchorFrame, explicitWidth, combatField)
+function Shared.AnchorAlertBarBelow(bar, anchorFrame, explicitWidth, combatField, yOffset)
     if not anchorFrame then return end
+    local yOff = (type(yOffset) == "number") and yOffset or -3
     if _G.InCombatLockdown and _G.InCombatLockdown() then
         bar[combatField or "_pendingAnchor"] = anchorFrame
         bar._pendingWidth = explicitWidth
+        bar._pendingYOffset = yOff
         return
     end
     local f = bar:EnsureFrame()
     if not f then return end
     local w = explicitWidth or (anchorFrame.GetWidth and anchorFrame:GetWidth()) or 0
-    if bar._lastFrame == f and bar._lastAnchor == anchorFrame and bar._lastAnchorWidth == w then
+    if bar._lastFrame == f and bar._lastAnchor == anchorFrame and bar._lastAnchorWidth == w and bar._lastAnchorY == yOff then
         return
     end
     bar._lastFrame = f
     bar._lastAnchor = anchorFrame
     bar._lastAnchorWidth = w
+    bar._lastAnchorY = yOff
     f:ClearAllPoints()
-    f:SetPoint("TOPLEFT", anchorFrame, "BOTTOMLEFT", 0, -3)
-    f:SetPoint("TOPRIGHT", anchorFrame, "BOTTOMRIGHT", 0, -3)
+    f:SetPoint("TOPLEFT", anchorFrame, "BOTTOMLEFT", 0, yOff)
+    f:SetPoint("TOPRIGHT", anchorFrame, "BOTTOMRIGHT", 0, yOff)
     if type(w) == "number" and w > 0 then
         if f.SetWidth then f:SetWidth(w) end
         if f.header and f.header.SetWidth then
@@ -171,6 +174,10 @@ function Shared.AnchorAlertBarBelow(bar, anchorFrame, explicitWidth, combatField
 end
 
 function Shared.HideAlertFrame(bar, f)
+    if (_G.InCombatLockdown and _G.InCombatLockdown() == true) and f and f.IsProtected and f:IsProtected() then
+        bar._pendingCombatRefresh = true
+        return
+    end
     if bar._lastFrame ~= f or bar._lastVisible ~= false then
         f:Hide()
         bar._lastFrame = f

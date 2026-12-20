@@ -8,9 +8,14 @@ CR.Automation = CR.Automation or {}
 CR.Automation.DungeonProgress = DungeonProgress
 
 local CORPSE_RUN_TTL_SEC = 1800
+local ejBossCache = {}
+
+local function IsSecret(v)
+    return type(_G.issecretvalue) == "function" and _G.issecretvalue(v) == true
+end
 
 local function NormalizeBossName(s)
-    if type(s) ~= "string" or s == "" then return "" end
+    if IsSecret(s) or type(s) ~= "string" or s == "" then return "" end
     local norm = s:lower()
     norm = norm:gsub("%s*<[^>]+>%s*$", "")
     norm = norm:gsub("'", ""):gsub("[%p]", " ")
@@ -21,7 +26,7 @@ end
 DungeonProgress.NormalizeBossName = NormalizeBossName
 
 local function ParseCreatureNpcID(guid)
-    if type(guid) ~= "string" or guid == "" then return nil end
+    if IsSecret(guid) or type(guid) ~= "string" or guid == "" then return nil end
     local prefix = guid:match("^([^%-]+)%-")
     if prefix ~= "Creature" and prefix ~= "Vehicle" then
         return nil
@@ -150,6 +155,12 @@ local function QueryEncounterJournalBosses(instanceID, uiMapID)
     if not ejInstID then
         return nil
     end
+    if ejBossCache[ejInstID] then
+        return ejBossCache[ejInstID]
+    end
+    if _G.InCombatLockdown and _G.InCombatLockdown() == true then
+        return nil
+    end
     local okSel = pcall(_G.EJ_SelectInstance, ejInstID)
     if not okSel then
         return nil
@@ -157,7 +168,7 @@ local function QueryEncounterJournalBosses(instanceID, uiMapID)
     local out = {}
     for i = 1, 60 do
         local okE, name, _, journalEncID, _, _, _, dungeonEncID = pcall(_G.EJ_GetEncounterInfoByIndex, i, ejInstID)
-        if not okE or not name then break end
+        if not okE or not name or IsSecret(name) then break end
         out[#out + 1] = {
             key = "ej:" .. tostring(dungeonEncID or journalEncID or i),
             name = name,
@@ -165,6 +176,7 @@ local function QueryEncounterJournalBosses(instanceID, uiMapID)
         }
     end
     if #out == 0 then return nil end
+    ejBossCache[ejInstID] = out
     return out
 end
 

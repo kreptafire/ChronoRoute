@@ -305,8 +305,8 @@ function VendorAlertBar:EnsureFrame()
     return f
 end
 
-function VendorAlertBar:AnchorBelow(anchorFrame, explicitWidth)
-    return CR.UI.Shared.AnchorAlertBarBelow(self, anchorFrame, explicitWidth)
+function VendorAlertBar:AnchorBelow(anchorFrame, explicitWidth, yOffset)
+    return CR.UI.Shared.AnchorAlertBarBelow(self, anchorFrame, explicitWidth, nil, yOffset)
 end
 
 local function FormatVendorRowText(node, detourActive)
@@ -426,10 +426,10 @@ local function FormatAHBuyRowText(node, buyActive, vr)
     return title, table.concat(parts, " · ") .. " — " .. action
 end
 
-function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
+function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth, yOffset)
     local f = self:EnsureFrame()
     if not f then return 0 end
-    if anchorFrame then self:AnchorBelow(anchorFrame, explicitWidth) end
+    if anchorFrame then self:AnchorBelow(anchorFrame, explicitWidth, yOffset) end
 
     if CR.Config and CR.Config.Get and CR.Config:Get("showVendorBanner") == false then
         self._currentNode, self._currentSig = nil, nil
@@ -583,6 +583,7 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
         tostring(totalH),
         tostring(anchorFrame),
         tostring(w),
+        tostring(yOffset or -3),
     }, "\31")
     if self._lastFrame == f and self._lastVisible == true and self._lastRenderSig == renderSig then
         return self._lastHeight or (totalH + 3)
@@ -621,6 +622,10 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
     placeRow(ahBtn, aNode ~= nil and ahBtn ~= nil, aTitle, aInfo, aActive)
     placeRow(ahBuyBtn, buyNode ~= nil and ahBuyBtn ~= nil, buyTitle, buyInfo, buyActive)
 
+    if (_G.InCombatLockdown and _G.InCombatLockdown() == true) and f.IsProtected and f:IsProtected() then
+        self._pendingCombatRefresh = true
+        return self._lastHeight or 0
+    end
     f:SetHeight(totalH)
     f:Show()
     self._lastFrame = f

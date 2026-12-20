@@ -29962,6 +29962,9 @@ do
     local savedMemState = dprog._memState
     local savedEBFrame = eb.frame
     local savedCLEUReg = eb._cleuRegistered
+    local savedGetBuildInfo = _G.GetBuildInfo
+    local savedIsSecretValue = _G.issecretvalue
+    local savedCSecrets = _G.C_Secrets
 
     local function makeMockWidget(kind, name, parent)
         local w = {
@@ -30083,6 +30086,12 @@ do
     assertEq(expectedCatID, 16554, "180c: Blackmaw Hold must map to catalogID 16554")
     local expectedSum = dp:GetInDungeonQuestSummary(expectedCatID, "Blackmaw Hold", snapBM)
     assertTrue(expectedSum.questsDone >= 2, "180c: questsDone must include completed + active isComplete quests")
+
+    -- Mock legacy Classic Era (11507, no secret APIs) so Test 180c verifies CLEU registration path
+    _G.GetBuildInfo = function() return "1.15.7", "0", "0", 11507 end
+    _G.issecretvalue = nil
+    _G.C_Secrets = nil
+    _G.CombatLogGetCurrentEventInfo = function() return nil end
 
     -- Reset transition state so enter triggers CLEU registration
     CR.lastSnapshot = { flavor = "forever", level = 59, faction = "Alliance", inDungeonInstance = false }
@@ -30254,6 +30263,9 @@ do
     dprog._memState = savedMemState
     eb.frame = savedEBFrame
     eb._cleuRegistered = savedCLEUReg
+    _G.GetBuildInfo = savedGetBuildInfo
+    _G.issecretvalue = savedIsSecretValue
+    _G.C_Secrets = savedCSecrets
 end
 
 print("[Test 181] Level-60 Gold/hr optimization, effective preset promotion, and zero-XP UI")
@@ -35253,6 +35265,228 @@ do
         assertTrue(type(dUG) == "number" and dUG < 1800,
             "216.4 Un'Goro crater-floor leg (30.9,50.4)->(38.5,66.1) must not detour via cliff rim (got " .. tostring(dUG) .. ")")
     end
+end
+
+print("[Test 217] Dungeon entry CLEU lockdown safety, secret-value guards & XPBuffBar anchor decoupling")
+do
+    local CR = _G.ChronoRoute
+    local eb = assert(CR.EventBus, "EventBus required")
+    local dp = assert(CR.Automation and CR.Automation.DungeonProgress, "DungeonProgress required")
+    local xp = assert(CR.UI and CR.UI.XPBuffBar, "XPBuffBar required")
+    local drb = assert(CR.UI and CR.UI.DungeonRecommendBar, "DungeonRecommendBar required")
+    local td = assert(CR.UI and CR.UI.TrackerDock, "TrackerDock required")
+
+    local ebEnv = (type(getfenv) == "function" and getfenv(eb.IsCombatLogRestricted)) or _G
+    local dpEnv = (type(getfenv) == "function" and getfenv(dp.NormalizeBossName)) or _G
+    local tdEnv = (type(getfenv) == "function" and getfenv(td.Refresh)) or _G
+    local savedGetBuildInfo = rawget(ebEnv, "GetBuildInfo")
+    local savedIsSecret = rawget(ebEnv, "issecretvalue")
+    local savedCSecrets = rawget(ebEnv, "C_Secrets")
+    local savedCLEU = rawget(ebEnv, "CombatLogGetCurrentEventInfo")
+    local savedDpIsSecret = rawget(dpEnv, "issecretvalue")
+    local savedEBFrame = eb.frame
+    local savedCLEUReg = eb._cleuRegistered
+    local savedInCombat = rawget(tdEnv, "InCombatLockdown")
+    local savedUIParent = _G.UIParent
+    local savedXPFrame = xp.frame
+    local savedXPLast = { xp._lastFrame, xp._lastAnchor, xp._lastAnchorWidth, xp._lastAbsX, xp._lastAbsY, xp._lastSignature }
+    local savedDRFrame = drb.frame
+    local savedDRState = { drb._lastFrame, drb._lastAnchor, drb._lastAnchorWidth, drb._lastAnchorY, drb._lastVisible, drb._lastRenderSig, drb._lastHeight, drb._dismissed }
+    local savedTDFrame = td.frame
+    local savedTDHost = td._hostState
+    local savedTDPendingH = td._pendingCombatHeight
+    local savedTDPendingRel = td._pendingRelayout
+    local savedTDLastH = td._lastDockHeight
+
+    local mockEv = {
+        _events = {},
+        _regCalls = 0,
+        RegisterEvent = function(self, ev) self._events[ev] = true; self._regCalls = self._regCalls + 1 end,
+        UnregisterEvent = function(self, ev) self._events[ev] = nil end,
+    }
+    eb.frame = mockEv
+    eb._cleuRegistered = false
+    rawset(ebEnv, "CombatLogGetCurrentEventInfo", function() return nil end)
+
+    -- 217.1 CLEU must NOT be registered on WoW Forever (16001), Midnight Retail (120001), or when secret APIs exist
+    local blockedCases = {
+        { name = "Forever 16001", toc = 16001, secret = nil, csec = nil },
+        { name = "Midnight 120001", toc = 120001, secret = nil, csec = nil },
+        { name = "issecretvalue present", toc = 11507, secret = function() return false end, csec = nil },
+        { name = "C_Secrets present", toc = 11507, secret = nil, csec = {} },
+    }
+    for _, tc in ipairs(blockedCases) do
+        mockEv._events = {}
+        mockEv._regCalls = 0
+        eb._cleuRegistered = false
+        rawset(ebEnv, "GetBuildInfo", function() return "test", "0", "0", tc.toc end)
+        rawset(ebEnv, "issecretvalue", tc.secret)
+        rawset(ebEnv, "C_Secrets", tc.csec)
+        eb:UpdateCombatLogRegistration(true)
+        assertEq(mockEv._regCalls, 0, "217.1 must not call RegisterEvent(CLEU) for " .. tc.name)
+        assertEq(eb._cleuRegistered, false, "217.1 _cleuRegistered must remain false for " .. tc.name)
+    end
+
+    -- 217.2 Legacy Classic Era (11507) without secret APIs still registers & unregisters cleanly
+    rawset(ebEnv, "GetBuildInfo", function() return "1.15.7", "0", "0", 11507 end)
+    rawset(ebEnv, "issecretvalue", nil)
+    rawset(ebEnv, "C_Secrets", nil)
+    eb:UpdateCombatLogRegistration(true)
+    assertEq(eb._cleuRegistered, true, "217.2 Classic 11507 must register CLEU")
+    assertEq(mockEv._events["COMBAT_LOG_EVENT_UNFILTERED"], true, "217.2 event table must contain CLEU")
+    eb:UpdateCombatLogRegistration(false)
+    assertEq(eb._cleuRegistered, false, "217.2 leaving dungeon must unregister CLEU")
+    assertEq(mockEv._events["COMBAT_LOG_EVENT_UNFILTERED"], nil, "217.2 event table must drop CLEU")
+
+    -- 217.3 Secret-value guards on DungeonProgress helpers
+    local secretToken = {}
+    rawset(dpEnv, "issecretvalue", function(v) return v == secretToken end)
+    assertEq(dp.NormalizeBossName(secretToken), "", "217.3 NormalizeBossName must safely return '' for secret value")
+    assertEq(dp.ParseCreatureNpcID(secretToken), nil, "217.3 ParseCreatureNpcID must safely return nil for secret value")
+    rawset(dpEnv, "issecretvalue", nil)
+
+    -- 217.4 XPBuffBar:AnchorBelow anchors to UIParent (never to dock), breaking secure anchor propagation
+    local function makeGeomFrame(name, left, bottom, w, h, top)
+        local f = {
+            _name = name, _left = left, _bottom = bottom, _w = w or 240, _h = h or 54, _top = top or ((bottom or 0) + (h or 54)),
+            _shown = true, _points = {}, _heightCalls = 0, _scale = 1,
+        }
+        function f:GetLeft() return self._left end
+        function f:GetBottom() return self._bottom end
+        function f:GetTop() return self._top end
+        function f:GetWidth() return self._w end
+        function f:SetWidth(nw) self._w = nw end
+        function f:GetHeight() return self._h end
+        function f:SetHeight(nh) self._h = nh; self._heightCalls = self._heightCalls + 1 end
+        function f:GetEffectiveScale() return self._scale end
+        function f:GetCenter() return self._left + self._w / 2 end
+        function f:IsShown() return self._shown end
+        function f:Show() self._shown = true end
+        function f:Hide() self._shown = false end
+        function f:ClearAllPoints() self._points = {} end
+        function f:SetPoint(p, rel, rp, x, y) self._points[#self._points + 1] = { p = p, rel = rel, rp = rp, x = x, y = y } end
+        return f
+    end
+
+    local mockUIP = makeGeomFrame("MockUIParent217", 0, 0, 1920, 1080, 1080)
+    local mockDock = makeGeomFrame("MockDock217", 1600, 700, 240, 100, 800)
+    local mockXPF = makeGeomFrame("MockXPBuff217", 1600, 640, 240, 54, 694)
+    mockXPF.header = makeGeomFrame("MockXPHdr217", 1600, 670, 240, 24, 694)
+    mockXPF.rows = {
+        {
+            _yOffset = -4,
+            icon = { SetTexture = function() end },
+            text = { SetText = function() end },
+            ClearAllPoints = function() end,
+            SetPoint = function() end,
+            SetAttribute = function() end,
+            Show = function() end,
+            Hide = function() end,
+        },
+    }
+    local mockDRF = makeGeomFrame("MockDRB217", 1600, 570, 240, 62, 632)
+    mockDRF.header = makeGeomFrame("MockDRBHdr217", 1600, 608, 240, 24, 632)
+    mockDRF.button = { titleTxt = { SetText = function() end }, infoTxt = { SetText = function() end }, Show = function() end, Hide = function() end }
+    mockDRF.routeBtn = { Show = function() end, Hide = function() end }
+
+    local savedDRBGetRec = drb.GetRecommendedDungeon
+    local savedXPGetAct = xp.GetActionableBonuses
+    _G.UIParent = mockUIP
+    rawset(tdEnv, "InCombatLockdown", function() return false end)
+    xp.frame = mockXPF
+    xp._lastFrame, xp._lastAnchor, xp._lastAnchorWidth, xp._lastAbsX, xp._lastAbsY = nil, nil, nil, nil, nil
+    xp._lastSignature = "211527:Bag"
+    xp.GetActionableBonuses = function() return { { kind = "item", itemID = 211527, label = "Bag" } }, nil end
+    xp:AnchorBelow(mockDock, 240)
+    assertEq(#mockXPF._points, 1, "217.4 XPBuffBar must set a single anchor point")
+    assertEq(mockXPF._points[1].rel, mockUIP, "217.4 XPBuffBar must anchor to UIParent, not TrackerDock")
+    assertEq(math.floor(mockXPF._points[1].x + 0.5), 1600, "217.4 XPBuffBar x offset must match dock left")
+    assertEq(math.floor(mockXPF._points[1].y + 0.5), -383, "217.4 XPBuffBar y offset must sit 3px below dock bottom")
+
+    -- 217.5 DungeonRecommendBar anchors to TrackerDock (never XPBuffBar) with yOffset compensating for XPBuffBar height
+    drb.frame = mockDRF
+    drb._dismissed = false
+    drb._lastFrame, drb._lastAnchor, drb._lastAnchorWidth, drb._lastAnchorY, drb._lastVisible, drb._lastRenderSig = nil, nil, nil, nil, nil, nil
+    drb.GetRecommendedDungeon = function()
+        return { id = 1, name = "Deadmines", minLevel = 17, maxLevel = 24, activeCount = 1, missingCount = 0 }
+    end
+    local savedPOI = CR.UI.POIAlertBar
+    local savedVB = CR.UI.VendorAlertBar
+    local savedTB = CR.UI.ClassTrainerAlertBar
+    CR.UI.POIAlertBar = nil
+    CR.UI.VendorAlertBar = nil
+    CR.UI.ClassTrainerAlertBar = nil
+    td.frame = mockDock
+    td._hostState = nil
+    mockXPF._shown = true
+    mockXPF._h = 54
+    -- Test visible XPBuffBar via TrackerDock:Relayout() standalone fallback
+    td:Relayout()
+    assertEq(mockDRF._points[1].rel, mockDock, "217.5 DungeonRecommendBar must anchor to TrackerDock, not XPBuffBar")
+    assertEq(mockDRF._points[1].y, -60, "217.5 DungeonRecommendBar yOffset must clear 54px XPBuffBar + 6px gap")
+
+    -- Hide XPBuffBar and verify yOffset snaps back to -3
+    xp.GetActionableBonuses = function() return {}, nil end
+    xp._lastSignature = ""
+    mockXPF._shown = false
+    mockXPF._h = 0
+    td:Relayout()
+    assertEq(mockDRF._points[1].rel, mockDock, "217.5b DungeonRecommendBar must still anchor to TrackerDock")
+    assertEq(mockDRF._points[1].y, -3, "217.5b DungeonRecommendBar yOffset must be -3 when XPBuffBar is hidden")
+
+    -- 217.6 TrackerDock:Refresh skips SetHeight during InCombatLockdown and defers to post-combat Relayout
+    local callsBefore = mockDock._heightCalls
+    mockDock.body = { Show = function() end, Hide = function() end }
+    mockDock.stepText = { SetText = function() end, Show = function() end, Hide = function() end, GetStringHeight = function() return 14 end }
+    mockDock.subText = { SetText = function() end, Show = function() end, Hide = function() end, ClearAllPoints = function() end, SetPoint = function() end, GetStringHeight = function() return 14 end }
+    mockDock.warnText = { SetText = function() end, Show = function() end, Hide = function() end }
+    mockDock.modeText = { SetText = function() end }
+    mockDock.prevBtn = {}
+    mockDock.nextBtn = {}
+    rawset(tdEnv, "InCombatLockdown", function() return true end)
+    td._pendingCombatHeight = nil
+    td._pendingRelayout = nil
+    local savedCfgGet = CR.Config.Get
+    CR.Config.Get = function(self, k)
+        if k == "trackerDockCollapsed" then return true end
+        return savedCfgGet(self, k)
+    end
+    td:Refresh({ orderedNodes = {} })
+    assertEq(mockDock._heightCalls, callsBefore, "217.6 TrackerDock:Refresh must not call SetHeight during combat")
+    assertEq(td._pendingCombatHeight, 25, "217.6 TrackerDock:Refresh must record _pendingCombatHeight")
+    assertEq(td._pendingRelayout, true, "217.6 TrackerDock:Refresh must mark _pendingRelayout")
+    rawset(tdEnv, "InCombatLockdown", function() return false end)
+    td:Relayout()
+    assertTrue(mockDock._heightCalls > callsBefore, "217.6 post-combat Relayout must apply _pendingCombatHeight")
+    assertEq(td._pendingCombatHeight, nil, "217.6 _pendingCombatHeight must clear after Relayout")
+
+    -- Restore globals & state
+    CR.Config.Get = savedCfgGet
+    CR.UI.POIAlertBar = savedPOI
+    CR.UI.VendorAlertBar = savedVB
+    CR.UI.ClassTrainerAlertBar = savedTB
+    xp.GetActionableBonuses = savedXPGetAct
+    drb.GetRecommendedDungeon = savedDRBGetRec
+    xp.frame = savedXPFrame
+    xp._lastFrame, xp._lastAnchor, xp._lastAnchorWidth, xp._lastAbsX, xp._lastAbsY, xp._lastSignature =
+        savedXPLast[1], savedXPLast[2], savedXPLast[3], savedXPLast[4], savedXPLast[5], savedXPLast[6]
+    drb.frame = savedDRFrame
+    drb._lastFrame, drb._lastAnchor, drb._lastAnchorWidth, drb._lastAnchorY, drb._lastVisible, drb._lastRenderSig, drb._lastHeight, drb._dismissed =
+        savedDRState[1], savedDRState[2], savedDRState[3], savedDRState[4], savedDRState[5], savedDRState[6], savedDRState[7], savedDRState[8]
+    td.frame = savedTDFrame
+    td._hostState = savedTDHost
+    td._pendingCombatHeight = savedTDPendingH
+    td._pendingRelayout = savedTDPendingRel
+    td._lastDockHeight = savedTDLastH
+    _G.UIParent = savedUIParent
+    rawset(tdEnv, "InCombatLockdown", savedInCombat)
+    rawset(ebEnv, "GetBuildInfo", savedGetBuildInfo)
+    rawset(ebEnv, "issecretvalue", savedIsSecret)
+    rawset(ebEnv, "C_Secrets", savedCSecrets)
+    rawset(ebEnv, "CombatLogGetCurrentEventInfo", savedCLEU)
+    rawset(dpEnv, "issecretvalue", savedDpIsSecret)
+    eb.frame = savedEBFrame
+    eb._cleuRegistered = savedCLEUReg
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

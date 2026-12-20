@@ -128,15 +128,15 @@ function ClassTrainerAlertBar:EnsureFrame()
     return f
 end
 
-function ClassTrainerAlertBar:AnchorBelow(anchorFrame, explicitWidth)
-    return CR.UI.Shared.AnchorAlertBarBelow(self, anchorFrame, explicitWidth)
+function ClassTrainerAlertBar:AnchorBelow(anchorFrame, explicitWidth, yOffset)
+    return CR.UI.Shared.AnchorAlertBarBelow(self, anchorFrame, explicitWidth, nil, yOffset)
 end
 
-function ClassTrainerAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth)
+function ClassTrainerAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth, yOffset)
     local S = CR.UI.Shared
     local f = self:EnsureFrame()
     if not f then return 0 end
-    if anchorFrame then self:AnchorBelow(anchorFrame, explicitWidth) end
+    if anchorFrame then self:AnchorBelow(anchorFrame, explicitWidth, yOffset) end
 
     if CR.Config and CR.Config.Get
         and (CR.Config:Get("showClassTrainerBanner") == false or CR.Config:Get("autoTrainSkills") == false)
@@ -180,6 +180,7 @@ function ClassTrainerAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth
         info,
         tostring(anchorFrame),
         tostring(w),
+        tostring(yOffset or -3),
     }, "\31")
     if self._lastFrame == f and self._lastVisible == true and self._lastRenderSig == renderSig then
         return self._lastHeight or 65
@@ -202,6 +203,10 @@ function ClassTrainerAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth
     end
 
     local totalH = math.max(62, btnH + 30)
+    if (_G.InCombatLockdown and _G.InCombatLockdown() == true) and f.IsProtected and f:IsProtected() then
+        self._pendingCombatRefresh = true
+        return self._lastHeight or 0
+    end
     f:SetHeight(totalH)
     f:Show()
     self._lastFrame = f

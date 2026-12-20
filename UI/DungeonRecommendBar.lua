@@ -116,6 +116,10 @@ end
 function DungeonRecommendBar:Dismiss()
     self._dismissed = true
     if self.frame and self.frame.Hide then
+        if (_G.InCombatLockdown and _G.InCombatLockdown() == true) and self.frame.IsProtected and self.frame:IsProtected() then
+            self._pendingCombatRefresh = true
+            return
+        end
         self.frame:Hide()
     end
     if CR.UI.TrackerDock and CR.UI.TrackerDock.Relayout then
@@ -317,7 +321,7 @@ end
 
 function DungeonRecommendBar:RefreshInDungeonStatus(snapshot, graph)
     local prevH = self._lastHeight or 0
-    local newH = self:Refresh(nil, snapshot or CR.lastSnapshot, graph or (CR.currentPlan and CR.currentPlan.graph), self._lastAnchorWidth) or 0
+    local newH = self:Refresh(nil, snapshot or CR.lastSnapshot, graph or (CR.currentPlan and CR.currentPlan.graph), self._lastAnchorWidth, self._lastAnchorY) or 0
     if newH ~= prevH and not (_G.InCombatLockdown and _G.InCombatLockdown()) then
         if CR.UI.TrackerDock and CR.UI.TrackerDock.Relayout then
             CR.UI.TrackerDock:Relayout()
@@ -326,15 +330,15 @@ function DungeonRecommendBar:RefreshInDungeonStatus(snapshot, graph)
     return newH
 end
 
-function DungeonRecommendBar:AnchorBelow(anchorFrame, explicitWidth)
-    return CR.UI.Shared.AnchorAlertBarBelow(self, anchorFrame, explicitWidth)
+function DungeonRecommendBar:AnchorBelow(anchorFrame, explicitWidth, yOffset)
+    return CR.UI.Shared.AnchorAlertBarBelow(self, anchorFrame, explicitWidth, nil, yOffset)
 end
 
-function DungeonRecommendBar:Refresh(anchorFrame, snapshot, graph, explicitWidth)
+function DungeonRecommendBar:Refresh(anchorFrame, snapshot, graph, explicitWidth, yOffset)
     local S = CR.UI.Shared
     local f = self:EnsureFrame()
     if not f then return 0 end
-    if anchorFrame then self:AnchorBelow(anchorFrame, explicitWidth) end
+    if anchorFrame then self:AnchorBelow(anchorFrame, explicitWidth, yOffset) end
 
     local bannerAllowed = (not self._dismissed)
         and (not CR.Config or not CR.Config.Get or CR.Config:Get("showDungeonBanner") ~= false)
@@ -353,7 +357,7 @@ function DungeonRecommendBar:Refresh(anchorFrame, snapshot, graph, explicitWidth
         local summaryText = string.format("Quests completed: %d/%d", inState.questsDone or 0, inState.questsTotal or 0)
         local bosses = inState.bosses or {}
         local w = explicitWidth or (anchorFrame and anchorFrame.GetWidth and anchorFrame:GetWidth()) or 0
-        local sigParts = { "in_dungeon", headerText, tostring(inState.questsDone or 0), tostring(inState.questsTotal or 0), tostring(anchorFrame), tostring(w) }
+        local sigParts = { "in_dungeon", headerText, tostring(inState.questsDone or 0), tostring(inState.questsTotal or 0), tostring(anchorFrame), tostring(w), tostring(yOffset or -3) }
         for i = 1, #bosses do
             local b = bosses[i]
             sigParts[#sigParts + 1] = tostring(b.name or "") .. (b.dead and ":1" or ":0")
@@ -409,6 +413,10 @@ function DungeonRecommendBar:Refresh(anchorFrame, snapshot, graph, explicitWidth
         if f.header and f.header.Text and f.header.Text.SetText then
             f.header.Text:SetText(headerText)
         end
+        if (_G.InCombatLockdown and _G.InCombatLockdown() == true) and f.IsProtected and f:IsProtected() then
+            self._pendingCombatRefresh = true
+            return self._lastHeight or (totalH + 3)
+        end
         f:SetHeight(totalH)
         f:Show()
         self._lastFrame = f
@@ -444,13 +452,17 @@ function DungeonRecommendBar:Refresh(anchorFrame, snapshot, graph, explicitWidth
             end
             local totalH = 62
             local w = explicitWidth or (anchorFrame and anchorFrame.GetWidth and anchorFrame:GetWidth()) or 0
-            local renderSig = table.concat({ headerText, title, info, tostring(anchorFrame), tostring(w), "select_prompt" }, "\31")
+            local renderSig = table.concat({ headerText, title, info, tostring(anchorFrame), tostring(w), tostring(yOffset or -3), "select_prompt" }, "\31")
             if self._lastFrame == f and self._lastVisible == true and self._lastRenderSig == renderSig then
                 return self._lastHeight or (totalH + 3)
             end
             f.button.titleTxt:SetText(title)
             f.button.infoTxt:SetText(info)
             CR.UI.Shared.UpdateRouteButtonColor(f.routeBtn, false)
+            if (_G.InCombatLockdown and _G.InCombatLockdown() == true) and f.IsProtected and f:IsProtected() then
+                self._pendingCombatRefresh = true
+                return self._lastHeight or (totalH + 3)
+            end
             f:SetHeight(totalH)
             f:Show()
             self._lastFrame = f
@@ -491,7 +503,7 @@ function DungeonRecommendBar:Refresh(anchorFrame, snapshot, graph, explicitWidth
     end
     local totalH = 62
     local w = explicitWidth or (anchorFrame and anchorFrame.GetWidth and anchorFrame:GetWidth()) or 0
-    local renderSig = table.concat({ headerText, title, info, tostring(anchorFrame), tostring(w) }, "\31")
+    local renderSig = table.concat({ headerText, title, info, tostring(anchorFrame), tostring(w), tostring(yOffset or -3) }, "\31")
     if self._lastFrame == f and self._lastVisible == true and self._lastRenderSig == renderSig then
         return self._lastHeight or (totalH + 3)
     end
@@ -499,6 +511,10 @@ function DungeonRecommendBar:Refresh(anchorFrame, snapshot, graph, explicitWidth
     f.button.titleTxt:SetText(title)
     f.button.infoTxt:SetText(info)
     CR.UI.Shared.UpdateRouteButtonColor(f.routeBtn, isActive)
+    if (_G.InCombatLockdown and _G.InCombatLockdown() == true) and f.IsProtected and f:IsProtected() then
+        self._pendingCombatRefresh = true
+        return self._lastHeight or (totalH + 3)
+    end
     f:SetHeight(totalH)
     f:Show()
     self._lastFrame = f
