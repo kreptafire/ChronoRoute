@@ -34661,4 +34661,112 @@ do
     ml._liveMainSeg = savedLiveMain
 end
 
+-- =========================================================================
+-- [Test 211] Open-plan Night Elf buildings, island recovery, and SW/Goldshire edge-clamping
+-- =========================================================================
+do
+    print("[Test 211] Open-plan Night Elf buildings, island recovery, and SW/Goldshire edge-clamping")
+    local cn = ChronoNav
+    local libDef = LibStub("LibDeflate")
+    local b64alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local b64map = {}
+    for i = 1, 64 do b64map[b64alphabet:sub(i, i)] = i - 1 end
+    local function dec64(s)
+        s = s:gsub("[^A-Za-z0-9+/=]", "")
+        local out = {}
+        for i = 1, #s, 4 do
+            local a = b64map[s:sub(i, i)] or 0
+            local b = b64map[s:sub(i + 1, i + 1)] or 0
+            local c3, c4 = s:sub(i + 2, i + 2), s:sub(i + 3, i + 3)
+            local c = b64map[c3] or 0
+            local d = b64map[c4] or 0
+            local n = a * 262144 + b * 4096 + c * 64 + d
+            out[#out + 1] = string.char(math.floor(n / 65536) % 256)
+            if c3 ~= "=" then out[#out + 1] = string.char(math.floor(n / 256) % 256) end
+            if c4 ~= "=" then out[#out + 1] = string.char(n % 256) end
+        end
+        return table.concat(out)
+    end
+    local function loadMapTiles(mapId, neededKeys)
+        local needed = {}
+        for _, k in ipairs(neededKeys) do needed[k] = true end
+        local pat = "^%s*(Data\\ChronoNav\\Map" .. mapId .. "\\Tiles_" .. mapId .. "_%d+%.lua)%s*$"
+        local toc = assert(io.open("ChronoRoute.toc", "r"))
+        for line in toc:lines() do
+            local p = line:match(pat)
+            if p then
+                local rem = false
+                for k in pairs(needed) do
+                    if not (_G.ChronoNavData and _G.ChronoNavData[mapId] and _G.ChronoNavData[mapId].tiles and _G.ChronoNavData[mapId].tiles[k]) then
+                        rem = true
+                        break
+                    end
+                end
+                if not rem then break end
+                assert(loadfile((p:gsub("\\", "/"))))()
+            end
+        end
+        toc:close()
+    end
+    local function endDist2D(r, gx, gy)
+        local last = r and r.path and r.path[#r.path]
+        if not last then return math.huge end
+        return math.sqrt((last.x - gx) ^ 2 + (last.y - gy) ^ 2)
+    end
+
+    _G.ChronoNavData = {}
+    if cn.ClearDecoderCaches then cn.ClearDecoderCaches() end
+    if cn.ClearCache then cn.ClearCache() end
+    cn._DecompressBase64Zlib = function(b64)
+        local raw = dec64(b64)
+        return raw and libDef:DecompressZlib(raw)
+    end
+
+    -- Map 1: Night Elf open-plan buildings & Darnassus island recovery
+    assert(loadfile("Data/ChronoNav/Map1/Hierarchy_1.lua"))()
+    loadMapTiles(1, { "27_13", "30_12", "30_13" })
+
+    -- 211.1 Shadowglen Aldrassil Treehouse
+    local rAld = cn.Route(1, { x = 10371.0, y = 782.0, indoors = false }, { x = 10388.0, y = 765.0 }, { pathSafety = 0.5 })
+    assertEq(rAld and rAld.state, "ready", "211.1 Aldrassil Treehouse: expected state=ready")
+    assertTrue(rAld.yards < 80, "211.1 Aldrassil Treehouse: expected yards < 80, got " .. tostring(rAld.yards))
+    assertTrue(endDist2D(rAld, 10388.0, 765.0) <= 3.0, "211.1 Aldrassil Treehouse: must end within 3.0 yd")
+
+    -- 211.2 Dolanaar Inn (open-plan NE building)
+    local rDol = cn.Route(1, { x = 9827.0, y = 944.0, indoors = false }, { x = 9803.0, y = 944.0 }, { pathSafety = 0.5 })
+    assertEq(rDol and rDol.state, "ready", "211.2 Dolanaar Inn: expected state=ready")
+    assertTrue(rDol.yards < 90, "211.2 Dolanaar Inn: expected yards < 90, got " .. tostring(rDol.yards))
+    assertTrue(endDist2D(rDol, 9803.0, 944.0) <= 3.0, "211.2 Dolanaar Inn: must end within 3.0 yd")
+
+    -- 211.3 Darnassus Temple of the Moon (Priestess Alathea) & Bank (Idriana)
+    local rTemple = cn.Route(1, { x = 9690.0, y = 2523.5, indoors = false }, { x = 9665.97, y = 2523.50 }, { pathSafety = 0.5 })
+    assertEq(rTemple and rTemple.state, "ready", "211.3a Darnassus Temple: expected state=ready")
+    assertTrue(endDist2D(rTemple, 9665.97, 2523.50) <= 3.0, "211.3a Darnassus Temple: must end within 3.0 yd, got " .. string.format("%.2f", endDist2D(rTemple, 9665.97, 2523.50)))
+
+    local rIdriana = cn.Route(1, { x = 9961.7, y = 2519.3, indoors = false }, { x = 9937.7, y = 2519.3 }, { pathSafety = 0.5 })
+    assertEq(rIdriana and rIdriana.state, "ready", "211.3b Darnassus Bank Idriana: expected state=ready")
+    assertTrue(endDist2D(rIdriana, 9937.7, 2519.3) <= 3.0, "211.3b Darnassus Bank Idriana: must end within 3.0 yd")
+
+    -- Map 0: Stormwind Bank edge clamping & Goldshire Inn north-wall no-clip
+    assert(loadfile("Data/ChronoNav/Map0/Hierarchy_0.lua"))()
+    loadMapTiles(0, { "30_48", "31_49", "32_49" })
+
+    -- 211.4 Stormwind Bank edge-distance no-wall-cut
+    local rSwBank = cn.Route(0, { x = -8904.29, y = 609.18, indoors = false }, { x = -8928.29, y = 609.18 }, { pathSafety = 0.5 })
+    assertEq(rSwBank and rSwBank.state, "ready", "211.4 SW Bank: expected state=ready")
+    assertTrue(#rSwBank.path >= 2 and rSwBank.yards >= 24, "211.4 SW Bank: expected yards >= 24, got " .. tostring(rSwBank.yards))
+    assertTrue(endDist2D(rSwBank, -8928.29, 609.18) <= 3.0, "211.4 SW Bank: must end within 3.0 yd")
+
+    -- 211.5 Goldshire Inn north-wall no-clip (must go west around Inn into basement)
+    local rNorthInn = cn.Route(0, { x = -9452.6, y = 7.2, indoors = false }, { x = -9469.6, y = -9.8, z = 49.8 }, { pathSafety = 0.5 })
+    assertEq(rNorthInn and rNorthInn.state, "ready", "211.5 Goldshire north->basement: expected state=ready")
+    local maxY = -math.huge
+    for i = 1, #rNorthInn.path do
+        if rNorthInn.path[i].y > maxY then maxY = rNorthInn.path[i].y end
+    end
+    assertTrue(maxY > 35, "211.5 Goldshire north->basement: must route west around Inn (maxY=" .. string.format("%.1f", maxY) .. " <= 35)")
+    assertTrue(rNorthInn.path[#rNorthInn.path].z < 53.5, "211.5 Goldshire north->basement: must land in basement (z=" .. string.format("%.1f", rNorthInn.path[#rNorthInn.path].z) .. ")")
+    assertTrue(endDist2D(rNorthInn, -9469.6, -9.8) <= 2.5, "211.5 Goldshire north->basement: must end within 2.5 yd")
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

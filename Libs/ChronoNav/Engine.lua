@@ -279,6 +279,49 @@ local function ensureHierComps(hier)
     return pComp
 end
 
+-- Returns the main connected component for a tile, supporting island continents (e.g. Teldrassil/Darnassus)
+-- whose largest component differs from the global mainland hier._mainCompId.
+local function getTileMainHierComp(hier, tk)
+    if not hier then return nil end
+    if not tk then
+        ensureHierComps(hier)
+        return hier._mainCompId
+    end
+    local cache = hier._tileMainComp
+    if not cache then
+        cache = {}
+        hier._tileMainComp = cache
+    end
+    local cached = cache[tk]
+    if cached ~= nil then return cached end
+    local pComp = ensureHierComps(hier)
+    local mainCompId = hier._mainCompId
+    local portals = tk and hier.tilePortals and hier.tilePortals[tk]
+    if not portals or #portals == 0 or not pComp then
+        cache[tk] = mainCompId
+        return mainCompId
+    end
+    local pCompSize = hier._pCompSize
+    local bestComp, bestSize = nil, -1
+    for i = 1, #portals do
+        local c = pComp[portals[i]]
+        if c == mainCompId then
+            cache[tk] = mainCompId
+            return mainCompId
+        end
+        if c then
+            local sz = (pCompSize and pCompSize[c]) or 0
+            if sz > bestSize then
+                bestSize = sz
+                bestComp = c
+            end
+        end
+    end
+    local res = bestComp or mainCompId
+    cache[tk] = res
+    return res
+end
+
 local function ensureTileComps(tile, hier)
     if not tile then return nil end
     local compId = tile._compId
@@ -392,7 +435,7 @@ local function ensureTileComps(tile, hier)
     end
     if hier and tile._compMainHier ~= hier then
         local pComp = ensureHierComps(hier)
-        local mainCompId = hier._mainCompId
+        local mainCompId = getTileMainHierComp(hier, tile.key)
         local compPortals = {}
         local compMain = {}
         local portals = hier.tilePortals[tile.key]
@@ -443,13 +486,18 @@ local function findNearestPoly(tile, x, y, z, maxZDist, hier, isIndoors)
                                 local pz = cz[pi]
                                 local dz = z and abs(pz - z) or 0
                                 if not z or dz <= maxZ then
-                                    local inside = pointInPoly2D(tile, pi, x, y)
-                                    local ddx = cx[pi] - x
-                                    local ddy = cy[pi] - y
-                                    local dxy = sqrt(ddx * ddx + ddy * ddy)
-                                    local score = (inside and 0 or (dxy + 2.0)) + dz * 0.5
+                                    local inside, ed
+                                    if abs(cx[pi] - x) <= 36 and abs(cy[pi] - y) <= 36 then
+                                        ed, _, _, inside = closestPointOnPoly2D(tile, pi, x, y)
+                                    else
+                                        local ddx = cx[pi] - x
+                                        local ddy = cy[pi] - y
+                                        ed = sqrt(ddx * ddx + ddy * ddy)
+                                        inside = false
+                                    end
+                                    local score = (inside and 0 or (ed + 2.0)) + dz * 2.0
                                     if cands then
-                                        if inside or dxy <= 5.0 then
+                                        if inside or ed <= 5.0 then
                                             closeCount = closeCount + 1
                                         end
                                         cands[#cands + 1] = pi
@@ -776,11 +824,14 @@ local function funnelSmooth(tile, polyPath, sx, sy, sz, gx, gy, gz)
         if w <= 0.25 then
             return wx, wy, wz
         end
-        local frac = (ovi and wallVert[ovi]) and 0.35 or 0.45
-        local t = min(WALL_CLEARANCE, w * frac) / w
+        local bothWalls = (ovi and wallVert[ovi]) and true or false
+        local frac = bothWalls and 0.35 or 0.45
+        local maxClear = (bothWalls and w <= 4.5) and 0.85 or WALL_CLEARANCE
+        local t = min(maxClear, w * frac) / w
         return wx + dx * t, wy + dy * t, wz + (oz - wz) * t
     end
 
+    local outIdx = { 1 }
     local ax, ay, az, aIdx = sx, sy, sz, 1
     local lx, ly, lz, lIdx = sx, sy, sz, 1
     local rx, ry, rz, rIdx = sx, sy, sz, 1
@@ -799,6 +850,7 @@ local function funnelSmooth(tile, polyPath, sx, sy, sz, gx, gy, gz)
             else
                 local px, py, pz = pushCornerFromWall(lIdx, true)
                 out[#out + 1] = { x = px, y = py, z = pz, mode = "walk" }
+                outIdx[#outIdx + 1] = lIdx
                 if lIdx <= aIdx then break end
                 ax, ay, az, aIdx = lx, ly, lz, lIdx
                 lx, ly, lz, lIdx = ax, ay, az, aIdx
@@ -814,6 +866,7 @@ local function funnelSmooth(tile, polyPath, sx, sy, sz, gx, gy, gz)
             else
                 local px, py, pz = pushCornerFromWall(rIdx, false)
                 out[#out + 1] = { x = px, y = py, z = pz, mode = "walk" }
+                outIdx[#outIdx + 1] = rIdx
                 if rIdx <= aIdx then break end
                 ax, ay, az, aIdx = rx, ry, rz, rIdx
                 lx, ly, lz, lIdx = ax, ay, az, aIdx
@@ -829,6 +882,50 @@ local function funnelSmooth(tile, polyPath, sx, sy, sz, gx, gy, gz)
     local last = out[#out]
     if sqrt((last.x - gx) * (last.x - gx) + (last.y - gy) * (last.y - gy)) > 0.1 then
         out[#out + 1] = { x = gx, y = gy, z = gz, mode = "walk" }
+        outIdx[#outIdx + 1] = pn
+    end
+
+    -- Preserve vertical elevation steps along multi-portal staircases/ramps where 2D funnel collapses spans
+    local hasSlopeSpan = false
+    for k = 1, #out - 1 do
+        if outIdx[k + 1] > outIdx[k] + 1 and abs(out[k + 1].z - out[k].z) >= 2.0 then
+            hasSlopeSpan = true
+            break
+        end
+    end
+    if hasSlopeSpan then
+        local dense = { out[1] }
+        for k = 1, #out - 1 do
+            local a, b = out[k], out[k + 1]
+            local ia, ib = outIdx[k], outIdx[k + 1]
+            if ib > ia + 1 and abs(b.z - a.z) >= 2.0 then
+                local lastZ = a.z
+                local sdx, sdy = b.x - a.x, b.y - a.y
+                for p = ia + 1, ib - 1 do
+                    local lxP, lyP, lzP = plx[p], ply[p], plz[p]
+                    local rxP, ryP, rzP = prx[p], pry[p], prz[p]
+                    local midZ = (lzP + rzP) * 0.5
+                    if abs(midZ - lastZ) >= 1.8 then
+                        local pdx, pdy = rxP - lxP, ryP - lyP
+                        local denom = sdx * pdy - sdy * pdx
+                        if abs(denom) > 1e-6 then
+                            local u = ((lxP - a.x) * pdy - (lyP - a.y) * pdx) / denom
+                            if u > 0.02 and u < 0.98 then
+                                local tP = ((lxP - a.x) * sdy - (lyP - a.y) * sdx) / denom
+                                if tP < 0.20 then tP = 0.20 elseif tP > 0.80 then tP = 0.80 end
+                                local ix = lxP + pdx * tP
+                                local iy = lyP + pdy * tP
+                                local iz = lzP + (rzP - lzP) * tP
+                                dense[#dense + 1] = { x = ix, y = iy, z = iz, mode = "walk" }
+                                lastZ = iz
+                            end
+                        end
+                    end
+                end
+            end
+            dense[#dense + 1] = b
+        end
+        return dense
     end
     return out
 end
@@ -1519,13 +1616,13 @@ local function hasLiftPortal(hier, tk)
     return false
 end
 
-local function hasMainCompPortal(costs, hier)
+local function hasMainCompPortal(costs, hier, tk)
     if not costs or not hier then return false end
     local pComp = hier._pComp
-    local mainCompId = hier._mainCompId
+    local targetComp = (tk and getTileMainHierComp(hier, tk)) or hier._mainCompId
     if not pComp then return false end
     for pid in pairs(costs) do
-        if pComp[pid] == mainCompId then return true end
+        if pComp[pid] == targetComp then return true end
     end
     return false
 end
@@ -1685,6 +1782,29 @@ local function filterGoalLayers(gLayers, gTile, sTile, sPoly, sz, fromIndoors)
             filtered[#filtered + 1] = layer
         end
     end
+    if #filtered > 1 and gTile.pArea then
+        local lowestFlatZ = huge
+        for li = 1, #filtered do
+            local layer = filtered[li]
+            if layer.inside then
+                local a = gTile.pArea[layer.poly]
+                if (a == AREA_ROAD or a == AREA_GROUND) and layer.z < lowestFlatZ then
+                    lowestFlatZ = layer.z
+                end
+            end
+        end
+        if lowestFlatZ < huge then
+            local noRoof = {}
+            for li = 1, #filtered do
+                local layer = filtered[li]
+                local a = gTile.pArea[layer.poly]
+                if not (a == AREA_ROUGH and layer.z >= lowestFlatZ + 3.0) then
+                    noRoof[#noRoof + 1] = layer
+                end
+            end
+            if #noRoof > 0 then filtered = noRoof end
+        end
+    end
     return (#filtered > 0) and filtered or gLayers
 end
 
@@ -1720,6 +1840,10 @@ function ChronoNav.Route(world, from, to, options, work)
 
     local sx, sy = from.x, from.y
     local gx, gy = to.x, to.y
+    local _, scpx, scpy, sInside = closestPointOnPoly2D(sTile, sPoly, sx, sy)
+    if not sInside then
+        sx, sy = scpx, scpy
+    end
     local sz = from.z or interpPolyZ(sTile, sPoly, sx, sy)
     local gz = to.z or interpPolyZ(gTile, gPoly, gx, gy)
     local gLayers = (to.z == nil) and findVerticalLayerPolys(gTile, to.x, to.y, 12.0, 5.0, hier) or nil
@@ -1729,7 +1853,17 @@ function ChronoNav.Route(world, from, to, options, work)
             gPoly = gLayers[1].poly
             if gLayers[1].inside then
                 gz = interpPolyZ(gTile, gPoly, gx, gy)
+            else
+                gx, gy = gLayers[1].cpx, gLayers[1].cpy
+                gz = interpPolyZ(gTile, gPoly, gx, gy)
             end
+        end
+    end
+    if not (gLayers and #gLayers >= 2) then
+        local _, gcpx, gcpy, gInside = closestPointOnPoly2D(gTile, gPoly, gx, gy)
+        if not gInside then
+            gx, gy = gcpx, gcpy
+            gz = to.z or interpPolyZ(gTile, gPoly, gx, gy)
         end
     end
 
@@ -1896,7 +2030,7 @@ function ChronoNav.Route(world, from, to, options, work)
     if not chain then
         ensureHierComps(hier)
         local changed = false
-        if not hasMainCompPortal(sCosts, hier) then
+        if not hasMainCompPortal(sCosts, hier, sTk) then
             local nsTile, nsTk, nsPoly, nsx, nsy, nsz = snapEndpointToMainComp(
                 world, sTile, sTk, ftx, fty, from.x, from.y, from.z, hier, 48, work
             )
@@ -1913,7 +2047,7 @@ function ChronoNav.Route(world, from, to, options, work)
                 changed = true
             end
         end
-        if not hasMainCompPortal(gCosts, hier) then
+        if not hasMainCompPortal(gCosts, hier, gTk) then
             local ngTile, ngTk, ngPoly, ngx, ngy, ngz = snapEndpointToMainComp(
                 world, gTile, gTk, ttx, tty, to.x, to.y, to.z, hier, 48, work
             )
@@ -2205,7 +2339,7 @@ local function connectMacroPortals(world, hier, tx, ty, x, y, z, weights, weight
     local portals = hier.tilePortals[tk]
     local px, py, pz = hier.px, hier.py, hier.pz
     local pComp = ensureHierComps(hier)
-    local mainComp = hier._mainCompId
+    local mainComp = getTileMainHierComp(hier, tk)
     local wGround = (weights and weights[AREA_GROUND]) or 1.0
     local isLift = hasLiftPortal(hier, tk)
 
@@ -2222,7 +2356,7 @@ local function connectMacroPortals(world, hier, tx, ty, x, y, z, weights, weight
             if poly then
                 local sz = z or interpPolyZ(tile, poly, x, y)
                 local epOut = connectEndpointToPortals(world, tile, poly, x, y, sz, weights, weightsKey, portals, hier, work)
-                if epOut and next(epOut) and not hasMainCompPortal(epOut, hier) and not (isLift and type(z) == "number") then
+                if epOut and next(epOut) and not hasMainCompPortal(epOut, hier, tk) and not (isLift and type(z) == "number") then
                     local nsTile, nsTk, nsPoly, nsx, nsy, nsz = snapEndpointToMainComp(
                         world, tile, tk, tx, ty, x, y, z, hier, 48, work
                     )
@@ -2478,7 +2612,7 @@ function ChronoNav.EstimateLowerBound(world, from, to, options)
     if ftx == ttx and fty == tty then return eu end
 
     local pComp = ensureHierComps(hier)
-    local mainComp = hier._mainCompId
+    local mainComp = getTileMainHierComp(hier, tk)
     local pS, dS = findNearestMacroPortal(hier, ftx, fty, sx, sy, from.z, pComp, mainComp)
     local pG, dG = findNearestMacroPortal(hier, ttx, tty, gx, gy, to.z, pComp, mainComp)
     if not pS or not pG then return eu end
@@ -2893,7 +3027,7 @@ function ChronoNav.BakeEndpointPortals(world, tx, ty, x, y, z, styleIdx)
     local sz = z or interpPolyZ(tile, poly, x, y)
     local epOut = connectEndpointToPortals(world, tile, poly, x, y, sz, weights, weightsKey, portals, hier)
     local isLift = hasLiftPortal(hier, tk)
-    if epOut and next(epOut) and not hasMainCompPortal(epOut, hier) and not (isLift and type(z) == "number") then
+    if epOut and next(epOut) and not hasMainCompPortal(epOut, hier, tk) and not (isLift and type(z) == "number") then
         local nsTile, nsTk, nsPoly, nsx, nsy, nsz = snapEndpointToMainComp(world, tile, tk, tx, ty, x, y, z, hier, 48)
         if nsPoly and nsTk == tk then
             local ep2 = connectEndpointToPortals(world, nsTile, nsPoly, nsx, nsy, nsz, weights, weightsKey, portals, hier)

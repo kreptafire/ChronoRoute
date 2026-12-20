@@ -75,11 +75,11 @@ const WALKABLE_SLOPE_WMO_DEG = 62;
 const COS_MAX_SLOPE = Math.cos((WALKABLE_SLOPE_DEG * Math.PI) / 180);
 const COS_MAX_SLOPE_WMO = Math.cos((WALKABLE_SLOPE_WMO_DEG * Math.PI) / 180);
 const COS_ROUGH_SLOPE = Math.cos((38 * Math.PI) / 180);
-const WALKABLE_HEIGHT = 6; // 1.5 yd headroom (keeps spiral staircase underside bevels open)
-const WALKABLE_CLIMB = 5; // 1.25 yd step height (handles steep spiral steps while keeping walls blocked)
+const WALKABLE_HEIGHT = 7; // 1.75 yd headroom (keeps spiral staircases open while blocking low gaps)
+const WALKABLE_CLIMB = 4; // 1.0 yd step height (blocks low-window/crate climbs while keeping stairs connected)
 const WALKABLE_RADIUS = 1; // 0.347 yd agent radius (matches WoW player 0.389 yd!)
 const MAX_EDGE_LEN = 0; // Unlimited edge length on flat plains (huge poly count & size win!)
-const MAX_SIMP_ERROR = 4.0; // voxels (~1.39 yd)
+const MAX_SIMP_ERROR = 2.0; // voxels (~0.69 yd max wall-corner simplification error)
 const MIN_REGION_AREA = 36; // 36 cells² (~4.34 yd²)
 const MERGE_REGION_AREA = 128; // 128 cells² (~15.4 yd²)
 
