@@ -93,13 +93,16 @@ function VendorAlertBar:EnsureFrame()
     vBtn:SetScript("OnLeave", function() if _G.GameTooltip then _G.GameTooltip:Hide() end end)
 
     if vBtn.routeBtn then
-        vBtn.routeBtn:SetScript("OnClick", function()
+        vBtn.routeBtn:SetScript("OnClick", function(selfBtn)
             local vr = CR.Automation and CR.Automation.VendorRouting
             if not vr then return end
             if vr.IsDetourActive and vr:IsDetourActive() and vr.CancelVendorDetour then
                 vr:CancelVendorDetour()
             elseif vr.RequestVendorDetour then
                 vr:RequestVendorDetour()
+            end
+            if CR.UI.Shared and CR.UI.Shared.UpdateRouteButtonColor then
+                CR.UI.Shared.UpdateRouteButtonColor(selfBtn, (vr.IsDetourActive and vr:IsDetourActive()) == true)
             end
         end)
         vBtn.routeBtn:SetScript("OnEnter", function(selfBtn)
@@ -123,6 +126,9 @@ function VendorAlertBar:EnsureFrame()
             vr:CancelBankDetour()
         elseif vr.RequestBankDetour then
             vr:RequestBankDetour()
+        end
+        if CR.UI.Shared and CR.UI.Shared.UpdateRouteButtonColor and VendorAlertBar.frame and VendorAlertBar.frame.bankBtn then
+            CR.UI.Shared.UpdateRouteButtonColor(VendorAlertBar.frame.bankBtn.routeBtn, (vr.IsBankDetourActive and vr:IsBankDetourActive()) == true)
         end
     end
 
@@ -197,13 +203,16 @@ function VendorAlertBar:EnsureFrame()
     ahBtn:SetScript("OnLeave", function() if _G.GameTooltip then _G.GameTooltip:Hide() end end)
 
     if ahBtn.routeBtn then
-        ahBtn.routeBtn:SetScript("OnClick", function()
+        ahBtn.routeBtn:SetScript("OnClick", function(selfBtn)
             local vr = CR.Automation and CR.Automation.VendorRouting
             if not vr then return end
             if vr.IsAHDetourActive and vr:IsAHDetourActive() and vr.CancelAHDetour then
                 vr:CancelAHDetour()
             elseif vr.RequestAHDetour then
                 vr:RequestAHDetour()
+            end
+            if CR.UI.Shared and CR.UI.Shared.UpdateRouteButtonColor then
+                CR.UI.Shared.UpdateRouteButtonColor(selfBtn, (vr.IsAHDetourActive and vr:IsAHDetourActive()) == true)
             end
         end)
         ahBtn.routeBtn:SetScript("OnEnter", function(selfBtn)
@@ -260,13 +269,16 @@ function VendorAlertBar:EnsureFrame()
     ahBuyBtn:SetScript("OnLeave", function() if _G.GameTooltip then _G.GameTooltip:Hide() end end)
 
     if ahBuyBtn.routeBtn then
-        ahBuyBtn.routeBtn:SetScript("OnClick", function()
+        ahBuyBtn.routeBtn:SetScript("OnClick", function(selfBtn)
             local vr = CR.Automation and CR.Automation.VendorRouting
             if not vr then return end
             if vr.IsAHBuyDetourActive and vr:IsAHBuyDetourActive() and vr.CancelAHBuyDetour then
                 vr:CancelAHBuyDetour()
             elseif vr.RequestAHBuyDetour then
                 vr:RequestAHBuyDetour()
+            end
+            if CR.UI.Shared and CR.UI.Shared.UpdateRouteButtonColor then
+                CR.UI.Shared.UpdateRouteButtonColor(selfBtn, (vr.IsAHBuyDetourActive and vr:IsAHBuyDetourActive()) == true)
             end
         end)
         ahBuyBtn.routeBtn:SetScript("OnEnter", function(selfBtn)

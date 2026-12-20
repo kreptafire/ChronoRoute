@@ -68,7 +68,11 @@ function ModePanel:EnsureFrame()
         b:SetText(p.label)
         b:SetScript("OnClick", function()
             CR.Config:Set("mode", "auto")
-            CR.Config:Set("autoPreset", p.id)
+            if CR.Config.SetExplicitAutoPreset then
+                CR.Config:SetExplicitAutoPreset(p.id)
+            else
+                CR.Config:Set("autoPreset", p.id)
+            end
             if p.id == "reputation" then
                 ModePanel:Refresh()
                 ModePanel:ShowRepPicker()

@@ -866,17 +866,17 @@ function CR:HandleSlashCommand(raw)
         if self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_mode", true) end
     elseif cmd == "preset" and (arg == "leveling" or arg == "gold" or arg == "dungeons" or arg == "completionist" or arg == "reputation" or arg == "turnins") then
         if arg == "leveling" and self.Config:IsMaxLevel(self.lastSnapshot) then
-            self.Config:Set("autoPreset", "gold")
+            if self.Config.SetExplicitAutoPreset then self.Config:SetExplicitAutoPreset("gold") else self.Config:Set("autoPreset", "gold") end
             self.Config:Set("mode", "auto")
             self:Print("At max level: auto preset set to gold (Gold/hr).")
         else
-            self.Config:Set("autoPreset", arg)
+            if self.Config.SetExplicitAutoPreset then self.Config:SetExplicitAutoPreset(arg) else self.Config:Set("autoPreset", arg) end
             self.Config:Set("mode", "auto")
             self:Print("Auto preset set to:", arg)
         end
         if self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_preset", true) end
     elseif cmd == "turnins" then
-        self.Config:Set("autoPreset", "turnins")
+        if self.Config.SetExplicitAutoPreset then self.Config:SetExplicitAutoPreset("turnins") else self.Config:Set("autoPreset", "turnins") end
         self.Config:Set("mode", "auto")
         self:Print("Auto preset set to: Turn In All Completed Quests")
         if self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_preset", true) end

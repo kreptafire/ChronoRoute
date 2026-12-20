@@ -142,6 +142,20 @@ function RoutePickerPanel:EnsureFrame()
         sb:SetScript("OnClick", function()
             RoutePickerPanel._sortBy = spec.id
             RoutePickerPanel._zonePage = 1
+            if spec.id == "xp" or spec.id == "gold" then
+                local targetPreset = (spec.id == "xp") and "leveling" or "gold"
+                if CR.Config then
+                    if CR.Config.SetExplicitAutoPreset then
+                        CR.Config:SetExplicitAutoPreset(targetPreset)
+                    elseif CR.Config.Set then
+                        CR.Config:Set("autoPreset", targetPreset)
+                    end
+                    CR.Config:Set("mode", "auto")
+                end
+                if CR.EventBus and CR.EventBus.MarkDirty then
+                    CR.EventBus:MarkDirty("ui_routes_preset_" .. targetPreset, true)
+                end
+            end
             RoutePickerPanel:Refresh(CR.lastSnapshot, nil)
         end)
         f.sortBtns[spec.id] = sb
@@ -447,7 +461,9 @@ function RoutePickerPanel:Refresh(snapshot, graph, collapsed, clusters)
                     sb:ClearAllPoints()
                     sb:SetPoint("LEFT", f.reputationTabBtn, "RIGHT", 10 + (visSortIdx - 1) * 53, 0)
                 end
-                if sb.SetEnabled then sb:SetEnabled(self._sortBy ~= spec.id) end
+                local presetMismatch = (spec.id == "xp" and curPreset ~= "leveling")
+                    or (spec.id == "gold" and curPreset ~= "gold")
+                if sb.SetEnabled then sb:SetEnabled(self._sortBy ~= spec.id or presetMismatch) end
             end
         end
     end

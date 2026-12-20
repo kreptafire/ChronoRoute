@@ -32823,4 +32823,167 @@ do
     ml:ClearPreviewLegs(true)
 end
 
+print("[Test 197] Char-scoped autoPreset isolation, Routes XP/hr & Gold/hr switching, and Vendor route button instant refresh in combat")
+do
+    local cfg = CR.Config
+    local rpp = CR.UI.RoutePickerPanel
+    local vab = CR.UI.VendorAlertBar
+    local vr = CR.Automation.VendorRouting
+    local eb = CR.EventBus
+
+    local savedDB = _G.ChronoRouteDB
+    local savedCharDB = _G.ChronoRouteCharDB
+    local savedCfgDB = cfg.db
+    local savedCfgCharDB = cfg.charDb
+    local savedSnap = CR.lastSnapshot
+    local savedPlan = CR.currentPlan
+    local savedCreateFrame = _G.CreateFrame
+    local savedUIParent = _G.UIParent
+    local savedCombat = _G.InCombatLockdown
+    local savedMarkDirty = eb and eb.MarkDirty
+    local savedVabFrame = vab.frame
+    local savedRppFrame = rpp.frame
+    local savedSortBy = rpp._sortBy
+    local savedDetour = vr._userRequestedDetour
+    local savedBankDetour = vr._userRequestedBankDetour
+    local savedAHDetour = vr._userRequestedAHDetour
+    local savedAHBuyDetour = vr._userRequestedAHBuyDetour
+    local savedServiceOverride = vr._serviceOverride
+
+    -- 1. Low-level char must NOT inherit account-wide "gold"; promoting L60 must NOT leak to L3;
+    --    legacy inherited "gold" without _explicitAutoPreset resets to "leveling", explicit "gold" stays.
+    CR.lastSnapshot = { level = 3 }
+    _G.ChronoRouteDB = { autoPreset = "gold", navEngine = "chrononav" }
+    _G.ChronoRouteCharDB = {}
+    cfg.db, cfg.charDb = nil, nil
+    cfg:Init()
+    assertEq(cfg:Get("autoPreset"), "leveling", "197.1a: new L3 char must default to leveling, not account-wide gold")
+    assertEq(_G.ChronoRouteDB.autoPreset, "gold", "197.1a: account-wide DB must remain untouched by char default")
+
+    -- Simulate L60 char promoting leveling -> gold
+    _G.ChronoRouteCharDB = { autoPreset = "leveling" }
+    cfg.db, cfg.charDb = nil, nil
+    cfg:Init()
+    CR.lastSnapshot = { level = 60 }
+    assertEq(cfg:PromoteMaxLevelPreset({ level = 60 }), true, "197.1b: L60 char promotes leveling -> gold")
+    assertEq(_G.ChronoRouteCharDB.autoPreset, "gold", "197.1b: L60 charDb set to gold")
+
+    -- Simulate another L3 char booting afterward
+    _G.ChronoRouteCharDB = {}
+    cfg.db, cfg.charDb = nil, nil
+    CR.lastSnapshot = { level = 3 }
+    cfg:Init()
+    assertEq(cfg:Get("autoPreset"), "leveling", "197.1c: L3 char must not inherit L60 char's gold preset")
+
+    -- Existing L3 char with inherited (non-explicit) gold resets to leveling
+    _G.ChronoRouteCharDB = { autoPreset = "gold" }
+    cfg.db, cfg.charDb = nil, nil
+    cfg:Init()
+    assertEq(cfg:PromoteMaxLevelPreset({ level = 3 }), true, "197.1d: inherited non-explicit gold on L3 resets")
+    assertEq(cfg:Get("autoPreset"), "leveling", "197.1d: autoPreset reset to leveling on L3")
+
+    -- Explicit gold choice on L3 is preserved
+    cfg:SetExplicitAutoPreset("gold")
+    assertEq(cfg:PromoteMaxLevelPreset({ level = 3 }), false, "197.1e: explicit gold choice on L3 must not reset")
+    assertEq(cfg:Get("autoPreset"), "gold", "197.1e: explicit gold remains gold")
+
+    -- 2. Clicking XP/hr and Gold/hr in RoutePickerPanel switches autoPreset & marks EventBus dirty
+    local function makeBtnMock()
+        local b = {
+            _scripts = {}, _enabled = true, _shown = true, _text = "", _alpha = 1, _vcolor = nil,
+            SetSize = function() end, SetWidth = function() end, SetHeight = function() end,
+            SetPoint = function() end, ClearAllPoints = function() end, SetAllPoints = function() end,
+            SetFrameLevel = function() end, SetFrameStrata = function() end, SetScale = function() end,
+            GetFrameLevel = function() return 10 end, GetWidth = function() return 240 end, GetHeight = function() return 32 end,
+            EnableMouse = function() end, RegisterForClicks = function() end, SetHighlightTexture = function() return { SetVertexColor = function() end } end,
+            SetBackdrop = function() end, SetBackdropColor = function() end, SetBackdropBorderColor = function() end,
+            SetText = function(self, t) self._text = t end, GetText = function(self) return self._text end,
+            SetEnabled = function(self, e) self._enabled = e end, IsEnabled = function(self) return self._enabled end,
+            SetShown = function(self, s) self._shown = s end, IsShown = function(self) return self._shown end,
+            Show = function(self) self._shown = true end, Hide = function(self) self._shown = false end,
+            SetAlpha = function(self, a) self._alpha = a end,
+            SetScript = function(self, k, fn) self._scripts[k] = fn end,
+            CreateTexture = function()
+                local t = {
+                    SetSize = function() end, SetPoint = function() end, SetAllPoints = function() end,
+                    SetTexture = function() end, SetTexCoord = function() end, SetColorTexture = function() end,
+                    SetHeight = function() end, SetWidth = function() end,
+                    SetVertexColor = function(self, r, g, b, a) self._r, self._g, self._b, self._a = r, g, b, a end,
+                }
+                return t
+            end,
+            CreateFontString = function()
+                return {
+                    SetPoint = function() end, SetWidth = function() end, SetJustifyH = function() end,
+                    SetWordWrap = function() end, SetText = function() end, SetTextColor = function() end,
+                    Show = function() end, Hide = function() end,
+                }
+            end,
+            SetClampedToScreen = function() end, SetMovable = function() end, RegisterForDrag = function() end,
+        }
+        return b
+    end
+    _G.UIParent = makeBtnMock()
+    _G.CreateFrame = function() return makeBtnMock() end
+    local dirtyReasons = {}
+    eb.MarkDirty = function(_, reason) dirtyReasons[#dirtyReasons + 1] = reason end
+
+    rpp.frame = nil
+    local rf = rpp:EnsureFrame()
+    cfg:Set("autoPreset", "gold")
+    if cfg.charDb then cfg.charDb._explicitAutoPreset = nil end
+    rpp._sortBy = "xp"
+    CR.lastSnapshot = { level = 3, faction = "Alliance", flavor = "forever", activeQuests = {}, completedQuests = {}, position = { uiMapID = 1429, instanceID = 0, x = 47.1, y = 39.1, mapX = 47.1, mapY = 39.1, coordSpace = "map" } }
+    rpp:Refresh(CR.lastSnapshot, nil)
+    assertEq(rf.sortBtns.xp._enabled, true, "197.2a: XP/hr button stays clickable when autoPreset is gold even if _sortBy==xp")
+    rf.sortBtns.xp._scripts.OnClick(rf.sortBtns.xp)
+    assertEq(cfg:Get("autoPreset"), "leveling", "197.2b: Clicking XP/hr switches autoPreset to leveling")
+    assertEq(dirtyReasons[#dirtyReasons], "ui_routes_preset_leveling", "197.2b: Clicking XP/hr marks EventBus dirty")
+    rf.sortBtns.gold._scripts.OnClick(rf.sortBtns.gold)
+    assertEq(cfg:Get("autoPreset"), "gold", "197.2c: Clicking Gold/hr switches autoPreset to gold")
+
+    -- 3. VendorAlertBar route button immediately activates detour & turns yellow even in combat lockdown
+    _G.InCombatLockdown = function() return true end
+    vr._userRequestedDetour = false
+    vr._userRequestedBankDetour = false
+    vr._userRequestedAHDetour = false
+    vr._userRequestedAHBuyDetour = false
+    vr._serviceOverride = {
+        { npcID = 99991, name = "Dermot Johns", service = "vendor", faction = "Alliance", flavor = "forever", mapID = 1429, instanceID = 0, x = 47.5, y = 41.2, mapName = "Elwynn Forest" },
+    }
+    CR.currentPlan = { orderedNodes = {}, graph = { quests = {}, nodes = {} } }
+    vab.frame = nil
+    local vf = vab:EnsureFrame()
+    vab:Refresh(nil, CR.lastSnapshot, CR.currentPlan, 240)
+    assertTrue(vf.vendorBtn.routeBtn._r == nil or vf.vendorBtn.routeBtn.icon._r < 0.95,
+        "197.3a: Standby vendor route button starts inactive (gray)")
+    vf.vendorBtn.routeBtn._scripts.OnClick(vf.vendorBtn.routeBtn)
+    assertEq(vr:IsDetourActive(), true, "197.3b: Clicking vendor route button activates vendor detour")
+    assertTrue(CR.currentPlan.orderedNodes[1] ~= nil and CR.currentPlan.orderedNodes[1].kind == "vendor",
+        "197.3c: Vendor step is immediately injected at Step #1")
+    local ri = vf.vendorBtn.routeBtn.icon
+    assertTrue(ri._r == 1.00 and ri._g == 0.84 and ri._b == 0.16,
+        "197.3d: Vendor route button icon must turn yellow immediately even during combat lockdown")
+
+    -- Restore globals and state
+    _G.ChronoRouteDB = savedDB
+    _G.ChronoRouteCharDB = savedCharDB
+    cfg.db = savedCfgDB
+    cfg.charDb = savedCfgCharDB
+    CR.lastSnapshot = savedSnap
+    CR.currentPlan = savedPlan
+    _G.CreateFrame = savedCreateFrame
+    _G.UIParent = savedUIParent
+    _G.InCombatLockdown = savedCombat
+    eb.MarkDirty = savedMarkDirty
+    vab.frame = savedVabFrame
+    rpp.frame = savedRppFrame
+    rpp._sortBy = savedSortBy
+    vr._userRequestedDetour = savedDetour
+    vr._userRequestedBankDetour = savedBankDetour
+    vr._userRequestedAHDetour = savedAHDetour
+    vr._userRequestedAHBuyDetour = savedAHBuyDetour
+    vr._serviceOverride = savedServiceOverride
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

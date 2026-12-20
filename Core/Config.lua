@@ -222,7 +222,11 @@ function Config:Init()
     self.charDb = _G.ChronoRouteCharDB
     for key in pairs(self.CHAR_SCOPED_KEYS) do
         if self.charDb[key] == nil then
-            if self.db[key] ~= nil then
+            if key == "autoPreset" then
+                self.charDb[key] = self:GetDefaultAutoPreset()
+            elseif key == "selectedDungeonID" or key == "reputationFactionID" or key == "targetSubMode" then
+                self.charDb[key] = self.DEFAULTS[key]
+            elseif self.db[key] ~= nil then
                 self.charDb[key] = self.db[key]
             elseif self.DEFAULTS[key] ~= nil then
                 self.charDb[key] = self.DEFAULTS[key]
@@ -241,9 +245,18 @@ end
 
 function Config:Set(key, value)
     if not self.db then self:Init() end
-    self.db[key] = value
     if self.CHAR_SCOPED_KEYS[key] and self.charDb then
         self.charDb[key] = value
+        return
+    end
+    self.db[key] = value
+end
+
+function Config:SetExplicitAutoPreset(preset)
+    if not self.db then self:Init() end
+    self:Set("autoPreset", preset)
+    if self.charDb then
+        self.charDb._explicitAutoPreset = true
     end
 end
 
@@ -291,6 +304,17 @@ end
 function Config:PromoteMaxLevelPreset(snapshot)
     if self:IsMaxLevel(snapshot) and self:Get("autoPreset") == "leveling" then
         self:Set("autoPreset", "gold")
+        return true
+    end
+    local pLevel = (type(snapshot) == "table" and tonumber(snapshot.level))
+        or (CR.lastSnapshot and tonumber(CR.lastSnapshot.level))
+        or (type(_G.UnitLevel) == "function" and tonumber(_G.UnitLevel("player")))
+        or nil
+    if type(pLevel) == "number" and pLevel > 0 and not self:IsMaxLevel(snapshot)
+        and self.charDb and self.charDb.autoPreset == "gold"
+        and self.charDb._explicitAutoPreset ~= true
+    then
+        self.charDb.autoPreset = "leveling"
         return true
     end
     return false

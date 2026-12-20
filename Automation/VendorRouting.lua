@@ -734,6 +734,12 @@ function VendorRouting:RefreshBagMarkers(rescan)
 end
 
 function VendorRouting:ApplyDetourFastPath(reason)
+    if type(CR.lastSnapshot) == "table" and CR.lastSnapshot.position == nil
+        and CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.GetPosition
+    then
+        CR.lastSnapshot.position = CR.Compat.CharacterAPI:GetPosition()
+    end
+    local applied = false
     if type(CR.currentPlan) == "table"
         and type(CR.currentPlan.orderedNodes) == "table"
         and type(CR.lastSnapshot) == "table"
@@ -748,12 +754,14 @@ function VendorRouting:ApplyDetourFastPath(reason)
         end
         local updated = self:InjectVendorStep(CR.currentPlan, CR.lastSnapshot, skippedNodes)
         CR.EventBus:DispatchPlan(updated, CR.lastSnapshot, { skipWatchSync = true })
-        return true
-    end
-    if CR.EventBus and CR.EventBus.MarkDirty then
+        applied = true
+    elseif CR.EventBus and CR.EventBus.MarkDirty then
         CR.EventBus:MarkDirty(reason or "vendor_detour", true)
     end
-    return false
+    if CR.UI and CR.UI.VendorAlertBar and CR.UI.VendorAlertBar.Refresh then
+        CR.UI.VendorAlertBar:Refresh(nil, CR.lastSnapshot, CR.currentPlan)
+    end
+    return applied
 end
 
 function VendorRouting:IsBankDetourActive()
