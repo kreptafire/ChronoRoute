@@ -836,6 +836,7 @@ function buildMacroClusters(env, oracle, state, opts = {}) {
     let activeInCurZone = 0;
     for (const q of elig) {
         const isAct = activeSet.has(q.qID);
+        if (!isAct && freeSlots <= 0) continue;
         const actRec = activeMap ? activeMap.get(q.qID) : null;
         const remObs = actRec ? q.ob.filter((o) => !actRec.doneObj.has(o.id)) : q.ob;
         const isReadyTurnin = isAct && (remObs.length === 0 || (actRec && actRec.readyToTurnIn));
@@ -2249,6 +2250,23 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
     const MAX_CLUSTERS = 1400;
     const cooldownClusters = new Map();
     const clusterKeyOf = (c) => `${c.uiMapID}:${Math.round(c.centroid.wx / 200)}:${Math.round(c.centroid.wy / 200)}`;
+    let consecutiveNoProgress = 0;
+
+    const runGrindBridge = () => {
+        const needXP = Math.max(100, (XP_TO_NEXT[level] || 50000) - curXP);
+        const grindSec = Math.round(needXP / Math.max(12, level * 1.15));
+        const enterLvl = level;
+        elapsedSec += grindSec;
+        totalWorkSec += grindSec;
+        curXP = 0;
+        level++;
+        const lootCopper = Math.round(level * 120);
+        copper += lootCopper;
+        totalCopperEarned += lootCopper;
+        checkAutoMount40();
+        pushEvent(lastZoneID, curLoc, enterLvl, "walk", 0, grindSec, needXP, 0);
+        consecutiveNoProgress = 0;
+    };
 
     for (let step = 0; step < MAX_CLUSTERS && level < 60; step++) {
         checkAutoMount40();
@@ -2290,18 +2308,7 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
         }
         if (clusters.length === 0) {
             // Brief grind bridge if quest eligibility momentarily runs dry between zone brackets
-            const needXP = Math.max(100, (XP_TO_NEXT[level] || 50000) - curXP);
-            const grindSec = Math.round(needXP / Math.max(12, level * 1.15));
-            const enterLvl = level;
-            elapsedSec += grindSec;
-            totalWorkSec += grindSec;
-            curXP = 0;
-            level++;
-            const lootCopper = Math.round(level * 120);
-            copper += lootCopper;
-            totalCopperEarned += lootCopper;
-            checkAutoMount40();
-            pushEvent(lastZoneID, curLoc, enterLvl, "walk", 0, grindSec, needXP, 0);
+            runGrindBridge();
             continue;
         }
 
@@ -2448,17 +2455,20 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
             pushEvent(chosenCluster.uiMapID, curLoc, enterLvl, "dungeon", tr.sec, dWork, dXP, chosenCluster.dungeonQuests.length, { dungeon: dng.name });
             lastZoneID = chosenCluster.uiMapID;
             discoveredZones.add(chosenCluster.uiMapID);
+            consecutiveNoProgress = 0;
             continue;
         }
 
         // Expand cluster + nearby ready turnins/active objectives (<=550y) into concrete nodes
         const localNodes = [];
         const localQIDs = new Set();
+        let newPickupsAdded = 0;
         const clusterQSet = new Set(chosenCluster.quests.map((q) => q.qID));
         const addQuestLocalNodes = (q) => {
             if (localQIDs.has(q.qID) || completedSet.has(q.qID)) return;
             const isAct = activeMap.has(q.qID);
-            if (!isAct && freeSlots - localQIDs.size <= 0) return;
+            if (!isAct && newPickupsAdded >= freeSlots) return;
+            if (!isAct) newPickupsAdded++;
             localQIDs.add(q.qID);
             if (!isAct) {
                 localNodes.push({ key: `pickup:${q.qID}`, kind: "pickup", qID: q.qID, loc: q.p, workSec: q.pw || 3, qRec: q });
@@ -2483,7 +2493,9 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
             }
         }
         if (localNodes.length === 0) {
-            cooldownClusters.set(clusterKeyOf(chosenCluster), step + 8);
+            cooldownClusters.set(clusterKeyOf(chosenCluster), step + 12);
+            consecutiveNoProgress++;
+            if (consecutiveNoProgress >= 12) runGrindBridge();
             continue;
         }
 
@@ -2524,7 +2536,7 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
         };
 
         let microGuard = 0;
-        const maxMicroPerCluster = isNeural ? 4 : (localNodes.length + 4);
+        const maxMicroPerCluster = localNodes.length + 4;
         while (microGuard++ < maxMicroPerCluster) {
             const ready = localNodes.filter(isNodeReady);
             if (ready.length === 0) break;
@@ -2717,9 +2729,12 @@ function simulateWorldCampaign(env, oracle, arch, policyName, macroModel, microM
         }
 
         if (doneLocal.size === 0) {
-            cooldownClusters.set(clusterKeyOf(chosenCluster), step + 8);
+            cooldownClusters.set(clusterKeyOf(chosenCluster), step + 12);
+            consecutiveNoProgress++;
+            if (consecutiveNoProgress >= 12) runGrindBridge();
             continue;
         }
+        consecutiveNoProgress = 0;
         if (clusterXP > 0 || completedInCluster > 0 || chosenCluster.uiMapID !== lastZoneID) {
             pushEvent(chosenCluster.uiMapID, curLoc, enterLevel, primaryMode, clusterTravel, clusterWork, clusterXP, completedInCluster);
         }
@@ -3282,17 +3297,21 @@ function runWorkerLoop() {
                 let maxLag = 0;
                 let sumLag = 0;
                 let winCount = 0;
+                let hit60Count = 0;
                 let sumGoldHr = 0;
                 let sumQuests = 0;
                 for (const arch of ARCHETYPES) {
                     const sim = simulateWorldCampaign(env, oracle, arch, "neural", macroModel, microModel, 0, msg.seed, "leveling");
-                    hoursByArch[arch.id] = sim.totalHours;
-                    sumHours += sim.totalHours;
+                    const hit60 = sim.finalLevel >= 60;
+                    if (hit60) hit60Count++;
+                    const effectiveH = hit60 ? sim.totalHours : (sim.totalHours + (60 - sim.finalLevel) * 4.0);
+                    hoursByArch[arch.id] = Number(effectiveH.toFixed(2));
+                    sumHours += effectiveH;
                     sumGoldHr += sim.goldPerHr;
                     sumQuests += sim.questsCompleted;
                     const classicH = msg.classicHours[arch.id] || 999;
-                    const diff = sim.totalHours - classicH;
-                    if (diff < 0) winCount++;
+                    const diff = effectiveH - classicH;
+                    if (hit60 && diff < 0) winCount++;
                     const lag = Math.max(0, diff + 0.25);
                     sumLag += lag;
                     if (lag > maxLag) maxLag = lag;
@@ -3303,7 +3322,8 @@ function runWorkerLoop() {
                 const dSim = simulateWorldCampaign(env, oracle, ARCHETYPES[5], "neural", macroModel, microModel, 0, msg.seed, "dungeons");
                 const multiModeBonus = Math.min(2.0, gSim.goldPerHr * 0.08 + dSim.dungeonsRun * 0.25);
                 const missPenalty = (ARCHETYPES.length - winCount) * 1.5;
-                const fitness = meanHours + missPenalty + 2.8 * sumLag + 1.6 * maxLag - 0.15 * multiModeBonus;
+                const incompletePenalty = (ARCHETYPES.length - hit60Count) * 15.0;
+                const fitness = meanHours + incompletePenalty + missPenalty + 2.8 * sumLag + 1.6 * maxLag - 0.15 * multiModeBonus;
                 parentPort.postMessage({
                     jobId: msg.jobId,
                     result: {
@@ -3312,6 +3332,7 @@ function runWorkerLoop() {
                         maxLag: Number(maxLag.toFixed(3)),
                         sumLag: Number(sumLag.toFixed(3)),
                         winCount,
+                        hit60Count,
                         meanGoldHr: Number((sumGoldHr / ARCHETYPES.length).toFixed(2)),
                         meanQuests: Math.round(sumQuests / ARCHETYPES.length),
                         goldModeGoldHr: gSim.goldPerHr,
@@ -3508,7 +3529,7 @@ async function main() {
         const initEval = useAnchor ? anchEval : supEval;
         let bestParams = Float64Array.from(mu);
         let bestEval = initEval;
-        console.log(`  Initial ES Gen-0 (${useAnchor ? "Zero-Head Residual Anchor" : "Supervised Macro"}): NeuralMean=${initEval.meanHours}h vs ClassicMean=${classicMeanHours}h (wins=${initEval.winCount}/8, sumLag=${initEval.sumLag}h, fitness=${initEval.fitness})`);
+        console.log(`  Initial ES Gen-0 (${useAnchor ? "Zero-Head Residual Anchor" : "Supervised Macro"}): NeuralMean=${initEval.meanHours}h vs ClassicMean=${classicMeanHours}h (L60=${initEval.hit60Count}/8, wins=${initEval.winCount}/8, sumLag=${initEval.sumLag}h, fitness=${initEval.fitness})`);
 
         const esHistory = [{
             gen: 0,
@@ -3614,7 +3635,7 @@ async function main() {
                 bestMeanHours: bestEval.meanHours,
                 classicMeanHours,
             });
-            console.log(`  [ES Gen ${gen}/${flags.esGens}] Top=${top.meanHours}h, BestEver=${bestEval.meanHours}h vs Classic=${classicMeanHours}h (wins=${bestEval.winCount}/8, sumLag=${bestEval.sumLag}h, maxLag=${bestEval.maxLag}h, sigma=${sigma.toFixed(3)})`);
+            console.log(`  [ES Gen ${gen}/${flags.esGens}] Top=${top.meanHours}h, BestEver=${bestEval.meanHours}h vs Classic=${classicMeanHours}h (L60=${bestEval.hit60Count}/8, wins=${bestEval.winCount}/8, sumLag=${bestEval.sumLag}h, maxLag=${bestEval.maxLag}h, sigma=${sigma.toFixed(3)})`);
         }
 
         unpackParams(macroModel, bestParams);
@@ -3623,6 +3644,7 @@ async function main() {
             initMeanHours: initEval.meanHours,
             bestMeanHours: bestEval.meanHours,
             classicMeanHours,
+            hit60Count: bestEval.hit60Count,
             maxLagOverClassic: bestEval.maxLag,
             workers: flags.workers,
             campaignsEvaluated: (esHistory.length - 1) * popSize * ARCHETYPES.length,
@@ -3647,7 +3669,7 @@ async function main() {
             const neuralC = simulateWorldCampaign(env, oracle, arch, "neural", macroModel, microModel, 0, flags.seed, "leveling");
             const classicC = classicCampaigns[arch.id] || simulateWorldCampaign(env, oracle, arch, "classic", macroModel, microModel, 0, flags.seed, "leveling");
             campaigns[arch.id] = { neural: neuralC, classic: classicC };
-            console.log(`  [${arch.label}] Neural=${neuralC.totalHours}h (${neuralC.goldEarned}g, M40=L${neuralC.mount40Level}, Prof=${neuralC.profMaxSkill}, Dng=${neuralC.dungeonsRun}, Tr=${neuralC.trainerStops}, Q=${neuralC.questsCompleted}) vs Classic=${classicC.totalHours}h`);
+            console.log(`  [${arch.label}] Neural=${neuralC.totalHours}h (L${neuralC.finalLevel}, ${neuralC.goldEarned}g, M40=L${neuralC.mount40Level}, Prof=${neuralC.profMaxSkill}, Dng=${neuralC.dungeonsRun}, Tr=${neuralC.trainerStops}, Q=${neuralC.questsCompleted}) vs Classic=${classicC.totalHours}h (L${classicC.finalLevel})`);
         }
 
         // Multi-mode comparison summary (Gold, Dungeons, Completionist, Reputation)
@@ -3783,7 +3805,7 @@ async function main() {
             bestMeanHours: bestEval.meanHours,
             classicMeanHours,
         });
-        console.log(`Exported ${WEIGHTS_OUT} (${luaSizeKB} KB) & ${flags.metricsOut} in ${totalElapsedSec}s (${totalCpuHours} CPU-hrs).`);
+        console.log(`Exported ${flags.weightsOut} (${luaSizeKB} KB) & ${flags.metricsOut} in ${totalElapsedSec}s (${totalCpuHours} CPU-hrs).`);
     } finally {
         await pool.close();
         if (tempEnvFile && fs.existsSync(tempEnvFile)) fs.rmSync(tempEnvFile, { force: true });
