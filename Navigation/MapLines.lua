@@ -1877,6 +1877,7 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
         return
     end
     local scale = GetEffectiveCanvasScale(mapFrame, canvas)
+    local invScale = 1 / math.max(0.25, scale)
     local container = self:EnsureMapLineFrame(mapFrame, lineField, canvas)
     local hasAreas = (not self.isTravelPhase) and type(self.objectiveAreas) == "table" and #self.objectiveAreas > 0
 
@@ -1890,7 +1891,6 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
     end
 
     if hasAreas and areaPool then
-        local invScale = 1 / math.max(0.25, scale)
         local rev = self._revision or 0
         local wQ = math.floor(w * 10 + 0.5)
         local hQ = math.floor(h * 10 + 0.5)
@@ -2055,7 +2055,7 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
         if branchPool then self:HidePool(branchPool) end
     end
 
-    local thickness = baseThickness / math.max(0.25, scale)
+    local thickness = baseThickness * invScale
     if previewPool then
         local usedPrev = 0
         if type(self.previewLegs) == "table" and #self.previewLegs > 0 then

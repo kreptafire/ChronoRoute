@@ -32652,4 +32652,175 @@ do
     CR.Compat.QuestAPI = savedQAPI
 end
 
+print("[Test 196] MapLines invScale crash regression: previewLegs with WorldMapFrame, BattlefieldMapFrame, and Minimap live updates")
+do
+    local ml = CR.Navigation.MapLines
+    local cap = CR.Compat.CharacterAPI
+    local savedWM = _G.WorldMapFrame
+    local savedBFM = _G.BattlefieldMapFrame
+    local savedMM = _G.Minimap
+    local savedCreateFrame = _G.CreateFrame
+    local savedGetPos = cap.GetPosition
+    local savedPreview = ml.previewLegs
+    local savedAreas = ml.objectiveAreas
+    local savedSmooth = ml.smoothPoints
+    local savedSmoothW = ml.smoothWorldPoints
+    local savedRaw = ml.rawPoints
+    local savedWMState = ml._wmRenderState
+    local savedBFMState = ml._bfmRenderState
+
+    local function countShownLines(pool)
+        local n = 0
+        for _, seg in ipairs(pool or {}) do
+            if seg and seg.line and seg.line._shown then
+                n = n + 1
+            end
+        end
+        return n
+    end
+
+    local function makeLineObj()
+        return {
+            _shown = false,
+            _sx = nil, _sy = nil, _ex = nil, _ey = nil,
+            SetColorTexture = function() end,
+            SetVertexColor = function() end,
+            SetTexture = function() end,
+            SetThickness = function() end,
+            SetWidth = function() end,
+            SetHeight = function() end,
+            SetSize = function() end,
+            SetAlpha = function() end,
+            SetTexCoord = function() end,
+            SetDrawLayer = function() end,
+            ClearAllPoints = function() end,
+            SetPoint = function() end,
+            SetStartPoint = function(self, _, _, x, y) self._sx, self._sy = x, y end,
+            SetEndPoint = function(self, _, _, x, y) self._ex, self._ey = x, y end,
+            Show = function(self) self._shown = true end,
+            Hide = function(self) self._shown = false end,
+            IsShown = function(self) return self._shown end,
+        }
+    end
+
+    local function makeFakeFrame()
+        return {
+            _shown = true,
+            _w = 1000, _h = 666,
+            IsShown = function(self) return self._shown end,
+            GetWidth = function(self) return self._w end,
+            GetHeight = function(self) return self._h end,
+            GetEffectiveScale = function() return 1 end,
+            GetScale = function() return 1 end,
+            GetFrameLevel = function() return 10 end,
+            SetFrameLevel = function() end,
+            SetFrameStrata = function() end,
+            SetAllPoints = function() end,
+            SetSize = function() end,
+            SetPoint = function() end,
+            ClearAllPoints = function() end,
+            EnableMouse = function() end,
+            Show = function(self) self._shown = true end,
+            Hide = function(self) self._shown = false end,
+            CreateLine = function() return makeLineObj() end,
+            CreateTexture = function() return makeLineObj() end,
+            GetCenter = function() return 500, 500 end,
+            GetZoom = function() return 2 end,
+        }
+    end
+
+    local function makeFakeMap(mapID, w, h)
+        local canvas = makeFakeFrame()
+        canvas._w, canvas._h = w, h
+        local f = makeFakeFrame()
+        f.GetCanvas = function() return canvas end
+        f.GetMapID = function() return mapID end
+        f.ScrollContainer = { Child = canvas, GetCanvasScale = function() return 1 end }
+        return f
+    end
+
+    _G.CreateFrame = function() return makeFakeFrame() end
+    _G.WorldMapFrame = makeFakeMap(1429, 1002, 668)
+    _G.BattlefieldMapFrame = makeFakeMap(1429, 300, 200)
+    local mm = makeFakeFrame()
+    mm._w, mm._h = 140, 140
+    _G.Minimap = mm
+
+    local mmUpdateCount = 0
+    local origUpdateMinimap = ml.UpdateMinimap
+    ml.UpdateMinimap = function(self, ...)
+        mmUpdateCount = mmUpdateCount + 1
+        return origUpdateMinimap(self, ...)
+    end
+
+    local pos1 = { uiMapID = 1429, instanceID = 0, coordSpace = "map", x = 47.1, y = 39.1, mapX = 47.1, mapY = 39.1 }
+    local pos2 = { uiMapID = 1429, instanceID = 0, coordSpace = "map", x = 48.0, y = 40.5, mapX = 48.0, mapY = 40.5 }
+    local curPos = pos1
+    cap.GetPosition = function() return curPos end
+
+    local mainPts = {
+        { uiMapID = 1429, instanceID = 0, coordSpace = "map", x = 47.1, y = 39.1, mapX = 47.1, mapY = 39.1 },
+        { uiMapID = 1429, instanceID = 0, coordSpace = "map", x = 49.5, y = 42.0, mapX = 49.5, mapY = 42.0 },
+        { uiMapID = 1429, instanceID = 0, coordSpace = "map", x = 52.0, y = 45.0, mapX = 52.0, mapY = 45.0 },
+    }
+    local prevLegs = {
+        {
+            points = {
+                { uiMapID = 1429, instanceID = 0, coordSpace = "map", x = 52.0, y = 45.0, mapX = 52.0, mapY = 45.0 },
+                { uiMapID = 1429, instanceID = 0, coordSpace = "map", x = 56.0, y = 49.0, mapX = 56.0, mapY = 49.0 },
+            },
+        },
+    }
+
+    ml.objectiveAreas = nil
+    ml.suppressed = false
+    ml.isTravelPhase = false
+    ml.rawPoints = mainPts
+    ml.smoothPoints = mainPts
+    ml.smoothWorldPoints = mainPts
+    ml._wmRenderState = nil
+    ml._bfmRenderState = nil
+    ml._revision = (ml._revision or 0) + 1
+    ml:SetPreviewLegs(prevLegs, true)
+
+    local ok1, err1 = pcall(ml.RefreshNow, ml)
+    assertTrue(ok1, "196.1: RefreshNow with previewLegs & no objectiveAreas must not error (got " .. tostring(err1) .. ")")
+    assertTrue(countShownLines(ml.worldPreviewPool) > 0, "196.1: worldPreviewPool must show preview segments")
+    assertTrue(countShownLines(ml.battlefieldPreviewPool) > 0, "196.1: battlefieldPreviewPool must show preview segments")
+    assertTrue(countShownLines(ml.worldPool) > 0, "196.1: worldPool must render main route segments")
+    assertTrue(countShownLines(ml.battlefieldPool) > 0, "196.1: battlefieldPool must render main route segments")
+    assertTrue(mmUpdateCount == 1, "196.1: UpdateMinimap must run after WorldMap/BattlefieldMap updates")
+
+    local firstSeg = ml.minimapPool and ml.minimapPool[1]
+    local sx1, sy1 = firstSeg and firstSeg.line and firstSeg.line._sx, firstSeg and firstSeg.line and firstSeg.line._sy
+
+    -- Move player position and verify minimap lines update relative to new player position
+    curPos = pos2
+    ml._revision = (ml._revision or 0) + 1
+    local ok2, err2 = pcall(ml.RefreshNow, ml)
+    assertTrue(ok2, "196.2: RefreshNow after movement must not error (got " .. tostring(err2) .. ")")
+    assertTrue(mmUpdateCount == 2, "196.2: UpdateMinimap must run again on movement")
+    if sx1 ~= nil and sy1 ~= nil then
+        local firstSeg2 = ml.minimapPool and ml.minimapPool[1]
+        local sx2, sy2 = firstSeg2 and firstSeg2.line and firstSeg2.line._sx, firstSeg2 and firstSeg2.line and firstSeg2.line._sy
+        assertTrue(sx1 ~= sx2 or sy1 ~= sy2, "196.2: Minimap line endpoint must move when player moves")
+    end
+
+    -- Restore globals and MapLines state
+    ml.UpdateMinimap = origUpdateMinimap
+    _G.WorldMapFrame = savedWM
+    _G.BattlefieldMapFrame = savedBFM
+    _G.Minimap = savedMM
+    _G.CreateFrame = savedCreateFrame
+    cap.GetPosition = savedGetPos
+    ml.previewLegs = savedPreview
+    ml.objectiveAreas = savedAreas
+    ml.smoothPoints = savedSmooth
+    ml.smoothWorldPoints = savedSmoothW
+    ml.rawPoints = savedRaw
+    ml._wmRenderState = savedWMState
+    ml._bfmRenderState = savedBFMState
+    ml:ClearPreviewLegs(true)
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
