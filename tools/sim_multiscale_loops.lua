@@ -820,19 +820,36 @@ local function runScenario(spec)
             hearthUses = hearthUses + 1
             simHearthReadyAt = simElapsed + 1800
             snap.hearthReady = false
-            -- Detect bad intra-zone hearth burn while active/ready field work remained > 300y from bind
-            if snap.hearthBindPos and snap.position.uiMapID == snap.hearthBindPos.uiMapID then
-                local hasFarWork = false
+            -- Detect truly wasteful intra-zone hearth burn: destination is in the same zone as the bind,
+            -- and an active unfinished objective or completed turn-in > 300y from bind is left closer to
+            -- the player than to the inn with > 45s geodesic round-trip walkback loss.
+            if snap.hearthBindPos and snap.position.uiMapID == snap.hearthBindPos.uiMapID
+                and targetLoc and targetLoc.uiMapID == snap.hearthBindPos.uiMapID
+            then
+                local hasWastefulHearth = false
+                local nhSnap = nil
                 for _, other in ipairs(plan.orderedNodes) do
-                    if other ~= head and other.questID and (other.kind == "objective" or (other.kind == "turnin" and snap.activeQuests[other.questID] and snap.activeQuests[other.questID].isComplete)) then
+                    local aq = other and other.questID and snap.activeQuests and snap.activeQuests[other.questID]
+                    if other ~= head and aq and ((other.kind == "objective" and not aq.isComplete) or (other.kind == "turnin" and aq.isComplete == true)) then
                         local oLoc = bestNodeLoc(other, snap.position, snap)
                         if oLoc and oLoc.uiMapID == snap.hearthBindPos.uiMapID and distYards(oLoc, snap.hearthBindPos) > 300 then
-                            hasFarWork = true
-                            break
+                            if not nhSnap then
+                                nhSnap = {}
+                                for sk, sv in pairs(snap) do nhSnap[sk] = sv end
+                                nhSnap.hearthReady = false
+                            end
+                            local tOut = oracle:EstimateTravelSeconds(snap.hearthBindPos, oLoc, nhSnap) or 0
+                            local tBack = oracle:EstimateTravelSeconds(oLoc, targetLoc, nhSnap) or 0
+                            local tDirect = oracle:EstimateTravelSeconds(snap.position, oLoc, nhSnap) or 0
+                            local oppLoss = (tOut + tBack) - tDirect
+                            if oppLoss > 45 and tDirect < tOut then
+                                hasWastefulHearth = true
+                                break
+                            end
                         end
                     end
                 end
-                if hasFarWork then
+                if hasWastefulHearth then
                     badIntraZoneHearthCount = badIntraZoneHearthCount + 1
                 end
             end
