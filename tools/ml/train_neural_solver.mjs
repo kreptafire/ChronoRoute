@@ -11,6 +11,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
+import { CnhMacroOracle } from "../chrononav/cnh_macro_oracle.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CHRONO_ROOT = path.resolve(__dirname, "..", "..");
@@ -200,6 +201,7 @@ function parseCliFlags(argv) {
         workers: Math.min(24, Math.max(2, cpuCount - 4)),
         hours: 0,
         seed: 42,
+        unifiedCnh: false,
         envIn: null,
         weightsOut: WEIGHTS_OUT,
         metricsOut: DEFAULT_METRICS_OUT,
@@ -212,6 +214,7 @@ function parseCliFlags(argv) {
         else if (a.startsWith("--workers=")) out.workers = Math.max(1, Math.min(32, Number(a.slice(10)) || 24));
         else if (a.startsWith("--hours=")) out.hours = Math.max(0, Number(a.slice(8)) || 0);
         else if (a.startsWith("--seed=")) out.seed = Number(a.slice(7)) || 42;
+        else if (a === "--unified-cnh") out.unifiedCnh = true;
         else if (a.startsWith("--env-in=")) out.envIn = a.slice(9);
         else if (a.startsWith("--weights-out=")) out.weightsOut = a.slice(14);
         else if (a.startsWith("--metrics-out=")) out.metricsOut = a.slice(14);
@@ -366,8 +369,9 @@ function loadWorldEnv(envInPath = null) {
 
 // ---------- V8 Multi-Modal World Travel Engine (Fixed wx/wy, Known-FP Subgraph Dijkstra, Boats+Wait, Teleports) ----------
 class WorldTravelOracle {
-    constructor(env) {
+    constructor(env, opts = null) {
         this.env = env;
+        this.cnhOracle = (opts && opts.unifiedCnh) ? (opts.cnhInstance || new CnhMacroOracle([0, 1, 2991])) : null;
         this.geoIndex = new Map();
         this.geoMemo = new Map();
         this.fpByID = new Map();
@@ -498,6 +502,11 @@ class WorldTravelOracle {
         if (straight < 140 || straight > 9500) return straight;
         const inst = a.i ?? a.instanceID;
         const gInst = (inst === 2521) ? 2991 : inst;
+        if (this.cnhOracle && (gInst === 0 || gInst === 1 || gInst === 2991)) {
+            const cnhY = this.cnhOracle.estimateDistance(gInst, a, b);
+            if (cnhY === false) return Infinity;
+            if (typeof cnhY === "number" && cnhY > 0) return cnhY;
+        }
         const idx = this.geoIndex.get(gInst);
         if (!idx) return straight * 1.15;
 
@@ -3200,7 +3209,7 @@ class WorkerPool {
 
 function runWorkerLoop() {
     const env = loadWorldEnv(workerData.envPath);
-    const oracle = new WorldTravelOracle(env);
+    const oracle = new WorldTravelOracle(env, { unifiedCnh: workerData.unifiedCnh });
     const rngStub = makeRng(1);
     const macroModel = createModel(rngStub, N_MACRO_FEATURES, MACRO_H1, MACRO_H2);
     const microModel = createModel(rngStub, N_MICRO_FEATURES, MICRO_H1, MICRO_H2);
@@ -3356,10 +3365,11 @@ async function main() {
     }
 
     const env = loadWorldEnv(envFile);
-    const oracle = new WorldTravelOracle(env);
+    const oracle = new WorldTravelOracle(env, { unifiedCnh: flags.unifiedCnh });
+    if (flags.unifiedCnh) console.log("Unified CNH1 macro oracle ENABLED (Maps 0, 1, 2991 + exact walled-city/lift tiles).");
     console.log(`Loaded v4 world (${env.zones.length} zones, ${env.quests.length} quests, ${env.dungeons.length} dungeons, ${env.synergies.length} synergies, ${env.travel.flightNodes.length} FPs) in ${Date.now() - t0} ms.`);
 
-    const pool = new WorkerPool(flags.workers, { envPath: envFile });
+    const pool = new WorkerPool(flags.workers, { envPath: envFile, unifiedCnh: flags.unifiedCnh });
 
     try {
         // 1. Macro Supervised Warm-Start (22 -> 32 -> 16 -> 1)
