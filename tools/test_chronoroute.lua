@@ -33127,4 +33127,208 @@ do
     end
 end
 
+print("[Test 199] Indoor/building doorway routing, pinch bridges, and findNearestPoly no-hijack")
+do
+    local CR = _G.ChronoRoute
+    local cn = assert(CR and CR.ChronoNav, "ChronoNav required")
+
+    -- Wire offline base64+zlib decompression & load Map 0 Elwynn/SW tiles (matching Test 194)
+    local savedDataRoot = _G.ChronoNavData
+    local savedDecomp = cn._DecompressBase64Zlib
+    _G.strmatch = _G.strmatch or string.match
+    _G.strfind = _G.strfind or string.find
+    _G.strsub = _G.strsub or string.sub
+    _G.LibStub = _G.LibStub or CR._savedLibStub
+    local libDef = _G.LibStub and _G.LibStub("LibDeflate", true)
+    if not libDef and _G.LibStub then
+        local f = io.open("../LiteMount/Libs/LibDeflate/LibDeflate.lua", "r")
+        if f then
+            f:close()
+            dofile("../LiteMount/Libs/LibDeflate/LibDeflate.lua")
+            libDef = _G.LibStub("LibDeflate", true)
+        end
+    end
+    assertTrue(libDef ~= nil, "199: LibDeflate must load")
+    local b64chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local b64dec = {}
+    for i = 1, #b64chars do b64dec[b64chars:byte(i)] = i - 1 end
+    local function dec64(s)
+        local out, n, i = {}, #s, 1
+        while i <= n do
+            local a = b64dec[s:byte(i)] or 0
+            local b = b64dec[s:byte(i + 1)] or 0
+            local c = s:byte(i + 2)
+            local d = s:byte(i + 3)
+            out[#out + 1] = string.char(a * 4 + math.floor(b / 16))
+            if c and c ~= 61 then
+                local cv = b64dec[c] or 0
+                out[#out + 1] = string.char((b % 16) * 16 + math.floor(cv / 4))
+                if d and d ~= 61 then
+                    local dv = b64dec[d] or 0
+                    out[#out + 1] = string.char((cv % 4) * 64 + dv)
+                end
+            end
+            i = i + 4
+        end
+        return table.concat(out)
+    end
+    _G.ChronoNavData = {}
+    if cn.ClearDecoderCaches then cn.ClearDecoderCaches() end
+    if cn.ClearCache then cn.ClearCache() end
+    cn._DecompressBase64Zlib = function(b64)
+        local raw = dec64(b64)
+        return raw and libDef:DecompressZlib(raw)
+    end
+    assert(loadfile("Data/ChronoNav/Map0/Hierarchy_0.lua"))()
+    assert(loadfile("Data/ChronoNav/Map0/Tiles_0_2.lua"))() -- 30_48 Stormwind
+    assert(loadfile("Data/ChronoNav/Map0/Tiles_0_3.lua"))() -- 31_49 Goldshire
+    assert(loadfile("Data/ChronoNav/Map0/Tiles_0_4.lua"))() -- 32_48 Northshire Abbey
+
+    -- 199.1 Northshire Abbey Main Hall -> North Wing (z=nil and z=82)
+    local function checkAbbeyRoute(label, gz, maxYards, minX, maxX, minY, maxY)
+        local r = cn.Route(0, { x = -8909.4, y = -151.4, z = 82.3 }, { x = -8873.5, y = -184.4, z = gz })
+        assertEq(r and r.state, "ready", label .. ": expected state=ready")
+        assertTrue(r.yards < maxYards, label .. ": expected direct interior route < " .. maxYards .. " yd, got " .. tostring(r.yards))
+        for i = 1, #r.path do
+            local p = r.path[i]
+            assertTrue(p.x >= minX and p.x <= maxX and p.y >= minY and p.y <= maxY,
+                string.format("%s: wp[%d] (%.1f, %.1f) escaped Abbey interior bounds", label, i, p.x, p.y))
+            assertTrue(p.z >= 78 and p.z <= 86,
+                string.format("%s: wp[%d] z=%.1f not on Abbey floor [78,86]", label, i, p.z))
+        end
+    end
+    checkAbbeyRoute("199.1a Abbey->NorthWing(z=nil)", nil, 70, -8916, -8865, -192, -145)
+    checkAbbeyRoute("199.1b Abbey->NorthWing(z=82)",  82,  70, -8916, -8865, -192, -145)
+
+    -- 199.2 Northshire Abbey Far North & West wings (z=nil)
+    local rFarN = cn.Route(0, { x = -8909.4, y = -151.4, z = 82.3 }, { x = -8858.0, y = -187.0 })
+    assertEq(rFarN and rFarN.state, "ready", "199.2a Abbey->FarNorth(z=nil): expected state=ready")
+    assertTrue(rFarN.yards < 85, "199.2a Abbey->FarNorth(z=nil): expected yards < 85, got " .. tostring(rFarN.yards))
+    for i = 1, #rFarN.path do
+        local p = rFarN.path[i]
+        assertTrue(p.x >= -8916 and p.x <= -8850 and p.y >= -196 and p.y <= -145 and p.z >= 78 and p.z <= 86,
+            string.format("199.2a: wp[%d] (%.1f, %.1f, %.1f) left Abbey interior", i, p.x, p.y, p.z))
+    end
+
+    local rWest = cn.Route(0, { x = -8909.4, y = -151.4, z = 82.3 }, { x = -8914.0, y = -203.0 })
+    assertEq(rWest and rWest.state, "ready", "199.2b Abbey->WestWing(z=nil): expected state=ready")
+    assertTrue(rWest.yards < 80, "199.2b Abbey->WestWing(z=nil): expected yards < 80, got " .. tostring(rWest.yards))
+    for i = 1, #rWest.path do
+        local p = rWest.path[i]
+        assertTrue(p.x >= -8924 and p.x <= -8895 and p.y >= -212 and p.y <= -145 and p.z >= 78 and p.z <= 86,
+            string.format("199.2b: wp[%d] (%.1f, %.1f, %.1f) left Abbey interior", i, p.x, p.y, p.z))
+    end
+
+    -- 199.3 Goldshire Lion's Pride Inn upstairs (z=63.8)
+    local rInn = cn.Route(0, { x = -9464.0, y = 44.0, z = 56.6 }, { x = -9466.0, y = 9.0, z = 63.8 })
+    assertEq(rInn and rInn.state, "ready", "199.3 Goldshire Inn upstairs: expected state=ready")
+    local lastInn = rInn.path[#rInn.path]
+    assertTrue(lastInn and lastInn.z > 61, "199.3 Goldshire Inn upstairs: expected end z > 61, got " .. tostring(lastInn and lastInn.z))
+
+    -- 199.4 Stormwind Trade Square -> Bank & AH interiors
+    local function distXY(a, bx, by)
+        local dx, dy = a.x - bx, a.y - by
+        return math.sqrt(dx * dx + dy * dy)
+    end
+    local rBank = cn.Route(0, { x = -8833.0, y = 623.0, z = 94.0 }, { x = -8918.0, y = 624.0, z = 99.5 })
+    assertEq(rBank and rBank.state, "ready", "199.4a SW Trade->Bank: expected state=ready")
+    local dBank = distXY(rBank.path[#rBank.path], -8918.0, 624.0)
+    assertTrue(dBank <= 5.0, "199.4a SW Trade->Bank: expected end within 5 yd, got " .. string.format("%.2f", dBank))
+
+    local rAH = cn.Route(0, { x = -8833.0, y = 623.0, z = 94.0 }, { x = -8812.0, y = 659.0, z = 95.4 })
+    assertEq(rAH and rAH.state, "ready", "199.4b SW Trade->AH: expected state=ready")
+    local dAH = distXY(rAH.path[#rAH.path], -8812.0, 659.0)
+    assertTrue(dAH <= 5.0, "199.4b SW Trade->AH: expected end within 5 yd, got " .. string.format("%.2f", dAH))
+
+    -- 199.5 Synthetic shared-vertex pinch bridge & findNearestPoly no-hijack unit test
+    local savedGetTile = cn.GetTile
+    local savedGetHier = cn.GetHierarchy
+    local savedActiveHier = cn._activeHier
+    local xMin = cn.WORLD_HALF - (10 + 1) * cn.TILE_SIZE
+    local yMin = cn.WORLD_HALF - (10 + 1) * cn.TILE_SIZE
+
+    -- 199.5a Two quads sharing only vertex 3 at (xMin+10, yMin+10, 80) — zero shared edge neighbors
+    local pinchTile = {
+        key = "10_10",
+        xMin = xMin, yMin = yMin,
+        np = 2,
+        vx = { xMin + 0, xMin + 10, xMin + 10, xMin + 0, xMin + 20, xMin + 20, xMin + 10 },
+        vy = { yMin + 0, yMin + 0,  yMin + 10, yMin + 10, yMin + 10, yMin + 20, yMin + 20 },
+        vz = { 80, 80, 80, 80, 80, 80, 80 },
+        pArea = { 1, 1 },
+        pStart = { 1, 5 },
+        pCount = { 4, 4 },
+        pVerts = { 1, 2, 3, 4,  3, 5, 6, 7 },
+        pNbrs  = { 0, 0, 0, 0,  0, 0, 0, 0 },
+        cx = { xMin + 5, xMin + 15 },
+        cy = { yMin + 5, yMin + 15 },
+        cz = { 80, 80 },
+    }
+    -- 199.5b Overlapping room floor (z=80) + roof (z=95) at (xMin+10, yMin+10) + distant compMain poly at (xMin+35, yMin+10)
+    local hijackTile = {
+        key = "10_10",
+        xMin = xMin, yMin = yMin,
+        np = 3,
+        vx = {
+            xMin + 5,  xMin + 15, xMin + 15, xMin + 5,   -- floor (1..4) z=80
+            xMin + 5,  xMin + 15, xMin + 15, xMin + 5,   -- roof  (5..8) z=95
+            xMin + 30, xMin + 40, xMin + 40, xMin + 30,  -- distant compMain (9..12) z=80
+        },
+        vy = {
+            yMin + 5, yMin + 5, yMin + 15, yMin + 15,
+            yMin + 5, yMin + 5, yMin + 15, yMin + 15,
+            yMin + 5, yMin + 5, yMin + 15, yMin + 15,
+        },
+        vz = { 80, 80, 80, 80,  95, 95, 95, 95,  80, 80, 80, 80 },
+        pArea = { 1, 1, 1 },
+        pStart = { 1, 5, 9 },
+        pCount = { 4, 4, 4 },
+        pVerts = { 1, 2, 3, 4,  5, 6, 7, 8,  9, 10, 11, 12 },
+        pNbrs  = { 0, 0, 0, 0,  0, 0, 0, 0,  0,  0,  0,  0 },
+        cx = { xMin + 10, xMin + 10, xMin + 35 },
+        cy = { yMin + 10, yMin + 10, yMin + 10 },
+        cz = { 80, 95, 80 },
+    }
+    local fakeHier = {
+        _pComp = { [1] = 1 },
+        _mainCompId = 1,
+        tilePortals = { ["10_10"] = { 1 } },
+        pPoly = { [1] = 3 },
+    }
+
+    cn.GetTile = function(mapId)
+        if mapId == 9992 then return pinchTile end
+        if mapId == 9993 then return hijackTile end
+        return nil
+    end
+    cn.GetHierarchy = function(mapId)
+        if mapId == 9993 then return fakeHier end
+        return nil
+    end
+
+    local rPinch = cn.Route(9992, { x = xMin + 2, y = yMin + 2, z = 80 }, { x = xMin + 18, y = yMin + 18, z = 80 })
+    assertEq(rPinch and rPinch.state, "ready", "199.5a pinch bridge: expected state=ready")
+    local hitCorner = false
+    for i = 1, #rPinch.path do
+        local p = rPinch.path[i]
+        if math.abs(p.x - (xMin + 10)) < 0.2 and math.abs(p.y - (yMin + 10)) < 0.2 then
+            hitCorner = true
+            break
+        end
+    end
+    assertTrue(hitCorner, "199.5a pinch bridge: path must pass through exact shared corner vertex (10, 10)")
+
+    local rNoHijack = cn.Route(9993, { x = xMin + 10, y = yMin + 10, z = 80 }, { x = xMin + 10, y = yMin + 10 })
+    assertEq(rNoHijack and rNoHijack.state, "ready", "199.5b no-hijack: expected state=ready")
+    assertTrue(rNoHijack.yards < 1.0, "199.5b no-hijack: z=nil must stay at overlapping room floor instead of jumping 25 yd to compMain, got yards=" .. tostring(rNoHijack.yards))
+
+    cn.GetTile = savedGetTile
+    cn.GetHierarchy = savedGetHier
+    cn._activeHier = savedActiveHier
+    _G.ChronoNavData = savedDataRoot
+    cn._DecompressBase64Zlib = savedDecomp
+    if cn.ClearDecoderCaches then cn.ClearDecoderCaches() end
+    if cn.ClearCache then cn.ClearCache() end
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

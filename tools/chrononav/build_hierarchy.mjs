@@ -165,10 +165,88 @@ function buildTileGeomMeta(tile, centers) {
         }
         edgeMids[pi] = mids;
     }
-    return { polyRadius, edgeMids };
+    // Compute shared-vertex pinch bridges between disconnected initial components
+    let pinchNbrs = null;
+    if (np > 1) {
+        const comp = new Int32Array(np);
+        comp.fill(-1);
+        let cid = 0;
+        const q = [];
+        for (let pi = 0; pi < np; pi++) {
+            if (comp[pi] !== -1) continue;
+            comp[pi] = cid;
+            q.length = 0;
+            q.push(pi);
+            let qi = 0;
+            while (qi < q.length) {
+                const u = q[qi++];
+                const un = polys[u].n;
+                for (let ei = 0; ei < un.length; ei++) {
+                    const v = un[ei];
+                    if (v === NULL_NEIGHBOR || v >= 0x8000 || comp[v] !== -1) continue;
+                    comp[v] = cid;
+                    q.push(v);
+                }
+            }
+            cid++;
+        }
+        if (cid > 1) {
+            const v2p = new Map();
+            for (let pi = 0; pi < np; pi++) {
+                const pv = polys[pi].v;
+                for (let ei = 0; ei < pv.length; ei++) {
+                    const vi = pv[ei];
+                    const cur = v2p.get(vi);
+                    if (cur === undefined) {
+                        v2p.set(vi, pi);
+                    } else if (typeof cur === "number") {
+                        v2p.set(vi, [cur, pi]);
+                    } else {
+                        cur.push(pi);
+                    }
+                }
+            }
+            const addPinch = (a, b, mid) => {
+                if (!pinchNbrs) pinchNbrs = new Array(np).fill(null);
+                let list = pinchNbrs[a];
+                if (!list) {
+                    pinchNbrs[a] = [{ to: b, mid }];
+                    return;
+                }
+                for (let idx = 0; idx < list.length; idx++) {
+                    if (list[idx].to === b) return;
+                }
+                list.push({ to: b, mid });
+            };
+            for (const [vi, list] of v2p) {
+                if (typeof list === "number") continue;
+                let mid = null;
+                for (let i = 0; i < list.length - 1; i++) {
+                    const pA = list[i];
+                    const cA = comp[pA];
+                    for (let j = i + 1; j < list.length; j++) {
+                        const pB = list[j];
+                        if (cA !== comp[pB]) {
+                            if (!mid) {
+                                const vo = vi * 3;
+                                mid = [
+                                    tile.xMin + verts[vo] / QUANT_SCALE,
+                                    tile.yMin + verts[vo + 1] / QUANT_SCALE,
+                                    tile.zMin + verts[vo + 2] / QUANT_SCALE,
+                                ];
+                            }
+                            addPinch(pA, pB, mid);
+                            addPinch(pB, pA, mid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return { polyRadius, edgeMids, pinchNbrs };
 }
 
-function intraTileDijkstra(tile, centers, edgeMids, srcPoly, weights) {
+function intraTileDijkstra(tile, centers, edgeMids, pinchNbrs, srcPoly, weights) {
     const np = tile.polys.length;
     const dist = new Float64Array(np);
     dist.fill(Infinity);
@@ -196,11 +274,26 @@ function intraTileDijkstra(tile, centers, edgeMids, srcPoly, weights) {
                 heap.push(nd, v);
             }
         }
+        const pn = pinchNbrs && pinchNbrs[u];
+        if (pn) {
+            for (let i = 0; i < pn.length; i++) {
+                const { to: v, mid } = pn[i];
+                const vp = tile.polys[v];
+                const wv = weights[vp.area] ?? 1.0;
+                const d1 = Math.hypot(mid[0] - ux, mid[1] - uy, (mid[2] - uz) * 0.5);
+                const d2 = Math.hypot(centers[v * 3] - mid[0], centers[v * 3 + 1] - mid[1], (centers[v * 3 + 2] - mid[2]) * 0.5);
+                const nd = d + d1 * wu + d2 * wv;
+                if (nd < dist[v]) {
+                    dist[v] = nd;
+                    heap.push(nd, v);
+                }
+            }
+        }
     }
     return dist;
 }
 
-function intraTileDijkstraFromPoint(tile, centers, edgeMids, srcPoly, sx, sy, sz, weights) {
+function intraTileDijkstraFromPoint(tile, centers, edgeMids, pinchNbrs, srcPoly, sx, sy, sz, weights) {
     const np = tile.polys.length;
     const dist = new Float64Array(np);
     dist.fill(Infinity);
@@ -223,6 +316,21 @@ function intraTileDijkstraFromPoint(tile, centers, edgeMids, srcPoly, sx, sy, sz
             heap.push(nd, v);
         }
     }
+    const srcPn = pinchNbrs && pinchNbrs[srcPoly];
+    if (srcPn) {
+        for (let i = 0; i < srcPn.length; i++) {
+            const { to: v, mid } = srcPn[i];
+            const vp = tile.polys[v];
+            const wv = weights[vp.area] ?? 1.0;
+            const d1 = Math.hypot(mid[0] - sx, mid[1] - sy, (mid[2] - sz) * 0.5);
+            const d2 = Math.hypot(centers[v * 3] - mid[0], centers[v * 3 + 1] - mid[1], (centers[v * 3 + 2] - mid[2]) * 0.5);
+            const nd = d1 * wSrc + d2 * wv;
+            if (nd < dist[v]) {
+                dist[v] = nd;
+                heap.push(nd, v);
+            }
+        }
+    }
     while (heap.size > 0) {
         const [d, u] = heap.pop();
         if (d > dist[u]) continue;
@@ -242,6 +350,21 @@ function intraTileDijkstraFromPoint(tile, centers, edgeMids, srcPoly, sx, sy, sz
             if (nd < dist[v]) {
                 dist[v] = nd;
                 heap.push(nd, v);
+            }
+        }
+        const pn = pinchNbrs && pinchNbrs[u];
+        if (pn) {
+            for (let i = 0; i < pn.length; i++) {
+                const { to: v, mid } = pn[i];
+                const vp = tile.polys[v];
+                const wv = weights[vp.area] ?? 1.0;
+                const d1 = Math.hypot(mid[0] - ux, mid[1] - uy, (mid[2] - uz) * 0.5);
+                const d2 = Math.hypot(centers[v * 3] - mid[0], centers[v * 3 + 1] - mid[1], (centers[v * 3 + 2] - mid[2]) * 0.5);
+                const nd = d + d1 * wu + d2 * wv;
+                if (nd < dist[v]) {
+                    dist[v] = nd;
+                    heap.push(nd, v);
+                }
             }
         }
     }
@@ -412,7 +535,7 @@ function buildHierarchy(mapId) {
         if (pList.length < 2) continue;
         const tile = tiles.get(tk);
         const centers = tileCenters.get(tk);
-        const { polyRadius, edgeMids } = buildTileGeomMeta(tile, centers);
+        const { polyRadius, edgeMids, pinchNbrs } = buildTileGeomMeta(tile, centers);
         const uniqPolys = [...new Set(pList.map((pid) => portals[pid].poly))];
         const smallPolys = uniqPolys.filter((sp) => polyRadius[sp] <= LARGE_POLY_R);
         const largePortals = pList.filter((pid) => polyRadius[portals[pid].poly] > LARGE_POLY_R);
@@ -421,12 +544,12 @@ function buildHierarchy(mapId) {
         for (let si = 0; si < STYLE_NAMES.length; si++) {
             const weights = STYLE_COSTS[STYLE_NAMES[si]];
             const pMap = new Map();
-            for (const sp of smallPolys) pMap.set(sp, intraTileDijkstra(tile, centers, edgeMids, sp, weights));
+            for (const sp of smallPolys) pMap.set(sp, intraTileDijkstra(tile, centers, edgeMids, pinchNbrs, sp, weights));
             distByStyle[si] = pMap;
             const ptMap = new Map();
             for (const pid of largePortals) {
                 const pt = portals[pid];
-                ptMap.set(pid, intraTileDijkstraFromPoint(tile, centers, edgeMids, pt.poly, pt.x, pt.y, pt.z, weights));
+                ptMap.set(pid, intraTileDijkstraFromPoint(tile, centers, edgeMids, pinchNbrs, pt.poly, pt.x, pt.y, pt.z, weights));
             }
             portalDistByStyle[si] = ptMap;
         }

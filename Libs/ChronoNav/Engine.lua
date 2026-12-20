@@ -275,6 +275,81 @@ local function ensureTileComps(tile, hier)
                 compSize[cid] = qn
             end
         end
+        -- Bridge exact shared-vertex doorway pinches between disconnected initial components
+        local pVerts = tile.pVerts
+        if cid > 1 and pVerts then
+            local v2p = {}
+            for pi = 1, np do
+                local st, k = pStart[pi], pCount[pi]
+                for j = 0, k - 1 do
+                    local vi = pVerts[st + j]
+                    local cur = v2p[vi]
+                    if not cur then
+                        v2p[vi] = pi
+                    elseif type(cur) == "number" then
+                        v2p[vi] = { cur, pi }
+                    else
+                        cur[#cur + 1] = pi
+                    end
+                end
+            end
+            local par = {}
+            for c = 1, cid do par[c] = c end
+            local function find(x)
+                while par[x] ~= x do
+                    par[x] = par[par[x]]
+                    x = par[x]
+                end
+                return x
+            end
+            local pinchNbrs = nil
+            local mergedAny = false
+            local function addPinch(a, b, vi)
+                local la = pinchNbrs[a]
+                if la then
+                    for idx = 1, #la, 2 do
+                        if la[idx] == b then return end
+                    end
+                    la[#la + 1] = b
+                    la[#la + 1] = vi
+                else
+                    pinchNbrs[a] = { b, vi }
+                end
+            end
+            for vi, list in pairs(v2p) do
+                if type(list) == "table" then
+                    local ln = #list
+                    for i = 1, ln - 1 do
+                        local pA = list[i]
+                        local cA = compId[pA]
+                        for j = i + 1, ln do
+                            local pB = list[j]
+                            local cB = compId[pB]
+                            if cA ~= cB then
+                                if not pinchNbrs then pinchNbrs = {} end
+                                addPinch(pA, pB, vi)
+                                addPinch(pB, pA, vi)
+                                local rA, rB = find(cA), find(cB)
+                                if rA ~= rB then
+                                    par[rA] = rB
+                                    mergedAny = true
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            if mergedAny then
+                local newSize = {}
+                for pi = 1, np do
+                    local r = find(compId[pi])
+                    compId[pi] = r
+                    newSize[r] = (newSize[r] or 0) + 1
+                end
+                compSize = newSize
+                tile._pinchNbrs = pinchNbrs
+            end
+        end
         tile._compId = compId
         tile._compSize = compSize
     end
@@ -371,7 +446,7 @@ local function findNearestPoly(tile, x, y, z, maxZDist, hier)
             local pi = cands[i]
             local score = cands[i + 1]
             local cid = compId[pi]
-            if cid then
+            if cid and score <= 7.0 then
                 if compMain and compMain[cid] then
                     score = score - 1000
                 elseif compPortals and (compPortals[cid] or 0) > 0 then
@@ -460,6 +535,16 @@ local function getSharedPortal(tile, polyA, polyB)
             return bx, by, bz, ax, ay, az
         end
     end
+    local pn = tile._pinchNbrs and tile._pinchNbrs[polyA]
+    if pn then
+        for j = 1, #pn, 2 do
+            if pn[j] == polyB then
+                local vi = pn[j + 1]
+                local px, py, pz = vx[vi], vy[vi], vz[vi]
+                return px, py, pz, px, py, pz
+            end
+        end
+    end
     local px, py, pz = tile.cx[polyB], tile.cy[polyB], tile.cz[polyB]
     return px, py, pz, px, py, pz
 end
@@ -546,8 +631,10 @@ local function localAStar(tile, srcPoly, dstPoly, weights, minW, work)
     if srcPoly == dstPoly then
         return { srcPoly }, 0, 1
     end
+    if not tile._compId then ensureTileComps(tile, nil) end
     local cx, cy, cz = tile.cx, tile.cy, tile.cz
     local pStart, pCount, pNbrs, pArea = tile.pStart, tile.pCount, tile.pNbrs, tile.pArea
+    local pinchNbrs = tile._pinchNbrs
     local gx, gy = cx[dstPoly], cy[dstPoly]
     local hScale = minW or 0.5
 
@@ -638,6 +725,37 @@ local function localAStar(tile, srcPoly, dstPoly, weights, minW, work)
                     end
                 end
             end
+            local pn = pinchNbrs and pinchNbrs[u]
+            if pn then
+                for j = 1, #pn, 2 do
+                    local v = pn[j]
+                    if v > 0 and closed[v] ~= stamp then
+                        local wv = weights[pArea[v]] or 1.0
+                        local sx, sy, sz = cx[v] - ux, cy[v] - uy, (cz[v] - uz) * 0.5
+                        local nd = gu + sqrt(sx * sx + sy * sy + sz * sz) * (wu + wv) * 0.5
+                        if seen[v] ~= stamp or nd < gScore[v] then
+                            seen[v] = stamp
+                            gScore[v] = nd
+                            parent[v] = u
+                            local hx, hy = cx[v] - gx, cy[v] - gy
+                            local fk = nd + sqrt(hx * hx + hy * hy) * hScale
+                            hn = hn + 1
+                            local n = hn
+                            hk[n] = fk
+                            hv[n] = v
+                            while n > 1 do
+                                local p = floor(n * 0.5)
+                                if hk[p] <= fk then break end
+                                hk[n] = hk[p]
+                                hv[n] = hv[p]
+                                n = p
+                            end
+                            hk[n] = fk
+                            hv[n] = v
+                        end
+                    end
+                end
+            end
         end
     end
     return nil, huge, exp
@@ -694,8 +812,10 @@ local function connectEndpointToPortals(world, tile, srcPoly, sx, sy, sz, weight
     local byPoly, nUnique = getTilePortalPolyIndex(hier, tile.key, portalList)
     local hpx, hpy, hpz = hier.px, hier.py, hier.pz
 
+    if not tile._compId then ensureTileComps(tile, nil) end
     local cx, cy, cz = tile.cx, tile.cy, tile.cz
     local pStart, pCount, pNbrs, pArea = tile.pStart, tile.pCount, tile.pNbrs, tile.pArea
+    local pinchNbrs = tile._pinchNbrs
 
     _epStamp = _epStamp + 1
     local stamp = _epStamp
@@ -782,6 +902,32 @@ local function connectEndpointToPortals(world, tile, srcPoly, sx, sy, sz, weight
                         end
                         hk[n] = nd
                         hv[n] = v
+                    end
+                end
+            end
+            local pn = pinchNbrs and pinchNbrs[u]
+            if pn then
+                for j = 1, #pn, 2 do
+                    local v = pn[j]
+                    if v > 0 and closed[v] ~= stamp then
+                        local wv = weights[pArea[v]] or 1.0
+                        local sdx, sdy, sdz = cx[v] - ux, cy[v] - uy, (cz[v] - uz) * 0.5
+                        local nd = d + sqrt(sdx * sdx + sdy * sdy + sdz * sdz) * (wu + wv) * 0.5
+                        if seen[v] ~= stamp or nd < dist[v] then
+                            seen[v] = stamp
+                            dist[v] = nd
+                            hn = hn + 1
+                            local n = hn
+                            while n > 1 do
+                                local p = floor(n * 0.5)
+                                if hk[p] <= nd then break end
+                                hk[n] = hk[p]
+                                hv[n] = hv[p]
+                                n = p
+                            end
+                            hk[n] = nd
+                            hv[n] = v
+                        end
                     end
                 end
             end
@@ -2040,7 +2186,7 @@ function ChronoNav.EstimateDistance(world, from, to, options, work)
         return false, meta
     end
 
-    local maxExp = (options and options.maxExpansions) or 4000
+    local maxExp = (options and options.maxExpansions) or 8000
     local chain, _, portalExp, capped = runCrossTileALT(hier, styleIdx, sCosts, gCosts, sx, sy, gx, gy, work, maxExp)
     if chain then
         local yards, geomYards = measureChainTravelYards(hier, chain, sRawDist, gRawDist, waterWalk, aq)

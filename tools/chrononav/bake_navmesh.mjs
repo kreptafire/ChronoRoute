@@ -1,5 +1,5 @@
 // Parallel single-tile-per-ADT Recast 3D NavMesh baker for ChronoNav (clean-room, zero GPL).
-// Uses recast-navigation WASM (zlib/MIT) at 768×768 voxels per 533.33 yd ADT (cs = 0.694 yd, ch = 0.25 yd).
+// Uses recast-navigation WASM (zlib/MIT) at 1024×1024 voxels per 533.33 yd ADT (cs = 0.521 yd, ch = 0.25 yd).
 // Single heightfield per ADT eliminates all internal sub-tile seams; Recast produces exact intra-tile adjacency.
 //
 // Usage:
@@ -65,21 +65,21 @@ const __filename = fileURLToPath(import.meta.url);
 const OUT_ROOT = path.join(path.dirname(__filename), "out", "tiles");
 
 // Single-tile-per-ADT Recast config (6× finer horizontally, 8× finer vertically than APR)
-const TILE_VOXELS = 768; // 768×768 interior voxels per 533.33 yd ADT tile
-const CS = TILE_SIZE / TILE_VOXELS; // 0.694444 yd
+const TILE_VOXELS = 1024; // 1024×1024 interior voxels per 533.33 yd ADT tile
+const CS = TILE_SIZE / TILE_VOXELS; // 0.520833 yd
 const CH = 0.25; // 0.25 yd vertical resolution
-const BORDER_VOXELS = 4; // 2.78 yd neighbor overlap margin
+const BORDER_VOXELS = 4; // 2.08 yd neighbor overlap margin
 const BORDER_WORLD = BORDER_VOXELS * CS;
 const WALKABLE_SLOPE_DEG = 55;
 const COS_MAX_SLOPE = Math.cos((WALKABLE_SLOPE_DEG * Math.PI) / 180);
 const COS_ROUGH_SLOPE = Math.cos((38 * Math.PI) / 180);
 const WALKABLE_HEIGHT = 8; // 2.0 yd headroom
 const WALKABLE_CLIMB = 4; // 1.0 yd step height
-const WALKABLE_RADIUS = 1; // 0.69 yd agent radius (keeps narrow doorways open!)
+const WALKABLE_RADIUS = 1; // 0.52 yd agent radius (keeps narrow doorways & stairs open!)
 const MAX_EDGE_LEN = 0; // Unlimited edge length on flat plains (huge poly count & size win!)
-const MAX_SIMP_ERROR = 1.8; // voxels
-const MIN_REGION_AREA = 16; // 16 cells²
-const MERGE_REGION_AREA = 40;
+const MAX_SIMP_ERROR = 3.2; // voxels (~1.67 yd)
+const MIN_REGION_AREA = 36; // 36 cells² (~9.8 yd²)
+const MERGE_REGION_AREA = 96; // 96 cells² (~26.0 yd²)
 
 // Detect harmful liquids (magma / slime) via common WoW LiquidType IDs
 function isHarmfulLiquid(liquidType) {
