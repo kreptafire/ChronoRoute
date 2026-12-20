@@ -390,6 +390,7 @@ function ChronoNav.GetTile(mapId, tx, ty, work)
     local m = getMapTable(mapId)
     local raw = nil
     if m and m.tiles then
+        if type(work) == "function" then work() end
         local b64 = m.tiles[tx .. "_" .. ty]
         if type(b64) == "string" then
             raw = decompressPayload(b64)
@@ -423,6 +424,7 @@ function ChronoNav.GetTile(mapId, tx, ty, work)
         local oldK = table.remove(tileOrder, oldestIdx)
         if oldK then tileCache[oldK] = nil end
     end
+    if type(work) == "function" then work() end
     return tile
 end
 

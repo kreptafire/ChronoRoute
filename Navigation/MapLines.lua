@@ -72,6 +72,7 @@ MapLines.AREA_FILL_SECONDARY_COLOR = { 0.96, 0.72, 0.06, 0.18 }
 MapLines.AREA_FILL_MINIMAP_PRIMARY_COLOR = { 1.00, 0.74, 0.04, 0.16 }
 MapLines.AREA_FILL_MINIMAP_SECONDARY_COLOR = { 0.96, 0.72, 0.06, 0.10 }
 MapLines.FILL_SCANLINES_WORLD = 32
+MapLines.FILL_SCANLINES_BATTLEFIELD = 14
 MapLines.FILL_SCANLINES_MINIMAP = 16
 MapLines.AREA_BRANCH_COLOR = { 1.00, 0.82, 0.20, 0.65 }
 MapLines.PREVIEW_LEG_COLOR = { 0.98, 0.84, 0.36, 0.56 }
@@ -123,13 +124,25 @@ function MapLines:BeginBatch()
     self._batchDepth = (self._batchDepth or 0) + 1
 end
 
-function MapLines:EndBatch()
+function MapLines:EndBatch(deferIfBusy)
     local d = (self._batchDepth or 0) - 1
     if d < 0 then d = 0 end
     self._batchDepth = d
     if d == 0 and self._batchDirty then
         self._batchDirty = false
-        self:RefreshNow()
+        if deferIfBusy == true and _G.C_Timer and type(_G.C_Timer.After) == "function"
+            and CR.BackgroundScheduler and CR.BackgroundScheduler._onUpdateActive
+        then
+            if not self._deferredRefreshPending then
+                self._deferredRefreshPending = true
+                _G.C_Timer.After(0, function()
+                    self._deferredRefreshPending = nil
+                    self:RefreshNow()
+                end)
+            end
+        else
+            self:RefreshNow()
+        end
     end
 end
 
@@ -1924,7 +1937,8 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
                     -- Pass 0: Light translucent gold interior fill (ARTWORK sublayer -2 underneath OVERLAY borders)
                     if fillPool then
                         local fillColor = area.isPrimary and self.AREA_FILL_PRIMARY_COLOR or self.AREA_FILL_SECONDARY_COLOR
-                        usedFill = FillPolygonRect(fillPool, container, usedFill, _projX, _projY, n, w, h, fillColor, self.FILL_SCANLINES_WORLD)
+                        local fillLines = (lineField == "battlefieldLineFrame") and (self.FILL_SCANLINES_BATTLEFIELD or 14) or self.FILL_SCANLINES_WORLD
+                        usedFill = FillPolygonRect(fillPool, container, usedFill, _projX, _projY, n, w, h, fillColor, fillLines)
                     end
 
                     -- Pass 1: Soft outer gold halo

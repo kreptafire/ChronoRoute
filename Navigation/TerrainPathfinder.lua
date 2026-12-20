@@ -1447,6 +1447,9 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
     -- Cap synchronous initial slice and honor live BackgroundScheduler pacing
     local sched = CR.BackgroundScheduler
     if sched and sched._onUpdateActive and sched.AcquireSlice then
+        if CR.EventBus and CR.EventBus._inDispatchPlan == true then
+            return true
+        end
         local canSync, syncBudget = sched:AcquireSlice("terrain", math.min(2.0, self.BUDGET_MS))
         if canSync then
             self:StepActiveJob(syncBudget)
@@ -2006,12 +2009,7 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
 
     if queued > 0 and #self.branchQueue > 0 and not self.activeJob then
         local sched = CR.BackgroundScheduler
-        if sched and sched._onUpdateActive and sched.AcquireSlice then
-            local canSync, syncBudget = sched:AcquireSlice("terrain_branch", math.min(1.5, self.BRANCH_BUDGET_MS))
-            if canSync then
-                self:StepBranchJob(syncBudget)
-            end
-        else
+        if not (sched and sched._onUpdateActive) then
             self:StepBranchJob(self.SYNC_FIRST_SLICE_MS or self.BRANCH_BUDGET_MS)
         end
     end
@@ -2099,12 +2097,7 @@ function TerrainPathfinder:RequestPreviewChainPaths(legs, snapshot, onLegReady)
 
     if queued > 0 and not self.activeJob then
         local sched = CR.BackgroundScheduler
-        if sched and sched._onUpdateActive and sched.AcquireSlice then
-            local canSync, syncBudget = sched:AcquireSlice("terrain_branch", math.min(1.5, self.BRANCH_BUDGET_MS))
-            if canSync then
-                self:StepBranchJob(syncBudget)
-            end
-        else
+        if not (sched and sched._onUpdateActive) then
             self:StepBranchJob(self.SYNC_FIRST_SLICE_MS or self.BRANCH_BUDGET_MS)
         end
     end
@@ -2193,9 +2186,11 @@ function TerrainPathfinder:RequestOverlayPath(fromPos, toPos, snapshot, onReady)
         if not self.activeJob then
             local sched = CR.BackgroundScheduler
             if sched and sched._onUpdateActive and sched.AcquireSlice then
-                local canSync, syncBudget = sched:AcquireSlice("terrain", math.min(2.0, self.BUDGET_MS))
-                if canSync then
-                    self:StepBranchJob(syncBudget)
+                if not (CR.EventBus and CR.EventBus._inDispatchPlan == true) then
+                    local canSync, syncBudget = sched:AcquireSlice("terrain", math.min(2.0, self.BUDGET_MS))
+                    if canSync then
+                        self:StepBranchJob(syncBudget)
+                    end
                 end
             else
                 self:StepBranchJob(self.SYNC_FIRST_SLICE_MS or self.BUDGET_MS)

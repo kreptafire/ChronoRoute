@@ -704,6 +704,7 @@ function EventBus:SyncLiveAreaOverlap(pos, opts)
 end
 
 function EventBus:DispatchPlan(plan, snapshot, opts)
+    self._inDispatchPlan = true
     local prof = CR.Profiler
     local dt0, dm0 = prof and prof:Begin("EventBus:DispatchPlan")
     local dr = CR.Automation and CR.Automation.DeathRouting
@@ -1540,9 +1541,10 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         then
             local previewReqs = {}
             local prevPos = steerPos
+            local wPlayerPrev = (net and net.ToWorldPos and net:ToWorldPos(snapshot.position)) or snapshot.position
             local maxScan = math.min(#plan.orderedNodes, 12)
             for idx = 2, maxScan do
-                if #previewReqs >= 6 then break end
+                if #previewReqs >= 3 then break end
                 local node = plan.orderedNodes[idx]
                 local loc = node and PrimaryLoc(node, plan, snapshot) or nil
                 if loc then
@@ -1551,7 +1553,13 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                     if wPrev and wLoc and type(wPrev.x) == "number" and type(wLoc.x) == "number" then
                         local pInst = wPrev.instanceID or curInst
                         local lInst = wLoc.instanceID or curInst
-                        if pInst == curInst and lInst == curInst then
+                        local withinPlayerCap = true
+                        if wPlayerPrev and type(wPlayerPrev.x) == "number" and type(wPlayerPrev.y) == "number" then
+                            local dxP = wLoc.x - wPlayerPrev.x
+                            local dyP = wLoc.y - wPlayerPrev.y
+                            withinPlayerCap = (dxP * dxP + dyP * dyP) <= (900 * 900)
+                        end
+                        if pInst == curInst and lInst == curInst and withinPlayerCap then
                             local dx = wLoc.x - wPrev.x
                             local dy = wLoc.y - wPrev.y
                             if (dx * dx + dy * dy) >= 625 then
@@ -1569,6 +1577,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
             end
             if #previewReqs > 0 then
                 local previewLegs = {}
+                local inSyncPreviewSetup = true
                 tpNav:RequestPreviewChainPaths(previewReqs, snapshot, function(legIdx, smartPts)
                     if (_G.UnitOnTaxi and _G.UnitOnTaxi("player") == true) or (CR.lastSnapshot and CR.lastSnapshot.onTaxi == true) then
                         return
@@ -1577,17 +1586,22 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                         return
                     end
                     previewLegs[legIdx] = { points = smartPts }
-                    if CR.Navigation.MapLines and CR.Navigation.MapLines.SetPreviewLegs then
+                    if not inSyncPreviewSetup and CR.Navigation.MapLines and CR.Navigation.MapLines.SetPreviewLegs then
                         CR.Navigation.MapLines:SetPreviewLegs(previewLegs)
                     end
                 end)
+                inSyncPreviewSetup = false
+                if next(previewLegs) ~= nil and CR.Navigation.MapLines and CR.Navigation.MapLines.SetPreviewLegs then
+                    CR.Navigation.MapLines:SetPreviewLegs(previewLegs, true)
+                end
             elseif CR.Navigation.MapLines and CR.Navigation.MapLines.ClearPreviewLegs then
                 CR.Navigation.MapLines:ClearPreviewLegs(true)
             end
         elseif CR.Navigation.MapLines and CR.Navigation.MapLines.ClearPreviewLegs then
             CR.Navigation.MapLines:ClearPreviewLegs(true)
         end
-        if mlBatch and mlBatch.EndBatch then mlBatch:EndBatch() end
+        local deferBatch = (dt0 ~= nil and ((CR.ClockMs() - dt0) >= 3.5)) or false
+        if mlBatch and mlBatch.EndBatch then mlBatch:EndBatch(deferBatch) end
     else
         CR.lastNearbyPickups = nil
         CR.lastMediumTermPickup = nil
@@ -1615,9 +1629,12 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
     CR.activeJourney = journey
     CR.activeLegIdx = activeLegIdx
     if CR.Config and CR.Config.SaveCommittedPlan and plan and plan.modeSignature and not plan.noDungeonSelected then
-        CR.Config:SaveCommittedPlan(plan)
-        if self.SaveSessionState then
+        if self.ScheduleSessionSave then
+            self:ScheduleSessionSave(1.5)
+        elseif self.SaveSessionState then
             self:SaveSessionState()
+        else
+            CR.Config:SaveCommittedPlan(plan)
         end
     end
     if CR.UI.TrackerDock and CR.UI.TrackerDock.Refresh then
@@ -1635,6 +1652,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
     if self.activeJob == nil and not self._stageInFlight and not self._finishPlanPending and self._calcInFlight and NotifyCalculatingProgress then
         NotifyCalculatingProgress(false, 1.0)
     end
+    self._inDispatchPlan = false
     if prof and dt0 then
         prof:End("EventBus:DispatchPlan", dt0, dm0, self.lastReason)
     end
@@ -1642,7 +1660,24 @@ end
 
 local FinalizeSolvedPlan
 
+function EventBus:ScheduleSessionSave(delay)
+    local sched = CR.BackgroundScheduler
+    if sched and sched._onUpdateActive and _G.C_Timer and type(_G.C_Timer.After) == "function" then
+        if self._sessionSavePending then return end
+        self._sessionSavePending = true
+        _G.C_Timer.After(delay or 1.5, function()
+            if not self._sessionSavePending then return end
+            self._sessionSavePending = nil
+            self:SaveSessionState()
+        end)
+        return
+    end
+    self._sessionSavePending = nil
+    self:SaveSessionState()
+end
+
 function EventBus:SaveSessionState()
+    self._sessionSavePending = nil
     if not CR.Config or not CR.Config.SaveSessionState then return end
     CR.Config:Init()
     local plan = CR.currentPlan
@@ -2783,9 +2818,6 @@ function EventBus:TryIncrementalPlanAdvance(event, questID, liveActive)
         if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.InvalidateCache then
             CR.Navigation.ObjectiveAreaGuidance:InvalidateCache()
         end
-        if CR.Config and CR.Config.SaveCommittedPlan and plan.modeSignature then
-            CR.Config:SaveCommittedPlan(plan)
-        end
         self:DispatchPlan(plan, snap)
         self:MarkDirty("hub_batch_consistency", false, 1.8, true)
         return true
@@ -2869,9 +2901,6 @@ function EventBus:TryIncrementalPlanAdvance(event, questID, liveActive)
     end
         if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.InvalidateCache then
             CR.Navigation.ObjectiveAreaGuidance:InvalidateCache()
-        end
-        if CR.Config and CR.Config.SaveCommittedPlan and plan.modeSignature then
-            CR.Config:SaveCommittedPlan(plan)
         end
         self:DispatchPlan(plan, snap)
         self:MarkDirty("area_step_consistency", false, 2.0, true)

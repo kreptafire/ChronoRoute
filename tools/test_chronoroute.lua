@@ -32986,4 +32986,145 @@ do
     vr._serviceOverride = savedServiceOverride
 end
 
+print("[Test 198] Quest-completion frame hitch fixes: defer pathfinding in DispatchPlan, Decoder cold-tile yields, MapLines deferred EndBatch & Battlefield scanlines, debounced session save")
+do
+    local eb = CR.EventBus
+    local tp = CR.Navigation.TerrainPathfinder
+    local ml = CR.Navigation.MapLines
+    local cn = _G.ChronoNav
+    local sched = CR.BackgroundScheduler
+    local cfg = CR.Config
+
+    local savedOnUpdate = sched and sched._onUpdateActive
+    local savedInDispatch = eb._inDispatchPlan
+    local savedCTimer = _G.C_Timer
+    local savedStepActive = tp.StepActiveJob
+    local savedStepBranch = tp.StepBranchJob
+    local savedActiveJob = tp.activeJob
+    local savedBranchQueue = tp.branchQueue
+    local savedActiveBranch = tp.activeBranchJob
+    local savedIsAvail = tp.IsAvailable
+    local savedRefreshNow = ml.RefreshNow
+    local savedBatchDepth = ml._batchDepth
+    local savedBatchDirty = ml._batchDirty
+    local savedDefRefresh = ml._deferredRefreshPending
+    local savedSaveCommitted = cfg.SaveCommittedPlan
+    local savedSaveSession = eb.SaveSessionState
+    local savedSavePending = eb._sessionSavePending
+    local savedData = _G.ChronoNavData
+    local savedDecode = cn and cn.DecodeCNV3
+
+    -- 1. Live DispatchPlan must enqueue RequestPath / RequestSecondaryBranchPaths / RequestOverlayPath / RequestPreviewChainPaths without synchronous Step* calls
+    local stepActiveCalls, stepBranchCalls = 0, 0
+    tp.StepActiveJob = function() stepActiveCalls = stepActiveCalls + 1; return true end
+    tp.StepBranchJob = function() stepBranchCalls = stepBranchCalls + 1; return true end
+    tp.activeJob = nil
+    tp.activeBranchJob = nil
+    tp.branchQueue = {}
+    tp.IsAvailable = function() return true end
+    if sched then sched._onUpdateActive = true end
+    eb._inDispatchPlan = true
+
+    local pA = { uiMapID = 1429, instanceID = 0, coordSpace = "world", x = -8900, y = -130 }
+    local pB = { uiMapID = 1429, instanceID = 0, coordSpace = "world", x = -8700, y = 40 }
+    local snap198 = { faction = "Alliance", level = 4, position = pA }
+
+    tp:RequestPath(pA, pB, snap198, {}, function() end)
+    assertEq(stepActiveCalls, 0, "198.1a: RequestPath must not run synchronous StepActiveJob inside live DispatchPlan")
+    tp.activeJob = nil
+    tp:RequestSecondaryBranchPaths(pA, {
+        { isPrimary = true, center = pA },
+        { isPrimary = false, center = pB, outline = { pA, pB, { uiMapID = 1429, instanceID = 0, coordSpace = "world", x = -8750, y = 90 } } },
+    }, snap198, function() end)
+    tp:RequestOverlayPath(pA, pB, snap198, function() end)
+    tp:RequestPreviewChainPaths({ { idx = 1, fromPos = pA, toPos = pB, instanceID = 0 } }, snap198, function() end)
+    assertEq(stepBranchCalls, 0, "198.1b: branch/overlay/preview requests must not run synchronous StepBranchJob when _onUpdateActive=true")
+
+    -- 2. ChronoNav.GetTile yields before AND after cold tile decode
+    if cn and cn.GetTile then
+        local fakeTile = { np = 0, nv = 0 }
+        _G.ChronoNavData = {
+            [9991] = {
+                tiles = { ["10_10"] = true },
+                GetRawTile = function() return "RAW" end,
+                hierarchy = "H",
+            },
+        }
+        cn.DecodeCNV3 = function() return fakeTile end
+        if cn.ClearDecoderCaches then cn.ClearDecoderCaches() end
+        local workCalls = 0
+        local workFn = function() workCalls = workCalls + 1 end
+        local got = cn.GetTile(9991, 10, 10, workFn)
+        assertTrue(got == fakeTile, "198.2a: GetTile must return decoded tile")
+        assertTrue(workCalls == 2, "198.2b: GetTile must call work() before and after cold tile decode (got " .. tostring(workCalls) .. ")")
+        -- Cached hit must not call work()
+        workCalls = 0
+        cn.GetTile(9991, 10, 10, workFn)
+        assertEq(workCalls, 0, "198.2c: Cached GetTile hit must not invoke extra work() yields")
+    end
+
+    -- 3. MapLines:EndBatch(true) defers RefreshNow via C_Timer.After(0) when _onUpdateActive=true, and Battlefield uses FILL_SCANLINES_BATTLEFIELD
+    assertEq(ml.FILL_SCANLINES_BATTLEFIELD, 14, "198.3a: FILL_SCANLINES_BATTLEFIELD must be 14")
+    local queuedTimers = {}
+    _G.C_Timer = {
+        After = function(delay, fn)
+            queuedTimers[#queuedTimers + 1] = { delay = delay, fn = fn }
+        end,
+    }
+    local refreshCalls = 0
+    ml.RefreshNow = function() refreshCalls = refreshCalls + 1 end
+    ml._batchDepth = 0
+    ml._batchDirty = false
+    ml._deferredRefreshPending = nil
+    ml:BeginBatch()
+    ml._batchDirty = true
+    ml:EndBatch(true)
+    assertEq(refreshCalls, 0, "198.3b: EndBatch(true) must defer RefreshNow when _onUpdateActive=true")
+    assertEq(#queuedTimers, 1, "198.3b: EndBatch(true) must schedule one C_Timer.After(0) callback")
+    assertEq(queuedTimers[1].delay, 0, "198.3b: deferred refresh delay must be 0")
+    queuedTimers[1].fn()
+    assertEq(refreshCalls, 1, "198.3c: deferred callback runs RefreshNow exactly once")
+
+    -- 4. ScheduleSessionSave debounces saves during live play, flushes synchronously on direct SaveSessionState / non-live
+    queuedTimers = {}
+    local saveCalls = 0
+    eb.SaveSessionState = function(self)
+        self._sessionSavePending = nil
+        saveCalls = saveCalls + 1
+    end
+    eb._sessionSavePending = nil
+    eb:ScheduleSessionSave(1.5)
+    eb:ScheduleSessionSave(1.5)
+    assertEq(saveCalls, 0, "198.4a: live ScheduleSessionSave must defer synchronous save")
+    assertEq(#queuedTimers, 1, "198.4b: repeated ScheduleSessionSave calls must coalesce into one timer")
+    queuedTimers[1].fn()
+    assertEq(saveCalls, 1, "198.4c: timer fires SaveSessionState once")
+    if sched then sched._onUpdateActive = false end
+    eb:ScheduleSessionSave(1.5)
+    assertEq(saveCalls, 2, "198.4d: non-live ScheduleSessionSave runs synchronously")
+
+    -- Restore globals and state
+    if sched then sched._onUpdateActive = savedOnUpdate end
+    eb._inDispatchPlan = savedInDispatch
+    _G.C_Timer = savedCTimer
+    tp.StepActiveJob = savedStepActive
+    tp.StepBranchJob = savedStepBranch
+    tp.activeJob = savedActiveJob
+    tp.branchQueue = savedBranchQueue
+    tp.activeBranchJob = savedActiveBranch
+    tp.IsAvailable = savedIsAvail
+    ml.RefreshNow = savedRefreshNow
+    ml._batchDepth = savedBatchDepth
+    ml._batchDirty = savedBatchDirty
+    ml._deferredRefreshPending = savedDefRefresh
+    cfg.SaveCommittedPlan = savedSaveCommitted
+    eb.SaveSessionState = savedSaveSession
+    eb._sessionSavePending = savedSavePending
+    _G.ChronoNavData = savedData
+    if cn then
+        cn.DecodeCNV3 = savedDecode
+        if cn.ClearDecoderCaches then cn.ClearDecoderCaches() end
+    end
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
