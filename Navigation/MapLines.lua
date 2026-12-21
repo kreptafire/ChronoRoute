@@ -3209,6 +3209,12 @@ local function ResolveTooltipNPCName(self, npcID)
             if ok and type(v) == "string" and v ~= "" then name = v end
         end
     end
+    if (not name or name == "") and CR.Config and CR.Config.GetObservedEntity then
+        local obs = CR.Config:GetObservedEntity(npcID, false)
+        if obs and type(obs.name) == "string" and obs.name ~= "" then
+            name = obs.name
+        end
+    end
     if type(name) == "string" and name ~= "" then
         self._npcNameCache[npcID] = name
         return name
@@ -3233,6 +3239,12 @@ local function ResolveTooltipObjectName(self, objID)
         if qdb and type(qdb.QueryObjectSingle) == "function" then
             local ok, v = pcall(qdb.QueryObjectSingle, objID, "name")
             if ok and type(v) == "string" and v ~= "" then name = v end
+        end
+    end
+    if (not name or name == "") and CR.Config and CR.Config.GetObservedEntity then
+        local obs = CR.Config:GetObservedEntity(objID, true)
+        if obs and type(obs.name) == "string" and obs.name ~= "" then
+            name = obs.name
         end
     end
     if type(name) == "string" and name ~= "" then
@@ -3349,11 +3361,24 @@ function MapLines:ResolveItemDropNames(itemID, fallbackLocations)
                 end
             end
         end
+        local obsItem = (CR.Config and CR.Config.GetObservedItemDrops) and CR.Config:GetObservedItemDrops(itemID) or nil
+        if obsItem and type(obsItem.npcs) == "table" then
+            for sid, srec in pairs(obsItem.npcs) do
+                local nm = (type(srec) == "table" and srec.name) or ResolveTooltipNPCName(self, tonumber(sid))
+                pushName(nm)
+            end
+        end
         if #names == 0 and meta and type(meta.objectDrops) == "table" then
             for _, objID in ipairs(meta.objectDrops) do
                 if type(objID) == "number" and objID > 0 then
                     pushName(ResolveTooltipObjectName(self, objID))
                 end
+            end
+        end
+        if #names == 0 and obsItem and type(obsItem.objs) == "table" then
+            for sid, srec in pairs(obsItem.objs) do
+                local nm = (type(srec) == "table" and srec.name) or ResolveTooltipObjectName(self, tonumber(sid))
+                pushName(nm)
             end
         end
     end
@@ -3428,6 +3453,54 @@ function MapLines:BuildAreaTooltipLines(matchedAreas, surfaceTag)
                             itemNameLower = (meta and type(meta.name) == "string" and meta.name ~= "") and meta.name:lower() or nil,
                             dropLine = FormatDropList(dropNames, 3),
                         }
+                    end
+                end
+            end
+        end
+
+        local obsQD = (qID and CR.Config and CR.Config.GetObservedQuestData) and CR.Config:GetObservedQuestData(qID) or nil
+        if obsQD and type(obsQD.objectives) == "table" then
+            for oKey, oa in pairs(obsQD.objectives) do
+                if type(oa) == "table" then
+                    local oItemID = oa.itemID or (type(oKey) == "number" and oKey > 100 and oKey or nil)
+                    local obsNames = {}
+                    local seenON = {}
+                    local function pushON(nm)
+                        if type(nm) == "string" and nm ~= "" and not seenON[nm] then
+                            seenON[nm] = true
+                            obsNames[#obsNames + 1] = nm
+                        end
+                    end
+                    if type(oa.npcIDs) == "table" then
+                        for nid in pairs(oa.npcIDs) do
+                            pushON(ResolveTooltipNPCName(self, tonumber(nid)))
+                        end
+                    elseif oa.npcID then
+                        pushON(ResolveTooltipNPCName(self, oa.npcID) or oa.name)
+                    end
+                    if oItemID then
+                        for _, nm in ipairs(self:ResolveItemDropNames(oItemID, nil)) do
+                            pushON(nm)
+                        end
+                    end
+                    if #obsNames > 0 then
+                        local oMeta = oItemID and ResolveTooltipItemMeta(self, oItemID) or nil
+                        local oName = (oMeta and oMeta.name) or (oItemID and CR.Config.GetObservedItemDrops and (CR.Config:GetObservedItemDrops(oItemID) or {}).name) or nil
+                        local already = false
+                        for _, lo in ipairs(lootObjs) do
+                            if (oItemID and lo.itemID == oItemID) or (type(oKey) == "number" and lo.recIdx == oKey) then
+                                already = true
+                                break
+                            end
+                        end
+                        if not already then
+                            lootObjs[#lootObjs + 1] = {
+                                recIdx = (type(oKey) == "number" and oKey <= 20) and oKey or nil,
+                                itemID = oItemID,
+                                itemNameLower = (type(oName) == "string" and oName ~= "") and oName:lower() or nil,
+                                dropLine = FormatDropList(obsNames, 3),
+                            }
+                        end
                     end
                 end
             end

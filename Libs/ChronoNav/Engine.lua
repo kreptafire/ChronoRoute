@@ -1763,7 +1763,7 @@ local function recoverSameTileEndpoints(tile, sPoly, gPoly, sx, sy, sz, gx, gy, 
     return nil
 end
 
-local function filterGoalLayers(gLayers, gTile, sTile, sPoly, sz, fromIndoors)
+local function filterGoalLayers(gLayers, gTile, sTile, sPoly, sz, fromIndoors, preferUnderground)
     if not gLayers or #gLayers == 0 then return gLayers end
     local compId = gTile._compId
     local compMain = gTile._compMain
@@ -1813,6 +1813,52 @@ local function filterGoalLayers(gLayers, gTile, sTile, sPoly, sz, fromIndoors)
             if #noRoof > 0 then filtered = noRoof end
         end
     end
+    if #filtered > 1 and gTile.pArea then
+        local lowestWmoZ = huge
+        local highestGroundZ = -huge
+        for li = 1, #filtered do
+            local layer = filtered[li]
+            if layer.inside then
+                local a = gTile.pArea[layer.poly]
+                if a == AREA_ROAD and layer.z < lowestWmoZ then
+                    lowestWmoZ = layer.z
+                elseif (a == AREA_GROUND or a == AREA_ROUGH) and layer.z > highestGroundZ then
+                    highestGroundZ = layer.z
+                end
+            end
+        end
+        if preferUnderground == true and lowestWmoZ < huge then
+            local ugOnly = {}
+            for li = 1, #filtered do
+                local layer = filtered[li]
+                local a = gTile.pArea[layer.poly]
+                if not ((a == AREA_GROUND or a == AREA_ROUGH) and layer.z >= lowestWmoZ + 8.0) then
+                    ugOnly[#ugOnly + 1] = layer
+                end
+            end
+            if #ugOnly > 0 then filtered = ugOnly end
+        elseif preferUnderground == false and lowestWmoZ < huge and highestGroundZ >= lowestWmoZ + 12.0 then
+            local outOnly = {}
+            for li = 1, #filtered do
+                local layer = filtered[li]
+                local a = gTile.pArea[layer.poly]
+                if not (a == AREA_ROAD and layer.z <= highestGroundZ - 12.0) then
+                    outOnly[#outOnly + 1] = layer
+                end
+            end
+            if #outOnly > 0 then filtered = outOnly end
+        elseif preferUnderground == nil and lowestWmoZ < huge and highestGroundZ >= lowestWmoZ + 15.0 then
+            local deepCave = {}
+            for li = 1, #filtered do
+                local layer = filtered[li]
+                local a = gTile.pArea[layer.poly]
+                if not ((a == AREA_GROUND or a == AREA_ROUGH) and layer.z >= lowestWmoZ + 15.0) then
+                    deepCave[#deepCave + 1] = layer
+                end
+            end
+            if #deepCave > 0 then filtered = deepCave end
+        end
+    end
     return (#filtered > 0) and filtered or gLayers
 end
 
@@ -1856,7 +1902,7 @@ function ChronoNav.Route(world, from, to, options, work)
     local gz = to.z or interpPolyZ(gTile, gPoly, gx, gy)
     local gLayers = (to.z == nil) and findVerticalLayerPolys(gTile, to.x, to.y, 12.0, 5.0, hier) or nil
     if gLayers then
-        gLayers = filterGoalLayers(gLayers, gTile, sTile, sPoly, sz, fromIndoors)
+        gLayers = filterGoalLayers(gLayers, gTile, sTile, sPoly, sz, fromIndoors, to.preferUnderground)
         if #gLayers == 1 then
             gPoly = gLayers[1].poly
             if gLayers[1].inside then
@@ -1948,9 +1994,10 @@ function ChronoNav.Route(world, from, to, options, work)
     end
 
     local multiLayerGoal = (to.z == nil) and gLayers and (#gLayers >= 2)
+    local ugTag = (type(to.preferUnderground) == "boolean") and (to.preferUnderground and ":ug1" or ":ug0") or ""
     local ck = multiLayerGoal
-        and (world .. ":" .. sTk .. ":" .. gTk .. ":" .. sPoly .. ":ml:" .. floor(gx + 0.5) .. ":" .. floor(gy + 0.5) .. ":" .. weightsKey)
-        or (world .. ":" .. sTk .. ":" .. gTk .. ":" .. sPoly .. ":" .. gPoly .. ":" .. weightsKey)
+        and (world .. ":" .. sTk .. ":" .. gTk .. ":" .. sPoly .. ":ml:" .. floor(gx + 0.5) .. ":" .. floor(gy + 0.5) .. ":" .. weightsKey .. ugTag)
+        or (world .. ":" .. sTk .. ":" .. gTk .. ":" .. sPoly .. ":" .. gPoly .. ":" .. weightsKey .. ugTag)
     local cHit = chainCache[ck]
     local sCosts, gCosts, sExp, gExp, chain, bestCost, portalExp
     if cHit and (sx - cHit.sx) ^ 2 + (sy - cHit.sy) ^ 2 <= 16 and (gx - cHit.gx) ^ 2 + (gy - cHit.gy) ^ 2 <= 16 then

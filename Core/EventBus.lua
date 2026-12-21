@@ -247,6 +247,8 @@ EventBus.EVENTS = {
     "BOSS_KILL",
     "UPDATE_INSTANCE_INFO",
     "CHAT_MSG_SYSTEM",
+    "LOOT_OPENED",
+    "PLAYER_TARGET_CHANGED",
 }
 
 local ApplyQuestieRuntimeUnsuppress
@@ -1327,11 +1329,21 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                     and CR.Navigation.MapLines and CR.Navigation.MapLines.FindClosestOutlinePoint)
                     and CR.Navigation.MapLines:FindClosestOutlinePoint(objectiveAreas[1], snapshot.position)
                     or nil
+                local rqNpcID = (steerPos and steerPos.npcID)
+                    or (first and first.locations and first.locations[1] and first.locations[1].npcID)
+                    or nil
                 CR.Navigation.TerrainPathfinder:RequestPath(
                     snapshot.position,
                     steerPos,
                     snapshot,
-                    { inQuestArea = inQuestArea, fallbackGoal = primaryEdge, isFocalPOI = isPrimaryFocal },
+                    {
+                        inQuestArea = inQuestArea,
+                        fallbackGoal = primaryEdge,
+                        isFocalPOI = isPrimaryFocal,
+                        npcID = rqNpcID,
+                        questID = first and first.questID or nil,
+                        questName = cleanTitle,
+                    },
                     function(smartPoints, isFinal)
                     if (_G.UnitOnTaxi and _G.UnitOnTaxi("player") == true) or (CR.lastSnapshot and CR.lastSnapshot.onTaxi == true) then
                         return
@@ -3987,6 +3999,283 @@ function EventBus:InstallWorldInteractHook()
     return true
 end
 
+local function ExtractEntityFromGUID(guid)
+    if type(guid) ~= "string" then return nil, nil end
+    local gType, idStr
+    if type(_G.strsplit) == "function" then
+        gType, _, _, _, _, idStr = _G.strsplit("-", guid)
+    else
+        gType, idStr = guid:match("^(%a+)%-%d+%-%d+%-%d+%-%d+%-(%d+)")
+    end
+    local id = tonumber(idStr)
+    if not id or id <= 0 then return nil, nil end
+    if gType == "Creature" or gType == "Vehicle" then
+        return id, "npc"
+    elseif gType == "GameObject" then
+        return id, "object"
+    end
+    return nil, nil
+end
+
+local function IsObservedQuestItem(itemID)
+    if type(itemID) ~= "number" or itemID <= 0 then return false, nil, nil end
+    local snap = CR.lastSnapshot
+    local plan = CR.currentPlan
+    local qMap = plan and plan.graph and plan.graph.quests or nil
+    if snap and type(snap.activeQuests) == "table" and qMap then
+        for qID in pairs(snap.activeQuests) do
+            local rec = qMap[qID]
+            if rec then
+                if type(rec.objectives) == "table" then
+                    for idx, ob in ipairs(rec.objectives) do
+                        if ob and ob.itemID == itemID then
+                            return true, qID, idx
+                        end
+                    end
+                end
+                if type(rec.requiredSourceItems) == "table" then
+                    for _, ri in ipairs(rec.requiredSourceItems) do
+                        if ri == itemID then
+                            return true, qID, nil
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if _G.C_Item and type(_G.C_Item.GetItemInfoInstant) == "function" then
+        local ok, _, _, _, _, _, classID = pcall(_G.C_Item.GetItemInfoInstant, itemID)
+        if ok and classID == 12 then
+            return true, nil, nil
+        end
+    end
+    if type(_G.GetItemInfo) == "function" then
+        local ok, _, _, _, _, _, itemType, _, _, _, _, _, classID = pcall(_G.GetItemInfo, itemID)
+        if ok and (classID == 12 or itemType == "Quest") then
+            return true, nil, nil
+        end
+    end
+    return false, nil, nil
+end
+
+local function InvalidateObservedCaches(itemID)
+    local ml = CR.Navigation and CR.Navigation.MapLines
+    if ml then
+        if itemID and ml._itemMetaCache then ml._itemMetaCache[itemID] = nil end
+        if ml._npcNameCache then ml._npcNameCache = {} end
+        if ml._objNameCache then ml._objNameCache = {} end
+    end
+    local og = CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
+    if og then
+        if itemID and og._itemSourceCache then og._itemSourceCache[itemID] = nil end
+        if og._entitySpawnCache then og._entitySpawnCache = {} end
+    end
+end
+
+function EventBus:RecordTargetInteraction(sourceEvent, opts)
+    local cfg = CR.Config
+    if not cfg or not cfg.RecordObservedEntity then return false end
+    cfg:Init()
+
+    local cap = CR.Compat and CR.Compat.CharacterAPI
+    local pos = (cap and cap.GetPosition and cap:GetPosition()) or (CR.lastSnapshot and CR.lastSnapshot.position) or nil
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local wPos = (pos and net and net.ToWorldPos and net:ToWorldPos(pos)) or pos
+    local inst = (wPos and wPos.instanceID) or (pos and pos.instanceID) or nil
+    local indoors = (_G.IsIndoors and _G.IsIndoors() == true) or false
+    local subZone = (_G.GetSubZoneText and _G.GetSubZoneText()) or nil
+    if type(subZone) ~= "string" or subZone == "" then subZone = nil end
+    local tp = CR.Navigation and CR.Navigation.TerrainPathfinder
+    local playerZ = nil
+    if tp and pos and tp.UpdateTrackedPlayerZ then
+        playerZ = tp:UpdateTrackedPlayerZ(pos)
+    end
+    if type(playerZ) ~= "number" and tp and wPos and inst and tp.GetTrackedPlayerZ then
+        playerZ = tp:GetTrackedPlayerZ(wPos, inst)
+    end
+    local mapID = pos and pos.uiMapID or nil
+    local mapX = pos and pos.mapX or (pos and pos.coordSpace == "map" and pos.x or nil)
+    local mapY = pos and pos.mapY or (pos and pos.coordSpace == "map" and pos.y or nil)
+    local now = (_G.GetTime and _G.GetTime()) or 0
+
+    local anyChanged, anyZChanged = false, false
+
+    local function recordEntityAtPlayer(eID, eKind, eName, nameOnly)
+        if not eID then return false, false end
+        local c, zc = cfg:RecordObservedEntity(eID, {
+            isObject = (eKind == "object"),
+            name = eName,
+            nameOnly = nameOnly == true,
+            inst = inst,
+            uiMapID = mapID,
+            x = wPos and wPos.x or nil,
+            y = wPos and wPos.y or nil,
+            mapX = mapX,
+            mapY = mapY,
+            z = playerZ,
+            indoors = indoors,
+            subZone = subZone,
+        })
+        if c then anyChanged = true end
+        if zc then anyZChanged = true end
+        return c, zc
+    end
+
+    if sourceEvent == "PLAYER_TARGET_CHANGED" then
+        if not (_G.UnitExists and _G.UnitExists("target") == true) then return false end
+        if _G.UnitIsPlayer and _G.UnitIsPlayer("target") == true then return false end
+        local guid = _G.UnitGUID and _G.UnitGUID("target") or nil
+        local eID, eKind = ExtractEntityFromGUID(guid)
+        if not eID then return false end
+        local tName = _G.UnitName and _G.UnitName("target") or nil
+        local close = (_G.CheckInteractDistance and _G.CheckInteractDistance("target", 3) == true) or false
+        if close then
+            recordEntityAtPlayer(eID, eKind, tName, false)
+        elseif type(tName) == "string" and tName ~= "" then
+            local existing = cfg.GetObservedEntity and cfg:GetObservedEntity(eID, eKind == "object")
+            if not existing or not existing.name then
+                recordEntityAtPlayer(eID, eKind, tName, true)
+            end
+        end
+    elseif sourceEvent == "LOOT_OPENED" then
+        local num = (_G.GetNumLootItems and _G.GetNumLootItems()) or 0
+        local targetGuid = _G.UnitGUID and _G.UnitGUID("target") or nil
+        local targetName = _G.UnitName and _G.UnitName("target") or nil
+        local recordedSrc = {}
+        local learnedItems = {}
+        for slot = 1, num do
+            local link = _G.GetLootSlotLink and _G.GetLootSlotLink(slot) or nil
+            local itemID = type(link) == "string" and tonumber(link:match("item:(%d+)")) or nil
+            local itemName = type(link) == "string" and link:match("%[([^%]]+)%]") or nil
+            local sources = {}
+            if _G.GetLootSourceInfo then
+                local raw = { _G.GetLootSourceInfo(slot) }
+                for i = 1, #raw, 2 do
+                    local sGuid = raw[i]
+                    if type(sGuid) == "string" then
+                        sources[#sources + 1] = sGuid
+                    end
+                end
+            end
+            if #sources == 0 and type(targetGuid) == "string" then
+                sources[1] = targetGuid
+            end
+            local isQItem, qID, objIdx = false, nil, nil
+            if itemID then
+                isQItem, qID, objIdx = IsObservedQuestItem(itemID)
+            end
+            for _, sGuid in ipairs(sources) do
+                local sID, sKind = ExtractEntityFromGUID(sGuid)
+                if sID then
+                    local sName = (sGuid == targetGuid and type(targetName) == "string" and targetName ~= "") and targetName or nil
+                    local sKey = tostring(sKind) .. ":" .. tostring(sID)
+                    if not recordedSrc[sKey] then
+                        recordedSrc[sKey] = true
+                        recordEntityAtPlayer(sID, sKind, sName, false)
+                    end
+                    if isQItem and itemID and cfg.RecordObservedItemDrop then
+                        local ch = cfg:RecordObservedItemDrop(itemID, itemName, sID, sName, sKind)
+                        if ch then
+                            anyChanged = true
+                            learnedItems[itemID] = true
+                        end
+                        if qID and cfg.RecordObservedQuestAnchor then
+                            local qc, qzc = cfg:RecordObservedQuestAnchor(qID, "objective", {
+                                objIdx = objIdx,
+                                itemID = itemID,
+                                npcID = (sKind == "npc" and sID or nil),
+                                name = sName,
+                                inst = inst,
+                                m = mapID,
+                                x = wPos and wPos.x or nil,
+                                y = wPos and wPos.y or nil,
+                                mx = mapX,
+                                my = mapY,
+                                z = playerZ,
+                                ind = indoors,
+                                subZone = subZone,
+                            })
+                            if qc then anyChanged = true; learnedItems[itemID] = true end
+                            if qzc then anyZChanged = true end
+                        end
+                    end
+                end
+            end
+        end
+        for itemID in pairs(learnedItems) do
+            InvalidateObservedCaches(itemID)
+        end
+    elseif sourceEvent == "QUEST_ACCEPTED" or sourceEvent == "QUEST_TURNED_IN" then
+        local qID = opts and opts.questID
+        local last = self._lastQuestNpcInfo
+        if type(qID) == "number" and qID > 0 and last and (now - (last.at or -999)) <= 15 and cfg.RecordObservedQuestAnchor then
+            local role = (sourceEvent == "QUEST_ACCEPTED") and "starter" or "finisher"
+            local qc, qzc = cfg:RecordObservedQuestAnchor(qID, role, last)
+            if qc then anyChanged = true end
+            if qzc then anyZChanged = true end
+        end
+    else
+        -- NPC interaction events: GOSSIP_SHOW, QUEST_GREETING, QUEST_DETAIL, QUEST_PROGRESS, QUEST_COMPLETE, MERCHANT_SHOW, TRAINER_SHOW, TAXIMAP_OPENED, BANKFRAME_OPENED
+        local unit = nil
+        local guid = nil
+        if _G.UnitGUID then
+            for _, u in ipairs({ "questnpc", "npc", "target" }) do
+                local g = _G.UnitGUID(u)
+                if type(g) == "string" and g ~= "" then
+                    unit = u
+                    guid = g
+                    break
+                end
+            end
+        end
+        local eID, eKind = ExtractEntityFromGUID(guid)
+        if eID then
+            local eName = (unit and _G.UnitName and _G.UnitName(unit)) or nil
+            recordEntityAtPlayer(eID, eKind, eName, false)
+            local anchor = {
+                npcID = (eKind == "npc" and eID or nil),
+                name = eName,
+                inst = inst,
+                m = mapID,
+                x = wPos and wPos.x or nil,
+                y = wPos and wPos.y or nil,
+                mx = mapX,
+                my = mapY,
+                z = playerZ,
+                ind = indoors,
+                subZone = subZone,
+                at = now,
+            }
+            if sourceEvent == "QUEST_DETAIL" or sourceEvent == "QUEST_COMPLETE" or sourceEvent == "QUEST_GREETING" or sourceEvent == "GOSSIP_SHOW" or sourceEvent == "QUEST_PROGRESS" then
+                self._lastQuestNpcInfo = anchor
+            end
+            if sourceEvent == "QUEST_DETAIL" and cfg.RecordObservedQuestAnchor then
+                local qID = _G.GetQuestID and _G.GetQuestID()
+                if type(qID) == "number" and qID > 0 then
+                    local qc, qzc = cfg:RecordObservedQuestAnchor(qID, "starter", anchor)
+                    if qc then anyChanged = true end
+                    if qzc then anyZChanged = true end
+                end
+            elseif sourceEvent == "QUEST_COMPLETE" and cfg.RecordObservedQuestAnchor then
+                local qID = _G.GetQuestID and _G.GetQuestID()
+                if type(qID) == "number" and qID > 0 then
+                    local qc, qzc = cfg:RecordObservedQuestAnchor(qID, "finisher", anchor)
+                    if qc then anyChanged = true end
+                    if qzc then anyZChanged = true end
+                end
+            end
+        end
+    end
+
+    if anyChanged then
+        InvalidateObservedCaches(nil)
+    end
+    if anyZChanged and tp and tp.ClearCache then
+        tp:ClearCache()
+    end
+    return anyChanged
+end
+
 function EventBus:VerifyNpcQuestEligibility(event)
     self:CancelPendingSilentNpcCheck()
     local guid
@@ -6190,6 +6479,7 @@ function EventBus:EnsureEventFrame()
             EventBus:InstallTaxiTakeHook()
             return
         elseif event == "TAXIMAP_OPENED" then
+            EventBus:RecordTargetInteraction("TAXIMAP_OPENED")
             EventBus:InstallTaxiTakeHook()
             local newlyLearned, curNodeID = 0, nil
             local net = CR.Navigation and CR.Navigation.TravelNetwork
@@ -6318,6 +6608,7 @@ function EventBus:EnsureEventFrame()
             end
             return
         elseif event == "MERCHANT_SHOW" then
+            EventBus:RecordTargetInteraction("MERCHANT_SHOW")
             if CR.Automation.VendorRouting and CR.Automation.VendorRouting.OnMerchantShow then
                 CR.Automation.VendorRouting:OnMerchantShow()
             end
@@ -6363,6 +6654,7 @@ function EventBus:EnsureEventFrame()
             end
             return
         elseif event == "TRAINER_SHOW" then
+            EventBus:RecordTargetInteraction("TRAINER_SHOW")
             if CR.Automation.ClassTrainerRouting and CR.Automation.ClassTrainerRouting.OnTrainerShow then
                 CR.Automation.ClassTrainerRouting:OnTrainerShow()
             end
@@ -6571,9 +6863,13 @@ function EventBus:EnsureEventFrame()
         elseif event == "UI_ERROR_MESSAGE" then
             EventBus:CancelPendingSilentNpcCheck()
             return
+        elseif event == "LOOT_OPENED" or event == "PLAYER_TARGET_CHANGED" then
+            EventBus:RecordTargetInteraction(event)
+            return
         elseif event == "GOSSIP_SHOW" or event == "QUEST_GREETING" or event == "QUEST_DETAIL"
             or event == "QUEST_PROGRESS" or event == "BANKFRAME_OPENED"
         then
+            EventBus:RecordTargetInteraction(event)
             if event == "QUEST_DETAIL" or event == "QUEST_PROGRESS" then
                 EventBus:DetectCompletedRepeatableOnNpc()
             end
@@ -6585,9 +6881,13 @@ function EventBus:EnsureEventFrame()
             EventBus:VerifyNpcQuestEligibility(event)
             return
         elseif event == "QUEST_COMPLETE" then
+            EventBus:RecordTargetInteraction("QUEST_COMPLETE")
             EventBus:DetectCompletedRepeatableOnNpc()
             return
         elseif event == "QUEST_TURNED_IN" then
+            if type(arg1) == "number" and arg1 > 0 then
+                EventBus:RecordTargetInteraction("QUEST_TURNED_IN", { questID = arg1 })
+            end
             if CR.Automation and CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.MarkPassiveSuperTrackWindow then
                 CR.Automation.RouteQuestTracker:MarkPassiveSuperTrackWindow(0.6)
             end
@@ -6680,6 +6980,7 @@ function EventBus:EnsureEventFrame()
                 or (type(arg1) == "number" and arg1 > 0 and arg1)
                 or nil
             if acceptedID then
+                EventBus:RecordTargetInteraction("QUEST_ACCEPTED", { questID = acceptedID })
                 if CR.Compat and CR.Compat.QuestAPI and CR.Compat.QuestAPI.ClearQuestCompleted then
                     CR.Compat.QuestAPI:ClearQuestCompleted(acceptedID)
                 end

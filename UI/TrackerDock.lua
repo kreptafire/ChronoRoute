@@ -254,6 +254,12 @@ local function QueryEntityName(entityID, kind)
             if ok and type(name) == "string" and name ~= "" then return name end
         end
     end
+    if CR.Config and CR.Config.GetObservedEntity then
+        local obs = CR.Config:GetObservedEntity(entityID, kind == "object")
+        if obs and type(obs.name) == "string" and obs.name ~= "" then
+            return obs.name
+        end
+    end
     return nil
 end
 

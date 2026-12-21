@@ -36927,4 +36927,268 @@ do
     arrow.overlayTarget = savedArrowOverlay226
 end
 
+-- [Test 227] Underground WMO cave/mine routing, vertical Z guards & Observed DB enrichment
+do
+    print("[Test 227] Underground WMO routing, vertical Z guards & Observed DB enrichment")
+    local cn = CR.ChronoNav
+    local cfg = CR.Config
+    local tp = CR.Navigation.TerrainPathfinder
+    local og = CR.Navigation.ObjectiveAreaGuidance
+    local arrow = CR.Navigation.Arrow
+    local ml = CR.Navigation.MapLines
+    local eb = CR.EventBus
+
+    -- 227.1 Real tile_31_50 check if present in scratch (or synthetic stacked WMO test)
+    local tilePath = [[C:\Users\mithun\.gemini\antigravity\brain\48afbd30-8bb3-405a-9f6e-c4fc85a85758\scratch\tile_31_50.bin]]
+    local hierPath = [[C:\Users\mithun\.gemini\antigravity\brain\48afbd30-8bb3-405a-9f6e-c4fc85a85758\scratch\hier_0.bin]]
+    local fTile = io.open(tilePath, "rb")
+    local fHier = io.open(hierPath, "rb")
+    if fTile and fHier and cn and cn.DecodeCNV3 and cn.DecodeCNH1 then
+        local tData = fTile:read("*a"); fTile:close()
+        local hData = fHier:read("*a"); fHier:close()
+        local savedGetTile = cn.GetTile
+        local savedGetHier = cn.GetHierarchy
+        local savedHasMapData = cn.HasMapData
+        local t3150 = cn.DecodeCNV3(tData)
+        local hier0 = cn.DecodeCNH1(hData)
+        cn.GetTile = function(w, tx, ty) if w == 0 and tx == 31 and ty == 50 then return t3150 end return nil end
+        cn.GetHierarchy = function(w) if w == 0 then return hier0 end return nil end
+        cn.HasMapData = function(w) return w == 0 end
+
+        local net = CR.Navigation.TravelNetwork
+        local mNimsy = net:ToWorldPos({ uiMapID = 1429, x = 41.62, y = 79.9, coordSpace = "map" })
+        local sNorth = net:ToWorldPos({ uiMapID = 1429, x = 41.0, y = 77.0, coordSpace = "map" })
+
+        local rAuto = cn.Route(0, { x = sNorth.x, y = sNorth.y, indoors = false }, { x = mNimsy.x, y = mNimsy.y }, {})
+        assertEq(rAuto.state, "ready", "227.1a Fargodeep auto route ready")
+        local endAuto = rAuto.path and rAuto.path[#rAuto.path]
+        assertTrue(endAuto and endAuto.z < 35.0,
+            "227.1b Fargodeep Nimsy with to.z==nil must route INTO mine WMO (got z=" .. tostring(endAuto and endAuto.z) .. ")")
+
+        local rLow = cn.Route(0, { x = sNorth.x, y = sNorth.y, indoors = false }, { x = mNimsy.x, y = mNimsy.y, z = 5.5 }, {})
+        assertEq(rLow.state, "ready", "227.1b2 Fargodeep explicit lower-floor route ready")
+        local endLow = rLow.path and rLow.path[#rLow.path]
+        assertTrue(endLow and endLow.z < 10.0,
+            "227.1b3 explicit z=5.5 must route to deep lower mine floor (got z=" .. tostring(endLow and endLow.z) .. ")")
+
+        local rOut = cn.Route(0, { x = sNorth.x, y = sNorth.y, indoors = false }, { x = mNimsy.x, y = mNimsy.y, preferUnderground = false }, {})
+        assertEq(rOut.state, "ready", "227.1c explicit outdoor override route ready")
+        local endOut = rOut.path and rOut.path[#rOut.path]
+        assertTrue(endOut and endOut.z > 40.0,
+            "227.1d preferUnderground=false must route to overworld hilltop (got z=" .. tostring(endOut and endOut.z) .. ")")
+
+        cn.GetTile = savedGetTile
+        cn.GetHierarchy = savedGetHier
+        cn.HasMapData = savedHasMapData
+    else
+        if fTile then fTile:close() end
+        if fHier then fHier:close() end
+    end
+
+    -- 227.2 Vertical Z separation guard in ObjectiveAreaGuidance & Arrow
+    local savedTrackZ227 = tp._trackedZ
+    local savedActPath227 = tp.activePath
+    tp._trackedZ = { inst = 0, x = -9788.9, y = 90.9, z = 45.0, indoors = false, t = (_G.GetTime and _G.GetTime()) or 0 }
+    tp.activePath = {
+        { instanceID = 0, x = -9720, y = 110, z = 45.0 },
+        { instanceID = 0, x = -9788.9, y = 90.9, z = 5.5 },
+    }
+    local areaRes227 = og:Evaluate(
+        {
+            kind = "objective",
+            questID = 91775,
+            objectiveKind = "loot",
+            locations = { { instanceID = 0, x = -9788.9, y = 90.9, z = 5.5, _isWorld = true } },
+        },
+        { instanceID = 0, x = -9788.9, y = 90.9, z = 45.0, _isWorld = true },
+        { quests = { [91775] = { name = "Book Return" } } },
+        nil
+    )
+    assertEq(areaRes227.suppress, false, "227.2a hilltop above cave mob must NOT suppress arrow")
+    assertEq(areaRes227.mode, "move_to_area", "227.2b hilltop above cave mob must stay move_to_area")
+
+    -- Arrow must NOT enter arrival animation when vertically separated >= 12 yd
+    local savedUnitPos227 = _G.UnitPosition
+    local savedFacing227 = _G.GetPlayerFacing
+    local savedArrowTarget227 = arrow.target
+    local savedArrowFrame227 = arrow.frame
+    local savedCF227 = _G.CreateFrame
+    local savedUI227 = _G.UIParent
+    local function mkA()
+        local o = { _shown = true }
+        function o:Show() self._shown = true end
+        function o:Hide() self._shown = false end
+        function o:IsShown() return self._shown == true end
+        function o:SetSize() end
+        function o:GetSize() return 40, 40 end
+        function o:SetPoint() end
+        function o:ClearAllPoints() end
+        function o:SetAllPoints() end
+        function o:SetClampedToScreen() end
+        function o:SetFrameStrata() end
+        function o:SetFrameLevel() end
+        function o:GetFrameLevel() return 10 end
+        function o:SetMovable() end
+        function o:EnableMouse() end
+        function o:RegisterForDrag() end
+        function o:SetScript() end
+        function o:SetScale() end
+        function o:SetAlpha() end
+        function o:SetTexture() end
+        function o:SetTexCoord() end
+        function o:SetColorTexture() end
+        function o:SetVertexColor() end
+        function o:SetRotation() end
+        function o:SetWidth() end
+        function o:SetHeight() end
+        function o:SetJustifyH() end
+        function o:SetText() end
+        function o:SetTextColor() end
+        function o:GetStringHeight() return 12 end
+        function o:CreateTexture() return mkA() end
+        function o:CreateFontString() return mkA() end
+        return o
+    end
+    _G.CreateFrame = function() return mkA() end
+    _G.UIParent = mkA()
+    arrow.frame = nil
+    _G.UnitPosition = function() return -9788.9, 90.9, 45.0, 0 end
+    _G.GetPlayerFacing = function() return 0 end
+    arrow:SetTarget({
+        pos = { instanceID = 0, x = -9788.9, y = 90.9, z = 5.5, _isWorld = true },
+        polyline = { { instanceID = 0, x = -9788.9, y = 90.9, z = 45.0, _isWorld = true }, { instanceID = 0, x = -9788.9, y = 90.9, z = 5.5, _isWorld = true } },
+        title = "Nimsy",
+        travelMode = "walk",
+    })
+    assertTrue(arrow._isArrivalArrow ~= true, "227.2c Arrow must NOT show green arrival when 39.5 yd above cave target")
+    arrow.frame = savedArrowFrame227
+    arrow.target = savedArrowTarget227
+    _G.CreateFrame = savedCF227
+    _G.UIParent = savedUI227
+    _G.UnitPosition = savedUnitPos227
+    _G.GetPlayerFacing = savedFacing227
+
+    -- 227.3 Observed DB recording & enrichment (LOOT_OPENED, PLAYER_TARGET_CHANGED, MapLines, Guidance, TerrainPathfinder)
+    cfg:Init()
+    local savedObsEnt = cfg.db.observedEntities
+    local savedObsDrop = cfg.db.observedItemDrops
+    local savedObsQD = cfg.db.observedQuestData
+    cfg.db.observedEntities = {}
+    cfg.db.observedItemDrops = {}
+    cfg.db.observedQuestData = {}
+
+    local savedCap = CR.Compat.CharacterAPI
+    local savedPlan227 = CR.currentPlan
+    local savedSnap227 = CR.lastSnapshot
+    local savedIndoors = _G.IsIndoors
+    local savedSubZone = _G.GetSubZoneText
+    local savedUExists = _G.UnitExists
+    local savedUPlayer = _G.UnitIsPlayer
+    local savedUGUID = _G.UnitGUID
+    local savedUName = _G.UnitName
+    local savedCID = _G.CheckInteractDistance
+    local savedNumLoot = _G.GetNumLootItems
+    local savedLootLink = _G.GetLootSlotLink
+    local savedLootSrc = _G.GetLootSourceInfo
+    local savedLibQ = _G.LibQuestieDB
+    local savedQProv = CR.Providers and CR.Providers.QuestieDB
+    local savedQAPI = CR.Compat.QuestAPI
+
+    CR.Compat.CharacterAPI = {
+        GetPosition = function()
+            return { instanceID = 0, uiMapID = 1429, x = -9788.9, y = 90.9, mapX = 41.62, mapY = 79.9, z = 5.5, indoors = true, _isWorld = true }
+        end,
+    }
+    _G.IsIndoors = function() return true end
+    _G.GetSubZoneText = function() return "Fargodeep Mine" end
+    tp._trackedZ = { inst = 0, x = -9788.9, y = 90.9, z = 5.5, indoors = true, t = (_G.GetTime and _G.GetTime()) or 0 }
+    tp.activePath = nil
+
+    CR.lastSnapshot = {
+        activeQuests = { [91775] = { questID = 91775, title = "Book Return", level = 6 } },
+    }
+    CR.currentPlan = {
+        graph = {
+            quests = {
+                [91775] = {
+                    questID = 91775, name = "Book Return", questLevel = 6,
+                    objectives = { { kind = "loot", itemID = 248002, locations = {} } },
+                },
+            },
+        },
+    }
+
+    -- Distant target: nameOnly must NOT store coords/z
+    _G.UnitExists = function() return true end
+    _G.UnitIsPlayer = function() return false end
+    _G.UnitGUID = function() return "Creature-0-1-0-1-248464-0001" end
+    _G.UnitName = function() return "Nimsy" end
+    _G.CheckInteractDistance = function() return false end
+    eb:RecordTargetInteraction("PLAYER_TARGET_CHANGED")
+    local entDist = cfg:GetObservedEntity(248464, false)
+    assertTrue(entDist ~= nil and entDist.name == "Nimsy", "227.3a distant target records name")
+    assertEq(#(entDist.spawns or {}), 0, "227.3b distant target must NOT record player coords/z")
+
+    -- Loot opened inside Fargodeep Mine: records entity 3D Z + item drop + quest anchor
+    _G.GetNumLootItems = function() return 1 end
+    _G.GetLootSlotLink = function() return "|cffffffff|Hitem:248002::::::::6:::::::::|h[Picture Book: Fun with Elementals]|h|r" end
+    _G.GetLootSourceInfo = function() return "Creature-0-1-0-1-248464-0001", 1 end
+    eb:RecordTargetInteraction("LOOT_OPENED")
+
+    local obsZ, obsInd, obsSZ = cfg:LookupObservedTargetZ(0, -9788.9, 90.9, 248464, 91775)
+    assertTrue(obsZ ~= nil and math.abs(obsZ - 5.5) < 0.2, "227.3c LookupObservedTargetZ returns z=5.5 (got " .. tostring(obsZ) .. ")")
+    assertEq(obsInd, true, "227.3d LookupObservedTargetZ returns indoors=true")
+    assertEq(obsSZ, "Fargodeep Mine", "227.3e LookupObservedTargetZ returns subZone")
+
+    -- Proximity lookup (without npcID or questID)
+    local pZ = cfg:LookupObservedTargetZ(0, -9780.0, 95.0, nil, nil)
+    assertTrue(pZ ~= nil and math.abs(pZ - 5.5) < 0.2, "227.3f proximity LookupObservedTargetZ returns z=5.5")
+
+    -- Observed drop shows in MapLines tooltip even when QuestieDB is absent!
+    _G.LibQuestieDB = nil
+    if CR.Providers then CR.Providers.QuestieDB = { AcquireLibrary = function() return nil end } end
+    ml._npcNameCache = {}
+    ml._objNameCache = {}
+    ml._itemMetaCache = {}
+    CR.Compat.QuestAPI = {
+        GetQuestName = function() return "Book Return" end,
+        GetQuestObjectives = function() return { { text = "0/1 Picture Book: Fun with Elementals", type = "item", finished = false } } end,
+    }
+    local ttObs = ml:BuildAreaTooltipLines({ { questID = 91775, questName = "Book Return", questLevel = 6, isPrimary = true } }, "world")
+    assertEq(ttObs.quests[1].objectives[2].text, "   Dropped by: Nimsy",
+        "227.3g MapLines tooltip surfaces observed drop source even without QuestieDB")
+
+    -- Observed spawn enriches Guidance:QueryLiveEntitySpawns
+    local spObs = og:QueryLiveEntitySpawns(248464, "npc", 1429)
+    assertTrue(#spObs >= 1 and spObs[1].z ~= nil and math.abs(spObs[1].z - 5.5) < 0.2 and spObs[1].indoors == true,
+        "227.3h QueryLiveEntitySpawns returns observed 3D z and indoors")
+
+    -- TerrainPathfinder ComputeDestKey reflects observed target Z
+    local dkObs = tp:ComputeDestKey({ instanceID = 0, x = -9788.9, y = 90.9, npcID = 248464, _isWorld = true }, nil, CR.lastSnapshot, { instanceID = 0, x = -9720, y = 110, _isWorld = true })
+    assertTrue(dkObs:find(":tz", 1, true) ~= nil, "227.3i ComputeDestKey must include :tz tag for observed underground target (got " .. tostring(dkObs) .. ")")
+
+    -- Restore
+    cfg.db.observedEntities = savedObsEnt
+    cfg.db.observedItemDrops = savedObsDrop
+    cfg.db.observedQuestData = savedObsQD
+    CR.Compat.CharacterAPI = savedCap
+    CR.Compat.QuestAPI = savedQAPI
+    CR.currentPlan = savedPlan227
+    CR.lastSnapshot = savedSnap227
+    _G.IsIndoors = savedIndoors
+    _G.GetSubZoneText = savedSubZone
+    _G.UnitExists = savedUExists
+    _G.UnitIsPlayer = savedUPlayer
+    _G.UnitGUID = savedUGUID
+    _G.UnitName = savedUName
+    _G.CheckInteractDistance = savedCID
+    _G.GetNumLootItems = savedNumLoot
+    _G.GetLootSlotLink = savedLootLink
+    _G.GetLootSourceInfo = savedLootSrc
+    _G.LibQuestieDB = savedLibQ
+    if CR.Providers then CR.Providers.QuestieDB = savedQProv end
+    tp._trackedZ = savedTrackZ227
+    tp.activePath = savedActPath227
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

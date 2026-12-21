@@ -725,6 +725,52 @@ function TerrainPathfinder:ComputeMobAvoidanceProfile(inst, fromPos, toPos, snap
     }
 end
 
+local function IsCaveLikeText(txt)
+    if type(txt) ~= "string" or txt == "" then return false end
+    local lo = txt:lower()
+    for _, kw in ipairs({ "mine", "cave", "barrow", "crypt", "tomb", "tunnel", "cavern", "vault", "cellar", "basement", "den", "burrow", "catacomb", "sewer", "undercity" }) do
+        if lo:find(kw, 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function ResolveObservedTargetHint(toPos, wTo, inst, opts)
+    local explicitZ = (toPos and type(toPos.z) == "number" and toPos.z)
+        or (wTo and type(wTo.z) == "number" and wTo.z)
+        or nil
+    local explicitUg = nil
+    if toPos and type(toPos.preferUnderground) == "boolean" then
+        explicitUg = toPos.preferUnderground
+    elseif opts and type(opts.preferUnderground) == "boolean" then
+        explicitUg = opts.preferUnderground
+    end
+    if explicitZ ~= nil then
+        return explicitZ, explicitUg
+    end
+    local cfg = CR.Config
+    if cfg and type(cfg.LookupObservedTargetZ) == "function" and wTo and type(wTo.x) == "number" and type(wTo.y) == "number" then
+        local npcID = (toPos and toPos.npcID) or (opts and opts.npcID)
+        local questID = (toPos and toPos.questID) or (opts and opts.questID)
+        local obsZ, obsInd = cfg:LookupObservedTargetZ(inst, wTo.x, wTo.y, npcID, questID)
+        if obsZ ~= nil then
+            local ug = (obsInd == true) and true or ((obsInd == false) and false or explicitUg)
+            return obsZ, ug
+        end
+        if type(obsInd) == "boolean" then
+            return nil, obsInd
+        end
+    end
+    if explicitUg ~= nil then
+        return nil, explicitUg
+    end
+    if opts and (IsCaveLikeText(opts.subZone) or IsCaveLikeText(opts.questName)) then
+        return nil, true
+    end
+    return nil, nil
+end
+
 function TerrainPathfinder:ComputeDestKey(toPos, opts, snapshot, fromPos)
     if not toPos then return nil, nil, nil, nil end
     local net = CR.Navigation and CR.Navigation.TravelNetwork
@@ -757,7 +803,14 @@ function TerrainPathfinder:ComputeDestKey(toPos, opts, snapshot, fromPos)
             indTag = ":in1:z" .. tostring(math.floor(fz / 5 + 0.5))
         end
     end
-    local destKey = string.format("%d:%.1f:%.1f:%s:%s%s%s%s%s%s", inst, wTo.x, wTo.y, style, faction, ghostTag, levelTag, waterTag, psTag, indTag)
+    local tzHint, ugHint = ResolveObservedTargetHint(toPos, wTo, inst, opts)
+    local tzTag = ""
+    if type(tzHint) == "number" then
+        tzTag = ":tz" .. tostring(math.floor(tzHint / 3 + 0.5))
+    elseif type(ugHint) == "boolean" then
+        tzTag = ugHint and ":ug1" or ":ug0"
+    end
+    local destKey = string.format("%d:%.1f:%.1f:%s:%s%s%s%s%s%s%s", inst, wTo.x, wTo.y, style, faction, ghostTag, levelTag, waterTag, psTag, indTag, tzTag)
     return destKey, wTo, style, avoidProfile
 end
 
@@ -1326,11 +1379,13 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
         z = ResolvePlayerFromZ(self, fromPos, wFrom, inst),
         indoors = liveIndoors,
     }
+    local targetZ, preferUnderground = ResolveObservedTargetHint(toPos, wTo, inst, opts)
     local toArg = {
         instanceID = inst,
         x = wTo.x,
         y = wTo.y,
-        z = toPos.z or wTo.z,
+        z = targetZ,
+        preferUnderground = preferUnderground,
     }
 
     local job
@@ -1654,11 +1709,13 @@ function TerrainPathfinder:MeasureGeodesicWalkYards(fromPos, toPos, snapshot, yi
         z = ResolvePlayerFromZ(self, fromPos, wFrom, inst),
         indoors = liveIndoors,
     }
+    local mTargetZ, mPreferUg = ResolveObservedTargetHint(toPos, wTo, inst, nil)
     local toArg = {
         instanceID = inst,
         x = wTo.x,
         y = wTo.y,
-        z = toPos.z or wTo.z,
+        z = mTargetZ,
+        preferUnderground = mPreferUg,
     }
     local waterWalking, swimFactor = ResolveWaterOptions(snapshot, isGhost)
     local probeOpts = {
@@ -1810,7 +1867,8 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
                 if #self.branchQueue == 0 then return false end
             else
             local fromArg = { instanceID = inst, x = wFrom.x, y = wFrom.y, z = item.fromZ or wFrom.z, indoors = item.indoors }
-            local toArg = { instanceID = inst, x = wTo.x, y = wTo.y, z = wTo.z }
+            local bTz, bUg = ResolveObservedTargetHint(wTo, wTo, inst, item.opts)
+            local toArg = { instanceID = inst, x = wTo.x, y = wTo.y, z = bTz, preferUnderground = bUg }
             local bJob
             local function work()
                 if bJob and bJob.deadline and ClockMs() >= bJob.deadline then

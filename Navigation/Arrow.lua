@@ -1404,6 +1404,25 @@ function Arrow:RefreshNow(elapsed, opts)
     local exitDist = self.ARRIVAL_EXIT_DISTANCE_YARDS or 17
     local shouldArrive = (not isTeleportMode)
         and ((self._isArrivalArrow and directDist <= exitDist) or (directDist <= enterDist))
+    if shouldArrive then
+        local destZ = wt.z
+        if destZ == nil then
+            local wpList = self.target.worldPolyline or self.target.polyline
+            local lastPt = type(wpList) == "table" and #wpList >= 2 and wpList[#wpList] or nil
+            if lastPt and IsSafeNumber(lastPt.z) and IsSafeNumber(lastPt.x) and IsSafeNumber(lastPt.y) then
+                local dx, dy = lastPt.x - wt.x, lastPt.y - wt.y
+                if (dx * dx + dy * dy) <= (25 * 25) then
+                    destZ = lastPt.z
+                end
+            end
+        end
+        if IsSafeNumber(destZ) and tp and tp.GetTrackedPlayerZ then
+            local playerZ = wp.z or tp:GetTrackedPlayerZ(wp, wp.instanceID or 1)
+            if IsSafeNumber(playerZ) and math.abs(playerZ - destZ) >= 12.0 then
+                shouldArrive = false
+            end
+        end
+    end
 
     local aim = nil
     local facing = 0

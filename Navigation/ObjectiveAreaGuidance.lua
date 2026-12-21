@@ -178,6 +178,41 @@ function Guidance:IsPointInArea(pos, area)
     return false
 end
 
+local function HasVerticalZSeparation(playerPos, targetPos, threshold)
+    if not playerPos or not targetPos then return false end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local tp = CR.Navigation and CR.Navigation.TerrainPathfinder
+    local wp = (net and net.ToWorldPos and net:ToWorldPos(playerPos)) or playerPos
+    local wt = (net and net.ToWorldPos and net:ToWorldPos(targetPos)) or targetPos
+    if not wp or not wt or type(wp.x) ~= "number" or type(wt.x) ~= "number" then return false end
+    local inst = wp.instanceID or wt.instanceID or 1
+    local pZ = (type(playerPos.z) == "number" and playerPos.z)
+        or (type(wp.z) == "number" and wp.z)
+        or (tp and tp.GetTrackedPlayerZ and tp:GetTrackedPlayerZ(wp, inst))
+        or nil
+    if type(pZ) ~= "number" then return false end
+    local tZ = (type(targetPos.z) == "number" and targetPos.z)
+        or (type(wt.z) == "number" and wt.z)
+        or nil
+    if tZ == nil and tp and type(tp.activePath) == "table" and #tp.activePath >= 2 then
+        local lastPt = tp.activePath[#tp.activePath]
+        if lastPt and type(lastPt.z) == "number" and type(lastPt.x) == "number" and type(lastPt.y) == "number" then
+            local dx, dy = lastPt.x - wt.x, lastPt.y - wt.y
+            if (dx * dx + dy * dy) <= (45 * 45) then
+                tZ = lastPt.z
+            end
+        end
+    end
+    if tZ == nil and CR.Config and type(CR.Config.LookupObservedTargetZ) == "function" then
+        local obsZ = CR.Config:LookupObservedTargetZ(inst, wt.x, wt.y, targetPos.npcID, targetPos.questID)
+        if type(obsZ) == "number" then
+            tZ = obsZ
+        end
+    end
+    if type(tZ) ~= "number" then return false end
+    return math.abs(pZ - tZ) >= (threshold or 12.0)
+end
+
 function Guidance:Evaluate(activeNode, playerPos, graph, objectiveAreas, snapshot)
     if not activeNode or activeNode.kind ~= "objective" or not playerPos then
         self._lastTargetKey = nil
@@ -264,6 +299,17 @@ function Guidance:Evaluate(activeNode, playerPos, graph, objectiveAreas, snapsho
     if type(objectiveAreas) == "table" and #objectiveAreas > 0 then
         for _, area in ipairs(objectiveAreas) do
             if self:IsPointInArea(playerPos, area) then
+                local areaTarget = area.nativePOITarget or area.steerTarget or area.center or (activeNode.locations and activeNode.locations[1])
+                if HasVerticalZSeparation(playerPos, areaTarget, 12.0) then
+                    return {
+                        mode = "move_to_area",
+                        suppress = false,
+                        target = areaTarget,
+                        questName = qName,
+                        label = "Enter cave / go to: " .. qName,
+                        isFocalPOI = area.isFocalPOI == true or nil,
+                    }
+                end
                 if area.isFocalPOI == true then
                     local focalTarget = area.nativePOITarget or area.center or (activeNode.locations and activeNode.locations[1])
                     local dFocal = focalTarget and PlanarDist(playerPos, focalTarget) or 0
@@ -359,7 +405,7 @@ function Guidance:Evaluate(activeNode, playerPos, graph, objectiveAreas, snapsho
     self._lastTargetKey = LocKey(chosenLoc)
 
     if isInteract and chosenLoc then
-        if chosenDist <= self.OBJECT_ARRIVAL_RADIUS then
+        if chosenDist <= self.OBJECT_ARRIVAL_RADIUS and not HasVerticalZSeparation(playerPos, chosenLoc, 12.0) then
             return {
                 mode = "in_area",
                 suppress = true,
@@ -379,7 +425,7 @@ function Guidance:Evaluate(activeNode, playerPos, graph, objectiveAreas, snapsho
     end
 
     local areaRadius = (#locs == 1) and self.FALLBACK_AREA_RADIUS or self.AREA_SPAWN_RADIUS
-    if chosenDist <= areaRadius then
+    if chosenDist <= areaRadius and not HasVerticalZSeparation(playerPos, chosenLoc, 12.0) then
         return {
             mode = "in_area",
             suppress = true,
@@ -511,20 +557,37 @@ function Guidance:ResolveMissingSourceItemStep(questID, rec, snapshot, filterUiM
                         meta = nil
                     end
                 end
-                if type(meta) == "table" then
+                if type(meta) == "table" or (CR.Config and CR.Config.GetObservedItemDrops and CR.Config:GetObservedItemDrops(itemID)) then
+                    local obsDrops = (CR.Config and CR.Config.GetObservedItemDrops) and CR.Config:GetObservedItemDrops(itemID) or nil
+                    local mergedNpcDrops, mergedObjDrops = {}, {}
+                    local seenNpc, seenObj = {}, {}
+                    local function addUnique(list, seenTbl, id)
+                        if type(id) == "number" and id > 0 and not seenTbl[id] then
+                            seenTbl[id] = true
+                            list[#list + 1] = id
+                        end
+                    end
+                    if type(meta) == "table" then
+                        for _, id in ipairs(meta.npcDrops or {}) do addUnique(mergedNpcDrops, seenNpc, id) end
+                        for _, id in ipairs(meta.objectDrops or {}) do addUnique(mergedObjDrops, seenObj, id) end
+                    end
+                    if type(obsDrops) == "table" then
+                        for id in pairs(obsDrops.npcs or {}) do addUnique(mergedNpcDrops, seenNpc, tonumber(id)) end
+                        for id in pairs(obsDrops.objs or {}) do addUnique(mergedObjDrops, seenObj, tonumber(id)) end
+                    end
                     local spawns = {}
-                    CollectEntityIdsSpawns(self, meta.npcDrops, "npc", filterUiMapID, spawns)
-                    CollectEntityIdsSpawns(self, meta.objectDrops, "object", filterUiMapID, spawns)
-                    CollectEntityIdsSpawns(self, meta.vendors, "npc", filterUiMapID, spawns)
+                    CollectEntityIdsSpawns(self, mergedNpcDrops, "npc", filterUiMapID, spawns)
+                    CollectEntityIdsSpawns(self, mergedObjDrops, "object", filterUiMapID, spawns)
+                    CollectEntityIdsSpawns(self, meta and meta.vendors, "npc", filterUiMapID, spawns)
                     if #spawns == 0 and filterUiMapID ~= nil then
-                        CollectEntityIdsSpawns(self, meta.npcDrops, "npc", nil, spawns)
-                        CollectEntityIdsSpawns(self, meta.objectDrops, "object", nil, spawns)
-                        CollectEntityIdsSpawns(self, meta.vendors, "npc", nil, spawns)
+                        CollectEntityIdsSpawns(self, mergedNpcDrops, "npc", nil, spawns)
+                        CollectEntityIdsSpawns(self, mergedObjDrops, "object", nil, spawns)
+                        CollectEntityIdsSpawns(self, meta and meta.vendors, "npc", nil, spawns)
                     end
                     if #spawns > 0 then
                         return {
                             itemID = itemID,
-                            itemName = meta.name,
+                            itemName = (meta and meta.name) or (obsDrops and obsDrops.name) or nil,
                             spawns = spawns,
                         }
                     end
@@ -602,29 +665,79 @@ function Guidance:QueryLiveEntitySpawns(entityID, preferredKind, filterUiMapID)
         end
     end
 
-    if type(rawSpawns) ~= "table" then return {} end
     local out = {}
-    for areaOrMapID, coords in pairs(rawSpawns) do
-        if type(coords) == "table" then
-            local uiMapID = ResolveAreaToUiMap(areaOrMapID)
-            if not uiMapID and type(areaOrMapID) == "number" then
-                if not filterUiMapID or areaOrMapID == filterUiMapID then
-                    uiMapID = areaOrMapID
+    if type(rawSpawns) == "table" then
+        for areaOrMapID, coords in pairs(rawSpawns) do
+            if type(coords) == "table" then
+                local uiMapID = ResolveAreaToUiMap(areaOrMapID)
+                if not uiMapID and type(areaOrMapID) == "number" then
+                    if not filterUiMapID or areaOrMapID == filterUiMapID then
+                        uiMapID = areaOrMapID
+                    end
+                end
+                if uiMapID and (not filterUiMapID or uiMapID == filterUiMapID) then
+                    for _, pt in ipairs(coords) do
+                        if type(pt) == "table" and type(pt[1]) == "number" and type(pt[2]) == "number" then
+                            out[#out + 1] = {
+                                uiMapID = uiMapID,
+                                instanceID = InferInstanceID(uiMapID),
+                                x = pt[1],
+                                y = pt[2],
+                                mapX = pt[1],
+                                mapY = pt[2],
+                                coordSpace = "map",
+                                npcID = (preferredKind ~= "object" and preferredKind ~= "interact") and entityID or nil,
+                            }
+                        end
+                    end
                 end
             end
-            if uiMapID and (not filterUiMapID or uiMapID == filterUiMapID) then
-                for _, pt in ipairs(coords) do
-                    if type(pt) == "table" and type(pt[1]) == "number" and type(pt[2]) == "number" then
-                        out[#out + 1] = {
-                            uiMapID = uiMapID,
-                            instanceID = InferInstanceID(uiMapID),
-                            x = pt[1],
-                            y = pt[2],
-                            mapX = pt[1],
-                            mapY = pt[2],
-                            coordSpace = "map",
-                        }
+        end
+    end
+    local obs = (CR.Config and CR.Config.GetObservedEntity)
+        and CR.Config:GetObservedEntity(entityID, preferredKind == "object" or preferredKind == "interact")
+        or nil
+    if obs and type(obs.spawns) == "table" then
+        local net = CR.Navigation and CR.Navigation.TravelNetwork
+        for _, osp in ipairs(obs.spawns) do
+            if type(osp) == "table" and (not filterUiMapID or not osp.m or osp.m == filterUiMapID) then
+                local enriched = false
+                for _, sp in ipairs(out) do
+                    local wsp = (net and net.ToWorldPos and net:ToWorldPos(sp)) or sp
+                    if wsp and (wsp.instanceID or sp.instanceID) == osp.inst and type(wsp.x) == "number" and type(osp.x) == "number" then
+                        local dx, dy = wsp.x - osp.x, wsp.y - osp.y
+                        if (dx * dx + dy * dy) <= (35 * 35) then
+                            if osp.z ~= nil and sp.z == nil then sp.z = osp.z end
+                            if osp.ind ~= nil and sp.indoors == nil then sp.indoors = osp.ind end
+                            if (dx * dx + dy * dy) <= (25 * 25) then enriched = true end
+                        end
                     end
+                end
+                if not enriched and osp.m and osp.mx and osp.my then
+                    out[#out + 1] = {
+                        uiMapID = osp.m,
+                        instanceID = osp.inst or InferInstanceID(osp.m),
+                        x = osp.mx,
+                        y = osp.my,
+                        mapX = osp.mx,
+                        mapY = osp.my,
+                        z = osp.z,
+                        indoors = osp.ind,
+                        coordSpace = "map",
+                        npcID = (preferredKind ~= "object" and preferredKind ~= "interact") and entityID or nil,
+                        _observed = true,
+                    }
+                elseif not enriched and osp.x and osp.y and osp.inst and not filterUiMapID then
+                    out[#out + 1] = {
+                        instanceID = osp.inst,
+                        x = osp.x,
+                        y = osp.y,
+                        z = osp.z,
+                        indoors = osp.ind,
+                        _isWorld = true,
+                        npcID = (preferredKind ~= "object" and preferredKind ~= "interact") and entityID or nil,
+                        _observed = true,
+                    }
                 end
             end
         end

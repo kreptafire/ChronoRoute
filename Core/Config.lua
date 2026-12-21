@@ -65,6 +65,9 @@ Config.DEFAULTS = {
     observedBoatPaths = {},
     observedLeyLines = {},
     observedConvergences = {},
+    observedEntities = {},
+    observedItemDrops = {},
+    observedQuestData = {},
     debug = false,
     perfMonitor = true,
 }
@@ -1197,4 +1200,442 @@ function Config:ResetIneligibleQuests()
         charMap[qID] = nil
     end
     return cleared
+end
+
+-- =========================================================================
+-- Persistent Observed Entity, Item-Drop & Quest-Anchor Enrichment DB
+-- =========================================================================
+local OBSERVED_ENTITY_MAX = 1500
+local OBSERVED_ITEM_DROP_MAX = 500
+local OBSERVED_QUEST_DATA_MAX = 1000
+local OBSERVED_SPAWNS_PER_ENTITY = 6
+local OBSERVED_DROPS_PER_ITEM = 12
+
+local function Round1(v)
+    if type(v) ~= "number" or v ~= v then return nil end
+    return math.floor(v * 10 + 0.5) / 10
+end
+
+local function Round2(v)
+    if type(v) ~= "number" or v ~= v then return nil end
+    return math.floor(v * 100 + 0.5) / 100
+end
+
+local function PruneOldestMapEntries(tbl, maxCap)
+    if type(tbl) ~= "table" then return end
+    local count = 0
+    for _ in pairs(tbl) do count = count + 1 end
+    while count > maxCap do
+        local oldestKey, oldestT = nil, math.huge
+        for k, v in pairs(tbl) do
+            local tv = (type(v) == "table" and tonumber(v.t)) or 0
+            if tv < oldestT then
+                oldestT = tv
+                oldestKey = k
+            end
+        end
+        if oldestKey == nil then break end
+        tbl[oldestKey] = nil
+        count = count - 1
+    end
+end
+
+local function NowEpoch()
+    if _G.time then
+        local ok, t = pcall(_G.time)
+        if ok and type(t) == "number" then return t end
+    end
+    if _G.GetTime then
+        local ok, t = pcall(_G.GetTime)
+        if ok and type(t) == "number" then return math.floor(t) end
+    end
+    return 0
+end
+
+function Config:GetObservedEntities()
+    if not self.db then self:Init() end
+    if type(self.db.observedEntities) ~= "table" then
+        self.db.observedEntities = {}
+    end
+    return self.db.observedEntities
+end
+
+function Config:GetObservedItemDropsTable()
+    if not self.db then self:Init() end
+    if type(self.db.observedItemDrops) ~= "table" then
+        self.db.observedItemDrops = {}
+    end
+    return self.db.observedItemDrops
+end
+
+function Config:GetObservedQuestDataTable()
+    if not self.db then self:Init() end
+    if type(self.db.observedQuestData) ~= "table" then
+        self.db.observedQuestData = {}
+    end
+    return self.db.observedQuestData
+end
+
+function Config:GetObservedEntity(entityID, isObject)
+    if type(entityID) ~= "number" or entityID <= 0 then return nil end
+    local tbl = self:GetObservedEntities()
+    local key = isObject and ("obj:" .. tostring(math.floor(entityID))) or math.floor(entityID)
+    return tbl[key]
+end
+
+function Config:RecordObservedEntity(entityID, info)
+    if type(entityID) ~= "number" or entityID <= 0 or type(info) ~= "table" then
+        return false, false
+    end
+    local id = math.floor(entityID)
+    local isObject = (info.isObject == true)
+    local key = isObject and ("obj:" .. tostring(id)) or id
+    local tbl = self:GetObservedEntities()
+    local now = NowEpoch()
+    local entry = tbl[key]
+    local changed = false
+    local zChanged = false
+
+    if type(entry) ~= "table" then
+        entry = { id = id, kind = isObject and "object" or "npc", spawns = {}, t = now }
+        tbl[key] = entry
+        changed = true
+    end
+
+    if type(info.name) == "string" and info.name ~= "" and entry.name ~= info.name then
+        entry.name = info.name
+        changed = true
+    end
+
+    if info.nameOnly == true then
+        entry.t = now
+        if changed then PruneOldestMapEntries(tbl, OBSERVED_ENTITY_MAX) end
+        return changed, false
+    end
+
+    if type(info.subZone) == "string" and info.subZone ~= "" and entry.subZone ~= info.subZone then
+        entry.subZone = info.subZone
+        changed = true
+    end
+
+    local inst = (type(info.inst) == "number") and info.inst or nil
+    local wx = Round1(info.x)
+    local wy = Round1(info.y)
+    local wz = Round1(info.z)
+    local m = (type(info.uiMapID) == "number" and info.uiMapID > 0) and info.uiMapID or nil
+    local mx = Round2(info.mapX)
+    local my = Round2(info.mapY)
+    local ind = (type(info.indoors) == "boolean") and info.indoors or nil
+
+    if inst ~= nil and wx ~= nil and wy ~= nil then
+        entry.spawns = (type(entry.spawns) == "table") and entry.spawns or {}
+        local matched = nil
+        local bestD2 = 15 * 15
+        for _, sp in ipairs(entry.spawns) do
+            if type(sp) == "table" and sp.inst == inst and type(sp.x) == "number" and type(sp.y) == "number" then
+                local dx, dy = sp.x - wx, sp.y - wy
+                local d2 = dx * dx + dy * dy
+                if d2 < bestD2 then
+                    bestD2 = d2
+                    matched = sp
+                end
+            end
+        end
+        if matched then
+            if wz ~= nil and (matched.z == nil or math.abs(matched.z - wz) >= 2.0) then
+                matched.z = wz
+                changed = true
+                zChanged = true
+            end
+            if ind ~= nil and matched.ind ~= ind then
+                matched.ind = ind
+                changed = true
+            end
+            if m ~= nil and matched.m == nil then
+                matched.m = m
+                changed = true
+            end
+            if mx ~= nil and my ~= nil and (matched.mx == nil or matched.my == nil) then
+                matched.mx = mx
+                matched.my = my
+                changed = true
+            end
+            if type(info.subZone) == "string" and info.subZone ~= "" and matched.subZone ~= info.subZone then
+                matched.subZone = info.subZone
+                changed = true
+            end
+            matched.t = now
+        else
+            local newSp = {
+                inst = inst,
+                x = wx,
+                y = wy,
+                m = m,
+                mx = mx,
+                my = my,
+                z = wz,
+                ind = ind,
+                subZone = (type(info.subZone) == "string" and info.subZone ~= "") and info.subZone or nil,
+                t = now,
+            }
+            if #entry.spawns >= OBSERVED_SPAWNS_PER_ENTITY then
+                local oldestIdx, oldestT = 1, math.huge
+                for i, sp in ipairs(entry.spawns) do
+                    local st = (type(sp) == "table" and tonumber(sp.t)) or 0
+                    if st < oldestT then
+                        oldestT = st
+                        oldestIdx = i
+                    end
+                end
+                entry.spawns[oldestIdx] = newSp
+            else
+                entry.spawns[#entry.spawns + 1] = newSp
+            end
+            changed = true
+            if wz ~= nil then zChanged = true end
+        end
+    end
+
+    entry.t = now
+    if changed then
+        PruneOldestMapEntries(tbl, OBSERVED_ENTITY_MAX)
+    end
+    return changed, zChanged
+end
+
+function Config:GetObservedItemDrops(itemID)
+    if type(itemID) ~= "number" or itemID <= 0 then return nil end
+    local tbl = self:GetObservedItemDropsTable()
+    return tbl[math.floor(itemID)]
+end
+
+function Config:RecordObservedItemDrop(itemID, itemName, sourceID, sourceName, sourceKind)
+    if type(itemID) ~= "number" or itemID <= 0 then return false end
+    local iid = math.floor(itemID)
+    local tbl = self:GetObservedItemDropsTable()
+    local now = NowEpoch()
+    local entry = tbl[iid]
+    local changed = false
+    if type(entry) ~= "table" then
+        entry = { npcs = {}, objs = {}, t = now }
+        tbl[iid] = entry
+        changed = true
+    end
+    if type(itemName) == "string" and itemName ~= "" and entry.name ~= itemName then
+        entry.name = itemName
+        changed = true
+    end
+    if type(sourceID) == "number" and sourceID > 0 then
+        local sid = math.floor(sourceID)
+        local bucketName = (sourceKind == "object") and "objs" or "npcs"
+        entry[bucketName] = (type(entry[bucketName]) == "table") and entry[bucketName] or {}
+        local bucket = entry[bucketName]
+        local rec = bucket[sid]
+        if type(rec) ~= "table" then
+            local bCount = 0
+            for _ in pairs(bucket) do bCount = bCount + 1 end
+            if bCount >= OBSERVED_DROPS_PER_ITEM then
+                local oldestK, oldestT = nil, math.huge
+                for k, v in pairs(bucket) do
+                    local vt = (type(v) == "table" and tonumber(v.t)) or 0
+                    if vt < oldestT then
+                        oldestT = vt
+                        oldestK = k
+                    end
+                end
+                if oldestK ~= nil then bucket[oldestK] = nil end
+            end
+            bucket[sid] = { name = (type(sourceName) == "string" and sourceName ~= "") and sourceName or nil, n = 1, t = now }
+            changed = true
+        else
+            rec.n = (tonumber(rec.n) or 0) + 1
+            rec.t = now
+            if type(sourceName) == "string" and sourceName ~= "" and rec.name ~= sourceName then
+                rec.name = sourceName
+                changed = true
+            end
+        end
+    end
+    entry.t = now
+    if changed then
+        PruneOldestMapEntries(tbl, OBSERVED_ITEM_DROP_MAX)
+    end
+    return changed
+end
+
+function Config:GetObservedQuestData(questID)
+    if type(questID) ~= "number" or questID <= 0 then return nil end
+    local tbl = self:GetObservedQuestDataTable()
+    return tbl[math.floor(questID)]
+end
+
+function Config:RecordObservedQuestAnchor(questID, role, anchor)
+    if type(questID) ~= "number" or questID <= 0 or type(anchor) ~= "table" then
+        return false, false
+    end
+    local qid = math.floor(questID)
+    local tbl = self:GetObservedQuestDataTable()
+    local now = NowEpoch()
+    local entry = tbl[qid]
+    local changed = false
+    local zChanged = false
+    if type(entry) ~= "table" then
+        entry = { t = now }
+        tbl[qid] = entry
+        changed = true
+    end
+    local rec = {
+        npcID = (type(anchor.npcID) == "number" and anchor.npcID > 0) and math.floor(anchor.npcID) or nil,
+        name = (type(anchor.name) == "string" and anchor.name ~= "") and anchor.name or nil,
+        itemID = (type(anchor.itemID) == "number" and anchor.itemID > 0) and math.floor(anchor.itemID) or nil,
+        inst = (type(anchor.inst) == "number") and anchor.inst or nil,
+        m = (type(anchor.m) == "number" and anchor.m > 0) and anchor.m or nil,
+        x = Round1(anchor.x),
+        y = Round1(anchor.y),
+        mx = Round2(anchor.mx),
+        my = Round2(anchor.my),
+        z = Round1(anchor.z),
+        ind = (type(anchor.ind) == "boolean") and anchor.ind or nil,
+        subZone = (type(anchor.subZone) == "string" and anchor.subZone ~= "") and anchor.subZone or nil,
+        t = now,
+    }
+    if role == "starter" or role == "finisher" then
+        local prev = entry[role]
+        if type(prev) ~= "table" then
+            entry[role] = rec
+            changed = true
+            if rec.z ~= nil then zChanged = true end
+        else
+            for k, v in pairs(rec) do
+                if k ~= "t" and v ~= nil then
+                    if k == "z" then
+                        if prev.z == nil or math.abs(prev.z - v) >= 2.0 then
+                            prev.z = v
+                            changed = true
+                            zChanged = true
+                        end
+                    elseif prev[k] ~= v then
+                        prev[k] = v
+                        changed = true
+                    end
+                end
+            end
+            prev.t = now
+        end
+    elseif role == "objective" then
+        entry.objectives = (type(entry.objectives) == "table") and entry.objectives or {}
+        local oKey = anchor.objIdx or anchor.itemID or 1
+        local prev = entry.objectives[oKey]
+        if type(prev) ~= "table" then
+            if rec.npcID then rec.npcIDs = { [rec.npcID] = true } end
+            entry.objectives[oKey] = rec
+            changed = true
+            if rec.z ~= nil then zChanged = true end
+        else
+            if rec.npcID then
+                prev.npcIDs = (type(prev.npcIDs) == "table") and prev.npcIDs or {}
+                if not prev.npcIDs[rec.npcID] then
+                    prev.npcIDs[rec.npcID] = true
+                    changed = true
+                end
+            end
+            for k, v in pairs(rec) do
+                if k ~= "t" and v ~= nil then
+                    if k == "z" then
+                        if prev.z == nil or math.abs(prev.z - v) >= 2.0 then
+                            prev.z = v
+                            changed = true
+                            zChanged = true
+                        end
+                    elseif prev[k] ~= v then
+                        prev[k] = v
+                        changed = true
+                    end
+                end
+            end
+            prev.t = now
+        end
+    end
+    entry.t = now
+    if changed then
+        PruneOldestMapEntries(tbl, OBSERVED_QUEST_DATA_MAX)
+    end
+    return changed, zChanged
+end
+
+function Config:LookupObservedTargetZ(inst, wx, wy, npcID, questID)
+    if type(inst) ~= "number" or type(wx) ~= "number" or type(wy) ~= "number" then
+        return nil, nil, nil
+    end
+    -- Priority 1: npcID in observedEntities
+    if type(npcID) == "number" and npcID > 0 then
+        local ent = self:GetObservedEntity(npcID, false)
+        if ent and type(ent.spawns) == "table" then
+            local bestSp, bestD2 = nil, math.huge
+            local nSameInst = 0
+            for _, sp in ipairs(ent.spawns) do
+                if type(sp) == "table" and sp.inst == inst and type(sp.x) == "number" and type(sp.y) == "number" then
+                    nSameInst = nSameInst + 1
+                    local dx, dy = sp.x - wx, sp.y - wy
+                    local d2 = dx * dx + dy * dy
+                    if d2 < bestD2 then
+                        bestD2 = d2
+                        bestSp = sp
+                    end
+                end
+            end
+            if bestSp and (bestD2 <= (45 * 45) or (nSameInst == 1 and bestD2 <= (80 * 80) and bestSp.z ~= nil)) then
+                return bestSp.z, bestSp.ind, bestSp.subZone or ent.subZone
+            end
+        end
+    end
+    -- Priority 2: questID in observedQuestData
+    if type(questID) == "number" and questID > 0 then
+        local qd = self:GetObservedQuestData(questID)
+        if type(qd) == "table" then
+            local bestA, bestD2 = nil, 45 * 45
+            local function checkAnchor(a)
+                if type(a) == "table" and a.inst == inst and type(a.x) == "number" and type(a.y) == "number" and (a.z ~= nil or a.ind ~= nil) then
+                    local dx, dy = a.x - wx, a.y - wy
+                    local d2 = dx * dx + dy * dy
+                    if d2 <= bestD2 then
+                        bestD2 = d2
+                        bestA = a
+                    end
+                end
+            end
+            checkAnchor(qd.starter)
+            checkAnchor(qd.finisher)
+            if type(qd.objectives) == "table" then
+                for _, oa in pairs(qd.objectives) do
+                    checkAnchor(oa)
+                end
+            end
+            if bestA then
+                return bestA.z, bestA.ind, bestA.subZone
+            end
+        end
+    end
+    -- Priority 3: nearby observedEntity spawn with z within <= 25 yd
+    local entities = self:GetObservedEntities()
+    local bestSp, bestEnt, bestD2 = nil, nil, 25 * 25
+    for _, ent in pairs(entities) do
+        if type(ent) == "table" and type(ent.spawns) == "table" then
+            for _, sp in ipairs(ent.spawns) do
+                if type(sp) == "table" and sp.inst == inst and sp.z ~= nil and type(sp.x) == "number" and type(sp.y) == "number" then
+                    local dx, dy = sp.x - wx, sp.y - wy
+                    local d2 = dx * dx + dy * dy
+                    if d2 <= bestD2 then
+                        bestD2 = d2
+                        bestSp = sp
+                        bestEnt = ent
+                    end
+                end
+            end
+        end
+    end
+    if bestSp then
+        return bestSp.z, bestSp.ind, bestSp.subZone or (bestEnt and bestEnt.subZone) or nil
+    end
+    return nil, nil, nil
 end
