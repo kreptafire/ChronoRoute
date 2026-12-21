@@ -825,8 +825,14 @@ function RouteSolver:FindProximityPromotedIndex(orderedNodes, collapsed, snapsho
             end
         end
     end
+    local sameHubUnderfootOnly = false
     if not headFarEnough then
-        return nil
+        if head and (head.kind == "pickup" or head.kind == "turnin") and headDist >= 25 then
+            sameHubUnderfootOnly = true
+            headFarEnough = true
+        else
+            return nil
+        end
     end
 
     local pinnedID = ResolvePinnedQuestID(snapshot, nil)
@@ -856,7 +862,16 @@ function RouteSolver:FindProximityPromotedIndex(orderedNodes, collapsed, snapsho
             if not blockedByPin and not overlapProtected then
                 local limit = nil
                 local isActCand = snapshot and snapshot.activeQuests and cand.questID and snapshot.activeQuests[cand.questID] ~= nil
-                if cand.kind == "objective" then
+                if sameHubUnderfootOnly then
+                    if cand.kind == "turnin" and not cand.isInteriorFinisher and not cand.isMissingFinisher then
+                        limit = 20
+                    elseif cand.kind == "pickup" and not isActCand then
+                        local hasExplicitCap = snapshot and type(snapshot.questLogCount) == "number" and type(snapshot.questLogCap) == "number"
+                        if not hasExplicitCap or snapshot.questLogCount < snapshot.questLogCap then
+                            limit = 20
+                        end
+                    end
+                elseif cand.kind == "objective" then
                     if isActCand then
                         limit = math.max(self.PROXIMITY_ON_TOP_AREA_YARDS or 105, (guidProm and guidProm.ENTERED_AREA_RADIUS) or 155)
                     else
@@ -2362,8 +2377,10 @@ function RouteSolver:CompactHubNPCVisits(orderedNodes, startPos, collapsed, snap
         local firstLoc0 = workNodes[1] and NodeLocation(workNodes[1]) or nil
         local headDistFromStart = (firstLoc0 and LocationPairDistance(startPos, firstLoc0)) or math.huge
         local headLocked = (lockHeadQuestID ~= nil and workNodes[1] and workNodes[1].questID == lockHeadQuestID)
-        if not headLocked and headDistFromStart > HUB_COMPACT_RADIUS then
-            local underfootRadius = self.PROXIMITY_ON_TOP_NPC_YARDS or 45
+        if not headLocked and headDistFromStart >= 25 then
+            local underfootRadius = (headDistFromStart > HUB_COMPACT_RADIUS)
+                and (self.PROXIMITY_ON_TOP_NPC_YARDS or 45)
+                or 20
             local sInst = startPos.instanceID or 1
             local sMap = startPos.uiMapID
             local pulledDone = {}
@@ -2656,9 +2673,11 @@ function RouteSolver:CompactHubNPCVisits(orderedNodes, startPos, collapsed, snap
                     local exitDist = {}
                     for a = 1, m do
                         startDist[a] = (curPos and groups[a].loc) and LocationPairDistance(curPos, groups[a].loc) or 0
-                        -- Small preference to stay at locked head NPC when present
+                        -- Small preference to stay at locked head NPC when present, or the NPC player is standing right on
                         if lockedNpcLoc and sameNPC(lockedNpcLoc, groups[a].loc) then
                             startDist[a] = startDist[a] - 1000
+                        elseif i == 1 and curPos and groups[a].loc and LocationPairDistance(curPos, groups[a].loc) <= 20 then
+                            startDist[a] = startDist[a] - 120
                         end
                         exitDist[a] = (exitLoc and groups[a].loc) and (0.90 * LocationPairDistance(groups[a].loc, exitLoc)) or 0
                         distMat[a] = {}
@@ -6937,6 +6956,7 @@ function RouteSolver:HasUnmodeledTurninUnlocks(questID, presentQuestSet, graph, 
     if CR.Config and CR.Config.GetSkippedLookup then
         sqLook, snLook, saqLook = CR.Config:GetSkippedLookup(activeQ)
     end
+    local charInelig = CR.Config and CR.Config.GetCharIneligibleQuests and CR.Config:GetCharIneligibleQuests() or nil
     for _, cid in ipairs(SortedNumericKeys(candSet)) do
         if not (presentQuestSet and presentQuestSet[cid])
             and not (activeQ and activeQ[cid] ~= nil)
@@ -6948,7 +6968,11 @@ function RouteSolver:HasUnmodeledTurninUnlocks(questID, presentQuestSet, graph, 
             local cRec = graph.quests[cid]
             if cRec and IsQuestNewlyUnlockedByTurnin(cRec, questID, {}, snapshot, questID, tRec) then
                 local st = collapsed and collapsed.nodeStates and collapsed.nodeStates["pickup:" .. tostring(cid)]
-                if not st or (not st.suppressed and not IsHardLockedPickupState(st)) then
+                local staleVerified = st ~= nil
+                    and type(st.reason) == "string"
+                    and st.reason:find("verified_ineligible", 1, true) ~= nil
+                    and not (charInelig and charInelig[cid])
+                if not st or staleVerified or (not st.suppressed and not IsHardLockedPickupState(st)) then
                     return true
                 end
             end

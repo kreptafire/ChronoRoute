@@ -36124,4 +36124,140 @@ do
     CR.lastSnapshot = savedSnap
 end
 
+-- [Test 223] Prevent false NPC suppression of locked/prereq-gated follow-ups & same-NPC underfoot priority (Jasperlode Mine regression)
+do
+    print("[Test 223] Jasperlode Mine false suppression & same-hub underfoot priority")
+    local eb = CR.EventBus
+    local rs = CR.Solver and CR.Solver.RouteSolver
+    local qg = CR.Graph and CR.Graph.QuestGraph
+    local lc = CR.Graph and CR.Graph.LiveCollapse
+
+    local dughanLoc = { uiMapID = 1429, mapX = 42.11, mapY = 65.93, x = -9463.8, y = 16.7, instanceID = 0, npcID = 240, coordSpace = "world" }
+    local pestleLoc = { uiMapID = 1429, mapX = 43.30, mapY = 65.70, x = -9463.8 + 38, y = 16.7 + 12, instanceID = 0, npcID = 253, coordSpace = "world" }
+    local g223 = qg:New():BuildFromRecords({
+        [62] = {
+            questID = 62, name = "The Fargodeep Mine", minLevel = 4, questLevel = 7, zoneMapID = 1429,
+            starters = { dughanLoc }, finishers = { dughanLoc }, objectives = {},
+            nextQuestID = 76,
+        },
+        [76] = {
+            questID = 76, name = "The Jasperlode Mine", minLevel = 4, questLevel = 10, zoneMapID = 1429,
+            prereqAny = { 62 },
+            starters = { dughanLoc }, finishers = { dughanLoc }, objectives = {},
+        },
+        [60] = {
+            questID = 60, name = "Kobold Candles", minLevel = 4, questLevel = 7, zoneMapID = 1429,
+            starters = { pestleLoc }, finishers = { pestleLoc }, objectives = {},
+        },
+    })
+    g223.unlocks = g223.unlocks or {}
+    g223.unlocks[62] = { 76 }
+
+    -- 223.1 VerifyNpcQuestEligibility must NOT suppress Q[76] when locked by LiveCollapse or gated by ready turnin Q[62]
+    local savedUnitGUID = _G.UnitGUID
+    local savedGossip = _G.C_GossipInfo
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedLastCol = eb._lastCollapsed
+    local savedQuestie = _G.QuestieLoader
+    local qapi223 = CR.Compat and CR.Compat.QuestAPI
+    local savedGetActive223 = qapi223 and qapi223.GetActiveQuests
+    local savedCharInelig = {}
+    local charMap = CR.Config:GetCharIneligibleQuests()
+    for k, v in pairs(charMap) do savedCharInelig[k] = v end
+    charMap[76] = nil
+
+    _G.UnitGUID = function(u)
+        if u == "npc" or u == "target" then return "Creature-0-0-0-0-240-0000000001" end
+        return nil
+    end
+    _G.C_GossipInfo = {
+        GetAvailableQuests = function() return {} end,
+        GetActiveQuests = function() return { { questID = 62, title = "The Fargodeep Mine" } } end,
+    }
+    -- Simulate Questie reporting available pin for 76 while 62 is ready to turn in at Dughan
+    _G.QuestieLoader = {
+        ImportModule = function(_, name)
+            if name == "QuestieMap" then
+                return { questIdFrames = { [76] = { { _shown = true } } } }
+            end
+            return nil
+        end,
+    }
+    local snap223 = {
+        level = 7, faction = "Alliance", position = dughanLoc,
+        questLogCount = 10, questLogCap = 40, freeLogSlots = 30,
+        activeQuests = {
+            [62] = { questID = 62, isComplete = true, objectives = {} },
+            [60] = { questID = 60, isComplete = true, objectives = {} },
+        },
+        completedQuests = {},
+    }
+    local colLocked = lc:Collapse(g223, snap223, {})
+    if qapi223 then qapi223.GetActiveQuests = function() return snap223.activeQuests end end
+    CR.currentPlan = { graph = g223, collapsed = colLocked, orderedNodes = { g223.nodes["turnin:62"], g223.nodes["turnin:60"] } }
+    CR.lastSnapshot = snap223
+    eb._lastCollapsed = colLocked
+
+    local sup223a = eb:VerifyNpcQuestEligibility("GOSSIP_SHOW")
+    assertEq(sup223a, 0, "223.1a must NOT suppress Q[76] when locked/prereq-gated by ready turnin Q[62]")
+    assertEq(charMap[76], nil, "223.1b Q[76] must not be recorded in charInelig")
+
+    -- Even if LiveCollapse state were absent, ready turnin Q[62] prereq gate must still block suppression
+    eb._lastCollapsed = { nodeStates = {} }
+    local sup223b = eb:VerifyNpcQuestEligibility("GOSSIP_SHOW")
+    assertEq(sup223b, 0, "223.1c must NOT suppress Q[76] when gated by ready turnin Q[62] even without collapsed state")
+    assertEq(charMap[76], nil, "223.1d Q[76] must stay clear in charInelig")
+
+    -- Restore globals for 223.2 / 223.3
+    _G.UnitGUID = savedUnitGUID
+    _G.C_GossipInfo = savedGossip
+    _G.QuestieLoader = savedQuestie
+    if qapi223 then qapi223.GetActiveQuests = savedGetActive223 end
+    for k in pairs(charMap) do charMap[k] = nil end
+    for k, v in pairs(savedCharInelig) do charMap[k] = v end
+
+    -- 223.2 HasUnmodeledTurninUnlocks ignores stale verified_ineligible state after charInelig is cleared
+    local staleCol = {
+        graph = g223,
+        nodeStates = {
+            ["pickup:76"] = { status = "locked", suppressed = true, reason = "verified_ineligible:npc_not_offered" },
+        },
+    }
+    charMap[76] = nil
+    local hasUnlock = rs:HasUnmodeledTurninUnlocks(62, { [60] = true }, g223, snap223, staleCol)
+    assertTrue(hasUnlock, "223.2 HasUnmodeledTurninUnlocks must return true for Q[76] after charInelig clear despite stale collapsed verified_ineligible state")
+
+    -- Restore charMap
+    for k in pairs(charMap) do charMap[k] = nil end
+    for k, v in pairs(savedCharInelig) do charMap[k] = v end
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    eb._lastCollapsed = savedLastCol
+
+    -- 223.3 Same-hub standing-at-NPC (<= 20 yd) priority ahead of nearby different NPC (~40 yd)
+    local snapPost = {
+        level = 8, faction = "Alliance", position = { uiMapID = 1429, mapX = 42.11, mapY = 65.93, x = -9463.8, y = 16.7, instanceID = 0, coordSpace = "world" },
+        questLogCount = 10, questLogCap = 40, freeLogSlots = 30,
+        activeQuests = {
+            [60] = { questID = 60, isComplete = true, objectives = {} },
+        },
+        completedQuests = { [62] = true },
+    }
+    local colPost = lc:Collapse(g223, snapPost, {})
+    local seq223 = { g223.nodes["turnin:60"], g223.nodes["pickup:76"] }
+    local comp223 = rs:CompactHubNPCVisits(seq223, snapPost.position, colPost, snapPost, {})
+    assertEq(comp223[1] and comp223[1].id, "pickup:76", "223.3a CompactHubNPCVisits must prioritize underfoot pickup:76 (<=20y) over Pestle turnin:60 (~40y)")
+    local compLocked223 = rs:CompactHubNPCVisits(seq223, snapPost.position, colPost, snapPost, { lockHeadQuestID = 60 })
+    assertEq(compLocked223[1] and compLocked223[1].id, "turnin:60", "223.3b lockHeadQuestID=60 must keep turnin:60 at head")
+    local promIdx223 = rs:FindProximityPromotedIndex(seq223, colPost, snapPost)
+    assertEq(promIdx223, 2, "223.3c FindProximityPromotedIndex must promote underfoot pickup:76 ahead of same-hub Pestle turnin:60 (~40y)")
+    local snapFull223 = {
+        level = 8, faction = "Alliance", position = snapPost.position,
+        questLogCount = 40, questLogCap = 40, freeLogSlots = 0,
+        activeQuests = snapPost.activeQuests, completedQuests = snapPost.completedQuests,
+    }
+    assertEq(rs:FindProximityPromotedIndex(seq223, colPost, snapFull223), nil, "223.3d must not promote pickup:76 when quest log is full")
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

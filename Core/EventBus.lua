@@ -3559,6 +3559,24 @@ ApplyQuestieRuntimeUnsuppress = function(questID)
     return false
 end
 
+local function ClearCollapsedIneligibleLock(cqID)
+    if type(cqID) ~= "number" or cqID <= 0 then return end
+    local key = "pickup:" .. tostring(cqID)
+    local function clearIn(col)
+        local ns = col and col.nodeStates
+        local st = ns and ns[key]
+        if st and (st.suppressed == true or (type(st.reason) == "string" and st.reason:find("verified_ineligible", 1, true) ~= nil)) then
+            ns[key] = nil
+        end
+    end
+    if CR.currentPlan and CR.currentPlan.collapsed then
+        clearIn(CR.currentPlan.collapsed)
+    end
+    if EventBus._lastCollapsed and EventBus._lastCollapsed ~= (CR.currentPlan and CR.currentPlan.collapsed) then
+        clearIn(EventBus._lastCollapsed)
+    end
+end
+
 local function ExtractNpcIDFromGUID(guid)
     if type(guid) ~= "string" then return nil end
     local npcStr = guid:match("^Creature%-[^%-]+%-[^%-]+%-[^%-]+%-[^%-]+%-(%d+)%-")
@@ -3808,7 +3826,8 @@ function EventBus:OnSilentNpcRightClick(clickedGuid, npcID, opts)
             end
             if starterLoc and not rec.isDirectTurnin and not CR.IsQuestCompleted(qID, snap) and not liveAct[qID] and not charInelig[qID] then
                 local st = lastCollapsed and lastCollapsed.nodeStates and lastCollapsed.nodeStates["pickup:" .. tostring(qID)]
-                if (st ~= nil and st.status == "ready") or planPickups[qID] == true or QuestieHasAvailablePin(qID) then
+                local crLocked = (st ~= nil and st.status == "locked")
+                if not crLocked and ((st ~= nil and st.status == "ready") or planPickups[qID] == true or QuestieHasAvailablePin(qID)) then
                     if not activeZoneQuests then
                         activeZoneQuests = {}
                         local qZone = rec.zoneMapID or (snap.position and snap.position.uiMapID)
@@ -3974,6 +3993,7 @@ function EventBus:VerifyNpcQuestEligibility(event)
                 })
                 if had then
                     ApplyQuestieRuntimeUnsuppress(qid)
+                    ClearCollapsedIneligibleLock(qid)
                     self:MarkDirty("verified_ineligible", true)
                     return 0, 1
                 end
@@ -4083,6 +4103,44 @@ function EventBus:VerifyNpcQuestEligibility(event)
         end
     end
     local activeZoneQuests = nil
+    local readyTurninsAtNpc = {}
+    for aqID, aqInfo in pairs(activeQuests) do
+        if type(aqID) == "number" and aqID > 0 and ((type(aqInfo) == "table" and aqInfo.isComplete == true) or offeredByID[aqID] == true) then
+            local aqRec = graph.quests[aqID]
+            if aqRec and type(aqRec.finishers) == "table" then
+                for _, floc in ipairs(aqRec.finishers) do
+                    if floc and floc.npcID == npcID then
+                        readyTurninsAtNpc[aqID] = true
+                        break
+                    end
+                end
+            end
+        end
+    end
+    local function isPrereqGatedByReadyTurnin(candRec, candQID)
+        if not candRec or next(readyTurninsAtNpc) == nil then return false end
+        if type(candRec.prereqAll) == "table" then
+            for _, pid in ipairs(candRec.prereqAll) do
+                if readyTurninsAtNpc[pid] then return true end
+            end
+        end
+        if type(candRec.prereqAny) == "table" then
+            for _, pid in ipairs(candRec.prereqAny) do
+                if readyTurninsAtNpc[pid] then return true end
+            end
+        end
+        for tqID in pairs(readyTurninsAtNpc) do
+            local tRec = graph.quests[tqID]
+            if tRec and tRec.nextQuestID == candQID then return true end
+            local unl = graph.unlocks and graph.unlocks[tqID]
+            if type(unl) == "table" then
+                for _, uid in ipairs(unl) do
+                    if uid == candQID then return true end
+                end
+            end
+        end
+        return false
+    end
 
     local suppressedCount, unsuppressedCount = 0, 0
     local suppressedSet = {}
@@ -4106,12 +4164,14 @@ function EventBus:VerifyNpcQuestEligibility(event)
                         reps = CollectTrackedReps(snap),
                     })
                     ApplyQuestieRuntimeUnsuppress(qID)
+                    ClearCollapsedIneligibleLock(qID)
                     unsuppressedCount = unsuppressedCount + 1
                 end
             elseif not logFull and not charInelig[qID] and not rec.isDirectTurnin then
                 local st = lastCollapsed and lastCollapsed.nodeStates and lastCollapsed.nodeStates["pickup:" .. tostring(qID)]
+                local crLocked = (st ~= nil and st.status == "locked")
                 local crThoughtEligible = (st ~= nil and st.status == "ready") or (planPickups[qID] == true)
-                if crThoughtEligible or QuestieHasAvailablePin(qID) then
+                if not crLocked and not isPrereqGatedByReadyTurnin(rec, qID) and (crThoughtEligible or QuestieHasAvailablePin(qID)) then
                     if not activeZoneQuests then
                         activeZoneQuests = {}
                         local qZone = rec.zoneMapID or (snap.position and snap.position.uiMapID)
@@ -6534,6 +6594,7 @@ function EventBus:EnsureEventFrame()
                     local cleared = CR.Config:RevalidateIneligibleQuestsForZone(zID, "QUEST_TURNED_IN", turninPos)
                     for _, cqID in ipairs(cleared or {}) do
                         ApplyQuestieRuntimeUnsuppress(cqID)
+                        ClearCollapsedIneligibleLock(cqID)
                     end
                 end
             end
@@ -6660,6 +6721,7 @@ function EventBus:EnsureEventFrame()
                 local cleared = CR.Config:RevalidateIneligibleQuestsForZone(nil, "PLAYER_LEVEL_UP")
                 for _, cqID in ipairs(cleared or {}) do
                     ApplyQuestieRuntimeUnsuppress(cqID)
+                    ClearCollapsedIneligibleLock(cqID)
                 end
             end
             if CR.UI and CR.UI.ModePanel and CR.UI.ModePanel.frame and CR.UI.ModePanel.frame.IsShown and CR.UI.ModePanel.frame:IsShown() then
@@ -6701,6 +6763,7 @@ function EventBus:EnsureEventFrame()
                 local cleared = CR.Config:RevalidateIneligibleQuestsForZone(nil, "UPDATE_FACTION")
                 for _, cqID in ipairs(cleared or {}) do
                     ApplyQuestieRuntimeUnsuppress(cqID)
+                    ClearCollapsedIneligibleLock(cqID)
                 end
             end
             local repGoal = CR.Config and CR.Config.charDb and CR.Config.charDb.repFarmGoal
@@ -6753,6 +6816,7 @@ function EventBus:EnsureEventFrame()
                 local cleared = CR.Config:RevalidateIneligibleQuestsForZone(nil, "SKILL_LINES_CHANGED")
                 for _, cqID in ipairs(cleared or {}) do
                     ApplyQuestieRuntimeUnsuppress(cqID)
+                    ClearCollapsedIneligibleLock(cqID)
                 end
             end
             EventBus:MarkDirty("SKILL_LINES_CHANGED", false, 1.0)
