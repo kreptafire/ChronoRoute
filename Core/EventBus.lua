@@ -1133,6 +1133,13 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                     or (td and td.FormatNodeLine and td:FormatNodeLine(first, plan.graph))
                     or first.id
                 subtitle = (areaRes and areaRes.label) and (details and (areaRes.label .. "\n" .. details) or areaRes.label) or details
+                local ovArrowLine = (first.kind == "pickup" or first.kind == "turnin")
+                    and td and td.FormatOverlayArrowLine
+                    and td:FormatOverlayArrowLine(nearbyPickups, mediumTermPickup)
+                    or nil
+                if ovArrowLine then
+                    subtitle = (subtitle and subtitle ~= "") and (subtitle .. "\n" .. ovArrowLine) or ovArrowLine
+                end
             end
         end
         CR.lastNearbyPickups = nearbyPickups
@@ -1212,6 +1219,14 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
             return "Next Pickup: "
         end
 
+        local function formatOverlayTitle(tgt)
+            local base = formatOverlayPrefix(tgt) .. tostring(tgt.name or ("Quest " .. tostring(tgt.questID)))
+            if (tgt.kind == "pickup" or not tgt.isCorridorGoal) and type(tgt.giverName) == "string" and tgt.giverName ~= "" then
+                return base .. " from " .. tgt.giverName
+            end
+            return base
+        end
+
         local function buildOverlayArea(tgt)
             if not tgt or tgt.kind ~= "objective" or not tgt.node then return nil end
             local guid = CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
@@ -1236,7 +1251,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 local ovArea = buildOverlayArea(overlayTarget)
                 local overlayMarker = (not ovArea) and {
                     pos = overlayTarget.loc,
-                    title = prefix .. tostring(overlayTarget.name or ("Quest " .. tostring(overlayTarget.questID))),
+                    title = formatOverlayTitle(overlayTarget),
                     kind = "pickup_overlay",
                     badge = ovBadge,
                     ringOnly = true,
@@ -1504,9 +1519,25 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                         or nil
                                     CR.lastMediumTermPickup = nextMtp
                                     local nextTarget = (nearbyPickups and nearbyPickups.primary) or nextMtp
-                                    if CR.Navigation.Arrow and CR.Navigation.Arrow.SetTarget and tdOver.BuildArrowObjectiveText then
-                                        local aTitle2, aSub2, aInArea2 = tdOver:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nearbyPickups, nextMtp)
-                                        local cleanTitle2 = tostring(aTitle2 or cleanTitle):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+                                    if CR.Navigation.Arrow and CR.Navigation.Arrow.SetTarget and tdOver then
+                                        local cleanTitle2 = cleanTitle
+                                        local aSub2, aInArea2 = subtitle, inAreaText
+                                        if first and first.kind == "objective" and tdOver.BuildArrowObjectiveText then
+                                            local aTitle2
+                                            aTitle2, aSub2, aInArea2 = tdOver:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nearbyPickups, nextMtp)
+                                            cleanTitle2 = tostring(aTitle2 or cleanTitle):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+                                        elseif first and (first.kind == "pickup" or first.kind == "turnin") then
+                                            local baseSub2 = (areaRes and areaRes.label) and (details and (areaRes.label .. "\n" .. details) or areaRes.label) or details
+                                            local ovArrowLine2 = tdOver.FormatOverlayArrowLine and tdOver:FormatOverlayArrowLine(nearbyPickups, nextMtp) or nil
+                                            if ovArrowLine2 then
+                                                aSub2 = (baseSub2 and baseSub2 ~= "") and (baseSub2 .. "\n" .. ovArrowLine2) or ovArrowLine2
+                                            else
+                                                aSub2 = baseSub2
+                                            end
+                                            if tdOver.FilterRedundantDetail then
+                                                aSub2 = tdOver:FilterRedundantDetail(cleanTitle2, aSub2)
+                                            end
+                                        end
                                         local curPoly = (CR.Navigation.MapLines and CR.Navigation.MapLines.rawPoints and #CR.Navigation.MapLines.rawPoints >= 3)
                                             and CR.Navigation.MapLines.rawPoints or polyline
                                         CR.Navigation.Arrow:SetTarget({
@@ -1529,9 +1560,8 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                         tdOver:RefreshObjectiveDetailsOnly(plan, snapshot)
                                     end
                                     if nextTarget and nextTarget.loc and nextTarget.questID ~= target.questID then
-                                        local nextPrefix = formatOverlayPrefix(nextTarget)
                                         local nextBadge = nextTarget.badge or ((nextTarget.kind == "turnin") and "?" or "!")
-                                        local nextTitle = nextPrefix .. tostring(nextTarget.name or ("Quest " .. tostring(nextTarget.questID)))
+                                        local nextTitle = formatOverlayTitle(nextTarget)
                                         local nextPts = (oraOver.GetGroundPolyline and oraOver:GetGroundPolyline(snapshot.position, nextTarget.loc, snapshot))
                                             or { snapshot.position, nextTarget.loc }
                                         if CR.Navigation.MapLines and CR.Navigation.MapLines.SetOverlayRoute then

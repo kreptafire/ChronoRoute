@@ -2070,10 +2070,12 @@ function TrackerDock:CollectNearbyAreaPickups(plan, snapshot, areaRes, objective
                 or nil
             if type(estSec) ~= "number" or estSec <= 120 then
                 local sortDist = (playerPos and LocDistYards(playerPos, loc)) or MinLocToListDist(loc, first.locations)
+                local giverName = (loc and QueryEntityName(loc.npcID, cand.objectiveKind)) or nil
                 matches[#matches + 1] = {
                     questID = qID,
                     node = cand,
                     name = (rec and rec.name) or ("Quest " .. tostring(qID)),
+                    giverName = giverName,
                     loc = loc,
                     dist = sortDist or math.huge,
                     isRelated = isRelated,
@@ -2334,12 +2336,14 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
             bestScore = score
             local badge = (cand.kind == "turnin") and "?"
                 or ((cand.kind == "objective") and "•" or "!")
+            local giverName = (cand.kind == "pickup" and loc and QueryEntityName(loc.npcID, cand.objectiveKind)) or nil
             bestCandidate = {
                 questID = qID,
                 kind = cand.kind,
                 badge = badge,
                 node = cand,
                 name = (rec and rec.name) or ("Quest " .. tostring(qID)),
+                giverName = giverName,
                 loc = loc,
                 dist = (playerPos and dPlayer < math.huge) and dPlayer or dFirst,
                 isCorridorGoal = true,
@@ -2431,19 +2435,34 @@ local function FormatPickupCueLines(nearbyPickups, mediumTermPickup, colored)
     if nearbyPickups and type(nearbyPickups.pickups) == "table" and #nearbyPickups.pickups > 0 then
         for _, p in ipairs(nearbyPickups.pickups) do
             if p and p.name then
+                local giverSuffix = (type(p.giverName) == "string" and p.giverName ~= "") and (" from " .. p.giverName) or ""
                 out[#out + 1] = colored
-                    and ("|cff66ddff! Pickup:|r " .. tostring(p.name))
-                    or ("! Pickup: " .. tostring(p.name))
+                    and ("|cff66ddff! Pickup:|r " .. tostring(p.name) .. giverSuffix)
+                    or ("! Pickup: " .. tostring(p.name) .. giverSuffix)
             end
         end
     elseif mediumTermPickup and mediumTermPickup.name then
-        local sym = (mediumTermPickup.kind == "turnin") and "?"
-            or ((mediumTermPickup.kind == "objective") and "•" or "!")
-        out[#out + 1] = colored
-            and ("|cff66ddffOn way to " .. sym .. ":|r " .. tostring(mediumTermPickup.name))
-            or ("On way to " .. sym .. ": " .. tostring(mediumTermPickup.name))
+        if mediumTermPickup.kind == "objective" then
+            out[#out + 1] = colored
+                and ("|cff66ddffOn the way:|r " .. tostring(mediumTermPickup.name))
+                or ("On the way: " .. tostring(mediumTermPickup.name))
+        elseif mediumTermPickup.kind == "turnin" then
+            out[#out + 1] = colored
+                and ("|cff66ddffOn way to ?:|r " .. tostring(mediumTermPickup.name))
+                or ("On way to ?: " .. tostring(mediumTermPickup.name))
+        else
+            local giverSuffix = (type(mediumTermPickup.giverName) == "string" and mediumTermPickup.giverName ~= "") and (" from " .. mediumTermPickup.giverName) or ""
+            out[#out + 1] = colored
+                and ("|cff66ddffOn way to ! Pickup:|r " .. tostring(mediumTermPickup.name) .. giverSuffix)
+                or ("On way to ! Pickup: " .. tostring(mediumTermPickup.name) .. giverSuffix)
+        end
     end
     return out
+end
+
+function TrackerDock:FormatOverlayArrowLine(nearbyPickups, mediumTermPickup)
+    local cues = FormatPickupCueLines(nearbyPickups, mediumTermPickup, false)
+    return cues[1] and ("|cff66ddff" .. cues[1] .. "|r") or nil
 end
 
 function TrackerDock:BuildAreaGroupDisplay(plan, snapshot, areaRes, nearbyPickups, mediumTermPickup)
@@ -2568,8 +2587,7 @@ function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nea
     if not nearbyPickups and mediumTermPickup == nil then
         mediumTermPickup = self:FindMediumTermPickup(plan, snapshot, areas)
     end
-    local cues = FormatPickupCueLines(nearbyPickups, mediumTermPickup, false)
-    local overlayLine = cues[1] and ("|cff66ddff" .. cues[1] .. "|r") or nil
+    local overlayLine = self:FormatOverlayArrowLine(nearbyPickups, mediumTermPickup)
 
     local detailLines = {}
     local rec = graph and graph.quests and first.questID and graph.quests[first.questID]
@@ -3075,6 +3093,12 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
                     dirStr = self:BuildTrackerObjectiveDetails(first, plan, CR.lastSnapshot, CR.lastAreaRes, CR.lastNearbyPickups, CR.lastMediumTermPickup)
                 else
                     dirStr = first and self:ResolveLocationDetails(first, graph, CR.lastSnapshot) or nil
+                    if first and (first.kind == "pickup" or first.kind == "turnin") and CR.lastMediumTermPickup then
+                        local mtpLines = FormatPickupCueLines(nil, CR.lastMediumTermPickup, true)
+                        if mtpLines[1] then
+                            dirStr = (dirStr and dirStr ~= "") and (dirStr .. "\n" .. mtpLines[1]) or mtpLines[1]
+                        end
+                    end
                 end
                 tipStr = first and self:ResolveQuestTip(first) or nil
             end

@@ -15620,10 +15620,10 @@ do
     assertTrue(mtp ~= nil and mtp.questID == 95318 and mtp.isCorridorGoal == true,
         "FindMediumTermPickup must surface medium-term Taste of Ash pickup for disjoint active step")
     local mtTitle, mtSub, mtInArea = td:BuildArrowObjectiveText(planCorr.orderedNodes[1], planCorr, snapCorr, { mode = "in_area", suppress = true }, false, mtp)
-    assertTrue(mtSub ~= nil and mtSub:find("On way to !: Taste of Ash", 1, true) ~= nil,
-        "Crazy Arrow subtitle must show 'On way to !: Taste of Ash' for medium-term corridor pickup")
-    assertTrue(mtInArea ~= nil and mtInArea:find("On way to !: Taste of Ash", 1, true) ~= nil,
-        "Crazy Arrow in-area text must show 'On way to !: Taste of Ash'")
+    assertTrue(mtSub ~= nil and mtSub:find("On way to ! Pickup: Taste of Ash", 1, true) ~= nil,
+        "Crazy Arrow subtitle must show 'On way to ! Pickup: Taste of Ash' for medium-term corridor pickup")
+    assertTrue(mtInArea ~= nil and mtInArea:find("On way to ! Pickup: Taste of Ash", 1, true) ~= nil,
+        "Crazy Arrow in-area text must show 'On way to ! Pickup: Taste of Ash'")
     local mtDockDetails = td:BuildTrackerObjectiveDetails(planCorr.orderedNodes[1], planCorr, snapCorr, { mode = "in_area", suppress = true }, false, mtp)
     assertTrue(mtDockDetails and mtDockDetails:find("On way to !", 1, true) ~= nil and mtDockDetails:find("Taste of Ash", 1, true) ~= nil,
         "TrackerDock details must show 'On way to !: Taste of Ash' for medium-term corridor pickup")
@@ -16179,8 +16179,8 @@ do
     })
     assertTrue(ml.overlayMarker ~= nil and tostring(ml.overlayMarker.title):find("Next Pickup: Tree Free", 1, true) ~= nil,
         "Live geodesic self-correction must switch overlay marker to Tree Free (got " .. tostring(ml.overlayMarker and ml.overlayMarker.title) .. ")")
-    assertTrue(lastArrowTarget ~= nil and tostring(lastArrowTarget.subtitle):find("On way to !: Tree Free", 1, true) ~= nil,
-        "Crazy Arrow must display 'On way to !: Tree Free' on live geodesic self-correction")
+    assertTrue(lastArrowTarget ~= nil and tostring(lastArrowTarget.subtitle):find("On way to ! Pickup: Tree Free", 1, true) ~= nil,
+        "Crazy Arrow must display 'On way to ! Pickup: Tree Free' on live geodesic self-correction")
     assertTrue(CR.lastMediumTermPickup ~= nil and CR.lastMediumTermPickup.name == "Tree Free",
         "Live geodesic self-correction must update lastMediumTermPickup to Tree Free")
     local liveDock101 = td:BuildTrackerObjectiveDetails(planLive.orderedNodes[1], planLive, snapLive, nil, false, CR.lastMediumTermPickup)
@@ -35664,6 +35664,101 @@ do
 
     local col55 = lc:Collapse(gHigh, { level = 55, faction = "Alliance", activeQuests = {}, completedQuests = {} }, { allowHiddenQuests = true })
     assertEq(col55.nodeStates["pickup:98372"].status, "ready", "219.4c level 60 quest must be ready at level 55 (within +10)")
+end
+
+-- [Test 220] Blue overlay Crazy Arrow cues ('On the way: ***' for objectives, single-line 'Pickup: *** from ***')
+do
+    print("[Test 220] Blue overlay Crazy Arrow cues")
+    local td = CR.UI and CR.UI.TrackerDock
+    local eb = CR.EventBus
+    local arr = CR.Navigation and CR.Navigation.Arrow
+    local qg = CR.Graph and CR.Graph.QuestGraph
+    assertTrue(td ~= nil and td.FormatOverlayArrowLine ~= nil, "TrackerDock:FormatOverlayArrowLine must exist")
+
+    -- 220.1 Medium-term objective cue
+    local mtpObj = { questID = 60, kind = "objective", name = "Kobold Candles", isCorridorGoal = true }
+    local lineObj = td:FormatOverlayArrowLine(nil, mtpObj)
+    assertEq(lineObj, "|cff66ddffOn the way: Kobold Candles|r", "220.1 medium-term objective must format as 'On the way: Kobold Candles' in blue")
+    assertTrue(lineObj:find("\n", 1, true) == nil, "220.1b objective cue must be a single line")
+
+    -- 220.2 Medium-term pickup cue with giverName
+    local mtpPick = { questID = 229, kind = "pickup", name = "Young Lovers", giverName = "Maybell Maclure", isCorridorGoal = true }
+    local linePick = td:FormatOverlayArrowLine(nil, mtpPick)
+    assertEq(linePick, "|cff66ddffOn way to ! Pickup: Young Lovers from Maybell Maclure|r", "220.2 medium-term pickup must include 'Pickup: <Quest> from <NPC>' on one line")
+    assertTrue(linePick:find("\n", 1, true) == nil, "220.2b pickup cue must be a single line")
+
+    -- 220.3 Nearby area pickup cue with giverName
+    local nearbyPick = {
+        primary = { questID = 2158, kind = "pickup", name = "Rest and Relaxation", giverName = "Innkeeper Farley" },
+        pickups = {
+            { questID = 2158, kind = "pickup", name = "Rest and Relaxation", giverName = "Innkeeper Farley" },
+        },
+    }
+    local lineNearby = td:FormatOverlayArrowLine(nearbyPick, nil)
+    assertEq(lineNearby, "|cff66ddff! Pickup: Rest and Relaxation from Innkeeper Farley|r", "220.3 nearby pickup must include 'Pickup: <Quest> from <NPC>' on one line")
+    assertTrue(lineNearby:find("\n", 1, true) == nil, "220.3b nearby pickup cue must be a single line")
+
+    -- 220.4 BuildArrowObjectiveText renders 'On the way: Kobold Candles' in both subtitle and inAreaText
+    local g220 = qg:New():BuildFromRecords({
+        [100] = {
+            questID = 100, name = "Primary Kill", minLevel = 1, questLevel = 5, zoneMapID = 1429,
+            starters = { { uiMapID = 1429, mapX = 42, mapY = 65, instanceID = 0 } },
+            finishers = { { uiMapID = 1429, mapX = 42, mapY = 65, instanceID = 0 } },
+            objectives = { { index = 1, kind = "monster", text = "0/5 Kobold Vermin slain", locations = { { uiMapID = 1429, mapX = 45, mapY = 62, instanceID = 0 } } } },
+        },
+        [200] = {
+            questID = 200, name = "Step One Pickup", minLevel = 1, questLevel = 5, zoneMapID = 1429,
+            starters = { { uiMapID = 1429, mapX = 42.1, mapY = 65.8, instanceID = 0 } },
+            finishers = { { uiMapID = 1429, mapX = 42.1, mapY = 65.8, instanceID = 0 } },
+            objectives = {},
+        },
+        [60] = {
+            questID = 60, name = "Kobold Candles", minLevel = 1, questLevel = 7, zoneMapID = 1429,
+            starters = { { uiMapID = 1429, mapX = 42, mapY = 66, instanceID = 0 } },
+            finishers = { { uiMapID = 1429, mapX = 42, mapY = 66, instanceID = 0 } },
+            objectives = { { index = 1, kind = "item", text = "0/8 Large Candle", locations = { { uiMapID = 1429, mapX = 41, mapY = 78, instanceID = 0 } } } },
+        },
+    })
+    local planObj220 = {
+        graph = g220,
+        orderedNodes = { g220.nodes["obj:100:1"], g220.nodes["obj:60:1"] },
+    }
+    local snap220 = {
+        level = 7, faction = "Alliance",
+        position = { uiMapID = 1429, mapX = 42.1, mapY = 65.8, instanceID = 0, coordSpace = "map" },
+        activeQuests = {
+            [100] = { isComplete = false, objectives = { { text = "0/5 Kobold Vermin slain", finished = false } } },
+            [60] = { isComplete = false, objectives = { { text = "0/8 Large Candle", finished = false } } },
+        },
+        completedQuests = {},
+    }
+    local _, sub220, inArea220 = td:BuildArrowObjectiveText(planObj220.orderedNodes[1], planObj220, snap220, { mode = "in_area", suppress = true }, false, mtpObj)
+    assertTrue(sub220 ~= nil and sub220:find("|cff66ddffOn the way: Kobold Candles|r", 1, true) ~= nil, "220.4 subtitle must include blue 'On the way: Kobold Candles'")
+    assertTrue(inArea220 ~= nil and inArea220:find("|cff66ddffOn the way: Kobold Candles|r", 1, true) ~= nil, "220.4b inAreaText must include blue 'On the way: Kobold Candles'")
+
+    -- 220.5 DispatchPlan includes 'On the way: Kobold Candles' when Step #1 is a pickup
+    local savedArrSet220 = arr and arr.SetTarget
+    local savedFindMtp220 = td.FindMediumTermPickup
+    local savedCollect220 = td.CollectNearbyAreaPickups
+    local capturedTarget220 = nil
+    if arr then
+        arr.SetTarget = function(_, t) capturedTarget220 = t end
+    end
+    td.CollectNearbyAreaPickups = function() return nil end
+    td.FindMediumTermPickup = function() return mtpObj end
+    local planPick220 = {
+        graph = g220,
+        orderedNodes = { g220.nodes["pickup:200"], g220.nodes["obj:60:1"] },
+    }
+    local ok220, err220 = pcall(function()
+        eb:DispatchPlan(planPick220, snap220)
+    end)
+    if arr then arr.SetTarget = savedArrSet220 end
+    td.FindMediumTermPickup = savedFindMtp220
+    td.CollectNearbyAreaPickups = savedCollect220
+    assertTrue(ok220, "220.5 DispatchPlan must succeed: " .. tostring(err220))
+    assertTrue(capturedTarget220 ~= nil and tostring(capturedTarget220.subtitle):find("|cff66ddffOn the way: Kobold Candles|r", 1, true) ~= nil,
+        "220.5 DispatchPlan Crazy Arrow subtitle must include blue 'On the way: Kobold Candles' when Step #1 is a pickup (got " .. tostring(capturedTarget220 and capturedTarget220.subtitle) .. ")")
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")
