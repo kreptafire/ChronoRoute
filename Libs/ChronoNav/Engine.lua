@@ -1038,9 +1038,26 @@ local function funnelSmooth(tile, polyPath, sx, sy, sz, gx, gy, gz, weights)
     return out
 end
 
--- Stamped zero-GC scratch arrays for portal-midpoint localAStar
-local _laSeen, _laClosed, _laG, _laPar, _laHK, _laHV, _laEX, _laEY, _laEZ = {}, {}, {}, {}, {}, {}, {}, {}, {}
-local _laStamp = 0
+-- Coroutine-reentrant pooled zero-GC scratch arrays for portal-midpoint localAStar
+local _laPool = {}
+local _laPoolMax = 4
+local function acquireLaScratch()
+    local n = #_laPool
+    local s
+    if n > 0 then
+        s = _laPool[n]
+        _laPool[n] = nil
+    else
+        s = { seen = {}, closed = {}, g = {}, par = {}, hk = {}, hv = {}, ex = {}, ey = {}, ez = {}, stamp = 0 }
+    end
+    s.stamp = s.stamp + 1
+    return s
+end
+local function releaseLaScratch(s)
+    if #_laPool < _laPoolMax then
+        _laPool[#_laPool + 1] = s
+    end
+end
 
 -- Local polygon A* inside one ADT tile (portal-midpoint relaxation + wall-fringe & door entry costs + inline avoidHubs)
 local function localAStar(tile, srcPoly, dstPoly, weights, minW, work, maxCost, sx, sy, sz, gx, gy, gz, avoidHubs)
@@ -1061,10 +1078,10 @@ local function localAStar(tile, srcPoly, dstPoly, weights, minW, work, maxCost, 
     gz = gz or cz[dstPoly]
     local hScale = minW or 0.45
 
-    _laStamp = _laStamp + 1
-    local stamp = _laStamp
-    local seen, closed, gScore, parent, hk, hv = _laSeen, _laClosed, _laG, _laPar, _laHK, _laHV
-    local laEX, laEY, laEZ = _laEX, _laEY, _laEZ
+    local sc = acquireLaScratch()
+    local stamp = sc.stamp
+    local seen, closed, gScore, parent, hk, hv = sc.seen, sc.closed, sc.g, sc.par, sc.hk, sc.hv
+    local laEX, laEY, laEZ = sc.ex, sc.ey, sc.ez
 
     seen[srcPoly] = stamp
     gScore[srcPoly] = 0
@@ -1145,13 +1162,21 @@ local function localAStar(tile, srcPoly, dstPoly, weights, minW, work, maxCost, 
             if u == dstPoly then
                 local rev = {}
                 local cur = u
-                while cur do
+                local steps, maxSteps = 0, (tile.np or 65536) + 1
+                while cur and steps < maxSteps do
                     rev[#rev + 1] = cur
+                    steps = steps + 1
                     cur = parent[cur]
+                end
+                if cur ~= nil then
+                    releaseLaScratch(sc)
+                    return nil, huge, exp
                 end
                 local path = {}
                 for i = #rev, 1, -1 do path[#path + 1] = rev[i] end
-                return path, gScore[u], exp
+                local totalG = gScore[u]
+                releaseLaScratch(sc)
+                return path, totalG, exp
             end
             local gu = gScore[u]
             local ux, uy, uz = laEX[u], laEY[u], laEZ[u]
@@ -1179,12 +1204,30 @@ local function localAStar(tile, srcPoly, dstPoly, weights, minW, work, maxCost, 
             end
         end
     end
+    releaseLaScratch(sc)
     return nil, huge, exp
 end
 
--- Stamped zero-GC scratch arrays + LRU cache for endpoint-to-portal Dijkstra
-local _epSeen, _epClosed, _epDist, _epHK, _epHV, _epEX, _epEY, _epEZ = {}, {}, {}, {}, {}, {}, {}, {}
-local _epStamp = 0
+-- Coroutine-reentrant pooled zero-GC scratch arrays + LRU cache for endpoint-to-portal Dijkstra
+local _epPool = {}
+local _epPoolMax = 4
+local function acquireEpScratch()
+    local n = #_epPool
+    local s
+    if n > 0 then
+        s = _epPool[n]
+        _epPool[n] = nil
+    else
+        s = { seen = {}, closed = {}, dist = {}, hk = {}, hv = {}, ex = {}, ey = {}, ez = {}, stamp = 0 }
+    end
+    s.stamp = s.stamp + 1
+    return s
+end
+local function releaseEpScratch(s)
+    if #_epPool < _epPoolMax then
+        _epPool[#_epPool + 1] = s
+    end
+end
 local MAX_EP_CACHE = 256
 local epCache = {}
 local epOrder = {}
@@ -1239,10 +1282,10 @@ local function connectEndpointToPortals(world, tile, srcPoly, sx, sy, sz, weight
     local pStart, pCount, pVerts, pNbrs, pArea = tile.pStart, tile.pCount, tile.pVerts, tile.pNbrs, tile.pArea
     local pinchNbrs = tile._pinchNbrs
 
-    _epStamp = _epStamp + 1
-    local stamp = _epStamp
-    local seen, closed, dist, hk, hv = _epSeen, _epClosed, _epDist, _epHK, _epHV
-    local epEX, epEY, epEZ = _epEX, _epEY, _epEZ
+    local epSc = acquireEpScratch()
+    local stamp = epSc.stamp
+    local seen, closed, dist, hk, hv = epSc.seen, epSc.closed, epSc.dist, epSc.hk, epSc.hv
+    local epEX, epEY, epEZ = epSc.ex, epSc.ey, epSc.ez
     seen[srcPoly] = stamp
     dist[srcPoly] = 0
     epEX[srcPoly], epEY[srcPoly], epEZ[srcPoly] = sx, sy, sz
@@ -1364,6 +1407,7 @@ local function connectEndpointToPortals(world, tile, srcPoly, sx, sy, sz, weight
             if oldK then epCache[oldK] = nil end
         end
     end
+    releaseEpScratch(epSc)
     return out, exp
 end
 
@@ -1490,10 +1534,27 @@ function ChronoNav.Sight(world, from, to, options, work)
     return true, "walk"
 end
 
--- Stamped zero-GC scratch arrays for Top-8 Dynamic Active-Landmark Unidirectional ALT
+-- Coroutine-reentrant pooled zero-GC scratch arrays for Top-8 Dynamic Active-Landmark Unidirectional ALT
 -- (Outperforms bidirectional on multi-goal portal tiles: 1.5x-2x fewer expansions & 1 heap/1 hCache!)
-local _aSeen, _aClosed, _aG, _aPar, _aHK, _aHV, _aH, _aHSt = {}, {}, {}, {}, {}, {}, {}, {}
-local _aStamp = 0
+local _altPool = {}
+local _altPoolMax = 4
+local function acquireAltScratch()
+    local n = #_altPool
+    local s
+    if n > 0 then
+        s = _altPool[n]
+        _altPool[n] = nil
+    else
+        s = { seen = {}, closed = {}, g = {}, par = {}, hk = {}, hv = {}, hVal = {}, hSt = {}, stamp = 0 }
+    end
+    s.stamp = s.stamp + 1
+    return s
+end
+local function releaseAltScratch(s)
+    if #_altPool < _altPoolMax then
+        _altPool[#_altPool + 1] = s
+    end
+end
 local MAX_ACTIVE_LMS = 8
 
 local function runCrossTileALT(hier, styleIdx, sCosts, gCosts, sx, sy, gx, gy, work, maxExp, weights, customMinW, avoidHubs)
@@ -1574,9 +1635,9 @@ local function runCrossTileALT(hier, styleIdx, sCosts, gCosts, sx, sy, gx, gy, w
         end
     end
 
-    _aStamp = _aStamp + 1
-    local stamp = _aStamp
-    local seen, closed, gScore, parent, hk, hv, hVal, hSt = _aSeen, _aClosed, _aG, _aPar, _aHK, _aHV, _aH, _aHSt
+    local altSc = acquireAltScratch()
+    local stamp = altSc.stamp
+    local seen, closed, gScore, parent, hk, hv, hVal, hSt = altSc.seen, altSc.closed, altSc.g, altSc.par, altSc.hk, altSc.hv, altSc.hVal, altSc.hSt
 
     local function hGoal(u)
         if hSt[u] == stamp then return hVal[u] end
@@ -1660,7 +1721,10 @@ local function runCrossTileALT(hier, styleIdx, sCosts, gCosts, sx, sy, gx, gy, w
         if closed[u] ~= stamp then
             closed[u] = stamp
             portalExp = portalExp + 1
-            if maxExp and portalExp > maxExp then return nil, huge, portalExp, true end
+            if maxExp and portalExp > maxExp then
+                releaseAltScratch(altSc)
+                return nil, huge, portalExp, true
+            end
             if work and portalExp % 32 == 0 then work() end
             local gu = gScore[u]
             local gc = gCosts[u]
@@ -1705,12 +1769,21 @@ local function runCrossTileALT(hier, styleIdx, sCosts, gCosts, sx, sy, gx, gy, w
         end
     end
 
-    if not bestEnd then return nil, huge, portalExp end
+    if not bestEnd then
+        releaseAltScratch(altSc)
+        return nil, huge, portalExp
+    end
     local rev = {}
     local cur = bestEnd
-    while cur do
+    local steps, maxSteps = 0, (nP or 65536) + 1
+    while cur and steps < maxSteps do
         rev[#rev + 1] = cur
+        steps = steps + 1
         cur = parent[cur]
+    end
+    releaseAltScratch(altSc)
+    if cur ~= nil then
+        return nil, huge, portalExp
     end
     local chain = {}
     for i = #rev, 1, -1 do chain[#chain + 1] = rev[i] end
@@ -3307,9 +3380,9 @@ function ChronoNav.EstimateDistancesFromSource(world, source, targets, maxYards,
     local maxExp = (options and options.maxExpansions)
         or ((type(maxYards) == "number" and maxYards > 0) and 1200 or nil)
 
-    _aStamp = _aStamp + 1
-    local stamp = _aStamp
-    local seen, closed, gScore, parent, hk, hv = _aSeen, _aClosed, _aG, _aPar, _aHK, _aHV
+    local altSc = acquireAltScratch()
+    local stamp = altSc.stamp
+    local seen, closed, gScore, parent, hk, hv = altSc.seen, altSc.closed, altSc.g, altSc.par, altSc.hk, altSc.hv
     local hn = 0
     for spid, sc in pairs(sCosts) do
         if sc <= maxCost then
@@ -3441,25 +3514,31 @@ function ChronoNav.EstimateDistancesFromSource(world, source, targets, maxYards,
     end
 
     local exhausted = (hn == 0) and not capped
+    local maxReconSteps = (hier.nP or 65536) + 1
     for ti = 1, totalPending do
         local rec = pending[ti]
         if rec.bestEnd then
             local rev = {}
             local cur = rec.bestEnd
-            while cur do
+            local steps = 0
+            while cur and steps < maxReconSteps do
                 rev[#rev + 1] = cur
+                steps = steps + 1
                 cur = parent[cur]
             end
-            local chain = {}
-            for i = #rev, 1, -1 do chain[#chain + 1] = rev[i] end
-            local yards, geomYards = measureChainTravelYards(hier, chain, sRawDist, rec.gRawDist, waterWalk, aq)
-            putMacroCache(rec.key, yards, { portals = #chain, exp = exp, batch = true, geomYards = geomYards })
-            results[rec.id] = yards
+            if cur == nil then
+                local chain = {}
+                for i = #rev, 1, -1 do chain[#chain + 1] = rev[i] end
+                local yards, geomYards = measureChainTravelYards(hier, chain, sRawDist, rec.gRawDist, waterWalk, aq)
+                putMacroCache(rec.key, yards, { portals = #chain, exp = exp, batch = true, geomYards = geomYards })
+                results[rec.id] = yards
+            end
         elseif exhausted and maxCost == huge then
             putMacroCache(rec.key, false, { disconnected = true, exp = exp, batch = true })
             results[rec.id] = false
         end
     end
+    releaseAltScratch(altSc)
     return results
 end
 

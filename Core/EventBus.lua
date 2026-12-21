@@ -5144,7 +5144,7 @@ function EventBus:PumpJob()
     end
     local prof = CR.Profiler
     local stepT0 = CR.ClockMs and CR.ClockMs() or 0
-    local status, plan = job:Step(effBudget)
+    local status, plan, stepErr = job:Step(effBudget)
     local stepDt = CR.ClockMs and math.max(0, CR.ClockMs() - stepT0) or 0
     self._solveSlices = (self._solveSlices or 0) + 1
     self._solveCpuMs = (self._solveCpuMs or 0) + stepDt
@@ -5277,6 +5277,14 @@ function EventBus:PumpJob()
         end
         _G.C_Timer.After(nextDelay, OnPumpTimer)
     else
+        if status == "error" and stepErr then
+            if CR and CR.Debug then
+                CR:Debug("PumpJob solve error:", tostring(stepErr))
+            end
+            if prof and prof.RecordEvent then
+                prof:RecordEvent("RouteSolver:Error", tostring(stepErr):sub(1, 120), stepDt, 0)
+            end
+        end
         self.activeJob = nil
         self._pumpJobRef = nil
         NotifyCalculatingProgress(false, 0)

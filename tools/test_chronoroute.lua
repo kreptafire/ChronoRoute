@@ -39145,4 +39145,152 @@ do
     _G.UIParent = savedUI236
 end
 
+-- [Test 237] ChronoNav coroutine re-entrancy (pooled scratch arrays, cycle guards, RouteSolver error detail)
+do
+    print("[Test 237] ChronoNav coroutine re-entrancy & RouteSolver error logging")
+    local cn = assert(CR.ChronoNav, "ChronoNav required")
+    local prof = assert(CR.Profiler, "Profiler required")
+    local rs = assert(CR.Solver and CR.Solver.RouteSolver, "RouteSolver required")
+
+    local savedDataRoot = _G.ChronoNavData
+    local savedDecomp = cn._DecompressBase64Zlib
+    local savedLibStub = _G.LibStub
+    local savedStrmatch, savedStrfind, savedStrsub = _G.strmatch, _G.strfind, _G.strsub
+    _G.ChronoNavData = {}
+    cn.ClearCache()
+    _G.strmatch = _G.strmatch or string.match
+    _G.strfind = _G.strfind or string.find
+    _G.strsub = _G.strsub or string.sub
+    _G.LibStub = _G.LibStub or CR._savedLibStub
+    local libDef = _G.LibStub and _G.LibStub("LibDeflate", true)
+    if not libDef and _G.LibStub then
+        local f = io.open("../LiteMount/Libs/LibDeflate/LibDeflate.lua", "r")
+        if f then
+            f:close()
+            dofile("../LiteMount/Libs/LibDeflate/LibDeflate.lua")
+            libDef = _G.LibStub("LibDeflate", true)
+        end
+    end
+    assertTrue(libDef ~= nil, "237: LibDeflate must load")
+    local b64chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local b64dec = {}
+    for i = 1, #b64chars do b64dec[b64chars:byte(i)] = i - 1 end
+    local function dec64(s)
+        local out, n, i = {}, #s, 1
+        while i <= n do
+            local a = b64dec[s:byte(i)] or 0
+            local b = b64dec[s:byte(i + 1)] or 0
+            local c = s:byte(i + 2)
+            local d = s:byte(i + 3)
+            out[#out + 1] = string.char(a * 4 + math.floor(b / 16))
+            if c and c ~= 61 then
+                local cv = b64dec[c] or 0
+                out[#out + 1] = string.char((b % 16) * 16 + math.floor(cv / 4))
+                if d and d ~= 61 then
+                    local dv = b64dec[d] or 0
+                    out[#out + 1] = string.char((cv % 4) * 64 + dv)
+                end
+            end
+            i = i + 4
+        end
+        return table.concat(out)
+    end
+    cn._DecompressBase64Zlib = function(b64)
+        return libDef:DecompressZlib(dec64(b64))
+    end
+    assert(loadfile("Data/ChronoNav/Map0/Hierarchy_0.lua"))()
+    for si = 0, 32 do
+        local rel = "Data/ChronoNav/Map0/Tiles_0_" .. si .. ".lua"
+        local f = io.open(rel, "r")
+        if f then f:close(); assert(loadfile(rel))() end
+    end
+
+    local ptA = { x = -9462, y = 16 }     -- Goldshire (tile 31_49)
+    local ptB = { x = -10515, y = 1040 }  -- Sentinel Hill (cross-tile)
+    local ptC = { x = -9460, y = -1320 }  -- Redridge border (cross-tile)
+
+    local function runInterleaved(fn1, fn2, maxTicks)
+        local co1 = coroutine.create(fn1)
+        local co2 = coroutine.create(fn2)
+        local ok1, r1, ok2, r2
+        local ticks = 0
+        while (coroutine.status(co1) ~= "dead" or coroutine.status(co2) ~= "dead") and ticks < maxTicks do
+            ticks = ticks + 1
+            if coroutine.status(co1) ~= "dead" then
+                ok1, r1 = coroutine.resume(co1)
+                assertTrue(ok1, "237: Coroutine 1 errored: " .. tostring(r1))
+            end
+            if coroutine.status(co2) ~= "dead" then
+                ok2, r2 = coroutine.resume(co2)
+                assertTrue(ok2, "237: Coroutine 2 errored: " .. tostring(r2))
+            end
+        end
+        assertTrue(coroutine.status(co1) == "dead" and coroutine.status(co2) == "dead",
+            "237: Interleaved ChronoNav coroutines hung / exceeded " .. tostring(maxTicks) .. " ticks")
+        return r1, r2, ticks
+    end
+
+    local yieldWork = function() coroutine.yield() end
+
+    -- 237.1 Interleave Route(A->B) with EstimateDistance(B->A) yielding every work() tick
+    cn.ClearCache()
+    local rRoute, rEst, ticks1 = runInterleaved(
+        function() return cn.Route(0, ptA, ptB, { style = "balanced" }, yieldWork) end,
+        function() return cn.EstimateDistance(0, ptB, ptA, { style = "balanced" }, yieldWork) end,
+        50000
+    )
+    assertTrue(type(rRoute) == "table" and rRoute.state == "ready" and type(rRoute.path) == "table" and #rRoute.path >= 2,
+        "237.1a: Interleaved Route(A->B) must succeed (got " .. tostring(rRoute and rRoute.state) .. ")")
+    assertTrue(type(rEst) == "number" and rEst > 500,
+        "237.1b: Interleaved EstimateDistance(B->A) must return positive distance (got " .. tostring(rEst) .. ")")
+
+    -- 237.2 Interleave EstimateDistancesFromSource(A -> {B,C}) with Route(B->C)
+    cn.ClearCache()
+    local rBatch, rRoute2 = runInterleaved(
+        function()
+            return cn.EstimateDistancesFromSource(0, ptA, {
+                { id = "b", pos = ptB },
+                { id = "c", pos = ptC },
+            }, 6000, { style = "balanced" }, yieldWork)
+        end,
+        function() return cn.Route(0, ptB, ptC, { style = "balanced" }, yieldWork) end,
+        50000
+    )
+    assertTrue(type(rBatch) == "table" and type(rBatch.b) == "number" and rBatch.b > 500,
+        "237.2a: Interleaved EstimateDistancesFromSource must return valid distance to B (got " .. tostring(rBatch and rBatch.b) .. ")")
+    assertTrue(type(rRoute2) == "table" and rRoute2.state == "ready",
+        "237.2b: Interleaved Route(B->C) must succeed (got " .. tostring(rRoute2 and rRoute2.state) .. ")")
+
+    -- 237.3 Verify RouteSolver:Step records err:<stage>:... detail on coroutine error
+    prof:Reset()
+    local origEnd = prof.End
+    local capturedDetail = nil
+    prof.End = function(self, label, t0, m0, detail)
+        if label == "RouteSolver:Step" then capturedDetail = detail end
+        return origEnd(self, label, t0, m0, detail)
+    end
+    local badCollapsed = { graph = { quests = {}, nodes = {} }, readyNodes = {}, nodeStates = {} }
+    -- Trigger error inside coroutine via broken RankClusters call
+    local okBad, errBad = pcall(function()
+        local savedRank = CR.Solver.Scoring.RankClusters
+        CR.Solver.Scoring.RankClusters = function() error("rank_boom_237") end
+        local j2 = rs:CreateSolveJob(badCollapsed, { { id = "c1", nodes = {} } }, { position = { uiMapID = 1429, instanceID = 0, x = 0, y = 0 } }, { mode = "auto", autoPreset = "leveling" }, nil)
+        local st, _, errMsg = j2:Step(10)
+        CR.Solver.Scoring.RankClusters = savedRank
+        assertEq(st, "error", "237.3a: Broken RankClusters must return status=error")
+        assertTrue(tostring(errMsg):find("rank_boom_237", 1, true) ~= nil, "237.3b: Error message must propagate")
+    end)
+    prof.End = origEnd
+    assertTrue(okBad, "237.3: unexpected test failure: " .. tostring(errBad))
+    assertTrue(type(capturedDetail) == "string" and capturedDetail:find("^err:macro:.*rank_boom_237") ~= nil,
+        "237.3c: RouteSolver:Step prof detail must start with err:macro: (got " .. tostring(capturedDetail) .. ")")
+
+    -- Restore ChronoNav globals
+    cn._DecompressBase64Zlib = savedDecomp
+    _G.ChronoNavData = savedDataRoot
+    _G.LibStub = savedLibStub
+    _G.strmatch, _G.strfind, _G.strsub = savedStrmatch, savedStrfind, savedStrsub
+    cn.ClearCache()
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

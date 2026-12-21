@@ -6895,12 +6895,17 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             if oracle.EndSolveBatch then oracle:EndSolveBatch() end
             if oracle._activeYieldFn == curYieldFn then oracle._activeYieldFn = nil end
         end
-        if prof and st0 then prof:End("RouteSolver:Step", st0, sm0, stageName) end
         if not ok then
+            local errDetail = "err:" .. stageName .. ":" .. tostring(res):sub(1, 80)
+            if prof and st0 then prof:End("RouteSolver:Step", st0, sm0, errDetail) end
+            if CR and CR.Debug then
+                CR:Debug("RouteSolver coroutine error:", stageName, tostring(res))
+            end
             self.status = "error"
             self.error = res
             return "error", nil, res
         end
+        if prof and st0 then prof:End("RouteSolver:Step", st0, sm0, stageName) end
         if coroutine.status(co) == "dead" then
             self.status = "ready"
             self.progress = 1
@@ -8023,6 +8028,9 @@ do
                 end
             end
             if not ok then
+                if CR and CR.Debug then
+                    CR:Debug("RouteSolver partial coroutine error:", tostring(r1))
+                end
                 self.status = "error"
                 self.error = r1
                 return "error", nil, r1
