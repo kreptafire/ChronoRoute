@@ -447,6 +447,98 @@ local function ResolveIndoorsFlag(pos)
     return nil
 end
 
+TerrainPathfinder._trackedZ = nil
+
+function TerrainPathfinder:ResetTrackedPlayerZ()
+    self._trackedZ = nil
+end
+
+function TerrainPathfinder:UpdateTrackedPlayerZ(pos, opts)
+    if not pos then return nil end
+    if (_G.UnitOnTaxi and _G.UnitOnTaxi("player") == true) or (_G.IsFlying and _G.IsFlying() == true) then
+        self._trackedZ = nil
+        return nil
+    end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local wPos = (net and net.ToWorldPos and net:ToWorldPos(pos)) or pos
+    if not wPos or type(wPos.x) ~= "number" or type(wPos.y) ~= "number" then
+        return nil
+    end
+    local inst = wPos.instanceID or 1
+    local engine = GetEngine(inst)
+    if not engine or type(engine.Height) ~= "function" then
+        return nil
+    end
+    local cachedOnly = not (opts and opts.allowDecode == true)
+    if cachedOnly and type(engine.WorldToTile) == "function" and type(engine.IsTileCached) == "function" then
+        local tx, ty = engine.WorldToTile(wPos.x, wPos.y)
+        if not engine.IsTileCached(inst, tx, ty) then
+            return nil
+        end
+    end
+    local indoors = ResolveIndoorsFlag(pos)
+    local falling = (_G.IsFalling and _G.IsFalling() == true) or false
+    local now = (_G.GetTime and _G.GetTime()) or 0
+    local prev = self._trackedZ
+    if prev and (prev.inst ~= inst or Dist2D(prev, wPos) > 45) then
+        prev = nil
+        self._trackedZ = nil
+    end
+    if indoors == false then
+        if falling then
+            if prev then prev.wasFalling = true end
+            return prev and prev.z or nil
+        end
+        local okH, h = pcall(engine.Height, inst, { x = wPos.x, y = wPos.y, indoors = false }, { cachedOnly = cachedOnly })
+        if okH and type(h) == "number" then
+            self._trackedZ = { inst = inst, x = wPos.x, y = wPos.y, z = h, indoors = false, t = now, wasFalling = false }
+            return h
+        end
+        return prev and prev.z or nil
+    end
+    if falling then
+        if prev then prev.wasFalling = true end
+        return prev and prev.z or nil
+    end
+    if prev then
+        if prev.wasFalling then
+            local okH, h = pcall(engine.Height, inst, { x = wPos.x, y = wPos.y, indoors = indoors }, { z = prev.z, maxZDist = 14.0, strictZ = false, cachedOnly = cachedOnly })
+            if okH and type(h) == "number" then
+                self._trackedZ = { inst = inst, x = wPos.x, y = wPos.y, z = h, indoors = indoors, t = now, wasFalling = false }
+                return h
+            end
+            prev.t = now
+            return prev.z
+        end
+        local okH, h = pcall(engine.Height, inst, { x = wPos.x, y = wPos.y, indoors = indoors }, { z = prev.z, maxZDist = 4.5, strictZ = true, cachedOnly = cachedOnly })
+        if okH and type(h) == "number" then
+            self._trackedZ = { inst = inst, x = wPos.x, y = wPos.y, z = h, indoors = indoors, t = now, wasFalling = false }
+            return h
+        end
+        prev.t = now
+        return prev.z
+    end
+    local okH, h = pcall(engine.Height, inst, { x = wPos.x, y = wPos.y, indoors = indoors }, { cachedOnly = cachedOnly })
+    if okH and type(h) == "number" then
+        self._trackedZ = { inst = inst, x = wPos.x, y = wPos.y, z = h, indoors = indoors, t = now, wasFalling = false }
+        return h
+    end
+    return nil
+end
+
+function TerrainPathfinder:GetTrackedPlayerZ(wPos, inst)
+    if _G.IsFlying and _G.IsFlying() == true then return nil end
+    local tz = self._trackedZ
+    if tz and tz.inst == inst and wPos and type(wPos.x) == "number" and type(wPos.y) == "number" and Dist2D(tz, wPos) <= 24 then
+        return tz.z
+    end
+    return nil
+end
+
+local function ResolvePlayerFromZ(self, fromPos, wFrom, inst)
+    return (fromPos and fromPos.z) or (wFrom and wFrom.z) or self:GetTrackedPlayerZ(wFrom, inst)
+end
+
 local function ResolveZoneID(pos, inst, engine)
     if not pos then return nil end
     if type(pos.uiMapID) == "number" then
@@ -658,6 +750,12 @@ function TerrainPathfinder:ComputeDestKey(toPos, opts, snapshot, fromPos)
         indTag = fromPos.indoors and ":in1" or ":in0"
     elseif _G.IsIndoors then
         indTag = (_G.IsIndoors() == true) and ":in1" or ":in0"
+    end
+    if indTag == ":in1" and wFrom then
+        local fz = ResolvePlayerFromZ(self, fromPos, wFrom, inst)
+        if type(fz) == "number" then
+            indTag = ":in1:z" .. tostring(math.floor(fz / 5 + 0.5))
+        end
     end
     local destKey = string.format("%d:%.1f:%.1f:%s:%s%s%s%s%s%s", inst, wTo.x, wTo.y, style, faction, ghostTag, levelTag, waterTag, psTag, indTag)
     return destKey, wTo, style, avoidProfile
@@ -1225,7 +1323,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
         instanceID = inst,
         x = wFrom.x,
         y = wFrom.y,
-        z = fromPos.z or wFrom.z,
+        z = ResolvePlayerFromZ(self, fromPos, wFrom, inst),
         indoors = liveIndoors,
     }
     local toArg = {
@@ -1553,7 +1651,7 @@ function TerrainPathfinder:MeasureGeodesicWalkYards(fromPos, toPos, snapshot, yi
         instanceID = inst,
         x = wFrom.x,
         y = wFrom.y,
-        z = fromPos.z or wFrom.z,
+        z = ResolvePlayerFromZ(self, fromPos, wFrom, inst),
         indoors = liveIndoors,
     }
     local toArg = {
@@ -1711,7 +1809,7 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
                 jobsDone = jobsDone + 1
                 if #self.branchQueue == 0 then return false end
             else
-            local fromArg = { instanceID = inst, x = wFrom.x, y = wFrom.y, z = wFrom.z, indoors = item.indoors }
+            local fromArg = { instanceID = inst, x = wFrom.x, y = wFrom.y, z = item.fromZ or wFrom.z, indoors = item.indoors }
             local toArg = { instanceID = inst, x = wTo.x, y = wTo.y, z = wTo.z }
             local bJob
             local function work()
@@ -2067,6 +2165,7 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
                             level = level,
                             rawLevel = rawLevel,
                             indoors = ResolveIndoorsFlag(wFrom),
+                            fromZ = ResolvePlayerFromZ(self, fromPos, wFrom, inst),
                             waterWalking = waterWalking,
                             swimFactor = swimFactor,
                             isGhost = isGhost,
@@ -2207,7 +2306,13 @@ function TerrainPathfinder:RequestOverlayPath(fromPos, toPos, snapshot, onReady)
     local psTag = (not isGhost and math.abs(ps - 0.5) > 0.01)
         and (":ps" .. tostring(math.floor(ps * 100 + 0.5))) or ""
     local fromIndoors = ResolveIndoorsFlag(fromPos)
-    local indTag = (fromIndoors == true) and ":in1" or ((fromIndoors == false) and ":in0" or "")
+    local ovFromZ = ResolvePlayerFromZ(self, fromPos, wFrom, inst)
+    local indTag = ""
+    if fromIndoors == true then
+        indTag = ":in1" .. (type(ovFromZ) == "number" and (":z" .. tostring(math.floor(ovFromZ / 5 + 0.5))) or "")
+    elseif fromIndoors == false then
+        indTag = ":in0"
+    end
     local cacheKey = string.format("%d:%d:%d:%.1f:%.1f:%s:%s%s%s%s%s:overlay", inst, bx, by, wTo.x, wTo.y, avoid.style, faction, levelTag, waterTag, psTag, indTag)
     self.activeOverlayTo = wTo
     self.activeOverlayFrom = wFrom
@@ -2254,6 +2359,7 @@ function TerrainPathfinder:RequestOverlayPath(fromPos, toPos, snapshot, onReady)
             level = level,
             rawLevel = rawLevel,
             indoors = fromIndoors,
+            fromZ = ovFromZ,
             waterWalking = waterWalking,
             swimFactor = swimFactor,
             onReady = function(_, pathPts)
@@ -2327,10 +2433,20 @@ function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
     local net = CR.Navigation and CR.Navigation.TravelNetwork
     local wPlayer = (net and net.ToWorldPos and net:ToWorldPos(playerPos)) or playerPos
     if not wPlayer or type(wPlayer.x) ~= "number" or type(wPlayer.y) ~= "number" then return false end
+    self:UpdateTrackedPlayerZ(wPlayer)
     if self.activeTo and self.activePath then
         if (wPlayer.instanceID or 1) == (self.activeTo.instanceID or 1) then
             local dist = self:DistanceToPolyline(wPlayer, self.activePath)
-            if dist > self.OFF_PATH_YARDS then
+            local floorChanged = false
+            if self.activeDestKey and self.activeDestKey:find(":in1:z", 1, true) then
+                local curDestKey = self:ComputeDestKey(self.activeTo, self.activeOpts, snapshot, wPlayer)
+                local prevZTag = self.activeDestKey:match(":in1:z(%-?%d+)")
+                local curZTag = curDestKey and curDestKey:match(":in1:z(%-?%d+)")
+                if prevZTag and curZTag and prevZTag ~= curZTag then
+                    floorChanged = true
+                end
+            end
+            if dist > self.OFF_PATH_YARDS or floorChanged then
                 local now = (_G.GetTime and _G.GetTime()) or 0
                 local cooldown = self.OFF_PATH_REPLAN_COOLDOWN or 2.5
                 local minMove = self.OFF_PATH_MIN_MOVE_YARDS or 18

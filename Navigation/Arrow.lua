@@ -1421,6 +1421,9 @@ if _G.CreateFrame then
 
             if needsOffPath then
                 offPathAccum = 0
+                if not inTransit and not onTaxi and pos and CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.UpdateTrackedPlayerZ then
+                    CR.Navigation.TerrainPathfinder:UpdateTrackedPlayerZ(pos)
+                end
                 local inCombatOff = (_G.InCombatLockdown and _G.InCombatLockdown() == true) or false
                 if not inCombatOff and not inTransit and CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.CheckOffPath and pos and Arrow.target then
                     local snap = CR.lastSnapshot

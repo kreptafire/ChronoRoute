@@ -379,6 +379,11 @@ function ChronoNav.HasMapData(mapId)
     return type(m) == "table" and type(m.tiles) == "table" and m.hierarchy ~= nil
 end
 
+function ChronoNav.IsTileCached(mapId, tx, ty)
+    local c = tileCache[mapId .. ":" .. tx .. "_" .. ty]
+    return c ~= nil and c ~= false
+end
+
 function ChronoNav.GetTile(mapId, tx, ty, work)
     local tk = mapId .. ":" .. tx .. "_" .. ty
     local cached = tileCache[tk]

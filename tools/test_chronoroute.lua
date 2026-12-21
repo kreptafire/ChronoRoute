@@ -36260,4 +36260,212 @@ do
     assertEq(rs:FindProximityPromotedIndex(seq223, colPost, snapFull223), nil, "223.3d must not promote pickup:76 when quest log is full")
 end
 
+-- [Test 224] Indoor lower-floor tie-breaker & continuous NavMesh Z-tracking (Lion's Pride Inn multi-story regression)
+do
+    print("[Test 224] Indoor lower-floor tie-breaker & continuous NavMesh Z-tracking")
+    local cn = assert(CR.ChronoNav, "224 requires CR.ChronoNav")
+    local tp = CR.Navigation and CR.Navigation.TerrainPathfinder
+    local savedData = _G.ChronoNavData
+    local savedNavEng = CR.Config and CR.Config.Get and CR.Config:Get("navEngine")
+    local savedIndoors = _G.IsIndoors
+    local savedFalling = _G.IsFalling
+    local savedFlying = _G.IsFlying
+    local savedOnTaxi = _G.UnitOnTaxi
+    if CR.Config and CR.Config.Set then CR.Config:Set("navEngine", "chrononav") end
+
+    -- Pack synthetic CNV3 tile (map 99224, tile 31_49) with 3 stacked layers over x=[-9470,-9460], y=[28,38]:
+    --   ground floor z=57, 2nd floor z=64, roof z=74 (ground connects directly out front door to x=-9460, y=55)
+    local function u8(n) return string.char(n % 256) end
+    local function u16(n) return string.char(n % 256, math.floor(n / 256) % 256) end
+    local function u32(n)
+        local b0 = n % 256; n = math.floor(n / 256)
+        local b1 = n % 256; n = math.floor(n / 256)
+        local b2 = n % 256; n = math.floor(n / 256)
+        return string.char(b0, b1, b2, n % 256)
+    end
+    local function i16s(vals)
+        local s = {}
+        for i = 1, #vals do
+            local v = math.floor(vals[i] + 0.5)
+            if v < 0 then v = v + 65536 end
+            s[i] = u16(v)
+        end
+        return table.concat(s)
+    end
+    local function u16s(vals)
+        local s = {}
+        for i = 1, #vals do s[i] = u16(vals[i]) end
+        return table.concat(s)
+    end
+    local function u8s(vals)
+        local s = {}
+        for i = 1, #vals do s[i] = u8(vals[i]) end
+        return table.concat(s)
+    end
+    local function splitU16s(vals)
+        local lo, hi = {}, {}
+        for i = 1, #vals do
+            local v = math.floor(vals[i] + 0.5) % 65536
+            lo[i] = u8(v % 256)
+            hi[i] = u8(math.floor(v / 256) % 256)
+        end
+        return table.concat(lo) .. table.concat(hi)
+    end
+    local function i32(n)
+        local v = math.floor(n + 0.5)
+        if v < 0 then v = v + 4294967296 end
+        return u32(v)
+    end
+
+    local testMap224 = 59224
+    local tx224, ty224 = cn.WorldToTile(-9465, 33)
+    local tk224 = tx224 .. "_" .. ty224
+    local xMin, yMin, zMin = -9500, 0, 50
+    local verts = {
+        -- 1..4: roof z=74 (poly 1)
+        {-9470,28,74}, {-9460,28,74}, {-9460,38,74}, {-9470,38,74},
+        -- 5..8: 2nd floor z=64 (poly 2)
+        {-9470,28,64}, {-9460,28,64}, {-9460,38,64}, {-9470,38,64},
+        -- 9..12: ground floor z=57 (poly 3)
+        {-9470,28,57}, {-9460,28,57}, {-9460,38,57}, {-9470,38,57},
+        -- 13..14: outdoor apron extending north to y=55 (poly 4, connected to poly 3 edge 11-12)
+        {-9460,55,57}, {-9470,55,57},
+        -- 15..16: stair mid-landing z=60.5 (poly 5 connects 2nd floor poly 2 -> poly 6 -> ground)
+        {-9460,22,60.5}, {-9470,22,60.5},
+        -- 17..18: stair bottom z=57 (poly 6 connects poly 5 -> poly 3 edge 9-10)
+        {-9460,16,57}, {-9470,16,57},
+    }
+    local dqx, dqy, dqz = {}, {}, {}
+    local pqx, pqy, pqz = 0, 0, 0
+    for i, v in ipairs(verts) do
+        local qx = math.floor((v[1] - xMin) * 16 + 0.5)
+        local qy = math.floor((v[2] - yMin) * 16 + 0.5)
+        local qz = math.floor((v[3] - zMin) * 16 + 0.5)
+        dqx[i] = (qx - pqx) % 65536
+        dqy[i] = (qy - pqy) % 65536
+        dqz[i] = (qz - pqz) % 65536
+        pqx, pqy, pqz = qx, qy, qz
+    end
+    local pCounts = { 4, 4, 4, 4, 4, 4 }
+    local pAreas = { 1, 2, 2, 2, 2, 2 }
+    local pVerts = {
+        0, 1, 2, 3,          -- poly 1 (p0=0): roof z=74
+        4, 5, 6, 7,          -- poly 2 (p0=1): 2nd floor z=64
+        8, 9, 10, 11,        -- poly 3 (p0=2): ground floor z=57
+        11, 10, 12, 13,      -- poly 4 (p0=3): outdoor apron z=57
+        4, 5, 14, 15,        -- poly 5 (p0=4): stair upper half 64 -> 60.5
+        15, 14, 16, 17,      -- poly 6 (p0=5): stair lower half 60.5 -> 57
+    }
+    local vDeltas = {}
+    local prevV = 0
+    for i = 1, #pVerts do
+        vDeltas[i] = (pVerts[i] - prevV) % 65536
+        prevV = pVerts[i]
+    end
+    local rawNbrs = {
+        -1, -1, -1, -1,      -- poly 1 (roof)
+        4, -1, -1, -1,       -- poly 2 (1) -> poly 5 (4)
+        -1, -1, 3, -1,       -- poly 3 (2) -> poly 4 (3)
+        2, -1, -1, -1,       -- poly 4 (3) -> poly 3 (2)
+        1, -1, 5, -1,        -- poly 5 (4) -> poly 2 (1), poly 6 (5)
+        4, -1, -1, -1,       -- poly 6 (5) -> poly 5 (4)
+    }
+    local nCodes = {}
+    local ei = 1
+    for pi = 1, #pCounts do
+        local p0 = pi - 1
+        for _ = 1, pCounts[pi] do
+            local tgt = rawNbrs[ei]
+            if tgt < 0 then
+                nCodes[ei] = 0
+            else
+                local d = tgt - p0
+                local u = (d >= 0) and (d * 2) or (-d * 2 - 1)
+                nCodes[ei] = 5 + u
+            end
+            ei = ei + 1
+        end
+    end
+    local tileBin = "CNV3"
+        .. u16(testMap224) .. u8(tx224) .. u8(ty224)
+        .. i32(xMin * 16) .. i32(yMin * 16) .. i32(zMin * 16)
+        .. u32(#verts) .. u32(#pCounts)
+        .. splitU16s(dqx) .. splitU16s(dqy) .. splitU16s(dqz)
+        .. u8s(pAreas) .. u8s(pCounts)
+        .. splitU16s(vDeltas) .. splitU16s(nCodes)
+    _G.ChronoNavData = _G.ChronoNavData or {}
+    _G.ChronoNavData[testMap224] = {
+        tiles = {},
+        hierarchy = "",
+        GetRawTile = function(k) if k == tk224 then return tileBin end end,
+        GetRawHierarchy = function() return nil end,
+    }
+    cn.ClearDecoderCaches()
+
+    -- 224.1 Cold-start indoor Route prefers ground floor (z=57) over 2nd floor (z=64) even though 2nd floor appears earlier
+    local resIn = cn.Route(testMap224, { x = -9465, y = 33, indoors = true }, { x = -9465, y = 50 }, { style = "balanced" })
+    assertTrue(resIn ~= nil and resIn.state == "ready" and resIn.path and #resIn.path >= 2, "224.1a indoor route must succeed")
+    assertTrue(math.abs((resIn.path[1].z or 0) - 57) <= 1.0, "224.1b cold-start indoors=true must pick ground floor z=57 (got " .. tostring(resIn.path[1].z) .. ")")
+
+    -- 224.2 Outdoor Height prefers top roof layer (z=74) when stacked directly under sky
+    local hOut = cn.Height(testMap224, { x = -9465, y = 33, indoors = false })
+    assertTrue(type(hOut) == "number" and math.abs(hOut - 74) <= 1.0, "224.2 indoors=false must still prefer outer/roof layer z=74 (got " .. tostring(hOut) .. ")")
+
+    -- 224.3 Continuous Z-tracking: cachedOnly returns nil before cache warm, tracks ground -> upstairs, resets on teleport
+    cn.ClearDecoderCaches()
+    tp:ResetTrackedPlayerZ()
+    _G.IsFalling = function() return false end
+    _G.IsFlying = function() return false end
+    _G.UnitOnTaxi = function() return false end
+    assertEq(tp:UpdateTrackedPlayerZ({ x = -9465, y = 50, instanceID = testMap224, indoors = false }), nil,
+        "224.3a cachedOnly UpdateTrackedPlayerZ must return nil on uncached tile")
+
+    -- Decode tile into cache
+    assertTrue(cn.GetTile(testMap224, tx224, ty224) ~= nil, "224.3b tile must decode and cache")
+
+    -- Anchor outdoors on apron (z=57)
+    _G.IsIndoors = function() return false end
+    local z1 = tp:UpdateTrackedPlayerZ({ x = -9465, y = 45, instanceID = testMap224, indoors = false })
+    assertTrue(type(z1) == "number" and math.abs(z1 - 57) <= 1.0, "224.3c outdoor anchor must be z=57 (got " .. tostring(z1) .. ")")
+
+    -- Walk indoors across ground floor: stays locked at z=57, never snaps to 2nd floor z=64
+    _G.IsIndoors = function() return true end
+    local z2 = tp:UpdateTrackedPlayerZ({ x = -9465, y = 33, instanceID = testMap224, indoors = true })
+    assertTrue(type(z2) == "number" and math.abs(z2 - 57) <= 1.0, "224.3d walking indoors must stay on ground floor z=57 (got " .. tostring(z2) .. ")")
+    local keyGround = tp:ComputeDestKey({ x = -9465, y = 50, instanceID = testMap224 }, {}, { faction = "Alliance", level = 8 }, { x = -9465, y = 33, instanceID = testMap224, indoors = true })
+    assertTrue(keyGround ~= nil and keyGround:find(":in1:z11", 1, true) ~= nil, "224.3e ground floor destKey must include :in1:z11 (got " .. tostring(keyGround) .. ")")
+
+    -- Walk up stairs step-by-step (bottom y=19 -> mid-landing y=22 -> upper y=25 -> 2nd floor y=31)
+    local zStep0 = tp:UpdateTrackedPlayerZ({ x = -9465, y = 19, instanceID = testMap224, indoors = true })
+    assertTrue(type(zStep0) == "number" and zStep0 >= 57.5 and zStep0 <= 60.5, "224.3f0 stair lower half must track ~58.75 (got " .. tostring(zStep0) .. ")")
+    local zStep1 = tp:UpdateTrackedPlayerZ({ x = -9465, y = 22, instanceID = testMap224, indoors = true })
+    assertTrue(type(zStep1) == "number" and math.abs(zStep1 - 60.5) <= 1.0, "224.3f stair mid-landing must track ~60.5 (got " .. tostring(zStep1) .. ")")
+    local zStep1b = tp:UpdateTrackedPlayerZ({ x = -9465, y = 25, instanceID = testMap224, indoors = true })
+    assertTrue(type(zStep1b) == "number" and zStep1b >= 61.0 and zStep1b <= 63.5, "224.3f1 stair upper half must track ~62.25 (got " .. tostring(zStep1b) .. ")")
+    local zStep2 = tp:UpdateTrackedPlayerZ({ x = -9465, y = 31, instanceID = testMap224, indoors = true })
+    assertTrue(type(zStep2) == "number" and math.abs(zStep2 - 64) <= 1.5, "224.3g 2nd floor arrival must track z=64 (got " .. tostring(zStep2) .. ")")
+    local keyUpper = tp:ComputeDestKey({ x = -9465, y = 50, instanceID = testMap224 }, {}, { faction = "Alliance", level = 8 }, { x = -9465, y = 33, instanceID = testMap224, indoors = true })
+    assertTrue(keyUpper ~= nil and keyUpper:find(":in1:z13", 1, true) ~= nil, "224.3h 2nd floor destKey must change to :in1:z13 (got " .. tostring(keyUpper) .. ")")
+
+    -- Teleport > 45 yd clears tracked Z
+    tp:UpdateTrackedPlayerZ({ x = -9465, y = 120, instanceID = testMap224, indoors = true })
+    assertEq(tp:GetTrackedPlayerZ({ x = -9465, y = 33, instanceID = testMap224 }, testMap224), nil, "224.3i teleport > 45y must clear previous tracked Z")
+
+    -- Strict Z prevents snapping through ceiling when moving to unmeshed gap
+    local hStrict = cn.Height(testMap224, { x = -9465, y = 33, indoors = true }, { z = 57, maxZDist = 3.0, strictZ = true })
+    assertTrue(type(hStrict) == "number" and math.abs(hStrict - 57) <= 1.0, "224.3j strictZ must keep ground floor z=57")
+    local hStrictMiss = cn.Height(testMap224, { x = -9465, y = 33, indoors = true }, { z = 50, maxZDist = 3.0, strictZ = true })
+    assertEq(hStrictMiss, nil, "224.3k strictZ must return nil instead of warping +7y up to ground floor")
+
+    -- Cleanup
+    tp:ResetTrackedPlayerZ()
+    _G.ChronoNavData = savedData
+    cn.ClearDecoderCaches()
+    if CR.Config and CR.Config.Set then CR.Config:Set("navEngine", savedNavEng) end
+    _G.IsIndoors = savedIndoors
+    _G.IsFalling = savedFalling
+    _G.IsFlying = savedFlying
+    _G.UnitOnTaxi = savedOnTaxi
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

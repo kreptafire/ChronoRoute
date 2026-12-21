@@ -6074,6 +6074,9 @@ function EventBus:EnsureEventFrame()
     local onEventFn = function(_, event, arg1, arg2, arg3, arg4, arg5)
         if event == "PLAYER_ENTERING_WORLD" then
             CR.Config:Init()
+            if CR.Navigation and CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.ResetTrackedPlayerZ then
+                CR.Navigation.TerrainPathfinder:ResetTrackedPlayerZ()
+            end
             if CR.Config.PromoteMaxLevelPreset then
                 CR.Config:PromoteMaxLevelPreset(CR.lastSnapshot)
             end

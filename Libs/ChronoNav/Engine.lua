@@ -547,7 +547,7 @@ local function findNearestPoly(tile, x, y, z, maxZDist, hier, isIndoors)
                 end
                 if hasVerticalSplit then
                     if isIndoors == true and cz[pi] <= maxZFound - 5.0 then
-                        score = score - 200
+                        score = score - 200 + (cz[pi] - minZ) * 0.5
                     elseif isIndoors == false and cz[pi] >= maxZFound - 5.0 then
                         score = score - 200
                     end
@@ -1350,6 +1350,9 @@ end
 function ChronoNav.Height(world, point, previous, work)
     if type(point) ~= "table" or not point.x or not point.y then return nil end
     local tx, ty = ChronoNav.WorldToTile(point.x, point.y)
+    if previous and previous.cachedOnly == true and ChronoNav.IsTileCached and not ChronoNav.IsTileCached(world, tx, ty) then
+        return nil
+    end
     local tile = ChronoNav.GetTile(world, tx, ty, work)
     if not tile then return nil end
     local prefZ = (previous and previous.z) or point.z
@@ -1361,9 +1364,14 @@ function ChronoNav.Height(world, point, previous, work)
             hier = ChronoNav.GetHierarchy(world, work)
         end
     end
-    local pi = findNearestPoly(tile, point.x, point.y, prefZ, prefZ and 6.0 or nil, hier)
+    local maxZDist = (previous and previous.maxZDist) or (prefZ and 6.0 or nil)
+    local pi = findNearestPoly(tile, point.x, point.y, prefZ, maxZDist, hier, point.indoors)
     if not pi then return nil end
-    return interpPolyZ(tile, pi, point.x, point.y)
+    local hz = interpPolyZ(tile, pi, point.x, point.y)
+    if previous and previous.strictZ == true and prefZ ~= nil and maxZDist and abs(hz - prefZ) > maxZDist then
+        return nil
+    end
+    return hz
 end
 
 function ChronoNav.Sight(world, from, to, options, work)
