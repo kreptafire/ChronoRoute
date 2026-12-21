@@ -157,6 +157,15 @@ function CR:Debug(...)
     end
 end
 
+local function CopyRouteValue(val, depth)
+    if type(val) ~= "table" or (depth or 0) > 6 then return val end
+    local out = {}
+    for k, v in pairs(val) do
+        out[k] = CopyRouteValue(v, (depth or 0) + 1)
+    end
+    return out
+end
+
 function CR:SelectManualTargetQuest(questID)
     if type(questID) ~= "number" or questID <= 0 then return false end
     self.Config:Init()
@@ -192,6 +201,27 @@ function CR:SelectManualTargetQuest(questID)
             return true
         end
     end
+    if self.Config.charDb.prePinRouteState == nil then
+        local cdb = self.Config.charDb
+        cdb.prePinRouteState = {
+            mode = self.Config:Get("mode"),
+            autoPreset = self.Config:Get("autoPreset"),
+            targetSubMode = self.Config:Get("targetSubMode"),
+            targetQuests = CopyRouteValue(self.Config:GetTargetQuests() or {}, 0),
+            activeCampaignLabel = cdb.activeCampaignLabel,
+            activeCampaignMeta = CopyRouteValue(cdb.activeCampaignMeta, 0),
+            preferredStartZoneID = cdb.preferredStartZoneID,
+            preferredStartZoneName = cdb.preferredStartZoneName,
+            selectedDungeonID = self.Config:Get("selectedDungeonID"),
+            reputationFactionID = self.Config:Get("reputationFactionID"),
+            repFarmGoal = CopyRouteValue(cdb.repFarmGoal, 0),
+            autoPriorityQuestID = cdb.autoPriorityQuestID,
+            autoPriorityKind = cdb.autoPriorityKind,
+            autoEnabled = (self.Config.IsAutoEnabled and self.Config:IsAutoEnabled()) ~= false,
+            autoOffQuestTarget = cdb.autoOffQuestTarget,
+            committedPlan = CopyRouteValue(cdb.committedPlan, 0),
+        }
+    end
     if self.Config.ClearAutoPriorityQuestID then
         self.Config:ClearAutoPriorityQuestID()
     end
@@ -200,6 +230,7 @@ function CR:SelectManualTargetQuest(questID)
     self.Config:Set("mode", "target")
     if self.EventBus then
         self.EventBus.activeJob = nil
+        self.EventBus._lastSteerKey = nil
     end
     if self.Automation and self.Automation.RouteQuestTracker then
         local now = (_G.GetTime and _G.GetTime()) or 0
@@ -214,6 +245,64 @@ function CR:SelectManualTargetQuest(questID)
         self.EventBus:MarkDirty("manual_target", true)
     end
     return true
+end
+
+function CR:UnpinManualTargetQuest(reason)
+    self.Config:Init()
+    local cdb = self.Config.charDb
+    local prev = cdb and cdb.prePinRouteState or nil
+    if cdb then
+        cdb.manualPinnedQuestID = nil
+        cdb.prePinRouteState = nil
+        cdb.preAutoPriorityCommittedPlan = nil
+    end
+    if self.Config.ClearAutoPriorityQuestID then
+        self.Config:ClearAutoPriorityQuestID()
+    end
+    if type(prev) == "table" and cdb then
+        cdb.targetQuests = (type(prev.targetQuests) == "table") and CopyRouteValue(prev.targetQuests, 0) or {}
+        cdb.activeCampaignLabel = prev.activeCampaignLabel
+        cdb.activeCampaignMeta = CopyRouteValue(prev.activeCampaignMeta, 0)
+        cdb.preferredStartZoneID = prev.preferredStartZoneID
+        cdb.preferredStartZoneName = prev.preferredStartZoneName
+        cdb.repFarmGoal = CopyRouteValue(prev.repFarmGoal, 0)
+        cdb.committedPlan = CopyRouteValue(prev.committedPlan, 0)
+        cdb.autoOffQuestTarget = prev.autoOffQuestTarget
+        cdb.autoPriorityQuestID = prev.autoPriorityQuestID
+        cdb.autoPriorityKind = prev.autoPriorityKind
+        self.Config:Set("mode", prev.mode or "auto")
+        if prev.autoPreset ~= nil then self.Config:Set("autoPreset", prev.autoPreset) end
+        if prev.targetSubMode ~= nil then self.Config:Set("targetSubMode", prev.targetSubMode) end
+        self.Config:Set("selectedDungeonID", prev.selectedDungeonID)
+        self.Config:Set("reputationFactionID", prev.reputationFactionID)
+        if prev.autoEnabled ~= nil then
+            self.Config:Set("autoEnabled", prev.autoEnabled == true)
+        end
+        if self.EventBus then
+            self.EventBus.activeJob = nil
+            self.EventBus._lastSteerKey = nil
+        end
+        local rqt = self.Automation and self.Automation.RouteQuestTracker
+        if rqt then
+            rqt._lastAutoSuperTrackID = nil
+            if rqt.MarkPassiveSuperTrackWindow then rqt:MarkPassiveSuperTrackWindow(1.5) end
+            if rqt.ScheduleSort then rqt:ScheduleSort() end
+        end
+        if self.UI and self.UI.TrackerDock and self.UI.TrackerDock.UpdateAutoToggleButton then
+            self.UI.TrackerDock:UpdateAutoToggleButton()
+        end
+        self:Debug("Unpinned manual Target quest; restored previous route state.")
+        if self.Config.IsAutoEnabled and not self.Config:IsAutoEnabled()
+            and self.Config:Get("mode") == "auto" and not cdb.autoOffQuestTarget
+            and self.EventBus and self.EventBus.EnterAutoOffIdle
+        then
+            self.EventBus:EnterAutoOffIdle(self.lastSnapshot)
+        elseif self.EventBus and self.EventBus.MarkDirty then
+            self.EventBus:MarkDirty(reason or "unpin_target", true)
+        end
+        return true
+    end
+    return self:ReturnToAutoMode()
 end
 
 function CR:SelectStartZone(uiMapID, zoneName)
@@ -289,6 +378,8 @@ function CR:SelectCampaignRoute(questIDs, label, meta)
         self.Config:Set("autoPreset", self.Config:GetDefaultAutoPreset(self.lastSnapshot))
     end
     self.Config.charDb.repFarmGoal = nil
+    self.Config.charDb.prePinRouteState = nil
+    self.Config.charDb.preAutoPriorityCommittedPlan = nil
     self.Config.charDb.targetQuests = remaining
     self.Config.charDb.manualPinnedQuestID = (#remaining == 1 and remaining[1] or nil)
     self.Config.charDb.activeCampaignLabel = displayLabel
@@ -361,6 +452,8 @@ function CR:ReturnToAutoMode()
         self.Config.charDb.lastCompletedDungeonID = nil
         self.Config.charDb.lastCompletedDungeonName = nil
         self.Config.charDb.repFarmGoal = nil
+        self.Config.charDb.prePinRouteState = nil
+        self.Config.charDb.preAutoPriorityCommittedPlan = nil
     end
     self.Config:Set("reputationFactionID", nil)
     if self.Automation and self.Automation.MapPOIRouting and self.Automation.MapPOIRouting.HasActivePOI and self.Automation.MapPOIRouting:HasActivePOI() then
@@ -369,6 +462,16 @@ function CR:ReturnToAutoMode()
     self.Config:Set("mode", "auto")
     if curPreset == "reputation" or (curMode == "auto" and curPreset == "turnins") then
         self.Config:Set("autoPreset", self.Config:GetDefaultAutoPreset(self.lastSnapshot))
+    end
+    if self.EventBus then
+        self.EventBus.activeJob = nil
+        self.EventBus._lastSteerKey = nil
+    end
+    local rqt = self.Automation and self.Automation.RouteQuestTracker
+    if rqt then
+        rqt._lastAutoSuperTrackID = nil
+        if rqt.MarkPassiveSuperTrackWindow then rqt:MarkPassiveSuperTrackWindow(1.5) end
+        if rqt.ScheduleSort then rqt:ScheduleSort() end
     end
     if CR.UI and CR.UI.DungeonRecommendBar then
         CR.UI.DungeonRecommendBar._dismissed = false
@@ -567,6 +670,9 @@ function CR:SetAutoPriorityQuest(questID, targetKind)
     if self.Automation and self.Automation.MapPOIRouting and self.Automation.MapPOIRouting.HasActivePOI and self.Automation.MapPOIRouting:HasActivePOI() then
         self.Automation.MapPOIRouting:ClearTargetPOI("quest_priority", true)
     end
+    if self.Config.charDb and self.Config.charDb.preAutoPriorityCommittedPlan == nil and self.Config.charDb.committedPlan ~= nil then
+        self.Config.charDb.preAutoPriorityCommittedPlan = CopyRouteValue(self.Config.charDb.committedPlan, 0)
+    end
     if self.Config.SetAutoPriorityQuestID then
         self.Config:SetAutoPriorityQuestID(questID, targetKind)
     end
@@ -591,6 +697,33 @@ function CR:SetAutoPriorityQuest(questID, targetKind)
     self:Debug("Prioritized manual yellow quest in Auto route:", questID, tostring(targetKind))
     if self.EventBus and self.EventBus.MarkDirty then
         self.EventBus:MarkDirty("manual_yellow_priority", true)
+    end
+    return true
+end
+
+function CR:ClearAutoPriorityQuest(reason)
+    self.Config:Init()
+    local cdb = self.Config.charDb
+    if self.Config.ClearAutoPriorityQuestID then
+        self.Config:ClearAutoPriorityQuestID()
+    end
+    if cdb and cdb.preAutoPriorityCommittedPlan ~= nil then
+        cdb.committedPlan = CopyRouteValue(cdb.preAutoPriorityCommittedPlan, 0)
+        cdb.preAutoPriorityCommittedPlan = nil
+    end
+    if self.EventBus then
+        self.EventBus.activeJob = nil
+        self.EventBus._lastSteerKey = nil
+    end
+    local rqt = self.Automation and self.Automation.RouteQuestTracker
+    if rqt then
+        rqt._lastAutoSuperTrackID = nil
+        if rqt.MarkPassiveSuperTrackWindow then rqt:MarkPassiveSuperTrackWindow(1.5) end
+        if rqt.ScheduleSort then rqt:ScheduleSort() end
+    end
+    self:Debug("Cleared manual yellow priority quest; restoring prior Auto plan.")
+    if self.EventBus and self.EventBus.MarkDirty then
+        self.EventBus:MarkDirty(reason or "clear_auto_priority", true)
     end
     return true
 end

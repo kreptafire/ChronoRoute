@@ -41,6 +41,7 @@ Config.DEFAULTS = {
     classTrainerVicinityYards = 350,
     showArrow = true,
     showArrowETA = true,
+    showOverlayArrow = true,
     showMapLines = true,
     routeSortTracker = true,
     routeSortQuestLog = false,
@@ -71,6 +72,8 @@ Config.DEFAULTS = {
 Config.CHAR_DEFAULTS = {
     targetQuests = {},
     manualPinnedQuestID = nil,
+    prePinRouteState = nil,
+    preAutoPriorityCommittedPlan = nil,
     autoPriorityQuestID = nil,
     autoPriorityKind = nil,
     preferredStartZoneID = nil,
@@ -485,6 +488,8 @@ function Config:ClearTargets()
     if not self.charDb then self:Init() end
     self.charDb.targetQuests = {}
     self.charDb.manualPinnedQuestID = nil
+    self.charDb.prePinRouteState = nil
+    self.charDb.preAutoPriorityCommittedPlan = nil
     self.charDb.autoPriorityQuestID = nil
     self.charDb.autoPriorityKind = nil
     self.charDb.activeCampaignLabel = nil

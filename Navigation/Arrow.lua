@@ -12,6 +12,10 @@ Arrow.TEXTURE_COLUMNS = 9
 Arrow.TEXTURE_ROWS = 12
 Arrow.CELL_WIDTH = 56
 Arrow.CELL_HEIGHT = 42
+Arrow.OVERLAY_ARROW_WIDTH = 36
+Arrow.OVERLAY_ARROW_HEIGHT = 27
+Arrow.OVERLAY_ARROW_COLOR = { 0.30, 0.84, 1.00, 0.94 }
+Arrow.OVERLAY_ARROW_OFFSET_Y = 2
 Arrow.ARRIVAL_TEXTURE_PATH = "Interface\\AddOns\\ChronoRoute\\Assets\\Arrow-UP.blp"
 Arrow.ARRIVAL_TEXTURE_COLUMNS = 9
 Arrow.ARRIVAL_TEXTURE_ROWS = 6
@@ -341,12 +345,14 @@ function Arrow:SmoothWorldBearing(rawBearing, dt)
     return SmoothAngleField(self, "_smoothedBearing", rawBearing, dt)
 end
 
-function Arrow:SelectSpriteCell(angle)
+function Arrow:SelectSpriteCell(angle, lastCellField)
+    local field = lastCellField or "_lastCell"
+    local lastCell = self[field]
     local norm = NormalizeAngle(angle)
-    if self._lastCell ~= nil then
-        local centerAngle = self._lastCell * CELL_STEP
+    if lastCell ~= nil then
+        local centerAngle = lastCell * CELL_STEP
         if math.abs(NormalizeAngle(norm - centerAngle)) <= (CELL_STEP * self.CELL_HYSTERESIS_RATIO) then
-            return self._lastCell
+            return lastCell
         end
     end
     return math.floor(norm / FULL_TURN * TOTAL_CELLS + 0.5) % TOTAL_CELLS
@@ -396,7 +402,9 @@ function Arrow:UpdateFrameHitbox()
     local distH = (f.distText and f.distText.GetStringHeight and f.distText:GetStringHeight()) or 12
     local descH = (f.descText and f.descText.GetStringHeight and f.descText:GetStringHeight()) or 18
     local hintH = (not locked) and 18 or 0
-    local arrowH = (f.arrow and f.arrow.IsShown and f.arrow:IsShown() == false) and 10
+    local overlayShown = (f.overlayArrow and f.overlayArrow.IsShown and f.overlayArrow:IsShown() == true)
+    local arrowH = (f.arrow and f.arrow.IsShown and f.arrow:IsShown() == false)
+        and (overlayShown and (self.OVERLAY_ARROW_HEIGHT or 27) or 10)
         or (self._isArrivalArrow and (self.ARRIVAL_DISPLAY_HEIGHT or 60) or (self.CELL_HEIGHT or 42))
     local h = math.max(96, math.ceil(arrowH + distH + descH + hintH + 18))
     local w = (not locked) and 260 or 240
@@ -665,6 +673,18 @@ function Arrow:EnsureFrame()
     end
     f.arrow = tex
 
+    -- Secondary smaller blue arrow layered slightly above main Crazy Arrow (like clock hands) for medium-term blue objectives
+    local ovTex = f.CreateTexture and (f:CreateTexture(nil, "OVERLAY", nil, 2) or f:CreateTexture(nil, "OVERLAY")) or nil
+    if ovTex then
+        if ovTex.SetSize then ovTex:SetSize(self.OVERLAY_ARROW_WIDTH or 36, self.OVERLAY_ARROW_HEIGHT or 27) end
+        if ovTex.SetPoint and tex then ovTex:SetPoint("CENTER", tex, "CENTER", 0, self.OVERLAY_ARROW_OFFSET_Y or 2) end
+        if ovTex.SetTexture then ovTex:SetTexture(self.TEXTURE_PATH) end
+        local oc = self.OVERLAY_ARROW_COLOR or { 0.30, 0.84, 1.00, 0.94 }
+        if ovTex.SetVertexColor then ovTex:SetVertexColor(oc[1], oc[2], oc[3], oc[4]) end
+        if ovTex.Hide then ovTex:Hide() end
+    end
+    f.overlayArrow = ovTex
+
     -- Subtle gold border shown only around cropped square travel-action icons (Hearthstone, Portal, Zeppelin, Tram, etc.)
     if _G.CreateFrame and tex then
         local iconBorder = _G.CreateFrame("Frame", nil, f)
@@ -770,6 +790,63 @@ local function HideCalcIndicator(self, f)
         f.calcFrame:Hide()
     end
     self._lastCalcPctQ = nil
+end
+
+local function HideOverlayArrow(self, f)
+    if f and f.overlayArrow and f.overlayArrow.Hide and (not f.overlayArrow.IsShown or f.overlayArrow:IsShown()) then
+        f.overlayArrow:Hide()
+    end
+    self._overlayLastCell = nil
+end
+
+local function UpdateOverlayArrow(self, f, wp, speed, facing, dt, allowShow)
+    if not f or not f.overlayArrow then return false end
+    local enabled = not (CR.Config and CR.Config.Get and CR.Config:Get("showOverlayArrow") == false)
+    local ov = self.overlayTarget
+    local ovWt = ov and (ov.worldPos or ov.pos)
+    if not allowShow or not enabled or not ov or not wp or not ovWt
+        or not IsSafeNumber(wp.x) or not IsSafeNumber(wp.y)
+        or not IsSafeNumber(ovWt.x) or not IsSafeNumber(ovWt.y)
+        or (wp.instanceID or 1) ~= (ovWt.instanceID or 1)
+    then
+        HideOverlayArrow(self, f)
+        return false
+    end
+    self._overlaySteerScratch = self._overlaySteerScratch or {}
+    local ovAim = self:ComputeSteeringTarget(
+        ov.worldPolyline or ov.polyline,
+        wp,
+        speed or 11.2,
+        facing or 0,
+        "walk",
+        ov.polylineCumRem,
+        self._overlaySteerScratch
+    ) or ovWt
+    local westDelta = ovAim.y - wp.y
+    local northDelta = ovAim.x - wp.x
+    local rawBearing = math.atan2(westDelta, northDelta)
+    local smoothBearing = SmoothAngleField(self, "_overlaySmoothedBearing", rawBearing, dt or 0.016)
+    local displayAngle = NormalizeAngle(smoothBearing - (facing or 0))
+    local oc = self.OVERLAY_ARROW_COLOR or { 0.30, 0.84, 1.00, 0.94 }
+    if f.overlayArrow.SetVertexColor then
+        f.overlayArrow:SetVertexColor(oc[1], oc[2], oc[3], oc[4])
+    end
+    local cell = self:SelectSpriteCell(displayAngle, "_overlayLastCell")
+    if self._overlayLastCell ~= cell and f.overlayArrow.SetTexCoord then
+        local col = cell % self.TEXTURE_COLUMNS
+        local row = math.floor(cell / self.TEXTURE_COLUMNS)
+        f.overlayArrow:SetTexCoord(
+            (col * self.CELL_WIDTH) / 512,
+            ((col + 1) * self.CELL_WIDTH) / 512,
+            (row * self.CELL_HEIGHT) / 512,
+            ((row + 1) * self.CELL_HEIGHT) / 512
+        )
+        self._overlayLastCell = cell
+    end
+    if f.overlayArrow.Show and (not f.overlayArrow.IsShown or not f.overlayArrow:IsShown()) then
+        f.overlayArrow:Show()
+    end
+    return true
 end
 
 Arrow.ACTION_ICONS = {
@@ -1009,8 +1086,56 @@ function Arrow:UpdateLabels(title, subtitle, inAreaText)
     end
 end
 
+function Arrow:SetOverlayTarget(overlayTarget)
+    if not overlayTarget or not overlayTarget.pos then
+        self.overlayTarget = nil
+        self._overlaySmoothedBearing = nil
+        self._overlayLastCell = nil
+        if self.frame then
+            HideOverlayArrow(self, self.frame)
+        end
+        return
+    end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local wPos = (net and net.ToWorldPos and net:ToWorldPos(overlayTarget.pos)) or overlayTarget.pos
+    local prev = self.overlayTarget
+    local prevW = prev and (prev.worldPos or prev.pos)
+    local sameDest = prevW and wPos and IsSafeNumber(prevW.x) and IsSafeNumber(prevW.y)
+        and IsSafeNumber(wPos.x) and IsSafeNumber(wPos.y)
+        and (prevW.instanceID or 1) == (wPos.instanceID or 1)
+        and (((prevW.x - wPos.x) ^ 2 + (prevW.y - wPos.y) ^ 2) <= 25)
+    local wPoly = ResolveWorldList(overlayTarget.polyline)
+    self.overlayTarget = {
+        pos = overlayTarget.pos,
+        worldPos = wPos,
+        polyline = overlayTarget.polyline,
+        worldPolyline = wPoly,
+        polylineCumRem = BuildPolylineCumRem(wPoly),
+    }
+    if not sameDest then
+        self._overlaySmoothedBearing = nil
+        self._overlayLastCell = nil
+    end
+    if self.frame then
+        self:RefreshNow()
+    end
+end
+
+function Arrow:UpdateOverlayPolyline(polyline)
+    if not self.overlayTarget then return end
+    self.overlayTarget.polyline = polyline
+    self.overlayTarget.worldPolyline = ResolveWorldList(polyline)
+    self.overlayTarget.polylineCumRem = BuildPolylineCumRem(self.overlayTarget.worldPolyline)
+    if self.frame then
+        self:RefreshNow()
+    end
+end
+
 function Arrow:Clear()
     self.target = nil
+    self.overlayTarget = nil
+    self._overlaySmoothedBearing = nil
+    self._overlayLastCell = nil
     self._lastAreaEvalRev = nil
     self._lastAreaSuppressed = nil
     self._smoothedRelAngle = nil
@@ -1026,6 +1151,7 @@ function Arrow:Clear()
     NotifyDockSmartCalc(false, 0)
     if self.frame then
         HideCalcIndicator(self, self.frame)
+        HideOverlayArrow(self, self.frame)
         SwitchToNavigationSprite(self, self.frame)
         if not self:IsLocked() then
             if self.frame.arrow and self.frame.arrow.Show then self.frame.arrow:Show() end
@@ -1063,6 +1189,7 @@ function Arrow:RefreshNow(elapsed, opts)
     if not f then return end
     if CR.Config and CR.Config.Get and CR.Config:Get("showArrow") == false then
         HideCalcIndicator(self, f)
+        HideOverlayArrow(self, f)
         SwitchToNavigationSprite(self, f)
         NotifyDockSmartCalc(false, 0)
         if not f.IsShown or f:IsShown() then f:Hide() end
@@ -1070,6 +1197,7 @@ function Arrow:RefreshNow(elapsed, opts)
     end
     local hasRouteTarget = (self.target ~= nil and self.target.pos ~= nil)
     if self._routeCalcActive == true and not hasRouteTarget then
+        HideOverlayArrow(self, f)
         SwitchToNavigationSprite(self, f)
         NotifyDockSmartCalc(false, 0)
         if f.arrow and f.arrow.Hide and (not f.arrow.IsShown or f.arrow:IsShown()) then f.arrow:Hide() end
@@ -1109,6 +1237,7 @@ function Arrow:RefreshNow(elapsed, opts)
     end
     if not hasRouteTarget then
         HideCalcIndicator(self, f)
+        HideOverlayArrow(self, f)
         SwitchToNavigationSprite(self, f)
         NotifyDockSmartCalc(false, 0)
         if not self:IsLocked() then
@@ -1176,6 +1305,25 @@ function Arrow:RefreshNow(elapsed, opts)
         SwitchToNavigationSprite(self, f)
         NotifyDockSmartCalc(false, 0)
         if not f.arrow.IsShown or f.arrow:IsShown() then f.arrow:Hide() end
+        local ovEnabled = not (CR.Config and CR.Config.Get and CR.Config:Get("showOverlayArrow") == false)
+        if ovEnabled and self.overlayTarget then
+            local dtSup = IsSafeNumber(elapsed) and elapsed > 0 and elapsed or nil
+            local nowSup = _G.GetTime and _G.GetTime()
+            if not dtSup and IsSafeNumber(nowSup) and IsSafeNumber(self._lastRefreshTime) and nowSup > self._lastRefreshTime then
+                dtSup = nowSup - self._lastRefreshTime
+            end
+            if IsSafeNumber(nowSup) then self._lastRefreshTime = nowSup end
+            local netSup = CR.Navigation.TravelNetwork
+            local wpSup = (livePos and livePos._isWorld and livePos) or (netSup and netSup:ToWorldPos(livePos)) or livePos
+            local facingSup = 0
+            if _G.GetPlayerFacing then
+                local okF, rawF = pcall(_G.GetPlayerFacing)
+                if okF and IsSafeNumber(rawF) then facingSup = rawF end
+            end
+            UpdateOverlayArrow(self, f, wpSup, self:GetEffectiveSpeedYPS("walk"), facingSup, dtSup or 0.016, true)
+        else
+            HideOverlayArrow(self, f)
+        end
         if self._lastDistText ~= "" then
             self._lastDistText = ""
             f.distText:SetText("")
@@ -1192,6 +1340,7 @@ function Arrow:RefreshNow(elapsed, opts)
     local wt = self.target.worldPos or (net and net:ToWorldPos(self.target.pos)) or self.target.pos
     if not wp or not wt or not IsSafeNumber(wp.x) or not IsSafeNumber(wp.y) or not IsSafeNumber(wt.x) or not IsSafeNumber(wt.y) then
         HideCalcIndicator(self, f)
+        HideOverlayArrow(self, f)
         if actionIcon then
             SwitchToActionIcon(self, f, actionIcon)
         else
@@ -1210,6 +1359,7 @@ function Arrow:RefreshNow(elapsed, opts)
     end
     if (wp.instanceID or 1) ~= (wt.instanceID or 1) then
         HideCalcIndicator(self, f)
+        HideOverlayArrow(self, f)
         if actionIcon then
             SwitchToActionIcon(self, f, actionIcon)
         else
@@ -1256,20 +1406,22 @@ function Arrow:RefreshNow(elapsed, opts)
         and ((self._isArrivalArrow and directDist <= exitDist) or (directDist <= enterDist))
 
     local aim = nil
+    local facing = 0
+    if _G.GetPlayerFacing then
+        local okF, rawFacing = pcall(_G.GetPlayerFacing)
+        if okF and IsSafeNumber(rawFacing) then
+            facing = rawFacing
+        end
+    end
     if actionIcon then
         SwitchToActionIcon(self, f, actionIcon)
+        HideOverlayArrow(self, f)
     elseif shouldArrive then
         SwitchToArrivalSprite(self, f)
         self:StepArrivalAnimation(f, dt or 0.016)
+        UpdateOverlayArrow(self, f, wp, speed, facing, dt or 0.016, true)
     else
         SwitchToNavigationSprite(self, f)
-        local facing = 0
-        if _G.GetPlayerFacing then
-            local okF, rawFacing = pcall(_G.GetPlayerFacing)
-            if okF and IsSafeNumber(rawFacing) then
-                facing = rawFacing
-            end
-        end
         self._steerScratch = self._steerScratch or {}
         aim = self:ComputeSteeringTarget(self.target.worldPolyline or self.target.polyline, wp, speed, facing, tm, self.target.polylineCumRem, self._steerScratch) or wt
 
@@ -1300,6 +1452,7 @@ function Arrow:RefreshNow(elapsed, opts)
             )
             self._lastCell = cell
         end
+        UpdateOverlayArrow(self, f, wp, speed, facing, dt or 0.016, true)
     end
 
     if doDistUpdate then

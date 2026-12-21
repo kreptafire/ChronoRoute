@@ -141,6 +141,9 @@ local FORCE_REPLAN_REASONS = {
     slash_clear = true,
     manual_target = true,
     manual_yellow_priority = true,
+    unpin_target = true,
+    unpin_supertrack = true,
+    clear_auto_priority = true,
     return_to_auto = true,
     route_picker_select = true,
     skip_step = true,
@@ -1276,8 +1279,16 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 if CR.Navigation.MapLines.SetOverlayRoute then
                     CR.Navigation.MapLines:SetOverlayRoute(overlayPts, overlayMarker, "pickup_overlay", nil, initialOvArea)
                 end
-            elseif CR.Navigation.MapLines.ClearOverlayRoute then
-                CR.Navigation.MapLines:ClearOverlayRoute()
+                if CR.Navigation.Arrow and CR.Navigation.Arrow.SetOverlayTarget then
+                    CR.Navigation.Arrow:SetOverlayTarget({ pos = overlayTarget.loc, polyline = overlayPts })
+                end
+            else
+                if CR.Navigation.MapLines.ClearOverlayRoute then
+                    CR.Navigation.MapLines:ClearOverlayRoute()
+                end
+                if CR.Navigation.Arrow and CR.Navigation.Arrow.SetOverlayTarget then
+                    CR.Navigation.Arrow:SetOverlayTarget(nil)
+                end
             end
         end
         if (isOnTaxi or not (overlayTarget and overlayTarget.loc)) and tpNav and tpNav.ClearOverlayState then
@@ -1594,14 +1605,23 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                                 ringOnly = true,
                                             } or nil
                                             CR.Navigation.MapLines:SetOverlayRoute(nextPts, nextMarker, "pickup_overlay", nil, nextArea)
+                                            if CR.Navigation.Arrow and CR.Navigation.Arrow.SetOverlayTarget then
+                                                CR.Navigation.Arrow:SetOverlayTarget({ pos = nextTarget.loc, polyline = nextPts })
+                                            end
                                             requestOverlay(nextTarget, depth + 1, nextArea or false)
                                         else
+                                            if CR.Navigation.Arrow and CR.Navigation.Arrow.SetOverlayTarget then
+                                                CR.Navigation.Arrow:SetOverlayTarget({ pos = nextTarget.loc, polyline = nextPts })
+                                            end
                                             requestOverlay(nextTarget, depth + 1)
                                         end
                                         return
                                     elseif not nextTarget then
                                         if CR.Navigation.MapLines and CR.Navigation.MapLines.ClearOverlayRoute then
                                             CR.Navigation.MapLines:ClearOverlayRoute()
+                                        end
+                                        if CR.Navigation.Arrow and CR.Navigation.Arrow.SetOverlayTarget then
+                                            CR.Navigation.Arrow:SetOverlayTarget(nil)
                                         end
                                         return
                                     end
@@ -1617,6 +1637,13 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                     ringOnly = true,
                                 } or nil
                                 CR.Navigation.MapLines:SetOverlayRoute(smartOverlay, ovMarker, "pickup_overlay", nil, ovArea)
+                            end
+                            if CR.Navigation.Arrow then
+                                if CR.Navigation.Arrow.overlayTarget and CR.Navigation.Arrow.UpdateOverlayPolyline then
+                                    CR.Navigation.Arrow:UpdateOverlayPolyline(smartOverlay)
+                                elseif CR.Navigation.Arrow.SetOverlayTarget then
+                                    CR.Navigation.Arrow:SetOverlayTarget({ pos = overlayDest, polyline = smartOverlay })
+                                end
                             end
                         end
                     )
@@ -4890,6 +4917,9 @@ function EventBus:EnterActiveFlightDisplay(pos)
     if ml then
         if ml.ClearPreviewLegs then ml:ClearPreviewLegs(true) end
         if ml.ClearOverlayRoute then ml:ClearOverlayRoute(true) end
+        if CR.Navigation.Arrow and CR.Navigation.Arrow.SetOverlayTarget then
+            CR.Navigation.Arrow:SetOverlayTarget(nil)
+        end
         if ml.SetObjectiveAreas then ml:SetObjectiveAreas(nil, true) end
     end
     self:EnsureActiveFlightRecording(pos)

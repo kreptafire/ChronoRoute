@@ -77,6 +77,17 @@ local function ApplyHorizontalGradient(tex, cLeft, cRight)
     end
 end
 
+local function GetActivePinnedQuestID()
+    if not CR.Config or not CR.Config.Get then return nil end
+    local curMode = CR.Config:Get("mode")
+    if curMode == "target" then
+        return CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID or nil
+    elseif curMode == "auto" and CR.Config.GetAutoPriorityQuestID then
+        return CR.Config:GetAutoPriorityQuestID(CR.lastSnapshot)
+    end
+    return nil
+end
+
 local function EnsureQuestRouteButton(parent, cacheTable, size)
     if not parent or type(_G.CreateFrame) ~= "function" then
         return nil
@@ -134,10 +145,9 @@ local function EnsureQuestRouteButton(parent, cacheTable, size)
             if not _G.GameTooltip or type(_G.GameTooltip.SetOwner) ~= "function" then return end
             _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
             _G.GameTooltip:SetText("ChronoRoute — Set Quest Route", 1.0, 0.85, 0.25)
-            local curMode = CR.Config and CR.Config.Get and CR.Config:Get("mode")
-            local pinned = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
-            if curMode == "target" and pinned and pinned == selfBtn._crQuestID then
-                _G.GameTooltip:AddLine("Currently routing to this quest. Click to return to Auto.", 0.55, 0.95, 0.65, true)
+            local pinned = GetActivePinnedQuestID()
+            if pinned and pinned == selfBtn._crQuestID then
+                _G.GameTooltip:AddLine("Currently routing to this quest. Click to restore previous route.", 0.55, 0.95, 0.65, true)
             else
                 _G.GameTooltip:AddLine("Click to route directly to this quest without changing Quest Log details.", 1, 1, 1, true)
             end
@@ -555,8 +565,7 @@ end
 
 function RouteQuestTracker:UpdateTrackerRouteButtons(plan, snapshot, trackerOverride)
     if not _G.CreateFrame then return end
-    local curMode = CR.Config and CR.Config.Get and CR.Config:Get("mode")
-    local pinnedID = (curMode == "target" and CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID) or nil
+    local pinnedID = GetActivePinnedQuestID()
 
     local qidSet = WipeTable(_hlQidScratch)
     if _G.C_QuestLog and type(_G.C_QuestLog.GetNumQuestWatches) == "function"
@@ -1694,8 +1703,7 @@ end
 
 function RouteQuestTracker:UpdateQuestLogRouteButtons(scrollFrameOverride)
     if not _G.CreateFrame then return end
-    local curMode = CR.Config and CR.Config.Get and CR.Config:Get("mode")
-    local pinnedID = (curMode == "target" and CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID) or nil
+    local pinnedID = GetActivePinnedQuestID()
 
     local desired = {}
     local rowOffsets = {}
@@ -1791,13 +1799,28 @@ function RouteQuestTracker:OnRouteButtonClicked(questID)
     if type(questID) ~= "number" or questID <= 0 then return false end
     local curMode = CR.Config and CR.Config.Get and CR.Config:Get("mode")
     local pinned = CR.Config and CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
-    if curMode == "target" and pinned == questID and CR.ReturnToAutoMode then
-        CR:ReturnToAutoMode()
+    local autoPrio = (curMode == "auto" and CR.Config and CR.Config.GetAutoPriorityQuestID)
+        and CR.Config:GetAutoPriorityQuestID(CR.lastSnapshot) or nil
+    if curMode == "target" and pinned == questID then
+        if CR.UnpinManualTargetQuest then
+            CR:UnpinManualTargetQuest("unpin_target")
+        elseif CR.ReturnToAutoMode then
+            CR:ReturnToAutoMode()
+        end
+        self:UpdateTrackerRouteButtons()
+        self:UpdateQuestLogRouteButtons()
+        return "unpinned"
+    elseif curMode == "auto" and autoPrio == questID then
+        if CR.ClearAutoPriorityQuest then
+            CR:ClearAutoPriorityQuest("unpin_auto_priority")
+        elseif CR.Config.ClearAutoPriorityQuestID then
+            CR.Config:ClearAutoPriorityQuestID()
+        end
         self:UpdateTrackerRouteButtons()
         self:UpdateQuestLogRouteButtons()
         return "unpinned"
     end
-    local res = self:OnUserQuestClicked(questID)
+    local res = (CR.SelectManualTargetQuest and CR:SelectManualTargetQuest(questID)) or false
     self:UpdateTrackerRouteButtons()
     self:UpdateQuestLogRouteButtons()
     return res and "pinned" or false
@@ -1852,17 +1875,38 @@ function RouteQuestTracker:OnSuperTrackingChanged()
         end
         return false
     end
-    if not self._hasCompletedInitialPlan or not CR.currentPlan then
-        return false
-    end
-    if not CR.Config or not CR.Config.Get or CR.Config:Get("mode") ~= "auto" then
-        return false
-    end
     if not _G.C_SuperTrack or type(_G.C_SuperTrack.GetSuperTrackedQuestID) ~= "function" then
         return false
     end
     local curSuper = _G.C_SuperTrack.GetSuperTrackedQuestID()
+    local curMode = CR.Config and CR.Config.Get and CR.Config:Get("mode")
     if type(curSuper) ~= "number" or curSuper <= 0 then
+        local cdb = CR.Config and CR.Config.charDb
+        if curMode == "target" and cdb and cdb.manualPinnedQuestID then
+            if CR.UnpinManualTargetQuest then
+                CR:UnpinManualTargetQuest("unpin_supertrack")
+            elseif CR.ReturnToAutoMode then
+                CR:ReturnToAutoMode()
+            end
+            self:UpdateTrackerRouteButtons()
+            self:UpdateQuestLogRouteButtons()
+            return true
+        elseif curMode == "auto" and cdb and cdb.autoPriorityQuestID then
+            if CR.ClearAutoPriorityQuest then
+                CR:ClearAutoPriorityQuest("unpin_supertrack")
+            elseif CR.Config.ClearAutoPriorityQuestID then
+                CR.Config:ClearAutoPriorityQuestID()
+            end
+            self:UpdateTrackerRouteButtons()
+            self:UpdateQuestLogRouteButtons()
+            return true
+        end
+        return false
+    end
+    if not self._hasCompletedInitialPlan or not CR.currentPlan then
+        return false
+    end
+    if curMode ~= "auto" then
         return false
     end
     local now = (_G.GetTime and _G.GetTime()) or 0

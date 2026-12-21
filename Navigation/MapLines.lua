@@ -518,9 +518,10 @@ function MapLines:EnsureMinimapLineFrame(mm)
     return frame or mm
 end
 
-local function ConfigureMarkerButton(btn, title, subtitle)
+local function ConfigureMarkerButton(btn, title, subtitle, dropLines)
     btn.markerTitle = title
     btn.markerSubtitle = subtitle
+    btn.markerDropLines = dropLines
 end
 
 local function SetSinglePointFast(obj, point, relTo, relPoint, x, y)
@@ -752,6 +753,13 @@ local function EnsureMarkerFrame(existing, parent, size, level, badgeText, color
             _G.GameTooltip:SetText(selfBtn.markerTitle, 1.00, 0.84, 0.20)
             if selfBtn.markerSubtitle and selfBtn.markerSubtitle ~= "" then
                 _G.GameTooltip:AddLine(selfBtn.markerSubtitle, 1, 0.92, 0.72, true)
+            end
+            if type(selfBtn.markerDropLines) == "table" then
+                for _, dLine in ipairs(selfBtn.markerDropLines) do
+                    if type(dLine) == "string" and dLine ~= "" then
+                        _G.GameTooltip:AddLine(dLine, 0.72, 0.88, 1.0, true)
+                    end
+                end
             end
             if selfBtn._elevDir == "up" and type(selfBtn._elevDz) == "number" then
                 _G.GameTooltip:AddLine(string.format("Elevation: %d yds above you", math.floor(math.abs(selfBtn._elevDz) + 0.5)), 0.65, 0.95, 1.0, true)
@@ -1809,7 +1817,7 @@ local function RenderSingleMapMarker(self, mapFrame, markerField, m, container, 
     marker = EnsureMarkerFrame(marker, container, mSize, level, (m and m.badge) or style.badge or "", style.markerColor, ringOnly, iconTexture, iconCrop)
     self[markerField] = marker
     if marker then
-        ConfigureMarkerButton(marker, m.title, m.subtitle)
+        ConfigureMarkerButton(marker, m.title, m.subtitle, m.dropLines or (self.ResolveMarkerDropLines and self:ResolveMarkerDropLines(m)))
         local tp = CR.Navigation and CR.Navigation.TerrainPathfinder
         local pPos = self._lastRenderPlayerPos or (CR.lastSnapshot and CR.lastSnapshot.position)
         local pts = (m == self.overlayMarker) and self.overlayPoints or self.rawPoints
@@ -2396,7 +2404,7 @@ local function UpdateSingleMinimapMarker(self, mm, markerField, m, wp, net, radi
             cur._isEdgeChevron = isOutside
             cur._edgeRotation = rot
         end
-        ConfigureMarkerButton(cur, m.title, m.subtitle)
+        ConfigureMarkerButton(cur, m.title, m.subtitle, m.dropLines or (self.ResolveMarkerDropLines and self:ResolveMarkerDropLines(m)))
         local elevDir, elevDz = nil, nil
         if not isOutside then
             local tp = CR.Navigation and CR.Navigation.TerrainPathfinder
@@ -3152,6 +3160,243 @@ function MapLines:IsCursorOverSurface(targetFrame, altFrame)
     return false
 end
 
+local function AcquireTooltipQuestieDBLib()
+    local qdbProvider = CR.Providers and CR.Providers.QuestieDB
+    if qdbProvider and type(qdbProvider.AcquireLibrary) == "function" then
+        local ok, lib = pcall(qdbProvider.AcquireLibrary, qdbProvider)
+        if ok and type(lib) == "table" then return lib end
+    end
+    if type(_G.LibQuestieDB) == "table" then return _G.LibQuestieDB end
+    return nil
+end
+
+local function AcquireTooltipQuestieLegacyDB()
+    if _G.QuestieLoader and type(_G.QuestieLoader.ImportModule) == "function" then
+        local ok, mod = pcall(_G.QuestieLoader.ImportModule, _G.QuestieLoader, "QuestieDB")
+        if ok and type(mod) == "table" then return mod end
+    end
+    return nil
+end
+
+local function ReadTooltipDBField(tbl, id, fieldName, methodName)
+    if type(tbl) ~= "table" or type(id) ~= "number" or id <= 0 then return nil end
+    if methodName and type(tbl[methodName]) == "function" then
+        local ok, val = pcall(tbl[methodName], id)
+        if ok and val ~= nil then return val end
+    end
+    if type(tbl.Get) == "function" then
+        local ok, val = pcall(tbl.Get, id, fieldName)
+        if ok and val ~= nil then return val end
+    end
+    return nil
+end
+
+local function ResolveTooltipNPCName(self, npcID)
+    if type(npcID) ~= "number" or npcID <= 0 then return nil end
+    self._npcNameCache = self._npcNameCache or {}
+    local cached = self._npcNameCache[npcID]
+    if cached ~= nil then return cached ~= false and cached or nil end
+    local name = nil
+    local lib = AcquireTooltipQuestieDBLib()
+    local npcTbl = (lib and (lib.Npc or lib.NPC)) or _G.NpcDB
+    if npcTbl then
+        name = ReadTooltipDBField(npcTbl, npcID, "name", "GetName")
+    end
+    if (not name or name == "") then
+        local qdb = AcquireTooltipQuestieLegacyDB()
+        if qdb and type(qdb.QueryNPCSingle) == "function" then
+            local ok, v = pcall(qdb.QueryNPCSingle, npcID, "name")
+            if ok and type(v) == "string" and v ~= "" then name = v end
+        end
+    end
+    if type(name) == "string" and name ~= "" then
+        self._npcNameCache[npcID] = name
+        return name
+    end
+    self._npcNameCache[npcID] = false
+    return nil
+end
+
+local function ResolveTooltipObjectName(self, objID)
+    if type(objID) ~= "number" or objID <= 0 then return nil end
+    self._objNameCache = self._objNameCache or {}
+    local cached = self._objNameCache[objID]
+    if cached ~= nil then return cached ~= false and cached or nil end
+    local name = nil
+    local lib = AcquireTooltipQuestieDBLib()
+    local objTbl = (lib and lib.Object) or _G.ObjectDB
+    if objTbl then
+        name = ReadTooltipDBField(objTbl, objID, "name", "GetName")
+    end
+    if (not name or name == "") then
+        local qdb = AcquireTooltipQuestieLegacyDB()
+        if qdb and type(qdb.QueryObjectSingle) == "function" then
+            local ok, v = pcall(qdb.QueryObjectSingle, objID, "name")
+            if ok and type(v) == "string" and v ~= "" then name = v end
+        end
+    end
+    if type(name) == "string" and name ~= "" then
+        self._objNameCache[objID] = name
+        return name
+    end
+    self._objNameCache[objID] = false
+    return nil
+end
+
+local function ResolveTooltipItemMeta(self, itemID)
+    if type(itemID) ~= "number" or itemID <= 0 then return nil end
+    self._itemMetaCache = self._itemMetaCache or {}
+    local cached = self._itemMetaCache[itemID]
+    if cached ~= nil then return cached ~= false and cached or nil end
+    local lib = AcquireTooltipQuestieDBLib()
+    local idb = (lib and lib.Item) or _G.ItemDB
+    local iName = ReadTooltipDBField(idb, itemID, "name", "GetName")
+    local npcDrops = ReadTooltipDBField(idb, itemID, "npcDrops", "GetNpcDrops")
+    local objDrops = ReadTooltipDBField(idb, itemID, "objectDrops", "GetObjectDrops")
+    if (not iName or iName == "") and _G.C_Item and type(_G.C_Item.GetItemNameByID) == "function" then
+        local ok, n = pcall(_G.C_Item.GetItemNameByID, itemID)
+        if ok and type(n) == "string" and n ~= "" then iName = n end
+    end
+    if (not iName or iName == "") and type(_G.GetItemInfo) == "function" then
+        local ok, n = pcall(_G.GetItemInfo, itemID)
+        if ok and type(n) == "string" and n ~= "" then iName = n end
+    end
+    if (not npcDrops or not objDrops) then
+        local qdb = AcquireTooltipQuestieLegacyDB()
+        if qdb and type(qdb.QueryItemSingle) == "function" then
+            if not iName or iName == "" then
+                local ok, v = pcall(qdb.QueryItemSingle, itemID, "name")
+                if ok and type(v) == "string" and v ~= "" then iName = v end
+            end
+            if not npcDrops then
+                local ok, v = pcall(qdb.QueryItemSingle, itemID, "npcDrops")
+                if ok and type(v) == "table" then npcDrops = v end
+            end
+            if not objDrops then
+                local ok, v = pcall(qdb.QueryItemSingle, itemID, "objectDrops")
+                if ok and type(v) == "table" then objDrops = v end
+            end
+        end
+    end
+    if iName or npcDrops or objDrops then
+        local meta = { name = iName, npcDrops = npcDrops, objectDrops = objDrops }
+        self._itemMetaCache[itemID] = meta
+        return meta
+    end
+    self._itemMetaCache[itemID] = false
+    return nil
+end
+
+local function LookupTooltipQuestRecord(qID, plan)
+    if type(qID) ~= "number" or qID <= 0 then return nil end
+    local rec = plan and plan.graph and plan.graph.quests and plan.graph.quests[qID]
+    if rec then return rec end
+    local pg = CR.Providers and CR.Providers.PrebuiltGraph
+    if pg and type(pg.GetDataset) == "function" then
+        local flavor = (CR.lastSnapshot and CR.lastSnapshot.flavor)
+            or (CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor.GetProfile and CR.Compat.Flavor:GetProfile())
+            or "forever"
+        local ds = pg:GetDataset(flavor)
+        return ds and ds.quests and ds.quests[qID] or nil
+    end
+    return nil
+end
+
+local function GetNormalizedObjectives(rec)
+    if type(rec) ~= "table" then return nil end
+    if type(rec.objectives) == "table" and #rec.objectives > 0 then
+        return rec.objectives
+    end
+    if type(rec.ob) == "table" and #rec.ob > 0 then
+        local out = {}
+        for idx, raw in ipairs(rec.ob) do
+            local locs = {}
+            if type(raw.l) == "table" then
+                for _, l in ipairs(raw.l) do
+                    locs[#locs + 1] = { uiMapID = l.m, x = l.x, y = l.y, npcID = l.id }
+                end
+            end
+            out[idx] = { kind = raw.k, itemID = raw.i, locations = locs }
+        end
+        return out
+    end
+    return nil
+end
+
+function MapLines:ResolveItemDropNames(itemID, fallbackLocations)
+    local names = {}
+    local seen = {}
+    local function pushName(nm)
+        if type(nm) == "string" and nm ~= "" and not seen[nm] then
+            seen[nm] = true
+            names[#names + 1] = nm
+        end
+    end
+    if type(fallbackLocations) == "table" then
+        for _, loc in ipairs(fallbackLocations) do
+            local id = loc and (loc.npcID or loc.id)
+            if type(id) == "number" and id > 0 then
+                pushName(ResolveTooltipNPCName(self, id))
+            end
+        end
+    end
+    if type(itemID) == "number" and itemID > 0 then
+        local meta = ResolveTooltipItemMeta(self, itemID)
+        if meta and type(meta.npcDrops) == "table" then
+            for _, npcID in ipairs(meta.npcDrops) do
+                if type(npcID) == "number" and npcID > 0 then
+                    pushName(ResolveTooltipNPCName(self, npcID))
+                end
+            end
+        end
+        if #names == 0 and meta and type(meta.objectDrops) == "table" then
+            for _, objID in ipairs(meta.objectDrops) do
+                if type(objID) == "number" and objID > 0 then
+                    pushName(ResolveTooltipObjectName(self, objID))
+                end
+            end
+        end
+    end
+    return names
+end
+
+local function FormatDropList(names, maxShow)
+    if type(names) ~= "table" or #names == 0 then return nil end
+    local cap = (type(maxShow) == "number" and maxShow > 0) and maxShow or 3
+    local shown = {}
+    local limit = math.min(#names, cap)
+    for i = 1, limit do
+        shown[i] = names[i]
+    end
+    local extra = #names - limit
+    if extra > 0 then
+        return "   Dropped by: " .. table.concat(shown, ", ") .. string.format(" (+%d more)", extra)
+    end
+    return "   Dropped by: " .. table.concat(shown, ", ")
+end
+
+function MapLines:ResolveMarkerDropLines(marker)
+    if type(marker) ~= "table" or marker.kind ~= "objective" or type(marker.questID) ~= "number" then
+        return nil
+    end
+    local rec = LookupTooltipQuestRecord(marker.questID, CR.currentPlan)
+    local normObjs = GetNormalizedObjectives(rec)
+    if not normObjs then return nil end
+    local out = {}
+    local seen = {}
+    for _, ob in ipairs(normObjs) do
+        if ob and (ob.kind == "loot" or type(ob.itemID) == "number") then
+            local dropNames = self:ResolveItemDropNames(ob.itemID, ob.locations)
+            local line = FormatDropList(dropNames, 3)
+            if line and not seen[line] then
+                seen[line] = true
+                out[#out + 1] = line
+            end
+        end
+    end
+    return (#out > 0) and out or nil
+end
+
 function MapLines:BuildAreaTooltipLines(matchedAreas, surfaceTag)
     local quests = {}
     local seen = {}
@@ -3161,21 +3406,40 @@ function MapLines:BuildAreaTooltipLines(matchedAreas, surfaceTag)
     local snap = CR.lastSnapshot
     local plan = CR.currentPlan
 
-    local function pushQuest(qID, qName, qLevel, isPrereq, prereqName, fallbackObjText)
+    local function pushQuest(qID, qName, qLevel, isPrereq, prereqName, fallbackObjText, prereqItemID)
         if not qID and (not qName or qName == "") then return end
         local key = qID and tostring(qID) or tostring(qName)
         if seen[key] then return end
         seen[key] = true
 
         local qState = qID and snap and snap.activeQuests and snap.activeQuests[qID]
-        local rec = qID and plan and plan.graph and plan.graph.quests and plan.graph.quests[qID]
+        local rec = LookupTooltipQuestRecord(qID, plan)
+        local normObjs = GetNormalizedObjectives(rec)
+        local lootObjs = {}
+        if normObjs then
+            for idx, ob in ipairs(normObjs) do
+                if ob and (ob.kind == "loot" or type(ob.itemID) == "number") then
+                    local meta = ob.itemID and ResolveTooltipItemMeta(self, ob.itemID) or nil
+                    local dropNames = self:ResolveItemDropNames(ob.itemID, ob.locations)
+                    if #dropNames > 0 then
+                        lootObjs[#lootObjs + 1] = {
+                            recIdx = idx,
+                            itemID = ob.itemID,
+                            itemNameLower = (meta and type(meta.name) == "string" and meta.name ~= "") and meta.name:lower() or nil,
+                            dropLine = FormatDropList(dropNames, 3),
+                        }
+                    end
+                end
+            end
+        end
+
         local name = qName
-            or (rec and rec.name)
+            or (rec and (rec.name or rec.n))
             or (qState and qState.title)
             or (qID and qAPI and qAPI.GetQuestName and qAPI:GetQuestName(qID))
             or (qID and ("Quest #" .. tostring(qID)))
             or "Objective Area"
-        local level = qLevel or (qState and qState.level) or (rec and rec.questLevel)
+        local level = qLevel or (qState and qState.level) or (rec and (rec.questLevel or rec.ql))
         local header = (type(level) == "number" and level > 0) and string.format("[%d] %s", level, name) or name
 
         local objs = {}
@@ -3190,39 +3454,84 @@ function MapLines:BuildAreaTooltipLines(matchedAreas, surfaceTag)
             liveObjs = qState.objectives
         end
         if liveObjs then
-            for _, ob in ipairs(liveObjs) do
+            for idx, ob in ipairs(liveObjs) do
                 local txt = ob and (ob.text or ob.description)
                 if txt and txt ~= "" then
                     local fin = (ob.finished == true)
                     objs[#objs + 1] = { text = " - " .. txt, finished = fin }
+                    if not fin and #lootObjs > 0 then
+                        local txtLower = tostring(txt):lower()
+                        local matchedLoot = nil
+                        for _, lo in ipairs(lootObjs) do
+                            if lo.itemNameLower and txtLower:find(lo.itemNameLower, 1, true) then
+                                matchedLoot = lo
+                                break
+                            end
+                        end
+                        if not matchedLoot and (ob.type == "item" or ob.type == nil) then
+                            for _, lo in ipairs(lootObjs) do
+                                if lo.recIdx == idx then
+                                    matchedLoot = lo
+                                    break
+                                end
+                            end
+                        end
+                        if not matchedLoot and #lootObjs == 1 and ob.type == "item" then
+                            matchedLoot = lootObjs[1]
+                        end
+                        if matchedLoot and matchedLoot.dropLine then
+                            objs[#objs + 1] = { text = matchedLoot.dropLine, finished = false, isDropHint = true }
+                        end
+                    end
                 end
             end
         elseif fallbackObjText and fallbackObjText ~= "" then
             objs[#objs + 1] = { text = " - " .. fallbackObjText, finished = false }
+            if #lootObjs > 0 then
+                local fbLower = tostring(fallbackObjText):lower()
+                local matchedLoot = nil
+                for _, lo in ipairs(lootObjs) do
+                    if lo.itemNameLower and fbLower:find(lo.itemNameLower, 1, true) then
+                        matchedLoot = lo
+                        break
+                    end
+                end
+                if not matchedLoot and #lootObjs == 1 then matchedLoot = lootObjs[1] end
+                if matchedLoot and matchedLoot.dropLine then
+                    objs[#objs + 1] = { text = matchedLoot.dropLine, finished = false, isDropHint = true }
+                end
+            end
         end
 
-        sigParts[#sigParts + 1] = key .. ":" .. tostring(header) .. ":" .. tostring(isPrereq and prereqName or "")
+        local requiresText = (isPrereq and prereqName and prereqName ~= "") and ("Requires: " .. tostring(prereqName)) or nil
+        local requiresDropText = nil
+        if isPrereq and type(prereqItemID) == "number" and prereqItemID > 0 then
+            requiresDropText = FormatDropList(self:ResolveItemDropNames(prereqItemID, nil), 3)
+        end
+
+        sigParts[#sigParts + 1] = key .. ":" .. tostring(header) .. ":" .. tostring(isPrereq and prereqName or "") .. ":" .. tostring(requiresDropText or "")
         for _, ol in ipairs(objs) do
-            sigParts[#sigParts + 1] = ol.text .. (ol.finished and "|1" or "|0")
+            sigParts[#sigParts + 1] = ol.text .. (ol.finished and "|1" or (ol.isDropHint and "|D" or "|0"))
         end
 
         quests[#quests + 1] = {
             questID = qID,
             header = header,
-            requiresText = (isPrereq and prereqName and prereqName ~= "") and ("Requires: " .. tostring(prereqName)) or nil,
+            requiresText = requiresText,
+            requiresDropText = requiresDropText,
             objectives = objs,
         }
     end
 
     for _, area in ipairs(matchedAreas or {}) do
         if area.isPrimary then hasPrimary = true end
-        pushQuest(area.questID, area.questName, area.questLevel, area.isPrereqItemArea, area.prereqItemName, area.objectiveText)
+        pushQuest(area.questID, area.questName, area.questLevel, area.isPrereqItemArea, area.prereqItemName, area.objectiveText, area.prereqItemID)
         if area.isPrimary and CR.UI and CR.UI.TrackerDock and CR.UI.TrackerDock.CollectOverlappingAreaQuests then
             local okOv, ovList = pcall(CR.UI.TrackerDock.CollectOverlappingAreaQuests, CR.UI.TrackerDock, plan, snap, CR.lastAreaRes)
             if okOv and type(ovList) == "table" then
                 for _, ov in ipairs(ovList) do
                     if ov and ov.questID then
-                        pushQuest(ov.questID, ov.name or ov.questName, ov.level, false, nil, ov.objectiveText)
+                        pushQuest(ov.questID, ov.name or ov.questName, ov.level, false, nil, ov.objectiveText, nil)
                     end
                 end
             end
@@ -3408,9 +3717,14 @@ function MapLines:UpdateAreaTooltip()
                 if q.requiresText then
                     tt:AddLine(q.requiresText, 1.00, 0.92, 0.72, true)
                 end
+                if q.requiresDropText then
+                    tt:AddLine(q.requiresDropText, 0.72, 0.88, 1.0, true)
+                end
                 for _, ob in ipairs(q.objectives) do
                     if ob.finished then
                         tt:AddLine(ob.text, 0.45, 0.95, 0.45, true)
+                    elseif ob.isDropHint then
+                        tt:AddLine(ob.text, 0.72, 0.88, 1.0, true)
                     else
                         tt:AddLine(ob.text, 0.95, 0.95, 0.95, true)
                     end

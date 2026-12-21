@@ -23,7 +23,7 @@ end
 function ModePanel:EnsureFrame()
     if self.frame or not _G.CreateFrame or not _G.UIParent then return self.frame end
 
-    local f = CR.UI.Shared.CreateStandardWindow("ChronoRouteModePanel", "ChronoRoute Modes & Dungeon Prep", 388, 548, {
+    local f = CR.UI.Shared.CreateStandardWindow("ChronoRouteModePanel", "ChronoRoute Modes & Dungeon Prep", 388, 570, {
         bgAlpha = 0.94,
         titleX = 16,
         titleY = -12,
@@ -54,7 +54,7 @@ function ModePanel:EnsureFrame()
     -- Content container
     local body = _G.CreateFrame("Frame", nil, f)
     body:SetPoint("TOPLEFT", f, "TOPLEFT", 14, -74)
-    body:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -14, 220)
+    body:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -14, 242)
     f.body = body
 
     -- Auto pane
@@ -173,17 +173,17 @@ function ModePanel:EnsureFrame()
         return string.format("Pathing: Balanced (%d%%)", pct)
     end
     local pathLabel = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    pathLabel:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 18, 196)
+    pathLabel:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 18, 218)
     pathLabel:SetText(formatSafetyLabel(50, true, "at_level"))
     f.pathSafetyLabel = pathLabel
 
     local autoCheck = _G.CreateFrame("CheckButton", "ChronoRouteOpt_pathSafetyAuto", f, "UICheckButtonTemplate")
-    autoCheck:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 308, 190)
+    autoCheck:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 308, 212)
     if autoCheck.Text then autoCheck.Text:SetText("Auto") end
     f.pathSafetyAutoCheck = autoCheck
 
     local slider = _G.CreateFrame("Slider", "ChronoRoutePathSafetySlider", f, "OptionsSliderTemplate")
-    slider:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 20, 172)
+    slider:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 20, 194)
     slider:SetSize(348, 16)
     if slider.SetMinMaxValues then slider:SetMinMaxValues(0, 100) end
     if slider.SetValueStep then slider:SetValueStep(5) end
@@ -238,6 +238,7 @@ function ModePanel:EnsureFrame()
     local toggles = {
         { key = "showArrow",            label = "Crazy Arrow" },
         { key = "showArrowETA",         label = "Arrow ETA" },
+        { key = "showOverlayArrow",     label = "Secondary Blue Arrow" },
         { key = "showMapLines",         label = "Map Lines" },
         { key = "routeSortTracker",     label = "Route-Order Tracker" },
         { key = "autoTrackRouteQuests", label = "Auto-Watch Quests" },
@@ -254,10 +255,13 @@ function ModePanel:EnsureFrame()
         local col = (i - 1) % 2
         local row = math.floor((i - 1) / 2)
         local cb = _G.CreateFrame("CheckButton", "ChronoRouteOpt_" .. t.key, f, "UICheckButtonTemplate")
-        cb:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 14 + col * 175, 136 - row * 22)
+        cb:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 14 + col * 175, 158 - row * 22)
         if cb.Text then cb.Text:SetText(t.label) end
         cb:SetScript("OnClick", function(selfBtn)
             CR.Config:Set(t.key, selfBtn:GetChecked() == true)
+            if t.key == "showOverlayArrow" and CR.Navigation and CR.Navigation.Arrow and CR.Navigation.Arrow.RefreshNow then
+                CR.Navigation.Arrow:RefreshNow()
+            end
             TriggerResolve("ui_opt_" .. t.key)
         end)
         f.checks[t.key] = cb

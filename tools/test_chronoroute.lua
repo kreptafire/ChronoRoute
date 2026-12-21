@@ -36632,4 +36632,299 @@ do
     CR.Navigation.TravelOracle = savedOracle225
 end
 
+-- [Test 226] Quest tooltip mob drop lists, pin/unpin restore & secondary blue clock-hand arrow
+do
+    print("[Test 226] Quest tooltip mob drops, tracker pin/unpin restore & secondary blue arrow")
+    local ml = CR.Navigation.MapLines
+    local savedPlan226 = CR.currentPlan
+    local savedSnap226 = CR.lastSnapshot
+    local savedQuestAPI226 = CR.Compat and CR.Compat.QuestAPI
+    local savedLibQDB226 = _G.LibQuestieDB
+    local savedQDBProv226 = CR.Providers and CR.Providers.QuestieDB
+    local savedMarkDirty226 = CR.EventBus and CR.EventBus.MarkDirty
+    local savedGetSuper226 = _G.C_SuperTrack and _G.C_SuperTrack.GetSuperTrackedQuestID
+    local savedEnterIdle226 = CR.EventBus and CR.EventBus.EnterAutoOffIdle
+    local savedOrigPlan226 = CR.Config.charDb and CR.Config.charDb.committedPlan
+    local savedArrowTarget226 = CR.Navigation.Arrow.target
+    local savedArrowOverlay226 = CR.Navigation.Arrow.overlayTarget
+    local savedArrowShow226 = CR.Config:Get("showArrow")
+    local savedArrowOvShow226 = CR.Config:Get("showOverlayArrow")
+    local savedUnitPos226 = _G.UnitPosition
+    local savedFacing226 = _G.GetPlayerFacing
+
+    -- 226.1 Quest tooltip mob drop lists
+    ml._npcNameCache = {}
+    ml._objNameCache = {}
+    ml._itemMetaCache = {}
+    local npcNames226 = {
+        [248464] = "Nimsy",
+        [475] = "Kobold Tunneler",
+        [40] = "Kobold Miner",
+        [9991] = "Alpha Mob",
+        [9992] = "Beta Mob",
+        [9993] = "Gamma Mob",
+        [9994] = "Delta Mob",
+        [9995] = "Epsilon Mob",
+    }
+    local itemMeta226 = {
+        [248002] = { name = "Picture Book: Fun with Elementals", npcDrops = { 248464 } },
+        [248001] = { name = "Lost Book", npcDrops = { 40, 475 } },
+        [77701] = { name = "Many Drop Relic", npcDrops = { 9991, 9992, 9993, 9994, 9995 } },
+        [77702] = { name = "Prereq Key", npcDrops = { 248464 } },
+    }
+    local mockLibQDB = {
+        Npc = { Get = function(id, field) if field == "name" then return npcNames226[id] end end },
+        Item = {
+            Get = function(id, field)
+                local m = itemMeta226[id]
+                if not m then return nil end
+                if field == "name" then return m.name end
+                if field == "npcDrops" then return m.npcDrops end
+                return nil
+            end
+        },
+        Object = { Get = function() return nil end },
+    }
+    _G.LibQuestieDB = mockLibQDB
+    if CR.Providers then
+        CR.Providers.QuestieDB = { AcquireLibrary = function() return mockLibQDB end }
+    end
+    CR.currentPlan = {
+        graph = {
+            quests = {
+                [91775] = {
+                    questID = 91775, name = "Book Return", questLevel = 6,
+                    objectives = {
+                        { kind = "loot", itemID = 248002, locations = { { uiMapID = 1429, x = 41.62, y = 79.9, npcID = 248464 } } },
+                        { kind = "loot", itemID = 248001, locations = { { uiMapID = 1429, x = 52.91, y = 65.48, npcID = 40 }, { uiMapID = 1429, x = 39.07, y = 81.67, npcID = 475 } } },
+                    },
+                },
+                [77700] = {
+                    questID = 77700, name = "Many Drops", questLevel = 10,
+                    objectives = {
+                        { kind = "loot", itemID = 77701, locations = {} },
+                    },
+                },
+            },
+        },
+    }
+    CR.lastSnapshot = { activeQuests = {} }
+    CR.Compat.QuestAPI = {
+        GetQuestName = function(_, qID) return qID == 91775 and "Book Return" or "Many Drops" end,
+        GetQuestObjectives = function(_, qID)
+            if qID == 91775 then
+                return {
+                    { text = "0/1 Picture Book: Fun with Elementals", type = "item", finished = false },
+                    { text = "1/1 Lost Book", type = "item", finished = true },
+                }
+            elseif qID == 77700 then
+                return {
+                    { text = "0/1 Many Drop Relic", type = "item", finished = false },
+                }
+            end
+            return nil
+        end,
+    }
+    local ttData1 = ml:BuildAreaTooltipLines({
+        { questID = 91775, questName = "Book Return", questLevel = 6, isPrimary = true },
+    }, "world")
+    assertEq(#ttData1.quests, 1, "226.1a tooltip must include quest 91775")
+    local objs1 = ttData1.quests[1].objectives
+    assertEq(#objs1, 3, "226.1b finished objective must NOT get drop hint line")
+    assertEq(objs1[2].text, "   Dropped by: Nimsy", "226.1c unfinished loot item must list Nimsy")
+    assertTrue(objs1[2].isDropHint == true, "226.1d drop hint must be tagged isDropHint")
+    assertTrue(objs1[3].finished == true, "226.1e finished objective remains finished")
+
+    local ttData2 = ml:BuildAreaTooltipLines({
+        { questID = 77700, questName = "Many Drops", questLevel = 10, isPrimary = false },
+    }, "world")
+    assertEq(ttData2.quests[1].objectives[2].text, "   Dropped by: Alpha Mob, Beta Mob, Gamma Mob (+2 more)",
+        "226.1f >3 drop mobs must be capped with (+N more)")
+
+    local ttData3 = ml:BuildAreaTooltipLines({
+        { questID = 77700, questName = "Prereq Test", isPrereqItemArea = true, prereqItemID = 77702, prereqItemName = "Prereq Key" },
+    }, "world")
+    assertEq(ttData3.quests[1].requiresDropText, "   Dropped by: Nimsy",
+        "226.1g prereq item area must populate requiresDropText")
+
+    local markerDrops = ml:ResolveMarkerDropLines({ kind = "objective", questID = 91775 })
+    assertTrue(type(markerDrops) == "table" and markerDrops[1] == "   Dropped by: Nimsy",
+        "226.1h ResolveMarkerDropLines must return drop lines for objective markers")
+
+    -- 226.2 Tracker pin/unpin restores exact prior route state
+    local rqt = CR.Automation.RouteQuestTracker
+    local dirtyReasons226 = {}
+    if CR.EventBus then
+        CR.EventBus.MarkDirty = function(_, reason) dirtyReasons226[#dirtyReasons226 + 1] = reason end
+        CR.EventBus.EnterAutoOffIdle = function() dirtyReasons226[#dirtyReasons226 + 1] = "auto_off_idle" end
+    end
+    CR.Config:Init()
+    CR.Config:ClearTargets()
+    CR.Config:Set("mode", "auto")
+    CR.Config:Set("autoEnabled", true)
+    CR.Config:Set("autoPreset", "leveling")
+    CR.Config:SetPreferredStartZone(1431, "Duskwood")
+    CR.Config.charDb.committedPlan = { modeSignature = "sig_duskwood", orderedNodes = { { id = "obj:101:1", questID = 101 } } }
+
+    assertEq(rqt:OnRouteButtonClicked(201), "pinned", "226.2a pinning 201 must succeed")
+    assertEq(CR.Config:Get("mode"), "target", "226.2b pinning 201 switches mode to target")
+    assertEq(CR.Config.charDb.manualPinnedQuestID, 201, "226.2c manualPinnedQuestID == 201")
+    assertTrue(CR.Config.charDb.prePinRouteState ~= nil and CR.Config.charDb.prePinRouteState.preferredStartZoneID == 1431,
+        "226.2d prePinRouteState must capture preferredStartZoneID")
+
+    -- Switching pin directly from 201 to 202 must keep original pre-201 state
+    assertEq(rqt:OnRouteButtonClicked(202), "pinned", "226.2e switching pin to 202 must succeed")
+    assertEq(CR.Config.charDb.manualPinnedQuestID, 202, "226.2f manualPinnedQuestID == 202")
+    assertEq(CR.Config.charDb.prePinRouteState.preferredStartZoneID, 1431,
+        "226.2g switching pin must preserve original pre-pin state")
+
+    -- Unpinning 202 must restore Duskwood auto state
+    assertEq(rqt:OnRouteButtonClicked(202), "unpinned", "226.2h clicking pinned 202 again must unpin")
+    assertEq(CR.Config:Get("mode"), "auto", "226.2i unpin restores mode=auto")
+    assertEq(CR.Config:GetPreferredStartZone(), 1431, "226.2j unpin restores preferredStartZoneID=1431")
+    assertEq(CR.Config.charDb.committedPlan and CR.Config.charDb.committedPlan.modeSignature, "sig_duskwood",
+        "226.2k unpin restores committedPlan")
+    assertEq(CR.Config.charDb.manualPinnedQuestID, nil, "226.2l manualPinnedQuestID cleared")
+    assertEq(CR.Config.charDb.prePinRouteState, nil, "226.2m prePinRouteState cleared")
+
+    -- Unpinning via Blizzard supertrack toggle to 0 in target mode
+    assertEq(rqt:OnRouteButtonClicked(303), "pinned", "226.2n pin 303")
+    if _G.C_SuperTrack then
+        _G.C_SuperTrack.GetSuperTrackedQuestID = function() return 0 end
+        local cleared = rqt:OnSuperTrackingChanged()
+        assertEq(cleared, true, "226.2o supertrack=0 in target mode must unpin")
+        assertEq(CR.Config:Get("mode"), "auto", "226.2p supertrack=0 restores mode=auto")
+        assertEq(CR.Config:GetPreferredStartZone(), 1431, "226.2q supertrack=0 restores Duskwood")
+    end
+
+    -- Auto-priority yellow pin/unpin restores preAutoPriorityCommittedPlan
+    CR.Config:SetAutoPriorityQuestID(404, "turnin")
+    CR.Config.charDb.preAutoPriorityCommittedPlan = { modeSignature = "sig_before_404", orderedNodes = {} }
+    if _G.C_SuperTrack then
+        _G.C_SuperTrack.GetSuperTrackedQuestID = function() return 0 end
+        local clearedAuto = rqt:OnSuperTrackingChanged()
+        assertEq(clearedAuto, true, "226.2r supertrack=0 in auto mode with autoPriority must clear it")
+        assertEq(CR.Config.charDb.autoPriorityQuestID, nil, "226.2s autoPriorityQuestID cleared")
+        assertEq(CR.Config.charDb.committedPlan and CR.Config.charDb.committedPlan.modeSignature, "sig_before_404",
+            "226.2t preAutoPriorityCommittedPlan restored")
+    end
+
+    -- 226.3 Secondary blue clock-hand arrow
+    local arrow = CR.Navigation.Arrow
+    local savedArrowFrame226 = arrow.frame
+    local savedCF226 = _G.CreateFrame
+    local savedUI226 = _G.UIParent
+    local function MakeArrowMock226()
+        local o = { _shown = true }
+        function o:Show() self._shown = true end
+        function o:Hide() self._shown = false end
+        function o:IsShown() return self._shown == true end
+        function o:SetSize(w, h) self._w, self._h = w, h end
+        function o:GetSize() return self._w or 0, self._h or 0 end
+        function o:SetPoint(...) self._pt = { ... } end
+        function o:ClearAllPoints() end
+        function o:SetAllPoints() end
+        function o:SetClampedToScreen() end
+        function o:SetFrameStrata() end
+        function o:SetFrameLevel() end
+        function o:GetFrameLevel() return 10 end
+        function o:SetMovable() end
+        function o:EnableMouse() end
+        function o:RegisterForDrag() end
+        function o:SetScript() end
+        function o:SetScale() end
+        function o:SetAlpha() end
+        function o:SetTexture(t) self._tex = t end
+        function o:SetTexCoord(l, r, t, b) self._tc = { l, r, t, b } end
+        function o:SetColorTexture() end
+        function o:SetVertexColor(r, g, b, a) self._vc = { r, g, b, a } end
+        function o:SetRotation() end
+        function o:SetWidth() end
+        function o:SetHeight() end
+        function o:SetJustifyH() end
+        function o:SetText(t) self._text = t end
+        function o:SetTextColor() end
+        function o:GetStringHeight() return 12 end
+        function o:CreateTexture() return MakeArrowMock226() end
+        function o:CreateFontString() return MakeArrowMock226() end
+        return o
+    end
+    _G.CreateFrame = function() return MakeArrowMock226() end
+    _G.UIParent = MakeArrowMock226()
+    arrow.frame = nil
+    local fArrow = arrow:EnsureFrame()
+    assertTrue(fArrow ~= nil and fArrow.overlayArrow ~= nil, "226.3a EnsureFrame must create f.overlayArrow")
+    local ovW, ovH = fArrow.overlayArrow:GetSize()
+    assertEq(ovW, 36, "226.3a2 overlayArrow width == 36")
+    assertEq(ovH, 27, "226.3a3 overlayArrow height == 27")
+    local ovColor = arrow.OVERLAY_ARROW_COLOR
+    assertTrue(ovColor ~= nil and ovColor[3] > ovColor[1], "226.3b overlay arrow color must be blue-tinted")
+
+    _G.UnitPosition = function() return 0, 0, 0, 0 end
+    _G.GetPlayerFacing = function() return 0 end
+    CR.Config:Set("showArrow", true)
+    CR.Config:Set("showOverlayArrow", true)
+    arrow:SetTarget({
+        pos = { x = 100, y = 0, instanceID = 0, _isWorld = true },
+        polyline = { { x = 0, y = 0, instanceID = 0, _isWorld = true }, { x = 100, y = 0, instanceID = 0, _isWorld = true } },
+        title = "Main North",
+        travelMode = "walk",
+    })
+    arrow:SetOverlayTarget({
+        pos = { x = 0, y = 100, instanceID = 0, _isWorld = true },
+        polyline = { { x = 0, y = 0, instanceID = 0, _isWorld = true }, { x = 0, y = 100, instanceID = 0, _isWorld = true } },
+    })
+    assertTrue(fArrow.overlayArrow:IsShown() == true, "226.3c overlayArrow must show when overlay target is active")
+    assertTrue(arrow._lastCell ~= nil and arrow._overlayLastCell ~= nil and arrow._lastCell ~= arrow._overlayLastCell,
+        "226.3d overlayArrow must steer independently from main arrow")
+
+    -- Hidden when showOverlayArrow = false
+    CR.Config:Set("showOverlayArrow", false)
+    arrow:RefreshNow(0.016)
+    assertTrue(fArrow.overlayArrow:IsShown() == false, "226.3e overlayArrow must hide when showOverlayArrow=false")
+
+    -- Still visible when main arrow is suppressed in quest area
+    CR.Config:Set("showOverlayArrow", true)
+    arrow:SetTarget({
+        pos = { x = 100, y = 0, instanceID = 0, _isWorld = true },
+        title = "Main Area",
+        inAreaText = "In area",
+        travelMode = "walk",
+        suppressed = true,
+    })
+    arrow:SetOverlayTarget({
+        pos = { x = 0, y = 100, instanceID = 0, _isWorld = true },
+    })
+    assertTrue(fArrow.arrow:IsShown() == false, "226.3f main arrow hidden when suppressed")
+    assertTrue(fArrow.overlayArrow:IsShown() == true, "226.3g blue overlayArrow remains visible when main arrow is suppressed")
+
+    arrow:SetOverlayTarget(nil)
+    assertTrue(fArrow.overlayArrow:IsShown() == false, "226.3h overlayArrow hides when cleared")
+
+    -- Restore globals/state
+    CR.currentPlan = savedPlan226
+    CR.lastSnapshot = savedSnap226
+    CR.Compat.QuestAPI = savedQuestAPI226
+    _G.LibQuestieDB = savedLibQDB226
+    if CR.Providers then CR.Providers.QuestieDB = savedQDBProv226 end
+    if CR.EventBus then
+        CR.EventBus.MarkDirty = savedMarkDirty226
+        CR.EventBus.EnterAutoOffIdle = savedEnterIdle226
+    end
+    if _G.C_SuperTrack then _G.C_SuperTrack.GetSuperTrackedQuestID = savedGetSuper226 end
+    CR.Config.charDb.committedPlan = savedOrigPlan226
+    CR.Config.charDb.prePinRouteState = nil
+    CR.Config.charDb.preAutoPriorityCommittedPlan = nil
+    CR.Config:ClearPreferredStartZone()
+    CR.Config:Set("showArrow", savedArrowShow226)
+    CR.Config:Set("showOverlayArrow", savedArrowOvShow226)
+    _G.UnitPosition = savedUnitPos226
+    _G.GetPlayerFacing = savedFacing226
+    _G.CreateFrame = savedCF226
+    _G.UIParent = savedUI226
+    arrow.frame = savedArrowFrame226
+    arrow.target = savedArrowTarget226
+    arrow.overlayTarget = savedArrowOverlay226
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
