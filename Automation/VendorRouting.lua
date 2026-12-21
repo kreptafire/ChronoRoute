@@ -10,7 +10,42 @@ local blizzBagBadges = setmetatable({}, { __mode = "k" })
 VendorRouting.VICINITY_ENTER_YARDS = 180
 VendorRouting.VICINITY_EXIT_YARDS = 240
 VendorRouting.CRITICAL_DURABILITY_PCT = 25
+VendorRouting.PRE_DUNGEON_REPAIR_PCT = 90
 VendorRouting.MERCHANT_COOLDOWN_SEC = 15
+
+local function IsPreDungeonContext(plan, cleanedNodes)
+    local steps = cleanedNodes or (plan and plan.orderedNodes)
+    local qMap = plan and plan.graph and plan.graph.quests
+    local checked = 0
+    if type(steps) == "table" then
+        for _, st in ipairs(steps) do
+            if st then
+                local k = st.kind
+                local isEphemeral = (k == "vendor" or k == "auction" or k == "bank"
+                    or k == "bind_hearth" or k == "dead_release" or k == "corpse_run"
+                    or k == "spirit_healer" or k == "prof_trainer" or k == "prof_recipe")
+                if not isEphemeral then
+                    checked = checked + 1
+                    local loc1 = st.locations and st.locations[1]
+                    local qRec = st.questID and qMap and qMap[st.questID]
+                    local isDungEntry = (k == "dungeon")
+                        or (loc1 and loc1.isDungeonEntrance == true)
+                        or (qRec and qRec.isDungeon == true and k ~= "pickup")
+                    if isDungEntry then
+                        return true, (checked == 1)
+                    end
+                    if checked >= 4 then
+                        break
+                    end
+                end
+            end
+        end
+    end
+    if plan and plan.mode == "dungeon_prep" then
+        return true, (checked == 0)
+    end
+    return false, false
+end
 
 -- Curated hub fallback in case LibAPRNavigation serviceLocations is not loaded
 VendorRouting.FALLBACK_VENDORS = {
@@ -877,6 +912,15 @@ function VendorRouting:IsDetourActive()
     return self._userRequestedDetour == true
 end
 
+function VendorRouting:IsVendorRouteActive(currentPlan)
+    if self._userRequestedDetour == true then
+        return true
+    end
+    local plan = currentPlan or CR.currentPlan
+    local head = plan and type(plan.orderedNodes) == "table" and plan.orderedNodes[1] or nil
+    return (head ~= nil and head.kind == "vendor") == true
+end
+
 function VendorRouting:RequestVendorDetour()
     self._userRequestedDetour = true
     self._userRequestedAHDetour = false
@@ -1246,7 +1290,15 @@ function VendorRouting:BuildVendorNodeFromRecord(vendor, dist, snapshot, reason,
     local nid = "vendor:" .. tostring(vendor.npcID or vendor.name or "npc")
     local instID = vendor.instanceID or (vendor.mapID and net and net.GetInstanceForMap and net:GetInstanceForMap(vendor.mapID)) or 1
     local hasTrash = (extra and extra.hasTrash ~= nil) and (extra.hasTrash == true) or ((snapshot and (snapshot.hasTrash == true or (snapshot.trashCount or 0) > 0)) == true)
-    local hasDamagedGear = (extra and extra.hasDamagedGear ~= nil) and (extra.hasDamagedGear == true) or ((snapshot and (snapshot.hasDamagedGear == true or (snapshot.damagedSlots or 0) > 0 or (snapshot.lowestDurability or 100) < 100)) == true)
+    local lowestDur = (snapshot and snapshot.lowestDurability) or 100
+    local preDungeonPct = self.PRE_DUNGEON_REPAIR_PCT or 90
+    local hasDamagedGear = (extra and extra.hasDamagedGear ~= nil) and (extra.hasDamagedGear == true) or ((snapshot and (snapshot.hasDamagedGear == true or (snapshot.damagedSlots or 0) > 0 or lowestDur < 100)) == true)
+    local showRepair
+    if extra and extra.needsRepair ~= nil then
+        showRepair = (extra.needsRepair == true)
+    else
+        showRepair = hasDamagedGear and (lowestDur < preDungeonPct or reason == "manual_repair" or self._userRequestedDetour == true)
+    end
     local node = {
         id = nid,
         kind = "vendor",
@@ -1256,10 +1308,10 @@ function VendorRouting:BuildVendorNodeFromRecord(vendor, dist, snapshot, reason,
         vendorName = vendor.name or "Vendor",
         npcID = vendor.npcID,
         canRepair = (vendor.service == "repair"),
-        needsRepair = hasDamagedGear and (vendor.service == "repair"),
+        needsRepair = showRepair and (vendor.service == "repair"),
         hasTrash = hasTrash,
         trashCount = (snapshot and snapshot.trashCount) or 0,
-        lowestDurability = (snapshot and snapshot.lowestDurability) or 100,
+        lowestDurability = lowestDur,
         freeBagSlots = snapshot and snapshot.freeBagSlots,
         distanceYards = dist,
         estimatedWorkSeconds = 10,
@@ -1308,22 +1360,27 @@ function VendorRouting:EvaluateNeed(snapshot, currentPlan, skippedNodes, opts)
     local trashCount = snapshot.trashCount or 0
     local hasTrash = (snapshot.hasTrash == true) or (trashCount > 0)
     local damagedSlots = snapshot.damagedSlots or 0
-    local hasDamagedGear = (snapshot.hasDamagedGear == true) or (damagedSlots > 0) or (lowestDur < 100)
+    local anyGearDamage = (snapshot.hasDamagedGear == true) or (damagedSlots > 0) or (lowestDur < 100)
 
     local sellTrashEnabled = not (CR.Config and CR.Config.Get and CR.Config:Get("autoSellTrash") == false)
     local repairEnabled = not (CR.Config and CR.Config.Get and CR.Config:Get("autoRepairGear") == false)
     if not sellTrashEnabled then hasTrash = false end
-    if not repairEnabled then hasDamagedGear = false end
+    if not repairEnabled then anyGearDamage = false end
 
     local freeThreshold = (CR.Config and CR.Config.Get and CR.Config:Get("autoVendorFreeSlots")) or 4
     local critDurPct = (CR.Config and CR.Config.Get and CR.Config:Get("autoRepairCriticalPct")) or self.CRITICAL_DURABILITY_PCT
+    local preDungeonPct = self.PRE_DUNGEON_REPAIR_PCT or 90
     local enterYards = (CR.Config and CR.Config.Get and CR.Config:Get("autoVendorVicinityYards")) or self.VICINITY_ENTER_YARDS
     local exitYards = math.max(enterYards + 60, self.VICINITY_EXIT_YARDS)
 
+    local isPreDungeon, isImmediateDungeonEntry = IsPreDungeonContext(currentPlan, nil)
     local urgentBags = (type(freeSlots) == "number") and (freeSlots <= freeThreshold) and (hasTrash or freeSlots <= 2)
-    local urgentRepair = (lowestDur <= critDurPct) and hasDamagedGear
+    local urgentRepair = anyGearDamage and ((lowestDur <= critDurPct) or (isImmediateDungeonEntry and lowestDur < preDungeonPct))
+    local preDungeonRepair = anyGearDamage and isPreDungeon and (lowestDur < preDungeonPct)
+    local opportunisticTrashRepair = anyGearDamage and hasTrash and (lowestDur < preDungeonPct)
+    local wantsRepair = urgentRepair or preDungeonRepair
     local isUrgent = urgentBags or urgentRepair
-    local wantsStop = hasTrash or hasDamagedGear
+    local wantsStop = hasTrash or wantsRepair
 
     if not isUrgent and not wantsStop and not forceRoute then
         return nil
@@ -1336,7 +1393,7 @@ function VendorRouting:EvaluateNeed(snapshot, currentPlan, skippedNodes, opts)
         maxYards = alreadyActive and exitYards or enterYards
     end
 
-    local needRepair = hasDamagedGear or forceRoute
+    local needRepair = wantsRepair or opportunisticTrashRepair or (forceRoute and anyGearDamage)
     local vendor, dist = self:FindNearestVendor(
         snapshot.position, snapshot.faction, snapshot.flavor, needRepair, maxYards
     )
@@ -1353,7 +1410,7 @@ function VendorRouting:EvaluateNeed(snapshot, currentPlan, skippedNodes, opts)
     -- Keep the active vendor when a co-located shopkeeper is negligibly closer to avoid A* thrashing
     if head and head.kind == "vendor" and head.locations and head.locations[1]
         and not (skippedNodes and skippedNodes[head.id])
-        and (not hasDamagedGear or head.canRepair or vendor.service ~= "repair")
+        and (not needRepair or head.canRepair or vendor.service ~= "repair")
     then
         local hLoc = head.locations[1]
         local headDist = (net and net.PlanarDistance) and net:PlanarDistance(snapshot.position, hLoc) or math.huge
@@ -1387,13 +1444,16 @@ function VendorRouting:EvaluateNeed(snapshot, currentPlan, skippedNodes, opts)
     end
 
     local reason = urgentBags and "bags_full"
-        or (urgentRepair and "low_durability")
+        or ((lowestDur <= critDurPct and anyGearDamage) and "low_durability")
+        or ((preDungeonRepair and not hasTrash) and "pre_dungeon_repair")
+        or (forceRoute and not hasTrash and anyGearDamage and "manual_repair")
         or (forceRoute and not wantsStop and "manual_repair")
         or "vicinity"
 
     return self:BuildVendorNodeFromRecord(vendor, dist, snapshot, reason, isUrgent, {
         hasTrash = hasTrash,
-        hasDamagedGear = hasDamagedGear,
+        hasDamagedGear = needRepair,
+        needsRepair = needRepair,
     })
 end
 
@@ -1927,6 +1987,11 @@ function VendorRouting:GetBannerRecommendation(snapshot, currentPlan, skippedNod
         return nil, nil, false
     end
 
+    local headNode = currentPlan and type(currentPlan.orderedNodes) == "table" and currentPlan.orderedNodes[1] or nil
+    if headNode and headNode.kind == "vendor" then
+        return headNode, BuildBannerSig(headNode), true
+    end
+
     local vendorMode = (CR.Config and CR.Config.Get and CR.Config:Get("vendorRoutingMode")) or "notify"
     if vendorMode == "auto" then
         return nil, nil, false
@@ -1970,11 +2035,15 @@ function VendorRouting:FindInterleavedVendorPlacement(cleaned, snapshot, vendorN
         return vendorNode, 1
     end
     local critDurPct = (CR.Config and CR.Config.Get and CR.Config:Get("autoRepairCriticalPct")) or self.CRITICAL_DURABILITY_PCT
+    local preDungeonPct = self.PRE_DUNGEON_REPAIR_PCT or 90
     local freeSlots = snapshot.freeBagSlots
     local lowestDur = snapshot.lowestDurability or 100
+    local repairEnabled = not (CR.Config and CR.Config.Get and CR.Config:Get("autoRepairGear") == false)
+    local isPreDungeon, isImmediateDungeonEntry = IsPreDungeonContext(CR.currentPlan, cleaned)
     local isCritical = (self._userRequestedDetour == true)
         or (type(freeSlots) == "number" and freeSlots <= 2)
-        or (lowestDur <= critDurPct)
+        or (repairEnabled and lowestDur <= critDurPct)
+        or (repairEnabled and isImmediateDungeonEntry and lowestDur < preDungeonPct)
 
     if vendorNode then
         if isCritical then
@@ -2023,30 +2092,35 @@ function VendorRouting:FindInterleavedVendorPlacement(cleaned, snapshot, vendorN
         return nil, nil
     end
     local sellTrashEnabled = not (CR.Config and CR.Config.Get and CR.Config:Get("autoSellTrash") == false)
-    local repairEnabled = not (CR.Config and CR.Config.Get and CR.Config:Get("autoRepairGear") == false)
     local trashCount = snapshot.trashCount or 0
     local hasTrash = sellTrashEnabled and (trashCount >= 2)
-    local hasDamagedGear = repairEnabled and ((snapshot.hasDamagedGear == true) or (snapshot.damagedSlots or 0) > 0 or lowestDur < 100) and (lowestDur <= 85)
-    if not hasTrash and not hasDamagedGear then
+    local anyGearDamage = repairEnabled and ((snapshot.hasDamagedGear == true) or (snapshot.damagedSlots or 0) > 0 or lowestDur < 100)
+    local wantsCritRepair = anyGearDamage and (lowestDur <= critDurPct)
+    local wantsPreDungeonRepair = anyGearDamage and isPreDungeon and (lowestDur < preDungeonPct)
+    local wantsRepairStop = wantsCritRepair or wantsPreDungeonRepair
+    if not hasTrash and not wantsRepairStop then
         return nil, nil
     end
+    local preferRepairVendor = wantsRepairStop or (anyGearDamage and hasTrash and lowestDur < preDungeonPct)
     local enterYards = (CR.Config and CR.Config.Get and CR.Config:Get("autoVendorVicinityYards")) or self.VICINITY_ENTER_YARDS
     local maxScan = math.min(#cleaned, 6)
     for idx = 1, maxScan do
         local st = cleaned[idx]
         local sLoc = st and st.locations and st.locations[1]
         if st and (st.kind == "turnin" or st.kind == "pickup") and sLoc then
-            local vendor, dist = self:FindNearestVendor(sLoc, snapshot.faction, snapshot.flavor, hasDamagedGear, enterYards)
-            if not vendor and hasDamagedGear and hasTrash then
+            local vendor, dist = self:FindNearestVendor(sLoc, snapshot.faction, snapshot.flavor, preferRepairVendor, enterYards)
+            if not vendor and preferRepairVendor and hasTrash and not wantsRepairStop then
                 vendor, dist = self:FindNearestVendor(sLoc, snapshot.faction, snapshot.flavor, false, enterYards)
             end
             if vendor then
                 local nid = "vendor:" .. tostring(vendor.npcID or vendor.name or "npc")
                 if not (skippedNodes and skippedNodes[nid]) then
-                    local hubNode = self:BuildVendorNodeFromRecord(vendor, dist, snapshot, "hub_interleave", false, {
+                    local hubReason = (wantsPreDungeonRepair and not hasTrash) and "pre_dungeon_repair" or "hub_interleave"
+                    local hubNode = self:BuildVendorNodeFromRecord(vendor, dist, snapshot, hubReason, wantsCritRepair, {
                         interleaved = true,
                         hasTrash = sellTrashEnabled and (snapshot.hasTrash == true or trashCount > 0),
-                        hasDamagedGear = repairEnabled and ((snapshot.hasDamagedGear == true) or (snapshot.damagedSlots or 0) > 0 or lowestDur < 100),
+                        hasDamagedGear = preferRepairVendor,
+                        needsRepair = preferRepairVendor,
                     })
                     local vLoc = hubNode.locations and hubNode.locations[1]
                     local insertIdx = idx + 1
@@ -2153,6 +2227,18 @@ function VendorRouting:ShouldRefreshBanner(currentPlan, pos, snapshot)
         if BuildBannerSig(oldV) ~= BuildBannerSig(newV) then
             if currentPlan then currentPlan.vendorRecommendation = newV end
             changed = true
+        end
+    else
+        local head = currentPlan and currentPlan.orderedNodes and currentPlan.orderedNodes[1]
+        if head and head.kind == "vendor" and head.locations and head.locations[1] and evalSnap.position then
+            local newDist = VendorLocDistYards(evalSnap.position, head.locations[1])
+            if type(newDist) == "number" and newDist < math.huge then
+                local oldDist = head.distanceYards
+                if type(oldDist) ~= "number" or math.abs(newDist - oldDist) >= 5 then
+                    head.distanceYards = newDist
+                    changed = true
+                end
+            end
         end
     end
 
@@ -2347,13 +2433,15 @@ end
 
 function VendorRouting:OnMerchantClosed()
     local wasDetour = (self._userRequestedDetour == true)
+    local hadActiveVendorHead = (CR.currentPlan and CR.currentPlan.orderedNodes and CR.currentPlan.orderedNodes[1]
+        and CR.currentPlan.orderedNodes[1].kind == "vendor") == true
     self._userRequestedDetour = false
     self._dismissedSig = nil
     self._skippedVendorState = nil
     local now = _G.GetTime and _G.GetTime() or 0
     self._recentMerchantVisitUntil = now + self.MERCHANT_COOLDOWN_SEC
     self:RefreshBagMarkers(false)
-    if wasDetour then
+    if wasDetour or hadActiveVendorHead then
         self:ApplyDetourFastPath("merchant_detour_resumed")
     elseif CR.EventBus and CR.EventBus.MarkDirty then
         CR.EventBus:MarkDirty("merchant_closed", true)

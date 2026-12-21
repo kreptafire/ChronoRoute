@@ -380,16 +380,88 @@ function ProfessionPlanner:IsEnabled(config)
     return true
 end
 
+local STARTER_NO_SKILL_QUEST_IDS = {
+    95998, 96101, 96604, 96605, 96606, 96607, 96608,
+    96626, 96627, 96628, 96629, 96630, 96634, 96638,
+    96646, 96652, 96655, 96656, 96658, 96659, 96661,
+}
+ProfessionPlanner.STARTER_NO_SKILL_QUEST_IDS = STARTER_NO_SKILL_QUEST_IDS
+
+local STARTER_NAME_TO_SKILL_ID = {
+    ["alchemy"] = 171,
+    ["blacksmithing"] = 164,
+    ["cooking"] = 185,
+    ["enchanting"] = 333,
+    ["engineering"] = 202,
+    ["first aid"] = 129,
+    ["fishing"] = 356,
+    ["herbalism"] = 182,
+    ["leatherworking"] = 165,
+    ["mining"] = 186,
+    ["skinning"] = 393,
+    ["tailoring"] = 197,
+}
+
 function ProfessionPlanner:ClassifyQuest(rawOrRec, qID)
     if type(rawOrRec) ~= "table" then return nil end
-    local sk = rawOrRec.reqSkill or (type(rawOrRec.sk) == "table" and { skillID = rawOrRec.sk[1], rank = rawOrRec.sk[2] })
-    if not sk or not sk.skillID then return nil end
-
     local id = qID or rawOrRec.questID
+    local ml = rawOrRec.minLevel or rawOrRec.ml or 1
+    local sk = rawOrRec.reqSkill or (type(rawOrRec.sk) == "table" and { skillID = rawOrRec.sk[1], rank = rawOrRec.sk[2] })
+    if not sk and ml > 10 then
+        return nil
+    end
+
     local isDungeon = (rawOrRec.isDungeon == true) or (rawOrRec.d == true)
     local isRep = (rawOrRec.isRepeatable == true) or (rawOrRec.rp == true)
     local isEv = (rawOrRec.isSeasonalEvent == true) or (rawOrRec.ev == true)
     local name = rawOrRec.name or rawOrRec.n or ""
+
+    if not isDungeon and not isRep and not isEv and type(name) == "string" and name ~= "" then
+        if name == "The Adventurer" and ml <= 10 then
+            return {
+                tier = "starter",
+                skillID = nil,
+                hasExplicitReqSkill = false,
+                minSkill = 0,
+                idealMin = 1,
+                idealMax = 25,
+                tip = "Unlocks the Adventurer's Camp & Camping 101 profession starters.",
+                tag = "Prof",
+            }
+        elseif name == "The Great Outdoors" then
+            return {
+                tier = "starter",
+                skillID = nil,
+                hasExplicitReqSkill = false,
+                minSkill = 0,
+                idealMin = 1,
+                idealMax = 25,
+                tip = "Unlocks Camping and all Camping 101 profession starter quests.",
+                tag = "Prof",
+            }
+        elseif name:find("101", 1, true) and not name:find("<NYI>", 1, true) then
+            local c101 = name:match("^Camping 101:%s*(.+)$")
+            local p101 = c101 or name:match("^101:%s*(.+)$") or name:match("^(.+)%s+101$")
+            if p101 then
+                local inferredSID = STARTER_NAME_TO_SKILL_ID[p101:gsub("^%s+", ""):gsub("%s+$", ""):lower()]
+                if c101 or inferredSID then
+                    return {
+                        tier = "starter",
+                        skillID = (sk and sk.skillID) or inferredSID,
+                        hasExplicitReqSkill = (sk and sk.skillID ~= nil) or false,
+                        minSkill = (sk and sk.rank) or 0,
+                        idealMin = 1,
+                        idealMax = 25,
+                        tip = "Starter 101 profession quest — train the profession and raise skill to 20 to complete.",
+                        tag = "Prof",
+                    }
+                end
+            end
+        end
+    end
+
+    if not sk or not sk.skillID then return nil end
+
     if isDungeon or isRep or isEv or name:find("<NYI>", 1, true) then
         return { tier = "optional", skillID = sk.skillID, minSkill = sk.rank or 1, idealMin = 1, idealMax = 60, tag = "Prof (Optional)" }
     end
@@ -407,7 +479,6 @@ function ProfessionPlanner:ClassifyQuest(rawOrRec, qID)
         }
     end
 
-    local ml = rawOrRec.minLevel or rawOrRec.ml or 1
     local ql = rawOrRec.questLevel or rawOrRec.ql or ml
     return {
         tier = "recommended",
@@ -423,6 +494,25 @@ function ProfessionPlanner:EvaluateTiming(rawOrRec, snapshot, isActive, qID)
     local meta = self:ClassifyQuest(rawOrRec, qID)
     if not meta then return nil, nil end
     if meta.tier == "optional" then return "optional", meta end
+
+    if meta.tier == "starter" then
+        if not isActive and meta.hasExplicitReqSkill and meta.skillID and (meta.minSkill or 0) > 0 then
+            local rank = GetSkillRankAndCap(snapshot, meta.skillID)
+            if rank < meta.minSkill then
+                return "locked_skill", meta
+            end
+        end
+        if isActive then
+            return "active_starter", meta
+        end
+        local pLvl = (snapshot and snapshot.level) or 1
+        if pLvl < (meta.idealMin or 1) then
+            return "deferred", meta
+        elseif pLvl <= (meta.idealMax or 25) then
+            return "active_starter", meta
+        end
+        return "active_recommended", meta
+    end
 
     local rank = GetSkillRankAndCap(snapshot, meta.skillID)
     if rank <= 0 or rank < (meta.minSkill or 1) then
@@ -493,7 +583,7 @@ function ProfessionPlanner:ShouldIncludeInGraph(rawOrRec, snapshot, config, qID)
     end
 
     local status = self:EvaluateTiming(rawOrRec, snapshot, activeQuests[id] ~= nil, id)
-    return status == "active_major" or status == "active_recommended"
+    return status == "active_starter" or status == "active_major" or status == "active_recommended"
 end
 
 function ProfessionPlanner:GetQuestTip(rawOrRec, qID)

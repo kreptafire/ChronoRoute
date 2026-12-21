@@ -783,7 +783,7 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot, plan)
     local pp = not tagged and CR.Solver and CR.Solver.ProfessionPlanner
     if rec and pp and pp:IsEnabled() then
         local pMeta = pp:ClassifyQuest(rec, node.questID)
-        if pMeta and (pMeta.tier == "major" or pMeta.tier == "recommended") then
+        if pMeta and (pMeta.tier == "starter" or pMeta.tier == "major" or pMeta.tier == "recommended") then
             qName = "|cff66ee99[Prof]|r " .. qName
         end
     end
@@ -809,6 +809,19 @@ function TrackerDock:FormatNodeLine(node, graph, snapshot, plan)
         snapshot = snapshot or CR.lastSnapshot
         local active = snapshot and snapshot.activeQuests and node.questID and snapshot.activeQuests[node.questID]
         local tSuffix = FormatQuestTimerSuffix(node, active)
+        local lcObj = CR.Graph and CR.Graph.LiveCollapse
+        if active and lcObj and lcObj.IsFinisherSkillMet then
+            local skillOk, reqSkill = lcObj:IsFinisherSkillMet(rec, snapshot, active)
+            if not skillOk and reqSkill and reqSkill.skillID then
+                local haveSkill = (lcObj.GetPlayerSkillRank and lcObj:GetPlayerSkillRank(reqSkill, snapshot)) or 0
+                local pLabel = reqSkill.skillName or tostring(reqSkill.skillID)
+                local reqRank = reqSkill.rank or 20
+                if haveSkill <= 0 then
+                    return string.format("|cff66ee99Train %s (0/%d):|r %s%s", pLabel, reqRank, qName, tSuffix)
+                end
+                return string.format("|cff66ee99Raise %s (%d/%d):|r %s%s", pLabel, haveSkill, reqRank, qName, tSuffix)
+            end
+        end
         if rec and rec.isDirectTurnin and not active and node.itemID then
             local lc = CR.Graph and CR.Graph.LiveCollapse
             local have = lc and lc.GetBagItemCount and lc:GetBagItemCount(node.itemID, snapshot) or 0
@@ -2680,6 +2693,24 @@ function TrackerDock:BuildTrackerObjectiveDetails(first, plan, snapshot, areaRes
             lines[#lines + 1] = string.format("|cffdddddd- %s (%d/%d)|r", itemName, have, need)
         end
     else
+        local lcDet = CR.Graph and CR.Graph.LiveCollapse
+        local skillDetLine = nil
+        if active and lcDet and lcDet.IsFinisherSkillMet then
+            local skillOk, reqSkill = lcDet:IsFinisherSkillMet(rec, snapshot, active)
+            if not skillOk and reqSkill and reqSkill.skillID then
+                local haveSkill = (lcDet.GetPlayerSkillRank and lcDet:GetPlayerSkillRank(reqSkill, snapshot)) or 0
+                local pLabel = reqSkill.skillName or tostring(reqSkill.skillID)
+                local reqRank = reqSkill.rank or 20
+                if haveSkill <= 0 then
+                    skillDetLine = string.format("Train %s at trainer, then raise skill to %d (0/%d)", pLabel, reqRank, reqRank)
+                else
+                    skillDetLine = string.format("Raise %s skill to %d (%d/%d)", pLabel, reqRank, haveSkill, reqRank)
+                end
+            end
+        end
+        if skillDetLine then
+            lines[#lines + 1] = "|cff66ee99- " .. skillDetLine .. "|r"
+        end
         local objLines = self:ResolveGroupedObjectivesForQuest({ questID = first.questID, nodes = { first } }, graph, snapshot)
         for k = 1, math.min(#objLines, 4) do
             lines[#lines + 1] = "|cffdddddd- " .. objLines[k] .. "|r"
@@ -2730,6 +2761,24 @@ function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nea
             detailLines[#detailLines + 1] = string.format("|cffdddddd- %s (%d/%d)|r", itemName, have, need)
         end
     else
+        local lcArr = CR.Graph and CR.Graph.LiveCollapse
+        local skillArrLine = nil
+        if active and lcArr and lcArr.IsFinisherSkillMet then
+            local skillOk, reqSkill = lcArr:IsFinisherSkillMet(rec, snapshot, active)
+            if not skillOk and reqSkill and reqSkill.skillID then
+                local haveSkill = (lcArr.GetPlayerSkillRank and lcArr:GetPlayerSkillRank(reqSkill, snapshot)) or 0
+                local pLabel = reqSkill.skillName or tostring(reqSkill.skillID)
+                local reqRank = reqSkill.rank or 20
+                if haveSkill <= 0 then
+                    skillArrLine = string.format("Train %s at trainer, then raise skill to %d (0/%d)", pLabel, reqRank, reqRank)
+                else
+                    skillArrLine = string.format("Raise %s skill to %d (%d/%d)", pLabel, reqRank, haveSkill, reqRank)
+                end
+            end
+        end
+        if skillArrLine then
+            detailLines[#detailLines + 1] = "|cff66ee99- " .. skillArrLine .. "|r"
+        end
         local objLines = self:ResolveGroupedObjectivesForQuest({ questID = first.questID, nodes = { first } }, graph, snapshot)
         for k = 1, math.min(#objLines, 3) do
             detailLines[#detailLines + 1] = "|cffdddddd- " .. objLines[k] .. "|r"

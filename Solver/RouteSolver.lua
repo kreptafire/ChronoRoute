@@ -491,6 +491,13 @@ local function IsNodeSatisfied(node, doneNodes, graph, snapshot, collapsed)
     elseif node.kind == "turnin" then
         local active = snapshot.activeQuests and snapshot.activeQuests[node.questID]
         if active then
+            local lc = CR.Graph and CR.Graph.LiveCollapse
+            if lc and lc.IsFinisherSkillMet and not lc:IsFinisherSkillMet(rec, snapshot, active) then
+                return false
+            end
+            if lc and lc.IsRepMet and rec.finisherMinRep and not lc:IsRepMet(rec.finisherMinRep, snapshot) then
+                return false
+            end
             if active.isComplete then return true end
             if active.objectives and #active.objectives > 0 then
                 for idx, o in ipairs(active.objectives) do
@@ -4098,7 +4105,10 @@ local function IsNodeAllowedForPlanMode(planMode, planPreset, pinnedID, graph, n
                 if xpMeta and xpMeta.isGrey then
                     local isCritClass = cqpEnabledStab
                         and cqpStab:EvaluateTiming(qRec, stabLevel, node.kind == "objective", node.questID) == "active_critical"
-                    if not isCritClass and not cmStab:IsWorthwhileGreyBridge(qRec, stabLevel, snapshot, nil, graph, 120) then
+                    local ppStab = CR.Solver and CR.Solver.ProfessionPlanner
+                    local isStarterProf = ppStab and ppStab:IsEnabled(cqpCfg)
+                        and ppStab:EvaluateTiming(qRec, snapshot, node.kind == "objective", node.questID) == "active_starter"
+                    if not isCritClass and not isStarterProf and not cmStab:IsWorthwhileGreyBridge(qRec, stabLevel, snapshot, nil, graph, 120) then
                         return false
                     end
                 end
@@ -4639,19 +4649,28 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
         end
     end
 
-    -- Class milestone escape hatch: newly unlocked critical class quests preempt a stale committed plan
+    -- Class & starter profession milestone escape hatch: newly unlocked critical class or starter 101 quests preempt a stale committed plan
     local cqp = CR.Solver and CR.Solver.ClassQuestPlanner
-    if not (snapshot and snapshot.onTaxi) and head.questID ~= pinnedID
-        and cqp and cqp:IsEnabled(freshPlan) and freshNodes[1] and freshNodes[1].questID
-    then
+    local ppEsc = CR.Solver and CR.Solver.ProfessionPlanner
+    if not (snapshot and snapshot.onTaxi) and head.questID ~= pinnedID and freshNodes[1] and freshNodes[1].questID then
         local pLvl = (snapshot and snapshot.level) or 1
         local activeMap = (snapshot and snapshot.activeQuests) or {}
         local fRec = graph.quests and graph.quests[freshNodes[1].questID]
         local hRec = head.questID and graph.quests and graph.quests[head.questID]
-        local fTiming = fRec and cqp:EvaluateTiming(fRec, pLvl, activeMap[freshNodes[1].questID] ~= nil, freshNodes[1].questID)
-        local hTiming = hRec and cqp:EvaluateTiming(hRec, pLvl, activeMap[head.questID] ~= nil, head.questID)
-        if fTiming == "active_critical" and hTiming ~= "active_critical" then
-            return freshPlan
+        if cqp and cqp:IsEnabled(freshPlan) then
+            local fTiming = fRec and cqp:EvaluateTiming(fRec, pLvl, activeMap[freshNodes[1].questID] ~= nil, freshNodes[1].questID)
+            local hTiming = hRec and cqp:EvaluateTiming(hRec, pLvl, activeMap[head.questID] ~= nil, head.questID)
+            if fTiming == "active_critical" and hTiming ~= "active_critical" then
+                return freshPlan
+            end
+        end
+        if ppEsc and ppEsc:IsEnabled(freshPlan) then
+            local fPTiming = fRec and ppEsc:EvaluateTiming(fRec, snapshot, activeMap[freshNodes[1].questID] ~= nil, freshNodes[1].questID)
+            local hPTiming = hRec and ppEsc:EvaluateTiming(hRec, snapshot, activeMap[head.questID] ~= nil, head.questID)
+            local hCTiming = (cqp and cqp:IsEnabled(freshPlan) and hRec) and cqp:EvaluateTiming(hRec, pLvl, activeMap[head.questID] ~= nil, head.questID) or nil
+            if fPTiming == "active_starter" and hPTiming ~= "active_starter" and hCTiming ~= "active_critical" then
+                return freshPlan
+            end
         end
     end
 
@@ -5016,9 +5035,12 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                         if xpMeta and xpMeta.isGrey then
                             local isCritClass = cqpOnCand
                                 and cqpCand:EvaluateTiming(qRec, pLvlCand, false, node.questID) == "active_critical"
+                            local ppCand = CR.Solver and CR.Solver.ProfessionPlanner
+                            local isStarterProfCand = ppCand and ppCand:IsEnabled(config)
+                                and ppCand:EvaluateTiming(qRec, snapshot, false, node.questID) == "active_starter"
                             local isBridge = cmCand.IsWorthwhileGreyBridge
                                 and cmCand:IsWorthwhileGreyBridge(qRec, pLvlCand, snapshot, nil, collapsed.graph, 120)
-                            if not isCritClass and not isBridge and not qRec.unlocksGate then
+                            if not isCritClass and not isStarterProfCand and not isBridge and not qRec.unlocksGate then
                                 skipOutdoor = true
                             end
                         end
@@ -5167,6 +5189,11 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                         if pn.kind == "turnin" and (pn.isInteriorFinisher or pn.isMissingFinisher or NodeLocation(pn) == nil) then
                             return
                         end
+                        if pn.kind == "turnin" and pst.status == "locked" and type(pst.reason) == "string"
+                            and (pst.reason:find("^finisher_skill:") or pst.reason:find("^finisher_rep:"))
+                        then
+                            return
+                        end
                         if pn.kind == "objective" and #(pn.locations or {}) == 0 then
                             local hasNative = false
                             if initialPos and initialPos.uiMapID and CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
@@ -5181,13 +5208,19 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                         candidateNodes[#candidateNodes + 1] = pn
                     end
                 end
-                if aqPrio.isComplete == true or autoPrioKind == "turnin" then
+                local lcPrio = CR.Graph and CR.Graph.LiveCollapse
+                local prioSkillOk = (not lcPrio or not lcPrio.IsFinisherSkillMet)
+                    or (lcPrio:IsFinisherSkillMet(qRecPrio, snapshot, aqPrio) == true)
+                local prioTurninReady = (aqPrio.isComplete == true) and (aqPrio.finisherSkillUnmet == nil) and prioSkillOk
+                if prioTurninReady or (autoPrioKind == "turnin" and prioSkillOk) then
                     addPrioNode("turnin:" .. tostring(autoPrioID))
                 elseif not isTurninAll and qRecPrio and type(qRecPrio.objectives) == "table" then
                     for idx, ob in ipairs(qRecPrio.objectives) do
                         addPrioNode("obj:" .. tostring(autoPrioID) .. ":" .. tostring(ob.index or idx))
                     end
-                    addPrioNode("turnin:" .. tostring(autoPrioID))
+                    if prioSkillOk then
+                        addPrioNode("turnin:" .. tostring(autoPrioID))
+                    end
                 end
             end
         end
@@ -5198,6 +5231,11 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                 return false
             end
             if node.isInteriorFinisher or node.isMissingFinisher then
+                return false
+            end
+            if node.kind == "turnin" and st and st.status == "locked" and type(st.reason) == "string"
+                and (st.reason:find("^finisher_skill:") or st.reason:find("^finisher_rep:"))
+            then
                 return false
             end
             if blockTargetDungeonID and node.kind == "objective" and rec and rec.isDungeon == true and rec.dungeonID == blockTargetDungeonID then
@@ -6072,6 +6110,23 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                         end
                                     end
                                 end
+                                if classBonus == 0 and node.questID then
+                                    local qRec = collapsed.graph.quests and collapsed.graph.quests[node.questID]
+                                    if qRec and (qRec.reqSkill ~= nil or (qRec.minLevel or 1) <= 10) then
+                                        local ppRoll = CR.Solver and CR.Solver.ProfessionPlanner
+                                        if ppRoll and ppRoll:IsEnabled(config) then
+                                            local isAct = snapshot and snapshot.activeQuests and snapshot.activeQuests[node.questID] ~= nil
+                                            local pStatus = ppRoll:EvaluateTiming(qRec, snapshot, isAct, node.questID)
+                                            if pStatus == "active_starter" then
+                                                classBonus = -135
+                                            elseif pStatus == "active_major" then
+                                                classBonus = -30
+                                            elseif pStatus == "active_recommended" then
+                                                classBonus = -12
+                                            end
+                                        end
+                                    end
+                                end
                                 local effKindWeight = kindWeight
                                 if node.kind == "pickup" and t > 12 and contBonus >= 0 then
                                     effKindWeight = 0
@@ -6226,6 +6281,15 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                                 if cqpN and qRec and cqpN:IsEnabled(config) then
                                     local cs = cqpN:EvaluateTiming(qRec, pLvl, isActQ, node.questID)
                                     cUrg = (cs == "active_critical") and 1.0 or ((cs == "active_recommended") and 0.25 or 0)
+                                end
+                                if cUrg == 0 and qRec and (qRec.reqSkill ~= nil or (qRec.minLevel or 1) <= 10) then
+                                    local ppN = CR.Solver and CR.Solver.ProfessionPlanner
+                                    if ppN and ppN:IsEnabled(config) then
+                                        local ps = ppN:EvaluateTiming(qRec, snapshot, isActQ, node.questID)
+                                        cUrg = (ps == "active_starter") and 0.85
+                                            or ((ps == "active_major") and 0.35
+                                            or ((ps == "active_recommended") and 0.15 or 0))
+                                    end
                                 end
                                 local dCur = loc and rCurPos and LocationPairDistance(rCurPos, loc) or math.huge
                                 if node.kind == "objective" and isActQ and rCurPos == initialPos and dCur > 155 and rCurPos.uiMapID
@@ -7450,6 +7514,7 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
     local skippedNodes = opts.skippedNodes or cfgSN or {}
     local skippedActiveQuests = opts.skippedActiveQuests or cfgSAQ or {}
     local collapsed = lc:Collapse(graph, snapshot, {
+        autoPriorityQuestID = (CR.Config and CR.Config.GetAutoPriorityQuestID and select(1, CR.Config:GetAutoPriorityQuestID(snapshot))) or nil,
         allowRepeatable = (preset == "reputation"),
         allowPvPQuests = (config and config.includePvPQuests == true)
             or (CR.Config and CR.Config.Get and CR.Config:Get("includePvPQuests") == true)

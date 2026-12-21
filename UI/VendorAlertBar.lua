@@ -92,24 +92,32 @@ function VendorAlertBar:EnsureFrame()
     end)
     vBtn:SetScript("OnLeave", function() if _G.GameTooltip then _G.GameTooltip:Hide() end end)
 
+    local function IsVendorActive(vr, plan)
+        if not vr then return false end
+        if vr.IsVendorRouteActive then
+            return vr:IsVendorRouteActive(plan or CR.currentPlan) == true
+        end
+        return (vr.IsDetourActive and vr:IsDetourActive()) == true
+    end
+
     if vBtn.routeBtn then
         vBtn.routeBtn:SetScript("OnClick", function(selfBtn)
             local vr = CR.Automation and CR.Automation.VendorRouting
             if not vr then return end
-            if vr.IsDetourActive and vr:IsDetourActive() and vr.CancelVendorDetour then
+            if IsVendorActive(vr, CR.currentPlan) and vr.CancelVendorDetour then
                 vr:CancelVendorDetour()
             elseif vr.RequestVendorDetour then
                 vr:RequestVendorDetour()
             end
             if CR.UI.Shared and CR.UI.Shared.UpdateRouteButtonColor then
-                CR.UI.Shared.UpdateRouteButtonColor(selfBtn, (vr.IsDetourActive and vr:IsDetourActive()) == true)
+                CR.UI.Shared.UpdateRouteButtonColor(selfBtn, IsVendorActive(vr, CR.currentPlan))
             end
         end)
         vBtn.routeBtn:SetScript("OnEnter", function(selfBtn)
             if _G.GameTooltip and VendorAlertBar._currentNode then
                 local node = VendorAlertBar._currentNode
                 local vr = CR.Automation and CR.Automation.VendorRouting
-                local active = vr and vr.IsDetourActive and vr:IsDetourActive()
+                local active = IsVendorActive(vr, CR.currentPlan)
                 _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_RIGHT")
                 _G.GameTooltip:SetText(active and "Cancel Vendor Route" or ("Route to " .. tostring(node.vendorName or "Vendor")), 1.0, 0.85, 0.25)
                 _G.GameTooltip:AddLine("Click to route to this vendor (AH-profitable items protected) and resume quests afterward.", 1, 1, 1, true)
@@ -340,7 +348,11 @@ local function FormatVendorRowText(node, detourActive)
             parts[#parts + 1] = "Trash"
         end
         if node.needsRepair and type(node.lowestDurability) == "number" and node.lowestDurability < 100 then
-            parts[#parts + 1] = node.lowestDurability .. "% gear"
+            if detourActive and not node.hasTrash then
+                parts[#parts + 1] = "Repair · " .. node.lowestDurability .. "% gear"
+            else
+                parts[#parts + 1] = node.lowestDurability .. "% gear"
+            end
         end
         if type(node.freeBagSlots) == "number" and (node.reason == "bags_full" or node.freeBagSlots <= 6) then
             parts[#parts + 1] = node.freeBagSlots .. " free"
@@ -503,7 +515,7 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth, yOff
                 hasTrash = false,
             }
             vSig = nil
-            vActive = (vr.IsDetourActive and vr:IsDetourActive()) == true
+            vActive = ((vr.IsVendorRouteActive and vr:IsVendorRouteActive(plan)) or (vr.IsDetourActive and vr:IsDetourActive())) == true
         end
         local banker, bDist = nil, math.huge
         if vr.FindNearestBanker and snapshot.position then

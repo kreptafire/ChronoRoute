@@ -37727,4 +37727,254 @@ do
     CR.lastSnapshot = savedSnap230
 end
 
+print("[Test 231] Repair thresholds (25% / <90% pre-dungeon), active repair VendorAlertBar filled circle, non-focal area arrow suppression, & profession 101 skill-check/priority")
+do
+    local vr = assert(CR.Automation and CR.Automation.VendorRouting, "VendorRouting required")
+    local vb = assert(CR.UI and CR.UI.VendorAlertBar, "VendorAlertBar required")
+    local guid = assert(CR.Navigation and CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+    local net = assert(CR.Navigation and CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local cap = assert(CR.Compat and CR.Compat.CharacterAPI, "CharacterAPI required")
+    local qapi = assert(CR.Compat and CR.Compat.QuestAPI, "QuestAPI required")
+    local lc = assert(CR.Graph and CR.Graph.LiveCollapse, "LiveCollapse required")
+    local qg = assert(CR.Graph and CR.Graph.QuestGraph, "QuestGraph required")
+    local pp = assert(CR.Solver and CR.Solver.ProfessionPlanner, "ProfessionPlanner required")
+    local rs = assert(CR.Solver and CR.Solver.RouteSolver, "RouteSolver required")
+    local td = assert(CR.UI and CR.UI.TrackerDock, "TrackerDock required")
+
+    -- 231.1 Repair thresholds & pre-dungeon <90%
+    local savedMode231 = CR.Config:Get("vendorRoutingMode")
+    local savedCrit231 = CR.Config:Get("autoRepairCriticalPct")
+    local savedAutoVR231 = CR.Config:Get("autoVendorRouting")
+    local savedSell231 = CR.Config:Get("autoSellTrash")
+    local savedRep231 = CR.Config:Get("autoRepairGear")
+    local savedOVR231 = vr._serviceOverride
+    local savedCD231 = vr._recentMerchantVisitUntil
+    local savedDet231 = vr._userRequestedDetour
+    local savedSkip231 = vr._skippedVendorState
+    local savedPlan231 = CR.currentPlan
+    local savedSnap231 = CR.lastSnapshot
+    local savedVBFrame231 = vb.frame
+    local savedVBVis231 = vb._lastVisible
+    local savedVBSig231 = vb._lastRenderSig
+    local savedVBFrameLast231 = vb._lastFrame
+    local savedMarkDirty231 = CR.EventBus.MarkDirty
+
+    CR.Config:Set("vendorRoutingMode", "auto")
+    CR.Config:Set("autoVendorRouting", true)
+    CR.Config:Set("autoSellTrash", true)
+    CR.Config:Set("autoRepairGear", true)
+    CR.Config:Set("autoRepairCriticalPct", 25)
+    vr._recentMerchantVisitUntil = 0
+    vr._userRequestedDetour = false
+    vr._skippedVendorState = nil
+    vr._serviceOverride = {
+        { faction = "A", mapID = 1429, mapName = "Elwynn Forest", name = "Corina Steele", npcID = 54, service = "repair", x = 41.5, y = 65.9 },
+    }
+    local nearPos231 = { uiMapID = 1429, instanceID = 0, x = 41.8, y = 65.8, mapX = 41.8, mapY = 65.8, coordSpace = "map" }
+    local questStep231 = { id = "obj:1001:1", kind = "objective", questID = 1001, locations = { { uiMapID = 1429, instanceID = 0, x = 45.0, y = 66.0, coordSpace = "map" } } }
+    local dungeonStep231 = { id = "dungeon:1581", kind = "dungeon", dungeonID = 1581, locations = { { uiMapID = 1436, instanceID = 0, x = 42.5, y = 71.7, coordSpace = "map", isDungeonEntrance = true } } }
+
+    local snap95NoTrash = { flavor = "forever", faction = "Alliance", position = nearPos231, freeBagSlots = 12, trashCount = 0, hasTrash = false, lowestDurability = 95, damagedSlots = 1, hasDamagedGear = true }
+    assertEq(vr:EvaluateNeed(snap95NoTrash, { orderedNodes = { questStep231 }, graph = { quests = {} } }), nil,
+        "231.1a 95% durability with 0 trash must NOT trigger repair autoroute")
+    local p95 = vr:InjectVendorStep({ orderedNodes = { questStep231 }, graph = { quests = {} } }, snap95NoTrash)
+    assertEq(p95.orderedNodes[1].id, "obj:1001:1", "231.1b InjectVendorStep must NOT inject repair at 95% with 0 trash")
+
+    local snap95Trash = { flavor = "forever", faction = "Alliance", position = nearPos231, freeBagSlots = 12, trashCount = 3, hasTrash = true, lowestDurability = 95, damagedSlots = 1, hasDamagedGear = true }
+    local p95T = vr:InjectVendorStep({ orderedNodes = { questStep231 }, graph = { quests = {} } }, snap95Trash)
+    assertEq(p95T.orderedNodes[1].kind, "vendor", "231.1c 3 trash near vendor triggers vendor stop")
+    assertEq(p95T.orderedNodes[1].needsRepair, false, "231.1d Trash stop at 95% gear must NOT label/flag repair")
+
+    local snap24NoTrash = { flavor = "forever", faction = "Alliance", position = nearPos231, freeBagSlots = 12, trashCount = 0, hasTrash = false, lowestDurability = 24, damagedSlots = 3, hasDamagedGear = true }
+    local p24 = vr:InjectVendorStep({ orderedNodes = { questStep231 }, graph = { quests = {} } }, snap24NoTrash)
+    assertEq(p24.orderedNodes[1].kind, "vendor", "231.1e 24% durability (<=25%) must urgently inject repair at Step #1")
+    assertEq(p24.orderedNodes[1].urgent, true, "231.1f 24% durability repair must be urgent")
+    assertEq(p24.orderedNodes[1].needsRepair, true, "231.1g 24% durability repair must set needsRepair=true")
+
+    local snap82NoTrash = { flavor = "forever", faction = "Alliance", position = nearPos231, freeBagSlots = 12, trashCount = 0, hasTrash = false, lowestDurability = 82, damagedSlots = 2, hasDamagedGear = true }
+    assertEq(vr:EvaluateNeed(snap82NoTrash, { orderedNodes = { questStep231 }, graph = { quests = {} } }), nil,
+        "231.1h 82% durability with 0 trash outside dungeon context must NOT trigger repair")
+    local p82Dung = vr:InjectVendorStep({ mode = "dungeon_prep", orderedNodes = { dungeonStep231 }, graph = { quests = {} } }, snap82NoTrash)
+    assertEq(p82Dung.orderedNodes[1].kind, "vendor", "231.1i 82% durability (<90%) before dungeon MUST inject repair at Step #1")
+    assertEq(p82Dung.orderedNodes[1].reason, "low_durability", "231.1j immediate pre-dungeon repair sets urgent low_durability")
+    local p95Dung = vr:InjectVendorStep({ mode = "dungeon_prep", orderedNodes = { dungeonStep231 }, graph = { quests = {} } }, snap95NoTrash)
+    assertEq(p95Dung.orderedNodes[1].kind, "dungeon", "231.1k 95% durability before dungeon must NOT inject repair")
+
+    -- 231.2 VendorAlertBar stays visible with filled-on circle when auto-routed to repair
+    local rec231, sig231, active231 = vr:GetBannerRecommendation(snap24NoTrash, p24, nil)
+    assertTrue(rec231 ~= nil and rec231.kind == "vendor" and sig231 ~= nil and active231 == true,
+        "231.2a GetBannerRecommendation in auto mode must return active vendor head with vActive=true")
+    local function mkTex()
+        return { SetVertexColor = function(s, r, g, b, a) s._r, s._g, s._b, s._a = r, g, b, a end, SetTexture = function() end }
+    end
+    local function mkBtn()
+        local b = {
+            titleTxt = { SetText = function(s, t) s._text = t end },
+            infoTxt = { SetText = function(s, t) s._text = t end },
+            routeBtn = { icon = mkTex(), _scripts = {}, SetScript = function(s, k, fn) s._scripts[k] = fn end },
+            Show = function(s) s._shown = true end,
+            Hide = function(s) s._shown = false end,
+            ClearAllPoints = function() end,
+            SetPoint = function() end,
+        }
+        return b
+    end
+    local vbMock231 = {
+        _w = 240, _h = 62, _shown = false, _points = {},
+        SetWidth = function(s, w) s._w = w end,
+        GetWidth = function(s) return s._w end,
+        SetHeight = function(s, h) s._h = h end,
+        GetHeight = function(s) return s._h end,
+        ClearAllPoints = function(s) s._points = {} end,
+        SetPoint = function(s, p, rel, rp, x, y) s._points[#s._points + 1] = { p = p, rel = rel, rp = rp, x = x, y = y } end,
+        Show = function(s) s._shown = true end,
+        Hide = function(s) s._shown = false end,
+        IsShown = function(s) return s._shown == true end,
+        header = { Text = { SetText = function(s, t) s._text = t end }, SetWidth = function() end },
+        body = {},
+        vendorBtn = mkBtn(),
+        bankBtn = mkBtn(),
+        ahBtn = mkBtn(),
+        ahBuyBtn = mkBtn(),
+    }
+    vbMock231.button = vbMock231.vendorBtn
+    CR.currentPlan = p24
+    CR.lastSnapshot = snap24NoTrash
+    CR.EventBus.MarkDirty = function() end
+    vb.frame = vbMock231
+    vb._lastVisible, vb._lastRenderSig, vb._lastFrame = false, nil, nil
+    local h231 = vb:Refresh({ GetWidth = function() return 264 end }, snap24NoTrash, p24, 264)
+    assertTrue(h231 > 0 and vbMock231:IsShown(), "231.2b VendorAlertBar must be visible while auto-routing to repair")
+    assertTrue(vbMock231.vendorBtn.infoTxt._text:find("24%% gear") ~= nil, "231.2c VendorAlertBar must display repair % info")
+    assertTrue(vbMock231.vendorBtn.routeBtn.icon._r == 1.00 and vbMock231.vendorBtn.routeBtn.icon._g == 0.84,
+        "231.2d VendorAlertBar route circle must be filled ON (yellow) while auto-routed to repair")
+    vr:CancelVendorDetour()
+    assertEq(CR.currentPlan.orderedNodes[1].id, "obj:1001:1", "231.2e CancelVendorDetour skips active auto-routed vendor stop")
+    local _, _, activeAfterCancel = vr:GetBannerRecommendation(snap24NoTrash, CR.currentPlan, nil)
+    assertEq(activeAfterCancel, false, "231.2f After cancelling auto-routed vendor stop, vActive must be false")
+
+    CR.Config:Set("vendorRoutingMode", savedMode231)
+    CR.Config:Set("autoRepairCriticalPct", savedCrit231)
+    CR.Config:Set("autoVendorRouting", savedAutoVR231)
+    CR.Config:Set("autoSellTrash", savedSell231)
+    CR.Config:Set("autoRepairGear", savedRep231)
+    vr._serviceOverride = savedOVR231
+    vr._recentMerchantVisitUntil = savedCD231
+    vr._userRequestedDetour = savedDet231
+    vr._skippedVendorState = savedSkip231
+    CR.currentPlan = savedPlan231
+    CR.lastSnapshot = savedSnap231
+    vb.frame = savedVBFrame231
+    vb._lastVisible, vb._lastRenderSig, vb._lastFrame = savedVBVis231, savedVBSig231, savedVBFrameLast231
+    CR.EventBus.MarkDirty = savedMarkDirty231
+
+    -- 231.3 Non-focal area objective arrow suppression
+    local pCenter231 = { uiMapID = 2482, instanceID = 1, x = 50.0, y = 50.0, mapX = 50.0, mapY = 50.0, coordSpace = "map" }
+    local wCenter231 = net:ToWorldPos(pCenter231)
+    local pInArea231 = { uiMapID = 2482, instanceID = 1, x = wCenter231.x + 30, y = wCenter231.y, _isWorld = true }
+    local gMulti231 = qg:New():BuildFromRecords({
+        [99650] = { questID = 99650, name = "Multi Kill Centroid", minLevel = 56, questLevel = 58, zoneMapID = 2482,
+            starters = { pCenter231 }, finishers = { pCenter231 },
+            objectives = { { index = 1, kind = "kill", locations = { pCenter231 } } } },
+    })
+    local snapMulti231 = {
+        activeQuests = {
+            [99650] = { questID = 99650, isComplete = false, objectives = { { text = "0/8 Wolves slain", numFulfilled = 0, numRequired = 8, finished = false } } },
+        },
+    }
+    local areasMulti = guid:BuildObjectiveAreas(gMulti231.nodes["obj:99650:1"], { graph = gMulti231, orderedNodes = { gMulti231.nodes["obj:99650:1"] } }, pCenter231, snapMulti231)
+    assertEq(areasMulti[1].isFocalPOI, nil, "231.3a Multi-count kill objective (0/8) with 1 spawn must NOT be focal POI")
+    local evMulti = guid:Evaluate(gMulti231.nodes["obj:99650:1"], pInArea231, gMulti231, areasMulti, snapMulti231)
+    assertEq(evMulti.suppress, true, "231.3b Inside non-focal 0/8 area objective must suppress crazy arrow")
+
+    local savedQPOI231 = guid.QueryNativeQuestPOI
+    guid.QueryNativeQuestPOI = function() return { pCenter231 } end
+    local gPoi231 = qg:New():BuildFromRecords({
+        [99651] = { questID = 99651, name = "Native POI Area", minLevel = 56, questLevel = 58, zoneMapID = 2482,
+            starters = { pCenter231 }, finishers = { pCenter231 },
+            objectives = { { index = 1, kind = "kill", locations = {} } } },
+    })
+    local areasPoi = guid:BuildObjectiveAreas(gPoi231.nodes["obj:99651:1"], { graph = gPoi231, orderedNodes = { gPoi231.nodes["obj:99651:1"] } }, pCenter231, {})
+    guid.QueryNativeQuestPOI = savedQPOI231
+    assertEq(areasPoi[1].isFocalPOI, nil, "231.3c Native Blizzard POI blob must NOT be tagged isFocalPOI=true")
+    local evPoi = guid:Evaluate(gPoi231.nodes["obj:99651:1"], pInArea231, gPoi231, areasPoi, {})
+    assertEq(evPoi.suppress, true, "231.3d Inside native POI blob must suppress crazy arrow")
+
+    -- 231.4 GetSkills nil-hole fix, generalized skill check, focused 101 routing, & starter prioritization
+    local savedNumSL231, savedSLInfo231 = _G.GetNumSkillLines, _G.GetSkillLineInfo
+    local savedGetProfs231, savedGetProfInfo231 = _G.GetProfessions, _G.GetProfessionInfo
+    cap:InvalidateSkills()
+    _G.GetNumSkillLines = nil
+    _G.GetSkillLineInfo = nil
+    _G.GetProfessions = function() return 1, nil, nil, 4, 5, 6 end
+    _G.GetProfessionInfo = function(idx)
+        local map = {
+            [1] = { "Herbalism", 1, 12, 75, 0, 0, 182 },
+            [4] = { "Fishing", 1, 8, 75, 0, 0, 356 },
+            [5] = { "Cooking", 1, 15, 75, 0, 0, 185 },
+            [6] = { "First Aid", 1, 20, 75, 0, 0, 129 },
+        }
+        local r = map[idx]
+        if r then return unpack(r) end
+    end
+    local skills231 = cap:GetSkills()
+    assertEq(skills231[182], 12, "231.4a GetProfessions reads Herbalism slot 1")
+    assertEq(skills231[356], 8, "231.4b GetProfessions does NOT stop at nil holes (Fishing=8)")
+    assertEq(skills231[185], 15, "231.4c GetProfessions reads Cooking=15 past nil holes")
+    assertEq(skills231[129], 20, "231.4d GetProfessions reads First Aid=20 past nil holes")
+    _G.GetNumSkillLines, _G.GetSkillLineInfo = savedNumSL231, savedSLInfo231
+    _G.GetProfessions, _G.GetProfessionInfo = savedGetProfs231, savedGetProfInfo231
+    cap:InvalidateSkills()
+
+    local reqText231 = lc:GetFinisherMinSkill({ questID = 99777, name = "Herb Mastery" }, {
+        objectives = { { text = "Raise your herbalism skill to 20", finished = false } },
+    })
+    assertEq(reqText231 and reqText231.skillID, 182, "231.4e Generalized skill text parser detects Herbalism")
+    assertEq(reqText231 and reqText231.rank, 20, "231.4f Generalized skill text parser detects rank 20")
+
+    local recHerb231 = {
+        questID = 97921, name = "Camping 101: Herbalism", minLevel = 4, questLevel = 6,
+        reqSkill = { skillID = 182, rank = 1 },
+        starters = { { uiMapID = 1429, mapX = 44.9, mapY = 63.36, npcID = 263399 } },
+        finishers = { { uiMapID = 1429, mapX = 39.96, mapY = 48.41, npcID = 1218 } },
+        objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1429, mapX = 39.96, mapY = 48.41, npcID = 1218 } } } },
+    }
+    local aqHerb231 = {
+        questID = 97921, title = "Camping 101: Herbalism", isComplete = true, readyForTurnIn = true,
+        objectives = { { text = "Speak with Herbalist Pomeroy: 1/1", numFulfilled = 1, numRequired = 1, finished = true } },
+    }
+    local snapHerb0 = { level = 7, faction = "Alliance", skills = {}, activeQuests = { [97921] = aqHerb231 }, completedQuests = {}, position = { uiMapID = 1429, instanceID = 0, x = 42, y = 65, coordSpace = "map" } }
+    local gHerb231 = qg:New()
+    gHerb231:AddQuestRecord(recHerb231)
+    lc:NormalizeActiveQuestSkillGates(snapHerb0.activeQuests, snapHerb0, gHerb231)
+    assertEq(aqHerb231.isComplete, false, "231.4g NormalizeActiveQuestSkillGates clears false isComplete when Herbalism=0")
+    assertEq(aqHerb231.readyForTurnIn, false, "231.4h NormalizeActiveQuestSkillGates clears readyForTurnIn when Herbalism=0")
+
+    local col0 = lc:Collapse(gHerb231, snapHerb0, { allowHiddenQuests = true })
+    assertEq(col0.nodeStates["obj:97921:1"].status, "ready", "231.4i Untrained Herbalism=0 keeps trainer obj:97921:1 ready")
+    assertEq(col0.nodeStates["turnin:97921"].status, "locked", "231.4j turnin:97921 stays locked at Herbalism=0")
+    local line0 = td:FormatNodeLine(gHerb231.nodes["obj:97921:1"], gHerb231, snapHerb0, nil)
+    assertTrue(line0:find("Train Herbalism %(0/20%)") ~= nil, "231.4k TrackerDock formats untrained 101 quest as Train Herbalism (0/20), got: " .. tostring(line0))
+
+    local snapHerb12 = { level = 7, faction = "Alliance", skills = { [182] = 12 }, activeQuests = { [97921] = { questID = 97921, title = "Camping 101: Herbalism", isComplete = true, objectives = { { text = "Raise your herbalism skill to 20", finished = false } } } }, completedQuests = {}, position = { uiMapID = 1429, instanceID = 0, x = 42, y = 65, coordSpace = "map" } }
+    local colFocused = lc:Collapse(gHerb231, snapHerb12, { allowHiddenQuests = true, targetSet = { [97921] = true } })
+    assertEq(colFocused.nodeStates["obj:97921:1"].status, "ready", "231.4l Focused Herbalism 101 at skill 12 keeps obj:97921:1 ready (not turnin)")
+    assertEq(colFocused.nodeStates["turnin:97921"].status, "locked", "231.4m Focused Herbalism 101 at skill 12 keeps turnin:97921 locked")
+    local line12 = td:FormatNodeLine(gHerb231.nodes["obj:97921:1"], gHerb231, snapHerb12, nil)
+    assertTrue(line12:find("Raise Herbalism %(12/20%)") ~= nil, "231.4n TrackerDock formats focused 101 quest at skill 12 as Raise Herbalism (12/20), got: " .. tostring(line12))
+
+    local pFocused12 = rs:Solve(colFocused, CR.Graph.SpatialCluster:Build(colFocused, true), snapHerb12, { mode = "target", targetSubMode = "focused", targetQuests = { 97921 } })
+    assertEq(pFocused12.orderedNodes[1] and pFocused12.orderedNodes[1].id, "obj:97921:1",
+        "231.4o Focused Herbalism 101 at skill 12 routes to obj:97921:1, NEVER turnin:97921")
+
+    assertEq(pp:EvaluateTiming({ questID = 96627, name = "The Adventurer", minLevel = 4, questLevel = 6 }, { level = 5, skills = {} }, false, 96627), "active_starter",
+        "231.4p The Adventurer classified as active_starter")
+    assertEq(pp:EvaluateTiming({ questID = 95998, name = "The Great Outdoors", minLevel = 4, questLevel = 6 }, { level = 5, skills = {} }, false, 95998), "active_starter",
+        "231.4q The Great Outdoors classified as active_starter")
+    assertEq(pp:EvaluateTiming({ questID = 96626, name = "Camping 101: Cooking", minLevel = 4, questLevel = 6 }, { level = 5, skills = {} }, false, 96626), "active_starter",
+        "231.4r Camping 101: Cooking classified as active_starter")
+    assertEq(pp:EvaluateTiming(recHerb231, { level = 5, skills = { [182] = 1 } }, false, 97921), "active_starter",
+        "231.4s Camping 101: Herbalism classified as active_starter once trained")
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

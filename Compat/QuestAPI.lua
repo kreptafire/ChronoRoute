@@ -398,6 +398,15 @@ function QuestAPI:GetActiveQuests()
             end
         end
         pruneObjectiveCache()
+        do
+            local cap = CR.Compat and CR.Compat.CharacterAPI
+            local lc = CR.Graph and CR.Graph.LiveCollapse
+            local hasLiveSkills = cap and (cap._cachedSkills ~= nil or type(_G.GetNumSkillLines) == "function" or type(_G.GetProfessions) == "function")
+            if hasLiveSkills and count > 0 and lc and lc.NormalizeActiveQuestSkillGates then
+                local skills = cap:GetSkills()
+                lc:NormalizeActiveQuestSkillGates(active, { skills = skills })
+            end
+        end
         if CR.Config and CR.Config.SyncTimedQuests then
             CR.Config:SyncTimedQuests(active, nowEpoch)
         end
@@ -448,6 +457,15 @@ function QuestAPI:GetActiveQuests()
             end
         end
         pruneObjectiveCache()
+        do
+            local cap = CR.Compat and CR.Compat.CharacterAPI
+            local lc = CR.Graph and CR.Graph.LiveCollapse
+            local hasLiveSkills = cap and (cap._cachedSkills ~= nil or type(_G.GetNumSkillLines) == "function" or type(_G.GetProfessions) == "function")
+            if hasLiveSkills and count > 0 and lc and lc.NormalizeActiveQuestSkillGates then
+                local skills = cap:GetSkills()
+                lc:NormalizeActiveQuestSkillGates(active, { skills = skills })
+            end
+        end
         if CR.Config and CR.Config.SyncTimedQuests then
             CR.Config:SyncTimedQuests(active, nowEpoch)
         end

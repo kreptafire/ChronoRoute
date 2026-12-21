@@ -637,16 +637,26 @@ function Provider:CollectQuests(snapshot, options)
         end
         -- Pull eligible active-window profession & specialization quests for player's trained professions
         local pp = CR.Solver and CR.Solver.ProfessionPlanner
-        if pp and pp:IsEnabled() and snapshot and type(snapshot.skills) == "table" then
-            local bySkill = EnsureSkillIndex(ds)
-            for sid in pairs(pp.PROFESSIONS or {}) do
-                local rank = snapshot.skills[sid] or snapshot.skills[pp.PROFESSIONS[sid].name]
-                if type(rank) == "number" and rank > 0 then
-                    for _, qID in ipairs(bySkill[sid] or {}) do
-                        local raw = ds.quests[qID]
-                        if raw and pp:ShouldIncludeInGraph(raw, snapshot, nil, qID) then
-                            addQuestWithPrereqs(qID, 0)
+        if pp and pp:IsEnabled() and snapshot then
+            if type(snapshot.skills) == "table" then
+                local bySkill = EnsureSkillIndex(ds)
+                for sid in pairs(pp.PROFESSIONS or {}) do
+                    local rank = snapshot.skills[sid] or snapshot.skills[pp.PROFESSIONS[sid].name]
+                    if type(rank) == "number" and rank > 0 then
+                        for _, qID in ipairs(bySkill[sid] or {}) do
+                            local raw = ds.quests[qID]
+                            if raw and pp:ShouldIncludeInGraph(raw, snapshot, nil, qID) then
+                                addQuestWithPrereqs(qID, 0)
+                            end
                         end
+                    end
+                end
+            end
+            if (snapshot.level or 1) <= 25 and type(pp.STARTER_NO_SKILL_QUEST_IDS) == "table" then
+                for _, qID in ipairs(pp.STARTER_NO_SKILL_QUEST_IDS) do
+                    local raw = ds.quests[qID]
+                    if raw and pp:ShouldIncludeInGraph(raw, snapshot, nil, qID) then
+                        addQuestWithPrereqs(qID, 0)
                     end
                 end
             end

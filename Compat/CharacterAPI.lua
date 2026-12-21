@@ -218,6 +218,13 @@ CharacterAPI.PROFESSION_NAME_TO_ID = {
     ["Inscription"] = 773,
 }
 
+CharacterAPI.PROFESSION_LOWER_TO_ID = {
+    ["camping"] = "Camping",
+}
+for pName, pID in pairs(CharacterAPI.PROFESSION_NAME_TO_ID) do
+    CharacterAPI.PROFESSION_LOWER_TO_ID[pName:lower()] = pID
+end
+
 function CharacterAPI:GetSkills()
     if self._cachedSkills then
         return self._cachedSkills, self._cachedSkillCaps or {}
@@ -225,39 +232,51 @@ function CharacterAPI:GetSkills()
     local skills = {}
     local skillCaps = {}
     local hasData = false
+    local function recordSkill(name, rank, maxRank, extraID)
+        if type(name) ~= "string" or name == "" then return end
+        hasData = true
+        local numRank = tonumber(rank) or 0
+        local numMax = tonumber(maxRank) or 0
+        local prev = skills[name]
+        if prev == nil or numRank > prev then
+            skills[name] = numRank
+            skills[name:lower()] = numRank
+        end
+        if numMax > 0 and (skillCaps[name] == nil or numMax > skillCaps[name]) then
+            skillCaps[name] = numMax
+            skillCaps[name:lower()] = numMax
+        end
+        local sid = (type(extraID) == "number" and extraID > 0 and extraID)
+            or self.PROFESSION_NAME_TO_ID[name]
+            or self.PROFESSION_LOWER_TO_ID[name:lower()]
+        if sid and sid ~= name then
+            local prevS = skills[sid]
+            if prevS == nil or numRank > prevS then
+                skills[sid] = numRank
+            end
+            if numMax > 0 and (skillCaps[sid] == nil or numMax > skillCaps[sid]) then
+                skillCaps[sid] = numMax
+            end
+        end
+    end
     if type(_G.GetNumSkillLines) == "function" and type(_G.GetSkillLineInfo) == "function" then
         local num = _G.GetNumSkillLines() or 0
         for i = 1, num do
             local name, isHeader, _, rank, _, _, maxRank, _, _, _, _, _, extraID = _G.GetSkillLineInfo(i)
             if not isHeader and type(name) == "string" and name ~= "" then
-                hasData = true
-                local numRank = tonumber(rank) or 0
-                local numMax = tonumber(maxRank) or 0
-                skills[name] = numRank
-                if numMax > 0 then skillCaps[name] = numMax end
-                local sid = (type(extraID) == "number" and extraID > 0 and extraID) or self.PROFESSION_NAME_TO_ID[name]
-                if sid then
-                    skills[sid] = numRank
-                    if numMax > 0 then skillCaps[sid] = numMax end
-                end
+                recordSkill(name, rank, maxRank, extraID)
             end
         end
-    elseif type(_G.GetProfessions) == "function" and type(_G.GetProfessionInfo) == "function" then
-        local p1, p2, arch, fish, cook, fa = _G.GetProfessions()
-        for _, idx in ipairs({ p1, p2, arch, fish, cook, fa }) do
+    end
+    if type(_G.GetProfessions) == "function" and type(_G.GetProfessionInfo) == "function" then
+        local nSlots = select("#", _G.GetProfessions())
+        local slots = { _G.GetProfessions() }
+        for slot = 1, math.max(6, nSlots) do
+            local idx = slots[slot]
             if type(idx) == "number" then
                 local ok, name, _, skillLevel, maxSkillLevel, _, _, skillLine = pcall(_G.GetProfessionInfo, idx)
                 if ok and type(name) == "string" and name ~= "" then
-                    hasData = true
-                    local numRank = tonumber(skillLevel) or 0
-                    local numMax = tonumber(maxSkillLevel) or 0
-                    skills[name] = numRank
-                    if numMax > 0 then skillCaps[name] = numMax end
-                    local sid = (type(skillLine) == "number" and skillLine > 0 and skillLine) or self.PROFESSION_NAME_TO_ID[name]
-                    if sid then
-                        skills[sid] = numRank
-                        if numMax > 0 then skillCaps[sid] = numMax end
-                    end
+                    recordSkill(name, skillLevel, maxSkillLevel, skillLine)
                 end
             end
         end
@@ -813,6 +832,9 @@ function CharacterAPI:GetCharacterSnapshot()
 
     local flavor = Flavor:GetProfile()
     local skills, skillCaps = self:GetSkills()
+    if activeQuests and CR.Graph and CR.Graph.LiveCollapse and CR.Graph.LiveCollapse.NormalizeActiveQuestSkillGates then
+        CR.Graph.LiveCollapse:NormalizeActiveQuestSkillGates(activeQuests, { skills = skills })
+    end
     local spellProf = self:GetCachedSpellProfile(level, classFile, flavor, skills)
     local knownSpells = spellProf.knownSpells
 

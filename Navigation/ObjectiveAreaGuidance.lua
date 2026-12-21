@@ -467,7 +467,30 @@ function Guidance:Evaluate(activeNode, playerPos, graph, objectiveAreas, snapsho
                         isOutdoorExit = true,
                     }
                 end
-                if HasVerticalZSeparation(playerPos, areaTarget, 12.0, area) then
+                if not area.isFocalPOI and playerIndoors == false and vc and vc.isOutdoorArea == true then
+                    -- Avoid false vertical-separation unsuppression on outdoor hillsides where the area center
+                    -- sits 12+ yds higher/lower than the player's current slope.
+                    local nearSp, nearD = nil, math.huge
+                    if type(area.spawns) == "table" then
+                        for _, sp in ipairs(area.spawns) do
+                            local sd = PlanarDist(playerPos, sp)
+                            if sd < nearD then
+                                nearD = sd
+                                nearSp = sp
+                            end
+                        end
+                    end
+                    local skipOutdoorHillZ = (nearSp ~= nil and nearD <= 55 and not HasVerticalZSeparation(playerPos, nearSp, 18.0, nil))
+                    if not skipOutdoorHillZ and HasVerticalZSeparation(playerPos, areaTarget, 12.0, area) then
+                        return {
+                            mode = "move_to_area",
+                            suppress = false,
+                            target = areaTarget,
+                            questName = qName,
+                            label = "Go to: " .. qName,
+                        }
+                    end
+                elseif HasVerticalZSeparation(playerPos, areaTarget, 12.0, area) then
                     local caveTgt = areaTarget
                     if vc and vc.isCaveArea and type(areaTarget) == "table" and areaTarget.preferUnderground == nil then
                         caveTgt = {}
@@ -516,7 +539,7 @@ function Guidance:Evaluate(activeNode, playerPos, graph, objectiveAreas, snapsho
             end
         end
         local tgt = objectiveAreas[1] and (objectiveAreas[1].steerTarget or objectiveAreas[1].center)
-        if tgt and (objectiveAreas[1].fromNativePOI == true or not isInteract) then
+        if tgt and (objectiveAreas[1].fromNativePOI == true or not isInteract or not objectiveAreas[1].isFocalPOI) then
             local vc1 = ClassifyAreaVerticality(objectiveAreas[1])
             if playerIndoors == true and vc1 and vc1.isOutdoorArea == true then
                 local exitTgt = SelectOutdoorExitTarget(objectiveAreas[1], playerPos) or tgt
@@ -594,14 +617,42 @@ function Guidance:Evaluate(activeNode, playerPos, graph, objectiveAreas, snapsho
         and ((locVertInfo and locVertInfo.pureOutdoor == true) or (not locVertInfo and chosenLoc.indoors == false))
         or false
 
+    local isMultiCountFallback = false
+    do
+        local aqFb = qID and snap and snap.activeQuests and snap.activeQuests[qID]
+        if aqFb and type(aqFb.objectives) == "table" and #aqFb.objectives > 0 then
+            local function objNeedsMulti(ob)
+                if type(ob) ~= "table" then return false end
+                local req = tonumber(ob.numRequired) or 0
+                if req <= 1 and type(ob.text) == "string" then
+                    local _, b = ob.text:match("(%d+)%s*/%s*(%d+)")
+                    req = math.max(req, tonumber(b) or 0)
+                end
+                return req > 1
+            end
+            if type(activeNode.objectiveIndices) == "table" and #activeNode.objectiveIndices > 0 then
+                for _, oi in ipairs(activeNode.objectiveIndices) do
+                    if objNeedsMulti(aqFb.objectives[oi]) then isMultiCountFallback = true; break end
+                end
+            elseif activeNode.objectiveIndex and aqFb.objectives[activeNode.objectiveIndex] then
+                isMultiCountFallback = objNeedsMulti(aqFb.objectives[activeNode.objectiveIndex])
+            else
+                for _, ob in ipairs(aqFb.objectives) do
+                    if not ob.finished and objNeedsMulti(ob) then isMultiCountFallback = true; break end
+                end
+            end
+        end
+    end
+
     if isInteract and chosenLoc then
-        if chosenDist <= self.OBJECT_ARRIVAL_RADIUS and not locIsOutdoor and not HasVerticalZSeparation(playerPos, chosenLoc, 12.0) then
+        local interactArrR = (isMultiCountFallback and #locs > 1) and self.AREA_SPAWN_RADIUS or self.OBJECT_ARRIVAL_RADIUS
+        if chosenDist <= interactArrR and not locIsOutdoor and not HasVerticalZSeparation(playerPos, chosenLoc, 12.0) then
             return {
                 mode = "in_area",
                 suppress = true,
                 target = chosenLoc,
                 questName = qName,
-                label = "Interact here: " .. qName,
+                label = (isMultiCountFallback and #locs > 1) and ("In quest area: " .. qName) or ("Interact here: " .. qName),
             }
         elseif chosenDist <= self.OBJECT_NEARBY_RADIUS or #locs > 1 then
             local dtgt = chosenLoc
@@ -1957,6 +2008,41 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
         end
     end
 
+    local isMultiCountObjective = false
+    do
+        local snapForCount = snapshot or CR.lastSnapshot
+        local aqForCount = qID and snapForCount and snapForCount.activeQuests and snapForCount.activeQuests[qID]
+        if aqForCount and type(aqForCount.objectives) == "table" and #aqForCount.objectives > 0 then
+            local function checkReqCount(ob)
+                if type(ob) ~= "table" then return 0 end
+                local req = tonumber(ob.numRequired) or 0
+                if req <= 1 and type(ob.text) == "string" then
+                    local _, b = ob.text:match("(%d+)%s*/%s*(%d+)")
+                    req = math.max(req, tonumber(b) or 0)
+                end
+                return req
+            end
+            if type(activeNode.objectiveIndices) == "table" and #activeNode.objectiveIndices > 0 then
+                for _, oi in ipairs(activeNode.objectiveIndices) do
+                    if checkReqCount(aqForCount.objectives[oi]) > 1 then
+                        isMultiCountObjective = true
+                        break
+                    end
+                end
+            elseif activeNode.objectiveIndex and aqForCount.objectives[activeNode.objectiveIndex] then
+                isMultiCountObjective = (checkReqCount(aqForCount.objectives[activeNode.objectiveIndex]) > 1)
+            else
+                for _, ob in ipairs(aqForCount.objectives) do
+                    if not ob.finished and checkReqCount(ob) > 1 then
+                        isMultiCountObjective = true
+                        break
+                    end
+                end
+            end
+        end
+    end
+    local hasMultipleSpawns = (#clusters > 1) or (#deduped > 1)
+
     local areas = {}
     for _, cluster in ipairs(clusters) do
         local sumX, sumY = 0, 0
@@ -2054,6 +2140,11 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
             end
         end
         local displaySpawnCount = (nonPoiCount > 0) and nonPoiCount or #cluster
+        local isTrueSingleFocal = (displaySpawnCount == 1)
+            and (nonPoiCount == 1)
+            and (not fromNativePOI)
+            and (not isMultiCountObjective)
+            and (not hasMultipleSpawns)
         areas[#areas + 1] = {
             center = centerPt,
             outline = outline,
@@ -2070,7 +2161,7 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
             uiMapID = targetUiMapID,
             instanceID = targetInstID,
             isPrimary = false,
-            isFocalPOI = (displaySpawnCount == 1) or nil,
+            isFocalPOI = isTrueSingleFocal or nil,
             isPrereqItemArea = reqStep ~= nil or nil,
             prereqItemID = reqStep and reqStep.itemID or nil,
             prereqItemName = reqStep and reqStep.itemName or nil,
@@ -2206,7 +2297,7 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
                 uiMapID = targetUiMapID,
                 instanceID = targetInstID,
                 isPrimary = true,
-                isFocalPOI = true,
+                isFocalPOI = (not isMultiCountObjective and isInteract and #nativePOIs == 1 and #deduped <= 1) or nil,
                 steerTarget = poiCoord,
             }
         end

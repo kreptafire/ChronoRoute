@@ -279,6 +279,8 @@ EventBus.EVENTS = {
     "ZONE_CHANGED_NEW_AREA",
     "HEARTHSTONE_BOUND",
     "SKILL_LINES_CHANGED",
+    "CHAT_MSG_SKILL",
+    "TRADE_SKILL_UPDATE",
     "LEARNED_SPELL_IN_TAB",
     "TAXIMAP_OPENED",
     "TAXIMAP_CLOSED",
@@ -2080,6 +2082,7 @@ function EventBus:TryRestoreSavedState(snapshot)
     if not lc then return false end
     local skippedQuests, skippedNodes, skippedActiveQuests = CR.Config:GetSkippedLookup(snapshot and snapshot.activeQuests)
     local collapsed = lc:Collapse(graph, snapshot, {
+        autoPriorityQuestID = pAutoID,
         allowRepeatable = (pMode == "auto" and cfg.autoPreset == "reputation"),
         allowPvPQuests = (cfg and cfg.includePvPQuests == true) or false,
         skippedQuests = skippedQuests,
@@ -4919,6 +4922,7 @@ function CR:RunSolveNow(options)
     local ct0, cm0 = prof and prof:Begin("LiveCollapse:Collapse")
     local collapsed = self.Graph.LiveCollapse:Collapse(graph, snapshot, {
         targetSet = targetSet,
+        autoPriorityQuestID = autoPrioID,
         allowRepeatable = (mode == "auto" and preset == "reputation"),
         allowPvPQuests = (self.Config and self.Config.Get and self.Config:Get("includePvPQuests") == true) or false,
         skippedQuests = skippedQuests,
@@ -6029,6 +6033,7 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                     local lc0, lcm0 = prof and prof:Begin("LiveCollapse:Collapse")
                     local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapshot, {
                         targetSet = targetSet,
+                        autoPriorityQuestID = autoPrioID,
                         allowRepeatable = (mode == "auto" and preset == "reputation"),
                         allowPvPQuests = (CR.Config and CR.Config.Get and CR.Config:Get("includePvPQuests") == true) or false,
                         skippedQuests = skippedQuests,
@@ -7301,7 +7306,7 @@ function EventBus:EnsureEventFrame()
             end
             EventBus:MarkDirty("UPDATE_FACTION", false, 0.5)
             return
-        elseif event == "SKILL_LINES_CHANGED" then
+        elseif event == "SKILL_LINES_CHANGED" or event == "CHAT_MSG_SKILL" or event == "TRADE_SKILL_UPDATE" then
             local cap = CR.Compat and CR.Compat.CharacterAPI
             if cap and cap.InvalidateSpells then cap:InvalidateSpells() end
             local function buildProfSig(skillsTbl)
@@ -7309,12 +7314,43 @@ function EventBus:EnsureEventFrame()
                     return ""
                 end
                 local parts = {}
-                for pName in pairs(cap.PROFESSION_NAME_TO_ID) do
-                    local rank = skillsTbl[pName]
-                    if type(rank) == "number" and rank > 0 then
-                        local bucket = (rank >= 20 and "1" or "0") .. ":" .. tostring(math.floor(rank / 25))
-                        parts[#parts + 1] = pName .. ":" .. bucket
+                local lcSig = CR.Graph and CR.Graph.LiveCollapse
+                local activeQ = CR.lastSnapshot and CR.lastSnapshot.activeQuests
+                local qReqsByKey = {}
+                if lcSig and lcSig.GetFinisherMinSkill and type(activeQ) == "table" then
+                    local qMap = CR.currentPlan and CR.currentPlan.graph and CR.currentPlan.graph.quests
+                    for qID, aq in pairs(activeQ) do
+                        local rec = qMap and qMap[qID]
+                        local req = lcSig:GetFinisherMinSkill(rec, aq)
+                        if req and req.skillID and req.rank then
+                            local k1 = req.skillName or tostring(req.skillID)
+                            qReqsByKey[k1] = qReqsByKey[k1] or {}
+                            qReqsByKey[k1][#qReqsByKey[k1] + 1] = req.rank
+                            if req.skillID then
+                                qReqsByKey[req.skillID] = qReqsByKey[req.skillID] or {}
+                                qReqsByKey[req.skillID][#qReqsByKey[req.skillID] + 1] = req.rank
+                            end
+                        end
                     end
+                end
+                local function addSigEntry(label, rank, extraKey)
+                    if type(rank) ~= "number" or rank <= 0 then return end
+                    local bucket = (rank >= 20 and "1" or "0") .. ":" .. tostring(math.floor(rank / 25))
+                    local reqs = qReqsByKey[label] or (extraKey and qReqsByKey[extraKey])
+                    if reqs then
+                        for _, rr in ipairs(reqs) do
+                            bucket = bucket .. ":q" .. tostring(rr) .. "=" .. ((rank >= rr) and "1" or "0")
+                        end
+                    end
+                    parts[#parts + 1] = label .. ":" .. bucket
+                end
+                for pName, pID in pairs(cap.PROFESSION_NAME_TO_ID) do
+                    local rank = skillsTbl[pName]
+                    if rank == nil then rank = skillsTbl[pID] end
+                    addSigEntry(pName, rank, pID)
+                end
+                if skillsTbl["Camping"] ~= nil or skillsTbl["camping"] ~= nil then
+                    addSigEntry("Camping", skillsTbl["Camping"] or skillsTbl["camping"], "Camping")
                 end
                 table.sort(parts)
                 return table.concat(parts, "|")
