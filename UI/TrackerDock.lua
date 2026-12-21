@@ -2247,9 +2247,44 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
         end
     end
 
+    local nextPlannedTurnin, nextPlannedTurninIdx, nextTurninLoc, tPlayerToNextTurnin = nil, nil, nil, nil
+    if not nextPlannedObj and playerPos then
+        for i = 2, maxScan do
+            local n = nodes[i]
+            if n and n.kind == "turnin" and type(n.questID) == "number" and n.questID > 0
+                and n.questID ~= first.questID
+                and not (sq and sq[n.questID] == true)
+                and not (saq and saq[n.questID] == true)
+                and not (sn and n.id and sn[n.id] == true)
+                and (not completedQuests or completedQuests[n.questID] ~= true)
+                and IsTurninReadyForCorridor(n, n.questID, graph and graph.quests and graph.quests[n.questID], activeQuests, plan.collapsed, snapshot)
+            then
+                local nLoc = n.locations and n.locations[1]
+                if nLoc and (not firstInst or (nLoc.instanceID or 1) == firstInst)
+                    and (not firstMapID or not nLoc.uiMapID or nLoc.uiMapID == firstMapID)
+                then
+                    local dTurn = LocDistYards(playerPos, nLoc)
+                    if dTurn <= maxDist then
+                        local estTurn = (oracle and oracle.EstimateTravelSeconds)
+                            and oracle:EstimateTravelSeconds(playerPos, nLoc, walkSnap)
+                            or nil
+                        if not estTurn or estTurn <= 240 then
+                            nextPlannedTurnin = n
+                            nextPlannedTurninIdx = i
+                            nextTurninLoc = nLoc
+                            tPlayerToNextTurnin = estTurn or (dTurn / 11.2)
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+
     local seenCand = {}
     local bestCandidate, bestScore = nil, math.huge
-    local function considerCandidate(cand, orderIdx)
+    local function considerCandidate(cand, orderIdx, rawIdx)
+        rawIdx = rawIdx or orderIdx
         if not cand or (cand.kind ~= "pickup" and cand.kind ~= "turnin" and cand.kind ~= "objective")
             or type(cand.questID) ~= "number" or cand.questID <= 0 or cand.questID == first.questID
         then
@@ -2323,7 +2358,7 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
         end
         local corridorPen = 0
         if nextPlannedObj and nextObjLoc and tPlayerToNextObj and tPlayerToNextObj > 15
-            and cand.kind == "pickup" and orderIdx > nextPlannedObjIdx
+            and cand.kind == "pickup" and rawIdx > nextPlannedObjIdx
         then
             local tNextToCand = (oracle and oracle.EstimateTravelSeconds)
                 and oracle:EstimateTravelSeconds(nextObjLoc, loc, walkSnap)
@@ -2336,6 +2371,16 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
             corridorPen = 0.65 * math.min(detourBefore, detourAfter)
             if baseSec > 110 and tPlayerToNextObj < (baseSec - 20) then
                 corridorPen = corridorPen + 25
+            end
+        elseif nextPlannedTurnin and nextTurninLoc and tPlayerToNextTurnin and tPlayerToNextTurnin > 15
+            and cand.kind == "pickup" and rawIdx > nextPlannedTurninIdx
+        then
+            local tCandToTurnin = (oracle and oracle.EstimateTravelSeconds)
+                and oracle:EstimateTravelSeconds(loc, nextTurninLoc, walkSnap)
+                or (LocDistYards(loc, nextTurninLoc) / 11.2)
+            local detourBefore = math.max(0, (baseSec + tCandToTurnin) - tPlayerToNextTurnin)
+            if detourBefore > 12 then
+                corridorPen = corridorPen + 0.85 * detourBefore + 45
             end
         end
 
@@ -2386,7 +2431,7 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
         if isActionable then
             actionableRank = actionableRank + 1
             if cand.kind == "turnin" or actionableRank <= maxScan then
-                considerCandidate(cand, actionableRank)
+                considerCandidate(cand, actionableRank, i)
             end
         end
     end

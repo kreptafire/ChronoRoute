@@ -1718,6 +1718,9 @@ function RouteSolver:EvaluateSameHubTurninHoldback(turninNode, turninLoc, curPos
     local hubRadius = self.HUB_BATCH_RADIUS_YARDS or 85
     local cmProg = CR.Solver and CR.Solver.CostModel
     local act = snapshot and snapshot.activeQuests
+    local hasExplicitCap = snapshot and type(snapshot.questLogCount) == "number" and type(snapshot.questLogCap) == "number"
+    local canAcceptPickup = (not hasExplicitCap or snapshot.questLogCount < snapshot.questLogCap)
+        and not (snapshot and type(snapshot.freeLogSlots) == "number" and snapshot.freeLogSlots <= 0)
     local localActiveFieldNodes = {}
     local sameHubSiblings = {}
     local multiObjScopeOk = {}
@@ -1801,6 +1804,73 @@ function RouteSolver:EvaluateSameHubTurninHoldback(turninNode, turninLoc, curPos
                     end
                 end
             end
+        elseif canAcceptPickup and w and w ~= turninNode and w.kind == "pickup" and w.questID and w.questID ~= turninNode.questID then
+            if not (act and act[w.questID] ~= nil)
+                and not (doneNodes and doneNodes[w.id] == true)
+                and IsNodeSatisfied(w, doneNodes, graph, snapshot, collapsed)
+            then
+                local wLoc = NodeLocation(w)
+                if wLoc and (turninLoc.uiMapID == nil or wLoc.uiMapID == nil or wLoc.uiMapID == turninLoc.uiMapID)
+                    and not NodesShareHubOrNPC(turninNode, turninLoc, w, wLoc, hubRadius)
+                then
+                    local dCurW = LocationPairDistance(curPos, wLoc)
+                    if dCurW <= 950 then
+                        local wRec = graph.quests and graph.quests[w.questID]
+                        local wTurnin = graph.nodes and graph.nodes["turnin:" .. tostring(w.questID)]
+                        local wTurnLoc = wTurnin and NodeLocation(wTurnin)
+                        local scopeOK = true
+                        local hasLocalObj = false
+                        if wRec and type(wRec.objectives) == "table" then
+                            for _, ob in ipairs(wRec.objectives) do
+                                local ol = ob and ob.locations and ob.locations[1]
+                                if ol then
+                                    if (turninLoc.uiMapID and ol.uiMapID and ol.uiMapID ~= turninLoc.uiMapID)
+                                        or LocationPairDistance(turninLoc, ol) > 1400
+                                        or LocationPairDistance(wLoc, ol) > 1200
+                                    then
+                                        scopeOK = false
+                                        break
+                                    end
+                                    if LocationPairDistance(wLoc, ol) <= 900 then
+                                        hasLocalObj = true
+                                    end
+                                end
+                            end
+                        end
+                        local sameHubReturn = false
+                        if scopeOK and wTurnin and wTurnLoc then
+                            if NodesShareHubOrNPC(turninNode, turninLoc, wTurnin, wTurnLoc, hubRadius) then
+                                sameHubReturn = true
+                            elseif (turninLoc.uiMapID == nil or wTurnLoc.uiMapID == nil or wTurnLoc.uiMapID == turninLoc.uiMapID)
+                                and LocationPairDistance(wLoc, wTurnLoc) <= 1200
+                                and hasLocalObj
+                            then
+                                sameHubReturn = true
+                            end
+                        end
+                        if scopeOK and sameHubReturn then
+                            local tCurW = est(curPos, wLoc, evalSnap)
+                            if tCurW <= 85 then
+                                local tTW = est(turninLoc, wLoc, tripSnap)
+                                local outbound = (travelMode == "hearth") and tTW or (travelSec or est(curPos, turninLoc, evalSnap))
+                                local travelWaste = (outbound + tTW) - tCurW
+                                local minWaste = (travelMode == "hearth") and 25 or 20
+                                if tCurW < tTW and travelWaste >= minWaste then
+                                    sameHubSiblings[#sameHubSiblings + 1] = {
+                                        node = w,
+                                        loc = wLoc,
+                                        sameNPC = false,
+                                        isFieldPickup = true,
+                                        tCurW = tCurW,
+                                        tTW = tTW,
+                                        travelWaste = travelWaste,
+                                    }
+                                end
+                            end
+                        end
+                    end
+                end
+            end
         end
     end
 
@@ -1819,8 +1889,13 @@ function RouteSolver:EvaluateSameHubTurninHoldback(turninNode, turninLoc, curPos
     local bestPen = 0
     local maxPen = (travelMode == "hearth") and 145 or 115
     for _, sib in ipairs(sameHubSiblings) do
-        local npcStopFriction = sib.sameNPC and 14 or 8
-        local pen = math.min(maxPen, sib.tTW + 16 + npcStopFriction)
+        local pen
+        if sib.isFieldPickup then
+            pen = math.min(maxPen, math.min(95, sib.travelWaste * 0.85 + 18))
+        else
+            local npcStopFriction = sib.sameNPC and 14 or 8
+            pen = math.min(maxPen, sib.tTW + 16 + npcStopFriction)
+        end
         if pen > bestPen then
             bestPen = pen
         end
@@ -2288,6 +2363,70 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
                     else
                         sopSkipCount = sopSkipCount + 1
                         if maybeYield and (sopSkipCount % 128 == 0) then maybeYield() end
+                    end
+                end
+            end
+        end
+
+        -- Neighborhood C: Whole-quest field excursion [pickup:Q, obj:Q...] pulled ahead of town turn-in batch
+        if not improved and limit >= 3 then
+            local firstTurninIdx = nil
+            for idx = 1, limit do
+                local n = orderedNodes[idx]
+                if n and n.kind == "turnin" then
+                    firstTurninIdx = idx
+                    break
+                end
+            end
+            if firstTurninIdx and firstTurninIdx < limit then
+                for pIdx = firstTurninIdx + 1, limit do
+                    local pn = orderedNodes[pIdx]
+                    local pqID = pn and pn.kind == "pickup" and pn.questID
+                    if pqID then
+                        local excIndices = {}
+                        local excSet = {}
+                        for k = pIdx, limit do
+                            local kn = orderedNodes[k]
+                            if kn and kn.questID == pqID and (kn.kind == "pickup" or kn.kind == "objective") then
+                                excIndices[#excIndices + 1] = k
+                                excSet[k] = true
+                            end
+                        end
+                        if #excIndices >= 1 then
+                            local write = 1
+                            for k = 1, firstTurninIdx - 1 do
+                                candScratch[write] = orderedNodes[k]
+                                write = write + 1
+                            end
+                            for e = 1, #excIndices do
+                                candScratch[write] = orderedNodes[excIndices[e]]
+                                write = write + 1
+                            end
+                            for k = firstTurninIdx, limit do
+                                if not excSet[k] then
+                                    candScratch[write] = orderedNodes[k]
+                                    write = write + 1
+                                end
+                            end
+                            for cc = limit + 1, #candScratch do candScratch[cc] = nil end
+                            if write - 1 == limit and isPrefixPrecedenceValid(candScratch) then
+                                local candCost, candDF = evaluatePrefixCost(candScratch)
+                                sopEvalCount = sopEvalCount + 1
+                                if maybeYield and (sopEvalCount % 2 == 0) then maybeYield() end
+                                if candCost < (bestCost - effectiveMinSave(candScratch)) and preservesLocalHead(candScratch, candCost, candDF) then
+                                    for k = 1, limit do
+                                        orderedNodes[k] = candScratch[k]
+                                    end
+                                    bestCost = candCost
+                                    bestDoubleFarm = candDF
+                                    improved = true
+                                    break
+                                end
+                            else
+                                sopSkipCount = sopSkipCount + 1
+                                if maybeYield and (sopSkipCount % 128 == 0) then maybeYield() end
+                            end
+                        end
                     end
                 end
             end

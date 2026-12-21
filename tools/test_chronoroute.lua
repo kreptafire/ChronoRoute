@@ -36468,4 +36468,168 @@ do
     _G.UnitOnTaxi = savedOnTaxi
 end
 
+-- [Test 225] Pickup-aware turn-in holdback, SOP whole-quest excursion pull-forward & honest blue arrow
+do
+    print("[Test 225] Pickup-aware turn-in holdback, SOP excursion & honest blue arrow")
+    local rs = CR.Solver and CR.Solver.RouteSolver
+    local qg = CR.Graph and CR.Graph.QuestGraph
+    local lc = CR.Graph and CR.Graph.LiveCollapse
+    local td = CR.UI and CR.UI.TrackerDock
+
+    local townLoc = { uiMapID = 1429, instanceID = 0, x = -9464, y = 17, npcID = 1001, coordSpace = "world" }
+    local fieldLoc = { uiMapID = 1429, instanceID = 0, x = -8914, y = 17, coordSpace = "world" }
+    local pickupLoc = { uiMapID = 1429, instanceID = 0, x = -8844, y = 17, npcID = 1002, coordSpace = "world" }
+    local campLoc = { uiMapID = 1429, instanceID = 0, x = -8764, y = 17, coordSpace = "world" }
+    local townPickupLoc = { uiMapID = 1429, instanceID = 0, x = -9444, y = 17, npcID = 1003, coordSpace = "world" }
+    local enRoutePickupLoc = { uiMapID = 1429, instanceID = 0, x = -9184, y = 17, npcID = 1004, coordSpace = "world" }
+
+    local g225 = qg:New():BuildFromRecords({
+        [22501] = {
+            questID = 22501, name = "Town Turnin A", minLevel = 1, questLevel = 6, zoneMapID = 1429,
+            starters = { townLoc }, finishers = { townLoc }, objectives = {},
+        },
+        [22502] = {
+            questID = 22502, name = "Town Turnin B", minLevel = 1, questLevel = 6, zoneMapID = 1429,
+            starters = { townLoc }, finishers = { townLoc }, objectives = {},
+        },
+        [22503] = {
+            questID = 22503, name = "Field Excursion C", minLevel = 1, questLevel = 6, zoneMapID = 1429,
+            starters = { pickupLoc }, finishers = { townLoc },
+            objectives = {
+                { index = 1, kind = "kill", locations = { campLoc } },
+                { index = 2, kind = "item", locations = { campLoc } },
+                { index = 3, kind = "item", locations = { campLoc } },
+            },
+        },
+        [22504] = {
+            questID = 22504, name = "Town Hub Pickup", minLevel = 1, questLevel = 6, zoneMapID = 1429,
+            starters = { townPickupLoc }, finishers = { townLoc },
+            objectives = { { index = 1, kind = "kill", locations = { campLoc } } },
+        },
+        [22505] = {
+            questID = 22505, name = "En-Route Pickup", minLevel = 1, questLevel = 6, zoneMapID = 1429,
+            starters = { enRoutePickupLoc }, finishers = { townLoc },
+            objectives = { { index = 1, kind = "kill", locations = { campLoc } } },
+        },
+        [22506] = {
+            questID = 22506, name = "Current Field Obj", minLevel = 1, questLevel = 6, zoneMapID = 1429,
+            starters = { townLoc }, finishers = { townLoc },
+            objectives = { { index = 1, kind = "kill", locations = { fieldLoc } } },
+        },
+    })
+
+    local flatOracle = {
+        EstimateTravelSeconds = function(_, a, b)
+            local dx = (b.x or 0) - (a.x or 0)
+            local dy = (b.y or 0) - (a.y or 0)
+            return math.sqrt(dx * dx + dy * dy) / 7.0, "walk"
+        end,
+    }
+    local snap225 = {
+        level = 6, faction = "Alliance", position = fieldLoc,
+        questLogCount = 10, questLogCap = 40, freeLogSlots = 30,
+        activeQuests = {
+            [22501] = { questID = 22501, isComplete = true, objectives = {} },
+            [22502] = { questID = 22502, isComplete = true, objectives = {} },
+            [22506] = { questID = 22506, isComplete = false, objectives = { { text = "0/5", finished = false } } },
+        },
+        completedQuests = {},
+    }
+    local col225 = lc:Collapse(g225, snap225, {})
+
+    -- 225.1 EvaluateSameHubTurninHoldback holds back town turn-in for nearby field pickup C
+    local penC, _, blockedC = rs:EvaluateSameHubTurninHoldback(
+        g225.nodes["turnin:22501"], townLoc, fieldLoc,
+        { g225.nodes["turnin:22501"], g225.nodes["pickup:22503"] },
+        { [22501] = g225.nodes["turnin:22501"] }, { [22501] = 0 },
+        g225, {}, snap225, col225, flatOracle, snap225, snap225, 550 / 7.0, "walk", {}
+    )
+    assertTrue(blockedC and penC > 0, "225.1a turn-in must be held back for nearby field pickup returning to same hub (pen=" .. tostring(penC) .. ")")
+
+    local snapFull225 = {
+        level = 6, faction = "Alliance", position = fieldLoc,
+        questLogCount = 40, questLogCap = 40, freeLogSlots = 0,
+        activeQuests = snap225.activeQuests, completedQuests = {},
+    }
+    local penFull, _, blockedFull = rs:EvaluateSameHubTurninHoldback(
+        g225.nodes["turnin:22501"], townLoc, fieldLoc,
+        { g225.nodes["turnin:22501"], g225.nodes["pickup:22503"] },
+        { [22501] = g225.nodes["turnin:22501"] }, { [22501] = 0 },
+        g225, {}, snapFull225, col225, flatOracle, snapFull225, snapFull225, 550 / 7.0, "walk", {}
+    )
+    assertTrue(not blockedFull and penFull == 0, "225.1b full quest log must not hold back turn-in for pickup")
+
+    local penTown, _, blockedTown = rs:EvaluateSameHubTurninHoldback(
+        g225.nodes["turnin:22501"], townLoc, fieldLoc,
+        { g225.nodes["turnin:22501"], g225.nodes["pickup:22504"] },
+        { [22501] = g225.nodes["turnin:22501"] }, { [22501] = 0 },
+        g225, {}, snap225, col225, flatOracle, snap225, snap225, 550 / 7.0, "walk", {}
+    )
+    assertTrue(not blockedTown and penTown == 0, "225.1c pickup sitting at town hub must not hold back town turn-in")
+
+    -- 225.2 PolishOrderWithSOP Neighborhood C pulls multi-step [pickup:C, obj:C:1..3] ahead of [turnin:A, turnin:B]
+    local rawOrder225 = {
+        g225.nodes["turnin:22501"],
+        g225.nodes["turnin:22502"],
+        g225.nodes["pickup:22503"],
+        g225.nodes["obj:22503:1"],
+        g225.nodes["obj:22503:2"],
+        g225.nodes["obj:22503:3"],
+        g225.nodes["turnin:22503"],
+    }
+    local polished225 = rs:PolishOrderWithSOP(rawOrder225, fieldLoc, col225, snap225, flatOracle, nil, {
+        windowLimit = 10, maxBlock = 3, maxPasses = 2, allowHeadDisplacement = true,
+    })
+    assertEq(polished225[1] and polished225[1].id, "pickup:22503",
+        "225.2a SOP Neighborhood C must pull field pickup:22503 ahead of town turn-ins (got " .. tostring(polished225[1] and polished225[1].id) .. ")")
+    local turninPosA = nil
+    local objPos3 = nil
+    for idx, n in ipairs(polished225) do
+        if n.id == "turnin:22501" then turninPosA = idx end
+        if n.id == "obj:22503:3" then objPos3 = idx end
+    end
+    assertTrue(objPos3 ~= nil and turninPosA ~= nil and objPos3 < turninPosA,
+        "225.2b all excursion objectives for 22503 must run before town turn-in 22501")
+
+    -- 225.3 FindMediumTermPickup prefers ready town turnin over opposite-direction pickup scheduled AFTER it
+    local savedOracle225 = CR.Navigation and CR.Navigation.TravelOracle
+    CR.Navigation.TravelOracle = flatOracle
+    local planPostPick = {
+        mode = "auto", preset = "leveling", graph = g225, collapsed = col225,
+        orderedNodes = {
+            g225.nodes["obj:22506:1"],
+            g225.nodes["turnin:22501"],
+            g225.nodes["pickup:22503"],
+        },
+    }
+    local mtpPost = td:FindMediumTermPickup(planPostPick, snap225)
+    assertTrue(mtpPost ~= nil and mtpPost.questID == 22501 and mtpPost.kind == "turnin",
+        "225.3a FindMediumTermPickup must keep ready town turnin:22501 over opposite-direction post-turnin pickup:22503 (got " .. tostring(mtpPost and mtpPost.questID) .. ")")
+
+    local planEnRoute = {
+        mode = "auto", preset = "leveling", graph = g225, collapsed = col225,
+        orderedNodes = {
+            g225.nodes["obj:22506:1"],
+            g225.nodes["turnin:22501"],
+            g225.nodes["pickup:22505"],
+        },
+    }
+    local mtpEnRoute = td:FindMediumTermPickup(planEnRoute, snap225)
+    assertTrue(mtpEnRoute ~= nil and mtpEnRoute.questID == 22505 and mtpEnRoute.kind == "pickup",
+        "225.3b FindMediumTermPickup must still surface genuinely en-route pickup:22505 on the way to town turnin (got " .. tostring(mtpEnRoute and mtpEnRoute.questID) .. ")")
+
+    local planBeforeTurnin = {
+        mode = "auto", preset = "leveling", graph = g225, collapsed = col225,
+        orderedNodes = {
+            g225.nodes["obj:22506:1"],
+            g225.nodes["pickup:22503"],
+            g225.nodes["turnin:22501"],
+        },
+    }
+    local mtpBefore = td:FindMediumTermPickup(planBeforeTurnin, snap225)
+    assertTrue(mtpBefore ~= nil and mtpBefore.questID == 22503 and mtpBefore.kind == "pickup",
+        "225.3c FindMediumTermPickup must still surface pickup:22503 when scheduled BEFORE turnin:22501 (got " .. tostring(mtpBefore and mtpBefore.questID) .. ")")
+    CR.Navigation.TravelOracle = savedOracle225
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
