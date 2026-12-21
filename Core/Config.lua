@@ -300,16 +300,17 @@ function Config:IsAutoEnabled()
 end
 
 function Config:IsUnifiedNavMetricEnabled()
-    return self:Get("unifiedNavMetric") ~= false and self:Get("navEngine") == "chrononav"
+    return self:Get("unifiedNavMetric") ~= false
 end
 
 function Config:IsPathSafetyAuto()
     return self:Get("pathSafetyAuto") ~= false
 end
 
---- Computes automatic pathSafety in [0, 1] from playerLevel vs zone level range(s).
+--- Computes automatic pathSafety in [0.50, 1.00] from playerLevel vs zone level range(s).
+-- Minimum floor in Auto mode is 0.50 (50% Balanced) so road affinity is always preserved.
 -- At-level ([min, max]) -> 0.50; zone greatly above player (+8 over min) -> 1.00;
--- player greatly above zone (+10 over max) -> 0.00; cross-zone uses max danger.
+-- player above zone (> max) or safe zone -> 0.50; cross-zone uses max danger.
 function Config:ComputeAutoPathSafety(playerLevel, fromZoneID, toZoneID)
     local lvl = (type(playerLevel) == "number" and playerLevel > 0) and playerLevel or nil
     if not lvl then
@@ -367,9 +368,7 @@ function Config:ComputeAutoPathSafety(playerLevel, fromZoneID, toZoneID)
                         raw = 0.50 + 0.50 * math.min(1, delta / 8)
                         reason = "high_danger"
                     else
-                        local delta = zMax - lvl -- negative
-                        raw = 0.50 + 0.50 * math.max(-1, delta / 10)
-                        reason = "low_danger"
+                        raw, reason = 0.50, "low_danger"
                     end
                     if raw > bestRaw then
                         bestRaw = raw
@@ -383,13 +382,13 @@ function Config:ComputeAutoPathSafety(playerLevel, fromZoneID, toZoneID)
 
     if not sawOutdoor then
         if sawSafe then
-            return 0.0, "safe_zone", safeInfo
+            return 0.5, "safe_zone", safeInfo
         end
         return 0.5, "unknown", nil
     end
 
     local rounded = math.floor(bestRaw * 20 + 0.5) / 20
-    if rounded < 0 then rounded = 0 elseif rounded > 1 then rounded = 1 end
+    if rounded < 0.5 then rounded = 0.5 elseif rounded > 1 then rounded = 1 end
     return rounded, bestReason, bestInfo
 end
 

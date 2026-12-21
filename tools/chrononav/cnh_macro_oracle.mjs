@@ -14,7 +14,7 @@ const AREA_LIFT = 6;
 const MAX_ACTIVE_LMS = 8;
 const MAX_MACRO_CACHE = 80000;
 
-const BALANCED_W = [0, 1.0, 0.8, 1.8, 1.6, 9.0, 1.0];
+const BALANCED_W = [0, 1.0, 0.72, 1.85, 1.6, 9.0, 1.0, 1.15];
 
 const EXACT_CONNECT_TILES = {
     0: new Set(["31_48", "30_48", "31_47", "34_41", "33_41", "31_28", "31_29"]),
@@ -452,7 +452,7 @@ export class CnhMacroOracle {
 
         const hGoal = (u) => {
             if (hSt[u] === stamp) return hVal[u];
-            let best = Math.hypot(px[u] - gx, py[u] - gy) * 0.8;
+            let best = Math.hypot(px[u] - gx, py[u] - gy) * 0.72;
             for (let k = 0; k < nAct; k++) {
                 const du = lm[activeBases[k] + u];
                 if (du >= 0) {

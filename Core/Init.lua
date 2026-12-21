@@ -1148,7 +1148,10 @@ function CR:HandleSlashCommand(raw)
                 self.Navigation.TravelOracle:ClearCache(true, false)
             end
             local active = tp and tp.GetActiveEngineName and tp:GetActiveEngineName(inst) or sub
-            self:Print(string.format("Nav engine set to '%s' (active on map %s: %s).", sub, tostring(inst), tostring(active)))
+            local unifiedOn = (self.Config.IsUnifiedNavMetricEnabled and self.Config:IsUnifiedNavMetricEnabled()) == true
+            local modeTag = (sub == "apr" and unifiedOn) and " [Hybrid: Unified G_portal Macro + APR SmartPath Micro]"
+                or ((sub == "chrononav" and unifiedOn) and " [Full Unified ChronoNav v2]" or "")
+            self:Print(string.format("Nav engine set to '%s' (active on map %s: %s)%s.", sub, tostring(inst), tostring(active), modeTag))
             if self.EventBus and self.EventBus.MarkDirty then self.EventBus:MarkDirty("slash_nav", true) end
         elseif sub == "unified" and (sub2 == "on" or sub2 == "off") then
             local enabled = (sub2 == "on")

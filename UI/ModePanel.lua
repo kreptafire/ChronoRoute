@@ -157,7 +157,8 @@ function ModePanel:EnsureFrame()
     local function formatSafetyLabel(pct, isAuto, reason)
         if isAuto then
             if reason == "safe_zone" then
-                return string.format("Pathing: Auto — Direct (%d%%, Safe Zone)", pct)
+                local tag = (pct <= 25 and "Direct") or (pct >= 75 and "Roads / Safe") or "Balanced"
+                return string.format("Pathing: Auto — %s (%d%%, Safe Zone)", tag, pct)
             elseif pct <= 25 then
                 return string.format("Pathing: Auto — Direct (%d%%)", pct)
             elseif pct >= 75 then
@@ -553,7 +554,8 @@ function ModePanel:Refresh()
         if f.pathSafetyLabel and f.pathSafetyLabel.SetText then
             if isAuto then
                 if reason == "safe_zone" then
-                    f.pathSafetyLabel:SetText(string.format("Pathing: Auto — Direct (%d%%, Safe Zone)", pct))
+                    local tag = (pct <= 25 and "Direct") or (pct >= 75 and "Roads / Safe") or "Balanced"
+                    f.pathSafetyLabel:SetText(string.format("Pathing: Auto — %s (%d%%, Safe Zone)", tag, pct))
                 elseif pct <= 25 then
                     f.pathSafetyLabel:SetText(string.format("Pathing: Auto — Direct (%d%%)", pct))
                 elseif pct >= 75 then

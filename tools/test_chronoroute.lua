@@ -14155,7 +14155,13 @@ do
     local pEplB = { uiMapID = 1423, instanceID = 0, x = 2200, y = -4200 }
 
     local profTrivial = tp:ComputeMobAvoidanceProfile(0, pElwynnA, pElwynnB, { faction = "Alliance", level = 56 }, { inQuestArea = false }, nil)
-    assertEq(profTrivial.style, "fastest", "Lv 56 in Elwynn (1-12) must use 'fastest' style")
+    assertEq(profTrivial.style, "balanced", "Lv 56 in Elwynn (1-12) under Auto 50% floor must use 'balanced' style")
+    local savedAuto92, savedSafety92 = CR.Config:Get("pathSafetyAuto"), CR.Config:Get("pathSafety")
+    CR.Config:Set("pathSafety", 0.0) -- manual 0% Direct disables Auto
+    local profTrivialManual = tp:ComputeMobAvoidanceProfile(0, pElwynnA, pElwynnB, { faction = "Alliance", level = 56 }, { inQuestArea = false }, nil)
+    assertEq(profTrivialManual.style, "fastest", "Lv 56 in Elwynn under manual 0% Direct must use 'fastest' style")
+    CR.Config:Set("pathSafety", savedSafety92)
+    CR.Config:Set("pathSafetyAuto", savedAuto92)
 
     local profNormal = tp:ComputeMobAvoidanceProfile(0, pWestfallA, pWestfallB, { faction = "Alliance", level = 24 }, { inQuestArea = false }, nil)
     assertEq(profNormal.style, "balanced", "Lv 24 in Westfall (10-20, no elites) must use 'balanced' style")
@@ -32432,7 +32438,7 @@ do
         "194C: PlanJourney under unified metric must return valid legs and alternativeJourney")
 
     cfg:Set("navEngine", "apr")
-    assertEq(cfg:IsUnifiedNavMetricEnabled(), false, "194C: IsUnifiedNavMetricEnabled must be false under apr")
+    assertEq(cfg:IsUnifiedNavMetricEnabled(), true, "194C: IsUnifiedNavMetricEnabled must stay true under apr (#2 Hybrid)")
     cfg:Set("navEngine", "chrononav")
 
     -- Case D: /cr nav unified on|off
@@ -33762,20 +33768,20 @@ do
     local sDusk14 = cfg:ComputeAutoPathSafety(14, 1431)
     assertEq(sDusk14, 0.75, "203.3: Lv 14 in Duskwood (18-30, +4 over min) must ramp to 0.75")
 
-    -- 203.4 Low-danger / outleveled zones -> 0% (0.00) and intermediate ramp
+    -- 203.4 Low-danger / outleveled zones -> floored at 50% (0.50) in Auto mode
     local sElw60, rElw60 = cfg:ComputeAutoPathSafety(60, 1429)
-    assertEq(sElw60, 0.0, "203.4: Lv 60 in Elwynn (1-12) must be 0.00")
+    assertEq(sElw60, 0.5, "203.4: Lv 60 in Elwynn (1-12) must floor at 0.50 in Auto")
     assertEq(rElw60, "low_danger", "203.4: Lv 60 in Elwynn reason must be low_danger")
 
     local sElw35 = cfg:ComputeAutoPathSafety(35, 1429)
-    assertEq(sElw35, 0.0, "203.4: Lv 35 in Elwynn (1-12) must be 0.00")
+    assertEq(sElw35, 0.5, "203.4: Lv 35 in Elwynn (1-12) must floor at 0.50 in Auto")
 
     local sWest24 = cfg:ComputeAutoPathSafety(24, 1436)
-    assertEq(sWest24, 0.3, "203.4: Lv 24 in Westfall (10-20, +4 over max) must ramp to 0.30")
+    assertEq(sWest24, 0.5, "203.4: Lv 24 in Westfall (10-20, +4 over max) must floor at 0.50 in Auto")
 
     -- 203.5 Safe capital city & cross-zone max danger
     local sSW, rSW = cfg:ComputeAutoPathSafety(10, 1453)
-    assertEq(sSW, 0.0, "203.5: Stormwind City (safe) must be 0.00")
+    assertEq(sSW, 0.5, "203.5: Stormwind City (safe) must floor at 0.50 in Auto")
     assertEq(rSW, "safe_zone", "203.5: Stormwind City reason must be safe_zone")
 
     local sCross, rCross = cfg:ComputeAutoPathSafety(10, 1453, 1431)
@@ -33787,8 +33793,8 @@ do
     local pElwynnB = { uiMapID = 1429, instanceID = 0, x = -9600, y = 200 }
     local profAuto30 = tp:ComputeMobAvoidanceProfile(0, pElwynnA, pElwynnB, { faction = "Alliance", level = 30 }, nil, nil)
     assertEq(profAuto30.pathSafetyAuto, true, "203.6: profile must report pathSafetyAuto=true")
-    assertEq(profAuto30.pathSafety, 0.0, "203.6: Lv 30 in Elwynn must compute auto pathSafety=0.0")
-    assertEq(profAuto30.style, "fastest", "203.6: Lv 30 in Elwynn must use style=fastest")
+    assertEq(profAuto30.pathSafety, 0.5, "203.6: Lv 30 in Elwynn must compute auto pathSafety=0.5")
+    assertEq(profAuto30.style, "balanced", "203.6: Lv 30 in Elwynn must use style=balanced")
     assertTrue(type(profAuto30.dangerOverrides) == "table" and profAuto30.dangerOverrides[1430] == 25,
         "203.6: Auto mode must preserve skull-zone dangerOverrides (Deadwind Pass=25)")
 
@@ -36949,22 +36955,49 @@ do
     local ml = CR.Navigation.MapLines
     local eb = CR.EventBus
 
-    -- 227.1 Real tile_31_50 check if present in scratch (or synthetic stacked WMO test)
-    local tilePath = [[C:\Users\mithun\.gemini\antigravity\brain\48afbd30-8bb3-405a-9f6e-c4fc85a85758\scratch\tile_31_50.bin]]
-    local hierPath = [[C:\Users\mithun\.gemini\antigravity\brain\48afbd30-8bb3-405a-9f6e-c4fc85a85758\scratch\hier_0.bin]]
-    local fTile = io.open(tilePath, "rb")
-    local fHier = io.open(hierPath, "rb")
-    if fTile and fHier and cn and cn.DecodeCNV3 and cn.DecodeCNH1 then
-        local tData = fTile:read("*a"); fTile:close()
-        local hData = fHier:read("*a"); fHier:close()
-        local savedGetTile = cn.GetTile
-        local savedGetHier = cn.GetHierarchy
-        local savedHasMapData = cn.HasMapData
-        local t3150 = cn.DecodeCNV3(tData)
-        local hier0 = cn.DecodeCNH1(hData)
-        cn.GetTile = function(w, tx, ty) if w == 0 and tx == 31 and ty == 50 then return t3150 end return nil end
-        cn.GetHierarchy = function(w) if w == 0 then return hier0 end return nil end
-        cn.HasMapData = function(w) return w == 0 end
+    -- 227.1 Real shipped ChronoNav v2 tile 31_50 (Fargodeep Mine stacked WMO)
+    local savedDecomp227 = cn and cn._DecompressBase64Zlib
+    local ld227 = _G.LibStub and _G.LibStub("LibDeflate", true)
+    if not ld227 and _G.LibStub then
+        local lf = io.open("../LiteMount/Libs/LibDeflate/LibDeflate.lua", "r")
+        if lf then lf:close(); dofile("../LiteMount/Libs/LibDeflate/LibDeflate.lua"); ld227 = _G.LibStub("LibDeflate", true) end
+    end
+    if cn and ld227 then
+        if not cn._DecompressBase64Zlib then
+            local b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            local dec = {}
+            for i = 1, #b64 do dec[b64:byte(i)] = i - 1 end
+            cn._DecompressBase64Zlib = function(s)
+                local o, n, i = {}, #s, 1
+                while i <= n do
+                    local a, b = dec[s:byte(i)] or 0, dec[s:byte(i + 1)] or 0
+                    local c, d = s:byte(i + 2), s:byte(i + 3)
+                    o[#o + 1] = string.char(a * 4 + math.floor(b / 16))
+                    if c and c ~= 61 then
+                        local cv = dec[c] or 0
+                        o[#o + 1] = string.char((b % 16) * 16 + math.floor(cv / 4))
+                        if d and d ~= 61 then o[#o + 1] = string.char((cv % 4) * 64 + (dec[d] or 0)) end
+                    end
+                    i = i + 4
+                end
+                return ld227:DecompressZlib(table.concat(o))
+            end
+        end
+        _G.ChronoNavData = _G.ChronoNavData or {}
+        if not (_G.ChronoNavData[0] and _G.ChronoNavData[0].hierarchy) then
+            local hf = loadfile("Data/ChronoNav/Map0/Hierarchy_0.lua")
+            if hf then hf("ChronoRoute", CR) end
+        end
+        if not (_G.ChronoNavData[0] and _G.ChronoNavData[0].tiles and _G.ChronoNavData[0].tiles["31_50"]) then
+            for k = 0, 40 do
+                local tf = loadfile(string.format("Data/ChronoNav/Map0/Tiles_0_%d.lua", k))
+                if not tf then break end
+                tf("ChronoRoute", CR)
+                if _G.ChronoNavData[0] and _G.ChronoNavData[0].tiles and _G.ChronoNavData[0].tiles["31_50"] then break end
+            end
+        end
+        assertTrue(_G.ChronoNavData[0] and _G.ChronoNavData[0].tiles and _G.ChronoNavData[0].tiles["31_50"] ~= nil,
+            "227.1: Real ChronoNav v2 tile 31_50 must load")
 
         local net = CR.Navigation.TravelNetwork
         local mNimsy = net:ToWorldPos({ uiMapID = 1429, x = 41.62, y = 79.9, coordSpace = "map" })
@@ -36988,12 +37021,8 @@ do
         assertTrue(endOut and endOut.z > 40.0,
             "227.1d preferUnderground=false must route to overworld hilltop (got z=" .. tostring(endOut and endOut.z) .. ")")
 
-        cn.GetTile = savedGetTile
-        cn.GetHierarchy = savedGetHier
-        cn.HasMapData = savedHasMapData
-    else
-        if fTile then fTile:close() end
-        if fHier then fHier:close() end
+        cn._DecompressBase64Zlib = savedDecomp227
+        if cn.ClearCache then cn.ClearCache() end
     end
 
     -- 227.2 Vertical Z separation guard in ObjectiveAreaGuidance & Arrow
@@ -37215,25 +37244,49 @@ do
     local ml = CR.Navigation.MapLines
     local net = CR.Navigation.TravelNetwork
 
-    local tilePath = [[C:\Users\mithun\.gemini\antigravity\brain\48afbd30-8bb3-405a-9f6e-c4fc85a85758\scratch\tile_31_50.bin]]
-    local hierPath = [[C:\Users\mithun\.gemini\antigravity\brain\48afbd30-8bb3-405a-9f6e-c4fc85a85758\scratch\hier_0.bin]]
-    local fTile = io.open(tilePath, "rb")
-    local fHier = io.open(hierPath, "rb")
-    if fTile and fHier and cn and cn.DecodeCNV3 and cn.DecodeCNH1 then
-        local tData = fTile:read("*a"); fTile:close()
-        local hData = fHier:read("*a"); fHier:close()
-        local savedGetTile = cn.GetTile
-        local savedGetHier = cn.GetHierarchy
-        local savedHasMapData = cn.HasMapData
-        local savedIsCached = cn.IsTileCached
+    local savedDecomp228 = cn and cn._DecompressBase64Zlib
+    local ld228 = _G.LibStub and _G.LibStub("LibDeflate", true)
+    if not ld228 and _G.LibStub then
+        local lf = io.open("../LiteMount/Libs/LibDeflate/LibDeflate.lua", "r")
+        if lf then lf:close(); dofile("../LiteMount/Libs/LibDeflate/LibDeflate.lua"); ld228 = _G.LibStub("LibDeflate", true) end
+    end
+    if cn and ld228 then
+        if not cn._DecompressBase64Zlib then
+            local b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            local dec = {}
+            for i = 1, #b64 do dec[b64:byte(i)] = i - 1 end
+            cn._DecompressBase64Zlib = function(s)
+                local o, n, i = {}, #s, 1
+                while i <= n do
+                    local a, b = dec[s:byte(i)] or 0, dec[s:byte(i + 1)] or 0
+                    local c, d = s:byte(i + 2), s:byte(i + 3)
+                    o[#o + 1] = string.char(a * 4 + math.floor(b / 16))
+                    if c and c ~= 61 then
+                        local cv = dec[c] or 0
+                        o[#o + 1] = string.char((b % 16) * 16 + math.floor(cv / 4))
+                        if d and d ~= 61 then o[#o + 1] = string.char((cv % 4) * 64 + (dec[d] or 0)) end
+                    end
+                    i = i + 4
+                end
+                return ld228:DecompressZlib(table.concat(o))
+            end
+        end
+        _G.ChronoNavData = _G.ChronoNavData or {}
+        if not (_G.ChronoNavData[0] and _G.ChronoNavData[0].hierarchy) then
+            local hf = loadfile("Data/ChronoNav/Map0/Hierarchy_0.lua")
+            if hf then hf("ChronoRoute", CR) end
+        end
+        if not (_G.ChronoNavData[0] and _G.ChronoNavData[0].tiles and _G.ChronoNavData[0].tiles["31_50"]) then
+            for k = 0, 40 do
+                local tf = loadfile(string.format("Data/ChronoNav/Map0/Tiles_0_%d.lua", k))
+                if not tf then break end
+                tf("ChronoRoute", CR)
+                if _G.ChronoNavData[0] and _G.ChronoNavData[0].tiles and _G.ChronoNavData[0].tiles["31_50"] then break end
+            end
+        end
+        assertTrue(cn.GetTile(0, 31, 50) ~= nil, "228.1: Real ChronoNav v2 tile 31_50 must decode")
         local savedCRCN = CR.ChronoNav
         local savedGCN = _G.ChronoNav
-        local t3150 = cn.DecodeCNV3(tData)
-        local hier0 = cn.DecodeCNH1(hData)
-        cn.GetTile = function(w, tx, ty) if w == 0 and tx == 31 and ty == 50 then return t3150 end return nil end
-        cn.GetHierarchy = function(w) if w == 0 then return hier0 end return nil end
-        cn.HasMapData = function(w) return w == 0 end
-        cn.IsTileCached = function(w, tx, ty) return w == 0 and tx == 31 and ty == 50 end
         CR.ChronoNav = cn
         _G.ChronoNav = cn
 
@@ -37291,15 +37344,10 @@ do
         local resCave = og:Evaluate({ kind = "objective", questID = 91775, objectiveKind = "loot", locations = { spNimsy } }, pInMineLow, { quests = { [91775] = { name = "Book Return" } } }, { caveArea })
         assertEq(resCave.suppress, true, "228.2i same-cave indoor quest must still suppress inside mine")
 
-        cn.GetTile = savedGetTile
-        cn.GetHierarchy = savedGetHier
-        cn.HasMapData = savedHasMapData
-        cn.IsTileCached = savedIsCached
         CR.ChronoNav = savedCRCN
         _G.ChronoNav = savedGCN
-    else
-        if fTile then fTile:close() end
-        if fHier then fHier:close() end
+        cn._DecompressBase64Zlib = savedDecomp228
+        if cn.ClearCache then cn.ClearCache() end
     end
 
     -- 228.3 3D Corpse Pos persistence & DeathRouting vertical Z guard
@@ -38108,6 +38156,224 @@ do
     assertTrue(vFargo ~= nil and vFargo.hasWmo == true and vFargo.hasWmoUnder == true, "232.5 Fargodeep Mine InspectVerticalLayers must detect underground WMO cave")
 
     cn._DecompressBase64Zlib = savedDecomp232
+end
+
+print("[Test 233] Combo #1 defaults, Auto pathSafety 50% floor, and #2 Hybrid A/B fallback")
+do
+    local cfg = assert(CR and CR.Config, "Config required")
+    local tp = assert(CR.Navigation and CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local oracle = assert(CR.Navigation and CR.Navigation.TravelOracle, "TravelOracle required")
+    local mp = assert(CR.UI and CR.UI.ModePanel, "ModePanel required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local cn = assert(CR.ChronoNav, "ChronoNav required")
+
+    -- 233.1 Combo #1 defaults
+    assertEq(cfg.DEFAULTS.navEngine, "chrononav", "233.1a: default navEngine must be chrononav")
+    assertEq(cfg.DEFAULTS.unifiedNavMetric, true, "233.1b: default unifiedNavMetric must be true")
+    assertEq(cfg.DEFAULTS.solverPolicy, "neural", "233.1c: default solverPolicy must be neural")
+    assertEq(cfg.DEFAULTS.pathSafetyAuto, true, "233.1d: default pathSafetyAuto must be true")
+
+    local savedNavEng = cfg:Get("navEngine")
+    local savedUnified = cfg:Get("unifiedNavMetric")
+    local savedSafety = cfg:Get("pathSafety")
+    local savedAuto = cfg:Get("pathSafetyAuto")
+    local savedLastSnap = CR.lastSnapshot
+    local savedMarkDirty = eb.MarkDirty
+    local savedPrint = CR.Print
+    local savedLibStub = _G.LibStub
+    local savedCharPos = CR.Compat.CharacterAPI.GetPosition
+    local savedIndoors = _G.IsIndoors
+    local savedUIParent = _G.UIParent
+    local savedCreateFrame = _G.CreateFrame
+    local savedMPFrame = mp.frame
+    local savedDecomp = cn._DecompressBase64Zlib
+    local printed = {}
+
+    eb.MarkDirty = function() end
+    CR.Print = function(_, msg) printed[#printed + 1] = tostring(msg or "") end
+    _G.IsIndoors = function() return false end
+
+    -- 233.2 Auto pathSafety 50% minimum floor vs manual 0%-45%
+    cfg:Set("pathSafetyAuto", true)
+    local s60, r60 = cfg:ComputeAutoPathSafety(60, 1429)
+    assertEq(s60, 0.5, "233.2a: Auto Lv 60 in Elwynn must floor at 0.50")
+    assertEq(r60, "low_danger", "233.2a: reason must be low_danger")
+    local s24, r24 = cfg:ComputeAutoPathSafety(24, 1436)
+    assertEq(s24, 0.5, "233.2b: Auto Lv 24 in Westfall must floor at 0.50")
+    assertEq(r24, "low_danger", "233.2b: reason must be low_danger")
+    local sSW, rSW = cfg:ComputeAutoPathSafety(10, 1453)
+    assertEq(sSW, 0.5, "233.2c: Auto Stormwind safe zone must floor at 0.50")
+    assertEq(rSW, "safe_zone", "233.2c: reason must be safe_zone")
+    local s8, r8 = cfg:ComputeAutoPathSafety(8, 1429)
+    assertEq(s8, 0.5, "233.2d: Auto Lv 8 in Elwynn must be 0.50")
+    assertEq(r8, "at_level", "233.2d: reason must be at_level")
+    local s14 = cfg:ComputeAutoPathSafety(14, 1431)
+    local s4 = cfg:ComputeAutoPathSafety(4, 1431)
+    assertEq(s14, 0.75, "233.2e: Auto Lv 14 in Duskwood must ramp to 0.75")
+    assertEq(s4, 1.0, "233.2f: Auto Lv 4 in Duskwood must be 1.00")
+
+    -- ModePanel safe-zone label displays Balanced (50%, Safe Zone)
+    local function mkMock(name)
+        local o = { _name = name, _shown = false, _text = "", _val = 50, _checked = false, _alpha = 1, _scripts = {} }
+        function o:Show() self._shown = true end
+        function o:Hide() self._shown = false end
+        function o:IsShown() return self._shown == true end
+        function o:SetShown(v) self._shown = (v == true) end
+        function o:SetSize() end; function o:SetWidth() end; function o:SetHeight() end
+        function o:SetPoint() end; function o:ClearAllPoints() end
+        function o:SetMovable() end; function o:EnableMouse() end; function o:RegisterForDrag() end
+        function o:RegisterForClicks() end; function o:SetClampedToScreen() end
+        function o:SetFrameStrata() end; function o:SetFrameLevel() end
+        function o:SetBackdrop() end; function o:SetBackdropColor() end; function o:SetBackdropBorderColor() end
+        function o:SetHighlightTexture() end; function o:SetScrollChild() end
+        function o:SetMinMaxValues() end; function o:SetValueStep() end; function o:SetObeyStepOnDrag() end
+        function o:SetAlpha(a) self._alpha = a end
+        function o:GetAlpha() return self._alpha end
+        function o:SetValue(v) self._val = v; if self._scripts.OnValueChanged then self._scripts.OnValueChanged(self, v) end end
+        function o:GetValue() return self._val end
+        function o:SetText(t) self._text = tostring(t or "") end
+        function o:GetText() return self._text end
+        function o:SetEnabled() end
+        function o:SetChecked(v) self._checked = (v == true) end
+        function o:GetChecked() return self._checked end
+        function o:SetScript(k, fn) self._scripts[k] = fn end
+        function o:GetScript(k) return self._scripts[k] end
+        function o:SetJustifyH() end; function o:SetAllPoints() end
+        function o:CreateTexture() return mkMock("tex") end
+        function o:CreateFontString() return mkMock("fs") end
+        o.Text = { SetText = function(s, t) s._text = tostring(t or "") end, GetText = function(s) return s._text or "" end }
+        o.Low = { SetText = function(s, t) s._text = tostring(t or "") end, GetText = function(s) return s._text or "" end }
+        o.High = { SetText = function(s, t) s._text = tostring(t or "") end, GetText = function(s) return s._text or "" end }
+        return o
+    end
+    _G.UIParent = mkMock("UIParent")
+    _G.CreateFrame = function(_, name) return mkMock(name) end
+    CR.lastSnapshot = { level = 10, faction = "Alliance", position = { uiMapID = 1453, instanceID = 0 } }
+    CR.Compat.CharacterAPI.GetPosition = function() return { uiMapID = 1453, instanceID = 0, x = -8835, y = 490 } end
+    mp.frame = nil
+    local mf233 = mp:EnsureFrame()
+    mp:Refresh()
+    assertTrue(mf233.pathSafetyLabel:GetText():find("Balanced (50%, Safe Zone)", 1, true) ~= nil,
+        "233.2g: ModePanel safe zone label must show 'Balanced (50%, Safe Zone)', got: " .. tostring(mf233.pathSafetyLabel:GetText()))
+
+    -- Manual slider / slash command below 50% still works
+    CR:HandleSlashCommand("nav safety 0")
+    local eff0, isAuto0 = cfg:GetEffectivePathSafety({ level = 60, position = { uiMapID = 1429 } })
+    assertEq(isAuto0, false, "233.2h: /cr nav safety 0 must disable Auto")
+    assertEq(eff0, 0.0, "233.2i: Manual 0% must return 0.0")
+    local profMan0 = tp:ComputeMobAvoidanceProfile(0, { uiMapID = 1429, instanceID = 0, x = -9449, y = 64 }, { uiMapID = 1429, instanceID = 0, x = -9600, y = 200 }, { faction = "Alliance", level = 60 })
+    assertEq(profMan0.style, "fastest", "233.2j: Manual 0% must use style=fastest")
+    CR:HandleSlashCommand("nav safety 20")
+    local eff20, isAuto20 = cfg:GetEffectivePathSafety({ level = 60, position = { uiMapID = 1429 } })
+    assertEq(isAuto20, false, "233.2k: /cr nav safety 20 must keep Auto off")
+    assertEq(eff20, 0.2, "233.2l: Manual 20% must return 0.2")
+    CR:HandleSlashCommand("nav safety auto")
+
+    -- 233.3 Clean #2 Hybrid A/B fallback (/cr nav apr keeps unified G_portal macro + dispatches micro to LibAPR)
+    local ld233 = savedLibStub and savedLibStub("LibDeflate", true)
+    if not ld233 and savedLibStub then
+        local lf = io.open("../LiteMount/Libs/LibDeflate/LibDeflate.lua", "r")
+        if lf then lf:close(); dofile("../LiteMount/Libs/LibDeflate/LibDeflate.lua"); ld233 = savedLibStub("LibDeflate", true) end
+    end
+    if ld233 and not cn._DecompressBase64Zlib then
+        local b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        local dec = {}
+        for i = 1, #b64 do dec[b64:byte(i)] = i - 1 end
+        cn._DecompressBase64Zlib = function(s)
+            local o, n, i = {}, #s, 1
+            while i <= n do
+                local a, b = dec[s:byte(i)] or 0, dec[s:byte(i + 1)] or 0
+                local c, d = s:byte(i + 2), s:byte(i + 3)
+                o[#o + 1] = string.char(a * 4 + math.floor(b / 16))
+                if c and c ~= 61 then
+                    local cv = dec[c] or 0
+                    o[#o + 1] = string.char((b % 16) * 16 + math.floor(cv / 4))
+                    if d and d ~= 61 then o[#o + 1] = string.char((cv % 4) * 64 + (dec[d] or 0)) end
+                end
+                i = i + 4
+            end
+            return ld233:DecompressZlib(table.concat(o))
+        end
+    end
+    _G.ChronoNavData = _G.ChronoNavData or {}
+    if not (_G.ChronoNavData[0] and _G.ChronoNavData[0].hierarchy) then
+        local hf = loadfile("Data/ChronoNav/Map0/Hierarchy_0.lua")
+        if hf then hf("ChronoRoute", CR) end
+    end
+
+    local aprRouteCalls = 0
+    local mockAprEngine = {
+        HasMap = function(id) return id == 0 end,
+        Route = function()
+            aprRouteCalls = aprRouteCalls + 1
+            return { state = "ready", path = { { x = -9465, y = 62, z = 56 }, { x = -9050, y = 450, z = 93 } } }
+        end,
+        Data = { State = function() return { regions = {}, zones = {}, spawns = {}, graphs = {}, details = {}, grids = {} } end },
+    }
+    _G.LibStub = function(name)
+        if name == "LibAPRNavigation-1.0" then
+            return { ForeverNavigation = mockAprEngine }
+        elseif name == "LibDeflate" and ld233 then
+            return ld233
+        end
+        return savedLibStub and savedLibStub(name, true) or nil
+    end
+
+    CR:HandleSlashCommand("nav unified on")
+    CR:HandleSlashCommand("nav chrononav")
+    assertEq(tp:GetActiveEngineName(0), "chrononav", "233.3a: chrononav must be active micro engine")
+    assertEq(oracle:IsUnifiedMetricActive(0), true, "233.3b: unified macro metric must be active under chrononav")
+
+    printed = {}
+    CR:HandleSlashCommand("nav apr")
+    assertEq(cfg:Get("navEngine"), "apr", "233.3c: /cr nav apr must set navEngine=apr")
+    assertEq(tp:GetActiveEngineName(0), "apr", "233.3d: /cr nav apr must switch micro engine to apr")
+    assertEq(cfg:IsUnifiedNavMetricEnabled(), true, "233.3e: IsUnifiedNavMetricEnabled must stay true under #2 Hybrid")
+    assertEq(oracle:IsUnifiedMetricActive(0), true, "233.3f: TravelOracle:IsUnifiedMetricActive(0) must stay true under #2 Hybrid")
+    assertTrue(#printed >= 1 and printed[#printed]:find("Hybrid", 1, true) ~= nil,
+        "233.3g: /cr nav apr print must indicate Hybrid mode, got: " .. tostring(printed[#printed]))
+
+    local macroY = oracle:EstimateMacroWalkYards(
+        { instanceID = 0, uiMapID = 1429, x = -9465, y = 62, z = 56 },
+        { instanceID = 0, uiMapID = 1453, x = -8835, y = 490, z = 109 },
+        { faction = "Alliance", level = 20 }
+    )
+    assertTrue(type(macroY) == "number" and macroY > 0, "233.3h: #2 Hybrid must compute macro yards via unified ChronoNav")
+
+    aprRouteCalls = 0
+    tp:ClearCache()
+    tp:RequestPath(
+        { instanceID = 0, uiMapID = 1429, x = -9465, y = 62, z = 56 },
+        { instanceID = 0, uiMapID = 1429, x = -9050, y = 450, z = 93 },
+        { faction = "Alliance", level = 20 },
+        { inQuestArea = false },
+        function() end
+    )
+    if tp.activeJob and tp.StepJob then tp:StepJob(50) end
+    assertTrue(aprRouteCalls >= 1, "233.3i: #2 Hybrid must dispatch micro RequestPath to LibAPRNavigation-1.0")
+
+    CR:HandleSlashCommand("nav unified off")
+    assertEq(cfg:IsUnifiedNavMetricEnabled(), false, "233.3j: /cr nav unified off must disable unified macro metric")
+    assertEq(oracle:IsUnifiedMetricActive(0), false, "233.3k: TravelOracle:IsUnifiedMetricActive(0) must be false when unified off")
+
+    -- Restore globals & caches
+    cfg:Set("navEngine", savedNavEng)
+    cfg:Set("unifiedNavMetric", savedUnified)
+    cfg:Set("pathSafety", savedSafety)
+    cfg:Set("pathSafetyAuto", savedAuto)
+    CR.lastSnapshot = savedLastSnap
+    eb.MarkDirty = savedMarkDirty
+    CR.Print = savedPrint
+    _G.LibStub = savedLibStub
+    CR.Compat.CharacterAPI.GetPosition = savedCharPos
+    _G.IsIndoors = savedIndoors
+    _G.UIParent = savedUIParent
+    _G.CreateFrame = savedCreateFrame
+    mp.frame = savedMPFrame
+    cn._DecompressBase64Zlib = savedDecomp
+    if cn.ClearCache then cn.ClearCache() end
+    tp:ClearCache()
+    if oracle.ClearCache then oracle:ClearCache(true, false) end
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

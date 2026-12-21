@@ -691,6 +691,8 @@ function TerrainPathfinder:ComputeMobAvoidanceProfile(inst, fromPos, toPos, snap
             style = "fastest"
         elseif safety >= 0.75 then
             style = "roads"
+        elseif not inQuestArea and style == "fastest" then
+            style = "balanced"
         end
     else
         if safety <= 0.10 then
@@ -2228,7 +2230,10 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
                     end
                 else
                     local prePath = nil
-                    if not isChronoNav then
+                    local isUnifiedMacro = (CR.Navigation and CR.Navigation.TravelOracle
+                        and CR.Navigation.TravelOracle.IsUnifiedMetricActive
+                        and CR.Navigation.TravelOracle:IsUnifiedMetricActive(inst)) == true
+                    if not isChronoNav and not isUnifiedMacro then
                         local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
                         if geoGraph and geoGraph.QueryPath then
                             local rep576 = snapshot and snapshot.reputations and snapshot.reputations[576]
