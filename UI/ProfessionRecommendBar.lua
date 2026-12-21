@@ -15,11 +15,19 @@ function ProfessionRecommendBar:GetRecommendations(snapshot, graph)
         or {}
     graph = graph or (CR.currentPlan and CR.currentPlan.graph)
 
-    local actCount, actSum = 0, 0
+    local actCount, actSum, actDoneCount, actObjDoneCount = 0, 0, 0, 0
     if type(snapshot.activeQuests) == "table" then
-        for qID in pairs(snapshot.activeQuests) do
+        for qID, aq in pairs(snapshot.activeQuests) do
             actCount = actCount + 1
             if type(qID) == "number" then actSum = actSum + qID end
+            if type(aq) == "table" then
+                if aq.isComplete == true then actDoneCount = actDoneCount + 1 end
+                if type(aq.objectives) == "table" then
+                    for _, ob in ipairs(aq.objectives) do
+                        if ob and ob.finished == true then actObjDoneCount = actObjDoneCount + 1 end
+                    end
+                end
+            end
         end
     end
     local compCount = 0
@@ -36,10 +44,19 @@ function ProfessionRecommendBar:GetRecommendations(snapshot, graph)
             end
         end
     end
-    local curMap = snapshot.position and snapshot.position.uiMapID or 0
-    local memoKey = string.format("%s|%s|%s|%d|%d|%d|%d",
+    local pPos = snapshot.position
+    local curMap = pPos and pPos.uiMapID or 0
+    local qx, qy = 0, 0
+    if pPos and type(pPos.x) == "number" and type(pPos.y) == "number" then
+        if pPos.coordSpace == "map" then
+            qx, qy = math.floor(pPos.x * 10), math.floor(pPos.y * 10)
+        else
+            qx, qy = math.floor(pPos.x / 20), math.floor(pPos.y / 20)
+        end
+    end
+    local memoKey = string.format("%s|%s|%s|%d|%d|%d|%d|%d|%d|%d|%d",
         tostring(snapshot.level), tostring(snapshot.faction), tostring(curMap),
-        actCount, actSum, compCount, skillSig)
+        qx, qy, actCount, actSum, actDoneCount, actObjDoneCount, compCount, skillSig)
     if self._recMemoKey == memoKey and self._recMemoGraph == graph and self._recMemoSnap == snapshot then
         return self._recMemoResult or {}
     end

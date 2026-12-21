@@ -485,6 +485,59 @@ function ClassQuestPlanner:ListAvailableClassQuests(snapshot, graph)
 
     local byClass = pgp and pgp.GetClassIndex and pgp:GetClassIndex(flavor)
     local candIDs = byClass and byClass[playerClass]
+    local function pickClosestLoc(locs)
+        if type(locs) ~= "table" or #locs == 0 then return nil, math.huge end
+        local bestLoc, bestDist = nil, math.huge
+        for _, rawLoc in ipairs(locs) do
+            if type(rawLoc) == "table" then
+                local mapID = rawLoc.uiMapID or rawLoc.m
+                local normLoc = rawLoc.uiMapID and rawLoc or (mapID and { uiMapID = mapID, x = rawLoc.x, y = rawLoc.y, coordSpace = "map" }) or rawLoc
+                local d = math.huge
+                if pPos and net and net.PlanarDistance then
+                    local pd = net:PlanarDistance(pPos, normLoc)
+                    if type(pd) == "number" then d = pd end
+                end
+                if not bestLoc or d < bestDist then
+                    bestLoc = rawLoc
+                    bestDist = d
+                end
+            end
+        end
+        return bestLoc, bestDist
+    end
+
+    local function resolveStepLoc(rawOrRec, activeQuest)
+        local starters = GetStarters(rawOrRec)
+        local finishers = rawOrRec.finishers or rawOrRec.fn
+        if not activeQuest then
+            return pickClosestLoc(starters)
+        end
+        if activeQuest.isComplete == true then
+            local fnLoc, fnDist = pickClosestLoc(finishers)
+            if fnLoc then return fnLoc, fnDist end
+            return pickClosestLoc(starters)
+        end
+        local objs = rawOrRec.objectives or rawOrRec.ob
+        if type(objs) == "table" and #objs > 0 then
+            local liveObjs = activeQuest.objectives
+            local candLocs = {}
+            for idx, ob in ipairs(objs) do
+                local st = liveObjs and liveObjs[idx]
+                if not (st and st.finished == true) then
+                    for _, l in ipairs((ob and (ob.locations or ob.l)) or {}) do
+                        candLocs[#candLocs + 1] = l
+                    end
+                end
+            end
+            if #candLocs > 0 then
+                return pickClosestLoc(candLocs)
+            end
+        end
+        local fnLoc, fnDist = pickClosestLoc(finishers)
+        if fnLoc then return fnLoc, fnDist end
+        return pickClosestLoc(starters)
+    end
+
     local function consider(qID, rawOrRec)
         if type(qID) ~= "number" or qID <= 0 or type(rawOrRec) ~= "table" then return end
         local cm = GetClassMask(rawOrRec)
@@ -509,20 +562,32 @@ function ClassQuestPlanner:ListAvailableClassQuests(snapshot, graph)
         for _, blkID in ipairs(GetBlockedAfter(rawOrRec) or {}) do
             if activeQuests[blkID] or IsQuestDone(blkID, snapshot) then return end
         end
-        local isActive = (activeQuests[qID] ~= nil)
+        local activeQuest = activeQuests[qID]
+        local isActive = (activeQuest ~= nil)
+        if not isActive then
+            local pa = rawOrRec.prereqAll or rawOrRec.pa
+            if type(pa) == "table" and #pa > 0 then
+                for _, preID in ipairs(pa) do
+                    if not IsQuestDone(preID, snapshot) then return end
+                end
+            end
+            local po = rawOrRec.prereqAny or rawOrRec.po
+            if type(po) == "table" and #po > 0 then
+                local anyDone = false
+                for _, preID in ipairs(po) do
+                    if IsQuestDone(preID, snapshot) then anyDone = true; break end
+                end
+                if not anyDone then return end
+            end
+        end
         local status, meta = self:EvaluateTiming(rawOrRec, pLvl, isActive, qID)
         if status ~= "active_critical" and status ~= "active_recommended" then return end
-        local qInst = GetQuestContinent(rawOrRec)
+        local stepLoc, stepDist = resolveStepLoc(rawOrRec, activeQuest)
+        local mapID = stepLoc and (stepLoc.uiMapID or stepLoc.m)
+        local qInst = (mapID and net and net.GetInstanceForMap and net:GetInstanceForMap(mapID)) or GetQuestContinent(rawOrRec)
         local sameCont = (pInst == nil or qInst == nil or pInst == qInst)
-        local first = starters[1]
-        local mapID = first and (first.uiMapID or first.m)
-        local mapName = (mapID and net and net.GetZoneName and net:GetZoneName(mapID)) or (first and first.zoneName)
-        local distYards = math.huge
-        if sameCont and pPos and first and net and net.PlanarDistance then
-            local loc = first.uiMapID and first or { uiMapID = mapID, x = first.x, y = first.y, coordSpace = "map" }
-            local d = net:PlanarDistance(pPos, loc)
-            if type(d) == "number" then distYards = d end
-        end
+        local mapName = (mapID and net and net.GetZoneName and net:GetZoneName(mapID)) or (stepLoc and stepLoc.zoneName)
+        local distYards = (sameCont and type(stepDist) == "number") and stepDist or math.huge
         local tierRank = (meta and meta.tier == "critical") and 1 or 2
         out[#out + 1] = {
             questID = qID,
@@ -532,7 +597,7 @@ function ClassQuestPlanner:ListAvailableClassQuests(snapshot, graph)
             status = status,
             tip = meta and meta.tip or nil,
             isActive = isActive,
-            isComplete = (isActive and activeQuests[qID].isComplete == true) or false,
+            isComplete = (isActive and activeQuest.isComplete == true) or false,
             sameContinent = sameCont,
             mapID = mapID,
             mapName = mapName,

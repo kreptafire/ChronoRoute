@@ -645,22 +645,65 @@ function ProfessionPlanner:ListRecommendations(snapshot, graph)
         if pLvl < ml then return end
         local maxLvl = rawOrRec.maxLevel or rawOrRec.xl
         if maxLvl and pLvl > maxLvl then return end
-        local isActive = (activeQuests[qID] ~= nil)
+        local activeQuest = activeQuests[qID]
+        local isActive = (activeQuest ~= nil)
         local status, meta = self:EvaluateTiming(rawOrRec, snapshot, isActive, qID)
         if status ~= "active_starter" and status ~= "active_major" and status ~= "active_recommended" then
             return
         end
-        local qInst = GetQuestContinent(rawOrRec)
-        local sameCont = (pInst == nil or qInst == nil or pInst == qInst)
-        local first = starters[1]
-        local mapID = first and (first.uiMapID or first.m)
-        local mapName = (mapID and net and net.GetZoneName and net:GetZoneName(mapID)) or (first and first.zoneName)
-        local distYards = math.huge
-        if sameCont and pPos and first and net and net.PlanarDistance then
-            local loc = first.uiMapID and first or { uiMapID = mapID, x = first.x, y = first.y, coordSpace = "map" }
-            local d = net:PlanarDistance(pPos, loc)
-            if type(d) == "number" then distYards = d end
+        local function pickClosestLoc(locs)
+            if type(locs) ~= "table" or #locs == 0 then return nil, math.huge end
+            local bestLoc, bestDist = nil, math.huge
+            for _, rawLoc in ipairs(locs) do
+                if type(rawLoc) == "table" then
+                    local lm = rawLoc.uiMapID or rawLoc.m
+                    local normLoc = rawLoc.uiMapID and rawLoc or (lm and { uiMapID = lm, x = rawLoc.x, y = rawLoc.y, coordSpace = "map" }) or rawLoc
+                    local d = math.huge
+                    if pPos and net and net.PlanarDistance then
+                        local pd = net:PlanarDistance(pPos, normLoc)
+                        if type(pd) == "number" then d = pd end
+                    end
+                    if not bestLoc or d < bestDist then
+                        bestLoc = rawLoc
+                        bestDist = d
+                    end
+                end
+            end
+            return bestLoc, bestDist
         end
+        local finishers = rawOrRec.finishers or rawOrRec.fn
+        local stepLoc, stepDist
+        if not isActive then
+            stepLoc, stepDist = pickClosestLoc(starters)
+        elseif activeQuest.isComplete == true then
+            stepLoc, stepDist = pickClosestLoc(finishers)
+            if not stepLoc then stepLoc, stepDist = pickClosestLoc(starters) end
+        else
+            local objs = rawOrRec.objectives or rawOrRec.ob
+            local candLocs = {}
+            if type(objs) == "table" then
+                local liveObjs = activeQuest.objectives
+                for idx, ob in ipairs(objs) do
+                    local st = liveObjs and liveObjs[idx]
+                    if not (st and st.finished == true) then
+                        for _, l in ipairs((ob and (ob.locations or ob.l)) or {}) do
+                            candLocs[#candLocs + 1] = l
+                        end
+                    end
+                end
+            end
+            if #candLocs > 0 then
+                stepLoc, stepDist = pickClosestLoc(candLocs)
+            else
+                stepLoc, stepDist = pickClosestLoc(finishers)
+                if not stepLoc then stepLoc, stepDist = pickClosestLoc(starters) end
+            end
+        end
+        local mapID = stepLoc and (stepLoc.uiMapID or stepLoc.m)
+        local qInst = (mapID and net and net.GetInstanceForMap and net:GetInstanceForMap(mapID)) or GetQuestContinent(rawOrRec)
+        local sameCont = (pInst == nil or qInst == nil or pInst == qInst)
+        local mapName = (mapID and net and net.GetZoneName and net:GetZoneName(mapID)) or (stepLoc and stepLoc.zoneName)
+        local distYards = (sameCont and type(stepDist) == "number") and stepDist or math.huge
         local rank = isActive and 1 or ((meta and meta.tier == "major") and 2 or ((meta and meta.tier == "starter") and 3 or 4))
         out[#out + 1] = {
             questID = qID,

@@ -801,7 +801,7 @@ end
 
 local function UpdateOverlayArrow(self, f, wp, speed, facing, dt, allowShow)
     if not f or not f.overlayArrow then return false end
-    local enabled = not (CR.Config and CR.Config.Get and CR.Config:Get("showOverlayArrow") == false)
+    local enabled = (CR.Config and CR.Config.Get and CR.Config:Get("showOverlayArrow") == true)
     local ov = self.overlayTarget
     local ovWt = ov and (ov.worldPos or ov.pos)
     if not allowShow or not enabled or not ov or not wp or not ovWt
@@ -1315,7 +1315,7 @@ function Arrow:RefreshNow(elapsed, opts)
         SwitchToNavigationSprite(self, f)
         NotifyDockSmartCalc(false, 0)
         if not f.arrow.IsShown or f.arrow:IsShown() then f.arrow:Hide() end
-        local ovEnabled = not (CR.Config and CR.Config.Get and CR.Config:Get("showOverlayArrow") == false)
+        local ovEnabled = (CR.Config and CR.Config.Get and CR.Config:Get("showOverlayArrow") == true)
         if ovEnabled and self.overlayTarget then
             local dtSup = IsSafeNumber(elapsed) and elapsed > 0 and elapsed or nil
             local nowSup = _G.GetTime and _G.GetTime()

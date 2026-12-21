@@ -41,7 +41,7 @@ Config.DEFAULTS = {
     classTrainerVicinityYards = 350,
     showArrow = true,
     showArrowETA = true,
-    showOverlayArrow = true,
+    showOverlayArrow = false,
     showMapLines = true,
     routeSortTracker = true,
     routeSortQuestLog = false,
@@ -244,6 +244,10 @@ function Config:Init()
     if not _G.ChronoRouteDB._migratedSeparateProfBannerV1 then
         _G.ChronoRouteDB.includeProfessions = false
         _G.ChronoRouteDB._migratedSeparateProfBannerV1 = true
+    end
+    if not _G.ChronoRouteDB._migratedOverlayArrowOffV1 then
+        _G.ChronoRouteDB.showOverlayArrow = false
+        _G.ChronoRouteDB._migratedOverlayArrowOffV1 = true
     end
     self.db = _G.ChronoRouteDB
     self.charDb = _G.ChronoRouteCharDB

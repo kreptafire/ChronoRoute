@@ -38941,6 +38941,65 @@ do
     assertTrue(math.sqrt(eDx * eDx + eDy * eDy) > 5,
         string.format("235.5e: Live spawns must replace stale Eastvale fallback (79.86,62.96), got (%s,%s)",
             tostring(areas91746[1].center.mapX), tostring(areas91746[1].center.mapY)))
+
+    -- 235.6 Active class quest points to objective / turn-in instead of quest giver, and hides prereq-locked follow-ups
+    local function findCQ(list, targetID)
+        for _, item in ipairs(list or {}) do
+            if item.questID == targetID then return item end
+        end
+        return nil
+    end
+    local snapCQPre = {
+        flavor = "forever", level = 10, classFile = "WARLOCK", raceID = 1, raceFile = "Human", faction = "Alliance",
+        position = { uiMapID = 1429, instanceID = 0, x = 44.49, y = 66.27, mapX = 44.49, mapY = 66.27, coordSpace = "map" },
+        activeQuests = {}, completedQuests = {},
+    }
+    local cqPre1685 = findCQ(cqp:ListAvailableClassQuests(snapCQPre, nil), 1685)
+    assertTrue(cqPre1685 ~= nil and cqPre1685.mapID == 1429,
+        "235.6a: Unaccepted Q[1685] must point to starter in Elwynn Forest (1429)")
+
+    local snapCQAct1685 = {
+        flavor = "forever", level = 10, classFile = "WARLOCK", raceID = 1, raceFile = "Human", faction = "Alliance",
+        position = { uiMapID = 1429, instanceID = 0, x = 44.49, y = 66.27, mapX = 44.49, mapY = 66.27, coordSpace = "map" },
+        activeQuests = { [1685] = { questID = 1685, isComplete = false, objectives = {} } },
+        completedQuests = {},
+    }
+    local cqAct1685 = findCQ(cqp:ListAvailableClassQuests(snapCQAct1685, nil), 1685)
+    assertTrue(cqAct1685 ~= nil and cqAct1685.mapID == 1453,
+        "235.6b: Accepted 0-obj Q[1685] must point to finisher Gakin in Stormwind (1453), got " .. tostring(cqAct1685 and cqAct1685.mapID))
+
+    local snapCQAct1688 = {
+        flavor = "forever", level = 10, classFile = "WARLOCK", raceID = 1, raceFile = "Human", faction = "Alliance",
+        position = { uiMapID = 1453, instanceID = 0, x = 39.22, y = 85.23, mapX = 39.22, mapY = 85.23, coordSpace = "map" },
+        activeQuests = { [1688] = { questID = 1688, isComplete = false, objectives = { { text = "0/1", finished = false } } } },
+        completedQuests = { [1685] = true },
+    }
+    local cqList1688 = cqp:ListAvailableClassQuests(snapCQAct1688, nil)
+    local cqAct1688 = findCQ(cqList1688, 1688)
+    assertTrue(cqAct1688 ~= nil and cqAct1688.mapID == 1429 and (cqAct1688.distanceYards or 0) > 200,
+        "235.6c: Active incomplete Q[1688] must point to Surena Caledon in Elwynn (1429), not Gakin in SW (got map=" .. tostring(cqAct1688 and cqAct1688.mapID) .. ", dist=" .. tostring(cqAct1688 and cqAct1688.distanceYards) .. ")")
+    assertEq(findCQ(cqList1688, 1689), nil,
+        "235.6d: Prereq-locked Q[1689] must NOT appear while Q[1688] is unfinished")
+
+    local snapCQDone1688 = {
+        flavor = "forever", level = 10, classFile = "WARLOCK", raceID = 1, raceFile = "Human", faction = "Alliance",
+        position = { uiMapID = 1429, instanceID = 0, x = 71.01, y = 80.77, mapX = 71.01, mapY = 80.77, coordSpace = "map" },
+        activeQuests = { [1688] = { questID = 1688, isComplete = true, objectives = { { text = "1/1", finished = true } } } },
+        completedQuests = { [1685] = true },
+    }
+    local cqDone1688 = findCQ(cqp:ListAvailableClassQuests(snapCQDone1688, nil), 1688)
+    assertTrue(cqDone1688 ~= nil and cqDone1688.mapID == 1453,
+        "235.6e: Completed Q[1688] must flip back to finisher Gakin in Stormwind (1453)")
+
+    -- 235.7 Secondary blue Crazy Arrow defaults OFF with one-time migration
+    assertEq(cfg.DEFAULTS.showOverlayArrow, false, "235.7a: DEFAULTS.showOverlayArrow must be false")
+    local savedDB2357 = _G.ChronoRouteDB
+    _G.ChronoRouteDB = { showOverlayArrow = true }
+    cfg:Init()
+    assertEq(_G.ChronoRouteDB.showOverlayArrow, false, "235.7b: _migratedOverlayArrowOffV1 must reset showOverlayArrow=true to false")
+    assertEq(_G.ChronoRouteDB._migratedOverlayArrowOffV1, true, "235.7c: migration flag _migratedOverlayArrowOffV1 must be set")
+    _G.ChronoRouteDB = savedDB2357
+    cfg:Init()
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")
