@@ -11,6 +11,7 @@ local BackgroundScheduler = {
     lastFrameMs = 16.6,
     emaFrameMs = 16.6,
     _onUpdateActive = false,
+    _stableFrames = 0,
     _skipStreak = {},
     _lastRunAt = {},
     HEAVY_FRAME_MS = 24.0,
@@ -19,11 +20,19 @@ local BackgroundScheduler = {
     REL_SPIKE_MIN_MS = 14.0,
     MAX_CONSECUTIVE_SKIPS = 2,
     NORMAL_MIN_INTERVAL = 0.008,
+    HEADROOM_MIN_INTERVAL = 0.002,
     COMBAT_MIN_INTERVAL = 0.090,
+    HEADROOM_STABLE_FRAMES = 6,
+    HEADROOM_VSYNC_FRAMES = 10,
     BUDGET_CAPS = {
         solver = 3.0,
         terrain = 2.5,
         terrain_branch = 1.5,
+    },
+    HEADROOM_BUDGET_CAPS = {
+        solver = 4.5,
+        terrain = 6.0,
+        terrain_branch = 3.5,
     },
     COMBAT_BUDGET_CAPS = {
         solver = 0.25,
@@ -39,6 +48,7 @@ function BackgroundScheduler:Reset()
     self.lastFrameMs = 16.6
     self.emaFrameMs = 16.6
     self._onUpdateActive = false
+    self._stableFrames = 0
     self._skipStreak = {}
     self._lastRunAt = {}
 end
@@ -49,6 +59,12 @@ function BackgroundScheduler:OnFrame(dt)
     local ms = math.max(1, math.min(250, (tonumber(dt) or 0.0166) * 1000))
     self.lastFrameMs = ms
     self.emaFrameMs = self.emaFrameMs * 0.85 + ms * 0.15
+    local inCombat = (_G.InCombatLockdown and _G.InCombatLockdown() == true) or false
+    if inCombat or self:IsFrameSpiking() or ms > 18.0 then
+        self._stableFrames = 0
+    else
+        self._stableFrames = math.min(60, (self._stableFrames or 0) + 1)
+    end
     local now = (_G.GetTime and _G.GetTime()) or 0
     if now > 0 and (now - (self._lastHealthSampleAt or 0)) >= 60.0 then
         self._lastHealthSampleAt = now
@@ -70,6 +86,56 @@ function BackgroundScheduler:IsFrameSpiking()
         or (self.lastFrameMs > math.max(self.REL_SPIKE_MIN_MS or 9.5, (self.emaFrameMs or 16.6) * (self.REL_SPIKE_RATIO or 1.35)))
 end
 
+function BackgroundScheduler:GetHeadroomFactor()
+    if not self._onUpdateActive then return 0 end
+    if _G.InCombatLockdown and _G.InCombatLockdown() == true then return 0 end
+    if self:IsFrameSpiking() then return 0 end
+    if (self._stableFrames or 0) < (self.HEADROOM_STABLE_FRAMES or 6) then return 0 end
+    if self.emaFrameMs <= 14.0 and self.lastFrameMs <= 15.0 then
+        return math.max(0.25, math.min(1.0, (14.5 - self.emaFrameMs) / 6.5))
+    end
+    if self.emaFrameMs <= 17.2 and self.lastFrameMs <= 17.8
+        and (self._stableFrames or 0) >= (self.HEADROOM_VSYNC_FRAMES or 10)
+    then
+        return 0.35
+    end
+    return 0
+end
+
+function BackgroundScheduler:GetAdaptiveCap(kind, inCombat)
+    kind = kind or "solver"
+    if inCombat == nil then
+        inCombat = (_G.InCombatLockdown and _G.InCombatLockdown() == true) or false
+    end
+    if inCombat then
+        return self.COMBAT_BUDGET_CAPS[kind] or 0.25
+    end
+    local baseCap = self.BUDGET_CAPS[kind] or 0.60
+    local hf = self:GetHeadroomFactor()
+    if hf <= 0 then
+        return baseCap
+    end
+    local hiCap = (self.HEADROOM_BUDGET_CAPS and self.HEADROOM_BUDGET_CAPS[kind]) or baseCap
+    local effCap = baseCap + (hiCap - baseCap) * hf
+    if self.emaFrameMs <= 14.0 then
+        effCap = math.min(effCap, math.max(baseCap, 13.5 - self.emaFrameMs))
+    end
+    return effCap
+end
+
+function BackgroundScheduler:GetAdaptiveBudgetMs(kind, baseRequestedMs)
+    kind = kind or "solver"
+    local inCombat = (_G.InCombatLockdown and _G.InCombatLockdown() == true) or false
+    local effCap = self:GetAdaptiveCap(kind, inCombat)
+    local baseCap = (inCombat and self.COMBAT_BUDGET_CAPS[kind] or self.BUDGET_CAPS[kind]) or 0.60
+    if not inCombat and effCap > baseCap and type(baseRequestedMs) == "number" and baseRequestedMs > 0 then
+        return math.min(effCap, baseRequestedMs * (effCap / math.max(0.1, baseCap)))
+    end
+    return (type(baseRequestedMs) == "number" and baseRequestedMs > 0)
+        and math.min(baseRequestedMs, effCap)
+        or effCap
+end
+
 function BackgroundScheduler:GetNextDelay()
     local inCombat = (_G.InCombatLockdown and _G.InCombatLockdown() == true) or false
     if inCombat then
@@ -78,14 +144,16 @@ function BackgroundScheduler:GetNextDelay()
     if self._onUpdateActive and self:IsFrameSpiking() then
         return 0.025
     end
+    if self._onUpdateActive and self:GetHeadroomFactor() >= 0.25 and self.emaFrameMs <= 13.5 then
+        return self.HEADROOM_MIN_INTERVAL
+    end
     return self.NORMAL_MIN_INTERVAL
 end
 
 function BackgroundScheduler:GetBudgetMs(kind, requestedBudgetMs)
     kind = kind or "solver"
     local inCombat = (_G.InCombatLockdown and _G.InCombatLockdown() == true) or false
-    local caps = inCombat and self.COMBAT_BUDGET_CAPS or self.BUDGET_CAPS
-    local cap = caps[kind] or 0.60
+    local cap = self:GetAdaptiveCap(kind, inCombat)
     local effBudget = (type(requestedBudgetMs) == "number" and requestedBudgetMs > 0)
         and math.min(requestedBudgetMs, cap)
         or cap
@@ -98,8 +166,7 @@ end
 function BackgroundScheduler:AcquireSlice(kind, requestedBudgetMs, nowOverride)
     kind = kind or "solver"
     local inCombat = (_G.InCombatLockdown and _G.InCombatLockdown() == true) or false
-    local caps = inCombat and self.COMBAT_BUDGET_CAPS or self.BUDGET_CAPS
-    local cap = caps[kind] or 0.60
+    local cap = self:GetAdaptiveCap(kind, inCombat)
     local effBudget = (type(requestedBudgetMs) == "number" and requestedBudgetMs > 0)
         and math.min(requestedBudgetMs, cap)
         or cap
@@ -119,7 +186,8 @@ function BackgroundScheduler:AcquireSlice(kind, requestedBudgetMs, nowOverride)
         effBudget = math.min(effBudget, 0.25)
     end
     local now = nowOverride or (_G.GetTime and _G.GetTime()) or 0
-    local minGap = inCombat and self.COMBAT_MIN_INTERVAL or self.NORMAL_MIN_INTERVAL
+    local minGap = inCombat and self.COMBAT_MIN_INTERVAL
+        or ((self:GetHeadroomFactor() >= 0.25 and self.emaFrameMs <= 13.5) and self.HEADROOM_MIN_INTERVAL or self.NORMAL_MIN_INTERVAL)
     local lastAt = self._lastRunAt[kind] or -10
     if now > 0 and (now - lastAt) < minGap then
         return false, 0

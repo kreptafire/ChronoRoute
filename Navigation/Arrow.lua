@@ -1542,7 +1542,10 @@ if _G.CreateFrame then
 
             local needsTransitPoll = (legAccum >= (Arrow.AREA_CHECK_INTERVAL or 0.20))
             local needsLeg = (needsTransitPoll and CR.activeJourney and CR.activeJourney.legs and #CR.activeJourney.legs > 1)
-            local needsOffPath = (offPathAccum >= 0.5)
+            local sched = CR.BackgroundScheduler
+            local offPathInterval = (sched and sched.GetHeadroomFactor and sched:GetHeadroomFactor() > 0) and 0.25
+                or ((CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.CHECK_INTERVAL) or 0.35)
+            local needsOffPath = (offPathAccum >= offPathInterval)
             local needsProx = (proxAccum >= 1.0)
             local pos = nil
             local onTaxi = nil

@@ -1656,7 +1656,7 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
         if CR.EventBus and CR.EventBus._inDispatchPlan == true then
             return true
         end
-        local canSync, syncBudget = sched:AcquireSlice("terrain", math.min(2.0, self.BUDGET_MS))
+        local canSync, syncBudget = sched:AcquireSlice("terrain", self:GetSliceBudget("terrain", math.min(2.0, self.BUDGET_MS)))
         if canSync then
             self:StepActiveJob(syncBudget)
         end
@@ -2428,7 +2428,7 @@ function TerrainPathfinder:RequestOverlayPath(fromPos, toPos, snapshot, onReady)
             local sched = CR.BackgroundScheduler
             if sched and sched._onUpdateActive and sched.AcquireSlice then
                 if not (CR.EventBus and CR.EventBus._inDispatchPlan == true) then
-                    local canSync, syncBudget = sched:AcquireSlice("terrain", math.min(2.0, self.BUDGET_MS))
+                    local canSync, syncBudget = sched:AcquireSlice("terrain", self:GetSliceBudget("terrain", math.min(2.0, self.BUDGET_MS)))
                     if canSync then
                         self:StepBranchJob(syncBudget)
                     end
@@ -2468,7 +2468,9 @@ function TerrainPathfinder:CheckOverlayOffPath(wPlayer, snapshot)
                 return false
             end
         end
-        needReplan = (not self.activeOverlayFrom) or (Dist2D(wPlayer, self.activeOverlayFrom) >= 25)
+        local hfOv = (CR.BackgroundScheduler and CR.BackgroundScheduler.GetHeadroomFactor and CR.BackgroundScheduler:GetHeadroomFactor()) or 0
+        local minOvMove = (hfOv > 0) and 15 or 25
+        needReplan = (not self.activeOverlayFrom) or (Dist2D(wPlayer, self.activeOverlayFrom) >= minOvMove)
     end
     if not needReplan then
         return false
@@ -2549,8 +2551,11 @@ function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
         and not (self.activeBranchJob and self.activeBranchJob.area ~= nil)
     then
         local nowB = (_G.GetTime and _G.GetTime()) or 0
-        if (not self._lastBranchReplanAt or nowB == 0 or (nowB - self._lastBranchReplanAt) >= 2.5)
-            and Dist2D(wPlayer, self._lastBranchFrom) >= 45
+        local hfB = (CR.BackgroundScheduler and CR.BackgroundScheduler.GetHeadroomFactor and CR.BackgroundScheduler:GetHeadroomFactor()) or 0
+        local branchCd = (hfB > 0) and 1.5 or 2.5
+        local branchDist = (hfB > 0) and 30 or 45
+        if (not self._lastBranchReplanAt or nowB == 0 or (nowB - self._lastBranchReplanAt) >= branchCd)
+            and Dist2D(wPlayer, self._lastBranchFrom) >= branchDist
         then
             self._lastBranchReplanAt = nowB
             self:RequestSecondaryBranchPaths(wPlayer, self._lastBranchAreas, snapshot, self._lastBranchOnReady)
@@ -2762,6 +2767,14 @@ function TerrainPathfinder:ResolveElevationDelta(fromPos, toPos, path, noSyncEng
     return nil, dz
 end
 
+function TerrainPathfinder:GetSliceBudget(kind, baseBudget)
+    local sched = CR.BackgroundScheduler
+    if sched and sched.GetAdaptiveBudgetMs then
+        return sched:GetAdaptiveBudgetMs(kind, baseBudget)
+    end
+    return baseBudget
+end
+
 TerrainPathfinder._origMeasureFn = TerrainPathfinder.MeasureGeodesicWalkYards
 TerrainPathfinder._origRequestOverlayFn = TerrainPathfinder.RequestOverlayPath
 
@@ -2771,18 +2784,36 @@ if _G.CreateFrame then
         f:SetScript("OnUpdate", function()
             local sched = CR.BackgroundScheduler
             if TerrainPathfinder.activeJob then
-                local canRun, effBudget = true, TerrainPathfinder.BUDGET_MS
+                local wantMain = TerrainPathfinder:GetSliceBudget("terrain", TerrainPathfinder.BUDGET_MS)
+                local canRun, effBudget = true, wantMain
                 if sched and sched.AcquireSlice then
-                    canRun, effBudget = sched:AcquireSlice("terrain", TerrainPathfinder.BUDGET_MS)
+                    canRun, effBudget = sched:AcquireSlice("terrain", wantMain)
                 end
                 if canRun then
+                    local tStart = ClockMs()
                     TerrainPathfinder:StepActiveJob(effBudget)
+                    -- Same-frame remaining-budget spillover (yellow -> blue) when CPU headroom exists
+                    if not TerrainPathfinder.activeJob
+                        and (TerrainPathfinder.activeBranchJob or #TerrainPathfinder.branchQueue > 0)
+                        and sched and sched.GetHeadroomFactor and sched:GetHeadroomFactor() > 0
+                    then
+                        local rem = effBudget - (ClockMs() - tStart)
+                        if rem >= 1.0 then
+                            local isOverlayNext = (TerrainPathfinder.activeBranchJob and TerrainPathfinder.activeBranchJob.isOverlay == true)
+                                or (TerrainPathfinder.branchQueue[1] and TerrainPathfinder.branchQueue[1].isOverlay == true)
+                            local wantKind = isOverlayNext and "terrain" or "terrain_branch"
+                            local wantBase = isOverlayNext and TerrainPathfinder.BUDGET_MS or TerrainPathfinder.BRANCH_BUDGET_MS
+                            local wantBranch = TerrainPathfinder:GetSliceBudget(wantKind, wantBase)
+                            TerrainPathfinder:StepBranchJob(math.min(rem, wantBranch))
+                        end
+                    end
                 end
             elseif TerrainPathfinder.activeBranchJob or #TerrainPathfinder.branchQueue > 0 then
                 local isOverlayNext = (TerrainPathfinder.activeBranchJob and TerrainPathfinder.activeBranchJob.isOverlay == true)
                     or (TerrainPathfinder.branchQueue[1] and TerrainPathfinder.branchQueue[1].isOverlay == true)
                 local wantKind = isOverlayNext and "terrain" or "terrain_branch"
-                local wantBudget = isOverlayNext and TerrainPathfinder.BUDGET_MS or TerrainPathfinder.BRANCH_BUDGET_MS
+                local wantBase = isOverlayNext and TerrainPathfinder.BUDGET_MS or TerrainPathfinder.BRANCH_BUDGET_MS
+                local wantBudget = TerrainPathfinder:GetSliceBudget(wantKind, wantBase)
                 local canRun, effBudget = true, wantBudget
                 if sched and sched.AcquireSlice then
                     canRun, effBudget = sched:AcquireSlice(wantKind, wantBudget)

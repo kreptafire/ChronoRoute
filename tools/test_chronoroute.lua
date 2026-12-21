@@ -35123,6 +35123,8 @@ do
         CR_TEST_CLEANROOM = true,
     }
     local leakedGlobals = {}
+    local savedSched215 = CR.BackgroundScheduler
+    local savedML215 = CR.Navigation and CR.Navigation.MapLines
     local cleanEnv = setmetatable({
         GetBuildInfo = function() return "1.14.0", "1", "Jan 1", 16001 end,
         GetTime = function() return 1000 end,
@@ -35188,6 +35190,8 @@ do
     local cleanClu = cleanCR.Graph.SpatialCluster:Build(cleanCol, false)
     local cleanPlan = cleanCR.Solver.RouteSolver:Solve(cleanCol, cleanClu, cleanSnap, { mode = "auto", autoPreset = "leveling" }, cleanCR.Navigation.TravelOracle)
     assertTrue(cleanPlan and cleanPlan.orderedNodes and #cleanPlan.orderedNodes >= 1, "215.2 Clean-room solve must succeed without APR or GeodesicGraph")
+    CR.BackgroundScheduler = savedSched215
+    if savedML215 then CR.Navigation.MapLines = savedML215 end
 end
 
 print("[Test 216] Precomputed CSR POI + travel-point geodesic distance table (zero leaks, hits, CNH1 parity)")
@@ -37362,6 +37366,153 @@ do
     _G.IsIndoors = savedInd228
     _G.GetSubZoneText = savedSZ228
     tp._trackedZ = savedTrackZ228
+end
+
+print("[Test 229] Yellow/blue geometry-safe corner smoothing & CPU-headroom adaptive route updates")
+do
+    local CR = _G.ChronoRoute
+    local ml = assert(CR.Navigation.MapLines, "MapLines required")
+    local sched = assert(CR.BackgroundScheduler, "BackgroundScheduler required")
+    local savedInCombat229 = _G.InCombatLockdown
+    local savedRefresh229 = ml.RefreshNow
+    local savedRaw229, savedSmooth229, savedSmoothW229 = ml.rawPoints, ml.smoothPoints, ml.smoothWorldPoints
+    local savedOv229, savedOvKind229, savedOvMarker229, savedOvArea229 = ml.overlayPoints, ml.overlayKind, ml.overlayMarker, ml.overlayArea
+    local savedKind229, savedSup229, savedTravel229 = ml.routeKind, ml.suppressed, ml.isTravelPhase
+    ml.RefreshNow = function() end
+
+    local function PointToPolyDist2D(px, py, poly)
+        local best = math.huge
+        for i = 1, #poly - 1 do
+            local ax, ay = poly[i].x, poly[i].y
+            local bx, by = poly[i + 1].x, poly[i + 1].y
+            local dx, dy = bx - ax, by - ay
+            local lenSq = dx * dx + dy * dy
+            local t = (lenSq > 0) and (((px - ax) * dx + (py - ay) * dy) / lenSq) or 0
+            if t < 0 then t = 0 elseif t > 1 then t = 1 end
+            local cx, cy = ax + dx * t, ay + dy * t
+            local d = math.sqrt((px - cx) ^ 2 + (py - cy) ^ 2)
+            if d < best then best = d end
+        end
+        return best
+    end
+
+    -- 229.1 Yellow long-route smoothing (n >= 24) with sagitta clamp <= 1.40 yd & exact endpoints
+    local longRoute = {}
+    local cx, cy = 0, 0
+    for i = 1, 30 do
+        longRoute[i] = { x = cx, y = cy, instanceID = 0 }
+        if i % 3 == 0 then
+            cy = cy + 25
+        else
+            cx = cx + 25
+        end
+    end
+    ml:SetRoute(longRoute, false, false, "walk")
+    assertTrue(#ml.smoothPoints > #ml.rawPoints, "229.1a 30-waypoint yellow route must be smoothed (#smooth > #raw)")
+    assertTrue(ml.smoothPoints[1].x == longRoute[1].x and ml.smoothPoints[1].y == longRoute[1].y, "229.1b Start endpoint preserved")
+    local lastSm = ml.smoothPoints[#ml.smoothPoints]
+    local lastRaw = longRoute[#longRoute]
+    assertTrue(lastSm.x == lastRaw.x and lastSm.y == lastRaw.y, "229.1c End endpoint preserved")
+    local maxDev = 0
+    for i = 1, #ml.smoothPoints do
+        local d = PointToPolyDist2D(ml.smoothPoints[i].x, ml.smoothPoints[i].y, longRoute)
+        if d > maxDev then maxDev = d end
+    end
+    assertTrue(maxDev > 0.05, "229.1d Smoothed corners must actually curve away from sharp vertices (maxDev=" .. string.format("%.3f", maxDev) .. ")")
+    assertTrue(maxDev <= 1.40, "229.1e Sagitta bound must keep smoothed yellow route <= 1.40 yd from raw polyline (maxDev=" .. string.format("%.3f", maxDev) .. ")")
+
+    -- 229.2 Indoor / doorway (< 3 yd), steep staircase (dz > 2.5 yd), and 150-degree hairpin safety
+    local doorPts = {
+        { x = 0, y = 0, z = 10, instanceID = 0 },
+        { x = 20, y = 0, z = 10, instanceID = 0 },
+        { x = 22.0, y = 0, z = 10, instanceID = 0 }, -- short 2.0 yd doorway segment
+        { x = 22.0, y = 2.0, z = 10, instanceID = 0 }, -- short 2.0 yd doorway turn
+        { x = 40, y = 2.0, z = 10, instanceID = 0 },
+        { x = 40, y = 14.0, z = 16.0, instanceID = 0 }, -- steep dz = 6.0 yd staircase corner
+        { x = 52, y = 14.0, z = 22.0, instanceID = 0 },
+        { x = 32, y = 19.35, z = 22.0, instanceID = 0 }, -- ~150 deg hairpin reversal (dot ~= -0.87 < -0.55)
+        { x = 52, y = 24.7, z = 22.0, instanceID = 0 },
+    }
+    local smDoor = ml:SmoothPolyline(doorPts, 4)
+    local function HasExactVertex(poly, target)
+        for i = 1, #poly do
+            if math.abs(poly[i].x - target.x) < 1e-6 and math.abs(poly[i].y - target.y) < 1e-6 then
+                return true
+            end
+        end
+        return false
+    end
+    assertTrue(HasExactVertex(smDoor, doorPts[3]), "229.2a Short doorway entry vertex preserved verbatim")
+    assertTrue(HasExactVertex(smDoor, doorPts[4]), "229.2b Short doorway exit vertex preserved verbatim")
+    assertTrue(HasExactVertex(smDoor, doorPts[8]), "229.2c Sharp hairpin reversal vertex preserved verbatim")
+    -- Staircase vertex must stay within tight sagitta (<= 0.65 yd)
+    local stairDev = math.huge
+    for i = 1, #smDoor do
+        local d = math.sqrt((smDoor[i].x - doorPts[6].x) ^ 2 + (smDoor[i].y - doorPts[6].y) ^ 2)
+        if d < stairDev then stairDev = d end
+    end
+    assertTrue(stairDev <= 0.65, "229.2d Steep staircase corner stays within tight <= 0.65 yd sagitta bound (got " .. string.format("%.3f", stairDev) .. ")")
+
+    -- 229.3 Blue overlay route smoothing preserves endpoints
+    local bluePts = {
+        { x = 100, y = 100, instanceID = 0 },
+        { x = 130, y = 100, instanceID = 0 },
+        { x = 130, y = 130, instanceID = 0 },
+        { x = 160, y = 130, instanceID = 0 },
+    }
+    ml:SetOverlayRoute(bluePts, nil, "pickup_overlay", true, nil)
+    assertTrue(ml.overlayPoints ~= nil and #ml.overlayPoints > #bluePts, "229.3a Blue overlay route must be smoothed (#overlay > #input)")
+    assertTrue(ml.overlayPoints[1].x == bluePts[1].x and ml.overlayPoints[1].y == bluePts[1].y, "229.3b Blue overlay start preserved")
+    assertTrue(ml.overlayPoints[#ml.overlayPoints].x == bluePts[#bluePts].x and ml.overlayPoints[#ml.overlayPoints].y == bluePts[#bluePts].y, "229.3c Blue overlay end preserved")
+
+    -- 229.4 BackgroundScheduler CPU headroom scaling & safety guards
+    _G.InCombatLockdown = function() return false end
+    sched:Reset()
+    for _ = 1, 10 do
+        sched:OnFrame(0.0069)
+    end
+    local hf144 = sched:GetHeadroomFactor()
+    assertTrue(hf144 > 0.8, "229.4a Steady 144 FPS OOC must report high headroom (>0.8, got " .. string.format("%.2f", hf144) .. ")")
+    local tBud144 = sched:GetAdaptiveBudgetMs("terrain", 2.5)
+    local bBud144 = sched:GetAdaptiveBudgetMs("terrain_branch", 1.5)
+    assertTrue(tBud144 > 4.5 and tBud144 <= 6.0, "229.4b 144 FPS terrain budget boosts into (4.5, 6.0] ms (got " .. string.format("%.2f", tBud144) .. ")")
+    assertTrue(bBud144 > 2.5 and bBud144 <= 3.5, "229.4c 144 FPS branch budget boosts into (2.5, 3.5] ms (got " .. string.format("%.2f", bBud144) .. ")")
+    assertEq(sched:GetNextDelay(), 0.002, "229.4d 144 FPS headroom reduces next delay to 0.002s")
+    local okF1 = sched:AcquireSlice("terrain", tBud144, 100.0)
+    sched:OnFrame(0.0069)
+    local okF2 = sched:AcquireSlice("terrain", tBud144, 100.0069)
+    assertTrue(okF1 and okF2, "229.4e Consecutive 6.9ms frames both acquire slices without skipping")
+
+    -- 229.5 MapLines adaptive refresh interval with headroom, baseline, and combat
+    assertEq(ml:GetEffectiveUpdateInterval(), 0.033, "229.5a MapLines update interval speeds up to 0.033s with headroom OOC")
+
+    -- Steady 60 FPS VSync
+    sched:Reset()
+    for _ = 1, 12 do
+        sched:OnFrame(0.0166)
+    end
+    assertEq(sched:GetHeadroomFactor(), 0.35, "229.4f Steady 60 FPS VSync OOC gets gentle 0.35 headroom boost")
+    assertTrue(sched:GetAdaptiveBudgetMs("terrain", 2.5) > 2.5, "229.4g 60 FPS VSync terrain budget exceeds baseline 2.5ms")
+    sched:OnFrame(0.020)
+    assertEq(sched:GetHeadroomFactor(), 0, "229.4h Single 20ms frame resets headroom immediately to 0")
+    assertEq(sched:GetAdaptiveBudgetMs("terrain", 2.5), 2.5, "229.4i Dropped frame restores baseline 2.5ms terrain budget")
+    assertEq(ml:GetEffectiveUpdateInterval(), 0.066, "229.5b MapLines update interval falls back to 0.066s without headroom")
+
+    -- Combat lock
+    _G.InCombatLockdown = function() return true end
+    sched:OnFrame(0.0069)
+    assertEq(sched:GetHeadroomFactor(), 0, "229.4j Combat lockdown forces headroom to 0")
+    local cBud229 = sched:GetAdaptiveBudgetMs("terrain", 2.5)
+    assertTrue(cBud229 <= 0.25 + 1e-6, "229.4k Combat terrain budget capped <= 0.25ms (got " .. tostring(cBud229) .. ")")
+    assertEq(ml:GetEffectiveUpdateInterval(), 0.10, "229.5c MapLines update interval throttles to 0.10s in combat")
+
+    -- Restore
+    sched:Reset()
+    _G.InCombatLockdown = savedInCombat229
+    ml.RefreshNow = savedRefresh229
+    ml.rawPoints, ml.smoothPoints, ml.smoothWorldPoints = savedRaw229, savedSmooth229, savedSmoothW229
+    ml.overlayPoints, ml.overlayKind, ml.overlayMarker, ml.overlayArea = savedOv229, savedOvKind229, savedOvMarker229, savedOvArea229
+    ml.routeKind, ml.suppressed, ml.isTravelPhase = savedKind229, savedSup229, savedTravel229
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

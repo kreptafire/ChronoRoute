@@ -156,18 +156,13 @@ function MapLines:EndBatch(deferIfBusy)
     end
 end
 
-local function CatmullRomPoint(p0, p1, p2, p3, t)
-    local t2 = t * t
-    local t3 = t2 * t
-    return 0.5 * (
-        (2 * p1)
-        + (-p0 + p2) * t
-        + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2
-        + (-p0 + 3 * p1 - 3 * p2 + p3) * t3
-    )
+local function Clamp(v, lo, hi)
+    if v < lo then return lo end
+    if v > hi then return hi end
+    return v
 end
 
---- Produces a smooth Catmull-Rom curve through polyline points.
+--- Produces a geometry-safe smoothed polyline using sagitta- and chord-clamped quadratic Bezier corner rounding.
 function MapLines:SmoothPolyline(points, subdivisions)
     if type(points) ~= "table" or #points <= 2 then
         return points or {}
@@ -176,30 +171,114 @@ function MapLines:SmoothPolyline(points, subdivisions)
     if subdivisions <= 1 then
         return points
     end
-    local out = {}
     local n = #points
-    for i = 1, n - 1 do
-        local p0 = points[math.max(1, i - 1)]
+    local out = { points[1] }
+    for i = 2, n - 1 do
+        local p0 = points[i - 1]
         local p1 = points[i]
         local p2 = points[i + 1]
-        local p3 = points[math.min(n, i + 2)]
-        local steps = (i == n - 1) and subdivisions or (subdivisions - 1)
-        for s = 0, steps do
-            local t = s / subdivisions
-            local pt = {
-                x = CatmullRomPoint(p0.x, p1.x, p2.x, p3.x, t),
-                y = CatmullRomPoint(p0.y, p1.y, p2.y, p3.y, t),
-                uiMapID = t < 0.5 and p1.uiMapID or p2.uiMapID,
-                instanceID = p1.instanceID or 1,
-            }
-            if p1.uiMapID and p2.uiMapID and p1.uiMapID == p2.uiMapID and p1.mapX and p2.mapX then
-                pt.mapX = CatmullRomPoint(p0.mapX or p1.mapX, p1.mapX, p2.mapX, p3.mapX or p2.mapX, t)
-                pt.mapY = CatmullRomPoint(p0.mapY or p1.mapY, p1.mapY, p2.mapY, p3.mapY or p2.mapY, t)
+        if type(p0) ~= "table" or type(p1) ~= "table" or type(p2) ~= "table"
+            or type(p0.x) ~= "number" or type(p0.y) ~= "number"
+            or type(p1.x) ~= "number" or type(p1.y) ~= "number"
+            or type(p2.x) ~= "number" or type(p2.y) ~= "number"
+            or p0.instanceID ~= p1.instanceID or p2.instanceID ~= p1.instanceID
+        then
+            out[#out + 1] = p1
+        else
+            local isMapPct = (p1.coordSpace == "map")
+                or (p1.uiMapID ~= nil and math.abs(p1.x or 0) <= 100 and math.abs(p1.y or 0) <= 100 and p1.mapX == nil)
+            local minSeg = isMapPct and 0.15 or 3.0
+            local tightThresh = isMapPct and 0.45 or 9.0
+            local maxCut = isMapPct and 0.60 or 8.5
+            local tightMaxCut = isMapPct and 0.25 or 3.5
+            local maxSag = isMapPct and 0.10 or 1.35
+            local tightSag = isMapPct and 0.05 or 0.60
+            local minCut = isMapPct and 0.04 or 0.8
+
+            local dx1 = p1.x - p0.x
+            local dy1 = p1.y - p0.y
+            local L1 = math.sqrt(dx1 * dx1 + dy1 * dy1)
+            local dx2 = p2.x - p1.x
+            local dy2 = p2.y - p1.y
+            local L2 = math.sqrt(dx2 * dx2 + dy2 * dy2)
+            if L1 < minSeg or L2 < minSeg then
+                out[#out + 1] = p1
+            else
+                local u1x, u1y = dx1 / L1, dy1 / L1
+                local u2x, u2y = dx2 / L2, dy2 / L2
+                local dot = Clamp(u1x * u2x + u1y * u2y, -1.0, 1.0)
+                if dot > 0.996 or dot < -0.55 then
+                    out[#out + 1] = p1
+                else
+                    local sinHalf = math.sqrt(math.max(0, (1.0 - dot) * 0.5))
+                    local isTight = (math.min(L1, L2) < tightThresh)
+                        or (type(p0.z) == "number" and type(p1.z) == "number" and math.abs(p1.z - p0.z) > 2.5)
+                        or (type(p1.z) == "number" and type(p2.z) == "number" and math.abs(p2.z - p1.z) > 2.5)
+                    local sagCap = isTight and tightSag or maxSag
+                    local cutCap = isTight and tightMaxCut or maxCut
+                    local dSag = (2.0 * sagCap) / math.max(0.12, sinHalf)
+                    local d = math.min(cutCap, 0.32 * L1, 0.32 * L2, dSag)
+                    if d < minCut then
+                        out[#out + 1] = p1
+                    else
+                        local f1 = d / L1
+                        local f2 = d / L2
+                        local q1x = p1.x - u1x * d
+                        local q1y = p1.y - u1y * d
+                        local q2x = p1.x + u2x * d
+                        local q2y = p1.y + u2y * d
+                        local hasZ = (type(p0.z) == "number" and type(p1.z) == "number" and type(p2.z) == "number")
+                        local q1z = hasZ and (p1.z + (p0.z - p1.z) * f1) or p1.z
+                        local q2z = hasZ and (p1.z + (p2.z - p1.z) * f2) or p1.z
+                        local hasMap = (p1.uiMapID ~= nil and p0.uiMapID == p1.uiMapID and p2.uiMapID == p1.uiMapID
+                            and type(p0.mapX) == "number" and type(p1.mapX) == "number" and type(p2.mapX) == "number"
+                            and type(p0.mapY) == "number" and type(p1.mapY) == "number" and type(p2.mapY) == "number")
+                        local q1mx, q1my, q2mx, q2my
+                        if hasMap then
+                            q1mx = p1.mapX + (p0.mapX - p1.mapX) * f1
+                            q1my = p1.mapY + (p0.mapY - p1.mapY) * f1
+                            q2mx = p1.mapX + (p2.mapX - p1.mapX) * f2
+                            q2my = p1.mapY + (p2.mapY - p1.mapY) * f2
+                        end
+                        local steps = math.min(subdivisions, (d >= (isMapPct and 0.30 or 5.0)) and 4 or ((d >= (isMapPct and 0.14 or 2.2)) and 3 or 2))
+                        for s = 0, steps do
+                            local t = s / steps
+                            local om = 1.0 - t
+                            local w0 = om * om
+                            local w1 = 2.0 * om * t
+                            local w2 = t * t
+                            local pt = {
+                                x = w0 * q1x + w1 * p1.x + w2 * q2x,
+                                y = w0 * q1y + w1 * p1.y + w2 * q2y,
+                                z = hasZ and (w0 * q1z + w1 * p1.z + w2 * q2z) or p1.z,
+                                uiMapID = p1.uiMapID,
+                                instanceID = p1.instanceID or 1,
+                                coordSpace = p1.coordSpace,
+                            }
+                            if hasMap then
+                                pt.mapX = w0 * q1mx + w1 * p1.mapX + w2 * q2mx
+                                pt.mapY = w0 * q1my + w1 * p1.mapY + w2 * q2my
+                            end
+                            out[#out + 1] = pt
+                        end
+                    end
+                end
             end
-            out[#out + 1] = pt
         end
     end
+    out[#out + 1] = points[n]
     return out
+end
+
+function MapLines:GetEffectiveUpdateInterval()
+    if _G.InCombatLockdown and _G.InCombatLockdown() == true then
+        return 0.10
+    end
+    local sched = CR.BackgroundScheduler
+    if sched and sched.GetHeadroomFactor and sched:GetHeadroomFactor() >= 0.25 then
+        return 0.033
+    end
+    return self.UPDATE_INTERVAL or 0.066
 end
 
 local function PreResolveWorldList(pts)
@@ -217,7 +296,7 @@ function MapLines:SetRoute(points, suppressed, isTravelPhase, routeKind)
     self.routeKind = routeKind or "walk"
     local n = #self.rawPoints
     local isDashed = self:GetRouteStyle(self.routeKind).dashed == true
-    local sub = (isDashed or n >= 24) and 1 or (n >= 12 and 2 or 4)
+    local sub = isDashed and 1 or (n >= 80 and 2 or (n >= 40 and 3 or 4))
     self.smoothPoints = self:SmoothPolyline(self.rawPoints, sub)
     self.smoothWorldPoints = PreResolveWorldList(self.smoothPoints)
     self.suppressed = suppressed == true
@@ -274,7 +353,8 @@ end
 function MapLines:SetOverlayRoute(points, marker, styleKind, skipRefresh, overlayArea)
     local hasPts = (type(points) == "table" and #points >= 2)
     self.overlayKind = styleKind or "pickup_overlay"
-    self.overlayPoints = hasPts and PreResolveWorldList(points) or nil
+    local ovPts = (hasPts and #points >= 3) and self:SmoothPolyline(points, (#points >= 60) and 2 or 3) or points
+    self.overlayPoints = hasPts and PreResolveWorldList(ovPts) or nil
     self.overlayMarker = marker
     if type(overlayArea) == "table" and type(overlayArea.outline) == "table" and #overlayArea.outline >= 3 then
         overlayArea._worldOutline = PreResolveWorldList(overlayArea.outline)
@@ -2958,8 +3038,9 @@ function MapLines:RefreshNow()
         end
     end
     local rev = self._revision or 0
-    local pxKey = pos and IsSafeNumber(pos.x) and math.floor(pos.x / 2.0 + 0.5) or 0
-    local pyKey = pos and IsSafeNumber(pos.y) and math.floor(pos.y / 2.0 + 0.5) or 0
+    local quant = (self.GetEffectiveUpdateInterval and self:GetEffectiveUpdateInterval() <= 0.04) and 1.0 or 2.0
+    local pxKey = pos and IsSafeNumber(pos.x) and math.floor(pos.x / quant + 0.5) or 0
+    local pyKey = pos and IsSafeNumber(pos.y) and math.floor(pos.y / quant + 0.5) or 0
     if self._lastRefreshKey == true
         and self._lkRev == rev and self._lkPx == pxKey and self._lkPy == pyKey and self._lkFacing == facing
         and self._lkWmShown == wmShown and self._lkWmMap == wmMap and self._lkWmScaleQ == wmScaleQ
@@ -3819,7 +3900,8 @@ if _G.CreateFrame then
     local accum = 0
     f:SetScript("OnUpdate", function(_, elapsed)
         accum = accum + (elapsed or 0)
-        if accum < MapLines.UPDATE_INTERVAL then return end
+        local interval = MapLines.GetEffectiveUpdateInterval and MapLines:GetEffectiveUpdateInterval() or MapLines.UPDATE_INTERVAL
+        if accum < interval then return end
         accum = 0
         MapLines:RefreshNow()
         MapLines:UpdateAreaTooltip()
