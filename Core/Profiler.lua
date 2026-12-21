@@ -12,6 +12,10 @@ Profiler.MAX_SPIKES = 40
 Profiler.MAX_EVENTS = 40
 Profiler.MAX_TIMELINE = 60
 Profiler._lastLiveAlertAt = 0
+Profiler._sessionStartedAt = nil
+Profiler._sessionStats = {}
+Profiler._sessionSpikes = {}
+Profiler._lastSolveSummary = nil
 
 local ClockMs = CR.ClockMs
 
@@ -82,6 +86,26 @@ function Profiler:Reset()
     store.recentSpikes = {}
     store.recentEvents = {}
     store.memTimeline = {}
+    self._sessionStats = {}
+    self._sessionSpikes = {}
+    self._sessionStartedAt = NowTime()
+    self._lastSolveSummary = nil
+end
+
+function Profiler:RecordSolveSummary(summary)
+    if type(summary) ~= "table" or not self:IsEnabled() then return end
+    self._lastSolveSummary = {
+        t = Round1(NowTime()),
+        isInitial = (summary.isInitial == true),
+        wallMs = Round1(summary.wallMs or 0),
+        cpuMs = Round1(summary.cpuMs or 0),
+        slices = summary.slices or 0,
+        steps = summary.steps or 0,
+        graphMs = Round1(summary.graphMs or 0),
+        collapseMs = Round1(summary.collapseMs or 0),
+        clusterMs = Round1(summary.clusterMs or 0),
+        frameEmaMs = Round2(summary.frameEmaMs or 0),
+    }
 end
 
 function Profiler:IncCounter(name, delta)
@@ -195,11 +219,32 @@ function Profiler:End(label, t0, m0, detail)
         end
     end
 
+    if not self._sessionStartedAt then
+        self._sessionStartedAt = NowTime()
+    end
+    local sStats = self._sessionStats
+    if not sStats then
+        sStats = {}
+        self._sessionStats = sStats
+    end
+    local sst = sStats[label]
+    if not sst then
+        sst = { calls = 0, totalMs = 0, maxMs = 0, lastMs = 0, totalKB = 0, maxKB = 0 }
+        sStats[label] = sst
+    end
+    sst.calls = sst.calls + 1
+    sst.totalMs = Round2(sst.totalMs + ms)
+    sst.lastMs = Round2(ms)
+    if ms > sst.maxMs then sst.maxMs = Round2(ms) end
+    if kb > 0 then
+        sst.totalKB = Round1(sst.totalKB + kb)
+        if kb > sst.maxKB then sst.maxKB = Round1(kb) end
+    end
+
     if ms >= self.SPIKE_THRESHOLD_MS then
         local inCombat = InCombatNow()
         local curKB = m0 and Round1(m0 + kb) or 0
-        local spikes = store.recentSpikes
-        spikes[#spikes + 1] = {
+        local spEntry = {
             t = Round1(NowTime()),
             label = label,
             ms = Round2(ms),
@@ -208,8 +253,19 @@ function Profiler:End(label, t0, m0, detail)
             inCombat = inCombat,
             detail = detail,
         }
+        local spikes = store.recentSpikes
+        spikes[#spikes + 1] = spEntry
         while #spikes > self.MAX_SPIKES do
             table.remove(spikes, 1)
+        end
+        local sSpikes = self._sessionSpikes
+        if not sSpikes then
+            sSpikes = {}
+            self._sessionSpikes = sSpikes
+        end
+        sSpikes[#sSpikes + 1] = spEntry
+        while #sSpikes > self.MAX_SPIKES do
+            table.remove(sSpikes, 1)
         end
         if ms >= self.LIVE_ALERT_THRESHOLD_MS
             and CR.Config and CR.Config.Get
@@ -360,4 +416,140 @@ function Profiler:PrintSummary(printFn, section)
                 sp.detail and (" [" .. tostring(sp.detail) .. "]") or ""))
         end
     end
+end
+
+local function AppendSortedStats(lines, statsTbl, maxShow, sortByTotal)
+    local list = {}
+    for label, st in pairs(statsTbl or {}) do
+        list[#list + 1] = { label = label, st = st }
+    end
+    table.sort(list, function(a, b)
+        if sortByTotal and (a.st.totalMs or 0) ~= (b.st.totalMs or 0) then
+            return (a.st.totalMs or 0) > (b.st.totalMs or 0)
+        end
+        if (a.st.maxMs or 0) ~= (b.st.maxMs or 0) then
+            return (a.st.maxMs or 0) > (b.st.maxMs or 0)
+        end
+        return a.label < b.label
+    end)
+    if #list == 0 then
+        lines[#lines + 1] = "  (none recorded)"
+        return
+    end
+    for i = 1, math.min(#list, maxShow or 20) do
+        local item = list[i]
+        local st = item.st
+        local avg = (st.calls and st.calls > 0) and (st.totalMs / st.calls) or 0
+        lines[#lines + 1] = string.format("  %-34s total=%8.1fms  max=%7.2fms  avg=%5.2fms  calls=%d",
+            tostring(item.label), st.totalMs or 0, st.maxMs or 0, avg, st.calls or 0)
+    end
+end
+
+function Profiler:BuildLogText(includeAllTime)
+    local showAll = (includeAllTime ~= false)
+    local store = self:EnsureStore()
+    local curMemKB = Round1(MemKB() or 0)
+    local sched = CR.BackgroundScheduler
+    local now = NowTime()
+    local sessAge = self._sessionStartedAt and math.max(0, now - self._sessionStartedAt) or 0
+    local emaMs = (sched and tonumber(sched.emaFrameMs)) or 0
+    local estFps = (emaMs > 0.1) and (1000 / emaMs) or 0
+    local spiking = (sched and sched.IsFrameSpiking and sched:IsFrameSpiking()) == true
+    local headroom = (sched and sched.GetHeadroomFactor and sched:GetHeadroomFactor()) or 0
+
+    local lines = {}
+    lines[#lines + 1] = string.format("=== ChronoRoute Performance Log (v%s) ===", tostring(CR.VERSION or "dev"))
+    lines[#lines + 1] = string.format("Enabled: %s | Session age: %.0fs | Heap: %.1f MB | Frame EMA: %.2fms (~%.0f FPS) | Spiking: %s | Headroom: %.2f",
+        tostring(self:IsEnabled()), sessAge, curMemKB / 1024, emaMs, estFps, tostring(spiking), headroom)
+
+    local ls = self._lastSolveSummary
+    if ls then
+        lines[#lines + 1] = string.format("Last Solve (%s): wall=%.1fms cpu=%.1fms slices=%d steps=%d | graph=%.1fms collapse=%.1fms cluster=%.1fms (EMA %.2fms)",
+            ls.isInitial and "INITIAL" or "RECALC",
+            ls.wallMs or 0, ls.cpuMs or 0, ls.slices or 0, ls.steps or 0,
+            ls.graphMs or 0, ls.collapseMs or 0, ls.clusterMs or 0, ls.frameEmaMs or 0)
+    else
+        lines[#lines + 1] = "Last Solve: (none this session)"
+    end
+
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "--- Current Session Top Functions (by totalMs) ---"
+    AppendSortedStats(lines, self._sessionStats, 20, true)
+
+    lines[#lines + 1] = ""
+    local sSpikes = self._sessionSpikes or {}
+    lines[#lines + 1] = string.format("--- Current Session Spikes >= %.1fms (%d recorded, last 20) ---", self.SPIKE_THRESHOLD_MS, #sSpikes)
+    if #sSpikes == 0 then
+        lines[#lines + 1] = "  (none this session)"
+    else
+        for i = math.max(1, #sSpikes - 19), #sSpikes do
+            local sp = sSpikes[i]
+            lines[#lines + 1] = string.format("  t=%.1f  %s%s = %.2fms%s",
+                sp.t or 0, tostring(sp.label), sp.inCombat and "[C]" or "",
+                sp.ms or 0, sp.detail and (" [" .. tostring(sp.detail) .. "]") or "")
+        end
+    end
+
+    if showAll then
+        lines[#lines + 1] = ""
+        lines[#lines + 1] = "--- All-Time Cumulative Top Functions (since Reset Stats) ---"
+        AppendSortedStats(lines, store.stats, 20, true)
+    end
+
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "--- Counters ---"
+    local cntKeys = {}
+    for k in pairs(store.counters or {}) do cntKeys[#cntKeys + 1] = k end
+    table.sort(cntKeys)
+    if #cntKeys == 0 then
+        lines[#lines + 1] = "  (none)"
+    else
+        for _, k in ipairs(cntKeys) do
+            lines[#lines + 1] = string.format("  %s = %s", k, tostring(store.counters[k]))
+        end
+    end
+
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = "--- Cache Sizes ---"
+    local c = self:CollectCacheSizes()
+    if c.oracle then
+        lines[#lines + 1] = string.format("  TravelOracle: apsp=%d est=%d geoWalk=%d flightCtx=%d",
+            c.oracle.apsp or 0, c.oracle.est or 0, c.oracle.geoWalk or 0, c.oracle.flightCtx or 0)
+    end
+    if c.geodesic then
+        lines[#lines + 1] = string.format("  GeodesicGraph: memo=%d", c.geodesic.memo or 0)
+    end
+    if c.terrain then
+        lines[#lines + 1] = string.format("  TerrainPathfinder: paths=%d heights=%d mobOvr=%d branchQ=%d",
+            c.terrain.paths or 0, c.terrain.heights or 0, c.terrain.mobOverrides or 0, c.terrain.branchQueue or 0)
+    end
+    if c.guidance then
+        lines[#lines + 1] = string.format("  Guidance: entity=%d quest=%d reqSrc=%d itemSrc=%d",
+            c.guidance.entitySpawn or 0, c.guidance.questSpawn or 0, c.guidance.reqSource or 0, c.guidance.itemSource or 0)
+    end
+    if c.maplines then
+        lines[#lines + 1] = string.format("  MapLines: pooledWidgets=%d", c.maplines.pooledWidgets or 0)
+    end
+
+    local tl = store.memTimeline or {}
+    lines[#lines + 1] = ""
+    lines[#lines + 1] = string.format("--- Memory Timeline (last 10 of %d) ---", #tl)
+    if #tl == 0 then
+        lines[#lines + 1] = "  (none)"
+    else
+        if #tl >= 2 then
+            local first, last = tl[1], tl[#tl]
+            lines[#lines + 1] = string.format("  Drift: %.1fMB -> %.1fMB (%+.1fMB over %.0fs)",
+                (first.memKB or 0) / 1024, (last.memKB or 0) / 1024,
+                ((last.memKB or 0) - (first.memKB or 0)) / 1024,
+                math.max(0, (last.t or 0) - (first.t or 0)))
+        end
+        for i = math.max(1, #tl - 9), #tl do
+            local m = tl[i]
+            lines[#lines + 1] = string.format("  t=%.1f  heap=%.1fMB  ema=%.2fms  [%s]",
+                m.t or 0, (m.memKB or 0) / 1024, m.frameEmaMs or 0, tostring(m.reason or "periodic"))
+        end
+    end
+
+    return table.concat(lines, "\n")
 end

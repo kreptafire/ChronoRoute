@@ -322,6 +322,9 @@ function InfoPopups:HideAllExcept(keepKind)
     if keepKind ~= "class_quest" and self.classQuestFrame and self.classQuestFrame.Hide then
         self.classQuestFrame:Hide()
     end
+    if keepKind ~= "perf_log" and self.perfLogFrame and self.perfLogFrame.Hide then
+        self.perfLogFrame:Hide()
+    end
 end
 
 function InfoPopups:HideAll()
@@ -1813,4 +1816,140 @@ function InfoPopups:ToggleClassQuestPopup(list)
         return false
     end
     return self:ShowClassQuestPopup(list)
+end
+
+-- ==========================================================================
+-- 7. Performance Log Popup (Scrollable, Copyable)
+-- ==========================================================================
+
+function InfoPopups:EnsurePerfLogPopup()
+    if self.perfLogFrame or not _G.CreateFrame or not _G.UIParent then
+        return self.perfLogFrame
+    end
+    local f = CreateShellFrame("ChronoRoutePerfLogPopup", "ChronoRoute — Performance Log", 560, 440)
+    if not f then return nil end
+
+    local hint = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    hint:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -34)
+    hint:SetPoint("TOPRIGHT", f, "TOPRIGHT", -16, -34)
+    if hint.SetJustifyH then hint:SetJustifyH("LEFT") end
+    hint:SetText("Click Highlight All, then press Ctrl+C to copy. Session stats reset on /reload.")
+    f.hint = hint
+
+    local scroll = _G.CreateFrame("ScrollFrame", "ChronoRoutePerfLogScroll", f, "UIPanelScrollFrameTemplate")
+    scroll:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -56)
+    scroll:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -34, 48)
+    f.scroll = scroll
+
+    local editBox = _G.CreateFrame("EditBox", "ChronoRoutePerfLogEditBox", scroll)
+    if editBox.SetMultiLine then editBox:SetMultiLine(true) end
+    if editBox.SetAutoFocus then editBox:SetAutoFocus(false) end
+    if editBox.SetFontObject then editBox:SetFontObject("ChatFontSmall") end
+    if editBox.SetWidth then editBox:SetWidth(500) end
+    if editBox.SetHeight then editBox:SetHeight(320) end
+    if editBox.SetTextInsets then editBox:SetTextInsets(4, 4, 4, 4) end
+    if editBox.SetScript then
+        editBox:SetScript("OnEscapePressed", function(selfBox)
+            if selfBox.ClearFocus then selfBox:ClearFocus() end
+        end)
+        editBox:SetScript("OnTextChanged", function(selfBox, isUserInput)
+            if isUserInput and not selfBox._updatingText and selfBox._logText ~= nil then
+                selfBox._updatingText = true
+                selfBox:SetText(selfBox._logText)
+                selfBox._updatingText = nil
+            end
+            if scroll.UpdateScrollChildRect then
+                scroll:UpdateScrollChildRect()
+            end
+        end)
+    end
+    if scroll.SetScrollChild then
+        scroll:SetScrollChild(editBox)
+    end
+    f.editBox = editBox
+
+    local highlightBtn = _G.CreateFrame("Button", "ChronoRoutePerfLogHighlightBtn", f, "UIPanelButtonTemplate")
+    highlightBtn:SetSize(112, 24)
+    highlightBtn:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 16, 14)
+    highlightBtn:SetText("Highlight All")
+    highlightBtn:SetScript("OnClick", function()
+        if f.editBox then
+            if f.editBox.SetFocus then f.editBox:SetFocus() end
+            if f.editBox.HighlightText then f.editBox:HighlightText(0) end
+        end
+    end)
+    f.highlightBtn = highlightBtn
+
+    local refreshBtn = _G.CreateFrame("Button", "ChronoRoutePerfLogRefreshBtn", f, "UIPanelButtonTemplate")
+    refreshBtn:SetSize(88, 24)
+    refreshBtn:SetPoint("LEFT", highlightBtn, "RIGHT", 8, 0)
+    refreshBtn:SetText("Refresh")
+    refreshBtn:SetScript("OnClick", function()
+        InfoPopups:RefreshPerfLogPopup()
+    end)
+    f.refreshBtn = refreshBtn
+
+    local resetBtn = _G.CreateFrame("Button", "ChronoRoutePerfLogResetBtn", f, "UIPanelButtonTemplate")
+    resetBtn:SetSize(102, 24)
+    resetBtn:SetPoint("LEFT", refreshBtn, "RIGHT", 8, 0)
+    resetBtn:SetText("Reset Stats")
+    resetBtn:SetScript("OnClick", function()
+        if CR.Profiler and CR.Profiler.Reset then
+            CR.Profiler:Reset()
+        end
+        InfoPopups:RefreshPerfLogPopup()
+    end)
+    f.resetBtn = resetBtn
+
+    local closeBtn = _G.CreateFrame("Button", "ChronoRoutePerfLogCloseBtn", f, "UIPanelButtonTemplate")
+    closeBtn:SetSize(80, 24)
+    closeBtn:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -16, 14)
+    closeBtn:SetText("Close")
+    closeBtn:SetScript("OnClick", function()
+        if f.Hide then f:Hide() end
+    end)
+    f.closeBtn = closeBtn
+
+    self.perfLogFrame = f
+    return f
+end
+
+function InfoPopups:RefreshPerfLogPopup()
+    local f = self.perfLogFrame or self:EnsurePerfLogPopup()
+    if not f or not f.editBox then return end
+    local text = (CR.Profiler and CR.Profiler.BuildLogText) and CR.Profiler:BuildLogText(true) or "Profiler unavailable."
+    f.editBox._logText = text
+    f.editBox._updatingText = true
+    if f.editBox.SetText then
+        f.editBox:SetText(text)
+    end
+    f.editBox._updatingText = nil
+    local lineCount = 1
+    for _ in string.gmatch(text, "\n") do lineCount = lineCount + 1 end
+    if f.editBox.SetHeight then
+        f.editBox:SetHeight(math.max(320, lineCount * 14 + 24))
+    end
+    if f.scroll and f.scroll.SetVerticalScroll then
+        f.scroll:SetVerticalScroll(0)
+    end
+    if f.editBox.SetCursorPosition then
+        f.editBox:SetCursorPosition(0)
+    end
+end
+
+function InfoPopups:ShowPerfLogPopup()
+    self:HideAllExcept("perf_log")
+    local f = self:EnsurePerfLogPopup()
+    if not f then return false end
+    self:RefreshPerfLogPopup()
+    if f.Show then f:Show() end
+    return true
+end
+
+function InfoPopups:TogglePerfLogPopup()
+    if self.perfLogFrame and self.perfLogFrame.IsShown and self.perfLogFrame:IsShown() then
+        self.perfLogFrame:Hide()
+        return false
+    end
+    return self:ShowPerfLogPopup()
 end

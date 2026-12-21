@@ -10,6 +10,7 @@ TerrainPathfinder.OFF_PATH_YARDS = 45
 TerrainPathfinder.OFF_PATH_REPLAN_COOLDOWN = 1.2
 TerrainPathfinder.OFF_PATH_MIN_MOVE_YARDS = 18
 TerrainPathfinder.START_BUCKET_YARDS = 16
+TerrainPathfinder.BRANCH_START_BUCKET_YARDS = 32
 TerrainPathfinder.CACHE_MAX = 96
 TerrainPathfinder.CHECK_INTERVAL = 0.35
 TerrainPathfinder.BRANCH_BUDGET_MS = 1.5
@@ -1867,7 +1868,7 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
     local sliceBudget = budgetMs or self.BRANCH_BUDGET_MS
     local sliceStartMs = ClockMs()
     local sliceDeadline = sliceStartMs + sliceBudget
-    local maxJobsPerSlice = 8
+    local maxJobsPerSlice = 3
     local jobsDone = 0
     local prof = CR.Profiler
 
@@ -1945,10 +1946,14 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
                 isPreview = isPreview,
                 previewIdx = item.previewIdx,
                 deadline = 0,
+                cpuMs = 0,
                 co = coroutine.create(function()
                     local res = engine.Route(inst, fromArg, toArg, bOpts, work)
                     if isOverlay then
-                        if not IsUsableRouteResult(res)
+                        local function overBudget()
+                            return (bJob.cpuMs or 0) >= 35
+                        end
+                        if not IsUsableRouteResult(res) and not overBudget()
                             and not (type(res) == "table" and res.state == "unavailable" and (res.reason == "data" or res.reason == "unreachable"))
                         then
                             local hasHeightFn = type(engine.Height) == "function"
@@ -1976,6 +1981,7 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
                                     { uy * 18, -ux * 18 },
                                 }
                                 for _, off in ipairs(originOffsets) do
+                                    if overBudget() then break end
                                     work()
                                     local probeFrom = { instanceID = inst, x = fromArg.x + off[1], y = fromArg.y + off[2] }
                                     if hasSurface(probeFrom) then
@@ -1991,7 +1997,7 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
                                     end
                                 end
                             end
-                            if not IsUsableRouteResult(res) and toArg.z ~= nil then
+                            if not IsUsableRouteResult(res) and not overBudget() and toArg.z ~= nil then
                                 work()
                                 local probeTo = { instanceID = inst, x = toArg.x, y = toArg.y }
                                 local probeRes = engine.Route(inst, workFrom, probeTo, CopyRouteOpts(bOpts, probeTo, workFrom, false), work)
@@ -1999,7 +2005,7 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
                                     res = probeRes
                                 end
                             end
-                            if not IsUsableRouteResult(res) then
+                            if not IsUsableRouteResult(res) and not overBudget() then
                                 local ring1 = {
                                     { ux * 6, uy * 6 },
                                     { ux * 12, uy * 12 },
@@ -2009,6 +2015,7 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
                                     { (ux - uy) * 10, (uy + ux) * 10 },
                                 }
                                 for _, off in ipairs(ring1) do
+                                    if overBudget() then break end
                                     work()
                                     local probeTo = { instanceID = inst, x = toArg.x + off[1], y = toArg.y + off[2] }
                                     if hasSurface(probeTo) then
@@ -2020,14 +2027,13 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
                                     end
                                 end
                             end
-                            if not IsUsableRouteResult(res) then
+                            if not IsUsableRouteResult(res) and not overBudget() then
                                 local ring2 = {
                                     { 18, 0 }, { -18, 0 }, { 0, 18 }, { 0, -18 },
-                                    { 13, 13 }, { -13, 13 }, { 13, -13 }, { -13, -13 },
-                                    { 32, 0 }, { -32, 0 }, { 0, 32 }, { 0, -32 },
-                                    { 23, 23 }, { -23, 23 }, { 23, -23 }, { -23, -23 },
+                                    { 24, 24 }, { -24, 24 }, { 24, -24 }, { -24, -24 },
                                 }
                                 for _, off in ipairs(ring2) do
+                                    if overBudget() then break end
                                     work()
                                     local probeTo = { instanceID = inst, x = toArg.x + off[1], y = toArg.y + off[2] }
                                     if hasSurface(probeTo) then
@@ -2100,8 +2106,10 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
             jobsDone = jobsDone + 1
         else
             local t0, m0 = prof and prof:Begin("TerrainPathfinder:StepBranchJob")
+            local resStartMs = ClockMs()
             job.deadline = sliceDeadline
             local ok, res = coroutine.resume(job.co)
+            job.cpuMs = (job.cpuMs or 0) + math.max(0, ClockMs() - resStartMs)
             if not ok then
                 self.activeBranchJob = nil
                 jobsDone = jobsDone + 1
@@ -2219,7 +2227,7 @@ function TerrainPathfinder:RequestSecondaryBranchPaths(fromPos, areas, snapshot,
     local engine = GetEngine(inst)
     local isChronoNav = (self:GetActiveEngineName(inst) == "chrononav")
 
-    local maxAreas = math.min((CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.MAX_OBJECTIVE_AREAS) or 6, #areas)
+    local maxAreas = math.min(4, #areas)
     local queued = 0
     for idx = 2, maxAreas do
         local area = areas[idx]
@@ -2598,13 +2606,26 @@ function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
     then
         local nowB = (_G.GetTime and _G.GetTime()) or 0
         local hfB = (CR.BackgroundScheduler and CR.BackgroundScheduler.GetHeadroomFactor and CR.BackgroundScheduler:GetHeadroomFactor()) or 0
-        local branchCd = (hfB > 0) and 1.5 or 2.5
-        local branchDist = (hfB > 0) and 30 or 45
+        local branchCd = (hfB > 0) and 6.0 or 8.0
+        local branchDist = (hfB > 0) and 90 or 120
         if (not self._lastBranchReplanAt or nowB == 0 or (nowB - self._lastBranchReplanAt) >= branchCd)
             and Dist2D(wPlayer, self._lastBranchFrom) >= branchDist
         then
-            self._lastBranchReplanAt = nowB
-            self:RequestSecondaryBranchPaths(wPlayer, self._lastBranchAreas, snapshot, self._lastBranchOnReady)
+            local needBranchReplan = false
+            local maxCheck = math.min(4, #self._lastBranchAreas)
+            for bi = 2, maxCheck do
+                local ba = self._lastBranchAreas[bi]
+                if ba and (type(ba._smartBranchPath) ~= "table" or #ba._smartBranchPath < 2
+                    or self:DistanceToPolyline(wPlayer, ba._smartBranchPath) > 65)
+                then
+                    needBranchReplan = true
+                    break
+                end
+            end
+            if needBranchReplan then
+                self._lastBranchReplanAt = nowB
+                self:RequestSecondaryBranchPaths(wPlayer, self._lastBranchAreas, snapshot, self._lastBranchOnReady)
+            end
         end
     end
     if not self.activePath and self._pendingCombatRetry

@@ -1816,15 +1816,15 @@ local function finishSameTile(tile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, polyPa
     }
 end
 
-local function recoverSameTileEndpoints(tile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, rawFrom, rawTo, maxDist)
-    ensureTileComps(tile, nil)
+local function recoverSameTileEndpoints(tile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, rawFrom, rawTo, maxDist, work)
+    ensureTileComps(tile, nil, work)
     local compId = tile._compId
     local compSize = tile._compSize
     local sComp, gComp = compId[sPoly], compId[gPoly]
 
     local g2, _, gIn = findConnectedPolyNear(tile, rawTo.x, rawTo.y, rawTo.z, maxDist, function(p)
         return compId[p] == sComp
-    end)
+    end, work)
     if g2 then
         local ngx, ngy, ngz = rawTo.x, rawTo.y, gIn and interpPolyZ(tile, g2, rawTo.x, rawTo.y) or tile.cz[g2]
         if not gIn then ngx, ngy = tile.cx[g2], tile.cy[g2] end
@@ -1833,7 +1833,7 @@ local function recoverSameTileEndpoints(tile, sPoly, gPoly, sx, sy, sz, gx, gy, 
 
     local s2, _, sIn = findConnectedPolyNear(tile, rawFrom.x, rawFrom.y, rawFrom.z, maxDist, function(p)
         return compId[p] == gComp
-    end)
+    end, work)
     if s2 then
         local nsx, nsy, nsz = rawFrom.x, rawFrom.y, sIn and interpPolyZ(tile, s2, rawFrom.x, rawFrom.y) or tile.cz[s2]
         if not sIn then nsx, nsy = tile.cx[s2], tile.cy[s2] end
@@ -1845,7 +1845,7 @@ local function recoverSameTileEndpoints(tile, sPoly, gPoly, sx, sy, sz, gx, gy, 
         local c = compId[p]
         if c and not sByComp[c] then sByComp[c] = true end
         return false
-    end)
+    end, work)
     local bestComp, bestSize = nil, -1
     findConnectedPolyNear(tile, rawTo.x, rawTo.y, rawTo.z, maxDist, function(p)
         local c = compId[p]
@@ -1854,14 +1854,14 @@ local function recoverSameTileEndpoints(tile, sPoly, gPoly, sx, sy, sz, gx, gy, 
             bestComp = c
         end
         return false
-    end)
+    end, work)
     if bestComp then
         local rs, _, rsIn = findConnectedPolyNear(tile, rawFrom.x, rawFrom.y, rawFrom.z, maxDist, function(p)
             return compId[p] == bestComp
-        end)
+        end, work)
         local rg, _, rgIn = findConnectedPolyNear(tile, rawTo.x, rawTo.y, rawTo.z, maxDist, function(p)
             return compId[p] == bestComp
-        end)
+        end, work)
         if rs and rg then
             local nsx, nsy, nsz = rawFrom.x, rawFrom.y, rsIn and interpPolyZ(tile, rs, rawFrom.x, rawFrom.y) or tile.cz[rs]
             if not rsIn then nsx, nsy = tile.cx[rs], tile.cy[rs] end
@@ -2149,7 +2149,7 @@ function ChronoNav.Route(world, from, to, options, work)
         local tryLiftPortal = hier and hasLiftPortal(hier, sTk)
         if not tryLiftPortal then
             local rs, rg, nsx, nsy, nsz, ngx, ngy, ngz = recoverSameTileEndpoints(
-                sTile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, from, to, 48
+                sTile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, from, to, 48, work
             )
             if rs and rg then
                 local exp2
@@ -2269,7 +2269,7 @@ function ChronoNav.Route(world, from, to, options, work)
 
     -- Connected-component recovery when endpoint landed on a disconnected roof/rock/cliff island
     if not chain then
-        ensureHierComps(hier)
+        ensureHierComps(hier, work)
         local changed = false
         if not hasMainCompPortal(sCosts, hier, sTk) then
             local nsTile, nsTk, nsPoly, nsx, nsy, nsz = snapEndpointToMainComp(

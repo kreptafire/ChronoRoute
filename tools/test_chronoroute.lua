@@ -13363,16 +13363,16 @@ do
     assertTrue(bS <= sched.BUDGET_CAPS.solver, "Solver slice budget must be capped to background priority limit")
     assertEq(okT, false, "Second AcquireSlice on the exact same frameSeq must yield (mutual exclusion)")
 
-    -- Heavy frames (> 24ms) skip up to MAX_CONSECUTIVE_SKIPS = 4 frames, then grant capped <= 0.30ms slice
+    -- Heavy frames (> 42ms) skip up to MAX_CONSECUTIVE_SKIPS frames, then grant capped <= 0.25ms slice
     fakeNow = fakeNow + 0.1
     for i = 1, sched.MAX_CONSECUTIVE_SKIPS do
         fakeNow = fakeNow + 0.05
-        sched:OnFrame(0.040)
+        sched:OnFrame(0.050)
         local okH = sched:AcquireSlice("solver", 1.5, fakeNow)
         assertEq(okH, false, "Heavy frame skip #" .. i .. " must yield to game rendering")
     end
     fakeNow = fakeNow + 0.05
-    sched:OnFrame(0.040)
+    sched:OnFrame(0.050)
     local okForced, bForced = sched:AcquireSlice("solver", 1.5, fakeNow)
     assertEq(okForced, true, "Frame after MAX_CONSECUTIVE_SKIPS must grant anti-starvation slice")
     assertTrue(bForced <= 0.25 + 1e-6, "Anti-starvation heavy-frame slice must cap at <= 0.25ms")
@@ -31336,7 +31336,7 @@ do
         tp:StepBranchJob(10.0)
     end
     assertEq(geoCalls, 0, "187b: ChronoNav secondary branches must SKIP coarse GeodesicGraph shortcut")
-    assertEq(branchHits, 5, "187b: all 5 secondary areas (MAX_OBJECTIVE_AREAS=6) must receive geodesic paths")
+    assertEq(branchHits, 3, "187b: up to 3 secondary areas (maxAreas=4) must receive geodesic paths")
     assertEq(overlayGot, true, "187b: RequestSecondaryBranchPaths must preserve queued overlay job")
 
     -- Preview chain routing & MapLines SetPreviewLegs/ClearPreviewLegs
@@ -37543,7 +37543,8 @@ do
     assertTrue(okF1 and okF2, "229.4e Consecutive 6.9ms frames both acquire slices without skipping")
 
     -- 229.5 MapLines adaptive refresh interval with headroom, baseline, and combat
-    assertEq(ml:GetEffectiveUpdateInterval(), 0.033, "229.5a MapLines update interval speeds up to 0.033s with headroom OOC")
+    ml._lastRefreshMs = 0
+    assertEq(ml:GetEffectiveUpdateInterval(), 0.05, "229.5a MapLines update interval speeds up to 0.05s with headroom OOC")
 
     -- Steady 60 FPS VSync
     sched:Reset()
@@ -37555,7 +37556,7 @@ do
     sched:OnFrame(0.020)
     assertEq(sched:GetHeadroomFactor(), 0, "229.4h Single 20ms frame resets headroom immediately to 0")
     assertEq(sched:GetAdaptiveBudgetMs("terrain", 1.6), 1.6, "229.4i Dropped frame restores baseline 1.6ms terrain budget")
-    assertEq(ml:GetEffectiveUpdateInterval(), 0.066, "229.5b MapLines update interval falls back to 0.066s without headroom")
+    assertEq(ml:GetEffectiveUpdateInterval(), 0.08, "229.5b MapLines update interval falls back to 0.08s without headroom")
 
     -- Combat lock
     _G.InCombatLockdown = function() return true end
@@ -39000,6 +39001,148 @@ do
     assertEq(_G.ChronoRouteDB._migratedOverlayArrowOffV1, true, "235.7c: migration flag _migratedOverlayArrowOffV1 must be set")
     _G.ChronoRouteDB = savedDB2357
     cfg:Init()
+end
+
+-- [Test 236] MapLines AABB trim, BackgroundScheduler steady-FPS + solver_boot, StepBranchJob churn guard, Performance Log UI
+do
+    print("[Test 236] MapLines AABB trim, BackgroundScheduler boot boost, branch replan guard, Performance Log UI")
+    local ml = assert(CR.Navigation and CR.Navigation.MapLines, "MapLines required")
+    local sched = assert(CR.BackgroundScheduler, "BackgroundScheduler required")
+    local tp = assert(CR.Navigation and CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local prof = assert(CR.Profiler, "Profiler required")
+    local pop = assert(CR.UI and CR.UI.InfoPopups, "InfoPopups required")
+
+    -- 236.1 MapLines:TrimPolylineAtArea builds _worldBBox and clips cleanly
+    local area236 = {
+        instanceID = 0,
+        radiusYards = 50,
+        center = { x = 100, y = 100, instanceID = 0, _isWorld = true },
+        outline = {
+            { x = 80, y = 80, instanceID = 0, _isWorld = true },
+            { x = 120, y = 80, instanceID = 0, _isWorld = true },
+            { x = 120, y = 120, instanceID = 0, _isWorld = true },
+            { x = 80, y = 120, instanceID = 0, _isWorld = true },
+        },
+    }
+    local pts236 = {
+        { x = -200, y = 100, instanceID = 0, _isWorld = true },
+        { x = -100, y = 100, instanceID = 0, _isWorld = true },
+        { x = 0, y = 100, instanceID = 0, _isWorld = true },
+        { x = 100, y = 100, instanceID = 0, _isWorld = true },
+    }
+    local trimmed236 = ml:TrimPolylineAtArea(pts236, area236, {}, {})
+    assertTrue(type(area236._worldBBox) == "table", "236.1a: TrimPolylineAtArea must cache area._worldBBox")
+    assertEq(area236._worldBBox.minX, 80, "236.1b: _worldBBox.minX must be 80")
+    assertEq(area236._worldBBox.maxX, 120, "236.1c: _worldBBox.maxX must be 120")
+    assertEq(#trimmed236, 4, "236.1d: Trimmed polyline must contain 3 outer points + clipped border point")
+    assertTrue(math.abs(trimmed236[4].x - 80) < 0.01 and math.abs(trimmed236[4].y - 100) < 0.01,
+        "236.1e: Clipped endpoint must land on x=80, y=100 border")
+
+    -- 236.2 BackgroundScheduler steady 40 FPS & solver_boot boost
+    local savedCombat236 = _G.InCombatLockdown
+    _G.InCombatLockdown = function() return false end
+    sched:Reset()
+    sched._onUpdateActive = true
+    sched.emaFrameMs = 25.0
+    sched.lastFrameMs = 25.0
+    assertEq(sched:IsFrameSpiking(), false, "236.2a: Steady 40 FPS (25ms) must NOT trigger IsFrameSpiking")
+    sched.lastFrameMs = 45.0
+    assertEq(sched:IsFrameSpiking(), true, "236.2b: Real relative spike (45ms on 25ms EMA) must trigger IsFrameSpiking")
+    sched.lastFrameMs = 25.0
+    sched.frameSeq = 10
+    sched.usedFrameSeq = -1
+    local okBoot1, bBoot1 = sched:AcquireSlice("solver_boot", 4.5, 100.0)
+    assertTrue(okBoot1 and bBoot1 >= 4.5 - 1e-6, "236.2c: solver_boot must grant >= 4.5ms budget (got " .. tostring(bBoot1) .. ")")
+    sched.frameSeq = 11
+    local okBoot2, _ = sched:AcquireSlice("solver_boot", 4.5, 100.001)
+    assertTrue(okBoot2, "236.2d: solver_boot must allow 1 slice per frame (minGap=0) out of combat")
+    _G.InCombatLockdown = savedCombat236
+    sched:Reset()
+
+    -- 236.3 TerrainPathfinder:CheckOffPath skips secondary branch replan on small 35 yd move
+    local savedReqBr236 = tp.RequestSecondaryBranchPaths
+    local savedActPath236 = tp.activePath
+    local savedActTo236 = tp.activeTo
+    local savedLBA236 = tp._lastBranchAreas
+    local savedLBF236 = tp._lastBranchFrom
+    local savedLBO236 = tp._lastBranchOnReady
+    local savedLBR236 = tp._lastBranchReplanAt
+    local savedGetEng236 = tp.GetActiveEngineName
+    local savedTime236 = _G.GetTime
+    local brCalled236 = 0
+    tp.activePath = nil
+    tp.activeTo = nil
+    tp.GetActiveEngineName = function() return "chrononav" end
+    tp.RequestSecondaryBranchPaths = function() brCalled236 = brCalled236 + 1; return true end
+    tp._lastBranchAreas = {
+        { questID = 1 },
+        { questID = 2, _smartBranchPath = { { x = 0, y = 0, instanceID = 0, _isWorld = true }, { x = 200, y = 0, instanceID = 0, _isWorld = true } } },
+    }
+    tp._lastBranchFrom = { x = 0, y = 0, instanceID = 0 }
+    tp._lastBranchOnReady = function() end
+    tp._lastBranchReplanAt = 100.0
+    _G.GetTime = function() return 110.0 end
+    tp:CheckOffPath({ x = 35, y = 0, instanceID = 0, _isWorld = true }, {}, nil)
+    assertEq(brCalled236, 0, "236.3a: CheckOffPath must NOT replan secondary branches on 35 yd move")
+    tp.RequestSecondaryBranchPaths = savedReqBr236
+    tp.activePath = savedActPath236
+    tp.activeTo = savedActTo236
+    tp._lastBranchAreas = savedLBA236
+    tp._lastBranchFrom = savedLBF236
+    tp._lastBranchOnReady = savedLBO236
+    tp._lastBranchReplanAt = savedLBR236
+    tp.GetActiveEngineName = savedGetEng236
+    _G.GetTime = savedTime236
+
+    -- 236.4 Profiler session stats + BuildLogText + Reset + InfoPopups Performance Log UI
+    prof:Reset()
+    local pt0 = prof:Begin("Test236:Metric")
+    prof:End("Test236:Metric", pt0)
+    prof:RecordSolveSummary({ isInitial = true, wallMs = 512.3, cpuMs = 180.5, slices = 42, steps = 38, graphMs = 4, collapseMs = 1, clusterMs = 1, frameEmaMs = 16.6 })
+    local logTxt = prof:BuildLogText(true)
+    assertTrue(logTxt:find("Test236:Metric", 1, true) ~= nil, "236.4a: BuildLogText must include session metric")
+    assertTrue(logTxt:find("Last Solve (INITIAL)", 1, true) ~= nil, "236.4b: BuildLogText must include solve summary")
+    assertTrue(logTxt:find("All-Time Cumulative", 1, true) ~= nil, "236.4c: BuildLogText must include all-time section")
+
+    local savedCF236 = _G.CreateFrame
+    local savedUI236 = _G.UIParent
+    local focused236, highlightedArg236 = false, nil
+    local function makeMock236(kind, name, parent)
+        local obj = { _kind = kind, _name = name, _parent = parent, _scripts = {}, _text = "" }
+        local noop = function() end
+        return setmetatable(obj, {
+            __index = function(t, k)
+                if k == "TitleText" or k == "CloseButton" then return nil
+                elseif k == "SetScript" then return function(s, ev, fn) s._scripts[ev] = fn end
+                elseif k == "HookScript" then return noop
+                elseif k == "CreateTexture" or k == "CreateFontString" then return function() return makeMock236("sub", nil, t) end
+                elseif k == "SetText" then return function(s, txt) s._text = txt end
+                elseif k == "GetText" then return function(s) return s._text end
+                elseif k == "SetFocus" then return function() focused236 = true end
+                elseif k == "HighlightText" then return function(_, a) highlightedArg236 = a end
+                elseif k == "Show" then return function(s) s._shown = true end
+                elseif k == "Hide" then return function(s) s._shown = false end
+                elseif k == "IsShown" then return function(s) return s._shown == true end
+                else return noop
+                end
+            end
+        })
+    end
+    _G.UIParent = makeMock236("Frame", "UIParent", nil)
+    _G.CreateFrame = function(kind, name, parent) return makeMock236(kind, name, parent) end
+    pop.perfLogFrame = nil
+    local shown236 = pop:ShowPerfLogPopup()
+    assertTrue(shown236 and pop.perfLogFrame ~= nil, "236.4d: ShowPerfLogPopup must create and show popup")
+    assertTrue(pop.perfLogFrame.editBox ~= nil and pop.perfLogFrame.highlightBtn ~= nil, "236.4e: Popup must expose editBox and highlightBtn")
+    assertTrue((pop.perfLogFrame.editBox._text or ""):find("Test236:Metric", 1, true) ~= nil, "236.4f: Popup editBox must display BuildLogText")
+    pop.perfLogFrame.highlightBtn._scripts.OnClick()
+    assertTrue(focused236 and highlightedArg236 == 0, "236.4g: Clicking Highlight All must focus editBox and call HighlightText(0)")
+    prof:Reset()
+    local afterResetTxt = prof:BuildLogText(true)
+    assertTrue(afterResetTxt:find("Test236:Metric", 1, true) == nil, "236.4h: Reset must clear session and persistent metrics")
+    pop.perfLogFrame = nil
+    _G.CreateFrame = savedCF236
+    _G.UIParent = savedUI236
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

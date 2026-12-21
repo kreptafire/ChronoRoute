@@ -14,9 +14,9 @@ local BackgroundScheduler = {
     _stableFrames = 0,
     _skipStreak = {},
     _lastRunAt = {},
-    HEAVY_FRAME_MS = 24.0,
-    HEAVY_EMA_MS = 22.0,
-    REL_SPIKE_RATIO = 1.6,
+    HEAVY_FRAME_MS = 42.0,
+    HEAVY_EMA_MS = 45.0,
+    REL_SPIKE_RATIO = 1.65,
     REL_SPIKE_MIN_MS = 14.0,
     MAX_CONSECUTIVE_SKIPS = 2,
     NORMAL_MIN_INTERVAL = 0.012,
@@ -26,16 +26,19 @@ local BackgroundScheduler = {
     HEADROOM_VSYNC_FRAMES = 10,
     BUDGET_CAPS = {
         solver = 1.6,
+        solver_boot = 4.5,
         terrain = 1.6,
         terrain_branch = 0.9,
     },
     HEADROOM_BUDGET_CAPS = {
         solver = 2.2,
+        solver_boot = 6.0,
         terrain = 2.2,
         terrain_branch = 1.2,
     },
     COMBAT_BUDGET_CAPS = {
         solver = 0.25,
+        solver_boot = 0.4,
         terrain = 0.25,
         terrain_branch = 0.15,
     },
@@ -185,13 +188,21 @@ function BackgroundScheduler:AcquireSlice(kind, requestedBudgetMs, nowOverride)
             self._skipStreak[kind] = sk
             return false, 0
         end
-        effBudget = math.min(effBudget, 0.25)
+        effBudget = math.min(effBudget, (kind == "solver_boot" and not inCombat) and 1.0 or 0.25)
     end
     local now = nowOverride or (_G.GetTime and _G.GetTime()) or 0
-    local minGap = inCombat and self.COMBAT_MIN_INTERVAL
-        or ((self:GetHeadroomFactor() >= 0.25 and self.emaFrameMs <= 13.5) and self.HEADROOM_MIN_INTERVAL or self.NORMAL_MIN_INTERVAL)
+    local minGap
+    if kind == "solver_boot" and not inCombat then
+        minGap = 0
+    elseif inCombat then
+        minGap = self.COMBAT_MIN_INTERVAL
+    elseif self:GetHeadroomFactor() >= 0.25 and self.emaFrameMs <= 13.5 then
+        minGap = self.HEADROOM_MIN_INTERVAL
+    else
+        minGap = self.NORMAL_MIN_INTERVAL
+    end
     local lastAt = self._lastRunAt[kind] or -10
-    if now > 0 and (now - lastAt) < minGap then
+    if minGap > 0 and now > 0 and (now - lastAt) < minGap then
         return false, 0
     end
 
@@ -1595,23 +1606,50 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
             if not suppress and type(objectiveAreas) == "table" and #objectiveAreas >= 2
                 and CR.Navigation.TerrainPathfinder.RequestSecondaryBranchPaths
             then
-                CR.Navigation.TerrainPathfinder:RequestSecondaryBranchPaths(
-                    snapshot.position,
-                    objectiveAreas,
-                    snapshot,
-                    function(area, smartBranch)
-                        if (_G.UnitOnTaxi and _G.UnitOnTaxi("player") == true) or (CR.lastSnapshot and CR.lastSnapshot.onTaxi == true) then
-                            return
-                        end
-                        if EventBus._lastSteerKey ~= steerKey or type(smartBranch) ~= "table" or #smartBranch < 2 then
-                            return
-                        end
-                        area._smartBranchPath = smartBranch
-                        if CR.Navigation.MapLines then
-                            CR.Navigation.MapLines._revision = (CR.Navigation.MapLines._revision or 0) + 1
+                local brSigParts = {}
+                local allHaveBranch = true
+                local maxBrAreas = math.min(4, #objectiveAreas)
+                for bi = 2, maxBrAreas do
+                    local ba = objectiveAreas[bi]
+                    if ba then
+                        brSigParts[#brSigParts + 1] = tostring(ba.questID or ba.label or bi)
+                        if type(ba._smartBranchPath) ~= "table" or #ba._smartBranchPath < 2 then
+                            allHaveBranch = false
                         end
                     end
-                )
+                end
+                local brSig = table.concat(brSigParts, ",")
+                local skipBr = false
+                if (not destChanged) and allHaveBranch and EventBus._lastBranchAreaSig == brSig
+                    and tpNav._lastBranchFrom and snapshot.position
+                then
+                    local wPB = (net and net.ToWorldPos and net:ToWorldPos(snapshot.position)) or snapshot.position
+                    local dxB = (wPB.x or 0) - (tpNav._lastBranchFrom.x or 0)
+                    local dyB = (wPB.y or 0) - (tpNav._lastBranchFrom.y or 0)
+                    if (wPB.instanceID or 1) == (tpNav._lastBranchFrom.instanceID or 1) and (dxB * dxB + dyB * dyB) < (75 * 75) then
+                        skipBr = true
+                    end
+                end
+                if not skipBr then
+                    EventBus._lastBranchAreaSig = brSig
+                    CR.Navigation.TerrainPathfinder:RequestSecondaryBranchPaths(
+                        snapshot.position,
+                        objectiveAreas,
+                        snapshot,
+                        function(area, smartBranch)
+                            if (_G.UnitOnTaxi and _G.UnitOnTaxi("player") == true) or (CR.lastSnapshot and CR.lastSnapshot.onTaxi == true) then
+                                return
+                            end
+                            if EventBus._lastSteerKey ~= steerKey or type(smartBranch) ~= "table" or #smartBranch < 2 then
+                                return
+                            end
+                            area._smartBranchPath = smartBranch
+                            if CR.Navigation.MapLines then
+                                CR.Navigation.MapLines._revision = (CR.Navigation.MapLines._revision or 0) + 1
+                            end
+                        end
+                    )
+                end
             end
             if overlayTarget and overlayTarget.loc and CR.Navigation.TerrainPathfinder.RequestOverlayPath then
                 if destChanged then
@@ -5083,25 +5121,51 @@ function EventBus:PumpJob()
         return
     end
     local sched = CR.BackgroundScheduler
+    local isInitialBoot = (CR.currentPlan == nil)
+    local inCombat = (_G.InCombatLockdown and _G.InCombatLockdown() == true) or false
+    local sliceKind = isInitialBoot and "solver_boot" or "solver"
     local reqBudget = CR.Config and CR.Config.Get and CR.Config:Get("solverBudgetMs") or 2.5
+    if isInitialBoot and not inCombat then
+        reqBudget = math.max(reqBudget, 4.5)
+    end
     local canRun, effBudget = true, reqBudget
     if sched and sched.AcquireSlice then
-        canRun, effBudget = sched:AcquireSlice("solver", reqBudget)
+        canRun, effBudget = sched:AcquireSlice(sliceKind, reqBudget)
     end
     if not canRun then
         if _G.C_Timer and _G.C_Timer.After then
             self._pumpJobRef = job
-            local nextDelay = (sched and sched.GetNextDelay and sched:GetNextDelay()) or 0.032
+            local nextDelay = (isInitialBoot and not inCombat and not (sched and sched.IsFrameSpiking and sched:IsFrameSpiking()))
+                and 0
+                or ((sched and sched.GetNextDelay and sched:GetNextDelay()) or 0.032)
             _G.C_Timer.After(nextDelay, OnPumpTimer)
         end
         return
     end
     local prof = CR.Profiler
+    local stepT0 = CR.ClockMs and CR.ClockMs() or 0
     local status, plan = job:Step(effBudget)
+    local stepDt = CR.ClockMs and math.max(0, CR.ClockMs() - stepT0) or 0
+    self._solveSlices = (self._solveSlices or 0) + 1
+    self._solveCpuMs = (self._solveCpuMs or 0) + stepDt
     if status == "ready" then
         NotifyCalculatingProgress(true, 0.97, "Finalizing")
         self.activeJob = nil
         self._pumpJobRef = nil
+        local readyWallMs = self._solveStartedWallAt and CR.ClockMs and math.max(0, CR.ClockMs() - self._solveStartedWallAt) or 0
+        local readyCpuMs = self._solveCpuMs or 0
+        local readySlices = self._solveSlices or 0
+        local readyIsInit = (self._solveIsInitial == true)
+        local readyGraphMs = self._stageGraphMs or 0
+        local readyCollapseMs = self._stageCollapseMs or 0
+        local readyClusterMs = self._stageClusterMs or 0
+        self._solveStartedWallAt = nil
+        self._solveCpuMs = nil
+        self._solveSlices = nil
+        self._solveIsInitial = nil
+        self._stageGraphMs = nil
+        self._stageCollapseMs = nil
+        self._stageClusterMs = nil
         local readyPipeSeq = self._solvePipelineSeq
         local readySnap = self._pendingSnapshot
         local readySkippedNodes = self._pendingSkippedNodes
@@ -5169,6 +5233,19 @@ function EventBus:PumpJob()
                     end
                 end
                 self:DispatchPlan(plan, dispatchSnap)
+                if prof and prof.RecordSolveSummary then
+                    prof:RecordSolveSummary({
+                        isInitial = readyIsInit,
+                        wallMs = readyWallMs,
+                        cpuMs = readyCpuMs,
+                        slices = readySlices,
+                        steps = plan and plan.orderedNodes and #plan.orderedNodes or 0,
+                        graphMs = readyGraphMs,
+                        collapseMs = readyCollapseMs,
+                        clusterMs = readyClusterMs,
+                        frameEmaMs = (sched and sched.emaFrameMs) or 0,
+                    })
+                end
             end)
             if self.activeJob == nil and not self._stageInFlight and not self._finishPlanPending then
                 NotifyCalculatingProgress(false, ok and 1.0 or 0)
@@ -5192,7 +5269,12 @@ function EventBus:PumpJob()
         local pct = 0.12 + 0.83 * math.max(0, math.min(1, tonumber(job.progress) or 0))
         NotifyCalculatingProgress(true, pct, "Calculating")
         self._pumpJobRef = job
-        local nextDelay = (sched and sched._onUpdateActive and sched.GetNextDelay and sched:GetNextDelay()) or 0
+        local nextDelay
+        if isInitialBoot and not inCombat and not (sched and sched.IsFrameSpiking and sched:IsFrameSpiking()) then
+            nextDelay = 0
+        else
+            nextDelay = (sched and sched._onUpdateActive and sched.GetNextDelay and sched:GetNextDelay()) or 0
+        end
         _G.C_Timer.After(nextDelay, OnPumpTimer)
     else
         self.activeJob = nil
@@ -6064,47 +6146,27 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                 if pipeSeq ~= EventBus._solvePipelineSeq then return end
                 EventBus._lastCalcProgress = 0
                 EventBus._stageInFlight = true
+                EventBus._solveStartedWallAt = CR.ClockMs and CR.ClockMs() or nil
+                EventBus._solveCpuMs = 0
+                EventBus._solveSlices = 0
+                EventBus._solveIsInitial = (CR.currentPlan == nil)
+                EventBus._stageGraphMs = 0
+                EventBus._stageCollapseMs = 0
+                EventBus._stageClusterMs = 0
                 NotifyCalculatingProgress(true, 0.03, "Reading quests")
 
-                local function runStage3(graph)
+                local function runStage3b(graph, collapsed, targets, targetSet, mode, preset, autoPrioID, autoPrioKind, subMode)
                     if pipeSeq ~= EventBus._solvePipelineSeq then
                         if EventBus.activeJob == nil and not EventBus._stageInFlight and EventBus._calcInFlight then
                             NotifyCalculatingProgress(false, 0)
                         end
                         return
                     end
-                    NotifyCalculatingProgress(true, 0.12, "Clustering")
-                    local targets = CR.Config:GetTargetQuests()
-                    local targetSet = {}
-                    for _, qID in ipairs(targets) do targetSet[qID] = true end
-                    local mode = CR.Config:Get("mode")
-                    local preset = (CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, CR.Config:Get("autoPreset"))) or CR.Config:Get("autoPreset")
-                    local pinnedID = CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
-                    local autoPrioID, autoPrioKind = nil, nil
-                    if mode == "auto" and CR.Config.GetAutoPriorityQuestID then
-                        autoPrioID, autoPrioKind = CR.Config:GetAutoPriorityQuestID(snapshot)
-                        if autoPrioID then
-                            targetSet[autoPrioID] = true
-                        end
-                    end
-                    local subMode = CR.Config:Get("targetSubMode")
-                    if mode == "target" and pinnedID and targets[1] == pinnedID then
-                        subMode = "focused"
-                    end
-                    local lc0, lcm0 = prof and prof:Begin("LiveCollapse:Collapse")
-                    local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapshot, {
-                        targetSet = targetSet,
-                        autoPriorityQuestID = autoPrioID,
-                        allowRepeatable = (mode == "auto" and preset == "reputation"),
-                        allowPvPQuests = (CR.Config and CR.Config.Get and CR.Config:Get("includePvPQuests") == true) or false,
-                        skippedQuests = skippedQuests,
-                        skippedNodes = skippedNodes,
-                        skippedActiveQuests = skippedActiveQuests,
-                    })
-                    if prof and lc0 then prof:End("LiveCollapse:Collapse", lc0, lcm0) end
+                    local scStart = CR.ClockMs and CR.ClockMs() or 0
                     local sc0, scm0 = prof and prof:Begin("SpatialCluster:Build")
                     local clusters = CR.Graph.SpatialCluster:Build(collapsed, mode == "target" or mode == "dungeon_prep")
                     if prof and sc0 then prof:End("SpatialCluster:Build", sc0, scm0) end
+                    EventBus._stageClusterMs = CR.ClockMs and math.max(0, CR.ClockMs() - scStart) or 0
                     local cfg = {
                         mode = mode,
                         autoPreset = preset,
@@ -6144,7 +6206,8 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                     EventBus._stageInFlight = false
                     EventBus.activeJob = job
                     local sched = CR.BackgroundScheduler
-                    local stageDelay = (sched and sched._onUpdateActive and sched.GetNextDelay and sched:GetNextDelay()) or 0
+                    local isInit = (CR.currentPlan == nil)
+                    local stageDelay = (isInit and 0) or ((sched and sched._onUpdateActive and sched.GetNextDelay and sched:GetNextDelay()) or 0)
                     if _G.C_Timer and _G.C_Timer.After then
                         _G.C_Timer.After(stageDelay, function()
                             if pipeSeq == EventBus._solvePipelineSeq and EventBus.activeJob == job then
@@ -6156,6 +6219,54 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                     end
                 end
 
+                local function runStage3(graph)
+                    if pipeSeq ~= EventBus._solvePipelineSeq then
+                        if EventBus.activeJob == nil and not EventBus._stageInFlight and EventBus._calcInFlight then
+                            NotifyCalculatingProgress(false, 0)
+                        end
+                        return
+                    end
+                    NotifyCalculatingProgress(true, 0.12, "Clustering")
+                    local targets = CR.Config:GetTargetQuests()
+                    local targetSet = {}
+                    for _, qID in ipairs(targets) do targetSet[qID] = true end
+                    local mode = CR.Config:Get("mode")
+                    local preset = (CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, CR.Config:Get("autoPreset"))) or CR.Config:Get("autoPreset")
+                    local pinnedID = CR.Config.charDb and CR.Config.charDb.manualPinnedQuestID
+                    local autoPrioID, autoPrioKind = nil, nil
+                    if mode == "auto" and CR.Config.GetAutoPriorityQuestID then
+                        autoPrioID, autoPrioKind = CR.Config:GetAutoPriorityQuestID(snapshot)
+                        if autoPrioID then
+                            targetSet[autoPrioID] = true
+                        end
+                    end
+                    local subMode = CR.Config:Get("targetSubMode")
+                    if mode == "target" and pinnedID and targets[1] == pinnedID then
+                        subMode = "focused"
+                    end
+                    local lcStart = CR.ClockMs and CR.ClockMs() or 0
+                    local lc0, lcm0 = prof and prof:Begin("LiveCollapse:Collapse")
+                    local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapshot, {
+                        targetSet = targetSet,
+                        autoPriorityQuestID = autoPrioID,
+                        allowRepeatable = (mode == "auto" and preset == "reputation"),
+                        allowPvPQuests = (CR.Config and CR.Config.Get and CR.Config:Get("includePvPQuests") == true) or false,
+                        skippedQuests = skippedQuests,
+                        skippedNodes = skippedNodes,
+                        skippedActiveQuests = skippedActiveQuests,
+                    })
+                    if prof and lc0 then prof:End("LiveCollapse:Collapse", lc0, lcm0) end
+                    EventBus._stageCollapseMs = CR.ClockMs and math.max(0, CR.ClockMs() - lcStart) or 0
+                    local sched = CR.BackgroundScheduler
+                    if sched and sched._onUpdateActive and _G.C_Timer and _G.C_Timer.After then
+                        _G.C_Timer.After(0, function()
+                            runStage3b(graph, collapsed, targets, targetSet, mode, preset, autoPrioID, autoPrioKind, subMode)
+                        end)
+                    else
+                        runStage3b(graph, collapsed, targets, targetSet, mode, preset, autoPrioID, autoPrioKind, subMode)
+                    end
+                end
+
                 local function runStage2()
                     if pipeSeq ~= EventBus._solvePipelineSeq then
                         if EventBus.activeJob == nil and not EventBus._stageInFlight and EventBus._calcInFlight then
@@ -6164,9 +6275,12 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                         return
                     end
                     NotifyCalculatingProgress(true, 0.06, "Loading graph")
+                    local gStart = CR.ClockMs and CR.ClockMs() or 0
                     local graph = EventBus:GetOrBuildGraph(snapshot)
+                    EventBus._stageGraphMs = CR.ClockMs and math.max(0, CR.ClockMs() - gStart) or 0
                     local sched = CR.BackgroundScheduler
-                    local stageDelay = (sched and sched._onUpdateActive and sched.GetNextDelay and sched:GetNextDelay()) or 0
+                    local isInit = (CR.currentPlan == nil)
+                    local stageDelay = (isInit and 0) or ((sched and sched._onUpdateActive and sched.GetNextDelay and sched:GetNextDelay()) or 0)
                     if _G.C_Timer and _G.C_Timer.After then
                         _G.C_Timer.After(stageDelay, function()
                             runStage3(graph)
@@ -6177,7 +6291,8 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                 end
 
                 local sched = CR.BackgroundScheduler
-                local stageDelay = (sched and sched._onUpdateActive and sched.GetNextDelay and sched:GetNextDelay()) or 0
+                local isInit = (CR.currentPlan == nil)
+                local stageDelay = (isInit and 0) or ((sched and sched._onUpdateActive and sched.GetNextDelay and sched:GetNextDelay()) or 0)
                 _G.C_Timer.After(stageDelay, runStage2)
             end
 

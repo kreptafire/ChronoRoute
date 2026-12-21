@@ -1508,6 +1508,12 @@ function CR:HandleSlashCommand(raw)
             local nextVal = not self.Config:Get("perfLiveAlerts")
             self.Config:Set("perfLiveAlerts", nextVal)
             self:Print("Perf live spike alerts:", tostring(nextVal))
+        elseif sub == "log" or sub == "ui" then
+            if self.UI and self.UI.InfoPopups and self.UI.InfoPopups.TogglePerfLogPopup then
+                self.UI.InfoPopups:TogglePerfLogPopup()
+            else
+                self:Print("Performance Log UI unavailable.")
+            end
         elseif self.Profiler and self.Profiler.PrintSummary then
             if self.Profiler.SampleSessionHealth and (sub == "caches" or sub == "mem") then
                 self.Profiler:SampleSessionHealth("manual")
