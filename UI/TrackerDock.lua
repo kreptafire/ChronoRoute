@@ -1962,9 +1962,29 @@ function TrackerDock:CollectNearbyAreaPickups(plan, snapshot, areaRes, objective
         return nil
     end
 
+    local playerPos = snapshot and snapshot.position
+    local skipRev = (CR.Config and CR.Config._skipRevision) or 0
+    local nowT = _G.GetTime and _G.GetTime() or 0
+    local isMapPos = playerPos and (playerPos.coordSpace == "map" and math.abs(playerPos.x or 0) <= 100 and math.abs(playerPos.y or 0) <= 100)
+    local pxB = playerPos and (isMapPos and math.floor((playerPos.x or 0) * 2.5 + 0.5) or math.floor((playerPos.x or 0) / 16 + 0.5)) or -1
+    local pyB = playerPos and (isMapPos and math.floor((playerPos.y or 0) * 2.5 + 0.5) or math.floor((playerPos.y or 0) / 16 + 0.5)) or -1
+    local qLogCount = (snapshot and snapshot.questLogCount) or 0
+    if nowT > 0 and self._nearbyPickupCache then
+        local nc = self._nearbyPickupCache
+        if (nowT - (nc.at or 0)) <= 3.0
+            and nc.plan == plan
+            and nc.firstId == first.id
+            and nc.areas == objectiveAreas
+            and nc.skipRev == skipRev
+            and nc.qLogCount == qLogCount
+            and nc.pxB == pxB and nc.pyB == pyB
+        then
+            return nc.result or nil
+        end
+    end
+
     local graph = plan and plan.graph
     local collapsed = plan and plan.collapsed
-    local playerPos = snapshot and snapshot.position
     local firstLoc = first.locations and first.locations[1]
     local firstMapID = (firstLoc and firstLoc.uiMapID) or (playerPos and playerPos.uiMapID)
     local firstInst = (firstLoc and firstLoc.instanceID) or (playerPos and playerPos.instanceID) or 1
@@ -2091,6 +2111,9 @@ function TrackerDock:CollectNearbyAreaPickups(plan, snapshot, areaRes, objective
     end
 
     if #matches == 0 then
+        if nowT > 0 then
+            self._nearbyPickupCache = { at = nowT, plan = plan, firstId = first.id, areas = objectiveAreas, skipRev = skipRev, qLogCount = qLogCount, pxB = pxB, pyB = pyB, result = false }
+        end
         return nil
     end
 
@@ -2111,11 +2134,15 @@ function TrackerDock:CollectNearbyAreaPickups(plan, snapshot, areaRes, objective
         out[i] = matches[i]
         outSet[matches[i].questID] = true
     end
-    return {
+    local result = {
         pickups = out,
         primary = out[1],
         questSet = outSet,
     }
+    if nowT > 0 then
+        self._nearbyPickupCache = { at = nowT, plan = plan, firstId = first.id, areas = objectiveAreas, skipRev = skipRev, qLogCount = qLogCount, pxB = pxB, pyB = pyB, result = result }
+    end
+    return result
 end
 
 local function IsTurninReadyForCorridor(cand, qID, rec, activeQuests, collapsed, snapshot)
@@ -2168,8 +2195,28 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
     local logFull = snapshot and type(snapshot.questLogCount) == "number" and type(snapshot.questLogCap) == "number"
         and snapshot.questLogCount >= snapshot.questLogCap
 
-    local graph = plan and plan.graph
     local playerPos = snapshot and snapshot.position
+    local skipRev = (CR.Config and CR.Config._skipRevision) or 0
+    local nowT = _G.GetTime and _G.GetTime() or 0
+    local isMapPos = playerPos and (playerPos.coordSpace == "map" and math.abs(playerPos.x or 0) <= 100 and math.abs(playerPos.y or 0) <= 100)
+    local pxB = playerPos and (isMapPos and math.floor((playerPos.x or 0) * 2.5 + 0.5) or math.floor((playerPos.x or 0) / 16 + 0.5)) or -1
+    local pyB = playerPos and (isMapPos and math.floor((playerPos.y or 0) * 2.5 + 0.5) or math.floor((playerPos.y or 0) / 16 + 0.5)) or -1
+    local qLogCount = (snapshot and snapshot.questLogCount) or 0
+    if nowT > 0 and self._mediumTermCache then
+        local mc = self._mediumTermCache
+        if (nowT - (mc.at or 0)) <= 3.0
+            and mc.plan == plan
+            and mc.firstId == first.id
+            and mc.areas == objectiveAreas
+            and mc.skipRev == skipRev
+            and mc.qLogCount == qLogCount
+            and mc.pxB == pxB and mc.pyB == pyB
+        then
+            return mc.result or nil
+        end
+    end
+
+    local graph = plan and plan.graph
     local firstLoc = first.locations and first.locations[1]
     local firstMapID = (firstLoc and firstLoc.uiMapID) or (playerPos and playerPos.uiMapID)
     local firstInst = (firstLoc and firstLoc.instanceID) or (playerPos and playerPos.instanceID) or 1
@@ -2441,6 +2488,9 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
             end
         end
     end
+    if nowT > 0 then
+        self._mediumTermCache = { at = nowT, plan = plan, firstId = first.id, areas = objectiveAreas, skipRev = skipRev, qLogCount = qLogCount, pxB = pxB, pyB = pyB, result = bestCandidate or false }
+    end
     return bestCandidate
 end
 
@@ -2539,10 +2589,14 @@ function TrackerDock:BuildAreaGroupDisplay(plan, snapshot, areaRes, nearbyPickup
     local graph = plan and plan.graph
     local first = plan and plan.orderedNodes and plan.orderedNodes[1]
     local areas = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.objectiveAreas
-    if nearbyPickups == nil then
+    if nearbyPickups == false then
+        nearbyPickups = nil
+    elseif nearbyPickups == nil then
         nearbyPickups = self:CollectNearbyAreaPickups(plan, snapshot, areaRes, areas)
     end
-    if not nearbyPickups and mediumTermPickup == nil then
+    if mediumTermPickup == false then
+        mediumTermPickup = nil
+    elseif not nearbyPickups and mediumTermPickup == nil then
         mediumTermPickup = self:FindMediumTermPickup(plan, snapshot, areas)
     end
 
@@ -2600,10 +2654,14 @@ function TrackerDock:BuildTrackerObjectiveDetails(first, plan, snapshot, areaRes
         return self:ResolveLocationDetails(first, graph, snapshot)
     end
     local areas = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.objectiveAreas
-    if nearbyPickups == nil then
+    if nearbyPickups == false then
+        nearbyPickups = nil
+    elseif nearbyPickups == nil then
         nearbyPickups = self:CollectNearbyAreaPickups(plan, snapshot, areaRes, areas)
     end
-    if not nearbyPickups and mediumTermPickup == nil then
+    if mediumTermPickup == false then
+        mediumTermPickup = nil
+    elseif not nearbyPickups and mediumTermPickup == nil then
         mediumTermPickup = self:FindMediumTermPickup(plan, snapshot, areas)
     end
 
@@ -2648,10 +2706,14 @@ function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nea
     end
     local graph = plan and plan.graph
     local areas = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.objectiveAreas
-    if nearbyPickups == nil then
+    if nearbyPickups == false then
+        nearbyPickups = nil
+    elseif nearbyPickups == nil then
         nearbyPickups = self:CollectNearbyAreaPickups(plan, snapshot, areaRes, areas)
     end
-    if not nearbyPickups and mediumTermPickup == nil then
+    if mediumTermPickup == false then
+        mediumTermPickup = nil
+    elseif not nearbyPickups and mediumTermPickup == nil then
         mediumTermPickup = self:FindMediumTermPickup(plan, snapshot, areas)
     end
     local overlayLine = self:FormatOverlayArrowLine(nearbyPickups, mediumTermPickup)
@@ -2960,13 +3022,18 @@ function TrackerDock:RefreshObjectiveDetailsOnly(plan, snapshot)
 
     local graph = plan and plan.graph
     local primaryLine, dirStr
-    local groupDisplay = self:BuildAreaGroupDisplay(plan, snapshot, CR.lastAreaRes, CR.lastNearbyPickups, CR.lastMediumTermPickup)
+    local passNearby, passMedium = nil, nil
+    if CR._lastPickupScanPlan == plan and CR._lastPickupScanFirstId == first.id then
+        passNearby = CR.lastNearbyPickups or false
+        passMedium = CR.lastMediumTermPickup or false
+    end
+    local groupDisplay = self:BuildAreaGroupDisplay(plan, snapshot, CR.lastAreaRes, passNearby, passMedium)
     if groupDisplay then
         primaryLine = groupDisplay.title
         dirStr = groupDisplay.details
     else
         primaryLine = self:FormatNodeLine(first, graph, snapshot, plan)
-        dirStr = self:BuildTrackerObjectiveDetails(first, plan, snapshot, CR.lastAreaRes, CR.lastNearbyPickups, CR.lastMediumTermPickup)
+        dirStr = self:BuildTrackerObjectiveDetails(first, plan, snapshot, CR.lastAreaRes, passNearby, passMedium)
     end
     dirStr = self:FilterRedundantDetail(primaryLine, dirStr)
 
@@ -3146,8 +3213,13 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
                 and string.format("Suggested: %s (%d-%d)", tostring(suggested.name), suggested.minLevel or 1, suggested.maxLevel or 60)
                 or nil
         else
+            local passNearby, passMedium = nil, nil
+            if first and CR._lastPickupScanPlan == plan and CR._lastPickupScanFirstId == first.id then
+                passNearby = CR.lastNearbyPickups or false
+                passMedium = CR.lastMediumTermPickup or false
+            end
             local groupDisplay = first and first.kind == "objective"
-                and self:BuildAreaGroupDisplay(plan, CR.lastSnapshot, CR.lastAreaRes, CR.lastNearbyPickups, CR.lastMediumTermPickup)
+                and self:BuildAreaGroupDisplay(plan, CR.lastSnapshot, CR.lastAreaRes, passNearby, passMedium)
                 or nil
             if groupDisplay then
                 primaryLine = groupDisplay.title
@@ -3157,7 +3229,7 @@ function TrackerDock:Refresh(plan, journey, activeLegIdx)
             else
                 primaryLine = self:FormatNodeLine(first, graph, CR.lastSnapshot, plan)
                 if first and first.kind == "objective" then
-                    dirStr = self:BuildTrackerObjectiveDetails(first, plan, CR.lastSnapshot, CR.lastAreaRes, CR.lastNearbyPickups, CR.lastMediumTermPickup)
+                    dirStr = self:BuildTrackerObjectiveDetails(first, plan, CR.lastSnapshot, CR.lastAreaRes, passNearby, passMedium)
                 else
                     dirStr = first and self:ResolveLocationDetails(first, graph, CR.lastSnapshot) or nil
                     if first and (first.kind == "pickup" or first.kind == "turnin") and CR.lastMediumTermPickup then

@@ -9067,6 +9067,7 @@ do
     assertEq(lineFS._flags, "", "Unhighlighting must restore exact original objective font flags")
 
     -- Restore all saved state
+    vr._skippedVendorState = nil
     CR.lastAreaRes = savedLastArea
     _G.Auctionator = savedAuc
     _G.Baganator = savedBag
@@ -37513,6 +37514,217 @@ do
     ml.rawPoints, ml.smoothPoints, ml.smoothWorldPoints = savedRaw229, savedSmooth229, savedSmoothW229
     ml.overlayPoints, ml.overlayKind, ml.overlayMarker, ml.overlayArea = savedOv229, savedOvKind229, savedOvMarker229, savedOvArea229
     ml.routeKind, ml.suppressed, ml.isTravelPhase = savedKind229, savedSup229, savedTravel229
+end
+
+print("[Test 230] Phantom CORPSE_OUT_OF_RANGE guard, smart interleaved skippable vendor stops & quest-progress perf caching")
+do
+    local CR = _G.ChronoRoute
+    local eb = assert(CR.EventBus, "EventBus required")
+    local vr = assert(CR.Automation.VendorRouting, "VendorRouting required")
+    local td = assert(CR.UI.TrackerDock, "TrackerDock required")
+    local cfg = assert(CR.Config, "Config required")
+    local cap = assert(CR.Compat.CharacterAPI, "CharacterAPI required")
+    cfg:Init()
+
+    -- 230.1 Corpse range events while alive must NOT call MarkDirty or leave stale death state
+    local savedMarkDirty230 = eb.MarkDirty
+    local savedDeadOrGhost230 = _G.UnitIsDeadOrGhost
+    local savedIsGhost230 = _G.UnitIsGhost
+    local savedIsDead230 = _G.UnitIsDead
+    local savedPlan230 = CR.currentPlan
+    local savedSnap230 = CR.lastSnapshot
+    local savedCorpseIn230 = cap._corpseInRange
+    local savedDeath230 = cap._lastDeathPos
+    local savedDeathChar230 = cfg.charDb.lastDeathPos
+    local marked230 = {}
+    eb.MarkDirty = function(_, reason) marked230[#marked230 + 1] = reason end
+
+    local savedCF230 = _G.CreateFrame
+    local savedEbFrame230 = eb.frame
+    _G.CreateFrame = function()
+        local f = { _scripts = {} }
+        function f:RegisterEvent() end
+        function f:SetScript(ev, fn) self._scripts[ev] = fn end
+        function f:GetScript(ev) return self._scripts[ev] end
+        return f
+    end
+    if not (eb.frame and eb.frame.GetScript and eb.frame:GetScript("OnEvent")) then
+        eb.frame = nil
+        eb:EnsureEventFrame()
+    end
+    local onEventFn = eb.frame and eb.frame.GetScript and eb.frame:GetScript("OnEvent")
+    assertTrue(type(onEventFn) == "function", "230.1a EventBus OnEvent handler must exist")
+    _G.UnitIsDeadOrGhost = function() return false end
+    _G.UnitIsGhost = function() return false end
+    _G.UnitIsDead = function() return false end
+    CR.currentPlan = { orderedNodes = { { id = "obj:123:1", kind = "objective", questID = 123 } }, graph = { quests = {} } }
+    cap._corpseInRange = true
+    cap._lastDeathPos = { uiMapID = 1429, x = 40, y = 77 }
+    cfg.charDb.lastDeathPos = { uiMapID = 1429, x = 40, y = 77 }
+
+    onEventFn(eb.frame, "CORPSE_OUT_OF_RANGE")
+    assertEq(#marked230, 0, "230.1b CORPSE_OUT_OF_RANGE while alive must NOT call MarkDirty")
+    assertEq(cap._corpseInRange, false, "230.1c CORPSE_OUT_OF_RANGE clears _corpseInRange")
+    assertEq(cap._lastDeathPos, nil, "230.1d CORPSE_OUT_OF_RANGE while alive clears stale _lastDeathPos")
+    assertEq(cfg.charDb.lastDeathPos, nil, "230.1e CORPSE_OUT_OF_RANGE while alive clears stale charDb.lastDeathPos")
+
+    onEventFn(eb.frame, "CORPSE_IN_RANGE")
+    assertEq(#marked230, 0, "230.1f CORPSE_IN_RANGE while alive must NOT call MarkDirty")
+    assertEq(cap._corpseInRange, false, "230.1g CORPSE_IN_RANGE while alive keeps _corpseInRange=false")
+
+    -- While ghost, CORPSE_IN_RANGE and CORPSE_OUT_OF_RANGE transitions still call MarkDirty
+    _G.UnitIsDeadOrGhost = function() return true end
+    _G.UnitIsGhost = function() return true end
+    onEventFn(eb.frame, "CORPSE_IN_RANGE")
+    assertEq(cap._corpseInRange, true, "230.1h CORPSE_IN_RANGE while ghost sets _corpseInRange=true")
+    assertEq(#marked230, 1, "230.1i CORPSE_IN_RANGE while ghost triggers MarkDirty")
+    onEventFn(eb.frame, "CORPSE_OUT_OF_RANGE")
+    assertEq(cap._corpseInRange, false, "230.1j CORPSE_OUT_OF_RANGE while ghost clears _corpseInRange")
+    assertEq(#marked230, 2, "230.1k CORPSE_OUT_OF_RANGE after IN_RANGE while ghost triggers MarkDirty")
+    onEventFn(eb.frame, "CORPSE_OUT_OF_RANGE")
+    assertEq(#marked230, 3, "230.1l Redundant CORPSE_OUT_OF_RANGE without death head still safe")
+    CR.currentPlan = { orderedNodes = { { id = "corpse_run", kind = "corpse_run", reason = "run_to_corpse" } }, graph = { quests = {} } }
+    onEventFn(eb.frame, "CORPSE_OUT_OF_RANGE")
+    assertEq(#marked230, 3, "230.1m Redundant CORPSE_OUT_OF_RANGE while already run_to_corpse skips MarkDirty")
+
+    _G.UnitIsDeadOrGhost = savedDeadOrGhost230
+    _G.UnitIsGhost = savedIsGhost230
+    _G.UnitIsDead = savedIsDead230
+    _G.CreateFrame = savedCF230
+    eb.frame = savedEbFrame230
+    cap._corpseInRange = savedCorpseIn230
+    cap._lastDeathPos = savedDeath230
+    cfg.charDb.lastDeathPos = savedDeathChar230
+    eb.MarkDirty = savedMarkDirty230
+
+    -- 230.2 Smart interleaved vendor stops & 230.3 Clean skippable vendor stops
+    local savedVMode230 = cfg:Get("vendorRoutingMode")
+    local savedVAuto230 = cfg:Get("autoVendorRouting")
+    local savedOvr230 = vr._serviceOverride
+    local savedCD230 = vr._recentMerchantVisitUntil
+    local savedSkipV230 = vr._skippedVendorState
+    local savedReq230 = vr._userRequestedDetour
+    local savedSkippedList230 = cfg:GetSkippedSteps()
+    local savedDispatch230 = eb.DispatchPlan
+    eb.DispatchPlan = function() end
+    cfg:Set("vendorRoutingMode", "auto")
+    cfg:Set("autoVendorRouting", true)
+    vr._recentMerchantVisitUntil = 0
+    vr._skippedVendorState = nil
+    vr._userRequestedDetour = false
+    vr._serviceOverride = {
+        { faction = "A", mapID = 1429, mapName = "Elwynn Forest", name = "Brog Hamfist", npcID = 151, service = "repair", x = 43.9, y = 65.9 },
+        { faction = "A", mapID = 1429, mapName = "Elwynn Forest", name = "Toddrick", npcID = 152, service = "vendor", x = 43.8, y = 65.8 },
+    }
+    -- Field objective -> Goldshire turnin -> Goldshire pickup -> next field objective
+    local fieldObj = { id = "obj:100:1", kind = "objective", questID = 100, locations = { { uiMapID = 1429, instanceID = 0, x = 25.0, y = 65.0, mapX = 25.0, mapY = 65.0, coordSpace = "map" } } }
+    local gsTurnin = { id = "turnin:100", kind = "turnin", questID = 100, locations = { { uiMapID = 1429, instanceID = 0, x = 42.1, y = 65.9, mapX = 42.1, mapY = 65.9, coordSpace = "map" } } }
+    local gsPickup = { id = "pickup:101", kind = "pickup", questID = 101, locations = { { uiMapID = 1429, instanceID = 0, x = 43.1, y = 65.8, mapX = 43.1, mapY = 65.8, coordSpace = "map" } } }
+    local nextField = { id = "obj:101:1", kind = "objective", questID = 101, locations = { { uiMapID = 1429, instanceID = 0, x = 60.0, y = 70.0, mapX = 60.0, mapY = 70.0, coordSpace = "map" } } }
+    local fieldSnap = {
+        flavor = "forever", faction = "Alliance",
+        position = { uiMapID = 1429, instanceID = 0, x = 25.0, y = 65.0, mapX = 25.0, mapY = 65.0, coordSpace = "map" },
+        freeBagSlots = 10, trashCount = 4, hasTrash = true, lowestDurability = 90, damagedSlots = 1, hasDamagedGear = true,
+    }
+    local pInter = vr:InjectVendorStep({ orderedNodes = { fieldObj, gsTurnin, gsPickup, nextField }, graph = { quests = {} } }, fieldSnap)
+    assertEq(pInter.orderedNodes[1].id, "obj:100:1", "230.2a Field objective stays Step #1 when vendor is interleaved")
+    assertEq(pInter.orderedNodes[4].kind, "vendor", "230.2b Hub vendor interleaves after Goldshire turnin + pickup")
+    assertEq(pInter.orderedNodes[4].reason, "hub_interleave", "230.2c Interleaved vendor has reason=hub_interleave")
+    assertEq(pInter.vendorInterleaved, true, "230.2d plan.vendorInterleaved flag set")
+
+    -- Standing right at Goldshire turnin (25y from NPC, vendor 55y away) -> turnin stays Step #1, vendor at Step #2
+    local gsSnap = {
+        flavor = "forever", faction = "Alliance",
+        position = { uiMapID = 1429, instanceID = 0, x = 41.6, y = 65.9, mapX = 41.6, mapY = 65.9, coordSpace = "map" },
+        freeBagSlots = 10, trashCount = 4, hasTrash = true, lowestDurability = 90, damagedSlots = 1, hasDamagedGear = true,
+    }
+    local pHub = vr:InjectVendorStep({ orderedNodes = { gsTurnin, nextField }, graph = { quests = {} } }, gsSnap)
+    assertEq(pHub.orderedNodes[1].id, "turnin:100", "230.2e Underfoot turn-in stays ahead of nearby hub vendor")
+    assertEq(pHub.orderedNodes[2].kind, "vendor", "230.2f Hub vendor placed right after underfoot turn-in")
+
+    -- Critical bags (<= 2 free) still prepends vendor at Step #1
+    local critSnap = {
+        flavor = "forever", faction = "Alliance",
+        position = fieldSnap.position,
+        freeBagSlots = 2, trashCount = 4, hasTrash = true, lowestDurability = 90, damagedSlots = 1, hasDamagedGear = true,
+    }
+    local pCrit = vr:InjectVendorStep({ orderedNodes = { fieldObj, gsTurnin }, graph = { quests = {} } }, critSnap)
+    assertEq(pCrit.orderedNodes[1].kind, "vendor", "230.2g Critical bags (<=2 free) still prepends vendor at Step #1")
+    assertEq(pCrit.orderedNodes[1].urgent, true, "230.2h Critical bag vendor is urgent=true")
+
+    -- Skip vendor stop skips ALL co-located vendors until trash grows (+3) or unskipped
+    CR.currentPlan = pCrit
+    CR.lastSnapshot = critSnap
+    local okSkipV, vEntry = CR:SkipCurrentStep()
+    assertEq(okSkipV, true, "230.3a SkipCurrentStep succeeds on vendor step")
+    assertTrue(vEntry ~= nil and type(vEntry.nodeId) == "string" and vEntry.nodeId:sub(1, 7) == "vendor:", "230.3b Vendor skip recorded in skipped list")
+    local pAfterSkip = vr:InjectVendorStep({ orderedNodes = { fieldObj, gsTurnin }, graph = { quests = {} } }, critSnap)
+    assertEq(pAfterSkip.orderedNodes[1].id, "obj:100:1", "230.3c Co-located second vendor must NOT immediately replace skipped vendor")
+
+    local worseSnap = {
+        flavor = "forever", faction = "Alliance",
+        position = fieldSnap.position,
+        freeBagSlots = 2, trashCount = 7, hasTrash = true, lowestDurability = 90, damagedSlots = 1, hasDamagedGear = true,
+    }
+    local pWorse = vr:InjectVendorStep({ orderedNodes = { fieldObj, gsTurnin }, graph = { quests = {} } }, worseSnap)
+    assertEq(pWorse.orderedNodes[1].kind, "vendor", "230.3d Adding +3 trash stacks auto-clears vendor skip")
+
+    -- Unskipping vendor step clears skip state
+    vr:SkipCurrentVendorStop(pWorse.orderedNodes[1], critSnap)
+    assertEq(vr:IsCurrentNeedSkipped(critSnap), true, "230.3e Vendor skip active before unskip")
+    CR:UnskipLastStep()
+    assertEq(vr:IsCurrentNeedSkipped(critSnap), false, "230.3f UnskipLastStep clears vendor skip state")
+
+    eb.DispatchPlan = savedDispatch230
+    cfg:Set("vendorRoutingMode", savedVMode230)
+    cfg:Set("autoVendorRouting", savedVAuto230)
+    vr._serviceOverride = savedOvr230
+    vr._recentMerchantVisitUntil = savedCD230
+    vr._skippedVendorState = savedSkipV230
+    vr._userRequestedDetour = savedReq230
+    if cfg.charDb then cfg.charDb.skippedSteps = savedSkippedList230 end
+
+    -- 230.4 Quest-progress & DispatchPlan pickup scan deduplication + _overlapCache preservation
+    local savedCollect230 = td.CollectNearbyAreaPickups
+    local savedMedium230 = td.FindMediumTermPickup
+    local collectCalls230, mediumCalls230 = 0, 0
+    td.CollectNearbyAreaPickups = function() collectCalls230 = collectCalls230 + 1; return nil end
+    td.FindMediumTermPickup = function() mediumCalls230 = mediumCalls230 + 1; return nil end
+    local objPlan230 = {
+        orderedNodes = {
+            { id = "obj:777:1", kind = "objective", questID = 777, locations = { { uiMapID = 1429, instanceID = 0, x = 40, y = 50, mapX = 40, mapY = 50, coordSpace = "map" } } },
+        },
+        graph = { quests = { [777] = { name = "Boar Hunt", objectives = { { text = "0/8 Boar Meat" } } } } },
+    }
+    local objSnap230 = {
+        flavor = "forever", faction = "Alliance", level = 8,
+        position = { uiMapID = 1429, instanceID = 0, x = 40, y = 50, mapX = 40, mapY = 50, coordSpace = "map" },
+        activeQuests = { [777] = { isComplete = false, objectives = { { text = "1/8 Boar Meat", numFulfilled = 1, numRequired = 8, finished = false } } } },
+    }
+    eb:DispatchPlan(objPlan230, objSnap230, { skipWatchSync = true, reason = "test_230" })
+    assertEq(collectCalls230, 1, "230.4a DispatchPlan calls CollectNearbyAreaPickups at most once (got " .. tostring(collectCalls230) .. ")")
+    assertEq(mediumCalls230, 1, "230.4b DispatchPlan calls FindMediumTermPickup at most once (got " .. tostring(mediumCalls230) .. ")")
+
+    local savedArrTgt230 = CR.Navigation.Arrow and CR.Navigation.Arrow.target
+    if CR.Navigation.Arrow then CR.Navigation.Arrow.target = { pos = objSnap230.position } end
+    eb:RefreshArrowProgressOnly(objPlan230, objSnap230)
+    assertEq(collectCalls230, 1, "230.4c RefreshArrowProgressOnly reuses cached empty pickup scan (0 extra calls)")
+    assertEq(mediumCalls230, 1, "230.4d RefreshArrowProgressOnly reuses cached empty medium-term scan (0 extra calls)")
+    if CR.Navigation.Arrow then CR.Navigation.Arrow.target = savedArrTgt230 end
+
+    td._overlapCache = { sentinel = true }
+    local invPrimary = eb:RecordRecentQuestProgress(777, objSnap230.position)
+    assertEq(invPrimary, false, "230.4e Progressing active Step #1 quest returns invalidatedOverlap=false")
+    assertTrue(td._overlapCache ~= nil and td._overlapCache.sentinel == true, "230.4f Progressing active Step #1 quest preserves _overlapCache")
+
+    local invNew = eb:RecordRecentQuestProgress(888, objSnap230.position)
+    assertEq(invNew, true, "230.4g Progressing new non-primary quest returns invalidatedOverlap=true")
+    assertEq(td._overlapCache, nil, "230.4h Progressing new non-primary quest invalidates _overlapCache")
+
+    td.CollectNearbyAreaPickups = savedCollect230
+    td.FindMediumTermPickup = savedMedium230
+    CR.currentPlan = savedPlan230
+    CR.lastSnapshot = savedSnap230
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

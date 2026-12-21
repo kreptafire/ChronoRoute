@@ -743,6 +743,38 @@ function CR:SkipCurrentStep()
         if ctr.CancelTrainerDetour then ctr:CancelTrainerDetour() end
         return true, { kind = "node", nodeId = first.id, label = "Class Trainer" }
     end
+    if first.kind == "vendor" and self.Automation and self.Automation.VendorRouting then
+        local vr = self.Automation.VendorRouting
+        local rawVLabel = (self.UI and self.UI.TrackerDock and self.UI.TrackerDock.FormatNodeLine
+            and self.UI.TrackerDock:FormatNodeLine(first, plan.graph, self.lastSnapshot))
+            or first.vendorName or first.id
+        local cleanVLabel = tostring(rawVLabel):gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+        local vEntry = { kind = "node", nodeId = first.id, label = cleanVLabel }
+        if vr.SkipCurrentVendorStop then
+            vr:SkipCurrentVendorStop(first, self.lastSnapshot)
+        end
+        if self.Config.PushSkippedStep then
+            self.Config:PushSkippedStep(vEntry)
+        end
+        if type(plan.orderedNodes) == "table" and plan.orderedNodes[1] == first then
+            table.remove(plan.orderedNodes, 1)
+        end
+        plan.vendorRecommendation = nil
+        plan.vendorStepActive = nil
+        plan.vendorInterleaved = nil
+        if self.EventBus then
+            self.EventBus._lastSteerKey = nil
+        end
+        if self.Navigation and self.Navigation.TerrainPathfinder and self.Navigation.TerrainPathfinder.Cancel then
+            self.Navigation.TerrainPathfinder:Cancel()
+        end
+        if self.EventBus and self.EventBus.DispatchPlan and self.lastSnapshot then
+            self.EventBus:DispatchPlan(plan, self.lastSnapshot, { reason = "skip_vendor" })
+        elseif self.UI and self.UI.TrackerDock and self.UI.TrackerDock.Refresh then
+            self.UI.TrackerDock:Refresh(plan)
+        end
+        return true, vEntry
+    end
     if first.kind == "map_poi" and self.Automation and self.Automation.MapPOIRouting then
         self.Automation.MapPOIRouting:ClearTargetPOI("skip")
         if self.Config.IsAutoEnabled and not self.Config:IsAutoEnabled() and self.EventBus and self.EventBus.EnterAutoOffIdle then
@@ -848,6 +880,8 @@ function CR:SkipCurrentStep()
     end
     if self.UI and self.UI.TrackerDock then
         self.UI.TrackerDock._overlapCache = nil
+        self.UI.TrackerDock._nearbyPickupCache = nil
+        self.UI.TrackerDock._mediumTermCache = nil
     end
     if self.Navigation and self.Navigation.TerrainPathfinder and self.Navigation.TerrainPathfinder.Cancel then
         self.Navigation.TerrainPathfinder:Cancel()
@@ -908,7 +942,13 @@ function CR:SkipCurrentStep()
 end
 
 local function ClearIneligibleForSkippedEntry(self, entry)
-    if not entry or not entry.questID then return end
+    if not entry then return end
+    if type(entry.nodeId) == "string" and entry.nodeId:sub(1, 7) == "vendor:"
+        and self.Automation and self.Automation.VendorRouting and self.Automation.VendorRouting.ClearVendorSkip
+    then
+        self.Automation.VendorRouting:ClearVendorSkip()
+    end
+    if not entry.questID then return end
     if self.Config and self.Config.GetCharIneligibleQuests then
         local ch = self.Config:GetCharIneligibleQuests()
         local inel = ch and ch[entry.questID]
@@ -935,6 +975,8 @@ local function FinalizeUnskipRefresh(self, reason)
     end
     if self.UI and self.UI.TrackerDock then
         self.UI.TrackerDock._overlapCache = nil
+        self.UI.TrackerDock._nearbyPickupCache = nil
+        self.UI.TrackerDock._mediumTermCache = nil
     end
     if self.Navigation and self.Navigation.TerrainPathfinder and self.Navigation.TerrainPathfinder.Cancel then
         self.Navigation.TerrainPathfinder:Cancel()
@@ -978,6 +1020,9 @@ function CR:ClearSkippedSteps()
         ClearIneligibleForSkippedEntry(self, list[i])
     end
     self.Config:ClearSkippedSteps()
+    if self.Automation and self.Automation.VendorRouting and self.Automation.VendorRouting.ClearVendorSkip then
+        self.Automation.VendorRouting:ClearVendorSkip()
+    end
     FinalizeUnskipRefresh(self, "clear_skips")
     return true
 end

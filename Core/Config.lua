@@ -20,7 +20,7 @@ Config.DEFAULTS = {
     pathSafety = 0.5,               -- 0.0 = Direct, 0.5 = Balanced, 1.0 = Roads / Avoid Mobs
     pathSafetyAuto = true,          -- Automatically adapt pathSafety to player level vs zone level
     autoVendorRouting = true,
-    vendorRoutingMode = "notify",   -- "notify" | "auto"
+    vendorRoutingMode = "auto",     -- "notify" | "auto"
     autoVendorFreeSlots = 4,
     autoVendorVicinityYards = 180,
     autoRepairCriticalPct = 25,
@@ -225,6 +225,12 @@ function Config:Init()
             _G.ChronoRouteDB.xpBuffRefreshLeadSeconds = 600
         end
         _G.ChronoRouteDB._migratedXPBuffLeadV2 = true
+    end
+    if not _G.ChronoRouteDB._migratedVendorInterleaveV1 then
+        if _G.ChronoRouteDB.vendorRoutingMode == "notify" then
+            _G.ChronoRouteDB.vendorRoutingMode = "auto"
+        end
+        _G.ChronoRouteDB._migratedVendorInterleaveV1 = true
     end
     self.db = _G.ChronoRouteDB
     self.charDb = _G.ChronoRouteCharDB

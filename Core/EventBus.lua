@@ -475,15 +475,23 @@ local function ComputeOverlapGroupSignature(plan, snapshot, areaRes)
 end
 
 function EventBus:RecordRecentQuestProgress(questID, pos)
-    if type(questID) ~= "number" or questID <= 0 then return end
+    if type(questID) ~= "number" or questID <= 0 then return false end
     if CR.Config and CR.Config.IsQuestOrNodeSkipped and CR.Config:IsQuestOrNodeSkipped(questID, nil) then
-        return
-    end
-    if CR.UI and CR.UI.TrackerDock then
-        CR.UI.TrackerDock._overlapCache = nil
+        return false
     end
     self._recentActiveProgress = self._recentActiveProgress or {}
     local now = (_G.GetTime and _G.GetTime()) or 0
+    local first = CR.currentPlan and CR.currentPlan.orderedNodes and CR.currentPlan.orderedNodes[1]
+    local isPrimary = (first ~= nil and first.questID == questID)
+    local prevRec = self._recentActiveProgress[questID]
+    local alreadyRecent = (prevRec ~= nil) and (now <= 0 or (now - (prevRec.at or 0)) <= 15.0)
+    local invalidatedOverlap = false
+    if not isPrimary and not alreadyRecent then
+        if CR.UI and CR.UI.TrackerDock then
+            CR.UI.TrackerDock._overlapCache = nil
+        end
+        invalidatedOverlap = true
+    end
     local posCopy = nil
     if type(pos) == "table" then
         posCopy = {
@@ -497,6 +505,7 @@ function EventBus:RecordRecentQuestProgress(questID, pos)
         }
     end
     self._recentActiveProgress[questID] = { at = now, pos = posCopy }
+    return invalidatedOverlap
 end
 
 function EventBus:IsQuestRecentlyProgressedNear(questID, pos)
@@ -706,7 +715,7 @@ function EventBus:TrySwitchToEnteredQuestArea(plan, snap, areaRes)
     if now then
         self._lastAreaSwitchAt = now
     end
-    self:DispatchPlan(plan, snap)
+    self:DispatchPlan(plan, snap, { reason = "entered_quest_area" })
     return true
 end
 
@@ -759,7 +768,7 @@ function EventBus:SyncLiveAreaOverlap(pos, opts)
         if prevSuppress ~= nil and prevSuppress ~= nextSuppress then
             self._lastOverlapPlan = plan
             self._lastOverlapGroupSig = ComputeOverlapGroupSignature(plan, snap, areaRes)
-            self:DispatchPlan(plan, snap, { skipWatchSync = true })
+            self:DispatchPlan(plan, snap, { skipWatchSync = true, reason = "area_suppress_flip" })
             return true
         end
     end
@@ -774,12 +783,16 @@ function EventBus:SyncLiveAreaOverlap(pos, opts)
         and type(liveAreas) == "table" and #liveAreas >= 2
         and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.ReRankAreasForPlayer
     then
-        if CR.Navigation.ObjectiveAreaGuidance:ReRankAreasForPlayer(liveAreas, snap.position) then
+        local nowRR = (_G.GetTime and _G.GetTime()) or 0
+        if (nowRR <= 0 or (nowRR - (self._lastAreaRerankAt or -999)) >= 3.0)
+            and CR.Navigation.ObjectiveAreaGuidance:ReRankAreasForPlayer(liveAreas, snap.position)
+        then
+            self._lastAreaRerankAt = nowRR
             CR.Navigation.MapLines._lastRefreshKey = nil
             CR.Navigation.MapLines._staticAreaKeys = {}
             self._lastOverlapPlan = plan
             self._lastOverlapGroupSig = newSig
-            self:DispatchPlan(plan, snap, { skipWatchSync = true })
+            self:DispatchPlan(plan, snap, { skipWatchSync = true, reason = "area_rerank" })
             return true
         end
     end
@@ -837,13 +850,17 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
             plan = dr:InjectDeathStep(plan, evalSnap, CR.Navigation and CR.Navigation.TravelOracle)
         end
     end
+    local prevPlanRef = CR.currentPlan
     if CR.UI and CR.UI.TrackerDock then
         CR.UI.TrackerDock._overlapCache = nil
+        if prevPlanRef ~= plan then
+            CR.UI.TrackerDock._nearbyPickupCache = nil
+            CR.UI.TrackerDock._mediumTermCache = nil
+        end
     end
     if not (opts and opts.skipWatchSync) and not self.activeJob and not self._stageInFlight and not self._finishPlanPending then
         self._inFlightStructSig = nil
     end
-    local prevPlanRef = CR.currentPlan
     if prevPlanRef and prevPlanRef ~= plan and type(prevPlanRef) == "table" and prevPlanRef.collapsed ~= nil then
         prevPlanRef.collapsed = nil
     end
@@ -1202,7 +1219,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 mediumTermPickup = td:FindMediumTermPickup(plan, snapshot, objectiveAreas)
             end
             if first.kind == "objective" and td and td.BuildArrowObjectiveText then
-                local aTitle, aSub, aInArea = td:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nearbyPickups, mediumTermPickup)
+                local aTitle, aSub, aInArea = td:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nearbyPickups or false, mediumTermPickup or false)
                 title = aTitle or first.id
                 subtitle = aSub
                 inAreaText = aInArea
@@ -1222,6 +1239,8 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         end
         CR.lastNearbyPickups = nearbyPickups
         CR.lastMediumTermPickup = mediumTermPickup
+        CR._lastPickupScanPlan = plan
+        CR._lastPickupScanFirstId = first and first.id
 
         local cleanTitle = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
         if CR.UI.TrackerDock and CR.UI.TrackerDock.FilterRedundantDetail then
@@ -1539,7 +1558,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                 if CR.Navigation.TravelOracle then
                                     CR.Navigation.TravelOracle._committedJourney = nil
                                 end
-                                EventBus:DispatchPlan(plan, snapshot)
+                                EventBus:DispatchPlan(plan, snapshot, { reason = "enroute_promote" })
                                 return
                             end
                         end
@@ -1881,7 +1900,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
     end
     self._inDispatchPlan = false
     if prof and dt0 then
-        prof:End("EventBus:DispatchPlan", dt0, dm0, self.lastReason)
+        prof:End("EventBus:DispatchPlan", dt0, dm0, (opts and opts.reason) or self.lastReason)
     end
 end
 
@@ -2206,7 +2225,12 @@ function EventBus:RefreshArrowProgressOnly(plan, snapshot)
         td:RefreshObjectiveDetailsOnly(plan, snapshot)
     end
     if arr and arr.target and arr.UpdateLabels and td and td.BuildArrowObjectiveText then
-        local aTitle, aSub, aInArea = td:BuildArrowObjectiveText(first, plan, snapshot, CR.lastAreaRes, CR.lastNearbyPickups, CR.lastMediumTermPickup)
+        local passNearby, passMedium = nil, nil
+        if CR._lastPickupScanPlan == plan and CR._lastPickupScanFirstId == first.id then
+            passNearby = CR.lastNearbyPickups or false
+            passMedium = CR.lastMediumTermPickup or false
+        end
+        local aTitle, aSub, aInArea = td:BuildArrowObjectiveText(first, plan, snapshot, CR.lastAreaRes, passNearby, passMedium)
         if aTitle then
             arr:UpdateLabels(aTitle, aSub, aInArea)
         end
@@ -2620,7 +2644,7 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
         if not isDeadDur and vrDur and ((ld or 100) <= math.max(50, critPct + 15) or barVisible or detourActive) then
             local pos = (cap and cap.GetPosition and cap:GetPosition()) or prevSnap.position
             prevSnap.position = pos or prevSnap.position
-            if vrDur.ShouldTriggerLiveUpdate and vrDur:ShouldTriggerLiveUpdate(plan, pos, prevSnap) then
+            if vrDur.ShouldTriggerLiveUpdate and vrDur:ShouldTriggerLiveUpdate(plan, pos, prevSnap, true) then
                 local sq, sn = nil, nil
                 if CR.Config and CR.Config.GetSkippedLookup then
                     sq, sn = CR.Config:GetSkippedLookup(prevSnap.activeQuests)
@@ -3048,7 +3072,7 @@ function EventBus:TryIncrementalPlanAdvance(event, questID, liveActive)
         if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.InvalidateCache then
             CR.Navigation.ObjectiveAreaGuidance:InvalidateCache()
         end
-        self:DispatchPlan(plan, snap)
+        self:DispatchPlan(plan, snap, { reason = "incremental_advance" })
         self:MarkDirty("hub_batch_consistency", false, 1.8, true)
         return true
     end
@@ -3132,7 +3156,7 @@ function EventBus:TryIncrementalPlanAdvance(event, questID, liveActive)
         if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.InvalidateCache then
             CR.Navigation.ObjectiveAreaGuidance:InvalidateCache()
         end
-        self:DispatchPlan(plan, snap)
+        self:DispatchPlan(plan, snap, { reason = "incremental_advance" })
         self:MarkDirty("area_step_consistency", false, 2.0, true)
         return true
     end
@@ -3355,8 +3379,11 @@ function EventBus:HandleQuestProgressUpdate(event)
         if livePos then
             prevSnap.position = livePos
         end
+        local overlapInvalidated = objDoneChanged == true
         for qID in pairs(progressedQuestIDs) do
-            self:RecordRecentQuestProgress(qID, livePos)
+            if self:RecordRecentQuestProgress(qID, livePos) then
+                overlapInvalidated = true
+            end
         end
 
         -- Active-kill promotion: if player is actively progressing an incomplete quest in the field
@@ -3445,7 +3472,9 @@ function EventBus:HandleQuestProgressUpdate(event)
             end
         end
 
-        local newOverlapSig = ComputeOverlapGroupSignature(plan, prevSnap, CR.lastAreaRes)
+        local newOverlapSig = (not overlapInvalidated and self._lastOverlapPlan == plan and self._lastOverlapGroupSig ~= nil)
+            and self._lastOverlapGroupSig
+            or ComputeOverlapGroupSignature(plan, prevSnap, CR.lastAreaRes)
         self._lastOverlapPlan = plan
         self._lastOverlapGroupSig = newOverlapSig
 
@@ -3488,7 +3517,7 @@ function EventBus:HandleQuestProgressUpdate(event)
                         local capNow = CR.Compat and CR.Compat.CharacterAPI
                         local curPos = (capNow and capNow.GetPosition and capNow:GetPosition()) or nil
                         if curPos then snapRef.position = curPos end
-                        EventBus:DispatchPlan(planRef, snapRef, { skipWatchSync = true })
+                        EventBus:DispatchPlan(planRef, snapRef, { skipWatchSync = true, reason = "subcomplete_dispatch" })
                     end
                 end)
                 _G.C_Timer.After(0.30, function()
@@ -3498,7 +3527,7 @@ function EventBus:HandleQuestProgressUpdate(event)
                 end)
             else
                 if livePos then prevSnap.position = livePos end
-                self:DispatchPlan(plan, prevSnap, { skipWatchSync = true })
+                self:DispatchPlan(plan, prevSnap, { skipWatchSync = true, reason = "subcomplete_dispatch" })
             end
         end
         if newOverlapSig ~= prevOverlapSig then
@@ -6857,14 +6886,56 @@ function EventBus:EnsureEventFrame()
             EventBus:MarkDirty(event, true)
             return
         elseif event == "CORPSE_IN_RANGE" then
+            local hasDeadAPI = (type(_G.UnitIsDeadOrGhost) == "function")
+                or (type(_G.UnitIsGhost) == "function")
+                or (type(_G.UnitIsDead) == "function")
+            local liveDeadOrGhost = (_G.UnitIsDeadOrGhost and _G.UnitIsDeadOrGhost("player") == true)
+                or (_G.UnitIsGhost and _G.UnitIsGhost("player") == true)
+                or (_G.UnitIsDead and _G.UnitIsDead("player") == true)
+            local isConfirmedAlive = hasDeadAPI and not liveDeadOrGhost
+            if isConfirmedAlive then
+                if CR.Compat and CR.Compat.CharacterAPI then
+                    CR.Compat.CharacterAPI._corpseInRange = false
+                end
+                return
+            end
+            local head = CR.currentPlan and CR.currentPlan.orderedNodes and CR.currentPlan.orderedNodes[1]
+            local wasInRange = (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI._corpseInRange == true) or false
             if CR.Compat and CR.Compat.CharacterAPI then
                 CR.Compat.CharacterAPI._corpseInRange = true
+            end
+            if wasInRange and head and head.reason == "at_corpse" then
+                return
             end
             EventBus:MarkDirty(event, true)
             return
         elseif event == "CORPSE_OUT_OF_RANGE" then
+            local hasDeadAPI = (type(_G.UnitIsDeadOrGhost) == "function")
+                or (type(_G.UnitIsGhost) == "function")
+                or (type(_G.UnitIsDead) == "function")
+            local liveDeadOrGhost = (_G.UnitIsDeadOrGhost and _G.UnitIsDeadOrGhost("player") == true)
+                or (_G.UnitIsGhost and _G.UnitIsGhost("player") == true)
+                or (_G.UnitIsDead and _G.UnitIsDead("player") == true)
+            local isConfirmedAlive = hasDeadAPI and not liveDeadOrGhost
+            local head = CR.currentPlan and CR.currentPlan.orderedNodes and CR.currentPlan.orderedNodes[1]
+            local dr = CR.Automation and CR.Automation.DeathRouting
+            local headIsDeath = (head ~= nil and dr and dr.IsDeathNode and dr:IsDeathNode(head)) == true
+            local wasInRange = (CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI._corpseInRange == true) or false
             if CR.Compat and CR.Compat.CharacterAPI then
                 CR.Compat.CharacterAPI._corpseInRange = false
+            end
+            if isConfirmedAlive and not headIsDeath then
+                if CR.Compat and CR.Compat.CharacterAPI then
+                    CR.Compat.CharacterAPI._lastDeathPos = nil
+                    CR.Compat.CharacterAPI._lastGraveyardPos = nil
+                end
+                if CR.Config and CR.Config.charDb then
+                    CR.Config.charDb.lastDeathPos = nil
+                end
+                return
+            end
+            if not isConfirmedAlive and not wasInRange and headIsDeath and head.reason ~= "at_corpse" then
+                return
             end
             EventBus:MarkDirty(event, false)
             return

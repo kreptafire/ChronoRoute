@@ -249,6 +249,7 @@ function ModePanel:EnsureFrame()
         { key = "includeClassQuests",   label = "Class Quests" },
         { key = "includeProfessions",   label = "Profession Guide" },
         { key = "includePvPQuests",     label = "Include PvP Quests" },
+        { key = "autoVendorRouting",    label = "Auto Vendor Stops" },
     }
     f.checks = {}
     for i, t in ipairs(toggles) do
