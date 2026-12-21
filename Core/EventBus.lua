@@ -6650,7 +6650,8 @@ function EventBus:EnsureEventFrame()
                 for pName in pairs(cap.PROFESSION_NAME_TO_ID) do
                     local rank = skillsTbl[pName]
                     if type(rank) == "number" and rank > 0 then
-                        parts[#parts + 1] = pName .. ":" .. tostring(math.floor(rank / 25))
+                        local bucket = (rank >= 20 and "1" or "0") .. ":" .. tostring(math.floor(rank / 25))
+                        parts[#parts + 1] = pName .. ":" .. bucket
                     end
                 end
                 table.sort(parts)

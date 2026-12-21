@@ -153,11 +153,15 @@ function QuestAPI:ComputeRobustQuestComplete(questID, rawIsComplete, objs, ready
         end
     end
     local ready = readyForTurnIn
+    local hasReadyApi = (type(ready) == "boolean")
     if ready == nil and type(questID) == "number" and questID > 0
         and _G.C_QuestLog and type(_G.C_QuestLog.ReadyForTurnIn) == "function"
     then
         local okR, rRes = pcall(_G.C_QuestLog.ReadyForTurnIn, questID)
-        ready = (okR and rRes == true) or false
+        if okR and type(rRes) == "boolean" then
+            ready = rRes
+            hasReadyApi = true
+        end
     end
     objs = (type(objs) == "table") and objs or {}
     if #objs > 0 then
@@ -168,6 +172,9 @@ function QuestAPI:ComputeRobustQuestComplete(questID, rawIsComplete, objs, ready
             if not self:IsObjectiveDone(objs[i]) then
                 return false, objs, false
             end
+        end
+        if rawIsComplete == false and hasReadyApi and ready == false then
+            return false, objs, false
         end
         return true, objs, false
     end
@@ -360,10 +367,12 @@ function QuestAPI:GetActiveQuests()
                     local okF, fRes = pcall(_G.C_QuestLog.IsFailed, info.questID)
                     if okF and fRes == true then isFailed = true end
                 end
-                local readyForTurnIn = false
+                local readyForTurnIn = nil
                 if type(_G.C_QuestLog.ReadyForTurnIn) == "function" then
                     local okR, rRes = pcall(_G.C_QuestLog.ReadyForTurnIn, info.questID)
-                    readyForTurnIn = (okR and rRes == true) or false
+                    if okR and type(rRes) == "boolean" then
+                        readyForTurnIn = rRes
+                    end
                 end
                 local isDung = IsDungeonTagCompat(info.questID)
                 local objs = self:GetQuestObjectives(info.questID, i)
@@ -377,7 +386,7 @@ function QuestAPI:GetActiveQuests()
                     level = info.level or info.questLevel,
                     isComplete = robustComplete == true,
                     isFailed = isFailed == true,
-                    readyForTurnIn = readyForTurnIn == true,
+                    readyForTurnIn = readyForTurnIn,
                     _transientEmptyObjs = transientEmpty == true,
                     isDungeon = isDung,
                     isElite = IsEliteTagCompat(info.questID, nil, info.suggestedGroup, isDung, info.title),
@@ -408,10 +417,12 @@ function QuestAPI:GetActiveQuests()
                     local okF, fRes = pcall(_G.C_QuestLog.IsFailed, questID)
                     if okF and fRes == true then isFailed = true end
                 end
-                local readyForTurnIn = false
+                local readyForTurnIn = nil
                 if _G.C_QuestLog and type(_G.C_QuestLog.ReadyForTurnIn) == "function" then
                     local okR, rRes = pcall(_G.C_QuestLog.ReadyForTurnIn, questID)
-                    readyForTurnIn = (okR and rRes == true) or false
+                    if okR and type(rRes) == "boolean" then
+                        readyForTurnIn = rRes
+                    end
                 end
                 local isDung = (questTag == "Dungeon" or questTag == "Raid") or IsDungeonTagCompat(questID)
                 local objs = self:GetQuestObjectives(questID, i)
@@ -425,7 +436,7 @@ function QuestAPI:GetActiveQuests()
                     level = level,
                     isComplete = robustComplete == true,
                     isFailed = isFailed == true,
-                    readyForTurnIn = readyForTurnIn == true,
+                    readyForTurnIn = readyForTurnIn,
                     _transientEmptyObjs = transientEmpty == true,
                     isDungeon = isDung,
                     isElite = IsEliteTagCompat(questID, questTag, nil, isDung, title),

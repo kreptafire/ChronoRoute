@@ -35489,4 +35489,80 @@ do
     eb._cleuRegistered = savedCLEUReg
 end
 
+print("[Test 218] Camping 101 profession skill-20 turn-in gate & hidden-requirement completion guard")
+do
+    local CR = _G.ChronoRoute
+    local lc = assert(CR.Graph and CR.Graph.LiveCollapse, "LiveCollapse required")
+    local qapi = assert(CR.Compat and CR.Compat.QuestAPI, "QuestAPI required")
+    local qg = assert(CR.Graph and CR.Graph.QuestGraph, "QuestGraph required")
+
+    -- 218.1 GetFinisherMinSkill infers skill 20 for Camping 101 (with or without reqSkill)
+    local recHerb = {
+        questID = 97921, name = "Camping 101: Herbalism", minLevel = 4, questLevel = 6,
+        reqSkill = { skillID = 182, rank = 1 },
+        starters = { { uiMapID = 1429, mapX = 44.9, mapY = 63.36, npcID = 263399 } },
+        finishers = { { uiMapID = 1429, mapX = 39.96, mapY = 48.41, npcID = 1218 } },
+        objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1429, mapX = 39.96, mapY = 48.41, npcID = 1218 } } } },
+    }
+    local recCook = {
+        questID = 96626, name = "Camping 101: Cooking", minLevel = 4, questLevel = 6,
+    }
+    local reqH = lc:GetFinisherMinSkill(recHerb)
+    assertEq(reqH and reqH.skillID, 182, "218.1 Herbalism 101 skillID must be 182")
+    assertEq(reqH and reqH.rank, 20, "218.1 Herbalism 101 min turn-in skill must be 20")
+    local reqC = lc:GetFinisherMinSkill(recCook)
+    assertEq(reqC and reqC.skillID, 185, "218.1 Cooking 101 (no sk field) must infer skillID 185")
+    assertEq(reqC and reqC.rank, 20, "218.1 Cooking 101 min turn-in skill must be 20")
+
+    -- 218.2 Active Herbalism 101 with objective 1/1 done is LOCKED below skill 20 and READY at skill 20
+    local activeHerb = {
+        questID = 97921, title = "Camping 101: Herbalism", isComplete = true,
+        objectives = { { text = "Speak with Herbalist Pomeroy: 1/1", numFulfilled = 1, numRequired = 1, finished = true } },
+    }
+    local gHerb = qg:New()
+    gHerb:AddQuestRecord(recHerb)
+    local snapLow = { level = 7, faction = "Alliance", skills = { [182] = 12 }, activeQuests = { [97921] = activeHerb }, completedQuests = {} }
+    assertEq(lc:IsActiveQuestReadyForTurnIn(activeHerb, recHerb, snapLow), false, "218.2 turn-in must be false at Herbalism 12")
+    local colLow = lc:Collapse(gHerb, snapLow, { allowHiddenQuests = true })
+    assertEq(colLow.nodeStates["turnin:97921"].status, "locked", "218.2 turnin:97921 must be locked at Herbalism 12")
+    assertEq(colLow.nodeStates["turnin:97921"].reason, "finisher_skill:182:20", "218.2 lock reason must be finisher_skill:182:20")
+    for _, rn in ipairs(colLow.readyNodes) do
+        assertTrue(rn.questID ~= 97921, "218.2 neither obj nor turnin for 97921 may be ready at Herbalism 12")
+    end
+
+    local snap20 = { level = 7, faction = "Alliance", skills = { [182] = 20 }, activeQuests = { [97921] = activeHerb }, completedQuests = {} }
+    assertEq(lc:IsActiveQuestReadyForTurnIn(activeHerb, recHerb, snap20), true, "218.2 turn-in must be true at Herbalism 20")
+    local col20 = lc:Collapse(gHerb, snap20, { allowHiddenQuests = true })
+    assertEq(col20.nodeStates["turnin:97921"].status, "ready", "218.2 turnin:97921 must be ready at Herbalism 20")
+
+    -- 218.3 Unfinished objective on Fishing 101 stays locked below skill 20 and unlocks at skill 20
+    local recFish = {
+        questID = 97920, name = "Camping 101: Fishing", minLevel = 4, questLevel = 6,
+        reqSkill = { skillID = 356, rank = 1 },
+        starters = { { uiMapID = 1429, mapX = 44.9, mapY = 63.36, npcID = 263399 } },
+        finishers = { { uiMapID = 1429, mapX = 47.61, mapY = 62.32, npcID = 1651 } },
+        objectives = { { index = 1, kind = "kill", locations = { { uiMapID = 1429, mapX = 47.61, mapY = 62.32, npcID = 1651 } } } },
+    }
+    local activeFish = {
+        questID = 97920, title = "Camping 101: Fishing", isComplete = false,
+        objectives = { { text = "Speak with Lee Brown: 0/1", numFulfilled = 0, numRequired = 1, finished = false } },
+    }
+    local gFish = qg:New()
+    gFish:AddQuestRecord(recFish)
+    local colFishLow = lc:Collapse(gFish, { level = 7, faction = "Alliance", skills = { [356] = 5 }, activeQuests = { [97920] = activeFish }, completedQuests = {} }, { allowHiddenQuests = true })
+    assertEq(colFishLow.nodeStates["obj:97920:1"].status, "locked", "218.3 obj:97920:1 must be locked at Fishing 5")
+    assertEq(colFishLow.nodeStates["obj:97920:1"].reason, "finisher_skill:356:20", "218.3 lock reason must be finisher_skill:356:20")
+    local colFish20 = lc:Collapse(gFish, { level = 7, faction = "Alliance", skills = { [356] = 20 }, activeQuests = { [97920] = activeFish }, completedQuests = {} }, { allowHiddenQuests = true })
+    assertEq(colFish20.nodeStates["obj:97920:1"].status, "ready", "218.3 obj:97920:1 must unlock at Fishing 20")
+
+    -- 218.4 ComputeRobustQuestComplete respects explicit rawIsComplete=false + readyForTurnIn=false even when visible obj is 1/1
+    local objDone = { { text = "Speak with Herbalist Pomeroy: 1/1", numFulfilled = 1, numRequired = 1, finished = true } }
+    local cBlocked = qapi:ComputeRobustQuestComplete(97921, false, objDone, false, false)
+    assertEq(cBlocked, false, "218.4 must stay false when rawIsComplete=false and readyForTurnIn=false")
+    local cLegacy = qapi:ComputeRobustQuestComplete(97921, false, objDone, nil, false)
+    assertEq(cLegacy, true, "218.4 must return true when readyForTurnIn is nil (legacy client)")
+    local cReady = qapi:ComputeRobustQuestComplete(97921, true, objDone, false, false)
+    assertEq(cReady, true, "218.4 must return true when rawIsComplete=true")
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

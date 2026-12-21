@@ -704,7 +704,13 @@ local function IsCandidateNodeReady(node, collapsed, snapshot)
         local lc = CR.Graph and CR.Graph.LiveCollapse
         local rec = graph and graph.quests and graph.quests[node.questID]
         if lc and lc.IsQuestObjectiveFinished then
-            return not lc:IsQuestObjectiveFinished(node, nil, qInfo, rec)
+            if lc:IsQuestObjectiveFinished(node, nil, qInfo, rec) then
+                return false
+            end
+            if lc.IsFinisherSkillMet and not lc:IsFinisherSkillMet(rec, snapshot) then
+                return false
+            end
+            return true
         end
         if qInfo.isComplete then return false end
         return true
@@ -713,7 +719,7 @@ local function IsCandidateNodeReady(node, collapsed, snapshot)
         local lc = CR.Graph and CR.Graph.LiveCollapse
         local rec = graph and graph.quests and graph.quests[node.questID]
         if lc and lc.IsActiveQuestReadyForTurnIn then
-            return lc:IsActiveQuestReadyForTurnIn(qInfo, rec)
+            return lc:IsActiveQuestReadyForTurnIn(qInfo, rec, snapshot)
         end
         if qInfo.isFailed == true or qInfo._transientEmptyObjs == true then return false end
         local objs = qInfo.objectives or {}
@@ -6815,13 +6821,16 @@ function RouteSolver:IsNodeExecutableNow(node, graph, snapshot, collapsed)
         if active and lc and lc.IsQuestObjectiveFinished and lc:IsQuestObjectiveFinished(node, nil, active, rec) then
             return false
         end
+        if active and lc and lc.IsFinisherSkillMet and not lc:IsFinisherSkillMet(rec, snapshot) then
+            return false
+        end
         return true
     elseif node.kind == "turnin" then
         local active = activeQ and activeQ[qID]
         if active then
             local lc = CR.Graph and CR.Graph.LiveCollapse
             if lc and lc.IsActiveQuestReadyForTurnIn then
-                return lc:IsActiveQuestReadyForTurnIn(active, rec)
+                return lc:IsActiveQuestReadyForTurnIn(active, rec, snapshot)
             end
             if active.isFailed == true or active._transientEmptyObjs == true then return false end
             local objs = active.objectives

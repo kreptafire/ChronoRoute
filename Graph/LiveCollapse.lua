@@ -99,6 +99,53 @@ LiveCollapse.PASSIVE_BAG_TURNIN_QUEST_IDS = {
     [9137] = true, -- Savage Fronds (30x 22529)
 }
 
+LiveCollapse.CAMPING_101_MIN_SKILL = 20
+
+local PROFESSION_NAME_TO_ID = {
+    ["Alchemy"] = 171,
+    ["Blacksmithing"] = 164,
+    ["Cooking"] = 185,
+    ["Enchanting"] = 333,
+    ["Engineering"] = 202,
+    ["First Aid"] = 129,
+    ["Fishing"] = 356,
+    ["Herbalism"] = 182,
+    ["Leatherworking"] = 165,
+    ["Mining"] = 186,
+    ["Skinning"] = 393,
+    ["Tailoring"] = 197,
+}
+
+function LiveCollapse:GetFinisherMinSkill(rec)
+    if type(rec) ~= "table" then return nil end
+    if type(rec.finisherMinSkill) == "table" and rec.finisherMinSkill.skillID then
+        return rec.finisherMinSkill
+    end
+    if type(rec.name) == "string" then
+        local profName = rec.name:match("^Camping 101:%s*(.+)$")
+        if profName then
+            local capMap = CR.Compat and CR.Compat.CharacterAPI and CR.Compat.CharacterAPI.PROFESSION_NAME_TO_ID
+            local sid = (rec.reqSkill and rec.reqSkill.skillID) or (capMap and capMap[profName]) or PROFESSION_NAME_TO_ID[profName]
+            if sid then
+                return { skillID = sid, rank = self.CAMPING_101_MIN_SKILL }
+            end
+        end
+    end
+    return nil
+end
+
+function LiveCollapse:IsFinisherSkillMet(rec, snapshot)
+    local req = self:GetFinisherMinSkill(rec)
+    if not req or not req.skillID then
+        return true, nil
+    end
+    local have = (snapshot and snapshot.skills and snapshot.skills[req.skillID]) or 0
+    if have < (req.rank or 1) then
+        return false, req
+    end
+    return true, nil
+end
+
 function LiveCollapse:IsClothDonationQuest(qID, rec)
     if type(qID) == "number" and self.CLOTH_DONATION_QUEST_IDS[qID] then
         return true
@@ -263,9 +310,15 @@ local function IsBlizzardObjDone(o)
     return o.finished == true
 end
 
-function LiveCollapse:IsActiveQuestReadyForTurnIn(activeInfo, rec)
+function LiveCollapse:IsActiveQuestReadyForTurnIn(activeInfo, rec, snapshot)
     if type(activeInfo) ~= "table" then return false end
     if activeInfo.isFailed == true or activeInfo._transientEmptyObjs == true then return false end
+    if snapshot ~= nil and not self:IsFinisherSkillMet(rec, snapshot) then
+        return false
+    end
+    if activeInfo.isComplete == false and activeInfo.readyForTurnIn == false then
+        return false
+    end
     local objs = activeInfo.objectives
     if type(objs) == "table" and #objs > 0 then
         for i = 1, #objs do
@@ -938,7 +991,7 @@ function LiveCollapse:Collapse(graph, snapshot, options)
             and self:IsPvPQuestRecord(qID, rec, activeInfoForElite)
         local isCompletedEliteTurnin = false
         if isSoloUnderElite and activeInfoForElite and node.kind == "turnin" then
-            isCompletedEliteTurnin = self:IsActiveQuestReadyForTurnIn(activeInfoForElite, rec)
+            isCompletedEliteTurnin = self:IsActiveQuestReadyForTurnIn(activeInfoForElite, rec, snapshot)
         end
         if isSoloUnderElite and isExplicitTargetForElite then
             if not seenTargetedElite[qID] then
@@ -1001,21 +1054,33 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                     if self:IsQuestObjectiveFinished(node, nil, activeInfo, rec) then
                         state.status = "done"
                     else
-                        state.status = "ready"
-                        local prog, remWork = self:ComputeObjectiveProgress(node, activeInfo, rec, snapshot)
-                        state.progress = prog
-                        state.remainingWorkSeconds = remWork
-                        if #(node.locations or {}) == 0 and not (options.targetSet and options.targetSet[qID]) then
-                            state.unlocatable = true
+                        local skillOk, reqSkill = self:IsFinisherSkillMet(rec, snapshot)
+                        if not skillOk then
+                            state.status = "locked"
+                            state.reason = "finisher_skill:" .. tostring(reqSkill.skillID) .. ":" .. tostring(reqSkill.rank or 1)
+                            lockedNodes[#lockedNodes + 1] = node
+                        else
+                            state.status = "ready"
+                            local prog, remWork = self:ComputeObjectiveProgress(node, activeInfo, rec, snapshot)
+                            state.progress = prog
+                            state.remainingWorkSeconds = remWork
+                            if #(node.locations or {}) == 0 and not (options.targetSet and options.targetSet[qID]) then
+                                state.unlocatable = true
+                            end
+                            readyNodes[#readyNodes + 1] = node
                         end
-                        readyNodes[#readyNodes + 1] = node
                     end
                 elseif node.kind == "turnin" then
-                    local allDone = self:IsActiveQuestReadyForTurnIn(activeInfo, rec)
+                    local allDone = self:IsActiveQuestReadyForTurnIn(activeInfo, rec, snapshot)
+                    local skillOk, reqSkill = self:IsFinisherSkillMet(rec, snapshot)
 
                     if not IsRepMet(rec.finisherMinRep, snapshot) then
                         state.status = "locked"
                         state.reason = "finisher_rep:" .. rec.finisherMinRep.factionID
+                        lockedNodes[#lockedNodes + 1] = node
+                    elseif not skillOk then
+                        state.status = "locked"
+                        state.reason = "finisher_skill:" .. tostring(reqSkill and reqSkill.skillID or 0) .. ":" .. tostring(reqSkill and reqSkill.rank or 1)
                         lockedNodes[#lockedNodes + 1] = node
                     elseif allDone then
                         state.status = "ready"
