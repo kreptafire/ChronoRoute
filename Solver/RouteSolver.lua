@@ -864,6 +864,11 @@ function RouteSolver:FindProximityPromotedIndex(orderedNodes, collapsed, snapsho
                     end
                 elseif cand.kind == "turnin" and not cand.isInteriorFinisher and not cand.isMissingFinisher then
                     limit = self.PROXIMITY_ON_TOP_TURNIN_YARDS or self.PROXIMITY_ON_TOP_NPC_YARDS or 160
+                elseif cand.kind == "pickup" and not isActCand then
+                    local hasExplicitCap = snapshot and type(snapshot.questLogCount) == "number" and type(snapshot.questLogCap) == "number"
+                    if not hasExplicitCap or snapshot.questLogCount < snapshot.questLogCap then
+                        limit = self.PROXIMITY_ON_TOP_NPC_YARDS or 45
+                    end
                 end
                 if limit then
                     local d = MinNodeDistanceYards(cand, pos)
@@ -2350,6 +2355,54 @@ function RouteSolver:CompactHubNPCVisits(orderedNodes, startPos, collapsed, snap
     local workNodes = {}
     for k = 1, #orderedNodes do
         workNodes[k] = orderedNodes[k]
+    end
+
+    -- Pre-departure underfoot pull-forward: grab satisfied pickups/turn-ins at startPos before leaving for a distant hub
+    if startPos and #workNodes >= 2 then
+        local firstLoc0 = workNodes[1] and NodeLocation(workNodes[1]) or nil
+        local headDistFromStart = (firstLoc0 and LocationPairDistance(startPos, firstLoc0)) or math.huge
+        local headLocked = (lockHeadQuestID ~= nil and workNodes[1] and workNodes[1].questID == lockHeadQuestID)
+        if not headLocked and headDistFromStart > HUB_COMPACT_RADIUS then
+            local underfootRadius = self.PROXIMITY_ON_TOP_NPC_YARDS or 45
+            local sInst = startPos.instanceID or 1
+            local sMap = startPos.uiMapID
+            local pulledDone = {}
+            local pulledLogDelta = 0
+            local insertPos = 1
+            local scanLim = math.min(#workNodes, 14)
+            local k = 2
+            while k <= scanLim do
+                if maybeYield then maybeYield() end
+                local cand = workNodes[k]
+                local cLoc = cand and NodeLocation(cand) or nil
+                if cand and (cand.kind == "pickup" or cand.kind == "turnin") and cLoc
+                    and (cLoc.instanceID or 1) == sInst
+                    and (not sMap or not cLoc.uiMapID or cLoc.uiMapID == sMap)
+                    and LocationPairDistance(startPos, cLoc) <= underfootRadius
+                then
+                    local qd = QuestLogDelta(cand, graph, snapshot)
+                    local capOk = (not hasExplicitCap) or qd <= 0 or (simLogCount + pulledLogDelta + qd) <= logCap
+                    local satOk = IsNodeSatisfied(cand, pulledDone, graph, snapshot, collapsed)
+                    if satOk and cand.kind == "turnin" and cand.questID then
+                        for m = 1, k - 1 do
+                            local mn = workNodes[m]
+                            if mn and mn.questID == cand.questID then
+                                satOk = false
+                                break
+                            end
+                        end
+                    end
+                    if satOk and capOk then
+                        table.remove(workNodes, k)
+                        table.insert(workNodes, insertPos, cand)
+                        insertPos = insertPos + 1
+                        MarkNodeDone(pulledDone, cand)
+                        pulledLogDelta = pulledLogDelta + qd
+                    end
+                end
+                k = k + 1
+            end
+        end
     end
 
     local out = {}
@@ -4620,12 +4673,16 @@ function RouteSolver:StabilizePlan(prevPlan, freshPlan, collapsed, snapshot, opt
     local promIdx = self:FindProximityPromotedIndex(kept, collapsed, snapshot)
     if promIdx and promIdx >= 2 then
         local allowPromo = true
+        local pNode = kept[promIdx]
+        local pLoc = NodeLocation(pNode)
+        local pDist = (snapshot and snapshot.position and pNode) and MinNodeDistanceYards(pNode, snapshot.position) or math.huge
+        local isUnderfootNpc = pNode and (pNode.kind == "pickup" or pNode.kind == "turnin")
+            and pDist <= (self.PROXIMITY_ON_TOP_NPC_YARDS or 45)
         if freshPlan.preferredStartZoneID then
-            local pLoc = NodeLocation(kept[promIdx])
-            allowPromo = (pLoc and pLoc.uiMapID == freshPlan.preferredStartZoneID) == true
+            local inPrefZone = (pLoc and pLoc.uiMapID == freshPlan.preferredStartZoneID) == true
+            allowPromo = inPrefZone or isUnderfootNpc
         end
-        if allowPromo and committedActive then
-            local pLoc = NodeLocation(kept[promIdx])
+        if allowPromo and committedActive and not isUnderfootNpc then
             local pTravel, pMode = nil, nil
             if oracle and pLoc and snapshot and snapshot.position then
                 pTravel, pMode = oracle:EstimateTravelSeconds(snapshot.position, pLoc, snapshot)

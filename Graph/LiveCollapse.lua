@@ -100,6 +100,7 @@ LiveCollapse.PASSIVE_BAG_TURNIN_QUEST_IDS = {
 }
 
 LiveCollapse.CAMPING_101_MIN_SKILL = 20
+LiveCollapse.MAX_AUTO_PICKUP_OVER_LEVEL = 10
 
 local PROFESSION_NAME_TO_ID = {
     ["Alchemy"] = 171,
@@ -1183,6 +1184,9 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                     local hidden, hiddenReason = IsQuestHidden(qID, rec, options)
                     local inelig = CR.Config and CR.Config.charDb and CR.Config.charDb.ineligibleQuests
                         and CR.Config.charDb.ineligibleQuests[qID]
+                    local pLvl = (snapshot and snapshot.level) or 1
+                    local qLvl = (rec and (rec.questLevel or rec.minLevel)) or pLvl
+                    local maxOver = (options and options.maxPickupOverLevel) or self.MAX_AUTO_PICKUP_OVER_LEVEL or 10
                     if inelig and not isExplicitTarget then
                         state.status = "locked"
                         state.reason = "verified_ineligible:" .. tostring(inelig.reason or "npc_not_offered")
@@ -1198,6 +1202,10 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                     elseif rec.isSeasonalEvent and not options.allowSeasonalEvents and not isExplicitTarget then
                         state.status = "locked"
                         state.reason = "seasonal_event"
+                        lockedNodes[#lockedNodes + 1] = node
+                    elseif not isExplicitTarget and not rec.starterItemID and qLvl > (pLvl + maxOver) then
+                        state.status = "locked"
+                        state.reason = "quest_level_too_high:" .. tostring(qLvl)
                         lockedNodes[#lockedNodes + 1] = node
                     elseif restrictCloth and not self:HasAllDirectTurninItemsInBags(rec, snapshot) then
                         state.status = "locked"

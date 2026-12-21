@@ -2720,11 +2720,11 @@ do
         },
     }
 
-    -- Player finishes Step 1 (99401 completed) and travels past Step 4 (45, 45) on the way to Step 2 (80, 80)
+    -- Player finishes Step 1 (99401 completed) and travels past Step 4 (47, 47) on the way to Step 2 (80, 80)
     local snapMoved = {
         level = 54,
         faction = "Alliance",
-        position = { uiMapID = 1448, instanceID = 1, x = 45, y = 45, mapX = 45, mapY = 45 },
+        position = { uiMapID = 1448, instanceID = 1, x = 47, y = 47, mapX = 47, mapY = 47 },
         activeQuests = snapInitial.activeQuests,
         completedQuests = { [99401] = true },
         reputations = {},
@@ -2732,7 +2732,7 @@ do
     local collapsed = CR.Graph.LiveCollapse:Collapse(graph, snapMoved, {})
     local clusters = CR.Graph.SpatialCluster:Build(collapsed, false)
     local freshScratch = rs:CreateSolveJob(collapsed, clusters, snapMoved, cfg, CR.Navigation.TravelOracle):RunToCompletion()
-    assertEq(freshScratch.orderedNodes[1].id, "pickup:99404", "Fresh solve from (45,45) picks nearby pickup:99404 first")
+    assertEq(freshScratch.orderedNodes[1].id, "pickup:99404", "Fresh solve from (47,47) picks nearby pickup:99404 first")
 
     -- StabilizePlan preserves the committed sequence: Step 2 (turnin:99402) MUST stay first!
     local stabilized = rs:StabilizePlan(committedPlan, freshScratch, collapsed, snapMoved, {
@@ -3970,7 +3970,7 @@ do
     assertTrue(restoredCommitted ~= nil and #restoredCommitted.orderedNodes == 3, "Committed plan must persist in SavedVariables across reload")
     local snapReload = {
         level = 54, faction = "Alliance",
-        position = { uiMapID = 1448, instanceID = 1, x = 45, y = 45, mapX = 45, mapY = 45 },
+        position = { uiMapID = 1448, instanceID = 1, x = 47, y = 47, mapX = 47, mapY = 47 },
         activeQuests = {
             [99601] = { questID = 99601, isComplete = true, objectives = {} },
             [99602] = { questID = 99602, isComplete = false, objectives = { { text = "0/5", finished = false } } },
@@ -35563,6 +35563,107 @@ do
     assertEq(cLegacy, true, "218.4 must return true when readyForTurnIn is nil (legacy client)")
     local cReady = qapi:ComputeRobustQuestComplete(97921, true, objDone, false, false)
     assertEq(cReady, true, "218.4 must return true when rawIsComplete=true")
+end
+
+print("[Test 219] Underfoot pickup promotion, pre-departure startPos hub pull-forward, preferred-zone underfoot allowance & over-level quest gate")
+do
+    local CR = _G.ChronoRoute
+    local rs = assert(CR.Solver and CR.Solver.RouteSolver, "RouteSolver required")
+    local lc = assert(CR.Graph and CR.Graph.LiveCollapse, "LiveCollapse required")
+    local qg = assert(CR.Graph and CR.Graph.QuestGraph, "QuestGraph required")
+
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local goldshirePos = (net and net.ToWorldPos and net:ToWorldPos({ uiMapID = 1429, x = 42.17, y = 65.87, coordSpace = "map" }))
+        or { uiMapID = 1429, mapX = 42.17, mapY = 65.87, instanceID = 0, x = -9464, y = 62 }
+    local dughanLoc = (net and net.ToWorldPos and net:ToWorldPos({ uiMapID = 1429, x = 42.11, y = 65.93, coordSpace = "map" }))
+        or { uiMapID = 1429, mapX = 42.11, mapY = 65.93, instanceID = 0, x = -9465, y = 64 }
+    dughanLoc.npcID = 240
+    local maybellLoc = (net and net.ToWorldPos and net:ToWorldPos({ uiMapID = 1429, x = 43.15, y = 89.62, coordSpace = "map" }))
+        or { uiMapID = 1429, mapX = 43.15, mapY = 89.62, instanceID = 0, x = -10050, y = 30 }
+    maybellLoc.npcID = 251
+
+    local rec106 = {
+        questID = 106, name = "Young Lovers", minLevel = 5, questLevel = 6,
+        starters = { maybellLoc },
+        finishers = { { uiMapID = 1429, mapX = 29.84, mapY = 86.0, instanceID = 0, npcID = 252 } },
+        objectives = {},
+    }
+    local rec35 = {
+        questID = 35, name = "Further Concerns", minLevel = 7, questLevel = 10,
+        starters = { dughanLoc },
+        finishers = { { uiMapID = 1429, mapX = 73.97, mapY = 72.18, instanceID = 0, npcID = 261 } },
+        objectives = {},
+    }
+    local g219 = qg:New()
+    g219:AddQuestRecord(rec106)
+    g219:AddQuestRecord(rec35)
+
+    local snapG = {
+        level = 7, faction = "Alliance", position = goldshirePos,
+        activeQuests = {}, completedQuests = {}, questLogCount = 10, questLogCap = 40,
+    }
+    local col219 = lc:Collapse(g219, snapG, { allowHiddenQuests = true })
+    local order219 = { g219.nodes["pickup:106"], g219.nodes["pickup:35"] }
+
+    -- 219.1 FindProximityPromotedIndex promotes underfoot pickup:35 ahead of distant pickup:106
+    local promIdx = rs:FindProximityPromotedIndex(order219, col219, snapG)
+    assertEq(promIdx, 2, "219.1 must promote underfoot pickup:35 at Marshal Dughan ahead of distant pickup:106")
+
+    -- 219.1b Respects full quest log cap (must NOT promote pickup when questLogCount == questLogCap)
+    local snapFull = {
+        level = 7, faction = "Alliance", position = goldshirePos,
+        activeQuests = {}, completedQuests = {}, questLogCount = 40, questLogCap = 40,
+    }
+    assertEq(rs:FindProximityPromotedIndex(order219, col219, snapFull), nil, "219.1b must not promote pickup when quest log is full")
+
+    -- 219.2 CompactHubNPCVisits pulls underfoot pickup:35 ahead of distant pickup:106 around startPos
+    local comp = rs:CompactHubNPCVisits(order219, goldshirePos, col219, snapG, {})
+    assertEq(comp[1] and comp[1].id, "pickup:35", "219.2 CompactHubNPCVisits must pull underfoot pickup:35 before distant pickup:106")
+    assertEq(comp[2] and comp[2].id, "pickup:106", "219.2b distant pickup:106 must follow underfoot pickup:35")
+
+    local compLocked = rs:CompactHubNPCVisits(order219, goldshirePos, col219, snapG, { lockHeadQuestID = 106 })
+    assertEq(compLocked[1] and compLocked[1].id, "pickup:106", "219.2c lockHeadQuestID=106 must keep pickup:106 at head")
+
+    -- 219.3 StabilizePlan promotes underfoot pickup:35 even when preferredStartZoneID is Duskwood (1431)
+    if rs.StabilizePlan then
+        local sig219 = rs:ComputeModeSignature({ mode = "auto", autoPreset = "leveling", targetSubMode = "recommended", preferredStartZoneID = 1431 })
+        local prevPlan = {
+            orderedNodes = { g219.nodes["pickup:106"], g219.nodes["pickup:35"] },
+            preferredStartZoneID = 1431,
+            modeSignature = sig219,
+            originInstanceID = 0,
+            graph = g219,
+        }
+        local freshPlan = {
+            orderedNodes = { g219.nodes["pickup:106"], g219.nodes["pickup:35"] },
+            preferredStartZoneID = 1431,
+            modeSignature = sig219,
+            originInstanceID = 0,
+            graph = g219,
+        }
+        local stab = rs:StabilizePlan(prevPlan, freshPlan, col219, snapG, { forceReplan = false, modeSignature = sig219 })
+        assertEq(stab and stab.orderedNodes and stab.orderedNodes[1] and stab.orderedNodes[1].id, "pickup:35",
+            "219.3 StabilizePlan must allow underfoot pickup:35 even while Duskwood preferredStartZoneID is active")
+    end
+
+    -- 219.4 Over-level pickup gate: Level 60 quest with minLevel=1 (Q[98372]) is locked at Level 7
+    local rec98372 = {
+        questID = 98372, name = "An Unfortunate End", minLevel = 1, questLevel = 60,
+        starters = { { uiMapID = 1431, mapX = 37.96, mapY = 56.09, instanceID = 0, npcID = 271866 } },
+        finishers = { { uiMapID = 1431, mapX = 37.96, mapY = 56.09, instanceID = 0, npcID = 271866 } },
+        objectives = {},
+    }
+    local gHigh = qg:New()
+    gHigh:AddQuestRecord(rec98372)
+    local colLow = lc:Collapse(gHigh, { level = 7, faction = "Alliance", activeQuests = {}, completedQuests = {} }, { allowHiddenQuests = true })
+    assertEq(colLow.nodeStates["pickup:98372"].status, "locked", "219.4 level 60 quest must be locked at level 7 in Auto mode")
+    assertEq(colLow.nodeStates["pickup:98372"].reason, "quest_level_too_high:60", "219.4 lock reason must be quest_level_too_high:60")
+
+    local colTarget = lc:Collapse(gHigh, { level = 7, faction = "Alliance", activeQuests = {}, completedQuests = {} }, { allowHiddenQuests = true, targetSet = { [98372] = true } })
+    assertEq(colTarget.nodeStates["pickup:98372"].status, "ready", "219.4b explicitly targeted level 60 quest must still be allowed")
+
+    local col55 = lc:Collapse(gHigh, { level = 55, faction = "Alliance", activeQuests = {}, completedQuests = {} }, { allowHiddenQuests = true })
+    assertEq(col55.nodeStates["pickup:98372"].status, "ready", "219.4c level 60 quest must be ready at level 55 (within +10)")
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")
