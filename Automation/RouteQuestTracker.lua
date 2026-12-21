@@ -25,6 +25,12 @@ RouteQuestTracker.HIGHLIGHT_GLOW_COLOR = { 1.00, 0.84, 0.28, 0.24 }
 RouteQuestTracker.HIGHLIGHT_BAR_COLOR = { 1.00, 0.82, 0.24, 0.92 }
 RouteQuestTracker.HIGHLIGHT_BORDER_COLOR = { 1.00, 0.84, 0.26, 0.50 }
 RouteQuestTracker.HIGHLIGHT_HEADER_TEXT_COLOR = { 1.00, 0.92, 0.42, 1.00 }
+RouteQuestTracker.BLUE_HIGHLIGHT_SCRIM_COLOR = { 0.02, 0.05, 0.08, 0.36 }
+RouteQuestTracker.BLUE_HIGHLIGHT_BG_COLOR = { 0.22, 0.72, 1.00, 0.16 }
+RouteQuestTracker.BLUE_HIGHLIGHT_GLOW_COLOR = { 0.36, 0.84, 1.00, 0.24 }
+RouteQuestTracker.BLUE_HIGHLIGHT_BAR_COLOR = { 0.35, 0.84, 1.00, 0.92 }
+RouteQuestTracker.BLUE_HIGHLIGHT_BORDER_COLOR = { 0.40, 0.86, 1.00, 0.50 }
+RouteQuestTracker.BLUE_HIGHLIGHT_HEADER_TEXT_COLOR = { 0.48, 0.90, 1.00, 1.00 }
 RouteQuestTracker.HIGHLIGHT_TOP_PAD = 8
 RouteQuestTracker.HIGHLIGHT_BOTTOM_PAD = 3
 RouteQuestTracker.TRACKER_ROUTE_BTN_SIZE = 12
@@ -170,10 +176,11 @@ local function AddOutlineFlag(flags)
     return "OUTLINE"
 end
 
-local function ApplyFontBold(fs, isHeader, styledList)
+local function ApplyFontBold(fs, isHeader, styledList, variant)
     if not fs or type(fs.GetFont) ~= "function" or type(fs.SetFont) ~= "function" then
         return
     end
+    variant = (variant == "blue") and "blue" or "gold"
     local okF, path, size, flags = pcall(fs.GetFont, fs)
     if not okF or not path then
         return
@@ -208,7 +215,7 @@ local function ApplyFontBold(fs, isHeader, styledList)
     local targetSize = st.isHeader and ((st.size or 12) + 1) or (st.size or 12)
     local targetFlags = AddOutlineFlag(st.flags)
     local fontChanged = (size ~= targetSize or (flags or "") ~= targetFlags)
-    if styledList and styledList[fs] == true and not fontChanged then
+    if styledList and styledList[fs] == variant and not fontChanged then
         return
     end
     if fontChanged then
@@ -221,10 +228,12 @@ local function ApplyFontBold(fs, isHeader, styledList)
         pcall(fs.SetShadowColor, fs, 0, 0, 0, 0.95)
     end
     if st.isHeader and type(fs.SetTextColor) == "function" then
-        local c = RouteQuestTracker.HIGHLIGHT_HEADER_TEXT_COLOR
+        local c = (variant == "blue")
+            and RouteQuestTracker.BLUE_HIGHLIGHT_HEADER_TEXT_COLOR
+            or RouteQuestTracker.HIGHLIGHT_HEADER_TEXT_COLOR
         pcall(fs.SetTextColor, fs, c[1], c[2], c[3], c[4])
     end
-    styledList[fs] = true
+    styledList[fs] = variant
 end
 
 local function RestoreBlockFonts(hl)
@@ -251,17 +260,18 @@ local function RestoreBlockFonts(hl)
     hl.boldApplied = false
 end
 
-local function ApplyBlockBoldStyle(block, hl)
+local function ApplyBlockBoldStyle(block, hl, variant)
     if not block or not hl then return end
+    variant = (variant == "blue") and "blue" or "gold"
     hl.styledFonts = hl.styledFonts or {}
     local headerFS = block.HeaderText or block.headerText or block.Text
     if headerFS then
-        ApplyFontBold(headerFS, true, hl.styledFonts)
+        ApplyFontBold(headerFS, true, hl.styledFonts, variant)
     end
     if type(block.lines) == "table" then
         for _, line in pairs(block.lines) do
             if type(line) == "table" and line.Text then
-                ApplyFontBold(line.Text, false, hl.styledFonts)
+                ApplyFontBold(line.Text, false, hl.styledFonts, variant)
             end
         end
     end
@@ -270,6 +280,27 @@ end
 
 local function FadeZero(c)
     return { c[1], c[2], c[3], 0 }
+end
+
+local function ApplyHighlightPalette(hl, variant)
+    if not hl then return end
+    variant = (variant == "blue") and "blue" or "gold"
+    if hl.variant == variant then
+        return
+    end
+    local isBlue = (variant == "blue")
+    local scrimC = isBlue and RouteQuestTracker.BLUE_HIGHLIGHT_SCRIM_COLOR or RouteQuestTracker.HIGHLIGHT_SCRIM_COLOR
+    local bgC = isBlue and RouteQuestTracker.BLUE_HIGHLIGHT_BG_COLOR or RouteQuestTracker.HIGHLIGHT_BG_COLOR
+    local glowC = isBlue and RouteQuestTracker.BLUE_HIGHLIGHT_GLOW_COLOR or RouteQuestTracker.HIGHLIGHT_GLOW_COLOR
+    local barC = isBlue and RouteQuestTracker.BLUE_HIGHLIGHT_BAR_COLOR or RouteQuestTracker.HIGHLIGHT_BAR_COLOR
+    local borderC = isBlue and RouteQuestTracker.BLUE_HIGHLIGHT_BORDER_COLOR or RouteQuestTracker.HIGHLIGHT_BORDER_COLOR
+    if hl.scrim then ApplyHorizontalGradient(hl.scrim, scrimC, FadeZero(scrimC)) end
+    if hl.bg then ApplyHorizontalGradient(hl.bg, bgC, FadeZero(bgC)) end
+    if hl.barGlow then ApplyHorizontalGradient(hl.barGlow, glowC, FadeZero(glowC)) end
+    if hl.bar then ApplyTexColor(hl.bar, barC) end
+    if hl.top then ApplyHorizontalGradient(hl.top, borderC, FadeZero(borderC)) end
+    if hl.bottom then ApplyHorizontalGradient(hl.bottom, borderC, FadeZero(borderC)) end
+    hl.variant = variant
 end
 
 local function EnsureBlockHighlight(block)
@@ -335,17 +366,19 @@ local function EnsureBlockHighlight(block)
             bottom:SetPoint("BOTTOMRIGHT", block, "BOTTOMRIGHT", 0, -3)
         end
     end
-    hl = { scrim = scrim, bg = bg, barGlow = barGlow, bar = bar, top = top, bottom = bottom, visible = false, boldApplied = false }
+    hl = { scrim = scrim, bg = bg, barGlow = barGlow, bar = bar, top = top, bottom = bottom, visible = false, boldApplied = false, variant = "gold" }
     blockHighlights[block] = hl
     return hl
 end
 
-local function SetBlockHighlightShown(block, shown)
+local function SetBlockHighlightShown(block, shown, variant)
     if not block then return end
     local hl = blockHighlights[block]
     if shown then
+        local v = (variant == "blue") and "blue" or "gold"
         hl = hl or EnsureBlockHighlight(block)
         if not hl then return end
+        ApplyHighlightPalette(hl, v)
         if not hl.visible then
             if hl.scrim and hl.scrim.Show then hl.scrim:Show() end
             if hl.bg and hl.bg.Show then hl.bg:Show() end
@@ -356,7 +389,7 @@ local function SetBlockHighlightShown(block, shown)
             hl.visible = true
             highlightedBlocks[block] = true
         end
-        ApplyBlockBoldStyle(block, hl)
+        ApplyBlockBoldStyle(block, hl, v)
     else
         if not hl or hl.visible == false then
             highlightedBlocks[block] = nil
@@ -398,6 +431,24 @@ function RouteQuestTracker:ComputeActiveHighlightSet(plan, snapshot)
     return out
 end
 
+function RouteQuestTracker:ComputeBlueHighlightSet(plan, snapshot, activeSet)
+    local out = {}
+    local first = plan and plan.orderedNodes and plan.orderedNodes[1]
+    if not first then
+        return out
+    end
+    local mtp = CR.lastMediumTermPickup
+    if mtp and type(mtp.questID) == "number" and mtp.questID > 0 then
+        if not (activeSet and activeSet[mtp.questID]) then
+            local activeQuests = snapshot and snapshot.activeQuests
+            if not activeQuests or activeQuests[mtp.questID] ~= nil then
+                out[mtp.questID] = true
+            end
+        end
+    end
+    return out
+end
+
 local _hlDesiredScratch, _hlHideScratch, _hlQidScratch, _hlBtnDesiredScratch = {}, {}, {}, {}
 
 local function WipeTable(t)
@@ -407,9 +458,12 @@ end
 
 function RouteQuestTracker:UpdateActiveHighlights(plan, snapshot, trackerOverride)
     if plan ~= nil then
-        self.activeHighlightSet = self:ComputeActiveHighlightSet(plan, snapshot or CR.lastSnapshot)
+        local snap = snapshot or CR.lastSnapshot
+        self.activeHighlightSet = self:ComputeActiveHighlightSet(plan, snap)
+        self.blueHighlightSet = self:ComputeBlueHighlightSet(plan, snap, self.activeHighlightSet)
     end
     local activeSet = self.activeHighlightSet or {}
+    local blueSet = self.blueHighlightSet or {}
     local desiredBlocks = WipeTable(_hlDesiredScratch)
     for pass = 1, (trackerOverride and 1 or 2) do
         local trk = trackerOverride or ((pass == 1) and _G.QuestObjectiveTracker or _G.CampaignQuestObjectiveTracker)
@@ -417,7 +471,13 @@ function RouteQuestTracker:UpdateActiveHighlights(plan, snapshot, trackerOverrid
             for qID in pairs(activeSet) do
                 local blk = trk:GetExistingBlock(qID)
                 if blk and (not blk.IsShown or blk:IsShown() == true) then
-                    desiredBlocks[blk] = true
+                    desiredBlocks[blk] = "gold"
+                end
+            end
+            for qID in pairs(blueSet) do
+                local blk = trk:GetExistingBlock(qID)
+                if blk and (not blk.IsShown or blk:IsShown() == true) and not desiredBlocks[blk] then
+                    desiredBlocks[blk] = "blue"
                 end
             end
         end
@@ -434,8 +494,8 @@ function RouteQuestTracker:UpdateActiveHighlights(plan, snapshot, trackerOverrid
         SetBlockHighlightShown(toHide[i], false)
         toHide[i] = nil
     end
-    for blk in pairs(desiredBlocks) do
-        SetBlockHighlightShown(blk, true)
+    for blk, variant in pairs(desiredBlocks) do
+        SetBlockHighlightShown(blk, true, variant)
     end
     self:UpdateTrackerRouteButtons(plan, snapshot, trackerOverride)
 end

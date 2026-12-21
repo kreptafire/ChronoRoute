@@ -2185,6 +2185,22 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
         return (guidance and guidance.IsPointInArea and guidance:IsPointInArea(candLoc, primaryArea) == true) or false
     end
 
+    local liveSpawnCache = {}
+    local function getNearestLiveSpawnCached(node)
+        local qID = node and node.questID
+        if not qID then return nil, nil end
+        local cached = liveSpawnCache[qID]
+        if cached == nil then
+            local liveLoc, liveDist = guidance:FindNearestLiveSpawn(playerPos, node, graph, snapshot)
+            cached = liveLoc and { loc = liveLoc, dist = liveDist } or false
+            liveSpawnCache[qID] = cached
+        end
+        if cached then
+            return cached.loc, cached.dist
+        end
+        return nil, nil
+    end
+
     local nextPlannedObj, nextPlannedObjIdx, nextObjLoc, tPlayerToNextObj = nil, nil, nil, nil
     if playerPos then
         for i = 2, maxScan do
@@ -2203,7 +2219,7 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
                     and (not firstMapID or not nLoc.uiMapID or nLoc.uiMapID == firstMapID)
                 then
                     if guidance and guidance.FindNearestLiveSpawn and playerPos.uiMapID then
-                        local liveLoc, liveDist = guidance:FindNearestLiveSpawn(playerPos, n, graph, snapshot)
+                        local liveLoc, liveDist = getNearestLiveSpawnCached(n)
                         if liveLoc and type(liveDist) == "number" and liveDist < math.huge then
                             local baseDist = LocDistYards(playerPos, nLoc)
                             if liveDist + 15 < baseDist then
@@ -2271,7 +2287,7 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
                 and (not completedQuests or completedQuests[qID] ~= true)
             loc = eligible and cand.locations and cand.locations[1] or nil
             if loc and playerPos and guidance and guidance.FindNearestLiveSpawn and playerPos.uiMapID then
-                local liveLoc, liveDist = guidance:FindNearestLiveSpawn(playerPos, cand, graph, snapshot)
+                local liveLoc, liveDist = getNearestLiveSpawnCached(cand)
                 if liveLoc and type(liveDist) == "number" and liveDist < math.huge then
                     local baseDist = LocDistYards(playerPos, loc)
                     if liveDist + 15 < baseDist then

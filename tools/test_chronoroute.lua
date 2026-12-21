@@ -25912,7 +25912,11 @@ do
             return { state = "ready", path = { { x = a.x, y = a.y, instanceID = 1 }, { x = b.x, y = b.y, instanceID = 1 } } }
         end,
     }
-    local spliced = tp:AvoidHostileHubs(longPath, from153, to153, 1, "Alliance", false, mockEng153, {}, function() end, 59)
+    local detourPreviewCount = 0
+    local spliced = tp:AvoidHostileHubs(longPath, from153, to153, 1, "Alliance", false, mockEng153, {}, function() end, 59, function()
+        detourPreviewCount = detourPreviewCount + 1
+    end)
+    assertEq(detourPreviewCount, 1, "153a: AvoidHostileHubs must fire onBeforeDetour exactly once when a hostile hub is hit")
     assertTrue(#seenEndpoints >= 2, "153a: AvoidHostileHubs must probe a detour around the hub")
     for _, seg in ipairs(seenEndpoints) do
         assertTrue(seg.ax >= 1000 and seg.ax <= 2000, "153a: Local splice start must stay near hub, got " .. tostring(seg.ax))
@@ -25923,7 +25927,7 @@ do
     assertEq(spliced[1].x, 0, "153a: Spliced path must keep exact global start")
     assertEq(spliced[#spliced].x, 3000, "153a: Spliced path must keep exact global end")
 
-    -- Case 2: RequestPath publishes raw smart path (isFinal=false) BEFORE AvoidHostileHubs runs, then final (isFinal=true)
+    -- Case 2: RequestPath passes onBeforeDetour so non-final preview publishes before hostile-hub detour probes run (no duplicate redraw on clean paths)
     local savedLib153 = _G.LibStub
     local savedAvoid153 = tp.AvoidHostileHubs
     local savedActive153 = tp.activeJob
@@ -25940,7 +25944,10 @@ do
         end
         return nil
     end
-    tp.AvoidHostileHubs = function(_, rawP)
+    tp.AvoidHostileHubs = function(_, rawP, _, _, _, _, _, _, _, _, _, onBeforeDetour)
+        if type(onBeforeDetour) == "function" then
+            onBeforeDetour(rawP)
+        end
         callOrder[#callOrder + 1] = "avoid_start"
         return rawP
     end
@@ -35759,6 +35766,362 @@ do
     assertTrue(ok220, "220.5 DispatchPlan must succeed: " .. tostring(err220))
     assertTrue(capturedTarget220 ~= nil and tostring(capturedTarget220.subtitle):find("|cff66ddffOn the way: Kobold Candles|r", 1, true) ~= nil,
         "220.5 DispatchPlan Crazy Arrow subtitle must include blue 'On the way: Kobold Candles' when Step #1 is a pickup (got " .. tostring(capturedTarget220 and capturedTarget220.subtitle) .. ")")
+end
+
+-- [Test 221] Perf spike fixes: single onReady on clean paths, overlay area cache, single highlight update + coalesced UI tail, live-spawn memo
+do
+    print("[Test 221] Perf spike fixes")
+    local tp = CR.Navigation and CR.Navigation.TerrainPathfinder
+    local eb = CR.EventBus
+    local td = CR.UI and CR.UI.TrackerDock
+    local guid = CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
+    local rqt = CR.Automation and CR.Automation.RouteQuestTracker
+    local qg = CR.Graph and CR.Graph.QuestGraph
+
+    -- 221.1 Single onReady callback on clean paths (no hostile-hub detour) for StepBranchJob & StepActiveJob
+    local savedAvoid = tp.AvoidHostileHubs
+    local savedOrigRoute = tp._origRouteFn
+    local savedEngines = nil
+    local savedGetActive = tp.GetActiveEngineName
+    local savedIsAvail = tp.IsAvailable
+    local savedNorm = tp.NormalizePath
+    local savedCachePut = nil
+    local savedSchedActive = CR.BackgroundScheduler and CR.BackgroundScheduler._onUpdateActive
+    local savedTimerAfter = _G.C_Timer and _G.C_Timer.After
+    if CR.BackgroundScheduler then CR.BackgroundScheduler._onUpdateActive = false end
+
+    tp.AvoidHostileHubs = function(_, rawPath, _, _, _, _, _, _, _, _, _, onBeforeDetour)
+        -- Clean path: never invokes onBeforeDetour
+        return rawPath
+    end
+    local cleanPath = {
+        { x = 0, y = 0, z = 0, instanceID = 0 },
+        { x = 10, y = 0, z = 0, instanceID = 0 },
+        { x = 20, y = 0, z = 0, instanceID = 0 },
+    }
+    local savedCN = CR.ChronoNav
+    local savedGlobalCN = _G.ChronoNav
+    local savedNavEng = CR.Config and CR.Config.Get and CR.Config:Get("navEngine")
+    if CR.Config and CR.Config.Set then CR.Config:Set("navEngine", "chrononav") end
+    local fakeEngine = {
+        HasMap = function() return true end,
+        Route = function() return { state = "ready", path = cleanPath, yards = 20 } end,
+        Height = function() return 0 end,
+    }
+    CR.ChronoNav = fakeEngine
+    _G.ChronoNav = fakeEngine
+    tp.GetActiveEngineName = function() return "chrononav" end
+    tp.IsAvailable = function() return true end
+    tp.NormalizePath = function(_, pts) return pts end
+
+    -- StepBranchJob overlay test
+    local branchCalls = 0
+    tp.activeJob = nil
+    tp.activeBranchJob = nil
+    tp.branchQueue = {
+        {
+            isOverlay = true,
+            isGhost = false,
+            instanceID = 0,
+            fromPos = { x = 0, y = 0, z = 0, instanceID = 0 },
+            toPos = { x = 20, y = 0, z = 0, instanceID = 0 },
+            cacheKey = "test221:branch",
+            faction = "Alliance",
+            level = 7,
+            rawLevel = 7,
+            onReady = function() branchCalls = branchCalls + 1 end,
+        },
+    }
+    tp:StepBranchJob(50)
+    assertEq(branchCalls, 1, "221.1a StepBranchJob must fire onReady exactly once on clean path (navEng=" .. tostring(CR.Config and CR.Config.Get and CR.Config:Get("navEngine")) .. ", activeEng=" .. tostring(tp:GetActiveEngineName(0)) .. ", queue=" .. tostring(#(tp.branchQueue or {})) .. ", activeBranch=" .. tostring(tp.activeBranchJob ~= nil) .. ")")
+
+    -- StepActiveJob test
+    local activeCalls = 0
+    tp.activePath = nil
+    tp.activeDestKey = nil
+    tp.activeJob = nil
+    tp:RequestPath(
+        { x = 0, y = 0, z = 0, instanceID = 0 },
+        { x = 20, y = 0, z = 0, instanceID = 0 },
+        { faction = "Alliance", level = 7, position = { x = 0, y = 0, z = 0, instanceID = 0 } },
+        {},
+        function() activeCalls = activeCalls + 1 end
+    )
+    local guard221 = 0
+    while tp.activeJob and guard221 < 20 do
+        tp:StepActiveJob(50)
+        guard221 = guard221 + 1
+    end
+    assertEq(activeCalls, 1, "221.1b StepActiveJob must fire onReady exactly once on clean path")
+
+    -- Verify onBeforeDetour IS fired when AvoidHostileHubs hits a hostile hub
+    tp.AvoidHostileHubs = savedAvoid
+    CR.ChronoNav = savedCN
+    _G.ChronoNav = savedGlobalCN
+    if CR.Config and CR.Config.Set then CR.Config:Set("navEngine", savedNavEng) end
+    tp.GetActiveEngineName = savedGetActive
+    tp.IsAvailable = savedIsAvail
+    tp.NormalizePath = savedNorm
+    tp.activeJob = nil
+    tp.activeBranchJob = nil
+    tp.branchQueue = {}
+    if CR.BackgroundScheduler then CR.BackgroundScheduler._onUpdateActive = savedSchedActive end
+
+    -- 221.2 DispatchPlan caches overlay area and invokes UpdateActiveHighlights once; coalesces UI tail
+    local g221 = qg:New():BuildFromRecords({
+        [100] = {
+            questID = 100, name = "Main Turnin", minLevel = 1, questLevel = 5, zoneMapID = 1429,
+            starters = { { uiMapID = 1429, mapX = 42, mapY = 65, instanceID = 0 } },
+            finishers = { { uiMapID = 1429, mapX = 42, mapY = 65, instanceID = 0 } },
+            objectives = {},
+        },
+        [200] = {
+            questID = 200, name = "Side Obj", minLevel = 1, questLevel = 5, zoneMapID = 1429,
+            starters = { { uiMapID = 1429, mapX = 42, mapY = 66, instanceID = 0 } },
+            finishers = { { uiMapID = 1429, mapX = 42, mapY = 66, instanceID = 0 } },
+            objectives = { { index = 1, kind = "item", text = "0/5 Thing", locations = { { uiMapID = 1429, mapX = 45, mapY = 62, instanceID = 0 } } } },
+        },
+    })
+    local plan221 = { graph = g221, orderedNodes = { g221.nodes["turnin:100"], g221.nodes["obj:200:1"] } }
+    local snap221 = {
+        level = 7, faction = "Alliance",
+        position = { uiMapID = 1429, mapX = 42, mapY = 65, instanceID = 0, coordSpace = "map" },
+        activeQuests = {
+            [100] = { isComplete = true, objectives = {} },
+            [200] = { isComplete = false, objectives = { { text = "0/5 Thing", finished = false } } },
+        },
+        completedQuests = {},
+    }
+    local savedBuildAreas = guid and guid.BuildObjectiveAreas
+    local savedReqOverlay = tp.RequestOverlayPath
+    local savedOnPlanUpd = rqt and rqt.OnPlanUpdated
+    local savedUpdHL = rqt and rqt.UpdateActiveHighlights
+    local savedTdRefresh = td.Refresh
+    local savedFindMtp = td.FindMediumTermPickup
+    local savedClock = CR.ClockMs
+    local ovAreaCalls = 0
+    local hlCalls = 0
+    local refreshCalls = 0
+    local overlayCb = nil
+    local ovOutline = {
+        { uiMapID = 1429, mapX = 44, mapY = 61, instanceID = 0 },
+        { uiMapID = 1429, mapX = 46, mapY = 61, instanceID = 0 },
+        { uiMapID = 1429, mapX = 45, mapY = 63, instanceID = 0 },
+    }
+    if guid then
+        guid.BuildObjectiveAreas = function(_, node)
+            if node and node.questID == 200 then ovAreaCalls = ovAreaCalls + 1 end
+            return { { questID = 200, outline = ovOutline, center = ovOutline[1] } }
+        end
+    end
+    tp.RequestOverlayPath = function(_, _, _, _, cb)
+        overlayCb = cb
+        return true
+    end
+    if rqt then
+        rqt.OnPlanUpdated = function(self, p, s) self:UpdateActiveHighlights(p, s) end
+        rqt.UpdateActiveHighlights = function() hlCalls = hlCalls + 1 end
+    end
+    td.Refresh = function() refreshCalls = refreshCalls + 1 end
+    td.FindMediumTermPickup = function()
+        return {
+            questID = 200, kind = "objective", name = "Side Obj",
+            node = g221.nodes["obj:200:1"],
+            loc = { uiMapID = 1429, mapX = 45, mapY = 62, instanceID = 0 },
+            isCorridorGoal = true,
+        }
+    end
+    eb._lastOverlayAreaKey = nil
+    eb._lastOverlayAreaResult = nil
+    if CR.BackgroundScheduler then CR.BackgroundScheduler._onUpdateActive = false end
+    eb:DispatchPlan(plan221, snap221)
+    if overlayCb then overlayCb(cleanPath) end
+    assertEq(ovAreaCalls, 1, "221.2a BuildObjectiveAreas must run at most once across dispatch + overlay callback")
+    assertEq(hlCalls, 1, "221.2b UpdateActiveHighlights must run exactly once per DispatchPlan")
+    assertEq(refreshCalls, 1, "221.2c TrackerDock:Refresh must run once synchronously when scheduler inactive")
+
+    -- Coalesced deferred UI tail when scheduler active and dispatch >= 1.5ms
+    local queuedTimers = {}
+    local clockVal = 100
+    CR.ClockMs = function()
+        clockVal = clockVal + 2.0
+        return clockVal
+    end
+    if CR.BackgroundScheduler then CR.BackgroundScheduler._onUpdateActive = true end
+    local origCTimer = _G.C_Timer
+    _G.C_Timer = _G.C_Timer or {}
+    _G.C_Timer.After = function(_, fn) queuedTimers[#queuedTimers + 1] = fn end
+    hlCalls = 0
+    refreshCalls = 0
+    eb:DispatchPlan(plan221, snap221)
+    eb:DispatchPlan(plan221, snap221)
+    assertEq(hlCalls, 0, "221.2d deferred UI tail must not run synchronously when elapsed >= 1.5ms")
+    assertEq(refreshCalls, 0, "221.2e deferred TrackerDock:Refresh must not run synchronously when elapsed >= 1.5ms")
+    for _, fn in ipairs(queuedTimers) do fn() end
+    assertEq(hlCalls, 1, "221.2f back-to-back dispatches must coalesce into 1 UpdateActiveHighlights")
+    assertEq(refreshCalls, 1, "221.2g back-to-back dispatches must coalesce into 1 TrackerDock:Refresh")
+
+    if guid then guid.BuildObjectiveAreas = savedBuildAreas end
+    tp.RequestOverlayPath = savedReqOverlay
+    if rqt then
+        rqt.OnPlanUpdated = savedOnPlanUpd
+        rqt.UpdateActiveHighlights = savedUpdHL
+    end
+    td.Refresh = savedTdRefresh
+    td.FindMediumTermPickup = savedFindMtp
+    CR.ClockMs = savedClock
+    if CR.BackgroundScheduler then CR.BackgroundScheduler._onUpdateActive = savedSchedActive end
+    if origCTimer then
+        origCTimer.After = savedTimerAfter
+        _G.C_Timer = origCTimer
+    else
+        _G.C_Timer = nil
+    end
+
+    -- 221.3 TrackerDock:FindMediumTermPickup memoizes FindNearestLiveSpawn per quest ID
+    local liveSpawnCalls = {}
+    local savedFindLive = guid and guid.FindNearestLiveSpawn
+    if guid then
+        guid.FindNearestLiveSpawn = function(_, _, node)
+            if node and node.questID then
+                liveSpawnCalls[node.questID] = (liveSpawnCalls[node.questID] or 0) + 1
+            end
+            return nil, nil
+        end
+    end
+    local savedSnap221 = CR.lastSnapshot
+    local plan221m = {
+        graph = g221,
+        orderedNodes = { g221.nodes["turnin:100"], g221.nodes["obj:200:1"] },
+    }
+    td:FindMediumTermPickup(plan221m, snap221, nil)
+    if guid then guid.FindNearestLiveSpawn = savedFindLive end
+    CR.lastSnapshot = savedSnap221
+    assertEq(liveSpawnCalls[200] or 0, 1, "221.3 FindMediumTermPickup must call FindNearestLiveSpawn at most once per quest ID")
+end
+
+-- [Test 222] Blue objectives-tracker highlight for medium-term blue overlay quest
+do
+    print("[Test 222] Blue objectives-tracker highlight for medium-term blue overlay quest")
+    local rqt = CR.Automation and CR.Automation.RouteQuestTracker
+    assertTrue(rqt ~= nil and rqt.ComputeBlueHighlightSet ~= nil, "ComputeBlueHighlightSet must exist")
+
+    local function MakeMockBlock()
+        local headerColor = nil
+        local colorCalls = 0
+        local header = {
+            _font = { "Fonts\\FRIZQT__.TTF", 12, "" },
+            GetFont = function(self) return self._font[1], self._font[2], self._font[3] end,
+            SetFont = function(self, p, s, f) self._font = { p, s, f } end,
+            GetTextColor = function() return 1, 0.82, 0, 1 end,
+            SetTextColor = function(_, r, g, b, a)
+                headerColor = { r, g, b, a }
+                colorCalls = colorCalls + 1
+            end,
+            GetShadowOffset = function() return 1, -1 end,
+            SetShadowOffset = function() end,
+            GetShadowColor = function() return 0, 0, 0, 1 end,
+            SetShadowColor = function() end,
+        }
+        local blk = {
+            HeaderText = header,
+            IsShown = function() return true end,
+            CreateTexture = function()
+                return {
+                    _shown = true,
+                    Show = function(self) self._shown = true end,
+                    Hide = function(self) self._shown = false end,
+                    SetPoint = function() end,
+                    SetWidth = function() end,
+                    SetHeight = function() end,
+                    SetColorTexture = function() end,
+                    SetVertexColor = function() end,
+                    SetBlendMode = function() end,
+                    SetGradient = function() end,
+                }
+            end,
+            _getHeaderColor = function() return headerColor end,
+            _getColorCalls = function() return colorCalls end,
+        }
+        return blk
+    end
+
+    local blkGold = MakeMockBlock()
+    local blkBlue = MakeMockBlock()
+    local blkOther = MakeMockBlock()
+    local blockMap = { [101] = blkGold, [102] = blkBlue, [103] = blkOther }
+    local mockTracker = {
+        GetExistingBlock = function(_, qID) return blockMap[qID] end,
+    }
+    local savedMtp = CR.lastMediumTermPickup
+    local savedAreaRes = CR.lastAreaRes
+    local savedActiveHL = rqt.activeHighlightSet
+    local savedBlueHL = rqt.blueHighlightSet
+    local savedSnap = CR.lastSnapshot
+
+    local snap222 = {
+        activeQuests = {
+            [101] = { isComplete = false, objectives = {} },
+            [102] = { isComplete = false, objectives = {} },
+            [103] = { isComplete = false, objectives = {} },
+        },
+    }
+    local plan222 = {
+        orderedNodes = {
+            { id = "obj:101:1", kind = "objective", questID = 101 },
+            { id = "obj:102:1", kind = "objective", questID = 102 },
+        },
+    }
+
+    -- 222.1 Active quest gold, medium-term blue quest blue, unrelated quest unhighlighted
+    CR.lastAreaRes = nil
+    CR.lastMediumTermPickup = { questID = 102, kind = "objective", name = "Blue Side Quest" }
+    rqt:UpdateActiveHighlights(plan222, snap222, mockTracker)
+    local stGold = rqt:GetBlockHighlightState(blkGold)
+    local stBlue = rqt:GetBlockHighlightState(blkBlue)
+    local stOther = rqt:GetBlockHighlightState(blkOther)
+    assertTrue(stGold ~= nil and stGold.visible == true and stGold.variant == "gold", "222.1a active quest block must be highlighted gold")
+    assertTrue(stBlue ~= nil and stBlue.visible == true and stBlue.variant == "blue", "222.1b medium-term blue quest block must be highlighted blue")
+    assertTrue(stOther == nil or stOther.visible == false, "222.1c unrelated quest block must stay unhighlighted")
+    local gc = blkGold._getHeaderColor()
+    local bc = blkBlue._getHeaderColor()
+    assertEq(gc and gc[1], rqt.HIGHLIGHT_HEADER_TEXT_COLOR[1], "222.1d gold header text R must match gold palette")
+    assertEq(bc and bc[1], rqt.BLUE_HIGHLIGHT_HEADER_TEXT_COLOR[1], "222.1e blue header text R must match blue palette")
+    assertEq(bc and bc[3], rqt.BLUE_HIGHLIGHT_HEADER_TEXT_COLOR[3], "222.1f blue header text B must match blue palette")
+
+    -- 222.2 Gold takes precedence when medium-term questID is already in gold active set
+    CR.lastMediumTermPickup = { questID = 101, kind = "objective", name = "Already Gold" }
+    local blueSetSame = rqt:ComputeBlueHighlightSet(plan222, snap222, { [101] = true })
+    assertEq(next(blueSetSame), nil, "222.2 gold active quest must not be duplicated in blue highlight set")
+
+    -- 222.3 Transition blue -> gold re-applies gold color cleanly, repeat with same variant is a no-op
+    CR.lastMediumTermPickup = { questID = 102, kind = "objective", name = "Blue Side Quest" }
+    rqt:UpdateActiveHighlights(plan222, snap222, mockTracker)
+    local callsBeforeRepeat = blkBlue._getColorCalls()
+    rqt:UpdateActiveHighlights(plan222, snap222, mockTracker)
+    assertEq(blkBlue._getColorCalls(), callsBeforeRepeat, "222.3a repeating same blue variant must not redundantly call SetTextColor")
+    local planSwap = {
+        orderedNodes = { { id = "obj:102:1", kind = "objective", questID = 102 } },
+    }
+    CR.lastMediumTermPickup = nil
+    rqt:UpdateActiveHighlights(planSwap, snap222, mockTracker)
+    local stSwap = rqt:GetBlockHighlightState(blkBlue)
+    assertTrue(stSwap ~= nil and stSwap.visible == true and stSwap.variant == "gold", "222.3b transitioning blue -> gold must update variant to gold")
+    local sc = blkBlue._getHeaderColor()
+    assertEq(sc and sc[1], rqt.HIGHLIGHT_HEADER_TEXT_COLOR[1], "222.3c transitioned block must re-apply gold header text color")
+    assertTrue(blkBlue._getColorCalls() == callsBeforeRepeat + 1, "222.3d transitioning blue -> gold must call SetTextColor once")
+
+    -- 222.4 Empty plan clears both gold and blue highlights
+    CR.lastMediumTermPickup = { questID = 102, kind = "objective", name = "Blue Side Quest" }
+    rqt:UpdateActiveHighlights({ orderedNodes = {} }, snap222, mockTracker)
+    assertTrue((rqt:GetBlockHighlightState(blkGold) == nil or rqt:GetBlockHighlightState(blkGold).visible == false), "222.4a empty plan clears gold highlight")
+    assertTrue((rqt:GetBlockHighlightState(blkBlue) == nil or rqt:GetBlockHighlightState(blkBlue).visible == false), "222.4b empty plan clears blue highlight")
+
+    CR.lastMediumTermPickup = savedMtp
+    CR.lastAreaRes = savedAreaRes
+    rqt.activeHighlightSet = savedActiveHL
+    rqt.blueHighlightSet = savedBlueHL
+    CR.lastSnapshot = savedSnap
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

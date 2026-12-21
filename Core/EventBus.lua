@@ -626,6 +626,8 @@ function EventBus:TrySwitchToEnteredQuestArea(plan, snap, areaRes)
     plan.proximityPromoted = true
     self._lastAreasKey = nil
     self._lastAreasResult = nil
+    self._lastOverlayAreaKey = nil
+    self._lastOverlayAreaResult = nil
     guid._lastTargetKey = nil
     guid._lastQuestID = nil
     if now then
@@ -725,6 +727,7 @@ end
 function EventBus:DispatchPlan(plan, snapshot, opts)
     self._inDispatchPlan = true
     local prof = CR.Profiler
+    local dispatchStartMs = (CR.ClockMs and CR.ClockMs()) or 0
     local dt0, dm0 = prof and prof:Begin("EventBus:DispatchPlan")
     local dr = CR.Automation and CR.Automation.DeathRouting
     if dr and dr.IsPlayerDeadOrGhost and dr:IsPlayerDeadOrGhost(snapshot)
@@ -795,13 +798,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
     end
 
     local skipWatchSync = type(opts) == "table" and opts.skipWatchSync == true
-    if not skipWatchSync and CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.OnPlanUpdated then
-        local rt0, rm0 = prof and prof:Begin("RouteQuestTracker:OnPlanUpdated")
-        CR.Automation.RouteQuestTracker:OnPlanUpdated(plan, snapshot)
-        if prof and rt0 then prof:End("RouteQuestTracker:OnPlanUpdated", rt0, rm0) end
-    elseif skipWatchSync and CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.UpdateActiveHighlights then
-        CR.Automation.RouteQuestTracker:UpdateActiveHighlights(plan, snapshot)
-    end
+    local deferBatch = false
 
     local first = plan and plan.orderedNodes and plan.orderedNodes[1]
     local targetLoc = PrimaryLoc(first, plan, snapshot)
@@ -1231,16 +1228,36 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
             if not tgt or tgt.kind ~= "objective" or not tgt.node then return nil end
             local guid = CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
             if not (guid and guid.BuildObjectiveAreas) then return nil end
+            local qState = tgt.questID and snapshot and snapshot.activeQuests and snapshot.activeQuests[tgt.questID]
+            local finParts = {}
+            if qState and type(qState.objectives) == "table" then
+                for oi, ob in ipairs(qState.objectives) do
+                    local isDone = ob and (ob.finished == true or (type(ob.numRequired) == "number" and ob.numRequired > 0 and (ob.numFulfilled or 0) >= ob.numRequired))
+                    finParts[oi] = isDone and "1" or "0"
+                end
+            end
+            local ovMapID = (tgt.loc and tgt.loc.uiMapID) or (snapshot.position and snapshot.position.uiMapID) or 0
+            local ovKey = string.format("%s:%s:%s", tostring(tgt.questID or 0), tostring(ovMapID), table.concat(finParts, ","))
+            if EventBus._lastOverlayAreaKey == ovKey and EventBus._lastOverlayAreaResult ~= nil then
+                return EventBus._lastOverlayAreaResult or nil
+            end
+            local obt0, obm0 = prof and prof:Begin("ObjectiveAreaGuidance:BuildObjectiveAreas")
             local ovAreas = guid:BuildObjectiveAreas(tgt.node, plan, snapshot.position, snapshot, { title = tgt.name })
+            if prof and obt0 then prof:End("ObjectiveAreaGuidance:BuildObjectiveAreas", obt0, obm0) end
             local ovArea = ovAreas and ovAreas[1] or nil
             if ovArea and not ovArea.isFocalPOI and type(ovArea.outline) == "table" and #ovArea.outline >= 3 then
                 ovArea.isOverlayArea = true
+                EventBus._lastOverlayAreaKey = ovKey
+                EventBus._lastOverlayAreaResult = ovArea
                 return ovArea
             end
+            EventBus._lastOverlayAreaKey = ovKey
+            EventBus._lastOverlayAreaResult = false
             return nil
         end
 
         local overlayTarget = (not isOnTaxi and not isTravelPhase) and ((nearbyPickups and nearbyPickups.primary) or mediumTermPickup) or nil
+        local initialOvArea = nil
         if CR.Navigation.MapLines then
             if overlayTarget and overlayTarget.loc then
                 local overlayPts = CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.GetGroundPolyline
@@ -1248,8 +1265,8 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                     or { snapshot.position, overlayTarget.loc }
                 local prefix = formatOverlayPrefix(overlayTarget)
                 local ovBadge = overlayTarget.badge or ((overlayTarget.kind == "turnin") and "?" or "!")
-                local ovArea = buildOverlayArea(overlayTarget)
-                local overlayMarker = (not ovArea) and {
+                initialOvArea = buildOverlayArea(overlayTarget)
+                local overlayMarker = (not initialOvArea) and {
                     pos = overlayTarget.loc,
                     title = formatOverlayTitle(overlayTarget),
                     kind = "pickup_overlay",
@@ -1257,7 +1274,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                     ringOnly = true,
                 } or nil
                 if CR.Navigation.MapLines.SetOverlayRoute then
-                    CR.Navigation.MapLines:SetOverlayRoute(overlayPts, overlayMarker, "pickup_overlay", nil, ovArea)
+                    CR.Navigation.MapLines:SetOverlayRoute(overlayPts, overlayMarker, "pickup_overlay", nil, initialOvArea)
                 end
             elseif CR.Navigation.MapLines.ClearOverlayRoute then
                 CR.Navigation.MapLines:ClearOverlayRoute()
@@ -1468,7 +1485,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 if destChanged then
                     self._overlayRecheckCount = 0
                 end
-                local function requestOverlay(target, depth)
+                local function requestOverlay(target, depth, prebuiltArea)
                     if not target or not target.loc or depth > 2 then return end
                     local overlayPrefix = formatOverlayPrefix(target)
                     local overlayBadge = target.badge or ((target.kind == "turnin") and "?" or "!")
@@ -1559,6 +1576,9 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                     if tdOver.RefreshObjectiveDetailsOnly then
                                         tdOver:RefreshObjectiveDetailsOnly(plan, snapshot)
                                     end
+                                    if CR.Automation and CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.UpdateActiveHighlights then
+                                        CR.Automation.RouteQuestTracker:UpdateActiveHighlights(plan, snapshot)
+                                    end
                                     if nextTarget and nextTarget.loc and nextTarget.questID ~= target.questID then
                                         local nextBadge = nextTarget.badge or ((nextTarget.kind == "turnin") and "?" or "!")
                                         local nextTitle = formatOverlayTitle(nextTarget)
@@ -1574,8 +1594,10 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                                 ringOnly = true,
                                             } or nil
                                             CR.Navigation.MapLines:SetOverlayRoute(nextPts, nextMarker, "pickup_overlay", nil, nextArea)
+                                            requestOverlay(nextTarget, depth + 1, nextArea or false)
+                                        else
+                                            requestOverlay(nextTarget, depth + 1)
                                         end
-                                        requestOverlay(nextTarget, depth + 1)
                                         return
                                     elseif not nextTarget then
                                         if CR.Navigation.MapLines and CR.Navigation.MapLines.ClearOverlayRoute then
@@ -1586,7 +1608,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                 end
                             end
                             if CR.Navigation.MapLines and CR.Navigation.MapLines.SetOverlayRoute then
-                                local ovArea = buildOverlayArea(target)
+                                local ovArea = (prebuiltArea == nil) and buildOverlayArea(target) or (prebuiltArea or nil)
                                 local ovMarker = (not ovArea) and {
                                     pos = overlayDest,
                                     title = overlayTitle,
@@ -1599,7 +1621,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                         end
                     )
                 end
-                requestOverlay(overlayTarget, 0)
+                requestOverlay(overlayTarget, 0, initialOvArea or false)
             end
         end
         if (not isOnTaxi) and tpNav and tpNav.RequestPreviewChainPaths and tpNav.GetActiveEngineName
@@ -1668,7 +1690,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         elseif CR.Navigation.MapLines and CR.Navigation.MapLines.ClearPreviewLegs then
             CR.Navigation.MapLines:ClearPreviewLegs(true)
         end
-        local deferBatch = (dt0 ~= nil and ((CR.ClockMs() - dt0) >= 3.5)) or false
+        deferBatch = (((CR.ClockMs and CR.ClockMs()) or 0) - dispatchStartMs) >= 1.5
         if mlBatch and mlBatch.EndBatch then mlBatch:EndBatch(deferBatch) end
     else
         CR.lastNearbyPickups = nil
@@ -1677,16 +1699,14 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         self._lastSteerNodeID = nil
         self._lastAreasKey = nil
         self._lastAreasResult = nil
+        self._lastOverlayAreaKey = nil
+        self._lastOverlayAreaResult = nil
         if CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.Cancel then
             CR.Navigation.TerrainPathfinder:Cancel()
         end
         if CR.Navigation.MapLines and CR.Navigation.MapLines.ClearPreviewLegs then CR.Navigation.MapLines:ClearPreviewLegs(true) end
         if CR.Navigation.MapLines and CR.Navigation.MapLines.Clear then CR.Navigation.MapLines:Clear() end
         if CR.Navigation.Arrow and CR.Navigation.Arrow.Clear then CR.Navigation.Arrow:Clear() end
-    end
-
-    if CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.UpdateActiveHighlights then
-        CR.Automation.RouteQuestTracker:UpdateActiveHighlights(plan, snapshot)
     end
 
     if first and journey and CR.Solver and CR.Solver.HorizonOrchestrator and CR.Solver.HorizonOrchestrator.UpdateTransitArc then
@@ -1705,15 +1725,39 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
             CR.Config:SaveCommittedPlan(plan)
         end
     end
-    if CR.UI.TrackerDock and CR.UI.TrackerDock.Refresh then
-        CR.UI.TrackerDock:Refresh(plan, journey, activeLegIdx)
-    end
-    if CR.UI and CR.UI.TaxiHighlight and CR.UI.TaxiHighlight.Refresh then
-        local taxiShown = (_G.TaxiFrame and _G.TaxiFrame.IsShown and _G.TaxiFrame:IsShown() == true)
-        local fmShown = (_G.FlightMapFrame and _G.FlightMapFrame.IsShown and _G.FlightMapFrame:IsShown() == true)
-        if taxiShown or fmShown then
-            CR.UI.TaxiHighlight:Refresh()
+    self._dispatchTailSeq = (self._dispatchTailSeq or 0) + 1
+    local tailSeq = self._dispatchTailSeq
+    local function runUITail()
+        if not skipWatchSync and CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.OnPlanUpdated then
+            local rt0, rm0 = prof and prof:Begin("RouteQuestTracker:OnPlanUpdated")
+            CR.Automation.RouteQuestTracker:OnPlanUpdated(plan, snapshot)
+            if prof and rt0 then prof:End("RouteQuestTracker:OnPlanUpdated", rt0, rm0) end
+        elseif CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.UpdateActiveHighlights then
+            CR.Automation.RouteQuestTracker:UpdateActiveHighlights(plan, snapshot)
         end
+        if CR.UI.TrackerDock and CR.UI.TrackerDock.Refresh then
+            CR.UI.TrackerDock:Refresh(plan, journey, activeLegIdx)
+        end
+        if CR.UI and CR.UI.TaxiHighlight and CR.UI.TaxiHighlight.Refresh then
+            local taxiShown = (_G.TaxiFrame and _G.TaxiFrame.IsShown and _G.TaxiFrame:IsShown() == true)
+            local fmShown = (_G.FlightMapFrame and _G.FlightMapFrame.IsShown and _G.FlightMapFrame:IsShown() == true)
+            if taxiShown or fmShown then
+                CR.UI.TaxiHighlight:Refresh()
+            end
+        end
+    end
+    local elapsedDispatch = ((CR.ClockMs and CR.ClockMs()) or 0) - dispatchStartMs
+    if CR.BackgroundScheduler and CR.BackgroundScheduler._onUpdateActive
+        and _G.C_Timer and type(_G.C_Timer.After) == "function"
+        and elapsedDispatch >= 1.5
+    then
+        _G.C_Timer.After(deferBatch and 0.016 or 0, function()
+            if tailSeq == EventBus._dispatchTailSeq and CR.currentPlan == plan then
+                runUITail()
+            end
+        end)
+    else
+        runUITail()
     end
     self._lastOverlapPlan = plan
     self._lastOverlapGroupSig = ComputeOverlapGroupSignature(plan, snapshot, areaRes)
@@ -2083,6 +2127,8 @@ function EventBus:InvalidateGraphCache()
     self._cachedGraph = nil
     self._lastAreasKey = nil
     self._lastAreasResult = nil
+    self._lastOverlayAreaKey = nil
+    self._lastOverlayAreaResult = nil
     if not (opts and opts.skipWatchSync) and not self.activeJob and not self._stageInFlight and not self._finishPlanPending then
         self._inFlightStructSig = nil
     end
@@ -2465,6 +2511,7 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
                     sq, sn = CR.Config:GetSkippedLookup(prevSnap.activeQuests)
                 end
                 vrDur:InjectVendorStep(plan, prevSnap, sn)
+                self.lastReason = "active_kill_promoted"
                 self:DispatchPlan(plan, prevSnap)
                 if prof and t0 then
                     local ms, kb = prof:End("HandleBagOrDurabilityUpdate", t0, m0, "vendor_fast")
@@ -3273,6 +3320,7 @@ function EventBus:HandleQuestProgressUpdate(event)
                 self._lastQuestBagSig = bagSig
                 self._lastQuestObjSig = objSig
                 self._lastQuestObjFinSig = finSig
+                self.lastReason = "active_kill_promoted"
                 self:DispatchPlan(plan, prevSnap)
                 if prof and t0 then
                     local ms, kb = prof:End("HandleQuestProgressUpdate", t0, m0, "active_kill_promoted")
@@ -3398,6 +3446,8 @@ function EventBus:HandleQuestPOIUpdate(event, forceCheck)
     end
     self._lastAreasKey = nil
     self._lastAreasResult = nil
+    self._lastOverlayAreaKey = nil
+    self._lastOverlayAreaResult = nil
     if snap and livePos then
         snap.position = livePos
     end
@@ -3568,6 +3618,8 @@ local function PruneSuppressedPickupsFromPlan(self, questSet)
     plan.orderedNodes = kept
     self._lastAreasKey = nil
     self._lastAreasResult = nil
+    self._lastOverlayAreaKey = nil
+    self._lastOverlayAreaResult = nil
     self._lastSteerKey = nil
     if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.InvalidateCache then
         CR.Navigation.ObjectiveAreaGuidance:InvalidateCache()

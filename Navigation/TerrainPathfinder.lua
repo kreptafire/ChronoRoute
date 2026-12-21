@@ -844,7 +844,7 @@ local function SlicePath(path, startIdx, endIdx)
     return out
 end
 
-function TerrainPathfinder:AvoidHostileHubs(rawPath, fromPos, toPos, inst, faction, isGhost, engine, routeOpts, work, playerLevel)
+function TerrainPathfinder:AvoidHostileHubs(rawPath, fromPos, toPos, inst, faction, isGhost, engine, routeOpts, work, playerLevel, onBeforeDetour)
     if isGhost == true or type(rawPath) ~= "table" or #rawPath < 2 then
         return rawPath
     end
@@ -902,6 +902,12 @@ function TerrainPathfinder:AvoidHostileHubs(rawPath, fromPos, toPos, inst, facti
         local hitHub, firstIdx, lastIdx = FindFirstHostileHubOnPath(curPath, hubs, fromPos, toPos)
         if not hitHub then
             break
+        end
+        if type(onBeforeDetour) == "function" then
+            local previewCb = onBeforeDetour
+            onBeforeDetour = nil
+            previewCb(curPath)
+            if work then work() end
         end
         local curHits, curPen = self:CountHostileIntersections(curPath, hubs, fromPos, toPos)
         local bestHits, bestPen, bestLen = curHits, curPen, math.huge
@@ -1056,6 +1062,7 @@ function TerrainPathfinder:StepActiveJob(budgetMs)
 
     local prof = CR.Profiler
     local t0, m0 = prof and prof:Begin("TerrainPathfinder:StepActiveJob")
+    local sliceStartMs = ClockMs()
     job.steps = (job.steps or 0) + 1
     job.deadline = ClockMs() + (budgetMs or self.BUDGET_MS)
     local ok, res = coroutine.resume(job.co)
@@ -1097,7 +1104,19 @@ function TerrainPathfinder:StepActiveJob(budgetMs)
                 self.activeStyle = job.style
                 self.activeOpts = job.opts
                 if type(job.onReady) == "function" then
-                    job.onReady(norm, true)
+                    local cb, destKeyRef = job.onReady, job.destKey
+                    if CR.BackgroundScheduler and CR.BackgroundScheduler._onUpdateActive
+                        and _G.C_Timer and type(_G.C_Timer.After) == "function"
+                        and (ClockMs() - sliceStartMs) >= 1.0
+                    then
+                        _G.C_Timer.After(0, function()
+                            if self.activeDestKey == destKeyRef and self.activePath == norm then
+                                cb(norm, true)
+                            end
+                        end)
+                    else
+                        cb(norm, true)
+                    end
                 end
             else
                 self._failedCount = (self._failedDestKey == job.destKey and (self._failedCount or 0) or 0) + 1
@@ -1455,18 +1474,19 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
         co = coroutine.create(function()
             local res = resolveRawRoute()
             if IsUsableRouteResult(res) and not isGhost then
-                local previewNorm = TerrainPathfinder:NormalizePath(res.path, inst, wFrom, wTo)
-                if #previewNorm >= 2 and TerrainPathfinder.activeJob == job then
-                    TerrainPathfinder.activeDestKey = destKey
-                    TerrainPathfinder.activePath = previewNorm
-                    TerrainPathfinder.activeTo = wTo
-                    TerrainPathfinder.activeStyle = style
-                    TerrainPathfinder.activeOpts = opts
-                    if type(job.onReady) == "function" then
-                        job.onReady(previewNorm, false)
+                local avoided = TerrainPathfinder:AvoidHostileHubs(res.path, wFrom, wTo, inst, faction, isGhost, engine, routeOpts, work, rawLevel, function(curRaw)
+                    local previewNorm = TerrainPathfinder:NormalizePath(curRaw, inst, wFrom, wTo)
+                    if #previewNorm >= 2 and TerrainPathfinder.activeJob == job then
+                        TerrainPathfinder.activeDestKey = destKey
+                        TerrainPathfinder.activePath = previewNorm
+                        TerrainPathfinder.activeTo = wTo
+                        TerrainPathfinder.activeStyle = style
+                        TerrainPathfinder.activeOpts = opts
+                        if type(job.onReady) == "function" then
+                            job.onReady(previewNorm, false)
+                        end
                     end
-                end
-                local avoided = TerrainPathfinder:AvoidHostileHubs(res.path, wFrom, wTo, inst, faction, isGhost, engine, routeOpts, work, rawLevel)
+                end)
                 if type(avoided) == "table" and #avoided >= 2 then
                     res.path = avoided
                 end
@@ -1665,7 +1685,8 @@ end
 function TerrainPathfinder:StepBranchJob(budgetMs)
     if self.activeJob then return false end
     local sliceBudget = budgetMs or self.BRANCH_BUDGET_MS
-    local sliceDeadline = ClockMs() + sliceBudget
+    local sliceStartMs = ClockMs()
+    local sliceDeadline = sliceStartMs + sliceBudget
     local maxJobsPerSlice = 8
     local jobsDone = 0
     local prof = CR.Profiler
@@ -1822,13 +1843,16 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
                             end
                         end
                         if IsUsableRouteResult(res) and not isGhost and self.AvoidHostileHubs then
+                            local ovPreviewCb = nil
                             if item.isOverlay and type(item.onReady) == "function" then
-                                local ovPreview = self:NormalizePath(res.path, inst, wFrom, wTo)
-                                if #ovPreview >= 2 then
-                                    item.onReady(item.area, ovPreview)
+                                ovPreviewCb = function(curRaw)
+                                    local ovPreview = self:NormalizePath(curRaw, inst, wFrom, wTo)
+                                    if #ovPreview >= 2 then
+                                        item.onReady(item.area, ovPreview)
+                                    end
                                 end
                             end
-                            local avoided = self:AvoidHostileHubs(res.path, wFrom, wTo, inst, item.faction, false, engine, bOpts, work, item.rawLevel)
+                            local avoided = self:AvoidHostileHubs(res.path, wFrom, wTo, inst, item.faction, false, engine, bOpts, work, item.rawLevel, ovPreviewCb)
                             if type(avoided) == "table" and #avoided >= 2 then
                                 res = { state = res.state, path = avoided, yards = res.yards }
                             end
@@ -1908,7 +1932,19 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
                             end
                         end
                         if type(job.onReady) == "function" then
-                            job.onReady(job.area, norm)
+                            local cb, areaRef, isOv, cKey = job.onReady, job.area, job.isOverlay, job.cacheKey
+                            if CR.BackgroundScheduler and CR.BackgroundScheduler._onUpdateActive
+                                and _G.C_Timer and type(_G.C_Timer.After) == "function"
+                                and (ClockMs() - sliceStartMs) >= 1.0
+                            then
+                                _G.C_Timer.After(0, function()
+                                    if (not isOv) or self.activeOverlayDestKey == cKey then
+                                        cb(areaRef, norm)
+                                    end
+                                end)
+                            else
+                                cb(areaRef, norm)
+                            end
                         end
                     end
                 end
