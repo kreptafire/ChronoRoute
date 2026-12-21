@@ -316,6 +316,12 @@ function InfoPopups:HideAllExcept(keepKind)
     if keepKind ~= "skipped" and self.skippedFrame and self.skippedFrame.Hide then
         self.skippedFrame:Hide()
     end
+    if keepKind ~= "profession" and self.professionFrame and self.professionFrame.Hide then
+        self.professionFrame:Hide()
+    end
+    if keepKind ~= "class_quest" and self.classQuestFrame and self.classQuestFrame.Hide then
+        self.classQuestFrame:Hide()
+    end
 end
 
 function InfoPopups:HideAll()
@@ -1560,4 +1566,251 @@ function InfoPopups:ToggleSkippedPopup()
         return false
     end
     return self:ShowSkippedPopup()
+end
+
+-- ==========================================================================
+-- 5. Recommended Professions Popup
+-- ==========================================================================
+
+function InfoPopups:EnsureProfessionPopup()
+    if self.professionFrame or not _G.CreateFrame or not _G.UIParent then
+        return self.professionFrame
+    end
+    local f = CreateShellFrame("ChronoRouteProfessionPopup", "ChronoRoute — Recommended Professions", 440, 444)
+    if not f then return nil end
+
+    local summaryTxt = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    summaryTxt:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -34)
+    summaryTxt:SetPoint("TOPRIGHT", f, "TOPRIGHT", -16, -34)
+    summaryTxt:SetJustifyH("LEFT")
+    summaryTxt:SetTextColor(0.95, 0.85, 0.35)
+    f.summaryTxt = summaryTxt
+
+    f.rows = CreatePooledRows(f, self.MAX_ROWS, -56, 32, 34, true)
+    for _, row in ipairs(f.rows) do
+        if row.skipBtn and row.skipBtn.Hide then row.skipBtn:Hide() end
+        if row.actBtn then
+            if row.actBtn.SetSize then row.actBtn:SetSize(74, 18) end
+            if row.actBtn.ClearAllPoints then row.actBtn:ClearAllPoints() end
+            if row.actBtn.SetPoint then row.actBtn:SetPoint("RIGHT", row, "RIGHT", -8, 0) end
+            if row.actBtn.SetText then row.actBtn:SetText("Track") end
+        end
+    end
+
+    CreateFooterPager(
+        f,
+        function()
+            InfoPopups._profPage = math.max(1, (InfoPopups._profPage or 1) - 1)
+            InfoPopups:RefreshProfessionPopup()
+        end,
+        function()
+            InfoPopups._profPage = (InfoPopups._profPage or 1) + 1
+            InfoPopups:RefreshProfessionPopup()
+        end,
+        "Toggle Auto",
+        function()
+            if CR.UI and CR.UI.ProfessionRecommendBar and CR.UI.ProfessionRecommendBar.ToggleInterleave then
+                CR.UI.ProfessionRecommendBar:ToggleInterleave()
+            end
+            InfoPopups:RefreshProfessionPopup()
+        end,
+        function() f:Hide() end
+    )
+    f:Hide()
+    self.professionFrame = f
+    return f
+end
+
+function InfoPopups:RefreshProfessionPopup(recsOverride)
+    local f = self.professionFrame
+    if not f then return end
+    local list = recsOverride or self._profList
+        or (CR.UI.ProfessionRecommendBar and CR.UI.ProfessionRecommendBar:GetRecommendations(CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph))
+        or {}
+    self._profList = list
+    local active = (CR.Config and CR.Config.Get and CR.Config:Get("includeProfessions") == true)
+    if f.summaryTxt then
+        f.summaryTxt:SetText(string.format("%d eligible profession quest%s · Auto interleave: %s",
+            #list, (#list == 1 and "" or "s"), active and "ON" or "OFF"))
+    end
+    local perPage = self.MAX_ROWS
+    local totalPages = math.max(1, math.ceil(#list / perPage))
+    local page = math.min(totalPages, math.max(1, self._profPage or 1))
+    self._profPage = page
+    local S = CR.UI.Shared
+    if S and S.UpdatePagerButtons then
+        S.UpdatePagerButtons(f.pageTxt, f.prevBtn, f.nextBtn, page, totalPages)
+    end
+    local startIdx = (page - 1) * perPage + 1
+    for i = 1, perPage do
+        local row = f.rows and f.rows[i]
+        local entry = list[startIdx + i - 1]
+        if row and entry then
+            row.titleTxt:SetText(string.format("[%s] %s", entry.profName or "Prof", entry.name or ("Quest " .. tostring(entry.questID))))
+            local locPart = entry.mapName or (entry.sameContinent == false and "Other continent") or "Unknown zone"
+            if entry.distanceYards and entry.distanceYards > 0 then
+                locPart = string.format("%s · %dy", locPart, math.floor(entry.distanceYards + 0.5))
+            end
+            row.subTxt:SetText(string.format("%s · %s", tostring(entry.tier or "recommended"), locPart))
+            if row.rightTxt then row.rightTxt:SetText("") end
+            ApplyRowVisual(row, entry.isActive == true)
+            if row.actBtn then
+                row.actBtn:SetText("Focus")
+                row.actBtn:SetScript("OnClick", function()
+                    if CR.RouteToQuest then
+                        CR:RouteToQuest(entry.questID, entry.name)
+                    elseif CR.Config and CR.Config.SetTargetQuests then
+                        CR.Config:SetTargetQuests({ entry.questID })
+                        CR.Config:Set("mode", "target")
+                        if CR.EventBus and CR.EventBus.MarkDirty then CR.EventBus:MarkDirty("prof_popup_focus", true) end
+                    end
+                    f:Hide()
+                end)
+                row.actBtn:Show()
+            end
+            row:Show()
+        elseif row then
+            row:Hide()
+        end
+    end
+end
+
+function InfoPopups:ShowProfessionPopup(recs)
+    self:HideAllExcept("profession")
+    local f = self:EnsureProfessionPopup()
+    if not f then return false end
+    self._profPage = 1
+    self:RefreshProfessionPopup(recs)
+    if f.Show then f:Show() end
+    return true
+end
+
+function InfoPopups:ToggleProfessionPopup(recs)
+    if self.professionFrame and self.professionFrame.IsShown and self.professionFrame:IsShown() then
+        self.professionFrame:Hide()
+        return false
+    end
+    return self:ShowProfessionPopup(recs)
+end
+
+-- ==========================================================================
+-- 6. Class Quests Popup
+-- ==========================================================================
+
+function InfoPopups:EnsureClassQuestPopup()
+    if self.classQuestFrame or not _G.CreateFrame or not _G.UIParent then
+        return self.classQuestFrame
+    end
+    local f = CreateShellFrame("ChronoRouteClassQuestPopup", "ChronoRoute — Class Quests", 440, 444)
+    if not f then return nil end
+
+    local summaryTxt = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    summaryTxt:SetPoint("TOPLEFT", f, "TOPLEFT", 16, -34)
+    summaryTxt:SetPoint("TOPRIGHT", f, "TOPRIGHT", -16, -34)
+    summaryTxt:SetJustifyH("LEFT")
+    summaryTxt:SetTextColor(0.95, 0.85, 0.35)
+    f.summaryTxt = summaryTxt
+
+    f.rows = CreatePooledRows(f, self.MAX_ROWS, -56, 32, 34, true)
+    for _, row in ipairs(f.rows) do
+        if row.skipBtn and row.skipBtn.Hide then row.skipBtn:Hide() end
+        if row.actBtn then
+            if row.actBtn.SetSize then row.actBtn:SetSize(74, 18) end
+            if row.actBtn.ClearAllPoints then row.actBtn:ClearAllPoints() end
+            if row.actBtn.SetPoint then row.actBtn:SetPoint("RIGHT", row, "RIGHT", -8, 0) end
+            if row.actBtn.SetText then row.actBtn:SetText("Focus") end
+        end
+    end
+
+    CreateFooterPager(
+        f,
+        function()
+            InfoPopups._cqPage = math.max(1, (InfoPopups._cqPage or 1) - 1)
+            InfoPopups:RefreshClassQuestPopup()
+        end,
+        function()
+            InfoPopups._cqPage = (InfoPopups._cqPage or 1) + 1
+            InfoPopups:RefreshClassQuestPopup()
+        end,
+        "Cycle Mode",
+        function()
+            if CR.UI and CR.UI.ClassQuestBar and CR.UI.ClassQuestBar.CycleMode then
+                CR.UI.ClassQuestBar:CycleMode(CR.UI.ClassQuestBar._currentRec)
+            end
+            InfoPopups:RefreshClassQuestPopup()
+        end,
+        function() f:Hide() end
+    )
+    f:Hide()
+    self.classQuestFrame = f
+    return f
+end
+
+function InfoPopups:RefreshClassQuestPopup(listOverride)
+    local f = self.classQuestFrame
+    if not f then return end
+    local list = listOverride or self._cqList
+        or (CR.UI.ClassQuestBar and CR.UI.ClassQuestBar:GetAvailableList(CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph))
+        or {}
+    self._cqList = list
+    local cqp = CR.Solver and CR.Solver.ClassQuestPlanner
+    local mode = (cqp and cqp.GetRouteMode and cqp:GetRouteMode()) or "interleave"
+    if f.summaryTxt then
+        f.summaryTxt:SetText(string.format("%d available class quest%s · Mode: %s",
+            #list, (#list == 1 and "" or "s"), mode:upper()))
+    end
+    local perPage = self.MAX_ROWS
+    local totalPages = math.max(1, math.ceil(#list / perPage))
+    local page = math.min(totalPages, math.max(1, self._cqPage or 1))
+    self._cqPage = page
+    local S = CR.UI.Shared
+    if S and S.UpdatePagerButtons then
+        S.UpdatePagerButtons(f.pageTxt, f.prevBtn, f.nextBtn, page, totalPages)
+    end
+    local startIdx = (page - 1) * perPage + 1
+    for i = 1, perPage do
+        local row = f.rows and f.rows[i]
+        local entry = list[startIdx + i - 1]
+        if row and entry then
+            row.titleTxt:SetText(tostring(entry.name or ("Quest " .. tostring(entry.questID))))
+            local locPart = entry.mapName or (entry.sameContinent == false and "Other continent") or "Unknown zone"
+            if entry.distanceYards and entry.distanceYards > 0 then
+                locPart = string.format("%s · %dy", locPart, math.floor(entry.distanceYards + 0.5))
+            end
+            row.subTxt:SetText(string.format("%s · %s", entry.isActive and "In log" or tostring(entry.tier or "available"), locPart))
+            if row.rightTxt then row.rightTxt:SetText("") end
+            ApplyRowVisual(row, entry.isActive == true)
+            if row.actBtn then
+                row.actBtn:SetText("Focus")
+                row.actBtn:SetScript("OnClick", function()
+                    if CR.UI and CR.UI.ClassQuestBar and CR.UI.ClassQuestBar.ApplyMode then
+                        CR.UI.ClassQuestBar:ApplyMode("focus", entry.questID)
+                    end
+                    f:Hide()
+                end)
+                row.actBtn:Show()
+            end
+            row:Show()
+        elseif row then
+            row:Hide()
+        end
+    end
+end
+
+function InfoPopups:ShowClassQuestPopup(list)
+    self:HideAllExcept("class_quest")
+    local f = self:EnsureClassQuestPopup()
+    if not f then return false end
+    self._cqPage = 1
+    self:RefreshClassQuestPopup(list)
+    if f.Show then f:Show() end
+    return true
+end
+
+function InfoPopups:ToggleClassQuestPopup(list)
+    if self.classQuestFrame and self.classQuestFrame.IsShown and self.classQuestFrame:IsShown() then
+        self.classQuestFrame:Hide()
+        return false
+    end
+    return self:ShowClassQuestPopup(list)
 end

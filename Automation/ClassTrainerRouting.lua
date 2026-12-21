@@ -298,11 +298,28 @@ function ClassTrainerRouting:FindBestTrainer(snapshot, oracle)
         return nil
     end
 
+    local pos = snapshot.position
     local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local wPos = (net and net.ToWorldPos and net:ToWorldPos(pos)) or pos
+    local cacheKey = nil
+    if wPos and type(wPos.x) == "number" and type(wPos.y) == "number" then
+        cacheKey = string.format("%s:%s:%s:%d:%d:%d:%s:%s",
+            tostring(classFile), tostring(faction), tostring(pos.uiMapID),
+            playerLevel, math.floor(wPos.x / 24), math.floor(wPos.y / 24),
+            tostring(snapshot.hearthBindMapID or ""), tostring(snapshot.hearthReady == true))
+        local c = self._bestTrainerCache and self._bestTrainerCache[cacheKey]
+        if c then
+            return c
+        end
+    end
+
     local travelOracle = oracle or (CR.Navigation and CR.Navigation.TravelOracle)
     local vicinityYards = (CR.Config and CR.Config.Get and CR.Config:Get("classTrainerVicinityYards")) or 350
 
-    local bestTrainer, bestTPos, bestEstimate, bestDist, bestSeconds = nil, nil, nil, math.huge, math.huge
+    local pInst = (wPos and wPos.instanceID) or pos.instanceID
+        or (pos.uiMapID and net and net.GetInstanceForMap and net:GetInstanceForMap(pos.uiMapID))
+        or 1
+    local cands = {}
     local probePos = self._trainerProbeScratch
     if not probePos then
         probePos = { coordSpace = "map" }
@@ -311,7 +328,7 @@ function ClassTrainerRouting:FindBestTrainer(snapshot, oracle)
     for _, tr in ipairs(list) do
         if IsFactionCompatible(tr.faction, faction) and (not tr.maxLevel or playerLevel <= tr.maxLevel) then
             local instID = (net and net.GetInstanceForMap and net:GetInstanceForMap(tr.mapID))
-                or snapshot.position.instanceID
+                or pos.instanceID
                 or 1
             probePos.uiMapID = tr.mapID
             probePos.instanceID = instID
@@ -320,37 +337,79 @@ function ClassTrainerRouting:FindBestTrainer(snapshot, oracle)
             probePos.mapX = tr.x
             probePos.mapY = tr.y
             probePos.npcID = tr.npcID
-            local distYards = PlanarDistYards(snapshot.position, probePos, net)
-            local seconds, mode
-            if travelOracle and travelOracle.EstimateTravelSeconds then
-                seconds, mode = travelOracle:EstimateTravelSeconds(snapshot.position, probePos, snapshot)
-            elseif travelOracle and travelOracle.PlanJourney then
-                local j = travelOracle:PlanJourney(snapshot.position, probePos, snapshot)
-                seconds = j and j.seconds
-                mode = j and j.mode
-            end
-            if type(seconds) ~= "number" then
-                seconds = (distYards < math.huge) and (distYards / 10) or 1200
-                mode = "walk"
-            end
-            if seconds < bestSeconds or (math.abs(seconds - bestSeconds) < 0.01 and distYards < bestDist) then
-                bestTrainer = tr
-                bestTPos = {
-                    uiMapID = tr.mapID,
-                    instanceID = instID,
-                    x = tr.x,
-                    y = tr.y,
-                    mapX = tr.x,
-                    mapY = tr.y,
-                    coordSpace = "map",
-                    npcID = tr.npcID,
-                }
-                bestEstimate = bestEstimate or {}
-                bestEstimate.seconds = seconds
-                bestEstimate.mode = mode
-                bestDist = distYards
-                bestSeconds = seconds
-            end
+            local distYards = PlanarDistYards(pos, probePos, net)
+            cands[#cands + 1] = {
+                tr = tr,
+                instID = instID,
+                distYards = distYards,
+                sameCont = (instID == pInst),
+                isHearthMap = (snapshot.hearthBindMapID ~= nil and tr.mapID == snapshot.hearthBindMapID),
+            }
+        end
+    end
+    table.sort(cands, function(a, b)
+        if a.sameCont ~= b.sameCont then return a.sameCont end
+        return a.distYards < b.distYards
+    end)
+
+    local evalList = {}
+    local sameContAdded = 0
+    local hearthAdded = false
+    for i = 1, #cands do
+        local item = cands[i]
+        if item.sameCont and sameContAdded < 3 then
+            evalList[#evalList + 1] = item
+            sameContAdded = sameContAdded + 1
+            if item.isHearthMap then hearthAdded = true end
+        elseif item.isHearthMap and not hearthAdded then
+            evalList[#evalList + 1] = item
+            hearthAdded = true
+        elseif #evalList == 0 then
+            evalList[#evalList + 1] = item
+        end
+    end
+
+    local bestTrainer, bestTPos, bestEstimate, bestDist, bestSeconds = nil, nil, nil, math.huge, math.huge
+    for _, item in ipairs(evalList) do
+        local tr = item.tr
+        local instID = item.instID
+        local distYards = item.distYards
+        probePos.uiMapID = tr.mapID
+        probePos.instanceID = instID
+        probePos.x = tr.x
+        probePos.y = tr.y
+        probePos.mapX = tr.x
+        probePos.mapY = tr.y
+        probePos.npcID = tr.npcID
+        local seconds, mode
+        if travelOracle and travelOracle.EstimateTravelSeconds then
+            seconds, mode = travelOracle:EstimateTravelSeconds(pos, probePos, snapshot)
+        elseif travelOracle and travelOracle.PlanJourney then
+            local j = travelOracle:PlanJourney(pos, probePos, snapshot)
+            seconds = j and j.seconds
+            mode = j and j.mode
+        end
+        if type(seconds) ~= "number" then
+            seconds = (distYards < math.huge) and (distYards / 10) or 1200
+            mode = "walk"
+        end
+        if seconds < bestSeconds or (math.abs(seconds - bestSeconds) < 0.01 and distYards < bestDist) then
+            bestTrainer = tr
+            bestTPos = {
+                uiMapID = tr.mapID,
+                instanceID = instID,
+                x = tr.x,
+                y = tr.y,
+                mapX = tr.x,
+                mapY = tr.y,
+                coordSpace = "map",
+                npcID = tr.npcID,
+            }
+            bestEstimate = bestEstimate or {}
+            bestEstimate.seconds = seconds
+            bestEstimate.mode = mode
+            bestDist = distYards
+            bestSeconds = seconds
         end
     end
 
@@ -359,13 +418,13 @@ function ClassTrainerRouting:FindBestTrainer(snapshot, oracle)
     end
 
     if travelOracle and travelOracle.PlanJourney then
-        local j = travelOracle:PlanJourney(snapshot.position, bestTPos, snapshot)
+        local j = travelOracle:PlanJourney(pos, bestTPos, snapshot)
         if j then
             bestEstimate = j
         end
     end
 
-    local sameMap = (snapshot.position.uiMapID == bestTrainer.mapID)
+    local sameMap = (pos.uiMapID == bestTrainer.mapID)
     local inVicinity = (sameMap and bestDist <= vicinityYards) == true
     local firstLeg = bestEstimate and bestEstimate.legs and bestEstimate.legs[1]
     local legLabel = nil
@@ -373,7 +432,7 @@ function ClassTrainerRouting:FindBestTrainer(snapshot, oracle)
         legLabel = firstLeg.label
     end
 
-    return {
+    local res = {
         trainer = bestTrainer,
         classFile = classFile,
         tPos = bestTPos,
@@ -383,6 +442,17 @@ function ClassTrainerRouting:FindBestTrainer(snapshot, oracle)
         distanceYards = sameMap and bestDist or nil,
         inVicinity = inVicinity,
     }
+    if cacheKey then
+        self._bestTrainerCache = self._bestTrainerCache or {}
+        self._bestTrainerCacheCount = self._bestTrainerCacheCount or 0
+        if self._bestTrainerCacheCount >= 32 then
+            self._bestTrainerCache = {}
+            self._bestTrainerCacheCount = 0
+        end
+        self._bestTrainerCache[cacheKey] = res
+        self._bestTrainerCacheCount = self._bestTrainerCacheCount + 1
+    end
+    return res
 end
 
 function ClassTrainerRouting:EvaluateNeed(snapshot, currentPlan, skippedNodes, oracle, opts)

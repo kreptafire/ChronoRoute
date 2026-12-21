@@ -870,7 +870,9 @@ function CostModel:SelectOptimalHearthStep(orderedNodes, startPos, snapshot, ora
     local curPos = startPos
     local elapsedNoHS = 0
 
+    local yieldFn = oracle._activeYieldFn
     for i = 1, limit do
+        if yieldFn and coroutine.running() ~= nil then yieldFn() end
         local node = orderedNodes[i]
         local loc = node and node.locations and node.locations[1]
         if loc then

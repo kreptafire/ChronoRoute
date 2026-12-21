@@ -1341,9 +1341,21 @@ function LiveCollapse:Collapse(graph, snapshot, options)
                         state.reason = "verified_ineligible:" .. tostring(inelig.reason or "npc_not_offered")
                         lockedNodes[#lockedNodes + 1] = node
                     elseif rec.starterItemID and self:GetBagItemCount(rec.starterItemID, snapshot) <= 0 then
-                        state.status = "locked"
-                        state.reason = "missing_starter_item:" .. rec.starterItemID
-                        lockedNodes[#lockedNodes + 1] = node
+                        local hasDrops = (type(rec.starterDrops) == "table" and #rec.starterDrops > 0)
+                        local allowDropStart = hasDrops and (
+                            isExplicitTarget
+                            or (options and options.forDungeonPrep == true)
+                            or ((rec.starterDropCount or 99) <= 4)
+                        )
+                        if allowDropStart then
+                            state.status = "ready"
+                            state.needsStarterItemDrop = true
+                            readyNodes[#readyNodes + 1] = node
+                        else
+                            state.status = "locked"
+                            state.reason = "missing_starter_item:" .. rec.starterItemID
+                            lockedNodes[#lockedNodes + 1] = node
+                        end
                     elseif #(node.locations or {}) == 0 and not rec.starterItemID and not isExplicitTarget then
                         state.status = "locked"
                         state.reason = "no_starter_location"

@@ -20,7 +20,7 @@ local TILE_SIZE = 1600 / 3
 local WORLD_HALF = 32 * TILE_SIZE
 local QUANT_SCALE = 16
 local INV_QUANT = 1 / QUANT_SCALE
-local MAX_CACHED_TILES = 48
+local MAX_CACHED_TILES = 20
 local NULL_NEIGHBOR = 65535
 local BUCKET_N = 8
 local BUCKET_SIZE = TILE_SIZE / BUCKET_N
@@ -273,11 +273,20 @@ function ChronoNav.DecodeCNH1(raw, work)
 
     local pos = 17
     local pTx, pTy, pArea = {}, {}, {}
-    for i = 1, nP do pTx[i] = byte(raw, pos + i - 1) end
+    for i = 1, nP do
+        if work and i % 4096 == 0 then work() end
+        pTx[i] = byte(raw, pos + i - 1)
+    end
     pos = pos + nP
-    for i = 1, nP do pTy[i] = byte(raw, pos + i - 1) end
+    for i = 1, nP do
+        if work and i % 4096 == 0 then work() end
+        pTy[i] = byte(raw, pos + i - 1)
+    end
     pos = pos + nP
-    for i = 1, nP do pArea[i] = byte(raw, pos + i - 1) end
+    for i = 1, nP do
+        if work and i % 4096 == 0 then work() end
+        pArea[i] = byte(raw, pos + i - 1)
+    end
     pos = pos + nP
 
     local pPoly = {}
@@ -289,6 +298,7 @@ function ChronoNav.DecodeCNH1(raw, work)
 
     local px, py, pz, tilePortals = {}, {}, {}, {}
     for i = 1, nP do
+        if work and i % 4096 == 0 then work() end
         local off = i - 1
         local tx, ty = pTx[i], pTy[i]
         local xMin = WORLD_HALF - (ty + 1) * TILE_SIZE
@@ -315,6 +325,7 @@ function ChronoNav.DecodeCNH1(raw, work)
     local eStart, eEnd = {}, {}
     local cur = 1
     for u = 1, nP do
+        if work and u % 4096 == 0 then work() end
         local off = u - 1
         local d = byte(raw, dLo + off) + byte(raw, dHi + off) * 256
         eStart[u] = cur

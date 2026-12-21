@@ -25,14 +25,14 @@ local BackgroundScheduler = {
     HEADROOM_STABLE_FRAMES = 6,
     HEADROOM_VSYNC_FRAMES = 10,
     BUDGET_CAPS = {
-        solver = 2.0,
-        terrain = 2.0,
-        terrain_branch = 1.2,
+        solver = 1.6,
+        terrain = 1.6,
+        terrain_branch = 0.9,
     },
     HEADROOM_BUDGET_CAPS = {
-        solver = 3.0,
-        terrain = 3.2,
-        terrain_branch = 1.8,
+        solver = 2.2,
+        terrain = 2.2,
+        terrain_branch = 1.2,
     },
     COMBAT_BUDGET_CAPS = {
         solver = 0.25,
@@ -437,6 +437,16 @@ local function PrimaryLoc(node, plan, snapshot)
                         return livePt
                     end
                 end
+            end
+        end
+    end
+    if node and node.kind == "pickup" and plan and plan.graph and plan.graph.quests and node.questID then
+        local rec = plan.graph.quests[node.questID]
+        if rec and rec.starterItemID then
+            local lc = CR.Graph and CR.Graph.LiveCollapse
+            local haveItem = (lc and lc.GetBagItemCount and lc:GetBagItemCount(rec.starterItemID, snapshot) >= 1) or false
+            if haveItem and snapshot and snapshot.position then
+                return snapshot.position
             end
         end
     end
@@ -989,7 +999,8 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
             snapshot.onTaxi = true
         end
 
-        if not isOnTaxi and first.kind == "objective" and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.BuildObjectiveAreas then
+        local isStarterDropPickup = (first.kind == "pickup" and targetLoc and targetLoc.isStarterItemDrop == true)
+        if not isOnTaxi and (first.kind == "objective" or isStarterDropPickup) and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.BuildObjectiveAreas then
             local targetInst = (targetLoc.instanceID ~= nil) and targetLoc.instanceID or 1
             local sameInst = (targetInst == posInst)
             local nearOrSameZone = sameInst and (
@@ -1118,7 +1129,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                     objectiveAreas = nil
                     self._lastAreasKey = nil
                     self._lastAreasResult = nil
-                elseif first.kind == "objective" and not builtPreAreas then
+                elseif (first.kind == "objective" or isStarterDropPickup) and not builtPreAreas then
                     objectiveAreas = resolveObjectiveAreas(targetLoc)
                     local areaInst = type(objectiveAreas) == "table" and objectiveAreas[1]
                         and (objectiveAreas[1].instanceID ~= nil and objectiveAreas[1].instanceID or 1)
@@ -1130,7 +1141,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                             steerPos = objectiveAreas[1].steerTarget or objectiveAreas[1].center
                         end
                     end
-                elseif first.kind ~= "objective" then
+                elseif first.kind ~= "objective" and not isStarterDropPickup then
                     self._lastAreasKey = nil
                     self._lastAreasResult = nil
                 end
@@ -1597,8 +1608,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                         end
                         area._smartBranchPath = smartBranch
                         if CR.Navigation.MapLines then
-                            CR.Navigation.MapLines._lastRefreshKey = nil
-                            CR.Navigation.MapLines:RefreshNow()
+                            CR.Navigation.MapLines._revision = (CR.Navigation.MapLines._revision or 0) + 1
                         end
                     end
                 )
@@ -2057,6 +2067,8 @@ function EventBus:TryRestoreSavedState(snapshot)
         detourRatio = CR.Config:Get("detourRatio"),
         solverBudgetMs = CR.Config:Get("solverBudgetMs"),
         solverPolicy = CR.Config:Get("solverPolicy"),
+        includeProfessions = CR.Config:Get("includeProfessions") == true,
+        classQuestRouteMode = (CR.Config.charDb and CR.Config.charDb.classQuestRouteMode) or "interleave",
     }
     local curModeSig = rs:ComputeModeSignature(cfg)
     if savedPlan.modeSignature ~= curModeSig then
@@ -2699,6 +2711,32 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
         and CR.Automation.VendorRouting.BumpBagEvalRevision
     then
         CR.Automation.VendorRouting:BumpBagEvalRevision()
+    end
+
+    if event == "BAG_UPDATE_DELAYED" and CR.currentPlan and CR.currentPlan.orderedNodes and CR.currentPlan.orderedNodes[1] then
+        local firstN = CR.currentPlan.orderedNodes[1]
+        local rec1 = firstN.kind == "pickup" and firstN.questID and CR.currentPlan.graph and CR.currentPlan.graph.quests and CR.currentPlan.graph.quests[firstN.questID]
+        if rec1 and rec1.starterItemID then
+            local lc = CR.Graph and CR.Graph.LiveCollapse
+            if lc and lc.GetBagItemCount then
+                local prevHave = (lc:GetBagItemCount(rec1.starterItemID, prevSnap) or 0) >= 1
+                local nowHave = (lc:GetBagItemCount(rec1.starterItemID, nil) or 0) >= 1
+                if (not prevHave) and nowHave then
+                    local nextSnap = {}
+                    if type(prevSnap) == "table" then
+                        for k, v in pairs(prevSnap) do nextSnap[k] = v end
+                    end
+                    if type(nextSnap.bagItems) == "table" then
+                        local bi = {}
+                        for k, v in pairs(nextSnap.bagItems) do bi[k] = v end
+                        bi[rec1.starterItemID] = 1
+                        nextSnap.bagItems = bi
+                    end
+                    CR.lastSnapshot = nextSnap
+                    self:DispatchPlan(CR.currentPlan, nextSnap, "starter_item_looted")
+                end
+            end
+        end
     end
 
     local evalSnap = {}
@@ -4943,6 +4981,7 @@ function CR:RunSolveNow(options)
     local collapsed = self.Graph.LiveCollapse:Collapse(graph, snapshot, {
         targetSet = targetSet,
         autoPriorityQuestID = autoPrioID,
+        forDungeonPrep = (mode == "dungeon_prep"),
         allowRepeatable = (mode == "auto" and preset == "reputation"),
         allowPvPQuests = (self.Config and self.Config.Get and self.Config:Get("includePvPQuests") == true) or false,
         skippedQuests = skippedQuests,
@@ -5806,6 +5845,8 @@ function EventBus:BuildPartialRecalcConfig(snapshot)
         detourRatio = CR.Config:Get("detourRatio"),
         solverBudgetMs = CR.Config:Get("solverBudgetMs"),
         solverPolicy = CR.Config:Get("solverPolicy"),
+        includeProfessions = CR.Config:Get("includeProfessions") == true,
+        classQuestRouteMode = (CR.Config.charDb and CR.Config.charDb.classQuestRouteMode) or "interleave",
     }
 end
 
@@ -6270,6 +6311,14 @@ function EventBus:PrewarmUI()
         if CR.UI.DungeonRecommendBar and CR.UI.DungeonRecommendBar.EnsureFrame then
             local df = CR.UI.DungeonRecommendBar:EnsureFrame()
             if df and df.Hide and not (df.IsShown and df:IsShown() == true) then df:Hide() end
+        end
+        if CR.UI.ProfessionRecommendBar and CR.UI.ProfessionRecommendBar.EnsureFrame then
+            local pf = CR.UI.ProfessionRecommendBar:EnsureFrame()
+            if pf and pf.Hide and not (pf.IsShown and pf:IsShown() == true) then pf:Hide() end
+        end
+        if CR.UI.ClassQuestBar and CR.UI.ClassQuestBar.EnsureFrame then
+            local cf = CR.UI.ClassQuestBar:EnsureFrame()
+            if cf and cf.Hide and not (cf.IsShown and cf:IsShown() == true) then cf:Hide() end
         end
         if CR.UI.TrackerDock and CR.UI.TrackerDock.EnsureFrame then
             CR.UI.TrackerDock:EnsureFrame()
@@ -7008,7 +7057,7 @@ function EventBus:EnsureEventFrame()
             local xpChanged = CR.UI.XPBuffBar and CR.UI.XPBuffBar.RefreshIfChanged
                 and CR.UI.XPBuffBar:RefreshIfChanged(CR.UI.TrackerDock and CR.UI.TrackerDock.frame)
             local alertBarsPending = false
-            for _, barName in ipairs({ "DungeonRecommendBar", "POIAlertBar", "VendorAlertBar", "ClassTrainerAlertBar" }) do
+            for _, barName in ipairs({ "DungeonRecommendBar", "ProfessionRecommendBar", "ClassQuestBar", "POIAlertBar", "VendorAlertBar", "ClassTrainerAlertBar" }) do
                 local bar = CR.UI and CR.UI[barName]
                 if bar and bar._pendingCombatRefresh == true then
                     bar._pendingCombatRefresh = nil

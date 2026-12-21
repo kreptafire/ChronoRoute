@@ -371,6 +371,7 @@ function MapLines:SetOverlayRoute(points, marker, styleKind, skipRefresh, overla
     self._revision = (self._revision or 0) + 1
     self._lastRefreshKey = nil
     self._liveOverlaySeg = nil
+    self._staticOverlayAreaStates = nil
     if not skipRefresh then
         self:RefreshNow()
     end
@@ -431,6 +432,7 @@ function MapLines:ClearOverlayRoute(skipRefresh)
     if self.battlefieldOverlayMarker and self.battlefieldOverlayMarker.Hide then self.battlefieldOverlayMarker:Hide() end
     if self.minimapOverlayMarker and self.minimapOverlayMarker.Hide then self.minimapOverlayMarker:Hide() end
     self._liveOverlaySeg = nil
+    self._staticOverlayAreaStates = nil
     if had then
         self._revision = (self._revision or 0) + 1
         self._lastRefreshKey = nil
@@ -1203,9 +1205,17 @@ local function FillPolygonCircle(pool, mm, usedFill, projX, projY, n, mmW, mmH, 
 end
 
 local MapRects = {}
+local _probeVec2D = nil
 
 local function ProbeMapRectCorner(mapID, px, py)
-    local ok, inst, vec = pcall(_G.C_Map.GetWorldPosFromMapPos, mapID, _G.CreateVector2D(px, py))
+    if not _probeVec2D then
+        _probeVec2D = _G.CreateVector2D(px, py)
+    elseif _probeVec2D.SetXY then
+        _probeVec2D:SetXY(px, py)
+    else
+        _probeVec2D = _G.CreateVector2D(px, py)
+    end
+    local ok, inst, vec = pcall(_G.C_Map.GetWorldPosFromMapPos, mapID, _probeVec2D)
     if not ok or not vec or not vec.GetXY then return nil end
     local okXY, wx, wy = pcall(vec.GetXY, vec)
     if not okXY or not IsSafeNumber(wx) or not IsSafeNumber(wy) then return nil end
@@ -1224,13 +1234,15 @@ local function FallbackMapRect(mapID)
             return rect
         end
     end
+    MapRects[mapID] = false
     return nil
 end
 
 local function GetMapRect(mapID)
     if not IsSafeNumber(mapID) then return nil end
-    if MapRects[mapID] ~= nil then
-        return MapRects[mapID]
+    local cached = MapRects[mapID]
+    if cached ~= nil then
+        return cached or nil
     end
     if not _G.C_Map or type(_G.C_Map.GetWorldPosFromMapPos) ~= "function" or not _G.CreateVector2D then
         return FallbackMapRect(mapID)
@@ -1301,7 +1313,14 @@ local function ProjectToWorldMapNormalized(pt, mapID)
     if hasWorldXY and IsSafeNumber(wpt.instanceID) and _G.C_Map
         and type(_G.C_Map.GetMapPosFromWorldPos) == "function" and _G.CreateVector2D
     then
-        local ok, _, pos = pcall(_G.C_Map.GetMapPosFromWorldPos, wpt.instanceID, _G.CreateVector2D(wpt.x, wpt.y), mapID)
+        if not _probeVec2D then
+            _probeVec2D = _G.CreateVector2D(wpt.x, wpt.y)
+        elseif _probeVec2D.SetXY then
+            _probeVec2D:SetXY(wpt.x, wpt.y)
+        else
+            _probeVec2D = _G.CreateVector2D(wpt.x, wpt.y)
+        end
+        local ok, _, pos = pcall(_G.C_Map.GetMapPosFromWorldPos, wpt.instanceID, _probeVec2D, mapID)
         if ok and pos and pos.GetXY then
             local okXY, mx, my = pcall(pos.GetXY, pos)
             if okXY and IsSafeNumber(mx) and IsSafeNumber(my) then
@@ -1897,13 +1916,28 @@ local function RenderSingleMapMarker(self, mapFrame, markerField, m, container, 
     marker = EnsureMarkerFrame(marker, container, mSize, level, (m and m.badge) or style.badge or "", style.markerColor, ringOnly, iconTexture, iconCrop)
     self[markerField] = marker
     if marker then
-        ConfigureMarkerButton(marker, m.title, m.subtitle, m.dropLines or (self.ResolveMarkerDropLines and self:ResolveMarkerDropLines(m)))
+        local dropLines = m.dropLines
+        if not dropLines then
+            if not m._dropLinesResolved then
+                m._cachedDropLines = self.ResolveMarkerDropLines and self:ResolveMarkerDropLines(m) or nil
+                m._dropLinesResolved = true
+            end
+            dropLines = m._cachedDropLines
+        end
+        ConfigureMarkerButton(marker, m.title, m.subtitle, dropLines)
         local tp = CR.Navigation and CR.Navigation.TerrainPathfinder
         local pPos = self._lastRenderPlayerPos or (CR.lastSnapshot and CR.lastSnapshot.position)
         local pts = (m == self.overlayMarker) and self.overlayPoints or self.rawPoints
         local elevDir, elevDz = nil, nil
         if tp and tp.ResolveElevationDelta and pPos then
-            elevDir, elevDz = tp:ResolveElevationDelta(pPos, m.pos, pts, true)
+            local px, py = pPos.x or 0, pPos.y or 0
+            local sameElevPos = m._elevPosX and m._elevPosY and ((px - m._elevPosX) * (px - m._elevPosX) + (py - m._elevPosY) * (py - m._elevPosY)) < 16 and m._elevPts == pts
+            if sameElevPos then
+                elevDir, elevDz = m._elevDir, m._elevDz
+            else
+                elevDir, elevDz = tp:ResolveElevationDelta(pPos, m.pos, pts, true)
+                m._elevPosX, m._elevPosY, m._elevPts, m._elevDir, m._elevDz = px, py, pts, elevDir, elevDz
+            end
         end
         UpdateMarkerElevation(marker, elevDir, elevDz, mSize, style.markerColor)
         SetSinglePointFast(marker, "CENTER", container, "TOPLEFT", mx * width, -my * height)
@@ -2331,39 +2365,61 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
     if overlayAreaPool then
         local ovArea = self.overlayArea
         if ovArea and not ovArea.isFocalPOI and type(ovArea.outline) == "table" and #ovArea.outline >= 3 then
-            local outlineSrc = ovArea._worldOutline or ovArea.outline
-            local n = #ovArea.outline
-            for i = 1, n do
-                _projX[i], _projY[i] = ProjectToWorldMapNormalized(outlineSrc[i] or ovArea.outline[i], mapID)
+            local ovRev = self._revision or 0
+            local ovWQ = math.floor(w * 10 + 0.5)
+            local ovHQ = math.floor(h * 10 + 0.5)
+            local ovSQ = math.floor(scale * 100 + 0.5)
+            local ovStates = self._staticOverlayAreaStates
+            if not ovStates then
+                ovStates = {}
+                self._staticOverlayAreaStates = ovStates
             end
-            if overlayFillPool then
-                local fillLines = (lineField == "battlefieldLineFrame") and (self.FILL_SCANLINES_BATTLEFIELD or 14) or self.FILL_SCANLINES_WORLD
-                local usedOvFill = FillPolygonRect(overlayFillPool, container, 0, _projX, _projY, n, w, h, self.AREA_FILL_OVERLAY_COLOR, fillLines)
-                for i = usedOvFill + 1, #overlayFillPool do
-                    HideFillTexture(overlayFillPool[i])
+            local ovSt = ovStates[lineField]
+            local ovCached = ovSt and ovSt.rev == ovRev and ovSt.ovArea == ovArea
+                and ovSt.mapID == mapID and ovSt.wQ == ovWQ and ovSt.hQ == ovHQ and ovSt.sQ == ovSQ
+            if not ovCached then
+                if not ovSt then
+                    ovSt = {}
+                    ovStates[lineField] = ovSt
                 end
-            end
-            local clipCount = 0
-            for i = 1, n do
-                local ni = (i % n) + 1
-                local ax, ay, bx, by = _projX[i], _projY[i], _projX[ni], _projY[ni]
-                if ax and ay and bx and by then
-                    local cax, cay, cbx, cby = self:ClipSegmentRect(ax, ay, bx, by)
-                    if cax then
-                        clipCount = clipCount + 1
-                        _clipAX[clipCount] = cax * w
-                        _clipAY[clipCount] = -cay * h
-                        _clipBX[clipCount] = cbx * w
-                        _clipBY[clipCount] = -cby * h
+                ovSt.rev, ovSt.ovArea, ovSt.mapID, ovSt.wQ, ovSt.hQ, ovSt.sQ = ovRev, ovArea, mapID, ovWQ, ovHQ, ovSQ
+                local outlineSrc = ovArea._worldOutline or ovArea.outline
+                local n = #ovArea.outline
+                for i = 1, n do
+                    _projX[i], _projY[i] = ProjectToWorldMapNormalized(outlineSrc[i] or ovArea.outline[i], mapID)
+                end
+                if overlayFillPool then
+                    local fillLines = (lineField == "battlefieldLineFrame") and (self.FILL_SCANLINES_BATTLEFIELD or 14) or self.FILL_SCANLINES_WORLD
+                    local usedOvFill = FillPolygonRect(overlayFillPool, container, 0, _projX, _projY, n, w, h, self.AREA_FILL_OVERLAY_COLOR, fillLines)
+                    for i = usedOvFill + 1, #overlayFillPool do
+                        HideFillTexture(overlayFillPool[i])
                     end
                 end
-            end
-            local ovDash = math.max(5, 8 * invScale)
-            local usedOvArea = EmitContinuousDashes(clipCount, AcquireWorldSegment, overlayAreaPool, container, "TOPLEFT", 0, baseThickness * 0.95 * invScale, self.AREA_OUTLINE_OVERLAY_COLOR, ovDash, MAX_MAP_DASHES)
-            for i = usedOvArea + 1, #overlayAreaPool do
-                HideSegment(overlayAreaPool[i])
+                local clipCount = 0
+                for i = 1, n do
+                    local ni = (i % n) + 1
+                    local ax, ay, bx, by = _projX[i], _projY[i], _projX[ni], _projY[ni]
+                    if ax and ay and bx and by then
+                        local cax, cay, cbx, cby = self:ClipSegmentRect(ax, ay, bx, by)
+                        if cax then
+                            clipCount = clipCount + 1
+                            _clipAX[clipCount] = cax * w
+                            _clipAY[clipCount] = -cay * h
+                            _clipBX[clipCount] = cbx * w
+                            _clipBY[clipCount] = -cby * h
+                        end
+                    end
+                end
+                local ovDash = math.max(5, 8 * invScale)
+                local usedOvArea = EmitContinuousDashes(clipCount, AcquireWorldSegment, overlayAreaPool, container, "TOPLEFT", 0, baseThickness * 0.95 * invScale, self.AREA_OUTLINE_OVERLAY_COLOR, ovDash, MAX_MAP_DASHES)
+                for i = usedOvArea + 1, #overlayAreaPool do
+                    HideSegment(overlayAreaPool[i])
+                end
             end
         else
+            if self._staticOverlayAreaStates then
+                self._staticOverlayAreaStates[lineField] = nil
+            end
             self:HidePool(overlayAreaPool)
             if overlayFillPool then self:HidePool(overlayFillPool) end
         end
@@ -2484,13 +2540,28 @@ local function UpdateSingleMinimapMarker(self, mm, markerField, m, wp, net, radi
             cur._isEdgeChevron = isOutside
             cur._edgeRotation = rot
         end
-        ConfigureMarkerButton(cur, m.title, m.subtitle, m.dropLines or (self.ResolveMarkerDropLines and self:ResolveMarkerDropLines(m)))
+        local dropLines = m.dropLines
+        if not dropLines then
+            if not m._dropLinesResolved then
+                m._cachedDropLines = self.ResolveMarkerDropLines and self:ResolveMarkerDropLines(m) or nil
+                m._dropLinesResolved = true
+            end
+            dropLines = m._cachedDropLines
+        end
+        ConfigureMarkerButton(cur, m.title, m.subtitle, dropLines)
         local elevDir, elevDz = nil, nil
         if not isOutside then
             local tp = CR.Navigation and CR.Navigation.TerrainPathfinder
             local pts = (m == self.overlayMarker) and self.overlayPoints or self.rawPoints
             if tp and tp.ResolveElevationDelta and wp then
-                elevDir, elevDz = tp:ResolveElevationDelta(wp, m.pos, pts, true)
+                local px, py = wp.x or 0, wp.y or 0
+                local sameElevPos = m._elevPosX and m._elevPosY and ((px - m._elevPosX) * (px - m._elevPosX) + (py - m._elevPosY) * (py - m._elevPosY)) < 16 and m._elevPts == pts
+                if sameElevPos then
+                    elevDir, elevDz = m._elevDir, m._elevDz
+                else
+                    elevDir, elevDz = tp:ResolveElevationDelta(wp, m.pos, pts, true)
+                    m._elevPosX, m._elevPosY, m._elevPts, m._elevDir, m._elevDz = px, py, pts, elevDir, elevDz
+                end
             end
         end
         UpdateMarkerElevation(cur, elevDir, elevDz, mSize, mStyle.markerColor)
@@ -2849,32 +2920,51 @@ function MapLines:UpdateMinimap(pts, playerPos, suppressed)
     RenderMinimapPolyline(self, self.minimapPool, mmCanvas, wp, net, radius, rotate, sinF, cosF, mmW, mmH, pts, self:GetRouteStyle(self.routeKind), self.MINIMAP_THICKNESS)
 end
 
+local function InvalidateSurface(mapFrame)
+    MapLines._lastRefreshKey = nil
+    local isBfm = (mapFrame == _G.BattlefieldMapFrame)
+    local lineField = isBfm and "battlefieldLineFrame" or "worldLineFrame"
+    if isBfm then
+        MapLines._bfmRenderState = nil
+    else
+        MapLines._wmRenderState = nil
+    end
+    if MapLines._staticAreaKeys then
+        MapLines._staticAreaKeys[lineField] = nil
+    end
+    if MapLines._staticOverlayAreaStates then
+        MapLines._staticOverlayAreaStates[lineField] = nil
+    end
+end
+
 local function HookSingleMapFrame(mapFrame)
     if not mapFrame or not _G.hooksecurefunc then return false end
     if type(mapFrame.OnCanvasScaleChanged) == "function" then
         _G.hooksecurefunc(mapFrame, "OnCanvasScaleChanged", function()
-            MapLines._lastRefreshKey = nil
-            MapLines._wmRenderState = nil
-            MapLines._bfmRenderState = nil
-            MapLines._staticAreaKeys = {}
-            MapLines:RefreshNow()
+            InvalidateSurface(mapFrame)
+            local sched = CR.BackgroundScheduler
+            if sched and sched._onUpdateActive and _G.C_Timer and type(_G.C_Timer.After) == "function" then
+                if not MapLines._scaleRefreshPending then
+                    MapLines._scaleRefreshPending = true
+                    _G.C_Timer.After(0.025, function()
+                        MapLines._scaleRefreshPending = nil
+                        MapLines:RefreshNow()
+                    end)
+                end
+            else
+                MapLines:RefreshNow()
+            end
         end)
     end
     if type(mapFrame.SetMapID) == "function" then
         _G.hooksecurefunc(mapFrame, "SetMapID", function()
-            MapLines._lastRefreshKey = nil
-            MapLines._wmRenderState = nil
-            MapLines._bfmRenderState = nil
-            MapLines._staticAreaKeys = {}
+            InvalidateSurface(mapFrame)
             MapLines:RefreshNow()
         end)
     end
     if type(mapFrame.HookScript) == "function" then
         pcall(mapFrame.HookScript, mapFrame, "OnShow", function()
-            MapLines._lastRefreshKey = nil
-            MapLines._wmRenderState = nil
-            MapLines._bfmRenderState = nil
-            MapLines._staticAreaKeys = {}
+            InvalidateSurface(mapFrame)
             MapLines:RefreshNow()
         end)
         pcall(mapFrame.HookScript, mapFrame, "OnHide", function()
@@ -3140,7 +3230,13 @@ function MapLines:RefreshNow()
         bfmState.px, bfmState.py, bfmState.isMapPct = posX, posY, isMapPct
     end
     self:UpdateMinimap(livePts, pos, suppressed)
-    if prof and t0 then prof:End("MapLines:RefreshNow", t0, m0) end
+    local elapsedMs = nil
+    if prof and t0 then
+        elapsedMs = prof:End("MapLines:RefreshNow", t0, m0)
+    end
+    if type(elapsedMs) == "number" and elapsedMs >= 1.2 and CR.BackgroundScheduler and CR.BackgroundScheduler.frameSeq then
+        CR.BackgroundScheduler.usedFrameSeq = CR.BackgroundScheduler.frameSeq
+    end
 end
 
 local function PointInOrNearPolygonPx(px, py, projX, projY, n, scaleX, scaleY, marginPx)

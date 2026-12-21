@@ -273,12 +273,59 @@ end
 
 local IsQuestDone = CR.IsQuestCompleted
 
-function ClassQuestPlanner:IsEnabled(config)
-    if type(config) == "table" and config.includeClassQuests ~= nil then
-        return config.includeClassQuests ~= false
+local function GetQuestContinent(rawOrRec)
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if not net or type(net.GetInstanceForMap) ~= "function" then return nil end
+    local st = GetStarters(rawOrRec)
+    local first = type(st) == "table" and st[1] or nil
+    local mapID = (first and (first.uiMapID or first.m)) or (rawOrRec and (rawOrRec.zoneMapID or rawOrRec.z))
+    if mapID then
+        return net:GetInstanceForMap(mapID)
+    end
+    return nil
+end
+
+local function IsSameContinentOrUnknown(rawOrRec, snapshot)
+    local pPos = snapshot and snapshot.position
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if not pPos or not net or type(net.GetInstanceForMap) ~= "function" then return true end
+    local pInst = pPos.instanceID or (pPos.uiMapID and net:GetInstanceForMap(pPos.uiMapID))
+    local qInst = GetQuestContinent(rawOrRec)
+    if pInst == nil or qInst == nil then return true end
+    return pInst == qInst
+end
+
+function ClassQuestPlanner:GetRouteMode(config)
+    if type(config) == "table" then
+        if config.includeClassQuests == false then return "off" end
+        if config.classQuestRouteMode == "off" or config.classQuestRouteMode == "interleave" or config.classQuestRouteMode == "focus" then
+            return config.classQuestRouteMode
+        end
+        if config.includeClassQuests == true then return "interleave" end
     end
     if CR.Config and CR.Config.Get then
-        return CR.Config:Get("includeClassQuests") ~= false
+        if CR.Config:Get("includeClassQuests") == false then return "off" end
+    end
+    if CR.Config and CR.Config.charDb then
+        local m = CR.Config.charDb.classQuestRouteMode
+        if m == "off" or m == "interleave" or m == "focus" then
+            return m
+        end
+    end
+    return "interleave"
+end
+
+function ClassQuestPlanner:IsEnabled(config)
+    if type(config) == "table" and config.includeClassQuests ~= nil then
+        if config.includeClassQuests == false then return false end
+        if config.classQuestRouteMode == "off" then return false end
+        return true
+    end
+    if CR.Config and CR.Config.Get then
+        if CR.Config:Get("includeClassQuests") == false then return false end
+    end
+    if CR.Config and CR.Config.charDb and CR.Config.charDb.classQuestRouteMode == "off" then
+        return false
     end
     return true
 end
@@ -404,8 +451,128 @@ function ClassQuestPlanner:ShouldIncludeInGraph(rawOrRec, snapshot, config, qID)
         end
     end
 
-    local status = self:EvaluateTiming(rawOrRec, pLvl, activeQuests[id] ~= nil, id)
-    return status == "active_critical" or status == "active_recommended"
+    local isActive = (activeQuests[id] ~= nil)
+    local status = self:EvaluateTiming(rawOrRec, pLvl, isActive, id)
+    if status ~= "active_critical" and status ~= "active_recommended" then
+        return false
+    end
+    local routeMode = self:GetRouteMode(config)
+    if routeMode == "interleave" and not isActive and snapshot and snapshot.classFile ~= "DRUID" then
+        if not IsSameContinentOrUnknown(rawOrRec, snapshot) then
+            return false
+        end
+    end
+    return true
+end
+
+function ClassQuestPlanner:ListAvailableClassQuests(snapshot, graph)
+    snapshot = snapshot or CR.lastSnapshot or {}
+    local out = {}
+    local classFile = snapshot.classFile
+    local qdb = CR.Providers and CR.Providers.QuestieDB
+    local playerClass = classFile and qdb and qdb:GetClassMask(classFile)
+    if not playerClass then return out end
+
+    local flavor = snapshot.flavor or "forever"
+    local pgp = CR.Providers and CR.Providers.PrebuiltGraph
+    local ds = pgp and pgp.GetDataset and pgp:GetDataset(flavor)
+    local questsSrc = (ds and ds.quests) or (graph and graph.quests) or {}
+    local activeQuests = snapshot.activeQuests or {}
+    local pLvl = snapshot.level or 1
+    local pPos = snapshot.position
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local pInst = pPos and (pPos.instanceID or (pPos.uiMapID and net and net.GetInstanceForMap and net:GetInstanceForMap(pPos.uiMapID)))
+
+    local byClass = pgp and pgp.GetClassIndex and pgp:GetClassIndex(flavor)
+    local candIDs = byClass and byClass[playerClass]
+    local function consider(qID, rawOrRec)
+        if type(qID) ~= "number" or qID <= 0 or type(rawOrRec) ~= "table" then return end
+        local cm = GetClassMask(rawOrRec)
+        if not cm or not qdb.MasksOverlap(cm, playerClass) then return end
+        if IsQuestDone(qID, snapshot) then return end
+        if IsDungeon(rawOrRec) or IsRepeatable(rawOrRec) or IsSeasonal(rawOrRec) or GetName(rawOrRec):find("<NYI>", 1, true) then return end
+        local starters = GetStarters(rawOrRec)
+        if type(starters) ~= "table" or #starters == 0 then return end
+        local reqFaction = GetFaction(rawOrRec)
+        if reqFaction and snapshot.faction and reqFaction ~= snapshot.faction then return end
+        local reqRace = GetRaceMask(rawOrRec)
+        if reqRace then
+            local playerRace = qdb:GetRaceMask(snapshot.raceID, snapshot.raceFile, snapshot.faction)
+            if playerRace and not qdb.MasksOverlap(reqRace, playerRace) then return end
+        end
+        if pLvl < GetMinLevel(rawOrRec) then return end
+        local maxLvl = GetMaxLevel(rawOrRec)
+        if maxLvl and pLvl > maxLvl then return end
+        for _, exID in ipairs(GetExclusive(rawOrRec) or {}) do
+            if activeQuests[exID] or IsQuestDone(exID, snapshot) then return end
+        end
+        for _, blkID in ipairs(GetBlockedAfter(rawOrRec) or {}) do
+            if activeQuests[blkID] or IsQuestDone(blkID, snapshot) then return end
+        end
+        local isActive = (activeQuests[qID] ~= nil)
+        local status, meta = self:EvaluateTiming(rawOrRec, pLvl, isActive, qID)
+        if status ~= "active_critical" and status ~= "active_recommended" then return end
+        local qInst = GetQuestContinent(rawOrRec)
+        local sameCont = (pInst == nil or qInst == nil or pInst == qInst)
+        local first = starters[1]
+        local mapID = first and (first.uiMapID or first.m)
+        local mapName = (mapID and net and net.GetZoneName and net:GetZoneName(mapID)) or (first and first.zoneName)
+        local distYards = math.huge
+        if sameCont and pPos and first and net and net.PlanarDistance then
+            local loc = first.uiMapID and first or { uiMapID = mapID, x = first.x, y = first.y, coordSpace = "map" }
+            local d = net:PlanarDistance(pPos, loc)
+            if type(d) == "number" then distYards = d end
+        end
+        local tierRank = (meta and meta.tier == "critical") and 1 or 2
+        out[#out + 1] = {
+            questID = qID,
+            name = GetName(rawOrRec) ~= "" and GetName(rawOrRec) or ("Quest " .. tostring(qID)),
+            tier = meta and meta.tier or "recommended",
+            tierRank = tierRank,
+            status = status,
+            tip = meta and meta.tip or nil,
+            isActive = isActive,
+            isComplete = (isActive and activeQuests[qID].isComplete == true) or false,
+            sameContinent = sameCont,
+            mapID = mapID,
+            mapName = mapName,
+            distanceYards = (distYards < math.huge) and distYards or nil,
+            minLevel = GetMinLevel(rawOrRec),
+        }
+    end
+
+    if type(candIDs) == "table" then
+        for _, qID in ipairs(candIDs) do
+            consider(qID, questsSrc[qID])
+        end
+        if graph and type(graph.quests) == "table" then
+            for qID, rec in pairs(graph.quests) do
+                if not (ds and ds.quests and ds.quests[qID]) then
+                    consider(qID, rec)
+                end
+            end
+        end
+    else
+        for qID, rawOrRec in pairs(questsSrc) do
+            consider(qID, rawOrRec)
+        end
+    end
+
+    table.sort(out, function(a, b)
+        if a.isActive ~= b.isActive then return a.isActive end
+        if a.sameContinent ~= b.sameContinent then return a.sameContinent end
+        if a.tierRank ~= b.tierRank then return a.tierRank < b.tierRank end
+        local da = a.distanceYards or math.huge
+        local db = b.distanceYards or math.huge
+        if math.abs(da - db) > 1 then return da < db end
+        return a.questID < b.questID
+    end)
+    return out
+end
+
+function ClassQuestPlanner:GetPrimaryRecommendation(snapshot, graph)
+    local list = self:ListAvailableClassQuests(snapshot, graph)
+    return list and list[1] or nil
 end
 
 function ClassQuestPlanner:GetQuestTip(rawOrRec, qID)

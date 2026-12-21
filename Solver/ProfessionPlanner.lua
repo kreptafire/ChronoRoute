@@ -531,6 +531,28 @@ function ProfessionPlanner:EvaluateTiming(rawOrRec, snapshot, isActive, qID)
     return "expired", meta
 end
 
+local function GetQuestContinent(rawOrRec)
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if not net or type(net.GetInstanceForMap) ~= "function" then return nil end
+    local st = rawOrRec and (rawOrRec.starters or rawOrRec.st)
+    local first = type(st) == "table" and st[1] or nil
+    local mapID = (first and (first.uiMapID or first.m)) or (rawOrRec and (rawOrRec.zoneMapID or rawOrRec.z))
+    if mapID then
+        return net:GetInstanceForMap(mapID)
+    end
+    return nil
+end
+
+local function IsSameContinentOrUnknown(rawOrRec, snapshot)
+    local pPos = snapshot and snapshot.position
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if not pPos or not net or type(net.GetInstanceForMap) ~= "function" then return true end
+    local pInst = pPos.instanceID or (pPos.uiMapID and net:GetInstanceForMap(pPos.uiMapID))
+    local qInst = GetQuestContinent(rawOrRec)
+    if pInst == nil or qInst == nil then return true end
+    return pInst == qInst
+end
+
 function ProfessionPlanner:ShouldIncludeInGraph(rawOrRec, snapshot, config, qID)
     if not self:IsEnabled(config) then return false end
     if type(rawOrRec) ~= "table" then return false end
@@ -582,8 +604,125 @@ function ProfessionPlanner:ShouldIncludeInGraph(rawOrRec, snapshot, config, qID)
         if activeQuests[blkID] or IsQuestDone(blkID, snapshot) then return false end
     end
 
-    local status = self:EvaluateTiming(rawOrRec, snapshot, activeQuests[id] ~= nil, id)
-    return status == "active_starter" or status == "active_major" or status == "active_recommended"
+    local isActive = (activeQuests[id] ~= nil)
+    local status, meta = self:EvaluateTiming(rawOrRec, snapshot, isActive, id)
+    if status ~= "active_starter" and status ~= "active_major" and status ~= "active_recommended" then
+        return false
+    end
+    if not isActive and meta and meta.tier ~= "major" and not IsSameContinentOrUnknown(rawOrRec, snapshot) then
+        return false
+    end
+    return true
+end
+
+function ProfessionPlanner:ListRecommendations(snapshot, graph)
+    snapshot = snapshot or CR.lastSnapshot or {}
+    local out = {}
+    local seen = {}
+    local activeQuests = snapshot.activeQuests or {}
+    local flavor = snapshot.flavor or "forever"
+    local pgp = CR.Providers and CR.Providers.PrebuiltGraph
+    local ds = pgp and pgp.GetDataset and pgp:GetDataset(flavor)
+    local questsSrc = (ds and ds.quests) or (graph and graph.quests) or {}
+    local pLvl = snapshot.level or 1
+    local pPos = snapshot.position
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local pInst = pPos and (pPos.instanceID or (pPos.uiMapID and net and net.GetInstanceForMap and net:GetInstanceForMap(pPos.uiMapID)))
+
+    local function consider(qID, rawOrRec)
+        if type(qID) ~= "number" or qID <= 0 or seen[qID] or type(rawOrRec) ~= "table" then return end
+        seen[qID] = true
+        if IsQuestDone(qID, snapshot) then return end
+        local isDungeon = (rawOrRec.isDungeon == true) or (rawOrRec.d == true)
+        local isRep = (rawOrRec.isRepeatable == true) or (rawOrRec.rp == true)
+        local isEv = (rawOrRec.isSeasonalEvent == true) or (rawOrRec.ev == true)
+        if isDungeon or isRep or isEv then return end
+        local starters = rawOrRec.starters or rawOrRec.st
+        if type(starters) ~= "table" or #starters == 0 then return end
+        local reqFaction = rawOrRec.reqFaction or rawOrRec.fc
+        if reqFaction and snapshot.faction and reqFaction ~= snapshot.faction then return end
+        local ml = rawOrRec.minLevel or rawOrRec.ml or 1
+        if pLvl < ml then return end
+        local maxLvl = rawOrRec.maxLevel or rawOrRec.xl
+        if maxLvl and pLvl > maxLvl then return end
+        local isActive = (activeQuests[qID] ~= nil)
+        local status, meta = self:EvaluateTiming(rawOrRec, snapshot, isActive, qID)
+        if status ~= "active_starter" and status ~= "active_major" and status ~= "active_recommended" then
+            return
+        end
+        local qInst = GetQuestContinent(rawOrRec)
+        local sameCont = (pInst == nil or qInst == nil or pInst == qInst)
+        local first = starters[1]
+        local mapID = first and (first.uiMapID or first.m)
+        local mapName = (mapID and net and net.GetZoneName and net:GetZoneName(mapID)) or (first and first.zoneName)
+        local distYards = math.huge
+        if sameCont and pPos and first and net and net.PlanarDistance then
+            local loc = first.uiMapID and first or { uiMapID = mapID, x = first.x, y = first.y, coordSpace = "map" }
+            local d = net:PlanarDistance(pPos, loc)
+            if type(d) == "number" then distYards = d end
+        end
+        local rank = isActive and 1 or ((meta and meta.tier == "major") and 2 or ((meta and meta.tier == "starter") and 3 or 4))
+        out[#out + 1] = {
+            questID = qID,
+            name = rawOrRec.name or rawOrRec.n or ("Quest " .. tostring(qID)),
+            skillID = meta and meta.skillID or nil,
+            profName = (meta and meta.skillID and self.PROFESSIONS[meta.skillID] and self.PROFESSIONS[meta.skillID].name) or "Profession",
+            tier = meta and meta.tier or "recommended",
+            status = status,
+            tip = meta and meta.tip or nil,
+            isActive = isActive,
+            sameContinent = sameCont,
+            mapID = mapID,
+            mapName = mapName,
+            distanceYards = (distYards < math.huge) and distYards or nil,
+            rank = rank,
+        }
+    end
+
+    local bySkill = pgp and pgp.GetSkillIndex and pgp:GetSkillIndex(flavor)
+    if bySkill then
+        if type(snapshot.skills) == "table" then
+            for sid, pInfo in pairs(self.PROFESSIONS or {}) do
+                local r = snapshot.skills[sid] or snapshot.skills[pInfo.name]
+                if type(r) == "number" and r > 0 then
+                    for _, qID in ipairs(bySkill[sid] or {}) do
+                        consider(qID, questsSrc[qID])
+                    end
+                end
+            end
+        end
+        if graph and type(graph.quests) == "table" then
+            for qID, rec in pairs(graph.quests) do
+                if not (ds and ds.quests and ds.quests[qID]) then
+                    consider(qID, rec)
+                end
+            end
+        end
+    else
+        for qID, rawOrRec in pairs(questsSrc) do
+            consider(qID, rawOrRec)
+        end
+    end
+    if pLvl <= 25 and type(self.STARTER_NO_SKILL_QUEST_IDS) == "table" then
+        for _, qID in ipairs(self.STARTER_NO_SKILL_QUEST_IDS) do
+            consider(qID, questsSrc[qID])
+        end
+    end
+    for qID in pairs(activeQuests) do
+        if questsSrc[qID] then
+            consider(qID, questsSrc[qID])
+        end
+    end
+
+    table.sort(out, function(a, b)
+        if a.sameContinent ~= b.sameContinent then return a.sameContinent end
+        if a.rank ~= b.rank then return a.rank < b.rank end
+        local da = a.distanceYards or math.huge
+        local db = b.distanceYards or math.huge
+        if math.abs(da - db) > 1 then return da < db end
+        return a.questID < b.questID
+    end)
+    return out
 end
 
 function ProfessionPlanner:GetQuestTip(rawOrRec, qID)

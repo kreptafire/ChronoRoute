@@ -1691,7 +1691,7 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                         end
                     end
                     if #pfTargets > 1 then
-                        CR.ChronoNav.EstimateDistancesFromSource(wTo.instanceID, wTo, pfTargets, nil, BuildMacroNavOpts(snapshot, wTo), TravelOracle._activeYieldFn)
+                        CR.ChronoNav.EstimateDistancesFromSource(wTo.instanceID, wTo, pfTargets, 3200, BuildMacroNavOpts(snapshot, wTo), TravelOracle._activeYieldFn)
                     end
                 end
                 for i = 1, #destIdxs do
@@ -1885,6 +1885,9 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                         local maxDiscoverYards = TravelOracle.MAX_DISCOVER_FP_WALK_SECONDS * speed
                         local fpNodes = GetFlightNodesForContinent(net, wFrom.instanceID, faction) or {}
                         for i = 1, #fpNodes do
+                            if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
+                                TravelOracle._activeYieldFn()
+                            end
                             local fpNode = fpNodes[i]
                             if fpNode and not fpNode.druidOnly
                                 and not net:IsFlightNodeKnown(fpNode, snapshot)
@@ -2109,6 +2112,9 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                     local maxDiscoverYards = TravelOracle.MAX_DISCOVER_FP_WALK_SECONDS * speed
                     local fpNodes = GetFlightNodesForContinent(net, wFrom.instanceID, faction) or {}
                     for i = 1, #fpNodes do
+                        if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
+                            TravelOracle._activeYieldFn()
+                        end
                         local fpNode = fpNodes[i]
                         if fpNode and not fpNode.druidOnly
                             and not net:IsFlightNodeKnown(fpNode, snapshot)

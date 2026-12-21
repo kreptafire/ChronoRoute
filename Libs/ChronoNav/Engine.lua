@@ -284,7 +284,7 @@ local function interpPolyZ(tile, pi, x, y)
 end
 
 -- Lazy connected-component caches (zero cost on normal queries)
-local function ensureHierComps(hier)
+local function ensureHierComps(hier, work)
     if not hier then return nil end
     if hier._pComp then return hier._pComp end
     local nP = hier.nP
@@ -295,6 +295,7 @@ local function ensureHierComps(hier)
     local pCompSize = {}
     local mainCompId, mainSize = 0, -1
     local cid = 0
+    local steps = 0
     for pid = 1, nP do
         if not pComp[pid] then
             cid = cid + 1
@@ -304,6 +305,8 @@ local function ensureHierComps(hier)
             while qi <= qn do
                 local u = q[qi]
                 qi = qi + 1
+                steps = steps + 1
+                if work and steps % 2048 == 0 then work() end
                 for ei = eStart[u], eEnd[u] do
                     local off = ei - 1
                     local zz = byte(raw, eToB0 + off)
@@ -333,10 +336,10 @@ end
 
 -- Returns the main connected component for a tile, supporting island continents (e.g. Teldrassil/Darnassus)
 -- whose largest component differs from the global mainland hier._mainCompId.
-local function getTileMainHierComp(hier, tk)
+local function getTileMainHierComp(hier, tk, work)
     if not hier then return nil end
     if not tk then
-        ensureHierComps(hier)
+        ensureHierComps(hier, work)
         return hier._mainCompId
     end
     local cache = hier._tileMainComp
@@ -346,7 +349,7 @@ local function getTileMainHierComp(hier, tk)
     end
     local cached = cache[tk]
     if cached ~= nil then return cached end
-    local pComp = ensureHierComps(hier)
+    local pComp = ensureHierComps(hier, work)
     local mainCompId = hier._mainCompId
     local portals = tk and hier.tilePortals and hier.tilePortals[tk]
     if not portals or #portals == 0 or not pComp then
@@ -489,8 +492,8 @@ local function ensureTileComps(tile, hier, work)
         tile._compSize = compSize
     end
     if hier and tile._compMainHier ~= hier then
-        local pComp = ensureHierComps(hier)
-        local mainCompId = getTileMainHierComp(hier, tile.key)
+        local pComp = ensureHierComps(hier, work)
+        local mainCompId = getTileMainHierComp(hier, tile.key, work)
         local compPortals = {}
         local compMain = {}
         local portals = hier.tilePortals[tile.key]
@@ -715,14 +718,15 @@ local function findVerticalLayerPolys(tile, x, y, maxEdgeDist, minZGap, hier, wo
     return layers
 end
 
-local function findConnectedPolyNear(tile, x, y, z, maxDist, acceptFn)
+local function findConnectedPolyNear(tile, x, y, z, maxDist, acceptFn, work)
     if not tile or tile.np == 0 then return nil, huge, false end
-    local buckets = ChronoNav.EnsureBuckets(tile)
+    local buckets = ChronoNav.EnsureBuckets(tile, work)
     local bx = max(0, min(BUCKET_N - 1, floor((x - tile.xMin) / BUCKET_SIZE)))
     local by = max(0, min(BUCKET_N - 1, floor((y - tile.yMin) / BUCKET_SIZE)))
     local maxR = max(1, min(BUCKET_N - 1, floor(maxDist / BUCKET_SIZE) + 1))
     local cx, cy, cz = tile.cx, tile.cy, tile.cz
     local best, bestScore, bestDxy, bestInside = nil, huge, huge, false
+    local scans = 0
     for dx = -maxR, maxR do
         local ix = bx + dx
         if ix >= 0 and ix < BUCKET_N then
@@ -733,6 +737,8 @@ local function findConnectedPolyNear(tile, x, y, z, maxDist, acceptFn)
                     local list = buckets[rowBase + iy]
                     if list then
                         for i = 1, #list do
+                            scans = scans + 1
+                            if work and scans % 128 == 0 then work() end
                             local pi = list[i]
                             if not acceptFn or acceptFn(pi) then
                                 local inside = pointInPoly2D(tile, pi, x, y)
@@ -1179,7 +1185,7 @@ end
 -- Stamped zero-GC scratch arrays + LRU cache for endpoint-to-portal Dijkstra
 local _epSeen, _epClosed, _epDist, _epHK, _epHV, _epEX, _epEY, _epEZ = {}, {}, {}, {}, {}, {}, {}, {}
 local _epStamp = 0
-local MAX_EP_CACHE = 32
+local MAX_EP_CACHE = 256
 local epCache = {}
 local epOrder = {}
 local epSerial = 0
@@ -1456,7 +1462,7 @@ function ChronoNav.Height(world, point, previous, work)
         end
     end
     local maxZDist = (previous and previous.maxZDist) or (prefZ and 6.0 or nil)
-    local pi = findNearestPoly(tile, point.x, point.y, prefZ, maxZDist, hier, point.indoors)
+    local pi = findNearestPoly(tile, point.x, point.y, prefZ, maxZDist, hier, point.indoors, nil, work)
     if not pi then return nil end
     local hz = interpPolyZ(tile, pi, point.x, point.y)
     if previous and previous.strictZ == true and prefZ ~= nil and maxZDist and abs(hz - prefZ) > maxZDist then
@@ -1743,14 +1749,14 @@ local function snapEndpointToMainComp(world, tile, tk, tx, ty, x, y, z, hier, ma
     local bestTile, bestTk, bestPoly, bestDxy, bestInside = nil, nil, nil, huge, false
     local function tryTile(candTile, candTk)
         if not candTile then return end
-        ensureTileComps(candTile, hier)
+        ensureTileComps(candTile, hier, work)
         local compMain = candTile._compMain
         if not compMain then return end
         local compId = candTile._compId
         local pi, dxy, inside = findConnectedPolyNear(candTile, x, y, z, maxDist, function(p)
             local cid = compId[p]
             return cid and compMain[cid] == true
-        end)
+        end, work)
         if pi then
             local better = false
             if not bestPoly then
@@ -2516,7 +2522,7 @@ local function readU32BE(s, p)
     return ((a * 256 + b) * 256 + c) * 256 + d
 end
 
-local function getPoiDistMap(world)
+local function getPoiDistMap(world, work)
     local cached = _poiDistCache[world]
     if cached then return cached end
     if _poiDistMissing[world] then return nil end
@@ -2536,6 +2542,7 @@ local function getPoiDistMap(world)
         return nil
     end
     local raw = decFn(b64)
+    if work then work() end
     if type(raw) ~= "string" or #raw < 6 then
         _poiDistMissing[world] = true
         return nil
@@ -2551,6 +2558,7 @@ local function getPoiDistMap(world)
     end
     local nodeByCell = {}
     for u = 1, nodeCount do
+        if work and u % 1024 == 0 then work() end
         local np = nodeBase + (u - 1) * 6
         local cx = readU16BE(raw, np) - 32768
         local cy = readU16BE(raw, np + 2) - 32768
@@ -2560,6 +2568,7 @@ local function getPoiDistMap(world)
     end
     local off = {}
     for u = 1, nodeCount + 1 do
+        if work and u % 1024 == 0 then work() end
         off[u] = readU32BE(raw, offBase + (u - 1) * 4)
     end
     local cellSize = (pd and type(pd.cellSize) == "number" and pd.cellSize > 0) and pd.cellSize or POI_CELL
@@ -2568,9 +2577,9 @@ local function getPoiDistMap(world)
     return cached
 end
 
-local function lookupPrebakedPoiPair(world, styleIdx, waterWalk, aq, sx, sy, sz, sLift, gx, gy, gz, gLift)
+local function lookupPrebakedPoiPair(world, styleIdx, waterWalk, aq, sx, sy, sz, sLift, gx, gy, gz, gLift, work)
     if waterWalk or aq or styleIdx < 1 or styleIdx > 3 then return nil, nil end
-    local m = getPoiDistMap(world)
+    local m = getPoiDistMap(world, work)
     if not m then return nil, nil end
     local ckA = poiCellKey(sx, sy, sz, sLift, m.cellSize)
     local ckB = poiCellKey(gx, gy, gz, gLift, m.cellSize)
@@ -2638,7 +2647,7 @@ local function resolveExactStyleIdx(weightsKey)
     return 1
 end
 
-local function getTileIntraComps(hier, tk, tx, ty, portals)
+local function getTileIntraComps(hier, tk, tx, ty, portals, work)
     local cache = hier._intraComp
     if not cache then
         cache = {}
@@ -2652,6 +2661,7 @@ local function getTileIntraComps(hier, tk, tx, ty, portals)
     local raw = hier.raw
     local eToB0, eToB1, eToB2, eToB3 = hier.eToB0, hier.eToB1, hier.eToB2, hier.eToB3
     local cid = 0
+    local steps = 0
     for i = 1, #portals do
         local start = portals[i]
         if not ic[start] then
@@ -2662,6 +2672,8 @@ local function getTileIntraComps(hier, tk, tx, ty, portals)
             while qi <= qn do
                 local u = q[qi]
                 qi = qi + 1
+                steps = steps + 1
+                if work and steps % 512 == 0 then work() end
                 for ei = eStart[u], eEnd[u] do
                     local off = ei - 1
                     local zz = byte(raw, eToB0 + off)
@@ -2688,8 +2700,8 @@ local function connectMacroPortals(world, hier, tx, ty, x, y, z, weights, weight
     local tk = tx .. "_" .. ty
     local portals = hier.tilePortals[tk]
     local px, py, pz = hier.px, hier.py, hier.pz
-    local pComp = ensureHierComps(hier)
-    local mainComp = getTileMainHierComp(hier, tk)
+    local pComp = ensureHierComps(hier, work)
+    local mainComp = getTileMainHierComp(hier, tk, work)
     local wGround = (weights and weights[AREA_GROUND]) or 1.0
     local isLift = hasLiftPortal(hier, tk)
 
@@ -2702,7 +2714,7 @@ local function connectMacroPortals(world, hier, tx, ty, x, y, z, weights, weight
         end
         local tile = ChronoNav.GetTile(world, tx, ty, work)
         if tile then
-            local poly = findNearestPoly(tile, x, y, z, z and 10 or nil, hier)
+            local poly = findNearestPoly(tile, x, y, z, z and 10 or nil, hier, nil, nil, work)
             if poly then
                 local sz = z or interpPolyZ(tile, poly, x, y)
                 local epOut = connectEndpointToPortals(world, tile, poly, x, y, sz, weights, weightsKey, portals, hier, work)
@@ -2801,7 +2813,7 @@ local function connectMacroPortals(world, hier, tx, ty, x, y, z, weights, weight
             end
         end
     else
-        local ic, icSize = getTileIntraComps(hier, tk, tx, ty, portals)
+        local ic, icSize = getTileIntraComps(hier, tk, tx, ty, portals, work)
         local bestIC, bestScore = nil, huge
         local hasZ = type(z) == "number"
         for i = 1, #portals do
@@ -2864,15 +2876,15 @@ local function avgPortalZ(hier, costs)
     return sum / cnt
 end
 
-local function connectMacroPortalsNearZ(world, hier, tx, ty, x, y, targetZ, weights)
+local function connectMacroPortalsNearZ(world, hier, tx, ty, x, y, targetZ, weights, work)
     local tk = tx .. "_" .. ty
     local portals = hier.tilePortals[tk]
     if not portals or #portals == 0 then return nil, nil, nil end
     local px, py, pz = hier.px, hier.py, hier.pz
-    local pComp = ensureHierComps(hier)
-    local mainComp = getTileMainHierComp(hier, tk)
+    local pComp = ensureHierComps(hier, work)
+    local mainComp = getTileMainHierComp(hier, tk, work)
     local wGround = (weights and weights[AREA_GROUND]) or 1.0
-    local ic, icSize = getTileIntraComps(hier, tk, tx, ty, portals)
+    local ic, icSize = getTileIntraComps(hier, tk, tx, ty, portals, work)
     local bestIC, bestScore = nil, huge
     for i = 1, #portals do
         local pid = portals[i]
@@ -3092,7 +3104,7 @@ function ChronoNav.EstimateDistance(world, from, to, options, work)
         end
     end
 
-    local poiVal, poiMeta = lookupPrebakedPoiPair(world, styleIdx, waterWalk, aq, sx, sy, sz, sLift, gx, gy, gz, gLift)
+    local poiVal, poiMeta = lookupPrebakedPoiPair(world, styleIdx, waterWalk, aq, sx, sy, sz, sLift, gx, gy, gz, gLift, work)
     if poiVal ~= nil then
         return poiVal, poiMeta
     end
@@ -3107,8 +3119,8 @@ function ChronoNav.EstimateDistance(world, from, to, options, work)
         end
         local tile = ChronoNav.GetTile(world, ftx, fty, work)
         if tile then
-            local sPoly = findNearestPoly(tile, sx, sy, sz, sz and 10 or nil, hier)
-            local gPoly = findNearestPoly(tile, gx, gy, gz, gz and 10 or nil, hier)
+            local sPoly = findNearestPoly(tile, sx, sy, sz, sz and 10 or nil, hier, nil, nil, work)
+            local gPoly = findNearestPoly(tile, gx, gy, gz, gz and 10 or nil, hier, nil, nil, work)
             if sPoly and gPoly then
                 local polyPath, cost = localAStar(tile, sPoly, gPoly, weights, minW, work, nil, sx, sy, sz or tile.cz[sPoly], gx, gy, gz or tile.cz[gPoly])
                 if polyPath and cost then
@@ -3152,7 +3164,7 @@ function ChronoNav.EstimateDistance(world, from, to, options, work)
             local gAvgZ = avgPortalZ(hier, gCosts)
             if sAvgZ and gAvgZ and abs(sAvgZ - gAvgZ) > 160 then
                 if gz == nil and not isExactConnectTile(world, hier, gTk) then
-                    local gC2, gR2, gS2 = connectMacroPortalsNearZ(world, hier, ttx, tty, gx, gy, sAvgZ, weights)
+                    local gC2, gR2, gS2 = connectMacroPortalsNearZ(world, hier, ttx, tty, gx, gy, sAvgZ, weights, work)
                     if gC2 and hasSharedComp(sCompSet, gS2) then
                         local ch2, _, exp2 = runCrossTileALT(hier, styleIdx, sCosts, gC2, sx, sy, gx, gy, work, maxExp)
                         if ch2 then
@@ -3164,7 +3176,7 @@ function ChronoNav.EstimateDistance(world, from, to, options, work)
                     end
                 end
                 if sz == nil and not isExactConnectTile(world, hier, sTk) then
-                    local sC2, sR2, sS2 = connectMacroPortalsNearZ(world, hier, ftx, fty, sx, sy, gAvgZ, weights)
+                    local sC2, sR2, sS2 = connectMacroPortalsNearZ(world, hier, ftx, fty, sx, sy, gAvgZ, weights, work)
                     if sC2 and hasSharedComp(sS2, gCompSet) then
                         local ch3, _, exp3 = runCrossTileALT(hier, styleIdx, sC2, gCosts, sx, sy, gx, gy, work, maxExp)
                         if ch3 then

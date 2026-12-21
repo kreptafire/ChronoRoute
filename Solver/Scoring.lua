@@ -290,7 +290,21 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
         end
         local nst = node.id and collapsed and collapsed.nodeStates and collapsed.nodeStates[node.id]
         if nst and nst.hasBagProgress == true then
-            hasDirectBagProgress = true
+            local qID = node.questID
+            local isAct = qID and snapshot and snapshot.activeQuests and snapshot.activeQuests[qID] ~= nil
+            local sameContTurnin = false
+            if not isAct and q and q.isDirectTurnin == true then
+                local net = CR.Navigation and CR.Navigation.TravelNetwork
+                local pPos = snapshot and snapshot.position
+                local pInst = pPos and (pPos.instanceID or (pPos.uiMapID and net and net.GetInstanceForMap and net:GetInstanceForMap(pPos.uiMapID)))
+                local locs = node.locations
+                local firstLoc = type(locs) == "table" and locs[1] or nil
+                local nInst = firstLoc and (firstLoc.instanceID or (firstLoc.uiMapID and net and net.GetInstanceForMap and net:GetInstanceForMap(firstLoc.uiMapID)))
+                sameContTurnin = (pInst == nil or nInst == nil or pInst == nInst)
+            end
+            if isAct or sameContTurnin then
+                hasDirectBagProgress = true
+            end
         end
     end
 

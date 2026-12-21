@@ -621,6 +621,9 @@ local function IsAutoPriorityTargetNode(node, autoPrioID, autoPrioKind)
     if not autoPrioID or not node or node.questID ~= autoPrioID then
         return false
     end
+    if autoPrioKind == "class_focus" then
+        return true
+    end
     if autoPrioKind == "turnin" then
         return node.kind == "turnin"
     end
@@ -653,6 +656,8 @@ function RouteSolver:ComputeModeSignature(config)
         tostring(config.preferredStartZoneID or ""),
         table.concat(tq, ","),
         pinned,
+        tostring((config.includeProfessions ~= nil) and (config.includeProfessions == true) or (CR.Config and CR.Config.Get and CR.Config:Get("includeProfessions") == true)),
+        tostring(config.classQuestRouteMode or (CR.Config and CR.Config.charDb and CR.Config.charDb.classQuestRouteMode) or "interleave"),
     }, "|")
 end
 
@@ -1508,7 +1513,12 @@ function RouteSolver:GetImmediateTurninUnlocks(turninQuestID, turninLoc, graph, 
                         end
                     end
                     if not alreadyRepUnlocked then
-                        for _, uqID in ipairs(SortedNumericKeys(graph.quests)) do
+                        local sortedQIDs = graph._sortedQuestIDs
+                        if not sortedQIDs then
+                            sortedQIDs = SortedNumericKeys(graph.quests)
+                            graph._sortedQuestIDs = sortedQIDs
+                        end
+                        for _, uqID in ipairs(sortedQIDs) do
                             local uRec = graph.quests[uqID]
                             if uRec and uRec.minRep and uRec.minRep.factionID == fID
                                 and ((reps and reps[fID]) or 0) < (uRec.minRep.standing or 0)
@@ -1946,6 +1956,7 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
         local simDone = {}
         local simLog = initLog
         for idx = 1, limit do
+            if maybeYield and (idx % 4 == 0) then maybeYield() end
             local n = seq[idx]
             if not IsNodeSatisfied(n, simDone, graph, snapshot, collapsed) then
                 return false
@@ -2065,6 +2076,7 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
         for pk in pairs(pickupPosScratch) do pickupPosScratch[pk] = nil end
         local hasSeqPickups = false
         for idx = 1, limit do
+            if maybeYield and (idx % 4 == 0) then maybeYield() end
             local n = seq[idx]
             if n and n.kind == "pickup" and n.questID then
                 pickupPosScratch[n.questID] = idx
@@ -2094,6 +2106,7 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
         end
         for vk in pairs(visitedTurninScratch) do visitedTurninScratch[vk] = nil end
         for idx = 1, limit do
+            if maybeYield and (idx % 4 == 0) then maybeYield() end
             local n = seq[idx]
             local nextNode = (idx < limit) and seq[idx + 1] or boundaryNext
             local nextHint = nextNode and (nodeLocSimple[nextNode] or nil) or nil
@@ -2115,6 +2128,7 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
                         local activeQ = snapshot and snapshot.activeQuests
                         local lastLater = boundaryNext and (limit + 1) or limit
                         for lk = idx + 1, lastLater do
+                            if maybeYield and (lk % 8 == 0) then maybeYield() end
                             local other = (lk <= limit) and seq[lk] or boundaryNext
                             if other and other.questID then
                                 local isObj = (other.kind == "objective")
@@ -2195,12 +2209,35 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
                             end
                         end
                         if leftHub and not hasUnlockedBetween then
-                            hubRevisitPenalty = hubRevisitPenalty + 18
-                            break
+                            local isCollinearPassThrough = false
+                            if prevV.node and prevV.node.kind == "turnin" and prevV.idx >= 1 and prevV.inMode ~= "hearth"
+                                and prevV.prevPos and prevV.loc and not shareHubFast(prevV.prevPos, prevV.loc)
+                            then
+                                local nextAfterPrev = seq[prevV.idx + 1]
+                                local nextAfterLoc = nextAfterPrev and nodeLocSimple[nextAfterPrev]
+                                if nextAfterLoc and farHubFast(prevV.loc, nextAfterLoc) then
+                                    local tVToNext = estTravelFast(prevV.loc, nextAfterLoc, noHearthSnapSOP or snapshot) or 0
+                                    local tDirect = estTravelFast(prevV.prevPos, nextAfterLoc, noHearthSnapSOP or snapshot) or 0
+                                    if ((prevV.inTravel or 0) + tVToNext - tDirect) < 5.0 then
+                                        isCollinearPassThrough = true
+                                    end
+                                end
+                            end
+                            if not isCollinearPassThrough then
+                                hubRevisitPenalty = hubRevisitPenalty + 18
+                                break
+                            end
                         end
                     end
                 end
-                hubVisitsScratch[#hubVisitsScratch + 1] = { idx = idx, node = n, loc = loc }
+                hubVisitsScratch[#hubVisitsScratch + 1] = {
+                    idx = idx,
+                    node = n,
+                    loc = loc,
+                    prevPos = cPos,
+                    inTravel = t,
+                    inMode = mode,
+                }
                 if n.kind == "turnin" and n.id then
                     visitedTurninScratch[n.id] = true
                 end
@@ -2322,7 +2359,7 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
                         if write - 1 == limit and isPrefixPrecedenceValid(candScratch) then
                             local candCost, candDF = evaluatePrefixCost(candScratch)
                             sopEvalCount = sopEvalCount + 1
-                            if maybeYield and (sopEvalCount % 2 == 0) then maybeYield() end
+                            if maybeYield then maybeYield() end
                             if candCost < (bestCost - effectiveMinSave(candScratch)) and preservesLocalHead(candScratch, candCost, candDF) then
                                 for k = 1, limit do
                                     orderedNodes[k] = candScratch[k]
@@ -2366,7 +2403,7 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
                             bestDoubleFarm = candDF
                             improved = true
                         end
-                        if maybeYield and (sopEvalCount % 2 == 0) then maybeYield() end
+                        if maybeYield then maybeYield() end
                     else
                         sopSkipCount = sopSkipCount + 1
                         if maybeYield and (sopSkipCount % 128 == 0) then maybeYield() end
@@ -2419,7 +2456,7 @@ function RouteSolver:PolishOrderWithSOP(orderedNodes, startPos, collapsed, snaps
                             if write - 1 == limit and isPrefixPrecedenceValid(candScratch) then
                                 local candCost, candDF = evaluatePrefixCost(candScratch)
                                 sopEvalCount = sopEvalCount + 1
-                                if maybeYield and (sopEvalCount % 2 == 0) then maybeYield() end
+                                if maybeYield then maybeYield() end
                                 if candCost < (bestCost - effectiveMinSave(candScratch)) and preservesLocalHead(candScratch, candCost, candDF) then
                                     for k = 1, limit do
                                         orderedNodes[k] = candScratch[k]
@@ -2936,6 +2973,7 @@ function RouteSolver:CompactHubNPCVisits(orderedNodes, startPos, collapsed, snap
                         return false
                     end
                     while #pending > 0 do
+                        if maybeYield then maybeYield() end
                         local eligible, satNoCap, allOrderOk = {}, {}, {}
                         for p = 1, #pending do
                             local entry = pending[p]
@@ -2977,7 +3015,7 @@ function RouteSolver:CompactHubNPCVisits(orderedNodes, startPos, collapsed, snap
                                 local d = (curPos and entry.loc) and LocationPairDistance(curPos, entry.loc) or 0
                                 local tie = (entry.node.kind == "turnin") and -2 or 0
                                 local sc = d + tie
-                                if sc < bestScore - 1e-4 or (math.abs(sc - bestScore) <= 1e-4 and entry.origIdx < bestOrig) then
+                                if sc < bestScore - 1e-4 or (sc < math.huge and bestScore < math.huge and math.abs(sc - bestScore) <= 1e-4 and entry.origIdx < bestOrig) then
                                     bestScore, bestOrig, bestPickIdx = sc, entry.origIdx, p
                                 end
                             end
@@ -3289,6 +3327,7 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
             if scanEnd >= minFloor then
                 local bestPos, bestDetour = nil, math.huge
                 for pos = minFloor, scanEnd do
+                    if maybeYield then maybeYield() end
                     local nextNode = orderedNodes[pos]
                     if not (nextNode and nextNode.questID == tNode.questID and (nextNode.kind == "pickup" or nextNode.kind == "objective")) then
                         local prevLoc = (pos == 1) and startPos or NodeLocation(orderedNodes[pos - 1])
@@ -3541,6 +3580,7 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                                 local pickupMaxExtraYards = (maxDetourSec + 15) * 16
                                 local bestPos, bestDetour = nil, math.huge
                                 for pos = minFloor, firstMatchIdx do
+                                    if maybeYield then maybeYield() end
                                     local prevLoc = (pos == 1) and startPos or NodeLocation(orderedNodes[pos - 1])
                                     local nextNode = orderedNodes[pos]
                                     local nextLoc = nextNode and NodeLocation(nextNode)
@@ -3641,6 +3681,7 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                         local passHorizon = math.min(#orderedNodes, existingPassIdx and (existingPassIdx - 1) or 6, 6)
                         local bestPassPos, bestPassDetour = nil, math.huge
                         for pos = minFloor, passHorizon do
+                            if maybeYield then maybeYield() end
                             local prevLoc = (pos == 1) and startPos or NodeLocation(orderedNodes[pos - 1])
                             local nextNode = orderedNodes[pos]
                             local nextLoc = nextNode and NodeLocation(nextNode)
@@ -3722,6 +3763,7 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                 local pos = minFloor
                 local legChecks = 0
                 while pos <= #orderedNodes and legChecks < 4 do
+                    if maybeYield then maybeYield() end
                     legChecks = legChecks + 1
                     local nextNode = orderedNodes[pos]
                     local prevLoc = (pos == 1) and startPos or NodeLocation(orderedNodes[pos - 1])
@@ -3737,6 +3779,7 @@ function RouteSolver:WeaveEnRouteTurninsAndPickups(orderedNodes, startPos, colla
                             local stopovers = self:FindGeodesicCorridorStopovers(prevLoc, nextLoc, fibersByHub, snapshot, oracle, doneBefore, graph, collapsed, exclude)
                             local inserted = 0
                             for _, stop in ipairs(stopovers) do
+                                if maybeYield then maybeYield() end
                                 local sNode = stop.node
                                 local curIdx = findIndexByID(sNode.id)
                                 if not curIdx or curIdx > (pos + inserted) then
@@ -3847,6 +3890,7 @@ function RouteSolver:WeaveNearbyFlightDiscoveries(orderedNodes, startPos, snapsh
         local bestFP, bestPos, bestRank = nil, nil, math.huge
 
         for _, fpNode in ipairs(candidates) do
+            if maybeYield then maybeYield() end
             local nodeID = fpNode.nodeID
             local fpId = "discover_fp:" .. tostring(nodeID)
             if not existing[fpId] then
@@ -4948,7 +4992,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             elseif CR.Config and CR.Config.GetAutoPriorityQuestID then
                 autoPrioID, autoPrioKind = CR.Config:GetAutoPriorityQuestID(snapshot)
             end
-            if autoPrioID and snapshot and type(snapshot.activeQuests) == "table" then
+            if autoPrioID and autoPrioKind ~= "class_focus" and snapshot and type(snapshot.activeQuests) == "table" then
                 local aqPrio = snapshot.activeQuests[autoPrioID]
                 if not aqPrio or (autoPrioKind == "objective" and aqPrio.isComplete == true) then
                     autoPrioID, autoPrioKind = nil, nil
@@ -6679,6 +6723,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         end
         setProgress(0.92)
         job.stage = "finalize"
+        if maybeYield then maybeYield() end
 
         orderedNodes = self:MergeColocatedObjectives(orderedNodes)
 
@@ -6731,9 +6776,11 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
             if loc then evalPos = loc end
         end
 
+        if maybeYield then maybeYield() end
         local hearthReservation = CR.Solver.CostModel and CR.Solver.CostModel.SelectOptimalHearthStep
             and CR.Solver.CostModel:SelectOptimalHearthStep(orderedNodes, initialPos, snapshot, oracle, config)
             or nil
+        if maybeYield then maybeYield() end
 
         local activeQuestIDs = ExtractActiveQuestIDs(snapshot)
 
@@ -7252,7 +7299,8 @@ function RouteSolver:EnforceTimedQuestDeadlines(orderedNodes, startPos, collapse
     local function simulateChainSeconds(fromP, nodesList, upToNodeID)
         local cur = fromP
         local total = 0
-        for _, n in ipairs(nodesList or {}) do
+        for si, n in ipairs(nodesList or {}) do
+            if maybeYield and (si % 4 == 0) then maybeYield() end
             if n then
                 local loc = BestNodeLocation(n, cur, nil, oracle, snapshot, graph) or NodeLocation(n)
                 total = total + estTravel(cur, loc) + nodeWork(n)
@@ -7279,6 +7327,7 @@ function RouteSolver:EnforceTimedQuestDeadlines(orderedNodes, startPos, collapse
 
     local atRisk = {}
     for _, qID in ipairs(SortedNumericKeys(activeQ)) do
+        if maybeYield then maybeYield() end
         local aq = activeQ[qID]
         local remSec = getRem(aq)
         if type(remSec) == "number" and remSec > 0 and not skippedQuests[qID] and not skippedActiveQuests[qID] then
@@ -7399,6 +7448,7 @@ function RouteSolver:EnforceTimedQuestDeadlines(orderedNodes, startPos, collapse
                 if cLoc then chainCursor = cLoc end
             end
             for idx = minInsertIdx, #result + 1 do
+                if maybeYield then maybeYield() end
                 if idx > minInsertIdx then
                     local prevN = result[idx - 1]
                     local prevLoc = BestNodeLocation(prevN, prefixPos, nil, oracle, snapshot, graph) or NodeLocation(prevN)
@@ -7722,6 +7772,7 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
                 skippedQuests = skippedQuests,
                 skippedActiveQuests = skippedActiveQuests,
                 closureSet = prevPlan.closureSet,
+                maybeYield = maybeYield,
             })
         end
         if not self:IsNodeExecutableNow(kept[1], graph, snapshot, collapsed) then

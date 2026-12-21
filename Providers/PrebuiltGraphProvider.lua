@@ -284,6 +284,18 @@ local function ExpandQuest(qID, raw, ds, flavor)
         end
     end
 
+    local starterDrops = nil
+    if type(raw.sd) == "table" and #raw.sd > 0 then
+        starterDrops = ExpandLocations(raw.sd, "loot")
+        for _, loc in ipairs(starterDrops) do
+            loc.isStarterItemDrop = true
+            loc.starterItemID = raw.si
+        end
+        if #starters == 0 then
+            starters = starterDrops
+        end
+    end
+
     return {
         questID = qID,
         name = raw.n or ("Quest " .. qID),
@@ -322,6 +334,8 @@ local function ExpandQuest(qID, raw, ds, flavor)
         downstreamXP = raw.dx or 0,
         starters = starters,
         starterItemID = raw.si,
+        starterDrops = starterDrops,
+        starterDropCount = raw.sc,
         finishers = finishers,
         objectives = objectives,
     }
@@ -488,6 +502,18 @@ local function EnsureSkillIndex(ds)
     return idx
 end
 
+function Provider:GetClassIndex(flavor)
+    local f = flavor or (CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever"
+    local ds = self:GetDataset(f)
+    return ds and EnsureClassIndex(ds) or nil
+end
+
+function Provider:GetSkillIndex(flavor)
+    local f = flavor or (CR.Compat and CR.Compat.Flavor and CR.Compat.Flavor:GetProfile()) or "forever"
+    local ds = self:GetDataset(f)
+    return ds and EnsureSkillIndex(ds) or nil
+end
+
 local function EnsureBreadcrumbsByTargetZone(ds)
     if type(ds) ~= "table" then return {} end
     if ds._breadcrumbsByTarget then return ds._breadcrumbsByTarget end
@@ -600,7 +626,23 @@ function Provider:CollectQuests(snapshot, options)
         for _, qID in ipairs(options.questIDs or (CR.Config and CR.Config.GetTargetQuests and CR.Config:GetTargetQuests()) or {}) do
             addQuestWithPrereqs(qID, 0)
         end
-        if not next(wanted) then
+        local localEligibleCount = 0
+        if next(wanted) then
+            local pLevel = (snapshot and snapshot.level) or 1
+            for qID in pairs(wanted) do
+                local raw = ds.quests[qID]
+                if raw and not raw.rp and not raw.ev and not raw.d and not raw.hd
+                    and (raw.ml or 1) <= pLevel
+                    and (raw.ql or raw.ml or 1) >= (pLevel - 7)
+                    and (raw.ql or raw.ml or 1) <= (pLevel + 5)
+                    and not (CR.IsQuestCompleted and CR.IsQuestCompleted(qID, snapshot))
+                then
+                    localEligibleCount = localEligibleCount + 1
+                    if localEligibleCount >= 5 then break end
+                end
+            end
+        end
+        if not next(wanted) or localEligibleCount < 5 then
             local pLevel = (snapshot and snapshot.level) or 1
             local curMapID = snapshot and snapshot.position and snapshot.position.uiMapID
             local net = CR.Navigation and CR.Navigation.TravelNetwork
@@ -611,7 +653,11 @@ function Provider:CollectQuests(snapshot, options)
                     if net:GetInstanceForMap(z) == curInst then
                         for _, qID in ipairs(zQuests) do
                             local raw = ds.quests[qID]
-                            if raw and not raw.rp and not raw.ev and (raw.ml or 1) <= pLevel and (raw.ql or raw.ml or 1) >= (pLevel - 10) then
+                            if raw and not raw.rp and not raw.ev and not raw.hd
+                                and (raw.ml or 1) <= pLevel
+                                and (raw.ql or raw.ml or 1) >= (pLevel - 7)
+                                and (raw.ql or raw.ml or 1) <= (pLevel + 5)
+                            then
                                 addQuestWithPrereqs(qID, 0)
                             end
                         end

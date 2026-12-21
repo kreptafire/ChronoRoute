@@ -465,6 +465,45 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth, yOff
     snapshot = snapshot or CR.lastSnapshot
         or (CR.Compat.CharacterAPI and CR.Compat.CharacterAPI:GetCharacterSnapshot())
         or {}
+    local pPos = snapshot.position
+    local quickKey = nil
+    if pPos and type(pPos.x) == "number" and type(pPos.y) == "number"
+        and not vr._serviceOverride and not vr._bankServiceOverride
+    then
+        local qx, qy
+        if pPos.coordSpace == "map" then
+            qx, qy = math.floor(pPos.x * 100), math.floor(pPos.y * 100)
+        else
+            qx, qy = math.floor(pPos.x / 20), math.floor(pPos.y / 20)
+        end
+        quickKey = table.concat({
+            tostring(pPos.uiMapID),
+            tostring(qx),
+            tostring(qy),
+            tostring(snapshot.freeBagSlots or ""),
+            tostring(snapshot.trashValueCopper or ""),
+            tostring(snapshot.trashCount or ""),
+            tostring(snapshot.minDurabilityPct or ""),
+            tostring(snapshot.needsRepair == true),
+            tostring(vr.IsDetourActive and vr:IsDetourActive() == true),
+            tostring(vr.IsBankDetourActive and vr:IsBankDetourActive() == true),
+            tostring(vr.IsVendorRouteActive and vr:IsVendorRouteActive(plan) == true),
+            tostring(vr._bagEvalRev or 0),
+            tostring(vr.GetBannerRecommendation),
+            tostring(vr.GetAHBannerRecommendation),
+            tostring(vr.GetAHBuyBannerRecommendation),
+            tostring(vr.FindNearestVendor),
+            tostring(vr.FindNearestBanker),
+            tostring(self._dismissed == true),
+            tostring(anchorFrame),
+            tostring(explicitWidth or ""),
+            tostring(yOffset or -3),
+            tostring(plan and plan.orderedNodes and plan.orderedNodes[1] and plan.orderedNodes[1].id or ""),
+        }, "\31")
+        if self._lastFrame == f and self._lastQuickKey == quickKey and self._lastVisible ~= nil then
+            return self._lastVisible and (self._lastHeight or 0) or 0
+        end
+    end
     local skippedNodes = nil
     if CR.Config and CR.Config.GetSkippedLookup then
         local _, sn = CR.Config:GetSkippedLookup(snapshot.activeQuests)
@@ -598,8 +637,10 @@ function VendorAlertBar:Refresh(anchorFrame, snapshot, plan, explicitWidth, yOff
         tostring(yOffset or -3),
     }, "\31")
     if self._lastFrame == f and self._lastVisible == true and self._lastRenderSig == renderSig then
+        self._lastQuickKey = quickKey
         return self._lastHeight or (totalH + 3)
     end
+    self._lastQuickKey = quickKey
 
     if f.header and f.header.Text and f.header.Text.SetText then
         f.header.Text:SetText(headerText)

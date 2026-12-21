@@ -1469,6 +1469,21 @@ function VendorRouting:FindNearestBanker(pos, faction, flavor)
     local posMapY = pos.mapY or ((pos.coordSpace == "map") and pos.y)
 
     local best, bestDistSq = nil, math.huge
+    local index, cacheKey = nil, nil
+    if type(self._bankServiceOverride) ~= "table" then
+        index = self:GetBankIndexForFlavor(flavor)
+        if hasWorldPos then
+            cacheKey = string.format("%s:%s:%d:%d:%s:%s",
+                tostring(posInst), tostring(pos.uiMapID),
+                math.floor(wPos.x / 24), math.floor(wPos.y / 24),
+                tostring(faction), tostring(flavor))
+            local bCache = self._nearestBankerCache
+            local hit = bCache and bCache[cacheKey]
+            if hit and hit.idxRef == index then
+                return hit.best, hit.dist
+            end
+        end
+    end
     local function scanList(list)
         if type(list) ~= "table" or #list == 0 then return end
         for i = 1, #list do
@@ -1486,7 +1501,6 @@ function VendorRouting:FindNearestBanker(pos, faction, flavor)
     if type(self._bankServiceOverride) == "table" then
         scanList(BuildMergedServiceRecords(self._bankServiceOverride, nil, BANK_SERVICES))
     else
-        local index = self:GetBankIndexForFlavor(flavor)
         scanList(pos.uiMapID and index.byMap and index.byMap[pos.uiMapID])
         if not best and posInst and index.byInst and index.byInst[posInst] then
             scanList(index.byInst[posInst])
@@ -1502,6 +1516,20 @@ function VendorRouting:FindNearestBanker(pos, faction, flavor)
         end
     end
     local dist = (bestDistSq < math.huge) and math.sqrt(bestDistSq) or math.huge
+    if cacheKey then
+        self._nearestBankerCache = self._nearestBankerCache or {}
+        self._nearestBankerCount = self._nearestBankerCount or 0
+        if self._nearestBankerCount >= 64 then
+            self._nearestBankerCache = {}
+            self._nearestBankerCount = 0
+        end
+        self._nearestBankerCache[cacheKey] = {
+            idxRef = index,
+            best = best,
+            dist = dist,
+        }
+        self._nearestBankerCount = self._nearestBankerCount + 1
+    end
     return best, dist
 end
 

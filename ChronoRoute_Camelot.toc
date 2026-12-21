@@ -143,6 +143,8 @@ Automation\BtWQuestsBridge.lua
 UI\SharedUI.lua
 UI\XPBuffBar.lua
 UI\DungeonRecommendBar.lua
+UI\ProfessionRecommendBar.lua
+UI\ClassQuestBar.lua
 UI\VendorAlertBar.lua
 UI\ClassTrainerAlertBar.lua
 UI\POIAlertBar.lua

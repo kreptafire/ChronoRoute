@@ -60,16 +60,18 @@ local function IsUnpickableForPrep(qID, rawOrRec, snapshot, collapsed, options)
     end
 
     local si = rawOrRec.starterItemID or rawOrRec.si
+    local sd = rawOrRec.starterDrops or rawOrRec.sd
+    local hasDropStarters = (type(sd) == "table" and #sd > 0)
     if type(si) == "number" and si > 0 then
         local lc = CR.Graph and CR.Graph.LiveCollapse
         local have = (lc and lc.GetBagItemCount and lc:GetBagItemCount(si, snapshot)) or 0
-        if have < 1 then
+        if have < 1 and not hasDropStarters then
             return true, "missing_starter_item:" .. tostring(si)
         end
     end
 
     local starters = rawOrRec.starters or rawOrRec.st
-    if (not si or si <= 0) and (type(starters) ~= "table" or #starters == 0) then
+    if (not si or si <= 0) and (type(starters) ~= "table" or #starters == 0) and not hasDropStarters then
         return true, "no_starter_location"
     end
 
@@ -901,6 +903,7 @@ function DungeonPrep:BuildPlanSpec(graph, collapsed, dungeonID, snapshot, option
         local active = activeQuests[preID]
         if not active then
             local hasStarter = #(preRec.starters or {}) > 0
+                or (type(preRec.starterDrops) == "table" and #preRec.starterDrops > 0)
             local hasBagStarter = false
             if preRec.starterItemID then
                 local lc = CR.Graph and CR.Graph.LiveCollapse

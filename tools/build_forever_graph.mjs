@@ -340,26 +340,88 @@ function round2(n) {
     return Math.round(n * 100) / 100;
 }
 
+function clusterSpawnCoords(coords, maxClusters = 2, distThresh = 12) {
+    if (!Array.isArray(coords) || coords.length === 0) return [];
+    const pts = [];
+    for (const pt of coords) {
+        if (Array.isArray(pt) && typeof pt[0] === "number" && typeof pt[1] === "number" && pt[0] >= 0 && pt[1] >= 0) {
+            pts.push(pt);
+        }
+    }
+    if (pts.length === 0) return [];
+    if (pts.length === 1) return [{ x: round2(pts[0][0]), y: round2(pts[0][1]) }];
+
+    const d2Max = distThresh * distThresh;
+    const visited = new Uint8Array(pts.length);
+    const clusters = [];
+    for (let i = 0; i < pts.length; i++) {
+        if (visited[i]) continue;
+        visited[i] = 1;
+        const cluster = [pts[i]];
+        const queue = [i];
+        let qi = 0;
+        while (qi < queue.length) {
+            const cur = pts[queue[qi++]];
+            const cx = cur[0], cy = cur[1];
+            for (let j = 0; j < pts.length; j++) {
+                if (!visited[j]) {
+                    const dx = pts[j][0] - cx;
+                    const dy = pts[j][1] - cy;
+                    if (dx * dx + dy * dy <= d2Max) {
+                        visited[j] = 1;
+                        queue.push(j);
+                        cluster.push(pts[j]);
+                    }
+                }
+            }
+        }
+        clusters.push(cluster);
+    }
+    clusters.sort((a, b) => b.length - a.length);
+
+    const out = [];
+    const take = Math.min(maxClusters, clusters.length);
+    for (let k = 0; k < take; k++) {
+        const cl = clusters[k];
+        let sx = 0, sy = 0;
+        for (const p of cl) { sx += p[0]; sy += p[1]; }
+        const mx = sx / cl.length;
+        const my = sy / cl.length;
+        let best = cl[0];
+        let bestD2 = Infinity;
+        for (const p of cl) {
+            const dx = p[0] - mx;
+            const dy = p[1] - my;
+            const d2 = dx * dx + dy * dy;
+            if (d2 < bestD2) {
+                bestD2 = d2;
+                best = p;
+            }
+        }
+        out.push({ x: round2(best[0]), y: round2(best[1]) });
+    }
+    return out;
+}
+
 function resolveSpawnsMap(spawnsMap, eid, areaToMap, maxLocs = 2) {
     if (!spawnsMap || typeof spawnsMap !== "object") return [];
     const out = [];
     const seen = new Set();
-    for (const [areaStr, coords] of Object.entries(spawnsMap)) {
+    const entries = Array.isArray(spawnsMap)
+        ? spawnsMap.map((coords, idx) => [idx + 1, coords])
+        : Object.entries(spawnsMap);
+    for (const [areaStr, coords] of entries) {
         const areaId = Number(areaStr);
         const uiMapID = areaToMap.get(areaId);
         if (!uiMapID || !Array.isArray(coords) || coords.length === 0) continue;
-        let sx = 0, sy = 0, count = 0;
-        for (const pt of coords) {
-            if (Array.isArray(pt) && typeof pt[0] === "number" && typeof pt[1] === "number" && pt[0] >= 0 && pt[1] >= 0) {
-                sx += pt[0];
-                sy += pt[1];
-                count++;
+        const medoids = clusterSpawnCoords(coords, maxLocs, 12);
+        for (const c of medoids) {
+            const key = `${uiMapID}:${c.x}:${c.y}`;
+            if (!seen.has(key)) {
+                seen.add(key);
+                out.push({ m: uiMapID, x: c.x, y: c.y, id: eid || 0 });
+                if (out.length >= maxLocs) return out;
             }
-        }
-        if (count > 0 && !seen.has(uiMapID)) {
-            seen.add(uiMapID);
-            out.push({ m: uiMapID, x: round2(sx / count), y: round2(sy / count), id: eid || 0 });
-            if (out.length >= maxLocs) break;
         }
     }
     return out;
@@ -382,31 +444,25 @@ function resolveEntityLocations(idList, kind, decodeField, areaToMap, cache, max
             cache.set(cKey, spawns);
         }
         if (!spawns || typeof spawns !== "object") continue;
-        for (const [areaStr, coords] of Object.entries(spawns)) {
+        const entries = Array.isArray(spawns)
+            ? spawns.map((coords, idx) => [idx + 1, coords])
+            : Object.entries(spawns);
+        for (const [areaStr, coords] of entries) {
             const areaId = Number(areaStr);
             if (foundDungeons && dungeonAreas && dungeonAreas.has(areaId)) {
                 foundDungeons.add(dungeonAreas.get(areaId).canonicalId);
             }
             const uiMapID = areaToMap.get(areaId);
             if (!uiMapID || !Array.isArray(coords) || coords.length === 0) continue;
-            let sx = 0;
-            let sy = 0;
-            let count = 0;
-            for (const pt of coords) {
-                if (Array.isArray(pt) && typeof pt[0] === "number" && typeof pt[1] === "number" && pt[0] >= 0 && pt[1] >= 0) {
-                    sx += pt[0];
-                    sy += pt[1];
-                    count++;
-                }
-            }
-            if (count > 0) {
-                const dedupeKey = `${uiMapID}:${eid}`;
+            const medoids = clusterSpawnCoords(coords, maxLocs, 12);
+            for (const c of medoids) {
+                const dedupeKey = `${uiMapID}:${eid}:${c.x}:${c.y}`;
                 if (!seenZoneNpc.has(dedupeKey)) {
                     seenZoneNpc.add(dedupeKey);
                     out.push({
                         m: uiMapID,
-                        x: round2(sx / count),
-                        y: round2(sy / count),
+                        x: c.x,
+                        y: c.y,
                         id: eid,
                     });
                 }
@@ -532,6 +588,8 @@ function main() {
 
         const starters = [];
         let starterItemID = null;
+        let starterDrops = [];
+        let starterDropCount = 0;
         const starterEntityIDs = new Set();
         if (startedBy && typeof startedBy === "object") {
             const npcIds = Array.isArray(startedBy) ? startedBy[0] : startedBy[1];
@@ -549,6 +607,30 @@ function main() {
                     if (num > 0) {
                         starterItemID = num;
                         break;
+                    }
+                }
+                if (starterItemID) {
+                    const npcDrops = decodeField(`X-Item-${starterItemID}-2`, false);
+                    const objDrops = decodeField(`X-Item-${starterItemID}-3`, false);
+                    const nList = Array.isArray(npcDrops) ? npcDrops : [];
+                    const oList = Array.isArray(objDrops) ? objDrops : [];
+                    starterDropCount = nList.length + oList.length;
+                    if (starterDropCount > 0 && starterDropCount <= 12) {
+                        const sdLocs = [];
+                        const sdSeen = new Set();
+                        if (nList.length > 0) {
+                            for (const l of resolveEntityLocations(nList, "npc", decodeField, areaToMap, entityCache, 4)) {
+                                const k = `${l.m}:${l.id}:${l.x}:${l.y}`;
+                                if (!sdSeen.has(k) && sdLocs.length < 4) { sdSeen.add(k); sdLocs.push(l); }
+                            }
+                        }
+                        if (oList.length > 0 && sdLocs.length < 4) {
+                            for (const l of resolveEntityLocations(oList, "object", decodeField, areaToMap, entityCache, 4)) {
+                                const k = `${l.m}:${l.id}:${l.x}:${l.y}`;
+                                if (!sdSeen.has(k) && sdLocs.length < 4) { sdSeen.add(k); sdLocs.push(l); }
+                            }
+                        }
+                        starterDrops = sdLocs;
                     }
                 }
             }
@@ -616,11 +698,46 @@ function main() {
             const locs = resolveSpawnsMap(triggerEnd[1], 0, areaToMap, 2);
             if (locs.length > 0) objectives.push({ kind: "explore", locs });
         }
-        if (objectives.length === 0 && Array.isArray(extraObjectives)) {
+        if ((objectives.length === 0 || objectives.every((o) => o.locs.length === 0)) && Array.isArray(extraObjectives)) {
+            let emptyIdx = 0;
+            const applyExtraLocs = (locs) => {
+                if (emptyIdx < objectives.length) {
+                    while (emptyIdx < objectives.length && objectives[emptyIdx].locs.length > 0) {
+                        emptyIdx++;
+                    }
+                    if (emptyIdx < objectives.length) {
+                        objectives[emptyIdx].locs = locs;
+                        emptyIdx++;
+                        return;
+                    }
+                }
+                objectives.push({ kind: "interact", locs });
+            };
             for (const eo of extraObjectives) {
-                if (Array.isArray(eo) && eo[0] && typeof eo[0] === "object" && !Array.isArray(eo[0])) {
+                if (!Array.isArray(eo)) continue;
+                let addedEo = false;
+                if (eo[0] && typeof eo[0] === "object" && !Array.isArray(eo[0])) {
                     const locs = resolveSpawnsMap(eo[0], 0, areaToMap, 2);
-                    if (locs.length > 0) objectives.push({ kind: "interact", locs });
+                    if (locs.length > 0) {
+                        applyExtraLocs(locs);
+                        addedEo = true;
+                    }
+                }
+                if (!addedEo && Array.isArray(eo[4])) {
+                    const npcIds = [];
+                    const objIds = [];
+                    for (const ref of eo[4]) {
+                        if (Array.isArray(ref) && Number(ref[1]) > 0) {
+                            if (ref[0] === "npc" || ref[0] === "monster") npcIds.push(Number(ref[1]));
+                            else if (ref[0] === "object") objIds.push(Number(ref[1]));
+                        }
+                    }
+                    const locs = [];
+                    if (npcIds.length > 0) locs.push(...resolveEntityLocations(npcIds, "npc", decodeField, areaToMap, entityCache, 2));
+                    if (objIds.length > 0) locs.push(...resolveEntityLocations(objIds, "object", decodeField, areaToMap, entityCache, 2));
+                    if (locs.length > 0) {
+                        applyExtraLocs(locs.slice(0, 2));
+                    }
                 }
             }
         }
@@ -709,6 +826,12 @@ function main() {
             if (!byZone.has(l.m)) byZone.set(l.m, new Set());
             byZone.get(l.m).add(qid);
         }
+        if (starterDrops.length > 0 && starterDropCount <= 4) {
+            for (const l of starterDrops) {
+                if (!byZone.has(l.m)) byZone.set(l.m, new Set());
+                byZone.get(l.m).add(qid);
+            }
+        }
 
         const isRepeatable = (specialFlags % 2) === 1;
         const sharesStarterFinisher = starterEntityIDs.size > 0 && (
@@ -767,6 +890,8 @@ function main() {
             isHidden,
             starters,
             starterItemID,
+            starterDrops,
+            starterDropCount,
             finishers,
             objectives: objectives.slice(0, 4),
         });
@@ -851,6 +976,10 @@ function main() {
             if (dx > 0) fields.push(`dx=${dx}`);
             if (q.starters.length > 0) fields.push(`st=${serializeLocs(q.starters)}`);
             if (q.starterItemID) fields.push(`si=${q.starterItemID}`);
+            if (Array.isArray(q.starterDrops) && q.starterDrops.length > 0) {
+                fields.push(`sd=${serializeLocs(q.starterDrops)}`);
+                fields.push(`sc=${q.starterDropCount || q.starterDrops.length}`);
+            }
             if (q.finishers.length > 0) fields.push(`fn=${serializeLocs(q.finishers)}`);
             if (q.objectives.length > 0) {
                 const obParts = q.objectives.map((o) => {

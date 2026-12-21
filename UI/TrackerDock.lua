@@ -339,6 +339,21 @@ function TrackerDock:ResolveLocationDetails(node, graph, snapshot)
             local ok, n = pcall(_G.GetItemInfo, rec.starterItemID)
             if ok and type(n) == "string" and n ~= "" then itemName = n end
         end
+        local lc = CR.Graph and CR.Graph.LiveCollapse
+        local haveItem = (lc and lc.GetBagItemCount and lc:GetBagItemCount(rec.starterItemID, snapshot) >= 1) or false
+        local dropLoc = (not haveItem) and ((node.locations and node.locations[1]) or (rec.starterDrops and rec.starterDrops[1])) or nil
+        if dropLoc and not haveItem then
+            local dropNpc = QueryEntityName(dropLoc.npcID, "loot")
+            local dropZone = QueryZoneName(dropLoc.uiMapID)
+            local itemLabel = itemName or ("item #" .. rec.starterItemID)
+            if dropNpc and dropZone then
+                return "Loot " .. itemLabel .. " from " .. dropNpc .. " — " .. dropZone
+            elseif dropNpc then
+                return "Loot " .. itemLabel .. " from " .. dropNpc
+            elseif dropZone then
+                return "Loot " .. itemLabel .. " — " .. dropZone
+            end
+        end
         return "Use " .. (itemName or ("item #" .. rec.starterItemID)) .. " in bags to accept"
     end
 
@@ -1444,8 +1459,18 @@ local function LayoutAlertBars(anchorFrame, width, anchorXPFirst)
     local db = CR.UI.DungeonRecommendBar
     local dungeonH = (db and db.Refresh and db:Refresh(xpAnchor, CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph, width, dungeonYOffset)) or 0
     local dungeonShown = (dungeonH > 0 and IsBarShown(db)) == true
-    local vendorAnchor = dungeonShown and db.frame or xpAnchor
-    local vendorYOffset = dungeonShown and -3 or dungeonYOffset
+    local profAnchor = dungeonShown and db.frame or xpAnchor
+    local profYOffset = dungeonShown and -3 or dungeonYOffset
+    local prb = CR.UI.ProfessionRecommendBar
+    local profH = (prb and prb.Refresh and prb:Refresh(profAnchor, CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph, width, profYOffset)) or 0
+    local profShown = (profH > 0 and IsBarShown(prb)) == true
+    local classAnchor = profShown and prb.frame or profAnchor
+    local classYOffset = profShown and -3 or profYOffset
+    local cqb = CR.UI.ClassQuestBar
+    local classH = (cqb and cqb.Refresh and cqb:Refresh(classAnchor, CR.lastSnapshot, CR.currentPlan and CR.currentPlan.graph, width, classYOffset)) or 0
+    local classShown = (classH > 0 and IsBarShown(cqb)) == true
+    local vendorAnchor = classShown and cqb.frame or classAnchor
+    local vendorYOffset = classShown and -3 or classYOffset
     local vb = CR.UI.VendorAlertBar
     local vendorH = (vb and vb.Refresh and vb:Refresh(vendorAnchor, CR.lastSnapshot, CR.currentPlan, width, vendorYOffset)) or 0
     local vendorShown = (vendorH > 0 and IsBarShown(vb)) == true
@@ -1453,7 +1478,7 @@ local function LayoutAlertBars(anchorFrame, width, anchorXPFirst)
     local trainerYOffset = vendorShown and -3 or vendorYOffset
     local tb = CR.UI.ClassTrainerAlertBar
     local trainerH = (tb and tb.Refresh and tb:Refresh(trainerAnchor, CR.lastSnapshot, CR.currentPlan, width, trainerYOffset)) or 0
-    return poiH + xpH + dungeonH + vendorH + trainerH
+    return poiH + xpH + dungeonH + profH + classH + vendorH + trainerH
 end
 
 function TrackerDock:Relayout()

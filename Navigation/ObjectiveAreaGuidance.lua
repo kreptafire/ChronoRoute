@@ -1661,7 +1661,10 @@ function Guidance:ReRankAreasForPlayer(areas, playerPos)
 end
 
 function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opts)
-    if not activeNode or activeNode.kind ~= "objective" then
+    local isStarterDropPickup = activeNode and activeNode.kind == "pickup"
+        and activeNode.locations and activeNode.locations[1]
+        and activeNode.locations[1].isStarterItemDrop == true
+    if not activeNode or (activeNode.kind ~= "objective" and not isStarterDropPickup) then
         return nil
     end
     if activeNode.objectiveKind == "talk" then
@@ -1712,6 +1715,9 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
     local areaObjectiveText = (reqStep and reqStep.itemName and ("Gather " .. tostring(reqStep.itemName)))
         or (activeNode and activeNode.label)
         or nil
+    local finishedObjLocs = {}
+    local finishedObjCount = 0
+    local unfinishedObjCount = 0
     if rec and type(rec.objectives) == "table" then
         local obStates = qState and qState.objectives
         for idx, ob in ipairs(rec.objectives) do
@@ -1724,12 +1730,30 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
                     objectiveKind = ob.kind,
                     text = ob.text,
                 }, ob, qState))
-            if not done then
+            if done then
+                finishedObjCount = finishedObjCount + 1
+                for _, loc in ipairs(ob.locations or {}) do
+                    finishedObjLocs[#finishedObjLocs + 1] = loc
+                end
+            else
+                unfinishedObjCount = unfinishedObjCount + 1
                 for _, loc in ipairs(ob.locations or {}) do
                     addLoc(loc, ob.kind)
                 end
             end
         end
+    end
+    if qState and type(qState.objectives) == "table" and (finishedObjCount + unfinishedObjCount) < #qState.objectives then
+        local fCount, uCount = 0, 0
+        for _, st in ipairs(qState.objectives) do
+            if st and st.finished then
+                fCount = fCount + 1
+            else
+                uCount = uCount + 1
+            end
+        end
+        if fCount > finishedObjCount then finishedObjCount = fCount end
+        if uCount > unfinishedObjCount then unfinishedObjCount = uCount end
     end
 
     local net = CR.Navigation.TravelNetwork
@@ -1745,6 +1769,7 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
     local rawPoints = {}
     local fromQuestiePins = false
     local fromNativePOI = false
+    local hasStaticNonNativeLocs = false
     local nativePOIs = (qID and self.QueryNativeQuestPOI) and self:QueryNativeQuestPOI(qID, targetUiMapID) or {}
     if not targetUiMapID and nativePOIs[1] and nativePOIs[1].uiMapID then
         targetUiMapID = nativePOIs[1].uiMapID
@@ -1758,7 +1783,6 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
             targetInstID = InferInstanceID(targetUiMapID)
         end
     else
-        local hasStaticNonNativeLocs = false
         for _, item in ipairs(collected) do
             if not (item.loc and item.loc.isNativePOI == true) then
                 hasStaticNonNativeLocs = true
@@ -1780,22 +1804,35 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
             local seenEntities = {}
             for _, item in ipairs(collected) do
                 local loc = item.loc
-                if not (loc.isNativePOI == true and #nativePOIs > 0) then
+                local prefKind = (item.kind == "interact" or item.kind == "object") and "object" or "npc"
+                local hadLiveForItem = false
+                if loc.objID then
+                    local okKey = "obj:" .. tostring(loc.objID)
+                    local liveList = seenEntities[okKey]
+                    if liveList == nil then
+                        liveList = self:QueryLiveEntitySpawns(loc.objID, "object", targetUiMapID) or {}
+                        seenEntities[okKey] = liveList
+                        for _, sp in ipairs(liveList) do
+                            rawPoints[#rawPoints + 1] = sp
+                        end
+                    end
+                    if #liveList > 0 then hadLiveForItem = true end
+                end
+                if loc.npcID then
+                    local nkKey = prefKind .. ":" .. tostring(loc.npcID)
+                    local liveList = seenEntities[nkKey]
+                    if liveList == nil then
+                        liveList = self:QueryLiveEntitySpawns(loc.npcID, prefKind, targetUiMapID) or {}
+                        seenEntities[nkKey] = liveList
+                        for _, sp in ipairs(liveList) do
+                            rawPoints[#rawPoints + 1] = sp
+                        end
+                    end
+                    if #liveList > 0 then hadLiveForItem = true end
+                end
+                if not hadLiveForItem and not (loc.isNativePOI == true and #nativePOIs > 0) then
                     if not targetUiMapID or not loc.uiMapID or loc.uiMapID == targetUiMapID then
                         rawPoints[#rawPoints + 1] = loc
-                    end
-                end
-                local prefKind = (item.kind == "interact" or item.kind == "object") and "object" or "npc"
-                if loc.objID and not seenEntities["obj:" .. tostring(loc.objID)] then
-                    seenEntities["obj:" .. tostring(loc.objID)] = true
-                    for _, sp in ipairs(self:QueryLiveEntitySpawns(loc.objID, "object", targetUiMapID)) do
-                        rawPoints[#rawPoints + 1] = sp
-                    end
-                end
-                if loc.npcID and not seenEntities[prefKind .. ":" .. tostring(loc.npcID)] then
-                    seenEntities[prefKind .. ":" .. tostring(loc.npcID)] = true
-                    for _, sp in ipairs(self:QueryLiveEntitySpawns(loc.npcID, prefKind, targetUiMapID)) do
-                        rawPoints[#rawPoints + 1] = sp
                     end
                 end
             end
@@ -1806,12 +1843,43 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
                 fromNativePOI = true
             end
         end
-        -- Combine agreeing Blizzard POIs with Questie spawn clouds for maximum accuracy
-        -- (respect [Test 119] discrepancy threshold for single/pair pins so Blizzard wins when disagreeing)
-        if not fromNativePOI and #rawPoints > 0 and #nativePOIs > 0 then
-            local isNewZoneCombine = (targetUiMapID or 0) >= 2000
-            local combineAgreeRadius = (#rawPoints <= 2) and (isNewZoneCombine and 40 or 60) or 140
-            for _, nPoi in ipairs(nativePOIs) do
+    end
+
+    local isPartialMultiObj = (finishedObjCount >= 1 and unfinishedObjCount >= 1)
+    local function isStaleMultiObjPOI(nPoi)
+        if not nPoi then return false end
+        if isPartialMultiObj and (fromQuestiePins or hasStaticNonNativeLocs) then
+            return true
+        end
+        if #finishedObjLocs > 0 then
+            local minFinD = math.huge
+            for _, fLoc in ipairs(finishedObjLocs) do
+                local fd = PlanarDist(nPoi, fLoc)
+                if fd < minFinD then minFinD = fd end
+            end
+            if minFinD <= 75 then
+                local minUnfinD = math.huge
+                for _, rp in ipairs(rawPoints) do
+                    local rd = PlanarDist(nPoi, rp)
+                    if rd < minUnfinD then minUnfinD = rd end
+                end
+                if minFinD < minUnfinD then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
+    -- Combine agreeing Blizzard POIs with Questie spawn clouds for maximum accuracy
+    -- (respect [Test 119] discrepancy threshold for single/pair pins so Blizzard wins when disagreeing)
+    if not (reqStep and type(reqStep.spawns) == "table" and #reqStep.spawns > 0)
+        and not fromNativePOI and #rawPoints > 0 and #nativePOIs > 0
+    then
+        local isNewZoneCombine = (targetUiMapID or 0) >= 2000
+        local combineAgreeRadius = (#rawPoints <= 2) and (isNewZoneCombine and 40 or 60) or 140
+        for _, nPoi in ipairs(nativePOIs) do
+            if not isStaleMultiObjPOI(nPoi) then
                 local minD = math.huge
                 for _, rp in ipairs(rawPoints) do
                     local d = PlanarDist(nPoi, rp)
@@ -2209,6 +2277,9 @@ function Guidance:BuildObjectiveAreas(activeNode, plan, playerPos, snapshot, opt
     -- Blizzard dynamic POI overrides naive player-distance / stale prevPrimaryCenter for hybrid quests
     local prependedPoiArea = nil
     local primaryNativePOI = (not fromNativePOI and not reqStep and opts.forceSteerPos ~= true) and nativePOIs and nativePOIs[1] or nil
+    if primaryNativePOI and isStaleMultiObjPOI(primaryNativePOI) then
+        primaryNativePOI = nil
+    end
     if primaryNativePOI then
         local bestPoiIdx, bestPoiDist, bestPoiClosest = nil, math.huge, nil
         for i, a in ipairs(areas) do

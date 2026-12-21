@@ -49,11 +49,13 @@ Config.DEFAULTS = {
     showXPBuffs = true,
     xpBuffRefreshLeadSeconds = 600,
     showDungeonBanner = true,
+    showProfessionBanner = true,
+    showClassQuestBanner = true,
     showVendorBanner = true,
     showAHBagMarkers = true,
     showQuestTips = true,
     includeClassQuests = true,
-    includeProfessions = true,
+    includeProfessions = false,
     includePvPQuests = false,
     arrowScale = 1.0,
     arrowPos = nil,
@@ -104,6 +106,8 @@ Config.CHAR_DEFAULTS = {
     sessionState = nil,
     completedRepeatableQuests = {},
     lastDeathPos = nil,
+    classQuestRouteMode = "interleave",
+    focusedClassQuestIDs = {},
 }
 
 Config.CHAR_SCOPED_KEYS = {
@@ -236,6 +240,10 @@ function Config:Init()
             _G.ChronoRouteDB.vendorRoutingMode = "auto"
         end
         _G.ChronoRouteDB._migratedVendorInterleaveV1 = true
+    end
+    if not _G.ChronoRouteDB._migratedSeparateProfBannerV1 then
+        _G.ChronoRouteDB.includeProfessions = false
+        _G.ChronoRouteDB._migratedSeparateProfBannerV1 = true
     end
     self.db = _G.ChronoRouteDB
     self.charDb = _G.ChronoRouteCharDB
@@ -520,6 +528,17 @@ function Config:GetAutoPriorityQuestID(snapshot)
     end
     if snapshot and type(snapshot.activeQuests) == "table" then
         local aq = snapshot.activeQuests[qID]
+        if kind == "class_focus" then
+            if CR.IsQuestCompleted and CR.IsQuestCompleted(qID, snapshot) then
+                self.charDb.autoPriorityQuestID = nil
+                self.charDb.autoPriorityKind = nil
+                if self.charDb.classQuestRouteMode == "focus" then
+                    self.charDb.classQuestRouteMode = "interleave"
+                end
+                return nil, nil
+            end
+            return qID, kind
+        end
         if not aq then
             self.charDb.autoPriorityQuestID = nil
             self.charDb.autoPriorityKind = nil
