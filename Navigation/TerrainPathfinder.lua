@@ -484,6 +484,13 @@ function TerrainPathfinder:UpdateTrackedPlayerZ(pos, opts)
         prev = nil
         self._trackedZ = nil
     end
+    if prev and prev.inst == inst and prev.indoors == indoors and not falling and not prev.wasFalling then
+        local sdx, sdy = wPos.x - prev.x, wPos.y - prev.y
+        if (sdx * sdx + sdy * sdy) < 0.64 then
+            prev.t = now
+            return prev.z
+        end
+    end
     if indoors == false then
         if falling then
             if prev then prev.wasFalling = true end
@@ -2495,14 +2502,15 @@ function TerrainPathfinder:CheckOverlayOffPath(wPlayer, snapshot)
     local now = (_G.GetTime and _G.GetTime()) or 0
     local needReplan = false
     local dist = 0
-    if self.activeOverlayPath and #self.activeOverlayPath >= 3 then
+    if self.activeOverlayPath and #self.activeOverlayPath >= 2 then
         dist = self:DistanceToPolyline(wPlayer, self.activeOverlayPath)
         needReplan = (dist > self.OFF_PATH_YARDS)
     else
-        if (self._overlayFailedCount or 0) >= 2 then
+        if (self._overlayFailedCount or 0) >= 1 then
             local elapsed = now - (self._overlayFailedAt or 0)
+            local failWait = ((self._overlayFailedCount or 0) >= 2) and 15.0 or 4.0
             local farMoved = (not self._overlayFailedFrom) or Dist2D(wPlayer, self._overlayFailedFrom) >= 60
-            if elapsed < 15.0 and not farMoved then
+            if elapsed < failWait and not farMoved then
                 return false
             end
         end

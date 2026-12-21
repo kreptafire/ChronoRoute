@@ -1913,6 +1913,11 @@ function VendorRouting:EvaluateQuestAHBuyNeed(snapshot, currentPlan, skippedNode
     }
 end
 
+VendorRouting._bagEvalRev = 0
+function VendorRouting:BumpBagEvalRevision()
+    self._bagEvalRev = (self._bagEvalRev or 0) + 1
+end
+
 function VendorRouting:GetAHBuyBannerRecommendation(snapshot, currentPlan, skippedNodes)
     if self._userRequestedAHBuyDetour == true then
         local activeNode = (currentPlan and currentPlan.orderedNodes and currentPlan.orderedNodes[1]
@@ -1923,8 +1928,27 @@ function VendorRouting:GetAHBuyBannerRecommendation(snapshot, currentPlan, skipp
         end
         return nil, nil, false
     end
-    local node = (currentPlan and currentPlan.ahBuyRecommendation)
-        or self:EvaluateQuestAHBuyNeed(snapshot, currentPlan, skippedNodes)
+    local bagRev = self._bagEvalRev or 0
+    local skipRev = (CR.Config and CR.Config._skipRevision) or 0
+    local node
+    if type(currentPlan) == "table" and currentPlan.ahBuyRecommendation ~= nil then
+        node = currentPlan.ahBuyRecommendation
+    elseif type(currentPlan) == "table" and currentPlan._ahBuyEvalDone == true
+        and currentPlan._ahBuyEvalSnap == snapshot
+        and currentPlan._ahBuyEvalBagRev == bagRev
+        and currentPlan._ahBuyEvalSkipRev == skipRev
+    then
+        node = nil
+    else
+        node = self:EvaluateQuestAHBuyNeed(snapshot, currentPlan, skippedNodes)
+        if type(currentPlan) == "table" then
+            currentPlan.ahBuyRecommendation = node
+            currentPlan._ahBuyEvalDone = true
+            currentPlan._ahBuyEvalSnap = snapshot
+            currentPlan._ahBuyEvalBagRev = bagRev
+            currentPlan._ahBuyEvalSkipRev = skipRev
+        end
+    end
     if not node then
         return nil, nil, false
     end
@@ -1964,8 +1988,27 @@ function VendorRouting:GetAHBannerRecommendation(snapshot, currentPlan, skippedN
         end
         return nil, nil, false
     end
-    local node = (currentPlan and currentPlan.ahRecommendation)
-        or self:EvaluateAuctionNeed(snapshot, currentPlan, skippedNodes)
+    local bagRev = self._bagEvalRev or 0
+    local skipRev = (CR.Config and CR.Config._skipRevision) or 0
+    local node
+    if type(currentPlan) == "table" and currentPlan.ahRecommendation ~= nil then
+        node = currentPlan.ahRecommendation
+    elseif type(currentPlan) == "table" and currentPlan._ahEvalDone == true
+        and currentPlan._ahEvalSnap == snapshot
+        and currentPlan._ahEvalBagRev == bagRev
+        and currentPlan._ahEvalSkipRev == skipRev
+    then
+        node = nil
+    else
+        node = self:EvaluateAuctionNeed(snapshot, currentPlan, skippedNodes)
+        if type(currentPlan) == "table" then
+            currentPlan.ahRecommendation = node
+            currentPlan._ahEvalDone = true
+            currentPlan._ahEvalSnap = snapshot
+            currentPlan._ahEvalBagRev = bagRev
+            currentPlan._ahEvalSkipRev = skipRev
+        end
+    end
     if not node then
         return nil, nil, false
     end
@@ -1997,8 +2040,27 @@ function VendorRouting:GetBannerRecommendation(snapshot, currentPlan, skippedNod
         return nil, nil, false
     end
 
-    local node = (currentPlan and currentPlan.vendorRecommendation)
-        or self:EvaluateNeed(snapshot, currentPlan, skippedNodes)
+    local bagRev = self._bagEvalRev or 0
+    local skipRev = (CR.Config and CR.Config._skipRevision) or 0
+    local node
+    if type(currentPlan) == "table" and currentPlan.vendorRecommendation ~= nil then
+        node = currentPlan.vendorRecommendation
+    elseif type(currentPlan) == "table" and currentPlan._vendorEvalDone == true
+        and currentPlan._vendorEvalSnap == snapshot
+        and currentPlan._vendorEvalBagRev == bagRev
+        and currentPlan._vendorEvalSkipRev == skipRev
+    then
+        node = nil
+    else
+        node = self:EvaluateNeed(snapshot, currentPlan, skippedNodes)
+        if type(currentPlan) == "table" then
+            currentPlan.vendorRecommendation = node
+            currentPlan._vendorEvalDone = true
+            currentPlan._vendorEvalSnap = snapshot
+            currentPlan._vendorEvalBagRev = bagRev
+            currentPlan._vendorEvalSkipRev = skipRev
+        end
+    end
     if not node then
         return nil, nil, false
     end
@@ -2158,6 +2220,12 @@ function VendorRouting:InjectVendorStep(plan, snapshot, skippedNodes)
     plan.vendorRecommendation = vendorNode
     plan.ahRecommendation = ahNode
     plan.ahBuyRecommendation = ahBuyNode
+    local bagRev = self._bagEvalRev or 0
+    local skipRev = (CR.Config and CR.Config._skipRevision) or 0
+    plan._vendorEvalDone, plan._ahEvalDone, plan._ahBuyEvalDone = true, true, true
+    plan._vendorEvalSnap, plan._ahEvalSnap, plan._ahBuyEvalSnap = snapshot, snapshot, snapshot
+    plan._vendorEvalBagRev, plan._ahEvalBagRev, plan._ahBuyEvalBagRev = bagRev, bagRev, bagRev
+    plan._vendorEvalSkipRev, plan._ahEvalSkipRev, plan._ahBuyEvalSkipRev = skipRev, skipRev, skipRev
     plan.vendorStepActive = nil
     plan.vendorInterleaved = nil
     plan.ahStepActive = nil
@@ -2225,7 +2293,13 @@ function VendorRouting:ShouldRefreshBanner(currentPlan, pos, snapshot)
         local oldV = currentPlan and currentPlan.vendorRecommendation
         local newV = self:EvaluateNeed(evalSnap, currentPlan, nil)
         if BuildBannerSig(oldV) ~= BuildBannerSig(newV) then
-            if currentPlan then currentPlan.vendorRecommendation = newV end
+            if currentPlan then
+                currentPlan.vendorRecommendation = newV
+                currentPlan._vendorEvalDone = true
+                currentPlan._vendorEvalSnap = snapshot
+                currentPlan._vendorEvalBagRev = self._bagEvalRev or 0
+                currentPlan._vendorEvalSkipRev = (CR.Config and CR.Config._skipRevision) or 0
+            end
             changed = true
         end
     else
@@ -2246,7 +2320,13 @@ function VendorRouting:ShouldRefreshBanner(currentPlan, pos, snapshot)
     local newA = self:EvaluateAuctionNeed(evalSnap, currentPlan, nil)
     local freeChanged = (newA ~= nil and oldA ~= nil and newA.reason == "bags_full" and oldA.freeBagSlots ~= newA.freeBagSlots)
     if BuildBannerSig(oldA) ~= BuildBannerSig(newA) or freeChanged then
-        if currentPlan then currentPlan.ahRecommendation = newA end
+        if currentPlan then
+            currentPlan.ahRecommendation = newA
+            currentPlan._ahEvalDone = true
+            currentPlan._ahEvalSnap = snapshot
+            currentPlan._ahEvalBagRev = self._bagEvalRev or 0
+            currentPlan._ahEvalSkipRev = (CR.Config and CR.Config._skipRevision) or 0
+        end
         changed = true
     end
     return changed

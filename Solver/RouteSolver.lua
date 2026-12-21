@@ -6837,7 +6837,7 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
         activeBudgetMs = (type(overrideBudgetMs) == "number" and overrideBudgetMs > 0) and overrideBudgetMs or budgetMs
         local prof = CR.Profiler
         local stageName = self.stage or "step"
-        local st0, sm0 = prof and prof:Begin("RouteSolver:Step", true)
+        local st0, sm0 = prof and prof:Begin("RouteSolver:Step")
         sliceStart = (_G.debugprofilestop and _G.debugprofilestop()) or 0
         if oracle then
             oracle._activeYieldFn = curYieldFn
@@ -7522,6 +7522,7 @@ function RouteSolver:TryPartialRecalculate(prevPlan, graph, snapshot, config, or
         skippedQuests = skippedQuests,
         skippedNodes = skippedNodes,
         skippedActiveQuests = skippedActiveQuests,
+        yieldFn = maybeYield,
     })
     if maybeYield then maybeYield() end
     local nodeStates = collapsed.nodeStates or {}

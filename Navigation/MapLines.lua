@@ -3729,6 +3729,13 @@ function MapLines:UpdateAreaTooltip()
         self:HideAreaTooltip()
         return
     end
+    local curRev = self._revision or 0
+    if not self._areaTooltipActive
+        and self._idleTipCX and math.abs(rawCX - self._idleTipCX) < 1.5 and math.abs(rawCY - self._idleTipCY) < 1.5
+        and self._idleTipRev == curRev and self._idleTipPx == self._lkPx and self._idleTipPy == self._lkPy
+    then
+        return
+    end
 
     local matched = nil
     local surfaceTag = nil
@@ -3848,9 +3855,12 @@ function MapLines:UpdateAreaTooltip()
     end
 
     if not matched or #matched == 0 then
+        self._idleTipCX, self._idleTipCY = rawCX, rawCY
+        self._idleTipRev, self._idleTipPx, self._idleTipPy = curRev, self._lkPx, self._lkPy
         self:HideAreaTooltip()
         return
     end
+    self._idleTipCX = nil
 
     local data = self:BuildAreaTooltipLines(matched, surfaceTag)
     if not data.quests or #data.quests == 0 then

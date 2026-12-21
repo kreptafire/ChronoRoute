@@ -103,13 +103,14 @@ local function getMapTable(mapId)
 end
 
 -- Build 8x8 spatial bucket index per tile for fast O(1) polygon lookup
-local function buildSpatialBuckets(tile)
+local function buildSpatialBuckets(tile, work)
     local buckets = {}
     local vx, vy = tile.vx, tile.vy
     local xMin, yMin = tile.xMin, tile.yMin
     local pStart, pCount, pVerts = tile.pStart, tile.pCount, tile.pVerts
     local np = tile.np
     for pi = 1, np do
+        if work and pi % 1024 == 0 then work() end
         local st = pStart[pi]
         local k = pCount[pi]
         local minX, maxX = vx[pVerts[st]], vx[pVerts[st]]
@@ -142,11 +143,11 @@ local function buildSpatialBuckets(tile)
     return buckets
 end
 
-function ChronoNav.EnsureBuckets(tile)
+function ChronoNav.EnsureBuckets(tile, work)
     if not tile then return nil end
     local b = tile.buckets
     if b then return b end
-    return buildSpatialBuckets(tile)
+    return buildSpatialBuckets(tile, work)
 end
 
 function ChronoNav.DecodeCNV3(raw, work)
@@ -170,6 +171,7 @@ function ChronoNav.DecodeCNV3(raw, work)
     local vx, vy, vz = {}, {}, {}
     local curX, curY, curZ = 0, 0, 0
     for i = 1, nv do
+        if work and i % 4096 == 0 then work() end
         local off = i - 1
         curX = (curX + byte(raw, dxLo + off) + byte(raw, dxHi + off) * 256) % 65536
         curY = (curY + byte(raw, dyLo + off) + byte(raw, dyHi + off) * 256) % 65536
@@ -192,6 +194,7 @@ function ChronoNav.DecodeCNV3(raw, work)
         totalEdges = totalEdges + c
     end
     pos = pos + np
+    if work then work() end
 
     local vLo, vHi = pos, pos + totalEdges; pos = pos + totalEdges * 2
     local nLo, nHi = pos, pos + totalEdges; pos = pos + totalEdges * 2
@@ -202,6 +205,7 @@ function ChronoNav.DecodeCNV3(raw, work)
     local ei = 1
     local prevV = 0
     for pi = 1, np do
+        if work and pi % 1024 == 0 then work() end
         local k = pCount[pi]
         pStart[pi] = ei
         local sx, sy, sz = 0, 0, 0
@@ -232,6 +236,7 @@ function ChronoNav.DecodeCNV3(raw, work)
         cy[pi] = sy * invK
         cz[pi] = sz * invK
     end
+    if work then work() end
 
     return {
         mapId = mapId,
@@ -401,6 +406,7 @@ function ChronoNav.GetTile(mapId, tx, ty, work)
         local b64 = m.tiles[tx .. "_" .. ty]
         if type(b64) == "string" then
             raw = decompressPayload(b64)
+            if type(work) == "function" then work() end
         elseif type(m.GetRawTile) == "function" then
             raw = m.GetRawTile(tx .. "_" .. ty)
         end
@@ -449,6 +455,7 @@ function ChronoNav.GetHierarchy(mapId, work)
     local raw = nil
     if type(m.hierarchy) == "string" then
         raw = decompressPayload(m.hierarchy)
+        if type(work) == "function" then work() end
     elseif type(m.GetRawHierarchy) == "function" then
         raw = m.GetRawHierarchy()
     end

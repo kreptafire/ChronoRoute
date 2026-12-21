@@ -70,6 +70,7 @@ Config.DEFAULTS = {
     observedQuestData = {},
     debug = false,
     perfMonitor = true,
+    perfLiveAlerts = false,
 }
 
 Config.CHAR_DEFAULTS = {
@@ -141,6 +142,10 @@ function Config:Init()
             _G.ChronoRouteDB.navEngine = "chrononav"
         end
         _G.ChronoRouteDB._migratedDefaultChronoNav = true
+    end
+    if not _G.ChronoRouteDB._migratedPerfLiveAlertsOffV1 then
+        _G.ChronoRouteDB.perfLiveAlerts = false
+        _G.ChronoRouteDB._migratedPerfLiveAlertsOffV1 = true
     end
     if not _G.ChronoRouteDB._migratedSmoothSolverBudget then
         if _G.ChronoRouteDB.solverBudgetMs == 5 then

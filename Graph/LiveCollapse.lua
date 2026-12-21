@@ -871,6 +871,7 @@ end
 function LiveCollapse:Collapse(graph, snapshot, options)
     snapshot = snapshot or {}
     options = options or {}
+    local yieldFn = options.yieldFn
 
     local activeQuests = snapshot.activeQuests or {}
     local skippedQuests = options.skippedQuests
@@ -883,13 +884,20 @@ function LiveCollapse:Collapse(graph, snapshot, options)
     local questRepGate = {}
     local gatedFactions = {}
 
-    local sortedQIDs = {}
-    for qID in pairs(graph.quests) do
-        sortedQIDs[#sortedQIDs + 1] = qID
+    local qCount = 0
+    for _ in pairs(graph.quests) do qCount = qCount + 1 end
+    local sortedQIDs = graph._sortedQuestIDs
+    if type(sortedQIDs) ~= "table" or #sortedQIDs ~= qCount then
+        sortedQIDs = {}
+        for qID in pairs(graph.quests) do
+            sortedQIDs[#sortedQIDs + 1] = qID
+        end
+        table.sort(sortedQIDs)
+        graph._sortedQuestIDs = sortedQIDs
     end
-    table.sort(sortedQIDs)
 
-    for _, qID in ipairs(sortedQIDs) do
+    for idx, qID in ipairs(sortedQIDs) do
+        if yieldFn and idx % 512 == 0 then yieldFn() end
         local rec = graph.quests[qID]
         if skippedQuests and skippedQuests[qID] and not activeQuests[qID] then
             prunedReasons[qID] = "user_skipped"
@@ -1099,7 +1107,8 @@ function LiveCollapse:Collapse(graph, snapshot, options)
     local targetedSoloEliteQuests = {}
     local seenTargetedElite = {}
 
-    for _, node in ipairs(graph.nodeList) do
+    for nIdx, node in ipairs(graph.nodeList) do
+        if yieldFn and nIdx % 512 == 0 then yieldFn() end
         local qID = node.questID
         local rec = qID and eligibleQuests[qID]
         local activeInfoForElite = rec and activeQuests[qID] or nil
@@ -1404,7 +1413,8 @@ function LiveCollapse:Collapse(graph, snapshot, options)
     -- Safety invariant: never orphan an active quest whose turn-in is still pending (objectives_incomplete)
     -- because Blizzard's live objective list has more or differently-ordered rows than the static graph.
     local pendingTurninQ, readyObjQ, reviveObjQ = nil, nil, nil
-    for _, node in ipairs(graph.nodeList) do
+    for nIdx, node in ipairs(graph.nodeList) do
+        if yieldFn and nIdx % 512 == 0 then yieldFn() end
         local qID = node.questID
         local st = qID and activeQuests[qID] and nodeStates[node.id]
         if st then

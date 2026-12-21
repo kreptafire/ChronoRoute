@@ -374,7 +374,7 @@ local function getTileMainHierComp(hier, tk)
     return res
 end
 
-local function ensureTileComps(tile, hier)
+local function ensureTileComps(tile, hier, work)
     if not tile then return nil end
     local compId = tile._compId
     local compSize = tile._compSize
@@ -385,6 +385,7 @@ local function ensureTileComps(tile, hier)
         compSize = {}
         local cid = 0
         for pi = 1, np do
+            if work and pi % 1024 == 0 then work() end
             if not compId[pi] then
                 cid = cid + 1
                 compId[pi] = cid
@@ -412,6 +413,7 @@ local function ensureTileComps(tile, hier)
         if cid > 1 and pVerts then
             local v2p = {}
             for pi = 1, np do
+                if work and pi % 1024 == 0 then work() end
                 local st, k = pStart[pi], pCount[pi]
                 for j = 0, k - 1 do
                     local vi = pVerts[st + j]
@@ -448,6 +450,7 @@ local function ensureTileComps(tile, hier)
                     pinchNbrs[a] = { b, vi }
                 end
             end
+            if work then work() end
             for vi, list in pairs(v2p) do
                 if type(list) == "table" then
                     local ln = #list
@@ -512,9 +515,9 @@ local function ensureTileComps(tile, hier)
     return compId
 end
 
-local function findNearestPoly(tile, x, y, z, maxZDist, hier, isIndoors, prevPoly)
+local function findNearestPoly(tile, x, y, z, maxZDist, hier, isIndoors, prevPoly, work)
     if not tile or tile.np == 0 then return nil end
-    local buckets = ChronoNav.EnsureBuckets(tile)
+    local buckets = ChronoNav.EnsureBuckets(tile, work)
     local bx = max(0, min(BUCKET_N - 1, floor((x - tile.xMin) / BUCKET_SIZE)))
     local by = max(0, min(BUCKET_N - 1, floor((y - tile.yMin) / BUCKET_SIZE)))
     local cx, cy, cz = tile.cx, tile.cy, tile.cz
@@ -573,7 +576,7 @@ local function findNearestPoly(tile, x, y, z, maxZDist, hier, isIndoors, prevPol
     if not best then scanRadius(2) end
     -- When Z is unknown and multiple polygons overlap vertically, prefer indoor/outdoor layer, continuity & main/portal ground
     if cands and closeCount > 1 then
-        ensureTileComps(tile, hier)
+        ensureTileComps(tile, hier, work)
         local compId = tile._compId
         local compSize = tile._compSize
         local compPortals = tile._compPortals
@@ -624,20 +627,20 @@ local function findNearestPoly(tile, x, y, z, maxZDist, hier, isIndoors, prevPol
     end
     -- Retry without Z cap if target Z was slightly off-mesh (e.g. elevated NPC or unknown Z)
     if not best and z then
-        return findNearestPoly(tile, x, y, nil, nil, hier, isIndoors, prevPoly)
+        return findNearestPoly(tile, x, y, nil, nil, hier, isIndoors, prevPoly, work)
     end
     return best
 end
 
 -- Finds distinct vertical navmesh layers near (x, y) clustered by Z gap (for cave/roof/multi-story goal disambiguation)
-local function findVerticalLayerPolys(tile, x, y, maxEdgeDist, minZGap, hier)
+local function findVerticalLayerPolys(tile, x, y, maxEdgeDist, minZGap, hier, work)
     if not tile or tile.np == 0 then return nil end
-    ensureTileComps(tile, hier)
+    ensureTileComps(tile, hier, work)
     local compId = tile._compId
     local compSize = tile._compSize
     local compPortals = tile._compPortals
     local compMain = tile._compMain
-    local buckets = ChronoNav.EnsureBuckets(tile)
+    local buckets = ChronoNav.EnsureBuckets(tile, work)
     local bx = max(0, min(BUCKET_N - 1, floor((x - tile.xMin) / BUCKET_SIZE)))
     local by = max(0, min(BUCKET_N - 1, floor((y - tile.yMin) / BUCKET_SIZE)))
     local pad = maxEdgeDist + 24
@@ -764,7 +767,7 @@ local function triArea2(ax, ay, bx, by, cx, cy)
 end
 
 -- Marks vertices & polygons touching real obstacle/wall edges (excludes invisible ADT tile borders)
-local function ensureWallVerts(tile)
+local function ensureWallVerts(tile, work)
     local wallVert = tile._wallVert
     if wallVert then return wallVert, tile._wallPoly end
     wallVert = {}
@@ -774,6 +777,7 @@ local function ensureWallVerts(tile)
     local xMin, xMax = tile.xMin + 0.6, tile.xMin + TILE_SIZE - 0.6
     local yMin, yMax = tile.yMin + 0.6, tile.yMin + TILE_SIZE - 0.6
     for pi = 1, tile.np do
+        if work and pi % 1024 == 0 then work() end
         local st = pStart[pi]
         local k = pCount[pi]
         local hasWall = false
@@ -1037,8 +1041,8 @@ local function localAStar(tile, srcPoly, dstPoly, weights, minW, work, maxCost, 
     if srcPoly == dstPoly then
         return { srcPoly }, 0, 1
     end
-    if not tile._compId then ensureTileComps(tile, nil) end
-    local _, wallPoly = ensureWallVerts(tile)
+    if not tile._compId then ensureTileComps(tile, nil, work) end
+    local _, wallPoly = ensureWallVerts(tile, work)
     local cx, cy, cz = tile.cx, tile.cy, tile.cz
     local vx, vy, vz = tile.vx, tile.vy, tile.vz
     local pStart, pCount, pVerts, pNbrs, pArea = tile.pStart, tile.pCount, tile.pVerts, tile.pNbrs, tile.pArea
@@ -1131,7 +1135,7 @@ local function localAStar(tile, srcPoly, dstPoly, weights, minW, work, maxCost, 
         if closed[u] ~= stamp then
             closed[u] = stamp
             exp = exp + 1
-            if work and exp % 64 == 0 then work() end
+            if work and exp % 32 == 0 then work() end
             if u == dstPoly then
                 local rev = {}
                 local cur = u
@@ -1223,8 +1227,8 @@ local function connectEndpointToPortals(world, tile, srcPoly, sx, sy, sz, weight
     local byPoly, nUnique = getTilePortalPolyIndex(hier, tile.key, portalList)
     local hpx, hpy, hpz = hier.px, hier.py, hier.pz
 
-    if not tile._compId then ensureTileComps(tile, nil) end
-    local _, wallPoly = ensureWallVerts(tile)
+    if not tile._compId then ensureTileComps(tile, nil, work) end
+    local _, wallPoly = ensureWallVerts(tile, work)
     local vx, vy, vz = tile.vx, tile.vy, tile.vz
     local pStart, pCount, pVerts, pNbrs, pArea = tile.pStart, tile.pCount, tile.pVerts, tile.pNbrs, tile.pArea
     local pinchNbrs = tile._pinchNbrs
@@ -1294,7 +1298,7 @@ local function connectEndpointToPortals(world, tile, srcPoly, sx, sy, sz, weight
         if closed[u] ~= stamp then
             closed[u] = stamp
             exp = exp + 1
-            if work and exp % 64 == 0 then work() end
+            if work and exp % 32 == 0 then work() end
             local ux, uy, uz = epEX[u], epEY[u], epEZ[u]
             local areaU = pArea[u]
             local effWu = (weights[areaU] or 1.0) * ((wallPoly and wallPoly[u] and areaU ~= AREA_ROAD) and 1.15 or 1.0)
@@ -2058,8 +2062,8 @@ function ChronoNav.Route(world, from, to, options, work)
     if ls and ls.world == world and ls.tk == sTk and ((from.x - ls.x) ^ 2 + (from.y - ls.y) ^ 2) <= 100 then
         prevPoly = ls.poly
     end
-    local sPoly = findNearestPoly(sTile, from.x, from.y, from.z, 10, hier, fromIndoors, prevPoly)
-    local gPoly = findNearestPoly(gTile, to.x, to.y, to.z, 10, hier)
+    local sPoly = findNearestPoly(sTile, from.x, from.y, from.z, 10, hier, fromIndoors, prevPoly, work)
+    local gPoly = findNearestPoly(gTile, to.x, to.y, to.z, 10, hier, nil, nil, work)
     if not sPoly or not gPoly then
         return { state = "no_path", reason = "surface" }
     end
@@ -2073,7 +2077,7 @@ function ChronoNav.Route(world, from, to, options, work)
     local sz = from.z or interpPolyZ(sTile, sPoly, sx, sy)
     ChronoNav._lastStart = { world = world, tk = sTk, x = sx, y = sy, z = sz, poly = sPoly }
     local gz = to.z or interpPolyZ(gTile, gPoly, gx, gy)
-    local gLayers = (to.z == nil) and findVerticalLayerPolys(gTile, to.x, to.y, 12.0, 5.0, hier) or nil
+    local gLayers = (to.z == nil) and findVerticalLayerPolys(gTile, to.x, to.y, 12.0, 5.0, hier, work) or nil
     if gLayers then
         gLayers = filterGoalLayers(gLayers, gTile, sTile, sPoly, sz, fromIndoors, to.preferUnderground)
         if #gLayers == 1 then
@@ -2519,13 +2523,19 @@ local function getPoiDistMap(world)
     local root = _G.ChronoNavData
     local pd = root and root._poiDist
     local maps = pd and pd.maps
-    local b64 = maps and maps[world]
+    if type(maps) ~= "table" then
+        return nil
+    end
+    local b64 = maps[world]
     if type(b64) ~= "string" or #b64 == 0 then
         _poiDistMissing[world] = true
         return nil
     end
     local decFn = ChronoNav._DecompressPayload or ChronoNav._DecompressBase64Zlib
-    local raw = decFn and decFn(b64) or nil
+    if type(decFn) ~= "function" then
+        return nil
+    end
+    local raw = decFn(b64)
     if type(raw) ~= "string" or #raw < 6 then
         _poiDistMissing[world] = true
         return nil
@@ -3510,6 +3520,8 @@ function ChronoNav.ClearCache()
     chainOrder = {}
     macroCache = {}
     macroOrder = {}
+    _poiDistCache = {}
+    _poiDistMissing = {}
     ChronoNav.ClearDecoderCaches()
 end
 

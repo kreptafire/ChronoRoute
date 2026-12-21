@@ -5,9 +5,9 @@ CR = CR or _G.ChronoRoute
 local Profiler = {}
 CR.Profiler = Profiler
 
-Profiler.SPIKE_THRESHOLD_MS = 2.5
-Profiler.LIVE_ALERT_THRESHOLD_MS = 6.0
-Profiler.LIVE_ALERT_COOLDOWN_SEC = 2.0
+Profiler.SPIKE_THRESHOLD_MS = 6.0
+Profiler.LIVE_ALERT_THRESHOLD_MS = 16.0
+Profiler.LIVE_ALERT_COOLDOWN_SEC = 5.0
 Profiler.MAX_SPIKES = 40
 Profiler.MAX_EVENTS = 40
 Profiler.MAX_TIMELINE = 60
@@ -143,7 +143,7 @@ function Profiler:SampleSessionHealth(reason)
     local sample = {
         t = Round1(NowTime()),
         memKB = Round1(MemKB() or 0),
-        frameEmaMs = sched and Round2(sched._frameEmaMs or 0) or 0,
+        frameEmaMs = sched and Round2(sched.emaFrameMs or 0) or 0,
         inCombat = InCombatNow(),
         reason = reason or "periodic",
         caches = self:CollectCacheSizes(),
@@ -197,7 +197,7 @@ function Profiler:End(label, t0, m0, detail)
 
     if ms >= self.SPIKE_THRESHOLD_MS then
         local inCombat = InCombatNow()
-        local curKB = Round1(MemKB() or 0)
+        local curKB = m0 and Round1(m0 + kb) or 0
         local spikes = store.recentSpikes
         spikes[#spikes + 1] = {
             t = Round1(NowTime()),

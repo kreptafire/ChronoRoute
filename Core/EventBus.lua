@@ -19,20 +19,20 @@ local BackgroundScheduler = {
     REL_SPIKE_RATIO = 1.6,
     REL_SPIKE_MIN_MS = 14.0,
     MAX_CONSECUTIVE_SKIPS = 2,
-    NORMAL_MIN_INTERVAL = 0.008,
-    HEADROOM_MIN_INTERVAL = 0.002,
+    NORMAL_MIN_INTERVAL = 0.012,
+    HEADROOM_MIN_INTERVAL = 0.006,
     COMBAT_MIN_INTERVAL = 0.090,
     HEADROOM_STABLE_FRAMES = 6,
     HEADROOM_VSYNC_FRAMES = 10,
     BUDGET_CAPS = {
-        solver = 3.0,
-        terrain = 2.5,
-        terrain_branch = 1.5,
+        solver = 2.0,
+        terrain = 2.0,
+        terrain_branch = 1.2,
     },
     HEADROOM_BUDGET_CAPS = {
-        solver = 4.5,
-        terrain = 6.0,
-        terrain_branch = 3.5,
+        solver = 3.0,
+        terrain = 3.2,
+        terrain_branch = 1.8,
     },
     COMBAT_BUDGET_CAPS = {
         solver = 0.25,
@@ -117,7 +117,9 @@ function BackgroundScheduler:GetAdaptiveCap(kind, inCombat)
     end
     local hiCap = (self.HEADROOM_BUDGET_CAPS and self.HEADROOM_BUDGET_CAPS[kind]) or baseCap
     local effCap = baseCap + (hiCap - baseCap) * hf
-    if self.emaFrameMs <= 14.0 then
+    if self.emaFrameMs < 11.0 then
+        effCap = math.min(effCap, math.max(baseCap, self.emaFrameMs * 0.45))
+    elseif self.emaFrameMs <= 14.0 then
         effCap = math.min(effCap, math.max(baseCap, 13.5 - self.emaFrameMs))
     end
     return effCap
@@ -2693,6 +2695,12 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
         return "combat_deferred"
     end
 
+    if event ~= "UPDATE_INVENTORY_DURABILITY" and CR.Automation and CR.Automation.VendorRouting
+        and CR.Automation.VendorRouting.BumpBagEvalRevision
+    then
+        CR.Automation.VendorRouting:BumpBagEvalRevision()
+    end
+
     local evalSnap = {}
     if type(prevSnap) == "table" then
         for k, v in pairs(prevSnap) do evalSnap[k] = v end
@@ -2997,7 +3005,13 @@ function EventBus:TryIncrementalPlanAdvance(event, questID, liveActive)
         end
         snap.activeQuests = snap.activeQuests or {}
         snap.completedQuests = snap.completedQuests or {}
-        local evalSnap = {}
+        if event ~= "UPDATE_INVENTORY_DURABILITY" and CR.Automation and CR.Automation.VendorRouting
+        and CR.Automation.VendorRouting.BumpBagEvalRevision
+    then
+        CR.Automation.VendorRouting:BumpBagEvalRevision()
+    end
+
+    local evalSnap = {}
         for k, v in pairs(snap) do evalSnap[k] = v end
         local evalActive = {}
         for k, v in pairs(snap.activeQuests) do evalActive[k] = v end
@@ -3119,7 +3133,13 @@ function EventBus:TryIncrementalPlanAdvance(event, questID, liveActive)
             return false
         end
 
-        local evalSnap = {}
+        if event ~= "UPDATE_INVENTORY_DURABILITY" and CR.Automation and CR.Automation.VendorRouting
+        and CR.Automation.VendorRouting.BumpBagEvalRevision
+    then
+        CR.Automation.VendorRouting:BumpBagEvalRevision()
+    end
+
+    local evalSnap = {}
         for k, v in pairs(snap) do evalSnap[k] = v end
         evalSnap.activeQuests = liveActive
         if solver and solver.IsNodeExecutableNow then

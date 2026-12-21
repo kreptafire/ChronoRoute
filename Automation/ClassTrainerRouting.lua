@@ -538,8 +538,27 @@ function ClassTrainerRouting:GetBannerRecommendation(snapshot, currentPlan, skip
         return nil, nil, false
     end
 
-    local node = (currentPlan and currentPlan.classTrainerRecommendation)
-        or self:EvaluateNeed(snapshot, currentPlan, skippedNodes, oracle)
+    local skipRev = (CR.Config and CR.Config._skipRevision) or 0
+    local snapLevel = snapshot and snapshot.level
+    local node
+    if type(currentPlan) == "table" and currentPlan.classTrainerRecommendation ~= nil then
+        node = currentPlan.classTrainerRecommendation
+    elseif type(currentPlan) == "table" and currentPlan._trainerEvalDone == true
+        and currentPlan._trainerEvalSnap == snapshot
+        and currentPlan._trainerEvalLevel == snapLevel
+        and currentPlan._trainerEvalSkipRev == skipRev
+    then
+        node = nil
+    else
+        node = self:EvaluateNeed(snapshot, currentPlan, skippedNodes, oracle)
+        if type(currentPlan) == "table" then
+            currentPlan.classTrainerRecommendation = node
+            currentPlan._trainerEvalDone = true
+            currentPlan._trainerEvalSnap = snapshot
+            currentPlan._trainerEvalLevel = snapLevel
+            currentPlan._trainerEvalSkipRev = skipRev
+        end
+    end
     if not node then
         return nil, nil, false
     end
@@ -557,6 +576,10 @@ function ClassTrainerRouting:InjectTrainerStep(plan, snapshot, skippedNodes, ora
 
     local node = self:EvaluateNeed(snapshot, plan, skippedNodes, oracle)
     plan.classTrainerRecommendation = node
+    plan._trainerEvalDone = true
+    plan._trainerEvalSnap = snapshot
+    plan._trainerEvalLevel = snapshot and snapshot.level
+    plan._trainerEvalSkipRev = (CR.Config and CR.Config._skipRevision) or 0
     plan.classTrainerStepActive = nil
 
     local mode = (CR.Config and CR.Config.Get and CR.Config:Get("classTrainerRoutingMode")) or "notify"

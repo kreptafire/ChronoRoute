@@ -4308,17 +4308,17 @@ do
     local savedArrTarget = arr.target
     local savedTravelPhase = ml.isTravelPhase
 
-    -- 1) Profiler records stats & spikes >= 2.5ms into ChronoRouteDB.perfLog and /cr perf reset clears it
+    -- 1) Profiler records stats & spikes >= 6.0ms into ChronoRouteDB.perfLog and /cr perf reset clears it
     CR.Config:Set("perfMonitor", true)
     local mockNow = 1000
     _G.debugprofilestop = function() return mockNow end
     prof:Reset()
     local pt0, pm0 = prof:Begin("TestSpikePhase", true)
-    mockNow = 1004.5
+    mockNow = 1007.5
     prof:End("TestSpikePhase", pt0, pm0, "test_detail")
     assertEq(_G.ChronoRouteDB.perfLog.stats["TestSpikePhase"].calls, 1, "Profiler must record 1 call")
-    assertTrue(_G.ChronoRouteDB.perfLog.stats["TestSpikePhase"].maxMs >= 4.0, "Profiler must record >= 4.0ms maxMs")
-    assertEq(#_G.ChronoRouteDB.perfLog.recentSpikes, 1, "Profiler must log spike >= 2.5ms")
+    assertTrue(_G.ChronoRouteDB.perfLog.stats["TestSpikePhase"].maxMs >= 6.0, "Profiler must record >= 6.0ms maxMs")
+    assertEq(#_G.ChronoRouteDB.perfLog.recentSpikes, 1, "Profiler must log spike >= 6.0ms")
     assertEq(_G.ChronoRouteDB.perfLog.recentSpikes[1].detail, "test_detail", "Profiler must retain spike detail")
     CR:HandleSlashCommand("perf reset")
     assertEq(next(_G.ChronoRouteDB.perfLog.stats), nil, "/cr perf reset must clear stats")
@@ -13768,20 +13768,20 @@ do
     arrow.SetTarget = savedArrSet
     CR.currentPlan, CR.lastSnapshot = savedPlan88, savedSnap88
 
-    -- 3) Tuned BackgroundScheduler priority (3.0ms OOC solver cap, 8ms interval, same-frame lock & combat cap intact)
+    -- 3) Tuned BackgroundScheduler priority (2.0ms OOC solver cap, 12ms interval, same-frame lock & combat cap intact)
     local savedInCombat88 = _G.InCombatLockdown
     _G.InCombatLockdown = function() return false end
     sched:Reset()
     sched:OnFrame(0.016)
     local ok88a, b88a = sched:AcquireSlice("solver", 4.0, 200.0)
     assertEq(ok88a, true, "First tuned solver slice must succeed")
-    assertEq(b88a, 3.0, "Tuned out-of-combat solver cap must grant 3.0ms")
+    assertEq(b88a, 2.0, "Tuned out-of-combat solver cap must grant 2.0ms")
     local ok88same = sched:AcquireSlice("terrain", 2.5, 200.0)
     assertEq(ok88same, false, "Same-frame mutex must remain enforced")
     sched:OnFrame(0.016)
     local ok88b, b88b = sched:AcquireSlice("solver", 4.0, 200.020)
-    assertEq(ok88b, true, "Next frame after 8ms interval must grant solver slice")
-    assertEq(b88b, 3.0, "Follow-up tuned solver slice must grant 3.0ms")
+    assertEq(ok88b, true, "Next frame after 12ms interval must grant solver slice")
+    assertEq(b88b, 2.0, "Follow-up tuned solver slice must grant 2.0ms")
 
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)
@@ -14111,22 +14111,22 @@ do
     -- 4) V9 faster smart route OOC budget caps while preserving same-frame mutex and combat caps
     assertEq(tp.BUDGET_MS, 2.5, "TerrainPathfinder BUDGET_MS tuned to 2.5ms")
     assertEq(tp.BRANCH_BUDGET_MS, 1.5, "TerrainPathfinder BRANCH_BUDGET_MS tuned to 1.5ms")
-    assertEq(sched.NORMAL_MIN_INTERVAL, 0.008, "BackgroundScheduler NORMAL_MIN_INTERVAL set to 0.008s")
-    assertEq(sched.BUDGET_CAPS.terrain, 2.5, "BackgroundScheduler OOC terrain cap tuned to 2.5ms")
-    assertEq(sched.BUDGET_CAPS.terrain_branch, 1.5, "BackgroundScheduler OOC branch cap tuned to 1.5ms")
-    assertEq(sched.BUDGET_CAPS.solver, 3.0, "BackgroundScheduler OOC solver cap tuned to 3.0ms")
+    assertEq(sched.NORMAL_MIN_INTERVAL, 0.012, "BackgroundScheduler NORMAL_MIN_INTERVAL set to 0.012s")
+    assertEq(sched.BUDGET_CAPS.terrain, 2.0, "BackgroundScheduler OOC terrain cap tuned to 2.0ms")
+    assertEq(sched.BUDGET_CAPS.terrain_branch, 1.2, "BackgroundScheduler OOC branch cap tuned to 1.2ms")
+    assertEq(sched.BUDGET_CAPS.solver, 2.0, "BackgroundScheduler OOC solver cap tuned to 2.0ms")
 
     local savedCombat91 = _G.InCombatLockdown
     sched:Reset()
     _G.InCombatLockdown = function() return false end
     sched:OnFrame(0.016)
     local okT91, bT91 = sched:AcquireSlice("terrain", tp.BUDGET_MS, 300.0)
-    assertTrue(okT91 and math.abs(bT91 - 2.5) < 1e-6, "OOC terrain slice must cap at 2.5ms")
+    assertTrue(okT91 and math.abs(bT91 - 2.0) < 1e-6, "OOC terrain slice must cap at 2.0ms")
     local okS91, _ = sched:AcquireSlice("solver", 4.5, 300.0)
     assertEq(okS91, false, "Same-frame mutex must still block second slice on same frame")
     sched:OnFrame(0.016)
     local okBr91, bBr91 = sched:AcquireSlice("terrain_branch", tp.BRANCH_BUDGET_MS, 300.010)
-    assertTrue(okBr91 and math.abs(bBr91 - 1.5) < 1e-6, "OOC terrain_branch slice must cap at 1.5ms")
+    assertTrue(okBr91 and math.abs(bBr91 - 1.2) < 1e-6, "OOC terrain_branch slice must cap at 1.2ms")
 
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)
@@ -15004,7 +15004,7 @@ do
     _G.InCombatLockdown = function() return false end
     sched:OnFrame(0.016)
     local okS97, bS97 = sched:AcquireSlice("solver", 10.0, 500.0)
-    assertTrue(okS97 and math.abs(bS97 - 3.0) < 1e-6, "OOC solver slice must cap at 3.0ms")
+    assertTrue(okS97 and math.abs(bS97 - 2.0) < 1e-6, "OOC solver slice must cap at 2.0ms")
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)
     local okCS97, bCS97 = sched:AcquireSlice("solver", 10.0, 501.0)
@@ -17746,9 +17746,9 @@ do
 
     -- Verify V9 CPU budget caps & synchronous slice limit
     assertEq(tp.SYNC_FIRST_SLICE_MS, 2.5, "TerrainPathfinder SYNC_FIRST_SLICE_MS must be 2.5ms")
-    assertEq(sched.BUDGET_CAPS.solver, 3.0, "BackgroundScheduler solver OOC cap must be 3.0ms")
-    assertEq(sched.BUDGET_CAPS.terrain, 2.5, "BackgroundScheduler terrain OOC cap must be 2.5ms")
-    assertEq(sched.BUDGET_CAPS.terrain_branch, 1.5, "BackgroundScheduler terrain_branch OOC cap must be 1.5ms")
+    assertEq(sched.BUDGET_CAPS.solver, 2.0, "BackgroundScheduler solver OOC cap must be 2.0ms")
+    assertEq(sched.BUDGET_CAPS.terrain, 2.0, "BackgroundScheduler terrain OOC cap must be 2.0ms")
+    assertEq(sched.BUDGET_CAPS.terrain_branch, 1.2, "BackgroundScheduler terrain_branch OOC cap must be 1.2ms")
 
     -- Restore globals & caches
     oracle:ClearGeodesicCache()
@@ -25460,9 +25460,9 @@ do
     assertEq(tp.BUDGET_MS, 2.5, "150b: TerrainPathfinder.BUDGET_MS must be 2.5ms")
     assertEq(tp.BRANCH_BUDGET_MS, 1.5, "150b: TerrainPathfinder.BRANCH_BUDGET_MS must be 1.5ms")
     assertEq(tp.SYNC_FIRST_SLICE_MS, 2.5, "150b: TerrainPathfinder.SYNC_FIRST_SLICE_MS must be 2.5ms")
-    assertEq(sched.BUDGET_CAPS.solver, 3.0, "150b: BackgroundScheduler solver cap must be 3.0ms")
-    assertEq(sched.BUDGET_CAPS.terrain, 2.5, "150b: BackgroundScheduler terrain cap must be 2.5ms")
-    assertEq(sched.BUDGET_CAPS.terrain_branch, 1.5, "150b: BackgroundScheduler terrain_branch cap must be 1.5ms")
+    assertEq(sched.BUDGET_CAPS.solver, 2.0, "150b: BackgroundScheduler solver cap must be 2.0ms")
+    assertEq(sched.BUDGET_CAPS.terrain, 2.0, "150b: BackgroundScheduler terrain cap must be 2.0ms")
+    assertEq(sched.BUDGET_CAPS.terrain_branch, 1.2, "150b: BackgroundScheduler terrain_branch cap must be 1.2ms")
     sched:Reset()
     sched:OnFrame(0.0167)
     assertEq(sched:IsFrameSpiking(), false, "150b: Normal 60 FPS (16.7ms) frame must NOT trigger IsFrameSpiking")
@@ -35161,6 +35161,10 @@ do
         end,
     })
     rawset(cleanEnv, "_G", cleanEnv)
+    rawset(cleanEnv, "ChronoRouteDB", {})
+    rawset(cleanEnv, "ChronoRouteCharDB", {})
+    rawset(cleanEnv, "ChronoNavData", {})
+    local cleanNS = {}
     local toc = assert(io.open("ChronoRoute.toc", "r"))
     local tocText = toc:read("*a")
     toc:close()
@@ -35177,7 +35181,7 @@ do
                 local chunk, err = loadfile(norm)
                 assertTrue(chunk ~= nil, "215.2 Clean-room loadfile failed for " .. norm .. ": " .. tostring(err))
                 setfenv(chunk, cleanEnv)
-                local ok, rerr = pcall(chunk, "ChronoRoute", cleanEnv.ChronoRoute)
+                local ok, rerr = pcall(chunk, "ChronoRoute", cleanNS)
                 assertTrue(ok, "215.2 Clean-room exec failed for " .. norm .. ": " .. tostring(rerr))
                 loadedClean = loadedClean + 1
             end
@@ -37528,11 +37532,11 @@ do
     end
     local hf144 = sched:GetHeadroomFactor()
     assertTrue(hf144 > 0.8, "229.4a Steady 144 FPS OOC must report high headroom (>0.8, got " .. string.format("%.2f", hf144) .. ")")
-    local tBud144 = sched:GetAdaptiveBudgetMs("terrain", 2.5)
-    local bBud144 = sched:GetAdaptiveBudgetMs("terrain_branch", 1.5)
-    assertTrue(tBud144 > 4.5 and tBud144 <= 6.0, "229.4b 144 FPS terrain budget boosts into (4.5, 6.0] ms (got " .. string.format("%.2f", tBud144) .. ")")
-    assertTrue(bBud144 > 2.5 and bBud144 <= 3.5, "229.4c 144 FPS branch budget boosts into (2.5, 3.5] ms (got " .. string.format("%.2f", bBud144) .. ")")
-    assertEq(sched:GetNextDelay(), 0.002, "229.4d 144 FPS headroom reduces next delay to 0.002s")
+    local tBud144 = sched:GetAdaptiveBudgetMs("terrain", 2.0)
+    local bBud144 = sched:GetAdaptiveBudgetMs("terrain_branch", 1.2)
+    assertTrue(tBud144 > 2.0 and tBud144 <= 3.2, "229.4b 144 FPS terrain budget boosts into (2.0, 3.2] ms (got " .. string.format("%.2f", tBud144) .. ")")
+    assertTrue(bBud144 > 1.2 and bBud144 <= 1.8, "229.4c 144 FPS branch budget boosts into (1.2, 1.8] ms (got " .. string.format("%.2f", bBud144) .. ")")
+    assertEq(sched:GetNextDelay(), 0.006, "229.4d 144 FPS headroom reduces next delay to 0.006s")
     local okF1 = sched:AcquireSlice("terrain", tBud144, 100.0)
     sched:OnFrame(0.0069)
     local okF2 = sched:AcquireSlice("terrain", tBud144, 100.0069)
@@ -37547,10 +37551,10 @@ do
         sched:OnFrame(0.0166)
     end
     assertEq(sched:GetHeadroomFactor(), 0.35, "229.4f Steady 60 FPS VSync OOC gets gentle 0.35 headroom boost")
-    assertTrue(sched:GetAdaptiveBudgetMs("terrain", 2.5) > 2.5, "229.4g 60 FPS VSync terrain budget exceeds baseline 2.5ms")
+    assertTrue(sched:GetAdaptiveBudgetMs("terrain", 2.0) > 2.0, "229.4g 60 FPS VSync terrain budget exceeds baseline 2.0ms")
     sched:OnFrame(0.020)
     assertEq(sched:GetHeadroomFactor(), 0, "229.4h Single 20ms frame resets headroom immediately to 0")
-    assertEq(sched:GetAdaptiveBudgetMs("terrain", 2.5), 2.5, "229.4i Dropped frame restores baseline 2.5ms terrain budget")
+    assertEq(sched:GetAdaptiveBudgetMs("terrain", 2.0), 2.0, "229.4i Dropped frame restores baseline 2.0ms terrain budget")
     assertEq(ml:GetEffectiveUpdateInterval(), 0.066, "229.5b MapLines update interval falls back to 0.066s without headroom")
 
     -- Combat lock
@@ -38374,6 +38378,196 @@ do
     if cn.ClearCache then cn.ClearCache() end
     tp:ClearCache()
     if oracle.ClearCache then oracle:ClearCache(true, false) end
+end
+
+print("[Test 234] Out-of-combat perf fixes: live alert migration, nil banner caches, 190 FPS budget, 2pt overlay, Z cache, tooltip idle skip & LiveCollapse cache/yield")
+do
+    local cfg = assert(CR and CR.Config, "Config required")
+    local prof = assert(CR and CR.Profiler, "Profiler required")
+    local sched = assert(CR and CR.BackgroundScheduler, "BackgroundScheduler required")
+    local vr = assert(CR.Automation and CR.Automation.VendorRouting, "VendorRouting required")
+    local ctr = assert(CR.Automation and CR.Automation.ClassTrainerRouting, "ClassTrainerRouting required")
+    local tp = assert(CR.Navigation and CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local ml = assert(CR.Navigation and CR.Navigation.MapLines, "MapLines required")
+    local lc = assert(CR.Graph and CR.Graph.LiveCollapse, "LiveCollapse required")
+    local qg = assert(CR.Graph and CR.Graph.QuestGraph, "QuestGraph required")
+
+    -- 234.1 perfLiveAlerts default, migration, Profiler thresholds & SampleSessionHealth field fix
+    assertEq(cfg.DEFAULTS.perfLiveAlerts, false, "234.1a: Config.DEFAULTS.perfLiveAlerts must be false")
+    assertEq(prof.SPIKE_THRESHOLD_MS, 6.0, "234.1b: Profiler.SPIKE_THRESHOLD_MS must be 6.0")
+    assertEq(prof.LIVE_ALERT_THRESHOLD_MS, 16.0, "234.1c: Profiler.LIVE_ALERT_THRESHOLD_MS must be 16.0")
+    local savedDB234 = _G.ChronoRouteDB
+    _G.ChronoRouteDB = { perfLiveAlerts = true }
+    cfg:Init()
+    assertEq(_G.ChronoRouteDB.perfLiveAlerts, false, "234.1d: one-time migration must reset perfLiveAlerts=true to false")
+    assertEq(_G.ChronoRouteDB._migratedPerfLiveAlertsOffV1, true, "234.1e: migration flag must be set")
+    _G.ChronoRouteDB = savedDB234
+    cfg:Init()
+
+    local savedInCombat234 = _G.InCombatLockdown
+    _G.InCombatLockdown = function() return false end
+    sched:Reset()
+    for _ = 1, 30 do sched:OnFrame(0.0052) end
+    local health = prof:SampleSessionHealth("test234")
+    assertTrue(health and health.frameEmaMs > 0 and health.frameEmaMs < 10,
+        "234.1f: SampleSessionHealth must read sched.emaFrameMs (got " .. tostring(health and health.frameEmaMs) .. ")")
+
+    -- 234.2 Negative (nil) banner evaluation caching across repeated calls & BumpBagEvalRevision invalidation
+    local evalAHCalls, evalAHBuyCalls, evalVCalls, evalTrCalls = 0, 0, 0, 0
+    local savedEvalAH = vr.EvaluateAuctionNeed
+    local savedEvalAHBuy = vr.EvaluateQuestAHBuyNeed
+    local savedEvalV = vr.EvaluateNeed
+    local savedEvalTr = ctr.EvaluateNeed
+    local savedVMode = cfg:Get("vendorRoutingMode")
+    local savedTMode = cfg:Get("classTrainerRoutingMode")
+    local savedVDet, savedAHDet, savedAHBDet, savedTDet = vr._userRequestedDetour, vr._userRequestedAHDetour, vr._userRequestedAHBuyDetour, ctr._userRequestedDetour
+    vr._userRequestedDetour, vr._userRequestedAHDetour, vr._userRequestedAHBuyDetour, ctr._userRequestedDetour = nil, nil, nil, nil
+    cfg:Set("vendorRoutingMode", "notify")
+    cfg:Set("classTrainerRoutingMode", "notify")
+    vr.EvaluateAuctionNeed = function() evalAHCalls = evalAHCalls + 1; return nil end
+    vr.EvaluateQuestAHBuyNeed = function() evalAHBuyCalls = evalAHBuyCalls + 1; return nil end
+    vr.EvaluateNeed = function() evalVCalls = evalVCalls + 1; return nil end
+    ctr.EvaluateNeed = function() evalTrCalls = evalTrCalls + 1; return nil end
+
+    local snap234 = { level = 10, faction = "Alliance", position = { uiMapID = 1429, instanceID = 0, x = -9465, y = 62 } }
+    local plan234 = { orderedNodes = {} }
+    vr:GetBannerRecommendation(snap234, plan234, nil)
+    vr:GetAHBannerRecommendation(snap234, plan234, nil)
+    vr:GetAHBuyBannerRecommendation(snap234, plan234, nil)
+    ctr:GetBannerRecommendation(snap234, plan234, nil, nil)
+    assertEq(evalVCalls, 1, "234.2a: initial vendor banner eval runs once")
+    assertEq(evalAHCalls, 1, "234.2b: initial AH banner eval runs once")
+    assertEq(evalAHBuyCalls, 1, "234.2c: initial AH buy banner eval runs once")
+    assertEq(evalTrCalls, 1, "234.2d: initial trainer banner eval runs once")
+
+    for _ = 1, 5 do
+        vr:GetBannerRecommendation(snap234, plan234, nil)
+        vr:GetAHBannerRecommendation(snap234, plan234, nil)
+        vr:GetAHBuyBannerRecommendation(snap234, plan234, nil)
+        ctr:GetBannerRecommendation(snap234, plan234, nil, nil)
+    end
+    assertEq(evalVCalls, 1, "234.2e: repeat vendor banner calls hit nil cache (0 extra scans)")
+    assertEq(evalAHCalls, 1, "234.2f: repeat AH banner calls hit nil cache (0 extra scans)")
+    assertEq(evalAHBuyCalls, 1, "234.2g: repeat AH buy banner calls hit nil cache (0 extra scans)")
+    assertEq(evalTrCalls, 1, "234.2h: repeat trainer banner calls hit nil cache (0 extra scans)")
+
+    vr:BumpBagEvalRevision()
+    vr:GetAHBannerRecommendation(snap234, plan234, nil)
+    vr:GetAHBuyBannerRecommendation(snap234, plan234, nil)
+    assertEq(evalAHCalls, 2, "234.2i: BumpBagEvalRevision invalidates cached nil AH banner eval")
+    assertEq(evalAHBuyCalls, 2, "234.2j: BumpBagEvalRevision invalidates cached nil AH buy banner eval")
+
+    vr.EvaluateAuctionNeed = savedEvalAH
+    vr.EvaluateQuestAHBuyNeed = savedEvalAHBuy
+    vr.EvaluateNeed = savedEvalV
+    ctr.EvaluateNeed = savedEvalTr
+    vr._userRequestedDetour, vr._userRequestedAHDetour, vr._userRequestedAHBuyDetour, ctr._userRequestedDetour = savedVDet, savedAHDet, savedAHBDet, savedTDet
+    cfg:Set("vendorRoutingMode", savedVMode)
+    cfg:Set("classTrainerRoutingMode", savedTMode)
+
+    -- 234.3 High-FPS BackgroundScheduler (190 FPS = 5.2ms) caps slice <= 45% of frame time (<= 2.4ms)
+    local tBud190 = sched:GetAdaptiveBudgetMs("terrain", 2.5)
+    assertTrue(tBud190 <= 2.4, "234.3a: 190 FPS terrain slice cap must stay <= 2.4ms (got " .. string.format("%.2f", tBud190) .. ")")
+    local sBud190 = sched:GetAdaptiveBudgetMs("solver", 2.5)
+    assertTrue(sBud190 <= 2.4, "234.3b: 190 FPS solver slice cap must stay <= 2.4ms (got " .. string.format("%.2f", sBud190) .. ")")
+    sched:Reset()
+
+    -- 234.4 CheckOverlayOffPath accepts 2-point paths & stationary UpdateTrackedPlayerZ skips engine.Height
+    local savedOvTo, savedOvPath, savedOvCb = tp.activeOverlayTo, tp.activeOverlayPath, tp.activeOverlayOnReady
+    local savedOvFrom, savedOvFailC, savedOvFailAt = tp.activeOverlayFrom, tp._overlayFailedCount, tp._overlayFailedAt
+    local savedActJob, savedActBrJob = tp.activeJob, tp.activeBranchJob
+    local savedReqOv = tp.RequestOverlayPath
+    local savedIsAvail = tp.IsAvailable
+    local ovReplanCalls = 0
+    tp.activeJob = nil
+    tp.activeBranchJob = nil
+    tp.IsAvailable = function() return true end
+    tp.RequestOverlayPath = function() ovReplanCalls = ovReplanCalls + 1; return true end
+    tp.activeOverlayTo = { instanceID = 0, x = -9400, y = 62 }
+    tp.activeOverlayFrom = { instanceID = 0, x = -9465, y = 62 }
+    tp.activeOverlayOnReady = function() end
+    tp.activeOverlayPath = {
+        { instanceID = 0, x = -9465, y = 62 },
+        { instanceID = 0, x = -9400, y = 62 },
+    }
+    local didReplan2pt = tp:CheckOverlayOffPath({ instanceID = 0, x = -9450, y = 64 }, { faction = "Alliance", level = 10 })
+    assertEq(didReplan2pt, false, "234.4a: 2-point on-path blue overlay must NOT trigger replan")
+    assertEq(ovReplanCalls, 0, "234.4b: 2-point on-path blue overlay must call RequestOverlayPath 0 times")
+
+    local heightCalls234 = 0
+    local savedCN234 = CR.ChronoNav
+    local savedPref234 = cfg:Get("navEngine")
+    local savedTrackedZ234 = tp._trackedZ
+    local savedInd234 = _G.IsIndoors
+    _G.IsIndoors = function() return false end
+    cfg:Set("navEngine", "chrononav")
+    CR.ChronoNav = {
+        HasMap = function(id) return id == 0 end,
+        Route = function() return { state = "ready", path = {} } end,
+        WorldToTile = function() return 31, 49 end,
+        IsTileCached = function() return true end,
+        Height = function() heightCalls234 = heightCalls234 + 1; return 56.5 end,
+    }
+    tp._trackedZ = nil
+    local z1 = tp:UpdateTrackedPlayerZ({ instanceID = 0, x = -9465.0, y = 62.0 })
+    local z2 = tp:UpdateTrackedPlayerZ({ instanceID = 0, x = -9465.3, y = 62.2 })
+    assertEq(z1, 56.5, "234.4c: initial UpdateTrackedPlayerZ queries height")
+    assertEq(z2, 56.5, "234.4d: stationary UpdateTrackedPlayerZ returns cached Z")
+    assertEq(heightCalls234, 1, "234.4e: stationary <0.8 yd move must NOT re-call engine.Height")
+
+    CR.ChronoNav = savedCN234
+    cfg:Set("navEngine", savedPref234)
+    tp._trackedZ = savedTrackedZ234
+    _G.IsIndoors = savedInd234
+    tp.activeOverlayTo, tp.activeOverlayPath, tp.activeOverlayOnReady = savedOvTo, savedOvPath, savedOvCb
+    tp.activeOverlayFrom, tp._overlayFailedCount, tp._overlayFailedAt = savedOvFrom, savedOvFailC, savedOvFailAt
+    tp.activeJob, tp.activeBranchJob = savedActJob, savedActBrJob
+    tp.RequestOverlayPath = savedReqOv
+    tp.IsAvailable = savedIsAvail
+
+    -- 234.5 MapLines stationary-cursor idle skip & LiveCollapse _sortedQuestIDs cache + yieldFn
+    local savedAreas234, savedTravel234, savedTipAct234 = ml.objectiveAreas, ml.isTravelPhase, ml._areaTooltipActive
+    local savedIdleCX, savedIdleCY, savedIdleRev, savedIdlePx, savedIdlePy = ml._idleTipCX, ml._idleTipCY, ml._idleTipRev, ml._idleTipPx, ml._idleTipPy
+    local savedGetCursor, savedGetFoci, savedWM234, savedBFM234, savedMM234 = _G.GetCursorPosition, _G.GetMouseFoci, _G.WorldMapFrame, _G.BattlefieldMapFrame, _G.Minimap
+    local fociCalls = 0
+    _G.GetCursorPosition = function() return 400, 300 end
+    _G.GetMouseFoci = function() fociCalls = fociCalls + 1; return {} end
+    _G.WorldMapFrame = { IsShown = function() return false end }
+    _G.BattlefieldMapFrame = { IsShown = function() return false end }
+    _G.Minimap = { IsShown = function() return false end }
+    ml.objectiveAreas = { { questID = 1, outline = { { x = 0, y = 0 }, { x = 1, y = 0 }, { x = 0, y = 1 } } } }
+    ml.isTravelPhase = false
+    ml._areaTooltipActive = false
+    ml._idleTipCX = nil
+    ml:UpdateAreaTooltip()
+    local afterFirst = fociCalls
+    ml:UpdateAreaTooltip()
+    ml:UpdateAreaTooltip()
+    assertEq(fociCalls, afterFirst, "234.5a: stationary cursor must skip repeated map/minimap tooltip probes")
+    _G.GetCursorPosition, _G.GetMouseFoci, _G.WorldMapFrame, _G.BattlefieldMapFrame, _G.Minimap = savedGetCursor, savedGetFoci, savedWM234, savedBFM234, savedMM234
+    ml.objectiveAreas, ml.isTravelPhase, ml._areaTooltipActive = savedAreas234, savedTravel234, savedTipAct234
+    ml._idleTipCX, ml._idleTipCY, ml._idleTipRev, ml._idleTipPx, ml._idleTipPy = savedIdleCX, savedIdleCY, savedIdleRev, savedIdlePx, savedIdlePy
+
+    local g234 = qg:New()
+    for qid = 1, 600 do
+        g234:AddQuestRecord({
+            questID = 98000 + qid,
+            name = "PerfQ " .. qid,
+            minLevel = 1,
+            questLevel = 2,
+            starters = { { uiMapID = 1429, mapX = 42, mapY = 65 } },
+            finishers = { { uiMapID = 1429, mapX = 42, mapY = 65 } },
+        })
+    end
+    local yields234 = 0
+    lc:Collapse(g234, snap234, { yieldFn = function() yields234 = yields234 + 1 end })
+    local cachedRef = g234._sortedQuestIDs
+    assertTrue(type(cachedRef) == "table" and #cachedRef == 600, "234.5b: LiveCollapse must cache graph._sortedQuestIDs")
+    assertTrue(yields234 >= 2, "234.5c: LiveCollapse must invoke options.yieldFn cooperatively (got " .. tostring(yields234) .. ")")
+    lc:Collapse(g234, snap234, {})
+    assertTrue(g234._sortedQuestIDs == cachedRef, "234.5d: repeat LiveCollapse must reuse cached _sortedQuestIDs table")
+
+    _G.InCombatLockdown = savedInCombat234
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")
