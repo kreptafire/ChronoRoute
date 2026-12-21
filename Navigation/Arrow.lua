@@ -1033,6 +1033,7 @@ function Arrow:SetTarget(target)
         self.target.polylineCumRem = BuildPolylineCumRem(self.target.worldPolyline)
     end
     self._lastAreaEvalRev = nil
+    self._lastAreaEvalIndoors = nil
     self._lastAreaSuppressed = nil
     self._smoothedRelAngle = nil
     self._smoothedBearing = nil
@@ -1137,6 +1138,7 @@ function Arrow:Clear()
     self._overlaySmoothedBearing = nil
     self._overlayLastCell = nil
     self._lastAreaEvalRev = nil
+    self._lastAreaEvalIndoors = nil
     self._lastAreaSuppressed = nil
     self._smoothedRelAngle = nil
     self._smoothedBearing = nil
@@ -1277,10 +1279,12 @@ function Arrow:RefreshNow(elapsed, opts)
                     or livePos
                 if areaPos then
                     local rev = (ml and ml._revision) or 0
+                    local curIndoors = (_G.IsIndoors and _G.IsIndoors() == true) or false
                     local evalDx = self._lastAreaEvalX and IsSafeNumber(areaPos.x) and (areaPos.x - self._lastAreaEvalX) or 999
                     local evalDy = self._lastAreaEvalY and IsSafeNumber(areaPos.y) and (areaPos.y - self._lastAreaEvalY) or 999
                     local evalThreshSq = (areaPos.coordSpace == "map" and math.abs(areaPos.x or 0) <= 100 and math.abs(areaPos.y or 0) <= 100) and 0.0225 or 36
-                    if self._lastAreaEvalRev ~= rev or self._lastAreaSuppressed == nil or (evalDx * evalDx + evalDy * evalDy) >= evalThreshSq then
+                    if self._lastAreaEvalRev ~= rev or self._lastAreaEvalIndoors ~= curIndoors or self._lastAreaSuppressed == nil or (evalDx * evalDx + evalDy * evalDy) >= evalThreshSq then
+                        local prevSup = self._lastAreaSuppressed
                         local liveAreas = ml and ml.objectiveAreas
                         local areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, areaPos, CR.currentPlan.graph, liveAreas)
                         if areaRes and areaRes.suppress ~= nil then
@@ -1289,8 +1293,14 @@ function Arrow:RefreshNow(elapsed, opts)
                             self._lastAreaSuppressed = self.target.suppressed == true
                         end
                         self._lastAreaEvalRev = rev
+                        self._lastAreaEvalIndoors = curIndoors
                         self._lastAreaEvalX = areaPos.x
                         self._lastAreaEvalY = areaPos.y
+                        if fromTicker and prevSup ~= nil and prevSup ~= self._lastAreaSuppressed
+                            and CR.EventBus and CR.EventBus.SyncLiveAreaOverlap
+                        then
+                            CR.EventBus:SyncLiveAreaOverlap(areaPos)
+                        end
                     end
                 end
             end

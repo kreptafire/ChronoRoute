@@ -678,6 +678,9 @@ function CharacterAPI:GetHearthstoneReady()
 end
 
 function CharacterAPI:GetCorpsePosition(uiMapID, playerPos)
+    local deathPos = self._lastDeathPos
+        or (CR.Config and CR.Config.charDb and CR.Config.charDb.lastDeathPos)
+        or nil
     local di = _G.C_DeathInfo
     if di and type(di.GetCorpseMapPosition) == "function" then
         local candidates = {}
@@ -690,7 +693,7 @@ function CharacterAPI:GetCorpsePosition(uiMapID, playerPos)
         end
         addCand(uiMapID)
         addCand(self._lastAliveMapID)
-        addCand(self._lastDeathPos and self._lastDeathPos.uiMapID)
+        addCand(deathPos and deathPos.uiMapID)
         if _G.C_Map and type(_G.C_Map.GetMapInfo) == "function" then
             for i = 1, #candidates do
                 local okI, info = pcall(_G.C_Map.GetMapInfo, candidates[i])
@@ -709,8 +712,8 @@ function CharacterAPI:GetCorpsePosition(uiMapID, playerPos)
                     local instID = nil
                     if playerPos and playerPos.uiMapID == candMapID and IsSafeNumber(playerPos.instanceID) then
                         instID = playerPos.instanceID
-                    elseif self._lastDeathPos and self._lastDeathPos.uiMapID == candMapID and IsSafeNumber(self._lastDeathPos.instanceID) then
-                        instID = self._lastDeathPos.instanceID
+                    elseif deathPos and deathPos.uiMapID == candMapID and IsSafeNumber(deathPos.instanceID) then
+                        instID = deathPos.instanceID
                     else
                         instID = (net and net.GetInstanceForMap and net:GetInstanceForMap(candMapID))
                             or (playerPos and playerPos.instanceID)
@@ -725,12 +728,30 @@ function CharacterAPI:GetCorpsePosition(uiMapID, playerPos)
                         mapY = cy * 100,
                         coordSpace = "map",
                     }
-                    if self._lastDeathPos and self._lastDeathPos.uiMapID == candMapID
-                        and self._lastDeathPos.coordSpace ~= "map"
-                        and IsSafeNumber(self._lastDeathPos.x) and IsSafeNumber(self._lastDeathPos.y)
-                    then
-                        out.worldX = self._lastDeathPos.x
-                        out.worldY = self._lastDeathPos.y
+                    if deathPos then
+                        local matchMap = (deathPos.uiMapID == candMapID)
+                        local matchNear = false
+                        if not matchMap and deathPos.instanceID == instID and net and net.ToWorldPos then
+                            local wd = net:ToWorldPos(deathPos)
+                            local wo = net:ToWorldPos(out)
+                            if wd and wo and IsSafeNumber(wd.x) and IsSafeNumber(wo.x) then
+                                local dx, dy = wd.x - wo.x, wd.y - wo.y
+                                matchNear = (dx * dx + dy * dy) <= (60 * 60)
+                            end
+                        end
+                        if matchMap or matchNear then
+                            if deathPos.coordSpace ~= "map" and IsSafeNumber(deathPos.x) and IsSafeNumber(deathPos.y) then
+                                out.worldX = deathPos.x
+                                out.worldY = deathPos.y
+                            elseif IsSafeNumber(deathPos.worldX) and IsSafeNumber(deathPos.worldY) then
+                                out.worldX = deathPos.worldX
+                                out.worldY = deathPos.worldY
+                            end
+                            if IsSafeNumber(deathPos.z) then out.z = deathPos.z end
+                            if type(deathPos.indoors) == "boolean" then out.indoors = deathPos.indoors end
+                            if type(deathPos.preferUnderground) == "boolean" then out.preferUnderground = deathPos.preferUnderground end
+                            if type(deathPos.subZone) == "string" and deathPos.subZone ~= "" then out.subZone = deathPos.subZone end
+                        end
                     end
                     return out
                 end
@@ -738,8 +759,8 @@ function CharacterAPI:GetCorpsePosition(uiMapID, playerPos)
         end
     end
 
-    if self._lastDeathPos then
-        return self._lastDeathPos
+    if deathPos then
+        return deathPos
     end
     local popupVisible = _G.StaticPopup_Visible and _G.StaticPopup_Visible("RECOVER_CORPSE") ~= nil
     if (self._corpseInRange == true or popupVisible) and playerPos then
@@ -818,8 +839,32 @@ function CharacterAPI:GetCharacterSnapshot()
         self._lastDeathPos = nil
         self._lastGraveyardPos = nil
         self._corpseInRange = false
+        if CR.Config and CR.Config.charDb and CR.Config.charDb.lastDeathPos ~= nil then
+            CR.Config.charDb.lastDeathPos = nil
+        end
     elseif isDead and not isGhost and pos then
-        self._lastDeathPos = pos
+        if not self._lastDeathPos then
+            local copy = {}
+            for k, v in pairs(pos) do copy[k] = v end
+            local ind = (_G.IsIndoors and _G.IsIndoors() == true) or false
+            copy.indoors = ind
+            copy.preferUnderground = ind
+            if _G.GetSubZoneText then
+                local sz = _G.GetSubZoneText()
+                if type(sz) == "string" and sz ~= "" then copy.subZone = sz end
+            end
+            local tp = CR.Navigation and CR.Navigation.TerrainPathfinder
+            if not IsSafeNumber(copy.z) and tp and tp.GetTrackedPlayerZ then
+                local net = CR.Navigation and CR.Navigation.TravelNetwork
+                local wp = (net and net.ToWorldPos and net:ToWorldPos(copy)) or copy
+                local dz = tp:GetTrackedPlayerZ(wp, (wp and wp.instanceID) or copy.instanceID or 1)
+                if IsSafeNumber(dz) then copy.z = dz end
+            end
+            self._lastDeathPos = copy
+            if CR.Config and CR.Config.charDb then
+                CR.Config.charDb.lastDeathPos = copy
+            end
+        end
     end
     local corpsePos = isGhost and self:GetCorpsePosition(pos and pos.uiMapID, pos) or nil
     local corpseInRange = (isGhost and ((self._corpseInRange == true) or (_G.StaticPopup_Visible and _G.StaticPopup_Visible("RECOVER_CORPSE") ~= nil))) or false

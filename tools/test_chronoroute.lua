@@ -37191,4 +37191,177 @@ do
     tp.activePath = savedActPath227
 end
 
+-- [Test 228] Indoor-to-outdoor cave-exit routing, near-wall cave corpse routing & 3D corpse persistence
+do
+    print("[Test 228] Cave-exit routing, near-wall cave corpse routing & 3D corpse persistence")
+    local cn = CR.ChronoNav
+    local cfg = CR.Config
+    local tp = CR.Navigation.TerrainPathfinder
+    local og = CR.Navigation.ObjectiveAreaGuidance
+    local dr = CR.Automation.DeathRouting
+    local cap = CR.Compat.CharacterAPI
+    local eb = CR.EventBus
+    local ml = CR.Navigation.MapLines
+    local net = CR.Navigation.TravelNetwork
+
+    local tilePath = [[C:\Users\mithun\.gemini\antigravity\brain\48afbd30-8bb3-405a-9f6e-c4fc85a85758\scratch\tile_31_50.bin]]
+    local hierPath = [[C:\Users\mithun\.gemini\antigravity\brain\48afbd30-8bb3-405a-9f6e-c4fc85a85758\scratch\hier_0.bin]]
+    local fTile = io.open(tilePath, "rb")
+    local fHier = io.open(hierPath, "rb")
+    if fTile and fHier and cn and cn.DecodeCNV3 and cn.DecodeCNH1 then
+        local tData = fTile:read("*a"); fTile:close()
+        local hData = fHier:read("*a"); fHier:close()
+        local savedGetTile = cn.GetTile
+        local savedGetHier = cn.GetHierarchy
+        local savedHasMapData = cn.HasMapData
+        local savedIsCached = cn.IsTileCached
+        local savedCRCN = CR.ChronoNav
+        local savedGCN = _G.ChronoNav
+        local t3150 = cn.DecodeCNV3(tData)
+        local hier0 = cn.DecodeCNH1(hData)
+        cn.GetTile = function(w, tx, ty) if w == 0 and tx == 31 and ty == 50 then return t3150 end return nil end
+        cn.GetHierarchy = function(w) if w == 0 then return hier0 end return nil end
+        cn.HasMapData = function(w) return w == 0 end
+        cn.IsTileCached = function(w, tx, ty) return w == 0 and tx == 31 and ty == 50 end
+        CR.ChronoNav = cn
+        _G.ChronoNav = cn
+
+        -- 228.1 Near-wall cave corpse routing at (40.05, 77.63)
+        local pCorpse = net:ToWorldPos({ uiMapID = 1429, x = 40.05, y = 77.63, coordSpace = "map" })
+        local pNorth = net:ToWorldPos({ uiMapID = 1429, x = 41.0, y = 74.0, coordSpace = "map" })
+        for _, tc in ipairs({
+            { label = "ug=true", z = nil, ug = true },
+            { label = "z=24.5", z = 24.5, ug = true },
+        }) do
+            local r = cn.Route(0, { x = pNorth.x, y = pNorth.y, indoors = false }, { x = pCorpse.x, y = pCorpse.y, z = tc.z, preferUnderground = tc.ug }, {})
+            assertEq(r.state, "ready", "228.1 " .. tc.label .. " route ready")
+            local e = r.path and r.path[#r.path]
+            assertTrue(e and e.z < 30.0,
+                "228.1 " .. tc.label .. " must route INTO Fargodeep Mine (got z=" .. tostring(e and e.z) .. ")")
+        end
+
+        -- 228.2 Indoor-to-outdoor cave-exit routing for Vial of Animal Blood
+        local pInMine = { uiMapID = 1429, instanceID = 0, x = 40.16, y = 78.23, mapX = 40.16, mapY = 78.23, coordSpace = "map", indoors = true, z = 24.5 }
+        local pOutForest = { uiMapID = 1429, instanceID = 0, x = 36.5, y = 81.5, mapX = 36.5, mapY = 81.5, coordSpace = "map", indoors = false }
+        local spHill = { uiMapID = 1429, instanceID = 0, x = 40.5, y = 78.5, mapX = 40.5, mapY = 78.5, coordSpace = "map" }
+        local spOut1 = { uiMapID = 1429, instanceID = 0, x = 36.5, y = 81.5, mapX = 36.5, mapY = 81.5, coordSpace = "map" }
+        local spOut2 = { uiMapID = 1429, instanceID = 0, x = 42.0, y = 74.0, mapX = 42.0, mapY = 74.0, coordSpace = "map" }
+        local outArea = {
+            questID = 99901,
+            center = spHill,
+            spawns = { spHill, spOut1, spOut2 },
+            radiusYards = 220,
+            isPrimary = true,
+        }
+        local nodeOut = { kind = "objective", questID = 99901, objectiveKind = "loot", locations = { spHill, spOut1, spOut2 } }
+        local gOut = { quests = { [99901] = { name = "An Enticing Offer" } } }
+
+        local resIn = og:Evaluate(nodeOut, pInMine, gOut, { outArea })
+        assertEq(resIn.suppress, false, "228.2a player inside mine must NOT suppress outdoor objective area")
+        assertEq(resIn.mode, "move_to_area", "228.2b player inside mine must be move_to_area")
+        assertEq(resIn.isOutdoorExit, true, "228.2c result must flag isOutdoorExit=true")
+        assertEq(resIn.target and resIn.target.preferUnderground, false, "228.2d exit target must set preferUnderground=false")
+
+        local wIn = net:ToWorldPos(pInMine)
+        local wExit = net:ToWorldPos(resIn.target)
+        local rExit = cn.Route(0, { x = wIn.x, y = wIn.y, z = 24.5, indoors = true }, { x = wExit.x, y = wExit.y, z = resIn.target.z, preferUnderground = false }, {})
+        assertEq(rExit.state, "ready", "228.2e cave exit route ready")
+        assertTrue(rExit.path and #rExit.path >= 2, "228.2f cave exit route has waypoints")
+
+        -- Outside the mine inside same outdoor area -> suppresses!
+        local resOut = og:Evaluate(nodeOut, pOutForest, gOut, { outArea })
+        assertEq(resOut.suppress, true, "228.2g player outdoors inside outdoor area must suppress")
+        assertEq(resOut.mode, "in_area", "228.2h player outdoors inside outdoor area must be in_area")
+
+        -- Same-cave indoor quest still suppresses when player is inside mine!
+        local spNimsy = { uiMapID = 1429, instanceID = 0, x = 41.62, y = 79.9, mapX = 41.62, mapY = 79.9, coordSpace = "map", indoors = true, z = 6.0 }
+        local caveArea = { questID = 91775, center = spNimsy, spawns = { spNimsy }, radiusYards = 120, isPrimary = true }
+        local pInMineLow = { uiMapID = 1429, instanceID = 0, x = 41.5, y = 79.8, mapX = 41.5, mapY = 79.8, coordSpace = "map", indoors = true, z = 6.0 }
+        local resCave = og:Evaluate({ kind = "objective", questID = 91775, objectiveKind = "loot", locations = { spNimsy } }, pInMineLow, { quests = { [91775] = { name = "Book Return" } } }, { caveArea })
+        assertEq(resCave.suppress, true, "228.2i same-cave indoor quest must still suppress inside mine")
+
+        cn.GetTile = savedGetTile
+        cn.GetHierarchy = savedGetHier
+        cn.HasMapData = savedHasMapData
+        cn.IsTileCached = savedIsCached
+        CR.ChronoNav = savedCRCN
+        _G.ChronoNav = savedGCN
+    else
+        if fTile then fTile:close() end
+        if fHier then fHier:close() end
+    end
+
+    -- 228.3 3D Corpse Pos persistence & DeathRouting vertical Z guard
+    cfg:Init()
+    local savedDeathMem = cap._lastDeathPos
+    local savedDeathChar = cfg.charDb.lastDeathPos
+    local savedDI = _G.C_DeathInfo
+    local savedInd228 = _G.IsIndoors
+    local savedSZ228 = _G.GetSubZoneText
+    local savedTrackZ228 = tp._trackedZ
+
+    _G.IsIndoors = function() return true end
+    _G.GetSubZoneText = function() return "Fargodeep Mine" end
+    tp._trackedZ = { inst = 0, x = -9736.4, y = 145.4, z = 24.5, indoors = true, t = (_G.GetTime and _G.GetTime()) or 0 }
+    local deathCopy = { uiMapID = 1429, instanceID = 0, x = 40.05, y = 77.63, mapX = 40.05, mapY = 77.63, coordSpace = "map", z = 24.5, indoors = true, preferUnderground = true, subZone = "Fargodeep Mine" }
+    cap._lastDeathPos = nil
+    cfg.charDb.lastDeathPos = deathCopy -- simulates /reload while ghost
+    _G.C_DeathInfo = {
+        GetCorpseMapPosition = function()
+            return { GetXY = function() return 0.4005, 0.7763 end }
+        end,
+    }
+    local cPos = cap:GetCorpsePosition(1429, { uiMapID = 1429, instanceID = 0, x = 40.05, y = 77.63, coordSpace = "map" })
+    assertTrue(cPos ~= nil and cPos.z ~= nil and math.abs(cPos.z - 24.5) < 0.2, "228.3a GetCorpsePosition preserves persisted 3D z")
+    assertEq(cPos.indoors, true, "228.3b GetCorpsePosition preserves indoors=true")
+    assertEq(cPos.preferUnderground, true, "228.3c GetCorpsePosition preserves preferUnderground=true")
+
+    local dNodeFar = dr:EvaluateDeath({
+        isDeadOrGhost = true, isGhost = true, isDead = false, corpseInRange = false,
+        position = { uiMapID = 1429, instanceID = 0, x = 40.05, y = 77.63, z = 55.4, coordSpace = "map" },
+        corpsePos = cPos, level = 8,
+    }, { orderedNodes = {} })
+    assertTrue(dNodeFar and dNodeFar.reason ~= "at_corpse", "228.3d ghost 30 yd above corpse without popup must NOT be at_corpse")
+
+    local dNodePopup = dr:EvaluateDeath({
+        isDeadOrGhost = true, isGhost = true, isDead = false, corpseInRange = true,
+        position = { uiMapID = 1429, instanceID = 0, x = 40.05, y = 77.63, z = 55.4, coordSpace = "map" },
+        corpsePos = cPos, level = 8,
+    }, { orderedNodes = {} })
+    assertEq(dNodePopup and dNodePopup.reason, "at_corpse", "228.3e corpseInRange popup must trigger at_corpse")
+
+    -- 228.4 EventBus:SyncLiveAreaOverlap triggers DispatchPlan on suppression flip
+    local savedSup228 = ml.suppressed
+    local savedLastArea228 = CR.lastAreaRes
+    local savedPlan228 = CR.currentPlan
+    local savedSnap228 = CR.lastSnapshot
+    local savedDispatch228 = eb.DispatchPlan
+    local savedEval228 = og.Evaluate
+    local dispatched228 = 0
+    eb.DispatchPlan = function() dispatched228 = dispatched228 + 1 end
+    og.Evaluate = function() return { mode = "in_area", suppress = true } end
+    ml.suppressed = false
+    CR.lastAreaRes = { mode = "move_to_area", suppress = false }
+    local plan228 = { orderedNodes = { { kind = "objective", questID = 99901 } }, graph = { quests = {} } }
+    CR.currentPlan = plan228
+    CR.lastSnapshot = { position = { uiMapID = 1429, x = 36.5, y = 81.5, coordSpace = "map" } }
+    local didFlip = eb:SyncLiveAreaOverlap({ uiMapID = 1429, x = 36.5, y = 81.5, coordSpace = "map" })
+    assertEq(didFlip, true, "228.4a SyncLiveAreaOverlap returns true on suppression flip")
+    assertEq(dispatched228, 1, "228.4b SyncLiveAreaOverlap must call DispatchPlan when suppression flips")
+
+    -- Restore
+    ml.suppressed = savedSup228
+    CR.lastAreaRes = savedLastArea228
+    CR.currentPlan = savedPlan228
+    CR.lastSnapshot = savedSnap228
+    eb.DispatchPlan = savedDispatch228
+    og.Evaluate = savedEval228
+    cap._lastDeathPos = savedDeathMem
+    cfg.charDb.lastDeathPos = savedDeathChar
+    _G.C_DeathInfo = savedDI
+    _G.IsIndoors = savedInd228
+    _G.GetSubZoneText = savedSZ228
+    tp._trackedZ = savedTrackZ228
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

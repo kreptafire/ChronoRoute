@@ -680,12 +680,20 @@ function EventBus:SyncLiveAreaOverlap(pos, opts)
         snap.position = pos
     end
     local liveAreas = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.objectiveAreas
+    local prevSuppress = (CR.lastAreaRes and CR.lastAreaRes.suppress)
     local areaRes = CR.lastAreaRes
     if first.kind == "objective" and CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
         and CR.Navigation.ObjectiveAreaGuidance.Evaluate and snap.position
     then
         areaRes = CR.Navigation.ObjectiveAreaGuidance:Evaluate(first, snap.position, plan.graph, liveAreas, snap)
         CR.lastAreaRes = areaRes
+        local nextSuppress = (areaRes and areaRes.suppress == true)
+        if prevSuppress ~= nil and prevSuppress ~= nextSuppress then
+            self._lastOverlapPlan = plan
+            self._lastOverlapGroupSig = ComputeOverlapGroupSignature(plan, snap, areaRes)
+            self:DispatchPlan(plan, snap, { skipWatchSync = true })
+            return true
+        end
     end
     if self:TrySwitchToEnteredQuestArea(plan, snap, areaRes) then
         return true
@@ -6705,13 +6713,40 @@ function EventBus:EnsureEventFrame()
             if CR.Compat and CR.Compat.CharacterAPI then
                 local pos = CR.Compat.CharacterAPI:GetPosition()
                 if pos then
-                    CR.Compat.CharacterAPI._lastDeathPos = pos
+                    local copy = {}
+                    for k, v in pairs(pos) do copy[k] = v end
+                    local ind = (_G.IsIndoors and _G.IsIndoors() == true) or false
+                    copy.indoors = ind
+                    copy.preferUnderground = ind
+                    if _G.GetSubZoneText then
+                        local sz = _G.GetSubZoneText()
+                        if type(sz) == "string" and sz ~= "" then copy.subZone = sz end
+                    end
+                    local tp = CR.Navigation and CR.Navigation.TerrainPathfinder
+                    if tp then
+                        local pz = nil
+                        if tp.UpdateTrackedPlayerZ then pz = tp:UpdateTrackedPlayerZ(copy) end
+                        if type(pz) ~= "number" and tp.GetTrackedPlayerZ then
+                            local net = CR.Navigation and CR.Navigation.TravelNetwork
+                            local wp = (net and net.ToWorldPos and net:ToWorldPos(copy)) or copy
+                            pz = tp:GetTrackedPlayerZ(wp, (wp and wp.instanceID) or copy.instanceID or 1)
+                        end
+                        if type(pz) == "number" then copy.z = pz end
+                    end
+                    CR.Compat.CharacterAPI._lastDeathPos = copy
+                    if CR.Config and CR.Config.Init then CR.Config:Init() end
+                    if CR.Config and CR.Config.charDb then
+                        CR.Config.charDb.lastDeathPos = copy
+                    end
                 end
                 CR.Compat.CharacterAPI._corpseInRange = false
             end
             EventBus:MarkDirty(event, true)
             return
         elseif event == "PLAYER_ALIVE" then
+            if CR.Navigation and CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.ResetTrackedPlayerZ then
+                CR.Navigation.TerrainPathfinder:ResetTrackedPlayerZ()
+            end
             if CR.Compat and CR.Compat.CharacterAPI then
                 if _G.UnitIsGhost and _G.UnitIsGhost("player") == true then
                     CR.Compat.CharacterAPI._lastGraveyardPos = CR.Compat.CharacterAPI:GetPosition()
@@ -6731,16 +6766,25 @@ function EventBus:EnsureEventFrame()
                     CR.Compat.CharacterAPI._lastDeathPos = nil
                     CR.Compat.CharacterAPI._lastGraveyardPos = nil
                     CR.Compat.CharacterAPI._corpseInRange = false
+                    if CR.Config and CR.Config.charDb then
+                        CR.Config.charDb.lastDeathPos = nil
+                    end
                 end
             end
             EventBus:MarkDirty(event, true)
             return
         elseif event == "PLAYER_UNGHOST" then
             EventBus._ghostSettleSeq = (EventBus._ghostSettleSeq or 0) + 1
+            if CR.Navigation and CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.ResetTrackedPlayerZ then
+                CR.Navigation.TerrainPathfinder:ResetTrackedPlayerZ()
+            end
             if CR.Compat and CR.Compat.CharacterAPI then
                 CR.Compat.CharacterAPI._lastDeathPos = nil
                 CR.Compat.CharacterAPI._lastGraveyardPos = nil
                 CR.Compat.CharacterAPI._corpseInRange = false
+            end
+            if CR.Config and CR.Config.charDb then
+                CR.Config.charDb.lastDeathPos = nil
             end
             EventBus:MarkDirty(event, true)
             return

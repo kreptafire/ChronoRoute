@@ -313,7 +313,21 @@ function DeathRouting:EvaluateDeath(snapshot, plan, oracle)
     local corpseSameInst = corpsePos and (sameMap or not posInst or not corpseInst or posInst == corpseInst)
     local corpseDist = (pos and corpseSameInst) and PlanarDistYards(pos, corpsePos) or math.huge
 
-    if atCorpsePopup or (corpseDist <= self.AT_CORPSE_RADIUS_YARDS) then
+    local corpseVertSep = false
+    if not atCorpsePopup and corpseDist <= self.AT_CORPSE_RADIUS_YARDS and pos and corpsePos and type(corpsePos.z) == "number" then
+        local tp = CR.Navigation and CR.Navigation.TerrainPathfinder
+        local pZ = (type(pos.z) == "number" and pos.z) or nil
+        if pZ == nil and tp and tp.GetTrackedPlayerZ then
+            local net = CR.Navigation and CR.Navigation.TravelNetwork
+            local wPos = (net and net.ToWorldPos and net:ToWorldPos(pos)) or pos
+            pZ = tp:GetTrackedPlayerZ(wPos, (wPos and wPos.instanceID) or pos.instanceID or 1)
+        end
+        if type(pZ) == "number" and math.abs(pZ - corpsePos.z) >= 12.0 then
+            corpseVertSep = true
+        end
+    end
+
+    if atCorpsePopup or (corpseDist <= self.AT_CORPSE_RADIUS_YARDS and not corpseVertSep) then
         local targetPos = corpsePos or pos
         return {
             id = "death:corpse_run",

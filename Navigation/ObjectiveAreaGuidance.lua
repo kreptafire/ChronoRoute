@@ -178,7 +178,155 @@ function Guidance:IsPointInArea(pos, area)
     return false
 end
 
-local function HasVerticalZSeparation(playerPos, targetPos, threshold)
+local function ResolvePlayerIndoors(playerPos)
+    if playerPos and type(playerPos.indoors) == "boolean" then
+        return playerPos.indoors
+    end
+    if _G.IsIndoors then
+        return _G.IsIndoors() == true
+    end
+    return false
+end
+
+local function InspectPointVerticality(pt)
+    if not pt then return nil end
+    local cn = CR.ChronoNav or _G.ChronoNav
+    if not cn or type(cn.InspectVerticalLayers) ~= "function" then return nil end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local w = (net and net.ToWorldPos and net:ToWorldPos(pt)) or pt
+    if not w or type(w.x) ~= "number" or type(w.y) ~= "number" then return nil end
+    local inst = w.instanceID or pt.instanceID or 0
+    return cn.InspectVerticalLayers(inst, w.x, w.y, true)
+end
+
+local function ClassifyAreaVerticality(area)
+    if type(area) ~= "table" then return nil end
+    if area._vertClass ~= nil then
+        return area._vertClass ~= false and area._vertClass or nil
+    end
+    local samples = {}
+    local spawns = area.spawns
+    if type(spawns) == "table" and #spawns > 0 then
+        local n = #spawns
+        local step = math.max(1, math.floor(n / 10))
+        local count = 0
+        for i = 1, n, step do
+            samples[#samples + 1] = spawns[i]
+            count = count + 1
+            if count >= 10 then break end
+        end
+    elseif area.center then
+        samples[1] = area.center
+    end
+    local outdoorCount, wmoCount = 0, 0
+    local hasAnyWmoUnder = false
+    local sampleWmoZ, sampleGroundZ = nil, nil
+    local probedAny = false
+    for _, sp in ipairs(samples) do
+        local info = InspectPointVerticality(sp)
+        if info then
+            probedAny = true
+            if info.pureOutdoor then
+                outdoorCount = outdoorCount + 1
+                if sampleGroundZ == nil and info.groundZ ~= nil then sampleGroundZ = info.groundZ end
+            elseif info.hasWmoUnder then
+                wmoCount = wmoCount + 1
+                hasAnyWmoUnder = true
+                if sampleWmoZ == nil then sampleWmoZ = info.highestWmoZ or info.lowestWmoZ end
+                if sampleGroundZ == nil and info.groundZ ~= nil then sampleGroundZ = info.groundZ end
+            elseif info.hasWmo then
+                wmoCount = wmoCount + 1
+                if sampleWmoZ == nil then sampleWmoZ = info.highestWmoZ or info.lowestWmoZ end
+            elseif info.hasGround then
+                outdoorCount = outdoorCount + 1
+                if sampleGroundZ == nil and info.groundZ ~= nil then sampleGroundZ = info.groundZ end
+            end
+        elseif type(sp) == "table" and type(sp.indoors) == "boolean" then
+            probedAny = true
+            if sp.indoors == false then
+                outdoorCount = outdoorCount + 1
+                if sampleGroundZ == nil and type(sp.z) == "number" then sampleGroundZ = sp.z end
+            else
+                wmoCount = wmoCount + 1
+                hasAnyWmoUnder = true
+                if sampleWmoZ == nil and type(sp.z) == "number" then sampleWmoZ = sp.z end
+            end
+        end
+    end
+    if not probedAny or (outdoorCount + wmoCount) == 0 then
+        return nil
+    end
+    local isOutdoorArea = (outdoorCount > 0 and outdoorCount >= wmoCount)
+    local isCaveArea = (wmoCount > outdoorCount and hasAnyWmoUnder == true)
+    local vc = {
+        isOutdoorArea = isOutdoorArea,
+        isCaveArea = isCaveArea,
+        outdoorCount = outdoorCount,
+        wmoCount = wmoCount,
+        preferUnderground = isOutdoorArea and false or (isCaveArea and true or nil),
+        targetZ = isCaveArea and sampleWmoZ or (isOutdoorArea and sampleGroundZ or nil),
+    }
+    area._vertClass = vc
+    area.isOutdoorArea = isOutdoorArea
+    area.isCaveArea = isCaveArea
+    area.preferUnderground = vc.preferUnderground
+    return vc
+end
+
+local function SelectOutdoorExitTarget(area, playerPos)
+    if not area then return nil end
+    local spawns = area.spawns
+    local bestSp, bestInfo, bestDist = nil, nil, math.huge
+    if type(spawns) == "table" and #spawns > 0 then
+        for _, sp in ipairs(spawns) do
+            local info = InspectPointVerticality(sp)
+            local isPureOut = (info and info.pureOutdoor == true) or (not info and sp.indoors == false)
+            if isPureOut then
+                local d = playerPos and PlanarDist(playerPos, sp) or 0
+                if d < bestDist then
+                    bestDist = d
+                    bestSp = sp
+                    bestInfo = info
+                end
+            end
+        end
+    end
+    if bestSp then
+        return {
+            instanceID = bestSp.instanceID,
+            uiMapID = bestSp.uiMapID,
+            x = bestSp.x,
+            y = bestSp.y,
+            mapX = bestSp.mapX,
+            mapY = bestSp.mapY,
+            coordSpace = bestSp.coordSpace,
+            _isWorld = bestSp._isWorld,
+            z = (bestInfo and bestInfo.groundZ) or bestSp.z,
+            preferUnderground = false,
+            npcID = bestSp.npcID,
+        }
+    end
+    local fb = area.steerTarget or area.center
+    if fb then
+        local fbInfo = InspectPointVerticality(fb)
+        return {
+            instanceID = fb.instanceID,
+            uiMapID = fb.uiMapID,
+            x = fb.x,
+            y = fb.y,
+            mapX = fb.mapX,
+            mapY = fb.mapY,
+            coordSpace = fb.coordSpace,
+            _isWorld = fb._isWorld,
+            z = (fbInfo and fbInfo.groundZ) or fb.z,
+            preferUnderground = false,
+            npcID = fb.npcID,
+        }
+    end
+    return nil
+end
+
+local function HasVerticalZSeparation(playerPos, targetPos, threshold, area)
     if not playerPos or not targetPos then return false end
     local net = CR.Navigation and CR.Navigation.TravelNetwork
     local tp = CR.Navigation and CR.Navigation.TerrainPathfinder
@@ -207,6 +355,12 @@ local function HasVerticalZSeparation(playerPos, targetPos, threshold)
         local obsZ = CR.Config:LookupObservedTargetZ(inst, wt.x, wt.y, targetPos.npcID, targetPos.questID)
         if type(obsZ) == "number" then
             tZ = obsZ
+        end
+    end
+    if tZ == nil and area then
+        local vc = ClassifyAreaVerticality(area)
+        if vc and type(vc.targetZ) == "number" then
+            tZ = vc.targetZ
         end
     end
     if type(tZ) ~= "number" then return false end
@@ -296,15 +450,34 @@ function Guidance:Evaluate(activeNode, playerPos, graph, objectiveAreas, snapsho
     end
 
     local isInteract = (activeNode.objectiveKind == "interact" or activeNode.objectiveKind == "object")
+    local playerIndoors = ResolvePlayerIndoors(playerPos)
     if type(objectiveAreas) == "table" and #objectiveAreas > 0 then
         for _, area in ipairs(objectiveAreas) do
             if self:IsPointInArea(playerPos, area) then
                 local areaTarget = area.nativePOITarget or area.steerTarget or area.center or (activeNode.locations and activeNode.locations[1])
-                if HasVerticalZSeparation(playerPos, areaTarget, 12.0) then
+                local vc = ClassifyAreaVerticality(area)
+                if playerIndoors == true and vc and vc.isOutdoorArea == true then
+                    local exitTarget = SelectOutdoorExitTarget(area, playerPos) or areaTarget
                     return {
                         mode = "move_to_area",
                         suppress = false,
-                        target = areaTarget,
+                        target = exitTarget,
+                        questName = qName,
+                        label = "Exit cave — " .. qName,
+                        isOutdoorExit = true,
+                    }
+                end
+                if HasVerticalZSeparation(playerPos, areaTarget, 12.0, area) then
+                    local caveTgt = areaTarget
+                    if vc and vc.isCaveArea and type(areaTarget) == "table" and areaTarget.preferUnderground == nil then
+                        caveTgt = {}
+                        for k, v in pairs(areaTarget) do caveTgt[k] = v end
+                        caveTgt.preferUnderground = true
+                    end
+                    return {
+                        mode = "move_to_area",
+                        suppress = false,
+                        target = caveTgt,
                         questName = qName,
                         label = "Enter cave / go to: " .. qName,
                         isFocalPOI = area.isFocalPOI == true or nil,
@@ -344,6 +517,18 @@ function Guidance:Evaluate(activeNode, playerPos, graph, objectiveAreas, snapsho
         end
         local tgt = objectiveAreas[1] and (objectiveAreas[1].steerTarget or objectiveAreas[1].center)
         if tgt and (objectiveAreas[1].fromNativePOI == true or not isInteract) then
+            local vc1 = ClassifyAreaVerticality(objectiveAreas[1])
+            if playerIndoors == true and vc1 and vc1.isOutdoorArea == true then
+                local exitTgt = SelectOutdoorExitTarget(objectiveAreas[1], playerPos) or tgt
+                return {
+                    mode = "move_to_area",
+                    suppress = false,
+                    target = exitTgt,
+                    questName = qName,
+                    label = "Exit cave — " .. qName,
+                    isOutdoorExit = true,
+                }
+            end
             return {
                 mode = "move_to_area",
                 suppress = false,
@@ -404,8 +589,13 @@ function Guidance:Evaluate(activeNode, playerPos, graph, objectiveAreas, snapsho
     self._lastQuestID = qID
     self._lastTargetKey = LocKey(chosenLoc)
 
+    local locVertInfo = (playerIndoors == true and chosenLoc) and InspectPointVerticality(chosenLoc) or nil
+    local locIsOutdoor = (playerIndoors == true and chosenLoc)
+        and ((locVertInfo and locVertInfo.pureOutdoor == true) or (not locVertInfo and chosenLoc.indoors == false))
+        or false
+
     if isInteract and chosenLoc then
-        if chosenDist <= self.OBJECT_ARRIVAL_RADIUS and not HasVerticalZSeparation(playerPos, chosenLoc, 12.0) then
+        if chosenDist <= self.OBJECT_ARRIVAL_RADIUS and not locIsOutdoor and not HasVerticalZSeparation(playerPos, chosenLoc, 12.0) then
             return {
                 mode = "in_area",
                 suppress = true,
@@ -414,18 +604,26 @@ function Guidance:Evaluate(activeNode, playerPos, graph, objectiveAreas, snapsho
                 label = "Interact here: " .. qName,
             }
         elseif chosenDist <= self.OBJECT_NEARBY_RADIUS or #locs > 1 then
+            local dtgt = chosenLoc
+            if locIsOutdoor then
+                dtgt = {}
+                for k, v in pairs(chosenLoc) do dtgt[k] = v end
+                dtgt.z = (locVertInfo and locVertInfo.groundZ) or dtgt.z
+                dtgt.preferUnderground = false
+            end
             return {
                 mode = "direct_object",
                 suppress = false,
-                target = chosenLoc,
+                target = dtgt,
                 questName = qName,
-                label = "Pick up / Interact: " .. qName,
+                label = locIsOutdoor and ("Exit cave — " .. qName) or ("Pick up / Interact: " .. qName),
+                isOutdoorExit = locIsOutdoor or nil,
             }
         end
     end
 
     local areaRadius = (#locs == 1) and self.FALLBACK_AREA_RADIUS or self.AREA_SPAWN_RADIUS
-    if chosenDist <= areaRadius and not HasVerticalZSeparation(playerPos, chosenLoc, 12.0) then
+    if chosenDist <= areaRadius and not locIsOutdoor and not HasVerticalZSeparation(playerPos, chosenLoc, 12.0) then
         return {
             mode = "in_area",
             suppress = true,
@@ -435,12 +633,20 @@ function Guidance:Evaluate(activeNode, playerPos, graph, objectiveAreas, snapsho
         }
     end
 
+    local outTgt = chosenLoc
+    if locIsOutdoor then
+        outTgt = {}
+        for k, v in pairs(chosenLoc) do outTgt[k] = v end
+        outTgt.z = (locVertInfo and locVertInfo.groundZ) or outTgt.z
+        outTgt.preferUnderground = false
+    end
     return {
         mode = "move_to_area",
         suppress = false,
-        target = chosenLoc,
+        target = outTgt,
         questName = qName,
-        label = "Next Area: " .. qName,
+        label = locIsOutdoor and ("Exit cave — " .. qName) or ("Next Area: " .. qName),
+        isOutdoorExit = locIsOutdoor or nil,
     }
 end
 

@@ -1788,6 +1788,14 @@ local function filterGoalLayers(gLayers, gTile, sTile, sPoly, sz, fromIndoors, p
             filtered[#filtered + 1] = layer
         elseif fromIndoors == true and abs(layer.z - sz) <= 12.0 and layer.edgeDist <= 12.0 then
             filtered[#filtered + 1] = layer
+        elseif preferUnderground == true and (
+            (layer.edgeDist <= 8.0 and gTile.pArea and gTile.pArea[layer.poly] == AREA_ROAD)
+            or layer.edgeDist <= 4.0
+        ) then
+            local cid = compId and compId[layer.poly]
+            if cid and ((compMain and compMain[cid]) or (compPortals and (compPortals[cid] or 0) > 0) or (sCompId and cid == sCompId)) then
+                filtered[#filtered + 1] = layer
+            end
         end
     end
     if #filtered > 1 and gTile.pArea then
@@ -1814,35 +1822,38 @@ local function filterGoalLayers(gLayers, gTile, sTile, sPoly, sz, fromIndoors, p
         end
     end
     if #filtered > 1 and gTile.pArea then
+        local lowestZ, highestZ = huge, -huge
         local lowestWmoZ = huge
         local highestGroundZ = -huge
         for li = 1, #filtered do
             local layer = filtered[li]
-            if layer.inside then
-                local a = gTile.pArea[layer.poly]
-                if a == AREA_ROAD and layer.z < lowestWmoZ then
+            local a = gTile.pArea[layer.poly]
+            if layer.inside or (a == AREA_ROAD and layer.edgeDist <= 8.0) or layer.edgeDist <= 4.0 then
+                if layer.z < lowestZ then lowestZ = layer.z end
+                if layer.z > highestZ then highestZ = layer.z end
+                if layer.inside and a == AREA_ROAD and layer.z < lowestWmoZ then
                     lowestWmoZ = layer.z
-                elseif (a == AREA_GROUND or a == AREA_ROUGH) and layer.z > highestGroundZ then
+                elseif layer.inside and (a == AREA_GROUND or a == AREA_ROUGH) and layer.z > highestGroundZ then
                     highestGroundZ = layer.z
                 end
             end
         end
-        if preferUnderground == true and lowestWmoZ < huge then
+        local stackedGap = (lowestZ < huge and highestZ > -huge) and (highestZ - lowestZ) or 0
+        if preferUnderground == true and stackedGap >= 8.0 then
             local ugOnly = {}
             for li = 1, #filtered do
                 local layer = filtered[li]
                 local a = gTile.pArea[layer.poly]
-                if not ((a == AREA_GROUND or a == AREA_ROUGH) and layer.z >= lowestWmoZ + 8.0) then
+                if not ((a == AREA_GROUND or a == AREA_ROUGH) and layer.z >= lowestZ + 8.0) then
                     ugOnly[#ugOnly + 1] = layer
                 end
             end
             if #ugOnly > 0 then filtered = ugOnly end
-        elseif preferUnderground == false and lowestWmoZ < huge and highestGroundZ >= lowestWmoZ + 12.0 then
+        elseif preferUnderground == false and stackedGap >= 12.0 and highestGroundZ > -huge then
             local outOnly = {}
             for li = 1, #filtered do
                 local layer = filtered[li]
-                local a = gTile.pArea[layer.poly]
-                if not (a == AREA_ROAD and layer.z <= highestGroundZ - 12.0) then
+                if not (layer.z <= highestGroundZ - 12.0) then
                     outOnly[#outOnly + 1] = layer
                 end
             end
@@ -1860,6 +1871,60 @@ local function filterGoalLayers(gLayers, gTile, sTile, sPoly, sz, fromIndoors, p
         end
     end
     return (#filtered > 0) and filtered or gLayers
+end
+
+function ChronoNav.InspectVerticalLayers(world, x, y, cachedOnly)
+    if type(world) ~= "number" or type(x) ~= "number" or type(y) ~= "number" then
+        return nil
+    end
+    local tx, ty = ChronoNav.WorldToTile(x, y)
+    if cachedOnly ~= false and ChronoNav.IsTileCached and not ChronoNav.IsTileCached(world, tx, ty) then
+        return nil
+    end
+    local tile = ChronoNav.GetTile(world, tx, ty)
+    if not tile then return nil end
+    local layers = findVerticalLayerPolys(tile, x, y, 12.0, 5.0, ChronoNav._activeHier)
+    if not layers or #layers == 0 then return nil end
+    local pArea = tile.pArea
+    local lowestWmoZ, highestWmoZ = huge, -huge
+    local lowestGroundZ, highestGroundZ = huge, -huge
+    local lowestAnyZ, highestAnyZ = huge, -huge
+    local nInsideLayers = 0
+    local nNearLayers = 0
+    for li = 1, #layers do
+        local layer = layers[li]
+        local a = pArea and pArea[layer.poly]
+        if layer.inside or layer.edgeDist <= 4.0 then
+            nNearLayers = nNearLayers + 1
+            if layer.z < lowestAnyZ then lowestAnyZ = layer.z end
+            if layer.z > highestAnyZ then highestAnyZ = layer.z end
+        end
+        if layer.inside then
+            nInsideLayers = nInsideLayers + 1
+        end
+        if a == AREA_ROAD and (layer.inside or layer.edgeDist <= 8.0) then
+            if layer.z < lowestWmoZ then lowestWmoZ = layer.z end
+            if layer.z > highestWmoZ then highestWmoZ = layer.z end
+        elseif layer.inside and (a == AREA_GROUND or a == AREA_ROUGH) then
+            if layer.z < lowestGroundZ then lowestGroundZ = layer.z end
+            if layer.z > highestGroundZ then highestGroundZ = layer.z end
+        end
+    end
+    local hasWmo = (lowestWmoZ < huge)
+    local hasGround = (highestGroundZ > -huge)
+    local stackedCave = (nInsideLayers >= 2 or nNearLayers >= 2 or hasWmo) and hasGround and lowestAnyZ < huge and ((highestAnyZ - lowestAnyZ) >= 12.0)
+    local hasWmoUnder = (hasWmo and hasGround and ((highestGroundZ - lowestWmoZ) >= 12.0)) or stackedCave
+    local pureOutdoor = (not hasWmo) and (not stackedCave) and hasGround
+    return {
+        hasWmo = hasWmo or stackedCave,
+        hasGround = hasGround,
+        hasWmoUnder = hasWmoUnder,
+        pureOutdoor = pureOutdoor,
+        lowestWmoZ = (hasWmo and lowestWmoZ) or (stackedCave and lowestAnyZ) or nil,
+        highestWmoZ = (hasWmo and highestWmoZ) or (stackedCave and lowestAnyZ) or nil,
+        groundZ = hasGround and highestGroundZ or nil,
+        nLayers = #layers,
+    }
 end
 
 function ChronoNav.Route(world, from, to, options, work)

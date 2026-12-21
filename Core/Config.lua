@@ -102,6 +102,7 @@ Config.CHAR_DEFAULTS = {
     timedQuests = {},
     sessionState = nil,
     completedRepeatableQuests = {},
+    lastDeathPos = nil,
 }
 
 Config.CHAR_SCOPED_KEYS = {
