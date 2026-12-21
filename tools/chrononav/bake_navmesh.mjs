@@ -13,6 +13,7 @@ import { Worker, isMainThread, parentPort, workerData } from "node:worker_thread
 import { fileURLToPath } from "node:url";
 import {
     init as initRecast,
+    Raw,
     Recast,
     RecastBuildContext,
     FloatArray,
@@ -40,7 +41,7 @@ import {
     buildPolyMesh,
 } from "recast-navigation";
 import { openCasc } from "./casc.mjs";
-import { loadMaps } from "./db2.mjs";
+import { loadMaps, loadGroundEffects } from "./db2.mjs";
 import {
     parseWdt,
     extractAdtTile,
@@ -55,11 +56,16 @@ import {
     AREA_ROUGH,
     AREA_SHALLOW,
     AREA_SWIM,
+    AREA_INDOOR,
     QUANT_SCALE,
     MAX_VERTS_PER_POLY,
     NULL_NEIGHBOR,
     encodeCnv,
 } from "./cnv_io.mjs";
+
+// Temporary rasterization marker for exterior WMO surfaces resolved in CHF post-pass:
+// covered (span.h <= 64 = 16 yd overhead roof) -> AREA_INDOOR, uncovered -> AREA_GROUND.
+const AREA_WMO_EXT = 9;
 
 const __filename = fileURLToPath(import.meta.url);
 const OUT_ROOT = path.join(path.dirname(__filename), "out", "tiles");
@@ -78,7 +84,7 @@ const COS_ROUGH_SLOPE = Math.cos((38 * Math.PI) / 180);
 const WALKABLE_HEIGHT = 7; // 1.75 yd headroom (keeps spiral staircases open while blocking low gaps)
 const WALKABLE_CLIMB = 4; // 1.0 yd step height (blocks low-window/crate climbs while keeping stairs connected)
 const WALKABLE_RADIUS = 1; // 0.347 yd agent radius (matches WoW player 0.389 yd!)
-const MAX_EDGE_LEN = 0; // Unlimited edge length on flat plains (huge poly count & size win!)
+const MAX_EDGE_LEN = 128; // ~44.4 yd bounded edges keep wallPoly localized without subdividing mountains/coasts
 const MAX_SIMP_ERROR = 2.0; // voxels (~0.69 yd max wall-corner simplification error)
 const MIN_REGION_AREA = 36; // 36 cells² (~4.34 yd²)
 const MERGE_REGION_AREA = 128; // 128 cells² (~15.4 yd²)
@@ -145,7 +151,12 @@ function collectTileGeometry(tileList, x0, x1, y0, y1, waterLookup) {
         if (cz < zMin) zMin = cz; if (cz > zMax) zMax = cz;
     }
 
-    function processTriArray(arr, isWmo) {
+    // kind: "terrain" | "m2" | "wmo_ext" | "wmo_in"
+    function processTriArray(arr, kind) {
+        if (!arr || arr.length === 0) return;
+        const isWmo = kind === "wmo_ext" || kind === "wmo_in";
+        const isWmoIn = kind === "wmo_in";
+        const cosMax = isWmo ? COS_MAX_SLOPE_WMO : COS_MAX_SLOPE;
         for (let i = 0; i < arr.length; i += 9) {
             const ax = arr[i], ay = arr[i + 1], az = arr[i + 2];
             const bx = arr[i + 3], by = arr[i + 4], bz = arr[i + 5];
@@ -169,9 +180,16 @@ function collectTileGeometry(tileList, x0, x1, y0, y1, waterLookup) {
             const nzu = nz / len;
 
             let area = AREA_NULL;
-            const cosMax = isWmo ? COS_MAX_SLOPE_WMO : COS_MAX_SLOPE;
             if (nzu >= cosMax) {
-                area = nzu >= COS_ROUGH_SLOPE ? (isWmo ? AREA_ROAD : AREA_GROUND) : AREA_ROUGH;
+                if (nzu < COS_ROUGH_SLOPE) {
+                    area = AREA_ROUGH;
+                } else if (isWmoIn) {
+                    area = AREA_INDOOR;
+                } else if (kind === "wmo_ext") {
+                    area = AREA_WMO_EXT;
+                } else {
+                    area = AREA_GROUND;
+                }
                 if (waterLookup) {
                     const mx = (ax + bx + cx) / 3;
                     const my = (ay + by + cy) / 3;
@@ -181,6 +199,9 @@ function collectTileGeometry(tileList, x0, x1, y0, y1, waterLookup) {
                         const depth = wz - mz;
                         if (depth >= 1.4) continue; // deep water bed replaced by swim surface
                         if (depth > 0.05) area = AREA_SHALLOW;
+                        else if (kind === "wmo_ext" && mz >= wz - 0.35 && nzu >= COS_ROUGH_SLOPE) {
+                            area = AREA_ROAD; // exterior WMO bridge / dock over water
+                        }
                     }
                 }
             }
@@ -189,9 +210,10 @@ function collectTileGeometry(tileList, x0, x1, y0, y1, waterLookup) {
     }
 
     for (const td of tileList) {
-        processTriArray(td.terrainTris, false);
-        processTriArray(td.wmoTris, true);
-        processTriArray(td.m2Tris, false);
+        processTriArray(td.terrainTris, "terrain");
+        processTriArray(td.wmoTris, "wmo_ext");
+        processTriArray(td.wmoIndoorTris, "wmo_in");
+        processTriArray(td.m2Tris, "m2");
         if (td.waterQuads) {
             for (const q of td.waterQuads) {
                 if (isHarmfulLiquid(q.liquidType)) continue;
@@ -207,14 +229,89 @@ function collectTileGeometry(tileList, x0, x1, y0, y1, waterLookup) {
     return { verts, tris, areas, zMin, zMax };
 }
 
-function bakeAdtTile(casc, wdt, ctx, mapId, tx, ty, tileCache) {
+function queryRoadAt(tileList, wx, wy, wz) {
+    for (let i = 0; i < tileList.length; i++) {
+        const td = tileList[i];
+        if (!td || !td.roadMask) continue;
+        if (wx < td.xTileMin || wx >= td.xTileMax || wy < td.yTileMin || wy >= td.yTileMax) continue;
+        const r = Math.min(511, Math.max(0, Math.floor(((td.xTileMax - wx) / TILE_SIZE) * 512)));
+        const c = Math.min(511, Math.max(0, Math.floor(((td.yTileMax - wy) / TILE_SIZE) * 512)));
+        if (td.roadMask[r * 512 + c] === 0) return false;
+        const gr = r >> 2;
+        const gc = c >> 2;
+        const tz = td.terrainZGrid[gr * 128 + gc];
+        if (!Number.isFinite(tz)) return false;
+        return Math.abs(wz - tz) <= 1.5;
+    }
+    return false;
+}
+
+// Resolve AREA_WMO_EXT (covered roofed porches/open-plan NE -> AREA_INDOOR, open air -> AREA_GROUND)
+// and stamp sub-yard MCAL terrain roads directly onto CompactHeightfield spans.
+// Uses direct WASM typed-array views to avoid Emscripten wrapPointer cache overflow & boost speed ~100x.
+function applyChfAreaPostPass(chf, width, height, bmin, tileList) {
+    const sc = chf.spanCount();
+    if (sc <= 0) return;
+    const u8 = Raw.Module.HEAPU8;
+    const u16 = Raw.Module.HEAPU16;
+    const u32 = Raw.Module.HEAPU32;
+    const ptr32 = chf.raw.ptr >>> 2;
+    // Verified rcCompactHeightfield pointer offsets: cells=15, spans=16, areas=18
+    const cellsPtr = u32[ptr32 + 15];
+    const spansPtr = u32[ptr32 + 16];
+    const areasPtr = u32[ptr32 + 18];
+    const hasFastPtr =
+        cellsPtr > 0 && spansPtr > 0 && areasPtr > 0 &&
+        areasPtr + sc <= u8.length &&
+        u8[areasPtr] === chf.areas(0) &&
+        u8[areasPtr + sc - 1] === chf.areas(sc - 1);
+    if (!hasFastPtr) {
+        throw new Error("Unexpected rcCompactHeightfield heap offsets; update bake_navmesh.mjs");
+    }
+
+    const cells32Base = cellsPtr >>> 2;
+    const spans16Base = spansPtr >>> 1;
+    const hasAnyRoadMask = tileList.some((td) => td && td.roadMask);
+    const bmin0 = bmin[0], bmin1 = bmin[1], bmin2 = bmin[2];
+
+    for (let cz = 0; cz < height; cz++) {
+        const wx = bmin2 + (cz + 0.5) * CS;
+        const rowBase = cells32Base + cz * width;
+        for (let cx = 0; cx < width; cx++) {
+            const packed = u32[rowBase + cx];
+            const cnt = packed >>> 24;
+            if (cnt === 0) continue;
+            const idx0 = packed & 0xffffff;
+            const wy = bmin0 + (cx + 0.5) * CS;
+            for (let k = 0; k < cnt; k++) {
+                const sIdx = idx0 + k;
+                const a = u8[areasPtr + sIdx];
+                if (a === 0) continue;
+                if (a === AREA_WMO_EXT) {
+                    const h = u8[spansPtr + sIdx * 8 + 7];
+                    // 64 * 0.25 yd = 16.0 yd ceiling height covers porches & open-plan NE buildings
+                    u8[areasPtr + sIdx] = h <= 64 ? AREA_INDOOR : AREA_GROUND;
+                } else if (a === AREA_GROUND && hasAnyRoadMask) {
+                    const y = u16[spans16Base + sIdx * 4];
+                    const wz = bmin1 + y * CH;
+                    if (queryRoadAt(tileList, wx, wy, wz)) {
+                        u8[areasPtr + sIdx] = AREA_ROAD;
+                    }
+                }
+            }
+        }
+    }
+}
+
+function bakeAdtTile(casc, wdt, groundEffects, ctx, mapId, tx, ty, tileCache) {
     const t0 = performance.now();
+    const bigAlpha = (wdt.mphdFlags & (0x04 | 0x80)) !== 0;
     const getTile = (ntx, nty) => {
         const k = `${ntx}_${nty}`;
         if (tileCache.has(k)) return tileCache.get(k);
         const wt = wdt.tiles.get(k);
         if (!wt) { tileCache.set(k, null); return null; }
-        const td = extractAdtTile(casc, wt);
+        const td = extractAdtTile(casc, wt, { bigAlpha, groundEffects });
         tileCache.set(k, td);
         return td;
     };
@@ -299,12 +396,13 @@ function bakeAdtTile(casc, wdt, ctx, mapId, tx, ty, tileCache) {
                     erodeWalkableArea(ctx, WALKABLE_RADIUS, chf)
                 ) {
                     medianFilterWalkableArea(ctx, chf);
-                    if (
-                        buildDistanceField(ctx, chf) &&
-                        buildRegions(ctx, chf, BORDER_VOXELS, MIN_REGION_AREA, MERGE_REGION_AREA) &&
-                        buildContours(ctx, chf, MAX_SIMP_ERROR, MAX_EDGE_LEN, cset, Recast.RC_CONTOUR_TESS_WALL_EDGES) &&
-                        buildPolyMesh(ctx, cset, MAX_VERTS_PER_POLY, pmesh)
-                    ) {
+                    if (buildDistanceField(ctx, chf)) {
+                        applyChfAreaPostPass(chf, width, height, bmin, tileList);
+                        if (
+                            buildRegions(ctx, chf, BORDER_VOXELS, MIN_REGION_AREA, MERGE_REGION_AREA) &&
+                            buildContours(ctx, chf, MAX_SIMP_ERROR, MAX_EDGE_LEN, cset, Recast.RC_CONTOUR_TESS_WALL_EDGES) &&
+                            buildPolyMesh(ctx, cset, MAX_VERTS_PER_POLY, pmesh)
+                        ) {
                         const np = pmesh.npolys();
                         const pmNv = pmesh.nverts();
                         if (np > 0 && pmNv > 0) {
@@ -356,6 +454,7 @@ function bakeAdtTile(casc, wdt, ctx, mapId, tx, ty, tileCache) {
                             };
                         }
                     }
+                    }
                 }
             }
         } finally {
@@ -393,12 +492,13 @@ async function runWorker() {
     const { mapId, wdtFdid, jobs } = workerData;
     const casc = openCasc();
     const wdt = parseWdt(casc.readFDID(wdtFdid));
+    const groundEffects = loadGroundEffects(casc);
     const ctx = new RecastBuildContext(false);
     const tileCache = new Map();
     const results = [];
     try {
         for (const [tx, ty] of jobs) {
-            const res = bakeAdtTile(casc, wdt, ctx, mapId, tx, ty, tileCache);
+            const res = bakeAdtTile(casc, wdt, groundEffects, ctx, mapId, tx, ty, tileCache);
             if (res) results.push(res);
             parentPort.postMessage({ type: "progress", res });
         }

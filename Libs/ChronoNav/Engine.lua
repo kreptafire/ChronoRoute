@@ -24,7 +24,7 @@ local TILE_SIZE = ChronoNav.TILE_SIZE
 local WORLD_HALF = ChronoNav.WORLD_HALF
 local BUCKET_N = 8
 local BUCKET_SIZE = TILE_SIZE / BUCKET_N
-local WALL_CLEARANCE = 2.0 -- ~2 yd breathing room off building/cave walls (auto-clamped in narrow doorways)
+local WALL_CLEARANCE = 2.4 -- ~2.4 yd breathing room off building/cave walls (centered in narrow doorways)
 
 local AREA_GROUND = ChronoNav.AREA_GROUND
 local AREA_ROAD = ChronoNav.AREA_ROAD
@@ -32,29 +32,77 @@ local AREA_ROUGH = ChronoNav.AREA_ROUGH
 local AREA_SHALLOW = ChronoNav.AREA_SHALLOW
 local AREA_SWIM = ChronoNav.AREA_SWIM
 local AREA_LIFT = ChronoNav.AREA_LIFT or 6
+local AREA_INDOOR = ChronoNav.AREA_INDOOR or 7
+local INDOOR_ENTRY_COST = 10.0
 
 local STYLE_WEIGHTS = {
-    [1] = { [AREA_GROUND] = 1.0, [AREA_ROAD] = 0.8, [AREA_ROUGH] = 1.8, [AREA_SHALLOW] = 1.6, [AREA_SWIM] = 9.0 },  -- balanced
-    [2] = { [AREA_GROUND] = 1.3, [AREA_ROAD] = 0.5, [AREA_ROUGH] = 3.0, [AREA_SHALLOW] = 1.9, [AREA_SWIM] = 11.0 }, -- roads
-    [3] = { [AREA_GROUND] = 1.0, [AREA_ROAD] = 1.0, [AREA_ROUGH] = 1.15, [AREA_SHALLOW] = 1.2, [AREA_SWIM] = 8.0 }, -- fastest
-    [4] = { [AREA_GROUND] = 1.0, [AREA_ROAD] = 0.8, [AREA_ROUGH] = 1.8, [AREA_SHALLOW] = 1.0, [AREA_SWIM] = 1.0 },  -- waterWalk
+    [1] = { [AREA_GROUND] = 1.00, [AREA_ROAD] = 0.72, [AREA_ROUGH] = 1.85, [AREA_SHALLOW] = 1.60, [AREA_SWIM] = 9.00, [AREA_INDOOR] = 1.15 }, -- balanced
+    [2] = { [AREA_GROUND] = 1.35, [AREA_ROAD] = 0.45, [AREA_ROUGH] = 3.10, [AREA_SHALLOW] = 1.95, [AREA_SWIM] = 11.0, [AREA_INDOOR] = 1.55 }, -- roads
+    [3] = { [AREA_GROUND] = 1.00, [AREA_ROAD] = 0.95, [AREA_ROUGH] = 1.15, [AREA_SHALLOW] = 1.20, [AREA_SWIM] = 8.00, [AREA_INDOOR] = 1.05 }, -- fastest
+    [4] = { [AREA_GROUND] = 1.00, [AREA_ROAD] = 0.72, [AREA_ROUGH] = 1.85, [AREA_SHALLOW] = 1.00, [AREA_SWIM] = 1.00, [AREA_INDOOR] = 1.15 }, -- waterWalk
 }
 
 -- Provably admissible area-weight ratio alpha against `balanced`-baked CNH1 ALT landmarks:
 -- alpha[s] = min_a (w_s[a] / w_balanced[a]).
 local LM_ALPHA = {
     [1] = 1.0,   -- balanced (exact!)
-    [2] = 0.625, -- roads (0.5 / 0.8)
-    [3] = 0.638, -- fastest (1.15 / 1.8)
+    [2] = 0.625, -- roads (0.45 / 0.72)
+    [3] = 0.62,  -- fastest (1.15 / 1.85 = 0.6216)
     [4] = 0.0,   -- waterWalk (Euclidean lower bound only)
 }
 
 local MIN_STYLE_W = {
-    [1] = 0.8,
-    [2] = 0.5,
-    [3] = 1.0,
-    [4] = 0.8,
+    [1] = 0.72,
+    [2] = 0.45,
+    [3] = 0.95,
+    [4] = 0.72,
 }
+
+local function isPointInHubs(x, y, hubs)
+    if not hubs then return false end
+    for i = 1, #hubs do
+        local h = hubs[i]
+        local dx = x - h.x
+        local dy = y - h.y
+        if dx * dx + dy * dy <= h.r2 then
+            return true
+        end
+    end
+    return false
+end
+
+local function filterActiveHubs(options, sx, sy, gx, gy)
+    local raw = options and options.avoidHubs
+    if type(raw) ~= "table" or #raw == 0 then return nil, "" end
+    local minX = min(sx, gx) - 2800
+    local maxX = max(sx, gx) + 2800
+    local minY = min(sy, gy) - 2800
+    local maxY = max(sy, gy) + 2800
+    local active = nil
+    local keyParts = nil
+    for i = 1, #raw do
+        local h = raw[i]
+        local hx, hy, r = h and h.x, h and h.y, (h and h.radius) or 145
+        if type(hx) == "number" and type(hy) == "number" then
+            if hx + r >= minX and hx - r <= maxX and hy + r >= minY and hy - r <= maxY then
+                local padR = r + 15
+                local padR2 = padR * padR
+                local sdx, sdy = sx - hx, sy - hy
+                local gdx, gdy = gx - hx, gy - hy
+                if (sdx * sdx + sdy * sdy > padR2) and (gdx * gdx + gdy * gdy > padR2) then
+                    if not active then
+                        active = {}
+                        keyParts = {}
+                    end
+                    active[#active + 1] = { x = hx, y = hy, r2 = r * r }
+                    keyParts[#keyParts + 1] = floor(hx) .. "," .. floor(hy) .. "," .. floor(r)
+                end
+            end
+        end
+    end
+    if not active then return nil, "" end
+    return active, ":ah" .. table.concat(keyParts, ";")
+end
 
 local function selectStyle(options)
     if options and options.waterWalking then return 4, STYLE_WEIGHTS[4], "s4", MIN_STYLE_W[4] end
@@ -87,8 +135,12 @@ local function selectStyle(options)
             [AREA_ROUGH] = 1.05 + 2.45 * t,
             [AREA_SHALLOW] = 1.15 + 0.95 * t,
             [AREA_SWIM] = swimW,
+            [AREA_INDOOR] = 1.15 + 0.50 * t,
         }
-        local minW = min(roadW, custom[AREA_GROUND], custom[AREA_ROUGH], custom[AREA_SHALLOW], swimW)
+        if t <= 0.05 then
+            custom[AREA_INDOOR] = 1.05
+        end
+        local minW = min(roadW, custom[AREA_GROUND], custom[AREA_ROUGH], custom[AREA_SHALLOW], swimW, custom[AREA_INDOOR])
         return idx, custom, "ps" .. floor(t * 100 + 0.5) .. sfKey, minW
     end
     if type(swimFactor) == "number" and swimFactor > 1 then
@@ -460,7 +512,7 @@ local function ensureTileComps(tile, hier)
     return compId
 end
 
-local function findNearestPoly(tile, x, y, z, maxZDist, hier, isIndoors)
+local function findNearestPoly(tile, x, y, z, maxZDist, hier, isIndoors, prevPoly)
     if not tile or tile.np == 0 then return nil end
     local buckets = ChronoNav.EnsureBuckets(tile)
     local bx = max(0, min(BUCKET_N - 1, floor((x - tile.xMin) / BUCKET_SIZE)))
@@ -495,7 +547,7 @@ local function findNearestPoly(tile, x, y, z, maxZDist, hier, isIndoors)
                                         ed = sqrt(ddx * ddx + ddy * ddy)
                                         inside = false
                                     end
-                                    local score = (inside and 0 or (ed + 2.0)) + dz * 2.0
+                                    local score = inside and (dz * 2.0) or ((ed + 2.0) + dz * 3.5)
                                     if cands then
                                         if inside or ed <= 5.0 then
                                             closeCount = closeCount + 1
@@ -519,13 +571,15 @@ local function findNearestPoly(tile, x, y, z, maxZDist, hier, isIndoors)
     scanRadius(0)
     if not best then scanRadius(1) end
     if not best then scanRadius(2) end
-    -- When Z is unknown and multiple polygons overlap vertically, prefer indoor/outdoor layer & main/portal-connected ground
+    -- When Z is unknown and multiple polygons overlap vertically, prefer indoor/outdoor layer, continuity & main/portal ground
     if cands and closeCount > 1 then
         ensureTileComps(tile, hier)
         local compId = tile._compId
         local compSize = tile._compSize
         local compPortals = tile._compPortals
         local compMain = tile._compMain
+        local prevCid = (prevPoly and compId) and compId[prevPoly] or nil
+        local prevZ = (prevPoly and cz) and cz[prevPoly] or nil
         local minZ, maxZFound = huge, -huge
         for i = 1, #cands, 2 do
             if cands[i + 1] <= 7.0 then
@@ -544,6 +598,9 @@ local function findNearestPoly(tile, x, y, z, maxZDist, hier, isIndoors)
             if cid and score <= 7.0 then
                 if ed <= 0.01 then
                     score = score - 300
+                end
+                if prevCid and cid == prevCid and prevZ and abs(cz[pi] - prevZ) <= 3.5 then
+                    score = score - 250
                 end
                 if hasVerticalSplit then
                     if isIndoors == true and cz[pi] <= maxZFound - 5.0 then
@@ -567,7 +624,7 @@ local function findNearestPoly(tile, x, y, z, maxZDist, hier, isIndoors)
     end
     -- Retry without Z cap if target Z was slightly off-mesh (e.g. elevated NPC or unknown Z)
     if not best and z then
-        return findNearestPoly(tile, x, y, nil, nil, hier, isIndoors)
+        return findNearestPoly(tile, x, y, nil, nil, hier, isIndoors, prevPoly)
     end
     return best
 end
@@ -681,12 +738,14 @@ local function findConnectedPolyNear(tile, x, y, z, maxDist, acceptFn)
                                 local dxy = sqrt(ddx * ddx + ddy * ddy)
                                 if inside or dxy <= maxDist then
                                     local dz = z and abs(cz[pi] - z) or 0
-                                    local score = (inside and 0 or (dxy + 2.0)) + dz * 0.15
-                                    if score < bestScore then
-                                        bestScore = score
-                                        best = pi
-                                        bestDxy = dxy
-                                        bestInside = inside
+                                    if not z or dz <= 14.0 then
+                                        local score = (inside and 0 or (dxy + 2.0)) + dz * 2.5
+                                        if score < bestScore then
+                                            bestScore = score
+                                            best = pi
+                                            bestDxy = dxy
+                                            bestInside = inside
+                                        end
                                     end
                                 end
                             end
@@ -704,11 +763,12 @@ local function triArea2(ax, ay, bx, by, cx, cy)
     return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
 end
 
--- Marks vertices touching real obstacle/wall edges (excludes invisible ADT tile borders)
+-- Marks vertices & polygons touching real obstacle/wall edges (excludes invisible ADT tile borders)
 local function ensureWallVerts(tile)
     local wallVert = tile._wallVert
-    if wallVert then return wallVert end
+    if wallVert then return wallVert, tile._wallPoly end
     wallVert = {}
+    local wallPoly = {}
     local vx, vy = tile.vx, tile.vy
     local pStart, pCount, pVerts, pNbrs = tile.pStart, tile.pCount, tile.pVerts, tile.pNbrs
     local xMin, xMax = tile.xMin + 0.6, tile.xMin + TILE_SIZE - 0.6
@@ -716,6 +776,7 @@ local function ensureWallVerts(tile)
     for pi = 1, tile.np do
         local st = pStart[pi]
         local k = pCount[pi]
+        local hasWall = false
         for j = 0, k - 1 do
             if pNbrs[st + j] == 0 then
                 local a = pVerts[st + j]
@@ -729,12 +790,27 @@ local function ensureWallVerts(tile)
                 if not onBorder then
                     wallVert[a] = true
                     wallVert[b] = true
+                    hasWall = true
                 end
+            end
+        end
+        if hasWall then
+            local pcx, pcy = tile.cx[pi], tile.cy[pi]
+            local maxR2 = 0
+            for j = 0, k - 1 do
+                local vi = pVerts[st + j]
+                local dx, dy = vx[vi] - pcx, vy[vi] - pcy
+                local r2 = dx * dx + dy * dy
+                if r2 > maxR2 then maxR2 = r2 end
+            end
+            if maxR2 > 6.25 then
+                wallPoly[pi] = true
             end
         end
     end
     tile._wallVert = wallVert
-    return wallVert
+    tile._wallPoly = wallPoly
+    return wallVert, wallPoly
 end
 
 -- Oriented shared portal edge between adjacent polygons A -> B (left strictly LEFT of centerA -> edgeMid)
@@ -770,8 +846,8 @@ local function getSharedPortal(tile, polyA, polyB)
     return px, py, pz, px, py, pz, nil, nil
 end
 
--- Loop-safe Simple Stupid Funnel (Mikko Mononen) with wall-vertex clearance inset
-local function funnelSmooth(tile, polyPath, sx, sy, sz, gx, gy, gz)
+-- Loop-safe Simple Stupid Funnel (Mikko Mononen) with centered doorways & APR-style road corridor clamping
+local function funnelSmooth(tile, polyPath, sx, sy, sz, gx, gy, gz, weights)
     local out = { { x = sx, y = sy, z = sz, mode = "walk" } }
     local nPolys = #polyPath
     if nPolys <= 1 then
@@ -782,12 +858,27 @@ local function funnelSmooth(tile, polyPath, sx, sy, sz, gx, gy, gz)
     end
 
     local wallVert = ensureWallVerts(tile)
+    local pArea = tile.pArea
+    local clampRoads = weights and pArea and ((weights[AREA_ROAD] or 1.0) < (weights[AREA_GROUND] or 1.0) * 0.90)
     local plx, ply, plz, prx, pry, prz, plvi, prvi = {}, {}, {}, {}, {}, {}, {}, {}
     local pn = 1
     plx[1], ply[1], plz[1], prx[1], pry[1], prz[1] = sx, sy, sz, sx, sy, sz
     for i = 1, nPolys - 1 do
         pn = pn + 1
-        local lx, ly, lz, rx, ry, rz, lvi, rvi = getSharedPortal(tile, polyPath[i], polyPath[i + 1])
+        local pA, pB = polyPath[i], polyPath[i + 1]
+        local lx, ly, lz, rx, ry, rz, lvi, rvi = getSharedPortal(tile, pA, pB)
+        if clampRoads then
+            local a1, a2 = pArea[pA], pArea[pB]
+            if (a1 == AREA_ROAD or a2 == AREA_ROAD) and not (lvi and wallVert[lvi]) and not (rvi and wallVert[rvi]) then
+                local w = sqrt((rx - lx) * (rx - lx) + (ry - ly) * (ry - ly))
+                if w > 4.5 then
+                    local shrink = (a1 == AREA_ROAD and a2 == AREA_ROAD) and 0.22 or 0.35
+                    local dx, dy, dz = rx - lx, ry - ly, rz - lz
+                    lx, ly, lz = lx + dx * shrink, ly + dy * shrink, lz + dz * shrink
+                    rx, ry, rz = rx - dx * shrink, ry - dy * shrink, rz - dz * shrink
+                end
+            end
+        end
         plx[pn], ply[pn], plz[pn] = lx, ly, lz
         prx[pn], pry[pn], prz[pn] = rx, ry, rz
         plvi[pn], prvi[pn] = lvi, rvi
@@ -825,9 +916,16 @@ local function funnelSmooth(tile, polyPath, sx, sy, sz, gx, gy, gz)
             return wx, wy, wz
         end
         local bothWalls = (ovi and wallVert[ovi]) and true or false
-        local frac = bothWalls and 0.35 or 0.45
-        local maxClear = (bothWalls and w <= 4.5) and 0.85 or WALL_CLEARANCE
-        local t = min(maxClear, w * frac) / w
+        local t
+        if bothWalls then
+            if w <= 5.2 then
+                t = 0.5 -- Dead-center through narrow doorways, stairs, hallways & cave tunnels
+            else
+                t = min(WALL_CLEARANCE, w * 0.45) / w
+            end
+        else
+            t = min(WALL_CLEARANCE, w * 0.45) / w
+        end
         return wx + dx * t, wy + dy * t, wz + (oz - wz) * t
     end
 
@@ -930,34 +1028,78 @@ local function funnelSmooth(tile, polyPath, sx, sy, sz, gx, gy, gz)
     return out
 end
 
--- Stamped zero-GC scratch arrays for localAStar
-local _laSeen, _laClosed, _laG, _laPar, _laHK, _laHV = {}, {}, {}, {}, {}, {}
+-- Stamped zero-GC scratch arrays for portal-midpoint localAStar
+local _laSeen, _laClosed, _laG, _laPar, _laHK, _laHV, _laEX, _laEY, _laEZ = {}, {}, {}, {}, {}, {}, {}, {}, {}
 local _laStamp = 0
 
--- Local polygon A* inside one ADT tile (zero-GC stamped scratch + inlined heap + tight minW heuristic)
-local function localAStar(tile, srcPoly, dstPoly, weights, minW, work, maxCost)
+-- Local polygon A* inside one ADT tile (portal-midpoint relaxation + wall-fringe & door entry costs + inline avoidHubs)
+local function localAStar(tile, srcPoly, dstPoly, weights, minW, work, maxCost, sx, sy, sz, gx, gy, gz, avoidHubs)
     if srcPoly == dstPoly then
         return { srcPoly }, 0, 1
     end
     if not tile._compId then ensureTileComps(tile, nil) end
+    local _, wallPoly = ensureWallVerts(tile)
     local cx, cy, cz = tile.cx, tile.cy, tile.cz
-    local pStart, pCount, pNbrs, pArea = tile.pStart, tile.pCount, tile.pNbrs, tile.pArea
+    local vx, vy, vz = tile.vx, tile.vy, tile.vz
+    local pStart, pCount, pVerts, pNbrs, pArea = tile.pStart, tile.pCount, tile.pVerts, tile.pNbrs, tile.pArea
     local pinchNbrs = tile._pinchNbrs
-    local gx, gy = cx[dstPoly], cy[dstPoly]
-    local hScale = minW or 0.5
+    sx = sx or cx[srcPoly]
+    sy = sy or cy[srcPoly]
+    sz = sz or cz[srcPoly]
+    gx = gx or cx[dstPoly]
+    gy = gy or cy[dstPoly]
+    gz = gz or cz[dstPoly]
+    local hScale = minW or 0.45
 
     _laStamp = _laStamp + 1
     local stamp = _laStamp
     local seen, closed, gScore, parent, hk, hv = _laSeen, _laClosed, _laG, _laPar, _laHK, _laHV
+    local laEX, laEY, laEZ = _laEX, _laEY, _laEZ
 
     seen[srcPoly] = stamp
     gScore[srcPoly] = 0
     parent[srcPoly] = nil
-    local ddx, ddy = cx[srcPoly] - gx, cy[srcPoly] - gy
+    laEX[srcPoly], laEY[srcPoly], laEZ[srcPoly] = sx, sy, sz
+    local ddx, ddy = sx - gx, sy - gy
     local hn = 1
     hk[1] = sqrt(ddx * ddx + ddy * ddy) * hScale
     hv[1] = srcPoly
     local exp = 0
+
+    local function relaxEdge(u, gu, ux, uy, uz, areaU, effWu, v, mx, my, mz)
+        local areaV = pArea[v]
+        local doorPen = (areaU ~= AREA_INDOOR and areaV == AREA_INDOOR) and INDOOR_ENTRY_COST or 0
+        local hubMult = (avoidHubs and isPointInHubs(mx, my, avoidHubs)) and 20.0 or 1.0
+        local ex, ey, ez = mx - ux, my - uy, (mz - uz) * 0.5
+        local nd = gu + sqrt(ex * ex + ey * ey + ez * ez) * effWu * hubMult + doorPen
+        local fk
+        if v == dstPoly then
+            local effWv = (weights[areaV] or 1.0) * ((wallPoly and wallPoly[v] and areaV ~= AREA_ROAD) and 1.15 or 1.0)
+            local fx, fy, fz = gx - mx, gy - my, (gz - mz) * 0.5
+            nd = nd + sqrt(fx * fx + fy * fy + fz * fz) * effWv * hubMult
+            fk = nd
+        else
+            local hx, hy = mx - gx, my - gy
+            fk = nd + sqrt(hx * hx + hy * hy) * hScale
+        end
+        if seen[v] ~= stamp or nd < gScore[v] then
+            seen[v] = stamp
+            gScore[v] = nd
+            parent[v] = u
+            laEX[v], laEY[v], laEZ[v] = mx, my, mz
+            hn = hn + 1
+            local n = hn
+            while n > 1 do
+                local p = floor(n * 0.5)
+                if hk[p] <= fk then break end
+                hk[n] = hk[p]
+                hv[n] = hv[p]
+                n = p
+            end
+            hk[n] = fk
+            hv[n] = v
+        end
+    end
 
     while hn > 0 do
         local poppedF = hk[1]
@@ -989,10 +1131,6 @@ local function localAStar(tile, srcPoly, dstPoly, weights, minW, work, maxCost)
         if closed[u] ~= stamp then
             closed[u] = stamp
             exp = exp + 1
-            if maxExp and exp > maxExp then
-                capped = true
-                break
-            end
             if work and exp % 64 == 0 then work() end
             if u == dstPoly then
                 local rev = {}
@@ -1006,36 +1144,17 @@ local function localAStar(tile, srcPoly, dstPoly, weights, minW, work, maxCost)
                 return path, gScore[u], exp
             end
             local gu = gScore[u]
-            local ux, uy, uz = cx[u], cy[u], cz[u]
-            local wu = weights[pArea[u]] or 1.0
+            local ux, uy, uz = laEX[u], laEY[u], laEZ[u]
+            local areaU = pArea[u]
+            local effWu = (weights[areaU] or 1.0) * ((wallPoly and wallPoly[u] and areaU ~= AREA_ROAD) and 1.15 or 1.0)
             local st = pStart[u]
             local k = pCount[u]
             for j = 0, k - 1 do
                 local v = pNbrs[st + j]
                 if v > 0 and closed[v] ~= stamp then
-                    local wv = weights[pArea[v]] or 1.0
-                    local sx, sy, sz = cx[v] - ux, cy[v] - uy, (cz[v] - uz) * 0.5
-                    local nd = gu + sqrt(sx * sx + sy * sy + sz * sz) * (wu + wv) * 0.5
-                    if seen[v] ~= stamp or nd < gScore[v] then
-                        seen[v] = stamp
-                        gScore[v] = nd
-                        parent[v] = u
-                        local hx, hy = cx[v] - gx, cy[v] - gy
-                        local fk = nd + sqrt(hx * hx + hy * hy) * hScale
-                        hn = hn + 1
-                        local n = hn
-                        hk[n] = fk
-                        hv[n] = v
-                        while n > 1 do
-                            local p = floor(n * 0.5)
-                            if hk[p] <= fk then break end
-                            hk[n] = hk[p]
-                            hv[n] = hv[p]
-                            n = p
-                        end
-                        hk[n] = fk
-                        hv[n] = v
-                    end
+                    local a = pVerts[st + j]
+                    local b = pVerts[st + ((j + 1) % k)]
+                    relaxEdge(u, gu, ux, uy, uz, areaU, effWu, v, (vx[a] + vx[b]) * 0.5, (vy[a] + vy[b]) * 0.5, (vz[a] + vz[b]) * 0.5)
                 end
             end
             local pn = pinchNbrs and pinchNbrs[u]
@@ -1043,29 +1162,8 @@ local function localAStar(tile, srcPoly, dstPoly, weights, minW, work, maxCost)
                 for j = 1, #pn, 2 do
                     local v = pn[j]
                     if v > 0 and closed[v] ~= stamp then
-                        local wv = weights[pArea[v]] or 1.0
-                        local sx, sy, sz = cx[v] - ux, cy[v] - uy, (cz[v] - uz) * 0.5
-                        local nd = gu + sqrt(sx * sx + sy * sy + sz * sz) * (wu + wv) * 0.5
-                        if seen[v] ~= stamp or nd < gScore[v] then
-                            seen[v] = stamp
-                            gScore[v] = nd
-                            parent[v] = u
-                            local hx, hy = cx[v] - gx, cy[v] - gy
-                            local fk = nd + sqrt(hx * hx + hy * hy) * hScale
-                            hn = hn + 1
-                            local n = hn
-                            hk[n] = fk
-                            hv[n] = v
-                            while n > 1 do
-                                local p = floor(n * 0.5)
-                                if hk[p] <= fk then break end
-                                hk[n] = hk[p]
-                                hv[n] = hv[p]
-                                n = p
-                            end
-                            hk[n] = fk
-                            hv[n] = v
-                        end
+                        local vi = pn[j + 1]
+                        relaxEdge(u, gu, ux, uy, uz, areaU, effWu, v, vx[vi], vy[vi], vz[vi])
                     end
                 end
             end
@@ -1075,7 +1173,7 @@ local function localAStar(tile, srcPoly, dstPoly, weights, minW, work, maxCost)
 end
 
 -- Stamped zero-GC scratch arrays + LRU cache for endpoint-to-portal Dijkstra
-local _epSeen, _epClosed, _epDist, _epHK, _epHV = {}, {}, {}, {}, {}
+local _epSeen, _epClosed, _epDist, _epHK, _epHV, _epEX, _epEY, _epEZ = {}, {}, {}, {}, {}, {}, {}, {}
 local _epStamp = 0
 local MAX_EP_CACHE = 32
 local epCache = {}
@@ -1108,8 +1206,8 @@ local function getTilePortalPolyIndex(hier, tk, portalList)
     return byPoly, nUnique
 end
 
--- Single-source Dijkstra connecting an endpoint poly (using real world coords) to ALL reachable portals in that tile
-local function connectEndpointToPortals(world, tile, srcPoly, sx, sy, sz, weights, weightsKey, portalList, hier, work)
+-- Single-source portal-midpoint Dijkstra connecting an endpoint poly to ALL reachable portals in that tile
+local function connectEndpointToPortals(world, tile, srcPoly, sx, sy, sz, weights, weightsKey, portalList, hier, work, avoidHubs)
     local ek = world .. ":" .. tile.key .. ":" .. srcPoly .. ":" .. weightsKey
     local hit = epCache[ek]
     if hit then
@@ -1126,15 +1224,18 @@ local function connectEndpointToPortals(world, tile, srcPoly, sx, sy, sz, weight
     local hpx, hpy, hpz = hier.px, hier.py, hier.pz
 
     if not tile._compId then ensureTileComps(tile, nil) end
-    local cx, cy, cz = tile.cx, tile.cy, tile.cz
-    local pStart, pCount, pNbrs, pArea = tile.pStart, tile.pCount, tile.pNbrs, tile.pArea
+    local _, wallPoly = ensureWallVerts(tile)
+    local vx, vy, vz = tile.vx, tile.vy, tile.vz
+    local pStart, pCount, pVerts, pNbrs, pArea = tile.pStart, tile.pCount, tile.pVerts, tile.pNbrs, tile.pArea
     local pinchNbrs = tile._pinchNbrs
 
     _epStamp = _epStamp + 1
     local stamp = _epStamp
     local seen, closed, dist, hk, hv = _epSeen, _epClosed, _epDist, _epHK, _epHV
+    local epEX, epEY, epEZ = _epEX, _epEY, _epEZ
     seen[srcPoly] = stamp
     dist[srcPoly] = 0
+    epEX[srcPoly], epEY[srcPoly], epEZ[srcPoly] = sx, sy, sz
     local hn = 1
     hk[1] = 0
     hv[1] = srcPoly
@@ -1142,6 +1243,30 @@ local function connectEndpointToPortals(world, tile, srcPoly, sx, sy, sz, weight
     local out = {}
     local exp = 0
     local foundPolys = 0
+
+    local function relaxEp(u, d, ux, uy, uz, areaU, effWu, v, mx, my, mz)
+        local areaV = pArea[v]
+        local doorPen = (areaU ~= AREA_INDOOR and areaV == AREA_INDOOR) and INDOOR_ENTRY_COST or 0
+        local hubMult = (avoidHubs and isPointInHubs(mx, my, avoidHubs)) and 20.0 or 1.0
+        local ex, ey, ez = mx - ux, my - uy, (mz - uz) * 0.5
+        local nd = d + sqrt(ex * ex + ey * ey + ez * ez) * effWu * hubMult + doorPen
+        if seen[v] ~= stamp or nd < dist[v] then
+            seen[v] = stamp
+            dist[v] = nd
+            epEX[v], epEY[v], epEZ[v] = mx, my, mz
+            hn = hn + 1
+            local n = hn
+            while n > 1 do
+                local p = floor(n * 0.5)
+                if hk[p] <= nd then break end
+                hk[n] = hk[p]
+                hv[n] = hv[p]
+                n = p
+            end
+            hk[n] = nd
+            hv[n] = v
+        end
+    end
 
     while hn > 0 do
         local d = hk[1]
@@ -1169,18 +1294,10 @@ local function connectEndpointToPortals(world, tile, srcPoly, sx, sy, sz, weight
         if closed[u] ~= stamp then
             closed[u] = stamp
             exp = exp + 1
-            if maxExp and exp > maxExp then
-                capped = true
-                break
-            end
             if work and exp % 64 == 0 then work() end
-            local ux, uy, uz
-            if u == srcPoly then
-                ux, uy, uz = sx, sy, sz
-            else
-                ux, uy, uz = cx[u], cy[u], cz[u]
-            end
-            local wu = weights[pArea[u]] or 1.0
+            local ux, uy, uz = epEX[u], epEY[u], epEZ[u]
+            local areaU = pArea[u]
+            local effWu = (weights[areaU] or 1.0) * ((wallPoly and wallPoly[u] and areaU ~= AREA_ROAD) and 1.15 or 1.0)
             local pids = byPoly[u]
             if pids then
                 for i = 1, #pids do
@@ -1188,7 +1305,8 @@ local function connectEndpointToPortals(world, tile, srcPoly, sx, sy, sz, weight
                     local pdx = hpx[pid] - ux
                     local pdy = hpy[pid] - uy
                     local pdz = (hpz[pid] - uz) * 0.5
-                    out[pid] = d + sqrt(pdx * pdx + pdy * pdy + pdz * pdz) * wu
+                    local hMult = (avoidHubs and isPointInHubs(hpx[pid], hpy[pid], avoidHubs)) and 20.0 or 1.0
+                    out[pid] = d + sqrt(pdx * pdx + pdy * pdy + pdz * pdz) * effWu * hMult
                 end
                 foundPolys = foundPolys + 1
                 if foundPolys >= nUnique then break end
@@ -1198,24 +1316,9 @@ local function connectEndpointToPortals(world, tile, srcPoly, sx, sy, sz, weight
             for j = 0, k - 1 do
                 local v = pNbrs[st + j]
                 if v > 0 and closed[v] ~= stamp then
-                    local wv = weights[pArea[v]] or 1.0
-                    local sdx, sdy, sdz = cx[v] - ux, cy[v] - uy, (cz[v] - uz) * 0.5
-                    local nd = d + sqrt(sdx * sdx + sdy * sdy + sdz * sdz) * (wu + wv) * 0.5
-                    if seen[v] ~= stamp or nd < dist[v] then
-                        seen[v] = stamp
-                        dist[v] = nd
-                        hn = hn + 1
-                        local n = hn
-                        while n > 1 do
-                            local p = floor(n * 0.5)
-                            if hk[p] <= nd then break end
-                            hk[n] = hk[p]
-                            hv[n] = hv[p]
-                            n = p
-                        end
-                        hk[n] = nd
-                        hv[n] = v
-                    end
+                    local a = pVerts[st + j]
+                    local b = pVerts[st + ((j + 1) % k)]
+                    relaxEp(u, d, ux, uy, uz, areaU, effWu, v, (vx[a] + vx[b]) * 0.5, (vy[a] + vy[b]) * 0.5, (vz[a] + vz[b]) * 0.5)
                 end
             end
             local pn = pinchNbrs and pinchNbrs[u]
@@ -1223,24 +1326,8 @@ local function connectEndpointToPortals(world, tile, srcPoly, sx, sy, sz, weight
                 for j = 1, #pn, 2 do
                     local v = pn[j]
                     if v > 0 and closed[v] ~= stamp then
-                        local wv = weights[pArea[v]] or 1.0
-                        local sdx, sdy, sdz = cx[v] - ux, cy[v] - uy, (cz[v] - uz) * 0.5
-                        local nd = d + sqrt(sdx * sdx + sdy * sdy + sdz * sdz) * (wu + wv) * 0.5
-                        if seen[v] ~= stamp or nd < dist[v] then
-                            seen[v] = stamp
-                            dist[v] = nd
-                            hn = hn + 1
-                            local n = hn
-                            while n > 1 do
-                                local p = floor(n * 0.5)
-                                if hk[p] <= nd then break end
-                                hk[n] = hk[p]
-                                hv[n] = hv[p]
-                                n = p
-                            end
-                            hk[n] = nd
-                            hv[n] = v
-                        end
+                        local vi = pn[j + 1]
+                        relaxEp(u, d, ux, uy, uz, areaU, effWu, v, vx[vi], vy[vi], vz[vi])
                     end
                 end
             end
@@ -1299,7 +1386,7 @@ local corridorCache = {}
 local corridorOrder = {}
 local corridorSerial = 0
 
-local function getRefinedLeg(mapId, tile, pA, pB, weightsKey, weights, minW, ptA, ptB, work)
+local function getRefinedLeg(mapId, tile, pA, pB, weightsKey, weights, minW, ptA, ptB, work, avoidHubs)
     local ck = mapId .. ":" .. tile.key .. ":" .. pA .. ":" .. pB .. ":" .. weightsKey
     local hit = corridorCache[ck]
     if hit then
@@ -1307,9 +1394,9 @@ local function getRefinedLeg(mapId, tile, pA, pB, weightsKey, weights, minW, ptA
         hit._stamp = corridorSerial
         return hit.pts, hit.exp, true
     end
-    local polyPath, _, exp = localAStar(tile, pA, pB, weights, minW, work)
+    local polyPath, _, exp = localAStar(tile, pA, pB, weights, minW, work, nil, ptA.x, ptA.y, ptA.z, ptB.x, ptB.y, ptB.z, avoidHubs)
     if not polyPath then return nil, exp, false end
-    local pts = funnelSmooth(tile, polyPath, ptA.x, ptA.y, ptA.z, ptB.x, ptB.y, ptB.z)
+    local pts = funnelSmooth(tile, polyPath, ptA.x, ptA.y, ptA.z, ptB.x, ptB.y, ptB.z, weights)
     corridorSerial = corridorSerial + 1
     corridorCache[ck] = { pts = pts, exp = exp, _stamp = corridorSerial }
     corridorOrder[#corridorOrder + 1] = ck
@@ -1399,14 +1486,24 @@ local _aSeen, _aClosed, _aG, _aPar, _aHK, _aHV, _aH, _aHSt = {}, {}, {}, {}, {},
 local _aStamp = 0
 local MAX_ACTIVE_LMS = 8
 
-local function runCrossTileALT(hier, styleIdx, sCosts, gCosts, sx, sy, gx, gy, work, maxExp)
+local function runCrossTileALT(hier, styleIdx, sCosts, gCosts, sx, sy, gx, gy, work, maxExp, weights, customMinW, avoidHubs)
     local raw = hier.raw
     local nP = hier.nP
     local nLM = hier.nLM
     local lmLo, lmHi = hier.lmLo, hier.lmHi
     local hpx, hpy = hier.px, hier.py
     local alpha = LM_ALPHA[styleIdx] or 0.0
-    local minW = MIN_STYLE_W[styleIdx] or 0.5
+    if alpha > 0 and weights then
+        local balW = STYLE_WEIGHTS[1]
+        for a, bw in pairs(balW) do
+            local cw = weights[a]
+            if cw and bw > 0 then
+                local r = cw / bw
+                if r < alpha then alpha = r end
+            end
+        end
+    end
+    local minW = customMinW or MIN_STYLE_W[styleIdx] or 0.45
 
     local activeLMsG, gPlus, gMinus, nActiveG = {}, {}, {}, 0
     if alpha > 0 and nLM > 0 and lmLo then
@@ -1570,6 +1667,9 @@ local function runCrossTileALT(hier, styleIdx, sCosts, gCosts, sx, sy, gx, gy, w
                 local v = u + ((zz % 2 == 0) and (zz * 0.5) or (-(zz + 1) * 0.5))
                 if closed[v] ~= stamp then
                     local w = (byte(raw, eWLoS + off) + byte(raw, eWHiS + off) * 256) * 0.5
+                    if avoidHubs and isPointInHubs(hpx[v], hpy[v], avoidHubs) then
+                        w = w * 20.0
+                    end
                     local nd = gu + w
                     if seen[v] ~= stamp or nd < gScore[v] then
                         seen[v] = stamp
@@ -1689,8 +1789,8 @@ local function snapEndpointToMainComp(world, tile, tk, tx, ty, x, y, z, hier, ma
     return bestTile, bestTk, bestPoly, nx, ny, nz
 end
 
-local function finishSameTile(tile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, polyPath, cost, exp)
-    local path = funnelSmooth(tile, polyPath, sx, sy, sz, gx, gy, gz)
+local function finishSameTile(tile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, polyPath, cost, exp, weights)
+    local path = funnelSmooth(tile, polyPath, sx, sy, sz, gx, gy, gz, weights)
     local yards = 0
     for i = 2, #path do
         local a, b = path[i - 1], path[i]
@@ -1789,7 +1889,7 @@ local function filterGoalLayers(gLayers, gTile, sTile, sPoly, sz, fromIndoors, p
         elseif fromIndoors == true and abs(layer.z - sz) <= 12.0 and layer.edgeDist <= 12.0 then
             filtered[#filtered + 1] = layer
         elseif preferUnderground == true and (
-            (layer.edgeDist <= 8.0 and gTile.pArea and gTile.pArea[layer.poly] == AREA_ROAD)
+            (layer.edgeDist <= 8.0 and gTile.pArea and gTile.pArea[layer.poly] == AREA_INDOOR)
             or layer.edgeDist <= 4.0
         ) then
             local cid = compId and compId[layer.poly]
@@ -1804,7 +1904,7 @@ local function filterGoalLayers(gLayers, gTile, sTile, sPoly, sz, fromIndoors, p
             local layer = filtered[li]
             if layer.inside then
                 local a = gTile.pArea[layer.poly]
-                if (a == AREA_ROAD or a == AREA_GROUND) and layer.z < lowestFlatZ then
+                if (a == AREA_INDOOR or a == AREA_ROAD or a == AREA_GROUND) and layer.z < lowestFlatZ then
                     lowestFlatZ = layer.z
                 end
             end
@@ -1828,12 +1928,12 @@ local function filterGoalLayers(gLayers, gTile, sTile, sPoly, sz, fromIndoors, p
         for li = 1, #filtered do
             local layer = filtered[li]
             local a = gTile.pArea[layer.poly]
-            if layer.inside or (a == AREA_ROAD and layer.edgeDist <= 8.0) or layer.edgeDist <= 4.0 then
+            if layer.inside or (a == AREA_INDOOR and layer.edgeDist <= 8.0) or layer.edgeDist <= 4.0 then
                 if layer.z < lowestZ then lowestZ = layer.z end
                 if layer.z > highestZ then highestZ = layer.z end
-                if layer.inside and a == AREA_ROAD and layer.z < lowestWmoZ then
+                if layer.inside and a == AREA_INDOOR and layer.z < lowestWmoZ then
                     lowestWmoZ = layer.z
-                elseif layer.inside and (a == AREA_GROUND or a == AREA_ROUGH) and layer.z > highestGroundZ then
+                elseif layer.inside and (a == AREA_GROUND or a == AREA_ROAD or a == AREA_ROUGH) and layer.z > highestGroundZ then
                     highestGroundZ = layer.z
                 end
             end
@@ -1844,7 +1944,7 @@ local function filterGoalLayers(gLayers, gTile, sTile, sPoly, sz, fromIndoors, p
             for li = 1, #filtered do
                 local layer = filtered[li]
                 local a = gTile.pArea[layer.poly]
-                if not ((a == AREA_GROUND or a == AREA_ROUGH) and layer.z >= lowestZ + 8.0) then
+                if not ((a == AREA_GROUND or a == AREA_ROAD or a == AREA_ROUGH) and layer.z >= lowestZ + 8.0) then
                     ugOnly[#ugOnly + 1] = layer
                 end
             end
@@ -1863,7 +1963,7 @@ local function filterGoalLayers(gLayers, gTile, sTile, sPoly, sz, fromIndoors, p
             for li = 1, #filtered do
                 local layer = filtered[li]
                 local a = gTile.pArea[layer.poly]
-                if not ((a == AREA_GROUND or a == AREA_ROUGH) and layer.z >= lowestWmoZ + 15.0) then
+                if not ((a == AREA_GROUND or a == AREA_ROAD or a == AREA_ROUGH) and layer.z >= lowestWmoZ + 15.0) then
                     deepCave[#deepCave + 1] = layer
                 end
             end
@@ -1902,10 +2002,10 @@ function ChronoNav.InspectVerticalLayers(world, x, y, cachedOnly)
         if layer.inside then
             nInsideLayers = nInsideLayers + 1
         end
-        if a == AREA_ROAD and (layer.inside or layer.edgeDist <= 8.0) then
+        if a == AREA_INDOOR and (layer.inside or layer.edgeDist <= 8.0) then
             if layer.z < lowestWmoZ then lowestWmoZ = layer.z end
             if layer.z > highestWmoZ then highestWmoZ = layer.z end
-        elseif layer.inside and (a == AREA_GROUND or a == AREA_ROUGH) then
+        elseif layer.inside and (a == AREA_GROUND or a == AREA_ROAD or a == AREA_ROUGH) then
             if layer.z < lowestGroundZ then lowestGroundZ = layer.z end
             if layer.z > highestGroundZ then highestGroundZ = layer.z end
         end
@@ -1932,6 +2032,8 @@ function ChronoNav.Route(world, from, to, options, work)
         return { state = "unavailable", reason = "args" }
     end
     local styleIdx, weights, weightsKey, minW = selectStyle(options)
+    local avoidHubs, hubKey = filterActiveHubs(options, from.x, from.y, to.x, to.y)
+    if hubKey ~= "" then weightsKey = weightsKey .. hubKey end
     local ftx, fty = ChronoNav.WorldToTile(from.x, from.y)
     local ttx, tty = ChronoNav.WorldToTile(to.x, to.y)
     local sTk = ftx .. "_" .. fty
@@ -1951,7 +2053,12 @@ function ChronoNav.Route(world, from, to, options, work)
 
     local fromIndoors = nil
     if type(from.indoors) == "boolean" then fromIndoors = from.indoors end
-    local sPoly = findNearestPoly(sTile, from.x, from.y, from.z, 10, hier, fromIndoors)
+    local prevPoly = nil
+    local ls = ChronoNav._lastStart
+    if ls and ls.world == world and ls.tk == sTk and ((from.x - ls.x) ^ 2 + (from.y - ls.y) ^ 2) <= 100 then
+        prevPoly = ls.poly
+    end
+    local sPoly = findNearestPoly(sTile, from.x, from.y, from.z, 10, hier, fromIndoors, prevPoly)
     local gPoly = findNearestPoly(gTile, to.x, to.y, to.z, 10, hier)
     if not sPoly or not gPoly then
         return { state = "no_path", reason = "surface" }
@@ -1964,6 +2071,7 @@ function ChronoNav.Route(world, from, to, options, work)
         sx, sy = scpx, scpy
     end
     local sz = from.z or interpPolyZ(sTile, sPoly, sx, sy)
+    ChronoNav._lastStart = { world = world, tk = sTk, x = sx, y = sy, z = sz, poly = sPoly }
     local gz = to.z or interpPolyZ(gTile, gPoly, gx, gy)
     local gLayers = (to.z == nil) and findVerticalLayerPolys(gTile, to.x, to.y, 12.0, 5.0, hier) or nil
     if gLayers then
@@ -1996,7 +2104,10 @@ function ChronoNav.Route(world, from, to, options, work)
                 local snapPen = layer.edgeDist * 1.5
                 local cutoff = (bestScore < huge) and (bestScore - snapPen) or nil
                 if not cutoff or cutoff > 0 then
-                    local lp, lc, le = localAStar(sTile, sPoly, layer.poly, weights, minW, work, cutoff)
+                    local lgx = layer.inside and gx or layer.cpx
+                    local lgy = layer.inside and gy or layer.cpy
+                    local lgz = interpPolyZ(gTile, layer.poly, lgx, lgy)
+                    local lp, lc, le = localAStar(sTile, sPoly, layer.poly, weights, minW, work, cutoff, sx, sy, sz, lgx, lgy, lgz, avoidHubs)
                     totalExp = totalExp + (le or 0)
                     if lp and (lc + snapPen) < bestScore then
                         bestPath = lp
@@ -2014,12 +2125,12 @@ function ChronoNav.Route(world, from, to, options, work)
                     gx, gy = bestLayer.cpx, bestLayer.cpy
                     gz = interpPolyZ(gTile, gPoly, gx, gy)
                 end
-                return finishSameTile(sTile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, bestPath, bestLayerCost, totalExp)
+                return finishSameTile(sTile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, bestPath, bestLayerCost, totalExp, weights)
             end
         end
-        local polyPath, cost, exp = localAStar(sTile, sPoly, gPoly, weights, minW, work)
+        local polyPath, cost, exp = localAStar(sTile, sPoly, gPoly, weights, minW, work, nil, sx, sy, sz, gx, gy, gz, avoidHubs)
         if polyPath then
-            return finishSameTile(sTile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, polyPath, cost, exp)
+            return finishSameTile(sTile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, polyPath, cost, exp, weights)
         end
         if not hier and ChronoNav.HasMapData(world) then
             hier = ChronoNav.GetHierarchy(world, work)
@@ -2032,11 +2143,11 @@ function ChronoNav.Route(world, from, to, options, work)
             )
             if rs and rg then
                 local exp2
-                polyPath, cost, exp2 = localAStar(sTile, rs, rg, weights, minW, work)
+                polyPath, cost, exp2 = localAStar(sTile, rs, rg, weights, minW, work, nil, nsx, nsy, nsz, ngx, ngy, ngz, avoidHubs)
                 exp = exp + exp2
                 if polyPath then
                     sx, sy, sz, gx, gy, gz = nsx, nsy, nsz, ngx, ngy, ngz
-                    return finishSameTile(sTile, rs, rg, sx, sy, sz, gx, gy, gz, polyPath, cost, exp)
+                    return finishSameTile(sTile, rs, rg, sx, sy, sz, gx, gy, gz, polyPath, cost, exp, weights)
                 end
             end
             return { state = "no_path", stats = { expansions = exp } }
@@ -2078,7 +2189,7 @@ function ChronoNav.Route(world, from, to, options, work)
             gz = cHit.winGz or gz
         end
     else
-        sCosts, sExp = connectEndpointToPortals(world, sTile, sPoly, sx, sy, sz, weights, weightsKey, sPortals, hier, work)
+        sCosts, sExp = connectEndpointToPortals(world, sTile, sPoly, sx, sy, sz, weights, weightsKey, sPortals, hier, work, avoidHubs)
         local gOwner = nil
         if multiLayerGoal then
             gCosts = {}
@@ -2089,7 +2200,7 @@ function ChronoNav.Route(world, from, to, options, work)
                 local lgx = layer.inside and gx or layer.cpx
                 local lgy = layer.inside and gy or layer.cpy
                 local lgz = interpPolyZ(gTile, layer.poly, lgx, lgy)
-                local lc, le = connectEndpointToPortals(world, gTile, layer.poly, lgx, lgy, lgz, weights, weightsKey, gPortals, hier, work)
+                local lc, le = connectEndpointToPortals(world, gTile, layer.poly, lgx, lgy, lgz, weights, weightsKey, gPortals, hier, work, avoidHubs)
                 gExp = gExp + (le or 0)
                 local snapPen = layer.edgeDist * 1.5
                 for pid, c in pairs(lc) do
@@ -2101,11 +2212,11 @@ function ChronoNav.Route(world, from, to, options, work)
                 end
             end
         else
-            gCosts, gExp = connectEndpointToPortals(world, gTile, gPoly, gx, gy, gz, weights, weightsKey, gPortals, hier, work)
+            gCosts, gExp = connectEndpointToPortals(world, gTile, gPoly, gx, gy, gz, weights, weightsKey, gPortals, hier, work, avoidHubs)
         end
         chain, bestCost, portalExp = nil, huge, 0
         if next(sCosts) and next(gCosts) then
-            chain, bestCost, portalExp = runCrossTileALT(hier, styleIdx, sCosts, gCosts, sx, sy, gx, gy, work)
+            chain, bestCost, portalExp = runCrossTileALT(hier, styleIdx, sCosts, gCosts, sx, sy, gx, gy, work, nil, weights, minW, avoidHubs)
         end
         local rawGx, rawGy = gx, gy
         if chain and gOwner then
@@ -2186,14 +2297,14 @@ function ChronoNav.Route(world, from, to, options, work)
         end
         if changed then
             if sTk == gTk then
-                local polyPath, cost, exp = localAStar(sTile, sPoly, gPoly, weights, minW, work)
+                local polyPath, cost, exp = localAStar(sTile, sPoly, gPoly, weights, minW, work, nil, sx, sy, sz, gx, gy, gz, avoidHubs)
                 if polyPath then
-                    return finishSameTile(sTile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, polyPath, cost, sExp + gExp + exp)
+                    return finishSameTile(sTile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, polyPath, cost, sExp + gExp + exp, weights)
                 end
             end
             if next(sCosts) and next(gCosts) then
                 local pExp2
-                chain, bestCost, pExp2 = runCrossTileALT(hier, styleIdx, sCosts, gCosts, sx, sy, gx, gy, work)
+                chain, bestCost, pExp2 = runCrossTileALT(hier, styleIdx, sCosts, gCosts, sx, sy, gx, gy, work, nil, weights, minW, avoidHubs)
                 portalExp = portalExp + pExp2
             end
         end
@@ -2220,7 +2331,7 @@ function ChronoNav.Route(world, from, to, options, work)
 
     local firstP = chain[1]
     local pts0, exp0 = getRefinedLeg(world, sTile, sPoly, pPoly[firstP], weightsKey, weights, minW,
-        { x = sx, y = sy, z = sz }, { x = px[firstP], y = py[firstP], z = pz[firstP] }, work)
+        { x = sx, y = sy, z = sz }, { x = px[firstP], y = py[firstP], z = pz[firstP] }, work, avoidHubs)
     localExp = localExp + exp0
     appendLeg(pts0)
 
@@ -2235,7 +2346,7 @@ function ChronoNav.Route(world, from, to, options, work)
                 if legTile then
                     tilesCrossed = tilesCrossed + 1
                     local pts, exp, cached = getRefinedLeg(world, legTile, pPoly[a], pPoly[b], weightsKey, weights, minW,
-                        { x = px[a], y = py[a], z = pz[a] }, { x = px[b], y = py[b], z = pz[b] }, work)
+                        { x = px[a], y = py[a], z = pz[a] }, { x = px[b], y = py[b], z = pz[b] }, work, avoidHubs)
                     localExp = localExp + exp
                     if cached then corridorHits = corridorHits + 1 end
                     appendLeg(pts)
@@ -2247,7 +2358,7 @@ function ChronoNav.Route(world, from, to, options, work)
     local lastP = chain[#chain]
     if sTk ~= gTk then tilesCrossed = tilesCrossed + 1 end
     local ptsN, expN = getRefinedLeg(world, gTile, pPoly[lastP], gPoly, weightsKey, weights, minW,
-        { x = px[lastP], y = py[lastP], z = pz[lastP] }, { x = gx, y = gy, z = gz }, work)
+        { x = px[lastP], y = py[lastP], z = pz[lastP] }, { x = gx, y = gy, z = gz }, work, avoidHubs)
     localExp = localExp + expN
     appendLeg(ptsN)
 
@@ -2989,7 +3100,7 @@ function ChronoNav.EstimateDistance(world, from, to, options, work)
             local sPoly = findNearestPoly(tile, sx, sy, sz, sz and 10 or nil, hier)
             local gPoly = findNearestPoly(tile, gx, gy, gz, gz and 10 or nil, hier)
             if sPoly and gPoly then
-                local polyPath, cost = localAStar(tile, sPoly, gPoly, weights, minW, work)
+                local polyPath, cost = localAStar(tile, sPoly, gPoly, weights, minW, work, nil, sx, sy, sz or tile.cz[sPoly], gx, gy, gz or tile.cz[gPoly])
                 if polyPath and cost then
                     local est = max(eu, cost * 0.80)
                     local meta = { sameTile = true, exact = true, geomYards = est }
@@ -3282,6 +3393,9 @@ function ChronoNav.EstimateDistancesFromSource(world, source, targets, maxYards,
                 local v = u + ((zz % 2 == 0) and (zz * 0.5) or (-(zz + 1) * 0.5))
                 if closed[v] ~= stamp then
                     local w = (byte(raw, eWLoS + off) + byte(raw, eWHiS + off) * 256) * 0.5
+                    if avoidHubs and isPointInHubs(hpx[v], hpy[v], avoidHubs) then
+                        w = w * 20.0
+                    end
                     local nd = gu + w
                     if nd <= maxCost and nd < maxBestCost and (seen[v] ~= stamp or nd < gScore[v]) then
                         seen[v] = stamp

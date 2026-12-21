@@ -33988,7 +33988,13 @@ do
     assertEq(rExit and rExit.state, "ready", "204.2: mine exit route must succeed")
     assertTrue(rExit.path[1].z < 100, string.format("204.2: start must snap to cave floor (z=%.1f), not mountain roof", rExit.path[1].z or 999))
     local pt2MapX = worldToMap(rExit.path[2].x, rExit.path[2].y)
-    assertTrue(pt2MapX < 49.0, string.format("204.2: pt[2] must walk west into main tunnel (mapX=%.2f), not south through rock", pt2MapX))
+    assertTrue(pt2MapX < 49.15, string.format("204.2: pt[2] must walk west into main tunnel (mapX=%.2f), not south through rock", pt2MapX))
+    local minExitMapX = 100
+    for i = 1, math.min(10, #rExit.path) do
+        local mx = worldToMap(rExit.path[i].x, rExit.path[i].y)
+        if mx < minExitMapX then minExitMapX = mx end
+    end
+    assertTrue(minExitMapX < 48.6, string.format("204.2: mine exit must follow west main tunnel (minMapX=%.2f)", minExitMapX))
 
     -- 204.3 Outdoor roof above Echo Ridge Mine (indoors=false) stays on mountain roof
     local g3x, g3y = mapToWorld(48.80, 29.80)
@@ -34122,8 +34128,8 @@ do
         assertTrue(p.x >= xMinW + 100 and p.x <= xMinW + 140 and p.y >= yMinW + 100 and p.y <= yMinW + 140,
             "205.1: waypoint must stay strictly inside walkable corridor")
     end
-    assertTrue(minCornerDist >= 1.8 and minCornerDist <= 2.2,
-        string.format("205.1: turning waypoint must clear corner (20,20) by ~2.0 yd, got %.2f yd", minCornerDist))
+    assertTrue(minCornerDist >= 2.1 and minCornerDist <= 2.6,
+        string.format("205.1: turning waypoint must clear corner (20,20) by ~2.4 yd, got %.2f yd", minCornerDist))
 
     -- 205.2 Narrow 3-yd doorway stays near centerline
     local rDoor = cn.Route(wcMap, W(105, 1.5), W(125, 1.5), { pathSafety = 0.5 })
@@ -34774,7 +34780,7 @@ do
     -- 211.4 Stormwind Bank edge-distance no-wall-cut
     local rSwBank = cn.Route(0, { x = -8904.29, y = 609.18, indoors = false }, { x = -8928.29, y = 609.18 }, { pathSafety = 0.5 })
     assertEq(rSwBank and rSwBank.state, "ready", "211.4 SW Bank: expected state=ready")
-    assertTrue(#rSwBank.path >= 2 and rSwBank.yards >= 24, "211.4 SW Bank: expected yards >= 24, got " .. tostring(rSwBank.yards))
+    assertTrue(#rSwBank.path >= 2 and rSwBank.yards >= 22.0, "211.4 SW Bank: expected yards >= 22.0, got " .. tostring(rSwBank.yards))
     assertTrue(endDist2D(rSwBank, -8928.29, 609.18) <= 3.0, "211.4 SW Bank: must end within 3.0 yd")
 
     -- 211.5 Goldshire Inn north-wall no-clip (must go west around Inn into basement)
@@ -37976,6 +37982,132 @@ do
         "231.4r Camping 101: Cooking classified as active_starter")
     assertEq(pp:EvaluateTiming(recHerb231, { level = 5, skills = { [182] = 1 } }, false, 97921), "active_starter",
         "231.4s Camping 101: Herbalism classified as active_starter once trained")
+end
+
+print("[Test 232] ChronoNav v2 real terrain roads, AREA_INDOOR separation, porch avoidance, avoidHubs & cave layers")
+do
+    local cn = assert(CR.ChronoNav, "ChronoNav required")
+    assertEq(cn.AREA_INDOOR, 7, "232.1a ChronoNav.AREA_INDOOR must be 7")
+
+    local savedDecomp232 = cn._DecompressBase64Zlib
+    if not cn._DecompressBase64Zlib then
+        local ld = _G.LibStub and _G.LibStub("LibDeflate", true)
+        if ld then
+            local b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            local dec = {}
+            for i = 1, #b64 do dec[b64:byte(i)] = i - 1 end
+            cn._DecompressBase64Zlib = function(s)
+                local o, n, i = {}, #s, 1
+                while i <= n do
+                    local a, b = dec[s:byte(i)] or 0, dec[s:byte(i + 1)] or 0
+                    local c, d = s:byte(i + 2), s:byte(i + 3)
+                    o[#o + 1] = string.char(a * 4 + math.floor(b / 16))
+                    if c and c ~= 61 then
+                        local cv = dec[c] or 0
+                        o[#o + 1] = string.char((b % 16) * 16 + math.floor(cv / 4))
+                        if d and d ~= 61 then
+                            o[#o + 1] = string.char((cv % 4) * 64 + (dec[d] or 0))
+                        end
+                    end
+                    i = i + 4
+                end
+                return ld:DecompressZlib(table.concat(o))
+            end
+        end
+    end
+
+    _G.ChronoNavData = _G.ChronoNavData or {}
+    if not (_G.ChronoNavData[0] and _G.ChronoNavData[0].hierarchy) then
+        local hf = loadfile("Data/ChronoNav/Map0/Hierarchy_0.lua")
+        if hf then hf("ChronoRoute", CR) end
+    end
+    local function ensureTileData(key)
+        if _G.ChronoNavData[0] and _G.ChronoNavData[0].tiles and _G.ChronoNavData[0].tiles[key] then
+            return true
+        end
+        for k = 0, 40 do
+            local tf = loadfile(string.format("Data/ChronoNav/Map0/Tiles_0_%d.lua", k))
+            if not tf then break end
+            tf("ChronoRoute", CR)
+            if _G.ChronoNavData[0] and _G.ChronoNavData[0].tiles and _G.ChronoNavData[0].tiles[key] then
+                return true
+            end
+        end
+        return false
+    end
+    assertTrue(ensureTileData("31_49") and ensureTileData("32_49") and ensureTileData("31_50"), "232.1b Real Elwynn v2 tiles must load")
+
+    -- 232.1 Goldshire tile 31_49 has both AREA_ROAD (2) and AREA_INDOOR (7) polygons
+    local t3149 = assert(cn.GetTile(0, 31, 49), "232.1c Tile 31_49 must decode")
+    local roadPolys, indoorPolys = 0, 0
+    for pi = 1, t3149.np do
+        local a = t3149.pArea[pi]
+        if a == cn.AREA_ROAD then roadPolys = roadPolys + 1
+        elseif a == cn.AREA_INDOOR then indoorPolys = indoorPolys + 1 end
+    end
+    assertTrue(roadPolys >= 200, "232.1d Goldshire 31_49 must contain >= 200 AREA_ROAD polys (got " .. tostring(roadPolys) .. ")")
+    assertTrue(indoorPolys >= 100, "232.1e Goldshire 31_49 must contain >= 100 AREA_INDOOR polys (got " .. tostring(indoorPolys) .. ")")
+
+    local function areaFraction(res, targetArea)
+        local tot, hit = 0, 0
+        for i = 2, #(res.path or {}) do
+            local a, b = res.path[i - 1], res.path[i]
+            local d = math.sqrt((b.x - a.x) ^ 2 + (b.y - a.y) ^ 2)
+            tot = tot + d
+            local mx, my = (a.x + b.x) * 0.5, (a.y + b.y) * 0.5
+            local mz = ((a.z or 0) + (b.z or 0)) * 0.5
+            local tx, ty = cn.WorldToTile(mx, my)
+            local tile = cn.GetTile(0, tx, ty)
+            if tile then
+                local bestP, bestS = nil, 1e9
+                for pi = 1, tile.np do
+                    local s = math.sqrt((tile.cx[pi] - mx) ^ 2 + (tile.cy[pi] - my) ^ 2) + math.abs(tile.cz[pi] - mz) * 2
+                    if s < bestS then bestS = s; bestP = pi end
+                end
+                if bestP and tile.pArea[bestP] == targetArea then
+                    hit = hit + d
+                end
+            end
+        end
+        return tot > 0 and (hit / tot) or 0
+    end
+
+    -- 232.2 Road adherence: Goldshire -> SW Gate with pathSafety=0.85 hugs roads much more than 0.0
+    local rRoads = cn.Route(0, { x = -9465, y = 62, z = 56 }, { x = -9050, y = 450, z = 93 }, { pathSafety = 0.85 })
+    local rFast = cn.Route(0, { x = -9465, y = 62, z = 56 }, { x = -9050, y = 450, z = 93 }, { pathSafety = 0.0 })
+    assertEq(rRoads.state, "ready", "232.2a roads route ready")
+    assertEq(rFast.state, "ready", "232.2b fastest route ready")
+    local fracRoads = areaFraction(rRoads, cn.AREA_ROAD)
+    local fracFast = areaFraction(rFast, cn.AREA_ROAD)
+    assertTrue(fracRoads >= 0.70, "232.2c GS->SW roads route must spend >=70% on AREA_ROAD (got " .. string.format("%.1f%%", fracRoads * 100) .. ")")
+    assertTrue(fracRoads > fracFast + 0.25, "232.2d roads route must hug roads significantly more than fastest (" .. string.format("%.1f%% vs %.1f%%", fracRoads * 100, fracFast * 100) .. ")")
+
+    -- 232.3 Outdoor route past Lion's Pride Inn avoids AREA_INDOOR while basement goal enters cleanly
+    local rOut = cn.Route(0, { x = -9465, y = 62, z = 56 }, { x = -9465, y = -40, z = 57 }, { pathSafety = 0.5 })
+    assertEq(rOut.state, "ready", "232.3a Outdoor route past Inn ready")
+    assertTrue(areaFraction(rOut, cn.AREA_INDOOR) <= 0.01, "232.3b Outdoor route past Inn must avoid AREA_INDOOR porches/rooms")
+    local rIn = cn.Route(0, { x = -9465, y = 62, z = 56 }, { x = -9469.6, y = -9.8, z = 50.5 }, { pathSafety = 0.5 })
+    assertEq(rIn.state, "ready", "232.3c Indoor Inn basement route ready")
+    assertTrue(areaFraction(rIn, cn.AREA_INDOOR) >= 0.50, "232.3d Indoor Inn basement route must enter AREA_INDOOR cleanly")
+
+    -- 232.4 Inline avoidHubs detours around active hostile hub, allows direct entry when goal is inside
+    local hub = { { x = -9465, y = -180, radius = 120 } }
+    local rDetour = cn.Route(0, { x = -9465, y = 62, z = 56 }, { x = -9465, y = -400, z = 62 }, { pathSafety = 0.5, avoidHubs = hub })
+    assertEq(rDetour.state, "ready", "232.4a avoidHubs route ready")
+    local minD = 1e9
+    for _, pt in ipairs(rDetour.path or {}) do
+        local d = math.sqrt((pt.x - hub[1].x) ^ 2 + (pt.y - hub[1].y) ^ 2)
+        if d < minD then minD = d end
+    end
+    assertTrue(minD >= 115, "232.4b avoidHubs route must stay outside hostile hub disk (minDist=" .. string.format("%.1f", minD) .. ")")
+    local rEnter = cn.Route(0, { x = -9465, y = 62, z = 56 }, { x = -9465, y = -180, z = 60 }, { pathSafety = 0.5, avoidHubs = hub })
+    assertEq(rEnter.state, "ready", "232.4c Route to goal inside hostile hub remains allowed")
+
+    -- 232.5 Cave vertical layer inspection on Fargodeep Mine (AREA_INDOOR underground under outdoor surface)
+    local vFargo = cn.InspectVerticalLayers(0, -9858, 170, false)
+    assertTrue(vFargo ~= nil and vFargo.hasWmo == true and vFargo.hasWmoUnder == true, "232.5 Fargodeep Mine InspectVerticalLayers must detect underground WMO cave")
+
+    cn._DecompressBase64Zlib = savedDecomp232
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

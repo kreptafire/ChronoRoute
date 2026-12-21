@@ -344,6 +344,23 @@ export function loadMaps(casc) {
     return { maps, meta: { schemaString: db.schemaString, wdtCol, instanceTypeCol, skippedEncryptedSections: db.skippedEncryptedSections, totalFieldCount: db.totalFieldCount, storageInfo: db.storageInfo } };
 }
 
+// Verified wowf 1.60.1 GroundEffectTexture.db2 FDID = 1308499
+// Columns: 0=Density, 1=TerrainTypeIdx (2=Stone/Cobble, 5=Grass, 6=Leaves, 8=Sand/Dirt, 9=Soggy), 2=DoodadId[4]
+export function loadGroundEffects(casc, fdid = 1308499) {
+    const buf = casc.readFDID(fdid, { allowEncrypted: true });
+    if (!buf) return new Map();
+    const db = parseDb2(buf);
+    const out = new Map();
+    for (const r of db.records) {
+        const density = r.readField(0, false) || 0;
+        const terrainTypeIdx = r.readField(1, false) || 0;
+        const doodads = r.readField(2, false);
+        const noDoodad = !Array.isArray(doodads) || doodads.every((x) => x === 0);
+        out.set(r.id, { density, terrainTypeIdx, noDoodad });
+    }
+    return out;
+}
+
 // CLI self-test
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isMain) {

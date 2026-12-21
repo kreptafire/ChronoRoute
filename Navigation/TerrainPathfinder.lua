@@ -1438,6 +1438,22 @@ function TerrainPathfinder:RequestPath(fromPos, toPos, snapshot, opts, onReady)
         if avoidProfile and avoidProfile.dangerOverrides then
             routeOpts.dangerOverrides = avoidProfile.dangerOverrides
         end
+        if net then
+            local hubs = {}
+            if (faction == "Alliance" or faction == "Horde") and type(net.GetHostileHubs) == "function" then
+                for _, h in ipairs(net:GetHostileHubs(faction, inst) or {}) do
+                    hubs[#hubs + 1] = h
+                end
+            end
+            if type(rawLevel) == "number" and rawLevel > 0 and type(net.GetEliteHazards) == "function" then
+                for _, h in ipairs(net:GetEliteHazards(inst, rawLevel) or {}) do
+                    hubs[#hubs + 1] = h
+                end
+            end
+            if #hubs > 0 then
+                routeOpts.avoidHubs = hubs
+            end
+        end
     end
 
     local function resolveRawRoute()
@@ -1892,6 +1908,23 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
                 walkingGoal = toArg,
                 quick = (not isOverlay),
             }
+            if not isGhost and CR.Navigation and CR.Navigation.TravelNetwork then
+                local bNet = CR.Navigation.TravelNetwork
+                local hubs = {}
+                if (item.faction == "Alliance" or item.faction == "Horde") and type(bNet.GetHostileHubs) == "function" then
+                    for _, h in ipairs(bNet:GetHostileHubs(item.faction, inst) or {}) do
+                        hubs[#hubs + 1] = h
+                    end
+                end
+                if type(item.rawLevel) == "number" and item.rawLevel > 0 and type(bNet.GetEliteHazards) == "function" then
+                    for _, h in ipairs(bNet:GetEliteHazards(inst, item.rawLevel) or {}) do
+                        hubs[#hubs + 1] = h
+                    end
+                end
+                if #hubs > 0 then
+                    bOpts.avoidHubs = hubs
+                end
+            end
             bJob = {
                 area = item.area,
                 instanceID = inst,

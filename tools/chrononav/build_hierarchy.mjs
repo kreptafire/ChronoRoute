@@ -14,6 +14,8 @@ import {
     AREA_ROUGH,
     AREA_SHALLOW,
     AREA_SWIM,
+    AREA_LIFT,
+    AREA_INDOOR,
     QUANT_SCALE,
     NULL_NEIGHBOR,
     decodeCnv,
@@ -24,13 +26,14 @@ const __filename = fileURLToPath(import.meta.url);
 const TILES_ROOT = path.join(path.dirname(__filename), "out", "tiles");
 const HIER_ROOT = path.join(path.dirname(__filename), "out", "hierarchy");
 
-export const AREA_LIFT = 6;
+export { AREA_LIFT, AREA_INDOOR };
+export const INDOOR_ENTRY_COST = 10.0;
 export const STYLE_NAMES = ["balanced", "roads", "fastest", "waterWalk"];
 export const STYLE_COSTS = {
-    balanced: { [AREA_GROUND]: 1.0, [AREA_ROAD]: 0.8, [AREA_ROUGH]: 1.8, [AREA_SHALLOW]: 1.6, [AREA_SWIM]: 9.0 },
-    roads:    { [AREA_GROUND]: 1.3, [AREA_ROAD]: 0.5, [AREA_ROUGH]: 3.0, [AREA_SHALLOW]: 1.9, [AREA_SWIM]: 11.0 },
-    fastest:  { [AREA_GROUND]: 1.0, [AREA_ROAD]: 1.0, [AREA_ROUGH]: 1.15, [AREA_SHALLOW]: 1.2, [AREA_SWIM]: 8.0 },
-    waterWalk:{ [AREA_GROUND]: 1.0, [AREA_ROAD]: 0.8, [AREA_ROUGH]: 1.8, [AREA_SHALLOW]: 1.0, [AREA_SWIM]: 1.0 },
+    balanced: { [AREA_GROUND]: 1.00, [AREA_ROAD]: 0.72, [AREA_ROUGH]: 1.85, [AREA_SHALLOW]: 1.60, [AREA_SWIM]: 9.00, [AREA_INDOOR]: 1.15 },
+    roads:    { [AREA_GROUND]: 1.35, [AREA_ROAD]: 0.45, [AREA_ROUGH]: 3.10, [AREA_SHALLOW]: 1.95, [AREA_SWIM]: 11.0, [AREA_INDOOR]: 1.55 },
+    fastest:  { [AREA_GROUND]: 1.00, [AREA_ROAD]: 0.95, [AREA_ROUGH]: 1.15, [AREA_SHALLOW]: 1.20, [AREA_SWIM]: 8.00, [AREA_INDOOR]: 1.05 },
+    waterWalk:{ [AREA_GROUND]: 1.00, [AREA_ROAD]: 0.72, [AREA_ROUGH]: 1.85, [AREA_SHALLOW]: 1.00, [AREA_SWIM]: 1.00, [AREA_INDOOR]: 1.15 },
 };
 
 // Clean-room Forever off-mesh lift connections (probed directly from our CNV3 tiles).
@@ -135,6 +138,7 @@ function buildTileGeomMeta(tile, centers) {
     const { verts, polys } = tile;
     const np = polys.length;
     const polyRadius = new Float32Array(np);
+    const wallPoly = new Uint8Array(np);
     const edgeMids = new Array(np);
     for (let pi = 0; pi < np; pi++) {
         const p = polys[pi];
@@ -142,7 +146,9 @@ function buildTileGeomMeta(tile, centers) {
         const cx = centers[pi * 3];
         const cy = centers[pi * 3 + 1];
         let maxR = 0;
+        let hasWall = false;
         for (let ei = 0; ei < k; ei++) {
+            if (p.n[ei] === NULL_NEIGHBOR) hasWall = true;
             const vi = p.v[ei] * 3;
             const wx = tile.xMin + verts[vi] / QUANT_SCALE;
             const wy = tile.yMin + verts[vi + 1] / QUANT_SCALE;
@@ -150,6 +156,7 @@ function buildTileGeomMeta(tile, centers) {
             if (r > maxR) maxR = r;
         }
         polyRadius[pi] = maxR;
+        if (hasWall && maxR > 2.5) wallPoly[pi] = 1;
 
         const mids = new Array(k);
         for (let ei = 0; ei < k; ei++) {
@@ -243,14 +250,20 @@ function buildTileGeomMeta(tile, centers) {
             }
         }
     }
-    return { polyRadius, edgeMids, pinchNbrs };
+    return { polyRadius, wallPoly, edgeMids, pinchNbrs };
 }
 
-function intraTileDijkstra(tile, centers, edgeMids, pinchNbrs, srcPoly, weights) {
+function intraTileDijkstraFromPoint(tile, centers, edgeMids, pinchNbrs, wallPoly, srcPoly, sx, sy, sz, weights) {
     const np = tile.polys.length;
     const dist = new Float64Array(np);
+    const ex = new Float32Array(np);
+    const ey = new Float32Array(np);
+    const ez = new Float32Array(np);
     dist.fill(Infinity);
     dist[srcPoly] = 0;
+    ex[srcPoly] = sx;
+    ey[srcPoly] = sy;
+    ez[srcPoly] = sz;
     const heap = new MinHeap();
     heap.push(0, srcPoly);
     while (heap.size > 0) {
@@ -258,19 +271,19 @@ function intraTileDijkstra(tile, centers, edgeMids, pinchNbrs, srcPoly, weights)
         if (d > dist[u]) continue;
         const p = tile.polys[u];
         const mids = edgeMids[u];
-        const ux = centers[u * 3], uy = centers[u * 3 + 1], uz = centers[u * 3 + 2];
-        const wu = weights[p.area] ?? 1.0;
+        const ux = ex[u], uy = ey[u], uz = ez[u];
+        const areaU = p.area;
+        const effWu = (weights[areaU] ?? 1.0) * (wallPoly[u] && areaU !== AREA_ROAD ? 1.15 : 1.0);
         for (let i = 0; i < p.n.length; i++) {
             const v = p.n[i];
             if (v === NULL_NEIGHBOR || v >= 0x8000) continue;
-            const vp = tile.polys[v];
-            const wv = weights[vp.area] ?? 1.0;
+            const areaV = tile.polys[v].area;
             const mid = mids[i];
-            const d1 = Math.hypot(mid[0] - ux, mid[1] - uy, (mid[2] - uz) * 0.5);
-            const d2 = Math.hypot(centers[v * 3] - mid[0], centers[v * 3 + 1] - mid[1], (centers[v * 3 + 2] - mid[2]) * 0.5);
-            const nd = d + d1 * wu + d2 * wv;
+            const doorPen = areaU !== AREA_INDOOR && areaV === AREA_INDOOR ? INDOOR_ENTRY_COST : 0;
+            const nd = d + Math.hypot(mid[0] - ux, mid[1] - uy, (mid[2] - uz) * 0.5) * effWu + doorPen;
             if (nd < dist[v]) {
                 dist[v] = nd;
+                ex[v] = mid[0]; ey[v] = mid[1]; ez[v] = mid[2];
                 heap.push(nd, v);
             }
         }
@@ -278,97 +291,33 @@ function intraTileDijkstra(tile, centers, edgeMids, pinchNbrs, srcPoly, weights)
         if (pn) {
             for (let i = 0; i < pn.length; i++) {
                 const { to: v, mid } = pn[i];
-                const vp = tile.polys[v];
-                const wv = weights[vp.area] ?? 1.0;
-                const d1 = Math.hypot(mid[0] - ux, mid[1] - uy, (mid[2] - uz) * 0.5);
-                const d2 = Math.hypot(centers[v * 3] - mid[0], centers[v * 3 + 1] - mid[1], (centers[v * 3 + 2] - mid[2]) * 0.5);
-                const nd = d + d1 * wu + d2 * wv;
+                const areaV = tile.polys[v].area;
+                const doorPen = areaU !== AREA_INDOOR && areaV === AREA_INDOOR ? INDOOR_ENTRY_COST : 0;
+                const nd = d + Math.hypot(mid[0] - ux, mid[1] - uy, (mid[2] - uz) * 0.5) * effWu + doorPen;
                 if (nd < dist[v]) {
                     dist[v] = nd;
+                    ex[v] = mid[0]; ey[v] = mid[1]; ez[v] = mid[2];
                     heap.push(nd, v);
                 }
             }
         }
     }
-    return dist;
+    return { dist, ex, ey, ez };
 }
 
-function intraTileDijkstraFromPoint(tile, centers, edgeMids, pinchNbrs, srcPoly, sx, sy, sz, weights) {
-    const np = tile.polys.length;
-    const dist = new Float64Array(np);
-    dist.fill(Infinity);
-    dist[srcPoly] = 0;
-    const heap = new MinHeap();
-    const sp = tile.polys[srcPoly];
-    const sMids = edgeMids[srcPoly];
-    const wSrc = weights[sp.area] ?? 1.0;
-    for (let i = 0; i < sp.n.length; i++) {
-        const v = sp.n[i];
-        if (v === NULL_NEIGHBOR || v >= 0x8000) continue;
-        const vp = tile.polys[v];
-        const wv = weights[vp.area] ?? 1.0;
-        const mid = sMids[i];
-        const d1 = Math.hypot(mid[0] - sx, mid[1] - sy, (mid[2] - sz) * 0.5);
-        const d2 = Math.hypot(centers[v * 3] - mid[0], centers[v * 3 + 1] - mid[1], (centers[v * 3 + 2] - mid[2]) * 0.5);
-        const nd = d1 * wSrc + d2 * wv;
-        if (nd < dist[v]) {
-            dist[v] = nd;
-            heap.push(nd, v);
-        }
-    }
-    const srcPn = pinchNbrs && pinchNbrs[srcPoly];
-    if (srcPn) {
-        for (let i = 0; i < srcPn.length; i++) {
-            const { to: v, mid } = srcPn[i];
-            const vp = tile.polys[v];
-            const wv = weights[vp.area] ?? 1.0;
-            const d1 = Math.hypot(mid[0] - sx, mid[1] - sy, (mid[2] - sz) * 0.5);
-            const d2 = Math.hypot(centers[v * 3] - mid[0], centers[v * 3 + 1] - mid[1], (centers[v * 3 + 2] - mid[2]) * 0.5);
-            const nd = d1 * wSrc + d2 * wv;
-            if (nd < dist[v]) {
-                dist[v] = nd;
-                heap.push(nd, v);
-            }
-        }
-    }
-    while (heap.size > 0) {
-        const [d, u] = heap.pop();
-        if (d > dist[u]) continue;
-        const p = tile.polys[u];
-        const mids = edgeMids[u];
-        const ux = centers[u * 3], uy = centers[u * 3 + 1], uz = centers[u * 3 + 2];
-        const wu = weights[p.area] ?? 1.0;
-        for (let i = 0; i < p.n.length; i++) {
-            const v = p.n[i];
-            if (v === NULL_NEIGHBOR || v >= 0x8000) continue;
-            const vp = tile.polys[v];
-            const wv = weights[vp.area] ?? 1.0;
-            const mid = mids[i];
-            const d1 = Math.hypot(mid[0] - ux, mid[1] - uy, (mid[2] - uz) * 0.5);
-            const d2 = Math.hypot(centers[v * 3] - mid[0], centers[v * 3 + 1] - mid[1], (centers[v * 3 + 2] - mid[2]) * 0.5);
-            const nd = d + d1 * wu + d2 * wv;
-            if (nd < dist[v]) {
-                dist[v] = nd;
-                heap.push(nd, v);
-            }
-        }
-        const pn = pinchNbrs && pinchNbrs[u];
-        if (pn) {
-            for (let i = 0; i < pn.length; i++) {
-                const { to: v, mid } = pn[i];
-                const vp = tile.polys[v];
-                const wv = weights[vp.area] ?? 1.0;
-                const d1 = Math.hypot(mid[0] - ux, mid[1] - uy, (mid[2] - uz) * 0.5);
-                const d2 = Math.hypot(centers[v * 3] - mid[0], centers[v * 3 + 1] - mid[1], (centers[v * 3 + 2] - mid[2]) * 0.5);
-                const nd = d + d1 * wu + d2 * wv;
-                if (nd < dist[v]) {
-                    dist[v] = nd;
-                    heap.push(nd, v);
-                }
-            }
-        }
-    }
-    return dist;
+function intraTileDijkstra(tile, centers, edgeMids, pinchNbrs, wallPoly, srcPoly, weights) {
+    return intraTileDijkstraFromPoint(
+        tile,
+        centers,
+        edgeMids,
+        pinchNbrs,
+        wallPoly,
+        srcPoly,
+        centers[srcPoly * 3],
+        centers[srcPoly * 3 + 1],
+        centers[srcPoly * 3 + 2],
+        weights
+    );
 }
 
 function buildHierarchy(mapId) {
@@ -535,7 +484,7 @@ function buildHierarchy(mapId) {
         if (pList.length < 2) continue;
         const tile = tiles.get(tk);
         const centers = tileCenters.get(tk);
-        const { polyRadius, edgeMids, pinchNbrs } = buildTileGeomMeta(tile, centers);
+        const { polyRadius, wallPoly, edgeMids, pinchNbrs } = buildTileGeomMeta(tile, centers);
         const uniqPolys = [...new Set(pList.map((pid) => portals[pid].poly))];
         const smallPolys = uniqPolys.filter((sp) => polyRadius[sp] <= LARGE_POLY_R);
         const largePortals = pList.filter((pid) => polyRadius[portals[pid].poly] > LARGE_POLY_R);
@@ -544,12 +493,12 @@ function buildHierarchy(mapId) {
         for (let si = 0; si < STYLE_NAMES.length; si++) {
             const weights = STYLE_COSTS[STYLE_NAMES[si]];
             const pMap = new Map();
-            for (const sp of smallPolys) pMap.set(sp, intraTileDijkstra(tile, centers, edgeMids, pinchNbrs, sp, weights));
+            for (const sp of smallPolys) pMap.set(sp, intraTileDijkstra(tile, centers, edgeMids, pinchNbrs, wallPoly, sp, weights));
             distByStyle[si] = pMap;
             const ptMap = new Map();
             for (const pid of largePortals) {
                 const pt = portals[pid];
-                ptMap.set(pid, intraTileDijkstraFromPoint(tile, centers, edgeMids, pinchNbrs, pt.poly, pt.x, pt.y, pt.z, weights));
+                ptMap.set(pid, intraTileDijkstraFromPoint(tile, centers, edgeMids, pinchNbrs, wallPoly, pt.poly, pt.x, pt.y, pt.z, weights));
             }
             portalDistByStyle[si] = ptMap;
         }
@@ -558,37 +507,17 @@ function buildHierarchy(mapId) {
             const euclid3D = Math.hypot(pA.x - pB.x, pA.y - pB.y, (pA.z - pB.z) * 0.5);
             if (pA.poly === pB.poly) {
                 const paArea = tile.polys[pA.poly].area;
-                return Math.max(euclid3D * (weights[paArea] ?? 1.0), euclid3D * minStyleW[si]);
+                const effWa = (weights[paArea] ?? 1.0) * (wallPoly[pA.poly] && paArea !== AREA_ROAD ? 1.15 : 1.0);
+                return Math.max(euclid3D * effWa, euclid3D * minStyleW[si]);
             }
-            const distVec = polyRadius[pA.poly] > LARGE_POLY_R
+            const res = polyRadius[pA.poly] > LARGE_POLY_R
                 ? portalDistByStyle[si].get(pA.id)
                 : distByStyle[si].get(pA.poly);
-            let d = distVec[pB.poly];
-            if (!Number.isFinite(d)) return Infinity;
-            if (polyRadius[pB.poly] > LARGE_POLY_R) {
-                const pb = tile.polys[pB.poly];
-                const bMids = edgeMids[pB.poly];
-                const wb = weights[pb.area] ?? 1.0;
-                const wa = weights[tile.polys[pA.poly].area] ?? 1.0;
-                let refined = Infinity;
-                for (let ei = 0; ei < pb.n.length; ei++) {
-                    const u = pb.n[ei];
-                    if (u === NULL_NEIGHBOR || u >= 0x8000) continue;
-                    const mid = bMids[ei];
-                    const dMidB = Math.hypot(pB.x - mid[0], pB.y - mid[1], (pB.z - mid[2]) * 0.5) * wb;
-                    if (u === pA.poly) {
-                        const cand = Math.hypot(mid[0] - pA.x, mid[1] - pA.y, (mid[2] - pA.z) * 0.5) * wa + dMidB;
-                        if (cand < refined) refined = cand;
-                    } else if (Number.isFinite(distVec[u])) {
-                        const wu = weights[tile.polys[u].area] ?? 1.0;
-                        const cand = distVec[u]
-                            + Math.hypot(mid[0] - centers[u * 3], mid[1] - centers[u * 3 + 1], (mid[2] - centers[u * 3 + 2]) * 0.5) * wu
-                            + dMidB;
-                        if (cand < refined) refined = cand;
-                    }
-                }
-                if (Number.isFinite(refined)) d = refined;
-            }
+            const baseD = res.dist[pB.poly];
+            if (!Number.isFinite(baseD)) return Infinity;
+            const pbArea = tile.polys[pB.poly].area;
+            const effWb = (weights[pbArea] ?? 1.0) * (wallPoly[pB.poly] && pbArea !== AREA_ROAD ? 1.15 : 1.0);
+            const d = baseD + Math.hypot(pB.x - res.ex[pB.poly], pB.y - res.ey[pB.poly], (pB.z - res.ez[pB.poly]) * 0.5) * effWb;
             const floorW = euclid3D * minStyleW[si];
             return d < floorW ? floorW : d;
         };

@@ -9,6 +9,8 @@ export const AREA_ROAD = 2;
 export const AREA_ROUGH = 3;
 export const AREA_SHALLOW = 4;
 export const AREA_SWIM = 5;
+export const AREA_LIFT = 6;
+export const AREA_INDOOR = 7;
 
 export const QUANT_SCALE = 16; // 1/16 yard = 0.0625 yd precision (32× finer than APR zstep=2!)
 export const MAX_VERTS_PER_POLY = 6;

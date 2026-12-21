@@ -35,6 +35,7 @@ ChronoNav.AREA_ROUGH = 3
 ChronoNav.AREA_SHALLOW = 4
 ChronoNav.AREA_SWIM = 5
 ChronoNav.AREA_LIFT = 6
+ChronoNav.AREA_INDOOR = 7
 
 local function u16le(s, p)
     local a, b = byte(s, p, p + 1)

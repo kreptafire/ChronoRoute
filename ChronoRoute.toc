@@ -41,6 +41,11 @@ Data\ChronoNav\Map0\Tiles_0_24.lua
 Data\ChronoNav\Map0\Tiles_0_25.lua
 Data\ChronoNav\Map0\Tiles_0_26.lua
 Data\ChronoNav\Map0\Tiles_0_27.lua
+Data\ChronoNav\Map0\Tiles_0_28.lua
+Data\ChronoNav\Map0\Tiles_0_29.lua
+Data\ChronoNav\Map0\Tiles_0_30.lua
+Data\ChronoNav\Map0\Tiles_0_31.lua
+Data\ChronoNav\Map0\Tiles_0_32.lua
 Data\ChronoNav\Map1\Hierarchy_1.lua
 Data\ChronoNav\MacroHubTable.lua
 Data\ChronoNav\PoiDistanceTable.lua
@@ -80,8 +85,14 @@ Data\ChronoNav\Map1\Tiles_1_32.lua
 Data\ChronoNav\Map1\Tiles_1_33.lua
 Data\ChronoNav\Map1\Tiles_1_34.lua
 Data\ChronoNav\Map1\Tiles_1_35.lua
+Data\ChronoNav\Map1\Tiles_1_36.lua
+Data\ChronoNav\Map1\Tiles_1_37.lua
+Data\ChronoNav\Map1\Tiles_1_38.lua
+Data\ChronoNav\Map1\Tiles_1_39.lua
+Data\ChronoNav\Map1\Tiles_1_40.lua
 Data\ChronoNav\Map2991\Hierarchy_2991.lua
 Data\ChronoNav\Map2991\Tiles_2991_0.lua
+Data\ChronoNav\Map2991\Tiles_2991_1.lua
 Core\Init.lua
 Compat\Flavor.lua
 Compat\QuestAPI.lua

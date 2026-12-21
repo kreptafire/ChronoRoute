@@ -408,6 +408,318 @@ export function clearGeometryCaches() {
     wmoCache.clear();
 }
 
+// ---------- MCAL Alpha Map & Road Mask Helpers ----------
+function decodeMcalLayer(mcal, off, flags, bigAlpha, doNotFix) {
+    const out = new Uint8Array(4096);
+    if (!mcal || off >= mcal.length) return out;
+    if ((flags & 0x200) !== 0) {
+        // RLE-compressed 8-bit alpha (4096 bytes)
+        let p = off;
+        let o = 0;
+        while (o < 4096 && p < mcal.length) {
+            const ctrl = mcal[p++];
+            const count = ctrl & 0x7f;
+            if ((ctrl & 0x80) !== 0) {
+                if (p >= mcal.length) break;
+                const val = mcal[p++];
+                for (let k = 0; k < count && o < 4096; k++) out[o++] = val;
+            } else {
+                for (let k = 0; k < count && o < 4096 && p < mcal.length; k++) out[o++] = mcal[p++];
+            }
+        }
+    } else if (bigAlpha) {
+        const maxCopy = Math.min(4096, mcal.length - off);
+        for (let i = 0; i < maxCopy; i++) out[i] = mcal[off + i];
+    } else {
+        // 4-bit packed nibbles (2048 bytes)
+        const maxPairs = Math.min(2048, mcal.length - off);
+        for (let i = 0; i < maxPairs; i++) {
+            const b = mcal[off + i];
+            out[i * 2] = (b & 0x0f) * 17;
+            out[i * 2 + 1] = (b >>> 4) * 17;
+        }
+    }
+    if (!doNotFix && (flags & 0x200) === 0) {
+        for (let i = 0; i < 64; i++) {
+            out[63 * 64 + i] = out[62 * 64 + i];
+            out[i * 64 + 63] = out[i * 64 + 62];
+        }
+    }
+    return out;
+}
+
+function buildRoadMask(texChunks, mcnkFlags, mcnkFlat, textureFdids, groundEffects, bigAlpha) {
+    const N = 256; // 16 chunks * 16 samples (2.08 yd) for texture classification
+    const R = 512; // 16 chunks * 32 samples (1.04 yd) for output roadMask
+    const uniqueFdids = [...new Set(textureFdids.filter((f) => f > 0))];
+    if (uniqueFdids.length === 0) return null;
+
+    const texMasks = new Map();
+    const texStats = new Map();
+    for (const f of uniqueFdids) {
+        texMasks.set(f, new Uint8Array(N * N));
+        texStats.set(f, {
+            baseChunks: 0,
+            ovChunks: 0,
+            hasDenseClutter: false,
+            hasNonRoadTT: false,
+            hasStoneNoDoodad: false,
+            hasAnyDb2Info: false,
+            flatHits: 0,
+            steepHits: 0,
+            touchesBorder: false,
+        });
+    }
+
+    // Decode layer stacks once per chunk for both classification (256^2) and road raster (512^2)
+    const decodedChunks = new Array(256);
+    for (let ci = 0; ci < 256 && ci < texChunks.length; ci++) {
+        const tc = texChunks[ci];
+        if (!tc || !tc.mcly) continue;
+        const ciy = ci >> 4;
+        const cix = ci & 15;
+        const nL = Math.floor(tc.mcly.length / 16);
+        if (nL === 0) continue;
+        const doNotFix = (mcnkFlags[ci] & 0x8000) !== 0;
+        const layers = new Array(nL);
+        for (let l = 0; l < nL; l++) {
+            const tid = tc.mcly.readUInt32LE(l * 16);
+            const fl = tc.mcly.readUInt32LE(l * 16 + 4);
+            const off = tc.mcly.readUInt32LE(l * 16 + 8);
+            const eff = tc.mcly.readUInt16LE(l * 16 + 12); // MUST be uint16 (offset +14 is padding)
+            const fdid = textureFdids[tid] || 0;
+            const st = texStats.get(fdid);
+            if (st) {
+                if (l === 0) st.baseChunks++;
+                else st.ovChunks++;
+                const info = groundEffects && eff !== 0 && eff !== 0xffff ? groundEffects.get(eff) : null;
+                if (info) {
+                    st.hasAnyDb2Info = true;
+                    if (!info.noDoodad && info.density >= 2) st.hasDenseClutter = true;
+                    if (info.terrainTypeIdx === 5 || info.terrainTypeIdx === 6 || info.terrainTypeIdx === 9) {
+                        st.hasNonRoadTT = true;
+                    }
+                    if (info.terrainTypeIdx === 2 && (info.noDoodad || info.density <= 1)) {
+                        st.hasStoneNoDoodad = true;
+                    }
+                }
+            }
+            const alpha = (l > 0 && (fl & 0x100) !== 0)
+                ? decodeMcalLayer(tc.mcal, off, fl, bigAlpha, doNotFix)
+                : null;
+            layers[l] = { fdid, alpha };
+        }
+        decodedChunks[ci] = layers;
+
+        const flat = mcnkFlat[ci];
+        const w = new Float32Array(nL);
+        for (let sr = 0; sr < 16; sr++) {
+            const r = sr * 4 + 1;
+            const gr = ciy * 16 + sr;
+            const onRowBorder = gr === 0 || gr === N - 1;
+            for (let sc = 0; sc < 16; sc++) {
+                const c = sc * 4 + 1;
+                w[0] = 1.0;
+                for (let l = 1; l < nL; l++) {
+                    const al = layers[l].alpha;
+                    const a = al ? al[r * 64 + c] / 255 : 0;
+                    for (let p = 0; p < l; p++) w[p] *= 1 - a;
+                    w[l] = a;
+                }
+                const isFlat = flat ? flat[(sr >> 1) * 8 + (sc >> 1)] === 1 : true;
+                const gc = cix * 16 + sc;
+                const gi = gr * N + gc;
+                const onBorder = onRowBorder || gc === 0 || gc === N - 1;
+                for (let l = 0; l < nL; l++) {
+                    if (w[l] >= 0.38) {
+                        const fdid = layers[l].fdid;
+                        const st = texStats.get(fdid);
+                        if (!st) continue;
+                        if (isFlat) {
+                            texMasks.get(fdid)[gi] = 1;
+                            st.flatHits++;
+                            if (onBorder) st.touchesBorder = true;
+                        } else {
+                            st.steepHits++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const acceptedStone = new Set();
+    const acceptedFallback = new Set();
+    const queue = new Int32Array(N * N);
+    const vis = new Uint8Array(N * N);
+
+    for (const fdid of uniqueFdids) {
+        const st = texStats.get(fdid);
+        if (st.flatHits < 12) continue;
+        if (st.hasDenseClutter || st.hasNonRoadTT) continue;
+        const flatCoverPct = (st.flatHits * 100) / (N * N);
+        if (st.baseChunks > 16 || flatCoverPct > 15.0) continue;
+        const walkablePct = (st.flatHits * 100) / (st.flatHits + st.steepHits);
+        if (walkablePct < 82.0) continue;
+
+        const mask = texMasks.get(fdid);
+        vis.fill(0);
+        let maxSpanYards = 0;
+        for (let i = 0; i < N * N; i++) {
+            if (!mask[i] || vis[i]) continue;
+            vis[i] = 1;
+            let qh = 0, qt = 0;
+            queue[qt++] = i;
+            let x0 = i & 255, x1 = x0, y0 = i >> 8, y1 = y0;
+            while (qh < qt) {
+                const u = queue[qh++];
+                const ux = u & 255;
+                const uy = u >> 8;
+                if (ux < x0) x0 = ux; if (ux > x1) x1 = ux;
+                if (uy < y0) y0 = uy; if (uy > y1) y1 = uy;
+                for (let dy = -1; dy <= 1; dy++) {
+                    const ny = uy + dy;
+                    if (ny < 0 || ny >= N) continue;
+                    const rowBase = ny * N;
+                    for (let dx = -1; dx <= 1; dx++) {
+                        if (dx === 0 && dy === 0) continue;
+                        const nx = ux + dx;
+                        if (nx < 0 || nx >= N) continue;
+                        const ni = rowBase + nx;
+                        if (mask[ni] && !vis[ni]) {
+                            vis[ni] = 1;
+                            queue[qt++] = ni;
+                        }
+                    }
+                }
+            }
+            const spanY = Math.hypot(x1 - x0, y1 - y0) * (TILE_SIZE / N);
+            if (spanY > maxSpanYards) maxSpanYards = spanY;
+        }
+
+        if (st.hasStoneNoDoodad && (maxSpanYards >= 75 || (st.touchesBorder && maxSpanYards >= 20))) {
+            acceptedStone.add(fdid);
+        } else if (!st.hasAnyDb2Info && st.baseChunks <= 4 && flatCoverPct <= 12.0 && maxSpanYards >= 140) {
+            // Measure ribbon narrowness (thin <= 18.7 yd width across at least 1 of 6 directions)
+            let thinCount = 0;
+            const dirs = [[1, 0], [0, 1], [1, 1], [1, -1]];
+            for (let y = 0; y < N; y++) {
+                const rowBase = y * N;
+                for (let x = 0; x < N; x++) {
+                    if (!mask[rowBase + x]) continue;
+                    let isThin = false;
+                    for (let di = 0; di < dirs.length; di++) {
+                        const dx = dirs[di][0], dy = dirs[di][1];
+                        let r1 = 1;
+                        while (r1 <= 6) {
+                            const nx = x + dx * r1, ny = y + dy * r1;
+                            if (nx < 0 || nx >= N || ny < 0 || ny >= N || !mask[ny * N + nx]) break;
+                            r1++;
+                        }
+                        let r2 = 1;
+                        while (r2 <= 6) {
+                            const nx = x - dx * r2, ny = y - dy * r2;
+                            if (nx < 0 || nx >= N || ny < 0 || ny >= N || !mask[ny * N + nx]) break;
+                            r2++;
+                        }
+                        if (r1 + r2 - 1 <= 9) { isThin = true; break; }
+                    }
+                    if (isThin) thinCount++;
+                }
+            }
+            if ((thinCount * 100) / st.flatHits >= 85.0) {
+                acceptedFallback.add(fdid);
+            }
+        }
+    }
+
+    if (acceptedStone.size === 0 && acceptedFallback.size === 0) return null;
+
+    // Populate 512×512 (~1.04 yd) road mask from accepted textures
+    const roadMask = new Uint8Array(R * R);
+    const hasOnlyFallback = acceptedStone.size === 0;
+    for (let ci = 0; ci < 256; ci++) {
+        const layers = decodedChunks[ci];
+        if (!layers) continue;
+        const nL = layers.length;
+        let hasAccepted = false;
+        for (let l = 0; l < nL; l++) {
+            const f = layers[l].fdid;
+            if (acceptedStone.has(f) || acceptedFallback.has(f)) { hasAccepted = true; break; }
+        }
+        if (!hasAccepted) continue;
+        const ciy = ci >> 4;
+        const cix = ci & 15;
+        const w = new Float32Array(nL);
+        for (let sr = 0; sr < 32; sr++) {
+            const r = sr * 2;
+            const gr = ciy * 32 + sr;
+            const rowBase = gr * R;
+            for (let sc = 0; sc < 32; sc++) {
+                const c = sc * 2;
+                w[0] = 1.0;
+                for (let l = 1; l < nL; l++) {
+                    const al = layers[l].alpha;
+                    const a = al ? al[r * 64 + c] / 255 : 0;
+                    for (let p = 0; p < l; p++) w[p] *= 1 - a;
+                    w[l] = a;
+                }
+                let roadW = 0;
+                let stoneW = 0;
+                for (let l = 0; l < nL; l++) {
+                    const f = layers[l].fdid;
+                    if (acceptedStone.has(f)) { roadW += w[l]; stoneW += w[l]; }
+                    else if (acceptedFallback.has(f)) roadW += w[l];
+                }
+                if (roadW >= 0.35) {
+                    roadMask[rowBase + cix * 32 + sc] = stoneW >= 0.25 ? 2 : 1;
+                }
+            }
+        }
+    }
+
+    // Reject broad fallback-only desert blobs (interior distance-to-non-road > 18 yd ≈ 17 cells)
+    if (acceptedFallback.size > 0 || hasOnlyFallback) {
+        const RMAX = 17;
+        const visR = new Uint8Array(R * R);
+        const qR = new Int32Array(R * R);
+        for (let i = 0; i < R * R; i++) {
+            if (roadMask[i] !== 1 || visR[i]) continue;
+            visR[i] = 1;
+            let qh = 0, qt = 0;
+            qR[qt++] = i;
+            let hasStone = false;
+            let hasWideInterior = false;
+            while (qh < qt) {
+                const u = qR[qh++];
+                const ux = u & 511;
+                const uy = u >> 9;
+                if (roadMask[u] === 2) hasStone = true;
+                if (!hasWideInterior && ux >= RMAX && ux < R - RMAX && uy >= RMAX && uy < R - RMAX) {
+                    // Fast 4-axis check: interior point >= 17 cells (18 yd) from any 0 in all cardinal directions
+                    if (
+                        roadMask[u - RMAX] && roadMask[u + RMAX] &&
+                        roadMask[u - RMAX * R] && roadMask[u + RMAX * R] &&
+                        roadMask[u - 12 - 12 * R] && roadMask[u + 12 + 12 * R] &&
+                        roadMask[u + 12 - 12 * R] && roadMask[u - 12 + 12 * R]
+                    ) {
+                        hasWideInterior = true;
+                    }
+                }
+                if (ux > 0 && roadMask[u - 1] && !visR[u - 1]) { visR[u - 1] = 1; qR[qt++] = u - 1; }
+                if (ux < R - 1 && roadMask[u + 1] && !visR[u + 1]) { visR[u + 1] = 1; qR[qt++] = u + 1; }
+                if (uy > 0 && roadMask[u - R] && !visR[u - R]) { visR[u - R] = 1; qR[qt++] = u - R; }
+                if (uy < R - 1 && roadMask[u + R] && !visR[u + R]) { visR[u + R] = 1; qR[qt++] = u + R; }
+            }
+            if (!hasStone && hasWideInterior) {
+                for (let k = 0; k < qt; k++) roadMask[qR[k]] = 0;
+            }
+        }
+    }
+
+    return roadMask;
+}
+
 // ---------- ADT Extractor ----------
 export function extractAdtTile(casc, wdtTile, opts = {}) {
     const t0 = performance.now();
@@ -418,10 +730,15 @@ export function extractAdtTile(casc, wdtTile, opts = {}) {
 
     // Flat Float32 arrays stored as JS number[] while building, converted to Float32Array at end
     const terrainTris = []; // 9 floats per triangle: ax,ay,az, bx,by,bz, cx,cy,cz
-    const wmoTris = [];
+    const wmoTris = []; // exterior WMO groups (mogpFlags & 0x2000 === 0)
+    const wmoIndoorTris = []; // interior WMO groups (mogpFlags & 0x2000 !== 0)
     const m2Tris = [];
     const waterQuads = []; // { x0, y0, x1, y1, z00, z10, z01, z11, liquidType }
     const chunkMeta = []; // per-MCNK areaId & texture layers
+    const mcnkFlags = new Uint32Array(256);
+    const mcnkFlat = new Array(256);
+    const terrainZGrid = new Float32Array(128 * 128);
+    terrainZGrid.fill(NaN);
 
     let skippedHoleTris = 0;
     let mcnkCount = 0;
@@ -432,6 +749,7 @@ export function extractAdtTile(casc, wdtTile, opts = {}) {
         if (ch.magic === "MH2O") {
             mh2oBuf = rootBuf.subarray(ch.dataStart, ch.dataEnd);
         } else if (ch.magic === "MCNK" && ch.size >= 0x80) {
+            const ci = mcnkCount;
             mcnkCount++;
             const hdr = ch.dataStart;
             const flags = rootBuf.readUInt32LE(hdr);
@@ -444,6 +762,7 @@ export function extractAdtTile(casc, wdtTile, opts = {}) {
             const posY = rootBuf.readFloatLE(hdr + 0x6c);
             const posZ = rootBuf.readFloatLE(hdr + 0x70);
 
+            if (ci < 256) mcnkFlags[ci] = flags;
             chunkMeta.push({ ix, iy, areaId, posX, posY, posZ, flags, texLayers: [] });
 
             // Find MCVT inside MCNK
@@ -472,9 +791,21 @@ export function extractAdtTile(casc, wdtTile, opts = {}) {
                 }
             }
 
+            const flat = new Uint8Array(64);
+            const ciy = iy < 16 ? iy : (ci >> 4);
+            const cix = ix < 16 ? ix : (ci & 15);
             const highRes = (flags & 0x10000) !== 0;
             for (let r = 0; r < 8; r++) {
                 for (let c = 0; c < 8; c++) {
+                    const zTL = outerZ[r * 9 + c];
+                    const zTR = outerZ[r * 9 + c + 1];
+                    const zBL = outerZ[(r + 1) * 9 + c];
+                    const zBR = outerZ[(r + 1) * 9 + c + 1];
+                    const zM = innerZ[r * 8 + c];
+                    const zSpan = Math.max(zTL, zTR, zBL, zBR) - Math.min(zTL, zTR, zBL, zBR);
+                    flat[r * 8 + c] = zSpan <= 3.1 ? 1 : 0;
+                    terrainZGrid[(ciy * 8 + r) * 128 + (cix * 8 + c)] = zM;
+
                     const isHole = highRes
                         ? ((holesHighRes >> BigInt(r * 8 + c)) & 1n) !== 0n
                         : (holesLowRes & (1 << (Math.floor(r / 2) * 4 + Math.floor(c / 2)))) !== 0;
@@ -489,12 +820,6 @@ export function extractAdtTile(casc, wdtTile, opts = {}) {
                     const y1 = posY - (c + 1) * UNIT_SIZE;
                     const ym = posY - (c + 0.5) * UNIT_SIZE;
 
-                    const zTL = outerZ[r * 9 + c];
-                    const zTR = outerZ[r * 9 + c + 1];
-                    const zBL = outerZ[(r + 1) * 9 + c];
-                    const zBR = outerZ[(r + 1) * 9 + c + 1];
-                    const zM = innerZ[r * 8 + c];
-
                     // 4 triangles per sub-quad meeting at center M, wound CCW viewed from +Z (normal.z > 0)
                     terrainTris.push(
                         x0, y0, zTL, xm, ym, zM, x0, y1, zTR,
@@ -504,6 +829,7 @@ export function extractAdtTile(casc, wdtTile, opts = {}) {
                     );
                 }
             }
+            if (ci < 256) mcnkFlat[ci] = flat;
         }
     }
 
@@ -566,19 +892,24 @@ export function extractAdtTile(casc, wdtTile, opts = {}) {
         }
     }
 
-    // 2. Optional tex0ADT texture layer metadata (for Phase 2 road tagging)
+    // 2. Parse tex0ADT texture layers & MCAL alpha maps to build roadMask
     let textureFdids = [];
+    let roadMask = null;
     if (tex0ADT) {
         const texBuf = casc.readFDID(tex0ADT);
         if (texBuf) {
+            const texChunks = [];
             let ci = 0;
             for (const ch of iterChunks(texBuf)) {
                 if (ch.magic === "MDID") {
                     const count = Math.floor(ch.size / 4);
                     for (let i = 0; i < count; i++) textureFdids.push(texBuf.readUInt32LE(ch.dataStart + i * 4));
                 } else if (ch.magic === "MCNK" && ci < chunkMeta.length) {
+                    let mcly = null;
+                    let mcal = null;
                     for (const sub of iterChunks(texBuf, ch.dataStart, ch.dataEnd)) {
                         if (sub.magic === "MCLY") {
+                            mcly = texBuf.subarray(sub.dataStart, sub.dataEnd);
                             const layers = [];
                             const n = Math.floor(sub.size / 16);
                             for (let l = 0; l < n; l++) {
@@ -586,10 +917,23 @@ export function extractAdtTile(casc, wdtTile, opts = {}) {
                                 layers.push({ texIdx, fdid: textureFdids[texIdx] || 0 });
                             }
                             chunkMeta[ci].texLayers = layers;
+                        } else if (sub.magic === "MCAL") {
+                            mcal = texBuf.subarray(sub.dataStart, sub.dataEnd);
                         }
                     }
+                    texChunks.push({ mcly, mcal });
                     ci++;
                 }
+            }
+            if (opts.extractRoads !== false && textureFdids.length > 0 && texChunks.length > 0) {
+                roadMask = buildRoadMask(
+                    texChunks,
+                    mcnkFlags,
+                    mcnkFlat,
+                    textureFdids,
+                    opts.groundEffects || null,
+                    opts.bigAlpha === true
+                );
             }
         }
     }
@@ -678,7 +1022,8 @@ export function extractAdtTile(casc, wdtTile, opts = {}) {
         wmoInstancesLoaded++;
         const xform = customTransform(wp.px, wp.py, wp.pz, wp.rotX, wp.rotY, wp.rotZ, wp.scale);
         for (const g of wmo.groups) {
-            emitMesh(wmoTris, g.verts, g.indices, xform);
+            const isInterior = (g.mogpFlags & 0x2000) !== 0;
+            emitMesh(isInterior ? wmoIndoorTris : wmoTris, g.verts, g.indices, xform);
         }
         // Emit active doodad set (+ set 0)
         if (wmo.doodadFdids.length > 0 && wmo.doodadSets.length > 0) {
@@ -718,7 +1063,14 @@ export function extractAdtTile(casc, wdtTile, opts = {}) {
         skippedHoleTris,
         terrainTris: new Float32Array(terrainTris),
         wmoTris: new Float32Array(wmoTris),
+        wmoIndoorTris: new Float32Array(wmoIndoorTris),
         m2Tris: new Float32Array(m2Tris),
+        roadMask,
+        terrainZGrid,
+        xTileMin: WORLD_HALF - (ty + 1) * TILE_SIZE,
+        xTileMax: WORLD_HALF - ty * TILE_SIZE,
+        yTileMin: WORLD_HALF - (tx + 1) * TILE_SIZE,
+        yTileMax: WORLD_HALF - tx * TILE_SIZE,
         waterQuads,
         chunkMeta,
         textureCount: textureFdids.length,
