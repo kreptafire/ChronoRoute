@@ -21,7 +21,7 @@ Config.DEFAULTS = {
     pathSafetyAuto = true,          -- Automatically adapt pathSafety to player level vs zone level
     autoVendorRouting = true,
     vendorRoutingMode = "auto",     -- "notify" | "auto"
-    autoVendorFreeSlots = 4,
+    autoVendorFreeSlots = 3,
     autoVendorVicinityYards = 180,
     autoRepairCriticalPct = 25,
     autoSellTrash = true,
@@ -248,6 +248,12 @@ function Config:Init()
     if not _G.ChronoRouteDB._migratedOverlayArrowOffV1 then
         _G.ChronoRouteDB.showOverlayArrow = false
         _G.ChronoRouteDB._migratedOverlayArrowOffV1 = true
+    end
+    if not _G.ChronoRouteDB._migratedVendorFreeSlotsV1 then
+        if _G.ChronoRouteDB.autoVendorFreeSlots == 4 then
+            _G.ChronoRouteDB.autoVendorFreeSlots = 3
+        end
+        _G.ChronoRouteDB._migratedVendorFreeSlotsV1 = true
     end
     self.db = _G.ChronoRouteDB
     self.charDb = _G.ChronoRouteCharDB

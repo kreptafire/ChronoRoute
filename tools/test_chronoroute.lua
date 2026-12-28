@@ -3424,7 +3424,7 @@ do
         return { orderedNodes = { questStep }, graph = { quests = {} } }
     end
 
-    -- 1) Opportunistic vicinity stop (~120y from Trull) with trash + damaged gear injects vendor Step #1
+    -- 1) Plenty of free bag slots (12 free) near Trull (~120y) with trash + decent gear (85%) does NOT detour
     local nearPos = { uiMapID = 1448, instanceID = 1, x = 60.0, y = 26.0, mapX = 60.0, mapY = 26.0, coordSpace = "map" }
     local snapNear = {
         flavor = "forever",
@@ -3438,14 +3438,9 @@ do
         hasDamagedGear = true,
     }
     local pNear = vr:InjectVendorStep(MakePlan(), snapNear)
-    assertEq(pNear.orderedNodes[1].kind, "vendor", "Entering repair vicinity with trash/damage must insert vendor Step #1")
-    assertEq(pNear.orderedNodes[1].urgent, false, "Vicinity vendor stop must have urgent=false")
-    assertEq(pNear.orderedNodes[1].npcID, 11104, "Friendly repair NPC Trull must be preferred over plain vendor")
-    assertEq(pNear.orderedNodes[1].needsRepair, true, "Damaged gear must set needsRepair=true")
-    assertEq(pNear.orderedNodes[1].hasTrash, true, "Trash in bags must set hasTrash=true")
-    assertEq(pNear.orderedNodes[2].id, "obj:8461:1", "Underlying quest step must shift cleanly to Step #2")
+    assertEq(pNear.orderedNodes[1].id, "obj:8461:1", "Plenty of bag space (12 free) near vendor must NOT detour for trash")
 
-    -- 2) Moving 500y away with room in bags does not nag
+    -- 2) Low bag slots (3 free) with trash triggers urgent vendor detour; 500y away with 12 free stays on quest
     local farPos = { uiMapID = 1448, instanceID = 1, x = 50.0, y = 24.4, mapX = 50.0, mapY = 24.4, coordSpace = "map" }
     local snapFar = {
         flavor = "forever",
@@ -3461,11 +3456,29 @@ do
     local pFar = vr:InjectVendorStep(MakePlan(), snapFar)
     assertEq(pFar.orderedNodes[1].id, "obj:8461:1", "Far away with ample bag space and decent gear must stay on quest step")
 
-    -- 3) Hysteresis: active at 170y stays active at 210y (< 240y exit), clears at 280y (> 240y exit)
+    -- 3) Hysteresis for manual/non-urgent active vendor stop at 210y (< 240y exit), clears at 280y (> 240y exit)
     local pos210 = { uiMapID = 1448, instanceID = 1, x = 57.25, y = 24.4, mapX = 57.25, mapY = 24.4, coordSpace = "map" } -- 5.25 * 40 = 210y
     local pos280 = { uiMapID = 1448, instanceID = 1, x = 55.5, y = 24.4, mapX = 55.5, mapY = 24.4, coordSpace = "map" }   -- 7.0 * 40 = 280y
-    assertEq(vr:ShouldTriggerLiveUpdate(pNear, pos210, snapNear), false, "Hysteresis keeps active vendor stop at 210y (< 240y)")
-    assertEq(vr:ShouldTriggerLiveUpdate(pNear, pos280, snapNear), true, "Leaving beyond 240y exit threshold clears opportunistic vendor stop")
+    local snapLow3 = {
+        flavor = "forever",
+        faction = "Alliance",
+        position = nearPos,
+        freeBagSlots = 3,
+        trashCount = 3,
+        hasTrash = true,
+        lowestDurability = 85,
+        damagedSlots = 2,
+        hasDamagedGear = true,
+    }
+    local pLow3 = vr:InjectVendorStep(MakePlan(), snapLow3)
+    assertEq(pLow3.orderedNodes[1].kind, "vendor", "Low bags (3 free) with trash must insert vendor Step #1")
+    assertEq(pLow3.orderedNodes[1].urgent, true, "Low bags (3 free) vendor stop must have urgent=true")
+    assertEq(pLow3.orderedNodes[1].npcID, 11104, "Friendly repair NPC Trull must be preferred over plain vendor")
+    assertEq(pLow3.orderedNodes[1].needsRepair, true, "Damaged gear must set needsRepair=true")
+    assertEq(pLow3.orderedNodes[1].hasTrash, true, "Trash in bags must set hasTrash=true")
+    assertEq(pLow3.orderedNodes[2].id, "obj:8461:1", "Underlying quest step must shift cleanly to Step #2")
+    assertEq(vr:ShouldTriggerLiveUpdate(pLow3, pos210, snapLow3), false, "Active low-bag vendor stop stays active at 210y")
+    assertEq(vr:ShouldTriggerLiveUpdate(pLow3, pos280, snapNear), true, "Clearing bag pressure (12 free) clears vendor stop")
 
     -- 4) Forceful bag-full and low-durability detours from 800y+ away (respecting faction!)
     local snapFull = {
@@ -3516,10 +3529,10 @@ do
     local pClean = vr:InjectVendorStep(MakePlan(), snapClean)
     assertEq(pClean.orderedNodes[1].id, "obj:8461:1", "Clean gear & zero trash must not inject vendor step")
 
-    local pSkipped = vr:InjectVendorStep(MakePlan(), snapNear, { ["vendor:11104"] = true })
+    local pSkipped = vr:InjectVendorStep(MakePlan(), snapLow3, { ["vendor:11104"] = true })
     assertEq(pSkipped.orderedNodes[1].id, "obj:8461:1", "Skipped vendor node must remain suppressed")
 
-    local fmt = td:FormatNodeLine(pNear.orderedNodes[1], nil, snapNear)
+    local fmt = td:FormatNodeLine(pLow3.orderedNodes[1], nil, snapLow3)
     assertTrue(fmt:find("Sell Trash & Repair:", 1, true) ~= nil and fmt:find("Trull", 1, true) ~= nil, "TrackerDock must format Sell Trash & Repair: Trull")
     assertEq(ml:GetRouteStyle("vendor").badge, "$", "Vendor marker badge must be '$'")
 
@@ -5899,7 +5912,7 @@ do
     }
     local vrSnap = {
         flavor = "forever", faction = "Alliance", position = turnSnap.position,
-        trashCount = 3, hasTrash = true, freeBagSlots = 12, lowestDurability = 100, damagedSlots = 0,
+        trashCount = 3, hasTrash = true, freeBagSlots = 3, lowestDurability = 100, damagedSlots = 0,
     }
     assertEq(vr:ShouldTriggerLiveUpdate(bhPlan, turnSnap.position, vrSnap, true), false,
         "ShouldTriggerLiveUpdate must see vendor at slot #2 behind bind_hearth so it never loops every 3s")
@@ -6549,7 +6562,7 @@ do
     local swSnap = {
         flavor = "forever", faction = "Alliance",
         position = { uiMapID = 1453, instanceID = 0, x = 57.0, y = 62.0, mapX = 57.0, mapY = 62.0, coordSpace = "map" },
-        freeBagSlots = 8, trashCount = 1, hasTrash = true, lowestDurability = 80, damagedSlots = 2, hasDamagedGear = true,
+        freeBagSlots = 3, trashCount = 1, hasTrash = true, lowestDurability = 80, damagedSlots = 2, hasDamagedGear = true,
         ahSummary = bagSummary,
     }
     local qStep = { id = "obj:101:1", kind = "objective", questID = 101, locations = { swSnap.position } }
@@ -37690,30 +37703,39 @@ do
         position = { uiMapID = 1429, instanceID = 0, x = 25.0, y = 65.0, mapX = 25.0, mapY = 65.0, coordSpace = "map" },
         freeBagSlots = 10, trashCount = 4, hasTrash = true, lowestDurability = 90, damagedSlots = 1, hasDamagedGear = true,
     }
-    local pInter = vr:InjectVendorStep({ orderedNodes = { fieldObj, gsTurnin, gsPickup, nextField }, graph = { quests = {} } }, fieldSnap)
+    local pNoInter = vr:InjectVendorStep({ orderedNodes = { fieldObj, gsTurnin, gsPickup, nextField }, graph = { quests = {} } }, fieldSnap)
+    assertEq(pNoInter.orderedNodes[1].id, "obj:100:1", "230.2a0 Field objective stays Step #1 with 10 free slots")
+    assertEq(pNoInter.vendorInterleaved, nil, "230.2a1 10 free slots must NOT interleave vendor stop")
+
+    local fieldSnap4 = {
+        flavor = "forever", faction = "Alliance",
+        position = { uiMapID = 1429, instanceID = 0, x = 25.0, y = 65.0, mapX = 25.0, mapY = 65.0, coordSpace = "map" },
+        freeBagSlots = 4, trashCount = 4, hasTrash = true, lowestDurability = 90, damagedSlots = 1, hasDamagedGear = true,
+    }
+    local pInter = vr:InjectVendorStep({ orderedNodes = { fieldObj, gsTurnin, gsPickup, nextField }, graph = { quests = {} } }, fieldSnap4)
     assertEq(pInter.orderedNodes[1].id, "obj:100:1", "230.2a Field objective stays Step #1 when vendor is interleaved")
-    assertEq(pInter.orderedNodes[4].kind, "vendor", "230.2b Hub vendor interleaves after Goldshire turnin + pickup")
+    assertEq(pInter.orderedNodes[4].kind, "vendor", "230.2b Hub vendor interleaves after Goldshire turnin + pickup at 4 free slots")
     assertEq(pInter.orderedNodes[4].reason, "hub_interleave", "230.2c Interleaved vendor has reason=hub_interleave")
     assertEq(pInter.vendorInterleaved, true, "230.2d plan.vendorInterleaved flag set")
 
-    -- Standing right at Goldshire turnin (25y from NPC, vendor 55y away) -> turnin stays Step #1, vendor at Step #2
+    -- Standing right at Goldshire turnin (25y from NPC, vendor 55y away) with 4 free slots -> turnin stays Step #1, vendor at Step #2
     local gsSnap = {
         flavor = "forever", faction = "Alliance",
         position = { uiMapID = 1429, instanceID = 0, x = 41.6, y = 65.9, mapX = 41.6, mapY = 65.9, coordSpace = "map" },
-        freeBagSlots = 10, trashCount = 4, hasTrash = true, lowestDurability = 90, damagedSlots = 1, hasDamagedGear = true,
+        freeBagSlots = 4, trashCount = 4, hasTrash = true, lowestDurability = 90, damagedSlots = 1, hasDamagedGear = true,
     }
     local pHub = vr:InjectVendorStep({ orderedNodes = { gsTurnin, nextField }, graph = { quests = {} } }, gsSnap)
     assertEq(pHub.orderedNodes[1].id, "turnin:100", "230.2e Underfoot turn-in stays ahead of nearby hub vendor")
     assertEq(pHub.orderedNodes[2].kind, "vendor", "230.2f Hub vendor placed right after underfoot turn-in")
 
-    -- Critical bags (<= 2 free) still prepends vendor at Step #1
+    -- Critical bags (<= 3 free) still prepends vendor at Step #1
     local critSnap = {
         flavor = "forever", faction = "Alliance",
         position = fieldSnap.position,
-        freeBagSlots = 2, trashCount = 4, hasTrash = true, lowestDurability = 90, damagedSlots = 1, hasDamagedGear = true,
+        freeBagSlots = 3, trashCount = 4, hasTrash = true, lowestDurability = 90, damagedSlots = 1, hasDamagedGear = true,
     }
     local pCrit = vr:InjectVendorStep({ orderedNodes = { fieldObj, gsTurnin }, graph = { quests = {} } }, critSnap)
-    assertEq(pCrit.orderedNodes[1].kind, "vendor", "230.2g Critical bags (<=2 free) still prepends vendor at Step #1")
+    assertEq(pCrit.orderedNodes[1].kind, "vendor", "230.2g Critical bags (<=3 free) still prepends vendor at Step #1")
     assertEq(pCrit.orderedNodes[1].urgent, true, "230.2h Critical bag vendor is urgent=true")
 
     -- Skip vendor stop skips ALL co-located vendors until trash grows (+3) or unskipped
@@ -37844,9 +37866,13 @@ do
     local p95 = vr:InjectVendorStep({ orderedNodes = { questStep231 }, graph = { quests = {} } }, snap95NoTrash)
     assertEq(p95.orderedNodes[1].id, "obj:1001:1", "231.1b InjectVendorStep must NOT inject repair at 95% with 0 trash")
 
-    local snap95Trash = { flavor = "forever", faction = "Alliance", position = nearPos231, freeBagSlots = 12, trashCount = 3, hasTrash = true, lowestDurability = 95, damagedSlots = 1, hasDamagedGear = true }
+    local snap95TrashPlenty = { flavor = "forever", faction = "Alliance", position = nearPos231, freeBagSlots = 12, trashCount = 3, hasTrash = true, lowestDurability = 95, damagedSlots = 1, hasDamagedGear = true }
+    local p95Plenty = vr:InjectVendorStep({ orderedNodes = { questStep231 }, graph = { quests = {} } }, snap95TrashPlenty)
+    assertEq(p95Plenty.orderedNodes[1].id, "obj:1001:1", "231.1c0 3 trash with 12 free slots must NOT trigger vendor stop")
+
+    local snap95Trash = { flavor = "forever", faction = "Alliance", position = nearPos231, freeBagSlots = 3, trashCount = 3, hasTrash = true, lowestDurability = 95, damagedSlots = 1, hasDamagedGear = true }
     local p95T = vr:InjectVendorStep({ orderedNodes = { questStep231 }, graph = { quests = {} } }, snap95Trash)
-    assertEq(p95T.orderedNodes[1].kind, "vendor", "231.1c 3 trash near vendor triggers vendor stop")
+    assertEq(p95T.orderedNodes[1].kind, "vendor", "231.1c 3 trash with 3 free slots triggers vendor stop")
     assertEq(p95T.orderedNodes[1].needsRepair, false, "231.1d Trash stop at 95% gear must NOT label/flag repair")
 
     local snap24NoTrash = { flavor = "forever", faction = "Alliance", position = nearPos231, freeBagSlots = 12, trashCount = 0, hasTrash = false, lowestDurability = 24, damagedSlots = 3, hasDamagedGear = true }
@@ -40472,6 +40498,108 @@ do
     net._graphRevision = savedRev
 
     assertTrue(ok242, "Test 242 failed: " .. tostring(err242))
+end
+
+-- =========================================================================
+-- Test 243: Conservative vendor detour thresholds (~2-3 free bag slots)
+-- =========================================================================
+print("[Test 243] Conservative vendor detour thresholds (2-3 free bag slots, 80y hub interleave)")
+do
+    local vr = CR.Automation.VendorRouting
+    local cfg = CR.Config
+    local savedOvr = vr._serviceOverride
+    local savedCD = vr._recentMerchantVisitUntil
+    local savedSkipV = vr._skippedVendorState
+    local savedReq = vr._userRequestedDetour
+    local savedVMode = cfg:Get("vendorRoutingMode")
+    local savedVAuto = cfg:Get("autoVendorRouting")
+    local savedFree = cfg:Get("autoVendorFreeSlots")
+    local savedSell = cfg:Get("autoSellTrash")
+    local savedRep = cfg:Get("autoRepairGear")
+
+    local ok243, err243 = pcall(function()
+        cfg:Set("vendorRoutingMode", "auto")
+        cfg:Set("autoVendorRouting", true)
+        cfg:Set("autoVendorFreeSlots", 3)
+        cfg:Set("autoSellTrash", true)
+        cfg:Set("autoRepairGear", true)
+        vr._recentMerchantVisitUntil = 0
+        vr._skippedVendorState = nil
+        vr._userRequestedDetour = false
+        vr._serviceOverride = {
+            { faction = "A", mapID = 1429, mapName = "Elwynn Forest", name = "Corina Steele", npcID = 54, service = "repair", x = 41.5, y = 65.9 },
+        }
+
+        local rightNextPos = { uiMapID = 1429, instanceID = 0, x = 42.5, y = 65.9, mapX = 42.5, mapY = 65.9, coordSpace = "map" } -- 40y from vendor
+        local questStep = { id = "obj:2430:1", kind = "objective", questID = 2430, locations = { { uiMapID = 1429, instanceID = 0, x = 60.0, y = 70.0, mapX = 60.0, mapY = 70.0, coordSpace = "map" } } }
+
+        -- 243.1: 12, 8, and 5 free slots right next to vendor (40y) with trash must NOT detour
+        for _, slots in ipairs({ 12, 8, 5 }) do
+            local snap = {
+                flavor = "forever", faction = "Alliance", position = rightNextPos,
+                freeBagSlots = slots, trashCount = 5, hasTrash = true,
+                lowestDurability = 85, damagedSlots = 2, hasDamagedGear = true,
+            }
+            local p = vr:InjectVendorStep({ orderedNodes = { questStep }, graph = { quests = {} } }, snap)
+            assertEq(p.orderedNodes[1].id, "obj:2430:1", "243.1: " .. slots .. " free slots must NOT inject vendor detour")
+        end
+
+        -- 243.2: 3 free slots with trash AND 2 free slots with 0 trash inject urgent bags_full vendor detour
+        local snap3 = {
+            flavor = "forever", faction = "Alliance", position = rightNextPos,
+            freeBagSlots = 3, trashCount = 2, hasTrash = true,
+            lowestDurability = 95, damagedSlots = 0, hasDamagedGear = false,
+        }
+        local p3 = vr:InjectVendorStep({ orderedNodes = { questStep }, graph = { quests = {} } }, snap3)
+        assertEq(p3.orderedNodes[1].kind, "vendor", "243.2a: 3 free slots with trash injects vendor detour")
+        assertEq(p3.orderedNodes[1].urgent, true, "243.2b: 3 free slots vendor detour is urgent")
+        assertEq(p3.orderedNodes[1].reason, "bags_full", "243.2c: reason is bags_full")
+
+        local snap2NoTrash = {
+            flavor = "forever", faction = "Alliance", position = rightNextPos,
+            freeBagSlots = 2, trashCount = 0, hasTrash = false,
+            lowestDurability = 95, damagedSlots = 0, hasDamagedGear = false,
+        }
+        local p2 = vr:InjectVendorStep({ orderedNodes = { questStep }, graph = { quests = {} } }, snap2NoTrash)
+        assertEq(p2.orderedNodes[1].kind, "vendor", "243.2d: 2 free slots with 0 trash still injects vendor detour")
+        assertEq(p2.orderedNodes[1].urgent, true, "243.2e: 2 free slots vendor detour is urgent")
+
+        -- 243.3: 4 free slots interleaves after hub turn-in ONLY when vendor <= 80y from hub NPC (not 140y)
+        local nearHubTurnin = { id = "turnin:2431", kind = "turnin", questID = 2431, locations = { { uiMapID = 1429, instanceID = 0, x = 42.5, y = 65.9, mapX = 42.5, mapY = 65.9, coordSpace = "map" } } } -- 40y from vendor
+        local farHubTurnin = { id = "turnin:2432", kind = "turnin", questID = 2432, locations = { { uiMapID = 1429, instanceID = 0, x = 45.0, y = 65.9, mapX = 45.0, mapY = 65.9, coordSpace = "map" } } }  -- 140y from vendor
+        local snap4 = {
+            flavor = "forever", faction = "Alliance", position = { uiMapID = 1429, instanceID = 0, x = 30.0, y = 65.9, mapX = 30.0, mapY = 65.9, coordSpace = "map" },
+            freeBagSlots = 4, trashCount = 3, hasTrash = true,
+            lowestDurability = 95, damagedSlots = 0, hasDamagedGear = false,
+        }
+        local pNearHub = vr:InjectVendorStep({ orderedNodes = { questStep, nearHubTurnin }, graph = { quests = {} } }, snap4)
+        assertEq(pNearHub.orderedNodes[1].id, "obj:2430:1", "243.3a: 4 free slots keeps quest Step #1")
+        assertEq(pNearHub.orderedNodes[2].id, "turnin:2431", "243.3b: 4 free slots keeps turnin Step #2")
+        assertEq(pNearHub.orderedNodes[3].kind, "vendor", "243.3c: 4 free slots interleaves co-located (40y) hub vendor at Step #3")
+
+        local pFarHub = vr:InjectVendorStep({ orderedNodes = { questStep, farHubTurnin }, graph = { quests = {} } }, snap4)
+        assertEq(#pFarHub.orderedNodes, 2, "243.3d: 4 free slots must NOT interleave vendor 140y away from hub NPC")
+
+        -- 243.4: Manual vendor detour (forceRoute) still works with 15 free slots
+        local snap15 = {
+            flavor = "forever", faction = "Alliance", position = rightNextPos,
+            freeBagSlots = 15, trashCount = 0, hasTrash = false,
+            lowestDurability = 100, damagedSlots = 0, hasDamagedGear = false,
+        }
+        local manualNode = vr:EvaluateNeed(snap15, { orderedNodes = { questStep }, graph = { quests = {} } }, nil, { forceRoute = true })
+        assertTrue(manualNode ~= nil and manualNode.kind == "vendor", "243.4: manual forceRoute still works with 15 free slots")
+    end)
+
+    vr._serviceOverride = savedOvr
+    vr._recentMerchantVisitUntil = savedCD
+    vr._skippedVendorState = savedSkipV
+    vr._userRequestedDetour = savedReq
+    cfg:Set("vendorRoutingMode", savedVMode)
+    cfg:Set("autoVendorRouting", savedVAuto)
+    cfg:Set("autoVendorFreeSlots", savedFree)
+    cfg:Set("autoSellTrash", savedSell)
+    cfg:Set("autoRepairGear", savedRep)
+    assertTrue(ok243, "Test 243 failed: " .. tostring(err243))
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")
