@@ -746,6 +746,14 @@ function EventBus:TrySwitchToEnteredQuestArea(plan, snap, areaRes)
 end
 
 function EventBus:SyncLiveAreaOverlap(pos, opts)
+    local prof = CR.Profiler
+    local t0, m0 = prof and prof:Begin("EventBus:SyncLiveAreaOverlap")
+    local function finishSync(ret)
+        if prof and t0 then
+            prof:End("EventBus:SyncLiveAreaOverlap", t0, m0)
+        end
+        return ret
+    end
     local plan = CR.currentPlan
     local snap = CR.lastSnapshot
     local inTravel = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.isTravelPhase
@@ -777,7 +785,7 @@ function EventBus:SyncLiveAreaOverlap(pos, opts)
     end
     local first = plan and plan.orderedNodes and plan.orderedNodes[1]
     if not first or (first.kind ~= "objective" and first.kind ~= "pickup" and first.kind ~= "turnin") or inTravel or not snap then
-        return false
+        return finishSync(false)
     end
     if pos then
         snap.position = pos
@@ -795,14 +803,14 @@ function EventBus:SyncLiveAreaOverlap(pos, opts)
             self._lastOverlapPlan = plan
             self._lastOverlapGroupSig = ComputeOverlapGroupSignature(plan, snap, areaRes)
             self:DispatchPlan(plan, snap, { skipWatchSync = true, reason = "area_suppress_flip" })
-            return true
+            return finishSync(true)
         end
     end
     if self:TrySwitchToEnteredQuestArea(plan, snap, areaRes) then
-        return true
+        return finishSync(true)
     end
     if first.kind ~= "objective" then
-        return false
+        return finishSync(false)
     end
     local newSig = ComputeOverlapGroupSignature(plan, snap, areaRes)
     if not (areaRes and areaRes.suppress)
@@ -1978,6 +1986,8 @@ end
 function EventBus:SaveSessionState()
     self._sessionSavePending = nil
     if not CR.Config or not CR.Config.SaveSessionState then return end
+    local prof = CR.Profiler
+    local t0, m0 = prof and prof:Begin("EventBus:SaveSessionState")
     CR.Config:Init()
     local plan = CR.currentPlan
     if plan and plan.modeSignature and not plan.noDungeonSelected and CR.Config.SaveCommittedPlan then
@@ -2026,6 +2036,9 @@ function EventBus:SaveSessionState()
     })
     if CR.Config.SyncTimedQuests and CR.lastSnapshot and CR.lastSnapshot.activeQuests then
         CR.Config:SyncTimedQuests(CR.lastSnapshot.activeQuests)
+    end
+    if prof and t0 then
+        prof:End("EventBus:SaveSessionState", t0, m0)
     end
 end
 
@@ -2349,6 +2362,8 @@ local function ComputeQuestBagSignature(plan, snapshot, collectLiveObjs)
     local lc = CR.Graph and CR.Graph.LiveCollapse
     local sigParts = {}
     local sigSeen = {}
+    local objParts = {}
+    local dtProgSeen = {}
     local questIDs = {}
     local seenQuests = {}
     local activeQuests = snapshot and snapshot.activeQuests
@@ -2366,10 +2381,16 @@ local function ComputeQuestBagSignature(plan, snapshot, collectLiveObjs)
                         sigParts[#sigParts + 1] = key .. ":" .. (have >= need and "1" or "0")
                     end
                 else
-                    local key = "d:" .. tostring(ob.itemID)
+                    local key = "d:" .. tostring(ob.itemID) .. ":" .. tostring(need)
                     if not sigSeen[key] then
                         sigSeen[key] = true
-                        sigParts[#sigParts + 1] = key .. ":" .. tostring(math.min(have, need)) .. "/" .. tostring(need)
+                        local bucket = (have <= 0) and "0" or ((have >= need) and "1" or "p")
+                        sigParts[#sigParts + 1] = key .. ":" .. bucket
+                    end
+                    local pKey = "dp:" .. tostring(ob.itemID)
+                    if not dtProgSeen[pKey] then
+                        dtProgSeen[pKey] = true
+                        objParts[#objParts + 1] = pKey .. ":" .. tostring(math.min(have, need)) .. "/" .. tostring(need)
                     end
                 end
             end
@@ -2468,7 +2489,6 @@ local function ComputeQuestBagSignature(plan, snapshot, collectLiveObjs)
         itemSig = table.concat(sigParts, ",")
     end
 
-    local objParts = {}
     local finParts = {}
     local liveObjsMap = collectLiveObjs and {} or nil
     local hasLiveObjAPI = _G.C_QuestLog and type(_G.C_QuestLog.GetQuestObjectives) == "function"
@@ -2880,6 +2900,9 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
             prevSnap.lowestDurability = evalSnap.lowestDurability
             prevSnap.damagedSlots = evalSnap.damagedSlots
             prevSnap.hasDamagedGear = evalSnap.hasDamagedGear
+            if evalSnap.bagItems ~= nil then
+                prevSnap.bagItems = evalSnap.bagItems
+            end
         end
         local vrProg = CR.Automation and CR.Automation.VendorRouting
         local isDeadProg = evalSnap.isDeadOrGhost or evalSnap.isDead or evalSnap.isGhost
@@ -5927,6 +5950,7 @@ end
 local PARTIAL_RECALC_REASONS = {
     hub_batch_consistency = true,
     area_step_consistency = true,
+    bag_quest_item = true,
     QUEST_TURNED_IN = true,
     QUEST_ACCEPTED = true,
     QUEST_LOG_UPDATE = true,
@@ -5978,17 +6002,17 @@ function EventBus:TryExecutePartialRecalc(reason, forceThisRun, snapshot, skippe
     if status == "consistent_noop" and repaired then
         self._runAcceptedQuests = nil
         self._runTurnedInQuests = nil
-        if not (opts and opts.skipWatchSync) and not self.activeJob and not self._stageInFlight and not self._finishPlanPending then
-        self._inFlightStructSig = nil
-    end
+        if not self.activeJob and not self._stageInFlight and not self._finishPlanPending then
+            self._inFlightStructSig = nil
+        end
         CR.lastSnapshot = snapshot
         return "consistent_noop", repaired
     elseif status == "partial_repaired" and repaired then
         self._runAcceptedQuests = nil
         self._runTurnedInQuests = nil
-        if not (opts and opts.skipWatchSync) and not self.activeJob and not self._stageInFlight and not self._finishPlanPending then
-        self._inFlightStructSig = nil
-    end
+        if not self.activeJob and not self._stageInFlight and not self._finishPlanPending then
+            self._inFlightStructSig = nil
+        end
         repaired = FinalizeSolvedPlan(self, repaired, snapshot, skippedNodes, cfg)
         self:SyncQuestieEligibilitySuppressions(repaired.collapsed, snapshot)
         self:DispatchPlan(repaired, snapshot)

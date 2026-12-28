@@ -817,7 +817,7 @@ function RouteSolver:FindProximityPromotedIndex(orderedNodes, collapsed, snapsho
         else
             local guid = CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
             local useGraph = graph or (CR.currentPlan and CR.currentPlan.graph)
-            if guid and guid.MinDistanceToQuestSpawns then
+            if guid and guid.MinDistanceToQuestSpawns and (headDist == nil or headDist <= 450) then
                 local liveDist = guid:MinDistanceToQuestSpawns(pos, head.questID, { head }, useGraph, pos.uiMapID, snapshot)
                 if type(liveDist) == "number" and liveDist <= (guid.ENTERED_AREA_RADIUS or 115) then
                     headDist = 0
@@ -899,7 +899,7 @@ function RouteSolver:FindProximityPromotedIndex(orderedNodes, collapsed, snapsho
                 end
                 if limit then
                     local d = MinNodeDistanceYards(cand, pos)
-                    if d > limit and cand.kind == "objective" and isActCand
+                    if d > limit and d <= (limit + 250) and cand.kind == "objective" and isActCand
                         and guidProm and guidProm.MinDistanceToQuestSpawns and pos.uiMapID
                     then
                         local liveDist = guidProm:MinDistanceToQuestSpawns(pos, cand.questID, { cand }, graph, pos.uiMapID, snapshot)
@@ -914,7 +914,12 @@ function RouteSolver:FindProximityPromotedIndex(orderedNodes, collapsed, snapsho
                         if candLoc and oracle and type(oracle.EstimateMacroWalkYards) == "function" then
                             local rep576 = snapshot and snapshot.reputations and snapshot.reputations[576]
                             local tmBlocked = (type(rep576) == "number" and rep576 < 0) or false
-                            local geoD = oracle:EstimateMacroWalkYards(pos, candLoc, snapshot, { minYards = 35, timbermawBlocked = tmBlocked })
+                            local liveSyncMacro = (CR.BackgroundScheduler and CR.BackgroundScheduler._onUpdateActive == true)
+                            local macroOpts = { minYards = 35, timbermawBlocked = tmBlocked }
+                            if liveSyncMacro then
+                                macroOpts.maxExpansions = 600
+                            end
+                            local geoD = oracle:EstimateMacroWalkYards(pos, candLoc, snapshot, macroOpts)
                             if geoD == false then
                                 crossZoneBlocked = true
                             elseif type(geoD) == "number" and geoD > effDist then
@@ -987,7 +992,13 @@ function RouteSolver:ShouldTriggerProximityPromotion(plan, pos, snapshot)
         activeQuests = snapshot and snapshot.activeQuests or nil,
         reputations = snapshot and snapshot.reputations or nil,
     }
-    return self:FindProximityPromotedIndex(plan.orderedNodes, nil, evalSnap) ~= nil
+    local prof = CR.Profiler
+    local t0, m0 = prof and prof:Begin("RouteSolver:ShouldTriggerProximityPromotion")
+    local idx = self:FindProximityPromotedIndex(plan.orderedNodes, nil, evalSnap)
+    if prof and t0 then
+        prof:End("RouteSolver:ShouldTriggerProximityPromotion", t0, m0)
+    end
+    return idx ~= nil
 end
 
 --- Checks whether moving away from a planned hub flipped two-step travel cost so Step #2+ now saves >= 60s ahead of Step #1.
@@ -1019,6 +1030,14 @@ function RouteSolver:ShouldTriggerPriorityFlipReplan(plan, pos, snapshot, oracle
         return false
     end
 
+    local prof = CR.Profiler
+    local t0, m0 = prof and prof:Begin("RouteSolver:ShouldTriggerPriorityFlipReplan")
+    local function finishProf()
+        if prof and t0 then
+            prof:End("RouteSolver:ShouldTriggerPriorityFlipReplan", t0, m0)
+        end
+    end
+
     local evalSnap = {}
     if type(snapshot) == "table" then
         for k, v in pairs(snapshot) do
@@ -1032,31 +1051,26 @@ function RouteSolver:ShouldTriggerPriorityFlipReplan(plan, pos, snapshot, oracle
     local wPos = (net and net.ToWorldPos and net:ToWorldPos(pos)) or pos
     local posInst = (wPos and wPos.instanceID) or (pos.instanceID ~= nil and pos.instanceID or 1)
 
-    local headLoc = BestNodeLocation(head, pos, nil, oracle, evalSnap, graph) or NodeLocation(head)
+    local headLoc
+    if type(head.locations) == "table" and #head.locations == 1 and head.locations[1] then
+        headLoc = head.locations[1]
+    else
+        headLoc = BestNodeLocation(head, pos, nil, oracle, evalSnap, graph) or NodeLocation(head)
+    end
     if not headLoc then
+        finishProf()
         return false
     end
     local wHead = (net and net.ToWorldPos and net:ToWorldPos(headLoc)) or headLoc
     local headInst = (wHead and wHead.instanceID) or (headLoc.instanceID ~= nil and headLoc.instanceID or 1)
     if headInst ~= posInst then
+        finishProf()
         return false
-    end
-
-    local startedBatch = false
-    if oracle.BeginSolveBatch then
-        oracle:BeginSolveBatch(evalSnap)
-        startedBatch = true
-    end
-    local function finishBatch()
-        if startedBatch and oracle.EndSolveBatch then
-            startedBatch = false
-            oracle:EndSolveBatch()
-        end
     end
 
     local tHead = oracle:EstimateTravelSeconds(pos, headLoc, evalSnap)
     if type(tHead) ~= "number" or tHead < 60 then
-        finishBatch()
+        finishProf()
         return false
     end
 
@@ -1081,29 +1095,37 @@ function RouteSolver:ShouldTriggerPriorityFlipReplan(plan, pos, snapshot, oracle
                 end
             end
             if not earlierSameQuest and not overlapBlocked then
-                local candLoc = BestNodeLocation(cand, pos, nil, oracle, evalSnap, graph) or NodeLocation(cand)
+                local candLoc
+                if type(cand.locations) == "table" and #cand.locations == 1 and cand.locations[1] then
+                    candLoc = cand.locations[1]
+                else
+                    candLoc = BestNodeLocation(cand, pos, nil, oracle, evalSnap, graph) or NodeLocation(cand)
+                end
                 if candLoc then
                     local wCand = (net and net.ToWorldPos and net:ToWorldPos(candLoc)) or candLoc
                     local candInst = (wCand and wCand.instanceID) or (candLoc.instanceID ~= nil and candLoc.instanceID or 1)
-                    if candInst == posInst
-                        and not IsTurninHeldBackForHeadObjective(self, cand, candLoc, head, pos, graph, evalSnap, oracle, tHead, "walk")
-                    then
+                    if candInst == posInst then
                         local tCand = oracle:EstimateTravelSeconds(pos, candLoc, evalSnap)
-                        local tHeadToCand = oracle:EstimateTravelSeconds(headLoc, candLoc, evalSnap)
-                        local tCandToHead = oracle:EstimateTravelSeconds(candLoc, headLoc, evalSnap)
-                        if type(tCand) == "number" and type(tHeadToCand) == "number" and type(tCandToHead) == "number"
-                            and tCand <= (tHead - 35)
-                            and ((tHead + tHeadToCand) - (tCand + tCandToHead)) >= 60
+                        if type(tCand) == "number" and tCand <= (tHead - 35)
+                            and not IsTurninHeldBackForHeadObjective(self, cand, candLoc, head, pos, graph, evalSnap, oracle, tHead, "walk")
                         then
-                            finishBatch()
-                            return true, i, cand.id
+                            local tHeadToCand = oracle:EstimateTravelSeconds(headLoc, candLoc, evalSnap)
+                            if type(tHeadToCand) == "number" and (tHead + tHeadToCand - tCand) >= 60 then
+                                local tCandToHead = oracle:EstimateTravelSeconds(candLoc, headLoc, evalSnap)
+                                if type(tCandToHead) == "number"
+                                    and ((tHead + tHeadToCand) - (tCand + tCandToHead)) >= 60
+                                then
+                                    finishProf()
+                                    return true, i, cand.id
+                                end
+                            end
                         end
                     end
                 end
             end
         end
     end
-    finishBatch()
+    finishProf()
     return false
 end
 

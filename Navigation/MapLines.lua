@@ -156,6 +156,31 @@ function MapLines:EndBatch(deferIfBusy)
     end
 end
 
+function MapLines:RequestRefresh()
+    if (self._batchDepth or 0) > 0 then
+        self:RefreshNow()
+        return
+    end
+    local sched = CR.BackgroundScheduler
+    if sched and sched._onUpdateActive == true and _G.C_Timer and type(_G.C_Timer.After) == "function" then
+        if self._deferredRefreshPending then
+            return
+        end
+        if self._lastExecutedFrameSeq ~= nil and sched.frameSeq ~= nil and self._lastExecutedFrameSeq == sched.frameSeq then
+            self._deferredRefreshPending = true
+            _G.C_Timer.After(0, function()
+                self._deferredRefreshPending = nil
+                self:RefreshNow()
+            end)
+            if CR.Profiler and CR.Profiler.IncCounter then
+                CR.Profiler:IncCounter("maplines.refreshCoalesced")
+            end
+            return
+        end
+    end
+    self:RefreshNow()
+end
+
 local function Clamp(v, lo, hi)
     if v < lo then return lo end
     if v > hi then return hi end
@@ -333,14 +358,14 @@ function MapLines:SetRoute(points, suppressed, isTravelPhase, routeKind)
     self._revision = (self._revision or 0) + 1
     self._lastRefreshKey = nil
     self._liveMainSeg = nil
-    self:RefreshNow()
+    self:RequestRefresh()
 end
 
 function MapLines:SetObjectiveAreas(areas, skipRefresh)
     local normalized = (type(areas) == "table" and #areas > 0) and areas or nil
     if self.objectiveAreas == normalized then
         if not skipRefresh then
-            self:RefreshNow()
+            self:RequestRefresh()
         end
         return
     end
@@ -367,14 +392,14 @@ function MapLines:SetObjectiveAreas(areas, skipRefresh)
         self:HideAreaTooltip()
     end
     if not skipRefresh then
-        self:RefreshNow()
+        self:RequestRefresh()
     end
 end
 
 function MapLines:SetTargetMarker(marker)
     self.targetMarker = marker
     self._lastRefreshKey = nil
-    self:RefreshNow()
+    self:RequestRefresh()
 end
 
 function MapLines:SetOverlayRoute(points, marker, styleKind, skipRefresh, overlayArea)
@@ -402,7 +427,7 @@ function MapLines:SetOverlayRoute(points, marker, styleKind, skipRefresh, overla
     self._liveOverlaySeg = nil
     self._staticOverlayAreaStates = nil
     if not skipRefresh then
-        self:RefreshNow()
+        self:RequestRefresh()
     end
 end
 
@@ -419,25 +444,29 @@ function MapLines:SetPreviewLegs(legs, skipRefresh)
         end
     end
     self.previewLegs = (#clean > 0) and clean or nil
+    self._previewRev = (self._previewRev or 0) + 1
+    self._staticPreviewStates = nil
     if not self.previewLegs then
         self:HidePool(self.worldPreviewPool)
         self:HidePool(self.battlefieldPreviewPool)
     end
     self._lastRefreshKey = nil
     if not skipRefresh then
-        self:RefreshNow()
+        self:RequestRefresh()
     end
 end
 
 function MapLines:ClearPreviewLegs(skipRefresh)
     local had = (self.previewLegs ~= nil)
     self.previewLegs = nil
+    self._previewRev = (self._previewRev or 0) + 1
+    self._staticPreviewStates = nil
     self:HidePool(self.worldPreviewPool)
     self:HidePool(self.battlefieldPreviewPool)
     if had then
         self._lastRefreshKey = nil
         if not skipRefresh then
-            self:RefreshNow()
+            self:RequestRefresh()
         end
     end
 end
@@ -467,7 +496,7 @@ function MapLines:ClearOverlayRoute(skipRefresh)
         self._revision = (self._revision or 0) + 1
         self._lastRefreshKey = nil
         if not skipRefresh then
-            self:RefreshNow()
+            self:RequestRefresh()
         end
     end
 end
@@ -497,6 +526,7 @@ function MapLines:Clear()
     self._wmRenderState = nil
     self._bfmRenderState = nil
     self._staticAreaKeys = {}
+    self._staticPreviewStates = nil
     self._lastStaticAreaRedraw = nil
     self._lastAreaSuppressed = nil
     self._lastAreaEvalX = nil
@@ -2242,6 +2272,8 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
         return
     end
     local scale = GetEffectiveCanvasScale(mapFrame, canvas)
+    mapFrame._crLastHookScaleQ = math.floor(scale * 100 + 0.5)
+    mapFrame._crLastHookMapID = mapID
     local invScale = 1 / math.max(0.25, scale)
     local container = self:EnsureMapLineFrame(mapFrame, lineField, canvas)
     local hasAreas = (not self.isTravelPhase) and type(self.objectiveAreas) == "table" and #self.objectiveAreas > 0
@@ -2423,64 +2455,85 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
 
     local thickness = baseThickness * invScale
     if previewPool then
-        local usedPrev = 0
-        if type(self.previewLegs) == "table" and #self.previewLegs > 0 then
-            local prevThick = thickness * 0.68
-            local prevDash = math.max(6, 10 * invScale)
-            for _, leg in ipairs(self.previewLegs) do
-                local lPts = leg and leg.points
-                if type(lPts) == "table" and #lPts >= 2 then
-                    local pCount = 0
-                    for li = 1, #lPts do
-                        local nx, ny = ProjectToWorldMapNormalized(lPts[li], mapID)
-                        if nx and ny then
-                            pCount = pCount + 1
-                            _mapPtsX[pCount] = nx
-                            _mapPtsY[pCount] = ny
+        local hasPrev = type(self.previewLegs) == "table" and #self.previewLegs > 0
+        local pRev = self._previewRev or 0
+        local pWQ = math.floor(w * 10 + 0.5)
+        local pHQ = math.floor(h * 10 + 0.5)
+        local pSQ = math.floor(scale * 100 + 0.5)
+        local rev = self._revision or 0
+        local prevStates = self._staticPreviewStates
+        if not prevStates then
+            prevStates = {}
+            self._staticPreviewStates = prevStates
+        end
+        local pSt = prevStates[lineField]
+        local prevCached = pSt and pSt.rev == rev and pSt.pRev == pRev and pSt.hasPrev == hasPrev
+            and pSt.mapID == mapID and pSt.wQ == pWQ and pSt.hQ == pHQ and pSt.sQ == pSQ
+        if not prevCached then
+            if not pSt then
+                pSt = {}
+                prevStates[lineField] = pSt
+            end
+            pSt.rev, pSt.pRev, pSt.hasPrev, pSt.mapID, pSt.wQ, pSt.hQ, pSt.sQ = rev, pRev, hasPrev, mapID, pWQ, pHQ, pSQ
+            local usedPrev = 0
+            if hasPrev then
+                local prevThick = thickness * 0.68
+                local prevDash = math.max(6, 10 * invScale)
+                for _, leg in ipairs(self.previewLegs) do
+                    local lPts = leg and leg.points
+                    if type(lPts) == "table" and #lPts >= 2 then
+                        local pCount = 0
+                        for li = 1, #lPts do
+                            local nx, ny = ProjectToWorldMapNormalized(lPts[li], mapID)
+                            if nx and ny then
+                                pCount = pCount + 1
+                                _mapPtsX[pCount] = nx
+                                _mapPtsY[pCount] = ny
+                            end
                         end
-                    end
-                    if pCount >= 2 then
-                        local simpCount = 1
-                        _mapSimpX[1] = _mapPtsX[1]
-                        _mapSimpY[1] = _mapPtsY[1]
-                        local lastX, lastY = _mapPtsX[1], _mapPtsY[1]
-                        for li = 2, pCount - 1 do
-                            local cx, cy = _mapPtsX[li], _mapPtsY[li]
-                            local dxPx = (cx - lastX) * w
-                            local dyPx = (cy - lastY) * h
-                            if (dxPx * dxPx + dyPx * dyPx) >= 12.25 then
+                        if pCount >= 2 then
+                            local simpCount = 1
+                            _mapSimpX[1] = _mapPtsX[1]
+                            _mapSimpY[1] = _mapPtsY[1]
+                            local lastX, lastY = _mapPtsX[1], _mapPtsY[1]
+                            for li = 2, pCount - 1 do
+                                local cx, cy = _mapPtsX[li], _mapPtsY[li]
+                                local dxPx = (cx - lastX) * w
+                                local dyPx = (cy - lastY) * h
+                                if (dxPx * dxPx + dyPx * dyPx) >= 12.25 then
+                                    simpCount = simpCount + 1
+                                    _mapSimpX[simpCount] = cx
+                                    _mapSimpY[simpCount] = cy
+                                    lastX, lastY = cx, cy
+                                end
+                            end
+                            local endX, endY = _mapPtsX[pCount], _mapPtsY[pCount]
+                            local endDx = (endX - lastX) * w
+                            local endDy = (endY - lastY) * h
+                            if simpCount == 1 or (endDx * endDx + endDy * endDy) > 0.25 then
                                 simpCount = simpCount + 1
-                                _mapSimpX[simpCount] = cx
-                                _mapSimpY[simpCount] = cy
-                                lastX, lastY = cx, cy
                             end
-                        end
-                        local endX, endY = _mapPtsX[pCount], _mapPtsY[pCount]
-                        local endDx = (endX - lastX) * w
-                        local endDy = (endY - lastY) * h
-                        if simpCount == 1 or (endDx * endDx + endDy * endDy) > 0.25 then
-                            simpCount = simpCount + 1
-                        end
-                        _mapSimpX[simpCount] = endX
-                        _mapSimpY[simpCount] = endY
-                        local clipCount = 0
-                        for li = 1, simpCount - 1 do
-                            local cax, cay, cbx, cby = self:ClipSegmentRect(_mapSimpX[li], _mapSimpY[li], _mapSimpX[li + 1], _mapSimpY[li + 1])
-                            if cax then
-                                clipCount = clipCount + 1
-                                _clipAX[clipCount] = cax * w
-                                _clipAY[clipCount] = -cay * h
-                                _clipBX[clipCount] = cbx * w
-                                _clipBY[clipCount] = -cby * h
+                            _mapSimpX[simpCount] = endX
+                            _mapSimpY[simpCount] = endY
+                            local clipCount = 0
+                            for li = 1, simpCount - 1 do
+                                local cax, cay, cbx, cby = self:ClipSegmentRect(_mapSimpX[li], _mapSimpY[li], _mapSimpX[li + 1], _mapSimpY[li + 1])
+                                if cax then
+                                    clipCount = clipCount + 1
+                                    _clipAX[clipCount] = cax * w
+                                    _clipAY[clipCount] = -cay * h
+                                    _clipBX[clipCount] = cbx * w
+                                    _clipBY[clipCount] = -cby * h
+                                end
                             end
+                            usedPrev = EmitContinuousDashes(clipCount, AcquireWorldSegment, previewPool, container, "TOPLEFT", usedPrev, prevThick, self.PREVIEW_LEG_COLOR, prevDash, MAX_PREVIEW_MAP_DASHES)
                         end
-                        usedPrev = EmitContinuousDashes(clipCount, AcquireWorldSegment, previewPool, container, "TOPLEFT", usedPrev, prevThick, self.PREVIEW_LEG_COLOR, prevDash, MAX_PREVIEW_MAP_DASHES)
                     end
                 end
             end
-        end
-        for i = usedPrev + 1, #previewPool do
-            HideSegment(previewPool[i])
+            for i = usedPrev + 1, #previewPool do
+                HideSegment(previewPool[i])
+            end
         end
     end
     if overlayAreaPool then
@@ -3089,13 +3142,23 @@ local function InvalidateSurface(mapFrame)
     if MapLines._staticOverlayAreaStates then
         MapLines._staticOverlayAreaStates[lineField] = nil
     end
+    if MapLines._staticPreviewStates then
+        MapLines._staticPreviewStates[lineField] = nil
+    end
 end
 
 local function HookSingleMapFrame(mapFrame)
     if not mapFrame or not _G.hooksecurefunc then return false end
     if type(mapFrame.OnCanvasScaleChanged) == "function" then
         _G.hooksecurefunc(mapFrame, "OnCanvasScaleChanged", function()
+            local canvas = (mapFrame.GetCanvas and mapFrame:GetCanvas()) or (mapFrame.ScrollContainer and mapFrame.ScrollContainer.Child)
+            local sQ = math.floor(GetEffectiveCanvasScale(mapFrame, canvas) * 100 + 0.5)
+            if mapFrame._crLastHookScaleQ == sQ then
+                return
+            end
+            mapFrame._crLastHookScaleQ = sQ
             InvalidateSurface(mapFrame)
+            MapLines._lastRefreshKey = nil
             local sched = CR.BackgroundScheduler
             if sched and sched._onUpdateActive and _G.C_Timer and type(_G.C_Timer.After) == "function" then
                 if not MapLines._scaleRefreshPending then
@@ -3112,12 +3175,20 @@ local function HookSingleMapFrame(mapFrame)
     end
     if type(mapFrame.SetMapID) == "function" then
         _G.hooksecurefunc(mapFrame, "SetMapID", function()
+            local curMapID = mapFrame.GetMapID and mapFrame:GetMapID()
+            if curMapID ~= nil and mapFrame._crLastHookMapID == curMapID then
+                return
+            end
+            mapFrame._crLastHookMapID = curMapID
             InvalidateSurface(mapFrame)
-            MapLines:RefreshNow()
+            MapLines._lastRefreshKey = nil
+            MapLines:RequestRefresh()
         end)
     end
     if type(mapFrame.HookScript) == "function" then
         pcall(mapFrame.HookScript, mapFrame, "OnShow", function()
+            mapFrame._crLastHookScaleQ = nil
+            mapFrame._crLastHookMapID = nil
             InvalidateSurface(mapFrame)
             MapLines:RefreshNow()
         end)
@@ -3277,7 +3348,7 @@ function MapLines:RefreshNow()
     if rotate and _G.GetPlayerFacing then
         local okF, rf = pcall(_G.GetPlayerFacing)
         if okF and IsSafeNumber(rf) then
-            local mult = (_G.InCombatLockdown and _G.InCombatLockdown() == true) and 16 or 50
+            local mult = (_G.InCombatLockdown and _G.InCombatLockdown() == true) and 16 or 28
             facing = math.floor(rf * mult + 0.5)
         end
     end
@@ -3307,6 +3378,11 @@ function MapLines:RefreshNow()
     self._lkBfmShown, self._lkBfmMap = bfmShown, bfmMap
     self._lkMmShown, self._lkMmZoom = mmShown, mmZoom
     self._lastRefreshSkipped = false
+    self._accum = 0
+    local schedNow = CR.BackgroundScheduler
+    if schedNow and schedNow._onUpdateActive == true and schedNow.frameSeq ~= nil then
+        self._lastExecutedFrameSeq = schedNow.frameSeq
+    end
     local prof = CR.Profiler
     if prof and prof.IncCounter then
         prof:IncCounter("maplines.refreshExecuted")
@@ -3374,7 +3450,7 @@ function MapLines:RefreshNow()
             wmMoved = false
         elseif posX and posY and wmState.px and wmState.py and wmState.isMapPct == isMapPct then
             local dx, dy = posX - wmState.px, posY - wmState.py
-            local threshSq = isMapPct and (0.25 * 0.25) or 64
+            local threshSq = isMapPct and (0.4 * 0.4) or 196
             wmMoved = (dx * dx + dy * dy) >= threshSq
         end
     end
@@ -4186,12 +4262,12 @@ end
 
 if _G.CreateFrame then
     local f = _G.CreateFrame("Frame")
-    local accum = 0
+    MapLines._accum = 0
     f:SetScript("OnUpdate", function(_, elapsed)
-        accum = accum + (elapsed or 0)
+        MapLines._accum = (MapLines._accum or 0) + (elapsed or 0)
         local interval = MapLines.GetEffectiveUpdateInterval and MapLines:GetEffectiveUpdateInterval() or MapLines.UPDATE_INTERVAL
-        if accum < interval then return end
-        accum = 0
+        if MapLines._accum < interval then return end
+        MapLines._accum = 0
         MapLines:RefreshNow()
         MapLines:UpdateAreaTooltip()
     end)

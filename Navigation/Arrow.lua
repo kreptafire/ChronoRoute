@@ -1690,7 +1690,6 @@ if _G.CreateFrame then
                                 end
                             elseif #CR.currentPlan.orderedNodes >= 2
                                 and CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.ShouldTriggerProximityPromotion
-                                and CR.Solver.RouteSolver:ShouldTriggerProximityPromotion(CR.currentPlan, pos, CR.lastSnapshot)
                             then
                                 local proxMoved = false
                                 if Arrow._lastProxEvalPlan ~= CR.currentPlan or Arrow._lastProxEvalMap ~= pMap or Arrow._lastProxEvalX == nil then
@@ -1712,7 +1711,9 @@ if _G.CreateFrame then
                                 if proxMoved then
                                     local proxSig = tostring(CR.currentPlan.orderedNodes[1] and CR.currentPlan.orderedNodes[1].id)
                                         .. ">" .. tostring(CR.currentPlan.orderedNodes[2] and CR.currentPlan.orderedNodes[2].id)
-                                    if Arrow._lastProxStepSig ~= proxSig or (now - (Arrow._lastProxStepAt or 0)) >= 20.0 then
+                                    if (Arrow._lastProxStepSig ~= proxSig or (now - (Arrow._lastProxStepAt or 0)) >= 20.0)
+                                        and CR.Solver.RouteSolver:ShouldTriggerProximityPromotion(CR.currentPlan, pos, CR.lastSnapshot)
+                                    then
                                         Arrow._lastProxTrigger = now
                                         Arrow._lastProxStepSig = proxSig
                                         Arrow._lastProxStepAt = now
@@ -1722,23 +1723,48 @@ if _G.CreateFrame then
                             elseif CR.activeJourney and CR.Navigation and CR.Navigation.TravelOracle
                                 and CR.Navigation.TravelOracle.ShouldReplanJourney
                                 and CR.lastSnapshot and CR.EventBus and CR.EventBus.DispatchPlan
-                                and CR.Navigation.TravelOracle:ShouldReplanJourney(CR.activeJourney, CR.activeLegIdx, pos, CR.lastSnapshot)
                             then
-                                Arrow._lastProxTrigger = now
-                                CR.lastSnapshot.position = pos
-                                CR.lastSnapshot.onTaxi = onTaxi
-                                CR.EventBus:DispatchPlan(CR.currentPlan, CR.lastSnapshot)
-                                local jdx = px - (Arrow._lastJourneyFlipX or 0)
-                                local jdy = py - (Arrow._lastJourneyFlipY or 0)
-                                local jdSq = jdx * jdx + jdy * jdy
-                                local jScaleSq = (math.abs(px) <= 100 and math.abs(py) <= 100 and pMap > 0) and (jdSq * 1600) or jdSq
-                                local jMoved = (Arrow._lastJourneyFlipMap ~= pMap) or (Arrow._lastJourneyFlipX == nil) or (jScaleSq >= 900)
-                                if #CR.currentPlan.orderedNodes >= 2 and jMoved and (now - (Arrow._lastJourneyFlipAt or 0)) >= 12.0 then
-                                    Arrow._lastJourneyFlipX = px
-                                    Arrow._lastJourneyFlipY = py
-                                    Arrow._lastJourneyFlipMap = pMap
-                                    Arrow._lastJourneyFlipAt = now
-                                    CR.EventBus:MarkDirty("journey_priority_flip", false, 0.25)
+                                local shouldProbeJourney = false
+                                if Arrow._lastJourneyProbeJourney ~= CR.activeJourney
+                                    or Arrow._lastJourneyProbeMap ~= pMap
+                                    or Arrow._lastJourneyProbeX == nil
+                                then
+                                    Arrow._lastJourneyProbeX = px
+                                    Arrow._lastJourneyProbeY = py
+                                    Arrow._lastJourneyProbeMap = pMap
+                                    Arrow._lastJourneyProbeJourney = CR.activeJourney
+                                    Arrow._lastJourneyProbeAt = now
+                                elseif (now - (Arrow._lastJourneyProbeAt or 0)) >= 8.0 then
+                                    local pdx = px - (Arrow._lastJourneyProbeX or 0)
+                                    local pdy = py - (Arrow._lastJourneyProbeY or 0)
+                                    local pdSq = pdx * pdx + pdy * pdy
+                                    local probeScaleSq = (math.abs(px) <= 100 and math.abs(py) <= 100 and pMap > 0) and (pdSq * 1600) or pdSq
+                                    if probeScaleSq >= 2025 then
+                                        Arrow._lastJourneyProbeX = px
+                                        Arrow._lastJourneyProbeY = py
+                                        Arrow._lastJourneyProbeAt = now
+                                        shouldProbeJourney = true
+                                    end
+                                end
+                                if shouldProbeJourney
+                                    and CR.Navigation.TravelOracle:ShouldReplanJourney(CR.activeJourney, CR.activeLegIdx, pos, CR.lastSnapshot)
+                                then
+                                    Arrow._lastProxTrigger = now
+                                    CR.lastSnapshot.position = pos
+                                    CR.lastSnapshot.onTaxi = onTaxi
+                                    CR.EventBus:DispatchPlan(CR.currentPlan, CR.lastSnapshot)
+                                    local jdx = px - (Arrow._lastJourneyFlipX or 0)
+                                    local jdy = py - (Arrow._lastJourneyFlipY or 0)
+                                    local jdSq = jdx * jdx + jdy * jdy
+                                    local jScaleSq = (math.abs(px) <= 100 and math.abs(py) <= 100 and pMap > 0) and (jdSq * 1600) or jdSq
+                                    local jMoved = (Arrow._lastJourneyFlipMap ~= pMap) or (Arrow._lastJourneyFlipX == nil) or (jScaleSq >= 900)
+                                    if #CR.currentPlan.orderedNodes >= 2 and jMoved and (now - (Arrow._lastJourneyFlipAt or 0)) >= 12.0 then
+                                        Arrow._lastJourneyFlipX = px
+                                        Arrow._lastJourneyFlipY = py
+                                        Arrow._lastJourneyFlipMap = pMap
+                                        Arrow._lastJourneyFlipAt = now
+                                        CR.EventBus:MarkDirty("journey_priority_flip", false, 0.25)
+                                    end
                                 end
                             elseif #CR.currentPlan.orderedNodes >= 2
                                 and CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.ShouldTriggerPriorityFlipReplan
@@ -1751,33 +1777,35 @@ if _G.CreateFrame then
                                     Arrow._lastFlipEvalY = py
                                     Arrow._lastFlipEvalMap = pMap
                                     Arrow._lastFlipEvalPlan = CR.currentPlan
-                                else
+                                    Arrow._lastFlipCheckAt = now
+                                elseif (now - (Arrow._lastFlipCheckAt or 0)) >= 6.0 then
                                     local fdx = px - (Arrow._lastFlipEvalX or 0)
                                     local fdy = py - (Arrow._lastFlipEvalY or 0)
                                     local fdSq = fdx * fdx + fdy * fdy
                                     local flipScaleSq = (math.abs(px) <= 100 and math.abs(py) <= 100 and pMap > 0) and (fdSq * 1600) or fdSq
-                                    flipMoved = (flipScaleSq >= 2025)
+                                    flipMoved = (flipScaleSq >= 3600)
                                 end
                                 if flipMoved then
                                     Arrow._lastFlipEvalX = px
                                     Arrow._lastFlipEvalY = py
-                                    if CR.Solver.RouteSolver:ShouldTriggerPriorityFlipReplan(CR.currentPlan, pos, CR.lastSnapshot, CR.Navigation and CR.Navigation.TravelOracle) then
-                                        local flipSig = tostring(CR.currentPlan.orderedNodes[1] and CR.currentPlan.orderedNodes[1].id)
-                                            .. ">" .. tostring(CR.currentPlan.orderedNodes[2] and CR.currentPlan.orderedNodes[2].id)
-                                        local tdx = px - (Arrow._lastFlipTriggerX or 0)
-                                        local tdy = py - (Arrow._lastFlipTriggerY or 0)
-                                        local tdSq = tdx * tdx + tdy * tdy
-                                        local trigScaleSq = (math.abs(px) <= 100 and math.abs(py) <= 100 and pMap > 0) and (tdSq * 1600) or tdSq
-                                        local trigMoved = (Arrow._lastFlipTriggerX == nil) or (Arrow._lastFlipTriggerMap ~= pMap) or (trigScaleSq >= 2025)
-                                        if trigMoved and (Arrow._lastFlipSig ~= flipSig or (now - (Arrow._lastFlipAt or 0)) >= 30.0) then
-                                            Arrow._lastProxTrigger = now
-                                            Arrow._lastFlipSig = flipSig
-                                            Arrow._lastFlipAt = now
-                                            Arrow._lastFlipTriggerX = px
-                                            Arrow._lastFlipTriggerY = py
-                                            Arrow._lastFlipTriggerMap = pMap
-                                            CR.EventBus:MarkDirty("priority_flip", false, 0.25)
-                                        end
+                                    Arrow._lastFlipCheckAt = now
+                                    local flipSig = tostring(CR.currentPlan.orderedNodes[1] and CR.currentPlan.orderedNodes[1].id)
+                                        .. ">" .. tostring(CR.currentPlan.orderedNodes[2] and CR.currentPlan.orderedNodes[2].id)
+                                    local tdx = px - (Arrow._lastFlipTriggerX or 0)
+                                    local tdy = py - (Arrow._lastFlipTriggerY or 0)
+                                    local tdSq = tdx * tdx + tdy * tdy
+                                    local trigScaleSq = (math.abs(px) <= 100 and math.abs(py) <= 100 and pMap > 0) and (tdSq * 1600) or tdSq
+                                    local trigMoved = (Arrow._lastFlipTriggerX == nil) or (Arrow._lastFlipTriggerMap ~= pMap) or (trigScaleSq >= 3600)
+                                    if trigMoved and (Arrow._lastFlipSig ~= flipSig or (now - (Arrow._lastFlipAt or 0)) >= 30.0)
+                                        and CR.Solver.RouteSolver:ShouldTriggerPriorityFlipReplan(CR.currentPlan, pos, CR.lastSnapshot, CR.Navigation and CR.Navigation.TravelOracle)
+                                    then
+                                        Arrow._lastProxTrigger = now
+                                        Arrow._lastFlipSig = flipSig
+                                        Arrow._lastFlipAt = now
+                                        Arrow._lastFlipTriggerX = px
+                                        Arrow._lastFlipTriggerY = py
+                                        Arrow._lastFlipTriggerMap = pMap
+                                        CR.EventBus:MarkDirty("priority_flip", false, 0.25)
                                     end
                                 end
                             end

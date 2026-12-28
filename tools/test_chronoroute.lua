@@ -39671,4 +39671,328 @@ do
     assertTrue(ok239, "Test 239 failed: " .. tostring(err239))
 end
 
+do
+    print("[Test 240] Deep-dive perf spike fixes: flip short-circuit, trainer memo, AH rev cache, DT 3-state, MapLines coalesce/scale-hook, EstimateLowerBound guard, StepBranchJob deadline")
+    local CR = _G.ChronoRoute
+    local rs = assert(CR.Solver and CR.Solver.RouteSolver, "RouteSolver required")
+    local ctr = assert(CR.Automation and CR.Automation.ClassTrainerRouting, "ClassTrainerRouting required")
+    local cap = assert(CR.Compat and CR.Compat.CharacterAPI, "CharacterAPI required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local ml = assert(CR.Navigation and CR.Navigation.MapLines, "MapLines required")
+    local tp = assert(CR.Navigation and CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local lc = assert(CR.Graph and CR.Graph.LiveCollapse, "LiveCollapse required")
+    local cn = CR.ChronoNav
+    local sched = CR.BackgroundScheduler
+    local vr = CR.Automation and CR.Automation.VendorRouting
+
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedOnUpdate = sched and sched._onUpdateActive
+    local savedFrameSeq = sched and sched.frameSeq
+    local savedTimer = _G.C_Timer
+    local savedProfBegin = CR.Profiler and CR.Profiler.Begin
+    local savedProfEnd = CR.Profiler and CR.Profiler.End
+
+    local ok240, err240 = pcall(function()
+        -- 240.1: ShouldTriggerPriorityFlipReplan preserves batch cache and short-circuits tCand > tHead - 35
+        local beginBatchCalls = 0
+        local estCalls = {}
+        local sentinelBatch = { keep = true }
+        local fakeOra = {
+            _batchEstNoHearth = sentinelBatch,
+            BeginSolveBatch = function(self) beginBatchCalls = beginBatchCalls + 1; self._batchEstNoHearth = {} end,
+            EndSolveBatch = function() end,
+            EstimateTravelSeconds = function(_, a, b)
+                estCalls[#estCalls + 1] = tostring(a.id or a.x) .. "->" .. tostring(b.id or b.x)
+                if a.id == "p" and b.id == "h" then return 100 end
+                if a.id == "p" and b.id == "c" then return 80 end -- > 100 - 35 (65), must short-circuit!
+                if a.id == "h" and b.id == "c" then return 20 end
+                if a.id == "c" and b.id == "h" then return 10 end
+                return 100
+            end,
+        }
+        local pos240 = { id = "p", x = 0, y = 0, instanceID = 0, uiMapID = 1429 }
+        local nHead = { id = "pickup:2401", kind = "pickup", questID = 2401, locations = { { id = "h", x = 500, y = 0, instanceID = 0, uiMapID = 1429 } } }
+        local nCand = { id = "pickup:2402", kind = "pickup", questID = 2402, locations = { { id = "c", x = 400, y = 0, instanceID = 0, uiMapID = 1429 } } }
+        local plan240 = { orderedNodes = { nHead, nCand }, graph = { quests = {} } }
+        local snap240 = { position = pos240, activeQuests = {} }
+        local flipNo = rs:ShouldTriggerPriorityFlipReplan(plan240, pos240, snap240, fakeOra)
+        assertEq(flipNo, false, "240.1a: tCand=80 > tHead-35 must return false")
+        assertEq(beginBatchCalls, 0, "240.1b: ShouldTriggerPriorityFlipReplan must NOT call BeginSolveBatch")
+        assertEq(fakeOra._batchEstNoHearth, sentinelBatch, "240.1c: oracle._batchEstNoHearth must remain intact")
+        assertEq(#estCalls, 2, "240.1d: Must short-circuit before head<->cand calls (expected 2 calls, got " .. tostring(#estCalls) .. ")")
+
+        -- Now make cand much closer (tCand=20) so it proceeds and detects flip
+        estCalls = {}
+        fakeOra.EstimateTravelSeconds = function(_, a, b)
+            estCalls[#estCalls + 1] = tostring(a.id or a.x) .. "->" .. tostring(b.id or b.x)
+            if a.id == "p" and b.id == "h" then return 100 end
+            if a.id == "p" and b.id == "c" then return 20 end
+            if a.id == "h" and b.id == "c" then return 80 end
+            if a.id == "c" and b.id == "h" then return 10 end
+            return 100
+        end
+        local flipYes = rs:ShouldTriggerPriorityFlipReplan(plan240, pos240, snap240, fakeOra)
+        assertEq(flipYes, true, "240.1e: True >=60s flip must still return true")
+
+        -- 240.2: ClassTrainerRouting:GetBannerRecommendation memoizes across nil plan and fresh snapshot copies
+        local savedEvalNeed = ctr.EvaluateNeed
+        local savedMemoKey, savedMemoOra, savedMemoNode = ctr._bannerMemoKey, ctr._bannerMemoOracle, ctr._bannerMemoNode
+        local savedUserDetour = ctr._userRequestedDetour
+        ctr._userRequestedDetour = false
+        ctr._bannerMemoKey, ctr._bannerMemoOracle, ctr._bannerMemoNode = nil, nil, nil
+        local evalCount = 0
+        ctr.EvaluateNeed = function()
+            evalCount = evalCount + 1
+            return { id = "class_trainer:999", kind = "class_trainer", dueLevel = 10, name = "Test Trainer", zoneName = "Elwynn" }
+        end
+        local fakeOra2 = {}
+        local sA = { level = 10, classFile = "WARRIOR", faction = "Alliance", position = { uiMapID = 1429, instanceID = 0, x = -9400, y = 50 } }
+        local sB = { level = 10, classFile = "WARRIOR", faction = "Alliance", position = { uiMapID = 1429, instanceID = 0, x = -9405, y = 52 } }
+        local sC = { level = 12, classFile = "WARRIOR", faction = "Alliance", position = { uiMapID = 1429, instanceID = 0, x = -9405, y = 52 } }
+        local ok2, err2 = pcall(function()
+            local r1 = ctr:GetBannerRecommendation(sA, nil, nil, fakeOra2)
+            local r2 = ctr:GetBannerRecommendation(sB, nil, nil, fakeOra2)
+            assertTrue(r1 ~= nil and r2 == r1, "240.2a: Memoized nil-plan call must return cached recommendation")
+            assertEq(evalCount, 1, "240.2b: Fresh snapshot copy inside same 24y bucket must NOT re-call EvaluateNeed")
+            ctr:GetBannerRecommendation(sC, nil, nil, fakeOra2)
+            assertEq(evalCount, 2, "240.2c: Level change must invalidate memo and re-call EvaluateNeed")
+            ctr:DismissLevel(12)
+            assertEq(ctr._bannerMemoKey, nil, "240.2d: DismissLevel must invalidate _bannerMemoKey")
+        end)
+        ctr.EvaluateNeed = savedEvalNeed
+        ctr._bannerMemoKey, ctr._bannerMemoOracle, ctr._bannerMemoNode = savedMemoKey, savedMemoOra, savedMemoNode
+        ctr._userRequestedDetour = savedUserDetour
+        assertTrue(ok2, "240.2 failed: " .. tostring(err2))
+
+        -- 240.3: CharacterAPI:GetCharacterSnapshot reuses _lastAHSummary after >2.0s when _bagScanRev unchanged
+        local savedScanAH = vr and vr.ScanBagsForAuctionItems
+        local savedLastSum, savedLastRev, savedLastAt = cap._lastAHSummary, cap._lastAHSummaryRev, cap._lastAHScanAt
+        local savedBagRev = eb._bagScanRev
+        local savedGetTime = _G.GetTime
+        local savedInCombat = _G.InCombatLockdown
+        local ahScanCalls = 0
+        local fakeNow = 100.0
+        _G.GetTime = function() return fakeNow end
+        _G.InCombatLockdown = function() return false end
+        if sched then sched._onUpdateActive = false end
+        local ok3, err3 = pcall(function()
+            if vr then
+                vr.ScanBagsForAuctionItems = function()
+                    ahScanCalls = ahScanCalls + 1
+                    return { count = ahScanCalls, value = ahScanCalls * 100 }
+                end
+            end
+            eb._bagScanRev = 7
+            cap._lastAHSummary, cap._lastAHSummaryRev, cap._lastAHScanAt = nil, nil, nil
+            local sn1 = cap:GetCharacterSnapshot()
+            assertEq(ahScanCalls, 1, "240.3a: Cold snapshot scans AH once")
+            fakeNow = 110.0 -- +10s, same bagRev
+            local sn2 = cap:GetCharacterSnapshot()
+            assertEq(ahScanCalls, 1, "240.3b: >2s elapsed with unchanged _bagScanRev must NOT re-scan AH")
+            assertEq(sn2.ahSummary, sn1.ahSummary, "240.3c: Unchanged _bagScanRev must reuse cached ahSummary")
+            eb._bagScanRev = 8
+            local sn3 = cap:GetCharacterSnapshot()
+            assertEq(ahScanCalls, 2, "240.3d: Bumped _bagScanRev offline must re-scan AH")
+            assertTrue(sn3.ahSummary and sn3.ahSummary.count == 2, "240.3e: Updated ahSummary returned")
+        end)
+        if vr then vr.ScanBagsForAuctionItems = savedScanAH end
+        cap._lastAHSummary, cap._lastAHSummaryRev, cap._lastAHScanAt = savedLastSum, savedLastRev, savedLastAt
+        eb._bagScanRev = savedBagRev
+        _G.GetTime = savedGetTime
+        _G.InCombatLockdown = savedInCombat
+        assertTrue(ok3, "240.3 failed: " .. tostring(err3))
+
+        -- 240.4: Farmable direct-turnin 3-state structural bucket (0 -> full_solve, 1->2->3 -> objective_progress, 4->5 -> full_solve)
+        local savedGetBagCnt = lc.GetBagItemCount
+        local savedBagSig, savedObjSig, savedFinSig, savedSigPlan = eb._lastQuestBagSig, eb._lastQuestObjSig, eb._lastQuestObjFinSig, eb._lastQuestSigPlan
+        local savedMark = eb.MarkDirty
+        local savedRefArrow = eb.RefreshArrowProgressOnly
+        local savedCItem = _G.C_Item
+        local savedTrash = cap.GetTrashInfo
+        local savedFree = cap.GetFreeBagSlots
+        local savedDur = cap.GetDurabilityInfo
+        local savedGetPos240 = cap.GetPosition
+        local dtHave = 0
+        local markCalls = 0
+        local dtRec = {
+            questID = 24040, name = "Boar Meat Test", isDirectTurnin = true, zoneMapID = 1429,
+            objectives = { { itemID = 240401, itemCount = 5, type = "item" } },
+            starters = { { uiMapID = 1429, x = 42, y = 66 } },
+            finishers = { { uiMapID = 1429, x = 42, y = 66 } },
+        }
+        local dtPlan = { orderedNodes = {}, graph = { quests = { [24040] = dtRec } } }
+        local dtSnap = { position = { uiMapID = 1429, instanceID = 0, x = 42, y = 66, coordSpace = "map" }, activeQuests = {} }
+        local ok4, err4 = pcall(function()
+            CR.currentPlan = dtPlan
+            CR.lastSnapshot = dtSnap
+            eb._lastQuestSigPlan, eb._lastQuestBagSig, eb._lastQuestObjSig, eb._lastQuestObjFinSig = nil, nil, nil, nil
+            lc.GetBagItemCount = function(_, itemID) return itemID == 240401 and dtHave or 0 end
+            eb.MarkDirty = function() markCalls = markCalls + 1 end
+            eb.RefreshArrowProgressOnly = function() end
+            cap.GetPosition = function() return dtSnap.position end
+            cap.GetTrashInfo = function() return 0, 0 end
+            cap.GetFreeBagSlots = function() return 12 end
+            cap.GetDurabilityInfo = function() return 100, 0 end
+            assertEq(eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED"), "noop", "240.4a: Baseline at 0 items")
+            dtHave = 1
+            assertEq(eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED"), "full_solve", "240.4b: 0->1 wakes direct turnin")
+            assertEq(markCalls, 1, "240.4c: 0->1 marks dirty once")
+            dtHave = 2
+            assertEq(eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED"), "objective_progress", "240.4d: 1->2 must be objective_progress")
+            assertEq(markCalls, 1, "240.4e: 1->2 must NOT call MarkDirty")
+            dtHave = 3
+            assertEq(eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED"), "objective_progress", "240.4f: 2->3 must be objective_progress")
+            assertEq(markCalls, 1, "240.4g: 2->3 must NOT call MarkDirty")
+            dtHave = 5
+            assertEq(eb:HandleBagOrDurabilityUpdate("BAG_UPDATE_DELAYED"), "full_solve", "240.4h: 3->5 crosses need threshold -> full_solve")
+            assertEq(markCalls, 2, "240.4i: 3->5 marks dirty")
+        end)
+        lc.GetBagItemCount = savedGetBagCnt
+        eb._lastQuestBagSig, eb._lastQuestObjSig, eb._lastQuestObjFinSig, eb._lastQuestSigPlan = savedBagSig, savedObjSig, savedFinSig, savedSigPlan
+        eb.MarkDirty = savedMark
+        eb.RefreshArrowProgressOnly = savedRefArrow
+        _G.C_Item = savedCItem
+        cap.GetPosition = savedGetPos240
+        cap.GetTrashInfo, cap.GetFreeBagSlots, cap.GetDurabilityInfo = savedTrash, savedFree, savedDur
+        assertTrue(ok4, "240.4 failed: " .. tostring(err4))
+
+        -- 240.5: MapLines same-frame RequestRefresh coalescing + OnCanvasScaleChanged unchanged-scale no-op
+        local savedRefreshNow = ml.RefreshNow
+        local savedExecSeq = ml._lastExecutedFrameSeq
+        local savedDefPend = ml._deferredRefreshPending
+        local savedBFM = _G.BattlefieldMapFrame
+        local savedHook = _G.hooksecurefunc
+        local savedBFMH = ml._bfmHooked
+        local pendingTimers = {}
+        local refCalls = 0
+        local ok5, err5 = pcall(function()
+            _G.C_Timer = { After = function(_, fn) pendingTimers[#pendingTimers + 1] = fn end }
+            if sched then
+                sched._onUpdateActive = true
+                sched.frameSeq = 777
+            end
+            ml._lastExecutedFrameSeq = 777
+            ml._deferredRefreshPending = nil
+            ml.RefreshNow = function() refCalls = refCalls + 1 end
+            ml:RequestRefresh()
+            ml:RequestRefresh()
+            ml:RequestRefresh()
+            assertEq(refCalls, 0, "240.5a: Same-frame live RequestRefresh calls must defer after already executing on frame 777")
+            assertEq(#pendingTimers, 1, "240.5b: Multiple same-frame RequestRefresh calls must coalesce into 1 timer")
+            pendingTimers[1]()
+            assertEq(refCalls, 1, "240.5c: Deferred timer executes RefreshNow once")
+
+            -- Hook guard: unchanged scale must NOT wipe _bfmRenderState or _staticAreaKeys
+            local scaleHookFn = nil
+            _G.hooksecurefunc = function(_, name, fn)
+                if name == "OnCanvasScaleChanged" then scaleHookFn = fn end
+            end
+            local mockCanvas = { GetEffectiveScale = function() return 1.0 end }
+            local mockBFM = {
+                GetCanvas = function() return mockCanvas end,
+                GetCanvasScale = function() return 1.0 end,
+                OnCanvasScaleChanged = function() end,
+                _crLastHookScaleQ = 100,
+            }
+            _G.BattlefieldMapFrame = mockBFM
+            ml._bfmHooked = false
+            ml:EnsureMapHooks()
+            ml._bfmRenderState = { shown = true }
+            ml._staticAreaKeys = { battlefieldLineFrame = true }
+            assertTrue(type(scaleHookFn) == "function", "240.5d: EnsureMapHooks installs OnCanvasScaleChanged hook")
+            scaleHookFn()
+            assertTrue(ml._bfmRenderState ~= nil and ml._staticAreaKeys.battlefieldLineFrame == true,
+                "240.5e: OnCanvasScaleChanged with unchanged scale must NOT invalidate BFM state")
+            -- Now change scale -> must invalidate
+            mockCanvas.GetEffectiveScale = function() return 1.5 end
+            mockBFM.GetCanvasScale = function() return 1.5 end
+            scaleHookFn()
+            assertEq(ml._bfmRenderState, nil, "240.5f: OnCanvasScaleChanged with real scale change must invalidate BFM state")
+            assertEq(ml._staticAreaKeys.battlefieldLineFrame, nil, "240.5g: Real scale change clears _staticAreaKeys")
+        end)
+        ml.RefreshNow = savedRefreshNow
+        ml._lastExecutedFrameSeq = savedExecSeq
+        ml._deferredRefreshPending = savedDefPend
+        _G.BattlefieldMapFrame = savedBFM
+        _G.hooksecurefunc = savedHook
+        ml._bfmHooked = savedBFMH
+        assertTrue(ok5, "240.5 failed: " .. tostring(err5))
+
+        -- 240.6: ChronoNav.EstimateLowerBound skips uncached hierarchy decode when _onUpdateActive = true
+        if cn and type(cn.EstimateLowerBound) == "function" then
+            local savedHasMap = cn.HasMapData
+            local savedIsHC = cn.IsHierarchyCached
+            local savedGetH = cn.GetHierarchy
+            local savedActiveH = cn._activeHier
+            local getHCalls = 0
+            local ok6, err6 = pcall(function()
+                if sched then sched._onUpdateActive = true end
+                cn._activeHier = nil
+                cn.HasMapData = function() return true end
+                cn.IsHierarchyCached = function() return false end
+                cn.GetHierarchy = function() getHCalls = getHCalls + 1; return nil end
+                local lb = cn.EstimateLowerBound(99, { x = 0, y = 0 }, { x = 300, y = 400 })
+                assertEq(getHCalls, 0, "240.6a: EstimateLowerBound must NOT call GetHierarchy on uncached live sync frame")
+                assertTrue(type(lb) == "number" and math.abs(lb - 500) < 0.01, "240.6b: EstimateLowerBound returns Euclidean fallback (500)")
+            end)
+            cn.HasMapData = savedHasMap
+            cn.IsHierarchyCached = savedIsHC
+            cn.GetHierarchy = savedGetH
+            cn._activeHier = savedActiveH
+            assertTrue(ok6, "240.6 failed: " .. tostring(err6))
+        end
+
+        -- 240.7: TerrainPathfinder:StepBranchJob stops after 1 job once ClockMs >= sliceDeadline
+        local savedBQueue = tp.branchQueue
+        local savedABJob = tp.activeBranchJob
+        local savedGetEng = tp.GetActiveEngineName
+        local savedOrigDPS = _G.debugprofilestop
+        local fakeClk = 1000
+        local pops = 0
+        local ok7, err7 = pcall(function()
+            _G.debugprofilestop = function()
+                return fakeClk
+            end
+            tp.branchQueue = {
+                { instanceID = 0, fromPos = { x = 0, y = 0 }, toPos = { x = 10, y = 0 } },
+                { instanceID = 0, fromPos = { x = 0, y = 0 }, toPos = { x = 20, y = 0 } },
+            }
+            tp.activeBranchJob = {
+                co = coroutine.create(function()
+                    pops = pops + 1
+                    fakeClk = 1005 -- exceed 1.0ms sliceDeadline immediately
+                    return nil
+                end),
+                started = true,
+                cpuMs = 0,
+                instanceID = 0,
+                cacheKey = "k240",
+            }
+            tp:StepBranchJob(1.0)
+            assertEq(pops, 1, "240.7a: First branch job completes")
+            assertEq(#tp.branchQueue, 2, "240.7b: StepBranchJob must NOT pop a 2nd queued job after exceeding sliceDeadline")
+        end)
+        tp.branchQueue = savedBQueue
+        tp.activeBranchJob = savedABJob
+        tp.GetActiveEngineName = savedGetEng
+        _G.debugprofilestop = savedOrigDPS
+        assertTrue(ok7, "240.7 failed: " .. tostring(err7))
+    end)
+
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    if sched then
+        sched._onUpdateActive = savedOnUpdate
+        sched.frameSeq = savedFrameSeq
+    end
+    _G.C_Timer = savedTimer
+    if CR.Profiler then
+        CR.Profiler.Begin = savedProfBegin
+        CR.Profiler.End = savedProfEnd
+    end
+
+    assertTrue(ok240, "Test 240 failed: " .. tostring(err240))
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

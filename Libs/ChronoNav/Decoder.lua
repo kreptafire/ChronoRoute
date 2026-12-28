@@ -58,9 +58,10 @@ local function zigZagDecode(u)
     return -(u + 1) / 2
 end
 
-local function readSplitU16(s, pos, n, out)
+local function readSplitU16(s, pos, n, out, work)
     local hiBase = pos + n
     for i = 1, n do
+        if work and i % 2048 == 0 then work() end
         local lo = byte(s, pos + i - 1)
         local hi = byte(s, hiBase + i - 1)
         out[i] = lo + hi * 256
@@ -110,7 +111,7 @@ local function buildSpatialBuckets(tile, work)
     local pStart, pCount, pVerts = tile.pStart, tile.pCount, tile.pVerts
     local np = tile.np
     for pi = 1, np do
-        if work and pi % 1024 == 0 then work() end
+        if work and pi % 384 == 0 then work() end
         local st = pStart[pi]
         local k = pCount[pi]
         local minX, maxX = vx[pVerts[st]], vx[pVerts[st]]
@@ -171,7 +172,7 @@ function ChronoNav.DecodeCNV3(raw, work)
     local vx, vy, vz = {}, {}, {}
     local curX, curY, curZ = 0, 0, 0
     for i = 1, nv do
-        if work and i % 4096 == 0 then work() end
+        if work and i % 1536 == 0 then work() end
         local off = i - 1
         curX = (curX + byte(raw, dxLo + off) + byte(raw, dxHi + off) * 256) % 65536
         curY = (curY + byte(raw, dyLo + off) + byte(raw, dyHi + off) * 256) % 65536
@@ -205,7 +206,7 @@ function ChronoNav.DecodeCNV3(raw, work)
     local ei = 1
     local prevV = 0
     for pi = 1, np do
-        if work and pi % 1024 == 0 then work() end
+        if work and pi % 384 == 0 then work() end
         local k = pCount[pi]
         pStart[pi] = ei
         local sx, sy, sz = 0, 0, 0
@@ -274,23 +275,23 @@ function ChronoNav.DecodeCNH1(raw, work)
     local pos = 17
     local pTx, pTy, pArea = {}, {}, {}
     for i = 1, nP do
-        if work and i % 4096 == 0 then work() end
+        if work and i % 1024 == 0 then work() end
         pTx[i] = byte(raw, pos + i - 1)
     end
     pos = pos + nP
     for i = 1, nP do
-        if work and i % 4096 == 0 then work() end
+        if work and i % 1024 == 0 then work() end
         pTy[i] = byte(raw, pos + i - 1)
     end
     pos = pos + nP
     for i = 1, nP do
-        if work and i % 4096 == 0 then work() end
+        if work and i % 1024 == 0 then work() end
         pArea[i] = byte(raw, pos + i - 1)
     end
     pos = pos + nP
 
     local pPoly = {}
-    pos = readSplitU16(raw, pos, nP, pPoly)
+    pos = readSplitU16(raw, pos, nP, pPoly, work)
     if work then work() end
     local lxLo, lxHi = pos, pos + nP; pos = pos + nP * 2
     local lyLo, lyHi = pos, pos + nP; pos = pos + nP * 2
@@ -298,7 +299,7 @@ function ChronoNav.DecodeCNH1(raw, work)
 
     local px, py, pz, tilePortals = {}, {}, {}, {}
     for i = 1, nP do
-        if work and i % 4096 == 0 then work() end
+        if work and i % 1024 == 0 then work() end
         local off = i - 1
         local tx, ty = pTx[i], pTy[i]
         local xMin = WORLD_HALF - (ty + 1) * TILE_SIZE
@@ -325,7 +326,7 @@ function ChronoNav.DecodeCNH1(raw, work)
     local eStart, eEnd = {}, {}
     local cur = 1
     for u = 1, nP do
-        if work and u % 4096 == 0 then work() end
+        if work and u % 1024 == 0 then work() end
         local off = u - 1
         local d = byte(raw, dLo + off) + byte(raw, dHi + off) * 256
         eStart[u] = cur
@@ -470,6 +471,7 @@ function ChronoNav.GetHierarchy(mapId, work)
     end
     local raw = nil
     if type(m.hierarchy) == "string" then
+        if type(work) == "function" then work() end
         raw = decompressPayload(m.hierarchy)
         if type(work) == "function" then work() end
     elseif type(m.GetRawHierarchy) == "function" then

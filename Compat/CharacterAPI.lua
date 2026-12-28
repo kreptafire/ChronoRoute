@@ -900,8 +900,31 @@ function CharacterAPI:GetCharacterSnapshot()
     local bagRev = CR.EventBus and CR.EventBus._bagScanRev or 0
     if inCombatNow then
         ahSummary = CR.lastSnapshot and CR.lastSnapshot.ahSummary or nil
-    elseif self._lastAHSummaryRev == bagRev and self._lastAHScanAt and nowT > 0 and (nowT - self._lastAHScanAt) < 2.0 then
+    elseif self._lastAHSummary ~= nil and self._lastAHSummaryRev == bagRev then
         ahSummary = self._lastAHSummary
+    elseif self._lastAHSummary ~= nil
+        and CR.BackgroundScheduler and CR.BackgroundScheduler._onUpdateActive == true
+        and _G.C_Timer and type(_G.C_Timer.After) == "function"
+    then
+        ahSummary = self._lastAHSummary
+        if not self._ahScanTimerPending and vr and vr.ScanBagsForAuctionItems then
+            self._ahScanTimerPending = true
+            _G.C_Timer.After(0.15, function()
+                self._ahScanTimerPending = nil
+                if _G.InCombatLockdown and _G.InCombatLockdown() == true then return end
+                local curBagRev = CR.EventBus and CR.EventBus._bagScanRev or 0
+                local curVr = CR.Automation and CR.Automation.VendorRouting
+                if curVr and curVr.ScanBagsForAuctionItems then
+                    local nextSum = curVr:ScanBagsForAuctionItems()
+                    self._lastAHSummary = nextSum
+                    self._lastAHSummaryRev = curBagRev
+                    self._lastAHScanAt = (_G.GetTime and _G.GetTime()) or 0
+                    if CR.lastSnapshot then
+                        CR.lastSnapshot.ahSummary = nextSum
+                    end
+                end
+            end)
+        end
     elseif vr and vr.ScanBagsForAuctionItems then
         ahSummary = vr:ScanBagsForAuctionItems()
         self._lastAHSummary = ahSummary

@@ -306,7 +306,7 @@ local function ensureHierComps(hier, work)
                 local u = q[qi]
                 qi = qi + 1
                 steps = steps + 1
-                if work and steps % 2048 == 0 then work() end
+                if work and steps % 512 == 0 then work() end
                 for ei = eStart[u], eEnd[u] do
                     local off = ei - 1
                     local zz = byte(raw, eToB0 + off)
@@ -388,7 +388,7 @@ local function ensureTileComps(tile, hier, work)
         compSize = {}
         local cid = 0
         for pi = 1, np do
-            if work and pi % 1024 == 0 then work() end
+            if work and pi % 384 == 0 then work() end
             if not compId[pi] then
                 cid = cid + 1
                 compId[pi] = cid
@@ -416,7 +416,7 @@ local function ensureTileComps(tile, hier, work)
         if cid > 1 and pVerts then
             local v2p = {}
             for pi = 1, np do
-                if work and pi % 1024 == 0 then work() end
+                if work and pi % 384 == 0 then work() end
                 local st, k = pStart[pi], pCount[pi]
                 for j = 0, k - 1 do
                     local vi = pVerts[st + j]
@@ -1725,7 +1725,7 @@ local function runCrossTileALT(hier, styleIdx, sCosts, gCosts, sx, sy, gx, gy, w
                 releaseAltScratch(altSc)
                 return nil, huge, portalExp, true
             end
-            if work and portalExp % 32 == 0 then work() end
+            if work and portalExp % 16 == 0 then work() end
             local gu = gScore[u]
             local gc = gCosts[u]
             if gc and gu + gc < bestCost then
@@ -2631,7 +2631,7 @@ local function getPoiDistMap(world, work)
     end
     local nodeByCell = {}
     for u = 1, nodeCount do
-        if work and u % 1024 == 0 then work() end
+        if work and u % 384 == 0 then work() end
         local np = nodeBase + (u - 1) * 6
         local cx = readU16BE(raw, np) - 32768
         local cy = readU16BE(raw, np + 2) - 32768
@@ -2641,7 +2641,7 @@ local function getPoiDistMap(world, work)
     end
     local off = {}
     for u = 1, nodeCount + 1 do
-        if work and u % 1024 == 0 then work() end
+        if work and u % 384 == 0 then work() end
         off[u] = readU32BE(raw, offBase + (u - 1) * 4)
     end
     local cellSize = (pd and type(pd.cellSize) == "number" and pd.cellSize > 0) and pd.cellSize or POI_CELL
@@ -3098,6 +3098,14 @@ function ChronoNav.EstimateLowerBound(world, from, to, options)
     local gx, gy = to.x, to.y
     local eu = sqrt((gx - sx) * (gx - sx) + (gy - sy) * (gy - sy))
     if not ChronoNav.HasMapData(world) then return eu end
+    local sched = _G.ChronoRoute and _G.ChronoRoute.BackgroundScheduler
+    local liveSync = (sched and sched._onUpdateActive == true)
+    if liveSync
+        and not (ChronoNav._activeHier and ChronoNav._activeHier.mapId == world)
+        and ChronoNav.IsHierarchyCached and not ChronoNav.IsHierarchyCached(world)
+    then
+        return eu
+    end
     local hier = (ChronoNav._activeHier and ChronoNav._activeHier.mapId == world)
         and ChronoNav._activeHier
         or ChronoNav.GetHierarchy(world)
@@ -3107,7 +3115,9 @@ function ChronoNav.EstimateLowerBound(world, from, to, options)
     local ftx, fty = ChronoNav.WorldToTile(sx, sy)
     local ttx, tty = ChronoNav.WorldToTile(gx, gy)
     if ftx == ttx and fty == tty then return eu end
-
+    if liveSync and not hier._pComp then
+        return eu
+    end
     local pComp = ensureHierComps(hier)
     local sMainComp = getTileMainHierComp(hier, ftx .. "_" .. fty)
     local gMainComp = getTileMainHierComp(hier, ttx .. "_" .. tty)
@@ -3456,7 +3466,7 @@ function ChronoNav.EstimateDistancesFromSource(world, source, targets, maxYards,
                 capped = true
                 break
             end
-            if work and exp % 64 == 0 then work() end
+            if work and exp % 24 == 0 then work() end
             local gu = gScore[u]
             local bucket = portalToTargets[u]
             if bucket then

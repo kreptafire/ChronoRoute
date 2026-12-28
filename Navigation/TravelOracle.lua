@@ -1678,6 +1678,8 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
         local faction = (snapshot and snapshot.faction) or "Alliance"
 
         -- Collect exit vertices on destination continent
+        local isLiveSync = (TravelOracle._activeYieldFn == nil)
+            and (CR.BackgroundScheduler and CR.BackgroundScheduler._onUpdateActive == true) or false
         local exits, entries
         local exitCount, entryCount = 0, 0
         if not collectCandidates then
@@ -1701,7 +1703,10 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                         end
                     end
                     if #pfTargets > 1 then
-                        CR.ChronoNav.EstimateDistancesFromSource(wTo.instanceID, wTo, pfTargets, 3200, BuildMacroNavOpts(snapshot, wTo), TravelOracle._activeYieldFn)
+                        local bOpts = BuildMacroNavOpts(snapshot, wTo)
+                        local bMaxY = isLiveSync and 1800 or 3200
+                        if isLiveSync then bOpts.maxExpansions = 900 end
+                        CR.ChronoNav.EstimateDistancesFromSource(wTo.instanceID, wTo, pfTargets, bMaxY, bOpts, TravelOracle._activeYieldFn)
                     end
                 end
                 for i = 1, #destIdxs do
@@ -1796,7 +1801,10 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                     topExitSet[ranked[i].vIdx] = true
                 end
                 if #pfTargets > 1 and CR.ChronoNav and CR.ChronoNav.EstimateDistancesFromSource then
-                    CR.ChronoNav.EstimateDistancesFromSource(wTo.instanceID, wTo, pfTargets, maxExitPf, BuildMacroNavOpts(snapshot, wTo), TravelOracle._activeYieldFn)
+                    local bOpts = BuildMacroNavOpts(snapshot, wTo)
+                    local bMaxY = isLiveSync and math.min(maxExitPf, 1800) or maxExitPf
+                    if isLiveSync then bOpts.maxExpansions = 900 end
+                    CR.ChronoNav.EstimateDistancesFromSource(wTo.instanceID, wTo, pfTargets, bMaxY, bOpts, TravelOracle._activeYieldFn)
                 end
             end
             for i = 1, #destIdxs do
@@ -2082,7 +2090,10 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                         topEntrySet[ranked[i].uIdx] = true
                     end
                     if #pfTargets > 1 and CR.ChronoNav and CR.ChronoNav.EstimateDistancesFromSource then
-                        CR.ChronoNav.EstimateDistancesFromSource(wFrom.instanceID, wFrom, pfTargets, maxEntryPf, BuildMacroNavOpts(snapshot, wFrom), TravelOracle._activeYieldFn)
+                        local bOpts = BuildMacroNavOpts(snapshot, wFrom)
+                        local bMaxY = isLiveSync and math.min(maxEntryPf, 1800) or maxEntryPf
+                        if isLiveSync then bOpts.maxExpansions = 900 end
+                        CR.ChronoNav.EstimateDistancesFromSource(wFrom.instanceID, wFrom, pfTargets, bMaxY, bOpts, TravelOracle._activeYieldFn)
                     end
                 end
                 for i = 1, #fromIdxs do
@@ -3295,7 +3306,12 @@ function TravelOracle:ShouldReplanJourney(journey, activeLegIdx, playerPos, snap
 
     local destPos = journey.legs[#journey.legs] and journey.legs[#journey.legs].to
     if not destPos then return false end
+    local prof = CR.Profiler
+    local t0, m0 = prof and prof:Begin("TravelOracle:ShouldReplanJourney")
     local probe = self:PlanJourney(playerPos, destPos, snapshot, { dryRun = true })
+    if prof and t0 then
+        prof:End("TravelOracle:ShouldReplanJourney", t0, m0)
+    end
     if not probe then return false end
 
     local curToks = JourneyTransportTokens(journey)

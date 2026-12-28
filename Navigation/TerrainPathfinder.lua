@@ -1873,6 +1873,7 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
     local prof = CR.Profiler
 
     while jobsDone < maxJobsPerSlice do
+        if jobsDone > 0 and ClockMs() >= sliceDeadline then break end
         local job = self.activeBranchJob
         if not job then
             if type(self.branchQueue) ~= "table" or #self.branchQueue == 0 then
@@ -2073,11 +2074,12 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
                                 res = probeRes
                             end
                         end
-                        if not IsUsableRouteResult(res) then
+                        if not IsUsableRouteResult(res) and (bJob.cpuMs or 0) < 15 then
                             local cardOffsets = {
                                 { 10, 0 }, { -10, 0 }, { 0, 10 }, { 0, -10 },
                             }
                             for _, off in ipairs(cardOffsets) do
+                                if (bJob.cpuMs or 0) >= 15 then break end
                                 work()
                                 local probeTo = { instanceID = inst, x = toArg.x + off[1], y = toArg.y + off[2] }
                                 local probeRes = engine.Route(inst, fromArg, probeTo, CopyRouteOpts(bOpts, probeTo, fromArg, false), work)
@@ -2544,9 +2546,17 @@ end
 
 function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
     if not playerPos or IsPlayerOnTaxi(snapshot) or self.activeJob then return false end
+    local prof = CR.Profiler
+    local t0, m0 = prof and prof:Begin("TerrainPathfinder:CheckOffPath")
+    local function finishCheck(ret)
+        if prof and t0 then
+            prof:End("TerrainPathfinder:CheckOffPath", t0, m0)
+        end
+        return ret
+    end
     local net = CR.Navigation and CR.Navigation.TravelNetwork
     local wPlayer = (net and net.ToWorldPos and net:ToWorldPos(playerPos)) or playerPos
-    if not wPlayer or type(wPlayer.x) ~= "number" or type(wPlayer.y) ~= "number" then return false end
+    if not wPlayer or type(wPlayer.x) ~= "number" or type(wPlayer.y) ~= "number" then return finishCheck(false) end
     self:UpdateTrackedPlayerZ(wPlayer)
     if self.activeTo and self.activePath then
         if (wPlayer.instanceID or 1) == (self.activeTo.instanceID or 1) then
@@ -2592,12 +2602,12 @@ function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
                         self._lastOffPathAt = now
                         self._lastOffPathFrom = { x = wPlayer.x, y = wPlayer.y, instanceID = wPlayer.instanceID }
                         self._offPathStreak = nextStreak
-                        return true
+                        return finishCheck(true)
                     end
                 end
             end
         end
-        return self:CheckOverlayOffPath(wPlayer, snapshot)
+        return finishCheck(self:CheckOverlayOffPath(wPlayer, snapshot))
     end
     local branchInst = wPlayer.instanceID or 1
     if self:GetActiveEngineName(branchInst) == "chrononav"
@@ -2632,7 +2642,7 @@ function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
         and not (_G.InCombatLockdown and _G.InCombatLockdown())
     then
         if self:OnCombatEnd(wPlayer, snapshot) then
-            return true
+            return finishCheck(true)
         end
     end
     if not self.activePath and self.lastRequestedTo and self.lastRequestedOnReady
@@ -2653,12 +2663,12 @@ function TerrainPathfinder:CheckOffPath(playerPos, snapshot, onReady)
             local moved = (self._failedCount == nil) or (not self.lastAttemptFrom) or Dist2D(wPlayer, self.lastAttemptFrom) >= 12
             if not blockedByFail and moved then
                 if self:RequestPath(wPlayer, self.lastRequestedTo, snapshot, self.lastRequestedOpts, onReady or self.lastRequestedOnReady) then
-                    return true
+                    return finishCheck(true)
                 end
             end
         end
     end
-    return self:CheckOverlayOffPath(wPlayer, snapshot)
+    return finishCheck(self:CheckOverlayOffPath(wPlayer, snapshot))
 end
 
 function TerrainPathfinder:ResolveTerrainHeight(pos, allowEngineLoad)

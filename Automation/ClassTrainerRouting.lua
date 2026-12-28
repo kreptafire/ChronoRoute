@@ -537,12 +537,16 @@ function ClassTrainerRouting:RequestTrainerDetour()
         charDb.dismissedTrainLevel = nil
     end
     self._userRequestedDetour = true
+    self._bannerMemoKey = nil
+    self._bannerMemoNode = nil
     self:ApplyDetourFastPath("class_trainer_banner_click")
     return true
 end
 
 function ClassTrainerRouting:CancelTrainerDetour()
     self._userRequestedDetour = false
+    self._bannerMemoKey = nil
+    self._bannerMemoNode = nil
     self:ApplyDetourFastPath("class_trainer_banner_cancel")
     return true
 end
@@ -556,6 +560,8 @@ function ClassTrainerRouting:DismissLevel(dueLevel)
     if charDb and lvl then
         charDb.dismissedTrainLevel = lvl
     end
+    self._bannerMemoKey = nil
+    self._bannerMemoNode = nil
     if CR.currentPlan and CR.currentPlan.classTrainerRecommendation
         and (not lvl or CR.currentPlan.classTrainerRecommendation.dueLevel == lvl)
     then
@@ -579,6 +585,8 @@ function ClassTrainerRouting:MarkTrained(level)
     end
     local wasDetour = (self._userRequestedDetour == true)
     self._userRequestedDetour = false
+    self._bannerMemoKey = nil
+    self._bannerMemoNode = nil
     if CR.currentPlan then
         CR.currentPlan.classTrainerRecommendation = nil
         CR.currentPlan.classTrainerStepActive = nil
@@ -610,17 +618,54 @@ function ClassTrainerRouting:GetBannerRecommendation(snapshot, currentPlan, skip
 
     local skipRev = (CR.Config and CR.Config._skipRevision) or 0
     local snapLevel = snapshot and snapshot.level
+    local charDb = EnsureCharDB()
+    local pos = snapshot and snapshot.position
+    local posMap = pos and pos.uiMapID or 0
+    local posInst = pos and pos.instanceID or 0
+    local pxB = pos and type(pos.x) == "number" and math.floor(pos.x / 24 + 0.5) or 0
+    local pyB = pos and type(pos.y) == "number" and math.floor(pos.y / 24 + 0.5) or 0
+    local headId = (currentPlan and currentPlan.orderedNodes and currentPlan.orderedNodes[1] and currentPlan.orderedNodes[1].id) or ""
+    local memoKey = table.concat({
+        tostring(snapLevel or 0),
+        tostring(snapshot and snapshot.classFile or ""),
+        tostring(snapshot and snapshot.faction or ""),
+        tostring(mode),
+        tostring(skipRev),
+        tostring(charDb and charDb.lastTrainedLevel or 0),
+        tostring(charDb and charDb.dismissedTrainLevel or 0),
+        (currentPlan and currentPlan.classTrainerStepActive == true) and "1" or "0",
+        tostring(headId),
+        tostring(posMap),
+        tostring(posInst),
+        tostring(pxB),
+        tostring(pyB),
+    }, "|")
     local node
     if type(currentPlan) == "table" and currentPlan.classTrainerRecommendation ~= nil then
         node = currentPlan.classTrainerRecommendation
+    elseif self._bannerMemoKey == memoKey and self._bannerMemoOracle == oracle then
+        node = self._bannerMemoNode or nil
+        if type(currentPlan) == "table" then
+            currentPlan.classTrainerRecommendation = node
+            currentPlan._trainerEvalDone = true
+            currentPlan._trainerEvalSnap = snapshot
+            currentPlan._trainerEvalLevel = snapLevel
+            currentPlan._trainerEvalSkipRev = skipRev
+        end
     elseif type(currentPlan) == "table" and currentPlan._trainerEvalDone == true
         and currentPlan._trainerEvalSnap == snapshot
         and currentPlan._trainerEvalLevel == snapLevel
         and currentPlan._trainerEvalSkipRev == skipRev
     then
         node = nil
+        self._bannerMemoKey = memoKey
+        self._bannerMemoOracle = oracle
+        self._bannerMemoNode = false
     else
         node = self:EvaluateNeed(snapshot, currentPlan, skippedNodes, oracle)
+        self._bannerMemoKey = memoKey
+        self._bannerMemoOracle = oracle
+        self._bannerMemoNode = node or false
         if type(currentPlan) == "table" then
             currentPlan.classTrainerRecommendation = node
             currentPlan._trainerEvalDone = true
@@ -632,7 +677,6 @@ function ClassTrainerRouting:GetBannerRecommendation(snapshot, currentPlan, skip
     if not node then
         return nil, nil, false
     end
-    local charDb = EnsureCharDB()
     if charDb and charDb.dismissedTrainLevel == node.dueLevel then
         return nil, node.id, false
     end
