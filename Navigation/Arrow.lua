@@ -1673,14 +1673,21 @@ if _G.CreateFrame then
                             Arrow._lastProxY = py
                             Arrow._lastProxMap = pMap
                             Arrow._lastProxPlan = CR.currentPlan
-                            if CR.Automation and CR.Automation.VendorRouting
+                            if (now - (Arrow._lastVendorProxAt or 0)) >= 20.0
+                                and CR.Automation and CR.Automation.VendorRouting
                                 and CR.Automation.VendorRouting.ShouldTriggerLiveUpdate
                                 and CR.Automation.VendorRouting:ShouldTriggerLiveUpdate(CR.currentPlan, pos, CR.lastSnapshot, true)
-                                and (now - (Arrow._lastVendorProxAt or 0)) >= 20.0
                             then
                                 Arrow._lastProxTrigger = now
                                 Arrow._lastVendorProxAt = now
-                                CR.EventBus:MarkDirty("vendor_proximity", false, 0.25)
+                                if CR.lastSnapshot then
+                                    CR.lastSnapshot.position = pos
+                                end
+                                if CR.Automation.VendorRouting.ApplyDetourFastPath then
+                                    CR.Automation.VendorRouting:ApplyDetourFastPath("vendor_proximity")
+                                else
+                                    CR.EventBus:MarkDirty("vendor_proximity", false, 0.25)
+                                end
                             elseif #CR.currentPlan.orderedNodes >= 2
                                 and CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.ShouldTriggerProximityPromotion
                                 and CR.Solver.RouteSolver:ShouldTriggerProximityPromotion(CR.currentPlan, pos, CR.lastSnapshot)

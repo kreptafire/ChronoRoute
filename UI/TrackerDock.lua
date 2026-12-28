@@ -1938,13 +1938,6 @@ local function BuildWalkOnlySnapshot(snapshot)
     if type(snapshot) ~= "table" then
         return snapshot
     end
-    if not snapshot.hearthReady
-        and not snapshot.readyTeleportItems
-        and not (snapshot.knownFlightNodes and next(snapshot.knownFlightNodes) ~= nil)
-        and snapshot.classFile == nil
-    then
-        return snapshot
-    end
     local copy = {}
     for k, v in pairs(snapshot) do
         copy[k] = v
@@ -1953,6 +1946,7 @@ local function BuildWalkOnlySnapshot(snapshot)
     copy.readyTeleportItems = nil
     copy.knownFlightNodes = {}
     copy.classFile = nil
+    copy._walkOnly = true
     return copy
 end
 

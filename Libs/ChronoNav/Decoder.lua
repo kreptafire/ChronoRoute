@@ -401,6 +401,11 @@ function ChronoNav.IsTileCached(mapId, tx, ty)
     return c ~= nil and c ~= false
 end
 
+function ChronoNav.IsHierarchyCached(mapId)
+    local h = hierCache[mapId]
+    return h ~= nil and h ~= false
+end
+
 function ChronoNav.GetTile(mapId, tx, ty, work)
     local tk = mapId .. ":" .. tx .. "_" .. ty
     local cached = tileCache[tk]

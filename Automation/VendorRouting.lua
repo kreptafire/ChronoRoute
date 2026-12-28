@@ -828,7 +828,7 @@ function VendorRouting:ApplyDetourFastPath(reason)
             skippedNodes = sn
         end
         local updated = self:InjectVendorStep(CR.currentPlan, CR.lastSnapshot, skippedNodes)
-        CR.EventBus:DispatchPlan(updated, CR.lastSnapshot, { skipWatchSync = true })
+        CR.EventBus:DispatchPlan(updated, CR.lastSnapshot, { skipWatchSync = true, reason = reason or "vendor_detour" })
         applied = true
     elseif CR.EventBus and CR.EventBus.MarkDirty then
         CR.EventBus:MarkDirty(reason or "vendor_detour", true)
@@ -1115,9 +1115,6 @@ local function BuildFlavorServiceIndex(cacheTbl, flavor, fallbackList, allowedSe
         mBucket[#mBucket + 1] = rec
         local instID = rec.instanceID or (mID and net and net.GetInstanceForMap and net:GetInstanceForMap(mID)) or 1
         rec._instID = instID
-        if not rec._wx and mID and type(rec.x) == "number" and type(rec.y) == "number" then
-            ResolveVendorWorld(rec, net)
-        end
         local iBucket = byInst[rec._instID]
         if not iBucket then
             iBucket = {}

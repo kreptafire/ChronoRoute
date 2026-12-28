@@ -2785,7 +2785,9 @@ local function connectMacroPortals(world, hier, tx, ty, x, y, z, weights, weight
         if pbC then
             return pbC, pbR, pbS
         end
-        local tile = ChronoNav.GetTile(world, tx, ty, work)
+        local liveSync = (work == nil) and CR and CR.BackgroundScheduler and CR.BackgroundScheduler._onUpdateActive == true
+        local tile = (not liveSync or (ChronoNav.IsTileCached and ChronoNav.IsTileCached(world, tx, ty)))
+            and ChronoNav.GetTile(world, tx, ty, work) or nil
         if tile then
             local poly = findNearestPoly(tile, x, y, z, z and 10 or nil, hier, nil, nil, work)
             if poly then
@@ -3190,7 +3192,9 @@ function ChronoNav.EstimateDistance(world, from, to, options, work)
             sHit._stamp = macroSerial
             return sHit.val, sHit.meta
         end
-        local tile = ChronoNav.GetTile(world, ftx, fty, work)
+        local liveSync = (work == nil) and CR and CR.BackgroundScheduler and CR.BackgroundScheduler._onUpdateActive == true
+        local tile = (not liveSync or (ChronoNav.IsTileCached and ChronoNav.IsTileCached(world, ftx, fty)))
+            and ChronoNav.GetTile(world, ftx, fty, work) or nil
         if tile then
             local sPoly = findNearestPoly(tile, sx, sy, sz, sz and 10 or nil, hier, nil, nil, work)
             local gPoly = findNearestPoly(tile, gx, gy, gz, gz and 10 or nil, hier, nil, nil, work)

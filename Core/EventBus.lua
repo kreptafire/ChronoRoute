@@ -2708,7 +2708,7 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
                 end
                 vrDur:InjectVendorStep(plan, prevSnap, sn)
                 self.lastReason = "active_kill_promoted"
-                self:DispatchPlan(plan, prevSnap)
+                self:DispatchPlan(plan, prevSnap, { skipWatchSync = true, reason = "vendor_fast" })
                 if prof and t0 then
                     local ms, kb = prof:End("HandleBagOrDurabilityUpdate", t0, m0, "vendor_fast")
                     prof:RecordEvent(event, "vendor_fast", ms, kb)
@@ -2802,7 +2802,10 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
             local bagsFillingChanged = type(evalSnap.freeBagSlots) == "number"
                 and evalSnap.freeBagSlots <= lowBagThreshold
                 and evalSnap.freeBagSlots ~= (prevSnap and prevSnap.freeBagSlots)
-            if not inCombat and (now == 0 or (now - (self._lastAHBagScanAt or 0)) >= 2.0 or bagsFillingChanged) then
+            local isLiveBg = CR.BackgroundScheduler and CR.BackgroundScheduler._onUpdateActive == true
+            if not inCombat and (not isLiveBg or bagsFillingChanged)
+                and (now == 0 or (now - (self._lastAHBagScanAt or 0)) >= 2.0 or bagsFillingChanged)
+            then
                 evalSnap.ahSummary = vrBag:ScanBagsForAuctionItems()
                 self._lastAHBagScanAt = now
                 self._ahBagScanDeferred = nil
@@ -2817,7 +2820,7 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
                 end
                 if not inCombat and not self._ahDeferredTimerPending and _G.C_Timer and _G.C_Timer.After then
                     self._ahDeferredTimerPending = true
-                    local delay = math.max(0.2, 2.0 - (now - (self._lastAHBagScanAt or 0)))
+                    local delay = math.max(0.25, 2.0 - (now - (self._lastAHBagScanAt or 0)))
                     _G.C_Timer.After(delay, function()
                         EventBus._ahDeferredTimerPending = nil
                         if EventBus._ahBagScanDeferred then
@@ -2919,7 +2922,7 @@ function EventBus:HandleBagOrDurabilityUpdate(event)
             sq, sn = CR.Config:GetSkippedLookup(evalSnap.activeQuests)
         end
         vr:InjectVendorStep(plan, evalSnap, sn)
-        self:DispatchPlan(plan, evalSnap)
+        self:DispatchPlan(plan, evalSnap, { skipWatchSync = true, reason = "vendor_fast" })
         if prof and t0 then
             local ms, kb = prof:End("HandleBagOrDurabilityUpdate", t0, m0, "vendor_fast")
             prof:RecordEvent(event or "BAG_UPDATE_DELAYED", "vendor_fast", ms, kb)

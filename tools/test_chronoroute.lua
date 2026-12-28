@@ -39468,4 +39468,207 @@ do
     assertTrue(ok238, "Test 238 failed: " .. tostring(err238))
 end
 
+-- [Test 239] Walk-only APSP short-circuit, lazy VendorRouting index, and ApplyDetourFastPath vendor_proximity
+do
+    local ora = CR.Navigation and CR.Navigation.TravelOracle
+    local td = CR.UI and CR.UI.TrackerDock
+    local vr = CR.Automation and CR.Automation.VendorRouting
+    local eb = CR.EventBus
+    local prof = CR.Profiler
+
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedIncCounter = prof and prof.IncCounter
+    local savedMtpCache = td and td._mediumTermCache
+    local savedMarkDirty = eb and eb.MarkDirty
+    local savedDispatchPlan = eb and eb.DispatchPlan
+    local savedInjectVendor = vr and vr.InjectVendorStep
+    local savedIdxForever = vr and vr._indexByFlavor and vr._indexByFlavor.forever
+    local savedNV = vr and vr._nearestVendorCache
+    local savedNVC = vr and vr._nearestVendorCount
+    local savedApspCache = ora and ora._apspCache
+    local savedApspOrder = ora and ora._apspCacheOrder
+    local savedEstCache = ora and ora._estimateCache
+    local savedEstPrev = ora and ora._estimateCachePrev
+    local savedEstCount = ora and ora._estimateCacheCount
+
+    local ok239, err239 = pcall(function()
+        -- 239.1: _walkOnly EstimateTravelSeconds (>450y) and FindMediumTermPickup must cause 0 oracle.apspBuild
+        local apspBuilds = 0
+        if prof then
+            prof.IncCounter = function(self, name, delta)
+                if name == "oracle.apspBuild" then
+                    apspBuilds = apspBuilds + (delta or 1)
+                end
+                if savedIncCounter then return savedIncCounter(self, name, delta) end
+            end
+        end
+        ora._apspCache = {}
+        ora._apspCacheOrder = {}
+        ora._estimateCache = {}
+        ora._estimateCachePrev = {}
+        ora._estimateCacheCount = 0
+
+        local ptWest = { uiMapID = 1429, instanceID = 0, x = -9462, y = 16, coordSpace = "world" }   -- Goldshire
+        local ptEast = { uiMapID = 1429, instanceID = 0, x = -9462, y = -1200, coordSpace = "world" } -- ~1216y east
+        local walkSnap = {
+            flavor = "forever",
+            faction = "Alliance",
+            level = 10,
+            position = ptWest,
+            hearthReady = false,
+            knownFlightNodes = {},
+            _walkOnly = true,
+        }
+        local secWalk, modeWalk = ora:EstimateTravelSeconds(ptWest, ptEast, walkSnap)
+        assertTrue(type(secWalk) == "number" and secWalk > 0, "239.1a: _walkOnly estimate must return positive seconds")
+        assertEq(modeWalk, "walk", "239.1b: _walkOnly estimate must return mode=walk")
+        assertEq(apspBuilds, 0, "239.1c: _walkOnly EstimateTravelSeconds (>450y) must NOT trigger oracle.apspBuild")
+
+        td._mediumTermCache = nil
+        local plan239 = {
+            mode = "auto",
+            graph = {
+                quests = {
+                    [23901] = { questID = 23901, name = "West Quest" },
+                    [23902] = { questID = 23902, name = "East Quest" },
+                },
+                nodes = {},
+            },
+            collapsed = { nodeStates = {} },
+            orderedNodes = {
+                { id = "obj:23901:1", kind = "objective", questID = 23901, locations = { ptWest } },
+                { id = "obj:23902:1", kind = "objective", questID = 23902, locations = { ptEast } },
+            },
+        }
+        local snap239 = {
+            flavor = "forever",
+            faction = "Alliance",
+            level = 10,
+            position = ptWest,
+            hearthReady = false,
+            knownFlightNodes = { [2] = true },
+            activeQuests = {
+                [23901] = { questID = 23901, title = "West Quest", isComplete = false, objectives = {} },
+                [23902] = { questID = 23902, title = "East Quest", isComplete = false, objectives = {} },
+            },
+            completedQuests = {},
+        }
+        td:FindMediumTermPickup(plan239, snap239, nil)
+        assertEq(apspBuilds, 0, "239.1d: FindMediumTermPickup (>450y same-zone) must NOT trigger oracle.apspBuild")
+
+        -- 239.2: VendorRouting index build is lazy (no eager _wx conversion on unvisited zones)
+        vr._indexByFlavor.forever = nil
+        vr._nearestVendorCache = nil
+        vr._nearestVendorCount = 0
+        local idx239 = vr:GetVendorIndexForFlavor("forever")
+        assertTrue(type(idx239) == "table" and type(idx239.all) == "table" and #idx239.all > 0, "239.2a: forever vendor index must load")
+        local eagerResolved = 0
+        local unvisitedCount = 0
+        for _, rec in ipairs(idx239.all) do
+            if rec.mapID and rec.mapID ~= 1429 then
+                unvisitedCount = unvisitedCount + 1
+                if rec._wx ~= nil then
+                    eagerResolved = eagerResolved + 1
+                end
+            end
+        end
+        assertTrue(unvisitedCount > 0, "239.2b: index must contain non-Elwynn vendors")
+        assertEq(eagerResolved, 0, "239.2c: BuildFlavorServiceIndex must NOT eagerly resolve _wx on unvisited-zone vendors")
+        local nearV, nearDist = vr:FindNearestVendor({ uiMapID = 1429, mapX = 42, mapY = 65, coordSpace = "map", instanceID = 0 }, "Alliance", "forever", false)
+        assertTrue(nearV ~= nil and type(nearDist) == "number" and nearDist < math.huge, "239.2d: FindNearestVendor must still resolve nearest Elwynn vendor lazily")
+
+        -- 239.3: ApplyDetourFastPath("vendor_proximity") injects & dispatches in-place without MarkDirty
+        local markDirtyCalls = 0
+        local dispatchCalls = 0
+        local dispatchReason = nil
+        local dispatchSkipWatch = nil
+        local injectCalls = 0
+        eb.MarkDirty = function() markDirtyCalls = markDirtyCalls + 1 end
+        eb.DispatchPlan = function(_, _, _, opts)
+            dispatchCalls = dispatchCalls + 1
+            dispatchReason = opts and opts.reason
+            dispatchSkipWatch = opts and opts.skipWatchSync
+        end
+        vr.InjectVendorStep = function(_, p)
+            injectCalls = injectCalls + 1
+            return p
+        end
+        CR.currentPlan = plan239
+        CR.lastSnapshot = snap239
+        local okFast = vr:ApplyDetourFastPath("vendor_proximity")
+        assertEq(okFast, true, "239.3a: ApplyDetourFastPath must return true when plan & snapshot exist")
+        assertEq(injectCalls, 1, "239.3b: ApplyDetourFastPath must call InjectVendorStep")
+        assertEq(dispatchCalls, 1, "239.3c: ApplyDetourFastPath must call DispatchPlan")
+        assertEq(dispatchReason, "vendor_proximity", "239.3d: DispatchPlan opts.reason must be vendor_proximity")
+        assertEq(dispatchSkipWatch, true, "239.3e: DispatchPlan opts.skipWatchSync must be true")
+        assertEq(markDirtyCalls, 0, "239.3f: ApplyDetourFastPath must NOT call EventBus:MarkDirty")
+
+        -- 239.4: IsUnifiedMetricActive skips uncached hierarchy on live sync frames and yields inside coroutines
+        local cn = CR.ChronoNav
+        local sched = CR.BackgroundScheduler
+        local savedOnUp = sched and sched._onUpdateActive
+        local savedYield = ora._activeYieldFn
+        local savedHasMap = cn and cn.HasMapData
+        local savedIsHC = cn and cn.IsHierarchyCached
+        local savedGetH = cn and cn.GetHierarchy
+        local ok4, err4 = pcall(function()
+            assertEq(type(cn.IsHierarchyCached), "function", "239.4a: ChronoNav.IsHierarchyCached must exist")
+            assertEq(cn.IsHierarchyCached(99999), false, "239.4b: uncached map must report IsHierarchyCached=false")
+
+            local getHCalls, gotYield = 0, nil
+            cn.HasMapData = function() return true end
+            cn.IsHierarchyCached = function() return false end
+            cn.GetHierarchy = function(_, yfn)
+                getHCalls = getHCalls + 1
+                gotYield = yfn
+                return {}
+            end
+            sched._onUpdateActive = true
+            ora._activeYieldFn = nil
+            assertEq(ora:IsUnifiedMetricActive(99999), false, "239.4c: live sync frame must skip uncached hierarchy")
+            assertEq(getHCalls, 0, "239.4d: live sync frame must NOT call ChronoNav.GetHierarchy on uncached map")
+
+            local testYield = function() end
+            ora._activeYieldFn = testYield
+            assertEq(ora:IsUnifiedMetricActive(99999), true, "239.4e: yielding coroutine may decode uncached hierarchy")
+            assertEq(getHCalls, 1, "239.4f: yielding coroutine must call ChronoNav.GetHierarchy once")
+            assertEq(gotYield, testYield, "239.4g: IsUnifiedMetricActive must forward yieldFn to GetHierarchy")
+        end)
+        if sched then sched._onUpdateActive = savedOnUp end
+        ora._activeYieldFn = savedYield
+        if cn then
+            cn.HasMapData = savedHasMap
+            cn.IsHierarchyCached = savedIsHC
+            cn.GetHierarchy = savedGetH
+        end
+        assertTrue(ok4, "239.4 failed: " .. tostring(err4))
+    end)
+
+    -- Restore globals and state cleanly
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    if prof then prof.IncCounter = savedIncCounter end
+    if td then td._mediumTermCache = savedMtpCache end
+    if eb then
+        eb.MarkDirty = savedMarkDirty
+        eb.DispatchPlan = savedDispatchPlan
+    end
+    if vr then
+        vr.InjectVendorStep = savedInjectVendor
+        vr._indexByFlavor.forever = savedIdxForever
+        vr._nearestVendorCache = savedNV
+        vr._nearestVendorCount = savedNVC
+    end
+    if ora then
+        ora._apspCache = savedApspCache
+        ora._apspCacheOrder = savedApspOrder
+        ora._estimateCache = savedEstCache
+        ora._estimateCachePrev = savedEstPrev
+        ora._estimateCacheCount = savedEstCount
+    end
+
+    assertTrue(ok239, "Test 239 failed: " .. tostring(err239))
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

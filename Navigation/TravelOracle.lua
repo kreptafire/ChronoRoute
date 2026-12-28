@@ -449,7 +449,13 @@ local function IsUnifiedChronoNavActive(instID)
     if cn.HasMapData(instID) ~= true then
         return false
     end
-    if type(cn.GetHierarchy) == "function" and cn.GetHierarchy(instID) == nil then
+    local yieldFn = TravelOracle._activeYieldFn
+    if yieldFn == nil and CR.BackgroundScheduler and CR.BackgroundScheduler._onUpdateActive == true
+        and type(cn.IsHierarchyCached) == "function" and not cn.IsHierarchyCached(instID)
+    then
+        return false
+    end
+    if type(cn.GetHierarchy) == "function" and cn.GetHierarchy(instID, yieldFn) == nil then
         return false
     end
     return true
@@ -535,7 +541,11 @@ local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor, maxUnifie
     if not inCompactCity and straightD >= 85 and IsUnifiedChronoNavActive(instA)
         and (not maxUnifiedYards or straightD <= maxUnifiedYards)
     then
-        local macroYards = CR.ChronoNav.EstimateDistance(instA, a, b, BuildMacroNavOpts(snapshot, a, b), TravelOracle._activeYieldFn)
+        local mOpts = BuildMacroNavOpts(snapshot, a, b)
+        if snapshot and snapshot._walkOnly == true and TravelOracle._activeYieldFn == nil then
+            mOpts.maxExpansions = 1200
+        end
+        local macroYards = CR.ChronoNav.EstimateDistance(instA, a, b, mOpts, TravelOracle._activeYieldFn)
         if macroYards == false then
             return nil
         elseif type(macroYards) == "number" and macroYards > 0 then
@@ -794,7 +804,7 @@ local function BuildTransitGraph(net, snapshot, speed)
     if CR.Profiler and CR.Profiler.IncCounter then CR.Profiler:IncCounter("oracle.apspBuild") end
 
     TravelOracle._apspCacheOrder = TravelOracle._apspCacheOrder or {}
-    local maxApsp = TravelOracle.MAX_APSP_CACHE or 3
+    local maxApsp = TravelOracle.MAX_APSP_CACHE or 6
     while #TravelOracle._apspCacheOrder >= maxApsp do
         local oldestKey = table.remove(TravelOracle._apspCacheOrder, 1)
         if oldestKey and oldestKey ~= cacheKey then
@@ -1596,7 +1606,7 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
         return { seconds = ghostSec, effectiveSeconds = ghostSec, mode = "walk" }, nil
     end
 
-    if sameInst and walkSecDirect and (walkSecDirect * speed) < 450 then
+    if sameInst and walkSecDirect and ((walkSecDirect * speed) < 450 or (snapshot and snapshot._walkOnly == true)) then
         if collectCandidates then
             local dw = {
                 seconds = walkSecDirect,
@@ -3114,7 +3124,8 @@ function TravelOracle:EstimateTravelSeconds(fromPos, toPos, snapshot)
     local rev = (net and net._graphRevision) or 0
     local hsReady = (snapshot and snapshot.hearthReady == true) or false
     local bNoH = self._batchEstNoHearth
-    if bNoH and self._flightNetwork == nil and rev == self._batchGraphRev and spBucket == self._batchEstSpBucket
+    if bNoH and self._flightNetwork == nil and not (snapshot and snapshot._walkOnly == true)
+        and rev == self._batchGraphRev and spBucket == self._batchEstSpBucket
         and snapshot and snapshot.knownFlightNodes == self._batchKnownRef
         and (snapshot.faction or "Alliance") == self._batchFaction
         and (snapshot.classFile or nil) == self._batchEstClass
@@ -3144,7 +3155,7 @@ function TravelOracle:EstimateTravelSeconds(fromPos, toPos, snapshot)
     local tpItemKey = BuildTpItemKey(snapshot)
     local key = GridPosKey(fromPos) .. "->" .. GridPosKey(toPos) .. ":" .. tostring(snapshot and snapshot.hearthReady)
         .. ":" .. hsBindKey .. ":" .. hsSrc .. ":" .. tostring(snapshot and snapshot.classFile) .. ":" .. tpItemKey
-        .. ":" .. tostring(spBucket) .. ":" .. tostring(rev)
+        .. ":" .. tostring(spBucket) .. ":" .. tostring(rev) .. (snapshot and snapshot._walkOnly == true and ":W1" or "")
     self._estimateCache = self._estimateCache or {}
     self._estimateCachePrev = self._estimateCachePrev or {}
     local cached = self._estimateCache[key]
