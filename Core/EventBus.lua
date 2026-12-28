@@ -4,6 +4,7 @@ CR = CR or _G.ChronoRoute
 
 local EventBus = CR.EventBus
 local NotifyCalculatingProgress
+local FlushPostBootRefreshIfNeeded
 
 local BackgroundScheduler = {
     frameSeq = 0,
@@ -26,13 +27,13 @@ local BackgroundScheduler = {
     HEADROOM_VSYNC_FRAMES = 10,
     BUDGET_CAPS = {
         solver = 1.6,
-        solver_boot = 4.5,
+        solver_boot = 3.2,
         terrain = 1.6,
         terrain_branch = 0.9,
     },
     HEADROOM_BUDGET_CAPS = {
         solver = 2.2,
-        solver_boot = 6.0,
+        solver_boot = 4.0,
         terrain = 2.2,
         terrain_branch = 1.2,
     },
@@ -2228,6 +2229,7 @@ function EventBus:TryRestoreSavedState(snapshot)
     restoredPlan = FinalizeSolvedPlan(self, restoredPlan, snapshot, skippedNodes, cfg)
     self:SyncQuestieEligibilitySuppressions(restoredPlan.collapsed, snapshot)
     self:DispatchPlan(restoredPlan, snapshot)
+    FlushPostBootRefreshIfNeeded(self, snapshot)
     return true
 end
 
@@ -3272,6 +3274,17 @@ function EventBus:HandleQuestProgressUpdate(event)
     if not plan or not prevSnap or type(prevSnap.activeQuests) ~= "table"
         or not qapi or type(qapi.GetActiveQuests) ~= "function"
     then
+        if self.timerPending or self.activeJob ~= nil or self._stageInFlight == true or self._finishPlanPending == true then
+            if self.activeJob ~= nil or self._stageInFlight == true or self._finishPlanPending == true then
+                self._pendingPostBootRefresh = true
+                self._pendingPostBootQuestUpdate = true
+            end
+            if prof and t0 then
+                local ms, kb = prof:End("HandleQuestProgressUpdate", t0, m0, "coalesced_boot")
+                prof:RecordEvent(event or "QUEST_LOG_UPDATE", "noop", ms, kb)
+            end
+            return "noop"
+        end
         self._lastAreasKey = nil
         self._lastAreasResult = nil
         if CR.Navigation and CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.InvalidateCache then
@@ -4332,7 +4345,8 @@ function EventBus:RecordTargetInteraction(sourceEvent, opts)
         local eID, eKind = ExtractEntityFromGUID(guid)
         if not eID then return false end
         local tName = _G.UnitName and _G.UnitName("target") or nil
-        local close = (_G.CheckInteractDistance and _G.CheckInteractDistance("target", 3) == true) or false
+        local inCombat = (_G.InCombatLockdown and _G.InCombatLockdown() == true) or false
+        local close = (not inCombat and _G.CheckInteractDistance and _G.CheckInteractDistance("target", 3) == true) or false
         if close then
             recordEntityAtPlayer(eID, eKind, tName, false)
         elseif type(tName) == "string" and tName ~= "" then
@@ -5126,7 +5140,7 @@ function EventBus:PumpJob()
     local sliceKind = isInitialBoot and "solver_boot" or "solver"
     local reqBudget = CR.Config and CR.Config.Get and CR.Config:Get("solverBudgetMs") or 2.5
     if isInitialBoot and not inCombat then
-        reqBudget = math.max(reqBudget, 4.5)
+        reqBudget = math.max(reqBudget, 3.5)
     end
     local canRun, effBudget = true, reqBudget
     if sched and sched.AcquireSlice then
@@ -5233,6 +5247,7 @@ function EventBus:PumpJob()
                     end
                 end
                 self:DispatchPlan(plan, dispatchSnap)
+                FlushPostBootRefreshIfNeeded(self, dispatchSnap)
                 if prof and prof.RecordSolveSummary then
                     prof:RecordSolveSummary({
                         isInitial = readyIsInit,
@@ -5981,6 +5996,28 @@ end
 
 EventBus._defaultTryExecutePartialRecalc = EventBus.TryExecutePartialRecalc
 
+FlushPostBootRefreshIfNeeded = function(eb, baseSnap)
+    if not eb or not eb._pendingPostBootRefresh then return end
+    eb._pendingPostBootRefresh = nil
+    local hadQuest = eb._pendingPostBootQuestUpdate == true
+    eb._pendingPostBootQuestUpdate = nil
+    local pbReason = eb._pendingPostBootReason
+    eb._pendingPostBootReason = nil
+    if CR.currentPlan == nil then return end
+    if hadQuest then
+        local qapi = CR.Compat and CR.Compat.QuestAPI
+        if qapi and type(qapi.GetActiveQuests) == "function" then
+            local liveSig = ComputeStructuralQuestSig(qapi:GetActiveQuests() or {})
+            local baseSig = ComputeStructuralQuestSig(baseSnap and baseSnap.activeQuests or {})
+            if liveSig ~= baseSig then
+                eb:MarkDirty("post_boot_quest_sync", false, 0.35)
+            end
+        end
+    elseif pbReason == "PLAYER_LEVEL_UP" or pbReason == "ZONE_CHANGED_NEW_AREA" or pbReason == "GROUP_ROSTER_UPDATE" then
+        eb:MarkDirty(pbReason, false, 0.35)
+    end
+end
+
 function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
     if CR.currentPlan ~= nil and not IsUserInitiatedReason(reason) and self:IsInTransit() then
         self._wasInTransit = true
@@ -5998,6 +6035,27 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
             CR.Profiler:IncCounter("combat.deferredMarkDirty")
         end
         return
+    end
+    if CR.currentPlan == nil and not IsUserInitiatedReason(reason) and reason ~= "PLAYER_ENTERING_WORLD" then
+        if self.activeJob ~= nil or self._stageInFlight == true or self._finishPlanPending == true then
+            self._pendingPostBootRefresh = true
+            if reason == "QUEST_LOG_UPDATE" or reason == "UNIT_QUEST_LOG_CHANGED"
+                or reason == "QUEST_ACCEPTED" or reason == "QUEST_TURNED_IN"
+            then
+                self._pendingPostBootQuestUpdate = true
+            end
+            self._pendingPostBootReason = self._pendingPostBootReason or reason
+            if CR.Profiler and CR.Profiler.IncCounter then
+                CR.Profiler:IncCounter("boot.coalescedMarkDirty")
+            end
+            return
+        end
+        if self.timerPending and self.lastReason == "PLAYER_ENTERING_WORLD" then
+            if CR.Profiler and CR.Profiler.IncCounter then
+                CR.Profiler:IncCounter("boot.coalescedLoginTimer")
+            end
+            return
+        end
     end
     self.dirty = true
     self.lastReason = reason
@@ -6139,7 +6197,9 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
             end
 
             -- Instant restore on login/reload without triggering a full solve
-            if reasonThisRun == "PLAYER_ENTERING_WORLD" and not forceThisRun and CR.currentPlan == nil then
+            local tryLoginRestore = (reasonThisRun == "PLAYER_ENTERING_WORLD" or EventBus._awaitingLoginRestore == true)
+            EventBus._awaitingLoginRestore = nil
+            if tryLoginRestore and not forceThisRun and CR.currentPlan == nil then
                 if EventBus:TryRestoreSavedState(snapshot) then
                     if EventBus._calcInFlight then
                         NotifyCalculatingProgress(false, 0)
@@ -6755,6 +6815,9 @@ function EventBus:EnsureEventFrame()
                 end)
             end
             -- Give Edit Mode a moment after login/reload to finish placing ObjectiveTrackerFrame
+            if CR.currentPlan == nil then
+                EventBus._awaitingLoginRestore = true
+            end
             EventBus:MarkDirty(event, false, 0.65)
             return
         elseif event == "PLAYER_LOGOUT" then

@@ -6665,13 +6665,16 @@ do
     assertTrue(r3447.finishers[1].npcID ~= 7771, "3447 must NOT point back to Marvon Rivetseeker (7771)")
     assertEq(r3446.finishers[1].uiMapID, 1435, "3446 finisher must be Sunken Temple entrance (1435)")
 
-    -- Verify 8152 (non-dungeon ob=0 fn=nil) sets hasMissingFinisher=true instead of copying starter
-    -- (Note: 1653 The Test of Righteousness previously lacked fn only due to CBOR 1-based array bug dropping Dun Morogh area 1.)
-    local recsMissing = prebuilt:CollectQuests(tanarisSnap, { questIDs = { 8152 } })
-    if recsMissing[8152] then
-        assertEq(recsMissing[8152].hasMissingFinisher, true, "Forever non-dungeon ob=0 fn=nil quest must set hasMissingFinisher=true")
-        assertEq(#(recsMissing[8152].finishers or {}), 0, "Forever non-dungeon missing-finisher quest must not copy starter as finisher")
-    end
+    -- Verify non-dungeon ob=0 fn=nil quest on Forever sets hasMissingFinisher=true instead of copying starter
+    -- (Use synthetic entry so QuestieDB Graph_Forever auto-syncs adding finishers to real quests don't break this unit test.)
+    local foreverDs50 = CR.PrebuiltGraphs and CR.PrebuiltGraphs.forever
+    assertTrue(foreverDs50 and foreverDs50.quests, "Forever prebuilt dataset must be loaded")
+    foreverDs50.quests[880002] = { n = "Synthetic Missing Finisher", ml = 40, ql = 45, z = 1446, st = { { m = 1446, x = 52, y = 46, id = 7771 } } }
+    local recsMissing = prebuilt:CollectQuests(tanarisSnap, { questIDs = { 880002 } })
+    foreverDs50.quests[880002] = nil
+    assertTrue(recsMissing[880002] ~= nil, "Synthetic Forever missing-finisher quest must load")
+    assertEq(recsMissing[880002].hasMissingFinisher, true, "Forever non-dungeon ob=0 fn=nil quest must set hasMissingFinisher=true")
+    assertEq(#(recsMissing[880002].finishers or {}), 0, "Forever non-dungeon missing-finisher quest must not copy starter as finisher")
 
     -- Verify Retail flavor retains starters fallback when raw.fn is absent
     CR.PrebuiltGraphs = CR.PrebuiltGraphs or {}
@@ -30186,16 +30189,18 @@ do
     drb.frame.inDungeonBtn._scripts["OnClick"](drb.frame.inDungeonBtn)
     assertTrue(ip.dungeonFrame ~= nil and ip.dungeonFrame:IsShown(), "180g: clicking inDungeonBtn must open quest popup for Blackmaw Hold")
 
-    -- Uncatalogued raid: Hyjal Summit
-    local snapHyjal = {
+    -- Uncatalogued raid: synthetic instance (Hyjal Summit is now catalogued as D[16597] in Graph_Forever)
+    _G.IsInInstance = function() return true, "raid" end
+    _G.GetInstanceInfo = function() return "Synthetic Uncatalogued Raid", "raid", 1, "Normal", 20, 0, false, 9998 end
+    local snapUncat = {
         flavor = "forever", level = 60, faction = "Alliance",
-        inDungeonInstance = true, instanceID = 2981, instanceName = "Hyjal Summit",
-        activeQuests = { [99901] = { title = "Save the Tree", level = 60, header = "Hyjal Summit", isComplete = true } },
+        inDungeonInstance = true, instanceID = 9998, instanceName = "Synthetic Uncatalogued Raid",
+        activeQuests = { [99901] = { title = "Save the Tree", level = 60, header = "Synthetic Uncatalogued Raid", isComplete = true } },
         completedQuests = {},
     }
-    CR.lastSnapshot = snapHyjal
+    CR.lastSnapshot = snapUncat
     drb._lastRenderSig = nil
-    drb:Refresh(nil, snapHyjal, nil, 240)
+    drb:Refresh(nil, snapUncat, nil, 240)
     assertEq(drb.frame.inDungeonBtn.questTxt:GetText(), "Quests completed: 1/1", "180g: uncatalogued raid must count header-matched active quests")
     drb.frame.inDungeonBtn._scripts["OnClick"](drb.frame.inDungeonBtn)
     assertTrue(ip.dungeonFrame:IsShown(), "180g: clicking inDungeonBtn for uncatalogued raid must open fallback popup")
@@ -39051,10 +39056,10 @@ do
     sched.lastFrameMs = 25.0
     sched.frameSeq = 10
     sched.usedFrameSeq = -1
-    local okBoot1, bBoot1 = sched:AcquireSlice("solver_boot", 4.5, 100.0)
-    assertTrue(okBoot1 and bBoot1 >= 4.5 - 1e-6, "236.2c: solver_boot must grant >= 4.5ms budget (got " .. tostring(bBoot1) .. ")")
+    local okBoot1, bBoot1 = sched:AcquireSlice("solver_boot", 3.5, 100.0)
+    assertTrue(okBoot1 and bBoot1 >= 3.2 - 1e-6 and bBoot1 <= 4.0 + 1e-6, "236.2c: solver_boot must grant 3.2..4.0ms budget (got " .. tostring(bBoot1) .. ")")
     sched.frameSeq = 11
-    local okBoot2, _ = sched:AcquireSlice("solver_boot", 4.5, 100.001)
+    local okBoot2, _ = sched:AcquireSlice("solver_boot", 3.5, 100.001)
     assertTrue(okBoot2, "236.2d: solver_boot must allow 1 slice per frame (minGap=0) out of combat")
     _G.InCombatLockdown = savedCombat236
     sched:Reset()
@@ -39291,6 +39296,176 @@ do
     _G.LibStub = savedLibStub
     _G.strmatch, _G.strfind, _G.strsub = savedStrmatch, savedStrfind, savedStrsub
     cn.ClearCache()
+end
+
+-- [Test 238] Login restore timer protection, cold-boot coalescing, combat CheckInteractDistance guard, and solver_boot high-FPS cap
+do
+    local eb = CR.EventBus
+    local sched = CR.BackgroundScheduler
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedCTimer = _G.C_Timer
+    local savedCombat = _G.InCombatLockdown
+    local savedCID = _G.CheckInteractDistance
+    local savedUnitExists = _G.UnitExists
+    local savedUnitIsPlayer = _G.UnitIsPlayer
+    local savedUnitGUID = _G.UnitGUID
+    local savedUnitName = _G.UnitName
+    local savedTryRestore = eb.TryRestoreSavedState
+    local savedActiveJob = eb.activeJob
+    local savedStageInFlight = eb._stageInFlight
+    local savedFinishPending = eb._finishPlanPending
+    local savedTimerPending = eb.timerPending
+    local savedPendingDelay = eb._pendingDelay
+    local savedLastReason = eb.lastReason
+    local savedDirty = eb.dirty
+    local savedPipeSeq = eb._solvePipelineSeq
+    local savedTimerSeq = eb._timerSeq
+    local savedPendingForce = eb._pendingForceReplan
+    local savedPendingForceRun = eb._pendingForceReplanRun
+    local savedAwaitingRestore = eb._awaitingLoginRestore
+    local savedPostBoot = eb._pendingPostBootRefresh
+    local savedPostBootQ = eb._pendingPostBootQuestUpdate
+    local savedPostBootR = eb._pendingPostBootReason
+    local savedAutoEnabled238 = CR.Config and CR.Config.charDb and CR.Config.charDb.autoEnabled
+
+    local ok238, err238 = pcall(function()
+        local timers = {}
+        _G.C_Timer = {
+            After = function(delay, fn)
+                timers[#timers + 1] = { delay = delay, fn = fn }
+            end,
+        }
+        _G.InCombatLockdown = function() return false end
+
+        -- 238.1: PLAYER_ENTERING_WORLD login restore timer is protected from non-user events
+        local leakedForce = eb._pendingForceReplan
+        local leakedForceRun = eb._pendingForceReplanRun
+        local leakedAuto = CR.Config and CR.Config.IsAutoEnabled and CR.Config:IsAutoEnabled()
+        CR.currentPlan = nil
+        CR.lastSnapshot = nil
+        eb.activeJob = nil
+        eb._stageInFlight = false
+        eb._finishPlanPending = nil
+        eb.timerPending = nil
+        eb._pendingDelay = nil
+        eb.dirty = nil
+        eb._pendingForceReplan = nil
+        eb._pendingForceReplanRun = nil
+        eb._awaitingLoginRestore = true
+        if CR.Config and CR.Config.Set then CR.Config:Set("autoEnabled", true) end
+        eb:MarkDirty("PLAYER_ENTERING_WORLD", false, 0.65)
+        assertEq(#timers, 1, "238.1a: PLAYER_ENTERING_WORLD must schedule one login timer")
+        assertEq(eb.lastReason, "PLAYER_ENTERING_WORLD", "238.1b: initial lastReason must be PLAYER_ENTERING_WORLD")
+        assertEq(eb._pendingDelay, 0.65, "238.1c: login restore delay must be 0.65s")
+
+        local rQ = eb:HandleQuestProgressUpdate("QUEST_LOG_UPDATE")
+        assertEq(rQ, "noop", "238.1d: QUEST_LOG_UPDATE during login timer must coalesce to noop")
+        eb:MarkDirty("UPDATE_FACTION", false, 0.35)
+        assertEq(#timers, 1, "238.1e: non-user events must NOT replace or shorten the 0.65s login timer")
+        assertEq(eb.lastReason, "PLAYER_ENTERING_WORLD", "238.1f: lastReason must remain PLAYER_ENTERING_WORLD")
+        assertEq(eb._pendingDelay, 0.65, "238.1g: _pendingDelay must remain 0.65s")
+
+        local restoreCalled = 0
+        eb.TryRestoreSavedState = function()
+            restoreCalled = restoreCalled + 1
+            return true
+        end
+        timers[1].fn()
+        assertEq(restoreCalled, 1, string.format(
+            "238.1h: TryRestoreSavedState must run when login timer fires (leakedForce=%s leakedForceRun=%s leakedAuto=%s curPlan=%s lastReason=%s)",
+            tostring(leakedForce), tostring(leakedForceRun), tostring(leakedAuto), tostring(CR.currentPlan ~= nil), tostring(eb.lastReason)
+        ))
+
+        -- 238.2: In-flight initial cold boot solve is NOT cancelled by noisy events
+        timers = {}
+        CR.currentPlan = nil
+        CR.lastSnapshot = nil
+        local bootJob = { status = "running" }
+        eb.activeJob = bootJob
+        eb._stageInFlight = true
+        eb._finishPlanPending = nil
+        eb.timerPending = nil
+        eb._pendingDelay = nil
+        eb._pendingPostBootRefresh = nil
+        eb._pendingPostBootQuestUpdate = nil
+        eb._pendingPostBootReason = nil
+        local pipeBefore = eb._solvePipelineSeq or 0
+
+        local rQ2 = eb:HandleQuestProgressUpdate("QUEST_LOG_UPDATE")
+        assertEq(rQ2, "noop", "238.2a: QUEST_LOG_UPDATE during cold boot solve must coalesce to noop")
+        eb:MarkDirty("SKILL_LINES_CHANGED", false, 0.2)
+        assertEq(eb.activeJob, bootJob, "238.2b: noisy events must NOT cancel active boot job")
+        assertEq(eb._solvePipelineSeq or 0, pipeBefore, "238.2c: noisy events must NOT increment _solvePipelineSeq")
+        assertEq(#timers, 0, "238.2d: noisy events must NOT schedule a cancelling timer")
+        assertTrue(eb._pendingPostBootRefresh == true, "238.2e: _pendingPostBootRefresh must be flagged")
+        assertTrue(eb._pendingPostBootQuestUpdate == true, "238.2f: _pendingPostBootQuestUpdate must be flagged")
+
+        -- User-initiated reason DOES override the in-flight boot solve
+        eb:MarkDirty("slash_mode", true)
+        assertEq(#timers, 1, "238.2g: user-initiated MarkDirty must still schedule override timer")
+
+        -- 238.3: RecordTargetInteraction guards CheckInteractDistance against InCombatLockdown
+        local cidCalls = 0
+        _G.UnitExists = function(u) return u == "target" end
+        _G.UnitIsPlayer = function() return false end
+        _G.UnitGUID = function() return "Creature-0-1-0-0-12345-0000000001" end
+        _G.UnitName = function() return "Test Mob" end
+        _G.CheckInteractDistance = function()
+            cidCalls = cidCalls + 1
+            return false
+        end
+        _G.InCombatLockdown = function() return true end
+        eb:RecordTargetInteraction("PLAYER_TARGET_CHANGED")
+        assertEq(cidCalls, 0, "238.3a: CheckInteractDistance must NOT be called in combat lockdown")
+        _G.InCombatLockdown = function() return false end
+        eb:RecordTargetInteraction("PLAYER_TARGET_CHANGED")
+        assertEq(cidCalls, 1, "238.3b: CheckInteractDistance must be called out of combat")
+
+        -- 238.4: solver_boot cap stays <= 4.0ms on 200 FPS client
+        sched:Reset()
+        sched._onUpdateActive = true
+        sched.emaFrameMs = 5.0
+        sched.lastFrameMs = 5.0
+        sched._stableFrames = 20
+        sched.frameSeq = 50
+        sched.usedFrameSeq = -1
+        local okCap, capMs = sched:AcquireSlice("solver_boot", 4.5, 200.0)
+        assertTrue(okCap and capMs <= 4.0 + 1e-6, "238.4: solver_boot on 200 FPS must stay <= 4.0ms (got " .. tostring(capMs) .. ")")
+    end)
+
+    -- Restore globals and EventBus state cleanly
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    _G.C_Timer = savedCTimer
+    _G.InCombatLockdown = savedCombat
+    _G.CheckInteractDistance = savedCID
+    _G.UnitExists = savedUnitExists
+    _G.UnitIsPlayer = savedUnitIsPlayer
+    _G.UnitGUID = savedUnitGUID
+    _G.UnitName = savedUnitName
+    eb.TryRestoreSavedState = savedTryRestore
+    eb.activeJob = savedActiveJob
+    eb._stageInFlight = savedStageInFlight
+    eb._finishPlanPending = savedFinishPending
+    eb.timerPending = savedTimerPending
+    eb._pendingDelay = savedPendingDelay
+    eb.lastReason = savedLastReason
+    eb.dirty = savedDirty
+    eb._solvePipelineSeq = savedPipeSeq
+    eb._timerSeq = savedTimerSeq
+    eb._pendingForceReplan = savedPendingForce
+    eb._pendingForceReplanRun = savedPendingForceRun
+    eb._awaitingLoginRestore = savedAwaitingRestore
+    eb._pendingPostBootRefresh = savedPostBoot
+    eb._pendingPostBootQuestUpdate = savedPostBootQ
+    eb._pendingPostBootReason = savedPostBootR
+    if CR.Config and CR.Config.charDb then
+        CR.Config.charDb.autoEnabled = savedAutoEnabled238
+    end
+    sched:Reset()
+
+    assertTrue(ok238, "Test 238 failed: " .. tostring(err238))
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")
