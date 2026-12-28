@@ -40931,4 +40931,231 @@ do
     assertTrue(ok245, "Test 245 failed: " .. tostring(err245))
 end
 
+print("[Test 246] Directional on-the-way gating, ApplyAreaSuppressFlip fast path, MapLines domain rev & ShouldReplanJourney live fast mode")
+do
+    local td = assert(CR.UI and CR.UI.TrackerDock, "TrackerDock required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local ml = assert(CR.Navigation and CR.Navigation.MapLines, "MapLines required")
+    local arr = assert(CR.Navigation and CR.Navigation.Arrow, "Arrow required")
+    local oracle = assert(CR.Navigation and CR.Navigation.TravelOracle, "TravelOracle required")
+    local guid = assert(CR.Navigation and CR.Navigation.ObjectiveAreaGuidance, "ObjectiveAreaGuidance required")
+
+    -- 246.1: Directional & close-by gating in FindMediumTermPickup
+    local savedMtCache = td._mediumTermCache
+    local savedLastAreaRes, savedScanPlan, savedScanFirst = CR.lastAreaRes, CR._lastPickupScanPlan, CR._lastPickupScanFirstId
+    local savedOracleEst = oracle.EstimateTravelSeconds
+    local ok246_1, err246_1 = pcall(function()
+        oracle.EstimateTravelSeconds = function(_, a, b)
+            local ax, ay = (a and a.x) or 0, (a and a.y) or 0
+            local bx, by = (b and b.x) or 0, (b and b.y) or 0
+            local d = math.sqrt((bx - ax) ^ 2 + (by - ay) ^ 2) * 40
+            return d / 11.2, "walk"
+        end
+        local pStart = { uiMapID = 1429, instanceID = 0, x = 50, y = 50, coordSpace = "map" }
+        local nPrimary = { id = "turnin:994601", kind = "turnin", questID = 994601, locations = { { uiMapID = 1429, instanceID = 0, x = 70, y = 50, coordSpace = "map" } } }
+        local nBehindFar = { id = "pickup:994602", kind = "pickup", questID = 994602, locations = { { uiMapID = 1429, instanceID = 0, x = 40, y = 50, coordSpace = "map" } } } -- 400y directly behind
+        local nForward = { id = "pickup:994603", kind = "pickup", questID = 994603, locations = { { uiMapID = 1429, instanceID = 0, x = 62, y = 51, coordSpace = "map" } } } -- ~482y forward
+        local nBehindClose = { id = "pickup:994604", kind = "pickup", questID = 994604, locations = { { uiMapID = 1429, instanceID = 0, x = 46, y = 50, coordSpace = "map" } } } -- 160y behind (close by)
+        local nForwardClose = { id = "pickup:994605", kind = "pickup", questID = 994605, locations = { { uiMapID = 1429, instanceID = 0, x = 54, y = 50, coordSpace = "map" } } } -- 160y forward (close by)
+        local g = {
+            quests = {
+                [994601] = { questID = 994601, name = "Primary East" },
+                [994602] = { questID = 994602, name = "Behind Far West" },
+                [994603] = { questID = 994603, name = "Forward East" },
+                [994604] = { questID = 994604, name = "Behind Close" },
+                [994605] = { questID = 994605, name = "Forward Close" },
+            },
+        }
+        local snap = {
+            position = pStart,
+            questLogCount = 1,
+            questLogCap = 20,
+            activeQuests = { [994601] = { isComplete = true } },
+            completedQuests = {},
+        }
+
+        -- Case A: Only behind-far candidate -> rejected
+        td._mediumTermCache = nil
+        local planA = { graph = g, orderedNodes = { nPrimary, nBehindFar }, collapsed = { nodeStates = {} } }
+        assertEq(td:FindMediumTermPickup(planA, snap, nil), nil, "246.1a: 400y behind candidate must be rejected")
+
+        -- Case B: Stale CR.lastAreaRes (suppress=true) from a different plan must NOT leak and unblock behind-far
+        CR.lastAreaRes = { suppress = true }
+        CR._lastPickupScanPlan = { other = true }
+        CR._lastPickupScanFirstId = "other"
+        td._mediumTermCache = nil
+        assertEq(td:FindMediumTermPickup(planA, snap, nil), nil, "246.1b: stale CR.lastAreaRes from another plan must not leak")
+
+        -- Case C: Explicit suppress = true bypasses directional gating (player is already in area)
+        td._mediumTermCache = nil
+        local resC = td:FindMediumTermPickup(planA, snap, nil, { suppress = true })
+        assertTrue(resC ~= nil and resC.questID == 994602, "246.1c: suppress=true must bypass directional gating")
+
+        -- Case D: Behind-far vs Forward -> picks Forward
+        td._mediumTermCache = nil
+        local planD = { graph = g, orderedNodes = { nPrimary, nBehindFar, nForward }, collapsed = { nodeStates = {} } }
+        local resD = td:FindMediumTermPickup(planD, snap, nil, { suppress = false })
+        assertTrue(resD ~= nil and resD.questID == 994603, "246.1d: forward candidate must be selected over behind-far candidate")
+
+        -- Case E: Behind-close alone is allowed (close-by exception <= 220y)
+        td._mediumTermCache = nil
+        local planE = { graph = g, orderedNodes = { nPrimary, nBehindClose }, collapsed = { nodeStates = {} } }
+        local resE = td:FindMediumTermPickup(planE, snap, nil, { suppress = false })
+        assertTrue(resE ~= nil and resE.questID == 994604, "246.1e: close-by behind candidate (160y) must be allowed")
+
+        -- Case F: Equidistant close-behind vs close-forward -> headingPen picks Forward Close
+        td._mediumTermCache = nil
+        local planF = { graph = g, orderedNodes = { nPrimary, nBehindClose, nForwardClose }, collapsed = { nodeStates = {} } }
+        local resF = td:FindMediumTermPickup(planF, snap, nil, { suppress = false })
+        assertTrue(resF ~= nil and resF.questID == 994605, "246.1f: headingPen must prefer equidistant forward candidate over behind candidate")
+    end)
+    td._mediumTermCache = savedMtCache
+    CR.lastAreaRes, CR._lastPickupScanPlan, CR._lastPickupScanFirstId = savedLastAreaRes, savedScanPlan, savedScanFirst
+    oracle.EstimateTravelSeconds = savedOracleEst
+    assertTrue(ok246_1, "Test 246.1 failed: " .. tostring(err246_1))
+
+    -- 246.2: ApplyAreaSuppressFlip fast path avoids DispatchPlan
+    local savedPlan2, savedSnap2, savedAreaRes2 = CR.currentPlan, CR.lastSnapshot, CR.lastAreaRes
+    local savedSteerKey2 = eb._lastSteerKey
+    local savedMlSup, savedMlLastSup, savedMlRaw, savedMlTravel, savedMlAreas = ml.suppressed, ml._lastAreaSuppressed, ml.rawPoints, ml.isTravelPhase, ml.objectiveAreas
+    local savedMlReq = ml.RequestRefresh
+    local savedArrTarget, savedArrLastSup, savedArrUpd = arr.target, arr._lastAreaSuppressed, arr.UpdateLabels
+    local savedGuidEval = guid.Evaluate
+    local savedDispatch2 = eb.DispatchPlan
+    local savedOverlapPlan2, savedOverlapSig2 = eb._lastOverlapPlan, eb._lastOverlapGroupSig
+    local savedTdRef = td.RefreshObjectiveDetailsOnly
+    local ok246_2, err246_2 = pcall(function()
+        local dispatchCalls = 0
+        local reqCalls = 0
+        local labelCalls = 0
+        local detailCalls = 0
+        eb.DispatchPlan = function() dispatchCalls = dispatchCalls + 1 end
+        ml.RequestRefresh = function() reqCalls = reqCalls + 1 end
+        arr.UpdateLabels = function() labelCalls = labelCalls + 1 end
+        td.RefreshObjectiveDetailsOnly = function() detailCalls = detailCalls + 1 end
+        local mockFirst = { id = "obj:994610:1", kind = "objective", questID = 994610, locations = { { uiMapID = 1429, x = 50, y = 50, coordSpace = "map" } } }
+        local mockPlan = { graph = { quests = { [994610] = { questID = 994610, name = "Flip Test" } } }, orderedNodes = { mockFirst } }
+        local mockSnap = { position = { uiMapID = 1429, x = 50, y = 50, coordSpace = "map" }, activeQuests = { [994610] = { isComplete = false, objectives = {} } } }
+        CR.currentPlan = mockPlan
+        CR.lastSnapshot = mockSnap
+        CR.lastAreaRes = { suppress = false }
+        eb._lastSteerKey = "flip_key_246"
+        ml.isTravelPhase = false
+        ml.suppressed = false
+        ml.rawPoints = { { x = 50, y = 50 }, { x = 55, y = 55 } }
+        arr.target = { pos = { x = 55, y = 55 }, suppressed = false }
+        guid.Evaluate = function() return { suppress = true, label = "In area" } end
+        eb:SyncLiveAreaOverlap(mockSnap.position)
+        assertEq(dispatchCalls, 0, "246.2a: area suppress flip must NOT call DispatchPlan")
+        assertEq(ml.suppressed, true, "246.2b: MapLines.suppressed updated to true")
+        assertEq(arr.target.suppressed, true, "246.2c: Arrow.target.suppressed updated to true")
+        assertEq(arr._lastAreaSuppressed, true, "246.2d: Arrow._lastAreaSuppressed updated to true")
+        assertTrue(reqCalls >= 1 and labelCalls >= 1 and detailCalls >= 1, "246.2e: MapLines/Arrow/TrackerDock lightweight refresh invoked")
+
+        -- Exiting suppression with no rawPoints falls back to DispatchPlan
+        ml.rawPoints = nil
+        guid.Evaluate = function() return { suppress = false } end
+        eb:SyncLiveAreaOverlap(mockSnap.position)
+        assertEq(dispatchCalls, 1, "246.2f: exiting suppress with missing rawPoints must fall back to DispatchPlan")
+    end)
+    CR.currentPlan, CR.lastSnapshot, CR.lastAreaRes = savedPlan2, savedSnap2, savedAreaRes2
+    eb._lastSteerKey = savedSteerKey2
+    ml.suppressed, ml._lastAreaSuppressed, ml.rawPoints, ml.isTravelPhase, ml.objectiveAreas = savedMlSup, savedMlLastSup, savedMlRaw, savedMlTravel, savedMlAreas
+    ml.RequestRefresh = savedMlReq
+    arr.target, arr._lastAreaSuppressed, arr.UpdateLabels = savedArrTarget, savedArrLastSup, savedArrUpd
+    guid.Evaluate = savedGuidEval
+    eb.DispatchPlan = savedDispatch2
+    eb._lastOverlapPlan, eb._lastOverlapGroupSig = savedOverlapPlan2, savedOverlapSig2
+    td.RefreshObjectiveDetailsOnly = savedTdRef
+    assertTrue(ok246_2, "Test 246.2 failed: " .. tostring(err246_2))
+
+    -- 246.3: MapLines domain-scoped _areasRev & busy-frame RequestRefresh coalescing
+    local savedAreasRev, savedRev, savedStaticRedraw = ml._areasRev, ml._revision, ml._lastStaticAreaRedraw
+    local savedStaticAreaKeys, savedStaticAreaStates = ml._staticAreaKeys, ml._staticAreaStates
+    local savedDeferred, savedLastExecSeq = ml._deferredRefreshPending, ml._lastExecutedFrameSeq
+    local savedSched3 = CR.BackgroundScheduler
+    local savedCT3 = _G.C_Timer
+    local savedRefreshNow3 = ml.RefreshNow
+    local ok246_3, err246_3 = pcall(function()
+        local baseAreasRev = ml._areasRev or 0
+        ml:SetObjectiveAreas({ { isPrimary = true, outline = { { uiMapID = 1429, x = 40, y = 40, coordSpace = "map" }, { uiMapID = 1429, x = 50, y = 40, coordSpace = "map" }, { uiMapID = 1429, x = 45, y = 50, coordSpace = "map" } } } }, true)
+        assertEq(ml._areasRev, baseAreasRev + 1, "246.3a: SetObjectiveAreas must bump _areasRev")
+        local revAfterAreas = ml._areasRev
+        ml:SetRoute({ { x = 10, y = 10 }, { x = 20, y = 20 } }, false, false, "walk")
+        assertEq(ml._areasRev, revAfterAreas, "246.3b: SetRoute must NOT bump _areasRev")
+
+        -- Verify RequestRefresh coalesces when BackgroundScheduler.usedFrameSeq == frameSeq
+        local timers3 = {}
+        local directRefreshes = 0
+        _G.C_Timer = { After = function(delay, fn) timers3[#timers3 + 1] = { delay = delay, fn = fn } end }
+        CR.BackgroundScheduler = { _onUpdateActive = true, frameSeq = 42, usedFrameSeq = 42 }
+        ml._lastExecutedFrameSeq = 41
+        ml._deferredRefreshPending = nil
+        ml.RefreshNow = function() directRefreshes = directRefreshes + 1 end
+        ml:RequestRefresh()
+        assertEq(directRefreshes, 0, "246.3c: RequestRefresh must defer when usedFrameSeq == frameSeq")
+        assertEq(#timers3, 1, "246.3d: RequestRefresh queued exactly one deferred timer")
+        timers3[1].fn()
+        assertEq(directRefreshes, 1, "246.3e: deferred timer runs RefreshNow once")
+    end)
+    ml._areasRev, ml._revision, ml._lastStaticAreaRedraw = savedAreasRev, savedRev, savedStaticRedraw
+    ml._staticAreaKeys, ml._staticAreaStates = savedStaticAreaKeys, savedStaticAreaStates
+    ml._deferredRefreshPending, ml._lastExecutedFrameSeq = savedDeferred, savedLastExecSeq
+    CR.BackgroundScheduler = savedSched3
+    _G.C_Timer = savedCT3
+    ml.RefreshNow = savedRefreshNow3
+    assertTrue(ok246_3, "Test 246.3 failed: " .. tostring(err246_3))
+
+    -- 246.4: ShouldReplanJourney passes cachedOnly=true when BackgroundScheduler._onUpdateActive == true
+    local savedSched4 = CR.BackgroundScheduler
+    local savedCn4 = CR.ChronoNav
+    local savedPlanJourney4 = oracle.PlanJourney
+    local savedYield4 = oracle._activeYieldFn
+    local ok246_4, err246_4 = pcall(function()
+        local observedLiveFast = nil
+        oracle.PlanJourney = function(_, _, _, snapArg)
+            observedLiveFast = snapArg and snapArg._liveUiFast
+            return nil
+        end
+        CR.BackgroundScheduler = { _onUpdateActive = true }
+        oracle._activeYieldFn = nil
+        local j4 = {
+            legs = {
+                { kind = "walk", from = { instanceID = 0, x = -8800, y = -200 }, to = { instanceID = 0, x = -8000, y = -200 }, flightNode = { nodeID = 2 } },
+                { kind = "taxi", from = { instanceID = 0, x = -8000, y = -200 }, to = { instanceID = 0, x = -7000, y = -200 }, originNode = { nodeID = 2 } },
+            },
+        }
+        -- Player moved far away from leg.from -> triggers PlanJourney probe
+        local p4 = { instanceID = 0, x = -9200, y = -200 }
+        local s4 = { faction = "Alliance", position = p4, knownFlightNodes = { [2] = true } }
+        oracle:ShouldReplanJourney(j4, 1, p4, s4)
+        assertEq(observedLiveFast, true, "246.4a: ShouldReplanJourney must set _liveUiFast=true during _onUpdateActive")
+        assertEq(s4._liveUiFast, nil, "246.4b: ShouldReplanJourney must not mutate caller snapshot")
+
+        -- Confirm BaseWalkSeconds forwards cachedOnly=true when _liveUiFast=true & _onUpdateActive=true
+        local seenCachedOnly = nil
+        CR.ChronoNav = {
+            HasMapData = function() return true end,
+            UnifiedActive = function() return true end,
+            EstimateDistance = function(_, _, _, opts)
+                seenCachedOnly = opts and opts.cachedOnly
+                return 300
+            end,
+        }
+        oracle.PlanJourney = savedPlanJourney4
+        oracle:ClearCache()
+        oracle:EstimateTravelSeconds(
+            { instanceID = 0, uiMapID = 1429, x = -9200, y = -200 },
+            { instanceID = 0, uiMapID = 1429, x = -8600, y = -200 },
+            { faction = "Alliance", _liveUiFast = true, travelSpeedYPS = 7.0 }
+        )
+        assertEq(seenCachedOnly, true, "246.4c: BaseWalkSeconds must pass cachedOnly=true when _liveUiFast=true and _onUpdateActive=true")
+    end)
+    CR.BackgroundScheduler = savedSched4
+    CR.ChronoNav = savedCn4
+    oracle.PlanJourney = savedPlanJourney4
+    oracle._activeYieldFn = savedYield4
+    assertTrue(ok246_4, "Test 246.4 failed: " .. tostring(err246_4))
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

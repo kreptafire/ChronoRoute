@@ -16,7 +16,10 @@ TrackerDock.NEARBY_PICKUP_AREA_MARGIN_YARDS = 220
 TrackerDock.NEARBY_PICKUP_OVERLAP_RADIUS_YARDS = 260
 TrackerDock.NEARBY_PICKUP_RELATED_MAX_YARDS = 450
 TrackerDock.MAX_NEARBY_AREA_PICKUPS = 2
-TrackerDock.MEDIUM_TERM_PICKUP_MAX_YARDS = 2200
+TrackerDock.MEDIUM_TERM_PICKUP_MAX_YARDS = 1500
+TrackerDock.MEDIUM_TERM_CLOSE_PLAYER_YARDS = 220
+TrackerDock.MEDIUM_TERM_CLOSE_PRIMARY_YARDS = 180
+TrackerDock.MEDIUM_TERM_MIN_HEADING_COS = 0.38
 TrackerDock.MEDIUM_TERM_PICKUP_MAX_SCAN = 10
 TrackerDock.SPINNER_TRACK_PATH = "Interface\\AddOns\\ChronoRoute\\Assets\\SpinnerTrack.tga"
 TrackerDock.SPINNER_ARC_PATH = "Interface\\AddOns\\ChronoRoute\\Assets\\SpinnerArc.tga"
@@ -1947,6 +1950,7 @@ local function BuildWalkOnlySnapshot(snapshot)
     copy.knownFlightNodes = {}
     copy.classFile = nil
     copy._walkOnly = true
+    copy._liveUiFast = true
     return copy
 end
 
@@ -1980,6 +1984,66 @@ local function IsPickupReadyForDisplay(node, qID, rec, collapsed, snapshot)
         end
     end
     return true
+end
+
+local function ResolveConsistent2DVectorYards(fromPos, toPos)
+    if not fromPos or not toPos then return nil, nil, nil, nil end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    if net and type(net.ToWorldPos) == "function" then
+        local wa = net:ToWorldPos(fromPos)
+        local wb = net:ToWorldPos(toPos)
+        if wa and wb and wa._isWorld == true and wb._isWorld == true
+            and (wa.instanceID or 1) == (wb.instanceID or 1)
+            and type(wa.x) == "number" and type(wa.y) == "number"
+            and type(wb.x) == "number" and type(wb.y) == "number"
+        then
+            local dx = wb.x - wa.x
+            local dy = wb.y - wa.y
+            return dx, dy, math.sqrt(dx * dx + dy * dy), "world"
+        end
+    end
+    if fromPos.uiMapID and toPos.uiMapID and fromPos.uiMapID == toPos.uiMapID then
+        local ax = fromPos.mapX or (fromPos.coordSpace == "map" and fromPos.x)
+        local ay = fromPos.mapY or (fromPos.coordSpace == "map" and fromPos.y)
+        local bx = toPos.mapX or (toPos.coordSpace == "map" and toPos.x)
+        local by = toPos.mapY or (toPos.coordSpace == "map" and toPos.y)
+        if type(ax) == "number" and type(ay) == "number" and type(bx) == "number" and type(by) == "number" then
+            local dx = (bx - ax) * 40
+            local dy = (by - ay) * 40
+            return dx, dy, math.sqrt(dx * dx + dy * dy), "map"
+        end
+    end
+    return nil, nil, nil, nil
+end
+
+local function ResolvePrimaryTargetLoc(first, playerPos, primaryArea, guidance, getLiveSpawnFn)
+    if not first then return nil end
+    local firstLoc = first.locations and first.locations[1]
+    if playerPos and type(first.locations) == "table" and #first.locations > 1 then
+        local bestD = firstLoc and LocDistYards(playerPos, firstLoc) or math.huge
+        for i = 2, #first.locations do
+            local candL = first.locations[i]
+            local d = candL and LocDistYards(playerPos, candL) or math.huge
+            if d < bestD then
+                bestD = d
+                firstLoc = candL
+            end
+        end
+    end
+    if first.kind == "objective" then
+        if playerPos and guidance and guidance.FindNearestLiveSpawn and playerPos.uiMapID and getLiveSpawnFn then
+            local liveLoc, liveDist = getLiveSpawnFn(first)
+            if liveLoc and type(liveDist) == "number" and liveDist < math.huge then
+                if not firstLoc or liveDist + 15 < LocDistYards(playerPos, firstLoc) then
+                    return liveLoc
+                end
+            end
+        end
+        if primaryArea and primaryArea.center then
+            return primaryArea.center
+        end
+    end
+    return firstLoc
 end
 
 function TrackerDock:CollectNearbyAreaPickups(plan, snapshot, areaRes, objectiveAreas)
@@ -2080,6 +2144,11 @@ function TrackerDock:CollectNearbyAreaPickups(plan, snapshot, areaRes, objective
 
     local oracle = CR.Navigation and CR.Navigation.TravelOracle
     local walkSnap = BuildWalkOnlySnapshot(snapshot)
+    local primaryArea = objectiveAreas and objectiveAreas[1] or nil
+    local primaryLoc = ResolvePrimaryTargetLoc(first, playerPos, primaryArea, guidance, nil)
+    local pdx, pdy, dPrimary, pMode = ResolveConsistent2DVectorYards(playerPos, primaryLoc)
+    local closePlayerMax = self.MEDIUM_TERM_CLOSE_PLAYER_YARDS or 220
+    local minHeadingCos = self.MEDIUM_TERM_MIN_HEADING_COS or 0.38
     local matches = {}
     for _, cand in ipairs(candNodes) do
         local loc = cand.locations[1]
@@ -2123,10 +2192,24 @@ function TrackerDock:CollectNearbyAreaPickups(plan, snapshot, areaRes, objective
         end
 
         if inArea or isRelated then
-            local estSec = (playerPos and oracle and oracle.EstimateTravelSeconds)
+            local headingOk = true
+            if not playerInArea and dPrimary and dPrimary >= 85 and playerPos then
+                local dToPlayer = LocDistYards(playerPos, loc)
+                local dToFirst = MinLocToListDist(loc, first.locations)
+                local cdx, cdy, dCand, cMode = ResolveConsistent2DVectorYards(playerPos, loc)
+                local cosTheta = nil
+                if pMode and cMode and pMode == cMode and dCand and dCand > 1e-3 then
+                    cosTheta = (pdx * cdx + pdy * cdy) / (dPrimary * dCand)
+                end
+                local effToPlayer = (type(dCand) == "number" and dCand < math.huge) and math.min(dToPlayer, dCand) or dToPlayer
+                if effToPlayer > closePlayerMax and dToFirst > 240 and (cosTheta == nil or cosTheta < minHeadingCos) then
+                    headingOk = false
+                end
+            end
+            local estSec = headingOk and (playerPos and oracle and oracle.EstimateTravelSeconds)
                 and oracle:EstimateTravelSeconds(playerPos, loc, walkSnap)
                 or nil
-            if type(estSec) ~= "number" or estSec <= 120 then
+            if headingOk and (type(estSec) ~= "number" or estSec <= 120) then
                 local sortDist = (playerPos and LocDistYards(playerPos, loc)) or MinLocToListDist(loc, first.locations)
                 local giverName = (loc and QueryEntityName(loc.npcID, cand.objectiveKind)) or nil
                 matches[#matches + 1] = {
@@ -2218,7 +2301,7 @@ local function IsTurninReadyForCorridor(cand, qID, rec, activeQuests, collapsed,
     return false
 end
 
-function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
+function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas, areaRes)
     local nodes = plan and plan.orderedNodes
     local first = nodes and nodes[1]
     if not first or (first.kind ~= "objective" and first.kind ~= "pickup" and first.kind ~= "turnin") or not first.questID then
@@ -2226,6 +2309,11 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
     end
     local logFull = snapshot and type(snapshot.questLogCount) == "number" and type(snapshot.questLogCap) == "number"
         and snapshot.questLogCount >= snapshot.questLogCap
+    local effAreaRes = areaRes
+    if effAreaRes == nil and CR._lastPickupScanPlan == plan and CR._lastPickupScanFirstId == first.id then
+        effAreaRes = CR.lastAreaRes
+    end
+    local isSuppressedInArea = (effAreaRes ~= nil and effAreaRes.suppress == true)
 
     local playerPos = snapshot and snapshot.position
     local skipRev = (CR.Config and CR.Config._skipRevision) or 0
@@ -2240,6 +2328,7 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
             and mc.plan == plan
             and mc.firstId == first.id
             and mc.areas == objectiveAreas
+            and mc.suppressed == isSuppressedInArea
             and mc.skipRev == skipRev
             and mc.qLogCount == qLogCount
             and mc.pxB == pxB and mc.pyB == pyB
@@ -2262,7 +2351,10 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
     local walkSnap = BuildWalkOnlySnapshot(snapshot)
     local guidance = CR.Navigation and CR.Navigation.ObjectiveAreaGuidance
     local maxScan = math.min(#nodes, self.MEDIUM_TERM_PICKUP_MAX_SCAN or 10)
-    local maxDist = self.MEDIUM_TERM_PICKUP_MAX_YARDS or 2200
+    local maxDist = self.MEDIUM_TERM_PICKUP_MAX_YARDS or 1500
+    local closePlayerMax = self.MEDIUM_TERM_CLOSE_PLAYER_YARDS or 220
+    local closePrimaryMax = self.MEDIUM_TERM_CLOSE_PRIMARY_YARDS or 180
+    local minHeadingCos = self.MEDIUM_TERM_MIN_HEADING_COS or 0.38
     local primaryArea = objectiveAreas and objectiveAreas[1] or nil
     local function isOverlappingCurrentArea(candLoc)
         if not candLoc or not primaryArea or primaryArea.isFocalPOI then return false end
@@ -2285,6 +2377,10 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
         end
         return nil, nil
     end
+
+    local primaryLoc = ResolvePrimaryTargetLoc(first, playerPos, primaryArea, guidance, getNearestLiveSpawnCached)
+    local pdx, pdy, dPrimary, pMode = ResolveConsistent2DVectorYards(playerPos, primaryLoc)
+    local hasPrimaryHeading = (not isSuppressedInArea) and (pMode ~= nil) and (dPrimary ~= nil) and (dPrimary >= 85)
 
     local nextPlannedObj, nextPlannedObjIdx, nextObjLoc, tPlayerToNextObj = nil, nil, nil, nil
     if playerPos then
@@ -2431,11 +2527,43 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
         local dMin = math.min(dPlayer, dFirst)
         if dMin > maxDist then return end
 
+        local dToPrimary = primaryLoc and LocDistYards(loc, primaryLoc) or dFirst
+        local cosTheta = nil
+        local isCloseByGeom = false
+        local isSameDirection = false
+        local closePlayer = (playerPos ~= nil and dPlayer <= closePlayerMax)
+        local closePrimary = (playerPos ~= nil and dToPrimary <= closePrimaryMax and (not dPrimary or dPlayer <= (dPrimary + 160)))
+        if hasPrimaryHeading then
+            local cdx, cdy, dCand, cMode = ResolveConsistent2DVectorYards(playerPos, loc)
+            if type(dCand) == "number" and dCand < math.huge then
+                if math.min(dPlayer, dCand) <= closePlayerMax then
+                    closePlayer = true
+                end
+            end
+            if cMode == pMode and dCand and dCand > 1e-3 then
+                cosTheta = (pdx * cdx + pdy * cdy) / (dPrimary * dCand)
+            end
+            isCloseByGeom = closePlayer or closePrimary
+            isSameDirection = (cosTheta ~= nil) and (cosTheta >= minHeadingCos)
+            if not isCloseByGeom and not isSameDirection then
+                return
+            end
+        end
+
         local estSec = (oracle and playerPos and oracle.EstimateTravelSeconds)
             and oracle:EstimateTravelSeconds(playerPos, loc, walkSnap)
             or nil
         local maxEstSec = (cand.kind == "objective") and 360 or 240
         if estSec and estSec > maxEstSec then return end
+        if hasPrimaryHeading and not isSameDirection and closePlayer and not closePrimary and estSec and estSec > 48 then
+            return
+        end
+
+        local headingPen = 0
+        if hasPrimaryHeading and cosTheta ~= nil then
+            local penWeight = (closePlayer or closePrimary) and 9 or 45
+            headingPen = math.max(0, 1 - cosTheta) * penWeight
+        end
 
         local baseSec = estSec or (((playerPos and dPlayer < math.huge) and dPlayer or dMin) / 11.2)
         if cand.kind == "objective" and first.kind == "objective" and baseSec <= 15 then
@@ -2471,12 +2599,12 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
 
         local score
         if cand.kind == "turnin" then
-            score = baseSec + math.min(math.max(0, orderIdx - 2), 4) * 2 - 8
+            score = baseSec + math.min(math.max(0, orderIdx - 2), 4) * 2 - 8 + headingPen
         elseif cand.kind == "objective" then
             local longPen = (baseSec > 240) and 18 or 0
-            score = baseSec + math.max(0, orderIdx - 2) * 2.5 + longPen
+            score = baseSec + math.max(0, orderIdx - 2) * 2.5 + longPen + headingPen
         else
-            score = baseSec + math.max(0, orderIdx - 2) * 3 + corridorPen
+            score = baseSec + math.max(0, orderIdx - 2) * 3 + corridorPen + headingPen
         end
         if score < bestScore then
             bestScore = score
@@ -2521,7 +2649,7 @@ function TrackerDock:FindMediumTermPickup(plan, snapshot, objectiveAreas)
         end
     end
     if nowT > 0 then
-        self._mediumTermCache = { at = nowT, plan = plan, firstId = first.id, areas = objectiveAreas, skipRev = skipRev, qLogCount = qLogCount, pxB = pxB, pyB = pyB, result = bestCandidate or false }
+        self._mediumTermCache = { at = nowT, plan = plan, firstId = first.id, areas = objectiveAreas, suppressed = isSuppressedInArea, skipRev = skipRev, qLogCount = qLogCount, pxB = pxB, pyB = pyB, result = bestCandidate or false }
     end
     return bestCandidate
 end
@@ -2629,7 +2757,7 @@ function TrackerDock:BuildAreaGroupDisplay(plan, snapshot, areaRes, nearbyPickup
     if mediumTermPickup == false then
         mediumTermPickup = nil
     elseif not nearbyPickups and mediumTermPickup == nil then
-        mediumTermPickup = self:FindMediumTermPickup(plan, snapshot, areas)
+        mediumTermPickup = self:FindMediumTermPickup(plan, snapshot, areas, areaRes)
     end
 
     local detailLines = {}
@@ -2694,7 +2822,7 @@ function TrackerDock:BuildTrackerObjectiveDetails(first, plan, snapshot, areaRes
     if mediumTermPickup == false then
         mediumTermPickup = nil
     elseif not nearbyPickups and mediumTermPickup == nil then
-        mediumTermPickup = self:FindMediumTermPickup(plan, snapshot, areas)
+        mediumTermPickup = self:FindMediumTermPickup(plan, snapshot, areas, areaRes)
     end
 
     local lines = {}
@@ -2764,7 +2892,7 @@ function TrackerDock:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nea
     if mediumTermPickup == false then
         mediumTermPickup = nil
     elseif not nearbyPickups and mediumTermPickup == nil then
-        mediumTermPickup = self:FindMediumTermPickup(plan, snapshot, areas)
+        mediumTermPickup = self:FindMediumTermPickup(plan, snapshot, areas, areaRes)
     end
     local overlayLine = self:FormatOverlayArrowLine(nearbyPickups, mediumTermPickup)
 

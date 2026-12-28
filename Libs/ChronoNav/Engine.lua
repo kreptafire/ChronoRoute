@@ -783,7 +783,7 @@ local function ensureWallVerts(tile, work)
     local xMin, xMax = tile.xMin + 0.6, tile.xMin + TILE_SIZE - 0.6
     local yMin, yMax = tile.yMin + 0.6, tile.yMin + TILE_SIZE - 0.6
     for pi = 1, tile.np do
-        if work and pi % 1024 == 0 then work() end
+        if work and pi % 256 == 0 then work() end
         local st = pStart[pi]
         local k = pCount[pi]
         local hasWall = false
@@ -857,7 +857,7 @@ local function getSharedPortal(tile, polyA, polyB)
 end
 
 -- Loop-safe Simple Stupid Funnel (Mikko Mononen) with centered doorways & APR-style road corridor clamping
-local function funnelSmooth(tile, polyPath, sx, sy, sz, gx, gy, gz, weights)
+local function funnelSmooth(tile, polyPath, sx, sy, sz, gx, gy, gz, weights, work)
     local out = { { x = sx, y = sy, z = sz, mode = "walk" } }
     local nPolys = #polyPath
     if nPolys <= 1 then
@@ -867,13 +867,14 @@ local function funnelSmooth(tile, polyPath, sx, sy, sz, gx, gy, gz, weights)
         return out
     end
 
-    local wallVert = ensureWallVerts(tile)
+    local wallVert = ensureWallVerts(tile, work)
     local pArea = tile.pArea
     local clampRoads = weights and pArea and ((weights[AREA_ROAD] or 1.0) < (weights[AREA_GROUND] or 1.0) * 0.90)
     local plx, ply, plz, prx, pry, prz, plvi, prvi = {}, {}, {}, {}, {}, {}, {}, {}
     local pn = 1
     plx[1], ply[1], plz[1], prx[1], pry[1], prz[1] = sx, sy, sz, sx, sy, sz
     for i = 1, nPolys - 1 do
+        if work and i % 48 == 0 then work() end
         pn = pn + 1
         local pA, pB = polyPath[i], polyPath[i + 1]
         local lx, ly, lz, rx, ry, rz, lvi, rvi = getSharedPortal(tile, pA, pB)
@@ -948,6 +949,7 @@ local function funnelSmooth(tile, polyPath, sx, sy, sz, gx, gy, gz, weights)
     local i = 2
     while i <= pn and steps < maxSteps do
         steps = steps + 1
+        if work and steps % 48 == 0 then work() end
         local crx, cry, crz = prx[i], pry[i], prz[i]
         local clx, cly, clz = plx[i], ply[i], plz[i]
         local jumped = false
@@ -1450,7 +1452,7 @@ local function getRefinedLeg(mapId, tile, pA, pB, weightsKey, weights, minW, ptA
     end
     local polyPath, _, exp = localAStar(tile, pA, pB, weights, minW, work, nil, ptA.x, ptA.y, ptA.z, ptB.x, ptB.y, ptB.z, avoidHubs)
     if not polyPath then return nil, exp, false end
-    local pts = funnelSmooth(tile, polyPath, ptA.x, ptA.y, ptA.z, ptB.x, ptB.y, ptB.z, weights)
+    local pts = funnelSmooth(tile, polyPath, ptA.x, ptA.y, ptA.z, ptB.x, ptB.y, ptB.z, weights, work)
     corridorSerial = corridorSerial + 1
     corridorCache[ck] = { pts = pts, exp = exp, _stamp = corridorSerial }
     corridorOrder[#corridorOrder + 1] = ck
@@ -1872,8 +1874,8 @@ local function snapEndpointToMainComp(world, tile, tk, tx, ty, x, y, z, hier, ma
     return bestTile, bestTk, bestPoly, nx, ny, nz
 end
 
-local function finishSameTile(tile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, polyPath, cost, exp, weights)
-    local path = funnelSmooth(tile, polyPath, sx, sy, sz, gx, gy, gz, weights)
+local function finishSameTile(tile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, polyPath, cost, exp, weights, work)
+    local path = funnelSmooth(tile, polyPath, sx, sy, sz, gx, gy, gz, weights, work)
     local yards = 0
     for i = 2, #path do
         local a, b = path[i - 1], path[i]
@@ -2208,12 +2210,12 @@ function ChronoNav.Route(world, from, to, options, work)
                     gx, gy = bestLayer.cpx, bestLayer.cpy
                     gz = interpPolyZ(gTile, gPoly, gx, gy)
                 end
-                return finishSameTile(sTile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, bestPath, bestLayerCost, totalExp, weights)
+                return finishSameTile(sTile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, bestPath, bestLayerCost, totalExp, weights, work)
             end
         end
         local polyPath, cost, exp = localAStar(sTile, sPoly, gPoly, weights, minW, work, nil, sx, sy, sz, gx, gy, gz, avoidHubs)
         if polyPath then
-            return finishSameTile(sTile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, polyPath, cost, exp, weights)
+            return finishSameTile(sTile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, polyPath, cost, exp, weights, work)
         end
         if not hier and ChronoNav.HasMapData(world) then
             hier = ChronoNav.GetHierarchy(world, work)
@@ -2230,7 +2232,7 @@ function ChronoNav.Route(world, from, to, options, work)
                 exp = exp + exp2
                 if polyPath then
                     sx, sy, sz, gx, gy, gz = nsx, nsy, nsz, ngx, ngy, ngz
-                    return finishSameTile(sTile, rs, rg, sx, sy, sz, gx, gy, gz, polyPath, cost, exp, weights)
+                    return finishSameTile(sTile, rs, rg, sx, sy, sz, gx, gy, gz, polyPath, cost, exp, weights, work)
                 end
             end
             return { state = "no_path", stats = { expansions = exp } }
@@ -2382,7 +2384,7 @@ function ChronoNav.Route(world, from, to, options, work)
             if sTk == gTk then
                 local polyPath, cost, exp = localAStar(sTile, sPoly, gPoly, weights, minW, work, nil, sx, sy, sz, gx, gy, gz, avoidHubs)
                 if polyPath then
-                    return finishSameTile(sTile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, polyPath, cost, sExp + gExp + exp, weights)
+                    return finishSameTile(sTile, sPoly, gPoly, sx, sy, sz, gx, gy, gz, polyPath, cost, sExp + gExp + exp, weights, work)
                 end
             end
             if next(sCosts) and next(gCosts) then
@@ -2413,6 +2415,7 @@ function ChronoNav.Route(world, from, to, options, work)
     end
 
     local firstP = chain[1]
+    if work then work() end
     local pts0, exp0 = getRefinedLeg(world, sTile, sPoly, pPoly[firstP], weightsKey, weights, minW,
         { x = sx, y = sy, z = sz }, { x = px[firstP], y = py[firstP], z = pz[firstP] }, work, avoidHubs)
     localExp = localExp + exp0
@@ -2425,6 +2428,7 @@ function ChronoNav.Route(world, from, to, options, work)
                 out[#out + 1] = { x = px[a], y = py[a], z = pz[a], mode = "lift" }
                 out[#out + 1] = { x = px[b], y = py[b], z = pz[b], mode = "lift" }
             else
+                if work then work() end
                 local legTile = ChronoNav.GetTile(world, pTx[a], pTy[a], work)
                 if legTile then
                     tilesCrossed = tilesCrossed + 1
@@ -2440,6 +2444,7 @@ function ChronoNav.Route(world, from, to, options, work)
 
     local lastP = chain[#chain]
     if sTk ~= gTk then tilesCrossed = tilesCrossed + 1 end
+    if work then work() end
     local ptsN, expN = getRefinedLeg(world, gTile, pPoly[lastP], gPoly, weightsKey, weights, minW,
         { x = px[lastP], y = py[lastP], z = pz[lastP] }, { x = gx, y = gy, z = gz }, work, avoidHubs)
     localExp = localExp + expN

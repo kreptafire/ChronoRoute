@@ -1268,7 +1268,7 @@ function TerrainPathfinder:StepActiveJob(budgetMs)
                     local cb, destKeyRef = job.onReady, job.destKey
                     if CR.BackgroundScheduler and CR.BackgroundScheduler._onUpdateActive
                         and _G.C_Timer and type(_G.C_Timer.After) == "function"
-                        and (ClockMs() - sliceStartMs) >= 1.0
+                        and (ClockMs() - sliceStartMs) >= 0.55
                     then
                         _G.C_Timer.After(0, function()
                             if self.activeDestKey == destKeyRef and self.activePath == norm then
@@ -1868,7 +1868,9 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
     local sliceBudget = budgetMs or self.BRANCH_BUDGET_MS
     local sliceStartMs = ClockMs()
     local sliceDeadline = sliceStartMs + sliceBudget
-    local maxJobsPerSlice = 3
+    local mapSurfaceOpen = (_G.WorldMapFrame and _G.WorldMapFrame.IsShown and _G.WorldMapFrame:IsShown() == true)
+        or (_G.BattlefieldMapFrame and _G.BattlefieldMapFrame.IsShown and _G.BattlefieldMapFrame:IsShown() == true)
+    local maxJobsPerSlice = mapSurfaceOpen and 1 or 2
     local jobsDone = 0
     local prof = CR.Profiler
 
@@ -2143,7 +2145,7 @@ function TerrainPathfinder:StepBranchJob(budgetMs)
                             local cb, areaRef, isOv, cKey = job.onReady, job.area, job.isOverlay, job.cacheKey
                             if CR.BackgroundScheduler and CR.BackgroundScheduler._onUpdateActive
                                 and _G.C_Timer and type(_G.C_Timer.After) == "function"
-                                and (ClockMs() - sliceStartMs) >= 1.0
+                                and (ClockMs() - sliceStartMs) >= 0.55
                             then
                                 _G.C_Timer.After(0, function()
                                     if (not isOv) or self.activeOverlayDestKey == cKey then

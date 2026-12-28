@@ -156,19 +156,23 @@ function MapLines:EndBatch(deferIfBusy)
     end
 end
 
-function MapLines:RequestRefresh()
+function MapLines:RequestRefresh(coalesceDelay)
     if (self._batchDepth or 0) > 0 then
         self:RefreshNow()
         return
     end
+    local delay = (type(coalesceDelay) == "number" and coalesceDelay > 0) and coalesceDelay or 0
     local sched = CR.BackgroundScheduler
-    if sched and sched._onUpdateActive == true and _G.C_Timer and type(_G.C_Timer.After) == "function" then
-        if self._deferredRefreshPending then
-            return
-        end
-        if self._lastExecutedFrameSeq ~= nil and sched.frameSeq ~= nil and self._lastExecutedFrameSeq == sched.frameSeq then
+    if _G.C_Timer and type(_G.C_Timer.After) == "function" then
+        local busyFrame = sched and sched._onUpdateActive == true and sched.frameSeq ~= nil
+            and ((self._lastExecutedFrameSeq ~= nil and self._lastExecutedFrameSeq == sched.frameSeq)
+                or (sched.usedFrameSeq ~= nil and sched.usedFrameSeq == sched.frameSeq))
+        if delay > 0 or busyFrame then
+            if self._deferredRefreshPending then
+                return
+            end
             self._deferredRefreshPending = true
-            _G.C_Timer.After(0, function()
+            _G.C_Timer.After(delay, function()
                 self._deferredRefreshPending = nil
                 self:RefreshNow()
             end)
@@ -382,12 +386,14 @@ function MapLines:SetObjectiveAreas(areas, skipRefresh)
         end
     end
     self._revision = (self._revision or 0) + 1
+    self._areasRev = (self._areasRev or 0) + 1
     self._lastRefreshKey = nil
     self._liveMainSeg = nil
     self._liveOverlaySeg = nil
     self._wmRenderState = nil
     self._bfmRenderState = nil
     self._staticAreaKeys = {}
+    self._staticAreaStates = nil
     if not self.objectiveAreas then
         self:HideAreaTooltip()
     end
@@ -423,6 +429,7 @@ function MapLines:SetOverlayRoute(points, marker, styleKind, skipRefresh, overla
         self:HidePool(self.minimapOverlayFillPool)
     end
     self._revision = (self._revision or 0) + 1
+    self._overlayAreaRev = (self._overlayAreaRev or 0) + 1
     self._lastRefreshKey = nil
     self._liveOverlaySeg = nil
     self._staticOverlayAreaStates = nil
@@ -452,7 +459,7 @@ function MapLines:SetPreviewLegs(legs, skipRefresh)
     end
     self._lastRefreshKey = nil
     if not skipRefresh then
-        self:RequestRefresh()
+        self:RequestRefresh(0.10)
     end
 end
 
@@ -491,6 +498,7 @@ function MapLines:ClearOverlayRoute(skipRefresh)
     if self.battlefieldOverlayMarker and self.battlefieldOverlayMarker.Hide then self.battlefieldOverlayMarker:Hide() end
     if self.minimapOverlayMarker and self.minimapOverlayMarker.Hide then self.minimapOverlayMarker:Hide() end
     self._liveOverlaySeg = nil
+    self._overlayAreaRev = (self._overlayAreaRev or 0) + 1
     self._staticOverlayAreaStates = nil
     if had then
         self._revision = (self._revision or 0) + 1
@@ -526,6 +534,10 @@ function MapLines:Clear()
     self._wmRenderState = nil
     self._bfmRenderState = nil
     self._staticAreaKeys = {}
+    self._areasRev = (self._areasRev or 0) + 1
+    self._overlayAreaRev = (self._overlayAreaRev or 0) + 1
+    self._staticAreaStates = nil
+    self._staticOverlayAreaStates = nil
     self._staticPreviewStates = nil
     self._lastStaticAreaRedraw = nil
     self._lastAreaSuppressed = nil
@@ -2288,7 +2300,7 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
     end
 
     if hasAreas and areaPool then
-        local rev = self._revision or 0
+        local rev = self._areasRev or 0
         local wQ = math.floor(w * 10 + 0.5)
         local hQ = math.floor(h * 10 + 0.5)
         local sQ = math.floor(scale * 100 + 0.5)
@@ -2460,21 +2472,20 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
         local pWQ = math.floor(w * 10 + 0.5)
         local pHQ = math.floor(h * 10 + 0.5)
         local pSQ = math.floor(scale * 100 + 0.5)
-        local rev = self._revision or 0
         local prevStates = self._staticPreviewStates
         if not prevStates then
             prevStates = {}
             self._staticPreviewStates = prevStates
         end
         local pSt = prevStates[lineField]
-        local prevCached = pSt and pSt.rev == rev and pSt.pRev == pRev and pSt.hasPrev == hasPrev
+        local prevCached = pSt and pSt.pRev == pRev and pSt.hasPrev == hasPrev
             and pSt.mapID == mapID and pSt.wQ == pWQ and pSt.hQ == pHQ and pSt.sQ == pSQ
         if not prevCached then
             if not pSt then
                 pSt = {}
                 prevStates[lineField] = pSt
             end
-            pSt.rev, pSt.pRev, pSt.hasPrev, pSt.mapID, pSt.wQ, pSt.hQ, pSt.sQ = rev, pRev, hasPrev, mapID, pWQ, pHQ, pSQ
+            pSt.pRev, pSt.hasPrev, pSt.mapID, pSt.wQ, pSt.hQ, pSt.sQ = pRev, hasPrev, mapID, pWQ, pHQ, pSQ
             local usedPrev = 0
             if hasPrev then
                 local prevThick = thickness * 0.68
@@ -2539,7 +2550,7 @@ function MapLines:UpdateMapSurface(mapFrame, lineField, pool, areaPool, fillPool
     if overlayAreaPool then
         local ovArea = self.overlayArea
         if ovArea and not ovArea.isFocalPOI and type(ovArea.outline) == "table" and #ovArea.outline >= 3 then
-            local ovRev = self._revision or 0
+            local ovRev = self._overlayAreaRev or 0
             local ovWQ = math.floor(w * 10 + 0.5)
             local ovHQ = math.floor(h * 10 + 0.5)
             local ovSQ = math.floor(scale * 100 + 0.5)

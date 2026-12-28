@@ -748,6 +748,71 @@ function EventBus:TrySwitchToEnteredQuestArea(plan, snap, areaRes)
     return true
 end
 
+function EventBus:ApplyAreaSuppressFlip(plan, snap, areaRes, nextSuppress)
+    local first = plan and plan.orderedNodes and plan.orderedNodes[1]
+    local ml = CR.Navigation and CR.Navigation.MapLines
+    local arr = CR.Navigation and CR.Navigation.Arrow
+    local td = CR.UI and CR.UI.TrackerDock
+    if not plan or not snap or not first or not ml or not arr or not arr.target then
+        return false
+    end
+    if ml.isTravelPhase == true or self._lastSteerKey == nil then
+        return false
+    end
+    if nextSuppress == false and (type(ml.rawPoints) ~= "table" or #ml.rawPoints < 2 or not arr.target.pos) then
+        return false
+    end
+    CR.lastAreaRes = areaRes
+    ml.suppressed = (nextSuppress == true)
+    ml._lastAreaSuppressed = (nextSuppress == true)
+    ml._lastAreaEvalRev = (ml._revision or 0)
+    ml._lastRefreshKey = nil
+    if snap.position then
+        ml._lastAreaEvalX = snap.position.x
+        ml._lastAreaEvalY = snap.position.y
+    end
+    if ml.RequestRefresh then
+        ml:RequestRefresh()
+    end
+    arr.target.suppressed = (nextSuppress == true)
+    arr._lastAreaSuppressed = (nextSuppress == true)
+    if arr.UpdateLabels and td and td.BuildArrowObjectiveText and first.kind == "objective" then
+        local passNearby, passMedium = nil, nil
+        if CR._lastPickupScanPlan == plan and CR._lastPickupScanFirstId == first.id then
+            passNearby = CR.lastNearbyPickups or false
+            passMedium = CR.lastMediumTermPickup or false
+        end
+        local aTitle, aSub, aInArea = td:BuildArrowObjectiveText(first, plan, snap, areaRes, passNearby, passMedium)
+        if aTitle then
+            arr:UpdateLabels(aTitle, aSub, aInArea)
+        end
+    end
+    if td and td.RefreshObjectiveDetailsOnly then
+        td:RefreshObjectiveDetailsOnly(plan, snap)
+    end
+    if CR.Automation and CR.Automation.RouteQuestTracker and CR.Automation.RouteQuestTracker.UpdateActiveHighlights then
+        CR.Automation.RouteQuestTracker:UpdateActiveHighlights(plan, snap)
+    end
+    if nextSuppress == false and snap.position and CR.Navigation and CR.Navigation.TerrainPathfinder
+        and CR.Navigation.TerrainPathfinder.CheckOffPath and _G.C_Timer and type(_G.C_Timer.After) == "function"
+    then
+        local posRef = snap.position
+        local snapRef = snap
+        local keyRef = self._lastSteerKey
+        _G.C_Timer.After(0, function()
+            if EventBus._lastSteerKey == keyRef and CR.Navigation and CR.Navigation.TerrainPathfinder
+                and CR.Navigation.TerrainPathfinder.CheckOffPath
+            then
+                CR.Navigation.TerrainPathfinder:CheckOffPath(posRef, snapRef)
+            end
+        end)
+    end
+    if CR.Profiler and CR.Profiler.IncCounter then
+        CR.Profiler:IncCounter("eventbus.areaSuppressFlipFast")
+    end
+    return true
+end
+
 function EventBus:SyncLiveAreaOverlap(pos, opts)
     local prof = CR.Profiler
     local t0, m0 = prof and prof:Begin("EventBus:SyncLiveAreaOverlap")
@@ -805,7 +870,9 @@ function EventBus:SyncLiveAreaOverlap(pos, opts)
         if prevSuppress ~= nil and prevSuppress ~= nextSuppress then
             self._lastOverlapPlan = plan
             self._lastOverlapGroupSig = ComputeOverlapGroupSignature(plan, snap, areaRes)
-            self:DispatchPlan(plan, snap, { skipWatchSync = true, reason = "area_suppress_flip" })
+            if not self:ApplyAreaSuppressFlip(plan, snap, areaRes, nextSuppress) then
+                self:DispatchPlan(plan, snap, { skipWatchSync = true, reason = "area_suppress_flip" })
+            end
             return finishSync(true)
         end
     end
@@ -827,6 +894,7 @@ function EventBus:SyncLiveAreaOverlap(pos, opts)
             self._lastAreaRerankAt = nowRR
             CR.Navigation.MapLines._lastRefreshKey = nil
             CR.Navigation.MapLines._staticAreaKeys = {}
+            CR.Navigation.MapLines._areasRev = (CR.Navigation.MapLines._areasRev or 0) + 1
             self._lastOverlapPlan = plan
             self._lastOverlapGroupSig = newSig
             self:DispatchPlan(plan, snap, { skipWatchSync = true, reason = "area_rerank" })
@@ -990,6 +1058,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                     if CR.Navigation.ObjectiveAreaGuidance:ReRankAreasForPlayer(areas, snapshot.position) and CR.Navigation.MapLines then
                         CR.Navigation.MapLines._lastRefreshKey = nil
                         CR.Navigation.MapLines._staticAreaKeys = {}
+                        CR.Navigation.MapLines._areasRev = (CR.Navigation.MapLines._areasRev or 0) + 1
                         CR.Navigation.MapLines._revision = (CR.Navigation.MapLines._revision or 0) + 1
                     end
                 end
@@ -1259,7 +1328,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 nearbyPickups = td:CollectNearbyAreaPickups(plan, snapshot, areaRes, objectiveAreas)
             end
             if (first.kind == "objective" or first.kind == "pickup" or first.kind == "turnin") and not nearbyPickups and td and td.FindMediumTermPickup then
-                mediumTermPickup = td:FindMediumTermPickup(plan, snapshot, objectiveAreas)
+                mediumTermPickup = td:FindMediumTermPickup(plan, snapshot, objectiveAreas, areaRes)
             end
             if first.kind == "objective" and td and td.BuildArrowObjectiveText then
                 local aTitle, aSub, aInArea = td:BuildArrowObjectiveText(first, plan, snapshot, areaRes, nearbyPickups or false, mediumTermPickup or false)
@@ -1663,6 +1732,9 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                             area._smartBranchPath = smartBranch
                             if CR.Navigation.MapLines then
                                 CR.Navigation.MapLines._revision = (CR.Navigation.MapLines._revision or 0) + 1
+                                if CR.Navigation.MapLines.RequestRefresh then
+                                    CR.Navigation.MapLines:RequestRefresh(0.10)
+                                end
                             end
                         end
                     )
@@ -1719,7 +1791,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                                         CR.lastNearbyPickups = nearbyPickups
                                     end
                                     local nextMtp = (not (nearbyPickups and nearbyPickups.primary))
-                                        and tdOver:FindMediumTermPickup(plan, snapshot, objectiveAreas)
+                                        and tdOver:FindMediumTermPickup(plan, snapshot, objectiveAreas, areaRes)
                                         or nil
                                     CR.lastMediumTermPickup = nextMtp
                                     local nextTarget = (nearbyPickups and nearbyPickups.primary) or nextMtp
