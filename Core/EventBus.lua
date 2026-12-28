@@ -26,13 +26,13 @@ local BackgroundScheduler = {
     HEADROOM_STABLE_FRAMES = 6,
     HEADROOM_VSYNC_FRAMES = 10,
     BUDGET_CAPS = {
-        solver = 1.6,
+        solver = 2.4,
         solver_boot = 3.2,
         terrain = 1.6,
         terrain_branch = 0.9,
     },
     HEADROOM_BUDGET_CAPS = {
-        solver = 2.2,
+        solver = 3.4,
         solver_boot = 4.0,
         terrain = 2.2,
         terrain_branch = 1.2,
@@ -223,6 +223,8 @@ local FORCE_REPLAN_REASONS = {
     slash_clear = true,
     manual_target = true,
     manual_yellow_priority = true,
+    class_quest_mode_focus = true,
+    prof_popup_focus = true,
     unpin_target = true,
     unpin_supertrack = true,
     clear_auto_priority = true,
@@ -898,6 +900,11 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
     end
     if prevPlanRef and prevPlanRef ~= plan and type(prevPlanRef) == "table" and prevPlanRef.collapsed ~= nil then
         prevPlanRef.collapsed = nil
+    end
+    if prevPlanRef and prevPlanRef ~= plan and not prevPlanRef._isJitHead and plan and plan._isJitHead then
+        self._preJitPlan = prevPlanRef
+    elseif plan and not plan._isJitHead then
+        self._preJitPlan = nil
     end
     CR.currentPlan = plan
     CR.lastSnapshot = snapshot
@@ -1912,7 +1919,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
     end
     CR.activeJourney = journey
     CR.activeLegIdx = activeLegIdx
-    if CR.Config and CR.Config.SaveCommittedPlan and plan and plan.modeSignature and not plan.noDungeonSelected then
+    if CR.Config and CR.Config.SaveCommittedPlan and plan and plan.modeSignature and not plan.noDungeonSelected and not plan._isJitHead then
         if self.ScheduleSessionSave then
             self:ScheduleSessionSave(1.5)
         elseif self.SaveSessionState then
@@ -1991,7 +1998,7 @@ function EventBus:SaveSessionState()
     local t0, m0 = prof and prof:Begin("EventBus:SaveSessionState")
     CR.Config:Init()
     local plan = CR.currentPlan
-    if plan and plan.modeSignature and not plan.noDungeonSelected and CR.Config.SaveCommittedPlan then
+    if plan and plan.modeSignature and not plan.noDungeonSelected and not plan._isJitHead and CR.Config.SaveCommittedPlan then
         CR.Config:SaveCommittedPlan(plan)
     end
     local oracle = CR.Navigation and CR.Navigation.TravelOracle
@@ -4975,6 +4982,7 @@ function EventBus:EnterAutoOffIdle(snapshot)
         orderedNodes = {},
         graph = self._cachedGraph,
     }
+    self._preJitPlan = nil
     CR.currentPlan = idlePlan
     if snapshot then CR.lastSnapshot = snapshot end
     if CR.UI and CR.UI.TrackerDock then
@@ -5096,7 +5104,8 @@ function CR:RunSolveNow(options)
     EventBus._pendingTurnedInQuests = nil
     if self.Solver.RouteSolver.StabilizePlan then
         local sz0, szm0 = prof and prof:Begin("RouteSolver:StabilizePlan")
-        local prevCommitted = self.currentPlan
+        local prevCommitted = (self.EventBus and self.EventBus._preJitPlan)
+            or ((self.currentPlan and not self.currentPlan._isJitHead) and self.currentPlan)
             or ((options and options.preservePlan) and self.Config and self.Config.GetCommittedPlan and self.Config:GetCommittedPlan())
             or nil
         plan = self.Solver.RouteSolver:StabilizePlan(prevCommitted, plan, collapsed, snapshot, {
@@ -5163,10 +5172,13 @@ function EventBus:PumpJob()
     end
     local sched = CR.BackgroundScheduler
     local isInitialBoot = (CR.currentPlan == nil)
+    local isUrgentInteractive = isInitialBoot
+        or (CR.currentPlan and CR.currentPlan._isJitHead == true)
+        or (self._pendingForceReplanRun == true)
     local inCombat = (_G.InCombatLockdown and _G.InCombatLockdown() == true) or false
-    local sliceKind = isInitialBoot and "solver_boot" or "solver"
+    local sliceKind = isUrgentInteractive and "solver_boot" or "solver"
     local reqBudget = CR.Config and CR.Config.Get and CR.Config:Get("solverBudgetMs") or 2.5
-    if isInitialBoot and not inCombat then
+    if isUrgentInteractive and not inCombat then
         reqBudget = math.max(reqBudget, 3.5)
     end
     local canRun, effBudget = true, reqBudget
@@ -5176,7 +5188,7 @@ function EventBus:PumpJob()
     if not canRun then
         if _G.C_Timer and _G.C_Timer.After then
             self._pumpJobRef = job
-            local nextDelay = (isInitialBoot and not inCombat and not (sched and sched.IsFrameSpiking and sched:IsFrameSpiking()))
+            local nextDelay = (isUrgentInteractive and not inCombat and not (sched and sched.IsFrameSpiking and sched:IsFrameSpiking()))
                 and 0
                 or ((sched and sched.GetNextDelay and sched:GetNextDelay()) or 0.032)
             _G.C_Timer.After(nextDelay, OnPumpTimer)
@@ -5245,7 +5257,9 @@ function EventBus:PumpJob()
                     FilterSkippedPlanNodes(plan, finalSkippedNodes, sq, finalSkippedActiveQuests)
                     if CR.Solver and CR.Solver.RouteSolver and CR.Solver.RouteSolver.StabilizePlan then
                         local sz0, szm0 = prof and prof:Begin("RouteSolver:StabilizePlan")
-                        local prevCommitted = CR.currentPlan or (CR.Config and CR.Config.GetCommittedPlan and CR.Config:GetCommittedPlan())
+                        local prevCommitted = self._preJitPlan
+                            or ((CR.currentPlan and not CR.currentPlan._isJitHead) and CR.currentPlan)
+                            or (CR.Config and CR.Config.GetCommittedPlan and CR.Config:GetCommittedPlan())
                         plan = CR.Solver.RouteSolver:StabilizePlan(prevCommitted, plan, readyCollapsed, readySnap, {
                             forceReplan = readyForceRun,
                             modeSignature = readyModeSig,
@@ -5312,7 +5326,7 @@ function EventBus:PumpJob()
         NotifyCalculatingProgress(true, pct, "Calculating")
         self._pumpJobRef = job
         local nextDelay
-        if isInitialBoot and not inCombat and not (sched and sched.IsFrameSpiking and sched:IsFrameSpiking()) then
+        if isUrgentInteractive and not inCombat and not (sched and sched.IsFrameSpiking and sched:IsFrameSpiking()) then
             nextDelay = 0
         else
             nextDelay = (sched and sched._onUpdateActive and sched.GetNextDelay and sched:GetNextDelay()) or 0
@@ -5994,7 +6008,7 @@ function EventBus:TryExecutePartialRecalc(reason, forceThisRun, snapshot, skippe
     local prevPlan = CR.currentPlan
     local graph = self._cachedGraph
     local rs = CR.Solver and CR.Solver.RouteSolver
-    if not prevPlan or not graph or not rs or type(rs.TryPartialRecalculate) ~= "function" then
+    if not prevPlan or prevPlan._isJitHead == true or not graph or not rs or type(rs.TryPartialRecalculate) ~= "function" then
         return nil
     end
     local cfg = self:BuildPartialRecalcConfig(snapshot)
@@ -6052,6 +6066,350 @@ FlushPostBootRefreshIfNeeded = function(eb, baseSnap)
     end
 end
 
+local JIT_QUEST_CLICK_REASONS = {
+    manual_yellow_priority = true,
+    manual_target = true,
+    class_quest_mode_focus = true,
+    prof_popup_focus = true,
+    slash_target = true,
+}
+
+local function JitNodeHasLocation(node)
+    return type(node) == "table" and type(node.locations) == "table" and #node.locations > 0
+end
+
+local function JitNodeMinDistSq(node, pos)
+    if not JitNodeHasLocation(node) or type(pos) ~= "table" then
+        return math.huge
+    end
+    local net = CR.Navigation and CR.Navigation.TravelNetwork
+    local best = math.huge
+    for _, loc in ipairs(node.locations) do
+        if type(loc) == "table" then
+            local d
+            if net and type(net.PlanarDistance) == "function" then
+                d = net:PlanarDistance(pos, loc)
+            elseif loc.uiMapID == pos.uiMapID and type(loc.x) == "number" and type(loc.y) == "number"
+                and type(pos.x) == "number" and type(pos.y) == "number"
+            then
+                local dx = loc.x - pos.x
+                local dy = loc.y - pos.y
+                d = math.sqrt(dx * dx + dy * dy)
+            end
+            if type(d) == "number" and d < best then
+                best = d
+            end
+        end
+    end
+    return best
+end
+
+function EventBus:ResolveImmediateQuestStep(questID, targetKind, snapshot, graph)
+    if type(questID) ~= "number" or questID <= 0 then return nil end
+    if type(snapshot) ~= "table" or type(graph) ~= "table" or type(graph.quests) ~= "table" or type(graph.nodes) ~= "table" then
+        return nil
+    end
+    if snapshot.isDeadOrGhost == true or snapshot.isDead == true or snapshot.isGhost == true then
+        return nil
+    end
+    local qMap = graph.quests
+    local nMap = graph.nodes
+    local activeMap = snapshot.activeQuests or {}
+    local compMap = snapshot.completedQuests or {}
+    local pPos = snapshot.position
+    local lc = CR.Graph and CR.Graph.LiveCollapse
+
+    local function resolveActive(qID, tKind)
+        local rec = qMap[qID]
+        local aq = activeMap[qID]
+        if not rec or not aq then return nil end
+        local skillOk = true
+        if lc and type(lc.IsFinisherSkillMet) == "function" then
+            skillOk = lc:IsFinisherSkillMet(rec, snapshot, aq) ~= false
+        end
+        local turninNode = nMap["turnin:" .. qID]
+        local turninOk = JitNodeHasLocation(turninNode)
+            and not turninNode.isMissingFinisher
+            and not (rec.hasMissingFinisher == true)
+        if aq.isComplete == true and skillOk then
+            if turninOk then
+                return { turninNode }, turninNode
+            end
+            return nil
+        end
+        local objNodes = {}
+        local seenIdx = {}
+        local recObjs = type(rec.objectives) == "table" and rec.objectives or {}
+        local aqObjs = type(aq.objectives) == "table" and aq.objectives or {}
+        local maxIdx = math.max(#recObjs, #aqObjs)
+        for idx = 1, maxIdx do
+            local ao = aqObjs[idx]
+            local isDone = (ao and ao.finished == true) or false
+            if not isDone then
+                local oNode = nMap["obj:" .. qID .. ":" .. idx]
+                if JitNodeHasLocation(oNode) then
+                    seenIdx[idx] = true
+                    objNodes[#objNodes + 1] = oNode
+                end
+            end
+        end
+        if #objNodes == 0 then
+            for idx = 1, 16 do
+                if not seenIdx[idx] then
+                    local oNode = nMap["obj:" .. qID .. ":" .. idx]
+                    if not oNode then break end
+                    local ao = aqObjs[idx]
+                    if not (ao and ao.finished == true) and JitNodeHasLocation(oNode) then
+                        objNodes[#objNodes + 1] = oNode
+                    end
+                end
+            end
+        end
+        if #objNodes > 1 and pPos then
+            table.sort(objNodes, function(a, b)
+                return JitNodeMinDistSq(a, pPos) < JitNodeMinDistSq(b, pPos)
+            end)
+        end
+        if tKind == "turnin" and #objNodes == 0 and turninOk then
+            return { turninNode }, turninNode
+        end
+        local head = {}
+        for i = 1, #objNodes do
+            head[#head + 1] = objNodes[i]
+        end
+        if turninOk then
+            head[#head + 1] = turninNode
+        end
+        if #head > 0 then
+            return head, head[1]
+        end
+        return nil
+    end
+
+    if activeMap[questID] then
+        return resolveActive(questID, targetKind)
+    end
+    if compMap[questID] then
+        return nil
+    end
+    local rootRec = qMap[questID]
+    if not rootRec then
+        return nil
+    end
+
+    -- Bounded BFS (<= 24 quests) for an active prerequisite or the deepest unmet prerequisite pickup.
+    local visited = { [questID] = true }
+    local queue = { { id = questID, depth = 0 } }
+    local qi = 1
+    local count = 1
+    local activeCandidate = nil
+    local deepestPickup = nil
+    local deepestDepth = -1
+
+    while qi <= #queue do
+        local item = queue[qi]
+        qi = qi + 1
+        local rec = qMap[item.id]
+        if rec then
+            local unmetPrereqs = {}
+            if type(rec.parentQuestID) == "number" and rec.parentQuestID > 0 then
+                unmetPrereqs[#unmetPrereqs + 1] = rec.parentQuestID
+            end
+            for _, preID in ipairs(rec.preQuestGroup or {}) do
+                if type(preID) == "number" and not compMap[preID] then
+                    unmetPrereqs[#unmetPrereqs + 1] = preID
+                end
+            end
+            local orList = rec.preQuestSingle
+            if type(orList) == "table" and #orList > 0 then
+                local anyDone = false
+                for _, preID in ipairs(orList) do
+                    if compMap[preID] then
+                        anyDone = true
+                        break
+                    end
+                end
+                if not anyDone then
+                    for _, preID in ipairs(orList) do
+                        if activeMap[preID] then
+                            unmetPrereqs[#unmetPrereqs + 1] = preID
+                            break
+                        end
+                    end
+                    if #unmetPrereqs == 0 or not activeMap[unmetPrereqs[#unmetPrereqs]] then
+                        unmetPrereqs[#unmetPrereqs + 1] = orList[1]
+                    end
+                end
+            end
+
+            local hasUnmetWithNode = false
+            for _, preID in ipairs(unmetPrereqs) do
+                if activeMap[preID] then
+                    activeCandidate = preID
+                    hasUnmetWithNode = true
+                    break
+                end
+                if not compMap[preID] and qMap[preID] and not visited[preID] and count < 24 then
+                    visited[preID] = true
+                    count = count + 1
+                    queue[#queue + 1] = { id = preID, depth = item.depth + 1 }
+                    hasUnmetWithNode = true
+                end
+            end
+            if activeCandidate then break end
+            if not hasUnmetWithNode then
+                local pNode = nMap["pickup:" .. item.id]
+                if JitNodeHasLocation(pNode) and item.depth > deepestDepth then
+                    deepestDepth = item.depth
+                    deepestPickup = item.id
+                end
+            end
+        end
+    end
+
+    if activeCandidate then
+        return resolveActive(activeCandidate, nil)
+    end
+    local targetID = deepestPickup
+    if not targetID then
+        local rootPickup = nMap["pickup:" .. questID]
+        if JitNodeHasLocation(rootPickup) then
+            targetID = questID
+        else
+            return nil
+        end
+    end
+    local pickupNode = nMap["pickup:" .. targetID]
+    if not JitNodeHasLocation(pickupNode) then
+        return nil
+    end
+    local head = { pickupNode }
+    local refPos = pickupNode.locations[1]
+    local targetRec = qMap[targetID]
+    local objNodes = {}
+    for idx = 1, math.max(1, #((targetRec and targetRec.objectives) or {})) do
+        local oNode = nMap["obj:" .. targetID .. ":" .. idx]
+        if JitNodeHasLocation(oNode) then
+            objNodes[#objNodes + 1] = oNode
+        end
+    end
+    if #objNodes > 1 and refPos then
+        table.sort(objNodes, function(a, b)
+            return JitNodeMinDistSq(a, refPos) < JitNodeMinDistSq(b, refPos)
+        end)
+    end
+    for i = 1, #objNodes do
+        head[#head + 1] = objNodes[i]
+    end
+    local turninNode = nMap["turnin:" .. targetID]
+    if JitNodeHasLocation(turninNode) and not turninNode.isMissingFinisher
+        and not (targetRec and targetRec.hasMissingFinisher == true)
+    then
+        head[#head + 1] = turninNode
+    end
+    return head, pickupNode
+end
+
+function EventBus:DispatchImmediateQuestHead(questID, opts)
+    if type(questID) ~= "number" or questID <= 0 then return false end
+    local graph = self._cachedGraph
+    if not graph or type(graph.quests) ~= "table" or type(graph.nodes) ~= "table" then
+        return false
+    end
+    local baseSnap = CR.lastSnapshot
+    if type(baseSnap) ~= "table" then
+        return false
+    end
+    local snap = {}
+    for k, v in pairs(baseSnap) do snap[k] = v end
+    local cap = CR.Compat and CR.Compat.CharacterAPI
+    if cap and type(cap.GetPosition) == "function" then
+        local livePos = cap:GetPosition()
+        if livePos and (livePos.uiMapID or (livePos.x and livePos.x ~= 0) or (livePos.y and livePos.y ~= 0)) then
+            snap.position = livePos
+        end
+    end
+    local qapi = CR.Compat and CR.Compat.QuestAPI
+    if qapi and type(qapi.GetActiveQuests) == "function" then
+        local liveAct = qapi:GetActiveQuests()
+        if type(liveAct) == "table" then
+            snap.activeQuests = liveAct
+        end
+    end
+    if _G.UnitIsGhost and _G.UnitIsGhost("player") == true then
+        snap.isDeadOrGhost = true
+        snap.isGhost = true
+    elseif _G.UnitIsDead and _G.UnitIsDead("player") == true then
+        snap.isDeadOrGhost = true
+        snap.isDead = true
+    end
+    if snap.isDeadOrGhost == true or snap.isDead == true or snap.isGhost == true then
+        return false
+    end
+    local headNodes, firstNode = self:ResolveImmediateQuestStep(questID, opts and opts.targetKind, snap, graph)
+    if not firstNode or not headNodes or #headNodes == 0 then
+        return false
+    end
+
+    local curMode = (CR.Config and CR.Config.Get and CR.Config:Get("mode")) or "auto"
+    local curPreset = (CR.Config and CR.Config.Get and CR.Config:Get("autoPreset")) or nil
+    local isAutoOff = (CR.Config and CR.Config.IsAutoEnabled and not CR.Config:IsAutoEnabled()) or false
+    local prevPlan = self._preJitPlan or ((CR.currentPlan and not CR.currentPlan._isJitHead) and CR.currentPlan) or nil
+    local headIdSet = {}
+    local orderedNodes = {}
+    for i = 1, #headNodes do
+        local n = headNodes[i]
+        if n and n.id and not headIdSet[n.id] then
+            headIdSet[n.id] = true
+            orderedNodes[#orderedNodes + 1] = n
+        end
+    end
+    if not isAutoOff and curMode == "auto" and prevPlan and prevPlan.mode == "auto" and type(prevPlan.orderedNodes) == "table" then
+        for i = 1, #prevPlan.orderedNodes do
+            local n = prevPlan.orderedNodes[i]
+            if n and n.id and not headIdSet[n.id] and n.synthetic ~= true
+                and (n.kind == "pickup" or n.kind == "objective" or n.kind == "turnin")
+            then
+                headIdSet[n.id] = true
+                orderedNodes[#orderedNodes + 1] = n
+            end
+        end
+    end
+    local modeSig = nil
+    if CR.Solver and CR.Solver.RouteSolver and type(CR.Solver.RouteSolver.ComputeModeSignature) == "function" then
+        modeSig = CR.Solver.RouteSolver:ComputeModeSignature({
+            mode = curMode,
+            autoPreset = curPreset,
+            targetSubMode = CR.Config and CR.Config.Get and CR.Config:Get("targetSubMode"),
+            selectedDungeonID = CR.Config and CR.Config.Get and CR.Config:Get("selectedDungeonID"),
+            reputationFactionID = CR.Config and CR.Config.Get and CR.Config:Get("reputationFactionID"),
+            targetQuests = CR.Config and CR.Config.GetTargetQuests and CR.Config:GetTargetQuests() or {},
+        })
+    end
+    local jitPlan = {
+        mode = curMode,
+        autoPreset = curPreset,
+        modeSignature = modeSig,
+        orderedNodes = orderedNodes,
+        graph = graph,
+        _isJitHead = true,
+        _jitQuestID = questID,
+        _jitReason = opts and opts.reason or nil,
+    }
+    if isAutoOff then
+        jitPlan.autoOff = true
+        jitPlan.autoOffManualQuest = questID
+    end
+    if CR.currentPlan and not CR.currentPlan._isJitHead then
+        self._preJitPlan = CR.currentPlan
+    end
+    self:DispatchPlan(jitPlan, snap, { reason = (opts and opts.reason) or "jit_quest_head" })
+    if NotifyCalculatingProgress then
+        NotifyCalculatingProgress(true, 0.05, "Optimizing route")
+    end
+    return true
+end
+
 function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
     if CR.currentPlan ~= nil and not IsUserInitiatedReason(reason) and self:IsInTransit() then
         self._wasInTransit = true
@@ -6095,6 +6453,23 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
     self.lastReason = reason
     if IsForceReplanReason(reason) then
         self._pendingForceReplan = true
+    end
+    if immediate == true and JIT_QUEST_CLICK_REASONS[reason] then
+        local qID, tKind = nil, nil
+        if reason == "manual_yellow_priority" or reason == "class_quest_mode_focus" then
+            if CR.Config and type(CR.Config.GetAutoPriorityQuestID) == "function" then
+                qID, tKind = CR.Config:GetAutoPriorityQuestID(CR.lastSnapshot)
+            elseif CR.Config and CR.Config.charDb then
+                qID = CR.Config.charDb.autoPriorityQuestID
+                tKind = CR.Config.charDb.autoPriorityKind
+            end
+        elseif CR.Config and type(CR.Config.GetTargetQuests) == "function" then
+            local tqs = CR.Config:GetTargetQuests()
+            qID = type(tqs) == "table" and tqs[1] or nil
+        end
+        if type(qID) == "number" and qID > 0 then
+            pcall(self.DispatchImmediateQuestHead, self, qID, { reason = reason, targetKind = tKind })
+        end
     end
     local delay = customDelay or (immediate and 0 or 0.35)
     if self.timerPending then
@@ -6284,7 +6659,9 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                         solverPolicy = CR.Config:Get("solverPolicy"),
                     }
                     local modeSig = CR.Solver.RouteSolver.ComputeModeSignature and CR.Solver.RouteSolver:ComputeModeSignature(cfg) or nil
-                    local prevCommitted = CR.currentPlan or (CR.Config and CR.Config.GetCommittedPlan and CR.Config:GetCommittedPlan())
+                    local prevCommitted = EventBus._preJitPlan
+                        or ((CR.currentPlan and not CR.currentPlan._isJitHead) and CR.currentPlan)
+                        or (CR.Config and CR.Config.GetCommittedPlan and CR.Config:GetCommittedPlan())
                     cfg.stabilize = {
                         prevPlan = prevCommitted,
                         forceReplan = forceThisRun,
@@ -6398,7 +6775,7 @@ function EventBus:MarkDirty(reason, immediate, customDelay, pushForward)
                 _G.C_Timer.After(stageDelay, runStage2)
             end
 
-            if not forceThisRun and not wasSolveInFlight and PARTIAL_RECALC_REASONS[reasonThisRun] and CR.currentPlan and EventBus._cachedGraph then
+            if not forceThisRun and not wasSolveInFlight and PARTIAL_RECALC_REASONS[reasonThisRun] and CR.currentPlan and CR.currentPlan._isJitHead ~= true and EventBus._cachedGraph then
                 local schedP = CR.BackgroundScheduler
                 local rsP = CR.Solver and CR.Solver.RouteSolver
                 if schedP and _G.C_Timer and type(_G.C_Timer.After) == "function"

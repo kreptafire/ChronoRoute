@@ -1660,8 +1660,8 @@ function InfoPopups:RefreshProfessionPopup(recsOverride)
             if row.actBtn then
                 row.actBtn:SetText("Focus")
                 row.actBtn:SetScript("OnClick", function()
-                    if CR.RouteToQuest then
-                        CR:RouteToQuest(entry.questID, entry.name)
+                    if CR.SelectManualTargetQuest then
+                        CR:SelectManualTargetQuest(entry.questID)
                     elseif CR.Config and CR.Config.SetTargetQuests then
                         CR.Config:SetTargetQuests({ entry.questID })
                         CR.Config:Set("mode", "target")

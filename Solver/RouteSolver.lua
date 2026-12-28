@@ -4978,7 +4978,13 @@ end
 
 function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracle)
     oracle = oracle or CR.Navigation.TravelOracle
-    if oracle and oracle.ClearCache then oracle:ClearCache(true, true) end
+    if oracle then
+        if oracle.ResetEstimateCache then
+            oracle:ResetEstimateCache()
+        elseif oracle.ClearCache then
+            oracle:ClearCache(true, true)
+        end
+    end
     local budgetMs = (config and config.solverBudgetMs) or 6.5
     local activeBudgetMs = budgetMs
     local sliceStart = (_G.debugprofilestop and _G.debugprofilestop()) or 0
@@ -5029,6 +5035,58 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
 
         setProgress(0.03)
         job.stage = "macro"
+        if not isTurninAll and CR.ChronoNav and CR.ChronoNav.EstimateDistancesFromSource
+            and oracle and oracle.IsUnifiedMetricActive
+        then
+            local net = CR.Navigation and CR.Navigation.TravelNetwork
+            local wInit = (net and net.ToWorldPos and net:ToWorldPos(initialPos)) or initialPos
+            local initInst = (wInit and wInit.instanceID) or 1
+            if wInit and type(wInit.x) == "number" and type(wInit.y) == "number"
+                and oracle:IsUnifiedMetricActive(initInst)
+            then
+                local seenBucket = {}
+                local nearTargets = {}
+                local maxWaveY = 1850
+                local maxWaveY2 = maxWaveY * maxWaveY
+                local function addWavePos(p)
+                    if not p then return end
+                    local wp = (net and net.ToWorldPos and net:ToWorldPos(p)) or p
+                    if not wp or (wp.instanceID or 1) ~= initInst or type(wp.x) ~= "number" or type(wp.y) ~= "number" then
+                        return
+                    end
+                    local dx = wp.x - wInit.x
+                    local dy = wp.y - wInit.y
+                    if (dx * dx + dy * dy) > maxWaveY2 then return end
+                    local bx = math.floor(wp.x / 48 + 0.5)
+                    local by = math.floor(wp.y / 48 + 0.5)
+                    local bk = bx * 65536 + by
+                    if seenBucket[bk] then return end
+                    seenBucket[bk] = true
+                    nearTargets[#nearTargets + 1] = { id = bk, pos = wp }
+                end
+                for _, c in ipairs(clusters or {}) do
+                    addWavePos(c)
+                end
+                for _, n in ipairs((collapsed and collapsed.readyNodes) or {}) do
+                    addWavePos(NodeLocation(n))
+                end
+                if #nearTargets >= 4 then
+                    local ps
+                    if CR.Config and type(CR.Config.GetEffectivePathSafety) == "function" then
+                        ps = CR.Config:GetEffectivePathSafety(snapshot, wInit.uiMapID, wInit.uiMapID)
+                    else
+                        ps = (CR.Config and CR.Config.Get and tonumber(CR.Config:Get("pathSafety"))) or 0.5
+                    end
+                    local mOpts = {
+                        pathSafety = ps,
+                        waterWalking = (snapshot and snapshot.canWaterWalk == true) or false,
+                        hasAquaticForm = (snapshot and snapshot.hasAquaticForm == true) or false,
+                    }
+                    CR.ChronoNav.EstimateDistancesFromSource(initInst, wInit, nearTargets, maxWaveY, mOpts, maybeYield)
+                    maybeYield()
+                end
+            end
+        end
         local orderedClusters, closureSet, dungeonSpec, macroClusterBonus, prefZoneStatus, activeChapter, horizonChapters
         local isPostDungeonTurnin = false
         local isDungeonDoneOrUnselected = false
@@ -5597,8 +5655,12 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                         probeLocalDone = probeLocalDone + 1
                     end
                 end
-                if anyFreshProbe and oracle.ClearCache then
-                    oracle:ClearCache(true, true)
+                if anyFreshProbe then
+                    if oracle.ResetEstimateCache then
+                        oracle:ResetEstimateCache()
+                    elseif oracle.ClearCache then
+                        oracle:ClearCache(true, true)
+                    end
                 end
             end
         end
@@ -6536,8 +6598,12 @@ function RouteSolver:CreateSolveJob(collapsed, clusters, snapshot, config, oracl
                             maybeYield()
                         end
                     end
-                    if anyFreshStep and (not useNeuralFastPath) and oracle.ClearCache then
-                        oracle:ClearCache(true, true)
+                    if anyFreshStep and (not useNeuralFastPath) then
+                        if oracle.ResetEstimateCache then
+                            oracle:ResetEstimateCache()
+                        elseif oracle.ClearCache then
+                            oracle:ClearCache(true, true)
+                        end
                     end
                 end
             end

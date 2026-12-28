@@ -13784,20 +13784,20 @@ do
     arrow.SetTarget = savedArrSet
     CR.currentPlan, CR.lastSnapshot = savedPlan88, savedSnap88
 
-    -- 3) Tuned BackgroundScheduler priority (2.0ms OOC solver cap, 12ms interval, same-frame lock & combat cap intact)
+    -- 3) Tuned BackgroundScheduler priority (2.4ms OOC solver cap, 12ms interval, same-frame lock & combat cap intact)
     local savedInCombat88 = _G.InCombatLockdown
     _G.InCombatLockdown = function() return false end
     sched:Reset()
     sched:OnFrame(0.016)
     local ok88a, b88a = sched:AcquireSlice("solver", 4.0, 200.0)
     assertEq(ok88a, true, "First tuned solver slice must succeed")
-    assertEq(b88a, 1.6, "Tuned out-of-combat solver cap must grant 1.6ms")
+    assertEq(b88a, 2.4, "Tuned out-of-combat solver cap must grant 2.4ms")
     local ok88same = sched:AcquireSlice("terrain", 2.5, 200.0)
     assertEq(ok88same, false, "Same-frame mutex must remain enforced")
     sched:OnFrame(0.016)
     local ok88b, b88b = sched:AcquireSlice("solver", 4.0, 200.020)
     assertEq(ok88b, true, "Next frame after 12ms interval must grant solver slice")
-    assertEq(b88b, 1.6, "Follow-up tuned solver slice must grant 1.6ms")
+    assertEq(b88b, 2.4, "Follow-up tuned solver slice must grant 2.4ms")
 
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)
@@ -14130,7 +14130,7 @@ do
     assertEq(sched.NORMAL_MIN_INTERVAL, 0.012, "BackgroundScheduler NORMAL_MIN_INTERVAL set to 0.012s")
     assertEq(sched.BUDGET_CAPS.terrain, 1.6, "BackgroundScheduler OOC terrain cap tuned to 1.6ms")
     assertEq(sched.BUDGET_CAPS.terrain_branch, 0.9, "BackgroundScheduler OOC branch cap tuned to 0.9ms")
-    assertEq(sched.BUDGET_CAPS.solver, 1.6, "BackgroundScheduler OOC solver cap tuned to 1.6ms")
+    assertEq(sched.BUDGET_CAPS.solver, 2.4, "BackgroundScheduler OOC solver cap tuned to 2.4ms")
 
     local savedCombat91 = _G.InCombatLockdown
     sched:Reset()
@@ -15020,7 +15020,7 @@ do
     _G.InCombatLockdown = function() return false end
     sched:OnFrame(0.016)
     local okS97, bS97 = sched:AcquireSlice("solver", 10.0, 500.0)
-    assertTrue(okS97 and math.abs(bS97 - 1.6) < 1e-6, "OOC solver slice must cap at 1.6ms")
+    assertTrue(okS97 and math.abs(bS97 - 2.4) < 1e-6, "OOC solver slice must cap at 2.4ms")
     _G.InCombatLockdown = function() return true end
     sched:OnFrame(0.016)
     local okCS97, bCS97 = sched:AcquireSlice("solver", 10.0, 501.0)
@@ -17762,7 +17762,7 @@ do
 
     -- Verify V9 CPU budget caps & synchronous slice limit
     assertEq(tp.SYNC_FIRST_SLICE_MS, 2.5, "TerrainPathfinder SYNC_FIRST_SLICE_MS must be 2.5ms")
-    assertEq(sched.BUDGET_CAPS.solver, 1.6, "BackgroundScheduler solver OOC cap must be 1.6ms")
+    assertEq(sched.BUDGET_CAPS.solver, 2.4, "BackgroundScheduler solver OOC cap must be 2.4ms")
     assertEq(sched.BUDGET_CAPS.terrain, 1.6, "BackgroundScheduler terrain OOC cap must be 1.6ms")
     assertEq(sched.BUDGET_CAPS.terrain_branch, 0.9, "BackgroundScheduler terrain_branch OOC cap must be 0.9ms")
 
@@ -25476,7 +25476,7 @@ do
     assertEq(tp.BUDGET_MS, 2.5, "150b: TerrainPathfinder.BUDGET_MS must be 2.5ms")
     assertEq(tp.BRANCH_BUDGET_MS, 1.5, "150b: TerrainPathfinder.BRANCH_BUDGET_MS must be 1.5ms")
     assertEq(tp.SYNC_FIRST_SLICE_MS, 2.5, "150b: TerrainPathfinder.SYNC_FIRST_SLICE_MS must be 2.5ms")
-    assertEq(sched.BUDGET_CAPS.solver, 1.6, "150b: BackgroundScheduler solver cap must be 1.6ms")
+    assertEq(sched.BUDGET_CAPS.solver, 2.4, "150b: BackgroundScheduler solver cap must be 2.4ms")
     assertEq(sched.BUDGET_CAPS.terrain, 1.6, "150b: BackgroundScheduler terrain cap must be 1.6ms")
     assertEq(sched.BUDGET_CAPS.terrain_branch, 0.9, "150b: BackgroundScheduler terrain_branch cap must be 0.9ms")
     sched:Reset()
@@ -38625,8 +38625,8 @@ do
     local decStats = cn.GetDecoderStats and cn.GetDecoderStats()
     assertTrue(decStats and decStats.maxCachedTiles <= 20,
         "235.1a: Decoder MAX_CACHED_TILES must be <= 20 (got " .. tostring(decStats and decStats.maxCachedTiles) .. ")")
-    assertEq(sched.BUDGET_CAPS.solver, 1.6, "235.1b: BackgroundScheduler.BUDGET_CAPS.solver must be 1.6")
-    assertEq(sched.HEADROOM_BUDGET_CAPS.solver, 2.2, "235.1c: BackgroundScheduler.HEADROOM_BUDGET_CAPS.solver must be 2.2")
+    assertEq(sched.BUDGET_CAPS.solver, 2.4, "235.1b: BackgroundScheduler.BUDGET_CAPS.solver must be 2.4")
+    assertEq(sched.HEADROOM_BUDGET_CAPS.solver, 3.4, "235.1c: BackgroundScheduler.HEADROOM_BUDGET_CAPS.solver must be 3.4")
 
     -- Verify TryPartialRecalculate forwards maybeYield to WeaveEnRouteTurninsAndPickups
     local passedYieldFn = nil
@@ -40600,6 +40600,335 @@ do
     cfg:Set("autoSellTrash", savedSell)
     cfg:Set("autoRepairGear", savedRep)
     assertTrue(ok243, "Test 243 failed: " .. tostring(err243))
+end
+
+-- =========================================================================
+-- Test 244: Dense-zone RouteSolver speedups (early ScoreCluster pruning, ResetEstimateCache, geoWalkRev, APSP dominance tables)
+-- =========================================================================
+print("[Test 244] Dense-zone RouteSolver speedups (early ScoreCluster pruning, ResetEstimateCache, geoWalkRev, maxExitAdv/maxEntryAdv)")
+do
+    local scoring = CR.Solver.Scoring
+    local oracle = CR.Navigation.TravelOracle
+    local qg = CR.Graph.QuestGraph
+
+    local ok244, err244 = pcall(function()
+        -- 244.1: Scoring:ScoreCluster prunes intrinsic exclusions with ZERO oracle calls
+        local calls = 0
+        local spyOracle = {
+            EstimateTravelSeconds = function()
+                calls = calls + 1
+                return 45, "walk"
+            end,
+        }
+        local snap = {
+            level = 20, faction = "Alliance", raceFile = "Human", classFile = "WARRIOR",
+            position = { uiMapID = 1429, instanceID = 0, x = 40, y = 60, mapX = 40, mapY = 60, coordSpace = "map" },
+            activeQuests = {}, completedQuests = {}, reputations = {},
+        }
+        local fromPos = snap.position
+        local loc = { uiMapID = 1429, instanceID = 0, x = 50, y = 60, mapX = 50, mapY = 60, coordSpace = "map" }
+
+        -- Dungeon non-turnin
+        local sDung = scoring:ScoreCluster({
+            id = "c_dung", uiMapID = 1429, estimatedWorkSeconds = 10,
+            nodes = { { id = "obj:1:1", kind = "objective", questID = 1, locations = { loc } } },
+            quests = { [1] = { questID = 1, isDungeon = true, questLevel = 20, rewardXP = 500 } },
+        }, fromPos, snap, { mode = "auto", autoPreset = "leveling" }, spyOracle, nil)
+        assertEq(sDung, -1, "244.1a: dungeon cluster excluded")
+        assertEq(calls, 0, "244.1b: dungeon cluster must make 0 oracle calls")
+
+        -- Unlocatable
+        local sUnloc = scoring:ScoreCluster({
+            id = "c_unloc", uiMapID = 1429, estimatedWorkSeconds = 10,
+            nodes = { { id = "pickup:2", kind = "pickup", questID = 2, locations = {} } },
+            quests = { [2] = { questID = 2, questLevel = 20, rewardXP = 500 } },
+        }, fromPos, snap, { mode = "auto", autoPreset = "leveling" }, spyOracle, nil)
+        assertEq(sUnloc, -1, "244.1c: unlocatable cluster excluded")
+        assertEq(calls, 0, "244.1d: unlocatable cluster must make 0 oracle calls")
+
+        -- Repeatable
+        local sRep = scoring:ScoreCluster({
+            id = "c_rep", uiMapID = 1429, estimatedWorkSeconds = 10,
+            nodes = { { id = "pickup:3", kind = "pickup", questID = 3, locations = { loc } } },
+            quests = { [3] = { questID = 3, isRepeatable = true, questLevel = 20, rewardXP = 500 } },
+        }, fromPos, snap, { mode = "auto", autoPreset = "leveling" }, spyOracle, nil)
+        assertEq(sRep, -1, "244.1e: repeatable cluster excluded")
+        assertEq(calls, 0, "244.1f: repeatable cluster must make 0 oracle calls")
+
+        -- Grey non-bridge
+        local sGrey = scoring:ScoreCluster({
+            id = "c_grey", uiMapID = 1429, estimatedWorkSeconds = 30,
+            nodes = { { id = "pickup:4", kind = "pickup", questID = 4, locations = { loc } } },
+            quests = { [4] = { questID = 4, questLevel = 5, minLevel = 1, rewardXP = 50, downstreamXP = 0 } },
+        }, fromPos, snap, { mode = "auto", autoPreset = "leveling" }, spyOracle, nil)
+        assertEq(sGrey, -1, "244.1g: grey non-bridge excluded")
+        assertEq(calls, 0, "244.1h: grey non-bridge must make 0 oracle calls")
+
+        -- Zero-rep with targetFaction
+        local sNoRep = scoring:ScoreCluster({
+            id = "c_norep", uiMapID = 1429, estimatedWorkSeconds = 10,
+            nodes = { { id = "pickup:5", kind = "pickup", questID = 5, locations = { loc } } },
+            quests = { [5] = { questID = 5, questLevel = 20, rewardXP = 500, rewardRep = {} } },
+        }, fromPos, snap, { mode = "auto", autoPreset = "reputation", reputationFactionID = 72 }, spyOracle, nil)
+        assertEq(sNoRep, -1, "244.1i: zero-rep cluster excluded for targeted reputation")
+        assertEq(calls, 0, "244.1j: zero-rep cluster must make 0 oracle calls")
+
+        -- Valid leveling cluster MUST still invoke oracle once and score > 0
+        local sOk = scoring:ScoreCluster({
+            id = "c_ok", uiMapID = 1429, estimatedWorkSeconds = 15,
+            nodes = { { id = "pickup:6", kind = "pickup", questID = 6, locations = { loc } } },
+            quests = { [6] = { questID = 6, questLevel = 20, minLevel = 18, rewardXP = 1000 } },
+        }, fromPos, snap, { mode = "auto", autoPreset = "leveling" }, spyOracle, nil)
+        assertTrue(sOk > 0, "244.1k: valid cluster scores > 0")
+        assertEq(calls, 1, "244.1l: valid cluster calls oracle exactly once")
+
+        -- 244.2: ResetEstimateCache preserves _apspCache, _scalar*Cache, _nonHearthCache; _geoWalkRev increments only on value change
+        oracle:ClearCache(true, false)
+        oracle._apspCache = { k1 = { n = 1, _scalarExitCache = { x = 1 }, _scalarEntryCache = { y = 1 }, _scalarTpCache = { z = 1 } } }
+        oracle._nonHearthCache = { nh1 = { seconds = 50, mode = "walk", found = true } }
+        oracle._estimateCache = { e1 = 123 }
+        oracle._estimateCacheCount = 1
+        oracle._batchEstHearth = { bh = 1 }
+        oracle._batchEstNoHearth = { bnh = 1 }
+        oracle._batchGraphCache = { bg = 1 }
+        oracle:ResetEstimateCache()
+        assertEq(oracle._estimateCache.e1, nil, "244.2a: ResetEstimateCache clears _estimateCache")
+        assertEq(oracle._estimateCacheCount, 0, "244.2b: ResetEstimateCache resets count")
+        assertEq(next(oracle._batchEstHearth), nil, "244.2c: ResetEstimateCache wipes _batchEstHearth")
+        assertEq(next(oracle._batchEstNoHearth), nil, "244.2d: ResetEstimateCache wipes _batchEstNoHearth")
+        assertEq(oracle._batchGraphCache, nil, "244.2e: ResetEstimateCache clears _batchGraphCache")
+        assertTrue(oracle._apspCache.k1 ~= nil, "244.2f: ResetEstimateCache preserves _apspCache")
+        assertTrue(oracle._apspCache.k1._scalarExitCache ~= nil, "244.2g: ResetEstimateCache preserves _scalarExitCache")
+        assertTrue(oracle._nonHearthCache.nh1 ~= nil, "244.2h: ResetEstimateCache preserves _nonHearthCache")
+
+        local rev0 = oracle._geoWalkRev or 0
+        local pA = { instanceID = 0, uiMapID = 1429, x = -8900, y = -120 }
+        local pB = { instanceID = 0, uiMapID = 1429, x = -9200, y = -220 }
+        oracle:RecordGeodesicWalkYards(pA, pB, 345)
+        local rev1 = oracle._geoWalkRev or 0
+        assertEq(rev1, rev0 + 1, "244.2i: first RecordGeodesicWalkYards increments _geoWalkRev")
+        oracle:RecordGeodesicWalkYards(pA, pB, 345)
+        assertEq(oracle._geoWalkRev, rev1, "244.2j: identical RecordGeodesicWalkYards does not increment _geoWalkRev")
+        oracle:RecordGeodesicWalkYards(pA, pB, 410)
+        assertEq(oracle._geoWalkRev, rev1 + 1, "244.2k: changed RecordGeodesicWalkYards increments _geoWalkRev")
+
+        oracle:ClearCache(true, true)
+        assertEq(oracle._apspCache.k1._scalarExitCache, nil, "244.2l: ClearCache(true, true) still wipes scalar caches")
+        assertEq(next(oracle._nonHearthCache), nil, "244.2m: ClearCache(true, true) still wipes _nonHearthCache")
+
+        -- 244.3: BuildTransitGraph populates maxExitAdv & maxEntryAdv dominance tables
+        local tGraph = oracle:GetTransitGraph(snap)
+        assertTrue(tGraph ~= nil, "244.3a: GetTransitGraph returns graph")
+        assertTrue(type(tGraph.maxExitAdv) == "table", "244.3b: maxExitAdv populated")
+        assertTrue(type(tGraph.maxEntryAdv) == "table", "244.3c: maxEntryAdv populated")
+    end)
+
+    oracle:ClearCache(false, false)
+    assertTrue(ok244, "Test 244 failed: " .. tostring(err244))
+end
+
+-- =========================================================================
+-- Test 245: JIT Immediate First-Step Quest-Click Routing
+-- =========================================================================
+print("[Test 245] JIT immediate first-step quest-click routing (active/completed/prereq/class focus & committedPlan protection)")
+do
+    local eb = CR.EventBus
+    local qg = CR.Graph.QuestGraph
+    local cfg = CR.Config
+    local cqb = CR.UI.ClassQuestBar
+
+    local savedGraph = eb._cachedGraph
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedPreJit = eb._preJitPlan
+    local savedMode = cfg:Get("mode")
+    local savedPreset = cfg:Get("autoPreset")
+    local savedTargets = cfg:GetTargetQuests()
+    local savedAutoPrio = cfg.charDb and cfg.charDb.autoPriorityQuestID
+    local savedAutoPrioK = cfg.charDb and cfg.charDb.autoPriorityKind
+    local savedCommitted = cfg.charDb and cfg.charDb.committedPlan
+    local savedPreAuto = cfg.charDb and cfg.charDb.preAutoPriorityCommittedPlan
+    local savedClassMode = cfg.charDb and cfg.charDb.classQuestRouteMode
+    local savedCT = _G.C_Timer
+    local savedDispatchPlan = eb.DispatchPlan
+    local savedNotify = eb._calcInFlight
+    local savedActFn = CR.Compat.QuestAPI.GetActiveQuests
+    local savedPosFn = CR.Compat.CharacterAPI.GetPosition
+
+    local ok245, err245 = pcall(function()
+        local timers = {}
+        _G.C_Timer = {
+            After = function(_, fn)
+                timers[#timers + 1] = fn
+            end,
+        }
+
+        local loc1 = { uiMapID = 1429, instanceID = 0, x = 40, y = 60, mapX = 40, mapY = 60, coordSpace = "map" }
+        local loc2 = { uiMapID = 1429, instanceID = 0, x = 55, y = 60, mapX = 55, mapY = 60, coordSpace = "map" }
+        local loc3 = { uiMapID = 1429, instanceID = 0, x = 42, y = 61, mapX = 42, mapY = 61, coordSpace = "map" }
+        local locFar = { uiMapID = 1429, instanceID = 0, x = 80, y = 80, mapX = 80, mapY = 80, coordSpace = "map" }
+
+        local g245 = qg:New():BuildFromRecords({
+            -- Active incomplete quest 5001 (obj 1 done, obj 2 far, obj 3 near)
+            [5001] = {
+                questID = 5001, name = "Active Incomplete", questLevel = 12,
+                starters = { loc1 }, finishers = { loc1 },
+                objectives = {
+                    { index = 1, kind = "kill", locations = { locFar } },
+                    { index = 2, kind = "kill", locations = { loc2 } },
+                    { index = 3, kind = "kill", locations = { loc3 } },
+                },
+            },
+            -- Active completed quest 5002
+            [5002] = {
+                questID = 5002, name = "Active Complete", questLevel = 12,
+                starters = { loc1 }, finishers = { loc2 },
+                objectives = { { index = 1, kind = "kill", locations = { loc3 } } },
+            },
+            -- Unaccepted chain: 5003 -> 5004
+            [5003] = {
+                questID = 5003, name = "Prereq Start", questLevel = 12,
+                starters = { loc3 }, finishers = { loc3 },
+                objectives = { { index = 1, kind = "kill", locations = { loc2 } } },
+            },
+            [5004] = {
+                questID = 5004, name = "Followup Target", questLevel = 12,
+                preQuestGroup = { 5003 },
+                starters = { locFar }, finishers = { locFar },
+                objectives = {},
+            },
+        })
+
+        local actQuests = {
+            [5001] = {
+                questID = 5001, isComplete = false,
+                objectives = {
+                    { text = "1/1 Done", finished = true },
+                    { text = "0/5 Far", finished = false },
+                    { text = "0/5 Near", finished = false },
+                },
+            },
+            [5002] = {
+                questID = 5002, isComplete = true,
+                objectives = { { text = "1/1 Done", finished = true } },
+            },
+        }
+        local snap245 = {
+            flavor = "forever", level = 12, faction = "Alliance", raceFile = "Human", classFile = "WARLOCK",
+            position = loc1, questLogCap = 40, questLogCount = 2, freeLogSlots = 38,
+            activeQuests = actQuests, completedQuests = {}, reputations = {},
+        }
+        CR.Compat.QuestAPI.GetActiveQuests = function() return actQuests end
+        CR.Compat.CharacterAPI.GetPosition = function() return loc1 end
+
+        -- 245.1: ResolveImmediateQuestStep active incomplete sorts unfinished objectives by distance + turnin tail
+        local h1, f1 = eb:ResolveImmediateQuestStep(5001, "objective", snap245, g245)
+        assertEq(f1 and f1.id, "obj:5001:3", "245.1a: nearest unfinished objective chosen first")
+        assertEq(h1[2] and h1[2].id, "obj:5001:2", "245.1b: farther unfinished objective follows")
+        assertEq(h1[3] and h1[3].id, "turnin:5001", "245.1c: turnin appended as tail")
+
+        -- 245.2: ResolveImmediateQuestStep active completed -> turnin immediately
+        local h2, f2 = eb:ResolveImmediateQuestStep(5002, "turnin", snap245, g245)
+        assertEq(#h2, 1, "245.2a: completed quest head has 1 node")
+        assertEq(f2 and f2.id, "turnin:5002", "245.2b: completed quest routes directly to turnin")
+
+        -- 245.3: ResolveImmediateQuestStep unaccepted quest with unmet prereq chain -> deepest prereq pickup
+        local h3, f3 = eb:ResolveImmediateQuestStep(5004, "pickup", snap245, g245)
+        assertEq(f3 and f3.id, "pickup:5003", "245.3a: unmet prereq chain resolves to deepest prereq pickup")
+        assertEq(h3[2] and h3[2].id, "obj:5003:1", "245.3b: prereq objective follows pickup")
+        assertEq(h3[3] and h3[3].id, "turnin:5003", "245.3c: prereq turnin follows objective")
+
+        -- 245.4: DispatchImmediateQuestHead via manual_yellow_priority protects committedPlan and refuses partial recalc
+        local realPrevPlan = {
+            mode = "auto", autoPreset = "leveling", modeSignature = "auto:leveling",
+            orderedNodes = {
+                { id = "vendor:999", kind = "vendor", synthetic = true, locations = { loc1 } },
+                { id = "class_trainer:10", kind = "class_trainer", locations = { loc1 } },
+                g245.nodes["turnin:5002"],
+            },
+            graph = g245,
+        }
+        eb._cachedGraph = g245
+        CR.currentPlan = realPrevPlan
+        CR.lastSnapshot = snap245
+        cfg:Set("mode", "auto")
+        cfg:Set("autoPreset", "leveling")
+        cfg.charDb.committedPlan = { marker = "ORIGINAL_COMMITTED" }
+        cfg.charDb.preAutoPriorityCommittedPlan = nil
+        eb._preJitPlan = nil
+
+        local dispatched = {}
+        eb.DispatchPlan = function(selfBus, plan, s, opts)
+            dispatched[#dispatched + 1] = plan
+            return savedDispatchPlan(selfBus, plan, s, opts)
+        end
+
+        CR:SetAutoPriorityQuest(5001, "objective")
+        assertTrue(CR.currentPlan ~= nil and CR.currentPlan._isJitHead == true, "245.4a: synchronous JIT head dispatched immediately")
+        assertEq(CR.currentPlan.orderedNodes[1].id, "obj:5001:3", "245.4b: Step #1 is immediate clicked quest objective")
+        assertEq(eb._preJitPlan, realPrevPlan, "245.4c: previous non-JIT plan preserved in _preJitPlan")
+        assertTrue(cfg.charDb.preAutoPriorityCommittedPlan ~= nil and cfg.charDb.preAutoPriorityCommittedPlan.marker == "ORIGINAL_COMMITTED",
+            "245.4d: preAutoPriorityCommittedPlan preserved")
+        assertEq(cfg.charDb.committedPlan, nil, "245.4e: _isJitHead must not overwrite committedPlan")
+        -- Synthetic vendor & class_trainer nodes must NOT be carried over into JIT queue
+        for _, n in ipairs(CR.currentPlan.orderedNodes) do
+            assertTrue(n.kind ~= "vendor" and n.kind ~= "class_trainer", "245.4f: synthetic vendor/class_trainer stripped from JIT tail")
+        end
+        -- TryExecutePartialRecalc must refuse _isJitHead plan
+        local pr = eb:TryExecutePartialRecalc("QUEST_LOG_UPDATE", false, snap245)
+        assertEq(pr, nil, "245.4g: TryExecutePartialRecalc must refuse _isJitHead plan")
+
+        -- 245.4h: ClearAutoPriorityQuest clears _preJitPlan
+        assertTrue(eb._preJitPlan ~= nil, "245.4h1: _preJitPlan set before ClearAutoPriorityQuest")
+        CR:ClearAutoPriorityQuest("test_clear")
+        assertEq(eb._preJitPlan, nil, "245.4h2: ClearAutoPriorityQuest must clear _preJitPlan")
+        -- Re-trigger for timer drain test below
+        CR.currentPlan = realPrevPlan
+        cfg.charDb.committedPlan = { marker = "ORIGINAL_COMMITTED" }
+        cfg.charDb.preAutoPriorityCommittedPlan = nil
+        CR:SetAutoPriorityQuest(5001, "objective")
+
+        -- 245.5: ClassQuestBar focus also dispatches JIT head immediately
+        eb._preJitPlan = nil
+        CR.currentPlan = realPrevPlan
+        if cqb and cqb.ApplyMode then
+            cqb:ApplyMode("focus", 5002)
+            assertTrue(CR.currentPlan ~= nil and CR.currentPlan._isJitHead == true, "245.5a: ClassQuestBar focus dispatches JIT head")
+            assertEq(CR.currentPlan.orderedNodes[1].id, "turnin:5002", "245.5b: ClassQuestBar focus routes immediately to turnin:5002")
+        end
+
+        -- 245.6: Draining timers replaces _isJitHead with a real plan (_isJitHead == nil)
+        -- Provide a minimal mock RunStage/GetOrBuildGraph-compatible state so the background solve finishes deterministically.
+        local guard = 0
+        while #timers > 0 and guard < 60 do
+            guard = guard + 1
+            local fn = table.remove(timers, 1)
+            if type(fn) == "function" then fn() end
+        end
+        assertTrue(CR.currentPlan ~= nil and CR.currentPlan._isJitHead == nil,
+            "245.6: after draining timers, full solve replaces _isJitHead with real plan")
+    end)
+
+    eb._cachedGraph = savedGraph
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    eb._preJitPlan = savedPreJit
+    eb.DispatchPlan = savedDispatchPlan
+    eb._calcInFlight = savedNotify
+    cfg:Set("mode", savedMode)
+    cfg:Set("autoPreset", savedPreset)
+    if cfg.charDb then
+        cfg.charDb.targetQuests = savedTargets or {}
+        cfg.charDb.autoPriorityQuestID = savedAutoPrio
+        cfg.charDb.autoPriorityKind = savedAutoPrioK
+        cfg.charDb.committedPlan = savedCommitted
+        cfg.charDb.preAutoPriorityCommittedPlan = savedPreAuto
+        cfg.charDb.classQuestRouteMode = savedClassMode
+    end
+    CR.Compat.QuestAPI.GetActiveQuests = savedActFn
+    CR.Compat.CharacterAPI.GetPosition = savedPosFn
+    _G.C_Timer = savedCT
+    assertTrue(ok245, "Test 245 failed: " .. tostring(err245))
 end
 
 print("ALL CHRONOROUTE TESTS PASSED")

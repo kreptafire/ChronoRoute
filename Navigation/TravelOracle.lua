@@ -99,6 +99,7 @@ end
 
 TravelOracle._geodesicWalkCache = {}
 TravelOracle._geodesicWalkOrder = {}
+TravelOracle._geoWalkRev = 0
 local GEODESIC_WALK_CACHE_MAX = 256
 TravelOracle.MAX_APSP_CACHE = 3
 TravelOracle.MAX_ESTIMATE_CACHE = 2048
@@ -124,6 +125,7 @@ end
 function TravelOracle:ClearGeodesicCache()
     self._geodesicWalkCache = {}
     self._geodesicWalkOrder = {}
+    self._geoWalkRev = (self._geoWalkRev or 0) + 1
 end
 
 local function GeodesicEndpointBucket(p)
@@ -153,7 +155,8 @@ function TravelOracle:RecordGeodesicWalkYards(fromPos, toPos, yards)
     if not key then return false end
     self._geodesicWalkCache = self._geodesicWalkCache or {}
     self._geodesicWalkOrder = self._geodesicWalkOrder or {}
-    if self._geodesicWalkCache[key] == nil then
+    local prevVal = self._geodesicWalkCache[key]
+    if prevVal == nil then
         self._geodesicWalkOrder[#self._geodesicWalkOrder + 1] = key
         while #self._geodesicWalkOrder > GEODESIC_WALK_CACHE_MAX do
             local oldKey = table.remove(self._geodesicWalkOrder, 1)
@@ -161,6 +164,9 @@ function TravelOracle:RecordGeodesicWalkYards(fromPos, toPos, yards)
         end
     end
     self._geodesicWalkCache[key] = yards
+    if prevVal ~= yards then
+        self._geoWalkRev = (self._geoWalkRev or 0) + 1
+    end
     return true
 end
 
@@ -265,6 +271,19 @@ function TravelOracle:ClearCache(keepCommitted, keepAPSP)
     if keepCommitted ~= true then
         self._committedJourney = nil
     end
+end
+
+function TravelOracle:ResetEstimateCache()
+    self._estimateCache = {}
+    self._estimateCachePrev = {}
+    self._estimateCacheCount = 0
+    if self._batchEstHearth then
+        for k in pairs(self._batchEstHearth) do self._batchEstHearth[k] = nil end
+    end
+    if self._batchEstNoHearth then
+        for k in pairs(self._batchEstNoHearth) do self._batchEstNoHearth[k] = nil end
+    end
+    self._batchGraphCache = nil
 end
 
 function TravelOracle:BeginSolveBatch(snapshot, batchState)
@@ -521,7 +540,24 @@ function TravelOracle:EstimateMacroWalkYards(a, b, snapshot, opts)
     return nil
 end
 
-local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor, maxUnifiedYards, cachedOnlyUnified)
+local function AdmissibleWalkLowerBoundYards(a, b, snapshot)
+    local eu = DistYards(a, b)
+    if eu == math.huge then return math.huge end
+    local instA = (a and a.instanceID) or 1
+    local lb = eu
+    if IsUnifiedChronoNavActive(instA) and CR.ChronoNav and type(CR.ChronoNav.EstimateLowerBound) == "function" then
+        local mOpts = BuildMacroNavOpts(snapshot, a, b)
+        local cLb = CR.ChronoNav.EstimateLowerBound(instA, a, b, mOpts)
+        if type(cLb) == "number" and cLb > lb then
+            lb = cLb
+        end
+    end
+    lb = lb - 110
+    if lb < 0 then lb = 0 end
+    return lb
+end
+
+local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor, maxUnifiedYards, cachedOnlyUnified, solverFastMetric)
     local straightD = DistYards(a, b)
     local inCompactCity = a and b
         and ((a.uiMapID and COMPACT_CITY_MAPS[a.uiMapID]) or (b.uiMapID and COMPACT_CITY_MAPS[b.uiMapID]))
@@ -538,13 +574,17 @@ local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor, maxUnifie
         return nil
     end
     local instA = (a and a.instanceID) or 1
+    local crossZone = IsCrossZoneWalk(a, b)
+    local sameMap = (a and b and a.uiMapID ~= nil and b.uiMapID ~= nil and a.uiMapID == b.uiMapID) and not crossZone
+    local fastCapExceeded = (solverFastMetric == true) and (not cachedOnlyUnified)
+        and (straightD > (sameMap and 2600 or 1650))
     if not inCompactCity and straightD >= 85 and IsUnifiedChronoNavActive(instA)
         and (not maxUnifiedYards or straightD <= maxUnifiedYards)
     then
         local mOpts = BuildMacroNavOpts(snapshot, a, b)
         local isLiveSync = (TravelOracle._activeYieldFn == nil)
             and (CR.BackgroundScheduler and CR.BackgroundScheduler._onUpdateActive == true)
-        if cachedOnlyUnified == true then
+        if cachedOnlyUnified == true or fastCapExceeded then
             mOpts.cachedOnly = true
         elseif isLiveSync then
             mOpts.maxExpansions = 500
@@ -557,9 +597,25 @@ local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor, maxUnifie
         elseif type(macroYards) == "number" and macroYards > 0 then
             return macroYards / speed
         end
+        if fastCapExceeded then
+            local netF = Net()
+            local lbY = (CR.ChronoNav.EstimateLowerBound and CR.ChronoNav.EstimateLowerBound(instA, a, b, mOpts)) or 0
+            local geoY = (netF and type(netF.EstimateGeodesicWalkYards) == "function")
+                and netF:EstimateGeodesicWalkYards(a, b, snapshot) or nil
+            if geoY == false then
+                return nil
+            end
+            local fallbackY = (type(geoY) == "number" and geoY > 0) and geoY
+                or (straightD * (sameMap and 1.18 or (crossZoneFactor or 1.18)))
+            local estY = math.max(type(lbY) == "number" and lbY or 0, fallbackY)
+            if IsBlockedByHinterlandsWall(a, b) then
+                estY = math.max(estY, straightD * 2.3)
+            end
+            local swimMul = (IsOnFeathermoonIsle(a) ~= IsOnFeathermoonIsle(b)) and FeathermoonSwimMultiplier(snapshot) or 1.0
+            return (estY * swimMul) / speed
+        end
     end
     local net = Net()
-    local crossZone = IsCrossZoneWalk(a, b)
     local geoGraph = CR.Navigation and CR.Navigation.GeodesicGraph
     local allowGeoGraph = (not crossZone and straightD <= 4000)
         or (crossZone and crossZoneFactor ~= nil
@@ -621,12 +677,12 @@ local function BaseWalkSeconds(a, b, speed, snapshot, crossZoneFactor, maxUnifie
     return (straightD * factor) / speed
 end
 
-local function DirectWalkSeconds(wFrom, wTo, speed, snapshot, maxUnifiedYards, cachedOnlyUnified)
-    return BaseWalkSeconds(wFrom, wTo, speed, snapshot, TravelOracle.CROSS_ZONE_WALK_FACTOR, maxUnifiedYards, cachedOnlyUnified)
+local function DirectWalkSeconds(wFrom, wTo, speed, snapshot, maxUnifiedYards, cachedOnlyUnified, solverFastMetric)
+    return BaseWalkSeconds(wFrom, wTo, speed, snapshot, TravelOracle.CROSS_ZONE_WALK_FACTOR, maxUnifiedYards, cachedOnlyUnified, solverFastMetric)
 end
 
-local function HubWalkSeconds(a, b, speed, snapshot, maxUnifiedYards, cachedOnlyUnified)
-    return BaseWalkSeconds(a, b, speed, snapshot, nil, maxUnifiedYards, cachedOnlyUnified)
+local function HubWalkSeconds(a, b, speed, snapshot, maxUnifiedYards, cachedOnlyUnified, solverFastMetric)
+    return BaseWalkSeconds(a, b, speed, snapshot, nil, maxUnifiedYards, cachedOnlyUnified, solverFastMetric)
 end
 
 local _knownIDBuf = {}
@@ -1195,6 +1251,53 @@ local function BuildTransitGraph(net, snapshot, speed)
         end
     end
 
+    local maxExitAdv, maxEntryAdv = nil, nil
+    if N <= 160 then
+        maxExitAdv = {}
+        maxEntryAdv = {}
+        for cand = 1, N do
+            if not nodes[cand].druidOnly then
+                local cInst = nodes[cand].instanceID
+                local cRow = cand * N
+                for k = 1, N do
+                    if cand ~= k and not nodes[k].druidOnly and nodes[k].instanceID == cInst then
+                        local kRow = k * N
+                        local advEx = -INF
+                        for u = 1, N do
+                            local uRow = u * N
+                            local duCand = dist[uRow + cand]
+                            if duCand < INF then
+                                local duK = dist[uRow + k]
+                                if duK >= INF then
+                                    advEx = INF
+                                    break
+                                end
+                                local diff = duK - duCand
+                                if diff > advEx then advEx = diff end
+                            end
+                        end
+                        maxExitAdv[cRow + k] = (advEx > -INF) and advEx or -INF
+
+                        local advEn = -INF
+                        for v = 1, N do
+                            local dCandV = dist[cRow + v]
+                            if dCandV < INF then
+                                local dKV = dist[kRow + v]
+                                if dKV >= INF then
+                                    advEn = INF
+                                    break
+                                end
+                                local diff = dKV - dCandV
+                                if diff > advEn then advEn = diff end
+                            end
+                        end
+                        maxEntryAdv[cRow + k] = (advEn > -INF) and advEn or -INF
+                    end
+                end
+            end
+        end
+    end
+
     local graph = {
         key = cacheKey,
         n = N,
@@ -1209,6 +1312,8 @@ local function BuildTransitGraph(net, snapshot, speed)
         firstEdge = firstEdge,
         pathHasTaxi = pathHasTaxi,
         pathTransportKind = pathTransportKind,
+        maxExitAdv = maxExitAdv,
+        maxEntryAdv = maxEntryAdv,
         inf = INF,
     }
     TravelOracle._apspCache[cacheKey] = graph
@@ -1606,9 +1711,15 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
         end
     end
 
+    local solverFastMetric = (not collectCandidates) and (TravelOracle._activeYieldFn ~= nil)
     local sameInst = (wFrom.instanceID == wTo.instanceID)
     local directDist = sameInst and DistYards(wFrom, wTo) or math.huge
-    local walkSecDirect = sameInst and DirectWalkSeconds(wFrom, wTo, speed, snapshot) or nil
+    local deferDirectWalk = (not collectCandidates) and sameInst and (directDist >= 450)
+        and (not IsDeadOrGhost(snapshot))
+        and (not (snapshot and snapshot._walkOnly == true))
+        and (TravelOracle._flightNetwork == nil)
+    local walkSecDirect = (sameInst and not deferDirectWalk)
+        and DirectWalkSeconds(wFrom, wTo, speed, snapshot, nil, nil, solverFastMetric) or nil
 
     if sameInst and IsDeadOrGhost(snapshot) then
         local ghostSec = walkSecDirect or ((directDist < math.huge) and math.max(1, directDist / math.max(1, speed))) or 1
@@ -1703,6 +1814,16 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
         local exits, entries
         local exitCount, entryCount = 0, 0
         if not collectCandidates then
+            local curGeoRev = TravelOracle._geoWalkRev or 0
+            if graph._scalarGeoRev ~= curGeoRev then
+                graph._scalarExitCache = nil
+                graph._scalarExitCount = 0
+                graph._scalarEntryCache = nil
+                graph._scalarEntryCount = 0
+                graph._scalarTpCache = nil
+                graph._scalarTpCount = 0
+                graph._scalarGeoRev = curGeoRev
+            end
             -- Factorized scalar exit cache keyed by PosKey(wTo) on the cached TransitGraph
             local eCache = graph._scalarExitCache
             if not eCache then eCache = {}; graph._scalarExitCache = eCache; graph._scalarExitCount = 0 end
@@ -1737,7 +1858,7 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                         local isImmediateExit = (wTo.uiMapID and v.pos and v.pos.uiMapID == wTo.uiMapID)
                             or (v.kind ~= "fp" and dExit <= 1200)
                         if isImmediateExit then
-                            local eSec = DirectWalkSeconds(v.pos, wTo, speed, snapshot, nil, isLiveSync)
+                            local eSec = DirectWalkSeconds(v.pos, wTo, speed, snapshot, nil, isLiveSync, solverFastMetric)
                             if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
                                 TravelOracle._activeYieldFn()
                             end
@@ -1752,15 +1873,31 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                 end
                 local topOther = {}
                 if other then
+                    local maxExitAdv = graph.maxExitAdv
                     table.sort(other, function(a, b) return a.d < b.d end)
                     for i = 1, math.min(4, #other) do
                         local cand = other[i]
-                        local eSec = DirectWalkSeconds(cand.pos, wTo, speed, snapshot, 3200, isLiveSync)
-                        if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
-                            TravelOracle._activeYieldFn()
+                        local dominated = false
+                        if maxExitAdv and #imm > 0 then
+                            local lbSec = AdmissibleWalkLowerBoundYards(cand.pos, wTo, snapshot) / speed
+                            local cRow = cand.vIdx * N
+                            for j = 1, #imm do
+                                local ex = imm[j]
+                                local adv = maxExitAdv[cRow + ex.vIdx]
+                                if adv ~= nil and adv < INF and lbSec >= (ex.exitSec + adv - 1e-6) then
+                                    dominated = true
+                                    break
+                                end
+                            end
                         end
-                        if eSec then
-                            topOther[#topOther + 1] = { vIdx = cand.vIdx, exitSec = eSec, exitDist = cand.d }
+                        if not dominated then
+                            local eSec = DirectWalkSeconds(cand.pos, wTo, speed, snapshot, 3200, isLiveSync, solverFastMetric)
+                            if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
+                                TravelOracle._activeYieldFn()
+                            end
+                            if eSec then
+                                topOther[#topOther + 1] = { vIdx = cand.vIdx, exitSec = eSec, exitDist = cand.d }
+                            end
                         end
                     end
                 end
@@ -1864,6 +2001,24 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                 if not oData then
                     local imm, other, disc = {}, nil, {}
                     local fromIdxs = graph.nodesByInst[wFrom.instanceID] or {}
+                    if CR.ChronoNav and CR.ChronoNav.EstimateDistancesFromSource and IsUnifiedChronoNavActive(wFrom.instanceID) then
+                        local pfTargets = {}
+                        for i = 1, #fromIdxs do
+                            local u = nodes[fromIdxs[i]]
+                            if u and not u.eplTowerDestOnly and not IsBlockedByTeldrassilCliff(wFrom, u.pos) then
+                                local dEntry = DistYards(wFrom, u.pos)
+                                if (wFrom.uiMapID and u.pos and u.pos.uiMapID == wFrom.uiMapID) or (u.kind ~= "fp" and dEntry <= 1200) then
+                                    pfTargets[#pfTargets + 1] = { id = fromIdxs[i], pos = u.pos }
+                                end
+                            end
+                        end
+                        if #pfTargets > 1 then
+                            local bOpts = BuildMacroNavOpts(snapshot, wFrom)
+                            local bMaxY = isLiveSync and 1800 or 3200
+                            if isLiveSync then bOpts.maxExpansions = 700 end
+                            CR.ChronoNav.EstimateDistancesFromSource(wFrom.instanceID, wFrom, pfTargets, bMaxY, bOpts, TravelOracle._activeYieldFn)
+                        end
+                    end
                     for i = 1, #fromIdxs do
                         local uIdx = fromIdxs[i]
                         local u = nodes[uIdx]
@@ -1872,7 +2027,7 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                             local isImmediateEntry = (wFrom.uiMapID and u.pos and u.pos.uiMapID == wFrom.uiMapID)
                                 or (u.kind ~= "fp" and dEntry <= 1200)
                             if isImmediateEntry then
-                                local eSec = (u.kind == "fp") and HubWalkSeconds(wFrom, u.pos, speed, snapshot) or DirectWalkSeconds(wFrom, u.pos, speed, snapshot)
+                                local eSec = (u.kind == "fp") and HubWalkSeconds(wFrom, u.pos, speed, snapshot, nil, isLiveSync, solverFastMetric) or DirectWalkSeconds(wFrom, u.pos, speed, snapshot, nil, isLiveSync, solverFastMetric)
                                 if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
                                     TravelOracle._activeYieldFn()
                                 end
@@ -1893,21 +2048,37 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
                     end
                     local topOther = {}
                     if other then
+                        local maxEntryAdv = graph.maxEntryAdv
                         table.sort(other, function(a, b) return a.d < b.d end)
                         for i = 1, math.min(4, #other) do
                             local cand = other[i]
-                            local eSec = (cand.kind == "fp") and HubWalkSeconds(wFrom, cand.pos, speed, snapshot, 3200) or DirectWalkSeconds(wFrom, cand.pos, speed, snapshot, 3200)
-                            if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
-                                TravelOracle._activeYieldFn()
+                            local dominated = false
+                            if maxEntryAdv and #imm > 0 then
+                                local lbSec = AdmissibleWalkLowerBoundYards(wFrom, cand.pos, snapshot) / speed
+                                local cRow = cand.uIdx * N
+                                for j = 1, #imm do
+                                    local ent = imm[j]
+                                    local adv = maxEntryAdv[cRow + ent.uIdx]
+                                    if adv ~= nil and adv < INF and lbSec >= (ent.entrySec + adv - 1e-6) then
+                                        dominated = true
+                                        break
+                                    end
+                                end
                             end
-                            if eSec then
-                                topOther[#topOther + 1] = {
-                                    uIdx = cand.uIdx,
-                                    entryKind = "walk",
-                                    entrySec = eSec,
-                                    entryDist = cand.d,
-                                    bonus = 0,
-                                }
+                            if not dominated then
+                                local eSec = (cand.kind == "fp") and HubWalkSeconds(wFrom, cand.pos, speed, snapshot, 3200, isLiveSync, solverFastMetric) or DirectWalkSeconds(wFrom, cand.pos, speed, snapshot, 3200, isLiveSync, solverFastMetric)
+                                if TravelOracle._activeYieldFn and coroutine.running() ~= nil then
+                                    TravelOracle._activeYieldFn()
+                                end
+                                if eSec then
+                                    topOther[#topOther + 1] = {
+                                        uIdx = cand.uIdx,
+                                        entryKind = "walk",
+                                        entrySec = eSec,
+                                        entryDist = cand.d,
+                                        bonus = 0,
+                                    }
+                                end
                             end
                         end
                     end
@@ -2388,6 +2559,21 @@ local function SolveTransitQuery(wFrom, wTo, snapshot, speed, collectCandidates,
             end
         end
         return bestCand, candidates
+    end
+    if deferDirectWalk then
+        local needWalk = (not bestScalarEff)
+        if not needWalk then
+            local lbWalkSec = AdmissibleWalkLowerBoundYards(wFrom, wTo, snapshot) / speed
+            needWalk = (lbWalkSec < bestScalarEff - 1e-6)
+        end
+        if needWalk then
+            local dwSec = DirectWalkSeconds(wFrom, wTo, speed, snapshot, nil, nil, solverFastMetric)
+            if dwSec and (not bestScalarEff or dwSec < bestScalarEff - 1e-6) then
+                bestScalarEff = dwSec
+                bestScalarSec = dwSec
+                bestScalarMode = "walk"
+            end
+        end
     end
     if not bestScalarSec then
         return nil, nil
@@ -3047,13 +3233,14 @@ local function BuildNoHearthBaseKey(fromPos, toPos, snapshot, speed, net, tpItem
     local isDruid = (snapshot and snapshot.classFile == "DRUID" and (snapshot.level or 1) >= 10) and "1" or "0"
     local uTok = (CR.Config and CR.Config.IsUnifiedNavMetricEnabled and CR.Config:IsUnifiedNavMetricEnabled()) and "U1" or "U0"
     local psTok = PathSafetyStyleBucket(snapshot, fromPos, toPos)
+    local geoRevKey = tostring(TravelOracle._geoWalkRev or 0)
     return GridPosKey(fromPos) .. "->" .. GridPosKey(toPos)
         .. ":" .. tostring(snapshot and snapshot.faction)
         .. ":" .. tostring(snapshot and (snapshot.raceFile or snapshot.race))
         .. ":" .. tostring(snapshot and snapshot.classFile)
         .. ":" .. isDruid .. ":" .. capFb .. ":" .. deadKey .. ":" .. waterTok .. ":" .. tmKey
         .. ":" .. uTok .. ":" .. psTok
-        .. ":" .. (tpItemKey or "") .. ":" .. spKey .. ":" .. revKey
+        .. ":" .. (tpItemKey or "") .. ":" .. spKey .. ":" .. revKey .. ":" .. geoRevKey
 end
 
 local function LookupOrSolveNoHearth(oracle, wFrom, wTo, snapshot, speed, net, tpItemKey)

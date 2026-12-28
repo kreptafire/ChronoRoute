@@ -281,6 +281,7 @@ function CR:UnpinManualTargetQuest(reason)
         if self.EventBus then
             self.EventBus.activeJob = nil
             self.EventBus._lastSteerKey = nil
+            self.EventBus._preJitPlan = nil
         end
         local rqt = self.Automation and self.Automation.RouteQuestTracker
         if rqt then
@@ -714,6 +715,7 @@ function CR:ClearAutoPriorityQuest(reason)
     if self.EventBus then
         self.EventBus.activeJob = nil
         self.EventBus._lastSteerKey = nil
+        self.EventBus._preJitPlan = nil
     end
     local rqt = self.Automation and self.Automation.RouteQuestTracker
     if rqt then

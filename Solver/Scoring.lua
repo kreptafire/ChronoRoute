@@ -256,13 +256,11 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
     local preset = (CR.Config and CR.Config.GetEffectiveAutoPreset and CR.Config:GetEffectiveAutoPreset(snapshot, rawPreset)) or rawPreset
     local playerLevel = (snapshot and snapshot.level) or 1
 
-    local travelSec, travelMode = oracle:EstimateTravelSeconds(fromPos, cluster, snapshot)
-    travelMode = travelMode or "walk"
     local cm = CR.Solver and CR.Solver.CostModel
     local profile = cm and cm:GetProfile(preset) or nil
     local effWorkSec = (cm and cm:EstimateClusterWorkSeconds(cluster, snapshot, profile))
         or (cluster.estimatedWorkSeconds or 10)
-    local denom = math.max(5, travelSec + effWorkSec)
+    local minDenom = math.max(5, effWorkSec)
 
     local totalXP = 0
     local totalCopper = 0
@@ -449,30 +447,58 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
     end
 
     local useCopperScoring = (preset == "gold") or (isMaxLevel and (preset == "dungeons" or preset == "turnins"))
+    if mode == "auto" then
+        if preset == "leveling" then
+            if dungeonNonTurninCount > 0 then return -1, 0 end
+            if allUnlocatable and turninCount == 0 then return -1, 0 end
+            if allRepeatable and not unlocksGate and not hasDirectBagProgress and turninCount == 0 then return -1, 0 end
+            if ShouldExcludeDeferredOrGrey(cm, cqpEnabled, questCount, hasNonDeferredQuest, hasActiveWork, turninCount, hasGreyOnly, true, unlocksGate, hasCriticalClass, nonGreyDownstreamSum, totalXP, minDenom, useCopperScoring, downCopperSum) then
+                return -1, 0
+            end
+        elseif preset == "gold" then
+            if dungeonNonTurninCount > 0 then return -1, 0 end
+            if allUnlocatable and turninCount == 0 then return -1, 0 end
+            if allRepeatable and not unlocksGate and not hasDirectBagProgress and turninCount == 0 then return -1, 0 end
+            if ShouldExcludeDeferredOrGrey(cm, cqpEnabled, questCount, hasNonDeferredQuest, hasActiveWork, turninCount, hasGreyOnly, true, unlocksGate, hasCriticalClass, nonGreyDownstreamSum, totalXP, minDenom, true, downCopperSum) then
+                return -1, 0
+            end
+        elseif preset == "dungeons" then
+            if dungeonCount > 0 and relevantDungeonCount == 0 then
+                -- Exclude irrelevant low-level dungeons (e.g. Deadmines at level 55)
+                return -1, 0
+            end
+            if allRepeatable and not unlocksGate and not hasDirectBagProgress and turninCount == 0 then return -1, 0 end
+            if ShouldExcludeDeferredOrGrey(cm, cqpEnabled, questCount, hasNonDeferredQuest, hasActiveWork, turninCount, hasGreyOnly, relevantDungeonCount == 0, unlocksGate, hasCriticalClass, nonGreyDownstreamSum, totalXP, minDenom, useCopperScoring, downCopperSum) then
+                return -1, 0
+            end
+        elseif preset == "completionist" then
+            if allRepeatable and not hasDirectBagProgress and turninCount == 0 then return -1, 0 end
+        elseif preset == "reputation" then
+            if dungeonNonTurninCount > 0 then return -1, 0 end
+            if allUnlocatable and turninCount == 0 then return -1, 0 end
+            if targetFaction and totalRep <= 0 and not unlocksGate then
+                return -1, 0
+            end
+        end
+    end
+
+    local travelSec, travelMode = oracle:EstimateTravelSeconds(fromPos, cluster, snapshot)
+    travelMode = travelMode or "walk"
+    local denom = math.max(5, travelSec + effWorkSec)
+
     local score = 0
     if mode == "auto" then
         if preset == "leveling" then
-            if dungeonNonTurninCount > 0 then return -1, travelSec end
-            if allUnlocatable and turninCount == 0 then return -1, travelSec end
-            if allRepeatable and not unlocksGate and not hasDirectBagProgress and turninCount == 0 then return -1, travelSec end
             if ShouldExcludeDeferredOrGrey(cm, cqpEnabled, questCount, hasNonDeferredQuest, hasActiveWork, turninCount, hasGreyOnly, true, unlocksGate, hasCriticalClass, nonGreyDownstreamSum, totalXP, denom, useCopperScoring, downCopperSum) then
                 return -1, travelSec
             end
             score = (totalXP + ((unlocksGate or hasDirectBagProgress) and 1500 or 0)) / denom
         elseif preset == "gold" then
-            if dungeonNonTurninCount > 0 then return -1, travelSec end
-            if allUnlocatable and turninCount == 0 then return -1, travelSec end
-            if allRepeatable and not unlocksGate and not hasDirectBagProgress and turninCount == 0 then return -1, travelSec end
             if ShouldExcludeDeferredOrGrey(cm, cqpEnabled, questCount, hasNonDeferredQuest, hasActiveWork, turninCount, hasGreyOnly, true, unlocksGate, hasCriticalClass, nonGreyDownstreamSum, totalXP, denom, true, downCopperSum) then
                 return -1, travelSec
             end
             score = (totalCopper + ((unlocksGate or hasDirectBagProgress) and 15000 or 0)) / denom
         elseif preset == "dungeons" then
-            if dungeonCount > 0 and relevantDungeonCount == 0 then
-                -- Exclude irrelevant low-level dungeons (e.g. Deadmines at level 55)
-                return -1, travelSec
-            end
-            if allRepeatable and not unlocksGate and not hasDirectBagProgress and turninCount == 0 then return -1, travelSec end
             if ShouldExcludeDeferredOrGrey(cm, cqpEnabled, questCount, hasNonDeferredQuest, hasActiveWork, turninCount, hasGreyOnly, relevantDungeonCount == 0, unlocksGate, hasCriticalClass, nonGreyDownstreamSum, totalXP, denom, useCopperScoring, downCopperSum) then
                 return -1, travelSec
             end
@@ -483,7 +509,6 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
                 score = ((totalXP + (relevantDungeonCount * 1500)) * dungeonBonus) / denom
             end
         elseif preset == "completionist" then
-            if allRepeatable and not hasDirectBagProgress and turninCount == 0 then return -1, travelSec end
             -- Completionist values ALL unfinished quests & lower-level dungeons
             local compWeight = questCount * 1000 + (dungeonCount * 1200)
             if isMaxLevel then
@@ -492,12 +517,7 @@ function Scoring:ScoreCluster(cluster, fromPos, snapshot, config, oracle, collap
                 score = (compWeight + totalXP * 0.25) / denom
             end
         elseif preset == "reputation" then
-            if dungeonNonTurninCount > 0 then return -1, travelSec end
-            if allUnlocatable and turninCount == 0 then return -1, travelSec end
             if targetFaction then
-                if totalRep <= 0 and not unlocksGate then
-                    return -1, travelSec
-                end
                 score = ((totalRep * 50) + (unlocksGate and 1500 or 0)) / denom
             elseif totalRep <= 0 and not unlocksGate then
                 score = 0.01 * questCount / denom
