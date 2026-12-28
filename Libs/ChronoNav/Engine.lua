@@ -3221,12 +3221,19 @@ function ChronoNav.EstimateDistance(world, from, to, options, work)
         return eu, { sameTile = true }
     end
 
+    local liveSync = (work == nil) and CR and CR.BackgroundScheduler and CR.BackgroundScheduler._onUpdateActive == true
     local reqExp = (options and options.maxExpansions) or 14000
+    if liveSync and reqExp > 600 then
+        reqExp = 600
+    end
     local hit = macroCache[key]
     if hit and (not hit.cappedAt or reqExp <= hit.cappedAt) then
         macroSerial = macroSerial + 1
         hit._stamp = macroSerial
         return hit.val, hit.meta
+    end
+    if options and options.cachedOnly == true then
+        return nil, { reason = "cached_only_miss" }
     end
 
     local sCosts, sRawDist, sCompSet = connectMacroPortals(world, hier, ftx, fty, sx, sy, sz, weights, weightsKey, work)
@@ -3281,10 +3288,12 @@ function ChronoNav.EstimateDistance(world, from, to, options, work)
         return yards, meta
     end
     if capped then
-        local meta = { capped = true, exp = portalExp }
-        putMacroCache(key, nil, meta)
-        if macroCache[key] then
-            macroCache[key].cappedAt = maxExp
+        local meta = { capped = true, exp = portalExp, cappedAt = maxExp }
+        if not liveSync then
+            putMacroCache(key, nil, meta)
+            if macroCache[key] then
+                macroCache[key].cappedAt = maxExp
+            end
         end
         return nil, meta
     end

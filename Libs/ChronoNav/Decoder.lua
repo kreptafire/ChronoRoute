@@ -186,10 +186,12 @@ function ChronoNav.DecodeCNV3(raw, work)
     local pArea, pCount = {}, {}
     local totalEdges = 0
     for i = 1, np do
+        if work and i % 1536 == 0 then work() end
         pArea[i] = byte(raw, pos + i - 1)
     end
     pos = pos + np
     for i = 1, np do
+        if work and i % 1536 == 0 then work() end
         local c = byte(raw, pos + i - 1)
         pCount[i] = c
         totalEdges = totalEdges + c

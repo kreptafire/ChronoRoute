@@ -333,6 +333,7 @@ EventBus.EVENTS = {
     "CHAT_MSG_SYSTEM",
     "LOOT_OPENED",
     "PLAYER_TARGET_CHANGED",
+    "AREA_POIS_UPDATED",
 }
 
 local ApplyQuestieRuntimeUnsuppress
@@ -1204,7 +1205,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
                 local fpFrom = (activeLeg and activeLeg.from) or snapshot.position
                 local fpTo = (activeLeg and activeLeg.to) or steerPos
                 polyline, hasRealFlightPath = CR.Navigation.TravelOracle:GetFlightPathPolyline(fpFrom, fpTo, activeLeg, snapshot)
-            elseif legKind == "boat" and CR.Navigation.TravelOracle.GetBoatPathPolyline then
+            elseif (legKind == "boat" or legKind == "zeppelin") and CR.Navigation.TravelOracle.GetBoatPathPolyline then
                 polyline, hasRealFlightPath = CR.Navigation.TravelOracle:GetBoatPathPolyline(snapshot.position, steerPos, activeLeg)
             elseif CR.Navigation.TravelOracle.GetTransportArcPolyline then
                 polyline = CR.Navigation.TravelOracle:GetTransportArcPolyline(snapshot.position, steerPos, legKind)
@@ -5875,6 +5876,12 @@ function EventBus:OnTransitEnded(pos)
     self._activeFlightStart = nil
     self._pendingTaxiFlight = nil
     self._awaitingTaxiStart = nil
+    if not (_G.UnitOnTaxi and _G.UnitOnTaxi("player") == true)
+        and (self._activeBoatRide or self._boatWatch)
+        and pos and self.SampleBoatTransit
+    then
+        self:SampleBoatTransit(pos)
+    end
     if flightStart and flightStart.originNodeID and CR.Navigation and CR.Navigation.TravelNetwork then
         local now = (_G.GetTime and _G.GetTime()) or 0
         if now > (flightStart.at or 0) then
@@ -6805,7 +6812,10 @@ function EventBus:EnsureEventFrame()
             if CR.Navigation.TravelNetwork and CR.Navigation.TravelNetwork.RestorePersistedNodes then
                 CR.Navigation.TravelNetwork:RestorePersistedNodes()
             end
-            if EventBus._activeBoatRide and EventBus.SampleBoatTransit then
+            if CR.Navigation.TravelNetwork and CR.Navigation.TravelNetwork.InvalidateEplTowerControlCache then
+                CR.Navigation.TravelNetwork:InvalidateEplTowerControlCache()
+            end
+            if (EventBus._activeBoatRide or EventBus._boatWatch) and EventBus.SampleBoatTransit then
                 local capB = CR.Compat and CR.Compat.CharacterAPI
                 local posB = capB and capB.GetPosition and capB:GetPosition()
                 if posB then EventBus:SampleBoatTransit(posB) end
@@ -7299,6 +7309,18 @@ function EventBus:EnsureEventFrame()
                 CR.Automation.LeyLineRouting:OnVignettesUpdated()
             end
             return
+        elseif event == "AREA_POIS_UPDATED" then
+            local curMap = CR.lastSnapshot and CR.lastSnapshot.position and CR.lastSnapshot.position.uiMapID
+            if curMap == 1423 or curMap == 1422 then
+                local net = CR.Navigation and CR.Navigation.TravelNetwork
+                if net and net.RefreshEplTowerControl and net:RefreshEplTowerControl(CR.lastSnapshot) then
+                    if CR.Navigation.TravelOracle and CR.Navigation.TravelOracle.ClearCache then
+                        CR.Navigation.TravelOracle:ClearCache(false, true)
+                    end
+                    EventBus:MarkDirty("AREA_POIS_UPDATED", false, 0.5)
+                end
+            end
+            return
         elseif event == "UNIT_AURA" or event == "BAG_UPDATE_COOLDOWN" or event == "SPELL_UPDATE_COOLDOWN" then
             if event == "SPELL_UPDATE_COOLDOWN" and CR.Navigation and CR.Navigation.RetailNavBridge and CR.Navigation.RetailNavBridge.InvalidateCaches then
                 CR.Navigation.RetailNavBridge:InvalidateCaches()
@@ -7710,6 +7732,9 @@ function EventBus:EnsureEventFrame()
             end
             return
         elseif event == "ZONE_CHANGED_NEW_AREA" then
+            if CR.Navigation.TravelNetwork and CR.Navigation.TravelNetwork.InvalidateEplTowerControlCache then
+                CR.Navigation.TravelNetwork:InvalidateEplTowerControlCache()
+            end
             if CR.currentPlan ~= nil and EventBus:IsInTransit() then
                 EventBus._wasInTransit = true
                 EventBus._deferredTransitReason = "ZONE_CHANGED_NEW_AREA"

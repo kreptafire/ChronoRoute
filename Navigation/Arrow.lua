@@ -1572,9 +1572,6 @@ if _G.CreateFrame then
                     if (needsOffPath or needsProx) and pos and CR.EventBus.SampleActiveFlightPosition then
                         CR.EventBus:SampleActiveFlightPosition(pos)
                     end
-                    if (needsOffPath or needsProx) and pos and CR.EventBus.SampleBoatTransit then
-                        CR.EventBus:SampleBoatTransit(pos)
-                    end
                 end
                 legAccum = 0
                 if needsOffPath then offPathAccum = 0 end
@@ -1583,6 +1580,13 @@ if _G.CreateFrame then
             elseif inTransit then
                 if CR.EventBus then
                     CR.EventBus._wasInTransit = true
+                    if (needsOffPath or needsProx) and pos and CR.EventBus.SampleBoatTransit then
+                        local nowB = (_G.GetTime and _G.GetTime()) or 0
+                        if nowB == 0 or (nowB - (Arrow._lastBoatSampleAt or 0)) >= 1.5 then
+                            Arrow._lastBoatSampleAt = nowB
+                            CR.EventBus:SampleBoatTransit(pos)
+                        end
+                    end
                 end
             elseif (needsTransitPoll or needsLeg or needsOffPath or needsProx) and CR.EventBus and CR.EventBus._wasInTransit and CR.EventBus.OnTransitEnded then
                 CR.EventBus:OnTransitEnded(pos)
@@ -1625,6 +1629,13 @@ if _G.CreateFrame then
 
             if needsProx then
                 proxAccum = 0
+                if not onTaxi and pos and CR.EventBus and CR.EventBus.SampleBoatTransit then
+                    local nowB = (_G.GetTime and _G.GetTime()) or 0
+                    if nowB == 0 or (nowB - (Arrow._lastBoatSampleAt or 0)) >= 1.5 then
+                        Arrow._lastBoatSampleAt = nowB
+                        CR.EventBus:SampleBoatTransit(pos)
+                    end
+                end
                 local inCombatProx = (_G.InCombatLockdown and _G.InCombatLockdown() == true) or false
                 local isDeadLocked = (CR.Automation and CR.Automation.DeathRouting and CR.Automation.DeathRouting.IsGhostRecoveryLocked
                     and CR.Automation.DeathRouting:IsGhostRecoveryLocked(CR.currentPlan, CR.lastSnapshot)) == true
@@ -1661,12 +1672,6 @@ if _G.CreateFrame then
                             Arrow._lastOverlapMap = pMap
                             Arrow._lastOverlapPlan = CR.currentPlan
                             CR.EventBus:SyncLiveAreaOverlap(pos)
-                        end
-                        if (now - (Arrow._lastBoatSampleAt or 0)) >= 1.5
-                            and CR.EventBus and CR.EventBus.SampleBoatTransit
-                        then
-                            Arrow._lastBoatSampleAt = now
-                            CR.EventBus:SampleBoatTransit(pos)
                         end
                         if (now - (Arrow._lastProxTrigger or 0)) >= 3.0 then
                             Arrow._lastProxX = px

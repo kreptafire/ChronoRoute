@@ -51,6 +51,11 @@ TravelNetwork.FLIGHT_NODES = {
     [66]   = Node(66,   "Chillwind Camp, Western Plaguelands", "Alliance", 1422, 0, 928.25, -1429.07, 42.9, 85.0),
     [67]   = Node(67,   "Light's Hope Chapel, Eastern Plaguelands", "Alliance", 1423, 0, 2269.80, -5340.84, 71.7, 49.6),
     [68]   = Node(68,   "Light's Hope Chapel, Eastern Plaguelands", "Horde",    1423, 0, 2327.13, -5284.92, 70.4, 47.6),
+    -- Eastern Plaguelands World-PvP Towers (isolated one-way spectral flight: 84 -> 85/86/87 only when faction controls both)
+    [84]   = Node(84,   "Plaguewood Tower, Eastern Plaguelands",  "Neutral",  1423, 0, 2998.71, -3050.10, 18.5, 24.2, { eplPvpTower = true, eplTowerOrigin = true }),
+    [85]   = Node(85,   "Northpass Tower, Eastern Plaguelands",   "Neutral",  1423, 0, 3109.31, -4285.13, 47.2, 20.3, { eplPvpTower = true, eplTowerOrigin = false }),
+    [86]   = Node(86,   "Eastwall Tower, Eastern Plaguelands",    "Neutral",  1423, 0, 2499.23, -4742.85, 57.8, 41.6, { eplPvpTower = true, eplTowerOrigin = false }),
+    [87]   = Node(87,   "Crown Guard Tower, Eastern Plaguelands", "Neutral",  1423, 0, 1857.56, -3658.47, 32.6, 64.0, { eplPvpTower = true, eplTowerOrigin = false }),
     [70]   = Node(70,   "Flame Crest, Burning Steppes",     "Horde",    1428, 0, -7503.65, -2188.20, 65.6, 24.2),
     [71]   = Node(71,   "Morgan's Vigil, Burning Steppes",  "Alliance", 1428, 0, -8365.07, -2736.92, 84.4, 68.3),
     [74]   = Node(74,   "Thorium Point, Searing Gorge",     "Alliance", 1427, 0, -6559.06, -1169.32, 37.9, 30.4),
@@ -147,6 +152,43 @@ local function IsNighthavenDruidNode(nodeID, name)
         return true
     end
     return false
+end
+
+TravelNetwork.EPL_PVP_TOWER_IDS = {
+    [84] = true, -- Plaguewood Tower (only tower with Spectral Flight Master)
+    [85] = true, -- Northpass Tower (landing-only)
+    [86] = true, -- Eastwall Tower (landing-only)
+    [87] = true, -- Crown Guard Tower (landing-only)
+}
+
+local EPL_TOWER_NAME_TOKENS = {
+    { token = "plaguewood tower", id = 84 },
+    { token = "northpass tower", id = 85 },
+    { token = "eastwall tower", id = 86 },
+    { token = "crown guard tower", id = 87 },
+}
+
+local function IsEplPvpTowerNode(nodeID, name)
+    if nodeID and TravelNetwork.EPL_PVP_TOWER_IDS[nodeID] then
+        return true
+    end
+    if type(name) == "string" then
+        local ln = name:lower()
+        for i = 1, #EPL_TOWER_NAME_TOKENS do
+            if ln:find(EPL_TOWER_NAME_TOKENS[i].token, 1, true) ~= nil then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+function TravelNetwork:IsEplPvpTower(nodeOrID)
+    if type(nodeOrID) == "table" then
+        if nodeOrID.eplPvpTower == true then return true end
+        return IsEplPvpTowerNode(nodeOrID.nodeID, nodeOrID.name)
+    end
+    return IsEplPvpTowerNode(nodeOrID, nil)
 end
 
 -- Map uiMapID -> continent instanceID (0 = EK, 1 = Kalimdor) for map-space coordinates
@@ -1177,7 +1219,7 @@ TravelNetwork.CAPITAL_FLIGHT_NODES = {
 
 local function HasAnyKnownNodeOnContinent(self, instanceID, known, charDb)
     for nodeID, node in pairs(self.FLIGHT_NODES) do
-        if node and not node.druidOnly and node.instanceID == instanceID then
+        if node and not node.druidOnly and not node.eplPvpTower and node.instanceID == instanceID then
             if known then
                 if known[nodeID] == true or (node.name and known[node.name] == true) then
                     return true
@@ -1193,10 +1235,238 @@ local function HasAnyKnownNodeOnContinent(self, instanceID, known, charDb)
     return false
 end
 
+local function ParseTowerControlFaction(text)
+    if type(text) ~= "string" or (_G.issecretvalue and _G.issecretvalue(text)) then
+        return nil
+    end
+    local lt = text:lower()
+    if lt:find("uncontrolled", 1, true) or lt:find("contested", 1, true) or lt:find("conflict", 1, true) then
+        return "Uncontrolled"
+    end
+    local hasAlli = (lt:find("alliance", 1, true) ~= nil)
+    local hasHorde = (lt:find("horde", 1, true) ~= nil)
+    if hasAlli and not hasHorde then
+        return "Alliance"
+    elseif hasHorde and not hasAlli then
+        return "Horde"
+    end
+    return nil
+end
+
+local function ExtractWidgetSetControlFaction(setID)
+    if type(setID) ~= "number" or setID <= 0 then return nil end
+    local wm = _G.C_UIWidgetManager
+    if not wm or type(wm.GetAllWidgetsBySetID) ~= "function" then return nil end
+    local okW, widgets = pcall(wm.GetAllWidgetsBySetID, setID)
+    if not okW or type(widgets) ~= "table" then return nil end
+    local found = nil
+    for _, w in ipairs(widgets) do
+        local wid = w and w.widgetID
+        if type(wid) == "number" then
+            local info = nil
+            if type(wm.GetTextWithStateWidgetVisualizationInfo) == "function" then
+                local okI, res = pcall(wm.GetTextWithStateWidgetVisualizationInfo, wid)
+                if okI and type(res) == "table" then info = res end
+            end
+            if not info and type(wm.GetIconAndTextWidgetVisualizationInfo) == "function" then
+                local okI, res = pcall(wm.GetIconAndTextWidgetVisualizationInfo, wid)
+                if okI and type(res) == "table" then info = res end
+            end
+            if info then
+                local f1 = ParseTowerControlFaction(info.text)
+                local f2 = ParseTowerControlFaction(info.tooltip)
+                if f1 == "Uncontrolled" or f2 == "Uncontrolled" then
+                    return "Uncontrolled"
+                end
+                found = found or f1 or f2
+            end
+        end
+    end
+    return found
+end
+
+local EPL_TOWER_SHORT_NAMES = {
+    { token = "plaguewood", id = 84 },
+    { token = "northpass", id = 85 },
+    { token = "eastwall", id = 86 },
+    { token = "crown guard", id = 87 },
+}
+
+local function MatchEplTowerPoiID(self, mapID, info)
+    if type(info) ~= "table" then return nil end
+    if type(info.name) == "string" and not (_G.issecretvalue and _G.issecretvalue(info.name)) then
+        local ln = info.name:lower()
+        for i = 1, #EPL_TOWER_SHORT_NAMES do
+            if ln:find(EPL_TOWER_SHORT_NAMES[i].token, 1, true) ~= nil then
+                return EPL_TOWER_SHORT_NAMES[i].id
+            end
+        end
+    end
+    if info.position and type(info.position.GetXY) == "function" then
+        local okXY, px, py = pcall(info.position.GetXY, info.position)
+        if okXY and IsSafeNumber(px) and IsSafeNumber(py) then
+            local wpos = self:ToWorldPos({ uiMapID = mapID, x = px * 100, y = py * 100, coordSpace = "map" })
+            if wpos and IsSafeNumber(wpos.x) and IsSafeNumber(wpos.y) then
+                local bestID, bestD = nil, 350
+                for tid in pairs(self.EPL_PVP_TOWER_IDS) do
+                    local tn = self.FLIGHT_NODES and self.FLIGHT_NODES[tid]
+                    if tn and IsSafeNumber(tn.x) and IsSafeNumber(tn.y) then
+                        local d = math.sqrt((wpos.x - tn.x) ^ 2 + (wpos.y - tn.y) ^ 2)
+                        if d <= bestD then
+                            bestD = d
+                            bestID = tid
+                        end
+                    end
+                end
+                return bestID
+            end
+        end
+    end
+    return nil
+end
+
+function TravelNetwork:InvalidateEplTowerControlCache()
+    self._eplControlCache = nil
+    self._eplControlCacheAt = nil
+end
+
+local function QueryLiveEplTowerControlMap(self)
+    local api = _G.C_AreaPoiInfo
+    local now = (_G.GetTime and _G.GetTime()) or 0
+    if self._eplLastAreaPoiApi ~= api then
+        self._eplLastAreaPoiApi = api
+        self._eplControlCache = nil
+        self._eplControlCacheAt = nil
+    end
+    if self._eplControlCache and now > 0 and self._eplControlCacheAt and (now - self._eplControlCacheAt) < 5.0 then
+        return self._eplControlCache
+    end
+    local result = {}
+    if api and type(api.GetAreaPOIForMap) == "function" and type(api.GetAreaPOIInfo) == "function" then
+        local mapsToTry = { 1423, 1415 }
+        for mi = 1, #mapsToTry do
+            local mapID = mapsToTry[mi]
+            local matchedAny = false
+            local okIds, poiIDs = pcall(api.GetAreaPOIForMap, mapID)
+            if okIds and type(poiIDs) == "table" then
+                for _, poiID in ipairs(poiIDs) do
+                    local okInfo, info = pcall(api.GetAreaPOIInfo, mapID, poiID)
+                    if okInfo and type(info) == "table" then
+                        local tid = MatchEplTowerPoiID(self, mapID, info)
+                        if tid then
+                            matchedAny = true
+                            local fDesc = ParseTowerControlFaction(info.description)
+                            local fAtlas = ParseTowerControlFaction(info.atlasName)
+                            local fName = ParseTowerControlFaction(info.name)
+                            local owner = nil
+                            if fDesc == "Uncontrolled" or fAtlas == "Uncontrolled" or fName == "Uncontrolled" then
+                                owner = nil
+                            else
+                                owner = fDesc or fAtlas or fName
+                                if not owner then
+                                    local fWid = ExtractWidgetSetControlFaction(info.tooltipWidgetSet or info.widgetSetID)
+                                    if fWid == "Alliance" or fWid == "Horde" then
+                                        owner = fWid
+                                    end
+                                end
+                            end
+                            result[tid] = owner
+                        end
+                    end
+                end
+            end
+            if matchedAny then break end
+        end
+    end
+    self._eplControlCache = result
+    self._eplControlCacheAt = (now > 0) and now or nil
+    return result
+end
+
+function TravelNetwork:IsEplTowerControlledByFaction(nodeOrID, faction, snapshot)
+    local nodeID = (type(nodeOrID) == "table") and nodeOrID.nodeID or nodeOrID
+    if not nodeID or not self.EPL_PVP_TOWER_IDS[nodeID] then
+        return false
+    end
+    local effFaction = faction
+        or (snapshot and snapshot.faction)
+        or (_G.UnitFactionGroup and _G.UnitFactionGroup("player"))
+        or "Alliance"
+    if snapshot and type(snapshot.controlledEplTowers) == "table" then
+        local v = snapshot.controlledEplTowers[nodeID]
+        if v == true then return true end
+        if type(v) == "string" then return v:lower() == effFaction:lower() end
+        return false
+    end
+    local map = QueryLiveEplTowerControlMap(self)
+    return map[nodeID] == effFaction
+end
+
+function TravelNetwork:RefreshEplTowerControl(snapshot)
+    self:InvalidateEplTowerControlCache()
+    local effFaction = (snapshot and snapshot.faction)
+        or (_G.UnitFactionGroup and _G.UnitFactionGroup("player"))
+        or "Alliance"
+    local map = QueryLiveEplTowerControlMap(self)
+    local sig = string.format("%s|%s|%s|%s",
+        tostring(map[84] or "-"),
+        tostring(map[85] or "-"),
+        tostring(map[86] or "-"),
+        tostring(map[87] or "-")
+    )
+    local changed = (self._lastEplControlSig ~= nil and self._lastEplControlSig ~= sig)
+    self._lastEplControlSig = sig
+    if changed then
+        self:BumpGraphRevision()
+    end
+    return changed, effFaction
+end
+
+function TravelNetwork:CanUseEplTowerFlight(fromNode, toNode, faction, snapshot)
+    local fromID = fromNode and fromNode.nodeID
+    local toID = toNode and toNode.nodeID
+    if fromID ~= 84 or not (toID == 85 or toID == 86 or toID == 87) then
+        return false
+    end
+    local effFaction = (faction and faction ~= "Neutral" and faction)
+        or (snapshot and snapshot.faction)
+        or (_G.UnitFactionGroup and _G.UnitFactionGroup("player"))
+        or "Alliance"
+    return self:IsEplTowerControlledByFaction(84, effFaction, snapshot)
+        and self:IsEplTowerControlledByFaction(toID, effFaction, snapshot)
+end
+
+function TravelNetwork:IsEplTowerActiveInGraph(node, faction, snapshot)
+    if not node or not node.eplPvpTower then return true end
+    local effFaction = (faction and faction ~= "Neutral" and faction)
+        or (snapshot and snapshot.faction)
+        or (_G.UnitFactionGroup and _G.UnitFactionGroup("player"))
+        or "Alliance"
+    if not self:IsEplTowerControlledByFaction(84, effFaction, snapshot) then
+        return false
+    end
+    local anyDest = self:IsEplTowerControlledByFaction(85, effFaction, snapshot)
+        or self:IsEplTowerControlledByFaction(86, effFaction, snapshot)
+        or self:IsEplTowerControlledByFaction(87, effFaction, snapshot)
+    if not anyDest then
+        return false
+    end
+    if node.nodeID == 84 then
+        return true
+    end
+    return self:IsEplTowerControlledByFaction(node.nodeID, effFaction, snapshot)
+end
+
 function TravelNetwork:IsFlightNodeKnown(node, snapshot)
     if not node then return false end
     if node.druidOnly then
         return snapshot and snapshot.classFile == "DRUID" and ((snapshot.level or 1) >= 10)
+    end
+    if node.eplPvpTower then
+        local effFaction = (snapshot and snapshot.faction)
+            or (_G.UnitFactionGroup and _G.UnitFactionGroup("player"))
+            or "Alliance"
+        return self:IsEplTowerActiveInGraph(node, effFaction, snapshot)
     end
     if node.alwaysKnown then return true end
     local known = snapshot and (snapshot.knownFlightNodes or snapshot.knownTaxiNodes)
@@ -1237,7 +1507,7 @@ function TravelNetwork:HasObservedFlightNetwork(instanceID, snapshot)
     end
     if type(known) == "table" then
         for nodeID, node in pairs(self.FLIGHT_NODES) do
-            if node and not node.druidOnly and node.instanceID == instanceID then
+            if node and not node.druidOnly and not node.eplPvpTower and node.instanceID == instanceID then
                 if known[nodeID] == false or (node.name and known[node.name] == false) then
                     return true
                 end
@@ -1254,7 +1524,9 @@ function TravelNetwork:FindNearestFlightNode(pos, faction, maxYards)
     local limit = maxYards or 90
     local bestNode, bestDist = nil, limit
     for _, node in pairs(self.FLIGHT_NODES) do
-        if node and node.instanceID == wPos.instanceID and self:IsFactionMatch(node.faction, faction) then
+        local towerOk = (not node.eplPvpTower)
+            or (node.eplTowerOrigin == true and self:IsEplTowerControlledByFaction(node, faction))
+        if node and towerOk and node.instanceID == wPos.instanceID and self:IsFactionMatch(node.faction, faction) then
             local dx = (node.x or 0) - (wPos.x or 0)
             local dy = (node.y or 0) - (wPos.y or 0)
             local d = math.sqrt(dx * dx + dy * dy)
@@ -1392,7 +1664,7 @@ function TravelNetwork:FindNearestBoatPiers(pos, faction, maxRadiusYards)
     local maxRSq = maxR * maxR
     local out = {}
     for _, tr in ipairs(self.TRANSPORTS or {}) do
-        if tr and tr.kind == "boat" and tr.id and tr.from and tr.to and self:IsFactionMatch(tr.faction, faction) then
+        if tr and (tr.kind == "boat" or tr.kind == "zeppelin") and tr.id and tr.from and tr.to and self:IsFactionMatch(tr.faction, faction) then
             local wA = (tr.from._isWorld and tr.from) or self:ToWorldPos(tr.from) or tr.from
             local wB = (tr.to._isWorld and tr.to) or self:ToWorldPos(tr.to) or tr.to
             if wA and IsSafeNumber(wA.x) and IsSafeNumber(wA.y) and (wA.instanceID or 1) == pInst then
@@ -1530,7 +1802,7 @@ function TravelNetwork:GetObservedBoatEdge(transportID, dir)
 end
 
 function TravelNetwork:GetTransportSeconds(tr, dir)
-    if tr and tr.kind == "boat" and tr.id then
+    if tr and (tr.kind == "boat" or tr.kind == "zeppelin") and tr.id then
         local d = (dir == "bw") and "bw" or "fw"
         local rec = self:GetObservedBoatEdge(tr.id, d)
         if rec and type(rec.w) == "number" and rec.w > 0 then
@@ -1705,10 +1977,10 @@ local function BuildDynamicCustomBridges(self, endpointIDs, instID, effFaction)
     local dyn = nil
     for _, nid in ipairs(endpointIDs) do
         local src = self.FLIGHT_NODES[nid]
-        if src and not src.druidOnly and (src.instanceID or 1) == instID and not HasAnyFlightEdges(self, nid) then
+        if src and not src.druidOnly and not src.eplPvpTower and (src.instanceID or 1) == instID and not HasAnyFlightEdges(self, nid) then
             local cands = {}
             for candID, cand in pairs(self.FLIGHT_NODES) do
-                if candID ~= nid and cand and not cand.druidOnly
+                if candID ~= nid and cand and not cand.druidOnly and not cand.eplPvpTower
                     and (cand.instanceID or 1) == instID
                     and type(static[candID]) == "table" and next(static[candID]) ~= nil
                     and self:IsFactionMatch(cand.faction, effFaction)
@@ -1746,7 +2018,7 @@ local function RunFlightDijkstra(self, fromID, toID, instID, effFaction, restric
         if nid == toID then return true end
         local fNode = self.FLIGHT_NODES[nid]
         if fNode then
-            if fNode.druidOnly then return false end
+            if fNode.druidOnly or fNode.eplPvpTower then return false end
             if fNode.instanceID ~= instID then return false end
             if not self:IsFactionMatch(fNode.faction, effFaction) then return false end
         else
@@ -1904,7 +2176,31 @@ function TravelNetwork:ComputeFlightRoute(fromNode, toNode, snapshot)
     local effFaction = (fromNode.faction and fromNode.faction ~= "Neutral" and fromNode.faction)
         or (toNode.faction and toNode.faction ~= "Neutral" and toNode.faction)
         or (snapshot and snapshot.faction)
+        or (_G.UnitFactionGroup and _G.UnitFactionGroup("player"))
         or "Alliance"
+
+    if fromNode.eplPvpTower or toNode.eplPvpTower then
+        if not self:CanUseEplTowerFlight(fromNode, toNode, effFaction, snapshot) then
+            return nil
+        end
+        local dEdge = self:GetDirectFlightEdge(fromID, toID)
+        local pts = {}
+        local isReal = false
+        if dEdge and type(dEdge.p) == "table" and #dEdge.p >= 4 then
+            AppendFlatPolyline(pts, dEdge.p, instID)
+            isReal = (#pts >= 2)
+        end
+        local dx = (fromNode.x or 0) - (toNode.x or 0)
+        local dy = (fromNode.y or 0) - (toNode.y or 0)
+        local dist = math.sqrt(dx * dx + dy * dy)
+        return {
+            seconds = (dEdge and dEdge.s) or math.max(20, math.floor(dist / 32 + 12.5)),
+            lengthYards = (dEdge and dEdge.l) or math.floor(dist + 0.5),
+            hops = { fromID, toID },
+            points = isReal and pts or nil,
+            isRealPath = isReal,
+        }
+    end
 
     -- Collect known nodes on this continent for Pass 1 intermediate hub filtering
     local knownLookup = {}
@@ -2057,6 +2353,11 @@ end
 
 function TravelNetwork:EstimateFlightDuration(fromNode, toNode, snapshot)
     if not fromNode or not toNode then return nil end
+    if fromNode.eplPvpTower or toNode.eplPvpTower then
+        if not self:CanUseEplTowerFlight(fromNode, toNode, snapshot and snapshot.faction, snapshot) then
+            return nil
+        end
+    end
     if fromNode.nodeID ~= nil and toNode.nodeID ~= nil then
         local key = tostring(fromNode.nodeID) .. "->" .. tostring(toNode.nodeID)
         local cDur = CR.Config and CR.Config.charDb and CR.Config.charDb.observedFlightDurations
@@ -2104,8 +2405,9 @@ function TravelNetwork:ObserveTaxiMap()
         if name and not IsNighthavenDruidNode(nil, name) and not IsDeprecatedOrDevTaxiNode(nil, name) then
             local matchedSlotID = nil
             local isReachable = (tType == "CURRENT" or tType == "REACHABLE")
-            local nodeNew = isReachable and (db[name] ~= true) or false
-            if isReachable then
+            local isEplTower = IsEplPvpTowerNode(nil, name)
+            local nodeNew = isReachable and (not isEplTower) and (db[name] ~= true) or false
+            if isReachable and not isEplTower then
                 db[name] = true
                 updated = updated + 1
             end
@@ -2114,7 +2416,7 @@ function TravelNetwork:ObserveTaxiMap()
                     if not matchedSlotID or (effFaction and self:IsFactionMatch(node.faction, effFaction)) then
                         matchedSlotID = nodeID
                     end
-                    if isReachable then
+                    if isReachable and not isEplTower and not node.eplPvpTower then
                         if db[nodeID] ~= true then
                             nodeNew = true
                         end
@@ -2175,6 +2477,7 @@ function TravelNetwork:ObserveTaxiMap()
                             end
                             local revKey = tostring(dstID) .. "->" .. tostring(srcID)
                             if not srcN.druidOnly and not dstN.druidOnly
+                                and not srcN.eplPvpTower and not dstN.eplPvpTower
                                 and not topoTbl[revKey]
                                 and not (static and static[dstID] and static[dstID][srcID])
                             then
@@ -2221,9 +2524,13 @@ function TravelNetwork:HydrateFromClient(uiMapID)
     for _, info in ipairs(nodes) do
         local nid = info.nodeID
         if type(nid) == "number" and info.position and info.position.GetXY then
-            if IsNighthavenDruidNode(nid, info.name) or IsDeprecatedOrDevTaxiNode(nid, info.name) then
+            if IsNighthavenDruidNode(nid, info.name)
+                or IsDeprecatedOrDevTaxiNode(nid, info.name)
+                or IsEplPvpTowerNode(nid, info.name)
+            then
                 -- Nighthaven Druid FPs are modeled exclusively via druid_moonglade_* with restricted directTargets;
-                -- zzOLD/dev/deprecated taxi nodes (e.g. misplaced Riverglades stubs) are never hydrated.
+                -- zzOLD/dev/deprecated taxi nodes (e.g. misplaced Riverglades stubs) are never hydrated;
+                -- EPL World-PvP towers (84-87) are modeled statically as Neutral and gated by live C_AreaPoiInfo control.
                 nid = nil
             end
         end
@@ -2292,10 +2599,14 @@ function TravelNetwork:RestorePersistedNodes()
     local disc = CR.Config.charDb and CR.Config.charDb.discoveredFlightNodes
     if type(disc) ~= "table" then return 0 end
     local restored = 0
+    local scrubbed = false
     for nid, rec in pairs(disc) do
         local nodeID = (rec and rec.nodeID) or nid
-        if IsDeprecatedOrDevTaxiNode(nodeID, rec and rec.name) then
+        if IsDeprecatedOrDevTaxiNode(nodeID, rec and rec.name)
+            or IsEplPvpTowerNode(nodeID, rec and rec.name)
+        then
             disc[nid] = nil
+            scrubbed = true
             if CR.Config.charDb and CR.Config.charDb.knownFlightNodes then
                 CR.Config.charDb.knownFlightNodes[nodeID] = nil
                 if rec and rec.name then CR.Config.charDb.knownFlightNodes[rec.name] = nil end
@@ -2318,7 +2629,16 @@ function TravelNetwork:RestorePersistedNodes()
             restored = restored + 1
         end
     end
-    if restored > 0 then
+    local knownTbl = CR.Config.charDb and CR.Config.charDb.knownFlightNodes
+    if type(knownTbl) == "table" then
+        for k in pairs(knownTbl) do
+            if IsEplPvpTowerNode(type(k) == "number" and k or nil, type(k) == "string" and k or nil) then
+                knownTbl[k] = nil
+                scrubbed = true
+            end
+        end
+    end
+    if restored > 0 or scrubbed then
         self:BumpGraphRevision()
     else
         local hasBoatData = (CR.Config.db and (

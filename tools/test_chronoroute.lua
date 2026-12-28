@@ -39995,4 +39995,483 @@ do
     assertTrue(ok240, "Test 240 failed: " .. tostring(err240))
 end
 
+do
+    print("[Test 241] Boat/zeppelin learning during transit/passive rides & live DispatchPlan ChronoNav caps")
+    local CR = _G.ChronoRoute
+    local arr = assert(CR.Navigation and CR.Navigation.Arrow, "Arrow required")
+    local eb = assert(CR.EventBus, "EventBus required")
+    local net = assert(CR.Navigation and CR.Navigation.TravelNetwork, "TravelNetwork required")
+    local ora = assert(CR.Navigation and CR.Navigation.TravelOracle, "TravelOracle required")
+    local cn = _G.ChronoNav
+    local sched = CR.BackgroundScheduler
+    local cap = assert(CR.Compat and CR.Compat.CharacterAPI, "CharacterAPI required")
+
+    local savedPlan = CR.currentPlan
+    local savedSnap = CR.lastSnapshot
+    local savedOnUpdate = sched and sched._onUpdateActive
+    local savedYield = ora._activeYieldFn
+    local savedBoatWatch = eb._boatWatch
+    local savedActiveBoat = eb._activeBoatRide
+    local savedWasTransit = eb._wasInTransit
+    local savedLastBoatAt = arr._lastBoatSampleAt
+    local savedDbPaths = CR.Config and CR.Config.db and CR.Config.db.observedBoatPaths
+    local savedDbDurs = CR.Config and CR.Config.db and CR.Config.db.observedBoatDurations
+    local savedCharPaths = CR.Config and CR.Config.charDb and CR.Config.charDb.observedBoatPaths
+    local savedCharDurs = CR.Config and CR.Config.charDb and CR.Config.charDb.observedBoatDurations
+
+    local ok241, err241 = pcall(function()
+        if CR.Config and CR.Config.Init then CR.Config:Init() end
+        if CR.Config and CR.Config.db then
+            CR.Config.db.observedBoatPaths = {}
+            CR.Config.db.observedBoatDurations = {}
+        end
+        if CR.Config and CR.Config.charDb then
+            CR.Config.charDb.observedBoatPaths = {}
+            CR.Config.charDb.observedBoatDurations = {}
+        end
+
+        -- 241.1: Arrow OnUpdate samples boat transit when inTransit==true and when CR.currentPlan==nil, but NOT on taxi
+        local savedGetPos = cap.GetPosition
+        local savedUnitOnTaxi = _G.UnitOnTaxi
+        local savedIsInTransit = eb.IsInTransit
+        local savedSampleBoat = eb.SampleBoatTransit
+        local savedGetTime = _G.GetTime
+        local savedEnterFlight = eb.EnterActiveFlightDisplay
+        local savedFlightActive = eb._flightDisplayActive
+        local savedRefreshNow = arr.RefreshNow
+        local savedCreateFrame = _G.CreateFrame
+        local savedArrowRef = CR.Navigation.Arrow
+        local sampleCalls = 0
+        local fakeNow = 200.0
+        local fakeOnTaxi = false
+        local fakeInTransit = false
+        local ok1, err1 = pcall(function()
+            local mockTicker = { _scripts = {}, SetScript = function(self, k, fn) self._scripts[k] = fn end }
+            _G.CreateFrame = function() return mockTicker end
+            local arrowChunk = assert(loadfile("Navigation/Arrow.lua"), "loadfile Navigation/Arrow.lua failed")
+            arrowChunk("ChronoRoute", CR)
+            local loadedArr = CR.Navigation.Arrow
+            loadedArr.RefreshNow = function() end
+            local onUpd = mockTicker._scripts.OnUpdate
+            assertTrue(type(onUpd) == "function", "241.1a: Arrow ticker OnUpdate must exist")
+            _G.GetTime = function() return fakeNow end
+            _G.UnitOnTaxi = function() return fakeOnTaxi end
+            cap.GetPosition = function() return { uiMapID = 1453, instanceID = 0, x = -8646.0, y = 1331.1, _isWorld = true } end
+            eb.IsInTransit = function() return fakeInTransit, fakeInTransit and "boat" or nil end
+            eb.SampleBoatTransit = function() sampleCalls = sampleCalls + 1; return false end
+            eb.EnterActiveFlightDisplay = function() end
+
+            -- Planned boat leg (inTransit == true, onTaxi == false)
+            CR.currentPlan = { orderedNodes = {} }
+            fakeInTransit = true
+            fakeOnTaxi = false
+            loadedArr._lastBoatSampleAt = 0
+            onUpd(mockTicker, 1.1)
+            assertEq(sampleCalls, 1, "241.1b: Arrow OnUpdate must call SampleBoatTransit during active boat leg (inTransit==true)")
+
+            -- Passive ride / standing on pier with no plan (CR.currentPlan == nil)
+            CR.currentPlan = nil
+            eb._wasInTransit = nil
+            fakeInTransit = false
+            fakeOnTaxi = false
+            fakeNow = fakeNow + 2.0
+            onUpd(mockTicker, 1.1)
+            assertEq(sampleCalls, 2, "241.1c: Arrow OnUpdate must call SampleBoatTransit passively when CR.currentPlan==nil")
+
+            -- Taxi flight must NOT call SampleBoatTransit
+            fakeOnTaxi = true
+            fakeInTransit = true
+            eb._flightDisplayActive = true
+            fakeNow = fakeNow + 2.0
+            onUpd(mockTicker, 1.1)
+            assertEq(sampleCalls, 2, "241.1d: Arrow OnUpdate must NOT call SampleBoatTransit while on taxi")
+        end)
+        CR.Navigation.Arrow = savedArrowRef
+        _G.CreateFrame = savedCreateFrame
+        cap.GetPosition = savedGetPos
+        _G.UnitOnTaxi = savedUnitOnTaxi
+        eb.IsInTransit = savedIsInTransit
+        eb.SampleBoatTransit = savedSampleBoat
+        _G.GetTime = savedGetTime
+        eb.EnterActiveFlightDisplay = savedEnterFlight
+        eb._flightDisplayActive = savedFlightActive
+        arr.RefreshNow = savedRefreshNow
+        assertTrue(ok1, "241.1 failed: " .. tostring(err1))
+
+        -- 241.2: _boatWatch promotes across continent instance change & OnTransitEnded finalizes ride
+        local savedTaxi2 = _G.UnitOnTaxi
+        local savedDead2 = _G.UnitIsDeadOrGhost
+        local savedGetT2 = _G.GetTime
+        eb._boatWatch = nil
+        eb._activeBoatRide = nil
+        local t0 = 500
+        local ok2, err2 = pcall(function()
+            _G.UnitOnTaxi = function() return false end
+            _G.UnitIsDeadOrGhost = function() return false end
+            CR.lastSnapshot = { flavor = "forever", faction = "Alliance", level = 22, onTaxi = false, isDeadOrGhost = false }
+            assertEq(eb:SampleBoatTransit({ uiMapID = 1453, instanceID = 0, x = -8646.0, y = 1331.1, _isWorld = true }, { now = t0, faction = "Alliance" }), false, "241.2a: Seed _boatWatch on SW pier")
+            assertTrue(eb._boatWatch ~= nil and eb._activeBoatRide == nil, "241.2b: Initially in _boatWatch before moving >25y")
+            -- Simulate continent load screen before moving >25y on origin continent
+            eb:SampleBoatTransit({ uiMapID = 1439, instanceID = 1, x = 6610.0, y = 1180.0, _isWorld = true }, { now = t0 + 90, faction = "Alliance" })
+            assertTrue(eb._activeBoatRide ~= nil and eb._boatWatch == nil, "241.2c: _boatWatch must promote to _activeBoatRide on continent change")
+            -- Finalize via OnTransitEnded at Auberdine arrival pier
+            _G.GetTime = function() return t0 + 145 end
+            eb:OnTransitEnded({ uiMapID = 1439, instanceID = 1, x = 6542.6, y = 926.2, _isWorld = true })
+            assertTrue(CR.Config.db.observedBoatPaths["boat_stormwind_auberdine:fw"] ~= nil,
+                "241.2e: Cross-continent _boatWatch promotion + OnTransitEnded must record boat spline")
+        end)
+        _G.UnitOnTaxi = savedTaxi2
+        _G.UnitIsDeadOrGhost = savedDead2
+        _G.GetTime = savedGetT2
+        assertTrue(ok2, "241.2 failed: " .. tostring(err2))
+
+        -- 241.3: Zeppelin/skyship support in FindNearestBoatPiers, RecordObservedBoatPath, GetTransportSeconds & GetBoatPathPolyline
+        local zepPiers = net:FindNearestBoatPiers({ uiMapID = 1420, instanceID = 0, x = 2089.6, y = 281.3, _isWorld = true }, "Horde", 90)
+        local foundZep = false
+        for _, p in ipairs(zepPiers) do
+            if p.id == "zep_undercity_orgrimmar" and p.dir == "fw" then foundZep = true; break end
+        end
+        assertTrue(foundZep, "241.3a: FindNearestBoatPiers must match zeppelin tower zep_undercity_orgrimmar")
+        local zepTr = nil
+        for _, tr in ipairs(net.TRANSPORTS or {}) do
+            if tr.id == "zep_undercity_orgrimmar" then zepTr = tr; break end
+        end
+        assertTrue(zepTr ~= nil, "241.3b: zep_undercity_orgrimmar exists in TRANSPORTS")
+        -- Before recording, fallback arc must keep kind == 'zeppelin'
+        local fallbackPts, fallbackReal = ora:GetBoatPathPolyline(zepTr.from, zepTr.to, { transportId = zepTr.id, direction = "fw", kind = "zeppelin" })
+        assertTrue(fallbackReal == false and type(fallbackPts) == "table" and #fallbackPts >= 2, "241.3c: Unrecorded zeppelin returns fallback arc")
+        local okRec = net:RecordObservedBoatPath("zep_undercity_orgrimmar", "fw", {
+            { instanceID = 0, points = { { x = 2089.6, y = 281.3, instanceID = 0 }, { x = 2200.0, y = 450.0, instanceID = 0 } } },
+            { instanceID = 1, points = { { x = 1450.0, y = -4500.0, instanceID = 1 }, { x = 1333.0, y = -4624.0, instanceID = 1 } } },
+        }, 120)
+        assertTrue(okRec == true, "241.3d: RecordObservedBoatPath records zeppelin spline")
+        local recSec = net:GetTransportSeconds(zepTr, "fw")
+        assertTrue(type(recSec) == "number" and recSec ~= 300 and recSec == 162,
+            "241.3e: GetTransportSeconds must use observed zeppelin duration (expected 162, got " .. tostring(recSec) .. ")")
+        local zPts, zReal = ora:GetBoatPathPolyline(zepTr.from, zepTr.to, { transportId = zepTr.id, direction = "fw", kind = "zeppelin" })
+        assertTrue(zReal == true and #zPts >= 2, "241.3f: GetBoatPathPolyline must return recorded zeppelin spline")
+
+        -- 241.4: ChronoNav.EstimateDistance honors cachedOnly == true and caps liveSync reqExp
+        if cn and type(cn.EstimateDistance) == "function" then
+            local savedHasMap = cn.HasMapData
+            local savedActiveH = cn._activeHier
+            local ok4, err4 = pcall(function()
+                cn.ClearCache()
+                if sched then sched._onUpdateActive = true end
+                local dummyHier = { mapId = 0, nP = 0, nE = 0, nLM = 0, tilePortals = {} }
+                cn._activeHier = dummyHier
+                cn.HasMapData = function() return true end
+                local val, meta = cn.EstimateDistance(0, { x = -11111, y = 1111 }, { x = -5555, y = -3333 }, { cachedOnly = true }, nil)
+                assertEq(val, nil, "241.4a: cachedOnly miss returns nil")
+                assertEq(meta and meta.reason, "cached_only_miss", "241.4b: cachedOnly miss reports cached_only_miss")
+            end)
+            cn.HasMapData = savedHasMap
+            cn._activeHier = savedActiveH
+            assertTrue(ok4, "241.4 failed: " .. tostring(err4))
+        end
+
+        -- 241.5: TravelOracle liveSync caps BuildTransitGraph Step 3C maxExpansions <= 450 and sets cachedOnly on per-hub lookups
+        if cn and type(cn.EstimateDistancesFromSource) == "function" and type(cn.EstimateDistance) == "function" then
+            local savedBatch = cn.EstimateDistancesFromSource
+            local savedEst = cn.EstimateDistance
+            local savedHasMap = cn.HasMapData
+            local savedIsHC = cn.IsHierarchyCached
+            local savedGetH = cn.GetHierarchy
+            local savedApsp = ora._apspCache
+            local savedApspOrd = ora._apspCacheOrder
+            local savedGeoWalk = ora._geoWalkCache
+            local savedU = CR.Config.IsUnifiedNavMetricEnabled
+            local seenBatchMaxExp = nil
+            local seenPerHubCachedOnly = false
+            local ok5, err5 = pcall(function()
+                if sched then sched._onUpdateActive = true end
+                ora._activeYieldFn = nil
+                ora._apspCache = {}
+                ora._apspCacheOrder = {}
+                ora._geoWalkCache = {}
+                CR.Config.IsUnifiedNavMetricEnabled = function() return true end
+                cn.HasMapData = function() return true end
+                cn.IsHierarchyCached = function() return true end
+                cn.GetHierarchy = function() return { mapId = 0, nP = 0, nE = 0, nLM = 0, tilePortals = {} } end
+                cn.EstimateDistancesFromSource = function(_, _, _, _, opts)
+                    if opts and opts.maxExpansions and (seenBatchMaxExp == nil or opts.maxExpansions < seenBatchMaxExp) then
+                        seenBatchMaxExp = opts.maxExpansions
+                    end
+                    return {}
+                end
+                cn.EstimateDistance = function(_, _, _, opts)
+                    if opts and opts.cachedOnly == true then
+                        seenPerHubCachedOnly = true
+                    end
+                    return nil, { reason = "cached_only_miss" }
+                end
+                ora:PlanJourney(
+                    { uiMapID = 1429, instanceID = 0, x = -9460, y = 60, _isWorld = true },
+                    { uiMapID = 1437, instanceID = 0, x = -3800, y = -600, _isWorld = true },
+                    { faction = "Alliance", level = 20, knownFlightNodes = { [2] = true, [6] = true } },
+                    { dryRun = true }
+                )
+                assertTrue(seenBatchMaxExp ~= nil and seenBatchMaxExp <= 450,
+                    "241.5a: Live sync BuildTransitGraph Step 3C must cap maxExpansions <= 450 (got " .. tostring(seenBatchMaxExp) .. ")")
+                assertEq(seenPerHubCachedOnly, true, "241.5b: Live sync SolveTransitQuery per-hub lookups must pass cachedOnly=true")
+            end)
+            cn.EstimateDistancesFromSource = savedBatch
+            cn.EstimateDistance = savedEst
+            cn.HasMapData = savedHasMap
+            cn.IsHierarchyCached = savedIsHC
+            cn.GetHierarchy = savedGetH
+            ora._apspCache = savedApsp
+            ora._apspCacheOrder = savedApspOrd
+            ora._geoWalkCache = savedGeoWalk
+            CR.Config.IsUnifiedNavMetricEnabled = savedU
+            assertTrue(ok5, "241.5 failed: " .. tostring(err5))
+        end
+    end)
+
+    CR.currentPlan = savedPlan
+    CR.lastSnapshot = savedSnap
+    if sched then sched._onUpdateActive = savedOnUpdate end
+    ora._activeYieldFn = savedYield
+    eb._boatWatch = savedBoatWatch
+    eb._activeBoatRide = savedActiveBoat
+    eb._wasInTransit = savedWasTransit
+    arr._lastBoatSampleAt = savedLastBoatAt
+    if CR.Config and CR.Config.db then
+        CR.Config.db.observedBoatPaths = savedDbPaths
+        CR.Config.db.observedBoatDurations = savedDbDurs
+    end
+    if CR.Config and CR.Config.charDb then
+        CR.Config.charDb.observedBoatPaths = savedCharPaths
+        CR.Config.charDb.observedBoatDurations = savedCharDurs
+    end
+
+    assertTrue(ok241, "Test 241 failed: " .. tostring(err241))
+end
+
+-- =========================================================================
+-- Test 242: EPL World-PvP tower flight master gating & one-way spectral flight topology
+-- =========================================================================
+print("[Test 242] EPL World-PvP tower control gating (Northpass/Plaguewood/Eastwall/Crown Guard)")
+do
+    local net = CR.Navigation.TravelNetwork
+    local ora = CR.Navigation.TravelOracle
+    local savedAreaPoi = _G.C_AreaPoiInfo
+    local savedDisc = {}
+    local savedKnown = {}
+    local savedApsp = ora._apspCache
+    local savedApspOrd = ora._apspCacheOrder
+    local savedCache = ora._estimateCache
+    local savedCachePrev = ora._estimateCachePrev
+    local savedCacheCnt = ora._estimateCacheCount
+    local savedFlightCtx = ora._flightCtxCache
+    local savedFlightCtxCnt = ora._flightCtxCacheCount
+    local savedEplCache = net._eplControlCache
+    local savedEplAt = net._eplControlCacheAt
+    local savedEplApi = net._eplLastAreaPoiApi
+    local savedRev = net._graphRevision
+
+    CR.Config:Init()
+    local charDb = CR.Config.charDb
+    charDb.discoveredFlightNodes = charDb.discoveredFlightNodes or {}
+    charDb.knownFlightNodes = charDb.knownFlightNodes or {}
+    for k, v in pairs(charDb.discoveredFlightNodes) do savedDisc[k] = v end
+    for k, v in pairs(charDb.knownFlightNodes) do savedKnown[k] = v end
+
+    local function resetOra()
+        ora:ClearCache(true, true)
+        net:InvalidateEplTowerControlCache()
+    end
+
+    local function makeMockAreaPoi(states)
+        local ids = {}
+        local byId = {}
+        local nextId = 100
+        for name, desc in pairs(states) do
+            nextId = nextId + 1
+            ids[#ids + 1] = nextId
+            byId[nextId] = { name = name, description = desc }
+        end
+        return {
+            GetAreaPOIForMap = function(mapID)
+                if mapID == 1423 then return ids end
+                return {}
+            end,
+            GetAreaPOIInfo = function(mapID, poiID)
+                if mapID == 1423 then return byId[poiID] end
+                return nil
+            end,
+        }
+    end
+
+    local function hasTaxiLeg(journey, fromID, toID)
+        for _, leg in ipairs((journey and journey.legs) or {}) do
+            if leg.kind == "taxi" then
+                local o = leg.originNode and leg.originNode.nodeID
+                local d = leg.destNode and leg.destNode.nodeID
+                if (fromID == nil or o == fromID) and (toID == nil or d == toID) then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
+    local function hasNorthpassLabel(journey)
+        for _, leg in ipairs((journey and journey.legs) or {}) do
+            if type(leg.label) == "string" and leg.label:find("Northpass Tower", 1, true) then
+                return true
+            end
+            if leg.kind == "discover_fp" and leg.flightNode and leg.flightNode.nodeID == 85 then
+                return true
+            end
+        end
+        return false
+    end
+
+    local ok242, err242 = pcall(function()
+        -- 242.1: Stale SavedVariables scrubbed + uncontrolled/absent C_AreaPoiInfo excludes 84..87 everywhere
+        charDb.discoveredFlightNodes[84] = { nodeID = 84, name = "Plaguewood Tower, Eastern Plaguelands", faction = "Alliance", uiMapID = 1415, instanceID = 0, x = 2998.71, y = -3050.10 }
+        charDb.discoveredFlightNodes[85] = { nodeID = 85, name = "Northpass Tower, Eastern Plaguelands", faction = "Alliance", uiMapID = 1415, instanceID = 0, x = 3109.31, y = -4285.13 }
+        charDb.discoveredFlightNodes[86] = { nodeID = 86, name = "Eastwall Tower, Eastern Plaguelands", faction = "Alliance", uiMapID = 1415, instanceID = 0, x = 2499.23, y = -4742.85 }
+        charDb.discoveredFlightNodes[87] = { nodeID = 87, name = "Crown Guard Tower, Eastern Plaguelands", faction = "Alliance", uiMapID = 1415, instanceID = 0, x = 1857.56, y = -3658.47 }
+        charDb.knownFlightNodes[84] = true
+        charDb.knownFlightNodes[85] = true
+        charDb.knownFlightNodes[86] = true
+        charDb.knownFlightNodes[87] = true
+        charDb.knownFlightNodes["Northpass Tower, Eastern Plaguelands"] = true
+
+        net:RestorePersistedNodes()
+        for _, tid in ipairs({ 84, 85, 86, 87 }) do
+            assertEq(charDb.discoveredFlightNodes[tid], nil, "242.1a: discoveredFlightNodes[" .. tid .. "] must be scrubbed")
+            assertEq(charDb.knownFlightNodes[tid], nil, "242.1b: knownFlightNodes[" .. tid .. "] must be scrubbed")
+        end
+        assertEq(charDb.knownFlightNodes["Northpass Tower, Eastern Plaguelands"], nil, "242.1c: string key for Northpass Tower must be scrubbed")
+
+        local snapA = { faction = "Alliance", level = 60, knownFlightNodes = { [2] = true, [66] = true, [67] = true, [84] = true, [85] = true } }
+        _G.C_AreaPoiInfo = nil
+        resetOra()
+        assertEq(net:IsFlightNodeKnown(net.FLIGHT_NODES[84], snapA), false, "242.1d: 84 must be unknown without C_AreaPoiInfo")
+        assertEq(net:IsFlightNodeKnown(net.FLIGHT_NODES[85], snapA), false, "242.1e: 85 must be unknown without C_AreaPoiInfo")
+        assertEq(net:EstimateFlightDuration(net.FLIGHT_NODES[67], net.FLIGHT_NODES[85], snapA), nil, "242.1f: 67->85 must be nil")
+        assertEq(net:EstimateFlightDuration(net.FLIGHT_NODES[85], net.FLIGHT_NODES[67], snapA), nil, "242.1g: 85->67 must be nil")
+        assertEq(net:EstimateFlightDuration(net.FLIGHT_NODES[84], net.FLIGHT_NODES[85], snapA), nil, "242.1h: 84->85 must be nil when uncontrolled")
+
+        _G.C_AreaPoiInfo = makeMockAreaPoi({
+            ["Plaguewood Tower"] = "Uncontrolled",
+            ["Northpass Tower"] = "Horde Controlled",
+            ["Eastwall Tower"] = "In Conflict",
+            ["Crown Guard Tower"] = "Uncontrolled",
+        })
+        resetOra()
+        local jOut = ora:PlanJourney(
+            { uiMapID = 1423, instanceID = 0, x = 3115, y = -4280, _isWorld = true },
+            { uiMapID = 1453, instanceID = 0, x = -8832.5, y = 484.2, _isWorld = true },
+            snapA,
+            { dryRun = true }
+        )
+        assertEq(hasNorthpassLabel(jOut), false, "242.1i: PlanJourney out of EPL must not reference Northpass Tower")
+        assertEq(hasTaxiLeg(jOut, 85, nil), false, "242.1j: PlanJourney must never fly from 85")
+
+        local jIn = ora:PlanJourney(
+            { uiMapID = 1453, instanceID = 0, x = -8832.5, y = 484.2, _isWorld = true },
+            { uiMapID = 1423, instanceID = 0, x = 3115, y = -4280, _isWorld = true },
+            snapA,
+            { dryRun = true }
+        )
+        assertEq(hasTaxiLeg(jIn, nil, 85), false, "242.1k: PlanJourney into EPL must never fly into uncontrolled 85")
+        assertEq(hasNorthpassLabel(jIn), false, "242.1l: PlanJourney into EPL must not reference uncontrolled Northpass Tower")
+
+        -- 242.2: Partial control (only Northpass OR only Plaguewood) stays blocked
+        _G.C_AreaPoiInfo = makeMockAreaPoi({
+            ["Plaguewood Tower"] = "Uncontrolled",
+            ["Northpass Tower"] = "Alliance Controlled",
+            ["Eastwall Tower"] = "Horde Controlled",
+            ["Crown Guard Tower"] = "Uncontrolled",
+        })
+        resetOra()
+        assertEq(net:IsFlightNodeKnown(net.FLIGHT_NODES[84], snapA), false, "242.2a: 84 inactive when only 85 controlled")
+        assertEq(net:IsFlightNodeKnown(net.FLIGHT_NODES[85], snapA), false, "242.2b: 85 inactive when 84 uncontrolled")
+        assertEq(net:EstimateFlightDuration(net.FLIGHT_NODES[84], net.FLIGHT_NODES[85], snapA), nil, "242.2c: 84->85 nil without 84 control")
+
+        _G.C_AreaPoiInfo = makeMockAreaPoi({
+            ["Plaguewood Tower"] = "Alliance Controlled",
+            ["Northpass Tower"] = "Horde Controlled",
+            ["Eastwall Tower"] = "Horde Controlled",
+            ["Crown Guard Tower"] = "Uncontrolled",
+        })
+        resetOra()
+        assertEq(net:IsFlightNodeKnown(net.FLIGHT_NODES[84], snapA), false, "242.2d: 84 inactive when no destination tower controlled")
+        assertEq(net:EstimateFlightDuration(net.FLIGHT_NODES[84], net.FLIGHT_NODES[85], snapA), nil, "242.2e: 84->85 nil without 85 control")
+
+        -- 242.3: Dual Alliance control (Plaguewood 84 + Northpass 85) enables strictly one-way 84 -> 85 spectral flight only
+        _G.C_AreaPoiInfo = makeMockAreaPoi({
+            ["Plaguewood Tower"] = "Alliance Controlled",
+            ["Northpass Tower"] = "Alliance Controlled",
+            ["Eastwall Tower"] = "Horde Controlled",
+            ["Crown Guard Tower"] = "Uncontrolled",
+        })
+        resetOra()
+        assertEq(net:IsFlightNodeKnown(net.FLIGHT_NODES[84], snapA), true, "242.3a: 84 active when 84+85 Alliance controlled")
+        assertEq(net:IsFlightNodeKnown(net.FLIGHT_NODES[85], snapA), true, "242.3b: 85 active when 84+85 Alliance controlled")
+        assertEq(net:IsFlightNodeKnown(net.FLIGHT_NODES[86], snapA), false, "242.3c: 86 inactive (Horde controlled)")
+        assertEq(net:IsFlightNodeKnown(net.FLIGHT_NODES[87], snapA), false, "242.3d: 87 inactive (uncontrolled)")
+        assertEq(net:EstimateFlightDuration(net.FLIGHT_NODES[84], net.FLIGHT_NODES[85], snapA), 46, "242.3e: 84->85 spectral duration must be 46s")
+        assertEq(net:EstimateFlightDuration(net.FLIGHT_NODES[85], net.FLIGHT_NODES[84], snapA), nil, "242.3f: 85->84 reverse must be nil")
+        assertEq(net:EstimateFlightDuration(net.FLIGHT_NODES[67], net.FLIGHT_NODES[85], snapA), nil, "242.3g: 67->85 must be nil")
+        assertEq(net:EstimateFlightDuration(net.FLIGHT_NODES[85], net.FLIGHT_NODES[67], snapA), nil, "242.3h: 85->67 must be nil")
+        assertEq(net:EstimateFlightDuration(net.FLIGHT_NODES[84], net.FLIGHT_NODES[67], snapA), nil, "242.3i: 84->67 must be nil")
+        assertEq(net:EstimateFlightDuration(net.FLIGHT_NODES[84], net.FLIGHT_NODES[86], snapA), nil, "242.3j: 84->86 must be nil")
+        assertEq(net:EstimateFlightDuration(net.FLIGHT_NODES[84], net.FLIGHT_NODES[87], snapA), nil, "242.3k: 84->87 must be nil")
+
+        local jSpec = ora:PlanJourney(
+            { uiMapID = 1423, instanceID = 0, x = 3010, y = -3040, _isWorld = true },
+            { uiMapID = 1423, instanceID = 0, x = 3120, y = -4300, _isWorld = true },
+            snapA,
+            { dryRun = true }
+        )
+        assertEq(hasTaxiLeg(jSpec, 84, 85), true, "242.3l: Alliance Plaguewood->Northpass must use spectral taxi 84->85")
+
+        local snapH = { faction = "Horde", level = 60, knownFlightNodes = { [11] = true, [68] = true } }
+        local jHorde = ora:PlanJourney(
+            { uiMapID = 1423, instanceID = 0, x = 3010, y = -3040, _isWorld = true },
+            { uiMapID = 1423, instanceID = 0, x = 3120, y = -4300, _isWorld = true },
+            snapH,
+            { dryRun = true }
+        )
+        assertEq(hasTaxiLeg(jHorde, 84, 85), false, "242.3m: Horde cannot use Alliance-controlled 84->85 flight")
+
+        local jRev = ora:PlanJourney(
+            { uiMapID = 1423, instanceID = 0, x = 3110, y = -4285, _isWorld = true },
+            { uiMapID = 1423, instanceID = 0, x = 3000, y = -3050, _isWorld = true },
+            snapA,
+            { dryRun = true }
+        )
+        assertEq(hasTaxiLeg(jRev, 85, nil), false, "242.3n: Reverse Northpass->Plaguewood must never fly from 85")
+        local jLhc = ora:PlanJourney(
+            { uiMapID = 1423, instanceID = 0, x = 3110, y = -4285, _isWorld = true },
+            { uiMapID = 1423, instanceID = 0, x = 2269.8, y = -5340.8, _isWorld = true },
+            snapA,
+            { dryRun = true }
+        )
+        assertEq(hasTaxiLeg(jLhc, 85, nil), false, "242.3o: Northpass->Light's Hope must never fly from 85")
+    end)
+
+    _G.C_AreaPoiInfo = savedAreaPoi
+    charDb.discoveredFlightNodes = savedDisc
+    charDb.knownFlightNodes = savedKnown
+    ora._apspCache = savedApsp
+    ora._apspCacheOrder = savedApspOrd
+    ora._estimateCache = savedCache
+    ora._estimateCachePrev = savedCachePrev
+    ora._estimateCacheCount = savedCacheCnt
+    ora._flightCtxCache = savedFlightCtx
+    ora._flightCtxCacheCount = savedFlightCtxCnt
+    net._eplControlCache = savedEplCache
+    net._eplControlCacheAt = savedEplAt
+    net._eplLastAreaPoiApi = savedEplApi
+    net._graphRevision = savedRev
+
+    assertTrue(ok242, "Test 242 failed: " .. tostring(err242))
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")
