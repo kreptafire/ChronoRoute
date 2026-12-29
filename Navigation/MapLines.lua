@@ -3299,7 +3299,8 @@ function MapLines:RefreshNow()
     end
     self:EnsureMapHooks()
     local showLines = not (CR.Config and CR.Config.Get and CR.Config:Get("showMapLines") == false)
-    if not showLines then
+    local hideForDungeon = (CR.EventBus and CR.EventBus.ShouldHideDungeonNavigation and CR.EventBus:ShouldHideDungeonNavigation(CR.lastSnapshot) == true) or false
+    if not showLines or hideForDungeon then
         if self._lastRefreshKey == "hidden" then return end
         self._lastRefreshKey = "hidden"
         if self._staticAreaKeys then
@@ -3322,8 +3323,14 @@ function MapLines:RefreshNow()
         self:HidePool(self.worldPreviewPool)
         self:HidePool(self.battlefieldPreviewPool)
         self:HidePool(self.worldOverlayPool)
+        self:HidePool(self.worldOverlayAreaPool)
+        self:HidePool(self.worldOverlayFillPool)
         self:HidePool(self.battlefieldOverlayPool)
+        self:HidePool(self.battlefieldOverlayAreaPool)
+        self:HidePool(self.battlefieldOverlayFillPool)
         self:HidePool(self.minimapOverlayPool)
+        self:HidePool(self.minimapOverlayAreaPool)
+        self:HidePool(self.minimapOverlayFillPool)
         self:HideMarkers()
         return
     end

@@ -41158,4 +41158,212 @@ do
     assertTrue(ok246_4, "Test 246.4 failed: " .. tostring(err246_4))
 end
 
+print("[Test 247] Hide yellow route line, goal marker, and Arrow inside dungeons without nav data")
+do
+    local eb = assert(CR.EventBus, "EventBus required")
+    local ml = assert(CR.Navigation and CR.Navigation.MapLines, "MapLines required")
+    local arr = assert(CR.Navigation and CR.Navigation.Arrow, "Arrow required")
+    local tp = assert(CR.Navigation and CR.Navigation.TerrainPathfinder, "TerrainPathfinder required")
+    local td = assert(CR.UI and CR.UI.TrackerDock, "TrackerDock required")
+
+    local savedPlan247, savedSnap247 = CR.currentPlan, CR.lastSnapshot
+    local savedAreaRes247 = CR.lastAreaRes
+    local savedSteerKey247, savedSteerNode247 = eb._lastSteerKey, eb._lastSteerNodeID
+    local savedTpIsAvail247, savedTpCancel247 = tp.IsAvailable, tp.Cancel
+    local savedTdRefresh247 = td.Refresh
+    local savedInInst247, savedInstInfo247 = _G.IsInInstance, _G.GetInstanceInfo
+    local savedMlLastKey247, savedArrFrame247 = ml._lastRefreshKey, arr.frame
+    local savedCharDb247 = CR.Config and CR.Config.charDb
+    local savedEnsureFrame247 = arr.EnsureFrame
+    local savedMlRaw247, savedMlMarker247 = ml.rawPoints, ml.targetMarker
+    local savedArrTarget247 = arr.target
+    local savedShowArrow247 = CR.Config and CR.Config.Get and CR.Config:Get("showArrow")
+    local savedShowLines247 = CR.Config and CR.Config.Get and CR.Config:Get("showMapLines")
+    local savedOvAreaPool247, savedOvFillPool247 = ml.worldOverlayAreaPool, ml.worldOverlayFillPool
+    local drb247 = CR.UI and CR.UI.DungeonRecommendBar
+    local savedDrbRefresh247 = drb247 and drb247.RefreshInDungeonStatus
+
+    local ok247, err247 = pcall(function()
+        if drb247 then
+            drb247.RefreshInDungeonStatus = function() end
+        end
+        if CR.Config and CR.Config.Set then
+            CR.Config:Set("showArrow", true)
+            CR.Config:Set("showMapLines", true)
+        end
+        local navAvailable = false
+        tp.IsAvailable = function(_, instID)
+            return navAvailable and instID == 36
+        end
+        local cancelCalls = 0
+        tp.Cancel = function()
+            cancelCalls = cancelCalls + 1
+        end
+        local tdRefreshCalls = 0
+        td.Refresh = function()
+            tdRefreshCalls = tdRefreshCalls + 1
+        end
+        local frameShown = true
+        local mockArrFrame = {
+            Show = function() frameShown = true end,
+            Hide = function() frameShown = false end,
+            IsShown = function() return frameShown end,
+            arrow = {
+                Show = function() end,
+                Hide = function() end,
+                IsShown = function() return true end,
+                SetVertexColor = function() end,
+                SetTexCoord = function() end,
+                SetTexture = function() end,
+                SetSize = function() end,
+            },
+            calcFrame = { Hide = function() end, IsShown = function() return false end },
+            overlayArrow = {
+                Hide = function() end,
+                IsShown = function() return false end,
+                SetVertexColor = function() end,
+                SetTexCoord = function() end,
+                SetTexture = function() end,
+                SetSize = function() end,
+            },
+            distText = { SetText = function() end },
+            descText = { SetText = function() end },
+        }
+        arr.frame = mockArrFrame
+        arr.EnsureFrame = function() return mockArrFrame end
+
+        local ovAreaHidden, ovFillHidden = false, false
+        ml.worldOverlayAreaPool = { { line = { Hide = function() ovAreaHidden = true end }, _crHidden = false } }
+        ml.worldOverlayFillPool = { { Hide = function() ovFillHidden = true end, _crHidden = false } }
+
+        local node = {
+            id = "obj:994701:1",
+            kind = "objective",
+            questID = 994701,
+            title = "Dungeon Objective",
+            locations = { { uiMapID = 1436, instanceID = 0, x = -11200, y = 1600 } },
+        }
+        local plan247 = {
+            mode = "auto",
+            graph = { quests = { [994701] = { questID = 994701, name = "Deadmines Test" } } },
+            orderedNodes = { node },
+        }
+
+        -- 247.1: Inside dungeon (instanceID=36) WITHOUT nav data, even with stale overworld position.instanceID=0
+        _G.IsInInstance = function() return true, "party" end
+        _G.GetInstanceInfo = function() return "The Deadmines", "party", 1, "Normal", 5, 0, false, 36 end
+        local snapDungeonNoNav = {
+            flavor = "forever",
+            level = 20,
+            faction = "Alliance",
+            inDungeonInstance = true,
+            instanceID = 36,
+            instanceName = "The Deadmines",
+            position = { uiMapID = 1436, instanceID = 0, x = -11200, y = 1650 },
+            activeQuests = { [994701] = { isComplete = false, objectives = {} } },
+        }
+        assertEq(eb:ShouldHideDungeonNavigation(snapDungeonNoNav), true,
+            "247.1a: dungeon without nav data must hide navigation even when position.instanceID is stale overworld 0")
+        -- Stale overworld position.instanceID=0 with missing snapshot.instanceID & nil GetInstanceInfo must still hide
+        _G.GetInstanceInfo = function() return "The Deadmines", "party", 1, "Normal", 5, 0, false, 0 end
+        local snapStalePos = {
+            inDungeonInstance = true,
+            position = { uiMapID = 1436, instanceID = 0, x = -11200, y = 1650 },
+        }
+        assertEq(eb:ShouldHideDungeonNavigation(snapStalePos), true,
+            "247.1b: stale overworld instanceID=0 must never be treated as dungeon nav data")
+        _G.GetInstanceInfo = function() return "The Deadmines", "party", 1, "Normal", 5, 0, false, 36 end
+
+        ml.rawPoints = { { x = 1, y = 1 }, { x = 2, y = 2 } }
+        ml.targetMarker = { pos = { x = 2, y = 2 } }
+        arr.target = { pos = { x = 2, y = 2 } }
+        CR.lastAreaRes = { suppress = false }
+        eb:DispatchPlan(plan247, snapDungeonNoNav, { skipWatchSync = true })
+        assertEq(#(ml.rawPoints or {}), 0, "247.1c: DispatchPlan must clear MapLines.rawPoints in dungeon without nav data")
+        assertEq(ml.targetMarker, nil, "247.1d: DispatchPlan must clear MapLines.targetMarker in dungeon without nav data")
+        assertEq(arr.target, nil, "247.1e: DispatchPlan must clear Arrow.target in dungeon without nav data")
+        assertEq(CR.lastAreaRes, nil, "247.1f: DispatchPlan must clear CR.lastAreaRes in dungeon without nav data")
+        assertTrue(cancelCalls >= 1, "247.1g: DispatchPlan must cancel TerrainPathfinder in dungeon without nav data")
+        assertTrue(tdRefreshCalls >= 1, "247.1h: TrackerDock must still refresh inside dungeon without nav data")
+
+        -- 247.2: Inside dungeon WITH nav data (IsAvailable(36) == true) -> keeps route, marker, and arrow
+        navAvailable = true
+        assertEq(eb:ShouldHideDungeonNavigation(snapDungeonNoNav), false,
+            "247.2a: dungeon WITH nav data must keep navigation enabled")
+        eb:DispatchPlan(plan247, snapDungeonNoNav, { skipWatchSync = true })
+        assertTrue(type(ml.rawPoints) == "table" and #ml.rawPoints >= 2,
+            "247.2b: DispatchPlan must populate MapLines.rawPoints when dungeon nav data exists")
+        assertTrue(ml.targetMarker ~= nil,
+            "247.2c: DispatchPlan must set MapLines.targetMarker when dungeon nav data exists")
+        assertTrue(arr.target ~= nil,
+            "247.2d: DispatchPlan must set Arrow.target when dungeon nav data exists")
+
+        -- 247.3: Defense-in-depth MapLines:RefreshNow & Arrow:RefreshNow + HandleDungeonInstanceTransition immediate clear
+        navAvailable = false
+        CR.lastSnapshot = snapDungeonNoNav
+        ml._lastRefreshKey = nil
+        ml:RefreshNow()
+        assertEq(ml._lastRefreshKey, "hidden", "247.3a: MapLines:RefreshNow must switch to hidden key in dungeon without nav data")
+        assertEq(ovAreaHidden, true, "247.3b: MapLines:RefreshNow must hide worldOverlayAreaPool in dungeon without nav data")
+        assertEq(ovFillHidden, true, "247.3c: MapLines:RefreshNow must hide worldOverlayFillPool in dungeon without nav data")
+
+        frameShown = true
+        arr:RefreshNow()
+        assertEq(frameShown, false, "247.3d: Arrow:RefreshNow must hide arrow frame in dungeon without nav data")
+
+        -- Immediate clear on HandleDungeonInstanceTransition entering dungeon
+        ml.rawPoints = { { x = 1, y = 1 }, { x = 2, y = 2 } }
+        ml.targetMarker = { pos = { x = 2, y = 2 } }
+        arr.target = { pos = { x = 2, y = 2 } }
+        CR.lastSnapshot = { flavor = "forever", level = 20, faction = "Alliance", inDungeonInstance = false }
+        if CR.Config then CR.Config.charDb = {} end
+        local transitioned = eb:HandleDungeonInstanceTransition()
+        assertEq(transitioned, true, "247.3e: HandleDungeonInstanceTransition must detect dungeon entry")
+        assertEq(#(ml.rawPoints or {}), 0, "247.3f: entering dungeon without nav data must immediately clear MapLines.rawPoints")
+        assertEq(ml.targetMarker, nil, "247.3g: entering dungeon without nav data must immediately clear MapLines.targetMarker")
+        assertEq(arr.target, nil, "247.3h: entering dungeon without nav data must immediately clear Arrow.target")
+
+        -- 247.4: Exiting dungeon restores navigation
+        _G.IsInInstance = function() return false, "none" end
+        _G.GetInstanceInfo = function() return "Westfall", "none", 0, "", 0, 0, false, 0 end
+        local snapOutdoor = {
+            flavor = "forever",
+            level = 20,
+            faction = "Alliance",
+            inDungeonInstance = false,
+            instanceID = 0,
+            position = { uiMapID = 1436, instanceID = 0, x = -11200, y = 1650 },
+            activeQuests = { [994701] = { isComplete = false, objectives = {} } },
+        }
+        assertEq(eb:ShouldHideDungeonNavigation(snapOutdoor), false, "247.4a: outdoors must not hide navigation")
+        eb:DispatchPlan(plan247, snapOutdoor, { skipWatchSync = true })
+        assertTrue(type(ml.rawPoints) == "table" and #ml.rawPoints >= 2, "247.4b: exiting dungeon restores MapLines.rawPoints")
+        assertTrue(ml.targetMarker ~= nil, "247.4c: exiting dungeon restores MapLines.targetMarker")
+        assertTrue(arr.target ~= nil, "247.4d: exiting dungeon restores Arrow.target")
+    end)
+
+    CR.currentPlan, CR.lastSnapshot = savedPlan247, savedSnap247
+    CR.lastAreaRes = savedAreaRes247
+    eb._lastSteerKey, eb._lastSteerNodeID = savedSteerKey247, savedSteerNode247
+    tp.IsAvailable, tp.Cancel = savedTpIsAvail247, savedTpCancel247
+    td.Refresh = savedTdRefresh247
+    _G.IsInInstance, _G.GetInstanceInfo = savedInInst247, savedInstInfo247
+    ml._lastRefreshKey, arr.frame = savedMlLastKey247, savedArrFrame247
+    arr.EnsureFrame = savedEnsureFrame247
+    ml.rawPoints, ml.targetMarker = savedMlRaw247, savedMlMarker247
+    arr.target = savedArrTarget247
+    ml.worldOverlayAreaPool, ml.worldOverlayFillPool = savedOvAreaPool247, savedOvFillPool247
+    if drb247 then
+        drb247.RefreshInDungeonStatus = savedDrbRefresh247
+    end
+    if CR.Config then
+        CR.Config.charDb = savedCharDb247
+        if CR.Config.Set then
+            if savedShowArrow247 ~= nil then CR.Config:Set("showArrow", savedShowArrow247) end
+            if savedShowLines247 ~= nil then CR.Config:Set("showMapLines", savedShowLines247) end
+        end
+    end
+    assertTrue(ok247, "Test 247 failed: " .. tostring(err247))
+end
+
 print("ALL CHRONOROUTE TESTS PASSED")

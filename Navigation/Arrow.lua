@@ -1189,7 +1189,8 @@ end
 function Arrow:RefreshNow(elapsed, opts)
     local f = self:EnsureFrame()
     if not f then return end
-    if CR.Config and CR.Config.Get and CR.Config:Get("showArrow") == false then
+    local hideForDungeon = (CR.EventBus and CR.EventBus.ShouldHideDungeonNavigation and CR.EventBus:ShouldHideDungeonNavigation(CR.lastSnapshot) == true) or false
+    if hideForDungeon or (CR.Config and CR.Config.Get and CR.Config:Get("showArrow") == false) then
         HideCalcIndicator(self, f)
         HideOverlayArrow(self, f)
         SwitchToNavigationSprite(self, f)

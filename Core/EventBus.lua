@@ -813,6 +813,42 @@ function EventBus:ApplyAreaSuppressFlip(plan, snap, areaRes, nextSuppress)
     return true
 end
 
+function EventBus:ShouldHideDungeonNavigation(snapshot)
+    local inDungeon = false
+    local instID = nil
+    if type(snapshot) == "table" and type(snapshot.inDungeonInstance) == "boolean" then
+        inDungeon = snapshot.inDungeonInstance
+        if inDungeon and type(snapshot.instanceID) == "number" and snapshot.instanceID > 0 then
+            instID = snapshot.instanceID
+        end
+    elseif type(_G.IsInInstance) == "function" then
+        local okI, inInst, instType = pcall(_G.IsInInstance)
+        if okI and inInst == true and (instType == "party" or instType == "raid") then
+            inDungeon = true
+        end
+    end
+    if not inDungeon then
+        return false
+    end
+    if not instID and type(_G.GetInstanceInfo) == "function" then
+        local okN, _, _, _, _, _, _, _, id = pcall(_G.GetInstanceInfo)
+        if okN and type(id) == "number" and id > 0 then
+            instID = id
+        end
+    end
+    if not instID and type(snapshot) == "table" and type(snapshot.position) == "table" then
+        local pInst = snapshot.position.instanceID
+        if type(pInst) == "number" and pInst > 0 and pInst ~= 1 then
+            instID = pInst
+        end
+    end
+    local tp = CR.Navigation and CR.Navigation.TerrainPathfinder
+    if type(instID) == "number" and tp and type(tp.IsAvailable) == "function" and tp:IsAvailable(instID) == true then
+        return false
+    end
+    return true
+end
+
 function EventBus:SyncLiveAreaOverlap(pos, opts)
     local prof = CR.Profiler
     local t0, m0 = prof and prof:Begin("EventBus:SyncLiveAreaOverlap")
@@ -824,6 +860,9 @@ function EventBus:SyncLiveAreaOverlap(pos, opts)
     end
     local plan = CR.currentPlan
     local snap = CR.lastSnapshot
+    if self:ShouldHideDungeonNavigation(snap) then
+        return finishSync(false)
+    end
     local inTravel = CR.Navigation and CR.Navigation.MapLines and CR.Navigation.MapLines.isTravelPhase
     if pos and not inTravel and CR.Config and CR.Config.RevalidatePendingNearPosition and not self:IsInTransit(pos, snap) then
         local shouldReval = (self._lastRevalidatePlan ~= plan) or (not self._lastRevalidatePos)
@@ -1024,7 +1063,8 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
     local details = first and CR.UI.TrackerDock and CR.UI.TrackerDock.ResolveLocationDetails
         and CR.UI.TrackerDock:ResolveLocationDetails(first, plan and plan.graph, snapshot) or nil
 
-    if first and targetLoc and snapshot and snapshot.position and CR.Navigation.TravelOracle then
+    local hideDungeonNav = self:ShouldHideDungeonNavigation(snapshot)
+    if not hideDungeonNav and first and targetLoc and snapshot and snapshot.position and CR.Navigation.TravelOracle then
         local function resolveObjectiveAreas(locForKey)
             if not (CR.Navigation.ObjectiveAreaGuidance and CR.Navigation.ObjectiveAreaGuidance.BuildObjectiveAreas) then
                 return nil
@@ -1968,6 +2008,7 @@ function EventBus:DispatchPlan(plan, snapshot, opts)
         deferBatch = (((CR.ClockMs and CR.ClockMs()) or 0) - dispatchStartMs) >= 1.5
         if mlBatch and mlBatch.EndBatch then mlBatch:EndBatch(deferBatch) end
     else
+        CR.lastAreaRes = nil
         CR.lastNearbyPickups = nil
         CR.lastMediumTermPickup = nil
         self._lastSteerKey = nil
@@ -7167,6 +7208,23 @@ function EventBus:HandleDungeonInstanceTransition()
         CR.lastSnapshot.inDungeonInstance = curInDungeon
         CR.lastSnapshot.instanceName = curInstName
         CR.lastSnapshot.instanceID = curInstID
+    end
+    if curInDungeon and self:ShouldHideDungeonNavigation(CR.lastSnapshot) then
+        self._lastSteerKey = nil
+        self._lastSteerNodeID = nil
+        CR.lastAreaRes = nil
+        CR.lastNearbyPickups = nil
+        CR.lastMediumTermPickup = nil
+        if CR.Navigation and CR.Navigation.TerrainPathfinder and CR.Navigation.TerrainPathfinder.Cancel then
+            CR.Navigation.TerrainPathfinder:Cancel()
+        end
+        if CR.Navigation and CR.Navigation.MapLines then
+            if CR.Navigation.MapLines.ClearPreviewLegs then CR.Navigation.MapLines:ClearPreviewLegs(true) end
+            if CR.Navigation.MapLines.Clear then CR.Navigation.MapLines:Clear() end
+        end
+        if CR.Navigation and CR.Navigation.Arrow and CR.Navigation.Arrow.Clear then
+            CR.Navigation.Arrow:Clear()
+        end
     end
 
     if curInDungeon ~= prevInDungeon then
